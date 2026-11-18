@@ -1,0 +1,1325 @@
+//! Listening stats: a log of what was played and for how long, and the page that
+//! adds it up. Kept on this computer only.
+
+use crate::api::Track;
+use crate::views::{chip, cover, font_in, text_in};
+use crate::{App, Kind, Nav, config, theme};
+use eframe::egui::{self, Align, Align2, CursorIcon, FontId, Label, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write;
+use std::rc::Rc;
+
+/// One listen: when it began (seconds since 1970) and how long it was heard for.
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct Play {
+    pub at: u64,
+    pub ms: u32,
+    pub uri: String,
+    pub name: String,
+    pub artist: String,
+    pub album: String,
+    pub art: Option<String>,
+    /// The song's own length, so it can be played again from here.
+    pub dur: u32,
+    /// Where the line came from when not from noobify itself: "spotify-export".
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub from: String,
+}
+
+impl Play {
+    fn track(&self) -> Track {
+        Track { uri: self.uri.clone(), name: self.name.clone(), artists: self.artist.clone(), album: self.album.clone(), art: self.art.clone(), art_big: self.art.clone(), duration_ms: self.dur, ..Default::default() }
+    }
+
+    /// What makes two listens the same song, wherever each was played from.
+    fn song(&self) -> String {
+        format!("{}\n{}", self.name.to_lowercase(), self.artist.to_lowercase())
+    }
+
+    /// Where it was played from: 0 Spotify, 1 YouTube, 2 SoundCloud.
+    fn source(&self) -> usize {
+        if self.uri.starts_with("youtube:") {
+            1
+        } else if self.uri.starts_with("soundcloud:") {
+            2
+        } else {
+            0
+        }
+    }
+}
+
+fn file() -> std::path::PathBuf {
+    config::dir().join("plays.jsonl")
+}
+
+/// Adds one listen to the log: a line of its own, so nothing already there is rewritten.
+pub fn note(t: &Track, began: u64, ms: u32) {
+    // A video's "album" is a guess unless the song was found in a catalogue.
+    let known = !crate::youtube::is_track(&t.uri) || crate::catalog::is_found(&t.uri);
+    let artist = t.credits.first().map(|c| c.0.clone()).unwrap_or_else(|| t.artists.split([',', '&']).next().unwrap_or_default().trim().to_owned());
+    let play = Play { at: began, ms, uri: t.uri.clone(), name: t.name.clone(), artist, album: if known { t.album.clone() } else { String::new() }, art: t.art.clone(), dur: t.duration_ms, from: String::new() };
+    let Ok(line) = serde_json::to_string(&play) else { return };
+    let _ = std::fs::create_dir_all(config::dir());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file()) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+pub fn load() -> Vec<Play> {
+    let mut plays: Vec<Play> = std::fs::read_to_string(file()).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    plays.sort_by_key(|p| p.at);
+    plays.iter_mut().for_each(tidy);
+    plays
+}
+
+/// The listens in one file of Spotify's "Download your data" export, either kind:
+/// the extended history (`Streaming_History_Audio_*.json`) or the account data's
+/// shorter one (`StreamingHistory_music_*.json`). Podcasts and listens under thirty
+/// seconds are left out.
+fn parse_export(text: &str) -> Vec<Play> {
+    let Ok(rows) = serde_json::from_str::<Vec<serde_json::Value>>(text) else { return Vec::new() };
+    let word = |v: &serde_json::Value, a: &str, b: &str| v[a].as_str().or(v[b].as_str()).unwrap_or_default().trim().to_owned();
+    rows.iter()
+        .filter_map(|v| {
+            let (name, artist) = (word(v, "master_metadata_track_name", "trackName"), word(v, "master_metadata_album_artist_name", "artistName"));
+            let ms = v["ms_played"].as_u64().or(v["msPlayed"].as_u64())?;
+            // The time given is when the listen ended, in UTC: "2023-05-01T12:34:56Z" or "2023-05-01 12:34".
+            let stamp = word(v, "ts", "endTime");
+            let n: Vec<i64> = stamp.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
+            if name.is_empty() || artist.is_empty() || ms < 30_000 || n.len() < 5 {
+                return None;
+            }
+            let ended = from_civil(n[0], n[1] as u32, n[2] as u32) * 86_400 + n[3] * 3600 + n[4] * 60 + n.get(5).copied().unwrap_or(0);
+            let uri = v["spotify_track_uri"].as_str().map(str::to_owned).unwrap_or_else(|| format!("import:{}:{}", artist.to_lowercase(), name.to_lowercase()));
+            Some(Play { at: (ended - (ms / 1000) as i64).max(0) as u64, ms: ms.min(u32::MAX as u64) as u32, uri, name, artist, album: word(v, "master_metadata_album_album_name", "albumName"), art: None, dur: 0, from: "spotify-export".into() })
+        })
+        .collect()
+}
+
+/// Adds the listening history in a folder of Spotify's data export to the log.
+/// Gives how many listens were added and how many were already there (the same
+/// song within ten minutes: noobify's own record of a listen, or an earlier import).
+pub fn import_spotify(dir: &std::path::Path) -> Result<(usize, usize), String> {
+    // The files sit in the folder itself or one or two folders down.
+    let mut files = Vec::new();
+    let mut look = vec![(dir.to_path_buf(), 0)];
+    while let Some((at, depth)) = look.pop() {
+        for entry in std::fs::read_dir(&at).map_err(|e| e.to_string())?.flatten() {
+            let (path, name) = (entry.path(), entry.file_name().to_string_lossy().to_lowercase());
+            if path.is_dir() && depth < 2 {
+                look.push((path, depth + 1));
+            } else if name.ends_with(".json") && (name.starts_with("streaming_history_audio") || name.starts_with("streaminghistory") || name.starts_with("endsong")) {
+                files.push(path);
+            }
+        }
+    }
+    if files.is_empty() {
+        return Err("No Spotify history in that folder. Unzip Spotify's data export and pick the folder with the Streaming_History_Audio or StreamingHistory files.".into());
+    }
+    let mut seen: HashMap<String, Vec<u64>> = HashMap::new();
+    for p in load() {
+        seen.entry(p.song()).or_default().push(p.at);
+    }
+    let (mut added, mut dupes, mut out) = (0, 0, String::new());
+    for file in files {
+        for play in parse_export(&std::fs::read_to_string(&file).map_err(|e| e.to_string())?) {
+            let times = seen.entry(play.song()).or_default();
+            if times.iter().any(|at| at.abs_diff(play.at) < 600) {
+                dupes += 1;
+                continue;
+            }
+            times.push(play.at);
+            out.push_str(&serde_json::to_string(&play).map_err(|e| e.to_string())?);
+            out.push('\n');
+            added += 1;
+        }
+    }
+    let _ = std::fs::create_dir_all(config::dir());
+    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(file()).map_err(|e| e.to_string())?;
+    log.write_all(out.as_bytes()).map_err(|e| e.to_string())?;
+    Ok((added, dupes))
+}
+
+/// A video titled "Artist - Song (Official Video)" is that song by that artist, not a
+/// song of that whole name by the channel that posted it.
+fn tidy(p: &mut Play) {
+    if crate::youtube::is_video(&p.uri) && [" - ", " – ", " — "].iter().any(|dash| p.name.contains(dash)) {
+        let (artist, title, sure) = crate::lyrics::wanted(&p.track());
+        if sure && !artist.is_empty() && !title.is_empty() {
+            (p.artist, p.name) = (artist, title);
+        }
+    }
+}
+
+/// What the catalogue knows that the log does not: each artist's name as it is
+/// written and their portrait, and each song's cover and album.
+#[derive(Default, Clone)]
+pub struct Looks {
+    faces: HashMap<String, (String, Option<String>)>,
+    songs: HashMap<String, (Option<String>, String)>,
+}
+
+impl Looks {
+    pub fn len(&self) -> usize {
+        self.faces.len() + self.songs.len()
+    }
+
+    /// Fills in what the log left out. A video nothing is known about keeps its own picture.
+    fn dress(&self, p: &mut Play) {
+        if let Some((art, album)) = self.songs.get(&p.song()) {
+            if art.is_some() && (p.art.is_none() || crate::youtube::is_video(&p.uri)) {
+                p.art = art.clone();
+            }
+            if p.album.is_empty() {
+                p.album = album.clone();
+            }
+        }
+        if let (None, Some(id)) = (&p.art, p.uri.strip_prefix("youtube:")) {
+            p.art = Some(format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"));
+        }
+        if let Some((name, _)) = self.faces.get(&p.artist.to_lowercase()) {
+            p.artist = name.clone();
+        }
+    }
+}
+
+/// Looks up the artists and songs in the log, the most listened to first. Slow the
+/// first time (it asks the catalogue about each); answers are remembered, so asking
+/// again after a new listen only looks up what is new. Run it off the main thread.
+pub fn look_up(plays: &[Play]) -> Looks {
+    type Known = (HashMap<String, Option<(String, Option<String>)>>, HashMap<String, Option<(Option<String>, String)>>);
+    static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
+    let ranked = |key: &dyn Fn(&Play) -> Option<String>| {
+        let mut sums: HashMap<String, (u64, &Play)> = HashMap::new();
+        for p in plays {
+            if let Some(k) = key(p) {
+                sums.entry(k).or_insert((0, p)).0 += p.ms as u64;
+            }
+        }
+        let mut all: Vec<(String, (u64, &Play))> = sums.into_iter().collect();
+        all.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+        all
+    };
+    let known = || KNOWN.lock().unwrap().clone().unwrap_or_default();
+    for (key, (_, p)) in ranked(&|p| (!p.artist.is_empty()).then(|| p.artist.to_lowercase())).into_iter().take(80) {
+        if !known().0.contains_key(&key) {
+            let found = crate::catalog::artist(&p.artist).map(|card| (card.name, card.art));
+            KNOWN.lock().unwrap().get_or_insert_default().0.insert(key, found);
+        }
+    }
+    for (key, (_, p)) in ranked(&|p| (p.art.is_none() || p.album.is_empty() || crate::youtube::is_video(&p.uri)).then(|| p.song())).into_iter().take(300) {
+        if !known().1.contains_key(&key) {
+            let found = crate::catalog::find(&p.artist, &p.name).map(|t| (t.art_big.or(t.art), t.album));
+            KNOWN.lock().unwrap().get_or_insert_default().1.insert(key, found);
+        }
+    }
+    let (faces, songs) = known();
+    Looks { faces: faces.into_iter().filter_map(|(k, v)| Some((k, v?))).collect(), songs: songs.into_iter().filter_map(|(k, v)| Some((k, v?))).collect() }
+}
+
+/// Prints what the look-up finds for the real log, for checking it by hand.
+pub fn probe() {
+    let plays = load();
+    let begun = std::time::Instant::now();
+    let looks = look_up(&plays);
+    println!("{} plays, {} artists and {} songs found in {:.1}s", plays.len(), looks.faces.len(), looks.songs.len(), begun.elapsed().as_secs_f32());
+    let mut done = HashSet::new();
+    for mut p in plays {
+        let was = p.artist.clone();
+        looks.dress(&mut p);
+        if done.insert(p.song()) {
+            println!("  {} | {} (was {was}) | album={:?} | art={} | face={}", p.name, p.artist, p.album, p.art.as_deref().unwrap_or("-").chars().take(48).collect::<String>(), looks.faces.get(&p.artist.to_lowercase()).is_some_and(|f| f.1.is_some()));
+        }
+    }
+}
+
+/// Made-up listening for looking at the page in the demo: most of a year, with gaps.
+fn demo() -> Vec<Play> {
+    let now = crate::now_secs();
+    let artists = ["Vela", "Mono Harbor", "The Lamplighters", "Quiet Engines", "Harbor Lights", "Soft Machines", "Paper Kites Club", "Nightjar"];
+    let songs = ["Low Tide", "Night Drive", "Paper Lanterns", "Static Bloom", "Glass Hours", "Ember Line", "Slow Orbit", "Kite Season"];
+    let albums = ["Tidewater", "After Hours", "Small Rooms"];
+    let from = ["spotify:track", "youtube", "youtube", "soundcloud"];
+    let mut plays: Vec<Play> = (0..1500u64)
+        .filter_map(|i| {
+            let at = now.checked_sub(i * 17_000 + (i % 11) * 1_700 + 600)?;
+            // Some days off, so streaks have ends.
+            if day_of(at) % 9 == 3 {
+                return None;
+            }
+            let (a, s) = ((i * i / 7) as usize % artists.len(), (i * 5 / 3) as usize % songs.len());
+            let a = if i % 3 == 0 { a.min(2) } else { a };
+            let name = if i < 5 { format!("Fresh Cut {}", i + 1) } else if i % 23 < 4 && i < 400 { "On A Loop".to_owned() } else { songs[s].to_owned() };
+            Some(Play { at, ms: 120_000 + (i % 7) as u32 * 21_000, uri: format!("{}:demo{a}{s}", from[(i % 4) as usize]), name, artist: artists[a].into(), album: albums[(a + s) % albums.len()].into(), art: None, dur: 260_000, from: String::new() })
+        })
+        .collect();
+    plays.sort_by_key(|p| p.at);
+    plays
+}
+
+// ── Days and dates ──────────────────────────────────────────────────────────
+
+/// How far this computer's clock is from UTC, in seconds, as it is now.
+fn offset() -> i64 {
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::SYSTEMTIME;
+            use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+            let (mut here, mut utc): (SYSTEMTIME, SYSTEMTIME) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+            unsafe {
+                GetLocalTime(&mut here);
+                GetSystemTime(&mut utc);
+            }
+            let minutes = |t: &SYSTEMTIME| t.wHour as i64 * 60 + t.wMinute as i64;
+            let date = |t: &SYSTEMTIME| (t.wYear, t.wMonth, t.wDay);
+            let days = match date(&here).cmp(&date(&utc)) {
+                std::cmp::Ordering::Greater => 1,
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+            };
+            // Time zones sit on quarter hours; rounding hides the two clocks being read a moment apart.
+            let off = minutes(&here) - minutes(&utc) + days * 1440;
+            (off as f64 / 15.0).round() as i64 * 15 * 60
+        }
+        #[cfg(not(windows))]
+        0
+    })
+}
+
+/// The local day a moment falls on (days since 1970).
+fn day_of(at: u64) -> i64 {
+    (at as i64 + offset()).div_euclid(86_400)
+}
+
+fn hour_of(at: u64) -> usize {
+    ((at as i64 + offset()).rem_euclid(86_400) / 3600) as usize
+}
+
+/// (year, month 1-12, day 1-31) of a day counted from 1970.
+fn civil(day: i64) -> (i64, u32, u32) {
+    let z = day + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = ((doy - (153 * mp + 2) / 5 + 1) as u32, (if mp < 10 { mp + 3 } else { mp - 9 }) as u32);
+    (yoe + era * 400 + (m <= 2) as i64, m, d)
+}
+
+/// The day (counted from 1970) of a date.
+fn from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
+    let doy = (153 * (if m > 2 { m as i64 - 3 } else { m as i64 + 9 }) + 2) / 5 + d as i64 - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// 0 Monday … 6 Sunday.
+fn weekday(day: i64) -> usize {
+    (day + 3).rem_euclid(7) as usize
+}
+
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+/// "Oct 11", with the year when it is not this one.
+fn short_day(day: i64, today: i64) -> String {
+    let ((y, m, d), (this, ..)) = (civil(day), civil(today));
+    if y == this { format!("{} {d}", MONTHS[m as usize - 1]) } else { format!("{} {d}, {y}", MONTHS[m as usize - 1]) }
+}
+
+/// "Today", "Yesterday" or "Sat, Oct 11".
+fn day_title(day: i64, today: i64) -> String {
+    match today - day {
+        0 => "Today".to_owned(),
+        1 => "Yesterday".to_owned(),
+        _ => format!("{}, {}", WEEKDAYS[weekday(day)], short_day(day, today)),
+    }
+}
+
+/// "3 h 20 min", "2 h", or "45 min" under an hour. A listen is never "0 min".
+fn length(ms: u64) -> String {
+    if ms == 0 {
+        return "0 min".to_owned();
+    }
+    let min = ((ms + 30_000) / 60_000).max(1);
+    match (min / 60, min % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+fn count(n: u32, one: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") }
+}
+
+// ── Adding it up ────────────────────────────────────────────────────────────
+
+/// The spans the chips offer: a name and its length in days (0 for everything).
+const SPANS: [(&str, i64); 5] = [("7 days", 7), ("30 days", 30), ("3 months", 91), ("12 months", 365), ("All time", 0)];
+
+/// Fewer listens than this in a span: just the total and one line, not half-empty charts.
+const COLD_START: u32 = 10;
+
+/// One name in a ranking, with its time, its listens and a listen to show or play it by.
+struct Top {
+    name: String,
+    sub: String,
+    art: Option<String>,
+    ms: u64,
+    plays: u32,
+    sample: Play,
+}
+
+/// One bar of the chart: the days it covers and what was heard in them.
+struct Bucket {
+    from: i64,
+    to: i64,
+    ms: u64,
+    plays: u32,
+}
+
+/// Everything the page shows for one span.
+pub(crate) struct Summary {
+    from: i64,
+    to: i64,
+    today: i64,
+    time: u64,
+    plays: u32,
+    songs: u32,
+    artist_count: u32,
+    days_listened: u32,
+    /// Change in listening time against the same length of time before, in percent.
+    delta: Option<i32>,
+    buckets: Vec<Bucket>,
+    /// What one bar is: "day", "week" or "month".
+    unit: &'static str,
+    artists: Vec<Top>,
+    tracks: Vec<Top>,
+    albums: Vec<Top>,
+    hours: [u32; 24],
+    /// Time listened on each day of the week, Monday first, and from each source.
+    weekdays: [u64; 7],
+    sources: [u64; 3],
+    streak: u32,
+    best_streak: u32,
+    /// The day with the most listens: (day, listens, time).
+    busiest: Option<(i64, u32, u64)>,
+    /// Listens and time on every day there was any, across all of the log.
+    days: BTreeMap<i64, (u32, u64)>,
+    /// The song played most often in one day: (it, how often, the day).
+    on_repeat: Option<(Play, u32, i64)>,
+    /// Songs first heard in this span, and the one of them played most.
+    new_songs: u32,
+    best_find: Option<Play>,
+}
+
+/// Names ranked by time listened.
+fn top(plays: &[&Play], limit: usize, key: impl Fn(&Play) -> Option<(String, String)>) -> Vec<Top> {
+    let mut sums: HashMap<String, Top> = HashMap::new();
+    for p in plays {
+        let Some((name, sub)) = key(p) else { continue };
+        let entry = sums.entry(format!("{}\n{}", name.to_lowercase(), sub.to_lowercase())).or_insert_with(|| Top { name, sub, art: None, ms: 0, plays: 0, sample: (*p).clone() });
+        entry.ms += p.ms as u64;
+        entry.plays += 1;
+        if p.art.is_some() {
+            entry.art = p.art.clone();
+        }
+    }
+    let mut all: Vec<Top> = sums.into_values().collect();
+    all.sort_by(|a, b| b.ms.cmp(&a.ms).then(b.plays.cmp(&a.plays)).then(a.name.cmp(&b.name)));
+    all.truncate(limit);
+    all
+}
+
+/// The run of listening days ending today (or yesterday, while today is still
+/// going), and the longest run there has been.
+fn streaks(days: &BTreeMap<i64, (u32, u64)>, today: i64) -> (u32, u32) {
+    let (mut best, mut run, mut last) = (0u32, 0u32, i64::MIN);
+    for &day in days.keys() {
+        run = if last != i64::MIN && day == last + 1 { run + 1 } else { 1 };
+        (best, last) = (best.max(run), day);
+    }
+    let mut end = if days.contains_key(&today) { today } else { today - 1 };
+    let mut now = 0;
+    while days.contains_key(&end) {
+        (now, end) = (now + 1, end - 1);
+    }
+    (now, best)
+}
+
+/// The change in listening from one same-length stretch to the next, in percent.
+/// Whole days only, ending yesterday: today is still going, and counting it would
+/// read as a drop every morning. Nothing when the log does not reach back over all
+/// of the earlier stretch, which would read as a rise that is only the log starting.
+fn delta(days: &BTreeMap<i64, (u32, u64)>, len: i64, today: i64) -> Option<i32> {
+    let first = *days.keys().next()?;
+    if len == 0 || first > today - 2 * len {
+        return None;
+    }
+    let sum = |from: i64, to: i64| days.range(from..=to).map(|(_, d)| d.1).sum::<u64>();
+    let (now, before) = (sum(today - len, today - 1), sum(today - 2 * len, today - len - 1));
+    (before > 0).then(|| ((now as f64 - before as f64) * 100.0 / before as f64).round() as i32)
+}
+
+/// `span` is a place in `SPANS`, or a year (2024) for that calendar year.
+fn summarise(all: &[Play], looks: &Looks, span: u16, today: i64) -> Summary {
+    let year = (span >= 1000).then_some(span as i64);
+    let len = if year.is_some() { 0 } else { SPANS[(span as usize).min(SPANS.len() - 1)].1 };
+    let mut days: BTreeMap<i64, (u32, u64)> = BTreeMap::new();
+    for p in all {
+        let d = days.entry(day_of(p.at)).or_default();
+        (d.0, d.1) = (d.0 + 1, d.1 + p.ms as u64);
+    }
+    let first = days.keys().next().copied().unwrap_or(today).min(today);
+    let (from, to) = match year {
+        Some(y) => (from_civil(y, 1, 1), from_civil(y, 12, 31).min(today)),
+        None => (if len == 0 { first } else { today - len + 1 }, today),
+    };
+    let plays: Vec<&Play> = all.iter().filter(|p| (from..=to).contains(&day_of(p.at))).collect();
+
+    // One bar a day up to a month, a week up to a year, a calendar month beyond.
+    let total = to - from + 1;
+    let (mut buckets, unit) = (Vec::new(), if total <= 31 { "day" } else if total <= 366 && year.is_none() { "week" } else { "month" });
+    if unit == "month" {
+        let mut start = from;
+        while start <= to {
+            let (y, m, _) = civil(start);
+            let mut end = start;
+            while end < to && (civil(end + 1).0, civil(end + 1).1) == (y, m) {
+                end += 1;
+            }
+            buckets.push(Bucket { from: start, to: end, ms: 0, plays: 0 });
+            start = end + 1;
+        }
+    } else {
+        let step = if unit == "day" { 1 } else { 7 };
+        let mut end = to;
+        while end >= from {
+            buckets.push(Bucket { from: (end - step + 1).max(from), to: end, ms: 0, plays: 0 });
+            end -= step;
+        }
+        buckets.reverse();
+    }
+    for b in &mut buckets {
+        for (_, d) in days.range(b.from..=b.to) {
+            (b.plays, b.ms) = (b.plays + d.0, b.ms + d.1);
+        }
+    }
+
+    let (mut hours, mut weekdays, mut sources) = ([0u32; 24], [0u64; 7], [0u64; 3]);
+    for p in &plays {
+        hours[hour_of(p.at)] += 1;
+        weekdays[weekday(day_of(p.at))] += p.ms as u64;
+        sources[p.source()] += p.ms as u64;
+    }
+    let in_span = || days.range(from..=to);
+    let busiest = in_span().max_by_key(|(day, d)| (d.0, d.1, **day)).map(|(day, d)| (*day, d.0, d.1));
+    // A past year's streaks are that year's own.
+    let (streak, best_streak) = match year {
+        Some(_) => streaks(&in_span().map(|(d, v)| (*d, *v)).collect(), to),
+        None => streaks(&days, today),
+    };
+
+    // The song played most in a single day, when that was at least three times.
+    let mut per_day: HashMap<(i64, String), (u32, &Play)> = HashMap::new();
+    for p in &plays {
+        per_day.entry((day_of(p.at), p.song())).or_insert((0, p)).0 += 1;
+    }
+    let on_repeat = per_day.into_iter().filter(|(_, v)| v.0 >= 3).max_by_key(|((day, _), v)| (v.0, *day)).map(|((day, _), v)| (v.1.clone(), v.0, day));
+
+    // Songs first heard in this span: only told apart when the log began before it.
+    let (mut new_songs, mut best_find) = (0, None);
+    if first < from {
+        let old: HashSet<String> = all.iter().filter(|p| day_of(p.at) < from).map(Play::song).collect();
+        let fresh: Vec<&Play> = plays.iter().copied().filter(|p| !old.contains(&p.song())).collect();
+        let found = top(&fresh, usize::MAX, |p| Some((p.name.clone(), p.artist.clone())));
+        new_songs = found.len() as u32;
+        best_find = found.into_iter().max_by_key(|t| (t.plays, t.ms)).map(|t| t.sample);
+    }
+
+    // An artist is shown by their portrait; failing that, by a cover of theirs.
+    let mut artists = top(&plays, 48, |p| (!p.artist.is_empty()).then(|| (p.artist.clone(), String::new())));
+    for a in &mut artists {
+        if let Some((_, Some(face))) = looks.faces.get(&a.name.to_lowercase()) {
+            a.art = Some(face.clone());
+        }
+    }
+    Summary {
+        from,
+        to,
+        today,
+        time: plays.iter().map(|p| p.ms as u64).sum(),
+        plays: plays.len() as u32,
+        songs: plays.iter().map(|p| p.song()).collect::<HashSet<_>>().len() as u32,
+        artist_count: plays.iter().map(|p| p.artist.to_lowercase()).collect::<HashSet<_>>().len() as u32,
+        days_listened: in_span().count() as u32,
+        delta: delta(&days, len, today),
+        buckets,
+        unit,
+        artists,
+        tracks: top(&plays, 50, |p| Some((p.name.clone(), p.artist.clone()))),
+        albums: top(&plays, 48, |p| (!p.album.is_empty()).then(|| (p.album.clone(), p.artist.clone()))),
+        hours,
+        weekdays,
+        sources,
+        streak,
+        best_streak,
+        busiest,
+        days,
+        on_repeat,
+        new_songs,
+        best_find,
+    }
+}
+
+// ── The page's pieces ───────────────────────────────────────────────────────
+
+/// What a click on the page asks for, done once the page is drawn.
+enum Todo {
+    Play(Vec<Track>, usize),
+    Find(String),
+    Day(i64),
+}
+
+/// A panel that one section sits in.
+fn card<R>(ui: &mut Ui, pad: i8, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let fill = theme::pal().hover.gamma_multiply(0.55);
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(10)
+        .inner_margin(egui::Margin::same(pad))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
+fn heading(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).size(16.0).family(theme::bold()).color(theme::pal().text));
+}
+
+/// A link at the right end of a row. True when clicked.
+fn link(ui: &mut Ui, text: &str) -> bool {
+    let mut clicked = false;
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let resp = ui.add(Label::new(RichText::new(text).size(12.5).color(theme::pal().accent)).selectable(false).sense(Sense::click()));
+        clicked = resp.on_hover_cursor(CursorIcon::PointingHand).clicked();
+    });
+    clicked
+}
+
+/// A section's title, with a link at its right end when there is more to show.
+/// True when the link was clicked.
+fn title(ui: &mut Ui, text: &str, more: Option<&str>) -> bool {
+    let mut clicked = false;
+    ui.add_space(24.0);
+    ui.horizontal(|ui| {
+        heading(ui, text);
+        clicked = more.is_some_and(|more| link(ui, more));
+    });
+    ui.add_space(8.0);
+    clicked
+}
+
+/// The small label over a figure, and the figure.
+fn fact(ui: &Ui, rect: Rect, label: &str, value: &str) {
+    let p = theme::pal();
+    ui.painter().text(rect.left_top(), Align2::LEFT_TOP, label, FontId::proportional(11.5), p.dim);
+    font_in(ui, Rect::from_min_max(pos2(rect.left(), rect.top() + 17.0), rect.max), value, FontId::new(16.0, theme::bold()), p.text);
+}
+
+/// Covers in rows, each with its place, a name and a line under it; as many to a row
+/// as fit, and only one row unless `all`. Gives the one that was clicked.
+fn tiles(ui: &mut Ui, items: &[Top], round: bool, all: bool) -> Option<usize> {
+    let p = theme::pal();
+    let (width, gap) = (ui.available_width(), 14.0);
+    let per = (((width + gap) / (124.0 + gap)).floor() as usize).max(2);
+    let side = ((width - gap * (per - 1) as f32) / per as f32).floor();
+    let shown = items.len().min(if all { 48 } else { per });
+    let (tall, rows) = (side + 44.0, shown.div_ceil(per));
+    let (area, _) = ui.allocate_exact_size(vec2(width, rows as f32 * tall + (rows.max(1) - 1) as f32 * gap), Sense::hover());
+    let mut clicked = None;
+    for (i, item) in items.iter().take(shown).enumerate() {
+        let at = area.min + vec2((i % per) as f32 * (side + gap), (i / per) as f32 * (tall + gap));
+        let cell = Rect::from_min_size(at, vec2(side, tall));
+        if !ui.is_rect_visible(cell) {
+            continue;
+        }
+        let resp = ui.interact(cell, ui.scope_id().with(("tile", round, i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let art = Rect::from_min_size(cell.min, vec2(side, side)).shrink(if resp.hovered() { 0.0 } else { 2.0 });
+        cover(ui, art, item.art.as_deref(), if round { side / 2.0 } else { 8.0 }, &item.name, if round { Kind::Artist } else { Kind::Album });
+        // Its place, on a disc at the cover's corner.
+        let inset = if round { side * 0.15 } else { 14.0 };
+        let badge = art.left_top() + vec2(inset, inset);
+        ui.painter().circle_filled(badge, 11.0, p.bg.gamma_multiply(0.92));
+        ui.painter().text(badge, Align2::CENTER_CENTER, (i + 1).to_string(), FontId::monospace(11.0), p.text);
+        let words = Rect::from_min_max(pos2(cell.left() + 2.0, cell.top() + side + 7.0), cell.max);
+        text_in(ui, words.with_max_y(words.top() + 18.0), &item.name, 13.0, p.text);
+        let under = if item.sub.is_empty() { count(item.plays, "play") } else { item.sub.clone() };
+        text_in(ui, words.with_min_y(words.top() + 19.0), &under, 11.5, p.dim);
+        resp.clone().on_hover_text(format!("{} · {}", count(item.plays, "play"), length(item.ms)));
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
+    clicked
+}
+
+/// Ranked songs, `first` being the place of the first one. Each row's tint is as wide
+/// as its share of the most-played song's time. Gives the place (from 0) clicked.
+fn song_rows(ui: &mut Ui, items: &[Top], first: usize, most: u64) -> Option<usize> {
+    let p = theme::pal();
+    let mut clicked = None;
+    for (i, item) in items.iter().enumerate() {
+        let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
+        if !ui.is_rect_visible(row) {
+            continue;
+        }
+        let share = Rect::from_min_size(row.min, vec2(row.width() * (item.ms as f32 / most.max(1) as f32), row.height())).shrink2(vec2(0.0, 2.0));
+        ui.painter().rect_filled(row.shrink2(vec2(0.0, 2.0)), 6.0, p.text.gamma_multiply(if resp.hovered() { 0.09 } else { 0.04 }));
+        ui.painter().rect_filled(share, 6.0, p.accent.gamma_multiply(0.12));
+        let inner = row.shrink2(vec2(8.0, 6.0));
+        ui.painter().text(pos2(inner.left() + 10.0, inner.center().y), Align2::CENTER_CENTER, (first + i).to_string(), FontId::monospace(12.0), p.dim);
+        let art = Rect::from_min_size(pos2(inner.left() + 26.0, inner.top()), vec2(inner.height(), inner.height()));
+        cover(ui, art, item.art.as_deref(), 5.0, &item.name, Kind::Album);
+        let room = if row.width() > 330.0 { 150.0 } else { 0.0 };
+        let words = Rect::from_min_max(pos2(art.right() + 10.0, inner.top()), pos2(inner.right() - room, inner.bottom()));
+        text_in(ui, words.with_max_y(inner.center().y), &item.name, 13.5, p.text);
+        text_in(ui, words.with_min_y(inner.center().y), &item.sub, 11.5, p.dim);
+        if room > 0.0 {
+            ui.painter().text(inner.right_center(), Align2::RIGHT_CENTER, format!("{} · {}", count(item.plays, "play"), length(item.ms)), FontId::monospace(11.5), p.dim);
+        }
+        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            clicked = Some(first + i - 1);
+        }
+    }
+    clicked
+}
+
+/// Listening over the span: one bar for each day, week or month. Pointing at a bar
+/// names it; a day's bar opens that day.
+fn bars(ui: &mut Ui, s: &Summary, open: Option<i64>, todo: &mut Option<Todo>) {
+    let p = theme::pal();
+    let (chart, _) = ui.allocate_exact_size(vec2(ui.available_width(), 132.0), Sense::hover());
+    let floor = chart.bottom() - 18.0;
+    let most = s.buckets.iter().map(|b| b.ms).max().unwrap_or(0).max(1);
+    let step = chart.width() / s.buckets.len().max(1) as f32;
+    let inset = (step * 0.16).min(4.0);
+    let named = |b: &Bucket| if b.from == b.to { day_title(b.from, s.today) } else { format!("{} – {}", short_day(b.from, s.today), short_day(b.to, s.today)) };
+    let mut said = None;
+    for (i, b) in s.buckets.iter().enumerate() {
+        let x = chart.left() + step * i as f32;
+        let tall = ((chart.height() - 40.0) * (b.ms as f32 / most as f32)).max(if b.ms > 0 { 2.0 } else { 0.0 });
+        let bar = Rect::from_min_max(pos2(x + inset, floor - tall), pos2(x + step - inset, floor));
+        let column = Rect::from_min_max(pos2(x, chart.top() + 18.0), pos2(x + step, floor));
+        let resp = ui.interact(column, ui.scope_id().with(("bar", i)), if s.unit == "day" { Sense::click() } else { Sense::hover() });
+        let lit = resp.hovered() || (b.from == b.to && open == Some(b.from));
+        ui.painter().rect_filled(bar, (step * 0.2).min(3.0), if lit { p.accent } else { p.accent.gamma_multiply(0.72) });
+        if resp.hovered() {
+            said = Some(format!("{}  ·  {}  ·  {}", named(b), length(b.ms), count(b.plays, "play")));
+        }
+        if s.unit == "day" && resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && b.plays > 0 {
+            *todo = Some(Todo::Day(b.from));
+        }
+    }
+    ui.painter().hline(chart.x_range(), floor + 1.0, Stroke::new(1.0, p.border));
+    let said = said.unwrap_or_else(|| format!("Listening time per {}", s.unit));
+    ui.painter().text(chart.left_top(), Align2::LEFT_TOP, said, FontId::proportional(11.5), p.dim);
+    if let (Some(a), Some(b)) = (s.buckets.first(), s.buckets.last()) {
+        ui.painter().text(chart.left_bottom(), Align2::LEFT_BOTTOM, short_day(a.from, s.today), FontId::proportional(11.0), p.dim);
+        ui.painter().text(chart.right_bottom(), Align2::RIGHT_BOTTOM, if b.to == s.today { "Today".to_owned() } else { short_day(b.to, s.today) }, FontId::proportional(11.0), p.dim);
+    }
+}
+
+/// A named share of the whole: its name, a note, a percentage and a bar.
+fn share_row(ui: &mut Ui, name: &str, note: &str, share: f32, lead: bool) {
+    let p = theme::pal();
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+    ui.painter().text(row.left_top() + vec2(0.0, 4.0), Align2::LEFT_TOP, name, FontId::proportional(13.0), p.text);
+    ui.painter().text(row.right_top() + vec2(0.0, 5.0), Align2::RIGHT_TOP, format!("{}%", (share * 100.0).round()), FontId::monospace(12.0), p.text);
+    ui.painter().text(pos2(row.right() - 44.0, row.top() + 6.0), Align2::RIGHT_TOP, note, FontId::monospace(10.5), p.dim);
+    let track = Rect::from_min_max(pos2(row.left(), row.top() + 26.0), pos2(row.right(), row.top() + 31.0));
+    ui.painter().rect_filled(track, 2.5, p.text.gamma_multiply(0.10));
+    ui.painter().rect_filled(track.with_max_x(track.left() + track.width() * share), 2.5, if lead { p.accent } else { p.accent.gamma_multiply(0.55) });
+}
+
+/// The listening clock: a bar for each hour around a dial, midnight at the top, with
+/// the busiest hour named in the middle; then how the day splits into its four parts.
+fn clock(ui: &mut Ui, hours: &[u32; 24]) {
+    let p = theme::pal();
+    let most = hours.iter().copied().max().unwrap_or(0).max(1);
+    let peak = hours.iter().position(|h| *h == most).unwrap_or(0);
+    let turn = |h: usize| {
+        let a = h as f32 / 24.0 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+        vec2(a.cos(), a.sin())
+    };
+    let dial = |ui: &mut Ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(208.0, 208.0), Sense::hover());
+        let (c, inner, outer) = (rect.center(), 44.0, 86.0);
+        ui.painter().circle_stroke(c, inner - 5.0, Stroke::new(1.0, p.border));
+        for (h, heard) in hours.iter().enumerate() {
+            let dir = turn(h);
+            let reach = inner + ((outer - inner) * (*heard as f32 / most as f32)).max(3.0);
+            let ink = if *heard == 0 { p.text.gamma_multiply(0.12) } else if h == peak { p.accent } else { p.accent.gamma_multiply(0.5) };
+            ui.painter().line_segment([c + dir * inner, c + dir * if *heard == 0 { inner + 2.0 } else { reach }], Stroke::new(5.0, ink));
+        }
+        for (h, name, side) in [(0, "00", Align2::CENTER_BOTTOM), (6, "06", Align2::LEFT_CENTER), (12, "12", Align2::CENTER_TOP), (18, "18", Align2::RIGHT_CENTER)] {
+            ui.painter().text(c + turn(h) * (outer + 5.0), side, name, FontId::monospace(10.5), p.dim);
+        }
+        ui.painter().text(c - vec2(0.0, 9.0), Align2::CENTER_CENTER, "Peak", FontId::proportional(11.0), p.dim);
+        ui.painter().text(c + vec2(0.0, 8.0), Align2::CENTER_CENTER, format!("{peak:02}:00"), FontId::new(16.0, theme::bold()), p.text);
+    };
+    let part = |h: usize| match h {
+        5..=11 => 0,
+        12..=16 => 1,
+        17..=21 => 2,
+        _ => 3,
+    };
+    let split = |ui: &mut Ui| {
+        let total = hours.iter().sum::<u32>().max(1);
+        let mut sums = [0u32; 4];
+        for (h, heard) in hours.iter().enumerate() {
+            sums[part(h)] += heard;
+        }
+        for (i, (name, when)) in [("Morning", "05 – 12"), ("Afternoon", "12 – 17"), ("Evening", "17 – 22"), ("Night", "22 – 05")].iter().enumerate() {
+            share_row(ui, name, when, sums[i] as f32 / total as f32, part(peak) == i);
+        }
+    };
+    if ui.available_width() >= 400.0 {
+        ui.horizontal(|ui| {
+            dial(ui);
+            ui.add_space(14.0);
+            ui.vertical(|ui| {
+                ui.add_space(22.0);
+                split(ui);
+            });
+        });
+    } else {
+        ui.vertical_centered(dial);
+        split(ui);
+    }
+}
+
+/// Time listened on each day of the week, as seven bars.
+fn week(ui: &mut Ui, weekdays: &[u64; 7]) {
+    let p = theme::pal();
+    let most = weekdays.iter().copied().max().unwrap_or(0).max(1);
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 74.0), Sense::hover());
+    let step = area.width() / 7.0;
+    for (i, ms) in weekdays.iter().enumerate() {
+        let column = Rect::from_min_max(pos2(area.left() + step * i as f32, area.top()), pos2(area.left() + step * (i + 1) as f32, area.bottom()));
+        let resp = ui.interact(column, ui.scope_id().with(("weekday", i)), Sense::hover());
+        let floor = area.bottom() - 16.0;
+        let tall = ((floor - area.top()) * (*ms as f32 / most as f32)).max(2.0);
+        let bar = Rect::from_min_max(pos2(column.left() + 3.0, floor - tall), pos2(column.right() - 3.0, floor));
+        ui.painter().rect_filled(bar, 3.0, if *ms == most { p.accent } else { p.accent.gamma_multiply(if resp.hovered() { 0.8 } else { 0.5 }) });
+        ui.painter().text(pos2(column.center().x, area.bottom()), Align2::CENTER_BOTTOM, WEEKDAYS[i], FontId::proportional(11.0), if *ms == most { p.text } else { p.dim });
+        resp.on_hover_text(format!("{}s: {}", ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][i], length(*ms)));
+    }
+}
+
+/// A square for each day, a column a week, darker the more was played that day.
+/// Pointing at one names it, clicking opens it.
+fn calendar(ui: &mut Ui, s: &Summary, todo: &mut Option<Todo>) {
+    let p = theme::pal();
+    let (width, gap) = (ui.available_width(), 3.0);
+    // No more weeks than fit at a size a square can still be pointed at.
+    let fit = ((width + gap) / (8.0 + gap)).floor() as i64;
+    let monday = |day: i64| day - weekday(day) as i64;
+    let weeks = ((monday(s.to) - monday(s.from)) / 7 + 1).min(53).min(fit).max(1);
+    let size = ((width + gap) / weeks as f32 - gap).min(15.0).floor();
+    let start = monday(s.to) - (weeks - 1) * 7;
+    let most = s.days.range(start.max(s.from)..=s.to).map(|(_, d)| d.0).max().unwrap_or(0).max(1);
+    let (area, _) = ui.allocate_exact_size(vec2(width, 7.0 * (size + gap) - gap + 16.0), Sense::hover());
+    for day in start.max(s.from)..=s.to {
+        let cell = Rect::from_min_size(area.min + vec2(((day - start) / 7) as f32 * (size + gap), weekday(day) as f32 * (size + gap)), vec2(size, size));
+        let heard = s.days.get(&day).copied().unwrap_or_default();
+        let level = (heard.0 as f32 * 4.0 / most as f32).ceil() as usize;
+        let ink = if heard.0 == 0 { p.text.gamma_multiply(0.07) } else { p.accent.gamma_multiply([0.3, 0.3, 0.5, 0.75, 1.0][level.min(4)]) };
+        ui.painter().rect_filled(cell, 2.5, ink);
+        let resp = ui.interact(cell.expand(gap / 2.0), ui.scope_id().with(("day", day)), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_stroke(cell, 2.5, Stroke::new(1.0, p.text), egui::StrokeKind::Outside);
+        }
+        let about = if heard.0 == 0 { format!("{}: nothing played", day_title(day, s.today)) } else { format!("{}: {} · {}", day_title(day, s.today), count(heard.0, "play"), length(heard.1)) };
+        if resp.on_hover_text(about).clicked() && heard.0 > 0 {
+            *todo = Some(Todo::Day(day));
+        }
+    }
+    ui.painter().text(area.left_bottom(), Align2::LEFT_BOTTOM, short_day(start.max(s.from), s.today), FontId::proportional(11.0), p.dim);
+    ui.painter().text(pos2(area.left() + weeks as f32 * (size + gap) - gap, area.bottom()), Align2::RIGHT_BOTTOM, if s.to == s.today { "Today".to_owned() } else { short_day(s.to, s.today) }, FontId::proportional(11.0), p.dim);
+}
+
+/// One highlight: a cover, a small label, what it is and a line about it.
+fn highlight(ui: &mut Ui, label: &str, play: Option<&Play>, name: &str, line: &str) -> bool {
+    let p = theme::pal();
+    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 68.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(row, 8.0, p.text.gamma_multiply(0.06));
+    }
+    let inner = row.shrink(8.0);
+    let art = Rect::from_min_size(inner.min, vec2(inner.height(), inner.height()));
+    cover(ui, art, play.and_then(|p| p.art.as_deref()), 6.0, name, Kind::Album);
+    let words = Rect::from_min_max(pos2(art.right() + 12.0, inner.top()), inner.max);
+    ui.painter().text(words.left_top(), Align2::LEFT_TOP, label.to_uppercase(), FontId::monospace(10.5), p.accent);
+    text_in(ui, Rect::from_min_max(pos2(words.left(), words.top() + 15.0), pos2(words.right(), words.top() + 35.0)), name, 14.0, p.text);
+    text_in(ui, words.with_min_y(words.top() + 35.0), line, 11.5, p.dim);
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+impl App {
+    /// A listen has ended: into the log, and to Last.fm, when it was long enough to
+    /// count (half the song, or four minutes; never under thirty seconds).
+    pub(crate) fn listened(t: &Track, began: u64, ms: u32) {
+        let enough = ms >= 30_000 && (t.duration_ms == 0 || ms >= t.duration_ms / 2 || ms >= 240_000);
+        if enough {
+            note(t, began, ms);
+            crate::lastfm::scrobble(t, began);
+        }
+    }
+
+    /// Call every frame with the song playing and where it is. Adds up how long each
+    /// song is really heard for: time moving forward at the speed of the clock counts,
+    /// a jump (a seek) does not.
+    pub(crate) fn note_listening(&mut self, cur: Option<(&Track, u32)>) {
+        if self.demo {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let same = matches!((&self.hearing, cur), (Some(h), Some((t, _))) if h.track.uri == t.uri);
+        if let (true, Some(h), Some((_, pos))) = (same, &mut self.hearing, cur) {
+            let (moved, passed) = (pos as i64 - h.pos as i64, now.duration_since(h.seen).as_millis() as i64);
+            if moved > 0 && (moved - passed).abs() < 1500 {
+                h.ms += moved as u32;
+            }
+            // On repeat, the song starting over is a listen of its own.
+            let again = moved < -5000 && pos < 5000 && h.track.duration_ms > 0 && h.ms >= h.track.duration_ms * 9 / 10;
+            (h.pos, h.seen) = (pos, now);
+            if !again {
+                return;
+            }
+        } else if same {
+            return;
+        }
+        if let Some(h) = self.hearing.take() {
+            Self::listened(&h.track, h.began, h.ms);
+            // The page reads the log again the next time it is drawn.
+            self.stats = None;
+        }
+        if let Some((t, pos)) = cur {
+            crate::lastfm::now_playing(t);
+            self.hearing = Some(crate::Hearing { track: t.clone(), began: crate::now_secs(), ms: 0, pos, seen: now });
+        }
+    }
+
+    pub(crate) fn stats_ui(&mut self, ui: &mut Ui) {
+        let p = theme::pal();
+        let today = day_of(crate::now_secs());
+        let span = if self.stats_span >= 1000 { self.stats_span } else { self.stats_span.min(SPANS.len() as u16 - 1) };
+        // The log is read when the page opens and after each listen; adding it up is
+        // done once for a span and a day, not on every frame.
+        if self.stats.is_none() {
+            let mut plays = if self.demo { demo() } else { load() };
+            // Portraits, covers and albums are looked up in the background; the page
+            // is drawn without them first and again once they are in.
+            if !self.demo && !self.stats_looking {
+                self.stats_looking = true;
+                let (tx, wake, plays) = (self.tx.clone(), ui.ctx().clone(), plays.clone());
+                std::thread::spawn(move || {
+                    let _ = tx.send(crate::Msg::StatsLooks(look_up(&plays)));
+                    wake.request_repaint();
+                });
+            }
+            if !self.demo {
+                plays.iter_mut().for_each(|p| self.stats_looks.dress(p));
+            }
+            self.stats = Some(Rc::new(plays));
+            self.stats_sum = None;
+        }
+        let all = self.stats.clone().unwrap_or_default();
+        if self.stats_sum.as_ref().is_none_or(|(key, _)| *key != (span, today)) {
+            self.stats_sum = Some(((span, today), Rc::new(summarise(&all, &self.stats_looks, span, today))));
+        }
+        let Some(s) = self.stats_sum.as_ref().map(|(_, s)| s.clone()) else { return };
+        let (open_day, more) = (self.stats_day, self.stats_more);
+        let (mut todo, mut pick, mut flip, mut import) = (None, None, None, false);
+        // Every calendar year there is listening from, the newest first.
+        let years: Vec<u16> = match (all.first(), all.last()) {
+            (Some(a), Some(b)) => (civil(day_of(a.at)).0..=civil(day_of(b.at)).0).rev().take(8).map(|y| y as u16).collect(),
+            _ => Vec::new(),
+        };
+
+        // `--stats-at 600` in the demo starts the page scrolled down, for looking at it.
+        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if let Some(at) = std::env::args().skip_while(|a| a != "--stats-at").nth(1).and_then(|n| n.parse().ok()).filter(|_| self.demo && ui.input(|i| i.time) < 3.0) {
+            area = area.vertical_scroll_offset(at);
+        }
+        area.show(ui, |ui| {
+            let width = 980f32.min(ui.available_width() - 24.0);
+            let side = ((ui.available_width() - width) / 2.0).max(0.0);
+            ui.horizontal(|ui| {
+                ui.add_space(side);
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let name = if span >= 1000 { format!("Your {span}") } else { "Your listening".to_owned() };
+                        ui.label(RichText::new(name).size(26.0).family(theme::bold()).color(p.text));
+                        import = link(ui, "Import Spotify history").then_some(true).unwrap_or(false);
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                        for (i, (name, _)) in SPANS.iter().enumerate() {
+                            if chip(ui, name, span as usize == i) {
+                                pick = Some(i as u16);
+                            }
+                        }
+                        // A year of its own for each one there is listening from.
+                        if years.len() > 1 || years.first().is_some_and(|y| *y as i64 != civil(today).0) {
+                            ui.add_space(8.0);
+                            for year in &years {
+                                if chip(ui, &year.to_string(), span == *year) {
+                                    pick = Some(*year);
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(12.0);
+
+                    // The total, how it compares with the time before, and the chart.
+                    let cold = s.plays < COLD_START;
+                    card(ui, 16, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Time listened").size(12.0).color(p.dim));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(format!("{} – {}", short_day(s.from, today), short_day(s.to, today))).size(11.5).monospace().color(p.dim));
+                            });
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(length(s.time)).size(34.0).family(theme::bold()).color(p.text));
+                            if let Some(change) = s.delta {
+                                let ink = if change >= 0 { p.accent2 } else { p.dim };
+                                let before = match SPANS[(span as usize).min(SPANS.len() - 1)] {
+                                    (_, 7) => "week",
+                                    (_, 365) => "year",
+                                    (name, _) => name,
+                                };
+                                let words = format!("{} {}%  vs the {before} before", if change >= 0 { "▲" } else { "▼" }, change.abs());
+                                ui.label(RichText::new(format!(" {words} ")).size(11.5).background_color(ink.gamma_multiply(0.16)).color(if p.light() { p.text } else { ink }));
+                            }
+                            if !cold && s.days_listened > 0 {
+                                ui.label(RichText::new(format!("{} on a day you listen", length(s.time / s.days_listened as u64))).size(12.0).color(p.dim));
+                            }
+                        });
+                        if cold {
+                            ui.add_space(4.0);
+                            let why = if all.len() < COLD_START as usize { format!("Your top songs, artists and listening habits show up here after {COLD_START} listens.") } else { "Not many listens in this time yet. Try a longer one.".to_owned() };
+                            ui.label(RichText::new(why).size(12.5).color(p.dim));
+                        } else {
+                            ui.add_space(8.0);
+                            bars(ui, &s, open_day, &mut todo);
+                        }
+                    });
+                    if cold {
+                        return;
+                    }
+
+                    // The four figures, in one row or two.
+                    ui.add_space(10.0);
+                    card(ui, 0, |ui| {
+                        let figures = [(s.plays, "plays"), (s.songs, "songs"), (s.artist_count, "artists"), (s.streak, "day streak")];
+                        let per = if width >= 560.0 { 4 } else { 2 };
+                        let (cell_w, cell_h) = (width / per as f32, 70.0);
+                        let (area, _) = ui.allocate_exact_size(vec2(width, cell_h * (4 / per) as f32), Sense::hover());
+                        for (i, (figure, what)) in figures.iter().enumerate() {
+                            let cell = Rect::from_min_size(area.min + vec2((i % per) as f32 * cell_w, (i / per) as f32 * cell_h), vec2(cell_w, cell_h));
+                            if i % per > 0 {
+                                ui.painter().vline(cell.left(), cell.y_range().shrink(14.0), Stroke::new(1.0, p.border));
+                            }
+                            if i >= per {
+                                ui.painter().hline(cell.x_range().shrink(14.0), cell.top(), Stroke::new(1.0, p.border));
+                            }
+                            let inner = cell.shrink2(vec2(16.0, 13.0));
+                            font_in(ui, inner.with_max_y(inner.top() + 26.0), &figure.to_string(), FontId::new(21.0, theme::bold()), p.text);
+                            let what = if *figure == 1 && *what != "day streak" { what.trim_end_matches('s') } else { what };
+                            ui.painter().text(inner.left_bottom(), Align2::LEFT_BOTTOM, what, FontId::proportional(12.0), p.dim);
+                        }
+                    });
+
+                    // One day's listens, opened from the chart or the calendar.
+                    if let Some(day) = open_day {
+                        let heard: Vec<&Play> = all.iter().filter(|p| day_of(p.at) == day).collect();
+                        let total: u64 = heard.iter().map(|p| p.ms as u64).sum();
+                        if title(ui, &format!("{}  ·  {} · {}", day_title(day, today), count(heard.len() as u32, "play"), length(total)), Some("Close")) {
+                            todo = Some(Todo::Day(day));
+                        }
+                        card(ui, 6, |ui| {
+                            for (i, play) in heard.iter().enumerate().take(200) {
+                                let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+                                if !ui.is_rect_visible(row) {
+                                    continue;
+                                }
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(row, 6.0, p.text.gamma_multiply(0.06));
+                                }
+                                let inner = row.shrink2(vec2(8.0, 5.0));
+                                let secs = (play.at as i64 + offset()).rem_euclid(86_400);
+                                ui.painter().text(inner.left_center(), Align2::LEFT_CENTER, format!("{:02}:{:02}", secs / 3600, secs % 3600 / 60), FontId::monospace(11.5), p.dim);
+                                let art = Rect::from_min_size(pos2(inner.left() + 50.0, inner.top()), vec2(inner.height(), inner.height()));
+                                cover(ui, art, play.art.as_deref(), 4.0, &play.name, Kind::Album);
+                                let words = Rect::from_min_max(pos2(art.right() + 10.0, inner.top()), pos2(inner.right() - 64.0, inner.bottom()));
+                                text_in(ui, words.with_max_y(inner.center().y), &play.name, 13.0, p.text);
+                                text_in(ui, words.with_min_y(inner.center().y), &play.artist, 11.5, p.dim);
+                                ui.painter().text(inner.right_center(), Align2::RIGHT_CENTER, length(play.ms as u64), FontId::monospace(11.5), p.dim);
+                                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                    todo = Some(Todo::Play(heard.iter().map(|p| p.track()).collect(), i));
+                                }
+                            }
+                        });
+                    }
+
+                    // Rankings. Bit 1 of `more` opens all artists, 2 all songs, 4 all albums.
+                    let see = |bit: u8, many: bool| many.then_some(if more & bit != 0 { "Show less" } else { "See all" });
+                    let per = (((width + 14.0) / 138.0).floor() as usize).max(2);
+                    if !s.artists.is_empty() {
+                        if title(ui, "Top artists", see(1, s.artists.len() > per)) {
+                            flip = Some(1);
+                        }
+                        if let Some(i) = tiles(ui, &s.artists, true, more & 1 != 0) {
+                            todo = Some(Todo::Find(s.artists[i].name.clone()));
+                        }
+                    }
+                    if !s.tracks.is_empty() {
+                        let two = width >= 720.0;
+                        let few = if two { 10 } else { 5 };
+                        let mut play_all = false;
+                        ui.add_space(24.0);
+                        ui.horizontal(|ui| {
+                            heading(ui, "Top songs");
+                            ui.add_space(4.0);
+                            play_all = chip(ui, "Play", false);
+                            if see(2, s.tracks.len() > few).is_some_and(|more| link(ui, more)) {
+                                flip = Some(2);
+                            }
+                        });
+                        ui.add_space(8.0);
+                        let shown = &s.tracks[..s.tracks.len().min(if more & 2 != 0 { 50 } else { few })];
+                        let most = shown.first().map_or(1, |t| t.ms);
+                        let mut clicked = None;
+                        if two && shown.len() > 1 {
+                            let half = shown.len().div_ceil(2);
+                            ui.columns(2, |cols| {
+                                clicked = song_rows(&mut cols[0], &shown[..half], 1, most);
+                                clicked = clicked.or(song_rows(&mut cols[1], &shown[half..], half + 1, most));
+                            });
+                        } else {
+                            clicked = song_rows(ui, shown, 1, most);
+                        }
+                        if let Some(i) = clicked.or(play_all.then_some(0)) {
+                            todo = Some(Todo::Play(s.tracks.iter().map(|t| t.sample.track()).collect(), i));
+                        }
+                    }
+                    if !s.albums.is_empty() {
+                        if title(ui, "Top albums", see(4, s.albums.len() > per)) {
+                            flip = Some(4);
+                        }
+                        if let Some(i) = tiles(ui, &s.albums, false, more & 4 != 0) {
+                            todo = Some(Todo::Find(format!("{} {}", s.albums[i].sub, s.albums[i].name)));
+                        }
+                    }
+
+                    // When in the day, and on which days: side by side when there is room.
+                    let when = |ui: &mut Ui| {
+                        card(ui, 16, |ui| {
+                            clock(ui, &s.hours);
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("By day of the week").size(11.5).color(p.dim));
+                            ui.add_space(4.0);
+                            week(ui, &s.weekdays);
+                        });
+                    };
+                    let days = |ui: &mut Ui, todo: &mut Option<Todo>| {
+                        card(ui, 16, |ui| {
+                            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+                            let third = row.width() / 3.0;
+                            let facts = [("Current streak", count(s.streak, "day")), ("Longest streak", count(s.best_streak, "day")), ("Days listened", s.days_listened.to_string())];
+                            for (i, (label, value)) in facts.iter().enumerate() {
+                                fact(ui, Rect::from_min_size(row.min + vec2(third * i as f32, 0.0), vec2(third - 8.0, row.height())), label, value);
+                            }
+                            if let Some((day, plays, ms)) = s.busiest {
+                                ui.add_space(12.0);
+                                let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+                                fact(ui, row, "Busiest day", &format!("{}  ·  {} · {}", day_title(day, today), count(plays, "play"), length(ms)));
+                                if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                    *todo = Some(Todo::Day(day));
+                                }
+                            }
+                            // The calendar needs a few months to be more than a row of blanks.
+                            if s.to - s.from + 1 >= 84 {
+                                ui.add_space(14.0);
+                                calendar(ui, &s, todo);
+                            }
+                            // Where the listening came from, when it was more than one place.
+                            let total: u64 = s.sources.iter().sum();
+                            if s.sources.iter().filter(|ms| **ms > 0).count() > 1 {
+                                ui.add_space(14.0);
+                                ui.label(RichText::new("Played from").size(11.5).color(p.dim));
+                                let most = s.sources.iter().copied().max().unwrap_or(0);
+                                for (name, ms) in ["Spotify", "YouTube", "SoundCloud"].iter().zip(s.sources).filter(|(_, ms)| *ms > 0) {
+                                    share_row(ui, name, &length(ms), ms as f32 / total as f32, ms == most);
+                                }
+                            }
+                        });
+                    };
+                    if width >= 760.0 {
+                        ui.add_space(24.0);
+                        ui.columns(2, |cols| {
+                            heading(&mut cols[0], "When you listen");
+                            cols[0].add_space(8.0);
+                            when(&mut cols[0]);
+                            heading(&mut cols[1], "Your days");
+                            cols[1].add_space(8.0);
+                            days(&mut cols[1], &mut todo);
+                        });
+                    } else {
+                        title(ui, "When you listen", None);
+                        when(ui);
+                        title(ui, "Your days", None);
+                        days(ui, &mut todo);
+                    }
+
+                    if s.on_repeat.is_some() || s.new_songs > 0 {
+                        title(ui, "Highlights", None);
+                        card(ui, 6, |ui| {
+                            if let Some((play, times, day)) = &s.on_repeat {
+                                let line = format!("{} · {} times on {}", play.artist, times, short_day(*day, today));
+                                if highlight(ui, "On repeat", Some(play), &play.name, &line) {
+                                    todo = Some(Todo::Day(*day));
+                                }
+                            }
+                            if s.new_songs > 0 {
+                                let line = s.best_find.as_ref().map_or("First heard in this time".to_owned(), |b| format!("Best find: {} · {}", b.name, b.artist));
+                                if highlight(ui, "New to you", s.best_find.as_ref(), &count(s.new_songs, "new song"), &line) {
+                                    todo = s.best_find.as_ref().map(|best| Todo::Play(vec![best.track()], 0));
+                                }
+                            }
+                        });
+                    }
+                    ui.add_space(28.0);
+                });
+            });
+        });
+
+        if import && !self.demo {
+            // Spotify's own record of past years, from its "Download your data" export.
+            let (tx, wake) = (self.tx.clone(), ui.ctx().clone());
+            std::thread::spawn(move || {
+                let Some(dir) = rfd::FileDialog::new().set_title("Pick the unzipped folder of Spotify's data export").pick_folder() else { return };
+                let said = match import_spotify(&dir) {
+                    Ok((0, 0)) => "No songs were found in those files".to_owned(),
+                    Ok((added, 0)) => format!("Imported {added} listens from Spotify"),
+                    Ok((added, dupes)) => format!("Imported {added} listens from Spotify; {dupes} were already here"),
+                    Err(e) => e,
+                };
+                let _ = tx.send(crate::Msg::StatsChanged(said));
+                wake.request_repaint();
+            });
+        }
+        if let Some(span) = pick {
+            (self.stats_span, self.stats_day) = (span, None);
+        }
+        if let Some(bit) = flip {
+            self.stats_more ^= bit;
+        }
+        match todo {
+            Some(Todo::Day(day)) => self.stats_day = (self.stats_day != Some(day)).then_some(day),
+            Some(Todo::Find(what)) => {
+                let ctx = ui.ctx().clone();
+                self.open(&ctx, Nav::Search(what));
+            }
+            Some(Todo::Play(tracks, at)) => {
+                // A listen imported without a link to its song cannot be played from here.
+                let wanted = tracks.get(at).map(|t| t.uri.clone());
+                let tracks: Vec<Track> = tracks.into_iter().filter(|t| !t.uri.starts_with("import:")).collect();
+                match (&self.player, wanted.and_then(|uri| tracks.iter().position(|t| t.uri == uri))) {
+                    (Some(player), Some(at)) => player.play_tracks(tracks, at),
+                    (Some(_), None) => self.toast = Some((std::time::Instant::now(), "That listen was imported without a link to the song. Search for it to play it".into())),
+                    _ => {}
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn heard(days: &[i64]) -> BTreeMap<i64, (u32, u64)> {
+        days.iter().map(|d| (*d, (1, 60_000))).collect()
+    }
+
+    #[test]
+    fn both_kinds_of_spotify_export_are_read() {
+        let extended = r#"[{"ts":"2023-05-01T12:34:56Z","ms_played":200000,"master_metadata_track_name":"Say So","master_metadata_album_artist_name":"Doja Cat","master_metadata_album_album_name":"Hot Pink","spotify_track_uri":"spotify:track:abc"},
+            {"ts":"2023-05-01T13:00:00Z","ms_played":900000,"master_metadata_track_name":null,"episode_name":"A podcast"},
+            {"ts":"2023-05-01T13:10:00Z","ms_played":2000,"master_metadata_track_name":"Skipped","master_metadata_album_artist_name":"X"}]"#;
+        let plays = parse_export(extended);
+        assert_eq!(plays.len(), 1);
+        assert_eq!((plays[0].name.as_str(), plays[0].artist.as_str(), plays[0].album.as_str(), plays[0].uri.as_str()), ("Say So", "Doja Cat", "Hot Pink", "spotify:track:abc"));
+        // It ended at 12:34:56 after 200 seconds, so it began at 12:31:36.
+        assert_eq!(plays[0].at, 1_682_944_296);
+        let basic = parse_export(r#"[{"endTime":"2021-12-31 23:59","artistName":"Common","trackName":"GO!","msPlayed":180000}]"#);
+        assert_eq!(basic.len(), 1);
+        assert_eq!(basic[0].at, 1_640_995_140 - 180);
+        assert_eq!(civil(from_civil(2024, 2, 29)), (2024, 2, 29));
+    }
+
+    #[test]
+    fn dates_come_out_right() {
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(19_782), (2024, 2, 29));
+        assert_eq!(civil(20_775), (2026, 11, 18));
+        assert_eq!(weekday(0), 3); // 1 January 1970 was a Thursday
+        assert_eq!(weekday(20_775), 2); // 18 November 2026 is a Wednesday
+    }
+
+    #[test]
+    fn a_streak_survives_until_today_is_over() {
+        assert_eq!(streaks(&heard(&[1, 2, 3, 7, 8]), 9), (2, 3));
+        assert_eq!(streaks(&heard(&[1, 2, 3, 7, 8]), 8), (2, 3));
+        assert_eq!(streaks(&heard(&[1, 2, 3, 7, 8]), 10), (0, 3));
+        assert_eq!(streaks(&heard(&[]), 10), (0, 0));
+    }
+
+    #[test]
+    fn change_is_only_given_over_whole_stretches() {
+        // Seven days against the seven before, today (20) left out.
+        let mut days = heard(&(0..=20).collect::<Vec<_>>());
+        for d in 13..=19 {
+            days.insert(d, (2, 120_000));
+        }
+        assert_eq!(delta(&days, 7, 20), Some(100));
+        // The log starts inside the earlier stretch: no comparison.
+        assert_eq!(delta(&heard(&[10, 15, 19]), 7, 20), None);
+        assert_eq!(delta(&days, 0, 20), None);
+    }
+
+    #[test]
+    fn times_read_plainly() {
+        assert_eq!(length(0), "0 min");
+        assert_eq!(length(20_000), "1 min");
+        assert_eq!(length(7_200_000), "2 h");
+        assert_eq!(length(7_500_000), "2 h 5 min");
+    }
+}

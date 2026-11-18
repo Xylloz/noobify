@@ -1,0 +1,199 @@
+//! A catalogue of records to find the way around by: who made a song, which album it
+//! is on, what else is on that album, and which artists sit next to this one. It is
+//! Deezer's public catalogue (api.deezer.com), which needs no account and no key.
+//! Nothing is played from there: a song found here is `deezer:<id>`, and its audio is
+//! matched on YouTube by artist, title and length like a Spotify song's.
+
+use crate::api::{Card, Track};
+use serde_json::Value;
+
+/// A song known only from the catalogue.
+pub fn is_found(uri: &str) -> bool {
+    uri.starts_with("deezer:")
+}
+
+fn encode(q: &str) -> String {
+    q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// One answer from the catalogue, kept for a week: records do not change.
+fn get(path: &str) -> Value {
+    crate::youtube::kept(&format!("deezer {path}"), 168, |v: &Value| v.is_null() || v.get("error").is_some(), || {
+        let asked = ureq::get(&format!("https://api.deezer.com/{path}")).header("User-Agent", "noobify (desktop music player)").call();
+        asked.ok().and_then(|mut r| r.body_mut().read_json().ok()).unwrap_or(Value::Null)
+    })
+}
+
+fn list(v: &Value) -> impl Iterator<Item = &Value> {
+    v["data"].as_array().into_iter().flatten()
+}
+
+fn id_of(v: &Value) -> Option<String> {
+    v["id"].as_u64().filter(|id| *id > 0).map(|id| format!("deezer:{id}"))
+}
+
+/// A song as the catalogue describes it. Songs listed inside an album do not say
+/// which album; `album` fills that in.
+fn track(v: &Value, album: Option<&Value>) -> Option<Track> {
+    let album = album.unwrap_or(&v["album"]);
+    let artist = v["artist"]["name"].as_str()?.to_owned();
+    let mut credits: Vec<(String, String)> = v["contributors"].as_array().into_iter().flatten().filter_map(|c| Some((c["name"].as_str()?.to_owned(), id_of(c)?))).collect();
+    let mut names = Vec::new();
+    credits.retain(|c| {
+        let name = crate::lyrics::norm(&c.0);
+        !names.contains(&name) && { names.push(name); true }
+    });
+    if credits.is_empty() {
+        credits.push((artist.clone(), id_of(&v["artist"]).unwrap_or_default()));
+    }
+    Some(Track {
+        uri: id_of(v)?,
+        name: v["title"].as_str()?.to_owned(),
+        artists: credits.iter().map(|c| c.0.as_str()).collect::<Vec<_>>().join(", "),
+        artist_id: credits[0].1.clone(),
+        credits,
+        album: album["title"].as_str().unwrap_or_default().to_owned(),
+        album_id: id_of(album).unwrap_or_default(),
+        art: album["cover_medium"].as_str().map(str::to_owned),
+        art_big: album["cover_xl"].as_str().or(album["cover_big"].as_str()).map(str::to_owned),
+        duration_ms: v["duration"].as_u64().unwrap_or(0) as u32 * 1000,
+    })
+}
+
+fn number(id: &str) -> &str {
+    id.trim_start_matches("deezer:")
+}
+
+/// The song with this id.
+pub fn song(uri: &str) -> Option<Track> {
+    track(&get(&format!("track/{}", number(uri))), None)
+}
+
+/// A cover to click for a song from the catalogue.
+pub fn song_card(t: &Track) -> Card {
+    Card { id: t.uri.clone(), name: t.name.clone(), sub: t.artists.clone(), art: t.art_big.clone().or(t.art.clone()), date: String::new() }
+}
+
+fn artist_card(v: &Value) -> Option<Card> {
+    Some(Card { id: id_of(v)?, name: v["name"].as_str()?.to_owned(), sub: "Artist".into(), art: v["picture_big"].as_str().or(v["picture_medium"].as_str()).map(str::to_owned), date: String::new() })
+}
+
+fn album_card(v: &Value, by: &str) -> Option<Card> {
+    let by = v["artist"]["name"].as_str().unwrap_or(by);
+    Some(Card { id: id_of(v)?, name: v["title"].as_str()?.to_owned(), sub: by.to_owned(), art: v["cover_big"].as_str().or(v["cover_medium"].as_str()).map(str::to_owned), date: v["release_date"].as_str().unwrap_or_default().to_owned() })
+}
+
+/// The artist of this name, when the catalogue has one that is spelled the same.
+pub fn artist(name: &str) -> Option<Card> {
+    let want = crate::lyrics::norm(name);
+    if want.len() < 2 {
+        return None;
+    }
+    let found = get(&format!("search/artist?q={}&limit=5", encode(name)));
+    // Spelled the same letter for letter comes first: "Ye" is not "Y.E".
+    let named = |a: &&Value| a["name"].as_str().unwrap_or_default().to_lowercase();
+    let same: Vec<&Value> = list(&found).filter(|a| crate::lyrics::norm(&named(a)) == want).collect();
+    same.iter().filter(|a| named(a) == name.trim().to_lowercase()).chain(same.iter()).find_map(|a| artist_card(a))
+}
+
+/// An artist's best known songs.
+pub fn top(artist: &str, count: usize) -> Vec<Track> {
+    list(&get(&format!("artist/{}/top?limit={count}", number(artist)))).filter_map(|v| track(v, None)).collect()
+}
+
+/// The artists whose listeners are this artist's listeners, nearest first.
+pub fn related(artist: &str) -> Vec<Card> {
+    list(&get(&format!("artist/{}/related?limit=20", number(artist)))).filter_map(artist_card).collect()
+}
+
+/// An artist's albums and singles, newest first.
+pub fn releases(artist: &str) -> Vec<Card> {
+    let mut cards: Vec<Card> = list(&get(&format!("artist/{}/albums?limit=60", number(artist)))).filter_map(|v| album_card(v, "")).collect();
+    cards.sort_by(|a, b| b.date.cmp(&a.date));
+    cards.dedup_by(|a, b| crate::lyrics::norm(&a.name) == crate::lyrics::norm(&b.name));
+    cards
+}
+
+/// An album: its card and its songs in order.
+pub fn album(id: &str) -> Option<(Card, Vec<Track>)> {
+    let v = get(&format!("album/{}", number(id)));
+    let card = album_card(&v, "")?;
+    let tracks = v["tracks"]["data"].as_array()?.iter().filter_map(|t| track(t, Some(&v))).collect();
+    Some((card, tracks))
+}
+
+/// The catalogue's record of a song known by artist and title: which album it is on,
+/// its cover and its length.
+pub fn find(artist: &str, title: &str) -> Option<Track> {
+    let (want_artist, want_title) = (crate::lyrics::norm(artist), crate::lyrics::norm(title));
+    if want_artist.is_empty() || want_title.is_empty() {
+        return None;
+    }
+    let found = get(&format!("search?q={}&limit=8", encode(&format!("{artist} {title}"))));
+    let near = |a: &str, b: &str| a == b || (a.len() > 3 && b.len() > 3 && (a.contains(b) || b.contains(a)));
+    list(&found).filter_map(|v| track(v, None)).find(|t| near(&crate::lyrics::norm(&t.name), &want_title) && t.credits.iter().any(|c| near(&crate::lyrics::norm(&c.0), &want_artist)))
+}
+
+/// What the catalogue has for a search: songs, albums and artists.
+pub fn search(query: &str) -> (Vec<Track>, Vec<Card>, Vec<Card>) {
+    let q = encode(query);
+    std::thread::scope(|s| {
+        let songs = s.spawn(|| list(&get(&format!("search?q={q}&limit=12"))).filter_map(|v| track(v, None)).collect::<Vec<_>>());
+        let albums = s.spawn(|| list(&get(&format!("search/album?q={q}&limit=8"))).filter_map(|v| album_card(v, "")).collect::<Vec<_>>());
+        let artists = s.spawn(|| list(&get(&format!("search/artist?q={q}&limit=6"))).filter_map(artist_card).collect::<Vec<_>>());
+        (songs.join().unwrap_or_default(), albums.join().unwrap_or_default(), artists.join().unwrap_or_default())
+    })
+}
+
+/// More by the artist of `cur` (songs of the same album first, then their best known),
+/// and songs by the artists next to them: two each from the nearest, never their one
+/// big hit, moving along with `turn` so a long listen does not hear the same ones again.
+pub fn around(cur: &Track, turn: usize) -> (Vec<Track>, Vec<Track>) {
+    let (name, title, sure) = crate::lyrics::wanted(cur);
+    let known = if is_found(&cur.uri) { Some(cur.clone()) } else if sure { find(&name, &title) } else { None };
+    let who = match &known {
+        Some(t) => Some(t.artist_id.clone()),
+        // Uploads are titled either way round: "Artist - Song" or "Song - Artist".
+        None => crate::dig::subject(cur).and_then(|name| artist(&name)).or_else(|| artist(&title)).map(|c| c.id),
+    };
+    let Some(who) = who.filter(|id| !id.is_empty()) else { return (Vec::new(), Vec::new()) };
+    let near = related(&who);
+    let from = if near.is_empty() { 0 } else { (turn % 4) * 2 % near.len() };
+    let chosen: Vec<&Card> = (0..near.len().min(6)).map(|k| &near[(from + k) % near.len()]).collect();
+    std::thread::scope(|s| {
+        let own = s.spawn(|| {
+            let mut own: Vec<Track> = known.as_ref().and_then(|t| album(&t.album_id)).map(|a| a.1).unwrap_or_default();
+            // From where the song sits on the album onwards, then round to the start.
+            if let Some(at) = known.as_ref().and_then(|k| own.iter().position(|t| t.uri == k.uri)) {
+                own.rotate_left(at + 1);
+                own.pop();
+            }
+            let mut best = top(&who, 20);
+            if !best.is_empty() {
+                let by = turn % best.len();
+                best.rotate_left(by);
+            }
+            // One from the album, one of the best known, and so on.
+            let mut mixed = Vec::new();
+            let (mut a, mut b) = (own.into_iter(), best.into_iter());
+            loop {
+                let (x, y) = (a.next(), b.next());
+                if x.is_none() && y.is_none() {
+                    break;
+                }
+                mixed.extend(x.into_iter().chain(y));
+            }
+            let mut seen = Vec::new();
+            mixed.retain(|t| {
+                let key = crate::lyrics::norm(&t.name);
+                !seen.contains(&key) && { seen.push(key); true }
+            });
+            mixed
+        });
+        let jobs: Vec<_> = chosen.iter().map(|c| s.spawn(move || top(&c.id, 10).into_iter().skip(1 + turn % 4).take(2).collect::<Vec<_>>())).collect();
+        let found: Vec<Vec<Track>> = jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect();
+        // One from each neighbour in turn, nearest first, then their second songs.
+        let adjacent = (0..2).flat_map(|n| found.iter().filter_map(move |songs| songs.get(n).cloned())).collect();
+        (own.join().unwrap_or_default(), adjacent)
+    })
+}

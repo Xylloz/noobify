@@ -1,0 +1,236 @@
+//! Lyrics from LRCLIB (lrclib.net), a free community lyrics database.
+
+use crate::api::Track;
+use serde_json::Value;
+
+/// One line, with the time it is sung at when the lyrics are synced.
+pub type Line = (Option<u32>, String);
+
+fn encode(q: &str) -> String {
+    q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+fn get(path: &str) -> Option<Value> {
+    let mut r = ureq::get(&format!("https://lrclib.net/api/{path}")).header("User-Agent", "noobify (desktop music player)").call().ok()?;
+    r.body_mut().read_json().ok()
+}
+
+/// The lyrics in `v`. `timed` keeps the timestamps; without it only the words are
+/// kept, for when the recording differs enough that the timing would be wrong.
+fn parse(v: &Value, timed: bool) -> Option<Vec<Line>> {
+    let synced: Vec<Line> = v["syncedLyrics"]
+        .as_str()
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let (stamp, words) = l.strip_prefix('[')?.split_once(']')?;
+            let (min, sec) = stamp.split_once(':')?;
+            let ms = min.parse::<u32>().ok()? * 60_000 + (sec.parse::<f32>().ok()? * 1000.0) as u32;
+            Some((Some(ms), words.trim().to_owned()))
+        })
+        .collect();
+    if timed && !synced.is_empty() {
+        return Some(synced);
+    }
+    let plain: Vec<Line> = v["plainLyrics"].as_str().unwrap_or_default().lines().map(|l| (None, l.trim().to_owned())).collect();
+    if plain.iter().any(|l| !l.1.is_empty()) {
+        return Some(plain);
+    }
+    Some(synced.into_iter().map(|l| (None, l.1)).collect::<Vec<_>>()).filter(|l| !l.is_empty())
+}
+
+/// Drops "(Official Video)", "[Remastered]" and the like.
+fn unbracketed(s: &str) -> String {
+    let (mut out, mut depth) = (String::new(), 0u32);
+    for c in s.chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    out.trim().to_owned()
+}
+
+/// A name boiled down for comparing: lower case, no brackets, no featured artists,
+/// no punctuation or spaces.
+pub fn norm(s: &str) -> String {
+    let mut s = unbracketed(s).to_lowercase();
+    for cut in [" feat", " ft.", " ft ", " featuring", " x ", " with "] {
+        if let Some(i) = s.find(cut) {
+            s.truncate(i);
+        }
+    }
+    s.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// The (artist, title) to look for, and whether the artist can be relied on.
+pub fn wanted(t: &Track) -> (String, String, bool) {
+    if !crate::youtube::is_track(&t.uri) || crate::catalog::is_found(&t.uri) {
+        return (t.credits.first().map(|c| c.0.clone()).unwrap_or_else(|| t.artists.clone()), t.name.clone(), true);
+    }
+    // Video titles are usually "Artist - Song (Official Video)".
+    let base = unbracketed(t.name.split('|').next().unwrap_or(&t.name));
+    for dash in [" - ", " – ", " — "] {
+        if let Some((artist, title)) = base.split_once(dash) {
+            return (artist.trim().to_owned(), title.trim().trim_matches('"').to_owned(), true);
+        }
+    }
+    // Otherwise all there is to go on is the channel, which may not be the artist.
+    let channel = t.artists.trim_end_matches(" - Topic").replace("VEVO", "");
+    (channel.trim().to_owned(), base, t.artists.ends_with(" - Topic"))
+}
+
+/// Lyrics for the track, or nothing when no entry is a confident match: the title and
+/// artist must agree, and the length must be close. Timestamps are only kept when the
+/// length agrees to within a few seconds, so synced lines never drift.
+pub fn fetch(t: &Track) -> Vec<Line> {
+    fetch_heard(t).0
+}
+
+/// The same, with every word heard in the video and when (from its captions), when
+/// the song is a video: that is what lets a line light up word by word in time.
+pub fn fetch_heard(t: &Track) -> (Vec<Line>, Vec<(u32, String)>) {
+    let mut heard = Vec::new();
+    let lines = find(t, &mut heard);
+    (lines, heard)
+}
+
+/// How many of a line's words have begun by `pos`. The line starts at `start` and the
+/// next one at `end`. With the words heard in the video their real times are used;
+/// otherwise the line's time is shared out by the length of each word, at a singing
+/// pace, so a long pause after a line does not slow its words down.
+pub fn sung(line: &str, start: u32, end: Option<u32>, pos: u32, heard: &[(u32, String)]) -> usize {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if words.is_empty() {
+        return 0;
+    }
+    let weights: Vec<u32> = words.iter().map(|w| w.chars().count() as u32 + 2).collect();
+    let total: u32 = weights.iter().sum();
+    let span = end.map_or(u32::MAX, |e| e.saturating_sub(start)).min(total * 75).max(1);
+    let mut before = 0;
+    let mut at: Vec<u32> = Vec::with_capacity(words.len());
+    for w in &weights {
+        at.push(start + (span as u64 * before as u64 / total as u64) as u32);
+        before += w;
+    }
+    // The same words, in order, among those heard while this line is sung.
+    let from = heard.partition_point(|(ms, _)| *ms + 400 < start);
+    let until = end.unwrap_or(start.saturating_add(span).saturating_add(2000));
+    let near: Vec<&(u32, String)> = heard[from..].iter().take_while(|(ms, _)| *ms < until).collect();
+    let (mut next, mut real) = (0, vec![None; words.len()]);
+    for (i, w) in words.iter().enumerate() {
+        let want = crate::captions::plain(w);
+        if want.is_empty() {
+            continue;
+        }
+        if let Some(j) = near[next.min(near.len())..].iter().take(4).position(|(_, h)| crate::captions::plain(h) == want) {
+            real[i] = Some(near[next + j].0);
+            next += j + 1;
+        }
+    }
+    if real.iter().flatten().count() * 2 >= words.len() {
+        // A word that was not heard goes with the one before it.
+        let mut last = None;
+        for (slot, found) in at.iter_mut().zip(&real) {
+            last = found.or(last);
+            *slot = last.unwrap_or(*slot);
+        }
+    }
+    at.iter().filter(|ms| **ms <= pos + 120).count()
+}
+
+fn find(t: &Track, heard: &mut Vec<(u32, String)>) -> Vec<Line> {
+    let secs = (t.duration_ms / 1000) as f64;
+    if secs > 15.0 * 60.0 {
+        return Vec::new(); // a mix or a full album, not one song
+    }
+    let (artist, title, sure) = wanted(t);
+    let (na, nt) = (norm(&artist), norm(&title));
+    if nt.is_empty() {
+        return Vec::new();
+    }
+    // How good a match an entry is, or None when it cannot be trusted.
+    let rank = |v: &Value| -> Option<(i64, bool)> {
+        let (ct, ca) = (norm(v["trackName"].as_str()?), norm(v["artistName"].as_str().unwrap_or_default()));
+        let same_title = ct == nt;
+        let close_title = same_title || (ct.len().min(nt.len()) >= 5 && (ct.contains(&nt) || nt.contains(&ct)));
+        let same_artist = !ca.is_empty() && !na.is_empty() && (ca.contains(&na) || na.contains(&ca));
+        let off = if secs == 0.0 { 0.0 } else { (v["duration"].as_f64().unwrap_or(0.0) - secs).abs() };
+        // Without a dependable artist name, only an exact title of the same length will do.
+        // A matching artist and exact title of another length (a video with an intro, say)
+        // is still the right words; it just loses its timing below.
+        let trusted = if same_artist { same_title || (close_title && off <= 15.0) } else { !sure && same_title && off <= 3.0 };
+        if !trusted {
+            return None;
+        }
+        let timed = off <= 3.0 && v["syncedLyrics"].as_str().is_some_and(|s| !s.trim().is_empty());
+        Some((timed as i64 * 1000 + same_title as i64 * 100 + same_artist as i64 * 50 - off as i64, timed))
+    };
+    let best = |found: Vec<Value>| found.into_iter().filter_map(|v| rank(&v).map(|r| (r, v))).max_by_key(|(r, _)| r.0).and_then(|((_, timed), v)| parse(&v, timed));
+    let list = |path: String| get(&path).and_then(|v| v.as_array().cloned()).unwrap_or_default();
+
+    // A video is rarely cut like the record: a skit first, a longer ending. Its own
+    // captions say when each word is really heard, so the words found for the song are
+    // timed against those instead of trusting the record's clock.
+    let mut captions = None;
+    if let Some(id) = t.uri.strip_prefix("youtube:") {
+        let (caps, mut found) = std::thread::scope(|s| {
+            let caps = s.spawn(|| crate::captions::fetch(id));
+            let found = list(format!("search?track_name={}&artist_name={}", encode(&title), encode(&artist)));
+            (caps.join().ok().flatten(), found)
+        });
+        if let Some(caps) = caps {
+            *heard = caps.words.clone();
+            if found.is_empty() {
+                found = list(format!("search?q={}", encode(&format!("{artist} {title}"))));
+            }
+            // Any entry with this title will do, nearest in length first: lining up
+            // with what is heard is itself the proof that the words are the right ones.
+            let mut entries: Vec<(i64, Vec<Line>)> = found
+                .iter()
+                .filter(|v| v["trackName"].as_str().is_some_and(|n| norm(n) == nt))
+                .filter_map(|v| Some(((v["duration"].as_f64()? - secs).abs() as i64, parse(v, true).filter(|l| l.iter().any(|l| l.0.is_some()))?)))
+                .collect();
+            entries.sort_by_key(|e| e.0);
+            entries.dedup_by(|a, b| a.1 == b.1);
+            // Of the entries that line up, the one that agrees with the video in the most places.
+            let fitted = entries.iter().take(6).filter_map(|(_, lines)| crate::captions::align(lines, &caps.words));
+            if let Some((_, lines)) = fitted.rev().max_by_key(|(found, _)| *found) {
+                crate::trace("lyrics: timed against the video's captions");
+                return lines;
+            }
+            captions = Some(caps);
+        }
+    }
+    // Words that could not be lined up (or not found at all): captions written by the
+    // uploader are the next best thing, and they are timed to this very video.
+    let or_captions = |lines: Vec<Line>| {
+        let Some(caps) = captions.as_ref().filter(|_| !lines.iter().any(|l| l.0.is_some())) else { return lines };
+        // Words without times are given times from where the captions have them.
+        if let Some(placed) = crate::captions::place(&lines, &caps.words) {
+            crate::trace("lyrics: untimed words placed by the video's captions");
+            return placed;
+        }
+        // No words at all: captions the uploader wrote, which for a freestyle or a live
+        // session are the only words there are. YouTube's automatic ones are never
+        // shown: they are a machine's guess at the words, and often wrong.
+        if lines.is_empty() && caps.written && caps.lines.len() >= 8 {
+            return caps.lines.clone();
+        }
+        lines
+    };
+
+    let mut exact = format!("get?track_name={}&artist_name={}&duration={}", encode(&title), encode(&artist), secs as u32);
+    if !crate::youtube::is_track(&t.uri) || crate::catalog::is_found(&t.uri) {
+        exact.push_str(&format!("&album_name={}", encode(&t.album)));
+    }
+    if let Some(lines) = get(&exact).and_then(|v| best(vec![v])) {
+        return or_captions(lines);
+    }
+    if let Some(lines) = best(list(format!("search?track_name={}&artist_name={}", encode(&title), encode(&artist)))) {
+        return or_captions(lines);
+    }
+    or_captions(best(list(format!("search?q={}", encode(&format!("{artist} {title}"))))).unwrap_or_default())
+}

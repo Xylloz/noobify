@@ -1,0 +1,925 @@
+//! Crate digging. A crate is a scene: a kind of music from one place and time. Every
+//! day a different handful is put forward, each from another part of the world. Inside
+//! a crate, less-played songs are nudged forward a little; nowhere else do plays count.
+
+use crate::api::{Card, Track};
+
+pub struct Crate {
+    pub name: &'static str,
+    /// Where (and roughly when) the music is from.
+    pub place: &'static str,
+    /// Part of the world, so one day's crates can each come from another.
+    pub region: u8,
+    /// Broad family of sound, so one day's crates do not all sound alike.
+    pub family: u8,
+    /// What to search YouTube for.
+    pub query: &'static str,
+    /// A scene that is happening now, rather than a crate of old records.
+    pub now: bool,
+}
+
+// Regions: 0 West/Central Africa, 1 East/South Africa, 2 North Africa & Middle East,
+// 3 South Asia, 4 East & South-East Asia, 5 Europe, 6 Latin America, 7 Caribbean,
+// 8 North America, 9 Oceania.
+// Families: 0 funk/soul, 1 jazz, 2 rock/psych, 3 electronic, 4 hip-hop, 5 folk/roots, 6 pop.
+const fn c(name: &'static str, place: &'static str, region: u8, family: u8, query: &'static str) -> Crate {
+    Crate { name, place, region, family, query, now: false }
+}
+
+/// A scene of today.
+const fn n(name: &'static str, place: &'static str, region: u8, family: u8, query: &'static str) -> Crate {
+    Crate { name, place, region, family, query, now: true }
+}
+
+pub const CRATES: &[Crate] = &[
+    c("Afrobeat", "Nigeria, 1970s", 0, 0, "nigerian afrobeat 1970s"),
+    c("Highlife", "Ghana, 1960s–70s", 0, 5, "ghana highlife 1970s"),
+    c("Afro-funk", "Benin & Togo, 1970s", 0, 0, "benin afro funk orchestre 1970s"),
+    c("Soukous & rumba", "Congo, 1970s", 0, 6, "congolese rumba soukous 1970s"),
+    c("Mande guitar", "Mali & Guinea", 0, 5, "mali guinea orchestre 1970s guitar"),
+    c("Makossa", "Cameroon, 1970s–80s", 0, 0, "cameroon makossa 1980s"),
+    c("Coladeira & funaná", "Cape Verde", 0, 5, "cape verde funana coladeira"),
+    c("Ethio-jazz", "Ethiopia, 1970s", 1, 1, "ethio jazz ethiopia 1970s"),
+    c("Zamrock", "Zambia, 1970s", 1, 2, "zamrock zambia 1970s"),
+    c("Benga", "Kenya, 1970s", 1, 5, "kenya benga 1970s"),
+    c("Township jazz", "South Africa", 1, 1, "south african jazz 1970s township"),
+    c("Bubblegum & kwaito", "South Africa, 1980s–90s", 1, 3, "south african bubblegum kwaito 1980s"),
+    c("Amapiano", "South Africa, today", 1, 3, "amapiano deep underground"),
+    c("Taarab", "Zanzibar & the Swahili coast", 1, 5, "taarab zanzibar"),
+    c("Semba & kizomba", "Angola, 1970s", 1, 5, "angola semba 1970s"),
+    c("Raï", "Algeria, 1980s", 2, 6, "algerian rai 1980s cassette"),
+    c("Gnawa", "Morocco", 2, 5, "gnawa morocco guembri"),
+    c("Anatolian rock", "Turkey, 1970s", 2, 2, "anadolu rock 1970s turkish psych"),
+    c("Cairo pop & shaabi", "Egypt, 1970s–80s", 2, 6, "egyptian 1970s funk shaabi cassette"),
+    c("Funk & pop", "Iran, before 1979", 2, 0, "iranian funk pop 1970s"),
+    c("Lebanese jazz & pop", "Beirut, 1970s–80s", 2, 1, "lebanese 1970s jazz funk ziad rahbani"),
+    c("Desert blues", "The Sahara", 2, 2, "tuareg desert blues tishoumaren"),
+    c("Dabke & synth", "Syria & the Levant", 2, 3, "dabke synth syrian wedding"),
+    c("Filmi funk", "India, 1970s", 3, 0, "bollywood funk 1970s r d burman"),
+    c("Qawwali", "Pakistan", 3, 5, "qawwali live"),
+    c("Lollywood pop", "Pakistan, 1970s", 3, 6, "pakistani film pop 1970s"),
+    c("Baila", "Sri Lanka", 3, 6, "sri lanka baila 1970s"),
+    c("Hindustani classical", "North India", 3, 5, "hindustani raga sitar sarod"),
+    c("Indo jazz", "India, 1960s–70s", 3, 1, "indo jazz fusion 1970s"),
+    c("City pop", "Japan, 1980s", 4, 6, "japanese city pop 1980s"),
+    c("Kankyō ongaku", "Japan, 1980s ambient", 4, 3, "japanese ambient 1980s kankyo ongaku"),
+    c("Jazz kissa", "Japan, 1970s", 4, 1, "japanese jazz 1970s three blind mice"),
+    c("Molam", "Thailand & Laos", 4, 5, "molam thai funk 1970s luk thung"),
+    c("Cambodian rock", "Phnom Penh, 1960s–70s", 4, 2, "cambodian rock 1960s"),
+    c("Pop yeh yeh", "Singapore & Malaysia, 1960s", 4, 2, "pop yeh yeh 1960s malaysia singapore"),
+    c("Dangdut & funk", "Indonesia, 1970s", 4, 0, "indonesian funk 1970s"),
+    c("Trot & folk rock", "South Korea, 1970s", 4, 2, "korean psych rock 1970s shin joong hyun"),
+    c("Manila sound", "Philippines, 1970s", 4, 6, "manila sound 1970s opm"),
+    c("Viet soul & rock", "Saigon, before 1975", 4, 2, "saigon rock soul 1970s"),
+    c("Canto & Mando pop", "Hong Kong & Taiwan, 1980s", 4, 6, "cantopop 1980s"),
+    c("Krautrock", "West Germany, 1970s", 5, 2, "krautrock 1970s"),
+    c("Italo disco", "Italy, 1980s", 5, 3, "italo disco 1983 12 inch"),
+    c("Library music", "Italy & France, 1970s", 5, 1, "italian library music 1970s"),
+    c("Chanson & yé-yé", "France, 1960s", 5, 6, "french ye ye 1960s"),
+    c("French boogie", "France, 1980s", 5, 0, "french boogie funk 1983"),
+    c("Fado", "Portugal", 5, 5, "fado lisboa guitarra"),
+    c("Rebetiko", "Greece", 5, 5, "rebetiko 1930s bouzouki"),
+    c("Balkan brass & folk", "The Balkans", 5, 5, "balkan brass serbian trubaci"),
+    c("Yugo new wave", "Yugoslavia, 1980s", 5, 2, "yugoslav new wave 1980s"),
+    c("Soviet jazz & funk", "USSR, 1970s", 5, 1, "soviet jazz funk 1970s melodiya"),
+    c("Polish jazz", "Poland, 1960s–70s", 5, 1, "polish jazz 1970s"),
+    c("UK garage & jungle", "London, 1990s", 5, 3, "jungle 1994 white label"),
+    c("Northern soul", "England's dance halls", 5, 0, "northern soul rare 45"),
+    c("Nordic folk & jazz", "Scandinavia", 5, 1, "swedish jazz 1970s folk"),
+    c("Flamenco & rumba", "Spain, 1970s", 5, 5, "rumba flamenca 1970s gipsy rock"),
+    c("Tropicália", "Brazil, late 1960s", 6, 2, "tropicalia 1968"),
+    c("Samba soul & MPB", "Brazil, 1970s", 6, 0, "brazilian samba soul 1970s"),
+    c("Bossa & samba jazz", "Rio, 1960s", 6, 1, "samba jazz 1960s bossa trio"),
+    c("Baile funk", "Rio's favelas", 6, 3, "funk carioca antigo 1990s"),
+    c("Cumbia", "Colombia", 6, 5, "cumbia colombiana 1970s discos fuentes"),
+    c("Chicha", "Peru, 1970s", 6, 2, "chicha peruana cumbia amazonica 1970s"),
+    c("Salsa dura", "Colombia & Venezuela", 6, 0, "salsa dura 1970s"),
+    c("Nueva canción & folk", "Chile & Argentina", 6, 5, "nueva cancion chilena folklore"),
+    c("Rock nacional", "Argentina, 1970s", 6, 2, "rock argentino 1970s"),
+    c("Candombe", "Uruguay", 6, 0, "candombe beat uruguay 1970s"),
+    c("Son & boleros", "Mexico", 6, 5, "son jarocho huasteco"),
+    c("Roots reggae", "Jamaica, 1970s", 7, 5, "roots reggae 1970s 7 inch"),
+    c("Dub", "Kingston's studios", 7, 3, "dub 1970s king tubby"),
+    c("Rocksteady & ska", "Jamaica, 1960s", 7, 0, "rocksteady 1967"),
+    c("Dancehall", "Jamaica, 1980s", 7, 4, "dancehall 1985 digital riddim"),
+    c("Son & descarga", "Cuba", 7, 1, "descarga cubana 1960s"),
+    c("Compas & mizik rasin", "Haiti", 7, 5, "haiti compas 1970s"),
+    c("Calypso & soca", "Trinidad", 7, 5, "calypso 1970s trinidad soca"),
+    c("Zouk & gwo ka", "Guadeloupe & Martinique", 7, 6, "zouk antilles 1980s cadence"),
+    c("Deep soul", "The American South, 1960s", 8, 0, "deep soul 45 rare 1960s"),
+    c("Spiritual jazz", "USA, 1970s", 8, 1, "spiritual jazz 1970s strata east"),
+    c("Private press & loner folk", "USA, 1970s", 8, 5, "private press folk 1970s"),
+    c("Boogie & modern soul", "USA, early 1980s", 8, 0, "boogie funk 1982 12 inch"),
+    c("Detroit techno & house", "Detroit & Chicago", 8, 3, "detroit techno 1990s underground"),
+    c("Memphis rap tapes", "Memphis, 1990s", 8, 4, "memphis rap 1994 tape"),
+    c("Boom bap deep cuts", "New York, 1990s", 8, 4, "underground hip hop 1995 12 inch"),
+    c("Gospel funk", "USA, 1970s", 8, 0, "gospel funk 1970s"),
+    c("Chopped & screwed", "Houston, 1990s", 8, 4, "houston rap 1990s screwed up click"),
+    c("Mobb music & hyphy", "The Bay Area", 8, 4, "bay area mobb music 1990s rap"),
+    c("G-funk deep cuts", "Los Angeles, 1990s", 8, 4, "g-funk 1994 rare west coast"),
+    c("Jazz rap & abstract", "USA, 1990s–2000s", 8, 4, "jazz rap abstract hip hop 1990s underground"),
+    c("Rap français", "France, 1990s", 5, 4, "rap francais 1995 classique"),
+    c("Grime & UK rap", "London, 2000s", 5, 4, "grime 2004 white label instrumental mc"),
+    c("Deutschrap", "Germany, 1990s", 5, 4, "deutscher hip hop 1990s underground"),
+    c("Rap nacional", "Brazil, 1990s", 6, 4, "rap nacional anos 90"),
+    c("Rap en español", "Latin America & Spain", 6, 4, "rap en español 1990s underground"),
+    c("Japanese hip-hop", "Tokyo, 1990s", 4, 4, "japanese hip hop 1990s underground"),
+    c("Hiplife & Galsen rap", "Ghana & Senegal", 0, 4, "senegal hip hop galsen hiplife ghana"),
+    c("Bongo flava & kwaito rap", "East & Southern Africa", 1, 4, "bongo flava old school tanzania hip hop"),
+    c("Desi hip-hop", "India & Pakistan", 3, 4, "desi hip hop underground"),
+    c("Arabic rap", "The Levant & Maghreb", 2, 4, "arabic rap underground palestine morocco"),
+    c("Reggaetón roots", "Puerto Rico, 1990s", 7, 4, "reggaeton underground 1990s the noise playero"),
+    c("Aotearoa & Aussie hip-hop", "Oceania", 9, 4, "new zealand hip hop 1990s 2000s"),
+    c("Garage & psych", "USA, 1960s", 8, 2, "garage psych 1967 45"),
+    c("Zydeco & swamp pop", "Louisiana", 8, 5, "zydeco swamp pop"),
+    c("Powwow & Native rock", "First Nations", 8, 5, "native american rock 1970s"),
+    c("Québec chanson & prog", "Québec, 1970s", 8, 2, "quebec prog folk 1970s"),
+    c("Pacific soul & reggae", "Aotearoa & the Pacific", 9, 0, "new zealand maori soul funk 1970s"),
+    c("Pub rock & post-punk", "Australia, 1980s", 9, 2, "australian post punk 1980s"),
+    c("String bands", "Papua New Guinea & Melanesia", 9, 5, "png string band"),
+    c("Hawaiian slack key", "Hawaiʻi", 9, 5, "hawaiian slack key 1970s"),
+    // What is being made now.
+    n("UK drill", "London", 5, 4, "uk drill"),
+    n("New York drill", "Brooklyn & the Bronx", 8, 4, "ny drill sample drill"),
+    n("Rage & plugg", "USA, online", 8, 4, "rage plugg underground rap"),
+    n("Underground rap", "USA, 2020s", 8, 4, "underground rap 2020s"),
+    n("New boom bap & drumless", "Buffalo & beyond", 8, 4, "griselda drumless boom bap new"),
+    n("Detroit & Flint rap", "Michigan", 8, 4, "detroit rap flint rap"),
+    n("Phonk", "Memphis, by way of the internet", 8, 4, "phonk"),
+    n("Jersey club rap", "New Jersey", 8, 4, "jersey club rap"),
+    n("UK rap & afroswing", "Britain", 5, 4, "uk rap afroswing"),
+    n("Drill & cloud français", "France", 5, 4, "rap francais drill cloud"),
+    n("Trap latino", "Latin America", 6, 4, "trap latino"),
+    n("K-hip-hop", "Seoul", 4, 4, "korean hip hop khh"),
+    n("Indian hip-hop", "Mumbai & Delhi", 3, 4, "indian hip hop rap"),
+    n("Afro rap & asakaa", "Ghana & Nigeria", 0, 4, "asakaa ghana drill afro rap"),
+    n("Drum & bass", "Britain & beyond", 5, 3, "drum and bass"),
+    n("Liquid & new jungle", "Britain", 5, 3, "liquid drum and bass jungle"),
+    n("UK garage & speed garage", "Britain", 5, 3, "uk garage speed garage"),
+    n("House & tech house", "Clubs everywhere", 5, 3, "house music tech house"),
+    n("Hard techno", "Berlin & the Netherlands", 5, 3, "hard techno"),
+    n("Dubstep & 140", "Britain & USA", 5, 3, "dubstep 140 deep dubstep"),
+    n("Bootlegs & club edits", "Songs you know, flipped", 5, 3, "bootleg edit dnb garage house"),
+    n("Amapiano", "South Africa", 1, 3, "amapiano"),
+    n("Afro house & 3-step", "South Africa", 1, 3, "afro house 3 step"),
+    n("Baile funk", "Brazil", 6, 3, "funk brasileiro mandelao automotivo"),
+    n("Jersey & Philly club", "USA", 8, 3, "jersey club"),
+    n("Breakcore & hyperpop", "The internet", 8, 3, "breakcore hyperpop"),
+    n("Japanese club & future funk", "Japan", 4, 3, "future funk japanese club music"),
+    n("Afrobeats", "Nigeria & Ghana", 0, 6, "afrobeats"),
+    n("Alté", "Lagos", 0, 6, "alte nigerian music"),
+    n("K-pop", "Seoul", 4, 6, "kpop"),
+    n("J-pop & Vocaloid", "Japan", 4, 6, "jpop vocaloid"),
+    n("Reggaetón & dembow", "Puerto Rico & the Dominican Republic", 7, 6, "reggaeton dembow"),
+    n("Dancehall", "Jamaica", 7, 6, "dancehall"),
+    n("Bedroom & alt pop", "Online", 8, 6, "bedroom pop alt pop"),
+    n("Arabic pop & mahraganat", "Egypt & the Levant", 2, 6, "mahraganat arabic pop"),
+    n("Alt R&B", "USA & Britain", 8, 0, "alternative r&b"),
+    n("Neo-soul", "USA & Britain", 8, 0, "neo soul"),
+    n("Modern funk", "Los Angeles", 8, 0, "modern funk boogie"),
+    n("New London jazz", "London", 5, 1, "uk jazz london new"),
+    n("Beat scene & jazz beats", "Los Angeles", 8, 1, "beat scene jazz beats instrumental"),
+    n("Shoegaze revival", "Online", 8, 2, "shoegaze new bands"),
+    n("Post-punk", "Britain & Ireland", 5, 2, "post punk new bands"),
+    n("Indie rock", "USA & Britain", 8, 2, "indie rock"),
+    n("Midwest emo & math rock", "USA", 8, 2, "midwest emo math rock"),
+    n("Japanese indie & math rock", "Japan", 4, 2, "japanese indie rock math rock"),
+    n("Indie folk", "USA & Britain", 8, 5, "indie folk"),
+    n("Corridos tumbados", "Mexico", 6, 5, "corridos tumbados"),
+    n("Desert blues", "The Sahara", 0, 5, "tuareg desert blues"),
+    n("Aussie & Kiwi indie", "Oceania", 9, 2, "australian indie rock new zealand indie"),
+];
+
+pub const REGIONS: [&str; 10] = ["West & Central Africa", "East & Southern Africa", "North Africa & the Middle East", "South Asia", "East & South-East Asia", "Europe", "Latin America", "The Caribbean", "North America", "Oceania & the Pacific"];
+
+pub const FAMILIES: [&str; 7] = ["Funk & soul", "Jazz", "Rock & psych", "Electronic", "Hip-hop", "Folk & roots", "Pop"];
+/// Which families sit next to each one: where a listener of one is led next.
+const NEXT_DOOR: [&[u8]; 7] = [&[1, 4, 6], &[0, 4, 5], &[5, 0, 6], &[4, 0, 6], &[0, 1, 3], &[1, 2, 0], &[0, 3, 2]];
+/// Words that give a family away in the names of playlists an artist is filed in.
+const SIGNS: [&[&str]; 7] = [
+    &["soul", "funk", "r&b", "rnb", "motown", "disco", "boogie", "gospel"],
+    &["jazz", "bossa", "bebop", "fusion", "swing"],
+    &["rock", "punk", "metal", "psych", "indie", "grunge", "shoegaze"],
+    &["techno", "house", "electronic", "edm", "drum and bass", "dnb", "jungle", "garage", "ambient", "synth", "dubstep", "trance"],
+    &["hip hop", "hip-hop", "hiphop", "rap", "freestyle", "trap", "boom bap", "drill", "grime", "cypher"],
+    &["folk", "reggae", "roots", "country", "blues", "traditional", "acoustic", "world music"],
+    // ("Hits" and "chart" were tried: every artist has a greatest hits playlist.)
+    &["pop", "k-pop", "kpop", "j-pop"],
+];
+
+/// What to search for to hear what is being made now in each family.
+const NOW_WORDS: [&[&str]; 7] = [&["r&b", "neo soul"], &["jazz"], &["indie rock"], &["drum and bass", "house", "uk garage"], &["rap", "hip hop"], &["indie folk"], &["pop"]];
+
+/// How often `word` is said in `text` as a word of its own ("rap", not "trap").
+fn said(text: &str, word: &str) -> usize {
+    text.match_indices(word).filter(|(at, _)| !text[..*at].chars().next_back().is_some_and(char::is_alphanumeric) && !text[at + word.len()..].chars().next().is_some_and(char::is_alphanumeric)).count()
+}
+
+/// What a played song says about the listener: its artist, or, for an upload named by
+/// its channel alone (a mix channel is not an artist), the kind of music its title
+/// names. Nothing when neither is known.
+pub fn subject(t: &Track) -> Option<String> {
+    let (artist, _, sure) = crate::lyrics::wanted(t);
+    // The lead artist alone: "Aaliyah feat. DMX" is Aaliyah.
+    let lower = artist.to_lowercase();
+    let end = [",", " feat", " ft.", " ft ", " featuring"].iter().filter_map(|w| lower.find(w)).min().filter(|at| artist.is_char_boundary(*at)).unwrap_or(artist.len());
+    let artist = artist[..end].trim().to_owned();
+    if sure {
+        return Some(artist).filter(|a| a.len() > 1);
+    }
+    let title = t.name.to_lowercase();
+    if let Some(kind) = SIGNS.iter().flat_map(|words| words.iter()).find(|w| !["acoustic", "traditional"].contains(w) && said(&title, w) > 0) {
+        return Some((*kind).to_owned());
+    }
+    // A single song on a channel is most likely the artist's own.
+    (t.duration_ms < 900_000 && artist.len() > 1).then_some(artist)
+}
+
+/// The kinds of music to look for news of, the listener's own first.
+pub fn terms() -> Vec<&'static str> {
+    let taste = taste();
+    let mut families: Vec<usize> = (0..7).filter(|f| taste[*f] >= 0.2).collect();
+    families.sort_by(|a, b| taste[*b].total_cmp(&taste[*a]));
+    if families.is_empty() {
+        families = vec![4, 6, 3];
+    }
+    (0..3).flat_map(|i| families.iter().take(3).filter_map(move |f| NOW_WORDS[*f].get(i).copied()).collect::<Vec<_>>()).collect()
+}
+
+/// What is trending around what was played here lately.
+pub fn trending() -> crate::youtube::Trending {
+    let played = history();
+    let mut subjects: Vec<String> = Vec::new();
+    for s in played.iter().filter_map(subject) {
+        if subjects.len() < 6 && !subjects.iter().any(|k| k.eq_ignore_ascii_case(&s)) {
+            subjects.push(s);
+        }
+    }
+    let terms = terms();
+    // SoundCloud is where edits and DJ sets live: it is asked alongside, and its
+    // answers are mixed in one to YouTube's two.
+    const FLIP: [&str; 6] = ["mashup", "remix", "edit", "flip", "bootleg", "blend"];
+    let ok = |t: &Track, plays: u64| plays >= 2_000 && !unwanted(t) && !played.iter().any(|h| h.uri == t.uri);
+    let (mut found, flips, sets) = std::thread::scope(|s| {
+        let flips: Vec<_> = subjects.iter().take(3).map(|about| s.spawn(move || (about.to_lowercase(), crate::youtube::sound_search(&format!("{about} remix"), 12)))).collect();
+        let sets: Vec<_> = terms.iter().take(2).map(|term| s.spawn(move || crate::youtube::sound_search(&format!("{term} mix"), 12))).collect();
+        let found = crate::youtube::trending(&subjects, &terms, &played);
+        (found, flips.into_iter().filter_map(|j| j.join().ok()).collect::<Vec<_>>(), sets.into_iter().filter_map(|j| j.join().ok()).collect::<Vec<_>>())
+    });
+    // The artists and the kinds of music take turns.
+    let in_turn = |lists: Vec<Vec<Track>>| -> Vec<Card> {
+        let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
+        (0..longest).flat_map(|i| lists.iter().filter_map(move |l| l.get(i))).map(crate::youtube::video_card).collect()
+    };
+    let in_turn = |lists: Vec<Vec<Track>>| in_turn(lists.into_iter().map(crate::youtube::sound_playable).collect());
+    let flips = in_turn(flips.into_iter().map(|(about, list)| {
+        list.into_iter().filter(|(t, plays)| {
+            let title = t.name.to_lowercase();
+            ok(t, *plays) && (90_000..=600_000).contains(&t.duration_ms) && FLIP.iter().any(|w| title.contains(w)) && (title.contains(&about) || t.artists.to_lowercase().contains(&about))
+        }).map(|(t, _)| t).take(4).collect()
+    }).collect());
+    let sets = in_turn(sets.into_iter().map(|list| list.into_iter().filter(|(t, plays)| ok(t, *plays) && t.duration_ms >= 1_200_000).map(|(t, _)| t).take(4).collect()).collect());
+    let same = |a: &Card, b: &Card| crate::lyrics::norm(&a.name) == crate::lyrics::norm(&b.name);
+    found.flips = crate::youtube::blend(std::mem::take(&mut found.flips), flips, same);
+    found.mixes = crate::youtube::blend(std::mem::take(&mut found.mixes), sets, same);
+    found
+}
+
+/// What plays after this song where it comes from: YouTube's mix for a video,
+/// SoundCloud's related tracks for a SoundCloud track.
+pub fn similar(t: &Track) -> Vec<Track> {
+    if crate::youtube::is_sound(&t.uri) {
+        crate::youtube::sound_related(t)
+    } else if crate::youtube::is_video(&t.uri) {
+        crate::youtube::mix(t.uri.trim_start_matches("youtube:"))
+    } else {
+        Vec::new()
+    }
+}
+
+/// How much of each family of sound the listener plays, from 0 to 1, worked out from
+/// the artists played here lately: each is looked up on YouTube, and the names of the
+/// playlists people file them in say what kind of music it is. Worked out once a day.
+pub fn taste() -> [f32; 7] {
+    let mut weights = listened();
+    // What the listener turned down counts against its family of sound, at once.
+    for (w, off) in weights.iter_mut().zip(put_off()) {
+        *w *= 1.0 - off.min(0.8);
+    }
+    weights
+}
+
+/// What the listener said they are not interested in, as (kind, key, label): kind 0 is
+/// one song or cover (the key is its id), 1 an artist or channel (its name boiled
+/// down), 2 a crate (its name). The label is what to show for it.
+static PASSED: std::sync::RwLock<Option<Vec<(u8, String, String)>>> = std::sync::RwLock::new(None);
+
+fn passed_file() -> std::path::PathBuf {
+    crate::config::dir().join("not-interested.json")
+}
+
+pub fn passed() -> Vec<(u8, String, String)> {
+    if let Some(known) = &*PASSED.read().unwrap() {
+        return known.clone();
+    }
+    let read: Vec<(u8, String, String)> = std::fs::read(passed_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    *PASSED.write().unwrap() = Some(read.clone());
+    read
+}
+
+fn set_passed(list: Vec<(u8, String, String)>) {
+    if let Ok(json) = serde_json::to_vec(&list) {
+        let _ = std::fs::write(passed_file(), json);
+    }
+    *PASSED.write().unwrap() = Some(list);
+}
+
+/// Notes that the listener is not interested in this song, artist or crate.
+pub fn pass(kind: u8, key: &str, label: &str) {
+    let key = if kind == 1 { crate::lyrics::norm(key) } else { key.trim_start_matches("youtube:").to_owned() };
+    let mut list = passed();
+    if !key.is_empty() && !list.iter().any(|(k, id, _)| *k == kind && *id == key) {
+        list.push((kind, key, label.to_owned()));
+        set_passed(list);
+    }
+}
+
+/// Takes one of those back (all of them when `key` is None).
+pub fn unpass(key: Option<&str>) {
+    let mut list = passed();
+    list.retain(|(_, k, _)| key.is_some_and(|key| key != k));
+    set_passed(list);
+}
+
+/// Whether something with this id, by this artist or uploader, was turned down.
+pub fn turned_down(list: &[(u8, String, String)], id: &str, by: &str) -> bool {
+    if list.is_empty() {
+        return false;
+    }
+    let id = id.trim_start_matches("youtube:");
+    // (A cover from SoundCloud says so before the name.)
+    let by = crate::lyrics::norm(by.rsplit(" · ").next().unwrap_or_default().split([',', '&']).next().unwrap_or_default());
+    list.iter().any(|(kind, key, _)| match kind {
+        0 => key == id,
+        1 => !by.is_empty() && *key == by,
+        _ => id.strip_prefix("crate:") == Some(key.as_str()),
+    })
+}
+
+/// How often each song was skipped within its first half minute, and on which day
+/// last: song ("artist|title", boiled down) to (times, day).
+static SKIPS: std::sync::RwLock<Option<std::collections::HashMap<String, (u32, u64)>>> = std::sync::RwLock::new(None);
+
+fn skips<T>(f: impl FnOnce(&mut std::collections::HashMap<String, (u32, u64)>) -> T) -> T {
+    let mut all = SKIPS.write().unwrap();
+    let map = all.get_or_insert_with(|| std::fs::read(crate::config::dir().join("skips.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
+    f(map)
+}
+
+fn song_key(t: &Track) -> String {
+    let (artist, title, _) = crate::lyrics::wanted(t);
+    format!("{}|{}", crate::lyrics::norm(&artist), crate::lyrics::norm(&title))
+}
+
+/// Notes that a song was skipped soon after it began (`early`), or heard to its end,
+/// which forgives its skips. A song skipped early three times within three months is
+/// taken as not wanted and is no longer suggested; asking for it by hand still plays it.
+pub fn heard_out(t: &Track, early: bool) {
+    if !skip_memory() {
+        return;
+    }
+    let key = song_key(t);
+    let changed = skips(|map| {
+        if early {
+            let entry = map.entry(key).or_insert((0, 0));
+            *entry = (if day() > entry.1 + 90 { 1 } else { entry.0 + 1 }, day());
+            true
+        } else {
+            map.remove(&key).is_some()
+        }
+    });
+    if changed {
+        let json = skips(|map| serde_json::to_vec(map));
+        if let Ok(json) = json {
+            let _ = std::fs::write(crate::config::dir().join("skips.json"), json);
+        }
+    }
+}
+
+/// Whether skips are held against songs at all: the listener's setting, read once
+/// and told of changes by `set_skip_memory`.
+static SKIP_MEMORY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+fn skip_memory() -> bool {
+    use std::sync::atomic::Ordering;
+    match SKIP_MEMORY.load(Ordering::Relaxed) {
+        2 => {
+            let on = crate::config::load().skip_memory;
+            SKIP_MEMORY.store(on as u8, Ordering::Relaxed);
+            on
+        }
+        on => on == 1,
+    }
+}
+
+pub fn set_skip_memory(on: bool) {
+    SKIP_MEMORY.store(on as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many songs are held back for being skipped.
+pub fn skipped() -> usize {
+    skips(|map| map.values().filter(|(times, on)| *times >= 3 && day() <= on + 90).count())
+}
+
+/// Forgets every skip.
+pub fn forget_skips() {
+    skips(|map| map.clear());
+    let _ = std::fs::remove_file(crate::config::dir().join("skips.json"));
+}
+
+/// Whether the listener turned this song, or whoever made it, down: by saying so, or
+/// by skipping it again and again.
+pub fn unwanted(t: &Track) -> bool {
+    if skip_memory() && skips(|map| map.get(&song_key(t)).is_some_and(|(times, on)| *times >= 3 && day() <= on + 90)) {
+        return true;
+    }
+    let list = passed();
+    turned_down(&list, &t.uri, &t.artists) || turned_down(&list, "", &crate::lyrics::wanted(t).0)
+}
+
+/// How much each family of sound is held back by what was turned down: a crate counts
+/// against its own family, a song against the kinds of music its title names.
+fn put_off() -> [f32; 7] {
+    let mut off = [0.0f32; 7];
+    for (kind, key, label) in passed() {
+        match kind {
+            2 => {
+                if let Some(cr) = by_name(&key) {
+                    off[cr.family as usize] += 0.25;
+                }
+            }
+            0 => {
+                let text = label.to_lowercase();
+                let hits: Vec<f32> = SIGNS.iter().map(|words| words.iter().map(|w| said(&text, w)).sum::<usize>() as f32).collect();
+                let total: f32 = hits.iter().sum();
+                if total > 0.0 {
+                    off.iter_mut().zip(&hits).for_each(|(o, h)| *o += 0.12 * h / total);
+                }
+            }
+            _ => {}
+        }
+    }
+    off
+}
+
+/// The listener's taste as their listening alone shows it, worked out once a day.
+fn listened() -> [f32; 7] {
+    let file = crate::config::dir().join("taste.json");
+    if let Some((on, known)) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, [f32; 7])>(&b).ok()) {
+        if on == day() {
+            return known;
+        }
+    }
+    let played = history();
+    let mut artists: Vec<String> = Vec::new();
+    for artist in played.iter().filter_map(subject) {
+        if artists.len() < 16 && artist.len() > 2 && !artists.contains(&artist) {
+            artists.push(artist);
+        }
+    }
+    let filed: Vec<String> = std::thread::scope(|s| {
+        let jobs: Vec<_> = artists.iter().map(|artist| s.spawn(move || crate::youtube::playlists(artist).iter().map(|p| p.name.to_lowercase()).chain([artist.to_lowercase()]).collect::<Vec<_>>().join(" | "))).collect();
+        jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
+    });
+    let mut weights = [0.0f32; 7];
+    // Each artist has the same say, however many playlists they are in; and each song
+    // played lately half of one, when its own title names a kind of music.
+    for (text, say) in filed.iter().map(|f| (f.clone(), 1.0)).chain(played.iter().take(80).map(|t| (t.name.to_lowercase(), 0.5))) {
+        let hits: Vec<f32> = SIGNS.iter().map(|words| words.iter().map(|w| said(&text, w)).sum::<usize>() as f32).collect();
+        let total: f32 = hits.iter().sum();
+        if total > 0.0 {
+            weights.iter_mut().zip(&hits).for_each(|(w, h)| *w += say * h / total);
+        }
+    }
+    let most = weights.iter().cloned().fold(0.0, f32::max);
+    if most > 0.0 {
+        weights.iter_mut().for_each(|w| *w /= most);
+        if let Ok(json) = serde_json::to_vec(&(day(), weights)) {
+            let _ = std::fs::write(file, json);
+        }
+    }
+    weights
+}
+
+/// Which country codes belong to each of `REGIONS`.
+const COUNTRIES: [&str; 10] = [
+    "NG GH SN ML CI CM CD CG BJ BF TG GN SL LR GM NE CV AO GA",
+    "KE TZ UG ET ZA ZW ZM MZ MW RW BW NA MG SO SD",
+    "EG MA DZ TN LY LB SY IQ IR IL TR SA AE JO PS YE KW QA",
+    "IN PK BD LK NP AF",
+    "JP KR CN TW HK TH VN ID PH MY SG KH MM MN",
+    "GB IE FR DE IT ES PT NL BE SE NO DK FI IS PL CZ AT CH GR RO HU RU UA RS HR BG SK SI EE LV LT XE",
+    "MX BR AR CO CL PE VE EC UY BO PY CR PA GT",
+    "JM CU DO PR HT TT BB BS",
+    "US CA",
+    "AU NZ FJ PG",
+];
+
+/// How much of what the listener plays comes from each part of the world, from 0 to 1:
+/// MusicBrainz says which country each artist played lately is from. It allows one
+/// question a second, so this is worked out in the background once a day; until the
+/// first answer is in, every part counts the same (all zero).
+pub fn places() -> [f32; 10] {
+    static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let file = crate::config::dir().join("places.json");
+    let known = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, [f32; 10])>(&b).ok());
+    if known.is_none_or(|(on, _)| on != day()) && !ASKING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        std::thread::spawn(move || {
+            let mut artists: Vec<String> = Vec::new();
+            for t in history() {
+                if let Some(artist) = Some(crate::lyrics::wanted(&t)).filter(|w| w.2).map(|w| w.0).filter(|a| a.len() > 2) {
+                    // Only names the catalogue knows as artists: an upload's title is
+                    // often something else.
+                    if artists.len() < 14 && !artists.contains(&artist) && crate::catalog::artist(&artist).is_some() {
+                        artists.push(artist);
+                    }
+                }
+            }
+            let mut weights = [0.0f32; 10];
+            for artist in &artists {
+                // MusicBrainz is often busy; a second go a little later usually gets through.
+                let code = crate::details::country(artist).or_else(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    crate::details::country(artist)
+                });
+                let code = code.unwrap_or_default();
+                crate::trace(&format!("places: {artist} -> {code}"));
+                if let Some(region) = COUNTRIES.iter().position(|codes| !code.is_empty() && codes.split(' ').any(|c| c == code)) {
+                    weights[region] += 1.0;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+            }
+            // One artist from somewhere is a visit, not a home.
+            weights.iter_mut().filter(|w| **w < 2.0).for_each(|w| *w = 0.0);
+            let most = weights.iter().cloned().fold(0.0, f32::max);
+            // A few answers say little; too few and nothing is concluded today.
+            if most >= 2.0 {
+                weights.iter_mut().for_each(|w| *w /= most);
+                if let Ok(json) = serde_json::to_vec(&(day(), weights)) {
+                    let _ = std::fs::write(file, json);
+                }
+            }
+        });
+    }
+    known.map(|k| k.1).unwrap_or_default()
+}
+
+/// Every crate sorted into three piles for this listener: the families they play
+/// (`lane`), the families next door to those, and everything else. Within a pile the
+/// order changes daily and moves around the world rather than staying in one place.
+pub fn piles() -> (Vec<&'static Crate>, Vec<&'static Crate>, Vec<&'static Crate>) {
+    let taste = taste();
+    let own: Vec<u8> = (0..7u8).filter(|f| taste[*f as usize] >= 0.55).collect();
+    let next: Vec<u8> = own.iter().flat_map(|f| NEXT_DOOR[*f as usize].iter().copied()).filter(|f| !own.contains(f)).collect();
+    let n = CRATES.len() as u64;
+    let no = passed();
+    let mut order: Vec<&Crate> = (0..n).map(|i| &CRATES[((i * 37 + day() * 11) % n) as usize]).filter(|c| !no.iter().any(|(k, name, _)| *k == 2 && name == c.name)).collect();
+    // Round the world: the first crate of each region, then the second of each, and so on.
+    let mut seen = [0usize; 10];
+    let mut turn: Vec<(usize, &Crate)> = order.drain(..).map(|c| { seen[c.region as usize] += 1; (seen[c.region as usize], c) }).collect();
+    turn.sort_by_key(|(nth, _)| *nth);
+    // The parts of the world the listener's own artists are from come first; without
+    // that to go by, the order stays a trip round the world.
+    let places = places();
+    if places.iter().any(|w| *w > 0.0) {
+        turn.sort_by(|a, b| places[b.1.region as usize].total_cmp(&places[a.1.region as usize]));
+    }
+    let (mut lane, mut door, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+    for (_, c) in turn {
+        if own.contains(&c.family) { lane.push(c) } else if next.contains(&c.family) { door.push(c) } else { rest.push(c) }
+    }
+    (lane, door, rest)
+}
+
+/// The crates put forward on Home: some in the listener's lane, more from next door,
+/// and a couple from somewhere else entirely. Before there is any taste to go by, a
+/// spread from around the world.
+pub fn for_you(count: usize, now: bool) -> Vec<&'static Crate> {
+    let (lane, door, rest) = piles();
+    let of = |pile: Vec<&'static Crate>| pile.into_iter().filter(move |c| c.now == now);
+    if lane.is_empty() {
+        return if now { of(rest).take(count).collect() } else { today(count) };
+    }
+    // Mostly the listener's own kind of music, the rest from next door to it, and one
+    // from somewhere else entirely at the end of the row.
+    let mut picked: Vec<&Crate> = of(lane).take(count * 5 / 8).collect();
+    picked.extend(of(door).take(count - picked.len() - 1));
+    picked.extend(of(rest).take(count - picked.len()));
+    picked
+}
+
+/// Where the covers found for crates are remembered.
+fn covers_file() -> std::path::PathBuf {
+    crate::config::dir().join("crate-covers.json")
+}
+
+/// One part of the world's crates as cards. A crate's cover is that of a playlist from
+/// its scene, looked up once and remembered.
+pub fn region_cards(region: u8) -> Vec<Card> {
+    covered(CRATES.iter().filter(|c| c.region == region).collect())
+}
+
+/// A sharp, lasting cover from any YouTube picture address. The ones that come with
+/// search results are small and signed to expire, which left crates blurred or blank.
+fn sharp(url: &str) -> Option<String> {
+    let id = url.split("/vi/").nth(1)?.split('/').next().filter(|id| id.len() == 11)?;
+    Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"))
+}
+
+/// These crates as cards, each with its cover.
+pub fn covered(crates: Vec<&'static Crate>) -> Vec<Card> {
+    let known: std::collections::HashMap<String, String> = std::fs::read(covers_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    // A few at a time: asking for a hundred at once gets some of them refused.
+    let mut covers: Vec<Option<String>> = Vec::new();
+    for some in crates.chunks(6) {
+        covers.extend(std::thread::scope(|s| {
+            let jobs: Vec<_> = some
+                .iter()
+                .map(|cr| (known.get(cr.name).and_then(|url| sharp(url)), cr))
+                .map(|(have, cr)| s.spawn(move || have.or_else(|| crate::youtube::playlists(cr.query).iter().find_map(|p| sharp(p.art.as_deref()?)))))
+                .collect();
+            jobs.into_iter().map(|j| j.join().ok().flatten()).collect::<Vec<_>>()
+        }));
+    }
+    if crates.iter().zip(&covers).any(|(cr, cover)| cover.is_some() && known.get(cr.name) != cover.as_ref()) {
+        // Read again before writing: other regions are being looked up at the same time.
+        static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = WRITING.lock();
+        let mut all: std::collections::HashMap<String, String> = std::fs::read(covers_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        all.extend(crates.iter().zip(&covers).filter_map(|(cr, cover)| Some((cr.name.to_owned(), cover.clone()?))));
+        if let Ok(json) = serde_json::to_vec(&all) {
+            let _ = std::fs::write(covers_file(), json);
+        }
+    }
+    crates.into_iter().zip(covers).map(|(cr, cover)| card(cr, cover)).collect()
+}
+
+/// The entry that opens the list of every crate.
+pub fn all_card() -> Card {
+    Card { id: "crates:".into(), name: "Crates".into(), sub: format!("{} scenes to dig through", CRATES.len()), ..Default::default() }
+}
+
+/// Days since 1970, where the listener is (near enough: the PC's clock).
+fn day() -> u64 {
+    crate::now_secs() / 86_400
+}
+
+/// Songs played in noobify, newest first.
+pub fn history() -> Vec<Track> {
+    std::fs::read(crate::history_file()).ok().and_then(|b| serde_json::from_slice::<Vec<(u64, Track)>>(&b).ok()).unwrap_or_default().into_iter().map(|(_, t)| t).collect()
+}
+
+/// Today's crates, the same all day and others tomorrow: each from another part of
+/// the world, and no more than two of one family of sound.
+pub fn today(count: usize) -> Vec<&'static Crate> {
+    // A fixed shuffle that starts somewhere else every day.
+    let n = CRATES.len() as u64;
+    let no = passed();
+    let order = (0..n).map(|i| &CRATES[((i * 37 + day() * 11) % n) as usize]).filter(|c| !no.iter().any(|(k, name, _)| *k == 2 && name == c.name));
+    let (mut picked, mut regions, mut families): (Vec<&Crate>, Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new(), Vec::new());
+    for cr in order {
+        if !cr.now && picked.len() < count && !regions.contains(&cr.region) && families.iter().filter(|f| **f == cr.family).count() < 2 {
+            regions.push(cr.region);
+            families.push(cr.family);
+            picked.push(cr);
+        }
+    }
+    picked
+}
+
+pub fn by_name(name: &str) -> Option<&'static Crate> {
+    CRATES.iter().find(|c| c.name == name)
+}
+
+/// The card for a crate; `art` is a cover from one of its songs.
+pub fn card(cr: &Crate, art: Option<String>) -> Card {
+    Card { id: format!("crate:{}", cr.name), name: cr.name.into(), sub: cr.place.into(), art, date: String::new() }
+}
+
+/// A crate's songs: single tracks, one per uploader, none that were already played
+/// here, with the less-played ones nudged towards the front.
+pub fn gems(cr: &Crate, max: usize) -> Vec<Track> {
+    // Different corners of the crate on different days.
+    // (Asking for "45 rpm" or "b-side" was tried and pulls in records from anywhere.)
+    const ANGLES: [&str; 6] = [" rare", " obscure", " deep cuts", " vinyl", " underground", " forgotten"];
+    let turn = (day() as usize + cr.name.len()) % ANGLES.len();
+    // A scene of today is asked about as it is now: what went up this past year, and
+    // plays do not come into it.
+    let asks = [cr.query.to_owned(), if cr.now { format!("{} new", cr.query) } else { format!("{}{}", cr.query, ANGLES[turn]) }];
+    let look = if cr.now { crate::youtube::search_recent } else { crate::youtube::search_counted };
+    // Two places to look: playlists that people who know the scene put together (the
+    // main source; which two of them changes by the day), and plain searches.
+    let lists = crate::youtube::playlists(cr.query);
+    let chosen: Vec<&Card> = (0..2).filter_map(|k| lists.get((day() as usize + k * 3) % lists.len().clamp(1, 6))).collect();
+    let (found, sounds): (Vec<(Track, u64)>, Vec<(Track, u64)>) = std::thread::scope(|s| {
+        let sounds = s.spawn(|| crate::youtube::sound_search(cr.query, 20));
+        let searches: Vec<_> = asks.iter().map(|q| s.spawn(move || look(q).into_iter().take(16).collect::<Vec<_>>())).collect();
+        let from_lists: Vec<_> = chosen.iter().map(|list| s.spawn(move || crate::youtube::playlist_counted(&list.id))).collect();
+        // Only the top of each search: further down YouTube drifts off the subject.
+        (from_lists.into_iter().chain(searches).flat_map(|j| j.join().unwrap_or_default()).collect(), sounds.join().unwrap_or_default())
+    });
+    let picked = pick(found, max, if cr.now { 0.0 } else { 0.6 });
+    // From SoundCloud too, one to YouTube's two: single songs that have been listened
+    // to, one per uploader, starting somewhere else in the answers each day.
+    let heard = history();
+    let mut by: Vec<String> = Vec::new();
+    let mut sounds: Vec<Track> = sounds
+        .into_iter()
+        .filter(|(t, plays)| *plays >= 500 && (100_000..=600_000).contains(&t.duration_ms) && !unwanted(t) && !heard.iter().any(|h| h.uri == t.uri))
+        .map(|(t, _)| t)
+        .filter(|t| {
+            let new = !by.contains(&t.artists);
+            by.push(t.artists.clone());
+            new
+        })
+        .collect();
+    if !sounds.is_empty() {
+        let turn = day() as usize % sounds.len();
+        sounds.rotate_left(turn);
+    }
+    sounds.truncate(max / 3 + 2);
+    let mut sounds = crate::youtube::sound_playable(sounds);
+    sounds.truncate(max / 3);
+    let mut all = crate::youtube::blend(picked, sounds, crate::youtube::same_song);
+    all.truncate(max);
+    all
+}
+
+/// From songs with their play counts, a varied handful: single tracks, one per uploader,
+/// none already played here, in a shuffled order. `lean` says how much less-played
+/// songs are favoured: 0 not at all (plays do not matter), 0.6 a gentle nudge, which
+/// is what a crate uses. Well-known songs still turn up; they just do not lead.
+pub fn pick(found: Vec<(Track, u64)>, max: usize, lean: f32) -> Vec<Track> {
+    let heard: Vec<(String, String)> = history().into_iter().map(|t| (t.uri, t.artists.to_lowercase())).collect();
+    let mut ranked: Vec<(f32, Track)> = Vec::new();
+    for (place, (t, views)) in found.into_iter().enumerate() {
+        let title = t.name.to_lowercase();
+        // One song, not a mix or a whole album; and not the machine-made "lost tapes"
+        // that fill the very bottom of YouTube, which nobody has listened to.
+        let song = (100_000..=600_000).contains(&t.duration_ms) && !["full album", "playlist", "compilation", " mix", "hour", "lofi", "lo-fi", "ai "].iter().any(|w| title.contains(w));
+        if !song || views < 1_500 || unwanted(&t) || heard.iter().any(|(uri, by)| *uri == t.uri || (!by.is_empty() && *by == t.artists.to_lowercase())) {
+            continue;
+        }
+        if ranked.iter().any(|(_, r)| r.uri == t.uri || r.artists == t.artists) {
+            continue;
+        }
+        // YouTube's own order says how well it fits; the fewer plays, the further up it moves.
+        // Mostly a shuffle (another one each day, so a crate does not show the same top
+        // row every time), tilted by `lean` towards songs with fewer plays.
+        let shuffle = ((place as u64 * 2654435761 + day() * 97) % 100) as f32 / 100.0;
+        ranked.push(((views as f32).log10() * lean + shuffle * 2.0, t));
+    }
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Only music: checked a batch at a time, down the order, until there is enough.
+    let mut picked: Vec<Track> = Vec::new();
+    let ranked: Vec<Track> = ranked.into_iter().map(|(_, t)| t).collect();
+    for batch in ranked.chunks(max.max(8)) {
+        if picked.len() >= max {
+            break;
+        }
+        picked.extend(crate::youtube::music_only(batch.to_vec()));
+    }
+    picked.truncate(max);
+    picked
+}
+
+/// The next songs after `cur`, staying with what was asked for: more by the same
+/// artist (the rest of the album first), songs by the artists next to them, and what
+/// the service itself would play next (`similar`). An artist other than the one being
+/// played gets two songs at most, and nothing turned down comes back.
+pub fn radio(cur: &Track, similar: Vec<Track>) -> Vec<Track> {
+    // The lead artist, boiled down: "2Pac ft. Dr. Dre" and "2Pac" are one artist, and so
+    // are "Snoop Dogg" and the channel "SnoopDoggTV".
+    let who = |t: &Track| crate::lyrics::norm(crate::lyrics::wanted(t).0.split([',', '&']).next().unwrap_or_default());
+    let song = |t: &Track| format!("{}|{}", who(t), crate::lyrics::norm(&crate::lyrics::wanted(t).1));
+    let turn = crate::now_secs() as usize / 600;
+    let (own, adjacent) = crate::catalog::around(cur, turn);
+    let heard: std::collections::HashSet<String> = history().into_iter().take(300).map(|t| song(&t)).collect();
+    let seed = who(cur);
+    let same = |a: &str, b: &str| a.len() > 2 && b.len() > 2 && (a.contains(b) || b.contains(a));
+    // How close to stay is the listener's choice: the order to draw from, and how many
+    // of the twelve may be the artist's own.
+    let (order, own_most) = match crate::config::load().reach {
+        0 => ([0, 0, 1, 0, 1, 0, 2, 0, 1, 0, 1, 0], 7),
+        1 => ([0, 1, 2, 1, 0, 2, 1, 2, 0, 1, 2, 1], 4),
+        _ => ([1, 2, 1, 2, 0, 1, 2, 1, 2, 1, 2, 1], 1),
+    };
+    let mut songs = vec![song(cur)];
+    let mut artists: Vec<(String, usize)> = vec![(seed.clone(), 0)];
+    // Takes the next song of a list that is new here and whose artist still has room.
+    let mut next = |list: &mut std::vec::IntoIter<Track>, again: bool| -> Option<Track> {
+        for t in list.by_ref() {
+            let (name, key) = (who(&t), song(&t));
+            if t.uri == cur.uri || unwanted(&t) || songs.contains(&key) || (!again && heard.contains(&key)) {
+                continue;
+            }
+            let at = artists.iter().position(|(a, _)| same(a, &name)).unwrap_or_else(|| {
+                artists.push((name.clone(), 0));
+                artists.len() - 1
+            });
+            if artists[at].1 >= if same(&seed, &name) { own_most } else { 2 } {
+                continue;
+            }
+            artists[at].1 += 1;
+            songs.push(key);
+            return Some(t);
+        }
+        None
+    };
+    let (mut own, mut adjacent, mut near) = (own.into_iter(), adjacent.into_iter(), similar.into_iter());
+    let mut out = Vec::new();
+    // 0 is the artist's own, 1 a neighbour's, 2 the service's pick.
+    for from in order {
+        // More by the artist may be something heard before; the rest is new.
+        let found = match from {
+            0 => next(&mut own, true).or_else(|| next(&mut near, false)).or_else(|| next(&mut adjacent, false)),
+            1 => next(&mut adjacent, false).or_else(|| next(&mut near, false)).or_else(|| next(&mut own, true)),
+            _ => next(&mut near, false).or_else(|| next(&mut adjacent, false)).or_else(|| next(&mut own, true)),
+        };
+        out.extend(found);
+    }
+    out
+}
+
+/// Shelves that stay close to what was played: for each of the artists played lately
+/// (the lead artists of `seeds`, newest first) songs by the artists next to them, and
+/// one row of those neighbouring artists themselves.
+pub fn near(seeds: &[Track]) -> (Vec<(String, Vec<Card>)>, Vec<Card>) {
+    let turn = day() as usize;
+    let mut names: Vec<String> = Vec::new();
+    for name in seeds.iter().filter_map(subject) {
+        if names.len() < 6 && !names.iter().any(|n| crate::lyrics::norm(n) == crate::lyrics::norm(&name)) {
+            names.push(name);
+        }
+    }
+    let found: Vec<Option<(Card, Vec<Card>)>> = std::thread::scope(|s| {
+        let jobs: Vec<_> = names.iter().map(|name| s.spawn(move || crate::catalog::artist(name).map(|a| { let near = crate::catalog::related(&a.id); (a, near) }))).collect();
+        jobs.into_iter().map(|j| j.join().ok().flatten()).collect()
+    });
+    let found: Vec<(Card, Vec<Card>)> = found.into_iter().flatten().filter(|(_, near)| near.len() >= 4).collect();
+    let played: Vec<String> = found.iter().map(|(a, _)| a.id.clone()).collect();
+    // Songs for the three played most lately: two each from eight neighbours.
+    let shelves: Vec<(String, Vec<Card>)> = std::thread::scope(|s| {
+        let jobs: Vec<_> = found.iter().take(3).map(|(artist, near)| {
+            s.spawn(move || {
+                let songs: Vec<Vec<Track>> = std::thread::scope(|s| {
+                    let jobs: Vec<_> = near.iter().take(8).map(|c| s.spawn(move || crate::catalog::top(&c.id, 10).into_iter().skip(1 + turn % 4).take(2).collect::<Vec<_>>())).collect();
+                    jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
+                });
+                let cards: Vec<Card> = (0..2).flat_map(|n| songs.iter().filter_map(move |list| list.get(n))).filter(|t| !unwanted(t)).map(crate::catalog::song_card).collect();
+                (format!("Because you played {}", artist.name), cards)
+            })
+        }).collect();
+        jobs.into_iter().filter_map(|j| j.join().ok()).filter(|(_, cards)| cards.len() >= 5).collect()
+    });
+    // The neighbours themselves, one from each played artist in turn.
+    let mut artists: Vec<Card> = Vec::new();
+    for n in 0..6 {
+        for card in found.iter().filter_map(|(_, near)| near.get(n)) {
+            if artists.len() < 18 && !played.contains(&card.id) && !artists.iter().any(|a| a.id == card.id) {
+                artists.push(card.clone());
+            }
+        }
+    }
+    (shelves, artists)
+}
+
+/// What digging adds to Home.
+pub struct Home {
+    /// Crates of old records to dig through, and scenes of today.
+    pub crates: Vec<Card>,
+    pub scenes: Vec<Card>,
+    /// The songs of one crate and of one scene, each under its shelf title.
+    pub from_crate: Option<(String, Vec<Track>)>,
+    pub from_scene: Option<(String, Vec<Track>)>,
+}
+
+pub fn home() -> Home {
+    let (crates, scenes) = (for_you(8, false), for_you(8, true));
+    // The first crate and the first scene with enough songs lead; two of each are tried.
+    let songs_of = |some: &[&'static Crate], title: fn(&Crate) -> String| -> Option<(String, Vec<Track>)> {
+        let filled: Vec<Vec<Track>> = std::thread::scope(|s| {
+            let jobs: Vec<_> = some.iter().take(2).map(|cr| s.spawn(move || gems(cr, 16))).collect();
+            jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
+        });
+        some.iter().zip(filled).find(|(_, songs)| songs.len() >= 5).map(|(cr, songs)| (title(cr), songs))
+    };
+    std::thread::scope(|s| {
+        let old = s.spawn(|| songs_of(&crates, |cr| format!("From the crates: {} ({})", cr.name, cr.place)));
+        let new = s.spawn(|| songs_of(&scenes, |cr| format!("Right now: {} ({})", cr.name, cr.place)));
+        let (old_cards, new_cards) = (s.spawn(|| covered(crates.clone())), s.spawn(|| covered(scenes.clone())));
+        let mut crate_cards = old_cards.join().unwrap_or_default();
+        crate_cards.push(Card { name: "Every crate".into(), ..all_card() });
+        Home { crates: crate_cards, scenes: new_cards.join().unwrap_or_default(), from_crate: old.join().ok().flatten(), from_scene: new.join().ok().flatten() }
+    })
+}
