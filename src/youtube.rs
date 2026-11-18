@@ -1,0 +1,2024 @@
+//! YouTube support, through the `yt-dlp` and `ffmpeg` programs installed on this PC.
+//! Videos become ordinary `Track`s whose uri is `youtube:<video id>`.
+
+use crate::api::{Card, Track};
+use crate::config;
+use serde_json::Value;
+use std::io::Read;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const MISSING: &str = "YouTube needs yt-dlp. Install it with: winget install yt-dlp.yt-dlp (then restart noobify)";
+
+/// The tools that come with noobify (yt-dlp, ffmpeg, Deno): a `tools` folder beside
+/// the program, where the installer puts them. Empty when there is none.
+fn own_tools() -> Option<std::path::PathBuf> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| std::env::current_exe().ok()?.parent().map(|d| d.join("tools")).filter(|d| d.is_dir())).clone()
+}
+
+fn exe_name(name: &str) -> String {
+    if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() }
+}
+
+/// Keeps the yt-dlp that came with noobify current: YouTube changes often, and a copy
+/// a few weeks old stops working. Asked at most every three days, in the background.
+/// A copy the user installed themselves (winget, PATH) is theirs to update.
+pub fn keep_current() {
+    let Some(own) = own_tools().map(|d| d.join(exe_name("yt-dlp"))).filter(|exe| exe.exists()) else { return };
+    let stamp = config::dir().join("tools-checked");
+    let recent = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(3 * 86_400));
+    if recent {
+        return;
+    }
+    std::thread::spawn(move || {
+        let mut cmd = tool("yt-dlp");
+        let done = cmd.args(["-U", "--no-warnings"]).stdout(Stdio::piped()).stderr(Stdio::piped()).output();
+        match done {
+            Ok(out) if out.status.success() => {
+                let _ = std::fs::write(&stamp, b"");
+                crate::trace(&format!("tools: {}", String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or_default()));
+            }
+            // Left for the next start: no connection, or the file was in use.
+            Ok(out) => crate::trace(&format!("tools: yt-dlp could not update itself: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or_default())),
+            Err(e) => crate::trace(&format!("tools: {} did not start: {e}", own.display())),
+        }
+    });
+}
+
+pub fn tool(name: &str) -> Command {
+    // First the tools that came with noobify. Then winget's: it adds its programs to
+    // PATH, but only for apps started afterwards, so its package folders are looked in
+    // too (yt-dlp also wants Deno from there). Last, whatever is on PATH.
+    let mut dirs: Vec<std::path::PathBuf> = own_tools().into_iter().collect();
+    dirs.extend(winget_dirs());
+    let mut c = match dirs.iter().map(|d| d.join(exe_name(name))).find(|p| p.exists()) {
+        Some(exe) => Command::new(exe),
+        None => Command::new(name),
+    };
+    if !dirs.is_empty() {
+        let mut path: Vec<std::path::PathBuf> = dirs;
+        path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()));
+        if let Ok(joined) = std::env::join_paths(path) {
+            c.env("PATH", joined);
+        }
+    }
+    c.stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // no console window
+    }
+    c
+}
+
+fn winget_dirs() -> Vec<std::path::PathBuf> {
+    static DIRS: std::sync::OnceLock<Vec<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIRS.get_or_init(|| {
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else { return Vec::new() };
+        let packages = std::path::PathBuf::from(local).join("Microsoft").join("WinGet").join("Packages");
+        std::fs::read_dir(packages)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().to_lowercase();
+                name.starts_with("yt-dlp.yt-dlp") || name.starts_with("denoland.deno")
+            })
+            .map(|e| e.path())
+            .collect()
+    })
+    .clone()
+}
+
+pub fn is_link(text: &str) -> bool {
+    text.contains("youtube.com/") || text.contains("youtu.be/") || text.contains("soundcloud.com/")
+}
+
+/// Whether this song plays from the song bank: a YouTube video (`youtube:<id>`) or a
+/// SoundCloud track (`soundcloud:<id>`). Both go through everything here the same way;
+/// with the `youtube:` taken off, a SoundCloud id still says `soundcloud:` in front, and
+/// that is how the two are told apart further down.
+pub fn is_track(uri: &str) -> bool {
+    is_video(uri) || is_sound(uri) || crate::catalog::is_found(uri)
+}
+
+/// A YouTube video: only these have chapters, captions, a mix and a picture.
+pub fn is_video(uri: &str) -> bool {
+    uri.starts_with("youtube:")
+}
+
+/// A SoundCloud track.
+pub fn is_sound(uri: &str) -> bool {
+    uri.starts_with("soundcloud:")
+}
+
+fn watch_url(id: &str) -> String {
+    match id.strip_prefix("soundcloud:") {
+        Some(id) => format!("https://api.soundcloud.com/tracks/{id}"),
+        None => format!("https://www.youtube.com/watch?v={id}"),
+    }
+}
+
+/// The page to open for a saved or listed video.
+pub fn link(track: &Track) -> String {
+    watch_url(track.uri.trim_start_matches("youtube:"))
+}
+
+fn run(cmd: &mut Command) -> Result<Vec<u8>, String> {
+    let out = cmd.stderr(Stdio::piped()).output().map_err(|_| MISSING.to_owned())?;
+    if out.status.success() {
+        return Ok(out.stdout);
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    Err(err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("yt-dlp failed").to_owned())
+}
+
+/// Metadata only: never downloads media.
+fn dump(args: &[&str]) -> Result<Value, String> {
+    let account = if args.iter().any(|a| a.contains("soundcloud.com/") || a.starts_with("scsearch")) { sound_auth() } else { Vec::new() };
+    let out = run(tool("yt-dlp").args(["-J", "--flat-playlist", "--no-warnings"]).args(account).args(args))?;
+    serde_json::from_slice(&out).map_err(|e| e.to_string())
+}
+
+fn text(v: &Value) -> String {
+    v.as_str().unwrap_or_default().to_owned()
+}
+
+fn channel(v: &Value) -> String {
+    text(v.get("channel").filter(|c| c.is_string()).unwrap_or(&v["uploader"]))
+}
+
+fn thumb(id: &str) -> Option<String> {
+    Some(format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"))
+}
+
+/// A SoundCloud track as yt-dlp describes it. None for one that only offers a preview
+/// (the full song is for SoundCloud's subscribers): those are never shown.
+fn sound(v: &Value) -> Option<Track> {
+    let id = v["id"].as_str().filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()))?;
+    // A list says nothing about formats, but a subscribers' song is listed as the 30
+    // seconds anyone may hear.
+    if v["duration"].as_f64().is_some_and(|secs| (29.5..=30.5).contains(&secs)) {
+        return None;
+    }
+    if let Some(page) = [&v["webpage_url"], &v["url"]].iter().filter_map(|u| u.as_str()).find(|u| u.contains("//soundcloud.com/")) {
+        sound_pages(|pages| pages.insert(id.to_owned(), page.to_owned()));
+    }
+    if let Some(formats) = v["formats"].as_array().filter(|f| !f.is_empty()) {
+        if formats.iter().all(|f| f["format_id"].as_str().is_some_and(|id| id.contains("preview"))) {
+            return None;
+        }
+    }
+    // Covers come in several sizes; the row wants a small one and the player a large one.
+    let sizes = v["thumbnails"].as_array();
+    let cover = |name: &str| sizes.and_then(|all| all.iter().find(|t| t["id"].as_str() == Some(name))).and_then(|t| t["url"].as_str()).map(str::to_owned);
+    let any = v["thumbnail"].as_str().map(str::to_owned).or_else(|| sizes.and_then(|all| all.last()).and_then(|t| t["url"].as_str()).map(str::to_owned));
+    Some(Track {
+        uri: format!("soundcloud:{id}"),
+        name: text(&v["title"]),
+        artists: text(&v["uploader"]),
+        album: "SoundCloud".into(),
+        art: cover("t300x300").or_else(|| any.clone()),
+        art_big: cover("t500x500").or(any),
+        duration_ms: (v["duration"].as_f64().unwrap_or(0.0) * 1000.0) as u32,
+        ..Default::default()
+    })
+}
+
+/// Each SoundCloud track's own page, by id: where it opens in a browser, and where its
+/// related tracks are found. Kept on disk.
+static SOUND_PAGES: Mutex<Option<std::collections::HashMap<String, String>>> = Mutex::new(None);
+
+fn sound_pages<R>(f: impl FnOnce(&mut std::collections::HashMap<String, String>) -> R) -> R {
+    let mut pages = SOUND_PAGES.lock().unwrap();
+    f(pages.get_or_insert_with(|| std::fs::read(config::dir().join("soundcloud.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()))
+}
+
+fn save_sound_pages() {
+    if let Ok(json) = sound_pages(|pages| serde_json::to_vec(pages)) {
+        let _ = std::fs::write(config::dir().join("soundcloud.json"), json);
+    }
+}
+
+/// The SoundCloud page of this track, when it is known.
+pub fn sound_link(uri: &str) -> Option<String> {
+    sound_pages(|pages| pages.get(uri.strip_prefix("soundcloud:")?).cloned())
+}
+
+/// An answer that took a while to get, kept on disk for `hours`. Empty answers are not
+/// kept, so a failed lookup is tried again.
+pub(crate) fn kept<T: serde::Serialize + serde::de::DeserializeOwned>(name: &str, hours: u64, empty: impl Fn(&T) -> bool, make: impl FnOnce() -> T) -> T {
+    let mut hash = 0xcbf29ce484222325u64;
+    name.bytes().for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
+    let file = config::dir().join("pages").join(format!("sc-{hash:016x}.json"));
+    if let Some((when, known)) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, T)>(&b).ok()) {
+        if crate::now_secs() < when + hours * 3600 {
+            return known;
+        }
+    }
+    let made = make();
+    if !empty(&made) {
+        let _ = std::fs::create_dir_all(config::dir().join("pages"));
+        if let Ok(json) = serde_json::to_vec(&(crate::now_secs(), &made)) {
+            let _ = std::fs::write(file, json);
+        }
+    }
+    made
+}
+
+/// What yt-dlp is told so it reads SoundCloud as the listener's own account, when
+/// its token is saved: private likes and playlists then show too. The token goes in a
+/// file of its own, named to yt-dlp, and never on a command line.
+fn sound_auth() -> Vec<String> {
+    let token = config::load().soundcloud_token.trim().to_owned();
+    if token.is_empty() {
+        return Vec::new();
+    }
+    let file = config::dir().join("soundcloud.netrc");
+    let wanted = format!("machine soundcloud login oauth password {token}\n");
+    if std::fs::read_to_string(&file).ok().as_deref() != Some(wanted.as_str()) && std::fs::write(&file, wanted).is_err() {
+        return Vec::new();
+    }
+    vec!["--netrc".into(), "--netrc-location".into(), file.display().to_string()]
+}
+
+/// The name of a SoundCloud profile as its links have it, from that name or a link.
+pub fn sound_profile(text: &str) -> Option<String> {
+    let text = text.trim().trim_start_matches('@');
+    let name = text.split("soundcloud.com/").last().unwrap_or(text).split(['/', '?', '#']).next().unwrap_or_default();
+    (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')).then(|| name.to_lowercase())
+}
+
+/// The saved SoundCloud profile as rows for the library: its likes, its own uploads
+/// and each of its playlists. Every row's id is the page it opens.
+pub fn sound_account() -> Vec<Card> {
+    let Some(name) = sound_profile(&config::load().soundcloud_user) else { return Vec::new() };
+    let page = format!("https://soundcloud.com/{name}");
+    let row = |id: String, title: &str, sub: &str| Card { id, name: title.to_owned(), sub: sub.to_owned(), ..Default::default() };
+    let mut cards = vec![row(format!("{page}/likes"), "SoundCloud likes", &format!("Liked by {name}"))];
+    let sets: Vec<(String, String)> = kept(&format!("sets {name}"), 3, Vec::is_empty, || {
+        let Ok(v) = dump(&[&format!("{page}/sets")]) else { return Vec::new() };
+        let named = |e: &Value| {
+            let url = e["url"].as_str()?.to_owned();
+            // A list of sets may come without their titles: the link's last part stands in.
+            let title = e["title"].as_str().map(str::to_owned).unwrap_or_else(|| url.trim_end_matches('/').rsplit('/').next().unwrap_or_default().replace('-', " "));
+            Some((url, title))
+        };
+        entries(&v).filter_map(named).collect()
+    });
+    cards.extend(sets.into_iter().map(|(url, title)| row(url, &title, "SoundCloud playlist")));
+    cards
+}
+
+/// SoundCloud's answers to a search, each with how often it was played. Songs that
+/// are for subscribers only are not among them.
+pub fn sound_search(query: &str, count: usize) -> Vec<(Track, u64)> {
+    kept(&format!("search {count} {query}"), 6, Vec::is_empty, || {
+        let Ok(v) = dump(&[&format!("scsearch{count}:{query}")]) else { return Vec::new() };
+        let found: Vec<(Track, u64)> = entries(&v).filter_map(|e| Some((sound(e)?, e["view_count"].as_u64().unwrap_or(0)))).collect();
+        save_sound_pages();
+        found
+    })
+}
+
+/// Full details of these SoundCloud pages, a few yt-dlp at a time (it takes about a
+/// second for each track). In the order given; those that cannot be played are left out.
+fn sound_details(pages: &[String]) -> Vec<Track> {
+    let share = pages.len().div_ceil(6).max(1);
+    let found: Vec<Track> = std::thread::scope(|s| {
+        let jobs: Vec<_> = pages
+            .chunks(share)
+            .map(|some| {
+                s.spawn(move || {
+                    let out = tool("yt-dlp").args(["--dump-json", "--ignore-errors", "--no-warnings", "--no-playlist"]).args(sound_auth()).args(some).stderr(Stdio::null()).output();
+                    let out = out.map(|o| o.stdout).unwrap_or_default();
+                    String::from_utf8_lossy(&out).lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter_map(|v| sound(&v)).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
+    });
+    save_sound_pages();
+    found
+}
+
+/// Which SoundCloud tracks can really be played, by id. A list does not say that a
+/// track is locked (label releases often are), so each one is asked about once, ever.
+static SOUND_OK: Mutex<Option<std::collections::HashMap<String, bool>>> = Mutex::new(None);
+
+fn sound_ok<R>(f: impl FnOnce(&mut std::collections::HashMap<String, bool>) -> R) -> R {
+    let mut known = SOUND_OK.lock().unwrap();
+    f(known.get_or_insert_with(|| std::fs::read(config::dir().join("soundcloud-ok.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()))
+}
+
+fn note_sound(answers: &[(String, bool)]) {
+    let json = sound_ok(|known| {
+        known.extend(answers.iter().cloned());
+        serde_json::to_vec(known)
+    });
+    if let Ok(json) = json {
+        let _ = std::fs::write(config::dir().join("soundcloud-ok.json"), json);
+    }
+}
+
+/// These SoundCloud tracks without the ones that are locked or only a preview. Tracks
+/// from anywhere else pass straight through.
+pub fn sound_playable(tracks: Vec<Track>) -> Vec<Track> {
+    let ask: Vec<String> = sound_ok(|known| tracks.iter().filter_map(|t| t.uri.strip_prefix("soundcloud:")).filter(|id| !known.contains_key(*id)).map(str::to_owned).collect());
+    if !ask.is_empty() {
+        let share = ask.len().div_ceil(6).max(1);
+        let fine: Vec<String> = std::thread::scope(|s| {
+            let jobs: Vec<_> = ask
+                .chunks(share)
+                .map(|some| {
+                    s.spawn(move || {
+                        let pages: Vec<String> = some.iter().map(|id| watch_url(&format!("soundcloud:{id}"))).collect();
+                        let out = tool("yt-dlp").args(["--simulate", "--print", "%(id)s", "-f", "bestaudio[format_id!*=preview]", "--ignore-errors", "--no-warnings", "--no-playlist"]).args(&pages).stderr(Stdio::null()).output();
+                        String::from_utf8_lossy(&out.map(|o| o.stdout).unwrap_or_default()).lines().map(|l| l.trim().to_owned()).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
+        });
+        // With no answer at all (no connection), nothing is known and nothing is thrown away.
+        if !fine.is_empty() {
+            note_sound(&ask.iter().map(|id| (id.clone(), fine.contains(id))).collect::<Vec<_>>());
+        }
+    }
+    sound_ok(|known| tracks.into_iter().filter(|t| t.uri.strip_prefix("soundcloud:").is_none_or(|id| known.get(id).copied().unwrap_or(true))).collect())
+}
+
+/// What SoundCloud plays after this track: its own "related tracks".
+pub fn sound_related(t: &Track) -> Vec<Track> {
+    kept(&format!("related {}", t.uri), 24, Vec::is_empty, || {
+        let page = sound_link(&t.uri).or_else(|| {
+            let v = dump(&[&watch_url(&t.uri)]).ok()?;
+            v["webpage_url"].as_str().map(str::to_owned)
+        });
+        let Some(page) = page else { return Vec::new() };
+        // The list names its tracks only; their details are looked up after.
+        let Ok(v) = dump(&["--playlist-end", "12", &format!("{}/recommended", page.trim_end_matches('/'))]) else { return Vec::new() };
+        let pages: Vec<String> = entries(&v).filter_map(|e| e["url"].as_str().map(str::to_owned)).collect();
+        sound_details(&pages)
+    })
+}
+
+/// Whether these are one song, as far as can be told: the same title by the same
+/// artist, of about the same length.
+pub fn same_song(a: &Track, b: &Track) -> bool {
+    let of = |t: &Track| {
+        let (artist, title, _) = crate::lyrics::wanted(t);
+        (crate::lyrics::norm(artist.split([',', '&']).next().unwrap_or_default()), crate::lyrics::norm(&title))
+    };
+    let ((by_a, name_a), (by_b, name_b)) = (of(a), of(b));
+    !name_a.is_empty() && name_a == name_b && by_a == by_b && (a.duration_ms == 0 || b.duration_ms == 0 || a.duration_ms.abs_diff(b.duration_ms) < 5_000)
+}
+
+/// `main` with one of `extra` after every two of its own: how SoundCloud's songs are
+/// mixed in with YouTube's. A song that is in both is shown once, from `main`.
+pub fn blend<T>(main: Vec<T>, extra: Vec<T>, same: impl Fn(&T, &T) -> bool) -> Vec<T> {
+    let mut extra: std::collections::VecDeque<T> = extra.into_iter().filter(|e| !main.iter().any(|m| same(m, e))).collect();
+    let mut out = Vec::with_capacity(main.len() + extra.len());
+    for (i, item) in main.into_iter().enumerate() {
+        out.push(item);
+        if i % 2 == 1 {
+            out.extend(extra.pop_front());
+        }
+    }
+    // (When there is little of the main kind, what is left still follows.)
+    out.extend(extra.into_iter().take(out.len().max(4) / 2));
+    out
+}
+
+fn track(v: &Value) -> Option<Track> {
+    if v["extractor_key"].as_str().or(v["ie_key"].as_str()).is_some_and(|k| k.starts_with("Soundcloud")) {
+        return sound(v);
+    }
+    let id = v["id"].as_str().filter(|id| id.len() == 11)?;
+    Some(Track {
+        uri: format!("youtube:{id}"),
+        name: text(&v["title"]),
+        artists: channel(v),
+        album: "YouTube".into(),
+        art: thumb(id),
+        art_big: thumb(id),
+        duration_ms: (v["duration"].as_f64().unwrap_or(0.0) * 1000.0) as u32,
+        ..Default::default()
+    })
+}
+
+/// Asks YouTube's own web service directly. Several times faster than starting
+/// yt-dlp for it (about half a second for a search instead of two); every caller
+/// falls back to yt-dlp when this comes back empty.
+fn direct(endpoint: &str, mut body: Value) -> Option<Value> {
+    body["context"] = serde_json::json!({ "client": { "clientName": "WEB", "clientVersion": "2.20250101.00.00", "hl": "en", "gl": "US" } });
+    let url = format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build().into();
+    agent.post(&url).send_json(&body).ok()?.body_mut().read_json().ok()
+}
+
+/// Every value stored under `key`, anywhere inside `v`.
+fn find<'a>(v: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
+    match v {
+        Value::Object(map) => {
+            for (k, inner) in map {
+                if k == key { out.push(inner) } else { find(inner, key, out) }
+            }
+        }
+        Value::Array(list) => list.iter().for_each(|inner| find(inner, key, out)),
+        _ => {}
+    }
+}
+
+/// "4:13" or "1:02:03" in milliseconds.
+fn clock_ms(v: &Value) -> u32 {
+    v["simpleText"].as_str().map_or(0, |s| s.split(':').fold(0u32, |total, part| total * 60 + part.trim().parse::<u32>().unwrap_or(0)) * 1000)
+}
+
+/// One video from YouTube's own listings (`title` is its heading, `by` the uploader).
+fn listed(v: &Value, by: &str) -> Option<Track> {
+    let id = v["videoId"].as_str().filter(|id| id.len() == 11)?;
+    let name = v["title"]["simpleText"].as_str().or_else(|| v["title"]["runs"][0]["text"].as_str())?;
+    Some(Track {
+        uri: format!("youtube:{id}"),
+        name: name.to_owned(),
+        artists: v[by]["runs"][0]["text"].as_str().unwrap_or_default().trim_end_matches(" - Topic").to_owned(),
+        album: "YouTube".into(),
+        art: thumb(id),
+        art_big: thumb(id),
+        duration_ms: clock_ms(&v["lengthText"]),
+        ..Default::default()
+    })
+}
+
+/// Videos matching `query`, straight from YouTube. Live streams (no length) are left out.
+fn direct_search(query: &str) -> Vec<Track> {
+    // `EgIQAQ==` is YouTube's "videos only" filter.
+    let Some(v) = direct("search", serde_json::json!({ "query": query, "params": "EgIQAQ%3D%3D" })) else { return Vec::new() };
+    let mut found = Vec::new();
+    find(&v, "videoRenderer", &mut found);
+    found.into_iter().filter_map(|v| listed(v, "ownerText")).filter(|t| t.duration_ms > 0).collect()
+}
+
+fn entries(v: &Value) -> impl Iterator<Item = &Value> {
+    v["entries"].as_array().into_iter().flatten()
+}
+
+/// What a pasted link turned out to be.
+pub struct Lookup {
+    pub title: String,
+    pub sub: String,
+    pub art: Option<String>,
+    pub tracks: Vec<Track>,
+    /// A single video, as opposed to a playlist.
+    pub single: bool,
+}
+
+pub fn open(url: &str) -> Result<Lookup, String> {
+    let v = dump(&[url])?;
+    if v["_type"].as_str() == Some("playlist") {
+        let tracks: Vec<Track> = if url.contains("soundcloud.com/") {
+            // A set or a profile lists its tracks by page only: up to 60 are looked up.
+            let pages: Vec<String> = entries(&v).filter(|e| e["ie_key"].as_str() == Some("Soundcloud")).filter_map(|e| e["url"].as_str().map(str::to_owned)).take(60).collect();
+            let free = sound_details(&pages);
+            if free.is_empty() {
+                return Err("Nothing here is free to play: these are for SoundCloud's subscribers".into());
+            }
+            free
+        } else {
+            entries(&v).filter_map(track).collect()
+        };
+        let art = tracks.first().and_then(|t| t.art.clone());
+        return Ok(Lookup { title: text(&v["title"]), sub: channel(&v), art, tracks, single: false });
+    }
+    let t = track(&v).ok_or(if url.contains("soundcloud.com/") { "That SoundCloud track is not there, or only a preview of it is free to play" } else { "That link is not a YouTube video or playlist" })?;
+    Ok(Lookup { title: t.name.clone(), sub: t.artists.clone(), art: t.art.clone(), tracks: vec![t], single: true })
+}
+
+/// The uploader's chapter markers for a video, as (start in ms, title). Long mixes
+/// usually mark each song this way. Remembered on disk, since they never change.
+pub fn chapters(id: &str) -> Vec<(u32, String)> {
+    if id.starts_with("soundcloud:") {
+        return Vec::new();
+    }
+    let id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
+    let file = bank().join(format!("{id}.chapters"));
+    if let Some(known) = std::fs::read_to_string(&file).ok().and_then(|s| serde_json::from_str(&s).ok()) {
+        return known;
+    }
+    let Ok(v) = dump(&[&watch_url(&id)]) else { return Vec::new() };
+    let list: Vec<(u32, String)> = v["chapters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| Some(((c["start_time"].as_f64()? * 1000.0) as u32, text(&c["title"]))))
+        .collect();
+    // A single chapter is just the whole video.
+    let list = if list.len() < 2 { Vec::new() } else { list };
+    let _ = std::fs::create_dir_all(bank());
+    let _ = std::fs::write(file, serde_json::to_string(&list).unwrap_or_default());
+    list
+}
+
+/// Videos matching a search, best first.
+pub fn search(query: &str) -> Vec<Track> {
+    let mut quick = direct_search(query);
+    if !quick.is_empty() {
+        quick.truncate(12);
+        return quick;
+    }
+    let found: Vec<Track> = dump(&[&format!("ytsearch12:{query}")]).map(|v| entries(&v).filter_map(track).filter(|t| t.duration_ms > 0).collect()).unwrap_or_default();
+    if !found.is_empty() {
+        return found;
+    }
+    // YouTube puts some phrases behind a "confirm your age" wall for anyone not signed
+    // in and lists nothing. Its music search has no such wall and finds the same
+    // videos, but leaves out their lengths, which are then looked up.
+    let url = format!("https://music.youtube.com/search?q={}", encode(query));
+    let mut found: Vec<Track> = dump(&["--playlist-end", "12", &url]).map(|v| entries(&v).filter_map(track).filter(|t| !t.name.is_empty()).collect()).unwrap_or_default();
+    fill_lengths(&mut found);
+    found.retain(|t| t.duration_ms > 0);
+    found
+}
+
+/// Looks up the length of every track that has none, a few videos at a time.
+fn fill_lengths(tracks: &mut [Track]) {
+    let ids: Vec<String> = tracks.iter().filter(|t| t.duration_ms == 0).filter_map(|t| t.uri.strip_prefix("youtube:").map(str::to_owned)).collect();
+    let jobs: Vec<_> = ids
+        .chunks(2)
+        .map(|chunk| {
+            let urls: Vec<String> = chunk.iter().map(|id| watch_url(id)).collect();
+            std::thread::spawn(move || {
+                let out = tool("yt-dlp").args(["--no-warnings", "--ignore-errors", "--skip-download", "--print", "%(id)s %(duration)s"]).args(urls).stderr(Stdio::null()).output();
+                String::from_utf8_lossy(&out.map(|o| o.stdout).unwrap_or_default()).into_owned()
+            })
+        })
+        .collect();
+    for job in jobs {
+        for line in job.join().unwrap_or_default().lines() {
+            let Some((id, secs)) = line.split_once(' ') else { continue };
+            if let (Some(t), Ok(secs)) = (tracks.iter_mut().find(|t| t.uri.strip_prefix("youtube:") == Some(id)), secs.parse::<f64>()) {
+                t.duration_ms = (secs * 1000.0) as u32;
+            }
+        }
+    }
+}
+
+/// YouTube's own endless "mix" for a video: similar songs.
+pub fn mix(id: &str) -> Vec<Track> {
+    if id.starts_with("soundcloud:") {
+        return Vec::new(); // YouTube has no mix for a SoundCloud track
+    }
+    if let Some(v) = direct("next", serde_json::json!({ "videoId": id, "playlistId": format!("RD{id}") })) {
+        let mut found = Vec::new();
+        find(&v, "playlistPanelVideoRenderer", &mut found);
+        let tracks: Vec<Track> = found.into_iter().filter_map(|v| listed(v, "longBylineText")).collect();
+        if tracks.len() >= 5 {
+            return tracks;
+        }
+    }
+    let url = format!("{}&list=RD{id}", watch_url(id));
+    dump(&["--playlist-end", "50", &url]).map(|v| entries(&v).filter_map(track).collect()).unwrap_or_default()
+}
+
+/// The part of a video title worth searching for: no "(Official Video)" and the like.
+// ---- Music only: nothing that is not music is ever suggested.
+
+/// What YouTube files each video under, as far as it has been asked: music or not.
+static MUSIC: Mutex<Option<std::collections::HashMap<String, bool>>> = Mutex::new(None);
+
+fn music_file() -> std::path::PathBuf {
+    config::dir().join("music.json")
+}
+
+/// Whether YouTube itself files this video under Music (lectures, gameplay, vlogs and
+/// the like are filed elsewhere).
+fn filed_as_music(id: &str) -> Option<bool> {
+    let body = serde_json::json!({ "videoId": id, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en" } } });
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build().into();
+    let v: Value = agent.post("https://music.youtube.com/youtubei/v1/player?prettyPrint=false").send_json(&body).ok()?.body_mut().read_json().ok()?;
+    if v["videoDetails"]["musicVideoType"].is_string() {
+        return Some(true);
+    }
+    Some(v["microformat"]["microformatDataRenderer"]["category"].as_str()? == "Music")
+}
+
+/// Which of these videos are music. Each video is asked about once, ever.
+fn music_among(ids: &[String]) -> std::collections::HashSet<String> {
+    let (mut yes, mut ask) = (std::collections::HashSet::new(), Vec::new());
+    {
+        let mut all = MUSIC.lock().unwrap();
+        let all = all.get_or_insert_with(|| std::fs::read(music_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
+        for id in ids {
+            // (Everything on SoundCloud is sound; there is nothing to ask.)
+            if id.starts_with("soundcloud:") {
+                yes.insert(id.clone());
+                continue;
+            }
+            match all.get(id) {
+                Some(true) => drop(yes.insert(id.clone())),
+                Some(false) => {}
+                None if !ask.contains(id) => ask.push(id.clone()),
+                None => {}
+            }
+        }
+    }
+    if ask.is_empty() {
+        return yes;
+    }
+    // These checks go to YouTube one video each, so they are kept few: four at a time,
+    // a couple of hundred an hour, and none while YouTube is refusing this computer.
+    static SPENT: Mutex<(u64, usize)> = Mutex::new((0, 0));
+    let allowed = {
+        let mut spent = SPENT.lock().unwrap();
+        let hour = crate::now_secs() / 3600;
+        if spent.0 != hour {
+            *spent = (hour, 0);
+        }
+        let allowed = if refused() { 0 } else { ask.len().min(200usize.saturating_sub(spent.1)) };
+        spent.1 += allowed;
+        allowed
+    };
+    let mut answers: Vec<(String, Option<bool>)> = ask[allowed..].iter().map(|id| (id.clone(), None)).collect();
+    for some in ask[..allowed].chunks(4) {
+        answers.extend(std::thread::scope(|s| {
+            let jobs: Vec<_> = some.iter().map(|id| s.spawn(move || (id.clone(), filed_as_music(id)))).collect();
+            jobs.into_iter().filter_map(|j| j.join().ok()).collect::<Vec<_>>()
+        }));
+    }
+    // A video that cannot be checked is left out, unless none of them could be (no
+    // connection to the service that says): then nothing is thrown away.
+    let down = answers.iter().all(|(_, a)| a.is_none());
+    let mut all = MUSIC.lock().unwrap();
+    let all = all.get_or_insert_with(Default::default);
+    for (id, answer) in answers {
+        if let Some(is) = answer {
+            all.insert(id.clone(), is);
+        }
+        if answer.unwrap_or(down) {
+            yes.insert(id);
+        }
+    }
+    if let Ok(json) = serde_json::to_vec(&*all) {
+        let _ = std::fs::write(music_file(), json);
+    }
+    yes
+}
+
+fn video_id(t: &Track) -> String {
+    t.uri.trim_start_matches("youtube:").to_owned()
+}
+
+/// These videos without the ones that are not music.
+pub fn music_only(tracks: Vec<Track>) -> Vec<Track> {
+    let music = music_among(&tracks.iter().map(video_id).collect::<Vec<_>>());
+    tracks.into_iter().filter(|t| music.contains(&video_id(t))).collect()
+}
+
+/// These playlists without the ones that are not music. A playlist is judged by the
+/// video on its cover; one with a cover of its own, by its first video.
+fn music_lists(lists: Vec<Card>) -> Vec<Card> {
+    let firsts: Vec<Option<String>> = std::thread::scope(|s| {
+        let jobs: Vec<_> = lists
+            .iter()
+            .map(|l| {
+                s.spawn(move || {
+                    let cover = l.art.as_deref().and_then(|a| a.split("/vi/").nth(1)).and_then(|a| a.split('/').next()).filter(|id| id.len() == 11).map(str::to_owned);
+                    cover.or_else(|| playlist_counted(&l.id).first().map(|(t, _)| video_id(t)))
+                })
+            })
+            .collect();
+        jobs.into_iter().map(|j| j.join().ok().flatten()).collect()
+    });
+    let music = music_among(&firsts.iter().flatten().cloned().collect::<Vec<_>>());
+    lists.into_iter().zip(firsts).filter(|(_, first)| first.as_ref().is_some_and(|f| music.contains(f))).map(|(l, _)| l).collect()
+}
+
+fn long_card(t: &Track) -> Card {
+    let (id, secs) = (video_id(t), t.duration_ms / 1000);
+    let length = if secs >= 3600 { format!("{} h {} min", secs / 3600, secs % 3600 / 60) } else { format!("{} min", secs / 60) };
+    Card { id: watch_url(&id), name: t.name.clone(), sub: format!("{length} · {}", t.artists), art: thumb(&id), date: String::new() }
+}
+
+/// What is being played a lot right now, around what the listener plays.
+#[derive(Default)]
+pub struct Trending {
+    /// Songs put up this month that are getting the most plays.
+    pub songs: Vec<Card>,
+    /// Mashups, edits, remixes and flips.
+    pub flips: Vec<Card>,
+    /// Long mixes and sets put up lately.
+    pub mixes: Vec<Card>,
+}
+
+/// `subjects` are the artists (or kinds of music) played lately, `terms` the kinds of
+/// music the listener leans to; `heard` is left out of the answer.
+pub fn trending(subjects: &[String], terms: &[&str], heard: &[Track]) -> Trending {
+    // YouTube's search filters: put up this month or this year, videos only; `PLAYS`
+    // in the name means most played first, `LONG` over 20 minutes.
+    const MONTH_PLAYS: &str = "CAMSBAgEEAE%3D";
+    const YEAR_PLAYS: &str = "CAMSBAgFEAE%3D";
+    const MONTH: &str = "EgQIBBAB";
+    const LONG_MONTH: &str = "EgYIBBABGAI%3D";
+    const LONG_YEAR_PLAYS: &str = "CAMSBggFEAEYAg%3D%3D";
+    const ELSEWHERE: [&str; 22] = ["punjabi", "hindi", "bollywood", "bhojpuri", "haryanvi", "tamil", "telugu", "desi", "marathi", "bengali", "gujarati", "kannada", "malayalam", "urdu", "nepali", "lyrical", "t-series", "zee music", "speed records", "saregama", "tiktok mashup", "nonstop"];
+    const FLIP: [&str; 7] = ["mashup", "remix", "edit", "flip", "bootleg", "blend", " x "];
+    // Each question: which shelf it is for, what to ask, with which filter, and, when it
+    // is about an artist, their name: the answers have to be about them.
+    let mut asks: Vec<(usize, String, &str, Option<String>)> = Vec::new();
+    for s in subjects.iter().take(5) {
+        asks.push((0, s.clone(), MONTH_PLAYS, Some(s.to_lowercase())));
+    }
+    for t in terms.iter().take(3) {
+        asks.push((0, (*t).to_owned(), MONTH, None));
+    }
+    for s in subjects.iter().take(3) {
+        asks.push((1, format!("{s} mashup"), YEAR_PLAYS, Some(s.to_lowercase())));
+        asks.push((1, format!("{s} remix"), YEAR_PLAYS, Some(s.to_lowercase())));
+    }
+    for t in terms.iter().take(3) {
+        asks.push((1, format!("{t} mashup"), MONTH, None));
+        asks.push((1, format!("{t} edit"), MONTH, None));
+    }
+    for t in terms.iter().take(4) {
+        asks.push((2, format!("{t} mix"), LONG_MONTH, None));
+    }
+    for s in subjects.iter().take(2) {
+        asks.push((2, format!("{s} mix"), LONG_YEAR_PLAYS, Some(s.to_lowercase())));
+    }
+    let answers: Vec<Vec<Track>> = std::thread::scope(|s| {
+        let jobs: Vec<_> = asks
+            .iter()
+            .map(|(shelf, query, filter, about)| {
+                s.spawn(move || {
+                    let mut found: Vec<(Track, u64)> = search_with(&if about.is_none() && *shelf == 0 { format!("new {query} songs") } else { query.clone() }, filter)
+                        .into_iter()
+                        .filter(|(t, _)| {
+                            let (title, by) = (t.name.to_lowercase(), t.artists.to_lowercase());
+                            let fits = match shelf {
+                                0 => (60_000..=600_000).contains(&t.duration_ms),
+                                1 => (60_000..=600_000).contains(&t.duration_ms) && FLIP.iter().any(|w| title.contains(w)),
+                                _ => t.duration_ms >= 1_200_000,
+                            };
+                            // Asked for by kind of music, the most played uploads anywhere are
+                            // mostly from India's far larger audience. What is trending is kept
+                            // to the English-speaking world: Latin script, none of the usual
+                            // signs of that scene, and enough plays to count as popular. (An
+                            // artist the listener plays is never held to this.)
+                            let local = || !(title.clone() + &by).chars().any(|c| c.is_alphabetic() && c as u32 > 0x24F) && !ELSEWHERE.iter().any(|w| title.contains(w) || by.contains(w));
+                            fits && match about {
+                                Some(a) => title.contains(a.as_str()) || by.contains(a.as_str()),
+                                None => local(),
+                            }
+                        })
+                        .collect();
+                    if about.is_none() {
+                        // YouTube's own order (asked as a viewer in the USA) is kept; sorting
+                        // by plays was tried and puts the biggest audience first again.
+                        found.retain(|(_, plays)| *plays >= 20_000);
+                    }
+                    found.into_iter().take(6).map(|(t, _)| t).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
+    });
+    // The answers take turns, so no one artist or kind of music fills a shelf.
+    let shelf = |which: usize| -> Vec<Track> {
+        let mine: Vec<&Vec<Track>> = asks.iter().zip(&answers).filter(|(a, _)| a.0 == which).map(|(_, found)| found).collect();
+        let mut out: Vec<Track> = Vec::new();
+        for i in 0..6 {
+            for t in mine.iter().filter_map(|found| found.get(i)) {
+                if !heard.iter().chain(&out).any(|k| k.uri == t.uri) && out.iter().filter(|k| k.artists == t.artists).count() < 2 {
+                    out.push(t.clone());
+                }
+            }
+        }
+        music_only(out).into_iter().take(24).collect()
+    };
+    std::thread::scope(|s| {
+        let (songs, flips, mixes) = (s.spawn(|| shelf(0)), s.spawn(|| shelf(1)), s.spawn(|| shelf(2)));
+        let songs = songs.join().unwrap_or_default();
+        let flips: Vec<Track> = flips.join().unwrap_or_default().into_iter().filter(|t| !songs.iter().any(|k| k.uri == t.uri)).collect();
+        Trending { songs: songs.iter().map(video_card).collect(), flips: flips.iter().map(video_card).collect(), mixes: mixes.join().unwrap_or_default().iter().map(long_card).collect() }
+    })
+}
+
+pub fn topic(title: &str) -> String {
+    title.split(['(', '[', '|']).next().unwrap_or(title).trim().to_owned()
+}
+
+fn encode(q: &str) -> String {
+    q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// Long uploads (20 minutes or more) about `topic`: DJ sets and compilation mixes.
+pub fn long_mixes(topic: &str) -> Vec<Card> {
+    let quick: Vec<Card> = music_only(direct_search(&format!("{topic} mix")).into_iter().filter(|t| t.duration_ms >= 1_200_000).collect()).iter().map(long_card).collect();
+    if !quick.is_empty() {
+        return quick;
+    }
+    let Ok(v) = dump(&[&format!("ytsearch25:{topic} mix")]) else { return Vec::new() };
+    entries(&v)
+        .filter_map(|e| {
+            let (id, secs) = (e["id"].as_str()?, e["duration"].as_f64()? as u32);
+            let length = if secs >= 3600 { format!("{} h {} min", secs / 3600, secs % 3600 / 60) } else { format!("{} min", secs / 60) };
+            (secs >= 1200).then(|| Card { id: watch_url(id), name: text(&e["title"]), sub: format!("{length} · {}", channel(e)), art: thumb(id), date: String::new() })
+        })
+        .collect()
+}
+
+pub fn video_card(t: &Track) -> Card {
+    if crate::catalog::is_found(&t.uri) {
+        return crate::catalog::song_card(t);
+    }
+    let id = t.uri.trim_start_matches("youtube:");
+    if is_sound(&t.uri) {
+        // Marked, so it is plain where a cover leads.
+        return Card { id: watch_url(id), name: t.name.clone(), sub: format!("SoundCloud · {}", t.artists), art: t.art_big.clone().or(t.art.clone()), date: String::new() };
+    }
+    Card { id: watch_url(id), name: t.name.clone(), sub: t.artists.clone(), art: thumb(id), date: String::new() }
+}
+
+/// What YouTube adds to Home.
+#[derive(Default)]
+pub struct HomeShelves {
+    /// Songs around what was played lately, by artists the listener was not just playing.
+    pub finds: Vec<Card>,
+    /// DJ sets and long mixes around the artist played last.
+    pub long: Vec<Card>,
+    pub playlists: Vec<Card>,
+    /// More like the video saved last: its title, and the songs.
+    pub saved: Option<(String, Vec<Card>)>,
+}
+
+/// Builds Home's YouTube shelves from the songs played lately (`seeds`, newest first,
+/// from either service) and the videos saved here. Everything is asked for at once.
+pub fn home_shelves(seeds: &[Track]) -> HomeShelves {
+    let saved = saved();
+    let lead = |t: &Track| t.artists.split([',', '&']).next().unwrap_or_default().trim().to_lowercase();
+    let heard: std::collections::HashSet<String> = seeds.iter().chain(&saved).map(lead).collect();
+    let is_saved = |t: &Track| saved.iter().any(|s| s.uri == t.uri);
+    // Uploads of the very songs just played (often on someone else's channel, with the
+    // artist only in the title) are not finds either.
+    let titles: Vec<String> = seeds.iter().map(|t| t.name.to_lowercase()).collect();
+    let known = |t: &Track| {
+        let title = t.name.to_lowercase();
+        heard.contains(&lead(t)) || titles.iter().any(|n| title.contains(n.as_str())) || heard.iter().any(|a| a.len() > 2 && title.contains(a.as_str()))
+    };
+    // A recently played song as a YouTube video to start a mix from.
+    let video_of = |t: &Track| -> Option<String> {
+        if is_video(&t.uri) {
+            return Some(t.uri.trim_start_matches("youtube:").to_owned());
+        }
+        Some(direct_search(&format!("{} {}", t.artists, t.name)).first()?.uri.trim_start_matches("youtube:").to_owned())
+    };
+    // For a video the uploader is often not the artist; the title says who is.
+    // (A mix channel's name is no subject at all; `subject` says what such a video is.)
+    // The shelves are about everything played lately, not the last song alone: the
+    // artists (or kinds of music) of the last dozen take turns.
+    let mut subjects: Vec<String> = Vec::new();
+    for s in seeds.iter().filter_map(crate::dig::subject) {
+        if subjects.len() < 6 && !subjects.iter().any(|k| k.eq_ignore_ascii_case(&s)) {
+            subjects.push(s);
+        }
+    }
+    // A few from each subject in turn, without the same cover twice (the same album
+    // is often put up as several playlists).
+    let in_turn = |found: Vec<Vec<Card>>, each: usize| -> Vec<Card> {
+        let mut out: Vec<Card> = Vec::new();
+        for i in 0..each {
+            for c in found.iter().filter_map(|f| f.get(i)) {
+                if !out.iter().any(|k| k.id == c.id || (c.art.is_some() && k.art == c.art) || k.name.eq_ignore_ascii_case(&c.name)) {
+                    out.push(c.clone());
+                }
+            }
+        }
+        out
+    };
+    std::thread::scope(|s| {
+        let mixes: Vec<_> = seeds.iter().take(5).map(|seed| s.spawn(|| music_only(video_of(seed).map(|id| mix(&id)).unwrap_or_default()))).collect();
+        let long: Vec<_> = subjects.iter().take(5).map(|about| s.spawn(move || long_mixes(about))).collect();
+        let lists: Vec<_> = subjects.iter().map(|about| s.spawn(move || playlists(about))).collect();
+        let more = s.spawn(|| saved.last().map(|last| (last.name.clone(), music_only(mix(last.uri.trim_start_matches("youtube:"))))));
+        let mixes: Vec<Vec<Track>> = mixes.into_iter().map(|j| j.join().unwrap_or_default()).collect();
+        // The mixes take turns; one song per artist, and none by artists just played.
+        let mut artists = std::collections::HashSet::new();
+        let mut finds = Vec::new();
+        for i in 0..mixes.iter().map(Vec::len).max().unwrap_or(0) {
+            for t in mixes.iter().filter_map(|m| m.get(i)) {
+                if !is_saved(t) && !known(t) && artists.insert(lead(t)) && finds.len() < 24 {
+                    finds.push(video_card(t));
+                }
+            }
+        }
+        let saved_shelf = more.join().ok().flatten().map(|(name, songs)| {
+            let cards: Vec<Card> = songs.iter().filter(|t| !is_saved(t) && !finds.iter().any(|f| f.id == video_card(t).id)).take(20).map(video_card).collect();
+            (topic_of(&name), cards)
+        });
+        let long = in_turn(long.into_iter().map(|j| j.join().unwrap_or_default()).collect(), 4);
+        let playlists = in_turn(lists.into_iter().map(|j| j.join().unwrap_or_default()).collect(), 4);
+        HomeShelves { finds, long, playlists, saved: saved_shelf.filter(|(_, c)| !c.is_empty()) }
+    })
+}
+
+/// Videos matching `query` with how many times each has been played, in YouTube's order.
+pub fn search_counted(query: &str) -> Vec<(Track, u64)> {
+    search_with(query, "EgIQAQ%3D%3D")
+}
+
+/// The same, put up within the last year.
+pub fn search_recent(query: &str) -> Vec<(Track, u64)> {
+    search_with(query, "EgQIBRAB")
+}
+
+/// A search through one of YouTube's filters (`params`, as its own pages send them).
+fn search_with(query: &str, params: &str) -> Vec<(Track, u64)> {
+    let Some(v) = direct("search", serde_json::json!({ "query": query, "params": params })) else { return Vec::new() };
+    let mut found = Vec::new();
+    find(&v, "videoRenderer", &mut found);
+    found
+        .into_iter()
+        .filter_map(|v| {
+            let views: String = v["viewCountText"]["simpleText"].as_str()?.chars().filter(char::is_ascii_digit).collect();
+            Some((listed(v, "ownerText")?, views.parse().ok()?))
+        })
+        .collect()
+}
+
+fn topic_of(title: &str) -> String {
+    topic(title)
+}
+
+/// "304K views" as a number.
+fn count(text: &str) -> Option<u64> {
+    let figure = text.split_whitespace().next()?.replace(',', "");
+    let (digits, times) = match figure.chars().last()? {
+        'K' => (&figure[..figure.len() - 1], 1e3),
+        'M' => (&figure[..figure.len() - 1], 1e6),
+        'B' => (&figure[..figure.len() - 1], 1e9),
+        _ => (figure.as_str(), 1.0),
+    };
+    Some((digits.parse::<f64>().ok()? * times) as u64)
+}
+
+/// The words of row `row`, part `part`, under one of YouTube's newer list entries.
+fn lockup_text(v: &Value, row: usize, part: usize) -> &str {
+    v["metadata"]["lockupMetadataViewModel"]["metadata"]["contentMetadataViewModel"]["metadataRows"][row]["metadataParts"][part]["text"]["content"].as_str().unwrap_or_default()
+}
+
+/// Playlists matching `topic`, straight from YouTube.
+fn direct_playlists(topic: &str) -> Vec<Card> {
+    // `EgIQAw==` is YouTube's "playlists only" filter.
+    let Some(v) = direct("search", serde_json::json!({ "query": topic, "params": "EgIQAw%3D%3D" })) else { return Vec::new() };
+    let mut found = Vec::new();
+    find(&v, "lockupViewModel", &mut found);
+    found
+        .into_iter()
+        .filter_map(|l| {
+            let id = l["contentId"].as_str().filter(|id| id.starts_with("PL"))?;
+            let name = l["metadata"]["lockupMetadataViewModel"]["title"]["content"].as_str()?;
+            let art = l["contentImage"]["collectionThumbnailViewModel"]["primaryThumbnail"]["thumbnailViewModel"]["image"]["sources"][0]["url"].as_str().map(str::to_owned);
+            let by = lockup_text(l, 0, 0);
+            Some(Card { id: format!("https://www.youtube.com/playlist?list={id}"), name: name.to_owned(), sub: if by.is_empty() { "Playlist".into() } else { by.to_owned() }, art, date: String::new() })
+        })
+        .take(14)
+        .collect()
+}
+
+/// The songs in a playlist (the first hundred) with how many times each has been played.
+pub fn playlist_counted(url: &str) -> Vec<(Track, u64)> {
+    let Some(id) = url.split("list=").nth(1) else { return Vec::new() };
+    let Some(v) = direct("browse", serde_json::json!({ "browseId": format!("VL{id}") })) else { return Vec::new() };
+    let mut found = Vec::new();
+    find(&v, "lockupViewModel", &mut found);
+    found
+        .into_iter()
+        .filter_map(|l| {
+            let id = l["contentId"].as_str().filter(|id| id.len() == 11)?;
+            let mut badges = Vec::new();
+            find(l, "thumbnailBadgeViewModel", &mut badges);
+            let length = badges.iter().filter_map(|b| b["text"].as_str()).find(|t| t.contains(':'))?;
+            let track = Track {
+                uri: format!("youtube:{id}"),
+                name: l["metadata"]["lockupMetadataViewModel"]["title"]["content"].as_str()?.to_owned(),
+                artists: lockup_text(l, 0, 0).trim_end_matches(" - Topic").to_owned(),
+                album: "YouTube".into(),
+                art: thumb(id),
+                art_big: thumb(id),
+                duration_ms: length.split(':').fold(0u32, |total, part| total * 60 + part.trim().parse::<u32>().unwrap_or(0)) * 1000,
+                ..Default::default()
+            };
+            Some((track, count(lockup_text(l, 1, 0))?))
+        })
+        .collect()
+}
+
+/// Playlists matching `topic`.
+pub fn playlists(topic: &str) -> Vec<Card> {
+    let found = direct_playlists(topic);
+    if !found.is_empty() {
+        return music_lists(found);
+    }
+    // `sp=EgIQAw==` is YouTube's "playlists only" search filter.
+    let url = format!("https://www.youtube.com/results?search_query={}&sp=EgIQAw%253D%253D", encode(topic));
+    let Ok(v) = dump(&["--playlist-end", "12", &url]) else { return Vec::new() };
+    entries(&v)
+        .filter_map(|e| {
+            let url = e["url"].as_str().filter(|u| u.contains("list="))?;
+            let art = e["thumbnails"].as_array().and_then(|t| t.last()).and_then(|t| t["url"].as_str()).map(str::to_owned);
+            let by = channel(e);
+            Some(Card { id: url.to_owned(), name: text(&e["title"]), sub: if by.is_empty() { "Playlist".into() } else { by }, art, date: String::new() })
+        })
+        .collect()
+}
+
+// ---- Saved videos: kept next to the rest of Noobify's settings.
+
+fn store() -> std::path::PathBuf {
+    config::dir().join("youtube.json")
+}
+
+pub fn saved() -> Vec<Track> {
+    std::fs::read_to_string(store()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+pub fn set_saved(tracks: &[Track]) {
+    let _ = std::fs::create_dir_all(config::dir());
+    if let Ok(s) = serde_json::to_string(tracks) {
+        let _ = std::fs::write(store(), s);
+    }
+}
+
+// ---- YouTube songs in playlists. Spotify's playlists can only hold Spotify songs, so
+// the YouTube songs added to one are kept here, by playlist, and shown with it.
+
+fn extras_store() -> std::path::PathBuf {
+    config::dir().join("playlist-extras.json")
+}
+
+fn all_extras() -> std::collections::HashMap<String, Vec<Track>> {
+    std::fs::read_to_string(extras_store()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// The YouTube songs added to the playlist `id`, oldest first.
+pub fn extras(id: &str) -> Vec<Track> {
+    all_extras().remove(id).unwrap_or_default()
+}
+
+/// Changes one playlist's YouTube songs and saves the result.
+pub fn edit_extras(id: &str, change: impl FnOnce(&mut Vec<Track>)) {
+    let mut all = all_extras();
+    let list = all.entry(id.to_owned()).or_default();
+    change(list);
+    if list.is_empty() {
+        all.remove(id);
+    }
+    let _ = std::fs::create_dir_all(config::dir());
+    if let Ok(s) = serde_json::to_string(&all) {
+        let _ = std::fs::write(extras_store(), s);
+    }
+}
+
+// ---- Playback: yt-dlp finds the audio stream, ffmpeg decodes it, and the samples
+// go to the same kind of audio output Spotify playback uses.
+
+pub enum Event {
+    Playing(u32),
+    Paused(u32),
+    Ended,
+    Failed(String),
+}
+
+#[derive(Default)]
+struct Ctl {
+    stop: AtomicBool,
+    paused: AtomicBool,
+    seek: Mutex<Option<u32>>,
+    /// The running decoder, so a seek or stop can interrupt it at once.
+    decoder: Mutex<Option<Child>>,
+}
+
+impl Ctl {
+    fn interrupt(&self) {
+        if let Some(child) = self.decoder.lock().unwrap().as_mut() {
+            let _ = child.kill();
+        }
+    }
+}
+
+/// One playing video. Dropping it stops the sound.
+pub struct Playback(Arc<Ctl>);
+
+impl Playback {
+    pub fn pause(&self, paused: bool) {
+        self.0.paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn seek(&self, ms: u32) {
+        *self.0.seek.lock().unwrap() = Some(ms);
+        self.0.interrupt();
+    }
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) {
+        self.0.stop.store(true, Ordering::Relaxed);
+        self.0.interrupt();
+    }
+}
+
+/// What to play: a known video, or the best match for a song from elsewhere.
+pub enum Source {
+    Video(String),
+    /// Search words ("artist - title"), the song's length in seconds (0 if unknown),
+    /// and a name to file the audio under.
+    Match(String, u32, String),
+}
+
+fn debug_output() -> Stdio {
+    if std::env::var_os("NOOBIFY_DEBUG").is_some() { Stdio::inherit() } else { Stdio::null() }
+}
+
+/// Runs yt-dlp (it knows how to talk to YouTube) and returns its audio output.
+fn download(source: &Source, strict: bool, quick: bool) -> Result<Child, String> {
+    let base = bank().join(key_of(source));
+    let chosen = std::fs::read_to_string(base.with_extension("pick")).ok().and_then(|s| s.lines().last().map(|l| l.trim().to_owned())).filter(|id| !id.is_empty());
+    // Note which video an automatic match settled on, so "try another" can skip it.
+    let note = |mut args: Vec<String>| {
+        args.extend(["--no-simulate".into(), "--print-to-file".into(), "%(id)s".into(), base.with_extension("id").to_string_lossy().into_owned()]);
+        args
+    };
+    let what: Vec<String> = match source {
+        Source::Video(id) => vec![watch_url(id)],
+        Source::Match(..) if chosen.is_some() => vec![watch_url(&chosen.unwrap_or_default())],
+        // The video that fits the song best; if that one would not download, the
+        // second time round takes the next best.
+        Source::Match(query, secs, _) => match ranked(query, *secs).into_iter().nth(if strict { 0 } else { 1 }) {
+            Some(id) => {
+                let _ = std::fs::write(base.with_extension("id"), &id);
+                vec![watch_url(&id)]
+            }
+            None => note(vec![format!("ytsearch1:{query}")]),
+        },
+    };
+    let mut cmd = tool("yt-dlp");
+    if quick {
+        // Without its JavaScript step yt-dlp gets the same best audio for nearly every
+        // video in about 2.5 s instead of 8.5 s. `fill` falls back to the full way.
+        cmd.arg("--no-js-runtimes");
+    }
+    // Never a preview: a SoundCloud song whose full length is for subscribers is not played.
+    cmd.args(["-f", "bestaudio[format_id!*=preview]/best[format_id!*=preview]", "-o", "-", "--no-playlist", "--no-warnings", "--quiet"])
+        .args(&what)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| MISSING.to_owned())
+}
+
+/// One song's audio in the song bank: a file on disk that is complete, or still
+/// arriving. Once a song is in the bank it starts at once and seeks instantly.
+pub struct Cache {
+    path: std::path::PathBuf,
+    bytes: std::sync::atomic::AtomicU64,
+    done: AtomicBool,
+    /// What yt-dlp said when nothing arrived.
+    why: Mutex<String>,
+}
+
+/// Until when (in seconds since 1970) YouTube is taken to be refusing this computer:
+/// it now and then answers every download with "confirm you're not a bot" for a while.
+/// Asking again and again only keeps that going, so everything that is not the song
+/// being played holds off until then.
+static REFUSED_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn refused() -> bool {
+    crate::now_secs() < REFUSED_UNTIL.load(Ordering::Relaxed)
+}
+
+/// Whether asking for this again should wait: YouTube is refusing, and this is not from
+/// SoundCloud.
+fn held_off(source: &Source) -> bool {
+    refused() && !matches!(source, Source::Video(id) if id.starts_with("soundcloud:"))
+}
+
+/// yt-dlp's error in words for the listener.
+fn reason(said: &str) -> String {
+    let s = said.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| s.contains(w));
+    if has(&["requested format is not available", "drm protected"]) {
+        "This one is for SoundCloud's subscribers only".into()
+    } else if has(&["not a bot", "too many requests", "429"]) {
+        "YouTube is refusing this computer for now. Songs you played before still work".into()
+    } else if has(&["confirm your age", "age-restricted", "inappropriate for some users"]) {
+        "YouTube keeps this video behind an age check".into()
+    } else if has(&["in your country", "geo"]) {
+        "This video is blocked in your country".into()
+    } else if has(&["private video"]) {
+        "This video is private".into()
+    } else if has(&["members-only", "join this channel"]) {
+        "This video is for the channel's members only".into()
+    } else if has(&["premieres in", "will begin in", "live event"]) {
+        "This video has not started yet".into()
+    } else if has(&["unavailable", "removed", "terminated", "no longer available"]) {
+        "This video was taken down".into()
+    } else {
+        "Could not play this video".into()
+    }
+}
+
+fn bank() -> std::path::PathBuf {
+    config::dir().join("songbank")
+}
+
+/// Downloads in progress, by file name, so nothing is fetched twice at once.
+/// Whether decoded audio is levelled to a common loudness.
+/// Measures how loud a complete song in the bank is as a whole (EBU R128, the measure
+/// streaming services level by) and its highest peak, and notes both beside it. Done
+/// once per song; it takes a second or two.
+fn measure(path: &std::path::Path) {
+    static BUSY: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+    let note = path.with_extension("loud");
+    if note.exists() || !path.with_extension("ok").exists() {
+        return;
+    }
+    {
+        let mut busy = BUSY.lock().unwrap();
+        if busy.iter().any(|p| p == path) {
+            return;
+        }
+        busy.push(path.to_owned());
+    }
+    let said = tool("ffmpeg").args(["-hide_banner", "-nostats", "-i"]).arg(path).args(["-vn", "-af", "ebur128=peak=true", "-f", "null", "-"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output();
+    if let Ok(said) = said {
+        let said = String::from_utf8_lossy(&said.stderr);
+        // The summary comes last: "I: -9.5 LUFS" for the whole song, "Peak: 0.3 dBFS".
+        let summary = said.rsplit("Summary:").next().unwrap_or_default();
+        let number = |after: &str, unit: &str| summary.split(after).nth(1)?.split(unit).next()?.trim().parse::<f32>().ok();
+        if let (Some(lufs), Some(peak)) = (number("I:", "LUFS"), number("Peak:", "dBFS")) {
+            let _ = std::fs::write(&note, format!("{lufs} {peak}"));
+        }
+    }
+    BUSY.lock().unwrap().retain(|p| p != path);
+}
+
+/// By how many dB to turn a measured song up or down to reach -14 LUFS: never so far up
+/// that its highest peak would clip (it stays 1 dB under full scale).
+fn gain(path: &std::path::Path) -> Option<f32> {
+    let note = std::fs::read_to_string(path.with_extension("loud")).ok()?;
+    let mut parts = note.split(' ').map(|p| p.parse::<f32>().ok());
+    let (lufs, peak) = (parts.next()??, parts.next()??);
+    // Silence measures as -70 and below: nothing to level.
+    (lufs > -60.0).then(|| (-14.0 - lufs).clamp(-15.0, 12.0).min(-1.0 - peak))
+}
+
+static LEVEL: AtomicBool = AtomicBool::new(true);
+
+pub fn set_levelling(on: bool) {
+    LEVEL.store(on, Ordering::Relaxed);
+}
+
+/// Names of the songs fully in the bank, read from disk once and kept up to date.
+static BANKED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+fn banked<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
+    let mut guard = BANKED.lock().unwrap();
+    let set = guard.get_or_insert_with(|| {
+        let files = std::fs::read_dir(bank()).into_iter().flatten().flatten();
+        files.filter(|e| e.path().extension().is_some_and(|x| x == "ok")).filter_map(|e| Some(e.path().file_stem()?.to_str()?.to_owned())).collect()
+    });
+    f(set)
+}
+
+fn clean(key: &str) -> String {
+    key.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect()
+}
+
+fn key_of(source: &Source) -> String {
+    match source {
+        Source::Video(id) => clean(id),
+        Source::Match(_, _, key) => clean(key),
+    }
+}
+
+/// Where this track's audio would come from on YouTube. A Spotify song is matched by
+/// artist and title when `match_spotify` is set, and is `None` otherwise.
+pub fn source_for(track: &Track, match_spotify: bool) -> Option<Source> {
+    let found = crate::catalog::is_found(&track.uri);
+    if is_track(&track.uri) && !found {
+        return Some(Source::Video(track.uri.trim_start_matches("youtube:").to_owned()));
+    }
+    if !found && (!match_spotify || !track.uri.starts_with("spotify:track:")) {
+        return None;
+    }
+    let artist = track.credits.first().map(|c| c.0.as_str()).unwrap_or(&track.artists);
+    let key = format!("{}-{}", if found { "dz" } else { "sp" }, track.uri.rsplit(':').next().unwrap_or_default());
+    Some(Source::Match(format!("{artist} - {}", track.name), track.duration_ms / 1000, key))
+}
+
+/// True when the track's audio is already saved, so it will start at once.
+pub fn is_banked(track: &Track) -> bool {
+    source_for(track, true).is_some_and(|s| banked(|set| set.contains(&key_of(&s))))
+}
+
+/// The saved audio file for a track, once it is completely in the bank.
+pub fn banked_file(track: &Track) -> Option<std::path::PathBuf> {
+    let key = key_of(&source_for(track, true)?);
+    banked(|set| set.contains(&key)).then(|| bank().join(format!("{key}.audio")))
+}
+
+/// Where a download is offered to be saved: the folder picked last time, or else a
+/// Noobify folder in the user's Music.
+pub fn exports() -> std::path::PathBuf {
+    let picked = config::load().download_dir;
+    if !picked.is_empty() {
+        return picked.into();
+    }
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from).unwrap_or_default();
+    home.join("Music").join("Noobify")
+}
+
+/// The file name a download is offered under: "Artist - Title", without an ending.
+pub fn export_name(track: &Track) -> String {
+    let (artist, title, _) = crate::lyrics::wanted(track);
+    let name: String = format!("{artist} - {title}").chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c }).collect();
+    name.trim().trim_end_matches('.').to_owned()
+}
+
+/// Saves a song as a file named `named` (or "Artist - Title"), and says where. `kind` is 0 for MP3,
+/// 1 for WAV, 2 for the original stream exactly as YouTube sent it. The song bank holds
+/// that stream untouched (the best audio YouTube has for the video, fetched first if
+/// need be), so every kind is made straight from the source: the WAV is it decoded
+/// once, at its own rate and 24 bits so nothing more is lost; only MP3 packs it again.
+pub fn export(track: &Track, kind: u8, folder: &std::path::Path, named: Option<&str>) -> Result<std::path::PathBuf, String> {
+    let cache = ensure(source_for(track, true).ok_or("There is no audio to save for this song")?);
+    let begun = std::time::Instant::now();
+    while !cache.path.with_extension("ok").exists() {
+        // The download gives up by removing its file; four minutes covers a long mix.
+        if begun.elapsed() > Duration::from_secs(240) || (begun.elapsed() > Duration::from_secs(5) && !cache.path.exists()) {
+            return Err(format!("Could not fetch the audio of {}", track.name));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let (artist, title, _) = crate::lyrics::wanted(track);
+    let name = named.map(str::to_owned).unwrap_or_else(|| export_name(track));
+    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    // The original is Opus for nearly every video and AAC for the rest; each has its
+    // own kind of file, so the first that takes it is the one.
+    let ways: &[(&str, &[&str])] = match kind {
+        0 => &[("mp3", &["-c:a", "libmp3lame", "-b:a", "320k"])],
+        1 => &[("wav", &["-c:a", "pcm_s24le"])],
+        _ => &[("opus", &["-c:a", "copy"]), ("m4a", &["-c:a", "copy"])],
+    };
+    let mut said = String::new();
+    for (ending, how) in ways {
+        let to = folder.join(format!("{name}.{ending}"));
+        let mut cmd = tool("ffmpeg");
+        cmd.args(["-loglevel", "error", "-y", "-i"]).arg(&cache.path).args(["-vn", "-map_metadata", "-1", "-metadata", &format!("title={title}"), "-metadata", &format!("artist={artist}")]);
+        let done = cmd.args(*how).arg(&to).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).output().map_err(|_| "Saving a file needs ffmpeg".to_owned())?;
+        if done.status.success() && to.exists() {
+            return Ok(to);
+        }
+        let _ = std::fs::remove_file(&to);
+        said = String::from_utf8_lossy(&done.stderr).lines().last().unwrap_or_default().to_owned();
+    }
+    Err(format!("Could not save {}: {said}", track.name))
+}
+
+/// Starts fetching a song's audio into the bank, so it is on its way (or there) by the
+/// time the user has said where to save it.
+pub fn fetch_ahead(track: &Track) {
+    if refused() && !is_sound(&track.uri) {
+        return;
+    }
+    if let Some(source) = source_for(track, true) {
+        ensure(source);
+    }
+}
+
+/// Gets ready for the songs most likely to be played from a page just opened (its
+/// first few, in order): the first one's audio starts arriving, and for the next few
+/// records the upload to play is worked out, so that a click on any of them has less
+/// left to wait for. One download and a handful of quick searches per page.
+pub fn warm(tracks: &[Track]) {
+    let tracks: Vec<Track> = tracks.iter().take(5).cloned().collect();
+    std::thread::spawn(move || {
+        let from_youtube = config::load().audio_from_youtube;
+        for (n, t) in tracks.iter().enumerate() {
+            // A Spotify song only when its audio comes from here.
+            if t.uri.starts_with("spotify:") && !from_youtube {
+                continue;
+            }
+            if n == 0 {
+                fetch_ahead(t);
+            } else if let Some(Source::Match(query, secs, key)) = source_for(t, true) {
+                // Not for a song already in the bank or matched by hand.
+                if !banked(|set| set.contains(&clean(&key))) && !refused() {
+                    ranked(&query, secs);
+                }
+            }
+        }
+    });
+}
+
+/// How long this song is, read from its audio in the song bank (also while that is
+/// still arriving, once its start is here). None while that cannot be told yet.
+pub fn length_of(track: &Track) -> Option<u32> {
+    let path = bank().join(format!("{}.audio", key_of(&source_for(track, true)?)));
+    // SoundCloud's audio comes in pieces and only adds up to its length once it is all here.
+    let there = is_sound(&track.uri) || std::fs::read_to_string(path.with_extension("id")).is_ok_and(|id| id.starts_with("soundcloud:"));
+    if there && !path.with_extension("ok").exists() {
+        return None;
+    }
+    // Asked for no output, ffmpeg describes the file and stops.
+    let said = tool("ffmpeg").args(["-hide_banner", "-i"]).arg(path).stdout(Stdio::null()).stderr(Stdio::piped()).output().ok()?.stderr;
+    let said = String::from_utf8_lossy(&said);
+    let at = said.split("Duration: ").nth(1)?.split(',').next()?.trim();
+    let mut parts = at.split(':').map(|p| p.parse::<f64>().ok());
+    let (h, m, s) = (parts.next()??, parts.next()??, parts.next()??);
+    let ms = ((h * 3600.0 + m * 60.0 + s) * 1000.0) as u32;
+    (ms > 0).then_some(ms)
+}
+
+/// `secs` seconds of a saved file from `from` seconds in, as mono samples at `rate`.
+pub fn decode_mono(path: &std::path::Path, from: u32, secs: u32, rate: usize) -> Vec<f32> {
+    let mut cmd = tool("ffmpeg");
+    cmd.args(["-loglevel", "error", "-ss", &from.to_string(), "-t", &secs.to_string(), "-i"]).arg(path);
+    cmd.args(["-vn", "-ac", "1", "-ar", &rate.to_string(), "-f", "f32le", "pipe:1"]);
+    let bytes = cmd.stderr(Stdio::null()).output().map(|o| o.stdout).unwrap_or_default();
+    bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+}
+
+/// (songs, bytes) held in the bank. Counted at most every few seconds.
+pub fn bank_stats() -> (usize, u64) {
+    static LAST: Mutex<Option<(std::time::Instant, (usize, u64))>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if let Some((at, stats)) = *last {
+        if at.elapsed() < Duration::from_secs(3) {
+            return stats;
+        }
+    }
+    let files = std::fs::read_dir(bank()).into_iter().flatten().flatten();
+    let sizes: Vec<u64> = files.filter(|e| e.path().extension().is_some_and(|x| x == "audio")).filter_map(|e| Some(e.metadata().ok()?.len())).collect();
+    let stats = (sizes.len(), sizes.iter().sum());
+    *last = Some((std::time::Instant::now(), stats));
+    stats
+}
+
+/// Empties the bank, apart from anything playing or downloading right now.
+pub fn clear_bank() {
+    let busy: Vec<String> = ACTIVE.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
+    for e in std::fs::read_dir(bank()).into_iter().flatten().flatten() {
+        let path = e.path();
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned();
+        let audio = path.extension().is_some_and(|x| x == "audio" || x == "ok");
+        if audio && !busy.contains(&stem) && std::fs::remove_file(path.with_extension("audio")).is_ok() {
+            let _ = std::fs::remove_file(path.with_extension("ok"));
+        }
+    }
+    *BANKED.lock().unwrap() = None;
+}
+
+/// One upload that could be a song's audio, for choosing between by hand.
+pub struct Version {
+    pub id: String,
+    pub title: String,
+    pub by: String,
+    pub secs: u32,
+    /// The one the song plays from now.
+    pub current: bool,
+}
+
+/// The uploads a Spotify song could play from, the best fit first.
+pub fn versions(track: &Track) -> Result<Vec<Version>, String> {
+    let Some(Source::Match(query, secs, key)) = source_for(track, true) else {
+        return Err("Only songs matched from Spotify have other versions".into());
+    };
+    let base = bank().join(clean(&key));
+    let last = |ext: &str| std::fs::read_to_string(base.with_extension(ext)).ok().and_then(|s| s.lines().last().map(|l| l.trim().to_owned())).filter(|l| !l.is_empty());
+    let now = last("pick").or_else(|| last("id"));
+    let (artist, title) = query.split_once(" - ").unwrap_or(("", query.as_str()));
+    let mut found: Vec<(f32, Version)> = candidates(&query)
+        .into_iter()
+        .map(|(id, name, by, length, plays)| {
+            // Uploads that do not fit at all still show, after the ones that do.
+            let fit = fit_of(artist, title, secs, &name, &by, length, plays).unwrap_or(-2.0);
+            (fit, Version { current: now.as_deref() == Some(id.as_str()), id, title: name, by, secs: length as u32 })
+        })
+        .collect();
+    if found.is_empty() {
+        return Err("No versions were found".into());
+    }
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
+    Ok(found.into_iter().map(|(_, v)| v).collect())
+}
+
+/// Makes `want` the upload a Spotify song plays from, or with `None` the next one
+/// not tried yet. The choice sticks.
+pub fn use_version(track: &Track, want: Option<String>) -> Result<(), String> {
+    let Some(Source::Match(query, secs, key)) = source_for(track, true) else {
+        return Err("Only songs matched from Spotify have other versions".into());
+    };
+    let key = clean(&key);
+    if ACTIVE.lock().unwrap().iter().any(|(k, _)| *k == key) {
+        return Err("This song is still downloading. Try again in a moment.".into());
+    }
+    let base = bank().join(&key);
+    let lines = |ext: &str| -> Vec<String> {
+        std::fs::read_to_string(base.with_extension(ext)).unwrap_or_default().lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect()
+    };
+    // Everything already tried: earlier choices, and what the automatic match picked.
+    let mut tried = lines("pick");
+    tried.extend(lines("id"));
+    // The fitting videos in order, then whatever else the search has.
+    // Only searched for when stepping to the next one: a version chosen by hand is known.
+    let mut ids = Vec::new();
+    if want.is_none() {
+        let found = dump(&[&format!("ytsearch8:{query}")])?;
+        ids = ranked(&query, secs);
+        for id in entries(&found).filter_map(track_id) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    let next = match want.or_else(|| ids.iter().find(|id| !tried.contains(id)).cloned()) {
+        Some(id) => id,
+        None => {
+            // Been through them all: start again from the top result.
+            tried.clear();
+            ids.first().cloned().ok_or("No other versions were found")?
+        }
+    };
+    // The choice is the last line; one chosen before moves there.
+    tried.retain(|id| *id != next);
+    tried.push(next);
+    let _ = std::fs::create_dir_all(bank());
+    std::fs::write(base.with_extension("pick"), tried.join("\n")).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(base.with_extension("ok"));
+    let _ = std::fs::remove_file(base.with_extension("loud"));
+    let _ = std::fs::remove_file(base.with_extension("id"));
+    banked(|set| set.remove(&key));
+    // The player may need a moment to let go of the old file.
+    for _ in 0..30 {
+        if !base.with_extension("audio").exists() || std::fs::remove_file(base.with_extension("audio")).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+
+/// Words in a video's title that say it is not the record itself, each with how much
+/// that counts against it. None counts when the song's own title has the word too.
+const NOT_THE_RECORD: [(&str, f32); 30] = [
+    ("karaoke", 0.4), ("reaction", 0.4), ("tutorial", 0.4), ("lesson", 0.4), ("full album", 0.4), ("cover", 0.25), ("remix", 0.25), ("rework", 0.25), ("mashup", 0.25),
+    ("instrumental", 0.2), ("sped up", 0.2), ("speed up", 0.2), ("nightcore", 0.2), ("slowed", 0.2), ("reverb", 0.2), ("8d", 0.2), ("extended", 0.2), ("bass boosted", 0.2), ("acapella", 0.2),
+    ("live", 0.15), ("concert", 0.15), ("session", 0.15), ("unplugged", 0.15), ("festival", 0.15), ("acoustic", 0.15), ("demo", 0.15),
+    ("clean", 0.15), ("choreography", 0.3), ("dance", 0.15), ("loop", 0.3),
+];
+
+/// How well a video fits the song "artist - title" of `secs` seconds, from about -1 to
+/// 1.5: the title and the artist have to be there, the length has to agree, the label's
+/// own upload ("Artist - Topic") is preferred, and a live, sped up, covered or remixed
+/// version is marked down. `None` for a video that cannot be the song. An upload on any
+/// service is given by its title, who put it up, its length in seconds and its plays.
+fn fit_of(artist: &str, title: &str, secs: u32, name: &str, by: &str, length: f64, plays: f64) -> Option<f32> {
+    let (low, norm) = (name.to_lowercase(), crate::lyrics::norm);
+    let (want_title, want_artist) = (norm(title), norm(artist.split([',', '&']).next().unwrap_or(artist)));
+    let (has_title, has_by) = (crate::lyrics::norm(name), norm(by));
+    // The whole title, or most of its words.
+    let words: Vec<String> = title.split_whitespace().map(norm).filter(|w| !w.is_empty()).collect();
+    let titled = if !want_title.is_empty() && has_title.contains(&want_title) { 1.0 } else { words.iter().filter(|w| has_title.contains(w.as_str())).count() as f32 / words.len().max(1) as f32 };
+    let credited = want_artist.len() > 1 && (has_by.contains(&want_artist) || low.chars().filter(|c| c.is_alphanumeric()).collect::<String>().contains(&want_artist));
+    if titled < 0.6 || (!credited && titled < 1.0) {
+        return None;
+    }
+    let off = (length - secs as f64).abs();
+    let timed = match (secs, length) {
+        (0, _) => 0.5,
+        (_, l) if l <= 0.0 => 0.3,
+        _ if off <= 3.0 => 1.0,
+        _ if off <= 10.0 => 0.8,
+        _ if off <= 30.0 => 0.4,
+        // Much longer or shorter is another cut of it, or not the song.
+        _ => return None,
+    };
+    let seen = (plays.max(1.0).log10() / 9.0).min(1.0) as f32;
+    let mut score = 0.30 * titled + if credited { 0.30 } else { 0.0 } + 0.20 * timed + 0.10 * seen;
+    if by.ends_with(" - Topic") {
+        score += 0.25;
+    } else if has_title == want_title && off <= 3.0 && secs > 0 {
+        // Named as on the record and exactly as long: the artist's own upload of it,
+        // on a channel that goes by another name.
+        score += 0.30;
+    } else if low.contains("official audio") || (off <= 3.0 && secs > 0 && (low.contains("official") || has_by == want_artist)) {
+        // A video is often cut longer than the record; only the record's own length counts.
+        score += 0.10;
+    }
+    let wanted = title.to_lowercase();
+    for (word, cost) in NOT_THE_RECORD {
+        let said = |text: &str| text.split(|c: char| !c.is_alphanumeric() && c != ' ').any(|part| format!(" {part} ").contains(&format!(" {word} ")));
+        if said(&low) && !said(&wanted) {
+            score -= cost;
+        }
+    }
+    Some(score)
+}
+
+/// YouTube's uploads for a search as (id, title, channel, seconds, plays). Asked of
+/// YouTube directly, which takes a few tenths of a second; through yt-dlp, which takes
+/// a few seconds, only when that gives nothing.
+fn candidates(query: &str) -> Vec<(String, String, String, f64, f64)> {
+    let quick: Vec<_> = search_counted(query).into_iter().take(12).map(|(t, plays)| (t.uri.trim_start_matches("youtube:").to_owned(), t.name, t.artists, t.duration_ms as f64 / 1000.0, plays as f64)).collect();
+    if !quick.is_empty() {
+        return quick;
+    }
+    let found = dump(&[&format!("ytsearch10:{query}")]).unwrap_or_default();
+    entries(&found).map(|v| (text(&v["id"]), text(&v["title"]), channel(v), v["duration"].as_f64().unwrap_or(0.0), v["view_count"].as_f64().unwrap_or(0.0))).filter(|c| c.0.len() == 11).collect()
+}
+
+/// For the probe: every search result for a song with how well it fits.
+pub fn fits(query: &str, secs: u32) -> Vec<String> {
+    let (artist, title) = query.split_once(" - ").unwrap_or(("", query));
+    candidates(query).iter().map(|(_, name, by, length, plays)| format!("{:>5} {:>4}s {name} | {by}", fit_of(artist, title, secs, name, by, *length, *plays).map(|f| format!("{f:.2}")).unwrap_or("-".into()), *length as u32)).collect()
+}
+
+/// The videos for a song, the best fit first. Found once and kept for a month.
+fn ranked(query: &str, secs: u32) -> Vec<String> {
+    kept(&format!("match {query} {secs}"), 720, |ids: &Vec<String>| ids.is_empty(), || {
+        let (artist, title) = query.split_once(" - ").unwrap_or(("", query));
+        let found = candidates(query);
+        let mut scored: Vec<(f32, String)> = found.iter().filter_map(|(id, name, by, length, plays)| Some((fit_of(artist, title, secs, name, by, *length, *plays)?, id.clone()))).collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // When YouTube has no upload that is clearly the song (or is not answering),
+        // SoundCloud may: its free-to-play uploads are held to the same measure and ranked
+        // among them. Asking it takes several seconds, which a song YouTube plainly has
+        // (right title, artist and length score 0.6 and up) is not made to wait for.
+        if scored.first().is_none_or(|(best, _)| *best < 0.6) {
+            let sounds = sound_search(query, 10).into_iter().filter_map(|(t, plays)| Some((fit_of(artist, title, secs, &t.name, &t.artists, t.duration_ms as f64 / 1000.0, plays as f64)?, t)));
+            let sounds: Vec<(f32, Track)> = sounds.collect();
+            let free = sound_playable(sounds.iter().map(|(_, t)| t.clone()).collect());
+            scored.extend(sounds.into_iter().filter(|(_, t)| free.iter().any(|f| f.uri == t.uri)).map(|(fit, t)| (fit, t.uri)));
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        }
+        crate::trace(&format!("match: {query} ({secs}s) -> {:?}", scored.iter().take(3).collect::<Vec<_>>()));
+        // Nothing fits: whatever YouTube puts first is the best guess left.
+        if scored.is_empty() {
+            return found.into_iter().map(|c| c.0).take(1).collect();
+        }
+        scored.into_iter().map(|(_, id)| id).collect()
+    })
+}
+
+fn track_id(v: &Value) -> Option<String> {
+    Some(track(v)?.uri.trim_start_matches("youtube:").to_owned())
+}
+
+static ACTIVE: Mutex<Vec<(String, Arc<Cache>)>> = Mutex::new(Vec::new());
+
+/// The banked audio for `source`, starting its download if it is not there yet.
+pub fn ensure(source: Source) -> Arc<Cache> {
+    let key = key_of(&source);
+    let path = bank().join(format!("{key}.audio"));
+    let complete = path.with_extension("ok"); // written only once the whole file is saved
+    let mut active = ACTIVE.lock().unwrap();
+    if let Some((_, cache)) = active.iter().find(|(k, _)| *k == key) {
+        return cache.clone();
+    }
+    if complete.exists() {
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if size > 0 {
+            return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Default::default() });
+        }
+    }
+    let _ = std::fs::create_dir_all(bank());
+    let cache = Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default() });
+    active.push((key.clone(), cache.clone()));
+    let job = cache.clone();
+    std::thread::spawn(move || {
+        // The quick way first, then the thorough one for the few videos that need it.
+        fill(&job, &source, true);
+        if job.bytes.load(Ordering::Relaxed) == 0 && !held_off(&source) {
+            crate::trace("audio: quick way gave nothing, trying the thorough way");
+            fill(&job, &source, false);
+        }
+        if job.bytes.load(Ordering::Relaxed) == 0 && !held_off(&source) {
+            // YouTube now and then refuses a download outright; another go usually works.
+            std::thread::sleep(Duration::from_millis(1500));
+            fill(&job, &source, false);
+        }
+        if job.bytes.load(Ordering::Relaxed) > 0 {
+            let _ = std::fs::write(&complete, b"");
+            banked(|set| set.insert(key.clone()));
+            measure(&job.path);
+        } else {
+            let _ = std::fs::remove_file(&job.path);
+        }
+        ACTIVE.lock().unwrap().retain(|(k, _)| *k != key);
+        job.done.store(true, Ordering::Relaxed);
+    });
+    cache
+}
+
+/// Fetches these into the bank one after another, in the background.
+pub fn preload(sources: Vec<Source>) {
+    std::thread::spawn(move || {
+        for source in sources {
+            let cache = ensure(source);
+            while !cache.done.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    });
+}
+
+/// Keeps the bank under about 3 GB by dropping the songs unused for longest.
+pub fn tidy_bank() {
+    let limit = config::load().bank_gb.max(1) as u64 * 1024 * 1024 * 1024;
+    let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = std::fs::read_dir(bank())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "audio"))
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            // A file without its "complete" marker is a download that was cut short.
+            if !e.path().with_extension("ok").exists() {
+                let _ = std::fs::remove_file(e.path());
+                return None;
+            }
+            Some((m.accessed().or(m.modified()).ok()?, m.len(), e.path()))
+        })
+        .collect();
+    files.sort();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    for (_, size, path) in files {
+        if total <= limit {
+            break;
+        }
+        let _ = std::fs::remove_file(path.with_extension("ok"));
+        let _ = std::fs::remove_file(path.with_extension("loud"));
+        let _ = std::fs::remove_file(path);
+        total -= size;
+    }
+}
+
+fn fill(cache: &Cache, source: &Source, quick: bool) {
+    use std::io::Write;
+    let Ok(mut file) = std::fs::File::create(&cache.path) else { return };
+    crate::trace("audio: asking YouTube");
+    for strict in [true, false] {
+        let Ok(mut child) = download(source, strict, quick) else { break };
+        let Some(mut out) = child.stdout.take() else { break };
+        // What it has to say for itself, read alongside so it never blocks on a full pipe.
+        let said = child.stderr.take().map(|mut err| {
+            std::thread::spawn(move || {
+                // (Not always UTF-8: Windows consoles have their own encodings.)
+                let mut text = Vec::new();
+                let _ = err.read_to_end(&mut text);
+                String::from_utf8_lossy(&text).into_owned()
+            })
+        });
+        let mut chunk = [0u8; 32 * 1024];
+        loop {
+            match out.read(&mut chunk) {
+                Ok(n) if n > 0 && file.write_all(&chunk[..n]).is_ok() => {
+                    let _ = file.flush();
+                    if cache.bytes.fetch_add(n as u64, Ordering::Relaxed) == 0 {
+                        crate::trace("audio: first bytes arrived");
+                    }
+                }
+                _ => break,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let said = said.and_then(|s| s.join().ok()).unwrap_or_default();
+        if cache.bytes.load(Ordering::Relaxed) == 0 {
+            if let Some(error) = said.lines().rev().find(|l| l.contains("ERROR")) {
+                crate::trace(&format!("audio: {error}"));
+                let _ = std::fs::write(config::dir().join("last-failure.txt"), error);
+                if error.contains("[youtube]") && (error.contains("not a bot") || error.contains("Too Many Requests")) {
+                    REFUSED_UNTIL.store(crate::now_secs() + 600, Ordering::Relaxed);
+                }
+                // A SoundCloud track that turned out to be locked is not put forward again.
+                if let (Source::Video(id), true) = (source, error.contains("DRM") || error.contains("Requested format")) {
+                    if let Some(id) = id.strip_prefix("soundcloud:") {
+                        note_sound(&[(id.to_owned(), false)]);
+                    }
+                }
+                *cache.why.lock().unwrap() = reason(error);
+            }
+            if held_off(source) {
+                break;
+            }
+        }
+        // Nothing of the right length was found: take the top result instead.
+        let retry = strict && matches!(source, Source::Match(..)) && cache.bytes.load(Ordering::Relaxed) == 0;
+        if !retry {
+            break;
+        }
+    }
+}
+
+/// ffmpeg decoding the cached file to raw samples from `from_ms`. While the file is
+/// still growing, `following` makes it wait for more data instead of stopping.
+fn decoder(path: &std::path::Path, from_ms: u32, following: bool, rate: u32) -> Result<Child, String> {
+    let at = format!("{:.3}", from_ms as f64 / 1000.0);
+    let mut cmd = tool("ffmpeg");
+    cmd.args(["-loglevel", "error"]);
+    if following {
+        cmd.args(["-follow", "1"]);
+        // SoundCloud's audio comes in pieces (fragmented MP4). ffmpeg looks for such a
+        // file's index at its end, which a file that is still growing never reaches, so
+        // it would wait for ever; read as a plain stream it starts at once.
+        // A matched song may have been found there too; its note says which upload it is.
+        let matched_there = std::fs::read_to_string(path.with_extension("id")).is_ok_and(|id| id.starts_with("soundcloud:")) || std::fs::read_to_string(path.with_extension("pick")).is_ok_and(|ids| ids.lines().last().is_some_and(|id| id.starts_with("soundcloud:")));
+        if matched_there || path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("soundcloud")) {
+            cmd.args(["-seekable", "0"]);
+        }
+    }
+    cmd.args(["-ss", &at, "-i"]).arg(path);
+    // Straight to the speakers' own rate, so the sound is resampled once at most (and
+    // not at all for the usual 48 kHz audio on 48 kHz speakers), with the high-quality
+    // SoX resampler when this ffmpeg has it.
+    static SOXR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let soxr = *SOXR.get_or_init(|| tool("ffmpeg").args(["-hide_banner", "-buildconf"]).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--enable-libsoxr")));
+    let resample = if soxr { format!("aresample={rate}:resampler=soxr:precision=28") } else { format!("aresample={rate}") };
+    if LEVEL.load(Ordering::Relaxed) {
+        // Every song at the same perceived loudness (-14 LUFS, as streaming services do).
+        // A song whose loudness has been measured is simply turned up or down as a
+        // whole, which leaves its own louds and quiets as they were made. Only the
+        // first play of a song still arriving is levelled as it goes.
+        match gain(path) {
+            Some(db) => cmd.args(["-af", &format!("volume={db:.2}dB,{resample}")]),
+            None => {
+                if path.with_extension("ok").exists() {
+                    let path = path.to_owned();
+                    std::thread::spawn(move || measure(&path));
+                }
+                cmd.args(["-af", &format!("loudnorm=I=-14:TP=-1.5:LRA=11,{resample}")])
+            }
+        };
+    } else {
+        cmd.args(["-af", &resample]);
+    }
+    cmd.args(["-vn", "-f", "f32le", "-ar", &rate.to_string(), "-ac", "2", "pipe:1"]);
+    cmd.stdout(Stdio::piped()).stderr(debug_output()).spawn().map_err(|_| "YouTube needs ffmpeg, which was not found on this PC".to_owned())
+}
+
+/// `volume` holds the bits of an `f32` between 0 and 1.
+pub fn play(source: Source, volume: Arc<AtomicU32>, on: impl Fn(Event) + Send + 'static) -> Playback {
+    let ctl = Arc::new(Ctl::default());
+    let shared = ctl.clone();
+    std::thread::spawn(move || {
+        let cache = ensure(source);
+        if let Err(e) = stream(&cache, &shared, &volume, &on) {
+            on(Event::Failed(e));
+        }
+    });
+    Playback(ctl)
+}
+
+fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event)) -> Result<(), String> {
+    const FRAMES: usize = 2048;
+    let stopped = || ctl.stop.load(Ordering::Relaxed);
+    let done = || cache.done.load(Ordering::Relaxed);
+    // Wait for the start of the file, which holds its index.
+    while cache.bytes.load(Ordering::Relaxed) < 96 * 1024 && !done() {
+        if stopped() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if cache.bytes.load(Ordering::Relaxed) == 0 {
+        let why = cache.why.lock().unwrap().clone();
+        return Err(if why.is_empty() { "Could not play this video".into() } else { why });
+    }
+    // One song owns the speakers at a time: a new one waits here until the last has
+    // gone quiet and let go, so two never sound over each other.
+    static OUTPUT: Mutex<()> = Mutex::new(());
+    let _speakers = OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
+    if stopped() {
+        return Ok(());
+    }
+    let mut out = crate::output::Output::open(volume.clone())?;
+    crate::trace(&format!("speakers open at {} Hz", out.rate));
+    let mut from_ms = 0u32;
+    loop {
+        let following = !done();
+        let rate = out.rate as u64;
+        let mut child = decoder(&cache.path, from_ms, following, out.rate)?;
+        let mut pcm = child.stdout.take().ok_or("ffmpeg gave no output")?;
+        *ctl.decoder.lock().unwrap() = Some(child);
+        let (mut frames, mut announced, mut paused) = (0u64, false, false);
+        let mut told: Option<(u32, std::time::Instant)> = None;
+        let mut bytes = [0u8; FRAMES * 8];
+        let mut samples = [0f32; FRAMES * 2];
+        out.pause(false);
+        let next = loop {
+            // Where the listener is: what was decoded, less what is still queued.
+            // (Right after a decoder is swapped in, the queue still holds sound from
+            // before `from_ms`, so this can be a little less than `from_ms`.)
+            let pos = (from_ms as i64 + (frames as i64 - out.waiting() as i64) * 1000 / rate as i64 - crate::output::DEVICE_DELAY_MS.load(Ordering::Relaxed) as i64).max(0) as u32;
+            // The screen's clock runs by itself between reports. Whenever the sound has
+            // not kept to it (the download stalled, the PC was busy), it is put right, so
+            // lyrics and the music video stay with what is heard.
+            if let Some((said, when)) = told.filter(|_| announced && !paused) {
+                let expected = said as i64 + when.elapsed().as_millis() as i64;
+                let off = pos as i64 - expected;
+                if off.abs() > 80 {
+                    if off.abs() > 300 {
+                        crate::trace(&format!("audio: clock corrected by {off} ms"));
+                    }
+                    told = Some((pos, std::time::Instant::now()));
+                    on(Event::Playing(pos));
+                }
+            }
+            if stopped() {
+                break None;
+            }
+            if let Some(ms) = ctl.seek.lock().unwrap().take() {
+                out.clear();
+                break Some(ms);
+            }
+            if out.broken() {
+                // The speakers changed (unplugged, or another device chosen): open
+                // the new ones and carry on from the same spot at their rate.
+                out = crate::output::Output::open(volume.clone())?;
+                break Some(pos);
+            }
+            if following && done() {
+                // The whole file is here now: carry on from this spot with a decoder
+                // that knows where the real end is. What is queued still plays.
+                break Some(from_ms + (frames * 1000 / rate) as u32);
+            }
+            if ctl.paused.load(Ordering::Relaxed) {
+                if !paused {
+                    paused = true;
+                    out.pause(true);
+                    on(Event::Paused(pos));
+                }
+                std::thread::sleep(Duration::from_millis(40));
+                continue;
+            }
+            if paused {
+                (paused, announced) = (false, false);
+                out.pause(false);
+            }
+            if pcm.read_exact(&mut bytes).is_err() {
+                // Interrupted by a seek or stop, or the audio is over.
+                if stopped() {
+                    break None;
+                }
+                if let Some(ms) = ctl.seek.lock().unwrap().take() {
+                    out.clear();
+                    break Some(ms);
+                }
+                out.drain(|| stopped() || ctl.seek.lock().unwrap().is_some());
+                if stopped() {
+                    break None;
+                }
+                if let Some(ms) = ctl.seek.lock().unwrap().take() {
+                    break Some(ms);
+                }
+                on(Event::Ended);
+                break None;
+            }
+            if !announced {
+                crate::trace("audio: first sound decoded");
+                announced = true;
+                told = Some((pos, std::time::Instant::now()));
+                on(Event::Playing(pos));
+            }
+            for (sample, b) in samples.iter_mut().zip(bytes.chunks_exact(4)) {
+                *sample = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            }
+            // Waits for room in the queue; a stop, seek or pause ends the wait.
+            let interrupted = || stopped() || ctl.seek.lock().unwrap().is_some() || ctl.paused.load(Ordering::Relaxed);
+            if out.write(&samples, interrupted) {
+                frames += FRAMES as u64;
+            } else if ctl.paused.load(Ordering::Relaxed) && !stopped() && !out.broken() && ctl.seek.lock().unwrap().is_none() {
+                // Paused with this block in hand: it goes in regardless, so nothing is lost.
+                out.write(&samples, || true);
+                frames += FRAMES as u64;
+            }
+        };
+        if let Some(mut child) = ctl.decoder.lock().unwrap().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        match next {
+            Some(ms) => from_ms = ms,
+            None => {
+                out.clear();
+                return Ok(());
+            }
+        }
+    }
+}

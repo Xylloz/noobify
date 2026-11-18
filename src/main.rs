@@ -1,0 +1,2005 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod api;
+mod auth;
+mod config;
+mod player;
+mod probe;
+mod session;
+mod youtube;
+mod catalog;
+mod art;
+mod output;
+mod captions;
+mod dig;
+mod eq;
+mod video;
+mod details;
+mod lyrics;
+mod viz;
+mod theme;
+mod views;
+mod settings;
+mod lastfm;
+mod stats;
+
+use api::{Api, Card, Track};
+use auth::Auth;
+use eframe::egui;
+use player::PlayerHandle;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+/// How long a loaded Home screen is reused before it is fetched again.
+const HOME_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Clone)]
+enum Nav {
+    Home,
+    Liked,
+    Playlist(Card),
+    Album(String),
+    Artist(Card),
+    Search(String),
+    /// Songs similar to the seed in this card (its id is a Spotify uri).
+    Radio(Card),
+    /// Videos saved from YouTube.
+    YtSaved,
+    /// The big player: cover, lyrics and visualiser.
+    NowPlaying,
+    /// A pasted YouTube link.
+    YouTube(String),
+    /// "Show all" for one shelf: everything in it, as a grid.
+    Shelf(Section),
+    Settings,
+    /// Listening stats.
+    Stats,
+}
+
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+enum Kind {
+    Album,
+    Artist,
+    Playlist,
+    Liked,
+    Radio,
+    /// The saved-videos entry in the sidebar.
+    YouTube,
+    YtVideo,
+    YtList,
+}
+
+/// Where clicking a card of this kind leads.
+/// Whether this copy was handed out as a YouTube player only: a file named
+/// `youtube-only` sits beside the program. Such a copy never shows anything of Spotify.
+fn youtube_edition() -> bool {
+    static IS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS.get_or_init(|| std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("youtube-only").exists())).unwrap_or(false))
+}
+
+/// The Spotify Client ID that came with this copy: the first line of `client-id.txt`
+/// beside the program, when there is one.
+fn shipped_client_id() -> Option<String> {
+    let file = std::env::current_exe().ok()?.parent()?.join("client-id.txt");
+    let id = std::fs::read_to_string(file).ok()?.lines().next()?.trim().to_owned();
+    (id.len() == 32 && id.chars().all(|c| c.is_ascii_alphanumeric())).then_some(id)
+}
+
+fn nav_for(kind: Kind, card: &Card) -> Nav {
+    match kind {
+        Kind::Album => Nav::Album(card.id.clone()),
+        Kind::Artist => Nav::Artist(card.clone()),
+        Kind::Playlist => Nav::Playlist(card.clone()),
+        Kind::Liked => Nav::Liked,
+        Kind::Radio => Nav::Radio(card.clone()),
+        Kind::YouTube => Nav::YtSaved,
+        Kind::YtVideo | Kind::YtList => Nav::YouTube(card.id.clone()),
+    }
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Section {
+    title: String,
+    kind: Kind,
+    cards: Vec<Card>,
+    /// Show a single row with a "Show all" link, instead of the full grid.
+    shelf: bool,
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct Page {
+    /// Small caption above the title, like "playlist".
+    #[serde(skip)]
+    label: &'static str,
+    title: String,
+    sub: String,
+    art: Option<String>,
+    /// Set on playlist pages, so songs can be removed and the playlist renamed.
+    playlist_id: Option<String>,
+    /// Quick-access tiles at the top of Home.
+    tiles: Vec<(Kind, Card)>,
+    tracks: Vec<Track>,
+    sections: Vec<Section>,
+}
+
+enum Msg {
+    Rice(theme::Rice),
+    Auth(Result<Arc<Auth>, String>),
+    Me(String, bool),
+    Library(Kind, Vec<Card>),
+    Recent(Vec<Track>),
+    Page(u64, Page),
+    Tiles(u64, Vec<(Kind, Card)>),
+    Tracks(u64, Vec<Track>),
+    Section(u64, Section),
+    Done(u64, Result<(), String>),
+    Liked(Vec<(String, bool)>),
+    Lyrics(String, Vec<lyrics::Line>, Vec<(u32, String)>),
+    /// Portraits, covers and albums for the stats page.
+    StatsLooks(stats::Looks),
+    /// The listening log was added to from outside; what to say about it.
+    StatsChanged(String),
+    /// The saved SoundCloud profile's rows for the library.
+    SoundCloud(Vec<Card>),
+    /// The uploads a song could play from, for the song with this uri.
+    Versions(String, Result<Vec<youtube::Version>, String>),
+    Chapters(String, Vec<(u32, String)>),
+    Suggested(String, Vec<Track>),
+    /// Whether a YouTube video (by id) is an official music video.
+    VideoKind(String, bool),
+    /// A song's backdrop is ready: (song uri, its sharpest cover url, blurred cover).
+    Backdrop(String, String, egui::ColorImage),
+    Tempo(String, Option<(f32, String)>),
+    Samples(String, Vec<details::Link>, Vec<details::Link>),
+    Toast(String),
+    /// Songs fetched for a cover's play button: play them, from the first.
+    PlayAll(Vec<Track>),
+    /// Go to this page: something looked up in the background has been found.
+    Go(Nav),
+    /// A playlist edit finished: show the page again.
+    Refresh,
+}
+
+/// An edit to the user's playlists.
+enum Edit {
+    /// A new playlist holding these songs.
+    Create(String, Vec<Track>),
+    /// These songs go into this playlist.
+    Add(Card, Vec<Track>),
+    Remove(String, Track),
+    Rename(String, String),
+    Delete(String),
+}
+
+/// A small window asking for a playlist name.
+/// What is known about the playing song. Each part is `None` until its lookup ends.
+#[derive(Default)]
+struct Facts {
+    /// Beats per minute and key, or `None` inside when they could not be worked out.
+    tempo: Option<Option<(f32, String)>>,
+    /// (songs this one samples, songs that sample this one).
+    samples: Option<(Vec<details::Link>, Vec<details::Link>)>,
+}
+
+/// The song being listened to, for the listening log: when it began, how long it
+/// has really been heard for, and where it was when last looked at.
+struct Hearing {
+    track: Track,
+    began: u64,
+    ms: u32,
+    pos: u32,
+    seen: Instant,
+}
+
+struct NameDialog {
+    heading: &'static str,
+    text: String,
+    /// The playlist being renamed; `None` creates a new one.
+    rename: Option<String>,
+    /// Songs to put into the new playlist.
+    with: Vec<Track>,
+}
+
+/// The seed card for a song's radio.
+fn radio_card(t: &Track) -> Card {
+    Card { id: t.uri.clone(), name: format!("{} Radio", t.name), sub: t.artists.clone(), art: t.art_big.clone().or(t.art.clone()), date: String::new() }
+}
+
+fn youtube_card(count: usize) -> Card {
+    Card { name: "Saved".into(), sub: format!("{count} from YouTube and SoundCloud"), ..Default::default() }
+}
+
+struct App {
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    client_id: String,
+    signing_in: bool,
+    /// Running as a YouTube player only, without a Spotify account.
+    no_spotify: bool,
+    /// The Client ID came with this copy of noobify, so the setup steps are not shown.
+    shipped_id: bool,
+    notice: Option<String>,
+    api: Option<Api>,
+    player: Option<PlayerHandle>,
+    user: String,
+    playlists: Vec<Card>,
+    albums: Vec<Card>,
+    artists: Vec<Card>,
+    /// Sidebar chip: show only this kind of library item.
+    lib_filter: Option<Kind>,
+    recent: Vec<Track>,
+    /// Every song played in noobify, newest first, with when (seconds since 1970).
+    /// Kept on disk, so songs from days ago can be found again.
+    history: Vec<(u64, Track)>,
+    /// The song last written to the history.
+    heard_uri: String,
+    nav: Option<Nav>,
+    back: Vec<Nav>,
+    forward: Vec<Nav>,
+    page: Page,
+    page_error: Option<String>,
+    loading: bool,
+    /// Identifies the newest page load; older workers see it change and stop.
+    load_id: Arc<AtomicU64>,
+    home_cache: Option<(Instant, Page)>,
+    /// While a page saved from last time is on screen, the fresh copy is gathered
+    /// here and swapped in whole, so the page never empties and refills.
+    fresh: Option<Page>,
+    /// Liked state of the songs seen so far, by uri.
+    liked: std::collections::HashMap<String, bool>,
+    yt_saved: Vec<Track>,
+    toast: Option<(Instant, String)>,
+    /// The "choose a version" window: the song, and its uploads once they are found.
+    versions: Option<(Track, Option<Result<Vec<youtube::Version>, String>>)>,
+    dialog: Option<NameDialog>,
+    /// Lyrics for the song with this uri; `None` while they are being fetched.
+    lyrics: Option<(String, Option<Vec<lyrics::Line>>)>,
+    /// Every word heard in the video playing and when, for lighting lyrics word by word.
+    lyric_heard: Vec<(u32, String)>,
+    hearing: Option<Hearing>,
+    /// The listening log as last read, and which span of it the stats page shows.
+    stats: Option<std::rc::Rc<Vec<stats::Play>>>,
+    stats_sum: Option<((u16, i64), std::rc::Rc<stats::Summary>)>,
+    /// A place among the page's spans, or a year (2024) for that year alone.
+    stats_span: u16,
+    stats_looks: stats::Looks,
+    stats_looking: bool,
+    /// The day opened on the stats page, and which rankings are shown in full.
+    stats_day: Option<i64>,
+    stats_more: u8,
+    /// The SoundCloud profile's rows in the library, and whether they were asked for.
+    sc_cards: Vec<Card>,
+    sc_asked: bool,
+    /// The lyric line last scrolled to.
+    lyric_at: usize,
+    /// The chapter the side panel last scrolled to.
+    chapter_at: usize,
+    /// Facts about the song that is playing, filled in as they are found.
+    facts: Option<(String, Facts)>,
+    /// Chapter markers of the YouTube video that is playing (uri, chapters).
+    chapters: Option<(String, Vec<(u32, String)>)>,
+    viz: Option<viz::Viz>,
+    viz_error: Option<String>,
+    viz_style: u8,
+    viz_in_bar: bool,
+    eq_on: bool,
+    /// Each equaliser band's gain in dB.
+    eq: [f32; 10],
+    /// The equaliser changed and is not saved yet.
+    eq_dirty: bool,
+    /// Which list is unfolded on the settings page.
+    unfolded: settings::Unfolded,
+    /// This frame's spectrum (bass first) and its peak markers, shared by every
+    /// place that draws one.
+    spectrum: Vec<f32>,
+    spectrum_peaks: Vec<f32>,
+    show_lyrics: bool,
+    /// The window is shrunk to a small always-on-top player.
+    mini: bool,
+    mini_wanted: bool,
+    /// Window size to return to when leaving the mini player.
+    full_place: Option<(Option<egui::Pos2>, egui::Vec2, bool)>,
+    /// How hard the bass is hitting right now (0 to 1), for the background glow.
+    pulse: f32,
+    search: String,
+    filter: String,
+    show_queue: bool,
+    /// Side panel tab: 0 queue, 1 suggestions, 2 recently played.
+    queue_tab: usize,
+    /// Songs like the one playing (its uri, then the songs; None while loading).
+    suggested: Option<(String, Option<Vec<Track>>)>,
+    volume: f32,
+    /// The volume to return to when un-muting.
+    muted: Option<f32>,
+    /// Fraction of the song the user is dragging the seek bar to.
+    seeking: Option<f32>,
+    backdrop: Option<egui::TextureHandle>,
+    /// The playing song's blurred cover, shown instead of the wallpaper once a song
+    /// has played, and the song it was last asked for.
+    art_backdrop: Option<egui::TextureHandle>,
+    art_for: String,
+    /// The sharpest cover found for a song: (song uri, image url).
+    big_art: Option<(String, String)>,
+    /// Show music videos in Now Playing when the song has one.
+    video_on: bool,
+    /// Which YouTube videos are official music videos; `None` while being asked.
+    video_kind: std::collections::HashMap<String, Option<bool>>,
+    /// The video on screen: its id, the decoder, and the picture last shown.
+    video: Option<(String, video::Video, Option<egui::TextureHandle>)>,
+    /// Offline mode with made-up data, for working on the look.
+    demo: bool,
+}
+
+fn main() -> eframe::Result {
+    if std::env::args().any(|a| a == "--probe-play") {
+        probe::play();
+        return Ok(());
+    }
+    if std::env::args().any(|a| a == "--probe") {
+        probe::run();
+        return Ok(());
+    }
+    // `--offscreen` keeps a test run out of the way: off the desktop, never focused,
+    // not on the taskbar. It can still be captured.
+    let offscreen = std::env::args().any(|a| a == "--offscreen");
+    let options = eframe::NativeOptions {
+        viewport: if offscreen { egui::ViewportBuilder::default().with_position([-6000.0, -6000.0]).with_active(false).with_taskbar(false) } else { egui::ViewportBuilder::default() }
+            .with_title("noobify")
+            // The app draws its own title bar: the top bar moves the window and holds its buttons.
+            .with_decorations(false)
+            .with_icon(theme::icon(theme::pal()))
+            .with_inner_size(start_size())
+            .with_min_inner_size([860.0, 540.0]),
+        ..Default::default()
+    };
+    if config::load().theme_list == 0 {
+        config::update(|c| (c.theme, c.theme_list) = (theme::migrated(c.theme), 1));
+    }
+    let settings = config::load();
+    theme::set_drift(settings.drift);
+    eq::set(settings.eq_on, &settings.eq);
+    output::EXTRA_DELAY_MS.store(settings.sound_delay, std::sync::atomic::Ordering::Relaxed);
+    youtube::keep_current();
+    // A video left behind by a run that was cut short.
+    let _ = std::fs::remove_dir_all(config::dir().join("video"));
+    eframe::run_native("noobify", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+/// The window's size at launch. `--size 860x540` sets it, for looking at the layout
+/// at a given size.
+fn start_size() -> [f32; 2] {
+    let asked = std::env::args().skip_while(|a| a != "--size").nth(1);
+    let parsed = asked.as_deref().and_then(|s| s.split_once('x')).and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?]));
+    parsed.unwrap_or([1280.0, 800.0])
+}
+
+/// Puts songs from either service into a playlist. Spotify's go into Spotify's own
+/// list. YouTube's cannot, so noobify keeps them with the playlist itself (each one
+/// once) and fetches their audio ahead of time.
+fn add_songs(api: &Api, playlist: &str, songs: Vec<Track>) -> Result<(), String> {
+    let (videos, spotify): (Vec<Track>, Vec<Track>) = songs.into_iter().partition(|t| youtube::is_track(&t.uri));
+    if !videos.is_empty() {
+        youtube::preload(videos.iter().filter_map(|t| youtube::source_for(t, true)).collect());
+        youtube::edit_extras(playlist, |list| {
+            for t in videos {
+                if !list.iter().any(|x| x.uri == t.uri) {
+                    list.push(t);
+                }
+            }
+        });
+    }
+    if spotify.is_empty() {
+        return Ok(());
+    }
+    api.add_to_playlist(playlist, &spotify.into_iter().map(|t| t.uri).collect::<Vec<_>>())
+}
+
+/// Opens a web address in the user's browser. (egui's own way of doing this is not
+/// part of this build, so links went nowhere.)
+fn open_link(url: &str) {
+    if !url.starts_with("https://") {
+        return;
+    }
+    #[cfg(windows)]
+    let done = std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).spawn();
+    #[cfg(not(windows))]
+    let done = std::process::Command::new("xdg-open").arg(url).spawn();
+    if done.is_err() {
+        trace("link: could not be opened");
+    }
+}
+
+fn history_file() -> std::path::PathBuf {
+    config::dir().join("history.json")
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The first credited artist of a song, for telling artists apart.
+fn lead_artist(t: &Track) -> String {
+    t.artists.split([',', '&']).next().unwrap_or_default().trim().to_lowercase()
+}
+
+/// Songs like `track` that the listener has most likely not heard.
+///
+/// What Spotify and YouTube call "similar" is mostly the same few hits. So this goes
+/// one step further out (songs similar to the less obvious similar songs), leaves out
+/// everything already liked, saved or recently played, gives each artist one song,
+/// and puts artists the listener does not have in their library first.
+/// Songs Last.fm's listeners play alongside this one, each found on YouTube so it can
+/// be played; songs by similar artists when the song itself is not known there.
+/// Nothing unless a Last.fm API key is saved.
+fn lastfm_similar(track: &Track) -> Vec<Track> {
+    if !lastfm::ready() {
+        return Vec::new();
+    }
+    let (artist, title, _) = lyrics::wanted(track);
+    let mut wanted: Vec<String> = lastfm::similar_tracks(&artist, &title, 12).into_iter().map(|(a, t)| format!("{a} {t}")).collect();
+    if wanted.is_empty() {
+        wanted = lastfm::similar_artists(&artist, 6);
+    }
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = wanted.iter().take(8).map(|q| s.spawn(move || youtube::search_counted(q).into_iter().next().map(|(t, _)| t))).collect();
+        jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
+    })
+}
+
+fn discover(track: &Track, player: &PlayerHandle, heard: &[Track]) -> Vec<Track> {
+    let similar = |t: &Track| -> Vec<Track> {
+        if youtube::is_track(&t.uri) { dig::similar(t) } else { player.radio(&t.uri).unwrap_or_default() }
+    };
+    // What the listener already has: liked songs (the copy kept from the last visit),
+    // songs saved from YouTube, and what was played lately.
+    let liked: Vec<Track> = snapshot_file(&Nav::Liked)
+        .and_then(|f| std::fs::read(f).ok())
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| serde_json::from_value(v["tracks"].clone()).ok())
+        .unwrap_or_default();
+    let saved = youtube::saved();
+    let own = || liked.iter().chain(&saved).chain(heard);
+    let known_songs: std::collections::HashSet<&str> = own().map(|t| t.uri.as_str()).collect();
+    let known_artists: std::collections::HashSet<String> = own().map(lead_artist).chain([lead_artist(track)]).collect();
+
+    // Two ways out from this song at once: what plays after it, and songs by the
+    // artists that sit next to this one.
+    let turn = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as usize);
+    let (mut near, dug) = std::thread::scope(|s| {
+        let dug = s.spawn(|| catalog::around(track, turn).1);
+        let also = s.spawn(|| lastfm_similar(track));
+        let mut near = similar(track);
+        // What Last.fm's listeners play alongside takes every other place near the top.
+        for (i, t) in also.join().unwrap_or_default().into_iter().enumerate() {
+            if !near.iter().any(|n| n.uri == t.uri) {
+                near.insert((i * 2 + 1).min(near.len()), t);
+            }
+        }
+        (near, dug.join().unwrap_or_default())
+    });
+    near.truncate(60);
+    // Step outwards from two of the similar songs by artists new to the listener; a
+    // different pair each time, so "refresh" really finds a different batch.
+    let fresh: Vec<&Track> = near.iter().filter(|t| !known_artists.contains(&lead_artist(t))).collect();
+    let seeds: Vec<Track> = (0..fresh.len().min(2)).map(|i| fresh[(turn + i * fresh.len() / 2) % fresh.len()].clone()).collect();
+    let far: Vec<Vec<Track>> = std::thread::scope(|s| {
+        let jobs: Vec<_> = seeds.iter().map(|seed| s.spawn(|| similar(seed))).collect();
+        jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
+    });
+    // The plain similar songs first, then those a step further out, taking turns.
+    let longest = far.iter().map(Vec::len).max().unwrap_or(0);
+    let pool = near.iter().chain((0..longest).flat_map(|i| far.iter().filter_map(move |list| list.get(i))));
+    let mut artists = std::collections::HashSet::new();
+    let (mut new, mut familiar) = (Vec::new(), Vec::new());
+    for t in pool {
+        let artist = lead_artist(t);
+        if t.uri == track.uri || known_songs.contains(t.uri.as_str()) || !artists.insert(artist.clone()) {
+            continue;
+        }
+        if known_artists.contains(&artist) { familiar.push(t.clone()) } else { new.push(t.clone()) }
+    }
+    // A neighbouring artist's song and a similar one by a new artist take turns;
+    // familiar artists come last.
+    let dug: Vec<Track> = dug.into_iter().filter(|t| t.uri != track.uri && !known_songs.contains(t.uri.as_str()) && !new.iter().any(|n| n.uri == t.uri)).collect();
+    let mut out = Vec::new();
+    let mut dug = dug.into_iter();
+    for t in new {
+        out.extend(dug.next());
+        out.push(t);
+    }
+    out.extend(dug);
+    out.extend(familiar);
+    out.truncate(40);
+    out
+}
+
+/// Where the last copy of a page is kept so it can be shown at once next time.
+/// Searches and one-off pages are not kept.
+fn snapshot_file(nav: &Nav) -> Option<std::path::PathBuf> {
+    let name = match nav {
+        Nav::Home => "home".to_owned(),
+        Nav::Liked => "liked".to_owned(),
+        Nav::Playlist(c) => format!("playlist-{}", c.id),
+        Nav::Album(id) => format!("album-{id}"),
+        Nav::Artist(c) => format!("artist-{}", c.id),
+        _ => return None,
+    };
+    let safe: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    Some(config::dir().join("pages").join(format!("{safe}.json")))
+}
+
+/// With `--trace`, notes how long after launch each step finished, in trace.log
+/// in the settings folder. For finding what is slow.
+fn trace(what: &str) {
+    use std::io::Write;
+    static START: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
+    let Some(start) = START.get_or_init(|| std::env::args().any(|a| a == "--trace").then(Instant::now)) else { return };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(config::dir().join("trace.log")) {
+        let _ = writeln!(f, "{:7.2}s  {what}", start.elapsed().as_secs_f32());
+    }
+}
+
+fn liked_card() -> Card {
+    Card { id: "liked".into(), name: "Liked Songs".into(), sub: "Playlist".into(), ..Default::default() }
+}
+
+/// The albums these tracks come from, in order, without repeats.
+fn distinct_albums(tracks: &[Track]) -> Vec<Card> {
+    let mut out: Vec<Card> = Vec::new();
+    for t in tracks {
+        if !t.album_id.is_empty() && !out.iter().any(|c| c.id == t.album_id) {
+            out.push(Card {
+                id: t.album_id.clone(),
+                name: t.album.clone(),
+                sub: t.artists.clone(),
+                art: t.art_big.clone(),
+                date: String::new(),
+            });
+        }
+    }
+    out
+}
+
+fn shelf(title: &str, kind: Kind, cards: Vec<Card>) -> Section {
+    Section { title: title.into(), kind, cards, shelf: true }
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let ctx = &cc.egui_ctx;
+        egui_extras::install_image_loaders(ctx);
+        // Covers come through our own loader: saved on disk, bounded in memory.
+        ctx.add_bytes_loader(Arc::new(art::Loader::new()));
+        theme::install_fonts(ctx);
+        theme::apply(ctx, theme::pal());
+
+        let (tx, rx) = channel();
+        let cfg = config::load();
+        let mut app = Self {
+            tx,
+            rx,
+            client_id: cfg.client_id.clone(),
+            signing_in: false,
+            no_spotify: false,
+            shipped_id: false,
+            notice: None,
+            liked: Default::default(),
+            yt_saved: {
+                let saved = youtube::saved();
+                youtube::tidy_bank();
+                youtube::set_levelling(config::load().level_volume);
+                youtube::preload(saved.iter().filter_map(|t| youtube::source_for(t, true)).collect());
+                saved
+            },
+            toast: None,
+            versions: None,
+            dialog: None,
+            lyrics: None,
+            lyric_heard: Vec::new(),
+            hearing: None,
+            stats: None,
+            stats_sum: None,
+            stats_span: 1,
+            stats_looks: stats::Looks::default(),
+            stats_looking: false,
+            stats_day: None,
+            stats_more: 0,
+            sc_cards: Vec::new(),
+            sc_asked: false,
+            lyric_at: usize::MAX,
+            chapter_at: usize::MAX,
+            chapters: None,
+            facts: None,
+            viz: None,
+            viz_error: None,
+            viz_style: std::env::args().skip_while(|a| a != "--viz").nth(1).and_then(|n| n.parse().ok()).unwrap_or(config::load().viz_style),
+            viz_in_bar: config::load().viz_in_bar,
+            eq_on: config::load().eq_on,
+            eq: config::load().eq,
+            eq_dirty: false,
+            unfolded: Default::default(),
+            spectrum: Vec::new(),
+            spectrum_peaks: Vec::new(),
+            show_lyrics: config::load().lyrics,
+            mini: false,
+            mini_wanted: std::env::args().any(|a| a == "--mini"),
+            full_place: None,
+            pulse: 0.0,
+            api: None,
+            player: None,
+            user: String::new(),
+            playlists: Vec::new(),
+            albums: Vec::new(),
+            artists: Vec::new(),
+            lib_filter: None,
+            recent: Vec::new(),
+            history: std::fs::read(history_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
+            heard_uri: String::new(),
+            nav: None,
+            back: Vec::new(),
+            forward: Vec::new(),
+            page: Page::default(),
+            page_error: None,
+            loading: false,
+            load_id: Arc::new(AtomicU64::new(0)),
+            home_cache: None,
+            fresh: None,
+            search: String::new(),
+            filter: String::new(),
+            show_queue: true,
+            queue_tab: 0,
+            suggested: None,
+            volume: cfg.volume,
+            muted: None,
+            seeking: None,
+            backdrop: None,
+            art_backdrop: None,
+            art_for: String::new(),
+            big_art: None,
+            video_on: config::load().video,
+            video_kind: Default::default(),
+            video: None,
+            demo: std::env::args().any(|a| a == "--demo"),
+        };
+        app.watch_wallpaper(ctx);
+        if app.demo {
+            app.start_demo(ctx);
+        } else if cfg.youtube_only || youtube_edition() {
+            app.start_without_spotify(ctx);
+        } else if !cfg.client_id.is_empty() && !cfg.refresh_token.is_empty() {
+            app.sign_in(ctx, Some(cfg.refresh_token));
+        } else if let Some(id) = shipped_client_id().filter(|_| cfg.client_id.is_empty()) {
+            // A copy handed to friends carries the Client ID they were added to.
+            app.client_id = id;
+            app.shipped_id = true;
+        }
+        app
+    }
+
+    /// Re-derives the theme whenever the desktop wallpaper changes.
+    fn watch_wallpaper(&self, ctx: &egui::Context) {
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let mut seen = None;
+            loop {
+                let path = theme::wallpaper_path();
+                let key = (path.as_deref().and_then(theme::modified), path);
+                if seen.as_ref() != Some(&key) {
+                    seen = Some(key);
+                    if tx.send(Msg::Rice(theme::compute())).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+                std::thread::sleep(Duration::from_secs(4));
+            }
+        });
+    }
+
+    /// Signs in on a worker thread: silently with a stored token, else through the browser.
+    fn sign_in(&mut self, ctx: &egui::Context, refresh: Option<String>) {
+        self.signing_in = true;
+        self.notice = None;
+        let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.client_id.trim().to_owned());
+        std::thread::spawn(move || {
+            let result = match refresh {
+                Some(r) => Auth::resume(&id, &r).map_err(|e| format!("Saved sign-in expired, please sign in again. ({e})")),
+                None => Auth::login(&id),
+            };
+            let _ = tx.send(Msg::Auth(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn signed_in(&mut self, ctx: &egui::Context, auth: Arc<Auth>) {
+        // The library as it was last time, until the fresh one arrives.
+        let saved = std::fs::read_to_string(config::dir().join("pages").join("library.json")).ok().and_then(|s| serde_json::from_str(&s).ok());
+        if let Some((playlists, albums, artists)) = saved {
+            (self.playlists, self.albums, self.artists) = (playlists, albums, artists);
+        }
+
+        let api = Api::new(auth);
+        let repaint = ctx.clone();
+        match PlayerHandle::start(false, Some(api.clone()), Arc::new(move || repaint.request_repaint()), self.volume) {
+            Ok(p) => {
+                if config::load().media_keys {
+                    let repaint = ctx.clone();
+                    p.media_keys(move || repaint.request_repaint());
+                }
+                self.player = Some(p);
+            }
+            Err(e) => self.notice = Some(format!("Audio is unavailable: {e}")),
+        }
+        self.refresh_library(ctx, &api);
+        self.api = Some(api);
+        self.go(ctx, Nav::Home);
+    }
+
+    /// Fetches the library sidebar (playlists, saved albums, followed artists) in the
+    /// background.
+    fn refresh_library(&self, ctx: &egui::Context, api: &Api) {
+        let (tx, ctx, api) = (self.tx.clone(), ctx.clone(), api.clone());
+        std::thread::spawn(move || {
+            let send = |m: Msg| {
+                let _ = tx.send(m);
+                ctx.request_repaint();
+            };
+            if let Ok((name, premium)) = api.me() {
+                send(Msg::Me(name, premium));
+            }
+            if let Ok(lists) = api.playlists() {
+                send(Msg::Library(Kind::Playlist, lists));
+            }
+            let mut albums = Vec::new();
+            let _ = api.saved_albums(|page| {
+                albums.extend(page);
+                true
+            });
+            send(Msg::Library(Kind::Album, albums));
+            if let Ok(artists) = api.followed_artists() {
+                send(Msg::Library(Kind::Artist, artists));
+            }
+        });
+    }
+
+    /// Takes a playlist, album or artist out of noobify's library. Only here: it stays
+    /// exactly as it is on Spotify, and can be brought back from the account menu.
+    fn hide_from_library(&mut self, c: &Card) {
+        let entry = (c.id.clone(), c.name.clone());
+        config::update(|cfg| {
+            if !cfg.hidden.iter().any(|(id, _)| *id == entry.0) {
+                cfg.hidden.push(entry);
+            }
+        });
+        for list in [&mut self.playlists, &mut self.albums, &mut self.artists] {
+            list.retain(|x| x.id != c.id);
+        }
+        self.toast = Some((Instant::now(), format!("{} is hidden from noobify. Bring it back from the account menu", c.name)));
+    }
+
+    /// Notes what the listener is not interested in. It goes from Home, the For you list
+    /// and Up next at once, and counts against its kind of music from then on.
+    fn not_interested(&mut self, what: &[(u8, String, String)]) {
+        for (kind, key, label) in what {
+            dig::pass(*kind, key, label);
+        }
+        if let Some((_, _, label)) = what.last() {
+            let label: String = label.chars().take(40).collect();
+            self.toast = Some((Instant::now(), format!("Noted: less like {label}. Take it back from the account menu")));
+        }
+    }
+
+    /// Shows a hidden playlist, album or artist again (all of them when `id` is None).
+    fn unhide(&mut self, ctx: &egui::Context, id: Option<&str>) {
+        config::update(|cfg| cfg.hidden.retain(|(h, _)| id.is_some_and(|id| id != h)));
+        if let Some(api) = &self.api {
+            self.refresh_library(ctx, api);
+        }
+    }
+
+    /// Starts noobify as a YouTube player: everything but the Spotify library, search
+    /// and radio. Remembered, until Spotify is connected from the account menu.
+    fn start_without_spotify(&mut self, ctx: &egui::Context) {
+        config::update(|c| c.youtube_only = true);
+        self.no_spotify = true;
+        self.user = "YouTube".into();
+        let repaint = ctx.clone();
+        match PlayerHandle::start(true, None, Arc::new(move || repaint.request_repaint()), self.volume) {
+            Ok(p) => {
+                if config::load().media_keys {
+                    let repaint = ctx.clone();
+                    p.media_keys(move || repaint.request_repaint());
+                }
+                self.player = Some(p);
+            }
+            Err(e) => self.notice = Some(format!("Audio is unavailable: {e}")),
+        }
+        self.api = Some(Api::new(Auth::none()));
+        // For looking at a page straight away: `--find "words"` starts on that search.
+        match std::env::args().skip_while(|a| a != "--find").nth(1) {
+            _ if std::env::args().any(|a| a == "--settings") => self.go(ctx, Nav::Settings),
+            Some(q) => self.go(ctx, Nav::Search(q)),
+            None => self.go(ctx, Nav::Home),
+        }
+    }
+
+    fn sign_out(&mut self) {
+        config::update(|c| {
+            c.refresh_token.clear();
+            c.youtube_only = false;
+        });
+        self.no_spotify = false;
+        session::forget();
+        self.load_id.fetch_add(1, Ordering::Relaxed);
+        self.api = None;
+        self.player = None; // dropping the last handle stops the engine
+        self.playlists.clear();
+        self.albums.clear();
+        self.artists.clear();
+        self.recent.clear();
+        self.back.clear();
+        self.forward.clear();
+        self.home_cache = None;
+        self.fresh = None;
+        // Saved pages belong to the account that was signed in.
+        let _ = std::fs::remove_dir_all(config::dir().join("pages"));
+        self.nav = None;
+        self.page = Page::default();
+    }
+
+    /// Navigates to `nav`, remembering the current page for the back button.
+    fn open(&mut self, ctx: &egui::Context, nav: Nav) {
+        if let Some(cur) = self.nav.take() {
+            self.back.push(cur);
+        }
+        self.forward.clear();
+        self.go(ctx, nav);
+    }
+
+    fn go_back(&mut self, ctx: &egui::Context) {
+        if let Some(prev) = self.back.pop() {
+            self.forward.extend(self.nav.take());
+            self.go(ctx, prev);
+        }
+    }
+
+    fn go_forward(&mut self, ctx: &egui::Context) {
+        if let Some(next) = self.forward.pop() {
+            self.back.extend(self.nav.take());
+            self.go(ctx, next);
+        }
+    }
+
+    fn go(&mut self, ctx: &egui::Context, nav: Nav) {
+        let id = self.load_id.fetch_add(1, Ordering::Relaxed) + 1;
+        self.nav = Some(nav.clone());
+        self.page = Page::default();
+        self.fresh = None;
+        self.page_error = None;
+        self.filter.clear();
+        self.loading = false;
+
+        // Pages that need no network.
+        match &nav {
+            Nav::Shelf(s) => {
+                self.page = Page { title: s.title.clone(), sections: vec![Section { title: String::new(), shelf: false, ..s.clone() }], ..Default::default() };
+                return;
+            }
+            Nav::NowPlaying | Nav::Settings | Nav::Stats => return,
+            Nav::YtSaved => {
+                self.page = Page { label: "youtube", title: "Saved".into(), sub: "Songs saved from YouTube and SoundCloud".into(), tracks: self.yt_saved.clone(), ..Default::default() };
+                return;
+            }
+            Nav::Home => {
+                if let Some((at, page)) = &self.home_cache {
+                    if at.elapsed() < HOME_TTL {
+                        self.page = page.clone();
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+        if self.demo {
+            self.page = self.demo_page(&nav);
+            return;
+        }
+        let Some(api) = self.api.clone() else { return };
+        self.loading = true;
+        // Show what this page held last time at once; the fresh copy replaces it.
+        if let Some(mut page) = snapshot_file(&nav).and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| serde_json::from_str::<Page>(&s).ok()) {
+            page.label = match nav {
+                Nav::Liked | Nav::Playlist(_) => "playlist",
+                Nav::Album(_) => "album",
+                Nav::Artist(_) => "artist",
+                _ => "",
+            };
+            self.check_liked(&ctx.clone(), &page.tracks);
+            self.page = page;
+            self.fresh = Some(Page::default());
+        }
+        let (tx, ctx, live) = (self.tx.clone(), ctx.clone(), self.load_id.clone());
+        let (playlists, player) = (self.playlists.clone(), self.player.clone());
+        let session_player = player.clone();
+        let radio = move |uri: &str| player.as_ref().ok_or("Audio is unavailable".to_owned()).and_then(|p| p.radio(uri));
+        std::thread::spawn(move || {
+            let send = |m: Msg| {
+                match &m {
+                    Msg::Page(_, p) => trace(&format!("page {}", p.title)),
+                    Msg::Section(_, s) => trace(&format!("section {}", s.title)),
+                    Msg::Tracks(_, t) => trace(&format!("tracks {}", t.len())),
+                    Msg::Done(_, r) => trace(&format!("done {r:?}")),
+                    _ => {}
+                }
+                let _ = tx.send(m);
+                ctx.request_repaint();
+            };
+            let alive = || live.load(Ordering::Relaxed) == id;
+            let result = (|| -> Result<(), String> {
+                match nav {
+                    Nav::Shelf(_) | Nav::YtSaved | Nav::NowPlaying | Nav::Settings | Nav::Stats => Ok(()),
+                    Nav::Radio(c) => {
+                        let page = Page { label: "radio", title: c.name, sub: format!("Songs like {}", c.sub), art: c.art, ..Default::default() };
+                        send(Msg::Page(id, page));
+                        send(Msg::Tracks(id, radio(&c.id)?));
+                        Ok(())
+                    }
+                    Nav::YouTube(url) if url.starts_with("crates:") => {
+                        // Every crate, three ways: for this listener, by sound, by place.
+                        let grid = |title: &str, cards: Vec<Card>| Section { title: title.into(), kind: Kind::YtList, cards, shelf: false };
+                        let all: Vec<Card> = {
+                            let jobs: Vec<_> = (0..dig::REGIONS.len() as u8).map(|r| std::thread::spawn(move || dig::region_cards(r))).collect();
+                            jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
+                        };
+                        let cards = |crates: Vec<&'static dig::Crate>| -> Vec<Card> { crates.iter().filter_map(|cr| all.iter().find(|c| c.name == cr.name).cloned()).collect() };
+                        let sub = match &url[7..] {
+                            "now" => "What is being made now, your own kinds of music first",
+                            "sound" => "Every crate, by kind of music",
+                            "place" => "Every crate, by part of the world",
+                            _ => "Picked from what you play here, then further and further out",
+                        };
+                        send(Msg::Page(id, Page { label: "crates", title: "Crates".into(), sub: sub.into(), ..Default::default() }));
+                        match &url[7..] {
+                            view @ ("sound" | "now") => {
+                                // The listener's own kinds of music first.
+                                let taste = dig::taste();
+                                let mut families: Vec<usize> = (0..dig::FAMILIES.len()).collect();
+                                families.sort_by(|a, b| taste[*b].total_cmp(&taste[*a]));
+                                for f in families {
+                                    send(Msg::Section(id, grid(dig::FAMILIES[f], cards(dig::CRATES.iter().filter(|c| c.family as usize == f && (view == "sound" || c.now)).collect()))));
+                                }
+                            }
+                            "place" => {
+                                for (r, name) in dig::REGIONS.iter().enumerate() {
+                                    send(Msg::Section(id, grid(name, cards(dig::CRATES.iter().filter(|c| c.region as usize == r).collect()))));
+                                }
+                            }
+                            _ => {
+                                let (lane, door, rest) = dig::piles();
+                                for (title, pile) in [("In your lane", lane), ("Next door to what you play", door), ("Somewhere else entirely", rest)] {
+                                    if !pile.is_empty() {
+                                        send(Msg::Section(id, grid(title, cards(pile))));
+                                    }
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+                    Nav::YouTube(url) if url.starts_with("crate:") => {
+                        // A crate to dig through: its little-heard songs, then playlists
+                        // and long sets from the same scene.
+                        let cr = dig::by_name(&url[6..]).ok_or("That crate is not here any more")?;
+                        let songs = dig::gems(cr, 40);
+                        let page = Page { label: "crate", title: cr.name.into(), sub: cr.place.into(), art: songs.first().and_then(|t| t.art.clone()), tracks: songs, ..Default::default() };
+                        send(Msg::Page(id, page));
+                        for (title, kind, cards) in [("Playlists from this crate", Kind::YtList, youtube::playlists(cr.query)), ("Long sets and albums", Kind::YtVideo, youtube::long_mixes(cr.query))] {
+                            if !cards.is_empty() && alive() {
+                                send(Msg::Section(id, shelf(title, kind, cards)));
+                            }
+                        }
+                        Ok(())
+                    }
+                    Nav::YouTube(url) if catalog::is_found(&url) => {
+                        // A song from the catalogue opens as its album.
+                        let song = catalog::song(&url).ok_or("That song could not be found")?;
+                        let (card, tracks) = catalog::album(&song.album_id).ok_or("That album could not be found")?;
+                        let year = card.date.get(..4).unwrap_or_default();
+                        let sub = if year.is_empty() { card.sub } else { format!("{} · {year}", card.sub) };
+                        youtube::warm(&tracks);
+                        send(Msg::Page(id, Page { label: "album", title: card.name, sub, art: card.art, tracks, ..Default::default() }));
+                        Ok(())
+                    }
+                    Nav::YouTube(url) => {
+                        let found = youtube::open(&url)?;
+                        let topic = youtube::topic(&found.title);
+                        let first = found.tracks.first().map(|t| t.uri.clone()).unwrap_or_default();
+                        let page = Page { label: "youtube", title: found.title, sub: found.sub, art: found.art, tracks: found.tracks, ..Default::default() };
+                        send(Msg::Page(id, page));
+                        if found.single && alive() {
+                            // Similar songs, from YouTube's own mix for this video.
+                            let similar: Vec<Track> = dig::similar(&Track { uri: first.clone(), ..Default::default() }).into_iter().filter(|t| t.uri != first).collect();
+                            send(Msg::Tracks(id, similar));
+                        }
+                        for (title, kind, cards) in [("Long mixes", Kind::YtVideo, youtube::long_mixes(&topic)), ("Playlists", Kind::YtList, youtube::playlists(&topic))] {
+                            if !cards.is_empty() && alive() {
+                                send(Msg::Section(id, shelf(title, kind, cards)));
+                            }
+                        }
+                        Ok(())
+                    }
+                    Nav::Home => {
+                        // Right after sign-in the sidebar may not have loaded yet; fetch what Home needs.
+                        let playlists = if playlists.is_empty() { api.playlists().unwrap_or_default() } else { playlists };
+                        let quick = |recent: &[Card]| -> Vec<(Kind, Card)> {
+                            let mut tiles = vec![(Kind::Liked, liked_card())];
+                            tiles.extend(recent.iter().take(4).map(|c| (Kind::Album, c.clone())));
+                            let room = 8 - tiles.len();
+                            tiles.extend(playlists.iter().take(room).map(|c| (Kind::Playlist, c.clone())));
+                            tiles
+                        };
+                        send(Msg::Page(id, Page { title: "Home".into(), tiles: quick(&[]), ..Default::default() }));
+                        // YouTube's picks take a few seconds, so they are fetched alongside.
+                        let (seed_tx, seed_rx) = channel::<Vec<Track>>();
+                        let from_youtube = std::thread::spawn(move || youtube::home_shelves(&seed_rx.recv().unwrap_or_default()));
+                        let mut from_crates = Some(std::thread::spawn(dig::home));
+                        let trending = std::thread::spawn(dig::trending);
+                        let mut seed_tx = Some(seed_tx);
+                        // What was played in noobify itself, on either service, decides what is
+                        // suggested; Spotify's own list only stands in before anything was.
+                        let played = dig::history();
+                        let spotify_recent = api.recently_played().unwrap_or_default();
+                        let recent_cards = distinct_albums(&spotify_recent);
+                        send(Msg::Tiles(id, quick(&recent_cards)));
+                        send(Msg::Recent(spotify_recent.clone()));
+                        // One seed per artist, newest first.
+                        let mut seeds: Vec<Track> = Vec::new();
+                        for t in if played.is_empty() { &spotify_recent } else { &played } {
+                            if seeds.len() < 12 && !seeds.iter().any(|s| s.uri == t.uri || lead_artist(s) == lead_artist(t)) {
+                                seeds.push(t.clone());
+                            }
+                        }
+                        let near = {
+                            let seeds = seeds.clone();
+                            std::thread::spawn(move || dig::near(&seeds))
+                        };
+                        if let Some(tx) = seed_tx.take() {
+                            let _ = tx.send(seeds.clone());
+                        }
+                        // Each shelf is optional: one that fails to load is simply left out.
+                        let videos: Vec<Card> = played.iter().filter(|t| youtube::is_track(&t.uri)).take(20).map(youtube::video_card).collect();
+                        if !videos.is_empty() {
+                            send(Msg::Section(id, shelf("Jump back in", Kind::YtVideo, videos)));
+                        }
+                        // First what sits right next to the artists played lately: songs by
+                        // their neighbours, and those artists themselves.
+                        let (shelves, artists) = near.join().unwrap_or_default();
+                        for (title, cards) in shelves {
+                            send(Msg::Section(id, shelf(&title, Kind::YtVideo, cards)));
+                        }
+                        if artists.len() >= 4 {
+                            send(Msg::Section(id, shelf("Artists near what you play", Kind::Artist, artists)));
+                        }
+                        let mut yt = from_youtube.join().unwrap_or_default();
+                        if !yt.finds.is_empty() {
+                            send(Msg::Section(id, shelf("New finds from what you played", Kind::YtVideo, std::mem::take(&mut yt.finds))));
+                        }
+                        // What is being played a lot right now, around what was played here.
+                        let mut trending = trending.join().unwrap_or_default();
+                        if !trending.songs.is_empty() {
+                            send(Msg::Section(id, shelf("Popular this month around what you play", Kind::YtVideo, std::mem::take(&mut trending.songs))));
+                        }
+                        if !trending.flips.is_empty() {
+                            send(Msg::Section(id, shelf("Mashups, edits and remixes", Kind::YtVideo, std::mem::take(&mut trending.flips))));
+                        }
+                        if !trending.mixes.is_empty() {
+                            send(Msg::Section(id, shelf("Trending mixes and sets", Kind::YtVideo, std::mem::take(&mut trending.mixes))));
+                        }
+                        if !yt.long.is_empty() {
+                            send(Msg::Section(id, shelf("Long mixes and sets", Kind::YtVideo, std::mem::take(&mut yt.long))));
+                        }
+                        if !yt.playlists.is_empty() {
+                            send(Msg::Section(id, shelf("Playlists around what you played", Kind::YtList, std::mem::take(&mut yt.playlists))));
+                        }
+                        if let Some((name, cards)) = yt.saved.take() {
+                            send(Msg::Section(id, shelf(&format!("Because you saved {name}"), Kind::YtVideo, cards)));
+                        }
+                        // Last of all here, for digging: scenes of today and crates of old records, near the listener's
+                        // taste and further out, each with the songs of one of them.
+                        let mut dug = from_crates.take().and_then(|h| h.join().ok()).filter(|_| config::load().home_crates);
+                        if let Some(dug) = dug.as_mut() {
+                            if !dug.scenes.is_empty() {
+                                send(Msg::Section(id, shelf("Scenes right now", Kind::YtList, std::mem::take(&mut dug.scenes))));
+                            }
+                            if let Some((title, songs)) = dug.from_scene.take() {
+                                send(Msg::Section(id, shelf(&title, Kind::YtVideo, songs.iter().map(youtube::video_card).collect())));
+                            }
+                        }
+                        if let Some(dug) = dug.as_mut() {
+                            if !dug.crates.is_empty() {
+                                send(Msg::Section(id, shelf("Crates: dig somewhere new", Kind::YtList, std::mem::take(&mut dug.crates))));
+                            }
+                            if let Some((title, songs)) = dug.from_crate.take() {
+                                send(Msg::Section(id, shelf(&title, Kind::YtVideo, songs.iter().map(youtube::video_card).collect())));
+                            }
+                        }
+                        // Spotify's side comes after: what was played there, and its radio for
+                        // the Spotify songs among those played here.
+                        if !recent_cards.is_empty() {
+                            send(Msg::Section(id, shelf("Recently played on Spotify", Kind::Album, recent_cards.clone())));
+                        }
+                        let mut picks: Vec<Card> = Vec::new();
+                        for seed in seeds.iter().filter(|t| !youtube::is_track(&t.uri)).take(2) {
+                            for c in distinct_albums(&radio(&seed.uri).unwrap_or_default()) {
+                                if !recent_cards.iter().chain(&picks).any(|k| k.id == c.id) {
+                                    picks.push(c);
+                                }
+                            }
+                        }
+                        if !picks.is_empty() {
+                            send(Msg::Section(id, shelf("Recommended on Spotify", Kind::Album, picks)));
+                        }
+                        let top = api.top_artists().unwrap_or_default();
+                        let mut fresh: Vec<Card> = Vec::new();
+                        for artist in top.iter().take(6) {
+                            if !alive() {
+                                return Ok(());
+                            }
+                            let found = match session_player.as_ref().map(|p| p.releases(&artist.id, 3)) {
+                                Some(Ok(cards)) => Ok(cards),
+                                _ => api.artist_albums(&artist.id),
+                            };
+                            if let Ok(mut releases) = found {
+                                releases.sort_by(|a, b| b.date.cmp(&a.date));
+                                let new: Vec<Card> = releases.into_iter().take(3).filter(|r| !fresh.iter().any(|f| f.id == r.id)).collect();
+                                fresh.extend(new);
+                            }
+                        }
+                        fresh.sort_by(|a, b| b.date.cmp(&a.date));
+                        if !fresh.is_empty() {
+                            send(Msg::Section(id, shelf("New from artists you love", Kind::Album, fresh)));
+                        }
+                        if !top.is_empty() {
+                            send(Msg::Section(id, shelf("Your top artists", Kind::Artist, top)));
+                        }
+                        if let Ok(tracks) = api.top_tracks() {
+                            let cards = distinct_albums(&tracks);
+                            if !cards.is_empty() {
+                                send(Msg::Section(id, shelf("On repeat", Kind::Album, cards)));
+                            }
+                        }
+                        Ok(())
+                    }
+                    Nav::Liked => {
+                        send(Msg::Page(id, Page { label: "playlist", title: "Liked Songs".into(), ..Default::default() }));
+                        // Songs liked from YouTube lead; they are already on this computer.
+                        send(Msg::Tracks(id, youtube::saved()));
+                        if !api.connected() {
+                            return Ok(());
+                        }
+                        api.liked(|t| {
+                            send(Msg::Tracks(id, t));
+                            alive()
+                        })
+                    }
+                    Nav::Playlist(c) => {
+                        let page = Page { label: "playlist", title: c.name, sub: c.sub, art: c.art, playlist_id: Some(c.id.clone()), ..Default::default() };
+                        send(Msg::Page(id, page));
+                        let listed = api.playlist(&c.id, |t| {
+                            send(Msg::Tracks(id, t));
+                            alive()
+                        });
+                        let listed = match (listed, &session_player) {
+                            // Spotify's Web API will not list other people's playlists for
+                            // this app, so those are read through the playback session.
+                            (Err(e), Some(player)) if e.contains("403") || e.contains("404") => player.playlist(&c.id).map(|tracks| send(Msg::Tracks(id, tracks))),
+                            (listed, _) => listed,
+                        };
+                        // The YouTube songs added to this playlist follow Spotify's.
+                        let videos = youtube::extras(&c.id);
+                        if !videos.is_empty() {
+                            send(Msg::Tracks(id, videos));
+                        }
+                        listed
+                    }
+                    Nav::Album(album) if catalog::is_found(&album) => {
+                        let (card, tracks) = catalog::album(&album).ok_or("That album could not be found")?;
+                        let year = card.date.get(..4).unwrap_or_default();
+                        let sub = if year.is_empty() { card.sub } else { format!("{} · {year}", card.sub) };
+                        youtube::warm(&tracks);
+                        send(Msg::Page(id, Page { label: "album", title: card.name, sub, art: card.art, tracks, ..Default::default() }));
+                        Ok(())
+                    }
+                    Nav::Artist(c) if catalog::is_found(&c.id) => {
+                        send(Msg::Page(id, Page { label: "artist", title: c.name.clone(), art: c.art.clone(), ..Default::default() }));
+                        send(Msg::Tracks(id, catalog::top(&c.id, 10)));
+                        for (title, kind, cards) in [("Albums and singles", Kind::Album, catalog::releases(&c.id)), ("Fans also like", Kind::Artist, catalog::related(&c.id))] {
+                            if !cards.is_empty() && alive() {
+                                send(Msg::Section(id, Section { title: title.into(), kind, cards, shelf: false }));
+                            }
+                        }
+                        Ok(())
+                    }
+                    Nav::Album(album) => {
+                        let a = match (api.album(&album), &session_player) {
+                            (Err(_), Some(player)) => player.album(&album)?,
+                            (a, _) => a?,
+                        };
+                        let year = a.card.date.get(..4).unwrap_or_default();
+                        let sub = if year.is_empty() { a.card.sub } else { format!("{} · {year}", a.card.sub) };
+                        if config::load().audio_from_youtube {
+                            youtube::warm(&a.tracks);
+                        }
+                        let page = Page { label: "album", title: a.card.name, sub, art: a.card.art, tracks: a.tracks, ..Default::default() };
+                        send(Msg::Page(id, page));
+                        Ok(())
+                    }
+                    Nav::Artist(c) => {
+                        send(Msg::Page(id, Page { label: "artist", title: c.name.clone(), art: c.art.clone(), ..Default::default() }));
+                        // Popular songs and similar artists come through the playback session;
+                        // the Web API stopped giving them to apps like this one.
+                        let (tracks, related) = match session_player.as_ref().map(|p| p.artist(&c.id)) {
+                            Some(Ok(found)) => found,
+                            _ => (api.artist_top_tracks(&c.id).unwrap_or_default(), Vec::new()),
+                        };
+                        send(Msg::Tracks(id, tracks));
+                        let cards = match session_player.as_ref().map(|p| p.releases(&c.id, 30)) {
+                            Some(Ok(cards)) if !cards.is_empty() => cards,
+                            _ => api.artist_albums(&c.id)?,
+                        };
+                        send(Msg::Section(id, Section { title: "Albums and singles".into(), kind: Kind::Album, cards, shelf: false }));
+                        if !related.is_empty() {
+                            send(Msg::Section(id, Section { title: "Fans also like".into(), kind: Kind::Artist, cards: related, shelf: false }));
+                        }
+                        Ok(())
+                    }
+                    Nav::Search(q) => {
+                        // Everything is asked at the same time. The records themselves lead
+                        // (they know their album and artist), then YouTube's uploads.
+                        let videos = {
+                            let q = q.clone();
+                            std::thread::spawn(move || youtube::search(&q))
+                        };
+                        let sounds = {
+                            let q = q.clone();
+                            std::thread::spawn(move || youtube::sound_search(&q, 20))
+                        };
+                        // Without Spotify, the open catalogue says which records there are.
+                        let records = {
+                            let (q, on) = (q.clone(), !api.connected());
+                            std::thread::spawn(move || if on { catalog::search(&q) } else { Default::default() })
+                        };
+                        let spotify = if api.connected() { api.search(&q) } else { Ok(Default::default()) };
+                        let (records, albums, artists) = records.join().unwrap_or_default();
+                        let mut tracks = videos.join().unwrap_or_default();
+                        let from_youtube = tracks.len();
+                        let found = match spotify {
+                            Ok(found) => Some(found),
+                            Err(e) if tracks.is_empty() => return Err(e),
+                            Err(_) => None,
+                        };
+                        let from_spotify = found.as_ref().map_or(0, |f| f.tracks.len());
+                        let mut known: Vec<Track> = found.iter().flat_map(|f| f.tracks.iter().cloned()).chain(records).collect();
+                        let rest = known.split_off(known.len().min(5));
+                        let lead = known.len();
+                        tracks.splice(0..0, known);
+                        tracks.extend(rest);
+                        let sub = if api.connected() { format!("{from_spotify} from Spotify, {from_youtube} from YouTube") } else if lead > 0 { format!("{lead} records, then {from_youtube} from YouTube") } else { format!("{from_youtube} from YouTube") };
+                        youtube::warm(&tracks);
+                        send(Msg::Page(id, Page { label: "search", title: format!("\"{q}\""), sub, tracks, ..Default::default() }));
+                        // SoundCloud's answers have a shelf of their own under the songs.
+                        let sounds: Vec<Card> = youtube::sound_playable(sounds.join().unwrap_or_default().into_iter().map(|(t, _)| t).collect()).iter().map(youtube::video_card).collect();
+                        if !sounds.is_empty() {
+                            send(Msg::Section(id, shelf("On SoundCloud", Kind::YtVideo, sounds)));
+                        }
+                        let r = found.unwrap_or_default();
+                        let (albums, artists) = if api.connected() { (r.albums, r.artists) } else { (albums, artists) };
+                        for (title, kind, cards) in [("Albums", Kind::Album, albums), ("Artists", Kind::Artist, artists), ("Playlists", Kind::Playlist, r.playlists)] {
+                            if !cards.is_empty() {
+                                send(Msg::Section(id, shelf(title, kind, cards)));
+                            }
+                        }
+                        Ok(())
+                    }
+                }
+            })();
+            send(Msg::Done(id, result));
+        });
+    }
+
+    /// Runs `work` against the Web API on a worker thread.
+    fn background(&self, ctx: &egui::Context, work: impl FnOnce(&Api, &dyn Fn(Msg)) + Send + 'static) {
+        let Some(api) = self.api.clone() else { return };
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            work(&api, &|m| {
+                let _ = tx.send(m);
+                ctx.request_repaint();
+            })
+        });
+    }
+
+    /// Looks up the liked state of songs not seen before.
+    fn check_liked(&mut self, ctx: &egui::Context, tracks: &[Track]) {
+        if matches!(self.nav, Some(Nav::Liked)) {
+            self.liked.extend(tracks.iter().map(|t| (t.uri.clone(), true)));
+            return;
+        }
+        let unknown: Vec<String> = tracks.iter().map(|t| &t.uri).filter(|u| u.starts_with("spotify:track:") && !self.liked.contains_key(*u)).cloned().collect();
+        if unknown.is_empty() {
+            return;
+        }
+        // Assume "not liked" until the answer arrives, so nothing is asked twice.
+        self.liked.extend(unknown.iter().map(|u| (u.clone(), false)));
+        self.background(ctx, move |api, send| {
+            if let Ok(states) = api.are_liked(&unknown) {
+                send(Msg::Liked(states));
+            }
+        });
+    }
+
+    /// Likes or unlikes a song; YouTube videos are saved to the local YouTube list instead.
+    fn set_liked(&mut self, ctx: &egui::Context, track: Track, on: bool) {
+        if youtube::is_track(&track.uri) {
+            self.yt_saved.retain(|t| t.uri != track.uri);
+            if on {
+                // Saved videos go straight into the song bank.
+                youtube::preload(youtube::source_for(&track, true).into_iter().collect());
+                self.yt_saved.insert(0, track.clone());
+            }
+            youtube::set_saved(&self.yt_saved);
+            if matches!(self.nav, Some(Nav::YtSaved)) {
+                self.page.tracks = self.yt_saved.clone();
+            } else if matches!(self.nav, Some(Nav::Liked)) && !on {
+                self.page.tracks.retain(|t| t.uri != track.uri);
+            }
+            return;
+        }
+        self.liked.insert(track.uri.clone(), on);
+        self.background(ctx, move |api, send| {
+            if let Err(e) = api.set_liked(&track.uri, on) {
+                send(Msg::Liked(vec![(track.uri.clone(), !on)]));
+                send(Msg::Toast(e));
+            }
+        });
+    }
+
+    /// Fetches lyrics for `track` unless they are already here or on their way.
+    fn want_lyrics(&mut self, ctx: &egui::Context, track: &Track) {
+        if self.lyrics.as_ref().is_some_and(|(uri, _)| *uri == track.uri) {
+            return;
+        }
+        self.lyrics = Some((track.uri.clone(), None));
+        self.lyric_heard.clear();
+        if self.demo {
+            self.lyrics = Some((track.uri.clone(), Some((0..40).map(|i| (Some(i * 4000), format!("Demo lyric line number {}", i + 1))).collect())));
+            return;
+        }
+        let (tx, ctx, track) = (self.tx.clone(), ctx.clone(), track.clone());
+        std::thread::spawn(move || {
+            let (lines, heard) = lyrics::fetch_heard(&track);
+            let _ = tx.send(Msg::Lyrics(track.uri.clone(), lines, heard));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Chapters of the track that is playing; empty for anything without them.
+    fn chapters_for(&mut self, ctx: &egui::Context, track: &Track) -> Vec<(u32, String)> {
+        if let Some((uri, list)) = &self.chapters {
+            if *uri == track.uri {
+                return list.clone();
+            }
+        }
+        self.chapters = Some((track.uri.clone(), Vec::new()));
+        if self.demo && track.duration_ms > 0 {
+            let list = (0..5).map(|i| (track.duration_ms / 5 * i, format!("Demo chapter {}", i + 1))).collect();
+            self.chapters = Some((track.uri.clone(), list));
+        } else if youtube::is_video(&track.uri) {
+            let (tx, ctx, uri) = (self.tx.clone(), ctx.clone(), track.uri.clone());
+            std::thread::spawn(move || {
+                let list = youtube::chapters(uri.trim_start_matches("youtube:"));
+                let _ = tx.send(Msg::Chapters(uri, list));
+                ctx.request_repaint();
+            });
+        }
+        Vec::new()
+    }
+
+    /// Whether `track` has an official music video. Asks YouTube the first time (the
+    /// answer arrives a moment later), so this is false until it is known.
+    fn has_video(&mut self, ctx: &egui::Context, track: &Track) -> bool {
+        let Some(id) = track.uri.strip_prefix("youtube:") else { return false };
+        match self.video_kind.get(id) {
+            Some(known) => known.unwrap_or(false),
+            None => {
+                self.video_kind.insert(id.to_owned(), None);
+                let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), id.to_owned());
+                std::thread::spawn(move || {
+                    let is = video::is_music_video(&id).unwrap_or(false);
+                    let _ = tx.send(Msg::VideoKind(id, is));
+                    ctx.request_repaint();
+                });
+                false
+            }
+        }
+    }
+
+    /// Notes that `track` is playing, in the history the Recent tab shows. A song
+    /// played again moves to the top instead of being listed twice.
+    fn note_played(&mut self, track: &Track) {
+        if self.heard_uri == track.uri || self.demo {
+            return;
+        }
+        self.heard_uri = track.uri.clone();
+        self.history.retain(|(_, t)| t.uri != track.uri);
+        self.history.insert(0, (now_secs(), track.clone()));
+        // A month of listening, or 600 songs, whichever is less.
+        let oldest = now_secs().saturating_sub(30 * 86_400);
+        self.history.retain(|(at, _)| *at >= oldest);
+        self.history.truncate(600);
+        if let Ok(json) = serde_json::to_vec(&self.history) {
+            std::thread::spawn(move || {
+                let _ = std::fs::write(history_file(), json);
+            });
+        }
+    }
+
+    /// Fetches the sharpest cover of `track` and turns it into the window backdrop,
+    /// unless that is already under way.
+    fn want_art(&mut self, ctx: &egui::Context, track: &Track) {
+        if self.art_for == track.uri {
+            return;
+        }
+        self.art_for = track.uri.clone();
+        // Largest first. Not every video has the 720p still, and Spotify's covers
+        // come in three sizes that differ only by a prefix.
+        let mut urls = Vec::new();
+        let video = track.uri.strip_prefix("youtube:");
+        if let Some(id) = video {
+            // Not every video has every size; these run from 720 lines down to 360.
+            for size in ["hq720", "maxresdefault", "sddefault", "hqdefault"] {
+                urls.push(format!("https://i.ytimg.com/vi/{id}/{size}.jpg"));
+            }
+        }
+        for url in [&track.art_big, &track.art].into_iter().flatten() {
+            for small in ["ab67616d00001e02", "ab67616d00004851"] {
+                if url.contains(small) {
+                    urls.push(url.replace(small, "ab67616d0000b273"));
+                }
+            }
+            urls.push(url.clone());
+        }
+        let (tx, ctx, uri, wide) = (self.tx.clone(), ctx.clone(), track.uri.clone(), video.is_some());
+        std::thread::spawn(move || {
+            for url in urls {
+                let bytes = ureq::get(&url).call().ok().and_then(|mut r| r.body_mut().read_to_vec().ok());
+                // YouTube answers a missing size with a tiny grey placeholder.
+                let Some(bytes) = bytes.filter(|b| b.len() > 3000) else { continue };
+                if let Some(image) = theme::art_backdrop(&bytes, wide) {
+                    let _ = tx.send(Msg::Backdrop(uri, url, image));
+                    ctx.request_repaint();
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Starts working out the tempo, key and samples of `track`, unless already asked.
+    fn want_facts(&mut self, ctx: &egui::Context, track: &Track) {
+        if self.facts.as_ref().is_some_and(|(uri, _)| *uri == track.uri) {
+            return;
+        }
+        self.facts = Some((track.uri.clone(), Facts::default()));
+        // Mixes and albums in one video are not one song; the demo has no real songs.
+        if self.demo || track.duration_ms > 15 * 60 * 1000 {
+            self.facts = Some((track.uri.clone(), Facts { tempo: Some(None), samples: Some(Default::default()) }));
+            return;
+        }
+        for job in 0..2 {
+            let (tx, ctx, track) = (self.tx.clone(), ctx.clone(), track.clone());
+            std::thread::spawn(move || {
+                let msg = if job == 0 {
+                    Msg::Tempo(track.uri.clone(), details::tempo_and_key(&track))
+                } else {
+                    let (uses, used_by) = details::samples(&track);
+                    Msg::Samples(track.uri.clone(), uses, used_by)
+                };
+                let _ = tx.send(msg);
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    /// Starts looking for songs like `track`, unless that is already what is held.
+    fn want_suggestions(&mut self, ctx: &egui::Context, track: &Track) {
+        if self.suggested.as_ref().is_some_and(|(uri, _)| *uri == track.uri) {
+            return;
+        }
+        self.suggested = Some((track.uri.clone(), None));
+        let Some(player) = self.player.clone() else { return };
+        let (tx, ctx, track, demo) = (self.tx.clone(), ctx.clone(), track.clone(), self.demo);
+        let heard: Vec<Track> = self.history.iter().map(|(_, t)| t.clone()).chain(self.recent.iter().cloned()).collect();
+        std::thread::spawn(move || {
+            let found = if demo {
+                player.state.lock().unwrap().queue.iter().rev().take(8).filter(|t| t.uri != track.uri).cloned().collect()
+            } else {
+                discover(&track, &player, &heard)
+            };
+            let _ = tx.send(Msg::Suggested(track.uri, found));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Switches between the full window and a small player that stays on top.
+    fn set_mini(&mut self, ctx: &egui::Context, on: bool) {
+        use egui::ViewportCommand as Cmd;
+        let (outer, inner, monitor, maximized) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.outer_rect, v.inner_rect, v.monitor_size, v.maximized.unwrap_or(false))
+        });
+        // Keeps a window of `size` wholly on the screen.
+        let on_screen = |at: egui::Pos2, size: egui::Vec2| match monitor {
+            Some(m) => egui::pos2(at.x.clamp(0.0, (m.x - size.x).max(0.0)), at.y.clamp(0.0, (m.y - size.y).max(0.0))),
+            None => at,
+        };
+        if on {
+            // Remember the full window exactly as it is, to put it back later.
+            self.full_place = Some((outer.map(|r| r.min), inner.map_or(egui::vec2(1280.0, 800.0), |r| r.size()), maximized));
+            let size = egui::vec2(420.0, 128.0);
+            ctx.send_viewport_cmd(Cmd::Maximized(false));
+            ctx.send_viewport_cmd(Cmd::MinInnerSize(egui::vec2(320.0, 110.0)));
+            ctx.send_viewport_cmd(Cmd::InnerSize(size));
+            // The mini player returns to wherever it was last left.
+            if let Some([x, y]) = config::load().mini_pos {
+                ctx.send_viewport_cmd(Cmd::OuterPosition(on_screen(egui::pos2(x, y), size)));
+            }
+            ctx.send_viewport_cmd(Cmd::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        } else {
+            if let Some(at) = outer.map(|r| r.min) {
+                config::update(|c| c.mini_pos = Some([at.x, at.y]));
+            }
+            let (at, size, was_maximized) = self.full_place.take().unwrap_or((None, egui::vec2(1280.0, 800.0), false));
+            ctx.send_viewport_cmd(Cmd::WindowLevel(egui::WindowLevel::Normal));
+            ctx.send_viewport_cmd(Cmd::MinInnerSize(egui::vec2(860.0, 540.0)));
+            ctx.send_viewport_cmd(Cmd::InnerSize(size));
+            // Back where the full window was; with nowhere remembered, the middle of
+            // the screen rather than wherever the mini player happened to be.
+            let at = at.or(monitor.map(|m| egui::pos2((m.x - size.x) / 2.0, (m.y - size.y) / 2.0)));
+            if let Some(at) = at {
+                ctx.send_viewport_cmd(Cmd::OuterPosition(on_screen(at, size)));
+            }
+            if was_maximized {
+                ctx.send_viewport_cmd(Cmd::Maximized(true));
+            }
+        }
+        self.mini = on;
+    }
+
+    fn is_liked(&self, uri: &str) -> bool {
+        if youtube::is_track(uri) { self.yt_saved.iter().any(|t| t.uri == uri) } else { self.liked.get(uri).copied().unwrap_or(false) }
+    }
+
+    /// The play button on a cover. A video plays alone (songs like it follow, as a
+    /// radio would pick them); anything else is fetched and played from its first song.
+    fn play_card(&mut self, ctx: &egui::Context, kind: Kind, c: Card) {
+        if kind == Kind::YtVideo && catalog::is_found(&c.id) {
+            let (tx, ctx) = (self.tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(match catalog::song(&c.id) {
+                    Some(song) => Msg::PlayAll(vec![song]),
+                    None => Msg::Toast(format!("Could not find {}", c.name)),
+                });
+                ctx.request_repaint();
+            });
+            return;
+        }
+        if kind == Kind::YtVideo {
+            // The card's link says which song it is, on YouTube or on SoundCloud.
+            let video = c.id.split("v=").nth(1).filter(|id| id.len() == 11).map(|id| (format!("youtube:{id}"), "YouTube"));
+            let sound = c.id.split("soundcloud.com/tracks/").nth(1).filter(|id| !id.is_empty() && id.chars().all(|ch| ch.is_ascii_digit())).map(|id| (format!("soundcloud:{id}"), "SoundCloud"));
+            if let (Some(pl), Some((uri, from))) = (&self.player, video.or(sound)) {
+                let artists = c.sub.rsplit(" · ").next().unwrap_or_default().to_owned();
+                pl.play_tracks(vec![Track { uri, name: c.name.clone(), artists, album: from.into(), art: c.art.clone(), art_big: c.art.clone(), ..Default::default() }], 0);
+            }
+            return;
+        }
+        self.toast = Some((Instant::now(), format!("Starting {}", c.name)));
+        let session_player = self.player.clone();
+        let (tx, ctx, api) = (self.tx.clone(), ctx.clone(), self.api.clone());
+        std::thread::spawn(move || {
+            let need = || api.as_ref().ok_or("Sign in to Spotify to play this".to_owned());
+            let found: Result<Vec<Track>, String> = match kind {
+                Kind::YtList => Ok(match c.id.strip_prefix("crate:").and_then(dig::by_name) {
+                    Some(cr) => dig::gems(cr, 40),
+                    None => youtube::music_only(youtube::playlist_counted(&c.id).into_iter().map(|(t, _)| t).collect()),
+                }),
+                Kind::Album if catalog::is_found(&c.id) => catalog::album(&c.id).map(|a| a.1).ok_or("That album could not be found".to_owned()),
+                Kind::Artist if catalog::is_found(&c.id) => Ok(catalog::top(&c.id, 20)),
+                Kind::Album => match session_player.as_ref().map(|p| p.album(&c.id)) {
+                    Some(Ok(album)) => Ok(album.tracks),
+                    _ => need().and_then(|api| api.album(&c.id)).map(|a| a.tracks),
+                },
+                Kind::Artist => match session_player.as_ref().map(|p| p.artist(&c.id)) {
+                    Some(Ok((tracks, _))) => Ok(tracks),
+                    _ => need().and_then(|api| api.artist_top_tracks(&c.id)),
+                },
+                _ => need().and_then(|api| {
+                    let mut all = Vec::new();
+                    api.playlist(&c.id, |t| {
+                        all.extend(t);
+                        true
+                    })
+                    .map(|_| all)
+                }),
+            };
+            let _ = tx.send(match found {
+                Ok(tracks) if !tracks.is_empty() => Msg::PlayAll(tracks),
+                Ok(_) => Msg::Toast(format!("Nothing to play in {}", c.name)),
+                Err(e) => Msg::Toast(e),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Saves a song as a file. The audio starts downloading at once; meanwhile the
+    /// system's Save window asks for the file's name and place (starting in the folder
+    /// used last), and closing that window calls the whole thing off. Once saved, the
+    /// file is shown in its folder.
+    fn export(&mut self, ctx: &egui::Context, track: Track, kind: u8) {
+        let what = ["MP3", "WAV", "the original audio"][kind.min(2) as usize];
+        self.toast = Some((Instant::now(), format!("Getting {} · choose where to save it", track.name)));
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let say = |text: String| {
+                let _ = tx.send(Msg::Toast(text));
+                ctx.request_repaint();
+            };
+            youtube::fetch_ahead(&track);
+            let start = youtube::exports();
+            let name = youtube::export_name(&track);
+            #[cfg(windows)]
+            let picked = {
+                // The original keeps whichever ending its audio has, so none is offered.
+                let window = rfd::FileDialog::new().set_title(format!("Save \"{}\" as {what}", track.name)).set_directory(start.ancestors().find(|d| d.exists()).unwrap_or(std::path::Path::new(".")));
+                match kind {
+                    0 => window.set_file_name(format!("{name}.mp3")).add_filter("MP3", &["mp3"]),
+                    1 => window.set_file_name(format!("{name}.wav")).add_filter("WAV", &["wav"]),
+                    _ => window.set_file_name(&name),
+                }
+                .save_file()
+            };
+            #[cfg(not(windows))]
+            let picked = Some(start.join(&name));
+            let Some(picked) = picked else { return say(format!("Download of {} cancelled", track.name)) };
+            let folder = picked.parent().map(|d| d.to_path_buf()).unwrap_or(start);
+            // The ending is the kind's own, whatever was typed after the name.
+            let typed = picked.file_name().and_then(|n| n.to_str()).unwrap_or(&name);
+            let named = ["mp3", "wav", "opus", "m4a"].iter().find_map(|e| typed.to_lowercase().ends_with(&format!(".{e}")).then(|| typed[..typed.len() - e.len() - 1].to_owned())).unwrap_or_else(|| typed.to_owned());
+            config::update(|c| c.download_dir = folder.display().to_string());
+            say(format!("Saving {} as {what}…", track.name));
+            say(match youtube::export(&track, kind, &folder, Some(&named)) {
+                Ok(file) => {
+                    #[cfg(windows)]
+                    let _ = {
+                        use std::os::windows::process::CommandExt;
+                        std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", file.display())).spawn()
+                    };
+                    format!("Saved {} to {}", file.file_name().and_then(|n| n.to_str()).unwrap_or_default(), folder.display())
+                }
+                Err(e) => e,
+            });
+        });
+    }
+
+    /// Opens the album a YouTube or SoundCloud upload belongs to, looked up in the
+    /// catalogue by its artist and title.
+    fn find_album(&mut self, ctx: &egui::Context, track: Track) {
+        self.toast = Some((Instant::now(), format!("Looking for the album of {}", track.name)));
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let (artist, title, _) = lyrics::wanted(&track);
+            let found = catalog::find(&artist, &title).or_else(|| catalog::find(&title, &artist)).filter(|t| !t.album_id.is_empty());
+            let _ = tx.send(match found {
+                Some(t) => Msg::Go(Nav::Album(t.album_id)),
+                None => Msg::Toast(format!("No album was found for {}", track.name)),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn edit(&mut self, ctx: &egui::Context, edit: Edit) {
+        match &edit {
+            Edit::Remove(_, t) => self.page.tracks.retain(|x| x.uri != t.uri),
+            Edit::Rename(_, name) => self.page.title = name.clone(),
+            Edit::Delete(_) => self.go(ctx, Nav::Home),
+            _ => {}
+        }
+        self.background(ctx, move |api, send| {
+            let done = match edit {
+                // YouTube songs cannot go into Spotify's own list, so noobify keeps them
+                // with the playlist itself and fetches their audio ahead of time.
+                Edit::Create(name, with) => api.create_playlist(&name).and_then(|c| add_songs(api, &c.id, with).map(|_| format!("Created \"{name}\""))),
+                Edit::Add(list, songs) => {
+                    let n = songs.len();
+                    add_songs(api, &list.id, songs).map(|_| if n == 1 { format!("Added to \"{}\"", list.name) } else { format!("Added {n} songs to \"{}\"", list.name) })
+                }
+                Edit::Remove(id, t) if youtube::is_track(&t.uri) => {
+                    youtube::edit_extras(&id, |list| list.retain(|x| x.uri != t.uri));
+                    Ok(format!("Removed \"{}\"", t.name))
+                }
+                Edit::Remove(id, t) => api.remove_from_playlist(&id, &t.uri).map(|_| format!("Removed \"{}\"", t.name)),
+                Edit::Rename(id, name) => api.rename_playlist(&id, &name).map(|_| format!("Renamed to \"{name}\"")),
+                Edit::Delete(id) => api.delete_playlist(&id).map(|_| {
+                    youtube::edit_extras(&id, Vec::clear);
+                    "Playlist removed from your library".to_owned()
+                }),
+            };
+            let failed = done.is_err();
+            send(Msg::Toast(done.unwrap_or_else(|e| e)));
+            if let Ok(lists) = api.playlists() {
+                send(Msg::Library(Kind::Playlist, lists));
+            }
+            if failed {
+                send(Msg::Refresh); // put back what was changed on screen
+            }
+        });
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let current = self.load_id.load(Ordering::Relaxed);
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Msg::Rice(rice) => {
+                    theme::apply(ctx, rice.palette);
+                    // The taskbar icon follows the wallpaper too.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(theme::icon(rice.palette)))));
+                    self.backdrop = rice.backdrop.map(|img| ctx.load_texture("backdrop", img, egui::TextureOptions::LINEAR));
+                }
+                Msg::Auth(Ok(auth)) => {
+                    self.signing_in = false;
+                    let id = self.client_id.trim().to_owned();
+                    config::update(|c| c.client_id = id);
+                    self.signed_in(ctx, auth);
+                }
+                Msg::Auth(Err(e)) => {
+                    self.signing_in = false;
+                    // The box is for one's own app; the direct sign-in leaves it empty.
+                    if self.client_id == auth::player_id() {
+                        self.client_id.clear();
+                    }
+                    self.notice = Some(e);
+                }
+                Msg::Me(name, premium) => {
+                    self.user = name;
+                    if !premium {
+                        self.notice = Some("This account is not Premium, so you can browse but not play.".into());
+                    }
+                }
+                Msg::Library(kind, mut cards) => {
+                    // What the user hid from noobify stays out, however often Spotify lists it.
+                    let hidden = config::load().hidden;
+                    cards.retain(|c| !hidden.iter().any(|(id, _)| *id == c.id));
+                    match kind {
+                        Kind::Playlist => self.playlists = cards,
+                        Kind::Album => self.albums = cards,
+                        Kind::Artist => self.artists = cards,
+                        _ => {}
+                    }
+                    // Kept for the next start, so the sidebar is there straight away.
+                    if let Ok(json) = serde_json::to_string(&(&self.playlists, &self.albums, &self.artists)) {
+                        let _ = std::fs::create_dir_all(config::dir().join("pages"));
+                        let _ = std::fs::write(config::dir().join("pages").join("library.json"), json);
+                    }
+                }
+                Msg::Recent(tracks) => self.recent = tracks,
+                Msg::Page(id, page) if id == current => {
+                    self.check_liked(ctx, &page.tracks);
+                    *self.fresh.as_mut().unwrap_or(&mut self.page) = page;
+                }
+                Msg::Liked(states) => self.liked.extend(states),
+                Msg::SoundCloud(cards) => self.sc_cards = cards,
+                Msg::StatsChanged(said) => {
+                    self.toast = Some((Instant::now(), said));
+                    self.stats = None;
+                }
+                Msg::StatsLooks(looks) => {
+                    self.stats_looking = false;
+                    // Only something new is worth reading the log again for.
+                    if looks.len() != self.stats_looks.len() {
+                        (self.stats_looks, self.stats) = (looks, None);
+                    }
+                }
+                Msg::Lyrics(uri, lines, heard) => {
+                    if self.lyrics.as_ref().is_some_and(|(u, _)| *u == uri) {
+                        self.lyric_heard = heard;
+                        self.lyrics = Some((uri, Some(lines)));
+                        self.lyric_at = usize::MAX;
+                    }
+                }
+                Msg::Chapters(uri, list) => {
+                    if self.chapters.as_ref().is_some_and(|(u, _)| *u == uri) {
+                        self.chapters = Some((uri, list));
+                    }
+                }
+                Msg::VideoKind(id, is) => {
+                    self.video_kind.insert(id, Some(is));
+                }
+                Msg::Suggested(uri, tracks) => {
+                    if self.suggested.as_ref().is_some_and(|(u, _)| *u == uri) {
+                        self.suggested = Some((uri, Some(tracks)));
+                    }
+                }
+                Msg::Tempo(uri, found) => {
+                    if let Some((_, facts)) = self.facts.as_mut().filter(|(u, _)| *u == uri) {
+                        facts.tempo = Some(found);
+                    }
+                }
+                Msg::Samples(uri, uses, used_by) => {
+                    if let Some((_, facts)) = self.facts.as_mut().filter(|(u, _)| *u == uri) {
+                        facts.samples = Some((uses, used_by));
+                    }
+                }
+                Msg::Backdrop(uri, url, image) => {
+                    if uri == self.art_for {
+                        self.art_backdrop = Some(ctx.load_texture("art-backdrop", image, egui::TextureOptions::LINEAR));
+                        self.big_art = Some((uri, url));
+                    }
+                }
+                Msg::Toast(text) => self.toast = Some((Instant::now(), text)),
+                Msg::Versions(uri, found) => {
+                    if let Some((track, list)) = &mut self.versions {
+                        if track.uri == uri {
+                            *list = Some(found);
+                        }
+                    }
+                }
+                Msg::Go(nav) => self.go(ctx, nav),
+                Msg::PlayAll(tracks) => {
+                    if let Some(pl) = &self.player {
+                        pl.play_tracks(tracks, 0);
+                    }
+                }
+                Msg::Refresh => {
+                    if let Some(nav) = self.nav.clone() {
+                        self.go(ctx, nav);
+                    }
+                }
+                Msg::Tiles(id, tiles) if id == current => self.fresh.as_mut().unwrap_or(&mut self.page).tiles = tiles,
+                Msg::Tracks(id, t) if id == current => {
+                    self.check_liked(ctx, &t);
+                    self.fresh.as_mut().unwrap_or(&mut self.page).tracks.extend(t);
+                }
+                Msg::Section(id, s) if id == current => self.fresh.as_mut().unwrap_or(&mut self.page).sections.push(s),
+                Msg::Done(id, result) if id == current => {
+                    self.loading = false;
+                    match (self.fresh.take(), &result) {
+                        // The saved copy stays up if the fresh one could not be fetched.
+                        (Some(_), Err(_)) => continue,
+                        (Some(fresh), Ok(_)) => self.page = fresh,
+                        _ => {}
+                    }
+                    self.page_error = result.err();
+                    if self.page_error.is_none() {
+                        if let (Some(file), Ok(json)) = (self.nav.as_ref().and_then(snapshot_file), serde_json::to_string(&self.page)) {
+                            let _ = std::fs::create_dir_all(config::dir().join("pages"));
+                            let _ = std::fs::write(file, json);
+                        }
+                    }
+                    if matches!(self.nav, Some(Nav::Home)) && self.page_error.is_none() {
+                        self.home_cache = Some((Instant::now(), self.page.clone()));
+                    }
+                }
+                _ => {} // results for a page the user already left
+            }
+        }
+    }
+
+    fn demo_tracks() -> Vec<Track> {
+        let names = ["Night Drive", "Paper Lanterns", "Low Tide", "Static Bloom", "Glass Hours", "Ember Line", "Slow Orbit", "Kite Season"];
+        let acts = ["The Lamplighters", "Mono Harbor", "Vela", "Quiet Engines"];
+        (0..60)
+            .map(|i| Track {
+                uri: format!("spotify:track:demo{i}"),
+                name: format!("{} {}", names[i % names.len()], ["", "II", "(Live)", "(Demo)"][i / 8 % 4]).trim().to_owned(),
+                artists: acts[i % acts.len()].into(),
+                album: names[(i / 4) % names.len()].into(),
+                duration_ms: 150_000 + (i as u32 * 7919) % 120_000,
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn demo_cards(sub: &str) -> Vec<Card> {
+        let names = ["Night Drive", "Paper Lanterns", "Low Tide", "Static Bloom", "Glass Hours", "Ember Line", "Slow Orbit", "Kite Season", "Harbor Lights", "Soft Machines", "Violet Hour", "Tin Roof"];
+        names.iter().map(|n| Card { id: n.to_string(), name: n.to_string(), sub: sub.into(), ..Default::default() }).collect()
+    }
+
+    fn demo_page(&self, nav: &Nav) -> Page {
+        let tracks = Self::demo_tracks();
+        match nav {
+            Nav::Home => {
+                let mut tiles = vec![(Kind::Liked, liked_card())];
+                tiles.extend(Self::demo_cards("Vela").into_iter().take(7).map(|c| (Kind::Album, c)));
+                let sections = vec![
+                    shelf("Recently played", Kind::Album, Self::demo_cards("Mono Harbor")),
+                    shelf("New from artists you love", Kind::Album, Self::demo_cards("Vela")),
+                    shelf("Your top artists", Kind::Artist, Self::demo_cards("Artist")),
+                    shelf("Your playlists", Kind::Playlist, Self::demo_cards("you")),
+                ];
+                Page { title: "Home".into(), tiles, sections, ..Default::default() }
+            }
+            Nav::Liked => Page { label: "playlist", title: "Liked Songs".into(), tracks, ..Default::default() },
+            Nav::Playlist(c) => Page { label: "playlist", title: c.name.clone(), sub: c.sub.clone(), tracks, ..Default::default() },
+            Nav::Album(id) => Page { label: "album", title: id.clone(), sub: "Vela · 2024".into(), tracks: tracks[..12].to_vec(), ..Default::default() },
+            Nav::Artist(c) => Page {
+                label: "artist",
+                title: c.name.clone(),
+                tracks: tracks[..5].to_vec(),
+                sections: vec![Section { title: "Albums and singles".into(), kind: Kind::Album, cards: Self::demo_cards(&c.name), shelf: false }],
+                ..Default::default()
+            },
+            Nav::Search(q) => Page {
+                label: "search",
+                title: format!("\"{q}\""),
+                tracks: tracks[..6].to_vec(),
+                sections: vec![shelf("Albums", Kind::Album, Self::demo_cards("Vela")), shelf("Artists", Kind::Artist, Self::demo_cards("Artist"))],
+                ..Default::default()
+            },
+            Nav::Radio(c) => Page { label: "radio", title: c.name.clone(), sub: format!("Songs like {}", c.sub), tracks, ..Default::default() },
+            _ => Page::default(),
+        }
+    }
+
+    fn start_demo(&mut self, ctx: &egui::Context) {
+        self.user = "demo".into();
+        self.playlists = Self::demo_cards("you");
+        self.albums = Self::demo_cards("Vela").into_iter().take(5).collect();
+        self.artists = Self::demo_cards("Artist").into_iter().take(4).collect();
+        self.recent = Self::demo_tracks().into_iter().rev().take(20).collect();
+        let repaint = ctx.clone();
+        if let Ok(p) = PlayerHandle::start(true, None, Arc::new(move || repaint.request_repaint()), self.volume) {
+            // `--video <id>` puts a YouTube video on, to look at the music video player.
+            match std::env::args().skip_while(|a| a != "--video").nth(1) {
+                Some(id) => {
+                    self.video_on = true;
+                    let song = Track { uri: format!("youtube:{id}"), name: "Music video".into(), artists: "Demo".into(), art_big: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")), duration_ms: 240_000, ..Self::demo_tracks().remove(0) };
+                    p.play_tracks(vec![song], 0);
+                }
+                None => p.play_tracks(Self::demo_tracks(), 2),
+            }
+            self.player = Some(p);
+        }
+        self.go(ctx, Nav::Home);
+        if std::env::args().any(|a| a == "--now") {
+            self.open(ctx, Nav::NowPlaying);
+        }
+        // More pages to look at: `--settings`, `--find "words"`, `--page album`.
+        if std::env::args().any(|a| a == "--settings") {
+            self.open(ctx, Nav::Settings);
+        }
+        if let Some(q) = std::env::args().skip_while(|a| a != "--find").nth(1) {
+            self.open(ctx, Nav::Search(q));
+        }
+        if std::env::args().any(|a| a == "--stats") {
+            // `--stats 3` opens on the fourth span; `--stats-all` shows every ranking in full.
+            self.stats_span = std::env::args().skip_while(|a| a != "--stats").nth(1).and_then(|n| n.parse().ok()).unwrap_or(1);
+            self.stats_more = if std::env::args().any(|a| a == "--stats-all") { 7 } else { 0 };
+            self.stats_day = std::env::args().any(|a| a == "--stats-day").then(|| (now_secs() / 86_400) as i64 - 2);
+            self.open(ctx, Nav::Stats);
+        }
+        match std::env::args().skip_while(|a| a != "--page").nth(1).as_deref() {
+            Some("album") => self.open(ctx, Nav::Album("demo".into())),
+            Some("artist") => self.open(ctx, Nav::Artist(Self::demo_cards("Artist").remove(0))),
+            Some("liked") => self.open(ctx, Nav::Liked),
+            _ => {}
+        }
+        if std::env::args().any(|a| a == "--versions") {
+            let list = (1..=6).map(|i| youtube::Version { id: format!("demo{i}"), title: format!("Low Tide (Official Audio) take {i}"), by: "Vela - Topic".into(), secs: 160 + i * 3, current: i == 1 });
+            self.versions = Some((Self::demo_tracks().remove(2), Some(Ok(list.collect()))));
+        }
+        if std::env::args().any(|a| a == "--no-queue") {
+            self.show_queue = false;
+        }
+    }
+}

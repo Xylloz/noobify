@@ -1,0 +1,108 @@
+use crate::config;
+use librespot_oauth::{OAuthClient, OAuthClientBuilder, OAuthToken};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Must be registered as a redirect URI on the user's Spotify developer app.
+pub const REDIRECT_URI: &str = "http://127.0.0.1:8989/login";
+
+const SCOPES: &[&str] = &[
+    "streaming",
+    "user-read-private",
+    "playlist-read-private",
+    "playlist-read-collaborative",
+    "user-library-read",
+    "user-read-recently-played",
+    "user-top-read",
+    "user-follow-read",
+    "user-library-modify",
+    "playlist-modify-public",
+    "playlist-modify-private",
+    "user-read-playback-state",
+    "user-modify-playback-state",
+];
+
+/// Signing in as Spotify's own player, the way the playback session already does:
+/// no developer app, so no Client ID to make and no list of allowed accounts. Spotify
+/// does not offer this to other apps; it may stop working whenever they change it.
+pub fn player_id() -> String {
+    librespot_core::SessionConfig::default().client_id
+}
+
+/// Where Spotify's own player expects the sign-in to come back to.
+const PLAYER_REDIRECT_URI: &str = "http://127.0.0.1:5588/login";
+
+struct Tok {
+    access: String,
+    refresh: String,
+    expires: Instant,
+}
+
+pub struct Auth {
+    client_id: String,
+    tok: Mutex<Tok>,
+}
+
+fn client(client_id: &str, browser: bool) -> Result<OAuthClient, String> {
+    let back = if client_id == player_id() { PLAYER_REDIRECT_URI } else { REDIRECT_URI };
+    let mut b = OAuthClientBuilder::new(client_id, back, SCOPES.to_vec())
+        .with_custom_message("<h2>Noobify is signed in.</h2>You can close this tab.");
+    if browser {
+        b = b.open_in_browser();
+    }
+    b.build().map_err(|e| e.to_string())
+}
+
+impl Auth {
+    /// Full browser sign-in (authorization code + PKCE). Blocks until approved.
+    pub fn login(client_id: &str) -> Result<Arc<Auth>, String> {
+        let t = client(client_id, true)?.get_access_token().map_err(|e| e.to_string())?;
+        Ok(Self::from_token(client_id, t, ""))
+    }
+
+    /// Silent sign-in from a stored refresh token.
+    pub fn resume(client_id: &str, refresh: &str) -> Result<Arc<Auth>, String> {
+        let t = client(client_id, false)?.refresh_token(refresh).map_err(|e| e.to_string())?;
+        Ok(Self::from_token(client_id, t, refresh))
+    }
+
+    fn from_token(client_id: &str, t: OAuthToken, old_refresh: &str) -> Arc<Auth> {
+        let tok = Self::store(t, old_refresh);
+        Arc::new(Auth { client_id: client_id.to_owned(), tok: Mutex::new(tok) })
+    }
+
+    fn store(t: OAuthToken, old_refresh: &str) -> Tok {
+        // Spotify rotates refresh tokens; keep the old one if none came back.
+        let refresh = if t.refresh_token.is_empty() { old_refresh.to_owned() } else { t.refresh_token };
+        let saved = refresh.clone();
+        config::update(|c| c.refresh_token = saved);
+        Tok { access: t.access_token, refresh, expires: t.expires_at }
+    }
+
+    /// No Spotify account at all: noobify as a YouTube player. Nothing is ever asked of
+    /// Spotify; whatever would need it is told that it is not connected.
+    pub fn none() -> Arc<Auth> {
+        Arc::new(Auth { client_id: String::new(), tok: Mutex::new(Tok { access: String::new(), refresh: String::new(), expires: Instant::now() }) })
+    }
+
+    pub fn connected(&self) -> bool {
+        !self.client_id.is_empty()
+    }
+
+    /// A valid access token, refreshed when close to expiry.
+    pub fn token(&self) -> Result<String, String> {
+        if !self.connected() {
+            return Err("Spotify is not connected".into());
+        }
+        let mut tok = self.tok.lock().unwrap();
+        if tok.expires > Instant::now() + Duration::from_secs(60) {
+            return Ok(tok.access.clone());
+        }
+        let t = client(&self.client_id, false)?
+            .refresh_token(&tok.refresh)
+            .map_err(|e| format!("Could not refresh sign-in: {e}"))?;
+        let old = tok.refresh.clone();
+        *tok = Self::store(t, &old);
+        Ok(tok.access.clone())
+    }
+}
