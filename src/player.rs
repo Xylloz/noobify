@@ -224,6 +224,7 @@ impl PlayerHandle {
         let handle = Self { state, tx, mixer, volume: volume_bits, from_youtube };
         handle.set_volume(volume);
         let _ = handle.tx.send(Cmd::Connect);
+        crate::remote::serve(handle.clone());
         Ok(handle)
     }
 

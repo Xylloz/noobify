@@ -1,0 +1,200 @@
+//! A small local feed for other apps on this PC (the Orca plugin): what is playing,
+//! a spectrum of noobify's own sound, and play/pause/next/previous/seek.
+//!
+//! Lines of JSON over TCP on 127.0.0.1 only, so nothing off this computer can reach it.
+//!   out: {"t":"s", ...}             the track and playback state, when it changes and once a second
+//!        {"t":"f","b":[..],"k":n}   spectrum bars (0-255, bass first) and the beat accent (0-255)
+//!   in:  {"cmd":"toggle"|"next"|"prev"}   {"cmd":"seek","ms":12345}
+
+use crate::player::PlayerHandle;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+pub const PORT: u16 = 47886;
+const BARS: usize = 32;
+const WINDOW: usize = 4096;
+/// Spectrum frames a second.
+const RATE: u64 = 30;
+
+/// The player the feed reports on. Signing in replaces the offline player, so the
+/// listener outlives any one of them.
+static PLAYER: Mutex<Option<PlayerHandle>> = Mutex::new(None);
+
+/// Starts the feed (once) and points it at `player`. Does nothing more if the port is taken.
+pub fn serve(player: PlayerHandle) {
+    let first = PLAYER.lock().unwrap().replace(player).is_none();
+    if !first {
+        return;
+    }
+    let Ok(listener) = TcpListener::bind(("127.0.0.1", PORT)) else {
+        log::warn!("remote feed: port {PORT} is taken");
+        return;
+    };
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let Ok(reader) = stream.try_clone() else { continue };
+            std::thread::spawn(move || read(reader));
+            std::thread::spawn(move || write(stream));
+        }
+    });
+}
+
+fn player() -> Option<PlayerHandle> {
+    PLAYER.lock().unwrap().clone()
+}
+
+fn read(stream: TcpStream) {
+    for line in BufReader::new(stream).lines() {
+        let Ok(line) = line else { return };
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+        let Some(player) = player() else { continue };
+        match msg["cmd"].as_str() {
+            Some("toggle") => player.toggle(),
+            Some("next") => player.next(),
+            Some("prev") => player.prev(),
+            Some("seek") => {
+                if let Some(ms) = msg["ms"].as_u64() {
+                    player.seek(ms.min(u32::MAX as u64) as u32);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn state() -> Value {
+    let Some(player) = player() else { return json!({"t": "s", "track": null, "playing": false}) };
+    let s = player.state.lock().unwrap();
+    let track = s.current().map(|t| {
+        json!({
+            "uri": t.uri,
+            "name": t.name,
+            "artists": t.artists,
+            "album": t.album,
+            "art": t.art_big.as_ref().or(t.art.as_ref()),
+            "duration_ms": t.duration_ms,
+        })
+    });
+    json!({
+        "t": "s",
+        "track": track,
+        "playing": s.playing && !s.loading,
+        "loading": s.loading,
+        "position_ms": s.position_ms(),
+    })
+}
+
+fn write(mut stream: TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let mut spectrum = Spectrum::new();
+    // The state without its position, to notice changes, and when it was last sent.
+    let (mut sent, mut sent_at) = (String::new(), Instant::now());
+    let mut silent = false;
+    let step = Duration::from_millis(1000 / RATE);
+    loop {
+        let began = Instant::now();
+        let now = state();
+        let mut key = now.clone();
+        key["position_ms"] = Value::Null;
+        let key = key.to_string();
+        if key != sent || sent_at.elapsed() >= Duration::from_secs(1) {
+            if writeln!(stream, "{now}").is_err() {
+                return;
+            }
+            (sent, sent_at) = (key, Instant::now());
+        }
+        let (bars, beat) = spectrum.frame(step.as_secs_f32(), now["playing"] == true);
+        // Once the bars have settled to nothing, say so once and then keep quiet.
+        let quiet = bars.iter().all(|b| *b == 0);
+        if !(quiet && silent) && writeln!(stream, "{}", json!({"t": "f", "b": bars, "k": beat})).is_err() {
+            return;
+        }
+        silent = quiet;
+        std::thread::sleep(step.saturating_sub(began.elapsed()));
+    }
+}
+
+/// The bars of `viz::Viz`, from noobify's own sound only and without the peak markers.
+struct Spectrum {
+    bars: [f32; BARS],
+    fall: [f32; BARS],
+    last: [f32; BARS],
+    peak: f32,
+    flux: f32,
+    beat: f32,
+    hann: Vec<f32>,
+}
+
+impl Spectrum {
+    fn new() -> Self {
+        let hann = (0..WINDOW).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / WINDOW as f32).cos()).collect();
+        Self { bars: [0.0; BARS], fall: [0.0; BARS], last: [0.0; BARS], peak: 0.002, flux: 0.0, beat: 0.0, hann }
+    }
+
+    fn frame(&mut self, dt: f32, playing: bool) -> (Vec<u8>, u8) {
+        let own = {
+            let tap = crate::viz::TAP.lock().unwrap();
+            tap.2.is_some_and(|at| at.elapsed().as_millis() < 250).then(|| (tap.0.iter().copied().collect::<Vec<f32>>(), tap.1))
+        };
+        let mut target = [0.0f32; BARS];
+        if let Some((mut re, rate)) = own.filter(|(re, _)| playing && re.len() == WINDOW) {
+            for (s, w) in re.iter_mut().zip(&self.hann) {
+                *s *= w;
+            }
+            let mut im = vec![0.0f32; WINDOW];
+            crate::viz::fft(&mut re, &mut im);
+            let mags: Vec<f32> = (0..WINDOW / 2).map(|k| (re[k] * re[k] + im[k] * im[k]).sqrt() / (WINDOW as f32 / 4.0)).collect();
+            let at = |pos: f32| {
+                let pos = pos.clamp(1.0, (WINDOW / 2 - 2) as f32);
+                let (k, f) = (pos as usize, pos.fract());
+                mags[k] * (1.0 - f) + mags[k + 1] * f
+            };
+            // Evenly spaced in pitch, 40 Hz to 16 kHz.
+            let edge = |i: usize| 40.0 * (16000.0f32 / 40.0).powf(i as f32 / BARS as f32);
+            let mut loudest = 0.0f32;
+            for (i, t) in target.iter_mut().enumerate() {
+                let (lo, hi) = (edge(i) * WINDOW as f32 / rate, edge(i + 1) * WINDOW as f32 / rate);
+                let mut mag = at(lo).max(at((lo + hi) / 2.0)).max(at(hi));
+                for k in lo.ceil() as usize..(hi as usize).min(WINDOW / 2 - 1) {
+                    mag = mag.max(mags[k]);
+                }
+                // Tilt the treble back up (music loses about 3 dB an octave).
+                *t = mag * ((edge(i) * edge(i + 1)).sqrt() / 200.0).powf(0.5);
+                loudest = loudest.max(*t);
+            }
+            self.peak = (self.peak * (-dt * 0.6).exp()).max(loudest).max(0.002);
+            for t in &mut target {
+                let db = 20.0 * (*t / self.peak).max(1e-6).log10();
+                *t = ((db + 40.0) / 38.0).clamp(0.0, 1.0).powf(1.5);
+            }
+            // A beat is a sudden rise across the bass bars, well above the usual.
+            let low = (BARS / 7).max(1);
+            let rise: f32 = target.iter().zip(&self.last).take(low).map(|(t, l)| (t - l).max(0.0)).sum::<f32>() / low as f32;
+            if rise > self.flux * 1.7 + 0.04 && self.beat < 0.25 {
+                self.beat = 1.0;
+            }
+            self.flux += (rise - self.flux) * (dt * 3.0).min(1.0);
+            self.last = target;
+        }
+        self.beat *= (-dt * 7.0).exp();
+        let raw = target;
+        for (i, t) in target.iter_mut().enumerate() {
+            let (a, b) = (raw[i.saturating_sub(1)], raw[(i + 1).min(BARS - 1)]);
+            *t = *t * 0.76 + (a + b) * 0.12;
+        }
+        for ((bar, fall), t) in self.bars.iter_mut().zip(&mut self.fall).zip(target) {
+            if t >= *bar {
+                *bar += (t - *bar) * (1.0 - (-dt * 55.0).exp());
+                *fall = 0.0;
+            } else {
+                *fall += dt * 5.5;
+                *bar = (*bar - *fall * dt).max(t);
+            }
+        }
+        let level = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
+        (self.bars.iter().map(|b| level(*b)).collect(), level(self.beat))
+    }
+}
