@@ -22,6 +22,7 @@ mod views;
 mod settings;
 mod lastfm;
 mod stats;
+mod remote;
 
 use api::{Api, Card, Track};
 use auth::Auth;
