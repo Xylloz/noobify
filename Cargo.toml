@@ -23,6 +23,10 @@ ureq = { version = "3.5.2", features = ["json"] }
 rfd = { version = "0.15", default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation"] }
 
+[build-dependencies]
+# Embeds the icon in noobify.exe, for the taskbar pin and Explorer.
+winresource = "0.1"
+
 # Audio decoding is too slow unoptimised, so optimise dependencies in dev builds too.
 [profile.dev.package."*"]
 opt-level = 2
