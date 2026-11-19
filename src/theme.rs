@@ -55,45 +55,10 @@ fn rgba(c: [u8; 3], alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], alpha)
 }
 
-/// The logo, drawn `size` pixels square as RGBA: a rounded badge shaded from the
-/// accent to the second accent, with a bold lower-case "n" cut out of it.
+/// The logo in this palette's colours, `size` pixels square as RGBA.
 pub fn logo(p: Palette, size: usize) -> Vec<u8> {
-    const SUB: usize = 4; // samples per pixel edge, for smooth curves
-    const RADIUS: f32 = 0.27;
-    let (from, to, ink) = (p.accent.to_array(), p.accent2.to_array(), p.bg.to_array());
-    let inside_badge = |x: f32, y: f32| {
-        let (dx, dy) = ((x - 0.5).abs() - (0.5 - RADIUS), (y - 0.5).abs() - (0.5 - RADIUS));
-        dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) <= RADIUS
-    };
-    // The "n": an arch over two round-footed stems, the left one rising to the top.
-    let stem = |x: f32, y: f32, cx: f32, top: f32| (x - cx).hypot(y - y.clamp(top, 0.70)) <= 0.065;
-    let on_letter = |x: f32, y: f32| {
-        let d = (x - 0.5).hypot(y - 0.5);
-        (y <= 0.5 && (0.115..=0.245).contains(&d)) || stem(x, y, 0.32, 0.325) || stem(x, y, 0.68, 0.5)
-    };
-    let mut rgba = Vec::with_capacity(size * size * 4);
-    for py in 0..size {
-        for px in 0..size {
-            let (mut sum, mut hits) = ([0.0f32; 3], 0u32);
-            for s in 0..SUB * SUB {
-                let x = (px as f32 + ((s % SUB) as f32 + 0.5) / SUB as f32) / size as f32;
-                let y = (py as f32 + ((s / SUB) as f32 + 0.5) / SUB as f32) / size as f32;
-                if !inside_badge(x, y) {
-                    continue;
-                }
-                // Shade runs corner to corner, with a soft light across the top.
-                let (k, lift) = (((x + y) / 2.0 - 0.15) / 0.7, (0.5 - y).max(0.0) * 0.28);
-                for c in 0..3 {
-                    let badge = from[c] as f32 + (to[c] as f32 - from[c] as f32) * k.clamp(0.0, 1.0);
-                    sum[c] += if on_letter(x, y) { ink[c] as f32 } else { badge + (255.0 - badge) * lift };
-                }
-                hits += 1;
-            }
-            let n = hits.max(1) as f32;
-            rgba.extend([(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8, (hits * 255 / (SUB * SUB) as u32) as u8]);
-        }
-    }
-    rgba
+    let c = |c: Color32| [c.r(), c.g(), c.b()];
+    crate::logo::draw(c(p.accent), c(p.accent2), c(p.bg), size)
 }
 
 /// The logo as a window/taskbar icon, coloured from the current palette.
@@ -116,14 +81,14 @@ pub fn tint(seed: &str) -> Color32 {
 impl Palette {
     /// Placeholder shown for the first frame, before the wallpaper has been read.
     const FIRST_FRAME: Self = Self {
-        bg: Color32::from_rgb(14, 14, 18),
+        bg: rgb(crate::logo::INK),
         tile: Color32::from_rgb(22, 22, 28),
         border: Color32::from_rgb(60, 60, 75),
         hover: Color32::from_rgb(42, 42, 52),
         text: Color32::from_rgb(236, 236, 241),
         dim: Color32::from_rgb(154, 154, 168),
-        accent: Color32::from_rgb(155, 125, 255),
-        accent2: Color32::from_rgb(120, 200, 255),
+        accent: rgb(crate::logo::ACCENT),
+        accent2: rgb(crate::logo::ACCENT2),
     };
 
     /// `base` tints the surfaces, `pop` is the accent, `second` the quieter accent.
