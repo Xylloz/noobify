@@ -218,36 +218,6 @@ impl Api {
         Err(limited)
     }
 
-    /// A change (PUT, POST or DELETE). Tries each path in turn, because Spotify is
-    /// part-way through renaming these endpoints and apps see one set or the other.
-    fn change(&self, method: &str, paths: &[String], body: &Value) -> Result<Value, String> {
-        let token = self.auth.token()?;
-        let mut last = String::new();
-        for path in paths {
-            let url = format!("{BASE}{path}");
-            let auth = format!("Bearer {token}");
-            let sent = match method {
-                "PUT" => ureq::put(&url).header("Authorization", &auth).send_json(body),
-                "POST" => ureq::post(&url).header("Authorization", &auth).send_json(body),
-                _ => ureq::delete(&url).header("Authorization", &auth).force_send_body().send_json(body),
-            };
-            match sent {
-                Ok(mut r) => return Ok(r.body_mut().read_json().unwrap_or(Value::Null)),
-                Err(ureq::Error::StatusCode(c @ (401 | 403))) => {
-                    last = format!("Spotify refused ({c}). Sign out and back in once to grant noobify permission to edit your library.");
-                }
-                Err(ureq::Error::StatusCode(c)) => last = format!("Spotify returned {c} for {}", path.split('?').next().unwrap_or_default()),
-                Err(e) => return Err(e.to_string()),
-            }
-        }
-        Err(last)
-    }
-
-    /// Remote-control calls for the official Spotify app (`/me/player/...`).
-    pub fn put(&self, path: &str, body: &Value) -> Result<(), String> {
-        self.change("PUT", &[path.to_owned()], body).map(|_| ())
-    }
-
     /// Walks a paged listing, handing each page to `f`. Stops early when `f` returns false.
     fn paged(&self, first: &str, mut f: impl FnMut(&Value) -> bool) -> Result<(), String> {
         let mut next = Some(first.to_owned());

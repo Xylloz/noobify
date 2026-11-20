@@ -135,15 +135,6 @@ impl App {
         ui.label(RichText::new("Settings").size(26.0).family(theme::bold()).color(p.text));
 
         heading(ui, "PLAYBACK");
-        if let Some(pl) = self.player.as_ref().filter(|_| !self.no_spotify) {
-            let on = pl.from_youtube.load(Ordering::Relaxed);
-            let mut flip = false;
-            row(ui, "Play without the Spotify app", "Audio comes from YouTube and SoundCloud. Off: the Spotify app plays, controlled from here.", |ui| flip = switch(ui, on));
-            if flip {
-                pl.from_youtube.store(!on, Ordering::Relaxed);
-                config::update(|c| c.audio_from_youtube = !on);
-            }
-        }
         row(ui, "Even out volume", "Each song is measured once and played at the same loudness.", |ui| {
             if switch(ui, cfg.level_volume) {
                 youtube::set_levelling(!cfg.level_volume);

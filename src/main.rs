@@ -1466,9 +1466,7 @@ impl App {
                         };
                         let year = a.card.date.get(..4).unwrap_or_default();
                         let sub = if year.is_empty() { a.card.sub } else { format!("{} · {year}", a.card.sub) };
-                        if config::load().audio_from_youtube {
-                            youtube::warm(&a.tracks);
-                        }
+                        youtube::warm(&a.tracks);
                         let page = Page { label: "album", title: a.card.name, sub, art: a.card.art, tracks: a.tracks, ..Default::default() };
                         send(Msg::Page(id, page));
                         Ok(())
