@@ -1789,7 +1789,18 @@ impl App {
             let (tx, ctx, track) = (self.tx.clone(), ctx.clone(), track.clone());
             std::thread::spawn(move || {
                 let msg = if job == 0 {
-                    Msg::Tempo(track.uri.clone(), details::tempo_and_key(&track))
+                    let found = details::tempo_and_key(&track);
+                    if let Some((bpm, _)) = &found {
+                        // The map takes a moment longer: the tempo is told first.
+                        let (ctx, track, bpm) = (ctx.clone(), track.clone(), *bpm);
+                        std::thread::spawn(move || {
+                            if let Some(map) = details::song_map(&track, bpm) {
+                                vibe::map(&track.uri, map);
+                                ctx.request_repaint();
+                            }
+                        });
+                    }
+                    Msg::Tempo(track.uri.clone(), found)
                 } else {
                     let (uses, used_by) = details::samples(&track);
                     Msg::Samples(track.uri.clone(), uses, used_by)
