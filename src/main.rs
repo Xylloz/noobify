@@ -271,6 +271,9 @@ struct App {
     /// The day opened on the stats page, and which rankings are shown in full.
     stats_day: Option<i64>,
     stats_more: u8,
+    /// Which of the stats page's four figures is opened into its list: 0 none, 1 every
+    /// listen, 2 every song, 3 every artist, 4 the days listened.
+    stats_open: u8,
     /// The SoundCloud profile's rows in the library, and whether they were asked for.
     sc_cards: Vec<Card>,
     sc_asked: bool,
@@ -688,6 +691,7 @@ impl App {
             stats_looking: false,
             stats_day: None,
             stats_more: 0,
+            stats_open: 0,
             sc_cards: Vec::new(),
             sc_asked: false,
             lyric_at: usize::MAX,
@@ -2066,7 +2070,9 @@ impl App {
         if std::env::args().any(|a| a == "--stats") {
             // `--stats 3` opens on the fourth span; `--stats-all` shows every ranking in full.
             self.stats_span = std::env::args().skip_while(|a| a != "--stats").nth(1).and_then(|n| n.parse().ok()).unwrap_or(1);
-            self.stats_more = if std::env::args().any(|a| a == "--stats-all") { 7 } else { 0 };
+            self.stats_more = if std::env::args().any(|a| a == "--stats-all") { 15 } else { 0 };
+            // `--stats-open 2` opens a figure's list (see `stats_open`).
+            self.stats_open = std::env::args().skip_while(|a| a != "--stats-open").nth(1).and_then(|n| n.parse().ok()).unwrap_or(0);
             self.stats_day = std::env::args().any(|a| a == "--stats-day").then(|| (now_secs() / 86_400) as i64 - 2);
             self.open(ctx, Nav::Stats);
         }
