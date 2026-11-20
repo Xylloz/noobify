@@ -338,7 +338,7 @@ impl App {
         }
 
         heading(ui, "ACCOUNTS");
-        if !crate::youtube_edition() {
+        {
             let about = if self.no_spotify { "Not connected.".to_owned() } else { format!("Signed in as {}.", self.user) };
             let mut out = false;
             row(ui, "Spotify", &about, |ui| out = chip(ui, if self.no_spotify { "Connect" } else { "Sign out" }, false));
