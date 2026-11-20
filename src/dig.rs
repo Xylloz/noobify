@@ -363,7 +363,7 @@ pub fn regional_ok() -> bool {
 /// unless `regional` (see `regional_ok`). YouTube's mixes slip them in after nearly
 /// anything.
 pub fn strays(seed: &Track, x: &Track, regional: bool) -> bool {
-    const COPIES: [&str; 13] = ["mashup", "mash up", "bootleg", "nonstop", "non stop", "jukebox", "ai cover", "ai version", "suno", "sped up", "slowed", "nightcore", "8d audio"];
+    const COPIES: [&str; 14] = ["karaoke", "mashup", "mash up", "bootleg", "nonstop", "non stop", "jukebox", "ai cover", "ai version", "suno", "sped up", "slowed", "nightcore", "8d audio"];
     let text = |t: &Track| format!(" {} {} ", t.name, t.artists).to_lowercase();
     let (seed, x) = (text(seed), text(x));
     let copy = |s: &str| COPIES.iter().any(|w| said(s, w) > 0);

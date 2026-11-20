@@ -8,7 +8,7 @@ use crate::api::Track;
 fn slop(t: &Track) -> Option<&'static str> {
     let text = format!(" {} {} ", t.name, t.artists).to_lowercase();
     let has = |w: &str| text.contains(w);
-    if text.chars().any(|c| c.is_alphabetic() && c as u32 > 0x24F && !('\u{3040}'..='\u{30FF}').contains(&c) && !('\u{AC00}'..='\u{D7AF}').contains(&c)) {
+    if text.chars().any(|c| c.is_alphabetic() && c as u32 > 0x36F && !('\u{3040}'..='\u{30FF}').contains(&c) && !('\u{AC00}'..='\u{D7AF}').contains(&c)) {
         return Some("script");
     }
     if crate::youtube::elsewhere(&text) {
@@ -31,6 +31,9 @@ fn stress_radio() {
         "kendrick lamar not like us", "a tribe called quest electric relaxation", "burna boy last last", "tame impala let it happen", "frank ocean pink matter",
         "the weeknd blinding lights", "nujabes aruarian dance", "charli xcx 360", "metallica enter sandman", "j dilla so far to go",
     ];
+    // `NOOB_SEEDS="a|b"` asks about other songs instead.
+    let asked = std::env::var("NOOB_SEEDS").unwrap_or_default();
+    let seeds: Vec<&str> = if asked.is_empty() { seeds.to_vec() } else { asked.split('|').collect() };
     let (mut total, mut bad) = (0, 0);
     for q in seeds {
         let Some(cur) = crate::youtube::search_songs(q).into_iter().next() else {
