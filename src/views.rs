@@ -246,6 +246,18 @@ impl App {
             let s = player.state.lock().unwrap();
             (s.current().cloned(), s.playing, s.loading, s.position_ms())
         };
+        // A song switched to another version: the player stops and loads it, and once
+        // it plays its video is asked about again, to be lined up with the new audio.
+        if let Some((uri, begun)) = &mut self.rematched {
+            if cur.as_ref().is_some_and(|t| t.uri == *uri) {
+                if loading {
+                    *begun = true;
+                } else if *begun && playing && pos > 500 {
+                    self.video_kind.remove(uri.as_str());
+                    self.rematched = None;
+                }
+            }
+        }
         if playing {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -971,9 +983,12 @@ impl App {
             let (track, _) = self.versions.take().unwrap();
             if let Some(pl) = &self.player {
                 self.toast = Some((std::time::Instant::now(), format!("Switching the version of {}", track.name)));
-                // Its video was lined up with the audio it had: no picture until it is
-                // lined up afresh with the new one, the next time noobify starts.
+                // Its video was lined up with the audio it had: no picture until the new
+                // audio plays, when it is lined up afresh (see where `rematched` is read).
                 self.video_kind.insert(track.uri.clone(), Some(None));
+                self.video = None;
+                let playing = pl.state.lock().unwrap().current().is_some_and(|t| t.uri == track.uri);
+                self.rematched = Some((track.uri.clone(), !playing));
                 pl.rematch(track, want);
             }
         } else if close {
