@@ -134,11 +134,34 @@ pub fn find(artist: &str, title: &str) -> Option<Track> {
     list(&found).filter_map(|v| track(v, None)).find(|t| near(&crate::lyrics::norm(&t.name), &want_title) && t.credits.iter().any(|c| near(&crate::lyrics::norm(&c.0), &want_artist)))
 }
 
+/// The songs that answer a search, best first. The catalogue's own order puts a parody
+/// or a cover with the searched words in its title beside the song itself, so each is
+/// weighed again: a searched word found in the artist's name counts for more than one
+/// found in the title (whoever searches "kendrick lamar humble" means his song), then
+/// how much it is played. A song missing some of the words stays out when others have
+/// them all. `found` is each song with the catalogue's measure of how played it is.
+fn answering(query: &str, found: Vec<(Track, u64)>) -> Vec<Track> {
+    let words: Vec<String> = query.split_whitespace().map(crate::lyrics::norm).filter(|w| !w.is_empty()).collect();
+    let mut scored: Vec<(f32, bool, Track)> = found
+        .into_iter()
+        .map(|(t, rank)| {
+            let (by, title) = (crate::lyrics::norm(&t.artists), crate::lyrics::norm(&t.name));
+            let (in_by, in_title) = (words.iter().filter(|w| by.contains(w.as_str())).count(), words.iter().filter(|w| !by.contains(w.as_str()) && title.contains(w.as_str())).count());
+            (in_by as f32 * 1.5 + in_title as f32 + (rank as f32 / 1_000_000.0).min(1.0), in_by + in_title == words.len(), t)
+        })
+        .collect();
+    if scored.iter().any(|(_, whole, _)| *whole) {
+        scored.retain(|(_, whole, _)| *whole);
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.into_iter().map(|(_, _, t)| t).take(12).collect()
+}
+
 /// What the catalogue has for a search: songs, albums and artists.
 pub fn search(query: &str) -> (Vec<Track>, Vec<Card>, Vec<Card>) {
     let q = encode(query);
     std::thread::scope(|s| {
-        let songs = s.spawn(|| list(&get(&format!("search?q={q}&limit=12"))).filter_map(|v| track(v, None)).collect::<Vec<_>>());
+        let songs = s.spawn(|| answering(query, list(&get(&format!("search?q={q}&limit=25"))).filter_map(|v| Some((track(v, None)?, v["rank"].as_u64().unwrap_or(0)))).collect()));
         let albums = s.spawn(|| list(&get(&format!("search/album?q={q}&limit=8"))).filter_map(|v| album_card(v, "")).collect::<Vec<_>>());
         let artists = s.spawn(|| list(&get(&format!("search/artist?q={q}&limit=6"))).filter_map(artist_card).collect::<Vec<_>>());
         (songs.join().unwrap_or_default(), albums.join().unwrap_or_default(), artists.join().unwrap_or_default())
@@ -196,4 +219,21 @@ pub fn around(cur: &Track, turn: usize) -> (Vec<Track>, Vec<Track>) {
         let adjacent = (0..2).flat_map(|n| found.iter().filter_map(move |songs| songs.get(n).cloned())).collect();
         (own.join().unwrap_or_default(), adjacent)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_artists_own_song_answers_before_a_parody_of_it() {
+        let song = |name: &str, by: &str| Track { name: name.into(), artists: by.into(), ..Default::default() };
+        let found = vec![
+            (song("\"HUMBLE\" Parody of Kendrick Lamar", "The Key of Awesome"), 900_000),
+            (song("HUMBLE.", "Kendrick Lamar"), 800_000),
+            (song("Humble Pie", "Somebody"), 999_999),
+        ];
+        let order: Vec<String> = answering("kendrick lamar humble", found).into_iter().map(|t| t.artists).collect();
+        assert_eq!(order, ["Kendrick Lamar", "The Key of Awesome"]);
+    }
 }
