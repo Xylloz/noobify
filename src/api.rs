@@ -238,20 +238,6 @@ impl Api {
         self.change("PUT", &[path.to_owned()], body).map(|_| ())
     }
 
-    /// Which of these songs are in Liked Songs.
-    pub fn are_liked(&self, uris: &[String]) -> Result<Vec<(String, bool)>, String> {
-        let mut out = Vec::new();
-        for chunk in uris.chunks(40) {
-            let ids: Vec<&str> = chunk.iter().map(|u| u.rsplit(':').next().unwrap_or_default()).collect();
-            let v = self
-                .get(&format!("/me/library/contains?uris={}", encode(&chunk.join(","))))
-                .or_else(|_| self.get(&format!("/me/tracks/contains?ids={}", ids.join(","))))?;
-            let flags = v.as_array().ok_or("unexpected answer")?;
-            out.extend(chunk.iter().cloned().zip(flags.iter().map(|f| f.as_bool().unwrap_or(false))));
-        }
-        Ok(out)
-    }
-
     /// Walks a paged listing, handing each page to `f`. Stops early when `f` returns false.
     fn paged(&self, first: &str, mut f: impl FnMut(&Value) -> bool) -> Result<(), String> {
         let mut next = Some(first.to_owned());
@@ -265,26 +251,6 @@ impl Api {
         Ok(())
     }
 
-    pub fn me(&self) -> Result<(String, bool), String> {
-        let v = self.get("/me")?;
-        let name = v["display_name"].as_str().or(v["id"].as_str()).unwrap_or("you").to_owned();
-        Ok((name, v["product"].as_str() == Some("premium")))
-    }
-
-    pub fn playlists(&self) -> Result<Vec<Card>, String> {
-        let mut out = Vec::new();
-        self.paged("/me/playlists?limit=50", |p| {
-            out.extend(items(p).filter_map(playlist_card));
-            true
-        })?;
-        Ok(out)
-    }
-
-    /// Streams tracks page by page so long lists appear immediately.
-    pub fn liked(&self, mut f: impl FnMut(Vec<Track>) -> bool) -> Result<(), String> {
-        self.paged("/me/tracks?limit=50", |p| f(items(p).filter_map(|i| track(&i["track"], None)).collect()))
-    }
-
     pub fn playlist(&self, id: &str, mut f: impl FnMut(Vec<Track>) -> bool) -> Result<(), String> {
         // Spotify renamed `/tracks` + `track` to `/items` + `item`; accept either.
         let mut page = |p: &Value| {
@@ -296,10 +262,6 @@ impl Api {
             Err(e) if e.contains("returned 404") => self.paged(&format!("/playlists/{id}/tracks?limit=50"), &mut page),
             r => r,
         }
-    }
-
-    pub fn saved_albums(&self, mut f: impl FnMut(Vec<Card>) -> bool) -> Result<(), String> {
-        self.paged("/me/albums?limit=50", |p| f(items(p).filter_map(|i| album_card(&i["album"])).collect()))
     }
 
     pub fn album(&self, id: &str) -> Result<Album, String> {
@@ -341,11 +303,6 @@ impl Api {
     pub fn top_tracks(&self) -> Result<Vec<Track>, String> {
         let v = self.get("/me/top/tracks?limit=50")?;
         Ok(items(&v).filter_map(|t| track(t, None)).collect())
-    }
-
-    pub fn followed_artists(&self) -> Result<Vec<Card>, String> {
-        let v = self.get("/me/following?type=artist&limit=50")?;
-        Ok(items(&v["artists"]).filter_map(artist_card).collect())
     }
 
     pub fn search(&self, q: &str) -> Result<SearchResults, String> {

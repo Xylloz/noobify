@@ -2412,6 +2412,7 @@ dependencies = [
  "cpal",
  "eframe",
  "egui_extras",
+ "http",
  "image",
  "librespot-core",
  "librespot-metadata",

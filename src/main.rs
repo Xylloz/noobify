@@ -8,6 +8,7 @@ mod probe;
 mod session;
 mod youtube;
 mod library;
+mod shelf;
 mod news;
 mod catalog;
 mod art;
@@ -113,7 +114,8 @@ struct Page {
 enum Msg {
     Rice(theme::Rice),
     Auth(Result<Arc<Auth>, String>),
-    Me(String, bool),
+    Me(String),
+    LibraryFailed(String),
     Library(Kind, Vec<Card>),
     Recent(Vec<Track>),
     Page(u64, Page),
@@ -213,6 +215,10 @@ struct App {
     /// Running as a YouTube player only, without a Spotify account.
     no_spotify: bool,
     notice: Option<String>,
+    /// Why the Spotify library in the sidebar could not be read, when it could not.
+    library_error: Option<String>,
+    /// Whether Spotify has answered with the library since noobify started.
+    library_read: bool,
     api: Option<Api>,
     player: Option<PlayerHandle>,
     user: String,
@@ -407,6 +413,9 @@ fn main() -> eframe::Result {
             report_fatal(&format!("a background task crashed: {info}"), false);
         }
     }));
+    if std::env::args().any(|a| a == "--probe-library") {
+        return Ok(probe::library());
+    }
     if std::env::args().any(|a| a == "--probe-session") {
         return Ok(probe::session());
     }
@@ -660,6 +669,8 @@ impl App {
             signing_in: false,
             no_spotify: false,
             notice: None,
+            library_error: None,
+            library_read: false,
             liked: Default::default(),
             yt_saved: {
                 let saved = youtube::saved();
@@ -817,34 +828,34 @@ impl App {
             }
             Err(e) => self.notice = Some(format!("Audio is unavailable: {e}")),
         }
-        self.refresh_library(ctx, &api);
+        self.refresh_library(ctx);
         self.api = Some(api);
         self.go(ctx, Nav::Home);
     }
 
     /// Fetches the library sidebar (playlists, saved albums, followed artists) in the
-    /// background.
-    fn refresh_library(&self, ctx: &egui::Context, api: &Api) {
-        let (tx, ctx, api) = (self.tx.clone(), ctx.clone(), api.clone());
+    /// background, through the playback session (see `shelf`). When it cannot be read
+    /// the sidebar says so, with a way to try again.
+    fn refresh_library(&mut self, ctx: &egui::Context) {
+        let Some(player) = self.player.clone() else { return };
+        self.library_error = None;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let send = |m: Msg| {
                 let _ = tx.send(m);
                 ctx.request_repaint();
             };
-            if let Ok((name, premium)) = api.me() {
-                send(Msg::Me(name, premium));
-            }
-            if let Ok(lists) = api.playlists() {
-                send(Msg::Library(Kind::Playlist, lists));
-            }
-            let mut albums = Vec::new();
-            let _ = api.saved_albums(|page| {
-                albums.extend(page);
-                true
-            });
-            send(Msg::Library(Kind::Album, albums));
-            if let Ok(artists) = api.followed_artists() {
-                send(Msg::Library(Kind::Artist, artists));
+            let read = player.through(|session| async move { (shelf::name(&session).await, shelf::library(&session).await) });
+            match read {
+                Ok((name, Ok((playlists, albums, artists)))) => {
+                    if let Some(name) = name {
+                        send(Msg::Me(name));
+                    }
+                    send(Msg::Library(Kind::Playlist, playlists));
+                    send(Msg::Library(Kind::Album, albums));
+                    send(Msg::Library(Kind::Artist, artists));
+                }
+                Ok((_, Err(e))) | Err(e) => send(Msg::LibraryFailed(e)),
             }
         });
     }
@@ -879,9 +890,7 @@ impl App {
     /// Shows a hidden playlist, album or artist again (all of them when `id` is None).
     fn unhide(&mut self, ctx: &egui::Context, id: Option<&str>) {
         config::update(|cfg| cfg.hidden.retain(|(h, _)| id.is_some_and(|id| id != h)));
-        if let Some(api) = &self.api {
-            self.refresh_library(ctx, api);
-        }
+        self.refresh_library(ctx);
     }
 
     /// Starts noobify as a YouTube player: everything but the Spotify library, search
@@ -1141,7 +1150,6 @@ impl App {
                     }
                     Nav::Home => {
                         // Right after sign-in the sidebar may not have loaded yet; fetch what Home needs.
-                        let playlists = if playlists.is_empty() { api.playlists().unwrap_or_default() } else { playlists };
                         let quick = |recent: &[Card]| -> Vec<(Kind, Card)> {
                             let mut tiles = vec![(Kind::Liked, liked_card())];
                             tiles.extend(recent.iter().take(4).map(|c| (Kind::Album, c.clone())));
@@ -1289,13 +1297,19 @@ impl App {
                         if !api.connected() {
                             return Ok(());
                         }
-                        // Spotify's liked songs, less the ones unliked here.
+                        // Spotify's liked songs, less the ones unliked here, a hundred at
+                        // a time so the first are on screen while the rest are read.
+                        let player = session_player.as_ref().ok_or("Spotify is not connected")?;
                         let unliked = library::unliked();
-                        api.liked(|mut t| {
-                            t.retain(|t| !unliked.contains(&t.uri));
-                            send(Msg::Tracks(id, t));
-                            alive()
-                        })
+                        let mut uris = player.through(|session| async move { shelf::liked(&session).await })??;
+                        uris.retain(|uri| !unliked.contains(uri));
+                        for some in uris.chunks(100) {
+                            if !alive() {
+                                break;
+                            }
+                            send(Msg::Tracks(id, player.through(|session| async move { shelf::songs(&session, some).await })?));
+                        }
+                        Ok(())
                     }
                     Nav::Playlist(c) => {
                         let page = Page { label: "playlist", title: c.name, sub: c.sub, art: c.art, playlist_id: Some(c.id.clone()), ..Default::default() };
@@ -1314,15 +1328,15 @@ impl App {
                             }
                             other => send(other),
                         };
-                        let listed = api.playlist(&c.id, |t| {
-                            send(Msg::Tracks(id, t));
-                            alive()
-                        });
-                        let listed = match (listed, &session_player) {
-                            // Spotify's Web API will not list other people's playlists for
-                            // this app, so those are read through the playback session.
-                            (Err(e), Some(player)) if e.contains("403") || e.contains("404") => player.playlist(&c.id).map(|tracks| send(Msg::Tracks(id, tracks))),
-                            (listed, _) => listed,
+                        // Read through the playback session: Spotify's Web API will not
+                        // list other people's playlists for this app, and limits how
+                        // often it may be asked at all.
+                        let listed = match &session_player {
+                            Some(player) => player.playlist(&c.id).map(|tracks| send(Msg::Tracks(id, tracks))),
+                            None => api.playlist(&c.id, |t| {
+                                send(Msg::Tracks(id, t));
+                                alive()
+                            }),
                         };
                         // The songs added to this playlist here follow Spotify's.
                         let videos = youtube::extras(&c.id);
@@ -1472,9 +1486,10 @@ impl App {
         }
         // Assume "not liked" until the answer arrives, so nothing is asked twice.
         self.liked.extend(unknown.iter().map(|u| (u.clone(), false)));
-        self.background(ctx, move |api, send| {
-            if let Ok(states) = api.are_liked(&unknown) {
-                send(Msg::Liked(states));
+        let Some(player) = self.player.clone() else { return };
+        self.background(ctx, move |_, send| {
+            if let Ok(Ok(liked)) = player.through(|session| async move { shelf::liked(&session).await }) {
+                send(Msg::Liked(unknown.into_iter().map(|uri| (liked.contains(&uri), uri)).map(|(on, uri)| (uri, on)).collect()));
             }
         });
     }
@@ -1762,14 +1777,17 @@ impl App {
                     Some(Ok((tracks, _))) => Ok(tracks),
                     _ => need().and_then(|api| api.artist_top_tracks(&c.id)),
                 },
-                _ => need().and_then(|api| {
-                    let mut all = Vec::new();
-                    api.playlist(&c.id, |t| {
-                        all.extend(t);
-                        true
-                    })
-                    .map(|_| all)
-                }),
+                _ => match &session_player {
+                    Some(player) => player.playlist(&c.id),
+                    None => need().and_then(|api| {
+                        let mut all = Vec::new();
+                        api.playlist(&c.id, |t| {
+                            all.extend(t);
+                            true
+                        })
+                        .map(|_| all)
+                    }),
+                },
             };
             let _ = tx.send(match found {
                 Ok(tracks) if !tracks.is_empty() => Msg::PlayAll(tracks),
@@ -1949,13 +1967,10 @@ impl App {
                     self.signing_in = false;
                     self.notice = Some(e);
                 }
-                Msg::Me(name, premium) => {
-                    self.user = name;
-                    if !premium {
-                        self.notice = Some("This account is not Premium, so you can browse but not play.".into());
-                    }
-                }
+                Msg::Me(name) => self.user = name,
+                Msg::LibraryFailed(why) => self.library_error = Some(why),
                 Msg::Library(kind, mut cards) => {
+                    self.library_read = true;
                     // What the user hid from noobify stays out, however often Spotify lists it.
                     let hidden = config::load().hidden;
                     cards.retain(|c| !hidden.iter().any(|(id, _)| *id == c.id));

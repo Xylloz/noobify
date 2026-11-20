@@ -1,0 +1,273 @@
+//! The listener's Spotify library, read by way of the playback session: their
+//! playlists, liked songs, saved albums and followed artists.
+//!
+//! The Web API has all of this too, but Spotify limits how often an app may ask it,
+//! and noobify's built-in sign-in shares its allowance with every other program that
+//! signs in the same way: it can be shut for hours. The session is what the Spotify
+//! player itself reads its library through, and is not counted that way.
+
+use librespot_core::Session;
+
+/// One field of a protobuf message: its number and what it holds.
+enum Field<'a> {
+    Number(u64),
+    Bytes(&'a [u8]),
+}
+
+/// The fields of a protobuf message, in the order they come. (The two messages read
+/// here are not among those librespot has types for.)
+fn fields(mut bytes: &[u8]) -> Vec<(u64, Field<'_>)> {
+    fn varint(bytes: &mut &[u8]) -> Option<u64> {
+        let mut value = 0u64;
+        for shift in (0..64).step_by(7) {
+            let (&byte, rest) = bytes.split_first()?;
+            *bytes = rest;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+    let mut found = Vec::new();
+    while let Some(tag) = varint(&mut bytes) {
+        let field = match tag & 7 {
+            0 => varint(&mut bytes).map(Field::Number),
+            2 => varint(&mut bytes).and_then(|len| {
+                let (taken, rest) = bytes.split_at_checked(len as usize)?;
+                bytes = rest;
+                Some(Field::Bytes(taken))
+            }),
+            fixed @ (1 | 5) => bytes.split_at_checked(if fixed == 1 { 8 } else { 4 }).map(|(_, rest)| {
+                bytes = rest;
+                Field::Number(0)
+            }),
+            _ => None,
+        };
+        let Some(field) = field else { break };
+        found.push((tag >> 3, field));
+    }
+    found
+}
+
+/// The text in field `number`, or nothing.
+fn text(message: &[u8], number: u64) -> String {
+    inner(message, number).first().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default()
+}
+
+/// Every length-delimited field `number` of a message.
+fn inner(message: &[u8], number: u64) -> Vec<&[u8]> {
+    fields(message).into_iter().filter_map(|(n, f)| match f {
+        Field::Bytes(b) if n == number => Some(b),
+        _ => None,
+    }).collect()
+}
+
+/// Appends a text field to a message being written.
+fn put(message: &mut Vec<u8>, number: u8, value: &str) {
+    message.push(number << 3 | 2);
+    let mut len = value.len();
+    while len >= 0x80 {
+        message.push(len as u8 | 0x80);
+        len >>= 7;
+    }
+    message.push(len as u8);
+    message.extend(value.as_bytes());
+}
+
+/// A playlist in the listener's library, as far as the list of them says.
+pub struct Listed {
+    pub id: String,
+    pub name: String,
+    /// Their user name, not what they are called.
+    pub owner: String,
+    pub art: Option<String>,
+}
+
+/// The listener's playlists, their own and the ones they follow, in their order.
+pub async fn playlists(session: &Session) -> Result<Vec<Listed>, String> {
+    let mut found = Vec::new();
+    loop {
+        let bytes = session.spclient().get_rootlist(found.len(), Some(200)).await.map_err(|e| e.to_string())?;
+        let total = fields(&bytes).into_iter().find_map(|(n, f)| match f {
+            Field::Number(v) if n == 2 => Some(v as usize),
+            _ => None,
+        });
+        let Some(contents) = inner(&bytes, 5).first().copied() else { break };
+        let (items, about) = (inner(contents, 3), inner(contents, 4));
+        if items.is_empty() {
+            break;
+        }
+        let before = found.len();
+        for (i, item) in items.iter().enumerate() {
+            let uri = text(item, 1);
+            // (Folders are in the list too, as marks where one starts and ends.)
+            let Some(id) = uri.strip_prefix("spotify:playlist:") else {
+                found.push(None);
+                continue;
+            };
+            let about = about.get(i).copied().unwrap_or_default();
+            let attributes = inner(about, 2).first().copied().unwrap_or_default();
+            // The largest picture named, or the one picture older playlists carry.
+            let sized = inner(attributes, 13).into_iter().map(|size| (text(size, 1), text(size, 2))).filter(|(_, url)| !url.is_empty()).max_by_key(|(name, _)| match name.as_str() {
+                "large" => 2,
+                "default" => 3,
+                _ => 1,
+            });
+            let own = inner(attributes, 3).first().filter(|p| !p.is_empty()).map(|p| format!("https://i.scdn.co/image/{}", p.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+            found.push(Some(Listed { id: id.to_owned(), name: text(attributes, 1), owner: text(about, 5), art: sized.map(|(_, url)| url).or(own) }));
+        }
+        if total.is_none_or(|total| found.len() >= total) || found.len() == before {
+            break;
+        }
+    }
+    Ok(found.into_iter().flatten().collect())
+}
+
+/// What the listener keeps of one kind, newest first, as (uri, when added in seconds):
+/// `"collection"` is their liked songs and saved albums, `"artist"` who they follow.
+pub async fn kept(session: &Session, set: &str) -> Result<Vec<(String, u64)>, String> {
+    let mut headers = http::HeaderMap::new();
+    headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/vnd.collection-v2.spotify.proto"));
+    let (mut found, mut page) = (Vec::new(), String::new());
+    loop {
+        let mut ask = Vec::new();
+        put(&mut ask, 1, &session.username());
+        put(&mut ask, 2, set);
+        if !page.is_empty() {
+            put(&mut ask, 3, &page);
+        }
+        ask.extend([4 << 3, 0xac, 0x02]); // 300 at a time
+        let bytes = session.spclient().request(&http::Method::POST, "/collection/v2/paging", Some(headers.clone()), Some(&ask)).await.map_err(|e| e.to_string())?;
+        for item in inner(&bytes, 1) {
+            let (mut added, mut removed) = (0, false);
+            for (n, f) in fields(item) {
+                match f {
+                    Field::Number(v) if n == 2 => added = v,
+                    Field::Number(v) if n == 3 => removed = v != 0,
+                    _ => {}
+                }
+            }
+            if !removed {
+                found.push((text(item, 1), added));
+            }
+        }
+        page = text(&bytes, 2);
+        if page.is_empty() {
+            break;
+        }
+    }
+    found.sort_by(|a, b| b.1.cmp(&a.1));
+    Ok(found)
+}
+
+use crate::api::{Card, Track};
+use librespot_core::SpotifyUri;
+use librespot_metadata::Metadata;
+
+/// Where Spotify keeps a picture, from the largest of the sizes it has (up to `most` wide).
+fn picture<'a>(images: impl Iterator<Item = &'a librespot_metadata::image::Image>, most: i32) -> Option<String> {
+    let pick = images.max_by_key(|im| im.width.min(most))?;
+    Some(format!("https://i.scdn.co/image/{}", pick.id.to_base16().ok()?))
+}
+
+/// Runs `job` for each of `items`, two dozen at a time, keeping their order.
+async fn each<T: Send + 'static, R: Send + 'static, F: Future<Output = Option<R>> + Send + 'static>(items: Vec<T>, job: impl Fn(T) -> F) -> Vec<R> {
+    let mut done = Vec::with_capacity(items.len());
+    let mut items = items.into_iter().peekable();
+    while items.peek().is_some() {
+        let mut jobs = tokio::task::JoinSet::new();
+        for (i, item) in items.by_ref().take(24).enumerate() {
+            let job = job(item);
+            jobs.spawn(async move { (i, job.await) });
+        }
+        let mut got = jobs.join_all().await;
+        got.sort_by_key(|g| g.0);
+        done.extend(got.into_iter().filter_map(|g| g.1));
+    }
+    done
+}
+
+/// What a person is called on Spotify, from their user name.
+async fn called(session: &Session, user: &str) -> Option<String> {
+    let bytes = session.spclient().get_user_profile(user, None, None).await.ok()?;
+    let profile: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    profile["name"].as_str().filter(|name| !name.is_empty()).map(str::to_owned)
+}
+
+/// What the listener is called on Spotify.
+pub async fn name(session: &Session) -> Option<String> {
+    called(session, &session.username()).await
+}
+
+/// The library's sidebar: (playlists, saved albums, followed artists).
+pub async fn library(session: &Session) -> Result<(Vec<Card>, Vec<Card>, Vec<Card>), String> {
+    let (lists, kept_here, followed) = tokio::join!(playlists(session), kept(session, "collection"), kept(session, "artist"));
+    let lists = lists?;
+    // Who made each playlist, by the name they go by.
+    let mut owners: Vec<String> = lists.iter().map(|l| l.owner.clone()).filter(|o| !o.is_empty()).collect();
+    owners.sort();
+    owners.dedup();
+    let owners: std::collections::HashMap<String, String> = each(owners, |owner| {
+        let session = session.clone();
+        async move { Some((owner.clone(), called(&session, &owner).await?)) }
+    })
+    .await
+    .into_iter()
+    .collect();
+    let playlists = each(lists, |list| {
+        let (session, owner) = (session.clone(), owners.get(&list.owner).cloned().unwrap_or_default());
+        async move {
+            // One with no picture of its own shows the cover of its first song.
+            let art = match list.art {
+                Some(art) => Some(art),
+                None => first_cover(&session, &list.id).await,
+            };
+            Some(Card { id: list.id, name: list.name, sub: owner, art, date: String::new() })
+        }
+    })
+    .await;
+    let uris = |found: Result<Vec<(String, u64)>, String>, kind: &str| -> Vec<SpotifyUri> { found.unwrap_or_default().iter().filter(|(uri, _)| uri.starts_with(kind)).filter_map(|(uri, _)| SpotifyUri::from_uri(uri).ok()).collect() };
+    let albums = each(uris(kept_here, "spotify:album:"), |uri| {
+        let session = session.clone();
+        async move {
+            let album = librespot_metadata::Album::get(&session, &uri).await.ok()?;
+            Some(Card {
+                id: uri.to_id().ok()?,
+                name: album.name.clone(),
+                sub: album.artists.0.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "),
+                art: picture(album.covers.0.iter().chain(album.cover_group.0.iter()), 320),
+                date: format!("{:04}-{:02}-{:02}", album.date.year(), album.date.month() as u8, album.date.day()),
+            })
+        }
+    })
+    .await;
+    let artists = each(uris(followed, "spotify:artist:"), |uri| {
+        let session = session.clone();
+        async move {
+            let artist = librespot_metadata::Artist::get(&session, &uri).await.ok()?;
+            Some(Card { id: uri.to_id().ok()?, name: artist.name.clone(), sub: "Artist".into(), art: picture(artist.portraits.0.iter().chain(artist.portrait_group.0.iter()), 320), date: String::new() })
+        }
+    })
+    .await;
+    Ok((playlists, albums, artists))
+}
+
+/// The cover of a playlist's first song.
+async fn first_cover(session: &Session, id: &str) -> Option<String> {
+    let uri = SpotifyUri::from_uri(&format!("spotify:playlist:{id}")).ok()?;
+    let list = librespot_metadata::Playlist::get(session, &uri).await.ok()?;
+    let first = list.tracks().find(|u| matches!(u, SpotifyUri::Track { .. }))?.clone();
+    crate::player::tracks_of(session, &[first]).await.pop()?.art_big
+}
+
+/// The uris of the listener's liked songs, newest first.
+pub async fn liked(session: &Session) -> Result<Vec<String>, String> {
+    Ok(kept(session, "collection").await?.into_iter().map(|(uri, _)| uri).filter(|uri| uri.starts_with("spotify:track:")).collect())
+}
+
+/// The songs behind some of those uris.
+pub async fn songs(session: &Session, uris: &[String]) -> Vec<Track> {
+    let uris: Vec<SpotifyUri> = uris.iter().filter_map(|uri| SpotifyUri::from_uri(uri).ok()).collect();
+    crate::player::tracks_of(session, &uris).await
+}
