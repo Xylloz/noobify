@@ -371,6 +371,13 @@ impl App {
             }
         }
         row(ui, "YouTube", "No account needed.", |_| {});
+        if crate::discord::available() {
+            row(ui, "Discord status", "Shows the song you're listening to on your Discord profile while Discord is open.", |ui| {
+                if switch(ui, cfg.discord) {
+                    config::update(|c| c.discord = !cfg.discord);
+                }
+            });
+        }
         let mut sound = None;
         row(ui, "SoundCloud profile", "Its likes and playlists join your library. A profile's name or a link to it.", |ui| sound = field(ui, "sc-user", &cfg.soundcloud_user, "name or link", false));
         if let Some(text) = sound {

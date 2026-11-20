@@ -56,6 +56,7 @@ pub fn serve(player: PlayerHandle) {
     if !first {
         return;
     }
+    crate::discord::start();
     std::thread::spawn(move || {
         // A noobify that was just closed can still hold the port for a moment (a quick
         // restart): keep trying, or this one would run without a feed for good.
@@ -119,7 +120,7 @@ fn read(stream: TcpStream) {
     }
 }
 
-fn state() -> Value {
+pub(crate) fn state() -> Value {
     let Some(player) = player() else { return json!({"t": "s", "track": null, "playing": false}) };
     let s = player.state.lock().unwrap();
     let track = s.current().map(|t| {

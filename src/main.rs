@@ -4,6 +4,7 @@ mod api;
 mod auth;
 mod config;
 mod vibe;
+mod discord;
 mod player;
 mod probe;
 mod session;
@@ -1231,12 +1232,13 @@ impl App {
                     Nav::YouTube(url) => {
                         let found = youtube::open(&url)?;
                         let topic = youtube::topic(&found.title);
-                        let first = found.tracks.first().map(|t| t.uri.clone()).unwrap_or_default();
+                        let seed = found.tracks.first().cloned().unwrap_or_default();
+                        let first = seed.uri.clone();
                         let page = Page { label: "youtube", title: found.title, sub: found.sub, art: found.art, tracks: found.tracks, ..Default::default() };
                         send(Msg::Page(id, page));
                         if found.single && alive() {
                             // Similar songs, from YouTube's own mix for this video.
-                            let similar: Vec<Track> = dig::similar(&Track { uri: first.clone(), ..Default::default() }).into_iter().filter(|t| t.uri != first).collect();
+                            let similar: Vec<Track> = dig::similar(&seed).into_iter().filter(|t| t.uri != first).collect();
                             send(Msg::Tracks(id, similar));
                         }
                         for (title, kind, cards) in [("Long mixes", Kind::YtVideo, youtube::long_mixes(&topic)), ("Playlists", Kind::YtList, youtube::playlists(&topic))] {
