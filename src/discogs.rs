@@ -1,10 +1,12 @@
 //! Digging by Discogs' catalogue of records: releases drawn by lot from its database
 //! search (api.discogs.com), kept to a genre, a style, a country and some years, and
-//! each turned into a couple of songs. It is optional: it needs the listener's own
-//! personal access token, which is free and is typed into Settings.
+//! each turned into a couple of songs. It needs no account: Discogs answers anyone 25
+//! times a minute, and 60 times with the listener's own personal access token, which
+//! is free and can be typed into Settings.
 //! Nothing is played from there: a song found here is `discogs:<release>-<n>` (the
-//! n-th track of that release), and its audio is matched on YouTube by artist, title
-//! and length like a song from the other catalogue.
+//! n-th track of that release). Its audio is the video the release itself names for
+//! it, when it names one that fits; otherwise it is matched on YouTube by artist,
+//! title and length like a song from the other catalogue.
 
 use crate::api::Track;
 use serde::{Deserialize, Serialize};
@@ -88,6 +90,16 @@ struct Song {
     title: String,
     artists: String,
     secs: u32,
+    /// The YouTube video the release names for this song, when one fits it.
+    video: Option<String>,
+}
+
+/// A YouTube video listed on a release: its id, what it is called (letters and
+/// digits only, see `letters`) and how long it is.
+struct Video {
+    id: String,
+    title: String,
+    secs: u32,
 }
 
 /// What is kept of a release once it is looked inside.
@@ -133,6 +145,36 @@ fn seconds(text: &str) -> u32 {
     }
 }
 
+/// A name down to its letters and digits, for comparing. Unlike `lyrics::norm` what
+/// is in brackets stays: "(Instrumental)" is what tells two tracks of a single apart.
+fn letters(s: &str) -> String {
+    s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// The videos a release lists, those of them that are on YouTube.
+fn videos(v: &Value) -> Vec<Video> {
+    let listed = v["videos"].as_array().into_iter().flatten().filter_map(|x| {
+        let id = x["uri"].as_str()?.split("v=").nth(1)?.get(..11)?;
+        Some(Video { id: id.to_owned(), title: letters(x["title"].as_str().unwrap_or_default()), secs: x["duration"].as_u64().unwrap_or(0) as u32 })
+    });
+    listed.collect()
+}
+
+/// The video among a release's that is this song: its title has the song's in it,
+/// and it is as long as the song to within five seconds when both lengths are known
+/// (when one is not, anything over a quarter of an hour is taken for the whole
+/// record and left). Of several, the one with the least else in its title, so the
+/// plain song is not given its remix. A title of one or two letters fits anything
+/// and is not gone by.
+fn fitting(title: &str, secs: u32, videos: &[Video]) -> Option<String> {
+    let want = letters(title);
+    if want.chars().count() < 3 {
+        return None;
+    }
+    let timed = |v: &Video| if secs > 0 && v.secs > 0 { v.secs.abs_diff(secs) <= 5 } else { v.secs.max(secs) <= 900 };
+    videos.iter().filter(|v| v.title.contains(&want) && timed(v)).min_by_key(|v| v.title.chars().count()).map(|v| v.id.clone())
+}
+
 /// One page of search results, read from Discogs' answer.
 fn found(v: &Value) -> Found {
     let hits = v["results"].as_array().into_iter().flatten().filter_map(|r| {
@@ -146,9 +188,10 @@ fn found(v: &Value) -> Found {
 /// record names them (a compilation does) and by the record's otherwise.
 fn release(v: &Value) -> Option<Release> {
     let by = artists(&v["artists"]);
+    let listed = videos(v);
     let songs = v["tracklist"].as_array()?.iter().filter(|t| t["type_"].as_str().is_none_or(|kind| kind == "track")).filter_map(|t| {
-        let own = artists(&t["artists"]);
-        Some(Song { title: words(&t["title"])?, artists: if own.is_empty() { by.clone() } else { own }, secs: seconds(t["duration"].as_str().unwrap_or_default()) })
+        let (title, own, secs) = (words(&t["title"])?, artists(&t["artists"]), seconds(t["duration"].as_str().unwrap_or_default()));
+        Some(Song { video: fitting(&title, secs, &listed), title, artists: if own.is_empty() { by.clone() } else { own }, secs })
     });
     Some(Release {
         title: words(&v["title"])?,
@@ -197,16 +240,45 @@ fn shuffled<T>(mut all: Vec<T>, lot: u64) -> Vec<T> {
 }
 
 /// At most `max` songs of a release, chosen by lot: single songs only (not a side-long
-/// suite or a few seconds of talk; one of unknown length is taken on trust).
-fn picked(all: Vec<Track>, max: usize, lot: u64) -> Vec<Track> {
+/// suite or a few seconds of talk; one of unknown length is taken on trust). With
+/// `sure_first`, the songs in `sure` (those the release names a video for, which can
+/// certainly be played) are drawn before the others.
+fn picked(all: Vec<Track>, max: usize, lot: u64, sure: &[String], sure_first: bool) -> Vec<Track> {
     let songs: Vec<Track> = all.into_iter().filter(|t| t.duration_ms == 0 || (60_000..=900_000).contains(&t.duration_ms)).collect();
-    shuffled(songs, lot).into_iter().take(max).collect()
+    let mut songs = shuffled(songs, lot);
+    if sure_first {
+        // (A stable sort: within each kind the lot's order stays.)
+        songs.sort_by_key(|t| !sure.contains(&t.uri));
+    }
+    songs.into_iter().take(max).collect()
 }
 
 /// The releases of a page to look inside: at most `count`, by lot, each owned by
 /// fewer than `under` members.
 fn chosen(hits: Vec<Hit>, under: u64, count: usize, lot: u64) -> Vec<Hit> {
     shuffled(hits.into_iter().filter(|h| h.have < under).collect(), lot).into_iter().take(count).collect()
+}
+
+/// For a dig among rare records, where most releases have nothing on YouTube: of the
+/// releases looked inside (each with whether it names a video for a song), those that
+/// do, and of the others only as many as it takes to have `least` in all.
+fn playable_first<T>(looked: Vec<(bool, T)>, least: usize) -> Vec<T> {
+    let sure = looked.iter().filter(|(has, _)| *has).count();
+    let mut spare = least.saturating_sub(sure);
+    let mut kept = Vec::new();
+    for (has, x) in looked {
+        if has || spare > 0 {
+            spare -= usize::from(!has);
+            kept.push((has, x));
+        }
+    }
+    kept.sort_by_key(|(has, _)| !has);
+    kept.into_iter().map(|(_, x)| x).collect()
+}
+
+/// The uris of the songs a release names a fitting video for.
+fn sure(id: u64, r: &Release) -> Vec<String> {
+    r.songs.iter().enumerate().filter(|(_, s)| s.video.is_some()).map(|(n, _)| format!("discogs:{id}-{n}")).collect()
 }
 
 /// The years the chosen times cover, as of `this_year`; none when no time is chosen.
@@ -313,8 +385,9 @@ fn search(query: &str, page: u64, token: &str) -> Result<Found, String> {
 }
 
 /// A release looked inside, kept for a week: records do not change.
+/// ("release2": since the video of each song is kept with it.)
 fn looked_up(id: u64, token: &str) -> Option<Release> {
-    crate::youtube::kept(&format!("discogs release {id}"), 168, |r: &Option<Release>| r.is_none(), || ask(&format!("releases/{id}"), token).ok().and_then(|v| release(&v)))
+    crate::youtube::kept(&format!("discogs release2 {id}"), 168, |r: &Option<Release>| r.is_none(), || ask(&format!("releases/{id}"), token).ok().and_then(|v| release(&v)))
 }
 
 fn pages_file() -> std::path::PathBuf {
@@ -354,26 +427,29 @@ pub fn trouble() -> Option<String> {
     TROUBLE.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// Whether the listener has given a token, which is what unlocks all of this.
-pub fn unlocked() -> bool {
-    !crate::config::load().discogs_token.trim().is_empty()
+/// The line under the Dig page's title in this mode.
+pub fn about() -> String {
+    "Records drawn by lot from Discogs' catalogue, two songs from each. It keeps going as you listen.".to_owned()
 }
 
-/// The line under the Dig page's title in this mode. Nothing without a token: the
-/// page then says how to get one instead.
-pub fn about() -> String {
-    if unlocked() { "Records drawn by lot from Discogs' catalogue, two songs from each. It keeps going as you listen.".to_owned() } else { String::new() }
+/// How many releases one draw looks inside. Each is a question to Discogs, as the
+/// search is, and a draw should fit in what a minute allows with room to spare: 55
+/// with a token, 20 without. Among rare records more are looked at with a token,
+/// since those that cannot be played are then left out.
+fn looks(with_token: bool, rare: bool) -> usize {
+    match (with_token, rare) {
+        (true, true) => 25,
+        (true, false) => 15,
+        (false, _) => 12,
+    }
 }
 
 /// The next stretch of a dig through Discogs: one page of the search for what is
-/// wanted, some fifteen of its releases by lot, and two songs by lot from each; none
-/// of `have`. Nothing without a token.
+/// wanted, a dozen or so of its releases by lot, and two songs by lot from each;
+/// none of `have`. With a token in Settings it is asked as that account.
 pub fn dig(have: &[String]) -> Vec<Track> {
     let cfg = crate::config::load();
     let token = cfg.discogs_token.trim();
-    if token.is_empty() {
-        return Vec::new();
-    }
     let drawn = draw(&cfg.discogs, token, have);
     *TROUBLE.lock().unwrap_or_else(|e| e.into_inner()) = drawn.as_ref().err().cloned();
     drawn.unwrap_or_default()
@@ -393,11 +469,20 @@ fn draw(w: &Wanted, token: &str, have: &[String]) -> Result<Vec<Track>, String> 
     let found = found?;
     remember_pages(&asked, found.pages);
     let under = RARITIES[(w.rarity as usize).min(RARITIES.len() - 1)].1;
-    let hits = chosen(found.hits, under, 15, chance());
-    let songs: Vec<Vec<Track>> = std::thread::scope(|s| {
-        let jobs: Vec<_> = hits.iter().map(|hit| s.spawn(move || looked_up(hit.id, token).map(|r| picked(tracks(hit.id, &r, Some(hit)), 2, chance())).unwrap_or_default())).collect();
-        jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
+    let rare = w.rarity > 0;
+    let hits = chosen(found.hits, under, looks(!token.is_empty(), rare), chance());
+    // Each release with whether it names a video for one of its songs.
+    let looked: Vec<(bool, Vec<Track>)> = std::thread::scope(|s| {
+        let inside = |hit: &Hit| {
+            let r = looked_up(hit.id, token)?;
+            let sure = sure(hit.id, &r);
+            Some((!sure.is_empty(), picked(tracks(hit.id, &r, Some(hit)), 2, chance(), &sure, rare)))
+        };
+        let jobs: Vec<_> = hits.iter().map(|hit| s.spawn(move || inside(hit))).collect();
+        jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
     });
+    let songs: Vec<Vec<Track>> = if rare { playable_first(looked, 5) } else { looked.into_iter().map(|(_, songs)| songs).collect() };
+    let songs: Vec<Vec<Track>> = songs.into_iter().take(15).collect();
     // The releases take turns, so two songs in a row are never from the same one.
     let mut out: Vec<Track> = Vec::new();
     for i in 0..2 {
@@ -414,6 +499,14 @@ fn draw(w: &Wanted, token: &str, have: &[String]) -> Result<Vec<Track>, String> 
 fn named(uri: &str) -> Option<(u64, usize)> {
     let (id, n) = uri.strip_prefix("discogs:")?.split_once('-')?;
     Some((id.parse().ok()?, n.parse().ok()?))
+}
+
+/// The YouTube video a song's own release names for it, when it names one that fits.
+/// `place` is the song's uri without "discogs:" ("<release>-<n>"), which is also how
+/// its audio is filed.
+pub fn video(place: &str) -> Option<String> {
+    let (id, n) = named(&format!("discogs:{place}"))?;
+    looked_up(id, crate::config::load().discogs_token.trim())?.songs.get(n)?.video.clone()
 }
 
 /// The song with this uri.
@@ -445,7 +538,11 @@ mod tests {
         {"type":"release","title":"No id - Left out"}]}"#;
 
     /// A release in the same way: a heading among its tracks, one track by a guest.
-    const RELEASE: &str = r#"{"id":249504,"year":1987,"country":"UK","title":"Never Gonna Give You Up","artists":[{"name":"Rick Astley (2)","anv":"","join":"","id":72872}],"thumb":"https://i.discogs.com/thumb.jpeg","images":[{"type":"primary","uri":"https://i.discogs.com/full.jpeg","uri150":"https://i.discogs.com/150.jpeg"}],"community":{"have":4188,"want":300},"tracklist":[
+    const RELEASE: &str = r#"{"id":249504,"year":1987,"country":"UK","title":"Never Gonna Give You Up","artists":[{"name":"Rick Astley (2)","anv":"","join":"","id":72872}],"thumb":"https://i.discogs.com/thumb.jpeg","images":[{"type":"primary","uri":"https://i.discogs.com/full.jpeg","uri150":"https://i.discogs.com/150.jpeg"}],"community":{"have":4188,"want":300},"videos":[
+        {"uri":"https://www.youtube.com/watch?v=aaaaaaaaaaa","title":"Rick Astley - Never Gonna Give You Up (Instrumental) [HQ]","duration":210,"embed":true},
+        {"uri":"https://www.youtube.com/watch?v=bbbbbbbbbbb","title":"Rick Astley - Never Gonna Give You Up (Official Video)","duration":214,"embed":true},
+        {"uri":"https://www.youtube.com/watch?v=ccccccccccc","title":"Rick Astley - Never Gonna Give You Up (Extended)","duration":360,"embed":true},
+        {"uri":"https://vimeo.com/1234","title":"Never Gonna Give You Up","duration":212}],"tracklist":[
         {"position":"","type_":"heading","title":"Side A","duration":""},
         {"position":"A","type_":"track","title":"Never Gonna Give You Up","duration":"3:32"},
         {"position":"B1","type_":"track","title":"Never Gonna Give You Up (Instrumental)","duration":""},
@@ -493,13 +590,41 @@ mod tests {
     fn two_songs_at_most_are_picked_and_never_an_hour_long_one() {
         let r = release(&serde_json::from_str(RELEASE).unwrap()).unwrap();
         for lot in 0..20 {
-            let two = picked(tracks(1, &r, None), 2, lot);
+            let two = picked(tracks(1, &r, None), 2, lot, &[], false);
             assert_eq!(two.len(), 2);
             assert!(two.iter().all(|t| t.name != "A Guest Spot") && two[0].uri != two[1].uri);
         }
         // Another lot, another order.
-        let orders: std::collections::HashSet<String> = (0..20).map(|lot| picked(tracks(1, &r, None), 2, lot)[0].uri.clone()).collect();
+        let orders: std::collections::HashSet<String> = (0..20).map(|lot| picked(tracks(1, &r, None), 2, lot, &[], false)[0].uri.clone()).collect();
         assert_eq!(orders.len(), 2);
+        // Among rare records the song with a video of its own is always the first drawn.
+        assert!((0..20).all(|lot| picked(tracks(1, &r, None), 1, lot, &["discogs:1-1".to_owned()], true)[0].uri == "discogs:1-1"));
+    }
+
+    #[test]
+    fn a_song_takes_the_video_its_release_names_for_it() {
+        let r = release(&serde_json::from_str(RELEASE).unwrap()).unwrap();
+        // The plain song: the video of its length, not the instrumental or the extended one.
+        assert_eq!(r.songs[0].video.as_deref(), Some("bbbbbbbbbbb"));
+        // No length given: the title decides, brackets and all.
+        assert_eq!(r.songs[1].video.as_deref(), Some("aaaaaaaaaaa"));
+        assert_eq!(r.songs[2].video, None);
+        assert_eq!(sure(7, &r), ["discogs:7-0", "discogs:7-1"]);
+        let listed = [Video { id: "x".into(), title: letters("Artist - A Whole Album"), secs: 2400 }, Video { id: "y".into(), title: letters("Artist - Intro"), secs: 0 }];
+        // Too long for one song of unknown length; and a title of one letter fits nothing.
+        assert_eq!(fitting("A Whole Album", 0, &listed), None);
+        assert_eq!(fitting("A", 0, &listed), None);
+        assert_eq!(fitting("Intro", 95, &listed).as_deref(), Some("y"));
+    }
+
+    #[test]
+    fn a_rare_dig_keeps_the_releases_that_can_be_played() {
+        let looked = |with: usize, without: usize| (0..without).map(|n| (false, 100 + n)).chain((0..with).map(|n| (true, n))).collect::<Vec<_>>();
+        // Enough with videos: the others are left.
+        assert_eq!(playable_first(looked(6, 9), 5), [0, 1, 2, 3, 4, 5]);
+        // Too few: filled up from the others, which come after; all of them when there are none.
+        assert_eq!(playable_first(looked(2, 9), 5), [0, 1, 100, 101, 102]);
+        assert_eq!(playable_first(looked(0, 3), 5), [100, 101, 102]);
     }
 
     #[test]

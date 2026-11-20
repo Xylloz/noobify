@@ -1013,10 +1013,9 @@ pub fn dug() -> Vec<String> {
 }
 
 /// Whether the dig as it is set now goes on and on: the saved songs are a list with
-/// an end, and Discogs gives nothing until a token is in Settings.
+/// an end.
 pub fn endless() -> bool {
-    let cfg = crate::config::load();
-    cfg.dig.mode != 3 && (cfg.dig.mode != 4 || !cfg.discogs_token.trim().is_empty())
+    crate::config::load().dig.mode != 3
 }
 
 /// The next stretch of a dig, none of it in `have`: from the crates, or from Discogs
