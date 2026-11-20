@@ -419,7 +419,7 @@ impl App {
             // Back and forward, then the two places to start from.
             let digging = matches!(&self.nav, Some(Nav::YouTube(u)) if u.starts_with("crate"));
             let at = if matches!(self.nav, Some(Nav::Home)) { Some(0) } else if digging { Some(3) } else { None };
-            match nav_pill(ui, at, !self.back.is_empty(), !self.forward.is_empty()) {
+            match nav_pill(ui, at, !self.back.is_empty(), !self.forward.is_empty(), full.width() >= 1000.0) {
                 Some(0) if at != Some(0) => self.open(&ctx, Nav::Home),
                 Some(1) => self.go_back(&ctx),
                 Some(2) => self.go_forward(&ctx),
@@ -428,7 +428,7 @@ impl App {
             }
 
             // Search sits alone in the middle of the bar, whatever is either side of it.
-            let search_w = (full.width() * 0.4).clamp(180.0, 560.0).min((full.width() - 2.0 * (ui.cursor().left() - full.left() + 12.0)).max(180.0));
+            let search_w = (full.width() * 0.4).clamp(180.0, 560.0).min((full.width() - 2.0 * (ui.cursor().left() - full.left() + 12.0)).max(120.0));
             let start = full.center().x - search_w / 2.0 - 16.0;
             // The longest hint that fits beside the shortcut; the shortcut goes first when
             // there is no room for both.
@@ -2699,8 +2699,9 @@ fn resize_edges(ctx: &egui::Context) {
 
 /// The way about, at the left of the top bar: back and forward as two quiet arrows,
 /// then the two places to start from, Home and Dig, as one pair of named tabs with the
-/// one being looked at filled in. Gives what was clicked: 0 Home, 1 back, 2 forward, 3 Dig.
-fn nav_pill(ui: &mut Ui, at: Option<usize>, can_back: bool, can_forward: bool) -> Option<usize> {
+/// one being looked at filled in; in a narrow window (`named` false) the tabs are their
+/// pictures alone. Gives what was clicked: 0 Home, 1 back, 2 forward, 3 Dig.
+fn nav_pill(ui: &mut Ui, at: Option<usize>, can_back: bool, can_forward: bool, named: bool) -> Option<usize> {
     const H: f32 = 34.0;
     let p = pal();
     let mut clicked = None;
@@ -2719,7 +2720,7 @@ fn nav_pill(ui: &mut Ui, at: Option<usize>, can_back: bool, can_forward: bool) -
     // Each tab is as wide as its name, with its little picture before it.
     let font = FontId::new(13.5, theme::bold());
     let tabs = [(0, "Home", "Home"), (3, "Dig", "Dig: an endless shuffle through the crates")];
-    let widths: Vec<f32> = tabs.iter().map(|(_, name, _)| ui.painter().layout_no_wrap((*name).to_owned(), font.clone(), p.text).size().x + 50.0).collect();
+    let widths: Vec<f32> = tabs.iter().map(|(_, name, _)| ui.painter().layout_no_wrap((*name).to_owned(), font.clone(), p.text).size().x + 50.0).map(|w| if named { w } else { 42.0 }).collect();
     let (rect, _) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 6.0, H), Sense::hover());
     let rect = snap(ui, rect);
     ui.painter().rect_filled(rect, H / 2.0, p.hover);
@@ -2753,7 +2754,9 @@ fn nav_pill(ui: &mut Ui, at: Option<usize>, can_back: bool, can_forward: bool) -
             ui.painter().circle_stroke(c, 5.0, Stroke::new(1.0, fill));
             ui.painter().circle_filled(c, 2.4, fill);
         }
-        ui.painter().text(pos2(tab.left() + 35.0, tab.center().y), Align2::LEFT_CENTER, name, font.clone(), ink);
+        if named {
+            ui.painter().text(pos2(tab.left() + 35.0, tab.center().y), Align2::LEFT_CENTER, name, font.clone(), ink);
+        }
         if resp.on_hover_text(hint).clicked() {
             clicked = Some(which);
         }
