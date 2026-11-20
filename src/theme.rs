@@ -25,7 +25,6 @@ pub struct Palette {
 }
 
 static PALETTE: RwLock<Palette> = RwLock::new(Palette::FIRST_FRAME);
-static NERD_FONT: AtomicBool = AtomicBool::new(false);
 
 pub fn pal() -> Palette {
     *PALETTE.read().unwrap()
@@ -448,9 +447,10 @@ pub fn bold() -> FontFamily {
 }
 
 /// Text is set in Segoe UI, the Windows interface font: proportional, drawn for
-/// screens and far easier to read in sentences than a fixed-width face. The system's
-/// JetBrainsMono Nerd Font supplies the icons and stays the monospace face. Both are
-/// read from the PC, so nothing is bundled; whichever is missing is simply left out.
+/// screens and far easier to read in sentences than a fixed-width face. JetBrainsMono
+/// Nerd Font supplies the icons and stays the monospace face; it is built into
+/// noobify, because few PCs have it and without it the icons are empty boxes. The
+/// other text fonts are read from the PC, and one that is missing is simply left out.
 /// The space between an icon and the words after it: spaces are narrow in Segoe UI
 /// and wide in a monospace face, so the count differs.
 pub fn gap() -> &'static str {
@@ -464,6 +464,14 @@ pub fn mono_text() -> bool {
 }
 
 
+/// Windows' own fonts for what the text fonts cannot draw in a song title: symbols,
+/// then Japanese, Chinese, Korean, Thai and the Indian scripts. Of each group the
+/// first file found is used.
+const FALLBACKS: [&[&str]; 7] = [&["segoeui.ttf"], &["seguisym.ttf"], &["YuGothR.ttc", "msgothic.ttc"], &["msyh.ttc"], &["malgun.ttf"], &["LeelawUI.ttf"], &["Nirmala.ttc", "Nirmala.ttf"]];
+/// Those fonts once read. They are tens of megabytes, so they are read in the
+/// background: the window opens without them and they join a moment later.
+static FALLBACK: std::sync::OnceLock<Vec<(String, std::sync::Arc<FontData>)>> = std::sync::OnceLock::new();
+
 pub fn install_fonts(ctx: &egui::Context) {
     // `--font N` on the command line overrides the setting, for trying one out.
     let choice = std::env::args().skip_while(|a| a != "--font").nth(1).and_then(|n| n.parse().ok()).unwrap_or_else(|| crate::config::load().font);
@@ -476,7 +484,7 @@ pub fn install_fonts(ctx: &egui::Context) {
         3 => ("consola.ttf", "consolab.ttf"),
         _ => ("segoeui.ttf", "seguisb.ttf"),
     };
-    const FILE: &str = "JetBrainsMonoNerdFont-Regular.ttf";
+    const NERD: &[u8] = include_bytes!("../assets/JetBrainsMonoNerdFont-Regular.ttf");
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(p) = std::env::var_os("LOCALAPPDATA") {
         dirs.push(PathBuf::from(p).join("Microsoft/Windows/Fonts"));
@@ -496,12 +504,9 @@ pub fn install_fonts(ctx: &egui::Context) {
     // Each family lists its fonts in order; a character missing from one is taken
     // from the next, which is how icons reach text set in Segoe UI.
     let mut text = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    if let Some(bytes) = find(FILE) {
-        fonts.font_data.insert("nerd".into(), FontData::from_owned(bytes).into());
-        fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "nerd".into());
-        text.insert(0, "nerd".into());
-        NERD_FONT.store(true, Ordering::Relaxed);
-    }
+    fonts.font_data.insert("nerd".into(), FontData::from_static(NERD).into());
+    fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "nerd".into());
+    text.insert(0, "nerd".into());
     let mut heavy = text.clone();
     if let Some(bytes) = (!regular.is_empty()).then(|| find(regular)).flatten() {
         fonts.font_data.insert("ui".into(), FontData::from_owned(bytes).into());
@@ -515,6 +520,25 @@ pub fn install_fonts(ctx: &egui::Context) {
     if let Some(bytes) = (!heavier.is_empty()).then(|| find(heavier)).flatten() {
         fonts.font_data.insert("ui-bold".into(), FontData::from_owned(bytes).into());
         heavy.insert(0, "ui-bold".into());
+    }
+    match FALLBACK.get() {
+        Some(extra) => {
+            for (name, data) in extra {
+                fonts.font_data.insert(name.clone(), data.clone());
+                text.push(name.clone());
+                heavy.push(name.clone());
+                fonts.families.entry(FontFamily::Monospace).or_default().push(name.clone());
+            }
+        }
+        None => {
+            let (ctx, dirs) = (ctx.clone(), dirs.clone());
+            std::thread::spawn(move || {
+                let read = |file: &&str| Some((format!("fallback-{file}"), std::sync::Arc::new(FontData::from_owned(dirs.iter().find_map(|d| std::fs::read(d.join(file)).ok())?))));
+                FALLBACK.get_or_init(|| FALLBACKS.iter().filter_map(|files| files.iter().find_map(read)).collect());
+                install_fonts(&ctx);
+                ctx.request_repaint();
+            });
+        }
     }
     fonts.families.insert(FontFamily::Proportional, text);
     fonts.families.insert(bold(), heavy);
@@ -539,7 +563,7 @@ pub struct Icons {
     pub volume_low: &'static str,
 }
 
-/// Nerd Font glyphs when available, plain emoji otherwise.
+/// The icons, as glyphs of the built-in Nerd Font.
 pub fn icons() -> &'static Icons {
     const NERD: Icons = Icons {
         prev: "\u{f048}",
@@ -558,22 +582,5 @@ pub fn icons() -> &'static Icons {
         volume_off: "\u{f026}",
         volume_low: "\u{f027}",
     };
-    const PLAIN: Icons = Icons {
-        prev: "⏮",
-        next: "⏭",
-        shuffle: "🔀",
-        repeat: "🔁",
-        heart: "♥",
-        album: "💿",
-        search: "🔍",
-        queue: "☰",
-        volume: "🔊",
-        back: "⬅",
-        playlist: "♫",
-        forward: "➡",
-        user: "👤",
-        volume_off: "🔇",
-        volume_low: "🔉",
-    };
-    if NERD_FONT.load(Ordering::Relaxed) { &NERD } else { &PLAIN }
+    &NERD
 }
