@@ -52,6 +52,11 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 ; README.txt is about the zip (unzip, then run), so it stays out.
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "README.txt"; Flags: recursesubdirs ignoreversion
 
+[InstallDelete]
+; What marked the earlier YouTube-only and Spotify copies; there is one edition now.
+Type: files; Name: "{app}\youtube-only"
+Type: files; Name: "{app}\client-id.txt"
+
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon

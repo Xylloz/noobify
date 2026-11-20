@@ -2,18 +2,23 @@
 # Makes a release: the files to upload, and the manifest that tells installed copies
 # of noobify a newer version is out (see src/update.rs).
 #
-#   NOOBIFY_UPDATE_URL     where this build will look for the manifest from now on, e.g.
-#                          https://github.com/<owner>/<repo>/releases/latest/download/latest.json
-#                          Left unset, this build never looks for updates.
-#   NOOBIFY_DOWNLOAD_BASE  the address the uploaded files will be under, e.g.
-#                          https://github.com/<owner>/<repo>/releases/download/v0.2.0
-#   NOOBIFY_DOWNLOAD_PAGE  optional: a page for people to fetch a new version by hand,
-#                          which is all a portable (zip) copy can offer.
+# Everything goes to one GitHub repository's releases, and each of these follows from
+# it unless set to something else:
+#
+#   NOOBIFY_RELEASE_REPO   <owner>/<repo>; Xylloz/noobify-releases unless set.
+#   NOOBIFY_UPDATE_URL     where this build will look for the manifest from now on:
+#                          https://github.com/<repo>/releases/latest/download/latest.json
+#   NOOBIFY_DOWNLOAD_BASE  the address the uploaded files will be under:
+#                          https://github.com/<repo>/releases/download/v<version>
+#   NOOBIFY_DOWNLOAD_PAGE  a page for people to fetch a new version by hand, which is
+#                          all a portable (zip) copy can offer: <repo>/releases/latest
 #   NOOBIFY_NOTES          optional: a line about what is new.
 #
 #   ./release.sh             build, test, write dist/latest.json, list what to upload
-#   ./release.sh --publish   then also create the release with gh, in the repository
-#                            named by NOOBIFY_RELEASE_REPO (<owner>/<repo>)
+#   ./release.sh --publish   then also create the release with gh
+#
+# To release: raise `version` in Cargo.toml, commit, then
+#   NOOBIFY_NOTES="what is new" ./release.sh --publish
 #
 # Copies already out there learn of the release when latest.json is replaced where
 # THEIR build looks, so upload it last, after the setup program it names.
@@ -27,11 +32,12 @@ for arg in "$@"; do
         *) echo "release.sh: unknown argument $arg" >&2; exit 2 ;;
     esac
 done
-if [ -n "$publish" ] && [ -z "${NOOBIFY_RELEASE_REPO:-}" ]; then
-    echo "release.sh: --publish needs NOOBIFY_RELEASE_REPO (<owner>/<repo>) to say where" >&2
-    exit 2
-fi
-: "${NOOBIFY_DOWNLOAD_BASE:?set it to the address the uploaded files will be under}"
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+export NOOBIFY_RELEASE_REPO="${NOOBIFY_RELEASE_REPO:-Xylloz/noobify-releases}"
+site="https://github.com/$NOOBIFY_RELEASE_REPO/releases"
+export NOOBIFY_UPDATE_URL="${NOOBIFY_UPDATE_URL-$site/latest/download/latest.json}"
+export NOOBIFY_DOWNLOAD_BASE="${NOOBIFY_DOWNLOAD_BASE:-$site/download/v$version}"
+export NOOBIFY_DOWNLOAD_PAGE="${NOOBIFY_DOWNLOAD_PAGE-$site/latest}"
 case "$NOOBIFY_DOWNLOAD_BASE" in
     https://*) ;;
     *) echo "release.sh: NOOBIFY_DOWNLOAD_BASE must start with https://, or noobify refuses the download" >&2; exit 2 ;;
@@ -44,16 +50,14 @@ if [ -n "$(git status --porcelain)" ]; then
     exit 1
 fi
 
-export NOOBIFY_UPDATE_URL="${NOOBIFY_UPDATE_URL:-}"
 export WSLENV="NOOBIFY_UPDATE_URL:${WSLENV:-}"
 [ -n "$NOOBIFY_UPDATE_URL" ] || echo "release.sh: NOOBIFY_UPDATE_URL is not set: this build will not look for updates" >&2
 
 cargo.exe test --release -q
 ./package.sh
 
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-setup="$(ls dist/Noobify-*-"$version"-setup.exe 2>/dev/null | head -1 || true)"
-zip="$(ls dist/Noobify-*-"$version".zip | head -1)"
+setup="$(ls "dist/Noobify-$version-setup.exe" 2>/dev/null || true)"
+zip="dist/Noobify-$version.zip"
 [ -n "$setup" ] || { echo "release.sh: no setup program was built; Inno Setup 6 is needed (winget install JRSoftware.InnoSetup)" >&2; exit 1; }
 
 sum="$(sha256sum "$setup" | cut -d' ' -f1)"

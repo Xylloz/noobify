@@ -1,25 +1,27 @@
 #!/usr/bin/env bash
 # Builds what is handed to other people, from one packaged folder:
-#   dist/Noobify-<edition>-<version>.zip        portable: unzip anywhere, run noobify.exe
-#   dist/Noobify-<edition>-<version>-setup.exe  installer; built when Inno Setup 6 is on
-#                                               this computer (winget install JRSoftware.InnoSetup)
+#   dist/Noobify-<version>.zip        portable: unzip anywhere, run noobify.exe
+#   dist/Noobify-<version>-setup.exe  installer; built when Inno Setup 6 is on this
+#                                     computer (winget install JRSoftware.InnoSetup)
 # Either way nothing else has to be installed to run noobify.
 #
 # The tools are copied from this computer's winget installs (yt-dlp, Deno, ffmpeg),
 # so they are the versions noobify was last run and tested with here.
 #
-#   ./package.sh             the YouTube edition: no Spotify anywhere, no Client ID inside
-#   ./package.sh --spotify   with Spotify sign-in and this computer's Client ID, for people
-#                            whose Spotify email was added to the developer app
+# There is one edition: it plays from YouTube and SoundCloud, and Spotify can be signed
+# in to for one's library, with nothing to set up.
 #
-# NOOBIFY_UPDATE_URL, when set, is built in as where this noobify looks for updates
-# (see src/update.rs); without it the build never looks. release.sh sets it.
+# NOOBIFY_UPDATE_URL is built in as where this noobify looks for updates (see
+# src/update.rs): the releases repository's, unless set to something else. Set it to
+# nothing for a build that never looks.
 set -euo pipefail
 cd "$(dirname "$0")"
+# Where releases are put (see release.sh).
+export NOOBIFY_RELEASE_REPO="${NOOBIFY_RELEASE_REPO:-Xylloz/noobify-releases}"
+export NOOBIFY_UPDATE_URL="${NOOBIFY_UPDATE_URL-https://github.com/$NOOBIFY_RELEASE_REPO/releases/latest/download/latest.json}"
 # Windows programs started from here only see the variables named in WSLENV.
 export WSLENV="NOOBIFY_UPDATE_URL:${WSLENV:-}"
 
-appdata="$(wslpath "$(cmd.exe /c 'echo %APPDATA%' 2>/dev/null | tr -d '\r')")"
 packages="$(wslpath "$(cmd.exe /c 'echo %LOCALAPPDATA%' 2>/dev/null | tr -d '\r')")/Microsoft/WinGet/Packages"
 out="dist/package/Noobify"
 
@@ -39,14 +41,6 @@ find "$packages"/Gyan.FFmpeg* -maxdepth 2 -name LICENSE | head -1 | xargs -I{} c
 # So is the font built into noobify.exe (SIL Open Font License).
 cp assets/JetBrainsMono-OFL.txt "$out/font-LICENSE.txt"
 
-if [ "${1:-}" != "--spotify" ]; then
-    # The marker that makes noobify start as a YouTube player and hide Spotify.
-    : > "$out/youtube-only"
-else
-    python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('client_id',''))" "$appdata/noobify/config.json" > "$out/client-id.txt"
-    [ -s "$out/client-id.txt" ] && [ "$(wc -c < "$out/client-id.txt")" -gt 30 ] || rm -f "$out/client-id.txt"
-fi
-
 cat > "$out/README.txt" <<'EOF'
 noobify
 =======
@@ -56,7 +50,14 @@ noobify
    Windows may say "Windows protected your PC" the first time, because the
    program is not signed. Click "More info", then "Run anyway".
 
-__SIGNIN__
+Signing in
+----------
+Nothing is needed: click "Continue without Spotify" and noobify is a music player
+for YouTube and SoundCloud, with search, saving, crates, lyrics, music videos and
+downloads. "Sign in with Spotify" also brings in your Spotify library, playlists and
+search; the music still plays from YouTube and SoundCloud. Spotify can be connected
+later too, from the account menu (top right).
+
 If something goes wrong
 -----------------------
 Tell whoever gave you noobify, and send them:
@@ -70,7 +71,6 @@ Good to know
   next to noobify.exe. yt-dlp keeps itself up to date.
 - Your settings, history and saved songs are in %APPDATA%\noobify, not in this
   folder. A newer noobify can simply replace this folder.
-- The file named "youtube-only" is what makes this a YouTube-only copy. Leave it be.
 - To remove noobify: delete this folder, and %APPDATA%\noobify if you want the
   settings gone too.
 
@@ -87,17 +87,11 @@ Deno (https://deno.com) is MIT licensed.
 noobify.exe contains JetBrainsMono Nerd Font (https://www.nerdfonts.com), licensed
 under the SIL Open Font License; see font-LICENSE.txt.
 EOF
-if [ -e "$out/youtube-only" ]; then
-    signin='noobify is a YouTube music player: search, play, save, crates, lyrics, music\nvideos and downloads. There is nothing to sign in to.\n'
-else
-    signin='Signing in\n----------\nWith Spotify:    needs Spotify Premium, and the person who gave you noobify has to\n                 add your Spotify email to their app first. Then "Sign in with Spotify".\nWithout Spotify: click "Continue without Spotify" for a YouTube-only player. Spotify\n                 can be connected later from the account menu (top right).\n'
-    sed -i '/youtube-only/d' "$out/README.txt"
-fi
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-sed -i "s|__SIGNIN__|$signin|; s|__VERSION__|$version|" "$out/README.txt"
+sed -i "s|__VERSION__|$version|" "$out/README.txt"
 sed -i 's/$/\r/' "$out/README.txt" "$out/LICENSES.txt"
 
-zip="dist/Noobify-$([ -e "$out/youtube-only" ] && echo youtube || echo spotify)-$version.zip"
+zip="dist/Noobify-$version.zip"
 rm -f "$zip"
 powershell.exe -NoProfile -Command "Compress-Archive -Path '$(wslpath -w dist/package/Noobify)' -DestinationPath '$(wslpath -w "$zip")'"
 du -sh "$out"/* "$out"/tools/* "$zip"
