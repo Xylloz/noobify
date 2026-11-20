@@ -1,7 +1,7 @@
 //! The settings page: every choice in one place, one line each.
 
 use crate::views::chip;
-use crate::{App, config, dig, theme, youtube};
+use crate::{App, config, dig, theme, update, youtube};
 use eframe::egui::{self, Align, Layout, RichText, Sense, Ui, pos2, vec2};
 use std::sync::atomic::Ordering;
 
@@ -425,8 +425,41 @@ impl App {
                 reveal(&data);
             }
         });
-        ui.add_space(14.0);
-        ui.label(RichText::new(format!("noobify {}", env!("CARGO_PKG_VERSION"))).size(11.5).color(p.dim));
+        updates(ui, ctx, &cfg);
+    }
+}
+
+/// The version, what is known about a newer one, and what can be done about it.
+fn updates(ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
+    use update::State;
+    heading(ui, "UPDATES");
+    let state = update::state();
+    let installed = update::installed();
+    let about = state.words();
+    row(ui, &format!("noobify {}", update::CURRENT), &about, |ui| {
+        match &state {
+            State::Ready(_) if chip(ui, "Restart to update", true) => update::restart(),
+            State::Available(_) if installed && chip(ui, "Download", true) => update::download_now(),
+            State::Available(m) if !installed && m.page.starts_with("https://") && chip(ui, "Download page", true) => ctx.open_url(egui::OpenUrl::new_tab(&m.page)),
+            _ => {}
+        }
+        let busy = matches!(state, State::Checking | State::Downloading(..));
+        if !busy && state != State::Off && chip(ui, if matches!(state, State::Failed(_)) { "Try again" } else { "Check for updates" }, false) {
+            update::check_now();
+        }
+    });
+    if let State::Available(m) | State::Downloading(m, _) | State::Ready(m) = &state
+        && !m.notes.trim().is_empty()
+    {
+        ui.label(RichText::new(m.notes.trim()).size(11.5).color(theme::pal().dim));
+    }
+    if state != State::Off && installed {
+        row(ui, "Update automatically", "Downloads a newer version when there is one. Off: only says so.", |ui| {
+            if switch(ui, cfg.update_auto) {
+                let on = !cfg.update_auto;
+                config::update(|c| c.update_auto = on);
+            }
+        });
     }
 }
 

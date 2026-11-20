@@ -539,6 +539,12 @@ impl App {
                 if self.loading {
                     ui.spinner();
                 }
+                ui.add_space(4.0);
+                match update_notice(ui) {
+                    Some(true) => crate::update::restart(),
+                    Some(false) if !matches!(self.nav, Some(Nav::Settings)) => self.open(&ctx, Nav::Settings),
+                    _ => {}
+                }
             });
         });
     }
@@ -2346,6 +2352,32 @@ pub(crate) fn chip(ui: &mut Ui, label: &str, on: bool) -> bool {
         ui.add(egui::Button::new(text).fill(fill).corner_radius(6).wrap_mode(egui::TextWrapMode::Extend)).clicked()
     })
     .inner
+}
+
+/// A small button in the top bar while there is an update to act on; nothing
+/// otherwise. `Some(true)` when clicked to restart into a downloaded update,
+/// `Some(false)` when clicked to read about one that is only announced.
+fn update_notice(ui: &mut Ui) -> Option<bool> {
+    use crate::update::State;
+    let p = pal();
+    let (ready, labels, hint) = match crate::update::state() {
+        State::Ready(m) => (true, ["Update ready: restart".to_owned(), "Update ready".to_owned()], format!("noobify {} is downloaded. Click to restart and install it.", m.version)),
+        State::Available(m) => (false, [format!("noobify {} is out", m.version), "Update".to_owned()], "A newer noobify is out. Click to see it in Settings.".to_owned()),
+        _ => return None,
+    };
+    // The longest wording the bar has room for beside the search box; an icon when
+    // it has room for neither.
+    let room = ui.available_width() - 30.0;
+    let words = |label: &str| RichText::new(label).size(12.0).monospace().color(p.accent);
+    let fits = |label: &String| egui::WidgetText::from(words(label)).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button).size().x <= room;
+    let text = labels.iter().find(|label| fits(label)).map_or_else(|| RichText::new("\u{f021}").size(12.0).color(p.accent), |label| words(label));
+    let clicked = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding = vec2(9.0, 4.0);
+            ui.add(egui::Button::new(text).fill(p.hover).corner_radius(6).wrap_mode(egui::TextWrapMode::Extend)).on_hover_text(hint).clicked()
+        })
+        .inner;
+    clicked.then_some(ready)
 }
 
 /// Home, back and forward in one rounded group. Returns which was clicked (0, 1, 2).
