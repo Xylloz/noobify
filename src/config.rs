@@ -55,6 +55,8 @@ pub struct Config {
     pub skip_memory: bool,
     /// Home ends with scenes and crates to dig through.
     pub home_crates: bool,
+    /// What the Dig page is kept to (see `dig::Filter`).
+    pub dig: crate::dig::Filter,
     /// Which list of themes `theme` counts in; settings from before the list was cut
     /// to four have 0 here and are moved over once.
     #[serde(default)]
@@ -74,7 +76,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { client_id: String::new(), refresh_token: String::new(), volume: 0.7, audio_from_youtube: true, lyrics: true, level_volume: true, bank_gb: 3, media_keys: true, viz_style: 0, viz_in_bar: true, theme: 0, autoplay: true, mini_pos: None, font: 1, eq_on: false, eq: [0.0; 10], drift: true, theme_list: 1, video: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true }
+        Self { client_id: String::new(), refresh_token: String::new(), volume: 0.7, audio_from_youtube: true, lyrics: true, level_volume: true, bank_gb: 3, media_keys: true, viz_style: 0, viz_in_bar: true, theme: 0, autoplay: true, mini_pos: None, font: 1, eq_on: false, eq: [0.0; 10], drift: true, theme_list: 1, video: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true }
     }
 }
 

@@ -577,7 +577,8 @@ impl App {
             }
             let crates = crate::dig::all_card();
             if wanted(Kind::Playlist) && lib_row(ui, Kind::YtList, &crates, matches!(&self.nav, Some(Nav::YouTube(u)) if u.starts_with("crate"))) {
-                open = Some(Nav::YouTube(crates.id.clone()));
+                // Straight to the dig; the crates themselves are a chip away.
+                open = Some(Nav::YouTube("crates:dig".into()));
             }
             if wanted(Kind::Playlist) && lib_row(ui, Kind::YouTube, &crate::youtube_card(self.yt_saved.len()), matches!(self.nav, Some(Nav::YtSaved))) {
                 open = Some(Nav::YtSaved);
@@ -656,9 +657,11 @@ impl App {
         let thumbs = !matches!(self.nav, Some(Nav::Album(_)));
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            // (Inside the header's row a layout has no right edge of its own.)
+            let page_right = ui.max_rect().right();
             // Header: cover, caption, title and the play controls.
             ui.horizontal(|ui| {
-                if !is_home && (self.page.art.is_some() || !self.page.label.is_empty() && self.page.label != "search") {
+                if !is_home && (self.page.art.is_some() || !self.page.label.is_empty() && !["search", "dig"].contains(&self.page.label)) {
                     let (rect, _) = ui.allocate_exact_size(vec2(132.0, 132.0), Sense::hover());
                     let kind = if is_liked { Kind::Liked } else if round { Kind::Artist } else { Kind::Album };
                     cover(ui, rect, self.page.art.as_deref(), if round { 66.0 } else { 4.0 }, &self.page.title, kind);
@@ -673,20 +676,26 @@ impl App {
                     if !self.page.sub.is_empty() {
                         ui.label(RichText::new(&self.page.sub).color(p.dim));
                     }
-                    if self.page.label == "crates" {
-                        // The same crates three ways.
+                    if self.page.label == "crates" || self.page.label == "dig" {
+                        // Digging through them, or the crates themselves four ways.
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             let here = match &self.nav {
                                 Some(Nav::YouTube(u)) => u.clone(),
                                 _ => String::new(),
                             };
-                            for (name, to) in [("For you", "crates:"), ("Right now", "crates:now"), ("By sound", "crates:sound"), ("By place", "crates:place")] {
+                            for (name, to) in [("Dig", "crates:dig"), ("Crates for you", "crates:"), ("Right now", "crates:now"), ("By sound", "crates:sound"), ("By place", "crates:place")] {
                                 if chip(ui, name, here == to) && here != to {
                                     act = Some(Act::Open(Nav::YouTube(to.into())));
                                 }
                             }
                         });
+                        if self.page.label == "dig" {
+                            if let Some(filter) = dig_filters(ui, page_right) {
+                                config::update(|c| c.dig = filter);
+                                act = Some(Act::Open(Nav::YouTube("crates:dig".into())));
+                            }
+                        }
                     } else if self.page.label == "crate" && ui.link(RichText::new("All crates").size(12.0)).clicked() {
                         act = Some(Act::Open(Nav::YouTube("crates:".into())));
                     }
@@ -760,6 +769,32 @@ impl App {
                 let is_liked = |uri: &str| if crate::youtube::is_track(uri) { saved.iter().any(|t| t.uri == uri) } else { liked.get(uri).copied().unwrap_or(false) };
                 let info = RowInfo { liked: &is_liked, playlists: &self.playlists, playlist_id: self.page.playlist_id.as_deref() };
                 track_rows(ui, &self.page.tracks, &shown, playing_uri.as_deref(), is_playing, thumbs, &info, &mut act);
+                ui.add_space(22.0);
+            }
+            if self.page.label == "dig" && !self.loading && config::load().dig.mode != 3 {
+                // The dig goes on: by itself once the song playing is among its last
+                // three, and when asked to.
+                let near_end = playing_uri.as_ref().is_some_and(|uri| self.page.tracks.iter().rev().take(3).any(|t| t.uri == *uri));
+                let asked = ui
+                    .horizontal(|ui| {
+                        if self.dig_more {
+                            ui.spinner();
+                            ui.label(RichText::new("Digging further…").color(p.dim));
+                            false
+                        } else {
+                            ui.button(if self.page.tracks.is_empty() { "Dig again" } else { "Keep digging" }).clicked()
+                        }
+                    })
+                    .inner;
+                if !self.dig_more && (asked || (near_end && !self.dig_dry)) {
+                    self.dig_more = true;
+                    let (tx, ctx, id) = (self.tx.clone(), ui.ctx().clone(), self.load_id.load(std::sync::atomic::Ordering::Relaxed));
+                    let have: Vec<String> = self.page.tracks.iter().map(|t| t.uri.clone()).collect();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(crate::Msg::Dug(id, crate::dig::stream(&config::load().dig, &have)));
+                        ctx.request_repaint();
+                    });
+                }
                 ui.add_space(22.0);
             }
             let passed = if is_home { crate::dig::passed() } else { Vec::new() };
@@ -2335,6 +2370,76 @@ fn chapter_row(ui: &mut Ui, start: u32, name: &str, here: bool, size: f32, ink: 
     mono_in(ui, Rect::from_min_max(pos2(rect.left() + 14.0, rect.top()), pos2(split, rect.bottom())), &time(start), size - 2.0, faint);
     text_in(ui, Rect::from_min_max(pos2(split, rect.top()), pos2(rect.right() - 8.0, rect.bottom())), name, size, ink);
     resp
+}
+
+/// A named row of chips, broken into as many lines as it takes to end before `right`.
+/// (Laid out by measure: beside a page's cover a wrapping layout has no edge to wrap
+/// at, and one long row pushes the whole page wider.) Gives the chip clicked.
+fn chip_rows(ui: &mut Ui, name: &str, right: f32, chips: &[(&str, bool)]) -> Option<usize> {
+    const NAME_W: f32 = 52.0;
+    let room = (right - ui.cursor().left() - NAME_W - 12.0).max(160.0);
+    // A chip is its words in the 12-point fixed-width face (7.2 a letter) and its padding.
+    let width = |label: &str| label.chars().count() as f32 * 7.2 + 18.0 + 6.0;
+    let mut lines: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut used = 0.0;
+    for (i, (label, _)) in chips.iter().enumerate() {
+        if used + width(label) > room && used > 0.0 {
+            lines.push(Vec::new());
+            used = 0.0;
+        }
+        used += width(label);
+        lines.last_mut().unwrap().push(i);
+    }
+    let mut clicked = None;
+    for (n, line) in lines.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add_sized(vec2(NAME_W, 22.0), Label::new(RichText::new(if n == 0 { name } else { "" }).size(11.5).color(pal().dim)).halign(Align::LEFT));
+            for &i in line {
+                if chip(ui, chips[i].0, chips[i].1) {
+                    clicked = Some(i);
+                }
+            }
+        });
+    }
+    clicked
+}
+
+/// What the dig is kept to, a row of chips for each: how it draws, the kinds of
+/// music, the parts of the world, the times, and how far from the well-known. Gives
+/// the filter when one of them was changed.
+fn dig_filters(ui: &mut Ui, right: f32) -> Option<crate::dig::Filter> {
+    use crate::dig::{DEPTHS, ERAS, FAMILIES, MODES, REGIONS};
+    let was = config::load().dig;
+    let mut now = was;
+    ui.add_space(8.0);
+    let modes: Vec<(&str, bool)> = MODES.iter().enumerate().map(|(i, name)| (*name, now.mode == i as u8)).collect();
+    if let Some(i) = chip_rows(ui, "Dig", right, &modes) {
+        now.mode = i as u8;
+    }
+    if now.mode == 3 {
+        return (now != was).then_some(now);
+    }
+    // "All", then one chip for each choice; several can be on at once.
+    let many = |ui: &mut Ui, name: &str, names: &[&str], bits: u32| -> u32 {
+        let chips: Vec<(&str, bool)> = std::iter::once(("All", bits == 0)).chain(names.iter().enumerate().map(|(i, name)| (*name, bits & (1 << i) != 0))).collect();
+        match chip_rows(ui, name, right, &chips) {
+            Some(0) => 0,
+            Some(i) => bits ^ (1 << (i - 1)),
+            None => bits,
+        }
+    };
+    now.sounds = many(ui, "Sound", &FAMILIES, now.sounds as u32) as u8;
+    now.places = many(ui, "Place", &REGIONS, now.places as u32) as u16;
+    // "Trending" is the scenes of today, whatever the time asked for.
+    if now.mode != 2 {
+        now.eras = many(ui, "Time", &ERAS, now.eras as u32) as u8;
+    }
+    let depths: Vec<(&str, bool)> = DEPTHS.iter().enumerate().map(|(i, (name, _))| (*name, now.depth == i as u8)).collect();
+    if let Some(i) = chip_rows(ui, "Depth", right, &depths) {
+        now.depth = i as u8;
+    }
+    (now != was).then_some(now)
 }
 
 pub(crate) fn chip(ui: &mut Ui, label: &str, on: bool) -> bool {
