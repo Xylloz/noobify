@@ -1704,18 +1704,85 @@ fn candidates(query: &str) -> Vec<(String, String, String, f64, f64)> {
     entries(&found).map(|v| (text(&v["id"]), text(&v["title"]), channel(v), v["duration"].as_f64().unwrap_or(0.0), v["view_count"].as_f64().unwrap_or(0.0))).filter(|c| c.0.len() == 11).collect()
 }
 
+/// A record as YouTube Music lists it: the label's own audio of a song.
+struct Release {
+    id: String,
+    title: String,
+    artists: String,
+    secs: f64,
+    plays: f64,
+    /// Marked explicit. A record with swearing on it is usually there twice, as it
+    /// was made and cleaned up, under the same title; only this tells them apart.
+    explicit: bool,
+}
+
+/// The records YouTube Music has for a search: its "Songs", which are the audio the
+/// labels delivered, not videos.
+fn releases(query: &str) -> Vec<Release> {
+    // (`params` is the Songs filter, as its own pages send it.)
+    let body = serde_json::json!({ "query": query, "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D", "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en", "gl": "US" } } });
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(6))).build().into();
+    let Some(v) = agent.post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false").send_json(&body).ok().and_then(|mut r| r.body_mut().read_json::<Value>().ok()) else { return Vec::new() };
+    let mut found = Vec::new();
+    find(&v, "musicResponsiveListItemRenderer", &mut found);
+    let column = |v: &Value, n: usize| -> String {
+        v["flexColumns"][n]["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"].as_array().map(|runs| runs.iter().filter_map(|r| r["text"].as_str()).collect()).unwrap_or_default()
+    };
+    found
+        .into_iter()
+        .filter_map(|v| {
+            let id = v["playlistItemData"]["videoId"].as_str().filter(|id| id.len() == 11)?.to_owned();
+            // "Artist & Other • Album • 2:57"
+            let about = column(v, 1);
+            let parts: Vec<&str> = about.split('•').map(str::trim).collect();
+            let secs = parts.last()?.split(':').try_fold(0.0, |sum, part| part.parse::<f64>().ok().map(|n| sum * 60.0 + n))?;
+            let explicit = v["badges"].as_array().is_some_and(|b| b.iter().any(|b| b["musicInlineBadgeRenderer"]["icon"]["iconType"] == "MUSIC_EXPLICIT_BADGE"));
+            Some(Release { id, title: column(v, 0), artists: parts.first()?.to_string(), secs, plays: count(&column(v, 2)).unwrap_or(0) as f64, explicit })
+        })
+        .collect()
+}
+
+/// How well each of YouTube Music's records fits the song, as `fit_of` measures a
+/// video. A label's audio is the release itself, so it is held as high as an
+/// "Artist - Topic" upload; and of a record that is there both ways, the one as it was
+/// made is put first and the cleaned-up one behind every other good upload.
+fn release_fits(artist: &str, title: &str, secs: u32, found: &[Release]) -> Vec<(f32, String)> {
+    let norm = crate::lyrics::norm;
+    found
+        .iter()
+        .filter_map(|r| {
+            let fit = fit_of(artist, title, secs, &r.title, &format!("{} - Topic", r.artists), r.secs, r.plays)?;
+            let twin = found.iter().any(|o| o.explicit && norm(&o.title) == norm(&r.title) && (o.secs - r.secs).abs() <= 3.0);
+            Some((fit + if r.explicit { 0.15 } else if twin { -0.5 } else { 0.0 }, r.id.clone()))
+        })
+        .collect()
+}
+
 /// For the probe: every search result for a song with how well it fits.
 pub fn fits(query: &str, secs: u32) -> Vec<String> {
     let (artist, title) = query.split_once(" - ").unwrap_or(("", query));
-    candidates(query).iter().map(|(_, name, by, length, plays)| format!("{:>5} {:>4}s {name} | {by}", fit_of(artist, title, secs, name, by, *length, *plays).map(|f| format!("{f:.2}")).unwrap_or("-".into()), *length as u32)).collect()
+    let records = releases(query);
+    let fits = release_fits(artist, title, secs, &records);
+    let records = records.iter().map(|r| format!("{:>5} {:>4}s {} | {} [record{}]", fits.iter().find(|f| f.1 == r.id).map(|f| format!("{:.2}", f.0)).unwrap_or("-".into()), r.secs as u32, r.title, r.artists, if r.explicit { ", explicit" } else { "" }));
+    records.chain(candidates(query).iter().map(|(_, name, by, length, plays)| format!("{:>5} {:>4}s {name} | {by}", fit_of(artist, title, secs, name, by, *length, *plays).map(|f| format!("{f:.2}")).unwrap_or("-".into()), *length as u32))).collect()
 }
 
 /// The videos for a song, the best fit first. Found once and kept for a month.
 fn ranked(query: &str, secs: u32) -> Vec<String> {
-    kept(&format!("match {query} {secs}"), 720, |ids: &Vec<String>| ids.is_empty(), || {
+    // ("match2": since the records of YouTube Music are asked too.)
+    kept(&format!("match2 {query} {secs}"), 720, |ids: &Vec<String>| ids.is_empty(), || {
         let (artist, title) = query.split_once(" - ").unwrap_or(("", query));
-        let found = candidates(query);
+        // The uploads on YouTube and the records on YouTube Music, asked at once.
+        let (found, records) = std::thread::scope(|s| {
+            let records = s.spawn(|| releases(query));
+            (candidates(query), records.join().unwrap_or_default())
+        });
         let mut scored: Vec<(f32, String)> = found.iter().filter_map(|(id, name, by, length, plays)| Some((fit_of(artist, title, secs, name, by, *length, *plays)?, id.clone()))).collect();
+        // (A record that is also among the uploads keeps its mark as a record: only
+        // there is it known which of two alike is the cleaned-up one.)
+        let records = release_fits(artist, title, secs, &records);
+        scored.retain(|(_, id)| !records.iter().any(|r| r.1 == *id));
+        scored.extend(records);
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         // When YouTube has no upload that is clearly the song (or is not answering),
         // SoundCloud may: its free-to-play uploads are held to the same measure and ranked
@@ -1741,6 +1808,11 @@ fn track_id(v: &Value) -> Option<String> {
     Some(track(v)?.uri.trim_start_matches("youtube:").to_owned())
 }
 
+/// Which way of matching a song to an upload the banked audio was found by; raised
+/// when the matcher would now choose differently (2: by every credited artist, and
+/// the record as it was made over the cleaned-up one).
+const MATCHER: &str = "m2";
+
 static ACTIVE: Mutex<Vec<(String, Arc<Cache>)>> = Mutex::new(Vec::new());
 
 /// The banked audio for `source`, starting its download if it is not there yet.
@@ -1748,8 +1820,7 @@ pub fn ensure(source: Source) -> Arc<Cache> {
     let key = key_of(&source);
     let path = bank().join(format!("{key}.audio"));
     let complete = path.with_extension("ok"); // written only once the whole file is saved
-    let mut active = ACTIVE.lock().unwrap();
-    if let Some((_, cache)) = active.iter().find(|(k, _)| *k == key) {
+    if let Some((_, cache)) = ACTIVE.lock().unwrap().iter().find(|(k, _)| *k == key) {
         return cache.clone();
     }
     // A match is kept with what was searched for. Audio that was matched to a search
@@ -1758,20 +1829,27 @@ pub fn ensure(source: Source) -> Arc<Cache> {
     if let Source::Match(query, ..) = &source {
         let asked = path.with_extension("q");
         let was = std::fs::read_to_string(&asked).ok();
-        let stale = match &was {
-            Some(was) => was != query,
-            None => query.split_once(" - ").is_some_and(|(artists, _)| artists.contains(", ")),
-        };
-        if stale && complete.exists() && !path.with_extension("pick").exists() {
+        // (Kept before `MATCHER` was written there too, or by an older matcher: stale
+        // only if the match now names another upload, which costs one search to
+        // know and leaves the audio alone when there is no answer, as when offline.)
+        let now = format!("{MATCHER} {query}");
+        let check = was.as_deref() != Some(now.as_str()) && complete.exists() && !path.with_extension("pick").exists();
+        let best = if check { ranked(query, match &source { Source::Match(_, secs, _) => *secs, _ => 0 }).into_iter().next() } else { None };
+        if best.as_ref().is_some_and(|best| std::fs::read_to_string(path.with_extension("id")).map(|id| id.trim() != best).unwrap_or(true)) {
             for ext in ["ok", "audio", "id", "loud"] {
                 let _ = std::fs::remove_file(path.with_extension(ext));
             }
             banked(|set| set.remove(&key));
         }
-        if was.as_deref() != Some(query.as_str()) {
+        // Checked, or nothing to check: noted, so it is not asked again.
+        if was.as_deref() != Some(now.as_str()) && (!check || best.is_some()) {
             let _ = std::fs::create_dir_all(bank());
-            let _ = crate::config::save(&asked, query);
+            let _ = crate::config::save(&asked, &now);
         }
+    }
+    let mut active = ACTIVE.lock().unwrap();
+    if let Some((_, cache)) = active.iter().find(|(k, _)| *k == key) {
+        return cache.clone();
     }
     if complete.exists() {
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -2127,6 +2205,17 @@ mod tests {
         // Another song of the same name, by nobody credited.
         assert!(fit("yama✕WurtS - BURN", "yama", 137.0).is_none());
         assert!(fit("Usher - Burn (Official Video)", "Usher", 120.0).is_none());
+    }
+
+    #[test]
+    fn the_record_as_it_was_made_comes_before_the_cleaned_up_one() {
+        let record = |id: &str, explicit| super::Release { id: id.into(), title: "HUMBLE.".into(), artists: "Kendrick Lamar".into(), secs: 177.0, plays: 1.6e9, explicit };
+        let fits = super::release_fits("Kendrick Lamar", "HUMBLE.", 177, &[record("clean", false), record("made", true)]);
+        let of = |id: &str| fits.iter().find(|f| f.1 == id).unwrap().0;
+        assert!(of("made") > of("clean") + 0.5);
+        // Alone, a record without the mark is simply the record.
+        let alone = super::release_fits("Kendrick Lamar", "HUMBLE.", 177, &[record("only", false)]);
+        assert!(alone[0].0 > 1.0);
     }
 
     #[test]
