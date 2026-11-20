@@ -800,6 +800,7 @@ pub fn trending(subjects: &[String], terms: &[&str], heard: &[Track]) -> Trendin
     for s in subjects.iter().take(2) {
         asks.push((2, format!("{s} mix"), LONG_YEAR_PLAYS, Some(s.to_lowercase())));
     }
+    let regional = crate::dig::regional_ok();
     let answers: Vec<Vec<Track>> = std::thread::scope(|s| {
         let jobs: Vec<_> = asks
             .iter()
@@ -827,15 +828,16 @@ pub fn trending(subjects: &[String], terms: &[&str], heard: &[Track]) -> Trendin
                             // Asked for by kind of music, the most played uploads anywhere are
                             // mostly from India's far larger audience. What is trending is kept
                             // to the English-speaking world: Latin script, none of the usual
-                            // signs of that scene, and enough plays to count as popular. (An
-                            // artist the listener plays is never held to this.)
+                            // signs of that scene, and enough plays to count as popular;
+                            // unless that scene is the listener's own (see `dig::regional_ok`).
+                            // (An artist the listener plays is never held to this.)
                             let local = || !(title.clone() + &by).chars().any(|c| c.is_alphabetic() && c as u32 > 0x24F) && !ELSEWHERE.iter().any(|w| title.contains(w) || by.contains(w));
                             // Songs made by a machine are nobody's find.
                             let made_up = credits(&title, "ai") || credits(&by, "ai") || title.contains("ai cover") || title.contains("ai remix") || title.contains("ai hit");
                             fits && !made_up
                                 && match about {
                                     Some(a) => credits(&title, a) || credits(&by, a),
-                                    None => local(),
+                                    None => regional || local(),
                                 }
                         })
                         .collect();

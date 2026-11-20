@@ -350,11 +350,23 @@ pub fn similar(t: &Track) -> Vec<Track> {
     found.into_iter().filter(|x| !unwanted(x) && !strays(t, x, regional)).collect()
 }
 
-/// Whether the listener wants regional uploads suggested (see `youtube::elsewhere`):
-/// only when they saved one themselves. One played, or a dig's crate, is not enough,
-/// or one stray song would bring a run of them.
+/// Whether this listener wants regional uploads suggested (see `youtube::elsewhere`),
+/// as their own listening shows: they saved one, or listened through (a minute or
+/// more) to three different ones. One that slipped in and was skipped is not enough,
+/// or it would bring a run of them.
 pub fn regional_ok() -> bool {
-    crate::youtube::saved().iter().any(|t| crate::youtube::elsewhere(&format!(" {} {} ", t.name, t.artists).to_lowercase()))
+    let plays = crate::stats::load();
+    let listens: Vec<(&str, &str, &str)> = plays.iter().rev().take(600).filter(|p| p.ms >= 60_000).map(|p| (p.uri.as_str(), p.name.as_str(), p.artist.as_str())).collect();
+    wants_regional(&crate::youtube::saved(), &listens)
+}
+
+/// `regional_ok` for these saved songs and listens (uri, title, artist).
+fn wants_regional(saved: &[Track], listens: &[(&str, &str, &str)]) -> bool {
+    let regional = |name: &str, by: &str| crate::youtube::elsewhere(&format!(" {name} {by} ").to_lowercase());
+    let mut heard: Vec<&str> = listens.iter().filter(|(_, name, by)| regional(name, by)).map(|(uri, _, _)| *uri).collect();
+    heard.sort_unstable();
+    heard.dedup();
+    saved.iter().any(|t| regional(&t.name, &t.artists)) || heard.len() >= 3
 }
 
 /// Whether `x` strays from what the listener wants after the song `seed`: a mashup, a
@@ -1296,7 +1308,6 @@ mod tests {
             let all = crate::youtube::mix(id);
             let seed = all.iter().find(|t| t.uri.ends_with(id)).cloned().unwrap_or_else(|| super::Track { uri: format!("youtube:{id}"), ..Default::default() });
             println!("== {} | {} ({} in mix)", seed.name, seed.artists, all.len());
-            println!("seed uri {} elsewhere {}", seed.uri, crate::youtube::elsewhere(&format!(" {} {} ", seed.name, seed.artists).to_lowercase()));
             for t in &all {
                 println!("{} {} | {}", if super::strays(&seed, t, false) { "OUT" } else { " in" }, t.name, t.artists);
             }
@@ -1320,6 +1331,13 @@ mod tests {
         for fine in [t("Frank Ocean - Thinkin Bout You", "Frank Ocean"), t("Kill Bill (Remix)", "SZA"), t("Desire", "Years & Years")] {
             assert!(!super::strays(&seed, &fine, false), "{}", fine.name);
         }
+        // Regional uploads go by each listener's own listening: three listened through, or
+        // one saved; not one that slipped in, however often it was started.
+        let song = |name: &str| t(name, "Saregama Music");
+        assert!(!super::wants_regional(&[], &[("a", "Tum Hi Ho | Hindi", "x"), ("a", "Tum Hi Ho | Hindi", "x"), ("a", "Tum Hi Ho | Hindi", "x")]));
+        assert!(super::wants_regional(&[], &[("a", "Tum Hi Ho", "T-Series"), ("b", "Kesariya", "T-Series"), ("c", "Raataan Lambiyan", "T-Series")]));
+        assert!(super::wants_regional(&[song("Chaiyya Chaiyya")], &[]));
+        assert!(!super::wants_regional(&[song("Chaiyya Chaiyya")][..0], &[("a", "Runaway", "Kanye West")]));
         // After a mashup, more of them are what was asked for.
         assert!(!super::strays(&t("Best Mashup 2025", "DJ"), &t("Love Mashup", "DJ"), false));
         // After a Hindi song that slipped in, still no more of them; unless the listener
