@@ -132,8 +132,7 @@ fn register_launch() {
 /// the song, enough to find it, and when it started. Discord takes 128 characters.
 fn secret(t: &Value, start: i64) -> String {
     let clean = |s: &str| s.replace(['\t', '\n'], " ");
-    let artists = t["artists"].as_array().and_then(|a| a.first()).and_then(Value::as_str).unwrap_or_default();
-    let mut out = format!("1\t{start}\t{}\t{}\t{}\t{}", clean(t["uri"].as_str().unwrap_or_default()), t["duration_ms"].as_u64().unwrap_or(0), clean(t["name"].as_str().unwrap_or_default()), clean(artists));
+    let mut out = format!("1\t{start}\t{}\t{}\t{}\t{}", clean(t["uri"].as_str().unwrap_or_default()), t["duration_ms"].as_u64().unwrap_or(0), clean(t["name"].as_str().unwrap_or_default()), clean(&artists_of(t)));
     while out.chars().count() > 128 {
         out.pop();
     }
@@ -189,10 +188,11 @@ fn activity(song: Option<(&Value, i64)>) -> Value {
         let s: String = s.chars().take(128).collect();
         if s.chars().count() < 2 { format!("{s:<2}") } else { s }
     };
-    let artists = t["artists"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+    let artists = artists_of(t);
     let name = t["name"].as_str().unwrap_or("Unknown");
-    let lead = artists.split(", ").next().unwrap_or_default();
-    let song = song_url(t["uri"].as_str().unwrap_or_default(), name, lead);
+    let song = song_url(t["uri"].as_str().unwrap_or_default(), name, &artists);
+    // A YouTube upload's album is only "YouTube"; the song names itself then.
+    let album = t["album"].as_str().filter(|a| !a.is_empty() && *a != "YouTube").unwrap_or(name);
     let search = |q: &str| format!("https://www.youtube.com/results?search_query={}", crate::api::encode(q));
     let mut a = json!({
         "type": 2,
@@ -203,14 +203,15 @@ fn activity(song: Option<(&Value, i64)>) -> Value {
         "details_url": song,
         "state": line(&artists),
         "timestamps": {"start": start},
-        "assets": {"large_text": line(t["album"].as_str().unwrap_or("noobify")), "large_url": song},
+        // noobify's logo sits on the cover, as Spotify's does on theirs.
+        "assets": {"large_text": line(album), "large_url": song, "small_image": LOGO, "small_text": "noobify", "small_url": PAGE},
         // Join (seen by everyone but the listener) plays the song along in their
         // noobify. Discord takes this or buttons, not both; the song's title links to it.
         "party": {"id": format!("noobify-{}", std::process::id()), "size": [1, 10]},
         "secrets": {"join": secret(t, start)},
     });
-    if !lead.is_empty() {
-        a["state_url"] = json!(search(lead));
+    if !artists.is_empty() {
+        a["state_url"] = json!(search(&artists));
     }
     if let Some(ms) = t["duration_ms"].as_i64().filter(|ms| *ms > 0) {
         a["timestamps"]["end"] = json!(start + ms);
@@ -223,6 +224,19 @@ fn activity(song: Option<(&Value, i64)>) -> Value {
 
 /// The song itself on the web: its video on YouTube when it is one, or else the
 /// song's page on Spotify or Deezer; or failing those, a YouTube search for it.
+/// noobify's logo, and where friends get noobify.
+const LOGO: &str = "https://raw.githubusercontent.com/Xylloz/noobify-releases/main/brand/noobify.png";
+const PAGE: &str = "https://github.com/Xylloz/noobify-releases/releases/latest";
+
+/// The song's artists as one line, however the player gave them (one string, or a list).
+fn artists_of(t: &Value) -> String {
+    match &t["artists"] {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
+        _ => String::new(),
+    }
+}
+
 fn song_url(uri: &str, name: &str, artist: &str) -> String {
     if let Some(id) = uri.strip_prefix("youtube:").filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
         return format!("https://www.youtube.com/watch?v={id}");
@@ -309,9 +323,13 @@ mod tests {
         assert_eq!(a["assets"]["large_image"], "https://i.scdn.co/image/1");
         assert!(super::activity(None).is_null());
         // The song in the member list, each line a link, and the buttons.
-        let yt = serde_json::json!({"uri": "youtube:abc_-1", "name": "Redbone", "artists": ["Childish Gambino"], "album": "Awaken", "duration_ms": 1000});
+        let yt = serde_json::json!({"uri": "youtube:abc_-1", "name": "Redbone", "artists": "Childish Gambino", "album": "YouTube", "duration_ms": 1000});
         let a = super::activity(Some((&yt, 0)));
         assert_eq!(a["status_display_type"], 2);
+        // The artists as the player gives them (one string), not the album "YouTube".
+        assert_eq!(a["state"], "Childish Gambino");
+        assert_eq!(a["assets"]["large_text"], "Redbone");
+        assert_eq!(a["assets"]["small_image"], super::LOGO);
         assert_eq!(a["details_url"], "https://www.youtube.com/watch?v=abc_-1");
         assert_eq!(a["state_url"], "https://www.youtube.com/results?search_query=Childish%20Gambino");
         // Join carries the song and its start, and comes back whole.
@@ -322,13 +340,23 @@ mod tests {
         assert_eq!(super::song_url("file:C:/x.mp3", "X", "A"), "https://www.youtube.com/results?search_query=A%20X");
     }
 
+    /// The logo as a picture for Discord (the badge on a song's cover, and the app's
+    /// icon in the Developer Portal): `NOOB_OUT=<path.png> cargo test discord_logo -- --ignored`.
+    #[test]
+    #[ignore]
+    fn discord_logo() {
+        let size = 512;
+        let rgba = crate::logo::draw(crate::logo::ACCENT, crate::logo::ACCENT2, crate::logo::INK, size);
+        image::RgbaImage::from_raw(size as u32, size as u32, rgba).unwrap().save(std::env::var("NOOB_OUT").unwrap()).unwrap();
+    }
+
     /// Against the Discord app running on this PC: `cargo test discord_live -- --ignored`.
     #[test]
     #[ignore]
     fn discord_live() {
         use serde_json::json;
         let mut p = super::connect().expect("Discord answers the handshake");
-        let t = json!({"name": "Redbone", "artists": ["Childish Gambino"], "album": "Awaken, My Love!", "art": "https://e-cdns-images.dzcdn.net/images/cover/0e0f4b6d0e9a5f6b8f3e6b7e0b3f0b5e/500x500-000000-80-0-0.jpg", "duration_ms": 326000});
+        let t = json!({"uri": "youtube:Kp7eSUU9oy8", "name": "Redbone", "artists": "Childish Gambino", "album": "Awaken, My Love!", "art": "https://e-cdns-images.dzcdn.net/images/cover/0e0f4b6d0e9a5f6b8f3e6b7e0b3f0b5e/500x500-000000-80-0-0.jpg", "duration_ms": 326000});
         let start = crate::now_secs() as i64 * 1000;
         super::frame(&mut p, 1, &json!({"cmd": "SET_ACTIVITY", "args": {"pid": std::process::id(), "activity": super::activity(Some((&t, start)))}, "nonce": "1"})).unwrap();
         let answer = super::reply(&mut p).unwrap();
