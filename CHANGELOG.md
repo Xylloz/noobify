@@ -6,6 +6,25 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.3.1
+
+A true black theme, your song on Discord, and better search and recommendations.
+
+### New
+- **Midnight, all black**: A new theme with pure black panels and soft moonlight accents. The cover never tints it.
+- **Discord status**: Settings → Discord status shows the song you're listening to on your Discord profile while Discord is open. It's off until you turn it on.
+
+### Improved
+- **Search finds the song**: A song named like your search no longer sinks below a band with that name or a pile of YouTube uploads. Searching "Redbone" now finds Childish Gambino's song near the top, and the original recording comes before its covers.
+- **Cleaner recommendations**: Similar songs and the songs added when the queue ends leave out mashups, sped-up, slowed and AI covers, and regional uploads, unless the song you started from is one. Artists and songs you marked Not interested stay out of Similar on YouTube too.
+- **Smaller and quicker**: noobify itself is about a sixth smaller.
+
+### Changed
+- **Dark theme**: The theme called Midnight is now called Dark. It looks the same, and if you used it you keep it.
+
+### Fixed
+- **Settings tidy-up**: The song bank says "1 song" and counts in MB under a gigabyte, noobify's own files sits under Storage, and the songs-it-adds choice sits under Keep playing when the queue ends.
+
 ## 0.3.0
 
 Your library becomes your own, artists get real pages, and the dig gets a home of its own.
