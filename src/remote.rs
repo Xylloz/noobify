@@ -43,17 +43,24 @@ pub fn show_running() -> bool {
     writeln!(stream, "{}", json!({"cmd": "show"})).is_ok()
 }
 
-/// Starts the feed (once) and points it at `player`. Does nothing more if the port is taken.
+/// Starts the feed (once) and points it at `player`. While the port is taken it keeps trying.
 pub fn serve(player: PlayerHandle) {
     let first = PLAYER.lock().unwrap().replace(player).is_none();
     if !first {
         return;
     }
-    let Ok(listener) = TcpListener::bind(("127.0.0.1", PORT)) else {
-        log::warn!("remote feed: port {PORT} is taken");
-        return;
-    };
     std::thread::spawn(move || {
+        // A noobify that was just closed can still hold the port for a moment (a quick
+        // restart): keep trying, or this one would run without a feed for good.
+        let listener = loop {
+            match TcpListener::bind(("127.0.0.1", PORT)) {
+                Ok(listener) => break listener,
+                Err(error) => {
+                    log::warn!("remote feed: port {PORT} is taken ({error}), trying again");
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            }
+        };
         for stream in listener.incoming().flatten() {
             let Ok(reader) = stream.try_clone() else { continue };
             std::thread::spawn(move || read(reader));

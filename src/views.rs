@@ -402,21 +402,17 @@ impl App {
             paint_logo(ui, mark);
             ui.add_space(3.0);
             ui.label(wordmark(18.0));
-            ui.add_space(14.0);
+            ui.add_space(18.0);
 
-            // Home, back and forward share one pill beside the name.
-            let at_home = matches!(self.nav, Some(Nav::Home));
-            match nav_pill(ui, at_home, !self.back.is_empty(), !self.forward.is_empty()) {
-                Some(0) if !at_home => self.open(&ctx, Nav::Home),
+            // Back and forward, then the two places to start from.
+            let digging = matches!(&self.nav, Some(Nav::YouTube(u)) if u.starts_with("crate"));
+            let at = if matches!(self.nav, Some(Nav::Home)) { Some(0) } else if digging { Some(3) } else { None };
+            match nav_pill(ui, at, !self.back.is_empty(), !self.forward.is_empty()) {
+                Some(0) if at != Some(0) => self.open(&ctx, Nav::Home),
                 Some(1) => self.go_back(&ctx),
                 Some(2) => self.go_forward(&ctx),
+                Some(3) if !digging => self.open(&ctx, Nav::YouTube("crates:dig".into())),
                 _ => {}
-            }
-            // The dig: not a list of one's own, so it is here and not in the library.
-            ui.add_space(8.0);
-            let digging = matches!(&self.nav, Some(Nav::YouTube(u)) if u.starts_with("crate"));
-            if chip(ui, "Dig", digging) && !digging {
-                self.open(&ctx, Nav::YouTube("crates:dig".into()));
             }
 
             // Search sits alone in the middle of the bar, whatever is either side of it.
@@ -2695,38 +2691,65 @@ fn resize_edges(ctx: &egui::Context) {
     }
 }
 
-fn nav_pill(ui: &mut Ui, at_home: bool, can_back: bool, can_forward: bool) -> Option<usize> {
-    const CELL: f32 = 36.0;
+/// The way about, at the left of the top bar: back and forward as two quiet arrows,
+/// then the two places to start from, Home and Dig, as one pair of named tabs with the
+/// one being looked at filled in. Gives what was clicked: 0 Home, 1 back, 2 forward, 3 Dig.
+fn nav_pill(ui: &mut Ui, at: Option<usize>, can_back: bool, can_forward: bool) -> Option<usize> {
+    const H: f32 = 34.0;
     let p = pal();
-    let (rect, _) = ui.allocate_exact_size(vec2(CELL * 3.0, 34.0), Sense::hover());
-    let rect = snap(ui, rect);
-    ui.painter().rect_filled(rect, 17.0, p.hover);
-    ui.painter().rect_stroke(rect, 17.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
-    let cell = |i: usize| Rect::from_min_size(pos2(rect.left() + i as f32 * CELL, rect.top()), vec2(CELL, rect.height()));
     let mut clicked = None;
 
-    let home = ui.interact(cell(0), ui.scope_id().with("home"), Sense::click());
-    if at_home {
-        ui.painter().rect_filled(cell(0).shrink(3.0), 14.0, p.accent);
-    } else if home.hovered() {
-        ui.painter().rect_filled(cell(0).shrink(3.0), 14.0, p.accent.gamma_multiply(0.25));
-    }
-    // A little house: roof, two walls and a lintel, leaving the doorway open.
-    let ink = if at_home { p.bg } else { p.text };
-    let (c, s) = (cell(0).center(), 7.0);
-    let eaves = (c.y - s * 0.1).round();
-    ui.painter().add(egui::Shape::convex_polygon(vec![pos2(c.x - s * 1.1, eaves), pos2(c.x, c.y - s * 1.05), pos2(c.x + s * 1.1, eaves)], ink, Stroke::NONE));
-    let (floor, door) = ((c.y + s * 0.9).round(), s * 0.24);
-    for wall in [Rect::from_min_max(pos2(c.x - s * 0.76, eaves), pos2(c.x - door, floor)), Rect::from_min_max(pos2(c.x + door, eaves), pos2(c.x + s * 0.76, floor)), Rect::from_min_max(pos2(c.x - door, eaves), pos2(c.x + door, c.y + s * 0.25))] {
-        ui.painter().rect_filled(wall, 0.0, ink);
-    }
-    if home.on_hover_text("Home").clicked() {
-        clicked = Some(0);
-    }
-    for (i, icon, enabled, hint) in [(1, icons().back, can_back, "Back"), (2, icons().forward, can_forward, "Forward")] {
+    let (arrows, _) = ui.allocate_exact_size(vec2(60.0, H), Sense::hover());
+    let arrows = snap(ui, arrows);
+    for (i, icon, enabled, hint) in [(1, icons().back, can_back, "Back (Alt+Left)"), (2, icons().forward, can_forward, "Forward (Alt+Right)")] {
+        let cell = Rect::from_min_size(pos2(arrows.left() + (i - 1) as f32 * 30.0, arrows.top()), vec2(30.0, H));
         let color = if enabled { p.text } else { p.dim.gamma_multiply(0.45) };
-        if ctl_at(ui, cell(i).shrink(3.0), hint, icon, 12.0, color, hint).clicked() && enabled {
+        if ctl_at(ui, cell.shrink2(vec2(1.0, 3.0)), hint, icon, 12.0, color, hint).clicked() && enabled {
             clicked = Some(i);
+        }
+    }
+    ui.add_space(6.0);
+
+    // Each tab is as wide as its name, with its little picture before it.
+    let font = FontId::new(13.5, theme::bold());
+    let tabs = [(0, "Home", "Home"), (3, "Dig", "Dig: an endless shuffle through the crates")];
+    let widths: Vec<f32> = tabs.iter().map(|(_, name, _)| ui.painter().layout_no_wrap((*name).to_owned(), font.clone(), p.text).size().x + 50.0).collect();
+    let (rect, _) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 6.0, H), Sense::hover());
+    let rect = snap(ui, rect);
+    ui.painter().rect_filled(rect, H / 2.0, p.hover);
+    ui.painter().rect_stroke(rect, H / 2.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    let mut left = rect.left() + 3.0;
+    for ((which, name, hint), width) in tabs.into_iter().zip(widths) {
+        let tab = Rect::from_min_size(pos2(left, rect.top() + 3.0), vec2(width, H - 6.0));
+        left += width;
+        let resp = ui.interact(tab, ui.scope_id().with(("nav-tab", which)), Sense::click());
+        let here = at == Some(which);
+        if here {
+            ui.painter().rect_filled(tab, tab.height() / 2.0, p.accent);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(tab, tab.height() / 2.0, p.accent.gamma_multiply(0.22));
+        }
+        let ink = if here { p.bg } else { p.text };
+        let c = pos2(tab.left() + 21.0, tab.center().y);
+        if which == 0 {
+            // A little house: roof, two walls and a lintel, leaving the doorway open.
+            let s = 6.5;
+            let eaves = (c.y - s * 0.1).round();
+            ui.painter().add(egui::Shape::convex_polygon(vec![pos2(c.x - s * 1.1, eaves), pos2(c.x, c.y - s * 1.05), pos2(c.x + s * 1.1, eaves)], ink, Stroke::NONE));
+            let (floor, door) = ((c.y + s * 0.9).round(), s * 0.24);
+            for wall in [Rect::from_min_max(pos2(c.x - s * 0.76, eaves), pos2(c.x - door, floor)), Rect::from_min_max(pos2(c.x + door, eaves), pos2(c.x + s * 0.76, floor)), Rect::from_min_max(pos2(c.x - door, eaves), pos2(c.x + door, eaves + s * 0.5))] {
+                ui.painter().rect_filled(wall, 0.0, ink);
+            }
+        } else {
+            // A record: the disc, one groove, and the hole in its label.
+            let fill = if here { p.accent } else { p.bg };
+            ui.painter().circle_filled(c, 7.5, ink);
+            ui.painter().circle_stroke(c, 5.0, Stroke::new(1.0, fill));
+            ui.painter().circle_filled(c, 2.4, fill);
+        }
+        ui.painter().text(pos2(tab.left() + 35.0, tab.center().y), Align2::LEFT_CENTER, name, font.clone(), ink);
+        if resp.on_hover_text(hint).clicked() {
+            clicked = Some(which);
         }
     }
     clicked
