@@ -86,25 +86,58 @@ pub fn wanted(t: &Track) -> (String, String, bool) {
 /// artist must agree, and the length must be close. Timestamps are only kept when the
 /// length agrees to within a few seconds, so synced lines never drift.
 pub fn fetch(t: &Track) -> Vec<Line> {
-    fetch_heard(t).0
+    fetch_heard(t, &|_| None).lines
 }
 
-/// The same, with every word heard in the video and when (from its captions), when
-/// the song is a video: that is what lets a line light up word by word in time.
-pub fn fetch_heard(t: &Track) -> (Vec<Line>, Vec<(u32, String)>) {
-    let mut heard = Vec::new();
-    let lines = find(t, &mut heard);
-    (lines, heard)
+/// What was found for a song.
+#[derive(Default)]
+pub struct Found {
+    pub lines: Vec<Line>,
+    /// Every word heard in the upload that plays and when (from its automatic
+    /// captions): what lets a line light up word by word in time.
+    pub heard: Vec<(u32, String)>,
+    /// Where the words and their times came from, in a few words.
+    pub source: &'static str,
 }
 
-/// How many of a line's words have begun by `pos`. The line starts at `start` and the
-/// next one at `end`. With the words heard in the video their real times are used;
-/// otherwise the line's time is shared out by the length of each word, at a singing
-/// pace, so a long pause after a line does not slow its words down.
-pub fn sung(line: &str, start: u32, end: Option<u32>, pos: u32, heard: &[(u32, String)]) -> usize {
+/// The lyrics, with the words heard in the upload the song plays from when YouTube
+/// has timed them. `spotify` gives Spotify's own lyrics for a song of theirs, when it
+/// can be asked.
+pub fn fetch_heard(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync)) -> Found {
+    let mut found = Found::default();
+    found.lines = find(t, spotify, &mut found.heard, &mut found.source);
+    found
+}
+
+/// The YouTube upload a song is heard from and how long that is (seconds): itself for
+/// a video, and for a song matched to one its match, waited for a while since a song
+/// that has just started may still be looking for it.
+fn heard_from(t: &Track) -> (Option<String>, Option<f64>) {
+    if let Some(id) = t.uri.strip_prefix("youtube:") {
+        return ((id.len() == 11).then(|| id.to_owned()), None);
+    }
+    if crate::youtube::is_track(&t.uri) {
+        return (None, None);
+    }
+    for _ in 0..40 {
+        if let (Some(id), Some(ms)) = (crate::youtube::matched_id(t), crate::youtube::length_of(t)) {
+            return (Some(id).filter(|id| id.len() == 11), Some(ms as f64 / 1000.0));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    (None, None)
+}
+
+/// How many of a line's words have begun by `pos`, and whether that is known from
+/// what is heard rather than reckoned. The line starts at `start` and the next one at
+/// `end`. With the words heard in the upload their real times are used; otherwise the
+/// line's time is shared out by the length of each word, at a singing pace, so a long
+/// pause after a line does not slow its words down. That is only a guess: nothing in
+/// a line's time says where the singer holds a word or waits.
+pub fn sung(line: &str, start: u32, end: Option<u32>, pos: u32, heard: &[(u32, String)]) -> (usize, bool) {
     let words: Vec<&str> = line.split_whitespace().collect();
     if words.is_empty() {
-        return 0;
+        return (0, false);
     }
     let weights: Vec<u32> = words.iter().map(|w| w.chars().count() as u32 + 2).collect();
     let total: u32 = weights.iter().sum();
@@ -130,7 +163,8 @@ pub fn sung(line: &str, start: u32, end: Option<u32>, pos: u32, heard: &[(u32, S
             next += j + 1;
         }
     }
-    if real.iter().flatten().count() * 2 >= words.len() {
+    let known = real.iter().flatten().count() * 2 >= words.len();
+    if known {
         // A word that was not heard goes with the one before it.
         let mut last = None;
         for (slot, found) in at.iter_mut().zip(&real) {
@@ -138,10 +172,10 @@ pub fn sung(line: &str, start: u32, end: Option<u32>, pos: u32, heard: &[(u32, S
             *slot = last.unwrap_or(*slot);
         }
     }
-    at.iter().filter(|ms| **ms <= pos + 120).count()
+    (at.iter().filter(|ms| **ms <= pos + 120).count(), known)
 }
 
-fn find(t: &Track, heard: &mut Vec<(u32, String)>) -> Vec<Line> {
+fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), heard: &mut Vec<(u32, String)>, source: &mut &'static str) -> Vec<Line> {
     let secs = (t.duration_ms / 1000) as f64;
     if secs > 15.0 * 60.0 {
         return Vec::new(); // a mix or a full album, not one song
@@ -151,6 +185,15 @@ fn find(t: &Track, heard: &mut Vec<(u32, String)>) -> Vec<Line> {
     if nt.is_empty() {
         return Vec::new();
     }
+    // The upload the song is heard from and Spotify's own words, asked at once.
+    let ((upload, heard_secs), own) = std::thread::scope(|s| {
+        let own = s.spawn(|| spotify(t).filter(|l| l.iter().any(|l| !l.1.is_empty())));
+        (heard_from(t), own.join().ok().flatten())
+    });
+    // How long what is heard runs: times written for a record of another length are
+    // not this audio's.
+    let clock = heard_secs.unwrap_or(secs);
+    let mut untimed: Option<Vec<Line>> = None;
     // How good a match an entry is, or None when it cannot be trusted.
     let rank = |v: &Value| -> Option<(i64, bool)> {
         let (ct, ca) = (norm(v["trackName"].as_str()?), norm(v["artistName"].as_str().unwrap_or_default()));
@@ -165,7 +208,8 @@ fn find(t: &Track, heard: &mut Vec<(u32, String)>) -> Vec<Line> {
         if !trusted {
             return None;
         }
-        let timed = off <= 3.0 && v["syncedLyrics"].as_str().is_some_and(|s| !s.trim().is_empty());
+        // The times are the record's: they hold only when what is heard is as long.
+        let timed = off <= 3.0 && (v["duration"].as_f64().unwrap_or(0.0) - clock).abs() <= 3.0 && v["syncedLyrics"].as_str().is_some_and(|s| !s.trim().is_empty());
         Some((timed as i64 * 1000 + same_title as i64 * 100 + same_artist as i64 * 50 - off as i64, timed))
     };
     let best = |found: Vec<Value>| found.into_iter().filter_map(|v| rank(&v).map(|r| (r, v))).max_by_key(|(r, _)| r.0).and_then(|((_, timed), v)| parse(&v, timed));
@@ -175,14 +219,16 @@ fn find(t: &Track, heard: &mut Vec<(u32, String)>) -> Vec<Line> {
     // captions say when each word is really heard, so the words found for the song are
     // timed against those instead of trusting the record's clock.
     let mut captions = None;
-    if let Some(id) = t.uri.strip_prefix("youtube:") {
+    if let Some(id) = upload.as_deref() {
         let (caps, mut found) = std::thread::scope(|s| {
             let caps = s.spawn(|| crate::captions::fetch(id));
             let found = list(format!("search?track_name={}&artist_name={}", encode(&title), encode(&artist)));
             (caps.join().ok().flatten(), found)
         });
         if let Some(caps) = caps {
-            *heard = caps.words.clone();
+            if caps.timed {
+                *heard = caps.words.clone();
+            }
             if found.is_empty() {
                 found = list(format!("search?q={}", encode(&format!("{artist} {title}"))));
             }
@@ -194,10 +240,15 @@ fn find(t: &Track, heard: &mut Vec<(u32, String)>) -> Vec<Line> {
                 .filter_map(|v| Some(((v["duration"].as_f64()? - secs).abs() as i64, parse(v, true).filter(|l| l.iter().any(|l| l.0.is_some()))?)))
                 .collect();
             entries.sort_by_key(|e| e.0);
+            // Spotify's own words for the song lead: they are this very record's.
+            if let Some(own) = own.as_ref().filter(|l| l.iter().any(|l| l.0.is_some())) {
+                entries.insert(0, (0, own.clone()));
+            }
             entries.dedup_by(|a, b| a.1 == b.1);
             // Of the entries that line up, the one that agrees with the video in the most places.
             let fitted = entries.iter().take(6).filter_map(|(_, lines)| crate::captions::align(lines, &caps.words));
             if let Some((_, lines)) = fitted.rev().max_by_key(|(found, _)| *found) {
+                *source = "timed against the captions of the upload heard";
                 crate::trace("lyrics: timed against the video's captions");
                 return lines;
             }
@@ -222,15 +273,35 @@ fn find(t: &Track, heard: &mut Vec<(u32, String)>) -> Vec<Line> {
         lines
     };
 
+    // Spotify's words for one of its songs, with its times when the audio heard is as
+    // long as Spotify's record, and without them otherwise.
+    if let Some(mut own) = own {
+        let holds = (clock - secs).abs() <= 3.0;
+        if holds && own.iter().any(|l| l.0.is_some()) {
+            *source = "Spotify, timed to the record";
+            return own;
+        }
+        if !holds {
+            own.iter_mut().for_each(|l| l.0 = None);
+        }
+        // (Words alone: an entry with times that hold is still better, below.)
+        untimed = Some(own);
+    }
+    let or_untimed = |lines: Vec<Line>| match untimed.clone() {
+        Some(own) if !lines.iter().any(|l| l.0.is_some()) => own,
+        _ => lines,
+    };
+    *source = "LRCLIB";
+
     let mut exact = format!("get?track_name={}&artist_name={}&duration={}", encode(&title), encode(&artist), secs as u32);
     if !crate::youtube::is_track(&t.uri) || crate::youtube::is_record(&t.uri) {
         exact.push_str(&format!("&album_name={}", encode(&t.album)));
     }
     if let Some(lines) = get(&exact).and_then(|v| best(vec![v])) {
-        return or_captions(lines);
+        return or_captions(or_untimed(lines));
     }
     if let Some(lines) = best(list(format!("search?track_name={}&artist_name={}", encode(&title), encode(&artist)))) {
-        return or_captions(lines);
+        return or_captions(or_untimed(lines));
     }
-    or_captions(best(list(format!("search?q={}", encode(&format!("{artist} {title}"))))).unwrap_or_default())
+    or_captions(or_untimed(best(list(format!("search?q={}", encode(&format!("{artist} {title}"))))).unwrap_or_default()))
 }

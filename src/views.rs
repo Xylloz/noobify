@@ -1357,10 +1357,11 @@ impl App {
                     let resp = if listing {
                         chapter_row(ui, ms.unwrap_or(0), words, here, 16.0, color)
                     } else {
-                        // The line being sung lights up a word at a time.
-                        let line = match (here && !words.is_empty(), ms) {
-                            (true, Some(start)) => {
-                                let done = crate::lyrics::sung(words, *start, lines[i + 1..].iter().find_map(|l| l.0), pos, &self.lyric_heard);
+                        // The line being sung lights up a word at a time, when asked for
+                        // and, unless reckoned times will do, when the words' times are known.
+                        let by_word = ms.filter(|_| here && !words.is_empty() && self.lyric_words > 0).map(|start| crate::lyrics::sung(words, start, lines[i + 1..].iter().find_map(|l| l.0), pos, &self.lyric_heard)).filter(|(_, known)| *known || self.lyric_words > 1);
+                        let line = match by_word {
+                            Some((done, _)) => {
                                 let mut job = egui::text::LayoutJob::default();
                                 for (n, word) in words.split_whitespace().enumerate() {
                                     let ink = if n < done { p.accent } else { p.text.gamma_multiply(0.62) };

@@ -15,6 +15,10 @@ pub struct Captions {
     /// written ones are fit to be read; the automatic ones mishear too much, though
     /// their timing is good enough to place words that are known from elsewhere.
     pub written: bool,
+    /// Whether each word carries the time it is really heard at. Captions that only
+    /// time their lines have their words spread evenly over them, which is good enough
+    /// to find where a line belongs but says nothing of when a word is sung.
+    pub timed: bool,
 }
 
 /// A word boiled down for comparing.
@@ -43,7 +47,7 @@ pub fn fetch(id: &str) -> Option<Captions> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build().into();
     let body: Value = agent.get(&url).call().ok()?.body_mut().read_json().ok()?;
 
-    let (mut words, mut lines) = (Vec::new(), Vec::new());
+    let (mut words, mut lines, mut timed) = (Vec::new(), Vec::new(), 0);
     for event in body["events"].as_array()? {
         let (Some(start), Some(segs)) = (event["tStartMs"].as_u64(), event["segs"].as_array()) else { continue };
         let length = event["dDurationMs"].as_u64().unwrap_or(2000);
@@ -56,6 +60,9 @@ pub fn fetch(id: &str) -> Option<Captions> {
             // words are spread evenly over it.
             let said: Vec<String> = part.split_whitespace().map(plain).filter(|w| !w.is_empty()).collect();
             let spread = if segs.len() == 1 { length / said.len().max(1) as u64 } else { 0 };
+            if segs.len() > 1 || said.len() == 1 {
+                timed += said.len();
+            }
             words.extend(said.into_iter().enumerate().map(|(i, w)| ((at + spread * i as u64) as u32, w)));
         }
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -64,7 +71,8 @@ pub fn fetch(id: &str) -> Option<Captions> {
             lines.push((Some(start as u32), text.trim_start_matches("- ").to_owned()));
         }
     }
-    (words.len() >= 20).then_some(Captions { words, lines, written })
+    let timed = timed * 10 >= words.len() * 9;
+    (words.len() >= 20).then_some(Captions { words, lines, written, timed })
 }
 
 /// `lyrics` (timed for some other cut of the song) re-timed to the video whose
