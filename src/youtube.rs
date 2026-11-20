@@ -1797,6 +1797,93 @@ pub fn search_songs(query: &str) -> Vec<Track> {
     found
 }
 
+/// The official music videos there are for the song `title` by `artist`, the most
+/// watched first (of a song's official uploads, its music video is the one people
+/// watch; a vertical cut or a "making of" trails far behind): each one's id and
+/// length in seconds. Only what YouTube itself marks as an official music video
+/// counts, it has to name the artist and the title as `fit_of` asks of any upload (its
+/// length is left out of that: a video is often cut longer than the record), and one
+/// titled as the audio or the lyrics is no picture worth showing. `None` when YouTube
+/// could not be asked, which is not the same as there being none.
+pub(crate) fn official_videos(artist: &str, title: &str) -> Option<Vec<(String, u32)>> {
+    let query = format!("{artist} - {title}");
+    // YouTube's own search knows each upload's full title ("... (Official Video)");
+    // YouTube Music's knows what each one is. Asked at once.
+    let (uploads, listed) = std::thread::scope(|s| {
+        let listed = s.spawn(|| music_videos(&query));
+        (search_counted(&format!("{query} official video")), listed.join().ok().flatten())
+    });
+    if uploads.is_empty() && listed.is_none() {
+        return None;
+    }
+    // (The title without "(feat. ...)": those words would let through any other song
+    // the featured artist is on.)
+    let plain = Some(crate::lyrics::unbracketed(title)).filter(|plain| !plain.is_empty()).unwrap_or(title.to_owned());
+    let fitting = |t: &Track, plays: u64| fit_of(artist, &plain, 0, &t.name, &t.artists, t.duration_ms as f64 / 1000.0, plays as f64).is_some();
+    // (plays, id, seconds)
+    let mut found: Vec<(u64, String, u32)> = uploads.iter().filter(|(t, plays)| (!still_titled(&t.name) || still_titled(title)) && fitting(t, *plays)).map(|(t, plays)| (*plays, video_id(t), t.duration_ms / 1000)).collect();
+    // What only YouTube Music listed has the record's title for a name, which cannot
+    // tell a video from a still; it is its plays that put it before or behind.
+    for (t, plays, kind) in listed.iter().flatten() {
+        if *kind == crate::video::Kind::Video && !uploads.iter().any(|u| u.0.uri == t.uri) && fitting(t, *plays) {
+            found.push((*plays, video_id(t), t.duration_ms / 1000));
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    // Most are known from the listing; the first few of the rest are asked about.
+    let asked: Vec<&String> = found.iter().map(|f| &f.1).filter(|id| crate::video::known_kind(id).is_none()).take(6).collect();
+    std::thread::scope(|s| asked.iter().for_each(|id| drop(s.spawn(|| crate::video::kind(id)))));
+    let unsaid = asked.iter().any(|id| crate::video::known_kind(id).is_none());
+    found.retain(|(_, id, _)| crate::video::known_kind(id) == Some(crate::video::Kind::Video));
+    // (With none found and some not answered for, there may yet be one.)
+    (!found.is_empty() || !unsaid).then(|| found.into_iter().map(|(_, id, secs)| (id, secs)).collect())
+}
+
+/// What YouTube says the upload a YouTube song plays from is. When it will not say
+/// that of the one upload (it refuses those questions for hours at a time, while its
+/// searches go on answering), a search for the song is asked instead: the song is
+/// nearly always in its own listing, where every row says what it is.
+pub(crate) fn kind_of(track: &Track) -> Option<crate::video::Kind> {
+    let id = video_id(track);
+    crate::video::kind(&id).or_else(|| {
+        let query = format!("{} {}", track.artists, track.name);
+        std::thread::scope(|s| {
+            s.spawn(|| music_videos(&query));
+            releases(&query);
+        });
+        crate::video::known_kind(&id)
+    })
+}
+
+/// Which upload a song's audio in the bank came from: the one chosen by hand if one
+/// was, or else the match. `None` for a song not fetched yet.
+pub(crate) fn matched_id(track: &Track) -> Option<String> {
+    let source = source_for(track, true)?;
+    if let Source::Video(id) = &source {
+        return Some(id.clone());
+    }
+    let base = bank().join(key_of(&source));
+    let last = |ext: &str| std::fs::read_to_string(base.with_extension(ext)).ok().and_then(|s| s.lines().last().map(|l| l.trim().to_owned())).filter(|id| !id.is_empty());
+    last("pick").or_else(|| last("id"))
+}
+
+/// The track's audio in the song bank, fetched first if it is not there: waits up to
+/// `secs` seconds for all of it. `None` when it did not come.
+pub(crate) fn banked_within(track: &Track, secs: u64) -> Option<std::path::PathBuf> {
+    let cache = ensure(source_for(track, true)?);
+    let begun = std::time::Instant::now();
+    while !cache.done.load(Ordering::Relaxed) && begun.elapsed().as_secs() < secs {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    banked_file(track)
+}
+
+/// Where what is known about a song's music video is noted: beside its audio in the
+/// song bank.
+pub(crate) fn video_note(track: &Track) -> Option<std::path::PathBuf> {
+    Some(bank().join(key_of(&source_for(track, true)?)).with_extension("video"))
+}
+
 /// YouTube's uploads for a search as (id, title, channel, seconds, plays). Asked of
 /// YouTube directly, which takes a few tenths of a second; through yt-dlp, which takes
 /// a few seconds, only when that gives nothing.
