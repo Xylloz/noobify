@@ -4,6 +4,10 @@
 //! Lines of JSON over TCP on 127.0.0.1 only, so nothing off this computer can reach it.
 //!   out: {"t":"s", ...}             the track and playback state, when it changes and once a second
 //!        {"t":"f","b":[..],"k":n}   spectrum bars (0-255, bass first) and the beat accent (0-255)
+//!        {"t":"v","song":uri,"name":"velvet","colors":[[r,g,b],..],"energy":0..1,"valence":0..1,
+//!         "bpm":n|null,"section":"intro|verse|chorus|drop|outro","lift":0..1,"pos":seconds}
+//!                                   the song's vibe (see `vibe`): colours[0] is the one the
+//!                                   visualiser shows in front now; sent when it changes
 //!   in:  {"cmd":"toggle"|"next"|"prev"}   {"cmd":"seek","ms":12345}
 //!        {"cmd":"volume","v":0.7}   between 0 and 1
 //!        {"cmd":"show"}             bring the window forward (a second noobify sends this)
@@ -141,6 +145,8 @@ fn write(mut stream: TcpStream) {
     // The state without its position, to notice changes, and when it was last sent.
     let (mut sent, mut sent_at) = (String::new(), Instant::now());
     let mut silent = false;
+    // The vibe as last sent, without its position, and when.
+    let (mut vibe_sent, mut vibe_at) = (String::new(), Instant::now() - Duration::from_secs(60));
     let step = Duration::from_millis(1000 / RATE);
     loop {
         let began = Instant::now();
@@ -161,6 +167,25 @@ fn write(mut stream: TcpStream) {
             return;
         }
         silent = quiet;
+        if now["playing"] == true {
+            crate::vibe::hear(&bars.iter().map(|b| *b as f32 / 255.0).collect::<Vec<_>>());
+            crate::vibe::clock(now["track"]["duration_ms"].as_u64().unwrap_or(0) as u32, now["position_ms"].as_u64().unwrap_or(0) as u32);
+        }
+        // The vibe when it changes, at most every two seconds, and every ten regardless.
+        if let Some(vibe) = crate::vibe::message(now["position_ms"].as_f64().unwrap_or(0.0) as f32 / 1000.0) {
+            let mut key = vibe.clone();
+            key["pos"] = Value::Null;
+            let key = key.to_string();
+            // A new song's vibe goes at once, for its first beat.
+            let new_song = !vibe_sent.contains(&format!("\"song\":{}", vibe["song"]));
+            let due = new_song || vibe_at.elapsed() >= Duration::from_secs(if key == vibe_sent { 10 } else { 2 });
+            if due {
+                if writeln!(stream, "{vibe}").is_err() {
+                    return;
+                }
+                (vibe_sent, vibe_at) = (key, Instant::now());
+            }
+        }
         std::thread::sleep(step.saturating_sub(began.elapsed()));
     }
 }
