@@ -1,7 +1,6 @@
 //! The big visualiser's scenes, after the presets of the Orca panel for noobify:
-//! Stage, a club's wall of light; Halo, a ring that breathes and ripples on each kick;
-//! and Aurora, soft layers of light with sparks thrown up by the kicks. (Classic, the
-//! plain bars, is drawn in `views`.)
+//! Stage, a club's wall of light, and Aurora, soft layers of light with sparks thrown
+//! up by the kicks. (Classic, the plain bars, is drawn in `views`.)
 //!
 //! Each scene mirrors the spectrum, bass in the middle and treble out to both sides,
 //! and takes its colours from the visualiser's moods (`views::spectrum_color`).
@@ -9,17 +8,21 @@
 use eframe::egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, Ui, pos2, vec2};
 
 /// The scenes in the order they are offered; their numbers are `Config::viz_style`.
+/// (1 and 5 were Halo and Bars, since retired: a choice of either now reads as Stage.)
 pub const STAGE: u8 = 0;
-pub const HALO: u8 = 1;
 pub const AURORA: u8 = 2;
-/// The looks drawn in `views` rather than here, and no visualiser at all.
+/// The look drawn in `views` rather than here, and no visualiser at all.
 pub const CLASSIC: u8 = 3;
 pub const OFF: u8 = 4;
-pub const BARS: u8 = 5;
 
 /// Every look with its name, in the order they are offered and stepped through.
 /// (Numbered by when they arrived, so a saved choice keeps meaning the same look.)
-pub const LOOKS: [(u8, &str); 6] = [(STAGE, "Stage"), (HALO, "Halo"), (AURORA, "Aurora"), (BARS, "Bars"), (CLASSIC, "Classic"), (OFF, "Off")];
+pub const LOOKS: [(u8, &str); 4] = [(STAGE, "Stage"), (AURORA, "Aurora"), (CLASSIC, "Classic"), (OFF, "Off")];
+
+/// A saved look as it is drawn now: a retired one reads as the first.
+pub fn known(style: u8) -> u8 {
+    LOOKS[place(style)].0
+}
 
 /// Where `style` stands in `LOOKS`; an unknown one counts as the first.
 pub fn place(style: u8) -> usize {
@@ -37,8 +40,6 @@ pub struct Scene {
     beat: f32,
     /// Each band followed slowly: the song's shape rather than the moment's.
     slowly: Vec<f32>,
-    /// When each recent kick landed (seconds), for the halo's ripples.
-    ripples: Vec<f64>,
     /// Whether the beat is still up from the last kick.
     kicked: bool,
     /// The aurora's sparks.
@@ -101,7 +102,7 @@ fn bands(values: &[f32], count: usize) -> Vec<f32> {
 
 /// A smooth line through `points`: each corner becomes a curve through the midpoints
 /// on either side of it.
-fn smooth(points: &[Pos2], closed: bool) -> Vec<Pos2> {
+fn smooth(points: &[Pos2]) -> Vec<Pos2> {
     let n = points.len();
     if n < 3 {
         return points.to_vec();
@@ -115,18 +116,12 @@ fn smooth(points: &[Pos2], closed: bool) -> Vec<Pos2> {
         }
     };
     let mut out = Vec::with_capacity(n * 6 + 2);
-    if closed {
-        for c in 0..n {
-            curve(mid(points[(c + n - 1) % n], points[c]), points[c], mid(points[c], points[(c + 1) % n]), &mut out);
-        }
-    } else {
-        out.push(points[0]);
-        for c in 1..n - 1 {
-            let from = if c == 1 { points[0] } else { mid(points[c - 1], points[c]) };
-            curve(from, points[c], mid(points[c], points[c + 1]), &mut out);
-        }
-        out.push(points[n - 1]);
+    out.push(points[0]);
+    for c in 1..n - 1 {
+        let from = if c == 1 { points[0] } else { mid(points[c - 1], points[c]) };
+        curve(from, points[c], mid(points[c], points[c + 1]), &mut out);
     }
+    out.push(points[n - 1]);
     out
 }
 
@@ -170,27 +165,24 @@ impl Scene {
         }
         if beat > 0.6 && !self.kicked {
             self.kicked = true;
-            self.ripples.push(now);
             if which == AURORA {
                 self.throw_sparks(now);
             }
         } else if beat < 0.35 {
             self.kicked = false;
         }
-        self.ripples.retain(|at| now - at < 1.1);
         let ink = Ink { color: color(0.0), glint };
-        // A kick's ripple may run past the strip; nothing is drawn outside it.
+        // Nothing is drawn outside the strip.
         let painter = ui.painter_at(area);
         match which {
             STAGE => self.stage(&painter, area, &fine, &caps, &ink),
-            HALO => self.halo(&painter, area, &fine, &caps, &ink, now, &color),
             _ => self.aurora(&painter, area, &fine, &ink, now),
         }
     }
 
     /// Whether anything is still moving once the music has stopped.
     pub fn settling(&self) -> bool {
-        self.beat > 0.004 || !self.ripples.is_empty() || !self.sparks.is_empty() || self.slowly.iter().any(|s| *s > 0.004)
+        self.beat > 0.004 || !self.sparks.is_empty() || self.slowly.iter().any(|s| *s > 0.004)
     }
 
     /// A wall of light, in rows like a club's LED screen, standing on a floor that
@@ -234,76 +226,6 @@ impl Scene {
         painter.add(Shape::mesh(mesh));
     }
 
-    /// A ring of light: bass at the top, treble down at the bottom, a soft body that
-    /// breathes with the song, a dashed inner ring turning slowly, and a ripple running
-    /// out from each kick.
-    fn halo(&self, painter: &Painter, area: Rect, fine: &[f32], caps: &[f32], ink: &Ink, now: f64, color: &impl Fn(f32) -> Color32) {
-        let centre = area.center();
-        // The strip is wide and short: the ring takes its whole height, the spokes
-        // reaching nearly to the edges at their loudest.
-        let room = area.height().min(area.width() * 0.5);
-        let inner = room * 0.25 * (1.0 + 0.045 * self.beat);
-        let reach = room * 0.2;
-        let around = BANDS * 2;
-        let spot = |n: f32, radius: f32| {
-            let angle = -std::f32::consts::FRAC_PI_2 + (n + 0.5) / around as f32 * std::f32::consts::TAU;
-            pos2(centre.x + angle.cos() * radius, centre.y + angle.sin() * radius)
-        };
-        let ring_band = |n: usize| if n < BANDS { n } else { around - 1 - n };
-        for at in &self.ripples {
-            let age = ((now - at) / 1.1) as f32;
-            painter.circle_stroke(centre, inner + reach * (0.4 + 2.6 * age), Stroke::new(2.5 - 1.5 * age, ink.paint(0.4 * (1.0 - age) * (1.0 - age))));
-        }
-        // The body: a mist from just inside the ring out to where the song reaches,
-        // brightest a little way out.
-        let body: Vec<Pos2> = (0..around).map(|n| spot(n as f32, inner + reach * 0.5 + self.slowly[ring_band(n)] * reach * 1.6)).collect();
-        let body = smooth(&body, true);
-        let (start, end) = (inner * 0.6, inner + reach * 1.6);
-        let mist = |radius: f32| {
-            let t = ((radius - start) / (end - start)).clamp(0.0, 1.0);
-            ink.paint(if t < 0.55 { 0.3 * t / 0.55 } else { 0.3 * (1.0 - t) / 0.45 })
-        };
-        let mut mesh = Mesh::default();
-        for (i, edge) in body.iter().enumerate() {
-            let out = *edge - centre;
-            let radius = out.length().max(1.0);
-            let dir = out / radius;
-            for r in [start, inner, radius] {
-                mesh.colored_vertex(centre + dir * r.min(radius), mist(r.min(radius)));
-            }
-            let (a, b) = ((i * 3) as u32, (((i + 1) % body.len()) * 3) as u32);
-            for k in 0..2 {
-                mesh.add_triangle(a + k, b + k, a + k + 1);
-                mesh.add_triangle(b + k, b + k + 1, a + k + 1);
-            }
-        }
-        painter.add(Shape::mesh(mesh));
-        // The spokes, glowing more on the kick.
-        let width = (std::f32::consts::TAU * inner / around as f32 * 0.42).max(1.0);
-        let glow = 1.0 + 1.6 * self.beat;
-        for n in 0..around {
-            let level = fine[ring_band(n)];
-            let (from, to) = (spot(n as f32, inner), spot(n as f32, inner + (level * reach).max(1.0)));
-            let tint = color((n as f32 / around as f32 - 0.5).abs() * 2.0);
-            painter.line_segment([from, to], Stroke::new(width + 4.0 * glow, tint.gamma_multiply(0.14)));
-            painter.line_segment([from, to], Stroke::new(width, mix(tint, ink.glint, 0.55).gamma_multiply(0.95)));
-            painter.circle_filled(to, width / 2.0, mix(tint, ink.glint, 0.55).gamma_multiply(0.95));
-            painter.circle_filled(spot(n as f32, inner + caps[ring_band(n)] * reach + 4.0), 1.2, ink.hot(0.9));
-        }
-        // The inner ring, dashed and turning.
-        let radius = inner - 7.0;
-        let dash = inner * 0.16;
-        let step = dash + inner * 0.1;
-        let count = (std::f32::consts::TAU * radius / step).floor().max(6.0) as usize;
-        let turn = (now * 16.0) as f32 / radius;
-        for d in 0..count {
-            let from = d as f32 / count as f32 * std::f32::consts::TAU + turn;
-            let span = dash / radius;
-            let points: Vec<Pos2> = (0..=4).map(|s| from + span * s as f32 / 4.0).map(|a| pos2(centre.x + a.cos() * radius, centre.y + a.sin() * radius)).collect();
-            painter.add(Shape::line(points, Stroke::new(2.0, ink.paint(0.45 + 0.4 * self.beat))));
-        }
-    }
-
     /// Light rising like an aurora: two soft layers, the song's shape behind and the
     /// moment's in front with a glowing edge, never quite still, and sparks thrown up
     /// by the kicks.
@@ -330,7 +252,7 @@ impl Scene {
                 let up = ((bottom - y) / room).clamp(0.0, 1.0);
                 if up < 0.5 { lerp(ink.paint(0.04), ink.paint(middle), up / 0.5) } else { lerp(ink.paint(middle), ink.hot(top), (up - 0.5) / 0.5) }
             };
-            let edge = smooth(&wave(values, room), false);
+            let edge = smooth(&wave(values, room));
             let mut mesh = Mesh::default();
             for (i, top) in edge.iter().enumerate() {
                 let middle = pos2(top.x, top.y.max(bottom - room * 0.5));

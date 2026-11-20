@@ -131,7 +131,9 @@ impl eframe::App for App {
             self.paint_ambient(ui);
         }
         let active = self.player.as_ref().is_some_and(|p| p.state.lock().unwrap().playing);
-        egui::Panel::top("top").exact_size(62.0).show_separator_line(false).frame(tile(false)).show(ui, |ui| self.top_bar(ui));
+        // The bar's controls stand 34 points tall; with the usual margins they would
+        // overflow its 62 and the panel would cut off the tile's bottom edge.
+        egui::Panel::top("top").exact_size(62.0).show_separator_line(false).frame(tile(false).inner_margin(egui::Margin::symmetric(12, 7))).show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("player").exact_size(96.0).show_separator_line(false).frame(tile(active)).show(ui, |ui| self.player_bar(ui));
         let window_w = ui.max_rect().width();
         if !focus {
@@ -658,7 +660,7 @@ impl App {
             let page_right = ui.max_rect().right();
             // Header: cover, caption, title and the play controls.
             ui.horizontal(|ui| {
-                if !is_home && (self.page.art.is_some() || !self.page.label.is_empty() && !["search", "dig"].contains(&self.page.label)) {
+                if !is_home && (self.page.art.is_some() || !self.page.label.is_empty() && !["search", "dig", "crates"].contains(&self.page.label)) {
                     // An artist is met by their picture: theirs is the largest on any page.
                     let side = if round { 184.0 } else { 132.0 };
                     let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
@@ -689,20 +691,22 @@ impl App {
                     }
                     if self.page.label == "crates" || self.page.label == "dig" {
                         // Digging through them, or the crates themselves four ways.
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            let here = match &self.nav {
-                                Some(Nav::YouTube(u)) => u.clone(),
-                                _ => String::new(),
-                            };
-                            for (name, to) in [("Dig", "crates:dig"), ("Crates for you", "crates:"), ("Right now", "crates:now"), ("By sound", "crates:sound"), ("By place", "crates:place")] {
-                                if chip(ui, name, here == to) && here != to {
-                                    act = Some(Act::Open(Nav::YouTube(to.into())));
-                                }
-                            }
-                        });
+                        ui.add_space(10.0);
+                        let here = match &self.nav {
+                            Some(Nav::YouTube(u)) => u.clone(),
+                            _ => String::new(),
+                        };
+                        if let Some(to) = dig_tabs(ui, &here, page_right) {
+                            act = Some(Act::Open(Nav::YouTube(to.into())));
+                        }
                         if self.page.label == "dig" {
-                            if let Some(filter) = dig_filters(ui, page_right) {
+                            // The filters sit in a panel of their own under the tabs.
+                            let filters = Frame::new().fill(p.hover.gamma_multiply(0.35)).corner_radius(8).inner_margin(egui::Margin { left: 10, right: 10, top: 2, bottom: 8 });
+                            let changed = filters.show(ui, |ui| {
+                                ui.set_width(page_right - ui.cursor().left() - 10.0);
+                                dig_filters(ui, page_right - 10.0)
+                            });
+                            if let Some(filter) = changed.inner {
                                 config::update(|c| c.dig = filter);
                                 act = Some(Act::Open(Nav::YouTube("crates:dig".into())));
                             }
@@ -1396,21 +1400,14 @@ impl App {
 
         // Lyrics, following the song when they are synced.
         if has_words {
-            // Beside the cover the lyrics start level with its top edge, keeping clear of
-            // the chips in the corner when the cover reaches that high.
+            // Beside the cover the lyrics take the whole height below the chips, the same
+            // distance short of the bottom, so the sung line (held in the middle) is level
+            // with the middle of the cover and its title.
             let area = if stacked {
                 Rect::from_min_max(pos2(top.left(), info.bottom() + 14.0), top.max)
             } else {
-                // When giving the chips their width would leave the lines too narrow to
-                // read, the lyrics keep the full width and start below the chips.
-                let left = info.right() + 40.0;
-                let under_chips = art.top() < top.top() + 30.0;
-                let (right, from) = match under_chips {
-                    true if top.right() - 190.0 - left >= 380.0 => (top.right() - 190.0, art.top()),
-                    true => (top.right(), top.top() + 34.0),
-                    false => (top.right(), art.top()),
-                };
-                Rect::from_min_max(pos2(left, from), pos2(right, top.bottom()))
+                const CHIPS: f32 = 34.0;
+                Rect::from_min_max(pos2(info.right() + 40.0, top.top() + CHIPS), pos2(top.right(), top.bottom() - CHIPS))
             };
             let mut right = ui.new_child(egui::UiBuilder::new().max_rect(area));
             // The lines fade by themselves; the scroll area's own edge shading would show
@@ -1484,8 +1481,8 @@ impl App {
 
         if viz_h > 0.0 {
             let area = snap(ui, Rect::from_min_max(pos2(full.left(), full.bottom() - viz_h), full.max));
-            if matches!(self.viz_style, crate::scenes::CLASSIC | crate::scenes::BARS) {
-                draw_spectrum(ui, area, &self.spectrum, &self.spectrum_peaks, self.viz_style == crate::scenes::BARS);
+            if self.viz_style == crate::scenes::CLASSIC {
+                draw_spectrum(ui, area, &self.spectrum, &self.spectrum_peaks);
             } else {
                 self.scene.draw(ui, area, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, glint());
             }
@@ -2495,11 +2492,10 @@ fn draw_wave(ui: &Ui, area: Rect, floor: f32, values: &[f32], strength: f32, out
     }
 }
 
-/// The bar visualisers: rounded bars, each with a falling peak marker and a faint
-/// reflection. Classic runs bass to treble, left to right; Bars (`mirror`) puts the
-/// bass in the middle and the treble out to both sides, in one flowing outline.
-/// `bars` and `peaks` run from bass to treble. (The other looks are in `scenes`.)
-fn draw_spectrum(ui: &Ui, area: Rect, bars: &[f32], peaks: &[f32], mirror: bool) {
+/// The Classic visualiser: rounded bars from bass to treble, left to right, each with a
+/// falling peak marker and a faint reflection. `bars` and `peaks` run from bass to
+/// treble. (The other looks are the scenes in `scenes`.)
+fn draw_spectrum(ui: &Ui, area: Rect, bars: &[f32], peaks: &[f32]) {
     let p = pal();
     let floor = (area.top() + area.height() * 0.74).round(); // marks above, reflection below
     let (up, down) = (floor - area.top(), area.bottom() - floor);
@@ -2508,22 +2504,8 @@ fn draw_spectrum(ui: &Ui, area: Rect, bars: &[f32], peaks: &[f32], mirror: bool)
     let bar = (area.width() / 120.0).clamp(6.0, 11.0).round();
     let gap = (bar * 0.5).round();
     let fit = ((area.width() + gap) / (bar + gap)).floor() as usize;
-    let (heights, tops, count) = if mirror {
-        // The top fifth of the bands is nearly always silent; mirrored, it would leave
-        // both edges flat, so this stops short of it.
-        let most = (bars.len() * 4 / 5).max(1).min(bars.len());
-        let n = (fit / 2 * 2).clamp(8, 220);
-        let raw = mirrored(&bars[..most], n);
-        // A light blend with the neighbours gives the row one flowing outline.
-        let mut heights = raw.clone();
-        for i in 1..n.saturating_sub(1) {
-            heights[i] = raw[i] * 0.6 + (raw[i - 1] + raw[i + 1]) * 0.2;
-        }
-        (heights, mirrored(&peaks[..most.min(peaks.len())], n), n)
-    } else {
-        let n = fit.clamp(8, 160);
-        (resample(bars, n), resample(peaks, n), n)
-    };
+    let count = fit.clamp(8, 160);
+    let (heights, tops) = (resample(bars, count), resample(peaks, count));
     let mut tips = Vec::new();
     let left = area.center().x - (count as f32 * (bar + gap) - gap) / 2.0;
     // Everything goes into one mesh so each mark can fade smoothly from base to tip.
@@ -2539,7 +2521,7 @@ fn draw_spectrum(ui: &Ui, area: Rect, bars: &[f32], peaks: &[f32], mirror: bool)
     let mut caps = Vec::new();
     for (i, (h, peak)) in heights.iter().zip(&tops).enumerate() {
         let k = i as f32 / (count - 1) as f32;
-        let color = spectrum_color(if mirror { (k - 0.5).abs() * 2.0 } else { k });
+        let color = spectrum_color(k);
         let x = (left + i as f32 * (bar + gap)).round();
         let rect = Rect::from_min_max(pos2(x, (floor - (h * up).max(2.0)).round()), pos2(x + bar, floor));
         // A wide, faint halo behind each bar reads as glow.
@@ -2625,13 +2607,70 @@ fn chip_rows(ui: &mut Ui, name: &str, right: f32, chips: &[(&str, bool)]) -> Opt
 /// music, the parts of the world, the times, and how far from the well-known. Gives
 /// the filter when one of them was changed. A dig through Discogs has rows of its own
 /// (`discogs_filters`).
+/// The tabs of digging: the endless shuffle, then the crates four ways. A dedicated
+/// bar across the page, each tab named and said in a line, the one open filled and
+/// underlined; the listener's own crates are put forward with a lit icon. Gives the
+/// page of the tab clicked.
+fn dig_tabs(ui: &mut Ui, here: &str, right: f32) -> Option<&'static str> {
+    const TABS: [(&str, &str, &str, &str); 5] = [
+        ("\u{f074}", "Dig", "Endless shuffle", "crates:dig"),
+        ("\u{f005}", "Your crates", "Picked for you", "crates:"),
+        ("\u{f0e7}", "Right now", "New music now", "crates:now"),
+        ("\u{f001}", "By sound", "Crates by genre", "crates:sound"),
+        ("\u{f0ac}", "By place", "Crates by region", "crates:place"),
+    ];
+    let p = pal();
+    let width = (right - ui.cursor().left()).max(200.0);
+    let tab_w = width / TABS.len() as f32;
+    // Wide enough tabs say what they are in a line under the name; narrower ones
+    // drop that line, then the icon, but always keep the name.
+    let (said, iconed) = (tab_w >= 150.0, tab_w >= 132.0);
+    let size = if tab_w >= 112.0 { 14.0 } else { 12.5 };
+    let h = if said { 54.0 } else { 38.0 };
+    let (rect, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
+    let rect = snap(ui, rect);
+    ui.painter().rect(rect, 8.0, p.hover.gamma_multiply(0.45), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    let mut picked = None;
+    for (i, (icon, name, line, to)) in TABS.iter().enumerate() {
+        let cell = Rect::from_min_size(pos2(rect.left() + i as f32 * tab_w, rect.top()), vec2(tab_w, h)).shrink(3.0);
+        let on = here == *to;
+        let resp = ui.interact(cell, ui.scope_id().with(("dig-tab", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let painter = ui.painter().with_clip_rect(cell);
+        if on {
+            painter.rect_filled(cell, 6.0, p.accent.gamma_multiply(0.16));
+            painter.rect_filled(Rect::from_min_max(pos2(cell.left() + 10.0, cell.bottom() - 2.5), pos2(cell.right() - 10.0, cell.bottom())), 1.0, p.accent);
+        } else if resp.hovered() {
+            painter.rect_filled(cell, 6.0, p.hover);
+        }
+        let lit = on || *to == "crates:";
+        let y = if said { cell.top() + 15.0 } else { cell.center().y - 1.0 };
+        let ink = if on { p.accent } else { p.text };
+        if iconed {
+            let x = cell.left() + 12.0;
+            painter.text(pos2(x, y), egui::Align2::LEFT_CENTER, *icon, FontId::proportional(13.0), if lit { p.accent } else { p.dim });
+            painter.text(pos2(x + 21.0, y), egui::Align2::LEFT_CENTER, *name, FontId::new(size, theme::bold()), ink);
+            if said {
+                painter.text(pos2(x, cell.top() + 33.0), egui::Align2::LEFT_CENTER, *line, FontId::proportional(11.5), p.dim);
+            }
+        } else {
+            // (Your crates keeps its colour without the icon.)
+            painter.text(pos2(cell.center().x, y), egui::Align2::CENTER_CENTER, *name, FontId::new(size, theme::bold()), if lit && !on { mix(p.text, p.accent, 0.5) } else { ink });
+        }
+        if resp.clicked() && !on {
+            picked = Some(*to);
+        }
+    }
+    ui.add_space(6.0);
+    picked
+}
+
 fn dig_filters(ui: &mut Ui, right: f32) -> Option<crate::dig::Filter> {
     use crate::dig::{DEPTHS, ERAS, FAMILIES, MODES, REGIONS};
     let was = config::load().dig;
     let mut now = was;
     ui.add_space(8.0);
     let modes: Vec<(&str, bool)> = MODES.iter().enumerate().map(|(i, name)| (*name, now.mode == i as u8)).collect();
-    if let Some(i) = chip_rows(ui, "Dig", right, &modes) {
+    if let Some(i) = chip_rows(ui, "Mode", right, &modes) {
         now.mode = i as u8;
     }
     if now.mode == 3 {
