@@ -8,6 +8,7 @@ mod probe;
 mod session;
 mod youtube;
 mod library;
+mod news;
 mod catalog;
 mod art;
 mod output;
@@ -147,6 +148,18 @@ enum Msg {
 }
 
 /// An edit to the user's playlists.
+/// What a removal can be taken back to.
+enum Undo {
+    /// A song back into a playlist; whether it was one added here.
+    Song(String, Track, bool),
+    /// A playlist made here, with its songs.
+    List(Card, Vec<Track>),
+    /// One of Spotify's playlists, albums or artists, shown again.
+    Hidden(String),
+    /// A song liked again.
+    Liked(Track),
+}
+
 enum Edit {
     /// A new playlist holding these songs.
     Create(String, Vec<Track>),
@@ -233,6 +246,10 @@ struct App {
     liked: std::collections::HashMap<String, bool>,
     yt_saved: Vec<Track>,
     toast: Option<(Instant, String)>,
+    /// What the message on screen can take back, with the time of that message.
+    undo: Option<(Instant, Undo)>,
+    /// The "what's new" window is open, on what came after this version.
+    news: Option<String>,
     /// The "choose a version" window: the song, and its uploads once they are found.
     versions: Option<(Track, Option<Result<Vec<youtube::Version>, String>>)>,
     dialog: Option<NameDialog>,
@@ -647,6 +664,10 @@ impl App {
                 saved
             },
             toast: None,
+            undo: None,
+            // After an update, once: what is new. (Not on a first run, which has no history.)
+            // (`--news` shows it whatever was seen, for looking at it.)
+            news: (std::env::args().any(|a| a == "--news") || (cfg.seen_version != update::CURRENT && config::dir().join("history.json").exists() && !std::env::args().any(|a| a == "--offscreen" || a == "--demo"))).then(|| cfg.seen_version.clone()),
             versions: None,
             dialog: None,
             lyrics: None,
@@ -721,6 +742,10 @@ impl App {
             video: None,
             demo: std::env::args().any(|a| a == "--demo"),
         };
+        // A first run has nothing to be told about: this is the version it knows.
+        if app.news.is_none() && !config::dir().join("history.json").exists() {
+            config::update(|c| c.seen_version = update::CURRENT.to_owned());
+        }
         app.watch_wallpaper(ctx);
         if app.demo {
             app.start_demo(ctx);
@@ -830,7 +855,7 @@ impl App {
         for list in [&mut self.playlists, &mut self.spotify_lists, &mut self.albums, &mut self.artists] {
             list.retain(|x| x.id != c.id);
         }
-        self.toast = Some((Instant::now(), format!("{} is hidden from noobify. Bring it back from the account menu", c.name)));
+        self.say(format!("{} is removed from noobify, not from Spotify", c.name), Some(Undo::Hidden(c.id.clone())));
     }
 
     /// Notes what the listener is not interested in. It goes from Home, the For you list
@@ -1461,6 +1486,7 @@ impl App {
         }
         if matches!(self.nav, Some(Nav::Liked)) && !on {
             self.page.tracks.retain(|t| t.uri != track.uri);
+            self.say(format!("Removed \"{}\" from Liked Songs", track.name), Some(Undo::Liked(track)));
         }
     }
 
@@ -1812,6 +1838,7 @@ impl App {
     fn edit(&mut self, ctx: &egui::Context, edit: Edit) {
         // Songs from YouTube are fetched ahead of time, to play at once from the playlist.
         let fetch = |songs: &[Track]| youtube::preload(songs.iter().filter(|t| youtube::is_track(&t.uri)).filter_map(|t| youtube::source_for(t, true)).collect());
+        let mut undo = None;
         let done = match edit {
             Edit::Create(name, with) => {
                 fetch(&with);
@@ -1826,8 +1853,10 @@ impl App {
             }
             Edit::Remove(id, t) => {
                 self.page.tracks.retain(|x| x.uri != t.uri);
-                library::remove(&id, &t.uri);
-                format!("Removed \"{}\"", t.name)
+                let added_here = library::remove(&id, &t.uri);
+                let said = format!("Removed \"{}\"", t.name);
+                undo = Some(Undo::Song(id, t, added_here));
+                said
             }
             Edit::Rename(id, name) => {
                 self.page.title = name.clone();
@@ -1839,6 +1868,9 @@ impl App {
                     self.go(ctx, Nav::Home);
                 }
                 if library::is_own(&id) {
+                    if let Some(card) = self.playlists.iter().find(|c| c.id == id).cloned() {
+                        undo = Some(Undo::List(card, youtube::extras(&id)));
+                    }
                     library::delete(&id);
                     "Playlist deleted".to_owned()
                 } else {
@@ -1851,7 +1883,32 @@ impl App {
             }
         };
         self.playlists = library::playlists(&self.spotify_lists);
-        self.toast = Some((Instant::now(), done));
+        self.say(done, undo);
+    }
+
+    /// Shows a message for a few seconds, with what it can take back.
+    fn say(&mut self, text: String, undo: Option<Undo>) {
+        let now = Instant::now();
+        self.toast = Some((now, text));
+        self.undo = undo.map(|u| (now, u));
+    }
+
+    /// Takes back the removal the message on screen is about.
+    fn undo(&mut self, ctx: &egui::Context) {
+        let Some((_, undo)) = self.undo.take() else { return };
+        match undo {
+            Undo::Song(id, t, true) => library::add(&id, vec![t]),
+            Undo::Song(id, t, false) => library::undrop(&id, &t.uri),
+            Undo::List(card, songs) => library::restore(&card, songs),
+            Undo::Hidden(id) => self.unhide(ctx, Some(&id)),
+            Undo::Liked(t) => self.set_liked(t, true),
+        }
+        self.playlists = library::playlists(&self.spotify_lists);
+        self.toast = None;
+        // The page shows what is there again.
+        if let Some(nav) = self.nav.clone().filter(|nav| matches!(nav, Nav::Liked | Nav::Playlist(_))) {
+            self.go(ctx, nav);
+        }
     }
 
     fn poll(&mut self, ctx: &egui::Context) {

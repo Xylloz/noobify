@@ -436,6 +436,11 @@ impl App {
             }
         });
         updates(ui, ctx, &cfg);
+        let mut show = false;
+        row(ui, "What's new", "What changed in this version and the ones before it.", |ui| show = chip(ui, "Show", false));
+        if show {
+            self.news = Some(String::new());
+        }
     }
 }
 

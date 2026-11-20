@@ -93,7 +93,8 @@ pub fn add(id: &str, songs: Vec<Track>) {
 
 /// Takes a song out of a playlist: one added here is forgotten, one Spotify lists
 /// is remembered as taken out.
-pub fn remove(id: &str, uri: &str) {
+/// Says whether it was one added here.
+pub fn remove(id: &str, uri: &str) -> bool {
     let mut added_here = false;
     youtube::edit_extras(id, |list| {
         let before = list.len();
@@ -103,6 +104,22 @@ pub fn remove(id: &str, uri: &str) {
     if !added_here && !is_own(id) {
         change(|own| own.dropped.entry(id.to_owned()).or_default().push(uri.to_owned()));
     }
+    added_here
+}
+
+/// Puts back a playlist that was deleted, with its songs.
+pub fn restore(card: &Card, songs: Vec<Track>) {
+    change(|own| own.lists.insert(0, (card.id.clone(), card.name.clone())));
+    youtube::edit_extras(&card.id, |list| *list = songs);
+}
+
+/// Puts back a song Spotify lists in this playlist, which was taken out here.
+pub fn undrop(id: &str, uri: &str) {
+    change(|own| {
+        if let Some(dropped) = own.dropped.get_mut(id) {
+            dropped.retain(|u| u != uri);
+        }
+    });
 }
 
 /// The songs taken out of one of Spotify's playlists here.

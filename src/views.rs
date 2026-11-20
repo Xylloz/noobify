@@ -15,6 +15,10 @@ const CARD_GAP: f32 = 16.0;
 
 /// Something the user did in a page that needs `&mut App` to carry out.
 enum Act {
+    /// Load this page again.
+    Reload(Nav),
+    /// Take back the removal the message on screen is about.
+    Undo,
     /// Not interested: (kind, key, label) as `dig::pass` takes them.
     Pass(Vec<(u8, String, String)>),
     Play(usize),
@@ -708,11 +712,33 @@ impl App {
                 });
             });
             if let Some(e) = self.page_error.as_ref().or(self.notice.as_ref()) {
-                ui.colored_label(theme::danger(), e);
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(theme::danger(), e);
+                    // A page that failed to load can be asked for again.
+                    if self.page_error.is_some() && ui.link("Try again").clicked() {
+                        act = self.nav.clone().map(Act::Reload);
+                    }
+                });
+            }
+            // A list with nothing in it says how something gets there.
+            if self.page.tracks.is_empty() && !self.loading && self.page_error.is_none() {
+                let empty = match (self.page.label, &self.nav) {
+                    (_, Some(Nav::Liked)) => Some("Nothing liked yet. The heart beside a song puts it here."),
+                    ("playlist", _) => Some("This playlist is empty. Right-click a song, or use the + of an album or a search, to add to it."),
+                    _ => None,
+                };
+                if let Some(empty) = empty {
+                    ui.label(RichText::new(empty).color(p.dim));
+                }
             }
             if let Some((at, text)) = &self.toast {
-                if at.elapsed().as_secs() < 6 {
-                    ui.colored_label(p.accent2, text);
+                if at.elapsed().as_secs() < 8 {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(p.accent2, text);
+                        if self.undo.as_ref().is_some_and(|(of, _)| of == at) && ui.link("Undo").clicked() {
+                            act = Some(Act::Undo);
+                        }
+                    });
                     ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
                 }
             }
@@ -725,8 +751,8 @@ impl App {
                 ui.add_space(22.0);
             }
             if !shown.is_empty() {
-                let (liked, saved) = (&self.liked, &self.yt_saved);
-                let is_liked = |uri: &str| if crate::youtube::is_track(uri) { saved.iter().any(|t| t.uri == uri) } else { liked.get(uri).copied().unwrap_or(false) };
+                let app = &*self;
+                let is_liked = |uri: &str| app.is_liked(uri);
                 let info = RowInfo { liked: &is_liked, playlists: &self.playlists, playlist_id: self.page.playlist_id.as_deref() };
                 track_rows(ui, &self.page.tracks, &shown, playing_uri.as_deref(), is_playing, thumbs, &info, &mut act);
                 ui.add_space(22.0);
@@ -869,6 +895,8 @@ impl App {
             Some(Act::Export(track, kind)) => self.export(&ctx, track, kind),
             Some(Act::Pass(what)) => self.not_interested(&what),
             Some(Act::PlayCard(kind, c)) => self.play_card(&ctx, kind, c),
+            Some(Act::Undo) => self.undo(&ctx),
+            Some(Act::Reload(nav)) => self.go(&ctx, nav),
             Some(Act::Rematch(track)) => {
                 // The uploads are looked up off the UI thread; the window shows meanwhile.
                 let (tx, wake, song) = (self.tx.clone(), ctx.clone(), track.clone());
@@ -885,6 +913,8 @@ impl App {
             None => {}
         }
         self.dialog_ui(&ctx);
+        self.news_ui(&ctx);
+        self.keys(&ctx);
         self.versions_ui(&ctx);
     }
 
@@ -949,6 +979,58 @@ impl App {
             }
         } else if close {
             self.versions = None;
+        }
+    }
+
+    /// Going about by keys and the mouse's side buttons: back and forward, and Escape
+    /// to leave a page that was opened over the music (Settings, Stats, the big player).
+    fn keys(&mut self, ctx: &egui::Context) {
+        let over = self.dialog.is_some() || self.versions.is_some() || self.news.is_some();
+        let typing = ctx.egui_wants_keyboard_input();
+        let (back, forward, escape) = ctx.input(|i| {
+            let alt = i.modifiers.alt && !typing;
+            (
+                i.pointer.button_pressed(egui::PointerButton::Extra1) || (alt && i.key_pressed(Key::ArrowLeft)),
+                i.pointer.button_pressed(egui::PointerButton::Extra2) || (alt && i.key_pressed(Key::ArrowRight)),
+                i.key_pressed(Key::Escape) && !typing,
+            )
+        });
+        if over {
+            return;
+        }
+        if back || (escape && matches!(self.nav, Some(Nav::Settings | Nav::Stats | Nav::NowPlaying))) {
+            self.go_back(ctx);
+        } else if forward {
+            self.go_forward(ctx);
+        }
+    }
+
+    /// What is new since the version last run, shown once after an update, and from Settings.
+    fn news_ui(&mut self, ctx: &egui::Context) {
+        let Some(seen) = &self.news else { return };
+        let news = crate::news::since(seen);
+        let mut close = news.is_empty() || ctx.input(|i| i.key_pressed(Key::Escape));
+        if !news.is_empty() {
+            egui::Window::new("What's new").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+                ui.set_width(460.0f32.min(ctx.content_rect().width() - 60.0));
+                egui::ScrollArea::vertical().max_height(ctx.content_rect().height() - 180.0).show(ui, |ui| {
+                    for (version, lines) in news {
+                        ui.label(RichText::new(format!("noobify {version}")).strong().family(theme::bold()).color(pal().accent));
+                        for line in *lines {
+                            ui.horizontal_top(|ui| {
+                                ui.label(RichText::new("·").color(pal().dim));
+                                ui.add(Label::new(*line).wrap());
+                            });
+                        }
+                        ui.add_space(8.0);
+                    }
+                });
+                close |= ui.button("  Got it  ").clicked();
+            });
+        }
+        if close {
+            self.news = None;
+            config::update(|c| c.seen_version = crate::update::CURRENT.to_owned());
         }
     }
 
@@ -1357,7 +1439,8 @@ impl App {
         };
         if !ctx.egui_wants_keyboard_input() {
             let (space, left, right, mute, cmd) = ui.input(|i| {
-                (i.key_pressed(Key::Space), i.key_pressed(Key::ArrowLeft), i.key_pressed(Key::ArrowRight), i.key_pressed(Key::M), i.modifiers.command)
+                // (With Alt the arrows go back and forward a page, see `keys`.)
+                (i.key_pressed(Key::Space), i.key_pressed(Key::ArrowLeft) && !i.modifiers.alt, i.key_pressed(Key::ArrowRight) && !i.modifiers.alt, i.key_pressed(Key::M), i.modifiers.command)
             });
             if space {
                 player.toggle();
