@@ -1176,7 +1176,8 @@ impl App {
                         if !trending.songs.is_empty() {
                             send(Msg::Section(id, shelf("Popular this month around what you play", Kind::YtVideo, std::mem::take(&mut trending.songs))));
                         }
-                        if !trending.flips.is_empty() {
+                        // A couple of them make no shelf.
+                        if trending.flips.len() >= 5 {
                             send(Msg::Section(id, shelf("Mashups, edits and remixes", Kind::YtVideo, std::mem::take(&mut trending.flips))));
                         }
                         if !trending.mixes.is_empty() {

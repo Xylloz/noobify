@@ -275,7 +275,7 @@ pub fn trending() -> crate::youtube::Trending {
     let flips = in_turn(flips.into_iter().map(|(about, list)| {
         list.into_iter().filter(|(t, plays)| {
             let title = t.name.to_lowercase();
-            ok(t, *plays) && (90_000..=600_000).contains(&t.duration_ms) && FLIP.iter().any(|w| title.contains(w)) && (title.contains(&about) || t.artists.to_lowercase().contains(&about))
+            ok(t, *plays) && (90_000..=600_000).contains(&t.duration_ms) && FLIP.iter().any(|w| title.contains(w)) && (crate::youtube::credits(&title, &about) || crate::youtube::credits(&t.artists.to_lowercase(), &about))
         }).map(|(t, _)| t).take(4).collect()
     }).collect());
     let sets = in_turn(sets.into_iter().map(|list| list.into_iter().filter(|(t, plays)| ok(t, *plays) && t.duration_ms >= 1_200_000).map(|(t, _)| t).take(4).collect()).collect());
