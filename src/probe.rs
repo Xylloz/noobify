@@ -28,7 +28,7 @@ pub fn play() {
     log::set_max_level(log::LevelFilter::Debug);
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let session = match crate::session::open(|| println!("APPROVE IN BROWSER")).await {
+        let session = match crate::session::open(|| println!("APPROVE IN BROWSER"), None).await {
             Ok(s) => s,
             Err(e) => return println!("session failed: {e}"),
         };
@@ -419,7 +419,7 @@ pub fn run() {
     }
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let session = match crate::session::open(|| println!("APPROVE IN BROWSER")).await {
+        let session = match crate::session::open(|| println!("APPROVE IN BROWSER"), None).await {
             Ok(s) => s,
             Err(e) => return println!("session failed: {e}"),
         };

@@ -57,6 +57,13 @@ pub struct Api {
     auth: Arc<Auth>,
 }
 
+impl Api {
+    /// See `Auth::player_token`.
+    pub fn player_token(&self) -> Option<String> {
+        self.auth.player_token()
+    }
+}
+
 fn s(v: &Value) -> String {
     v.as_str().unwrap_or_default().to_owned()
 }
