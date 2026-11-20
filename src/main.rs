@@ -5,6 +5,8 @@ mod auth;
 mod config;
 mod vibe;
 mod discord;
+#[cfg(test)]
+mod stress;
 mod player;
 mod probe;
 mod session;
@@ -217,6 +219,33 @@ struct NameDialog {
 }
 
 /// The seed card for a song's radio.
+/// A search's songs in the order shown: the records lead (five of them), then the
+/// uploads, then the rest of the records. Except that YouTube's own first answer
+/// leads when it names a song none of those five records is: YouTube is nearly always
+/// right about which song is meant, and the catalogue can lack it altogether (it has
+/// no "Money Trees" by Kendrick Lamar, only covers). Also how many records lead.
+fn search_order(mut known: Vec<Track>, mut uploads: Vec<Track>) -> (Vec<Track>, usize) {
+    let rest = known.split_off(known.len().min(5));
+    let first = uploads.first().map(|t| {
+        let (artist, title, sure) = lyrics::wanted(t);
+        let (artist, title) = (lyrics::norm(&artist), lyrics::norm(&title));
+        let missing = !known.iter().any(|k| {
+            let (by, name) = (lyrics::norm(&k.artists), lyrics::norm(&k.name));
+            (by.contains(&artist) || artist.contains(&by)) && (name.contains(&title) || title.contains(&name))
+        });
+        sure && !artist.is_empty() && missing
+    });
+    let lead = known.len();
+    let mut out: Vec<Track> = Vec::new();
+    if first == Some(true) {
+        out.push(uploads.remove(0));
+    }
+    out.extend(known);
+    out.extend(uploads);
+    out.extend(rest);
+    (out, lead)
+}
+
 fn radio_card(t: &Track) -> Card {
     Card { id: t.uri.clone(), name: format!("{} Radio", t.name), sub: t.artists.clone(), art: t.art_big.clone().or(t.art.clone()), date: String::new(), by: t.credits.clone() }
 }
@@ -1562,10 +1591,7 @@ impl App {
                         // picture of its own, is that song a second time.
                         tracks.retain(|t| !known.iter().any(|k| youtube::same_recording(k, t)));
                         let from_youtube = tracks.len();
-                        let rest = known.split_off(known.len().min(5));
-                        let lead = known.len();
-                        tracks.splice(0..0, known);
-                        tracks.extend(rest);
+                        let (tracks, lead) = search_order(known, tracks);
                         let sub = if !from_catalogue { format!("{from_spotify} from Spotify, {from_youtube} from YouTube") } else if lead > 0 { format!("{lead} records, then {from_youtube} from YouTube") } else { format!("{from_youtube} from YouTube") };
                         youtube::warm(&tracks);
                         send(Msg::Page(id, Page { label: "search", title: format!("\"{q}\""), sub, tracks, ..Default::default() }));
