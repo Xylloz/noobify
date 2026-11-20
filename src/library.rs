@@ -21,6 +21,8 @@ struct Own {
     dropped: HashMap<String, Vec<String>>,
     /// The songs liked on Spotify and unliked here.
     unliked: Vec<String>,
+    /// The artists followed here, newest first.
+    artists: Vec<Card>,
 }
 
 fn file() -> std::path::PathBuf {
@@ -52,6 +54,23 @@ pub fn playlists(from_spotify: &[Card]) -> Vec<Card> {
     let made = own.lists.iter().map(|(id, name)| Card { id: id.clone(), name: name.clone(), ..Default::default() });
     let read = from_spotify.iter().map(|c| Card { name: own.names.get(&c.id).unwrap_or(&c.name).clone(), ..c.clone() });
     made.chain(read).collect()
+}
+
+/// The library's artists: those followed here, then the ones followed on Spotify.
+pub fn artists(from_spotify: &[Card]) -> Vec<Card> {
+    let mut all = load().artists;
+    all.extend(from_spotify.iter().filter(|c| !all.iter().any(|a| a.id == c.id)).cloned().collect::<Vec<_>>());
+    all
+}
+
+/// Follows an artist here, or stops following one that was.
+pub fn follow(artist: &Card, on: bool) {
+    change(|own| {
+        own.artists.retain(|a| a.id != artist.id);
+        if on {
+            own.artists.insert(0, artist.clone());
+        }
+    });
 }
 
 /// Makes a playlist, empty for now.
