@@ -345,6 +345,16 @@ impl App {
             if out {
                 self.sign_out();
             }
+            // For whoever would rather go through an app of their own than sign in as
+            // Spotify's player: only its Client ID, which is asked for nowhere else.
+            let mut own = None;
+            row(ui, "Own Spotify app (advanced)", &format!("Leave empty. Or the Client ID of your own Spotify developer app, with {} as its redirect URI, to sign in through it the next time.", crate::auth::REDIRECT_URI), |ui| own = field(ui, "own-app", &cfg.own_app_id, "Client ID", false));
+            if let Some(text) = own {
+                let text = text.trim().to_owned();
+                if text.is_empty() || crate::auth::is_client_id(&text) {
+                    config::update(|c| c.own_app_id = text);
+                }
+            }
         }
         row(ui, "YouTube", "No account needed.", |_| {});
         let mut sound = None;

@@ -29,6 +29,11 @@ pub fn player_id() -> String {
     librespot_core::SessionConfig::default().client_id
 }
 
+/// Whether this could be the Client ID of a developer app: 32 letters and digits.
+pub fn is_client_id(text: &str) -> bool {
+    text.len() == 32 && text.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
 /// Where Spotify's own player expects the sign-in to come back to.
 const PLAYER_REDIRECT_URI: &str = "http://127.0.0.1:5588/login";
 
