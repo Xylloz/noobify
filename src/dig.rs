@@ -346,19 +346,28 @@ pub fn similar(t: &Track) -> Vec<Track> {
     } else {
         Vec::new()
     };
-    found.into_iter().filter(|x| !unwanted(x) && !strays(t, x)).collect()
+    let regional = regional_ok();
+    found.into_iter().filter(|x| !unwanted(x) && !strays(t, x, regional)).collect()
 }
 
-/// Whether `x` is a different kind of upload than the song `seed` it was offered for:
-/// a mashup, a sped-up or slowed copy, an AI cover, or a regional upload (see
-/// `youtube::elsewhere`), after a song that is none of those. YouTube's mixes slip
-/// them in after nearly anything; after a mashup, more mashups are fair.
-pub fn strays(seed: &Track, x: &Track) -> bool {
+/// Whether the listener wants regional uploads suggested (see `youtube::elsewhere`):
+/// only when they saved one themselves. One played, or a dig's crate, is not enough,
+/// or one stray song would bring a run of them.
+pub fn regional_ok() -> bool {
+    crate::youtube::saved().iter().any(|t| crate::youtube::elsewhere(&format!(" {} {} ", t.name, t.artists).to_lowercase()))
+}
+
+/// Whether `x` strays from what the listener wants after the song `seed`: a mashup, a
+/// sped-up or slowed copy or an AI cover after a song that is none of those (after a
+/// mashup, more mashups are fair), or a regional upload (see `youtube::elsewhere`)
+/// unless `regional` (see `regional_ok`). YouTube's mixes slip them in after nearly
+/// anything.
+pub fn strays(seed: &Track, x: &Track, regional: bool) -> bool {
     const COPIES: [&str; 13] = ["mashup", "mash up", "bootleg", "nonstop", "non stop", "jukebox", "ai cover", "ai version", "suno", "sped up", "slowed", "nightcore", "8d audio"];
     let text = |t: &Track| format!(" {} {} ", t.name, t.artists).to_lowercase();
     let (seed, x) = (text(seed), text(x));
     let copy = |s: &str| COPIES.iter().any(|w| said(s, w) > 0);
-    (copy(&x) && !copy(&seed)) || (crate::youtube::elsewhere(&x) && !crate::youtube::elsewhere(&seed))
+    (copy(&x) && !copy(&seed)) || (!regional && crate::youtube::elsewhere(&x))
 }
 
 /// How much of each family of sound the listener plays, from 0 to 1, worked out from
@@ -453,13 +462,20 @@ pub fn heard_out(t: &Track, early: bool) {
         return;
     }
     let key = song_key(t);
+    // A dig's song carries its crate in its album ("Filmi funk · India, 1970s"): songs
+    // skipped early count against the crate, and one heard out takes one back.
+    let from_crate = t.album.split(" · ").next().and_then(by_name).map(|cr| format!("crate|{}", cr.name));
     let changed = skips(|map| {
+        if let Some(cr) = &from_crate {
+            let entry = map.entry(cr.clone()).or_insert((0, 0));
+            *entry = if early { (if day() > entry.1 + 30 { 1 } else { entry.0 + 1 }, day()) } else { (entry.0.saturating_sub(1), entry.1) };
+        }
         if early {
             let entry = map.entry(key).or_insert((0, 0));
             *entry = (if day() > entry.1 + 90 { 1 } else { entry.0 + 1 }, day());
             true
         } else {
-            map.remove(&key).is_some()
+            map.remove(&key).is_some() || from_crate.is_some()
         }
     });
     if changed {
@@ -492,7 +508,14 @@ pub fn set_skip_memory(on: bool) {
 
 /// How many songs are held back for being skipped.
 pub fn skipped() -> usize {
-    skips(|map| map.values().filter(|(times, on)| *times >= 3 && day() <= on + 90).count())
+    skips(|map| map.iter().filter(|(key, (times, on))| !key.starts_with("crate|") && *times >= 3 && day() <= on + 90).count())
+}
+
+/// Whether the listener keeps skipping a crate's songs: four skipped early within a
+/// month, more than were heard out. Such a crate is held back from the dig and from
+/// the crates put forward.
+pub fn skipped_crate(name: &str) -> bool {
+    skip_memory() && skips(|map| map.get(&format!("crate|{name}")).is_some_and(|(times, on)| *times >= 4 && day() <= on + 30))
 }
 
 /// Forgets every skip.
@@ -537,28 +560,84 @@ fn put_off() -> [f32; 7] {
 }
 
 /// The listener's taste as their listening alone shows it, worked out once a day.
+/// The artists the listener really listens to, most listened first, each with its
+/// say (1 for the most listened). A song left within half a minute was a skip, not a
+/// listen; and an artist counts only once heard twice or more, for five minutes in all:
+/// one stray play, a misclick or a song skipped through on a dig, is not taste. Read
+/// from the log of listens, or before there are enough of those, from what was played.
+pub fn heard_artists(limit: usize) -> Vec<(String, f32)> {
+    let plays = crate::stats::load();
+    let listens: Vec<&crate::stats::Play> = plays.iter().rev().take(600).filter(|p| p.ms >= 30_000).collect();
+    let heard: Vec<(Track, u64)> = if listens.len() >= 20 {
+        listens.iter().map(|p| (Track { uri: p.uri.clone(), name: p.name.clone(), artists: p.artist.clone(), ..Default::default() }, p.ms as u64)).collect()
+    } else {
+        // Without the time each was heard, a play counts as a whole song.
+        history().into_iter().take(300).map(|t| (t, 180_000)).collect()
+    };
+    let mut tally: Vec<(String, u32, u64)> = Vec::new();
+    for (t, ms) in &heard {
+        let Some(artist) = subject(t).filter(|a| a.len() > 2) else { continue };
+        match tally.iter_mut().find(|e| e.0 == artist) {
+            Some(e) => (e.1, e.2) = (e.1 + 1, e.2 + ms),
+            None => tally.push((artist, 1, *ms)),
+        }
+    }
+    tally.retain(|(_, times, ms)| *times >= 2 && *ms >= 300_000);
+    tally.sort_by(|a, b| b.2.cmp(&a.2));
+    tally.truncate(limit);
+    let most = tally.first().map_or(1, |e| e.2) as f32;
+    // (By the square root: the favourite leads without drowning out the rest.)
+    tally.into_iter().map(|(artist, _, ms)| (artist, (ms as f32 / most).sqrt())).collect()
+}
+
+/// What Home's suggestions start from: songs played lately, one per artist, newest
+/// first, of the artists really listened to (see `heard_artists`). A song left within
+/// a minute was not listened to and starts nothing. One-off artists come only when
+/// there are too few of the others; `fallback` is played songs to go by before
+/// anything was played here.
+pub fn seeds(count: usize, fallback: &[Track]) -> Vec<Track> {
+    let played = history();
+    let listened: std::collections::HashSet<String> = crate::stats::load().iter().rev().take(600).filter(|p| p.ms >= 60_000).map(|p| p.uri.clone()).collect();
+    let pool: Vec<&Track> = if listened.len() >= 10 { played.iter().filter(|t| listened.contains(&t.uri)).collect() } else if played.is_empty() { fallback.iter().collect() } else { played.iter().collect() };
+    let regular: Vec<String> = heard_artists(40).into_iter().map(|(a, _)| crate::lyrics::norm(&a)).collect();
+    let artist = |t: &Track| subject(t).map(|a| crate::lyrics::norm(&a)).unwrap_or_default();
+    let mut out: Vec<Track> = Vec::new();
+    for pass in [true, false] {
+        for t in &pool {
+            let a = artist(t);
+            let fits = !pass || regular.contains(&a);
+            if out.len() < count && fits && !a.is_empty() && !out.iter().any(|s| s.uri == t.uri || artist(s) == a) {
+                out.push((*t).clone());
+            }
+        }
+        // Enough of the regulars: one-offs stay out.
+        if out.len() >= 3 {
+            break;
+        }
+    }
+    out
+}
+
 fn listened() -> [f32; 7] {
+    // (The 2 is this way of working it out; one saved by an earlier one is redone.)
     let file = crate::config::dir().join("taste.json");
-    if let Some((on, known)) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, [f32; 7])>(&b).ok()) {
+    if let Some((on, 2, known)) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, u8, [f32; 7])>(&b).ok()) {
         if on == day() {
             return known;
         }
     }
-    let played = history();
-    let mut artists: Vec<String> = Vec::new();
-    for artist in played.iter().filter_map(subject) {
-        if artists.len() < 16 && artist.len() > 2 && !artists.contains(&artist) {
-            artists.push(artist);
-        }
-    }
+    let heard = heard_artists(16);
+    let artists: Vec<String> = heard.iter().map(|(a, _)| a.clone()).collect();
+    // Titles that name a kind of music: of songs heard for a minute or more lately.
+    let titles: Vec<String> = crate::stats::load().iter().rev().filter(|p| p.ms >= 60_000).take(80).map(|p| p.name.to_lowercase()).collect();
     let filed: Vec<String> = std::thread::scope(|s| {
         let jobs: Vec<_> = artists.iter().map(|artist| s.spawn(move || crate::youtube::playlists(artist).iter().map(|p| p.name.to_lowercase()).chain([artist.to_lowercase()]).collect::<Vec<_>>().join(" | "))).collect();
         jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
     });
     let mut weights = [0.0f32; 7];
-    // Each artist has the same say, however many playlists they are in; and each song
-    // played lately half of one, when its own title names a kind of music.
-    for (text, say) in filed.iter().map(|f| (f.clone(), 1.0)).chain(played.iter().take(80).map(|t| (t.name.to_lowercase(), 0.5))) {
+    // Each artist has the say of how much they are listened to, however many playlists
+    // they are in; and each song heard lately a quarter, when its title names a kind.
+    for (text, say) in filed.iter().zip(heard.iter().map(|h| h.1)).map(|(f, say)| (f.clone(), say)).chain(titles.into_iter().map(|t| (t, 0.25))) {
         let hits: Vec<f32> = SIGNS.iter().map(|words| words.iter().map(|w| said(&text, w)).sum::<usize>() as f32).collect();
         let total: f32 = hits.iter().sum();
         if total > 0.0 {
@@ -568,7 +647,7 @@ fn listened() -> [f32; 7] {
     let most = weights.iter().cloned().fold(0.0, f32::max);
     if most > 0.0 {
         weights.iter_mut().for_each(|w| *w /= most);
-        if let Ok(json) = serde_json::to_vec(&(day(), weights)) {
+        if let Ok(json) = serde_json::to_vec(&(day(), 2u8, weights)) {
             let _ = crate::config::save(file, json);
         }
     }
@@ -596,19 +675,12 @@ const COUNTRIES: [&str; 10] = [
 pub fn places() -> [f32; 10] {
     static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let file = crate::config::dir().join("places.json");
-    let known = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, [f32; 10])>(&b).ok());
+    let known = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, u8, [f32; 10])>(&b).ok()).filter(|k| k.1 == 2).map(|(on, _, w)| (on, w));
     if known.is_none_or(|(on, _)| on != day()) && !ASKING.swap(true, std::sync::atomic::Ordering::Relaxed) {
         std::thread::spawn(move || {
-            let mut artists: Vec<String> = Vec::new();
-            for t in history() {
-                if let Some(artist) = Some(crate::lyrics::wanted(&t)).filter(|w| w.2).map(|w| w.0).filter(|a| a.len() > 2) {
-                    // Only names the catalogue knows as artists: an upload's title is
-                    // often something else.
-                    if artists.len() < 14 && !artists.contains(&artist) && crate::catalog::artist(&artist).is_some() {
-                        artists.push(artist);
-                    }
-                }
-            }
+            // The artists really listened to (see `heard_artists`), and only names the
+            // catalogue knows as artists: an upload's title is often something else.
+            let artists: Vec<String> = heard_artists(30).into_iter().map(|(a, _)| a).filter(|a| crate::catalog::artist(a).is_some()).take(14).collect();
             let mut weights = [0.0f32; 10];
             for artist in &artists {
                 // MusicBrainz is often busy; a second go a little later usually gets through.
@@ -629,7 +701,7 @@ pub fn places() -> [f32; 10] {
             // A few answers say little; too few and nothing is concluded today.
             if most >= 2.0 {
                 weights.iter_mut().for_each(|w| *w /= most);
-                if let Ok(json) = serde_json::to_vec(&(day(), weights)) {
+                if let Ok(json) = serde_json::to_vec(&(day(), 2u8, weights)) {
                     let _ = crate::config::save(file, json);
                 }
             }
@@ -647,7 +719,7 @@ pub fn piles() -> (Vec<&'static Crate>, Vec<&'static Crate>, Vec<&'static Crate>
     let next: Vec<u8> = own.iter().flat_map(|f| NEXT_DOOR[*f as usize].iter().copied()).filter(|f| !own.contains(f)).collect();
     let n = CRATES.len() as u64;
     let no = passed();
-    let mut order: Vec<&Crate> = (0..n).map(|i| &CRATES[((i * 37 + day() * 11) % n) as usize]).filter(|c| !no.iter().any(|(k, name, _)| *k == 2 && name == c.name)).collect();
+    let mut order: Vec<&Crate> = (0..n).map(|i| &CRATES[((i * 37 + day() * 11) % n) as usize]).filter(|c| !no.iter().any(|(k, name, _)| *k == 2 && name == c.name) && !skipped_crate(c.name)).collect();
     // Round the world: the first crate of each region, then the second of each, and so on.
     let mut seen = [0usize; 10];
     let mut turn: Vec<(usize, &Crate)> = order.drain(..).map(|c| { seen[c.region as usize] += 1; (seen[c.region as usize], c) }).collect();
@@ -754,7 +826,7 @@ pub fn today(count: usize) -> Vec<&'static Crate> {
     // A fixed shuffle that starts somewhere else every day.
     let n = CRATES.len() as u64;
     let no = passed();
-    let order = (0..n).map(|i| &CRATES[((i * 37 + day() * 11) % n) as usize]).filter(|c| !no.iter().any(|(k, name, _)| *k == 2 && name == c.name));
+    let order = (0..n).map(|i| &CRATES[((i * 37 + day() * 11) % n) as usize]).filter(|c| !no.iter().any(|(k, name, _)| *k == 2 && name == c.name) && !skipped_crate(c.name));
     let (mut picked, mut regions, mut families): (Vec<&Crate>, Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new(), Vec::new());
     for cr in order {
         if !cr.now && picked.len() < count && !regions.contains(&cr.region) && families.iter().filter(|f| **f == cr.family).count() < 2 {
@@ -1008,7 +1080,7 @@ pub fn home() -> Home {
 // ---- Digging: an endless shuffle through the crates, kept to what is asked for.
 
 /// What a dig is kept to. Nothing chosen in a row means all of it.
-#[derive(Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Filter {
     /// 0 a plain shuffle, 1 leaning to the listener's own kinds of music, 2 only
@@ -1023,6 +1095,13 @@ pub struct Filter {
     pub eras: u8,
     /// How far from the well-known: an index into `DEPTHS`.
     pub depth: u8,
+}
+
+/// A dig starts as "For you": near what the listener plays.
+impl Default for Filter {
+    fn default() -> Self {
+        Self { mode: 1, sounds: 0, places: 0, eras: 0, depth: 0 }
+    }
 }
 
 /// The times a crate can be from; the last is the scenes of today.
@@ -1120,18 +1199,28 @@ pub fn stream_each(filter: &Filter, have: &[String], each: &mut dyn FnMut(Vec<Tr
 }
 
 /// A few songs from each of a handful of crates drawn by lot from those the filter
-/// takes, each named for its crate, and none of `have`. "For you" draws the
-/// listener's own kinds of music more often than the rest.
+/// takes, each named for its crate, and none of `have`. "For you" keeps to the
+/// listener's own kinds of music and those next door to them, their own three times
+/// as often; a crate whose songs keep being skipped is left out (see `skipped_crate`).
 fn from_crates(filter: &Filter, have: &[String], each: &mut dyn FnMut(Vec<Track>)) {
     let mut pool = filter.crates();
+    let kept: Vec<&'static Crate> = pool.iter().copied().filter(|c| !skipped_crate(c.name)).collect();
+    if !kept.is_empty() {
+        pool = kept;
+    }
     if pool.is_empty() {
         return;
     }
     if filter.mode == 1 {
-        // In the lane counts three times, next door twice, anywhere else once.
         let (lane, door, _) = piles();
+        let near: Vec<&'static Crate> = pool.iter().copied().filter(|c| lane.iter().chain(&door).any(|p| p.name == c.name)).collect();
+        // Before there is any taste to go by, or when the filter leaves nothing near, the
+        // whole pool.
+        if !near.is_empty() {
+            pool = near;
+        }
         let again = |pile: &[&'static Crate], times: usize| -> Vec<&'static Crate> { pool.iter().filter(|c| pile.iter().any(|p| p.name == c.name)).flat_map(|c| std::iter::repeat_n(*c, times)).collect() };
-        let more: Vec<&Crate> = again(&lane, 2).into_iter().chain(again(&door, 1)).collect();
+        let more: Vec<&Crate> = again(&lane, 2);
         pool.extend(more);
     }
     let mut drawn: Vec<&Crate> = Vec::new();
@@ -1187,6 +1276,33 @@ fn from_crates(filter: &Filter, have: &[String], each: &mut dyn FnMut(Vec<Track>
 
 #[cfg(test)]
 mod tests {
+    /// The listener's own artists and Home's seeds, from this PC's real data (read only).
+    #[test]
+    #[ignore]
+    fn heard_live() {
+        for (a, say) in super::heard_artists(16) {
+            println!("artist {say:.2} {a}");
+        }
+        for t in super::seeds(12, &[]) {
+            println!("seed {} | {}", t.name, t.artists);
+        }
+    }
+
+    /// Real YouTube mixes, showing what is left out: `NOOB_SEEDS=id,id cargo test mix_live -- --ignored`.
+    #[test]
+    #[ignore]
+    fn mix_live() {
+        for id in std::env::var("NOOB_SEEDS").unwrap().split(',') {
+            let all = crate::youtube::mix(id);
+            let seed = all.iter().find(|t| t.uri.ends_with(id)).cloned().unwrap_or_else(|| super::Track { uri: format!("youtube:{id}"), ..Default::default() });
+            println!("== {} | {} ({} in mix)", seed.name, seed.artists, all.len());
+            println!("seed uri {} elsewhere {}", seed.uri, crate::youtube::elsewhere(&format!(" {} {} ", seed.name, seed.artists).to_lowercase()));
+            for t in &all {
+                println!("{} {} | {}", if super::strays(&seed, t, false) { "OUT" } else { " in" }, t.name, t.artists);
+            }
+        }
+    }
+
     #[test]
     fn mashups_and_regional_uploads_stay_out_of_a_songs_mix() {
         let t = |name: &str, by: &str| super::Track { name: name.into(), artists: by.into(), ..Default::default() };
@@ -1199,13 +1315,18 @@ mod tests {
             t("Kesariya | Bollywood Romantic", "T-Series"),
             t("तेरे बिना", "Music"),
         ] {
-            assert!(super::strays(&seed, &off), "{}", off.name);
+            assert!(super::strays(&seed, &off, false), "{}", off.name);
         }
         for fine in [t("Frank Ocean - Thinkin Bout You", "Frank Ocean"), t("Kill Bill (Remix)", "SZA"), t("Desire", "Years & Years")] {
-            assert!(!super::strays(&seed, &fine), "{}", fine.name);
+            assert!(!super::strays(&seed, &fine, false), "{}", fine.name);
         }
         // After a mashup, more of them are what was asked for.
-        assert!(!super::strays(&t("Best Mashup 2025", "DJ"), &t("Love Mashup", "DJ")));
+        assert!(!super::strays(&t("Best Mashup 2025", "DJ"), &t("Love Mashup", "DJ"), false));
+        // After a Hindi song that slipped in, still no more of them; unless the listener
+        // saved some themselves.
+        let hindi = t("Kya Khoob Lagti Ho Lyrical | Old Hindi Songs", "Best of Mukesh");
+        assert!(super::strays(&hindi, &t("Andhera Andhera | Asha Bhosle | Bollywood", "Swapan Das"), false));
+        assert!(!super::strays(&hindi, &t("Andhera Andhera | Asha Bhosle | Bollywood", "Swapan Das"), true));
     }
 
     use super::*;

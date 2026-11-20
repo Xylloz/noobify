@@ -479,6 +479,9 @@ fn main() -> eframe::Result {
             .with_min_inner_size([860.0, 540.0]),
         ..Default::default()
     };
+    if config::load().dig_list == 0 {
+        config::update(|c| (c.dig.mode, c.dig_list) = (if c.dig.mode == 0 { 1 } else { c.dig.mode }, 1));
+    }
     if config::load().theme_list < 2 {
         config::update(|c| (c.theme, c.theme_list) = (theme::migrated(c.theme, c.theme_list), 2));
     }
@@ -1271,13 +1274,8 @@ impl App {
                         let recent_cards = distinct_albums(&spotify_recent);
                         send(Msg::Tiles(id, quick(&recent_cards)));
                         send(Msg::Recent(spotify_recent.clone()));
-                        // One seed per artist, newest first.
-                        let mut seeds: Vec<Track> = Vec::new();
-                        for t in if played.is_empty() { &spotify_recent } else { &played } {
-                            if seeds.len() < 12 && !seeds.iter().any(|s| s.uri == t.uri || lead_artist(s) == lead_artist(t)) {
-                                seeds.push(t.clone());
-                            }
-                        }
+                        // One seed per artist really listened to, newest first (see `dig::seeds`).
+                        let seeds = dig::seeds(12, &spotify_recent);
                         let near = {
                             let seeds = seeds.clone();
                             std::thread::spawn(move || dig::near(&seeds))
