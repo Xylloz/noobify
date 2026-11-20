@@ -280,7 +280,7 @@ impl App {
                 crate::vibe::ON.store(!cfg.drift, Ordering::Relaxed);
             }
         });
-        row(ui, "Cover behind the app", "The playing song's cover, blurred, behind the tiles.", |ui| {
+        row(ui, "Cover behind the app", "The playing song's cover, blurred, behind the page.", |ui| {
             if let Some(at) = choice(ui, &["Off", "Now Playing", "Everywhere"], cfg.cover_wash.min(2) as usize) {
                 config::update(|c| c.cover_wash = at as u8);
                 crate::vibe::WASH.store(at as u8, Ordering::Relaxed);
@@ -289,7 +289,8 @@ impl App {
 
         heading(ui, "STORAGE");
         let (songs, bytes) = youtube::bank_stats();
-        let about = format!("{songs} songs · {:.1} GB, kept so they start at once.", bytes as f64 / 1e9);
+        let size = if bytes < 1_000_000_000 { format!("{} MB", bytes / 1_000_000) } else { format!("{:.1} GB", bytes as f64 / 1e9) };
+        let about = format!("{songs} song{} · {size}, kept so they start at once.", if songs == 1 { "" } else { "s" });
         let mut cleared = None;
         row_wide(ui, "Song bank", &about, |ui| {
             const LIMITS: [u32; 4] = [1, 3, 10, 25];
@@ -327,6 +328,12 @@ impl App {
                         ctx.request_repaint();
                     }
                 });
+            }
+        });
+        let data = config::dir();
+        row(ui, "noobify's own files", &data.display().to_string(), |ui| {
+            if chip(ui, "Open", false) {
+                reveal(&data);
             }
         });
         if !cfg.hidden.is_empty() {
@@ -390,7 +397,7 @@ impl App {
         }
 
         let (mut key, mut secret) = (None, None);
-        row(ui, "Last.fm API key", "Adds what Last.fm's listeners play alongside a song to Up next.", |ui| key = field(ui, "lastfm-key", &cfg.lastfm_key, "API key", false));
+        row(ui, "Last.fm API key", "Adds what Last.fm's listeners play alongside a song to the songs added when the queue ends.", |ui| key = field(ui, "lastfm-key", &cfg.lastfm_key, "API key", false));
         if let Some(text) = key {
             config::update(|c| c.lastfm_key = text);
         }
@@ -442,12 +449,6 @@ impl App {
                 _ => {}
             }
         }
-        let data = config::dir();
-        row(ui, "noobify's own files", &data.display().to_string(), |ui| {
-            if chip(ui, "Open", false) {
-                reveal(&data);
-            }
-        });
         updates(ui, ctx, &cfg);
         let mut show = false;
         row(ui, "What's new", "What changed in this version and the ones before it.", |ui| show = chip(ui, "Show", false));
