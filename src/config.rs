@@ -26,7 +26,7 @@ pub struct Config {
     pub bank_gb: u32,
     /// The keyboard's play/pause, next and previous keys control noobify.
     pub media_keys: bool,
-    /// Visualiser look: 0 stage, 1 halo, 2 aurora, 3 classic, 4 off, 5 bars (see `scenes::LOOKS`).
+    /// Visualiser look: 0 stage, 2 aurora, 3 classic, 4 off (see `scenes::LOOKS`).
     pub viz_style: u8,
     /// A faint live spectrum behind the player bar.
     pub viz_in_bar: bool,

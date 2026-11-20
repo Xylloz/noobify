@@ -749,7 +749,7 @@ impl App {
             facts: None,
             viz: None,
             viz_error: None,
-            viz_style: std::env::args().skip_while(|a| a != "--viz").nth(1).and_then(|n| n.parse().ok()).unwrap_or(config::load().viz_style),
+            viz_style: std::env::args().skip_while(|a| a != "--viz").nth(1).and_then(|n| n.parse().ok()).map_or(crate::scenes::known(config::load().viz_style), crate::scenes::known),
             viz_in_bar: config::load().viz_in_bar,
             eq_on: config::load().eq_on,
             eq: config::load().eq,
@@ -1155,13 +1155,13 @@ impl App {
                             jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
                         };
                         let cards = |crates: Vec<&'static dig::Crate>| -> Vec<Card> { crates.iter().filter_map(|cr| all.iter().find(|c| c.name == cr.name).cloned()).collect() };
-                        let sub = match &url[7..] {
-                            "now" => "What is being made now, your own kinds of music first",
-                            "sound" => "Every crate, by kind of music",
-                            "place" => "Every crate, by part of the world",
-                            _ => "Picked from what you play here, then further and further out",
+                        let (title, sub) = match &url[7..] {
+                            "now" => ("Right now", "What is being made now, your own kinds of music first"),
+                            "sound" => ("Crates by sound", "Every crate, by kind of music"),
+                            "place" => ("Crates by place", "Every crate, by part of the world"),
+                            _ => ("Your crates", "Picked from what you play here, then further and further out"),
                         };
-                        send(Msg::Page(id, Page { label: "crates", title: "Crates".into(), sub: sub.into(), ..Default::default() }));
+                        send(Msg::Page(id, Page { label: "crates", title: title.into(), sub: sub.into(), ..Default::default() }));
                         match &url[7..] {
                             view @ ("sound" | "now") => {
                                 // The listener's own kinds of music first.
