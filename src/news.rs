@@ -12,6 +12,7 @@ pub const NEWS: &[(&str, &[Item])] = &[
             ("Spotify is never changed", "Remove a Spotify playlist, take a song out of one, or unlike a song: it only leaves noobify."),
             ("One Liked Songs", "Every liked song in one list, whatever it plays from. The separate Saved list is gone."),
             ("Undo", "Removing a song, a playlist or a like can be taken back from the message that follows."),
+            ("The record under its video", "A song's page shows its official music video while the sound stays the record's, uncensored, when the two can be lined up."),
             ("Dig by Discogs", "A new way to dig: records drawn from Discogs by genre, style, country, years and how few people own them."),
             ("Dig in the top bar", "The dig has its own tab beside Home."),
             ("Back and forward", "The mouse's side buttons, or Alt with the arrow keys. Escape leaves Settings, Stats and the big player."),
