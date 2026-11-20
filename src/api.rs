@@ -156,7 +156,7 @@ fn items<'a>(v: &'a Value) -> impl Iterator<Item = &'a Value> {
     v["items"].as_array().into_iter().flatten()
 }
 
-fn encode(q: &str) -> String {
+pub(crate) fn encode(q: &str) -> String {
     q.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
