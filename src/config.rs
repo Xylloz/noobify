@@ -27,7 +27,7 @@ pub struct Config {
     pub viz_style: u8,
     /// A faint live spectrum behind the player bar.
     pub viz_in_bar: bool,
-    /// Colour theme: 0 follows the wallpaper, 1 midnight, 2 ember, 3 paper.
+    /// Colour theme: 0 follows the wallpaper, 1 dark, 2 ember, 3 paper, 4 midnight (all black).
     pub theme: u8,
     /// When the queue is on its last song, add similar songs so the music carries on.
     pub autoplay: bool,

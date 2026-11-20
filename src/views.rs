@@ -186,7 +186,7 @@ impl App {
         if wash == 2 && self.art_backdrop.is_some() {
             return cover(ui, Color32::WHITE);
         }
-        let faint = wash == 1 && matches!(self.nav, Some(Nav::NowPlaying));
+        let faint = wash == 1 && matches!(self.nav, Some(Nav::NowPlaying)) && !pal().black();
         self.paint_theme_backdrop(ui, area);
         if faint {
             cover(ui, Color32::WHITE.gamma_multiply(0.42));

@@ -140,7 +140,8 @@ pub struct Rice {
 
 /// Reads the wallpaper and derives the palette and backdrop. Slow-ish; run off the UI thread.
 /// The themes, in the order the settings list them. The first follows the wallpaper.
-pub const THEMES: [&str; 4] = ["Wallpaper", "Midnight", "Ember", "Paper"];
+/// Midnight came last, so it is saved as 4 and settings from before keep their theme.
+pub const THEMES: [&str; 5] = ["Wallpaper", "Dark", "Ember", "Paper", "Midnight"];
 
 /// Where a theme saved before the list was cut down to four now lives (the old order
 /// was Wallpaper, Midnight, Synthwave, Paper, Frost, Ember, Black).
@@ -149,6 +150,7 @@ pub fn migrated(old: u8) -> u8 {
         0 => 0,
         3 => 3,
         5 => 2,
+        6 => 4,
         _ => 1,
     }
 }
@@ -165,9 +167,17 @@ impl Palette {
             // solid so the cover behind only tints them, near-black ink, and accents deep
             // enough to read as text on the paper and to carry pale text as a fill.
             3 => Self { bg: c(240, 236, 228), tile: rgba([252, 250, 246], 218), border: c(206, 198, 186), hover: c(229, 223, 212), text: c(30, 26, 22), dim: c(102, 94, 84), accent: c(194, 60, 26), accent2: c(22, 104, 138) },
-            // Near-black and neutral with one green accent.
+            // All black: solid black tiles told apart by a faint edge, so nothing shows
+            // through them, and moonlight accents.
+            4 => Self { bg: c(0, 0, 0), tile: c(0, 0, 0), border: c(34, 34, 40), hover: c(20, 20, 24), text: c(232, 232, 238), dim: c(138, 138, 150), accent: c(150, 172, 255), accent2: c(206, 176, 255) },
+            // Dark: near-black and neutral with one green accent.
             _ => Self { bg: c(9, 9, 10), tile: rgba([27, 27, 30], 140), border: c(44, 44, 48), hover: c(40, 40, 44), text: c(240, 240, 240), dim: c(158, 158, 164), accent: c(48, 215, 110), accent2: c(126, 200, 255) },
         }
+    }
+
+    /// Whether the background is pure black (Midnight), which no cover tints.
+    pub fn black(&self) -> bool {
+        self.bg == Color32::BLACK
     }
 
     /// Whether this is a light theme (dark text on a pale background).
