@@ -40,6 +40,10 @@ enum Act {
     FindAlbum(Track),
     Edit(Edit),
     Ask(NameDialog),
+    /// Follow this artist, or stop.
+    Follow(Card, bool),
+    /// Look up the next stretch of the releases in the open row.
+    MoreReleases,
 }
 
 /// What the song table needs to know beyond the songs themselves.
@@ -632,27 +636,43 @@ impl App {
         };
         let is_home = matches!(self.nav, Some(Nav::Home));
         let is_liked = matches!(self.nav, Some(Nav::Liked));
-        let round = matches!(self.nav, Some(Nav::Artist(_)));
+        let artist = match &self.nav {
+            Some(Nav::Artist(c)) => Some(c.id.clone()),
+            _ => None,
+        };
+        let round = artist.is_some();
+        // An artist's page lists the five best known songs until asked for all ten;
+        // playing from it plays them all either way.
+        let rows = if round && !self.popular_all { &shown[..shown.len().min(5)] } else { &shown[..] };
         // Album pages share one cover, so per-row thumbnails would only repeat it.
         let thumbs = !matches!(self.nav, Some(Nav::Album(_)));
 
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        // For looking further down a page than a window is tall: `--scroll 900`.
+        static SCROLL: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+        let down = *SCROLL.get_or_init(|| std::env::args().skip_while(|a| a != "--scroll").nth(1).and_then(|n| n.parse().ok()));
+        let area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        down.map_or(area.clone(), |y| area.vertical_scroll_offset(y)).show(ui, |ui| {
             // (Inside the header's row a layout has no right edge of its own.)
             let page_right = ui.max_rect().right();
             // Header: cover, caption, title and the play controls.
             ui.horizontal(|ui| {
                 if !is_home && (self.page.art.is_some() || !self.page.label.is_empty() && !["search", "dig"].contains(&self.page.label)) {
-                    let (rect, _) = ui.allocate_exact_size(vec2(132.0, 132.0), Sense::hover());
+                    // An artist is met by their picture: theirs is the largest on any page.
+                    let side = if round { 184.0 } else { 132.0 };
+                    let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
                     let kind = if is_liked { Kind::Liked } else if round { Kind::Artist } else { Kind::Album };
-                    cover(ui, rect, self.page.art.as_deref(), if round { 66.0 } else { 4.0 }, &self.page.title, kind);
-                    ui.add_space(6.0);
+                    match (round, self.page.art.as_deref()) {
+                        (true, Some(url)) => portrait(ui, rect, url),
+                        (_, art) => cover(ui, rect, art, if round { side / 2.0 } else { 4.0 }, &self.page.title, kind),
+                    }
+                    ui.add_space(if round { 14.0 } else { 6.0 });
                 }
                 ui.vertical(|ui| {
                     if !is_home {
-                        ui.add_space(if self.page.label.is_empty() { 0.0 } else { 14.0 });
+                        ui.add_space(if self.page.label.is_empty() { 0.0 } else if round { 30.0 } else { 14.0 });
                         ui.label(RichText::new(self.page.label).size(12.0).color(p.accent2));
                     }
-                    ui.add(Label::new(RichText::new(&self.page.title).size(if is_home { 24.0 } else { 32.0 }).strong().family(theme::bold())).truncate());
+                    ui.add(Label::new(RichText::new(&self.page.title).size(if is_home { 24.0 } else if round { 44.0 } else { 32.0 }).strong().family(theme::bold())).truncate());
                     if !self.page.sub.is_empty() {
                         ui.label(RichText::new(&self.page.sub).color(p.dim));
                     }
@@ -693,7 +713,20 @@ impl App {
                                 act = Some(Act::Download);
                             }
                             let n = self.page.tracks.len();
-                            ui.label(RichText::new(format!("{n} song{}", if n == 1 { "" } else { "s" })).color(p.dim));
+                            if let Some(id) = &artist {
+                                // The artist as the page has them, picture and all, is what
+                                // the library keeps and what the station is named for.
+                                let me = Card { id: id.clone(), name: self.page.title.clone(), sub: "Artist".into(), art: self.page.art.clone(), date: String::new() };
+                                let following = self.artists.iter().any(|a| a.id == *id);
+                                if chip(ui, if following { "Following" } else { "Follow" }, following) {
+                                    act = Some(Act::Follow(me.clone(), !following));
+                                }
+                                if chip(ui, "Artist radio", false) {
+                                    act = Some(Act::Open(Nav::Radio(crate::artist_radio(id, &me.name, me.art))));
+                                }
+                            } else {
+                                ui.label(RichText::new(format!("{n} song{}", if n == 1 { "" } else { "s" })).color(p.dim));
+                            }
                             if n > 15 {
                                 ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(format!("{}  filter", icons().search)).desired_width(170.0));
                             }
@@ -767,10 +800,21 @@ impl App {
                 ui.add_space(22.0);
             }
             if !shown.is_empty() {
+                if round {
+                    ui.label(RichText::new("Popular").size(19.0).strong().family(theme::bold()));
+                    ui.add_space(6.0);
+                }
                 let app = &*self;
                 let is_liked = |uri: &str| app.is_liked(uri);
                 let info = RowInfo { liked: &is_liked, playlists: &self.playlists, playlist_id: self.page.playlist_id.as_deref() };
-                track_rows(ui, &self.page.tracks, &shown, playing_uri.as_deref(), is_playing, thumbs, &info, &mut act);
+                track_rows(ui, &self.page.tracks, rows, playing_uri.as_deref(), is_playing, thumbs, &info, &mut act);
+                if round && shown.len() > 5 {
+                    ui.add_space(6.0);
+                    let word = if self.popular_all { "Show less" } else { "Show more" };
+                    if ui.add(Label::new(RichText::new(word).size(12.0).monospace().color(p.dim)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.popular_all = !self.popular_all;
+                    }
+                }
                 ui.add_space(22.0);
             }
             if self.page.label == "dig" && !self.loading && crate::dig::endless() {
@@ -815,7 +859,8 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&s.title).size(19.0).strong().family(theme::bold()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let more = s.shelf && wanted.len() > cards.len();
+                            // (Or more than it holds: releases still known only by id.)
+                            let more = s.shelf && (wanted.len() > cards.len() || !s.more.is_empty());
                             if more && ui.add(Label::new(RichText::new("Show all").size(12.0).monospace().color(p.dim)).sense(Sense::click())).clicked() {
                                 act = Some(Act::Open(Nav::Shelf(s.clone())));
                             }
@@ -860,6 +905,37 @@ impl App {
                                 ui.close();
                             }
                         });
+                    }
+                });
+                ui.add_space(24.0);
+            }
+            // A row of releases opened in full: the rest of them, a stretch at a time.
+            if let (Some(Nav::Shelf(_)), Some(s)) = (&self.nav, self.page.sections.first()) {
+                if self.releases_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Loading more…").color(p.dim));
+                    });
+                } else if !s.more.is_empty() && ui.button(format!("Show more ({} to go)", s.more.len())).clicked() {
+                    act = Some(Act::MoreReleases);
+                }
+            }
+            if round && !self.page.about.is_empty() {
+                // What Spotify writes about the artist: its opening, and the rest on request.
+                let about = &self.page.about;
+                let opening = about.char_indices().skip(260).find(|(i, _)| about[*i..].starts_with(". ")).map(|(i, _)| &about[..=i]).filter(|o| o.len() < about.len());
+                ui.label(RichText::new("About").size(19.0).strong().family(theme::bold()));
+                ui.add_space(6.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(ui.available_width().min(760.0));
+                    let text = if self.about_all { about } else { opening.unwrap_or(about) };
+                    ui.add(Label::new(RichText::new(text).color(p.dim)).wrap());
+                    if opening.is_some() {
+                        ui.add_space(4.0);
+                        let word = if self.about_all { "Show less" } else { "Read more" };
+                        if ui.add(Label::new(RichText::new(word).size(12.0).monospace().color(p.dim)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            self.about_all = !self.about_all;
+                        }
                     }
                 });
                 ui.add_space(24.0);
@@ -926,6 +1002,8 @@ impl App {
             Some(Act::FindAlbum(t)) => self.find_album(&ctx, t),
             Some(Act::Edit(edit)) => self.edit(&ctx, edit),
             Some(Act::Ask(dialog)) => self.dialog = Some(dialog),
+            Some(Act::Follow(artist, on)) => self.follow(artist, on),
+            Some(Act::MoreReleases) => self.more_releases(&ctx),
             None => {}
         }
         self.dialog_ui(&ctx);
@@ -2088,6 +2166,16 @@ fn art_image(url: &str) -> egui::Image<'_> {
     // carry black bars above and below the picture, which are left out.
     let bars = if url.ends_with("/sddefault.jpg") || url.ends_with("/hqdefault.jpg") { 0.125 } else { 0.0 };
     image.uv(Rect::from_min_max(pos2(0.22, bars), pos2(0.78, 1.0 - bars)))
+}
+
+/// An artist's picture at the head of their page. It is the largest Spotify has
+/// (640 pixels and up) drawn far smaller, so it is scaled down through mipmaps:
+/// read straight off the full picture it would shimmer and lose its edges.
+fn portrait(ui: &Ui, rect: Rect, url: &str) {
+    let rect = snap(ui, rect);
+    let smooth = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
+    art_image(url).texture_options(smooth).corner_radius(rect.width() / 2.0).paint_at(ui, rect);
+    ui.painter().circle_stroke(rect.center(), rect.width() / 2.0 - 0.5, Stroke::new(1.0, pal().text.gamma_multiply(0.14)));
 }
 
 /// The artists of a song, each one a link to that artist's page.

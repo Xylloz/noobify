@@ -146,7 +146,9 @@ enum Cmd {
     Seek(u32),
     /// Ask Spotify for songs similar to this track, artist or album uri.
     Radio(String, std::sync::mpsc::Sender<Result<Vec<Track>, String>>),
-    Artist(String, std::sync::mpsc::Sender<Result<(Vec<Track>, Vec<Card>), String>>),
+    Artist(String, std::sync::mpsc::Sender<Result<Artist, String>>),
+    Similar(String, Vec<(String, String)>, std::sync::mpsc::Sender<Result<Vec<Card>, String>>),
+    Albums(Vec<String>, std::sync::mpsc::Sender<Result<Vec<Card>, String>>),
     Releases(String, usize, std::sync::mpsc::Sender<Result<Vec<Card>, String>>),
     Album(String, std::sync::mpsc::Sender<Result<Album, String>>),
     /// News from the YouTube playback with this number.
@@ -160,6 +162,24 @@ enum Cmd {
 }
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
+
+/// What the playback session knows of an artist.
+#[derive(Default)]
+pub struct Artist {
+    pub name: String,
+    /// The artist's own picture, at its largest.
+    pub portrait: Option<String>,
+    /// Spotify's own words about the artist, when it has any.
+    pub about: String,
+    /// The year the artist's work begins, when Spotify says.
+    pub since: Option<u16>,
+    pub top: Vec<Track>,
+    /// The ids of the albums, the singles and EPs, the compilations, and the records
+    /// of others this artist appears on, each in Spotify's order (see `listed`).
+    pub groups: [Vec<String>; 4],
+    /// Similar artists as (id, name), when Spotify lists them.
+    pub related: Vec<(String, String)>,
+}
 
 #[derive(Clone)]
 pub struct PlayerHandle {
@@ -409,10 +429,24 @@ impl PlayerHandle {
         Ok(runtime.block_on(ask(session)))
     }
 
-    /// (most played songs, similar artists) for an artist.
-    pub fn artist(&self, id: &str) -> Result<(Vec<Track>, Vec<Card>), String> {
+    /// An artist: picture, most played songs, and which releases there are.
+    pub fn artist(&self, id: &str) -> Result<Artist, String> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.tx.send(Cmd::Artist(id.to_owned(), tx)).map_err(|e| e.to_string())?;
+        rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| "Spotify did not answer".to_owned())?
+    }
+
+    /// The artists listened to alongside this one (`named` is `Artist::related`).
+    pub fn similar(&self, id: &str, named: Vec<(String, String)>) -> Result<Vec<Card>, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.tx.send(Cmd::Similar(id.to_owned(), named, tx)).map_err(|e| e.to_string())?;
+        rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| "Spotify did not answer".to_owned())?
+    }
+
+    /// The releases with these ids, in that order, each with its year and kind.
+    pub fn albums(&self, ids: &[String]) -> Result<Vec<Card>, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.tx.send(Cmd::Albums(ids.to_vec(), tx)).map_err(|e| e.to_string())?;
         rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| "Spotify did not answer".to_owned())?
     }
 
@@ -591,6 +625,12 @@ impl Engine {
             }
             Cmd::Artist(id, reply) => {
                 let _ = reply.send(self.artist(&id).await);
+            }
+            Cmd::Similar(id, named, reply) => {
+                let _ = reply.send(self.similar(&id, named).await);
+            }
+            Cmd::Albums(ids, reply) => {
+                let _ = reply.send(self.albums(&ids, false).await);
             }
             Cmd::Album(id, reply) => {
                 let _ = reply.send(self.album(&id).await);
@@ -927,71 +967,111 @@ impl Engine {
         }
     }
 
-    /// An artist's most played songs and similar artists, read through the playback
-    /// session (Spotify's Web API no longer gives these to apps like this one).
-    async fn artist(&mut self, id: &str) -> Result<(Vec<Track>, Vec<Card>), String> {
-        use librespot_metadata::{Artist, Metadata};
+    /// The session, and an artist as it describes one.
+    async fn told(&mut self, id: &str) -> Result<(Session, librespot_metadata::Artist), String> {
         self.connect().await?;
         let session = self.session.clone().ok_or("Not connected to Spotify")?;
         let uri = SpotifyUri::from_uri(&format!("spotify:artist:{id}")).map_err(|e| e.to_string())?;
-        let artist = Artist::get(&session, &uri).await.map_err(|e| e.to_string())?;
+        let artist = librespot_metadata::Artist::get(&session, &uri).await.map_err(|e| e.to_string())?;
+        Ok((session, artist))
+    }
+
+    /// An artist read through the playback session: the picture, the most played songs
+    /// and every release by id (Spotify's Web API no longer gives these to apps like
+    /// this one). The releases are only listed here; `albums` looks them up.
+    async fn artist(&mut self, id: &str) -> Result<Artist, String> {
+        use librespot_metadata::artist::ActivityPeriod;
+        let (session, artist) = self.told(id).await?;
         let top: Vec<SpotifyUri> = artist.top_tracks.for_country(&session.country()).0.into_iter().take(10).collect();
-        // The similar artists come as names only; their pictures are looked up together.
-        // Spotify no longer lists similar artists here. The artist's radio station is
-        // built from them, so the other artists on it stand in for that list.
-        let mut similar: Vec<(SpotifyUri, String)> = artist.related.0.iter().map(|a| (a.id.clone(), a.name.clone())).collect();
+        let since = artist.activity_periods.0.iter().map(|p| match p {
+            ActivityPeriod::Decade(decade) => *decade,
+            ActivityPeriod::Timespan { start_year, .. } => *start_year,
+        });
+        Ok(Artist {
+            name: artist.name.clone(),
+            portrait: portrait(&artist, i32::MAX),
+            about: artist.biographies.0.iter().map(|b| plain(&b.text)).find(|t| !t.is_empty()).unwrap_or_default(),
+            since: since.min(),
+            groups: [listed(&artist.albums), listed(&artist.singles), listed(&artist.compilations), listed(&artist.appears_on_albums)],
+            related: artist.related.0.iter().filter_map(|a| Some((a.id.to_id().ok()?, a.name.clone()))).collect(),
+            top: tracks_of(&session, &top).await,
+        })
+    }
+
+    /// The artists listened to alongside this one, with their pictures. `named` is
+    /// what the artist's own entry lists. Spotify no longer fills that in; the
+    /// artist's radio station is built from them, so the other artists on it stand
+    /// in for that list.
+    async fn similar(&mut self, id: &str, named: Vec<(String, String)>) -> Result<Vec<Card>, String> {
+        self.connect().await?;
+        let session = self.session.clone().ok_or("Not connected to Spotify")?;
+        let mut similar = named;
         if similar.is_empty() {
             for t in self.radio(&format!("spotify:artist:{id}")).await.unwrap_or_default() {
-                if t.artist_id.is_empty() || t.artist_id == id || similar.iter().any(|s| s.1 == t.artists) {
-                    continue;
-                }
-                if let Ok(uri) = SpotifyUri::from_uri(&format!("spotify:artist:{}", t.artist_id)) {
-                    similar.push((uri, t.artists.clone()));
+                if !t.artist_id.is_empty() && t.artist_id != id && !similar.iter().any(|s| s.1 == t.artists) {
+                    similar.push((t.artist_id, t.artists));
                 }
             }
         }
+        // They come as names only; their pictures are looked up together.
         let mut jobs = tokio::task::JoinSet::new();
-        for (i, (uri, name)) in similar.into_iter().take(12).enumerate() {
+        for (i, (id, name)) in similar.into_iter().take(12).enumerate() {
             let session = session.clone();
             jobs.spawn(async move {
-                let art = Artist::get(&session, &uri).await.ok().and_then(|a| {
-                    let pick = a.portraits.0.iter().chain(a.portrait_group.0.iter()).max_by_key(|im| im.width.min(400))?;
-                    Some(format!("https://i.scdn.co/image/{}", pick.id.to_base16().ok()?))
-                });
-                (i, Card { id: uri.to_id().unwrap_or_default(), name, sub: "Artist".into(), art, ..Default::default() })
+                let uri = SpotifyUri::from_uri(&format!("spotify:artist:{id}")).ok()?;
+                let art = librespot_metadata::Artist::get(&session, &uri).await.ok().and_then(|a| portrait(&a, 400));
+                Some((i, Card { id, name, sub: "Artist".into(), art, ..Default::default() }))
             });
         }
-        let mut related = jobs.join_all().await;
+        let mut related: Vec<(usize, Card)> = jobs.join_all().await.into_iter().flatten().collect();
         related.sort_by_key(|r| r.0);
-        Ok((tracks_of(&session, &top).await, related.into_iter().map(|r| r.1).collect()))
+        Ok(related.into_iter().map(|r| r.1).collect())
     }
 
-    /// An artist's own albums and singles, newest first. The session lists them by
-    /// id only, so their names and covers are looked up together.
-    async fn releases(&mut self, id: &str, most: usize) -> Result<Vec<Card>, String> {
-        use librespot_metadata::{Album, Artist, Metadata};
+    /// These releases with their names and covers, in the order asked for. Under its
+    /// name each says when it came out and what it is, as on an artist's page; with
+    /// `by`, who made it instead.
+    async fn albums(&mut self, ids: &[String], by: bool) -> Result<Vec<Card>, String> {
+        use librespot_metadata::album::AlbumType;
         self.connect().await?;
         let session = self.session.clone().ok_or("Not connected to Spotify")?;
-        let uri = SpotifyUri::from_uri(&format!("spotify:artist:{id}")).map_err(|e| e.to_string())?;
-        let artist = Artist::get(&session, &uri).await.map_err(|e| e.to_string())?;
         let mut jobs = tokio::task::JoinSet::new();
-        // Each list is oldest first; the newest are at the end.
-        let (albums, singles): (Vec<_>, Vec<_>) = (artist.albums_current().cloned().collect(), artist.singles_current().cloned().collect());
-        for uri in albums.into_iter().rev().take(most).chain(singles.into_iter().rev().take(most)) {
+        for (i, id) in ids.iter().cloned().enumerate() {
             let session = session.clone();
             jobs.spawn(async move {
-                let album = Album::get(&session, &uri).await.ok()?;
+                let uri = SpotifyUri::from_uri(&format!("spotify:album:{id}")).ok()?;
+                let album = librespot_metadata::Album::get(&session, &uri).await.ok()?;
                 let cover = album.covers.0.iter().chain(album.cover_group.0.iter()).max_by_key(|im| im.width.min(320))?;
-                Some(Card {
-                    id: uri.to_id().ok()?,
-                    name: album.name.clone(),
-                    sub: album.artists.0.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "),
-                    art: Some(format!("https://i.scdn.co/image/{}", cover.id.to_base16().ok()?)),
-                    date: format!("{:04}-{:02}-{:02}", album.date.year(), album.date.month() as u8, album.date.day()),
-                })
+                // Spotify files an EP as a single; its own apps call a single of four
+                // songs or more an EP, and so does this.
+                let what = match album.album_type {
+                    AlbumType::EP => "EP",
+                    AlbumType::SINGLE if album.tracks().count() >= 4 => "EP",
+                    AlbumType::SINGLE => "Single",
+                    AlbumType::COMPILATION => "Compilation",
+                    AlbumType::ALBUM => "Album",
+                    AlbumType::AUDIOBOOK => "Audiobook",
+                    AlbumType::PODCAST => "Podcast",
+                };
+                let sub = match by {
+                    true => album.artists.0.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "),
+                    false => format!("{:04} · {what}", album.date.year()),
+                };
+                let date = format!("{:04}-{:02}-{:02}", album.date.year(), album.date.month() as u8, album.date.day());
+                Some((i, Card { id, name: album.name.clone(), sub, art: Some(format!("https://i.scdn.co/image/{}", cover.id.to_base16().ok()?)), date }))
             });
         }
-        let mut cards: Vec<Card> = jobs.join_all().await.into_iter().flatten().collect();
+        let mut cards: Vec<(usize, Card)> = jobs.join_all().await.into_iter().flatten().collect();
+        cards.sort_by_key(|c| c.0);
+        Ok(cards.into_iter().map(|c| c.1).collect())
+    }
+
+    /// An artist's latest albums and singles (`most` of each), newest first, each
+    /// saying who made it.
+    async fn releases(&mut self, id: &str, most: usize) -> Result<Vec<Card>, String> {
+        let (_, artist) = self.told(id).await?;
+        let ids: Vec<String> = [&artist.albums, &artist.singles].into_iter().flat_map(|group| listed(group).into_iter().take(most)).collect();
+        let mut cards = self.albums(&ids, true).await?;
         cards.sort_by(|a, b| b.date.cmp(&a.date));
         cards.dedup_by(|a, b| a.id == b.id);
         Ok(cards)
@@ -1122,6 +1202,39 @@ impl Engine {
 
 /// Full details for a list of Spotify songs, kept in order. Each song is a request of
 /// its own, so many are asked for at once.
+/// The ids of an artist's releases of one kind, in Spotify's order: their own
+/// newest first, the records of others they appear on best known first.
+fn listed(group: &librespot_metadata::artist::AlbumGroups) -> Vec<String> {
+    let mut ids: Vec<String> = group.current_releases().filter_map(|uri| uri.to_id().ok()).collect();
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(id.clone()));
+    ids
+}
+
+/// A biography as plain words: Spotify's carry links and markup.
+fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut tag = false;
+    for c in text.chars() {
+        match c {
+            '<' => tag = true,
+            '>' if tag => tag = false,
+            _ if !tag => out.push(c),
+            _ => {}
+        }
+    }
+    for (from, to) in [("&amp;", "&"), ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"), ("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", " ")] {
+        out = out.replace(from, to);
+    }
+    out.trim().to_owned()
+}
+
+/// An artist's own picture: the largest there is, up to `most` pixels wide.
+fn portrait(artist: &librespot_metadata::Artist, most: i32) -> Option<String> {
+    let pick = artist.portraits.0.iter().chain(artist.portrait_group.0.iter()).max_by_key(|im| im.width.min(most))?;
+    Some(format!("https://i.scdn.co/image/{}", pick.id.to_base16().ok()?))
+}
+
 pub(crate) async fn tracks_of(session: &Session, uris: &[SpotifyUri]) -> Vec<Track> {
 let mut tracks = Vec::with_capacity(uris.len());
     for chunk in uris.chunks(24) {
