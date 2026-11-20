@@ -6,6 +6,19 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.3.2
+
+Your Discord status now stands level with Spotify's, and friends can listen along.
+
+### New
+- **Listen along on Discord**: Friends see Join on your noobify status. It opens noobify for them and plays your song from the moment you're at.
+
+### Improved
+- **Discord status like Spotify's**: The member list says the song you're playing, not just noobify, and the song and artist on your status link to them.
+
+### Fixed
+- **Blocked updates explained**: When Windows' Smart App Control blocks an update, noobify says so plainly instead of calling it a crash.
+
 ## 0.3.1
 
 A true black theme, your song on Discord, and better search and recommendations.
