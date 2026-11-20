@@ -1135,30 +1135,58 @@ impl App {
             let frame = Frame::window(&ctx.global_style()).inner_margin(egui::Margin::symmetric(28, 24));
             egui::Window::new("What's new").title_bar(false).frame(frame).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
                 ui.set_width(520.0f32.min(room.x - 120.0));
-                // One thing that is new: its name, and a quieter sentence under it.
-                let item = |ui: &mut Ui, (name, about): &crate::news::Item, size: f32| {
-                    ui.label(RichText::new(*name).size(size).strong().family(theme::bold()).color(p.text));
-                    ui.add(Label::new(RichText::new(*about).size(size - 1.5).color(p.dim)).wrap());
-                    ui.add_space(12.0);
+                // One change: its name, and a quieter sentence under it, set in from the
+                // group's mark so the groups read as columns of a changelog.
+                let item = |ui: &mut Ui, (name, about): &crate::news::Item, size: f32, mark: Color32| {
+                    ui.horizontal_top(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(vec2(14.0, size + 2.0), Sense::hover());
+                        ui.painter().circle_filled(pos2(dot.left() + 4.0, dot.center().y), 2.5, mark);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(*name).size(size).strong().family(theme::bold()).color(p.text));
+                            ui.add(Label::new(RichText::new(*about).size(size - 1.5).color(p.dim)).wrap());
+                        });
+                    });
+                    ui.add_space(9.0);
+                };
+                // A version: its summary, then each group under a coloured heading.
+                let version = |ui: &mut Ui, v: &crate::news::Version, size: f32| {
+                    if !v.summary.is_empty() {
+                        ui.add(Label::new(RichText::new(v.summary).size(size).color(p.text)).wrap());
+                        ui.add_space(10.0);
+                    }
+                    for (group, items) in &v.groups {
+                        let mark = match *group {
+                            "New" => p.accent,
+                            "Improved" => p.accent2,
+                            "Fixed" => Color32::from_rgb(110, 200, 140),
+                            _ => p.dim,
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(group.to_uppercase()).size(11.5).strong().family(theme::bold()).color(mark));
+                            ui.label(RichText::new(items.len().to_string()).size(11.0).color(p.dim));
+                        });
+                        let line = ui.cursor().left_top();
+                        ui.painter().hline(line.x..=line.x + ui.available_width(), line.y, Stroke::new(1.0, mark.gamma_multiply(0.35)));
+                        ui.add_space(8.0);
+                        for one in items {
+                            item(ui, one, size, mark);
+                        }
+                        ui.add_space(6.0);
+                    }
                 };
                 ui.label(RichText::new("What's new").size(22.0).strong().family(theme::bold()));
-                ui.label(RichText::new(format!("noobify {}", news[0].0)).size(13.0).color(p.accent));
-                ui.add_space(16.0);
+                ui.label(RichText::new(format!("noobify {}", news[0].number)).size(13.0).color(p.accent));
+                ui.add_space(14.0);
                 egui::ScrollArea::vertical().max_height(room.y - 260.0).show(ui, |ui| {
-                    for one in news[0].1 {
-                        item(ui, one, 14.5);
-                    }
+                    version(ui, news[0], 14.5);
                     // The versions before it, for whoever skipped some, out of the way.
                     if news.len() > 1 {
-                        ui.add_space(4.0);
                         egui::CollapsingHeader::new(RichText::new("Earlier versions").size(13.0).color(p.dim)).show(ui, |ui| {
-                            for (version, items) in &news[1..] {
+                            for v in &news[1..] {
                                 ui.add_space(8.0);
-                                ui.label(RichText::new(format!("noobify {version}")).size(12.5).color(p.accent));
+                                ui.label(RichText::new(format!("noobify {}", v.number)).size(13.0).strong().color(p.accent));
                                 ui.add_space(4.0);
-                                for one in *items {
-                                    item(ui, one, 13.5);
-                                }
+                                version(ui, v, 13.5);
                             }
                         });
                     }
