@@ -655,7 +655,7 @@ impl App {
                             }
                         });
                         if self.page.label == "dig" {
-                            if let Some(filter) = dig_filters(ui, page_right, &mut act) {
+                            if let Some(filter) = dig_filters(ui, page_right) {
                                 config::update(|c| c.dig = filter);
                                 act = Some(Act::Open(Nav::YouTube("crates:dig".into())));
                             }
@@ -2469,8 +2469,8 @@ fn chip_rows(ui: &mut Ui, name: &str, right: f32, chips: &[(&str, bool)]) -> Opt
 /// What the dig is kept to, a row of chips for each: how it draws, the kinds of
 /// music, the parts of the world, the times, and how far from the well-known. Gives
 /// the filter when one of them was changed. A dig through Discogs has rows of its own
-/// (`discogs_filters`), and `act` is for the button those may show.
-fn dig_filters(ui: &mut Ui, right: f32, act: &mut Option<Act>) -> Option<crate::dig::Filter> {
+/// (`discogs_filters`).
+fn dig_filters(ui: &mut Ui, right: f32) -> Option<crate::dig::Filter> {
     use crate::dig::{DEPTHS, ERAS, FAMILIES, MODES, REGIONS};
     let was = config::load().dig;
     let mut now = was;
@@ -2484,7 +2484,7 @@ fn dig_filters(ui: &mut Ui, right: f32, act: &mut Option<Act>) -> Option<crate::
     }
     if now.mode == 4 {
         // Asked again when its own rows change, as when this one does.
-        let changed = discogs_filters(ui, right, act);
+        let changed = discogs_filters(ui, right);
         return (now != was || changed).then_some(now);
     }
     now.sounds = chips_of_many(ui, "Sound", right, &FAMILIES, now.sounds as u32) as u8;
@@ -2524,25 +2524,10 @@ fn chips_of_one(ui: &mut Ui, name: &str, right: f32, names: &[&str], chosen: &st
 /// What a dig through Discogs is kept to, a row of chips for each: the genre, a
 /// style within it (once a genre is chosen), the country (a chip, or any other typed
 /// in), the years, and how few owners a record may have. Saves a change and says
-/// that there was one. Without a token there is nothing to choose yet: one line says
-/// what a token unlocks, with a button to where it is typed in.
-fn discogs_filters(ui: &mut Ui, right: f32, act: &mut Option<Act>) -> bool {
+/// that there was one. Under them, why Discogs gave nothing when it did not.
+fn discogs_filters(ui: &mut Ui, right: f32) -> bool {
     use crate::discogs::{COUNTRIES, GENRES, RARITIES, styles};
-    let cfg = config::load();
-    if cfg.discogs_token.trim().is_empty() {
-        ui.add_space(4.0);
-        ui.scope(|ui| {
-            ui.set_max_width((right - ui.cursor().left()).max(160.0));
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("A free Discogs token in Settings unlocks digging by genre, style, country and year.").color(pal().dim));
-                if ui.button("Open Settings").clicked() {
-                    *act = Some(Act::Open(Nav::Settings));
-                }
-            });
-        });
-        return false;
-    }
-    let was = cfg.discogs;
+    let was = config::load().discogs;
     let mut now = was.clone();
     let genres: Vec<&str> = GENRES.iter().map(|g| g.0).collect();
     if let Some(genre) = chips_of_one(ui, "Genre", right, &genres, &now.genre) {
