@@ -1,10 +1,11 @@
 //! A small local feed for other apps on this PC (the Orca plugin): what is playing,
-//! a spectrum of noobify's own sound, and play/pause/next/previous/seek.
+//! a spectrum of noobify's own sound, and play/pause/next/previous/seek/volume.
 //!
 //! Lines of JSON over TCP on 127.0.0.1 only, so nothing off this computer can reach it.
 //!   out: {"t":"s", ...}             the track and playback state, when it changes and once a second
 //!        {"t":"f","b":[..],"k":n}   spectrum bars (0-255, bass first) and the beat accent (0-255)
 //!   in:  {"cmd":"toggle"|"next"|"prev"}   {"cmd":"seek","ms":12345}
+//!        {"cmd":"volume","v":0.7}   between 0 and 1
 //!        {"cmd":"show"}             bring the window forward (a second noobify sends this)
 
 use crate::player::PlayerHandle;
@@ -88,6 +89,17 @@ fn read(stream: TcpStream) {
                     player.seek(ms.min(u32::MAX as u64) as u32);
                 }
             }
+            Some("volume") => {
+                if let Some(v) = msg["v"].as_f64() {
+                    // The window's own slider picks this up from the player (App::poll).
+                    let v = (v as f32).clamp(0.0, 1.0);
+                    player.set_volume(v);
+                    crate::config::update(|c| c.volume = v);
+                    if let Some(ctx) = APP_WINDOW.get() {
+                        ctx.request_repaint();
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -112,6 +124,7 @@ fn state() -> Value {
         "playing": s.playing && !s.loading,
         "loading": s.loading,
         "position_ms": s.position_ms(),
+        "volume": player.volume(),
     })
 }
 

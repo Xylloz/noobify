@@ -380,6 +380,10 @@ impl PlayerHandle {
         let _ = self.tx.send(Cmd::Seek(ms));
     }
 
+    pub fn volume(&self) -> f32 {
+        f32::from_bits(self.volume.load(Ordering::Relaxed))
+    }
+
     pub fn set_volume(&self, v: f32) {
         self.mixer.set_volume((v.clamp(0.0, 1.0) * u16::MAX as f32) as u16);
         self.volume.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);

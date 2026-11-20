@@ -1834,6 +1834,11 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        // The volume can be set from outside (remote.rs): the slider follows the player.
+        if let Some(v) = self.player.as_ref().map(|p| p.volume()).filter(|v| (v - self.volume).abs() > 0.0005) {
+            self.volume = v;
+            self.muted = None;
+        }
         let current = self.load_id.load(Ordering::Relaxed);
         while let Ok(msg) = self.rx.try_recv() {
             match msg {

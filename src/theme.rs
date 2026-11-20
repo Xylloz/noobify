@@ -434,6 +434,9 @@ fn paint(ctx: &egui::Context, palette: Palette) {
     ctx.set_visuals(v);
     // Keep scrollbars out of the content: reserve a gutter instead of overlaying it.
     ctx.all_styles_mut(|s| {
+        // Words here are for clicking, not for selecting: left selectable, every
+        // clickable title showed the text cursor instead of a hand.
+        s.interaction.selectable_labels = false;
         s.spacing.scroll.floating_allocated_width = 12.0;
         // Lists sit on see-through tiles over a picture, so there is no single colour
         // for their ends to fade into; a fade would show as a band.
