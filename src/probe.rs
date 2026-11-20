@@ -64,7 +64,7 @@ pub fn lyrics(most: usize) {
         let timed: Vec<(usize, u32)> = found.lines.iter().enumerate().filter(|(_, l)| !l.1.is_empty()).filter_map(|(i, l)| Some((i, l.0?))).collect();
         let known = timed.iter().filter(|(i, start)| {
             let end = found.lines[i + 1..].iter().find_map(|l| l.0);
-            crate::lyrics::sung(&found.lines[*i].1, *start, end, end.unwrap_or(start + 5000), &found.heard).1
+            crate::lyrics::sung(&found.lines[*i].1, *start, end, end.unwrap_or(start + 5000), &found.heard).is_some()
         }).count();
         with_words += !found.lines.is_empty() as usize;
         with_times += !timed.is_empty() as usize;
@@ -428,7 +428,7 @@ pub fn run() {
                 match p.artist(&id) {
                     Err(e) => println!("artist failed: {e}"),
                     Ok(a) => {
-                        println!("{} / picture {:?} / since {:?} / about {} letters", a.name, a.portrait, a.since, a.about.len());
+                        println!("{} / picture {:?} / since {:?}", a.name, a.portrait, a.since);
                         println!("{} top: {:?}", a.top.len(), a.top.iter().take(4).map(|t| t.name.clone()).collect::<Vec<_>>());
                         for (name, ids) in ["albums", "singles and EPs", "compilations", "appears on"].iter().zip(&a.groups) {
                             let first = p.albums(&ids[..ids.len().min(4)]).unwrap_or_default();

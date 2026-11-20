@@ -128,29 +128,16 @@ fn heard_from(t: &Track) -> (Option<String>, Option<f64>) {
     (None, None)
 }
 
-/// How many of a line's words have begun by `pos`, and whether that is known from
-/// what is heard rather than reckoned. The line starts at `start` and the next one at
-/// `end`. With the words heard in the upload their real times are used; otherwise the
-/// line's time is shared out by the length of each word, at a singing pace, so a long
-/// pause after a line does not slow its words down. That is only a guess: nothing in
-/// a line's time says where the singer holds a word or waits.
-pub fn sung(line: &str, start: u32, end: Option<u32>, pos: u32, heard: &[(u32, String)]) -> (usize, bool) {
+/// How many of a line's words have begun by `pos`, when that is known: the line
+/// starts at `start` and the next one at `end`, and its words are looked for, in
+/// order, among those heard in the upload while it is sung. `None` when too few of
+/// them were heard to go by. (Nothing else says when a word is sung: a line's own
+/// time does not tell where the singer holds a word or waits, and sharing it out
+/// among the words runs ahead or behind as often as not.)
+pub fn sung(line: &str, start: u32, end: Option<u32>, pos: u32, heard: &[(u32, String)]) -> Option<usize> {
     let words: Vec<&str> = line.split_whitespace().collect();
-    if words.is_empty() {
-        return (0, false);
-    }
-    let weights: Vec<u32> = words.iter().map(|w| w.chars().count() as u32 + 2).collect();
-    let total: u32 = weights.iter().sum();
-    let span = end.map_or(u32::MAX, |e| e.saturating_sub(start)).min(total * 75).max(1);
-    let mut before = 0;
-    let mut at: Vec<u32> = Vec::with_capacity(words.len());
-    for w in &weights {
-        at.push(start + (span as u64 * before as u64 / total as u64) as u32);
-        before += w;
-    }
-    // The same words, in order, among those heard while this line is sung.
     let from = heard.partition_point(|(ms, _)| *ms + 400 < start);
-    let until = end.unwrap_or(start.saturating_add(span).saturating_add(2000));
+    let until = end.unwrap_or(start.saturating_add(12_000));
     let near: Vec<&(u32, String)> = heard[from..].iter().take_while(|(ms, _)| *ms < until).collect();
     let (mut next, mut real) = (0, vec![None; words.len()]);
     for (i, w) in words.iter().enumerate() {
@@ -163,16 +150,15 @@ pub fn sung(line: &str, start: u32, end: Option<u32>, pos: u32, heard: &[(u32, S
             next += j + 1;
         }
     }
-    let known = real.iter().flatten().count() * 2 >= words.len();
-    if known {
-        // A word that was not heard goes with the one before it.
-        let mut last = None;
-        for (slot, found) in at.iter_mut().zip(&real) {
-            last = found.or(last);
-            *slot = last.unwrap_or(*slot);
-        }
+    if words.is_empty() || real.iter().flatten().count() * 2 < words.len() {
+        return None;
     }
-    (at.iter().filter(|ms| **ms <= pos + 120).count(), known)
+    // A word that was not heard goes with the one before it, or with the line's start.
+    let mut last = start;
+    Some(real.iter().filter(|found| {
+        last = found.unwrap_or(last);
+        last <= pos + 120
+    }).count())
 }
 
 fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), heard: &mut Vec<(u32, String)>, source: &mut &'static str) -> Vec<Line> {

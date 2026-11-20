@@ -940,26 +940,6 @@ impl App {
                     act = Some(Act::MoreReleases);
                 }
             }
-            if round && !self.page.about.is_empty() {
-                // What Spotify writes about the artist: its opening, and the rest on request.
-                let about = &self.page.about;
-                let opening = about.char_indices().skip(260).find(|(i, _)| about[*i..].starts_with(". ")).map(|(i, _)| &about[..=i]).filter(|o| o.len() < about.len());
-                ui.label(RichText::new("About").size(19.0).strong().family(theme::bold()));
-                ui.add_space(6.0);
-                ui.scope(|ui| {
-                    ui.set_max_width(ui.available_width().min(760.0));
-                    let text = if self.about_all { about } else { opening.unwrap_or(about) };
-                    ui.add(Label::new(RichText::new(text).color(p.dim)).wrap());
-                    if opening.is_some() {
-                        ui.add_space(4.0);
-                        let word = if self.about_all { "Show less" } else { "Read more" };
-                        if ui.add(Label::new(RichText::new(word).size(12.0).monospace().color(p.dim)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            self.about_all = !self.about_all;
-                        }
-                    }
-                });
-                ui.add_space(24.0);
-            }
             if is_home && self.loading && self.page.sections.is_empty() {
                 ui.label(RichText::new("Loading your music…").color(p.dim));
             }
@@ -1456,10 +1436,10 @@ impl App {
                         chapter_row(ui, ms.unwrap_or(0), words, here, 16.0, color)
                     } else {
                         // The line being sung lights up a word at a time, when asked for
-                        // and, unless reckoned times will do, when the words' times are known.
-                        let by_word = ms.filter(|_| here && !words.is_empty() && self.lyric_words > 0).map(|start| crate::lyrics::sung(words, start, lines[i + 1..].iter().find_map(|l| l.0), pos, &self.lyric_heard)).filter(|(_, known)| *known || self.lyric_words > 1);
+                        // and when the words' times are known; the whole line otherwise.
+                        let by_word = ms.filter(|_| here && !words.is_empty() && self.lyric_words > 0).and_then(|start| crate::lyrics::sung(words, start, lines[i + 1..].iter().find_map(|l| l.0), pos, &self.lyric_heard));
                         let line = match by_word {
-                            Some((done, _)) => {
+                            Some(done) => {
                                 let mut job = egui::text::LayoutJob::default();
                                 for (n, word) in words.split_whitespace().enumerate() {
                                     let ink = if n < done { p.accent } else { p.text.gamma_multiply(0.62) };

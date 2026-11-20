@@ -169,8 +169,6 @@ pub struct Artist {
     pub name: String,
     /// The artist's own picture, at its largest.
     pub portrait: Option<String>,
-    /// Spotify's own words about the artist, when it has any.
-    pub about: String,
     /// The year the artist's work begins, when Spotify says.
     pub since: Option<u16>,
     pub top: Vec<Track>,
@@ -990,7 +988,6 @@ impl Engine {
         Ok(Artist {
             name: artist.name.clone(),
             portrait: portrait(&artist, i32::MAX),
-            about: artist.biographies.0.iter().map(|b| plain(&b.text)).find(|t| !t.is_empty()).unwrap_or_default(),
             since: since.min(),
             groups: [listed(&artist.albums), listed(&artist.singles), listed(&artist.compilations), listed(&artist.appears_on_albums)],
             related: artist.related.0.iter().filter_map(|a| Some((a.id.to_id().ok()?, a.name.clone()))).collect(),
@@ -1209,24 +1206,6 @@ fn listed(group: &librespot_metadata::artist::AlbumGroups) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     ids.retain(|id| seen.insert(id.clone()));
     ids
-}
-
-/// A biography as plain words: Spotify's carry links and markup.
-fn plain(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut tag = false;
-    for c in text.chars() {
-        match c {
-            '<' => tag = true,
-            '>' if tag => tag = false,
-            _ if !tag => out.push(c),
-            _ => {}
-        }
-    }
-    for (from, to) in [("&amp;", "&"), ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"), ("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", " ")] {
-        out = out.replace(from, to);
-    }
-    out.trim().to_owned()
 }
 
 /// An artist's own picture: the largest there is, up to `most` pixels wide.
