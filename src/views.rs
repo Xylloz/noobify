@@ -2657,31 +2657,39 @@ fn dig_tabs(ui: &mut Ui, here: &str, right: f32) -> Option<&'static str> {
     // drop that line, then the icon, but always keep the name.
     let (said, iconed) = (tab_w >= 150.0, tab_w >= 132.0);
     let size = if tab_w >= 112.0 { 14.0 } else { 12.5 };
-    let h = if said { 54.0 } else { 38.0 };
+    let h = if said { 58.0 } else { 40.0 };
     let (rect, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
     let rect = snap(ui, rect);
-    ui.painter().rect(rect, 8.0, p.hover.gamma_multiply(0.45), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    ui.painter().rect(rect, 10.0, p.hover.gamma_multiply(0.45), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    let here_at = TABS.iter().position(|t| t.3 == here);
     let mut picked = None;
     for (i, (icon, name, line, to)) in TABS.iter().enumerate() {
-        let cell = Rect::from_min_size(pos2(rect.left() + i as f32 * tab_w, rect.top()), vec2(tab_w, h)).shrink(3.0);
-        let on = here == *to;
+        // Each tab a button of its own, set in from the bar's edge by the same 4px all
+        // round, its corners following the bar's.
+        let cell = snap(ui, Rect::from_min_size(pos2(rect.left() + i as f32 * tab_w, rect.top()), vec2(tab_w, h)).shrink2(vec2(2.0, 4.0)));
+        let cell = if i == 0 { cell.with_min_x(rect.left() + 4.0) } else if i == TABS.len() - 1 { cell.with_max_x(rect.right() - 4.0) } else { cell };
+        let on = here_at == Some(i);
         let resp = ui.interact(cell, ui.scope_id().with(("dig-tab", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        let painter = ui.painter().with_clip_rect(cell);
+        let painter = ui.painter().with_clip_rect(cell.expand(1.0));
         if on {
-            painter.rect_filled(cell, 6.0, p.accent.gamma_multiply(0.16));
-            painter.rect_filled(Rect::from_min_max(pos2(cell.left() + 10.0, cell.bottom() - 2.5), pos2(cell.right() - 10.0, cell.bottom())), 1.0, p.accent);
+            painter.rect(cell, 7.0, p.accent.gamma_multiply(0.18), Stroke::new(1.0, p.accent.gamma_multiply(0.55)), egui::StrokeKind::Inside);
         } else if resp.hovered() {
-            painter.rect_filled(cell, 6.0, p.hover);
+            painter.rect_filled(cell, 7.0, p.hover);
+        } else if i > 0 && here_at != Some(i - 1) && !ui.rect_contains_pointer(Rect::from_min_size(pos2(rect.left() + (i - 1) as f32 * tab_w, rect.top()), vec2(tab_w, h))) {
+            // A hairline between two plain tabs marks where one ends.
+            let x = rect.left() + i as f32 * tab_w;
+            ui.painter().vline(x.round() + 0.5, (rect.top() + 14.0)..=(rect.bottom() - 14.0), Stroke::new(1.0, p.border.gamma_multiply(0.7)));
         }
         let lit = on || *to == "crates:";
-        let y = if said { cell.top() + 15.0 } else { cell.center().y - 1.0 };
-        let ink = if on { p.accent } else { p.text };
+        let y = if said { cell.top() + 16.0 } else { cell.center().y };
+        let ink = p.text;
+        let quiet = if on { mix(p.dim, p.accent, 0.35) } else { p.dim };
         if iconed {
             let x = cell.left() + 12.0;
-            painter.text(pos2(x, y), egui::Align2::LEFT_CENTER, *icon, FontId::proportional(13.0), if lit { p.accent } else { p.dim });
+            painter.text(pos2(x + 6.0, y), egui::Align2::CENTER_CENTER, *icon, FontId::proportional(13.0), if lit { p.accent } else { p.dim });
             painter.text(pos2(x + 21.0, y), egui::Align2::LEFT_CENTER, *name, FontId::new(size, theme::bold()), ink);
             if said {
-                painter.text(pos2(x, cell.top() + 33.0), egui::Align2::LEFT_CENTER, *line, FontId::proportional(11.5), p.dim);
+                painter.text(pos2(x, cell.top() + 35.0), egui::Align2::LEFT_CENTER, *line, FontId::proportional(11.5), quiet);
             }
         } else {
             // (Your crates keeps its colour without the icon.)

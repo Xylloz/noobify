@@ -625,10 +625,6 @@ fn covers_file() -> std::path::PathBuf {
 
 /// One part of the world's crates as cards. A crate's cover is that of a playlist from
 /// its scene, looked up once and remembered.
-pub fn region_cards(region: u8) -> Vec<Card> {
-    covered(CRATES.iter().filter(|c| c.region == region).collect())
-}
-
 /// A sharp, lasting cover from any YouTube picture address. The ones that come with
 /// search results are small and signed to expire, which left crates blurred or blank.
 fn sharp(url: &str) -> Option<String> {
@@ -636,7 +632,16 @@ fn sharp(url: &str) -> Option<String> {
     Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"))
 }
 
-/// These crates as cards, each with its cover.
+/// These crates as cards straight away, with the covers already found before: no
+/// network, so a page of crates can show at once. Also the crates still without one.
+pub fn cards_now(crates: &[&'static Crate]) -> (Vec<Card>, Vec<&'static Crate>) {
+    let known: std::collections::HashMap<String, String> = std::fs::read(covers_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let cover = |cr: &Crate| known.get(cr.name).and_then(|url| sharp(url));
+    let cards = crates.iter().map(|cr| card(cr, cover(cr))).collect();
+    (cards, crates.iter().filter(|cr| cover(cr).is_none()).copied().collect())
+}
+
+/// These crates as cards, each with its cover, looking up the ones not found before.
 pub fn covered(crates: Vec<&'static Crate>) -> Vec<Card> {
     let known: std::collections::HashMap<String, String> = std::fs::read(covers_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     // A few at a time: asking for a hundred at once gets some of them refused.
@@ -1021,24 +1026,42 @@ pub fn endless() -> bool {
 /// The next stretch of a dig, none of it in `have`: from the crates, or from Discogs
 /// when that is the mode. What it puts forward is remembered as dug.
 pub fn stream(filter: &Filter, have: &[String]) -> Vec<Track> {
-    let out = if filter.mode == 4 { crate::discogs::dig(have) } else { from_crates(filter, have) };
-    if out.is_empty() {
-        return out;
+    let mut out = Vec::new();
+    stream_each(filter, have, &mut |some| out.extend(some));
+    out
+}
+
+/// The same, handed over in parts as they are found, so the first songs can show
+/// while the slowest crates are still being asked.
+pub fn stream_each(filter: &Filter, have: &[String], each: &mut dyn FnMut(Vec<Track>)) {
+    let mut found: Vec<String> = Vec::new();
+    let mut pass = |some: Vec<Track>| {
+        if !some.is_empty() {
+            found.extend(some.iter().map(|t| t.uri.clone()));
+            each(some);
+        }
+    };
+    if filter.mode == 4 {
+        pass(crate::discogs::dig(have));
+    } else {
+        from_crates(filter, have, &mut pass);
+    }
+    if found.is_empty() {
+        return;
     }
     let mut known = dug();
-    known.extend(out.iter().map(|t| t.uri.clone()));
+    known.extend(found);
     let from = known.len().saturating_sub(3000);
     let _ = crate::config::save(dug_file(), serde_json::to_string(&known[from..]).unwrap_or_default());
-    out
 }
 
 /// A few songs from each of a handful of crates drawn by lot from those the filter
 /// takes, each named for its crate, and none of `have`. "For you" draws the
 /// listener's own kinds of music more often than the rest.
-fn from_crates(filter: &Filter, have: &[String]) -> Vec<Track> {
+fn from_crates(filter: &Filter, have: &[String], each: &mut dyn FnMut(Vec<Track>)) {
     let mut pool = filter.crates();
     if pool.is_empty() {
-        return Vec::new();
+        return;
     }
     if filter.mode == 1 {
         // In the lane counts three times, next door twice, anywhere else once.
@@ -1055,20 +1078,47 @@ fn from_crates(filter: &Filter, have: &[String]) -> Vec<Track> {
         }
     }
     let most = DEPTHS[(filter.depth as usize).min(DEPTHS.len() - 1)].1;
-    let found: Vec<Vec<Track>> = std::thread::scope(|s| {
-        let jobs: Vec<_> = drawn.iter().map(|cr| s.spawn(move || gems_at(cr, 6, chance() % 365, most).into_iter().map(|t| Track { album: format!("{} · {}", cr.name, cr.place), ..t }).collect::<Vec<_>>())).collect();
-        jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
-    });
-    // The crates take turns, so two songs in a row are never from the same one.
-    let mut out: Vec<Track> = Vec::new();
-    for i in 0..6 {
-        for t in found.iter().filter_map(|songs| songs.get(i)) {
-            if !have.contains(&t.uri) && !out.iter().any(|o| o.uri == t.uri) {
-                out.push(t.clone());
+    // The first two crates to answer are handed over together, the rest once all have:
+    // songs show after the quicker crates rather than the slowest.
+    let mut given: Vec<String> = have.to_vec();
+    let mut deal = |found: &[Vec<Track>]| {
+        // The crates take turns, so two songs in a row are never from the same one.
+        let mut out: Vec<Track> = Vec::new();
+        for i in 0..6 {
+            for t in found.iter().filter_map(|songs| songs.get(i)) {
+                if !given.contains(&t.uri) {
+                    given.push(t.uri.clone());
+                    out.push(t.clone());
+                }
             }
         }
-    }
-    out
+        each(out);
+    };
+    std::thread::scope(|s| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for cr in &drawn {
+            let tx = tx.clone();
+            s.spawn(move || {
+                let songs = gems_at(cr, 6, chance() % 365, most).into_iter().map(|t| Track { album: format!("{} · {}", cr.name, cr.place), ..t }).collect::<Vec<_>>();
+                let _ = tx.send(songs);
+            });
+        }
+        drop(tx);
+        let mut waiting: Vec<Vec<Track>> = Vec::new();
+        let mut first = true;
+        for songs in rx {
+            if !songs.is_empty() {
+                waiting.push(songs);
+            }
+            if first && waiting.len() == 2 {
+                deal(&std::mem::take(&mut waiting));
+                first = false;
+            }
+        }
+        if !waiting.is_empty() {
+            deal(&waiting);
+        }
+    });
 }
 
 #[cfg(test)]
