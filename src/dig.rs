@@ -943,7 +943,8 @@ pub fn home() -> Home {
 #[serde(default)]
 pub struct Filter {
     /// 0 a plain shuffle, 1 leaning to the listener's own kinds of music, 2 only
-    /// what is being made now, 3 what was saved while digging.
+    /// what is being made now, 3 what was saved while digging, 4 records drawn
+    /// from Discogs, which has filters of its own (`discogs::Wanted`).
     pub mode: u8,
     /// The kinds of music wanted: bit `f` for `FAMILIES[f]`.
     pub sounds: u8,
@@ -959,7 +960,8 @@ pub struct Filter {
 pub const ERAS: [&str; 7] = ["Before 1970", "1970s", "1980s", "1990s", "2000s", "2010s on", "Right now"];
 /// How far down to dig, each with the most plays a song may have.
 pub const DEPTHS: [(&str, u64); 3] = [("Anything", u64::MAX), ("Under 250K plays", 250_000), ("Under 25K plays", 25_000)];
-pub const MODES: [&str; 4] = ["Shuffle", "For you", "Trending", "Favourites"];
+/// The last is another source altogether: records from Discogs (see `discogs`).
+pub const MODES: [&str; 5] = ["Shuffle", "For you", "Trending", "Favourites", "Discogs"];
 
 /// Which of `ERAS` a crate is from, read from its place ("Nigeria, 1970s"; a span
 /// like "1960s–70s" counts from its first year).
@@ -992,7 +994,7 @@ impl Filter {
 }
 
 /// A number that is another one every time it is asked for.
-fn chance() -> u64 {
+pub(crate) fn chance() -> u64 {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
     let mut x = now ^ LAST.fetch_add(0x9E3779B97F4A7C15, std::sync::atomic::Ordering::Relaxed);
@@ -1010,10 +1012,31 @@ pub fn dug() -> Vec<String> {
     std::fs::read(dug_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-/// The next stretch of a dig: a few songs from each of a handful of crates drawn by
-/// lot from those the filter takes, each named for its crate, and none of `have`.
-/// "For you" draws the listener's own kinds of music more often than the rest.
+/// Whether the dig as it is set now goes on and on: the saved songs are a list with
+/// an end, and Discogs gives nothing until a token is in Settings.
+pub fn endless() -> bool {
+    let cfg = crate::config::load();
+    cfg.dig.mode != 3 && (cfg.dig.mode != 4 || !cfg.discogs_token.trim().is_empty())
+}
+
+/// The next stretch of a dig, none of it in `have`: from the crates, or from Discogs
+/// when that is the mode. What it puts forward is remembered as dug.
 pub fn stream(filter: &Filter, have: &[String]) -> Vec<Track> {
+    let out = if filter.mode == 4 { crate::discogs::dig(have) } else { from_crates(filter, have) };
+    if out.is_empty() {
+        return out;
+    }
+    let mut known = dug();
+    known.extend(out.iter().map(|t| t.uri.clone()));
+    let from = known.len().saturating_sub(3000);
+    let _ = crate::config::save(dug_file(), serde_json::to_string(&known[from..]).unwrap_or_default());
+    out
+}
+
+/// A few songs from each of a handful of crates drawn by lot from those the filter
+/// takes, each named for its crate, and none of `have`. "For you" draws the
+/// listener's own kinds of music more often than the rest.
+fn from_crates(filter: &Filter, have: &[String]) -> Vec<Track> {
     let mut pool = filter.crates();
     if pool.is_empty() {
         return Vec::new();
@@ -1046,10 +1069,6 @@ pub fn stream(filter: &Filter, have: &[String]) -> Vec<Track> {
             }
         }
     }
-    let mut known = dug();
-    known.extend(out.iter().map(|t| t.uri.clone()));
-    let from = known.len().saturating_sub(3000);
-    let _ = crate::config::save(dug_file(), serde_json::to_string(&known[from..]).unwrap_or_default());
     out
 }
 
