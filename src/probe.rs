@@ -235,6 +235,23 @@ pub fn run() {
         // How each search result fits "artist - title" of so many seconds.
         let secs = std::env::args().skip_while(|a| a != "--match").nth(2).and_then(|s| s.parse().ok()).unwrap_or(0);
         crate::youtube::fits(&query, secs).iter().for_each(|line| println!("{line}"));
+        // And the song's official video: which one, and whether its picture can be
+        // shown in step with the record. (The record's audio is fetched for this.)
+        let (artist, title) = query.split_once(" - ").unwrap_or(("", &query));
+        let key: String = query.chars().filter(char::is_ascii_alphanumeric).collect();
+        let track = crate::api::Track { uri: format!("deezer:probe{key}{secs}"), name: title.into(), artists: artist.into(), duration_ms: secs * 1000, ..Default::default() };
+        // What a search for it lists from YouTube, what YouTube says each upload is, and
+        // which of them are folded into the song as the same recording.
+        let begun = std::time::Instant::now();
+        let uploads = crate::youtube::search_songs(&query);
+        println!("search ({:.1}s):", begun.elapsed().as_secs_f32());
+        for t in &uploads {
+            let kind = crate::video::known_kind(t.uri.trim_start_matches("youtube:"));
+            println!("  {} {:>4}s {} | {} [{kind:?}]", if crate::youtube::same_recording(&track, t) { "folded" } else { "kept  " }, t.duration_ms / 1000, t.name, t.artists);
+        }
+        let begun = std::time::Instant::now();
+        let picture = crate::video::find_picture(&track, &mut |line| println!("video: {line}"));
+        println!("audio from {:?}; picture: {picture:?} ({:.1}s)", crate::youtube::matched_id(&track), begun.elapsed().as_secs_f32());
         return;
     }
     if let Some(id) = std::env::args().skip_while(|a| a != "--export").nth(1) {
