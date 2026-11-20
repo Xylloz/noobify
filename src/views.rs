@@ -1011,21 +1011,41 @@ impl App {
         let news = crate::news::since(seen);
         let mut close = news.is_empty() || ctx.input(|i| i.key_pressed(Key::Escape));
         if !news.is_empty() {
-            egui::Window::new("What's new").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
-                ui.set_width(460.0f32.min(ctx.content_rect().width() - 60.0));
-                egui::ScrollArea::vertical().max_height(ctx.content_rect().height() - 180.0).show(ui, |ui| {
-                    for (version, lines) in news {
-                        ui.label(RichText::new(format!("noobify {version}")).strong().family(theme::bold()).color(pal().accent));
-                        for line in *lines {
-                            ui.horizontal_top(|ui| {
-                                ui.label(RichText::new("·").color(pal().dim));
-                                ui.add(Label::new(*line).wrap());
-                            });
-                        }
-                        ui.add_space(8.0);
+            let p = pal();
+            let room = ctx.content_rect().size();
+            let frame = Frame::window(&ctx.global_style()).inner_margin(egui::Margin::symmetric(28, 24));
+            egui::Window::new("What's new").title_bar(false).frame(frame).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+                ui.set_width(520.0f32.min(room.x - 120.0));
+                // One thing that is new: its name, and a quieter sentence under it.
+                let item = |ui: &mut Ui, (name, about): &crate::news::Item, size: f32| {
+                    ui.label(RichText::new(*name).size(size).strong().family(theme::bold()).color(p.text));
+                    ui.add(Label::new(RichText::new(*about).size(size - 1.5).color(p.dim)).wrap());
+                    ui.add_space(12.0);
+                };
+                ui.label(RichText::new("What's new").size(22.0).strong().family(theme::bold()));
+                ui.label(RichText::new(format!("noobify {}", news[0].0)).size(13.0).color(p.accent));
+                ui.add_space(16.0);
+                egui::ScrollArea::vertical().max_height(room.y - 260.0).show(ui, |ui| {
+                    for one in news[0].1 {
+                        item(ui, one, 14.5);
+                    }
+                    // The versions before it, for whoever skipped some, out of the way.
+                    if news.len() > 1 {
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new(RichText::new("Earlier versions").size(13.0).color(p.dim)).show(ui, |ui| {
+                            for (version, items) in &news[1..] {
+                                ui.add_space(8.0);
+                                ui.label(RichText::new(format!("noobify {version}")).size(12.5).color(p.accent));
+                                ui.add_space(4.0);
+                                for one in *items {
+                                    item(ui, one, 13.5);
+                                }
+                            }
+                        });
                     }
                 });
-                close |= ui.button("  Got it  ").clicked();
+                ui.add_space(14.0);
+                close |= ui.add(egui::Button::new(RichText::new("   Got it   ").size(14.5)).fill(p.accent.gamma_multiply(0.6))).clicked();
             });
         }
         if close {

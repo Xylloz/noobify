@@ -1,21 +1,32 @@
 //! What is new in each version, shown once after an update and from Settings. Written
 //! for the person using noobify: what they can now do, newest version first.
 
-pub const NEWS: &[(&str, &[&str])] = &[
+/// One thing that is new: what it is in a few words, then a sentence about it.
+pub type Item = (&'static str, &'static str);
+
+pub const NEWS: &[(&str, &[Item])] = &[
     (
         "0.3.0",
         &[
-            "Your library is your own. Playlists you make are kept on this computer and take songs from anywhere, with or without Spotify.",
-            "Nothing you do here changes your Spotify account. Remove a Spotify playlist, take a song out of one, or unlike a song: it only leaves noobify.",
-            "One Liked Songs list for every source, in place of the separate Saved list.",
-            "Dig has its own button in the top bar.",
-            "Removing something can be undone from the message that follows.",
-            "Back and forward with the mouse's side buttons or Alt and the arrow keys. Escape leaves Settings, Stats and the big player.",
-            "Signing in to Spotify is one button, and it no longer opens a second browser tab.",
+            ("Your library is your own", "Playlists you make are kept on this computer and take songs from anywhere, with or without Spotify."),
+            ("Spotify is never changed", "Remove a Spotify playlist, take a song out of one, or unlike a song: it only leaves noobify."),
+            ("One Liked Songs", "Every liked song in one list, whatever it plays from. The separate Saved list is gone."),
+            ("Undo", "Removing a song, a playlist or a like can be taken back from the message that follows."),
+            ("Dig in the top bar", "The dig has its own button beside Home."),
+            ("Back and forward", "The mouse's side buttons, or Alt with the arrow keys. Escape leaves Settings, Stats and the big player."),
+            ("Simpler Spotify sign-in", "One button, and no second browser tab."),
         ],
     ),
-    ("0.2.1", &["Spotify no longer opens a browser tab to ask for approval when a song plays."]),
-    ("0.2.0", &["The Dig page: an endless shuffle through the crates.", "A reworked listening stats page.", "Songs are matched by every credited artist, and the record as it was made is preferred to a cleaned-up one.", "Updates install themselves."]),
+    ("0.2.1", &[("Spotify sign-in fixed", "It no longer opens a browser tab to ask for approval when a song plays.")]),
+    (
+        "0.2.0",
+        &[
+            ("Dig", "An endless shuffle through the crates."),
+            ("Listening stats", "A reworked stats page."),
+            ("Better matches", "Songs are matched by every credited artist, and the record as it was made is preferred to a cleaned-up one."),
+            ("Updates", "New versions install themselves."),
+        ],
+    ),
 ];
 
 /// The numbers of a version, to compare two of them.
@@ -24,7 +35,7 @@ fn parts(version: &str) -> Vec<u32> {
 }
 
 /// What came after the version `seen`, newest first; everything when it is unknown.
-pub fn since(seen: &str) -> Vec<&'static (&'static str, &'static [&'static str])> {
+pub fn since(seen: &str) -> Vec<&'static (&'static str, &'static [Item])> {
     NEWS.iter().filter(|(version, _)| seen.is_empty() || parts(version) > parts(seen)).collect()
 }
 
