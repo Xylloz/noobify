@@ -11,16 +11,19 @@ Each version has a one-line summary, then its changes under **New**, **Improved*
 A true black theme, your song on Discord, and better search and recommendations.
 
 ### New
-- **Midnight, all black**: A new theme with pure black panels and soft moonlight accents. The cover never tints it.
+- **Midnight, all black**: A new theme with pure black panels and a soft blue accent, for a really dark room. The cover never tints it.
 - **Discord status**: Settings → Discord status shows the song you're listening to on your Discord profile while Discord is open. It's off until you turn it on.
 
 ### Improved
-- **Search finds the song**: A song named like your search no longer sinks below a band with that name or a pile of YouTube uploads. Searching "Redbone" now finds Childish Gambino's song near the top, and the original recording comes before its covers.
-- **Cleaner recommendations**: Similar songs and the songs added when the queue ends leave out mashups, sped-up, slowed and AI covers, and regional uploads, unless the song you started from is one. Artists and songs you marked Not interested stay out of Similar on YouTube too.
+- **Search finds the song**: The song you mean now comes first far more often, ahead of covers, piano and sped-up versions, and bands that share its name. When the song isn't in the record catalogue at all, YouTube's best match leads instead of a cover.
+- **Recommendations follow what you really play**: Your taste is built from songs you listened to, not every song you started. One stray or skipped song no longer counts, and an artist only shapes it once you've played them a few times.
+- **Cleaner recommendations**: Similar songs and the songs added when the queue ends leave out mashups, karaoke, sped-up, slowed and AI covers, and regional uploads, unless you saved one yourself. Artists and songs you marked Not interested stay out of Similar on YouTube too.
+- **The Dig learns from skips**: If you keep skipping songs from one kind of music in the Dig, it stops offering that kind.
 - **Smaller and quicker**: noobify itself is about a sixth smaller.
 
 ### Changed
-- **Dark theme**: The theme called Midnight is now called Dark. It looks the same, and if you used it you keep it.
+- **Themes renamed and reordered**: Desktop (was Wallpaper, still the default), Dark (was Midnight), Midnight (new), Light (was Paper) and Ember. You keep the theme you had. Dark and Midnight no longer glow green in the corner.
+- **The Dig starts on For you**: It keeps to the kinds of music you play and the ones next to them. Shuffle still digs anywhere in the world.
 
 ### Fixed
 - **Settings tidy-up**: The song bank says "1 song" and counts in MB under a gigabyte, noobify's own files sits under Storage, and the songs-it-adds choice sits under Keep playing when the queue ends.
