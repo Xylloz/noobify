@@ -193,8 +193,14 @@ pub fn find(artist: &str, title: &str) -> Option<Track> {
 /// Lamar parody)", and "redbone" fills both Childish Gambino's song and the band's name.
 /// What is in brackets or after a dash ("Remastered 2011", "Single Version") is not
 /// part of the title for this. Between songs that fit alike, the more played comes
-/// first. A song missing some of the words stays out when others have them all.
+/// first, which counts about as much as a word: an unknown band named "White" with a
+/// song "Ferrari" does not come before Frank Ocean's "White Ferrari". Copies come
+/// after (see `COPIES`). A song missing some of the words stays out when others have
+/// them all.
 /// `found` is each song with the catalogue's measure of how played it is.
+/// Words that mark a song as a copy of another (see `answering`).
+const COPIES: [&str; 16] = ["piano", "arrangement", "cover", "sped up", "sped now", "slowed", "reverb", "nightcore", "karaoke", "instrumental", "tribute", "lullaby", "made famous", "originally performed", "tiktok", "8d"];
+
 fn answering(query: &str, found: Vec<(Track, u64)>) -> Vec<Track> {
     let words: Vec<String> = query.split_whitespace().map(crate::lyrics::norm).filter(|w| !w.is_empty()).collect();
     let words_of = |s: &str| -> Vec<String> { s.split_whitespace().map(crate::lyrics::norm).filter(|w| !w.is_empty()).collect() };
@@ -207,7 +213,11 @@ fn answering(query: &str, found: Vec<(Track, u64)>) -> Vec<Track> {
             let whole = words.iter().all(|w| by.contains(w.as_str()) || title.contains(w.as_str()));
             let bare = t.name.split(['(', '[']).next().unwrap_or_default().split(" - ").next().unwrap_or_default();
             let lead = t.artists.split([',', '&']).next().unwrap_or_default();
-            let score = fill(&words_of(bare)) + fill(&words_of(lead)) + 0.5 * (rank as f32 / 1_000_000.0).min(1.0);
+            // A copy of a song (a piano arrangement, a sped-up or karaoke version, a
+            // cover) has its words just as fully; it is not what was meant.
+            let both = format!(" {} {} ", t.name, t.artists).to_lowercase();
+            let copy = COPIES.iter().any(|w| both.contains(w));
+            let score = fill(&words_of(bare)) + fill(&words_of(lead)) + (rank as f32 / 1_000_000.0).min(1.0) - if copy { 0.8 } else { 0.0 };
             (score, whole, t)
         })
         .collect();

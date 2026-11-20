@@ -1,0 +1,100 @@
+//! Live stress tests of suggestions and search against the real services. They take
+//! minutes and need the network, so they only run when asked for:
+//! `cargo test --release stress -- --ignored --nocapture`.
+
+use crate::api::Track;
+
+/// What a listener would call slop or a stray in a suggestion list, with the reason.
+fn slop(t: &Track) -> Option<&'static str> {
+    let text = format!(" {} {} ", t.name, t.artists).to_lowercase();
+    let has = |w: &str| text.contains(w);
+    if text.chars().any(|c| c.is_alphabetic() && c as u32 > 0x24F && !('\u{3040}'..='\u{30FF}').contains(&c) && !('\u{AC00}'..='\u{D7AF}').contains(&c)) {
+        return Some("script");
+    }
+    if crate::youtube::elsewhere(&text) {
+        return Some("regional");
+    }
+    for (w, why) in [("mashup", "mashup"), ("slowed", "copy"), ("sped up", "copy"), ("nightcore", "copy"), ("8d", "copy"), (" ai ", "ai"), ("ai cover", "ai"), ("type beat", "beat"), ("1 hour", "long"), ("hour loop", "long"), ("karaoke", "karaoke"), ("reaction", "reaction"), ("lofi", "lofi"), ("lo-fi", "lofi"), ("playlist", "playlist"), ("full album", "album"), ("compilation", "album")] {
+        if has(w) {
+            return Some(why);
+        }
+    }
+    (t.duration_ms > 0 && !(60_000..=600_000).contains(&t.duration_ms)).then_some("length")
+}
+
+#[test]
+#[ignore]
+fn stress_radio() {
+    let seeds = [
+        "kanye west runaway", "mf doom accordion", "sza snooze", "taylor swift cruel summer", "radiohead weird fishes",
+        "daft punk one more time", "bad bunny titi me pregunto", "drake hotline bling", "billie eilish birds of a feather", "fleetwood mac dreams",
+        "kendrick lamar not like us", "a tribe called quest electric relaxation", "burna boy last last", "tame impala let it happen", "frank ocean pink matter",
+        "the weeknd blinding lights", "nujabes aruarian dance", "charli xcx 360", "metallica enter sandman", "j dilla so far to go",
+    ];
+    let (mut total, mut bad) = (0, 0);
+    for q in seeds {
+        let Some(cur) = crate::youtube::search_songs(q).into_iter().next() else {
+            println!("== {q}: no song found");
+            continue;
+        };
+        let list = crate::dig::radio(&cur, crate::dig::similar(&cur));
+        let flagged: Vec<(&str, &Track)> = list.iter().filter_map(|t| slop(t).map(|why| (why, t))).collect();
+        total += list.len();
+        bad += flagged.len();
+        println!("== {q} -> {} | {}: {} songs, {} flagged", cur.name, cur.artists, list.len(), flagged.len());
+        for (why, t) in flagged {
+            println!("   {why:9} {} | {}", t.name, t.artists);
+        }
+        for t in list.iter().take(5) {
+            println!("   ok        {} | {}", t.name, t.artists);
+        }
+    }
+    println!("TOTAL {total} songs, {bad} flagged");
+}
+
+/// Searches for specific songs, and where the one meant lands among the records
+/// (the catalogue, as without Spotify) and among the uploads.
+#[test]
+#[ignore]
+fn stress_search() {
+    let wanted = [
+        ("redbone", "childish gambino", "redbone"), ("bohemian rhapsody", "queen", "bohemian rhapsody"), ("humble", "kendrick lamar", "humble"),
+        ("sicko mode", "travis scott", "sicko mode"), ("blinding lights", "the weeknd", "blinding lights"), ("pink matter", "frank ocean", "pink matter"),
+        ("lose yourself", "eminem", "lose yourself"), ("hotline bling", "drake", "hotline bling"), ("nights frank ocean", "frank ocean", "nights"),
+        ("money trees", "kendrick lamar", "money trees"), ("glimpse of us", "joji", "glimpse of us"), ("luther kendrick", "kendrick lamar", "luther"),
+        ("ivy", "frank ocean", "ivy"), ("white ferrari", "frank ocean", "white ferrari"), ("self control", "frank ocean", "self control"),
+        ("runaway kanye", "kanye west", "runaway"), ("all of the lights", "kanye west", "all of the lights"), ("accordion", "madvillain", "accordion"),
+        ("electric relaxation", "a tribe called quest", "electric relaxation"), ("dreams fleetwood mac", "fleetwood mac", "dreams"), ("creep", "radiohead", "creep"),
+        ("superstition", "stevie wonder", "superstition"), ("cruel summer", "taylor swift", "cruel summer"), ("one more time", "daft punk", "one more time"),
+        ("get lucky", "daft punk", "get lucky"), ("the less i know the better", "tame impala", "the less i know the better"), ("goosebumps", "travis scott", "goosebumps"),
+        ("doomsday mf doom", "mf doom", "doomsday"), ("good days", "sza", "good days"), ("nokia drake", "drake", "nokia"),
+    ];
+    let norm = crate::lyrics::norm;
+    let is = |t: &Track, by: &str, title: &str| norm(&t.artists).contains(&norm(by)) && norm(&t.name).contains(&norm(title));
+    let (mut first, mut top3, mut missing, mut shown_first, mut shown_top3) = (0, 0, 0, 0, 0);
+    for (q, by, title) in wanted {
+        let (records, _, _) = crate::catalog::search(q);
+        let at = records.iter().position(|t| is(t, by, title));
+        let uploads = crate::youtube::search_songs(q);
+        let up = uploads.iter().position(|t| norm(&format!("{} {}", t.name, t.artists)).contains(&norm(by)) && norm(&t.name).contains(&norm(title)));
+        // The page as shown: the records and the uploads together.
+        let mut rest = uploads.clone();
+        rest.retain(|t| !records.iter().any(|k| crate::youtube::same_recording(k, t)));
+        let (page, _) = crate::search_order(records.clone(), rest);
+        let on_page = page.iter().position(|t| is(t, by, title) || (norm(&format!("{} {}", t.name, t.artists)).contains(&norm(by)) && norm(&t.name).contains(&norm(title))));
+        match on_page {
+            Some(0) => shown_first += 1,
+            Some(n) if n < 3 => shown_top3 += 1,
+            _ => {}
+        }
+        match at {
+            Some(0) => first += 1,
+            Some(n) if n < 3 => top3 += 1,
+            None => missing += 1,
+            _ => {}
+        }
+        let shown: Vec<String> = records.iter().take(3).map(|t| format!("{} | {}", t.name, t.artists)).collect();
+        println!("{:28} page #{} record #{} upload #{}  top: {}", q, on_page.map_or("-".into(), |n| (n + 1).to_string()), at.map_or("-".into(), |n| (n + 1).to_string()), up.map_or("-".into(), |n| (n + 1).to_string()), shown.join("  //  "));
+    }
+    println!("TOTAL {} queries. Records: first {first}, top 3 {top3}, missing {missing}. Page: first {shown_first}, top 3 {shown_top3}", wanted.len());
+}
