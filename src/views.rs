@@ -542,6 +542,7 @@ impl App {
         ui.add_space(6.0);
         let mut open = None;
         let mut hide: Option<Card> = None;
+        let mut again = false;
         let wanted = |kind: Kind| self.lib_filter.is_none_or(|f| f == kind);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -586,11 +587,18 @@ impl App {
                     });
                 }
             }
-            if !self.no_spotify && self.playlists.is_empty() && self.albums.is_empty() && self.artists.is_empty() {
+            if let Some(why) = &self.library_error {
+                ui.add_space(8.0);
+                ui.label(RichText::new("Your Spotify library could not be read.").size(12.0).color(p.dim)).on_hover_text(why);
+                again = ui.link(RichText::new("Try again").size(12.0)).clicked();
+            } else if !self.no_spotify && !self.library_read && self.spotify_lists.is_empty() && self.albums.is_empty() && self.artists.is_empty() {
                 ui.add_space(8.0);
                 ui.label(RichText::new("Loading your library…").size(12.0).color(p.dim));
             }
         });
+        if again {
+            self.refresh_library(&ctx);
+        }
         if let Some(c) = hide {
             if crate::library::is_own(&c.id) {
                 self.edit(&ctx, Edit::Delete(c.id.clone()));

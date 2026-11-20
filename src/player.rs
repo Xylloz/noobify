@@ -153,6 +153,8 @@ enum Cmd {
     Yt(u64, youtube::Event),
     /// The songs of a playlist, read through the playback session.
     Playlist(String, std::sync::mpsc::Sender<Result<Vec<Track>, String>>),
+    /// The connected session, and the runtime it lives on.
+    Session(std::sync::mpsc::Sender<Result<(Session, tokio::runtime::Handle), String>>),
     /// Swap this song's YouTube match for another version.
     Rematch(Track, Option<String>),
 }
@@ -398,6 +400,15 @@ impl PlayerHandle {
         rx.recv_timeout(std::time::Duration::from_secs(60)).map_err(|_| "Spotify did not answer".to_owned())?
     }
 
+    /// Reads something through the playback session without holding the player up:
+    /// `ask` runs beside it. Blocks: call from a worker thread.
+    pub fn through<T, F: Future<Output = T>>(&self, ask: impl FnOnce(Session) -> F) -> Result<T, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.tx.send(Cmd::Session(tx)).map_err(|e| e.to_string())?;
+        let (session, runtime) = rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| "Spotify did not answer".to_owned())??;
+        Ok(runtime.block_on(ask(session)))
+    }
+
     /// (most played songs, similar artists) for an artist.
     pub fn artist(&self, id: &str) -> Result<(Vec<Track>, Vec<Card>), String> {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -573,6 +584,10 @@ impl Engine {
             }
             Cmd::Playlist(id, reply) => {
                 let _ = reply.send(self.playlist(&id).await);
+            }
+            Cmd::Session(reply) => {
+                let session = self.connect().await.and_then(|_| self.session.clone().ok_or("Not connected to Spotify".to_owned()));
+                let _ = reply.send(session.map(|s| (s, tokio::runtime::Handle::current())));
             }
             Cmd::Artist(id, reply) => {
                 let _ = reply.send(self.artist(&id).await);
@@ -1107,7 +1122,7 @@ impl Engine {
 
 /// Full details for a list of Spotify songs, kept in order. Each song is a request of
 /// its own, so many are asked for at once.
-async fn tracks_of(session: &Session, uris: &[SpotifyUri]) -> Vec<Track> {
+pub(crate) async fn tracks_of(session: &Session, uris: &[SpotifyUri]) -> Vec<Track> {
 let mut tracks = Vec::with_capacity(uris.len());
     for chunk in uris.chunks(24) {
         let mut jobs = tokio::task::JoinSet::new();

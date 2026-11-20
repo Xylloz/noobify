@@ -43,6 +43,46 @@ pub fn session() {
     });
 }
 
+/// `--probe-library`: what the session says the listener's Spotify library holds.
+/// Counts and a few names only.
+pub fn library() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let started = std::time::Instant::now();
+        let session = match crate::session::open(Err("the probe asks for no new sign-in".into())).await {
+            Ok(s) => s,
+            Err(e) => return println!("session failed: {e}"),
+        };
+        println!("{:5.2}s session open", started.elapsed().as_secs_f32());
+        match crate::shelf::playlists(&session).await {
+            Ok(lists) => {
+                println!("{:5.2}s {} playlists, {} with a picture", started.elapsed().as_secs_f32(), lists.len(), lists.iter().filter(|l| l.art.is_some()).count());
+                for l in lists.iter().take(4) {
+                    println!("        {} (owner {} letters) {:?}", l.name, l.owner.len(), l.art.as_deref().map(|a| &a[..a.len().min(40)]));
+                }
+            }
+            Err(e) => println!("playlists failed: {e}"),
+        }
+        if let Ok(liked) = crate::shelf::liked(&session).await {
+            let songs = crate::shelf::songs(&session, &liked[..liked.len().min(100)]).await;
+            println!("{:5.2}s the newest {} liked songs read, first: {:?}", started.elapsed().as_secs_f32(), songs.len(), songs.first().map(|t| format!("{} - {}", t.artists, t.name)));
+        }
+        match crate::shelf::library(&session).await {
+            Ok((lists, albums, artists)) => println!("{:5.2}s library: {} playlists ({} pictured), {} albums, {} artists", started.elapsed().as_secs_f32(), lists.len(), lists.iter().filter(|c| c.art.is_some()).count(), albums.len(), artists.len()),
+            Err(e) => println!("library failed: {e}"),
+        }
+        for set in ["collection", "artist"] {
+            match crate::shelf::kept(&session, set).await {
+                Ok(found) => {
+                    let kinds = |kind: &str| found.iter().filter(|(uri, _)| uri.starts_with(kind)).count();
+                    println!("{:5.2}s {set}: {} kept ({} tracks, {} albums, {} artists), newest {:?}", started.elapsed().as_secs_f32(), found.len(), kinds("spotify:track:"), kinds("spotify:album:"), kinds("spotify:artist:"), found.first());
+                }
+                Err(e) => println!("{set} failed: {e}"),
+            }
+        }
+    });
+}
+
 /// `--probe-play`: plays one track for a few seconds with librespot's log on screen.
 pub fn play() {
     use librespot_playback::{audio_backend, config::{AudioFormat, PlayerConfig}, mixer::{self, MixerConfig}, player::Player};
