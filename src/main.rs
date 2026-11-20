@@ -132,6 +132,8 @@ enum Msg {
     Tiles(u64, Vec<(Kind, Card)>),
     Tracks(u64, Vec<Track>),
     Section(u64, Section),
+    /// Covers found after their cards were shown, matched to them by id.
+    Covers(u64, Vec<Card>),
     /// The next stretch of the releases a row was opened on.
     Releases(u64, Result<Vec<Card>, String>),
     Done(u64, Result<(), String>),
@@ -1143,17 +1145,16 @@ impl App {
                             let dug = dig::dug();
                             send(Msg::Tracks(id, youtube::saved().into_iter().rev().filter(|t| dug.contains(&t.uri)).collect()));
                         } else {
-                            send(Msg::Tracks(id, dig::stream(&filter, &[])));
+                            dig::stream_each(&filter, &[], &mut |some| send(Msg::Tracks(id, some)));
                         }
                         Ok(())
                     }
                     Nav::YouTube(url) if url.starts_with("crates:") => {
                         // Every crate, three ways: for this listener, by sound, by place.
                         let grid = |title: &str, cards: Vec<Card>| Section { title: title.into(), kind: Kind::YtList, cards, shelf: false, more: Vec::new() };
-                        let all: Vec<Card> = {
-                            let jobs: Vec<_> = (0..dig::REGIONS.len() as u8).map(|r| std::thread::spawn(move || dig::region_cards(r))).collect();
-                            jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
-                        };
+                        // Every crate at once with the covers found before; the rest of the
+                        // covers are looked up after, and filled in as they come.
+                        let (all, uncovered) = dig::cards_now(&dig::CRATES.iter().collect::<Vec<_>>());
                         let cards = |crates: Vec<&'static dig::Crate>| -> Vec<Card> { crates.iter().filter_map(|cr| all.iter().find(|c| c.name == cr.name).cloned()).collect() };
                         let (title, sub) = match &url[7..] {
                             "now" => ("Right now", "What is being made now, your own kinds of music first"),
@@ -1185,6 +1186,13 @@ impl App {
                                     }
                                 }
                             }
+                        }
+                        // A few at a time, so they show up while the rest are still asked for.
+                        for some in uncovered.chunks(12) {
+                            if !alive() {
+                                break;
+                            }
+                            send(Msg::Covers(id, dig::covered(some.to_vec())));
                         }
                         Ok(())
                     }
@@ -2208,6 +2216,14 @@ impl App {
                     }
                 }
                 Msg::Section(id, s) if id == current => self.fresh.as_mut().unwrap_or(&mut self.page).sections.push(s),
+                Msg::Covers(id, found) if id == current => {
+                    let page = self.fresh.as_mut().unwrap_or(&mut self.page);
+                    for card in page.sections.iter_mut().flat_map(|s| s.cards.iter_mut()).filter(|c| c.art.is_none()) {
+                        if let Some(art) = found.iter().find(|f| f.id == card.id).and_then(|f| f.art.clone()) {
+                            card.art = Some(art);
+                        }
+                    }
+                }
                 Msg::Releases(id, found) if id == current => {
                     self.releases_loading = false;
                     match (found, self.page.sections.first_mut()) {
