@@ -10,7 +10,17 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const MISSING: &str = "YouTube needs yt-dlp. Install it with: winget install yt-dlp.yt-dlp (then restart noobify)";
+/// Why yt-dlp did not start, in terms of the copy of noobify this is.
+fn missing() -> String {
+    if own_tools().is_some() {
+        "yt-dlp.exe is missing from noobify's tools folder. Antivirus software sometimes removes it: restore or allow it there, or unzip noobify again."
+    } else if crate::youtube_edition() {
+        "The tools folder that came with noobify is missing. It has to stay next to noobify.exe: unzip noobify again and keep the folder together."
+    } else {
+        "YouTube needs yt-dlp. Install it with: winget install yt-dlp.yt-dlp (then restart noobify)"
+    }
+    .to_owned()
+}
 
 /// The tools that come with noobify (yt-dlp, ffmpeg, Deno): a `tools` folder beside
 /// the program, where the installer puts them. Empty when there is none.
@@ -38,7 +48,7 @@ pub fn keep_current() {
         let done = cmd.args(["-U", "--no-warnings"]).stdout(Stdio::piped()).stderr(Stdio::piped()).output();
         match done {
             Ok(out) if out.status.success() => {
-                let _ = std::fs::write(&stamp, b"");
+                let _ = crate::config::save(&stamp, b"");
                 crate::trace(&format!("tools: {}", String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or_default()));
             }
             // Left for the next start: no connection, or the file was in use.
@@ -128,7 +138,7 @@ pub fn link(track: &Track) -> String {
 }
 
 fn run(cmd: &mut Command) -> Result<Vec<u8>, String> {
-    let out = cmd.stderr(Stdio::piped()).output().map_err(|_| MISSING.to_owned())?;
+    let out = cmd.stderr(Stdio::piped()).output().map_err(|_| missing())?;
     if out.status.success() {
         return Ok(out.stdout);
     }
@@ -199,7 +209,7 @@ fn sound_pages<R>(f: impl FnOnce(&mut std::collections::HashMap<String, String>)
 
 fn save_sound_pages() {
     if let Ok(json) = sound_pages(|pages| serde_json::to_vec(pages)) {
-        let _ = std::fs::write(config::dir().join("soundcloud.json"), json);
+        let _ = crate::config::save(config::dir().join("soundcloud.json"), json);
     }
 }
 
@@ -223,7 +233,7 @@ pub(crate) fn kept<T: serde::Serialize + serde::de::DeserializeOwned>(name: &str
     if !empty(&made) {
         let _ = std::fs::create_dir_all(config::dir().join("pages"));
         if let Ok(json) = serde_json::to_vec(&(crate::now_secs(), &made)) {
-            let _ = std::fs::write(file, json);
+            let _ = crate::config::save(file, json);
         }
     }
     made
@@ -239,7 +249,7 @@ fn sound_auth() -> Vec<String> {
     }
     let file = config::dir().join("soundcloud.netrc");
     let wanted = format!("machine soundcloud login oauth password {token}\n");
-    if std::fs::read_to_string(&file).ok().as_deref() != Some(wanted.as_str()) && std::fs::write(&file, wanted).is_err() {
+    if std::fs::read_to_string(&file).ok().as_deref() != Some(wanted.as_str()) && crate::config::save(&file, wanted).is_err() {
         return Vec::new();
     }
     vec!["--netrc".into(), "--netrc-location".into(), file.display().to_string()]
@@ -320,7 +330,7 @@ fn note_sound(answers: &[(String, bool)]) {
         serde_json::to_vec(known)
     });
     if let Ok(json) = json {
-        let _ = std::fs::write(config::dir().join("soundcloud-ok.json"), json);
+        let _ = crate::config::save(config::dir().join("soundcloud-ok.json"), json);
     }
 }
 
@@ -519,7 +529,7 @@ pub fn chapters(id: &str) -> Vec<(u32, String)> {
     // A single chapter is just the whole video.
     let list = if list.len() < 2 { Vec::new() } else { list };
     let _ = std::fs::create_dir_all(bank());
-    let _ = std::fs::write(file, serde_json::to_string(&list).unwrap_or_default());
+    let _ = crate::config::save(file, serde_json::to_string(&list).unwrap_or_default());
     list
 }
 
@@ -663,7 +673,7 @@ fn music_among(ids: &[String]) -> std::collections::HashSet<String> {
         }
     }
     if let Ok(json) = serde_json::to_vec(&*all) {
-        let _ = std::fs::write(music_file(), json);
+        let _ = crate::config::save(music_file(), json);
     }
     yes
 }
@@ -1049,7 +1059,7 @@ pub fn saved() -> Vec<Track> {
 pub fn set_saved(tracks: &[Track]) {
     let _ = std::fs::create_dir_all(config::dir());
     if let Ok(s) = serde_json::to_string(tracks) {
-        let _ = std::fs::write(store(), s);
+        let _ = crate::config::save(store(), s);
     }
 }
 
@@ -1079,7 +1089,7 @@ pub fn edit_extras(id: &str, change: impl FnOnce(&mut Vec<Track>)) {
     }
     let _ = std::fs::create_dir_all(config::dir());
     if let Ok(s) = serde_json::to_string(&all) {
-        let _ = std::fs::write(extras_store(), s);
+        let _ = crate::config::save(extras_store(), s);
     }
 }
 
@@ -1159,7 +1169,7 @@ fn download(source: &Source, strict: bool, quick: bool) -> Result<Child, String>
         // second time round takes the next best.
         Source::Match(query, secs, _) => match ranked(query, *secs).into_iter().nth(if strict { 0 } else { 1 }) {
             Some(id) => {
-                let _ = std::fs::write(base.with_extension("id"), &id);
+                let _ = crate::config::save(base.with_extension("id"), &id);
                 vec![watch_url(&id)]
             }
             None => note(vec![format!("ytsearch1:{query}")]),
@@ -1177,7 +1187,7 @@ fn download(source: &Source, strict: bool, quick: bool) -> Result<Child, String>
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| MISSING.to_owned())
+        .map_err(|_| missing())
 }
 
 /// One song's audio in the song bank: a file on disk that is complete, or still
@@ -1260,7 +1270,7 @@ fn measure(path: &std::path::Path) {
         let summary = said.rsplit("Summary:").next().unwrap_or_default();
         let number = |after: &str, unit: &str| summary.split(after).nth(1)?.split(unit).next()?.trim().parse::<f32>().ok();
         if let (Some(lufs), Some(peak)) = (number("I:", "LUFS"), number("Peak:", "dBFS")) {
-            let _ = std::fs::write(&note, format!("{lufs} {peak}"));
+            let _ = crate::config::save(&note, format!("{lufs} {peak}"));
         }
     }
     BUSY.lock().unwrap().retain(|p| p != path);
@@ -1558,7 +1568,7 @@ pub fn use_version(track: &Track, want: Option<String>) -> Result<(), String> {
     tried.retain(|id| *id != next);
     tried.push(next);
     let _ = std::fs::create_dir_all(bank());
-    std::fs::write(base.with_extension("pick"), tried.join("\n")).map_err(|e| e.to_string())?;
+    crate::config::save(base.with_extension("pick"), tried.join("\n")).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(base.with_extension("ok"));
     let _ = std::fs::remove_file(base.with_extension("loud"));
     let _ = std::fs::remove_file(base.with_extension("id"));
@@ -1713,7 +1723,7 @@ pub fn ensure(source: Source) -> Arc<Cache> {
             fill(&job, &source, false);
         }
         if job.bytes.load(Ordering::Relaxed) > 0 {
-            let _ = std::fs::write(&complete, b"");
+            let _ = crate::config::save(&complete, b"");
             banked(|set| set.insert(key.clone()));
             measure(&job.path);
         } else {
@@ -1802,7 +1812,7 @@ fn fill(cache: &Cache, source: &Source, quick: bool) {
         if cache.bytes.load(Ordering::Relaxed) == 0 {
             if let Some(error) = said.lines().rev().find(|l| l.contains("ERROR")) {
                 crate::trace(&format!("audio: {error}"));
-                let _ = std::fs::write(config::dir().join("last-failure.txt"), error);
+                let _ = crate::config::save(config::dir().join("last-failure.txt"), error);
                 if error.contains("[youtube]") && (error.contains("not a bot") || error.contains("Too Many Requests")) {
                     REFUSED_UNTIL.store(crate::now_secs() + 600, Ordering::Relaxed);
                 }

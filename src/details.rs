@@ -35,7 +35,7 @@ pub fn tempo_and_key(track: &Track) -> Option<(f32, String)> {
         audio = youtube::decode_mono(&path, 0, 90, RATE);
     }
     let found = (audio.len() >= RATE * 20).then(|| (tempo(&audio), key(&audio)));
-    let _ = std::fs::write(note, serde_json::to_string(&found).unwrap_or_default());
+    let _ = crate::config::save(note, serde_json::to_string(&found).unwrap_or_default());
     found
 }
 

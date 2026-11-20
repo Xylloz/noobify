@@ -300,7 +300,7 @@ fn hour_of(at: u64) -> usize {
 }
 
 /// (year, month 1-12, day 1-31) of a day counted from 1970.
-fn civil(day: i64) -> (i64, u32, u32) {
+pub fn civil(day: i64) -> (i64, u32, u32) {
     let z = day + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);

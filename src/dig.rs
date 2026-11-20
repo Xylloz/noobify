@@ -329,7 +329,7 @@ pub fn passed() -> Vec<(u8, String, String)> {
 
 fn set_passed(list: Vec<(u8, String, String)>) {
     if let Ok(json) = serde_json::to_vec(&list) {
-        let _ = std::fs::write(passed_file(), json);
+        let _ = crate::config::save(passed_file(), json);
     }
     *PASSED.write().unwrap() = Some(list);
 }
@@ -401,7 +401,7 @@ pub fn heard_out(t: &Track, early: bool) {
     if changed {
         let json = skips(|map| serde_json::to_vec(map));
         if let Ok(json) = json {
-            let _ = std::fs::write(crate::config::dir().join("skips.json"), json);
+            let _ = crate::config::save(crate::config::dir().join("skips.json"), json);
         }
     }
 }
@@ -505,7 +505,7 @@ fn listened() -> [f32; 7] {
     if most > 0.0 {
         weights.iter_mut().for_each(|w| *w /= most);
         if let Ok(json) = serde_json::to_vec(&(day(), weights)) {
-            let _ = std::fs::write(file, json);
+            let _ = crate::config::save(file, json);
         }
     }
     weights
@@ -566,7 +566,7 @@ pub fn places() -> [f32; 10] {
             if most >= 2.0 {
                 weights.iter_mut().for_each(|w| *w /= most);
                 if let Ok(json) = serde_json::to_vec(&(day(), weights)) {
-                    let _ = std::fs::write(file, json);
+                    let _ = crate::config::save(file, json);
                 }
             }
         });
@@ -658,7 +658,7 @@ pub fn covered(crates: Vec<&'static Crate>) -> Vec<Card> {
         let mut all: std::collections::HashMap<String, String> = std::fs::read(covers_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         all.extend(crates.iter().zip(&covers).filter_map(|(cr, cover)| Some((cr.name.to_owned(), cover.clone()?))));
         if let Ok(json) = serde_json::to_vec(&all) {
-            let _ = std::fs::write(covers_file(), json);
+            let _ = crate::config::save(covers_file(), json);
         }
     }
     crates.into_iter().zip(covers).map(|(cr, cover)| card(cr, cover)).collect()

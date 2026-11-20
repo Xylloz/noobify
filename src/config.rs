@@ -93,14 +93,20 @@ fn path() -> PathBuf {
 }
 
 pub fn load() -> Config {
-    std::fs::read_to_string(path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let Ok(text) = std::fs::read_to_string(path()) else { return Config::default() };
+    serde_json::from_str(&text).unwrap_or_else(|e| {
+        // Kept, not overwritten: the next save would otherwise replace it with the defaults.
+        let aside = dir().join("config.damaged.json");
+        let _ = std::fs::rename(path(), &aside);
+        crate::report_fatal(&format!("the settings file could not be read ({e}); it was moved to {} and the settings start afresh", aside.display()), false);
+        Config::default()
+    })
 }
 
-/// Read-modify-write, so background threads never clobber each other's fields.
+/// Read-modify-write, one at a time, so background threads never clobber each other's fields.
 pub fn update(f: impl FnOnce(&mut Config)) {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut cfg = load();
     f(&mut cfg);
     let p = path();
@@ -108,6 +114,22 @@ pub fn update(f: impl FnOnce(&mut Config)) {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Ok(s) = serde_json::to_string_pretty(&cfg) {
-        let _ = std::fs::write(p, s);
+        let _ = save(p, s);
     }
+}
+
+/// Writes a file whole or not at all: to a temporary file beside it, which then takes
+/// its place. Written directly, a crash or power cut mid-save leaves half a file,
+/// which reads as no settings (or history, or saved songs) at all.
+pub fn save(file: impl AsRef<std::path::Path>, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let file = file.as_ref();
+    let mut name = file.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}-{}.tmp", std::process::id(), COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let temp = file.with_file_name(name);
+    let done = std::fs::write(&temp, contents).and_then(|()| std::fs::rename(&temp, file));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    done
 }
