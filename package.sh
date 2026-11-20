@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Builds the portable copy of noobify to hand to other people:
-#   dist/Noobify-<date>.zip  ->  Noobify/noobify.exe, tools/, client-id.txt, README.txt
-# Unzip anywhere, run noobify.exe; nothing else has to be installed.
+# Builds what is handed to other people, from one packaged folder:
+#   dist/Noobify-<edition>-<version>.zip        portable: unzip anywhere, run noobify.exe
+#   dist/Noobify-<edition>-<version>-setup.exe  installer; built when Inno Setup 6 is on
+#                                               this computer (winget install JRSoftware.InnoSetup)
+# Either way nothing else has to be installed to run noobify.
 #
 # The tools are copied from this computer's winget installs (yt-dlp, Deno, ffmpeg),
 # so they are the versions noobify was last run and tested with here.
@@ -67,6 +69,12 @@ Good to know
 - To remove noobify: delete this folder, and %APPDATA%\noobify if you want the
   settings gone too.
 
+What noobify is built with, and under which licences, is in LICENSES.txt.
+EOF
+# The installer leaves README.txt out, so the licences have a file of their own.
+cat > "$out/LICENSES.txt" <<'EOF'
+noobify comes with these programs and fonts by others:
+
 ffmpeg (https://ffmpeg.org) is licensed under the GPL; see tools\ffmpeg-LICENSE.txt.
 This build is from https://www.gyan.dev/ffmpeg/builds/, where its source is linked.
 yt-dlp (https://github.com/yt-dlp/yt-dlp) is in the public domain (Unlicense).
@@ -82,9 +90,21 @@ else
 fi
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 sed -i "s|__SIGNIN__|$signin|; s|__VERSION__|$version|" "$out/README.txt"
-sed -i 's/$/\r/' "$out/README.txt"
+sed -i 's/$/\r/' "$out/README.txt" "$out/LICENSES.txt"
 
 zip="dist/Noobify-$([ -e "$out/youtube-only" ] && echo youtube || echo spotify)-$version.zip"
 rm -f "$zip"
 powershell.exe -NoProfile -Command "Compress-Archive -Path '$(wslpath -w dist/package/Noobify)' -DestinationPath '$(wslpath -w "$zip")'"
 du -sh "$out"/* "$out"/tools/* "$zip"
+
+# The installer, when Inno Setup is on this computer.
+iscc="$(find "$(dirname "$(dirname "$packages")")/../Programs/Inno Setup 6" "/mnt/c/Program Files (x86)/Inno Setup 6" -maxdepth 1 -name ISCC.exe 2>/dev/null | head -1 || true)"
+if [ -z "$iscc" ]; then
+    echo "no installer built: Inno Setup 6 is not installed (winget install JRSoftware.InnoSetup)" >&2
+    exit 0
+fi
+setup="$(basename "$zip" .zip)-setup"
+icon="$(ls -t target/release/build/noobify-*/out/noobify.ico | head -1)"
+rm -f "dist/$setup.exe"
+"$iscc" /Q "/DAppVersion=$version" "/DSourceDir=$(wslpath -w "$out")" "/DIconFile=$(wslpath -w "$icon")" "/DOutputName=$setup" installer.iss
+du -sh "dist/$setup.exe"
