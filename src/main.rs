@@ -278,6 +278,8 @@ struct App {
     stats_open: u8,
     /// The next stretch of the Dig page is being fetched.
     dig_more: bool,
+    /// The sign-in screen shows the steps for one's own Spotify developer app.
+    own_app: bool,
     /// The last stretch asked for came back empty: it is not asked for again unasked.
     dig_dry: bool,
     /// The SoundCloud profile's rows in the library, and whether they were asked for.
@@ -699,6 +701,7 @@ impl App {
             stats_more: 0,
             stats_open: 0,
             dig_more: false,
+            own_app: false,
             dig_dry: false,
             sc_cards: Vec::new(),
             sc_asked: false,
