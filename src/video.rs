@@ -1,21 +1,440 @@
-//! Music videos. For a YouTube song that YouTube itself marks as an official music
-//! video, the picture is fetched to a temporary file (deleted when the song is left),
-//! decoded by ffmpeg and shown in step with the sound, which stays the song's own audio: both come from the same upload.
+//! Music videos. The picture of a song's official music video (what YouTube itself
+//! marks as one) is fetched to a temporary file (deleted when the song is left),
+//! decoded by ffmpeg and shown in step with the sound.
+//!
+//! The sound is never the video's. A song that is the video's own upload plays that
+//! upload's audio, and the two are in step by nature. Any other song plays the record:
+//! the label's audio, as it was made, where the video usually carries a cleaned-up
+//! edit. Its official video is looked for (`picture_for`) and shown under the record's
+//! sound, but only when the two can be lined up honestly, because a video is often
+//! not the record's edit: it opens with a scene, stops for a skit, or is cut shorter.
+//!
+//! The rule, and why. Lengths say too little. Of the videos tried while this was
+//! written, the ones a few seconds longer than their records were the record whole
+//! behind an intro (7 to 25 s), but one 65 s longer was the record in three pieces
+//! around two scenes, and a 13-minute film had the song in no order at all. So the
+//! sounds themselves are compared. The video's sound is fetched once (its smallest
+//! audio, a second or two of work) and both are reduced to an outline: how much the
+//! loudness rises in every 20 ms. A cleaned-up edit keeps that outline (a blanked
+//! word is a few missing rises among thousands), and it does not depend on how loud
+//! either was mastered. Each ten seconds of the record is then looked for in the
+//! video (`line_up`), which gives the pieces the record lies in there: one, when the
+//! video is the record's own edit, behind an intro or not; one more for every scene
+//! the video stops the song for, which the picture then steps over as the song goes
+//! on. The picture is shown only when nine in ten of the record's ten-second parts
+//! are the same sound in the video where they were found, in five pieces at most
+//! (`Fit::holds`). A video that is another take of the song, that leaves a verse out
+//! or plays over it, fails more parts than that and shows no picture, rather than one
+//! out of step; so does one whose picture is only a still cover (`moving`). What was
+//! found, "none" included, is noted beside the song's audio in the bank and asked
+//! once.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Whether YouTube lists this video as an official music video, as opposed to a
-/// still cover ("art track") or someone's upload. `None` when it could not be asked.
-pub fn is_music_video(id: &str) -> Option<bool> {
+use crate::api::Track;
+
+/// What YouTube says an upload is.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum Kind {
+    /// An official music video.
+    Video,
+    /// The record itself: the label's audio under a still cover (an "art track").
+    Record,
+    /// Somebody's upload, or anything else.
+    Other,
+}
+
+impl Kind {
+    /// From YouTube's own name for it ("MUSIC_VIDEO_TYPE_OMV").
+    pub fn named(said: &str) -> Self {
+        match said {
+            "MUSIC_VIDEO_TYPE_OMV" => Kind::Video,
+            "MUSIC_VIDEO_TYPE_ATV" => Kind::Record,
+            _ => Kind::Other,
+        }
+    }
+}
+
+/// What each upload is, as far as YouTube has said: it never changes, so it is kept
+/// on disk and each upload is asked about once, ever.
+static KINDS: Mutex<Option<HashMap<String, Kind>>> = Mutex::new(None);
+
+fn kinds_file() -> std::path::PathBuf {
+    crate::config::dir().join("kinds.json")
+}
+
+fn kinds<R>(f: impl FnOnce(&mut HashMap<String, Kind>) -> R) -> R {
+    let mut all = KINDS.lock().unwrap();
+    f(all.get_or_insert_with(|| std::fs::read(kinds_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()))
+}
+
+/// Remembers what YouTube said these uploads are. Search answers carry it for every
+/// row, which saves asking about each one.
+pub fn note_kinds(found: impl IntoIterator<Item = (String, Kind)>) {
+    let json = kinds(|all| {
+        let before = all.len();
+        all.extend(found);
+        (all.len() > before).then(|| serde_json::to_vec(all).ok()).flatten()
+    });
+    if let Some(json) = json {
+        let _ = crate::config::save(kinds_file(), json);
+    }
+}
+
+/// What this upload is, if YouTube has already said. Never asks.
+pub fn known_kind(id: &str) -> Option<Kind> {
+    kinds(|all| all.get(id).copied())
+}
+
+/// What this upload is, asking YouTube when it is not known yet. `None` when it could
+/// not be asked.
+pub fn kind(id: &str) -> Option<Kind> {
+    if let Some(known) = known_kind(id) {
+        return Some(known);
+    }
     let body = serde_json::json!({ "videoId": id, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en" } } });
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build().into();
     let v: serde_json::Value = agent.post("https://music.youtube.com/youtubei/v1/player?prettyPrint=false").send_json(&body).ok()?.body_mut().read_json().ok()?;
-    Some(v["videoDetails"]["musicVideoType"].as_str()? == "MUSIC_VIDEO_TYPE_OMV")
+    // (An answer without the video's details is a refusal, not a "no": YouTube now
+    // and then answers every such question with "sign in to confirm you're not a bot".)
+    let details = v["videoDetails"].as_object()?;
+    let kind = details.get("musicVideoType").and_then(|said| said.as_str()).map_or(Kind::Other, Kind::named);
+    note_kinds([(id.to_owned(), kind)]);
+    Some(kind)
+}
+
+/// Whether YouTube lists this video as an official music video, as opposed to a
+/// still cover ("art track") or someone's upload. `None` when it could not be asked.
+pub fn is_music_video(id: &str) -> Option<bool> {
+    kind(id).map(|kind| kind == Kind::Video)
+}
+
+/// The picture for a song: which video, and where the song lies in it. Each piece is
+/// (from where in the song, in ms; how much later in the video that is, in ms), the
+/// first from the song's start. A video that is the record's own edit has one piece;
+/// one that stops for a scene has a piece on either side of it.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Picture {
+    pub id: String,
+    pub pieces: Vec<(u32, i32)>,
+}
+
+impl Picture {
+    /// The picture of an upload under its own sound: in step by nature.
+    fn own(id: &str) -> Self {
+        Self { id: id.to_owned(), pieces: vec![(0, 0)] }
+    }
+
+    /// Where in the video the picture for the sound at `pos_ms` is.
+    pub fn at(&self, pos_ms: u32) -> u32 {
+        let later = self.pieces.iter().rev().find(|(from, _)| *from <= pos_ms).or(self.pieces.first()).map_or(0, |piece| piece.1);
+        (pos_ms as i64 + later as i64).max(0) as u32
+    }
+}
+
+/// How often the sound is sampled for comparing: speech and drums are well below
+/// half of this, and a whole song is a few megabytes.
+const RATE: usize = 8000;
+/// One step of a sound's outline, in ms. Half a picture at 25 frames a second: fine
+/// enough that the picture is never visibly early or late.
+const HOP_MS: usize = 20;
+/// The part of a song that is checked on its own, in steps: ten seconds.
+const PART: usize = 10_000 / HOP_MS;
+/// How alike a part of the song and the video have to be to be the same sound. Parts
+/// of the same recording measured 0.57 and up (mostly over 0.8) and parts of
+/// different songs 0.28 and under, in the songs tried while this was written.
+const SAME: f32 = 0.5;
+/// What a change of place has to gain over staying put (see `line_up`).
+const MOVE: f32 = 0.3;
+
+/// The outline of a sound: for every 20 ms, how much louder it got than the 20 ms
+/// before (never less than nothing), with the average taken off. Drum hits and
+/// syllables stand out as spikes whose pattern is the same in every copy of a
+/// recording, however loud it was mastered and however it was compressed.
+fn outline(samples: &[f32]) -> Vec<f32> {
+    // (In log terms, so loud and quiet passages count alike; nothing under -50 dB,
+    // or the edge of a blanked word would outweigh everything.)
+    let loud: Vec<f32> = samples.chunks(RATE * HOP_MS / 1000).map(|c| (c.iter().map(|s| s * s).sum::<f32>() / c.len() as f32 + 1e-5).ln()).collect();
+    let mut rise: Vec<f32> = std::iter::once(0.0).chain(loud.windows(2).map(|w| (w[1] - w[0]).clamp(0.0, 3.0))).collect();
+    let mean = rise.iter().sum::<f32>() / rise.len().max(1) as f32;
+    rise.iter_mut().for_each(|r| *r -= mean);
+    rise
+}
+
+/// How alike `song[from..to]` and the video `lag` steps later are, from -1 to 1
+/// (1: the same outline). 0 when the video does not cover all of the stretch, or one
+/// of them is silent there.
+fn alike(song: &[f32], video: &[f32], lag: i64, from: usize, to: usize) -> f32 {
+    if from as i64 + lag < 0 || to as i64 + lag > video.len() as i64 || to > song.len() || from >= to {
+        return 0.0;
+    }
+    let there = &video[(from as i64 + lag) as usize..(to as i64 + lag) as usize];
+    let (mut both, mut a, mut b) = (0.0f32, 0.0f32, 0.0f32);
+    for (x, y) in song[from..to].iter().zip(there) {
+        both += x * y;
+        a += x * x;
+        b += y * y;
+    }
+    if a <= 0.0 || b <= 0.0 { 0.0 } else { both / (a * b).sqrt() }
+}
+
+/// How a video's sound lies against a song's.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Fit {
+    /// The song in the video, as `Picture::pieces`.
+    pub pieces: Vec<(u32, i32)>,
+    /// How many ten-second parts of the song there are to check (silent ones are
+    /// not), and how many of them are the same sound as the video where they lie.
+    pub parts: usize,
+    pub agreeing: usize,
+}
+
+impl Fit {
+    /// Whether the picture can be shown in step with the song from start to end:
+    /// nine in ten of its parts are the same sound in the video, in no more than five
+    /// pieces. The tenth allows for an ending that fades out differently or a few
+    /// seconds the video does not have; a video that is another take of the song, or
+    /// that leaves the record for longer, loses far more than that.
+    pub fn holds(&self) -> bool {
+        self.parts >= 3 && self.agreeing * 10 >= self.parts * 9 && self.pieces.len() <= 5
+    }
+}
+
+/// Finds where a song lies in a video, both given by their outlines.
+///
+/// Each ten-second part of the song is looked for everywhere in the video, and where
+/// the parts are found says how the video is put together: all at the same distance
+/// when it is the record's own edit (behind an intro or not), and at a greater one
+/// after every scene the video stops the song for. A song repeats itself, though, and
+/// a chorus is found at every chorus, so the parts are not simply believed one by
+/// one: of all the ways through them, the one is taken where they are most alike in
+/// sum, the video only ever goes forward, and every change of place has to gain more
+/// than staying would (`MOVE`), which the same chorus elsewhere does not. Where one
+/// piece ends and the next begins is then found to a fifth of a second, and the
+/// song's parts are counted against the video as so lined up.
+/// `None` when either is too short to tell.
+fn line_up(song: &[f32], video: &[f32]) -> Option<Fit> {
+    let m = video.len() as i64;
+    if song.len() < 3 * PART || video.len() < 3 * PART {
+        return None;
+    }
+    let starts: Vec<usize> = (0..song.len() - PART + 1).step_by(PART).collect();
+    let mean = song.iter().map(|x| x * x).sum::<f32>() / song.len() as f32;
+    // (A silent part has no outline to compare.)
+    let sounding: Vec<bool> = starts.iter().map(|&from| song[from..from + PART].iter().map(|x| x * x).sum::<f32>() / PART as f32 >= mean * 0.05).collect();
+    // Where each part is found best: a coarse pass over every place, on outlines
+    // thinned to a fifth (0.1 s steps), then the exact place among its neighbours.
+    let thin = |v: &[f32]| v.chunks(5).map(|c| c.iter().sum::<f32>()).collect::<Vec<f32>>();
+    let (s, v) = (thin(song), thin(video));
+    let mut places: Vec<i64> = Vec::new();
+    for (&from, _) in starts.iter().zip(&sounding).filter(|(_, sounding)| **sounding) {
+        let (a, b) = (from / 5, (from + PART) / 5);
+        let Some((_, near)) = (-(a as i64)..=v.len() as i64 - b as i64).map(|lag| (alike(&s, &v, lag, a, b), lag * 5)).max_by(|x, y| x.0.total_cmp(&y.0)) else { continue };
+        let Some((found, lag)) = (near - 8..=near + 8).map(|lag| (alike(song, video, lag, from, from + PART), lag)).max_by(|x, y| x.0.total_cmp(&y.0)) else { continue };
+        if found >= SAME && !places.iter().any(|p| (p - lag).abs() <= 2) {
+            places.push(lag);
+        }
+    }
+    if places.is_empty() {
+        return Some(Fit { pieces: vec![(0, 0)], parts: sounding.iter().filter(|s| **s).count(), agreeing: 0 });
+    }
+    // How alike every part is at every such place, and the best way through them.
+    let at = |k: usize, lag: i64| (lag - 1..=lag + 1).map(|lag| alike(song, video, lag, starts[k], starts[k] + PART)).fold(0.0f32, f32::max);
+    let gain: Vec<Vec<f32>> = (0..starts.len()).map(|k| places.iter().map(|&lag| if sounding[k] { at(k, lag) - SAME } else { 0.0 }).collect()).collect();
+    let mut best: Vec<Vec<(f32, usize)>> = vec![gain[0].iter().map(|g| (*g, 0)).collect()];
+    for k in 1..starts.len() {
+        let row = (0..places.len())
+            .map(|c| {
+                // (Forward only: the part before lies earlier in the video.)
+                let before = (0..places.len()).filter(|&p| p == c || places[c] > places[p] - PART as i64).map(|p| (best[k - 1][p].0 - if p == c { 0.0 } else { MOVE }, p));
+                let (sum, p) = before.max_by(|x, y| x.0.total_cmp(&y.0)).unwrap_or((best[k - 1][c].0, c));
+                (sum + gain[k][c], p)
+            })
+            .collect();
+        best.push(row);
+    }
+    let mut way = vec![0; starts.len()];
+    way[starts.len() - 1] = (0..places.len()).max_by(|&x, &y| best[starts.len() - 1][x].0.total_cmp(&best[starts.len() - 1][y].0))?;
+    for k in (1..starts.len()).rev() {
+        way[k - 1] = best[k][way[k]].1;
+    }
+    // The pieces, each from where its sound takes over from the one before: the point
+    // in the two parts around the change that leaves most of both sides alike.
+    let mut pieces: Vec<(usize, i64)> = vec![(0, places[way[0]])];
+    for k in 1..starts.len() {
+        let (was, now) = (places[way[k - 1]], places[way[k]]);
+        if was == now {
+            continue;
+        }
+        let (from, to) = (starts[k - 1], (starts[k] + PART).min(song.len()));
+        let side = |lag: i64, i: usize| video.get((i as i64 + lag).max(0) as usize).map_or(0.0, |v| song[i] * v);
+        let turn = (from..to).step_by(10).max_by(|&x, &y| {
+            let sum = |t: usize| (from..t).map(|i| side(was, i)).sum::<f32>() + (t..to).map(|i| side(now, i)).sum::<f32>();
+            sum(x).total_cmp(&sum(y))
+        });
+        pieces.push((turn.unwrap_or(starts[k]), now));
+    }
+    // The video as the song would see it, and the parts counted against that.
+    let lag_at = |i: usize| pieces.iter().rev().find(|(from, _)| *from <= i).map_or(0, |piece| piece.1);
+    let seen: Vec<f32> = (0..song.len()).map(|i| usize::try_from(i as i64 + lag_at(i)).ok().filter(|&j| (j as i64) < m).map_or(0.0, |j| video[j])).collect();
+    let agreeing = (0..starts.len()).filter(|&k| sounding[k] && (-1..=1).any(|lag| alike(song, &seen, lag, starts[k], starts[k] + PART) >= SAME)).count();
+    Some(Fit { pieces: pieces.into_iter().map(|(from, lag)| ((from * HOP_MS) as u32, (lag * HOP_MS as i64) as i32)).collect(), parts: sounding.iter().filter(|s| **s).count(), agreeing })
+}
+
+/// Whether a video's picture moves, told from what yt-dlp lists of its streams (each
+/// with its height, its coding and its bitrate in kbit/s). Labels put many records up
+/// as a still or barely stirring cover that YouTube files as a music video all the
+/// same. Such a picture costs next to nothing to encode: 70 to 110 kbit/s for the
+/// H.264 at 720 lines in the ones looked at, where real videos took 1000 and more.
+/// So the stream that would be shown (the biggest H.264 up to 720 lines; the lightest
+/// where YouTube lists it twice) has to take 250 at least. Taken to move when the
+/// list does not say.
+fn moving(streams: &serde_json::Value) -> bool {
+    let shown: Vec<(u64, f64)> = streams
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["vcodec"].as_str().is_some_and(|c| c.starts_with("avc1")))
+        .filter_map(|s| Some((s["height"].as_u64().filter(|h| *h <= 720)?, s["vbr"].as_f64().filter(|rate| *rate > 0.0)?)))
+        .collect();
+    let Some(height) = shown.iter().map(|s| s.0).max() else { return true };
+    shown.iter().filter(|s| s.0 == height).map(|s| s.1).fold(f64::MAX, f64::min) >= 250.0
+}
+
+/// The sound of a video as mono samples, for comparing: its smallest audio, fetched
+/// to a file that is deleted again. Empty for a video whose picture is a still: there
+/// is nothing to show. `None` when it could not be fetched.
+fn sound_of(id: &str) -> Option<Vec<f32>> {
+    let folder = crate::config::dir().join("lineup");
+    std::fs::create_dir_all(&folder).ok()?;
+    let file = Temp(folder.join(format!("{id}.sound")));
+    let fetched = crate::youtube::tool("yt-dlp")
+        .args(["--no-js-runtimes", "--no-warnings", "--quiet", "--no-playlist", "--no-part", "--force-overwrites", "--no-simulate"])
+        .args(["--print", "%(formats.:.{height,vcodec,vbr})j", "-f", "worstaudio/bestaudio/worst", "-o"])
+        .arg(&file.0)
+        .arg(format!("https://www.youtube.com/watch?v={id}"))
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !fetched.status.success() {
+        return None;
+    }
+    if !moving(&serde_json::from_slice(&fetched.stdout).ok()?) {
+        return Some(Vec::new());
+    }
+    Some(crate::youtube::decode_mono(&file.0, 0, 1200, RATE)).filter(|samples| !samples.is_empty())
+}
+
+/// What is noted about a song's video, read back: `Some(None)` for "it has none that
+/// lines up". Nothing when the note is about audio from another upload (`from`) than
+/// the song has now. A note reads "<audio's id> <video's id> <from>:<later> ...",
+/// or "<audio's id> -".
+fn noted(note: &str, from: &str) -> Option<Option<Picture>> {
+    let mut words = note.split_whitespace();
+    if words.next()? != from {
+        return None;
+    }
+    let id = words.next()?;
+    if id == "-" {
+        return Some(None);
+    }
+    let pieces: Vec<(u32, i32)> = words.map(|piece| piece.split_once(':').and_then(|(from, later)| Some((from.parse().ok()?, later.parse().ok()?)))).collect::<Option<_>>()?;
+    (!pieces.is_empty()).then(|| Some(Picture { id: id.to_owned(), pieces }))
+}
+
+/// The note `noted` reads back.
+fn note_of(from: &str, picture: Option<&Picture>) -> String {
+    match picture {
+        Some(p) => format!("{from} {} {}", p.id, p.pieces.iter().map(|(from, later)| format!("{from}:{later}")).collect::<Vec<_>>().join(" ")),
+        None => format!("{from} -"),
+    }
+}
+
+/// The official music video to show for a song and where the song lies in it, or
+/// `None` when there is none that can be shown in step (see the top of this file).
+/// A song that is itself the video's upload has it by nature. Takes a few seconds the
+/// first time a song is asked about, and is read from a note after that.
+pub fn picture_for(track: &Track) -> Option<Picture> {
+    find_picture(track, &mut |line| crate::trace(&format!("video: {line}")))
+}
+
+/// `picture_for`, telling `say` how it went.
+pub fn find_picture(track: &Track, say: &mut dyn FnMut(String)) -> Option<Picture> {
+    let source = crate::youtube::source_for(track, true)?;
+    let (artist, title) = match &source {
+        crate::youtube::Source::Video(id) => {
+            let said = if id.starts_with("soundcloud:") { Some(Kind::Other) } else { crate::youtube::kind_of(track) };
+            let Some(said) = said else {
+                say(format!("YouTube would not say what {id} is"));
+                return None;
+            };
+            match said {
+                Kind::Video => return Some(Picture::own(id)),
+                // The label's audio: its video is another upload, looked for below.
+                Kind::Record => (track.artists.clone(), track.name.clone()),
+                Kind::Other => return None,
+            }
+        }
+        crate::youtube::Source::Match(query, ..) => query.split_once(" - ").map(|(artist, title)| (artist.to_owned(), title.to_owned()))?,
+    };
+    let Some(audio) = crate::youtube::banked_within(track, 90) else {
+        say(format!("the audio of {title} did not come: nothing to line a picture up with"));
+        return None;
+    };
+    let from = crate::youtube::matched_id(track)?;
+    let note = crate::youtube::video_note(track)?;
+    if let Some(known) = std::fs::read_to_string(&note).ok().and_then(|note| noted(&note, &from)) {
+        return known;
+    }
+    // A song played by Spotify itself is not the audio in the bank. The two are the
+    // same record only as far as their lengths say so; when those differ, where the
+    // picture belongs in what is heard is not known.
+    if track.uri.starts_with("spotify:") && crate::youtube::length_of(track).is_none_or(|ms| ms.abs_diff(track.duration_ms) > 1500) {
+        say(format!("the audio matched for {title} is not as long as Spotify's: no picture"));
+        return None;
+    }
+    // No label's audio was found and the song plays from the video itself.
+    if from.len() == 11 && kind(&from) == Some(Kind::Video) {
+        return Some(Picture::own(&from));
+    }
+    let Some(found) = crate::youtube::official_videos(&artist, &title) else {
+        say(format!("YouTube could not be asked for the video of {title}"));
+        return None;
+    };
+    say(format!("{} official video(s) for {artist} - {title}: {found:?}", found.len()));
+    let song = outline(&crate::youtube::decode_mono(&audio, 0, 1200, RATE));
+    let (mut picture, mut sure) = (None, true);
+    for (id, secs) in found.iter().filter(|(id, secs)| *id != from && *secs <= 1200).take(3) {
+        let Some(sound) = sound_of(id) else {
+            say(format!("{id}: its sound could not be fetched"));
+            sure = false;
+            continue;
+        };
+        if sound.is_empty() {
+            say(format!("{id} ({secs} s): its picture is a still, nothing to show"));
+            continue;
+        }
+        let Some(fit) = line_up(&song, &outline(&sound)) else {
+            say(format!("{id} ({secs} s): too short to compare"));
+            continue;
+        };
+        let pieces: Vec<String> = fit.pieces.iter().map(|(from, later)| format!("from {:.1} s of the song {:+.2} s", *from as f32 / 1000.0, *later as f32 / 1000.0)).collect();
+        say(format!("{id} ({secs} s): {} of {} parts agree, {}: {}", fit.agreeing, fit.parts, pieces.join("; "), if fit.holds() { "lines up" } else { "does not line up" }));
+        if fit.holds() {
+            picture = Some(Picture { id: id.clone(), pieces: fit.pieces });
+            break;
+        }
+    }
+    // (Not noted when a video could not be tried: it may line up another day.)
+    if picture.is_some() || sure {
+        let _ = crate::config::save(&note, note_of(&from, picture.as_ref()));
+    }
+    picture
 }
 
 /// One decoded picture: when it belongs in the song (ms) and its RGBA pixels.
@@ -233,4 +652,130 @@ fn work(s: &Shared, id: &str, wake: &dyn Fn()) -> Option<()> {
         }
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A made-up outline `steps` long: a hit now and then, as drums and syllables
+    /// make, different for every `seed`.
+    fn sound(seed: u64, steps: usize) -> Vec<f32> {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        (0..steps).map(|_| if next() < 0.12 { next() * 3.0 - 0.18 } else { -0.18 }).collect()
+    }
+
+    /// Three minutes of a song.
+    fn song() -> Vec<f32> {
+        sound(1, 18 * PART)
+    }
+
+    #[test]
+    fn the_record_behind_an_intro_lines_up() {
+        let video = [sound(2, 733), song(), sound(3, 400)].concat();
+        let fit = line_up(&song(), &video).unwrap();
+        assert_eq!(fit.pieces, vec![(0, 733 * HOP_MS as i32)]);
+        assert!(fit.holds() && fit.agreeing == 18, "{fit:?}");
+    }
+
+    #[test]
+    fn a_video_that_starts_a_little_into_the_song_lines_up() {
+        let fit = line_up(&song(), &song()[150..]).unwrap();
+        assert_eq!(fit.pieces, vec![(0, -3000)]);
+        assert!(fit.holds(), "{fit:?}");
+        // What cannot be shown yet holds the first picture.
+        assert_eq!(Picture { id: String::new(), pieces: fit.pieces }.at(1000), 0);
+    }
+
+    #[test]
+    fn a_scene_in_the_middle_is_stepped_over() {
+        let (song, cut) = (song(), 4270);
+        let video = [sound(2, 700), song[..cut].to_vec(), sound(3, 1200), song[cut..].to_vec()].concat();
+        let fit = line_up(&song, &video).unwrap();
+        assert!(fit.holds(), "{fit:?}");
+        assert_eq!(fit.pieces.len(), 2, "{fit:?}");
+        assert_eq!((fit.pieces[0], fit.pieces[1].1), ((0, 14_000), 38_000));
+        // The change is found to a fifth of a second or so.
+        assert!(fit.pieces[1].0.abs_diff((cut * HOP_MS) as u32) <= 400, "{fit:?}");
+        let picture = Picture { id: String::new(), pieces: fit.pieces };
+        assert_eq!((picture.at(60_000), picture.at(120_000)), (74_000, 158_000));
+    }
+
+    #[test]
+    fn a_cleaned_up_edit_is_the_same_sound() {
+        let mut video = song();
+        // A word blanked every seven seconds, half a second each.
+        for from in (200..video.len() - 25).step_by(350) {
+            video[from..from + 25].fill(-0.18);
+        }
+        let fit = line_up(&song(), &video).unwrap();
+        assert_eq!(fit.pieces, vec![(0, 0)]);
+        assert!(fit.holds(), "{fit:?}");
+    }
+
+    #[test]
+    fn another_song_does_not_line_up() {
+        let fit = line_up(&song(), &sound(7, 20 * PART)).unwrap();
+        assert!(!fit.holds() && fit.agreeing == 0, "{fit:?}");
+    }
+
+    #[test]
+    fn a_video_without_a_verse_of_the_record_does_not_line_up() {
+        // The middle third is something else: another take, or a part played live.
+        let song = song();
+        let video = [song[..6 * PART].to_vec(), sound(5, 6 * PART), song[12 * PART..].to_vec()].concat();
+        let fit = line_up(&song, &video).unwrap();
+        assert!(!fit.holds() && fit.agreeing <= 13, "{fit:?}");
+    }
+
+    #[test]
+    fn a_chorus_heard_again_is_not_another_place() {
+        // The same twenty seconds three times over, verses between: every chorus is
+        // found at every chorus, and the song still lies in the video in one piece.
+        let chorus = sound(9, 2 * PART);
+        let song = [sound(1, 3 * PART), chorus.clone(), sound(2, 4 * PART), chorus.clone(), sound(3, 3 * PART), chorus].concat();
+        let video = [sound(4, 512), song.clone()].concat();
+        let fit = line_up(&song, &video).unwrap();
+        assert_eq!(fit.pieces, vec![(0, 512 * HOP_MS as i32)]);
+        assert!(fit.holds(), "{fit:?}");
+    }
+
+    #[test]
+    fn a_note_is_read_back_as_it_was_written() {
+        let picture = Picture { id: "hsm4poTWjMs".into(), pieces: vec![(0, 13_980), (85_400, 38_220)] };
+        assert_eq!(noted(&note_of("-tmSSWl-ZoA", Some(&picture)), "-tmSSWl-ZoA"), Some(Some(picture.clone())));
+        assert_eq!(noted(&note_of("-tmSSWl-ZoA", None), "-tmSSWl-ZoA"), Some(None));
+        // Noted for other audio than the song has now: not known.
+        assert_eq!(noted(&note_of("-tmSSWl-ZoA", Some(&picture)), "0duGMG-_0zw"), None);
+        assert_eq!(noted("", "-tmSSWl-ZoA"), None);
+    }
+
+    #[test]
+    fn a_still_cover_is_not_a_moving_picture() {
+        let streams = |plain: f64| serde_json::json!([
+            { "height": 90, "vcodec": "none", "vbr": 0 },
+            { "height": 360, "vcodec": "avc1.4D401E", "vbr": 12.4 },
+            { "height": 720, "vcodec": "avc1.4D4020", "vbr": plain * 3.0 },
+            { "height": 720, "vcodec": "avc1.4D4020", "vbr": plain },
+            { "height": 720, "vcodec": "vp09.00.40.08", "vbr": 835.1 },
+            { "height": 1080, "vcodec": "avc1.64002A", "vbr": 4000.0 },
+        ]);
+        assert!(!moving(&streams(112.7)));
+        assert!(moving(&streams(1003.8)));
+        // Not said: not held against it.
+        assert!(moving(&serde_json::json!([])));
+    }
+
+    #[test]
+    fn youtube_names_what_an_upload_is() {
+        assert_eq!(Kind::named("MUSIC_VIDEO_TYPE_OMV"), Kind::Video);
+        assert_eq!(Kind::named("MUSIC_VIDEO_TYPE_ATV"), Kind::Record);
+        assert_eq!(Kind::named("MUSIC_VIDEO_TYPE_UGC"), Kind::Other);
+    }
 }

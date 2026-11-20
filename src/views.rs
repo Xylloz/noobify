@@ -971,6 +971,9 @@ impl App {
             let (track, _) = self.versions.take().unwrap();
             if let Some(pl) = &self.player {
                 self.toast = Some((std::time::Instant::now(), format!("Switching the version of {}", track.name)));
+                // Its video was lined up with the audio it had: no picture until it is
+                // lined up afresh with the new one, the next time noobify starts.
+                self.video_kind.insert(track.uri.clone(), Some(None));
                 pl.rematch(track, want);
             }
         } else if close {
@@ -1124,7 +1127,8 @@ impl App {
         let TEXT_H: f32 = 84.0 + fact_lines as f32 * 19.0;
         // A song with an official music video can show it where the cover is, as a
         // wide picture instead of a square.
-        let has_video = self.has_video(&ctx, &t);
+        let picture = self.has_video(&ctx, &t);
+        let has_video = picture.is_some();
         let wide = has_video && self.video_on;
         let side = if wide && !has_words {
             ((top.height() - TEXT_H) * 16.0 / 9.0).min(top.width()).clamp(160.0, 1600.0)
@@ -1177,9 +1181,10 @@ impl App {
             ui.painter().rect_filled(art.expand(grow).translate(vec2(0.0, 4.0)), 8.0 + grow, Color32::from_black_alpha(alpha / soften));
         }
         let sharp = self.big_art.as_ref().filter(|(uri, _)| *uri == t.uri).map(|(_, url)| url.as_str());
-        if wide {
+        if let Some(picture) = picture.filter(|_| wide) {
             let art = snap(ui, art);
-            let id = t.uri.trim_start_matches("youtube:").to_owned();
+            // The picture's place in the video: a record begins some way into its video.
+            let (id, pos) = (picture.id.clone(), picture.at(pos));
             if self.video.as_ref().is_none_or(|(of, _, _)| *of != id) {
                 let wake = ctx.clone();
                 self.video = Some((id.clone(), crate::video::Video::open(&id, pos, move || wake.request_repaint()), None));
@@ -1196,7 +1201,8 @@ impl App {
                     Some(tex) => egui::Image::from_texture(&*tex).corner_radius(6.0).paint_at(ui, art),
                     None => {
                         // Until the first picture arrives: the video's own still, uncropped.
-                        let still = sharp.or(t.art_big.as_deref()).unwrap_or_default();
+                        let of_video = format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg");
+                        let still = if t.uri.ends_with(&id) { sharp.or(t.art_big.as_deref()).unwrap_or_default() } else { &of_video };
                         let bars = if still.ends_with("/sddefault.jpg") || still.ends_with("/hqdefault.jpg") { 0.125 } else { 0.0 };
                         if !still.is_empty() {
                             crate::art::touch(still);
