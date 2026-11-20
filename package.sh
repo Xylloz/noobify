@@ -25,9 +25,9 @@ export WSLENV="NOOBIFY_UPDATE_URL:${WSLENV:-}"
 packages="$(wslpath "$(cmd.exe /c 'echo %LOCALAPPDATA%' 2>/dev/null | tr -d '\r')")/Microsoft/WinGet/Packages"
 out="dist/package/Noobify"
 
-cargo.exe build --release
+cargo.exe build --profile dist
 rm -rf dist/package && mkdir -p "$out/tools"
-cp target/release/noobify.exe "$out/"
+cp target/dist/noobify.exe "$out/"
 
 # One of each tool, wherever winget unpacked it.
 for want in "yt-dlp.yt-dlp*:yt-dlp.exe" "DenoLand.Deno*:deno.exe" "Gyan.FFmpeg*:ffmpeg.exe"; do
@@ -103,7 +103,7 @@ if [ -z "$iscc" ]; then
     exit 0
 fi
 setup="$(basename "$zip" .zip)-setup"
-icon="$(ls -t target/release/build/noobify-*/out/noobify.ico | head -1)"
+icon="$(ls -t target/dist/build/noobify-*/out/noobify.ico | head -1)"
 rm -f "dist/$setup.exe"
 "$iscc" /Q "/DAppVersion=$version" "/DSourceDir=$(wslpath -w "$out")" "/DIconFile=$(wslpath -w "$icon")" "/DOutputName=$setup" installer.iss
 du -sh "dist/$setup.exe"
