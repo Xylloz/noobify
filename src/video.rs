@@ -2,20 +2,87 @@
 //! video, the picture is fetched to a temporary file (deleted when the song is left),
 //! decoded by ffmpeg and shown in step with the sound, which stays the song's own audio: both come from the same upload.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Whether YouTube lists this video as an official music video, as opposed to a
-/// still cover ("art track") or someone's upload. `None` when it could not be asked.
-pub fn is_music_video(id: &str) -> Option<bool> {
+/// What YouTube says an upload is.
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum Kind {
+    /// An official music video.
+    Video,
+    /// The record itself: the label's audio under a still cover (an "art track").
+    Record,
+    /// Somebody's upload, or anything else.
+    Other,
+}
+
+impl Kind {
+    /// From YouTube's own name for it ("MUSIC_VIDEO_TYPE_OMV").
+    pub fn named(said: &str) -> Self {
+        match said {
+            "MUSIC_VIDEO_TYPE_OMV" => Kind::Video,
+            "MUSIC_VIDEO_TYPE_ATV" => Kind::Record,
+            _ => Kind::Other,
+        }
+    }
+}
+
+/// What each upload is, as far as YouTube has said: it never changes, so it is kept
+/// on disk and each upload is asked about once, ever.
+static KINDS: Mutex<Option<HashMap<String, Kind>>> = Mutex::new(None);
+
+fn kinds_file() -> std::path::PathBuf {
+    crate::config::dir().join("kinds.json")
+}
+
+fn kinds<R>(f: impl FnOnce(&mut HashMap<String, Kind>) -> R) -> R {
+    let mut all = KINDS.lock().unwrap();
+    f(all.get_or_insert_with(|| std::fs::read(kinds_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()))
+}
+
+/// Remembers what YouTube said these uploads are. Search answers carry it for every
+/// row, which saves asking about each one.
+pub fn note_kinds(found: impl IntoIterator<Item = (String, Kind)>) {
+    let json = kinds(|all| {
+        let before = all.len();
+        all.extend(found);
+        (all.len() > before).then(|| serde_json::to_vec(all).ok()).flatten()
+    });
+    if let Some(json) = json {
+        let _ = crate::config::save(kinds_file(), json);
+    }
+}
+
+/// What this upload is, if YouTube has already said. Never asks.
+pub fn known_kind(id: &str) -> Option<Kind> {
+    kinds(|all| all.get(id).copied())
+}
+
+/// What this upload is, asking YouTube when it is not known yet. `None` when it could
+/// not be asked.
+pub fn kind(id: &str) -> Option<Kind> {
+    if let Some(known) = known_kind(id) {
+        return Some(known);
+    }
     let body = serde_json::json!({ "videoId": id, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en" } } });
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build().into();
     let v: serde_json::Value = agent.post("https://music.youtube.com/youtubei/v1/player?prettyPrint=false").send_json(&body).ok()?.body_mut().read_json().ok()?;
-    Some(v["videoDetails"]["musicVideoType"].as_str()? == "MUSIC_VIDEO_TYPE_OMV")
+    // (An answer without the video's details is a refusal, not a "no": YouTube now
+    // and then answers every such question with "sign in to confirm you're not a bot".)
+    let details = v["videoDetails"].as_object()?;
+    let kind = details.get("musicVideoType").and_then(|said| said.as_str()).map_or(Kind::Other, Kind::named);
+    note_kinds([(id.to_owned(), kind)]);
+    Some(kind)
+}
+
+/// Whether YouTube lists this video as an official music video, as opposed to a
+/// still cover ("art track") or someone's upload. `None` when it could not be asked.
+pub fn is_music_video(id: &str) -> Option<bool> {
+    kind(id).map(|kind| kind == Kind::Video)
 }
 
 /// One decoded picture: when it belongs in the song (ms) and its RGBA pixels.
@@ -233,4 +300,16 @@ fn work(s: &Shared, id: &str, wake: &dyn Fn()) -> Option<()> {
         }
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn youtube_names_what_an_upload_is() {
+        assert_eq!(Kind::named("MUSIC_VIDEO_TYPE_OMV"), Kind::Video);
+        assert_eq!(Kind::named("MUSIC_VIDEO_TYPE_ATV"), Kind::Record);
+        assert_eq!(Kind::named("MUSIC_VIDEO_TYPE_UGC"), Kind::Other);
+    }
 }

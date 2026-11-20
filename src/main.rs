@@ -1360,7 +1360,7 @@ impl App {
                         // (they know their album and artist), then YouTube's uploads.
                         let videos = {
                             let q = q.clone();
-                            std::thread::spawn(move || youtube::search(&q))
+                            std::thread::spawn(move || youtube::search_songs(&q))
                         };
                         let sounds = {
                             let q = q.clone();
