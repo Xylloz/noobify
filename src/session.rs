@@ -19,13 +19,22 @@ pub fn forget() {
     let _ = std::fs::remove_dir_all(config::dir().join("session"));
 }
 
-/// Connects, reusing the remembered approval when there is one. `asking` is called
-/// just before the browser is opened for a fresh approval.
-pub async fn open(asking: impl Fn()) -> Result<Session, String> {
+/// Connects, reusing the remembered approval when there is one, then `signed_in`: the
+/// token of a sign-in made as Spotify's own player, which is as good as an approval.
+/// (Asking in the browser again for the same player is what Spotify answers with its
+/// "Something went wrong" page.) `asking` is called just before the browser is opened
+/// for a fresh approval, which only a sign-in through one's own developer app needs.
+pub async fn open(asking: impl Fn(), signed_in: Option<String>) -> Result<Session, String> {
     let cache = cache()?;
     if let Some(saved) = cache.credentials() {
         let session = Session::new(SessionConfig::default(), Some(cache.clone()));
         if session.connect(saved, true).await.is_ok() {
+            return Ok(session);
+        }
+    }
+    if let Some(token) = signed_in {
+        let session = Session::new(SessionConfig::default(), Some(cache.clone()));
+        if session.connect(Credentials::with_access_token(token), true).await.is_ok() {
             return Ok(session);
         }
     }

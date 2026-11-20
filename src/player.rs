@@ -515,11 +515,14 @@ impl Engine {
             return Err("Spotify is not connected".into());
         }
         let (state, notify) = (self.state.clone(), self.notify.clone());
-        let session = crate::session::open(move || {
+        // (Asking for the token may go to Spotify for a fresh one, which must not hold up the others at work here.)
+        let api = self.api.clone();
+        let signed_in = tokio::task::spawn_blocking(move || api.and_then(|api| api.player_token())).await.ok().flatten();
+        let asking = move || {
             state.lock().unwrap().error = Some("Approve playback in the browser tab that just opened.".into());
             notify();
-        })
-        .await?;
+        };
+        let session = crate::session::open(asking, signed_in).await?;
         self.state.lock().unwrap().error = None;
         let player = match &self.player {
             Some(p) if !p.is_invalid() => {
