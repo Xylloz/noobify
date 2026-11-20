@@ -360,11 +360,14 @@ impl App {
                     return;
                 }
                 // A copy that came with its Client ID needs none of the setup.
-                if !self.shipped_id {
+                // Nor does anyone else: signing in directly is the way in. Going through
+                // one's own developer app is there for whoever wants it, folded away.
+                let own_app = !self.shipped_id && (self.own_app || !(self.client_id.trim().is_empty() || self.client_id == crate::auth::player_id()));
+                if own_app {
                 ui.allocate_ui(vec2(540.0, 0.0), |ui| {
                     tile(false).inner_margin(20).show(ui, |ui| {
                         ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-                            ui.label(RichText::new("With your own developer app (optional)").strong().family(theme::bold()));
+                            ui.label(RichText::new("With your own developer app").strong().family(theme::bold()));
                             ui.label(RichText::new("Leave the box empty to sign in directly, with no setup. Fill it in to go through your own Spotify app instead, the way Spotify intends for other players.").size(12.0).color(p.dim));
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
@@ -419,8 +422,11 @@ impl App {
                     self.sign_in(&ctx, None);
                 }
                 ui.add_space(8.0);
-                let needs = if self.shipped_id { "Needs Spotify Premium, and your Spotify email added by whoever gave you noobify." } else { "Playback needs Spotify Premium." };
+                let needs = if self.shipped_id { "Needs your Spotify email added by whoever gave you noobify." } else { "Brings in your library, playlists and search. The music itself plays from YouTube and SoundCloud." };
                 ui.label(RichText::new(needs).size(12.0).color(p.dim));
+                if !self.shipped_id && !own_app && ui.link(RichText::new("Use my own Spotify developer app").size(12.0)).clicked() {
+                    self.own_app = true;
+                }
                 ui.add_space(18.0);
                 if ui.add(egui::Button::new(RichText::new("  Continue without Spotify  ").size(14.0))).clicked() {
                     let ctx = ui.ctx().clone();
