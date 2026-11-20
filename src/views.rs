@@ -103,7 +103,7 @@ impl eframe::App for App {
         if self.mini || !matches!(self.nav, Some(Nav::NowPlaying)) {
             self.video = None; // the picture is only decoded while it can be seen
         }
-        theme::tick(&ctx, (!self.spectrum.is_empty()).then(|| VIZ_COLOR.lock().unwrap().0));
+        theme::tick(&ctx);
         if !self.mini {
             resize_edges(&ctx);
         }
@@ -172,13 +172,30 @@ impl App {
     /// window, which makes the tiles read as frosted glass.
     fn paint_backdrop(&self, ui: &mut Ui) {
         let area = ui.max_rect();
-        if let Some(tex) = &self.art_backdrop {
-            // Fill the window without squashing the square cover: use its middle band.
-            let part = (area.height() / area.width()).min(1.0);
-            let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2(1.0, part));
-            ui.painter().image(tex.id(), area, uv, Color32::WHITE);
-            return;
+        // The playing song's cover: behind everything, or faintly over the theme's own
+        // backdrop on Now Playing alone, or not at all (see `Config::cover_wash`).
+        let wash = crate::vibe::WASH.load(std::sync::atomic::Ordering::Relaxed);
+        let cover = |ui: &mut Ui, tint: Color32| {
+            if let Some(tex) = &self.art_backdrop {
+                // Fill the window without squashing the square cover: use its middle band.
+                let part = (area.height() / area.width()).min(1.0);
+                let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2(1.0, part));
+                ui.painter().image(tex.id(), area, uv, tint);
+            }
+        };
+        if wash == 2 && self.art_backdrop.is_some() {
+            return cover(ui, Color32::WHITE);
         }
+        let faint = wash == 1 && matches!(self.nav, Some(Nav::NowPlaying));
+        self.paint_theme_backdrop(ui, area);
+        if faint {
+            cover(ui, Color32::WHITE.gamma_multiply(0.42));
+        }
+    }
+
+    /// The theme's own backdrop: the wallpaper lined up with the desktop, the theme's
+    /// picture, or its plain background colour.
+    fn paint_theme_backdrop(&self, ui: &mut Ui, area: Rect) {
         // Themes without a wallpaper get their plain background colour.
         let Some(tex) = &self.backdrop else {
             ui.painter().rect_filled(area, 0.0, pal().bg);
@@ -201,7 +218,7 @@ impl App {
         const BANDS: usize = 96;
         let playing = self.demo || self.player.as_ref().is_some_and(|p| p.state.lock().unwrap().playing);
         let shown = !self.mini && ((matches!(self.nav, Some(Nav::NowPlaying)) && self.viz_style != crate::scenes::OFF) || self.viz_in_bar);
-        let settling = self.spectrum.iter().any(|b| *b > 0.01) || self.scene.settling();
+        let settling = self.spectrum.iter().any(|b| *b > 0.01) || self.scene.settling() || crate::vibe::fading();
         if !shown || !(playing || settling) || (self.api.is_none() && !self.demo) {
             self.spectrum.clear();
             self.pulse = 0.0;
@@ -217,13 +234,13 @@ impl App {
         let Some(viz) = &mut self.viz else { return };
         let (bars, peaks) = viz.bars(BANDS, ctx.input(|i| i.stable_dt).min(0.1), playing);
         let bass = bars.iter().take(8).sum::<f32>() / 8.0;
-        {
-            // Each mood lasts about half a minute, less when the song is intense.
-            let dt = ctx.input(|i| i.stable_dt).min(0.1);
-            let loud = (bars.iter().sum::<f32>() / bars.len().max(1) as f32 * 1.8).min(1.0);
-            let mut c = VIZ_COLOR.lock().unwrap();
-            c.1 += (loud - c.1) * (dt * 2.5).min(1.0);
-            c.0 = (c.0 + dt * (0.025 + 0.05 * c.1)).rem_euclid(6.0);
+        // The song's vibe hears it too, to breathe with it.
+        if playing {
+            crate::vibe::hear(&bars);
+            if let Some(pl) = &self.player {
+                let s = pl.state.lock().unwrap();
+                crate::vibe::clock(s.current().map_or(0, |t| t.duration_ms), s.position_ms());
+            }
         }
         (self.spectrum, self.spectrum_peaks) = (bars.to_vec(), peaks);
         // The glow swells with the bass and kicks on each beat.
@@ -1312,6 +1329,16 @@ impl App {
             self.show_lyrics = !self.show_lyrics;
             let on = self.show_lyrics;
             config::update(|c| c.lyrics = on);
+        }
+        // The song's vibe, quietly: a dot of its colour and its name.
+        let vibe_on = crate::vibe::ON.load(std::sync::atomic::Ordering::Relaxed);
+        if let (true, false, Some((name, feel, section))) = (vibe_on, self.viz_style == OFF || self.viz.is_none(), crate::vibe::label()) {
+            corner.add_space(6.0);
+            let resp = corner.label(RichText::new(name).size(12.0).color(pal().dim));
+            let dot = pos2(resp.rect.left() - 7.0, resp.rect.center().y);
+            corner.painter().circle_filled(dot, 3.5, spectrum_color(0.0));
+            corner.add_space(10.0);
+            resp.on_hover_text(format!("This song's vibe: {name}, {feel}. Now: {section}."));
         }
 
         // Cover, title and artists.
@@ -2454,36 +2481,28 @@ fn mix(a: Color32, b: Color32, k: f32) -> Color32 {
     Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
 }
 
-/// The palette's colour for a spot `k` of the way from the centre (0) to an edge (1).
-/// The visualiser's colour state: where it is in its cycle of moods (one unit per
-/// mood) and how intense the music is right now (0 to 1).
-static VIZ_COLOR: std::sync::Mutex<(f32, f32)> = std::sync::Mutex::new((0.0, 0.0));
-
-/// Colour for a point `k` (0 to 1) along the visualiser. It moves through a handful of
-/// two-colour moods, starting from the theme's own, holding each for a while and then
-/// melting into the next; louder music moves on sooner and burns brighter.
+/// Colour for a point `k` (0 to 1) along the visualiser, from its centre to its
+/// edges: the playing song's vibe (see `vibe`), or the theme's two accents with no
+/// song or with the vibes turned off. As the song lifts, the colours climb from the
+/// vibe's main colour into its bright one and its flare; in quiet stretches they sink
+/// towards its deep end and dim a little.
 fn spectrum_color(k: f32) -> Color32 {
     let p = pal();
-    let c = Color32::from_rgb;
-    let moods = [
-        (p.accent, p.accent2),                       // the theme's own
-        (c(255, 138, 76), c(240, 84, 140)),          // ember: orange into rose
-        (c(72, 208, 190), c(92, 120, 232)),          // ocean: teal into indigo
-        (c(240, 176, 220), c(150, 130, 236)),        // dusk: blush into lavender
-        (c(126, 232, 170), c(64, 170, 214)),         // aurora: mint into sky
-        (c(250, 204, 96), c(238, 112, 88)),          // gold: amber into coral
-    ];
-    let (phase, energy) = *VIZ_COLOR.lock().unwrap();
-    let (at, part) = (phase as usize % moods.len(), phase.fract());
-    // Hold a mood for most of its turn, then ease into the next one.
-    let blend = ((part - 0.7) / 0.3).clamp(0.0, 1.0);
-    let blend = blend * blend * (3.0 - 2.0 * blend);
-    let (from, to) = (moods[at], moods[(at + 1) % moods.len()]);
-    let color = mix(mix(from.0, to.0, blend), mix(from.1, to.1, blend), k.clamp(0.0, 1.0));
+    let k = k.clamp(0.0, 1.0);
+    let vibe = crate::vibe::now().filter(|_| crate::vibe::ON.load(std::sync::atomic::Ordering::Relaxed));
+    let Some(([deep, main, bright, flare], lift, loud)) = vibe else {
+        return mix(p.accent, p.accent2, k);
+    };
+    let centre = main.lerp_to_gamma(bright, 0.3 + 0.7 * lift);
+    // The edges: the deep end in quiet, the flare at a peak.
+    let low_edge = main.lerp_to_gamma(deep, 0.25);
+    let edge = if lift < 0.5 { low_edge.lerp_to_gamma(main, lift * 2.0) } else { main.lerp_to_gamma(flare, (lift - 0.5) * 1.6) };
+    let color = mix(centre, edge, k);
     // Quiet passages are a little muted; pale themes need deeper colours to stand out.
-    let lift = if p.light() { 0.78 + 0.12 * energy } else { 0.8 + 0.2 * energy };
+    let energy = (loud * 2.0).min(1.0);
+    let shine = if p.light() { 0.72 + 0.12 * energy } else { 0.86 + 0.14 * energy };
     let [r, g, b, _] = color.to_array();
-    c((r as f32 * lift) as u8, (g as f32 * lift) as u8, (b as f32 * lift) as u8)
+    Color32::from_rgb((r as f32 * shine) as u8, (g as f32 * shine) as u8, (b as f32 * shine) as u8)
 }
 
 /// A smooth filled curve through `values`, rising from `floor`. `strength` scales how

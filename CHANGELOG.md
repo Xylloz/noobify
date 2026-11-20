@@ -16,12 +16,14 @@ Your library becomes your own, artists get real pages, and the dig gets a home o
 - **Dig by Discogs**: Records drawn from Discogs by genre, style, country, years and how few people own them.
 - **The record under its video**: A song's page plays its official music video while the sound stays the record's, uncensored, whenever the two can be lined up.
 - **New visualisers**: Stage, a club's wall of light, and Aurora, soft waves of light with sparks on the kicks. Classic is unchanged.
+- **Song vibes**: Each song gets a palette that fits it, one of eighteen with a feeling of their own, from velvet and smoke to neon, glacier and crimson. It's picked from the cover, the key and tempo, the artist's kind of music and how hard the song plays, and it brightens as the song lifts into a chorus or drop. Settings → Colours follow each song turns it off.
 - **Undo**: Removing a song, a playlist or a like can be taken back from the message that follows.
 - **Back and forward**: The mouse's side buttons, or Alt with the arrow keys, move through where you have been. Escape leaves Settings, Stats and the big player.
 
 ### Improved
 - **Clickable artists**: An artist's name opens their page wherever it shows. This includes songs playing from someone's YouTube or SoundCloud upload, which now name the record's real artists.
 - **The dig has its own tab**: It sits beside Home, with a tab bar for each way in: Dig, Your crates, Right now, By sound and By place.
+- **Dig opens at once**: The crate tabs show straight away and fill in their covers as they arrive, and the first songs of a dig appear without waiting for the slowest crate.
 - **Lyrics your way**: Settings chooses how lyrics are highlighted: line by line, or word by word where the timing of the words is known.
 - **Lyrics beside the cover**: The sung line sits level with the middle of the cover, with or without a visualiser.
 - **Simpler Spotify sign-in**: One button, and no second browser tab.
@@ -30,6 +32,7 @@ Your library becomes your own, artists get real pages, and the dig gets a home o
 - **Spotify is never changed**: Removing a Spotify playlist, taking a song out of one or unliking a song only changes noobify, never your Spotify account.
 - **One Liked Songs**: Every liked song is in one list, wherever it plays from. The separate Saved list is gone.
 - **No more Spotify app playback**: The "Play without the Spotify app" switch is gone. When Spotify won't stream a song to noobify, it always plays from YouTube or SoundCloud instead.
+- **Your theme leads**: The playing song's cover now shows faintly behind Now Playing only, and the buttons and highlights keep your theme's colours. Settings → Cover behind the app brings back the cover everywhere, or turns it off.
 - **Two visualisers retired**: Bars and Halo are gone. If you used either one, you now get Stage.
 
 ### Fixed

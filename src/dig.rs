@@ -215,6 +215,56 @@ fn said(text: &str, word: &str) -> usize {
     text.match_indices(word).filter(|(at, _)| !text[..*at].chars().next_back().is_some_and(char::is_alphanumeric) && !text[at + word.len()..].chars().next().is_some_and(char::is_alphanumeric)).count()
 }
 
+/// How much each family of sound some words name: a song's title and album, say. A
+/// song from a crate is that crate's family outright (its album is the crate's name).
+pub fn families_in(text: &str) -> [f32; 7] {
+    let text = text.to_lowercase();
+    let mut out = [0.0f32; 7];
+    if let Some(cr) = CRATES.iter().find(|c| text.contains(&c.name.to_lowercase())) {
+        out[cr.family as usize] = 2.0;
+        return out;
+    }
+    for (o, words) in out.iter_mut().zip(SIGNS) {
+        *o = words.iter().map(|w| said(&text, w)).sum::<usize>() as f32;
+    }
+    out
+}
+
+fn artist_kinds_file() -> std::path::PathBuf {
+    crate::config::dir().join("artist-kinds.json")
+}
+
+/// The families of sound an artist makes, 0 to 1 each and summing to 1 (or all 0
+/// when nothing says): from the names of the playlists people file them in, looked
+/// up once and remembered.
+pub fn artist_families(artist: &str) -> [f32; 7] {
+    static KNOWN: std::sync::Mutex<Option<std::collections::HashMap<String, [f32; 7]>>> = std::sync::Mutex::new(None);
+    let key = crate::lyrics::norm(artist);
+    let read = || std::fs::read(artist_kinds_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if let Some(found) = KNOWN.lock().unwrap().get_or_insert_with(read).get(&key) {
+        return *found;
+    }
+    let filed: String = crate::youtube::playlists(artist).iter().map(|p| p.name.to_lowercase()).collect::<Vec<_>>().join(" | ");
+    if filed.is_empty() {
+        return [0.0; 7]; // not found, or not reachable now: asked again next time
+    }
+    let mut found = [0.0f32; 7];
+    for (f, words) in found.iter_mut().zip(SIGNS) {
+        *f = words.iter().map(|w| said(&filed, w)).sum::<usize>() as f32;
+    }
+    let total: f32 = found.iter().sum();
+    if total > 0.0 {
+        found.iter_mut().for_each(|f| *f /= total);
+    }
+    let mut known = KNOWN.lock().unwrap();
+    let all = known.get_or_insert_with(read);
+    all.insert(key, found);
+    if let Ok(json) = serde_json::to_vec(&*all) {
+        let _ = crate::config::save(artist_kinds_file(), json);
+    }
+    found
+}
+
 /// What a played song says about the listener: its artist, or, for an upload named by
 /// its channel alone (a mix channel is not an artist), the kind of music its title
 /// names. Nothing when neither is known.

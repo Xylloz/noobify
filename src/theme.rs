@@ -189,7 +189,7 @@ pub fn swatch(theme: u8) -> (Color32, Color32, Color32) {
 /// A song's cover as a window backdrop: shrunk, properly blurred and pulled towards
 /// the theme's background so text on top stays readable. `wide` covers are video
 /// stills, cut to the same middle square the app shows as the cover.
-pub fn art_backdrop(bytes: &[u8], wide: bool) -> Option<ColorImage> {
+pub fn art_backdrop(bytes: &[u8], wide: bool) -> Option<(ColorImage, crate::vibe::Cover)> {
     let img = image::load_from_memory(bytes).ok()?.to_rgb8();
     let img = if wide {
         let (w, h) = img.dimensions();
@@ -197,7 +197,9 @@ pub fn art_backdrop(bytes: &[u8], wide: bool) -> Option<ColorImage> {
     } else {
         img
     };
-    let small = image::imageops::blur(&image::imageops::thumbnail(&img, 144, 144), 7.0);
+    let thumb = image::imageops::thumbnail(&img, 144, 144);
+    let cover = crate::vibe::read_cover(thumb.as_raw());
+    let small = image::imageops::blur(&thumb, 7.0);
     let p = pal();
     let keep = if p.light() { 0.4 } else { 0.5 };
     let [br, bg, bb, _] = p.bg.to_array();
@@ -207,7 +209,7 @@ pub fn art_backdrop(bytes: &[u8], wide: bool) -> Option<ColorImage> {
             *c = (*c as f32 * keep + base as f32 * (1.0 - keep)) as u8;
         }
     }
-    Some(ColorImage::from_rgb([144, 144], &pixels))
+    Some((ColorImage::from_rgb([144, 144], &pixels), cover))
 }
 
 /// Whether the backdrop is the desktop wallpaper (lined up with the desktop) rather
@@ -327,27 +329,6 @@ fn mean_sat(sat_sum: f32, area: f32) -> f32 {
 static BASE: RwLock<Palette> = RwLock::new(Palette::FIRST_FRAME);
 /// A change of theme in progress: the colours it started from, and when.
 static FADE: std::sync::Mutex<Option<(Palette, std::time::Instant)>> = std::sync::Mutex::new(None);
-/// How far (degrees of hue) the accents are currently turned by the music.
-static TURNED: std::sync::Mutex<f32> = std::sync::Mutex::new(0.0);
-static DRIFT: AtomicBool = AtomicBool::new(true);
-
-/// Whether the accent colours wander with the music.
-pub fn set_drift(on: bool) {
-    DRIFT.store(on, Ordering::Relaxed);
-}
-
-/// `c` with its hue turned by `deg`, keeping how bright it looks.
-fn turn(c: Color32, deg: f32) -> Color32 {
-    let (s, k) = deg.to_radians().sin_cos();
-    let [r, g, b] = [c.r() as f32, c.g() as f32, c.b() as f32];
-    let mix = |x: f32, y: f32, z: f32| (r * x + g * y + b * z).clamp(0.0, 255.0) as u8;
-    Color32::from_rgb(
-        mix(0.213 + k * 0.787 - s * 0.213, 0.715 - k * 0.715 - s * 0.715, 0.072 - k * 0.072 + s * 0.928),
-        mix(0.213 - k * 0.213 + s * 0.143, 0.715 + k * 0.285 + s * 0.140, 0.072 - k * 0.072 - s * 0.283),
-        mix(0.213 - k * 0.213 - s * 0.787, 0.715 - k * 0.715 + s * 0.715, 0.072 + k * 0.928 + s * 0.072),
-    )
-}
-
 /// Switches to `palette`, fading from the colours on screen now.
 pub fn apply(ctx: &egui::Context, palette: Palette) {
     *FADE.lock().unwrap() = Some((pal(), std::time::Instant::now()));
@@ -355,47 +336,24 @@ pub fn apply(ctx: &egui::Context, palette: Palette) {
     ctx.request_repaint();
 }
 
-/// Call every frame. Carries a theme change through its fade, and lets the two accent
-/// colours wander with the music: `mood` is the visualiser's own colour clock (0 to 6,
-/// moving faster in loud passages), so the theme and the visualiser drift together.
-/// `None` (nothing playing) lets the accents settle back to the theme's own.
-pub fn tick(ctx: &egui::Context, mood: Option<f32>) {
+/// Call every frame. Carries a theme change through its fade. (The accents are the
+/// theme's own and stay so: the song's colours are the visualiser's, see `vibe`.)
+pub fn tick(ctx: &egui::Context) {
     const FADE_SECS: f32 = 0.4;
+    let mut fade = FADE.lock().unwrap();
+    let Some((from, began)) = *fade else { return };
     let base = *BASE.read().unwrap();
-    let mut p = base;
-    let mut fading = false;
-    {
-        let mut fade = FADE.lock().unwrap();
-        if let Some((from, began)) = *fade {
-            let k = began.elapsed().as_secs_f32() / FADE_SECS;
-            if k >= 1.0 {
-                *fade = None;
-            } else {
-                let k = k * k * (3.0 - 2.0 * k); // ease in and out
-                let mix = |a: Color32, b: Color32| a.lerp_to_gamma(b, k);
-                p = Palette { bg: mix(from.bg, base.bg), tile: mix(from.tile, base.tile), border: mix(from.border, base.border), hover: mix(from.hover, base.hover), text: mix(from.text, base.text), dim: mix(from.dim, base.dim), accent: mix(from.accent, base.accent), accent2: mix(from.accent2, base.accent2) };
-                ctx.request_repaint();
-            }
-            fading = true; // the frame the fade ends on still has to land on the theme
-        }
-    }
-    let mut turned = TURNED.lock().unwrap();
-    let want = match mood {
-        Some(m) if DRIFT.load(Ordering::Relaxed) => (m / 6.0 * std::f32::consts::TAU).sin() * 26.0,
-        _ => 0.0,
+    let k = began.elapsed().as_secs_f32() / FADE_SECS;
+    let p = if k >= 1.0 {
+        *fade = None;
+        base
+    } else {
+        let k = k * k * (3.0 - 2.0 * k); // ease in and out
+        let mix = |a: Color32, b: Color32| a.lerp_to_gamma(b, k);
+        ctx.request_repaint();
+        Palette { bg: mix(from.bg, base.bg), tile: mix(from.tile, base.tile), border: mix(from.border, base.border), hover: mix(from.hover, base.hover), text: mix(from.text, base.text), dim: mix(from.dim, base.dim), accent: mix(from.accent, base.accent), accent2: mix(from.accent2, base.accent2) }
     };
-    // Styles are only rebuilt when the colour has moved enough to see.
-    if fading || (want - *turned).abs() > 0.75 {
-        if !fading {
-            // Ease towards the wanted hue, so starting and stopping music never jumps.
-            *turned += (want - *turned).clamp(-1.5, 1.5);
-        }
-        (p.accent, p.accent2) = (turn(p.accent, *turned), turn(p.accent2, -*turned * 0.7));
-        paint(ctx, p);
-        if (want - *turned).abs() > 0.75 {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
-        }
-    }
+    paint(ctx, p);
 }
 
 fn paint(ctx: &egui::Context, palette: Palette) {

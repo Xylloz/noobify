@@ -272,10 +272,16 @@ impl App {
                 config::update(|c| c.viz_in_bar = on);
             }
         });
-        row(ui, "Colours move with the music", "", |ui| {
+        row(ui, "Colours follow each song", "The visualiser takes a palette that fits the song's cover, sound and feel, and brightens as the song lifts. Off: the theme's own colours.", |ui| {
             if switch(ui, cfg.drift) {
-                theme::set_drift(!cfg.drift);
                 config::update(|c| c.drift = !cfg.drift);
+                crate::vibe::ON.store(!cfg.drift, Ordering::Relaxed);
+            }
+        });
+        row(ui, "Cover behind the app", "The playing song's cover, blurred, behind the tiles.", |ui| {
+            if let Some(at) = choice(ui, &["Off", "Now Playing", "Everywhere"], cfg.cover_wash.min(2) as usize) {
+                config::update(|c| c.cover_wash = at as u8);
+                crate::vibe::WASH.store(at as u8, Ordering::Relaxed);
             }
         });
 

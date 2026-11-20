@@ -3,6 +3,7 @@
 mod api;
 mod auth;
 mod config;
+mod vibe;
 mod player;
 mod probe;
 mod session;
@@ -481,8 +482,9 @@ fn main() -> eframe::Result {
         config::update(|c| (c.theme, c.theme_list) = (theme::migrated(c.theme), 1));
     }
     let settings = config::load();
-    theme::set_drift(settings.drift);
     eq::set(settings.eq_on, &settings.eq);
+    vibe::ON.store(settings.drift, std::sync::atomic::Ordering::Relaxed);
+    vibe::WASH.store(settings.cover_wash, std::sync::atomic::Ordering::Relaxed);
     output::EXTRA_DELAY_MS.store(settings.sound_delay, std::sync::atomic::Ordering::Relaxed);
     youtube::keep_current();
     // A video left behind by a run that was cut short.
@@ -1737,6 +1739,7 @@ impl App {
             return;
         }
         self.art_for = track.uri.clone();
+        vibe::song(track);
         // Largest first. Not every video has the 720p still, and Spotify's covers
         // come in three sizes that differ only by a prefix.
         let mut urls = Vec::new();
@@ -1761,7 +1764,8 @@ impl App {
                 let bytes = ureq::get(&url).call().ok().and_then(|mut r| r.body_mut().read_to_vec().ok());
                 // YouTube answers a missing size with a tiny grey placeholder.
                 let Some(bytes) = bytes.filter(|b| b.len() > 3000) else { continue };
-                if let Some(image) = theme::art_backdrop(&bytes, wide) {
+                if let Some((image, cover)) = theme::art_backdrop(&bytes, wide) {
+                    vibe::cover(&uri, cover);
                     let _ = tx.send(Msg::Backdrop(uri, url, image));
                     ctx.request_repaint();
                     return;
@@ -2168,6 +2172,9 @@ impl App {
                     }
                 }
                 Msg::Tempo(uri, found) => {
+                    if let Some((bpm, key)) = &found {
+                        vibe::tempo(&uri, *bpm, key);
+                    }
                     if let Some((_, facts)) = self.facts.as_mut().filter(|(u, _)| *u == uri) {
                         facts.tempo = Some(found);
                     }
