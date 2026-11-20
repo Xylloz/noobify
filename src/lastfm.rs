@@ -149,7 +149,7 @@ fn about(t: &Track) -> Option<Vec<(&'static str, String)>> {
     }
     let (artist, title, _) = crate::lyrics::wanted(t);
     let mut said = vec![("artist", artist), ("track", title), ("sk", c.lastfm_session)];
-    if !t.album.is_empty() && (!crate::youtube::is_track(&t.uri) || crate::catalog::is_found(&t.uri)) {
+    if !t.album.is_empty() && (!crate::youtube::is_track(&t.uri) || crate::youtube::is_record(&t.uri)) {
         said.push(("album", t.album.clone()));
     }
     if t.duration_ms > 0 {

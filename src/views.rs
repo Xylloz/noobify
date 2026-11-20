@@ -655,7 +655,7 @@ impl App {
                             }
                         });
                         if self.page.label == "dig" {
-                            if let Some(filter) = dig_filters(ui, page_right) {
+                            if let Some(filter) = dig_filters(ui, page_right, &mut act) {
                                 config::update(|c| c.dig = filter);
                                 act = Some(Act::Open(Nav::YouTube("crates:dig".into())));
                             }
@@ -757,7 +757,7 @@ impl App {
                 track_rows(ui, &self.page.tracks, &shown, playing_uri.as_deref(), is_playing, thumbs, &info, &mut act);
                 ui.add_space(22.0);
             }
-            if self.page.label == "dig" && !self.loading && config::load().dig.mode != 3 {
+            if self.page.label == "dig" && !self.loading && crate::dig::endless() {
                 // The dig goes on: by itself once the song playing is among its last
                 // three, and when asked to.
                 let near_end = playing_uri.as_ref().is_some_and(|uri| self.page.tracks.iter().rev().take(3).any(|t| t.uri == *uri));
@@ -2468,8 +2468,9 @@ fn chip_rows(ui: &mut Ui, name: &str, right: f32, chips: &[(&str, bool)]) -> Opt
 
 /// What the dig is kept to, a row of chips for each: how it draws, the kinds of
 /// music, the parts of the world, the times, and how far from the well-known. Gives
-/// the filter when one of them was changed.
-fn dig_filters(ui: &mut Ui, right: f32) -> Option<crate::dig::Filter> {
+/// the filter when one of them was changed. A dig through Discogs has rows of its own
+/// (`discogs_filters`), and `act` is for the button those may show.
+fn dig_filters(ui: &mut Ui, right: f32, act: &mut Option<Act>) -> Option<crate::dig::Filter> {
     use crate::dig::{DEPTHS, ERAS, FAMILIES, MODES, REGIONS};
     let was = config::load().dig;
     let mut now = was;
@@ -2481,26 +2482,102 @@ fn dig_filters(ui: &mut Ui, right: f32) -> Option<crate::dig::Filter> {
     if now.mode == 3 {
         return (now != was).then_some(now);
     }
-    // "All", then one chip for each choice; several can be on at once.
-    let many = |ui: &mut Ui, name: &str, names: &[&str], bits: u32| -> u32 {
-        let chips: Vec<(&str, bool)> = std::iter::once(("All", bits == 0)).chain(names.iter().enumerate().map(|(i, name)| (*name, bits & (1 << i) != 0))).collect();
-        match chip_rows(ui, name, right, &chips) {
-            Some(0) => 0,
-            Some(i) => bits ^ (1 << (i - 1)),
-            None => bits,
-        }
-    };
-    now.sounds = many(ui, "Sound", &FAMILIES, now.sounds as u32) as u8;
-    now.places = many(ui, "Place", &REGIONS, now.places as u32) as u16;
+    if now.mode == 4 {
+        // Asked again when its own rows change, as when this one does.
+        let changed = discogs_filters(ui, right, act);
+        return (now != was || changed).then_some(now);
+    }
+    now.sounds = chips_of_many(ui, "Sound", right, &FAMILIES, now.sounds as u32) as u8;
+    now.places = chips_of_many(ui, "Place", right, &REGIONS, now.places as u32) as u16;
     // "Trending" is the scenes of today, whatever the time asked for.
     if now.mode != 2 {
-        now.eras = many(ui, "Time", &ERAS, now.eras as u32) as u8;
+        now.eras = chips_of_many(ui, "Time", right, &ERAS, now.eras as u32) as u8;
     }
     let depths: Vec<(&str, bool)> = DEPTHS.iter().enumerate().map(|(i, (name, _))| (*name, now.depth == i as u8)).collect();
     if let Some(i) = chip_rows(ui, "Depth", right, &depths) {
         now.depth = i as u8;
     }
     (now != was).then_some(now)
+}
+
+/// A row of chips of which several can be on at once: "All", then one for each of
+/// `names`, bit `i` of `bits` saying whether `names[i]` is on. Gives the bits as they
+/// are after a click.
+fn chips_of_many(ui: &mut Ui, name: &str, right: f32, names: &[&str], bits: u32) -> u32 {
+    let chips: Vec<(&str, bool)> = std::iter::once(("All", bits == 0)).chain(names.iter().enumerate().map(|(i, name)| (*name, bits & (1 << i) != 0))).collect();
+    match chip_rows(ui, name, right, &chips) {
+        Some(0) => 0,
+        Some(i) => bits ^ (1 << (i - 1)),
+        None => bits,
+    }
+}
+
+/// A row of chips of which one is on: "All", then one for each of `names`, `chosen`
+/// being the one that is on (empty for all). Gives the choice after a click; clicking
+/// the one that is on takes it off again.
+fn chips_of_one(ui: &mut Ui, name: &str, right: f32, names: &[&str], chosen: &str) -> Option<String> {
+    let chips: Vec<(&str, bool)> = std::iter::once(("All", chosen.is_empty())).chain(names.iter().map(|name| (*name, *name == chosen))).collect();
+    let i = chip_rows(ui, name, right, &chips)?;
+    Some(if i == 0 || chips[i].1 { String::new() } else { names[i - 1].to_owned() })
+}
+
+/// What a dig through Discogs is kept to, a row of chips for each: the genre, a
+/// style within it (once a genre is chosen), the country (a chip, or any other typed
+/// in), the years, and how few owners a record may have. Saves a change and says
+/// that there was one. Without a token there is nothing to choose yet: one line says
+/// what a token unlocks, with a button to where it is typed in.
+fn discogs_filters(ui: &mut Ui, right: f32, act: &mut Option<Act>) -> bool {
+    use crate::discogs::{COUNTRIES, GENRES, RARITIES, styles};
+    let cfg = config::load();
+    if cfg.discogs_token.trim().is_empty() {
+        ui.add_space(4.0);
+        ui.scope(|ui| {
+            ui.set_max_width((right - ui.cursor().left()).max(160.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("A free Discogs token in Settings unlocks digging by genre, style, country and year.").color(pal().dim));
+                if ui.button("Open Settings").clicked() {
+                    *act = Some(Act::Open(Nav::Settings));
+                }
+            });
+        });
+        return false;
+    }
+    let was = cfg.discogs;
+    let mut now = was.clone();
+    let genres: Vec<&str> = GENRES.iter().map(|g| g.0).collect();
+    if let Some(genre) = chips_of_one(ui, "Genre", right, &genres, &now.genre) {
+        // A style belongs to its genre.
+        (now.genre, now.style) = (genre, String::new());
+    }
+    if !now.genre.is_empty() {
+        if let Some(style) = chips_of_one(ui, "Style", right, styles(&now.genre), &now.style) {
+            now.style = style;
+        }
+    }
+    if let Some(country) = chips_of_one(ui, "Country", right, &COUNTRIES, &now.country) {
+        now.country = country;
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add_sized(vec2(52.0, 22.0), Label::new(""));
+        let typed = if COUNTRIES.contains(&now.country.as_str()) { "" } else { now.country.as_str() };
+        if let Some(country) = crate::settings::field(ui, "discogs-country", typed, "or another country", false) {
+            now.country = country;
+        }
+    });
+    now.eras = chips_of_many(ui, "Years", right, &crate::dig::ERAS, now.eras as u32) as u8;
+    let rarities: Vec<(&str, bool)> = RARITIES.iter().enumerate().map(|(i, (name, _))| (*name, now.rarity == i as u8)).collect();
+    if let Some(i) = chip_rows(ui, "Rarity", right, &rarities) {
+        now.rarity = i as u8;
+    }
+    if let Some(why) = crate::discogs::trouble() {
+        ui.colored_label(theme::danger(), why);
+    }
+    let changed = now != was;
+    if changed {
+        config::update(|c| c.discogs = now);
+    }
+    changed
 }
 
 pub(crate) fn chip(ui: &mut Ui, label: &str, on: bool) -> bool {
@@ -2886,8 +2963,8 @@ fn export_choices(ui: &mut Ui) -> Option<u8> {
 fn source_of(t: &Track) -> (&'static str, Color32) {
     if crate::youtube::is_sound(&t.uri) {
         ("SoundCloud", Color32::from_rgb(255, 119, 51))
-    } else if crate::catalog::is_found(&t.uri) {
-        // A record from the open catalogue: played from the label's own audio.
+    } else if crate::youtube::is_record(&t.uri) {
+        // A record from the open catalogue or from Discogs: played from the label's own audio.
         ("Release", pal().accent)
     } else if crate::youtube::is_track(&t.uri) {
         ("YouTube", Color32::from_rgb(240, 84, 84))

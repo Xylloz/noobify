@@ -76,7 +76,7 @@ fn file() -> std::path::PathBuf {
 /// Adds one listen to the log: a line of its own, so nothing already there is rewritten.
 pub fn note(t: &Track, began: u64, ms: u32) {
     // A video's "album" is a guess unless the song was found in a catalogue.
-    let known = !crate::youtube::is_track(&t.uri) || crate::catalog::is_found(&t.uri);
+    let known = !crate::youtube::is_track(&t.uri) || crate::youtube::is_record(&t.uri);
     let artist = t.credits.first().map(|c| c.0.clone()).unwrap_or_else(|| t.artists.split([',', '&']).next().unwrap_or_default().trim().to_owned());
     let play = Play { at: began, ms, uri: t.uri.clone(), name: t.name.clone(), artist, album: if known { t.album.clone() } else { String::new() }, art: t.art.clone(), dur: t.duration_ms, from: String::new() };
     let Ok(line) = serde_json::to_string(&play) else { return };

@@ -113,7 +113,14 @@ pub fn is_link(text: &str) -> bool {
 /// with the `youtube:` taken off, a SoundCloud id still says `soundcloud:` in front, and
 /// that is how the two are told apart further down.
 pub fn is_track(uri: &str) -> bool {
-    is_video(uri) || is_sound(uri) || crate::catalog::is_found(uri)
+    is_video(uri) || is_sound(uri) || is_record(uri)
+}
+
+/// A song known as a record, not as an upload: from the open catalogue (`deezer:`) or
+/// from Discogs (`discogs:`). Who made it and what it is called are known for sure,
+/// and its audio is matched by them.
+pub fn is_record(uri: &str) -> bool {
+    crate::catalog::is_found(uri) || crate::discogs::is_found(uri)
 }
 
 /// A YouTube video: only these have chapters, captions, a mix and a picture.
@@ -878,7 +885,7 @@ pub fn long_mixes(topic: &str) -> Vec<Card> {
 }
 
 pub fn video_card(t: &Track) -> Card {
-    if crate::catalog::is_found(&t.uri) {
+    if is_record(&t.uri) {
         return crate::catalog::song_card(t);
     }
     let id = t.uri.trim_start_matches("youtube:");
@@ -1361,7 +1368,7 @@ fn key_of(source: &Source) -> String {
 /// Where this track's audio would come from on YouTube. A Spotify song is matched by
 /// artist and title when `match_spotify` is set, and is `None` otherwise.
 pub fn source_for(track: &Track, match_spotify: bool) -> Option<Source> {
-    let found = crate::catalog::is_found(&track.uri);
+    let found = is_record(&track.uri);
     if is_track(&track.uri) && !found {
         return Some(Source::Video(track.uri.trim_start_matches("youtube:").to_owned()));
     }
@@ -1372,7 +1379,8 @@ pub fn source_for(track: &Track, match_spotify: bool) -> Option<Source> {
     // ("¥$") that no search and no upload's title can be checked against.
     let credited = track.credits.iter().take(3).map(|c| c.0.as_str()).collect::<Vec<_>>().join(", ");
     let artist = if credited.is_empty() { &track.artists } else { &credited };
-    let key = format!("{}-{}", if found { "dz" } else { "sp" }, track.uri.rsplit(':').next().unwrap_or_default());
+    let from = if crate::discogs::is_found(&track.uri) { "dg" } else if found { "dz" } else { "sp" };
+    let key = format!("{from}-{}", track.uri.rsplit(':').next().unwrap_or_default());
     Some(Source::Match(format!("{artist} - {}", track.name), track.duration_ms / 1000, key))
 }
 
