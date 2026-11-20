@@ -1574,6 +1574,11 @@ pub fn versions(track: &Track) -> Result<Vec<Version>, String> {
             (fit, Version { current: now.as_deref() == Some(id.as_str()), id, title: name, by, secs: length as u32 })
         })
         .collect();
+    // The video a Discogs release names for the song is one of its versions too,
+    // whether or not the search turned it up.
+    if let Some(named) = key.strip_prefix("dg-").and_then(crate::discogs::video).filter(|named| !found.iter().any(|(_, v)| v.id == *named)) {
+        found.push((f32::MAX, Version { current: now.as_deref() == Some(named.as_str()), id: named, title: track.name.clone(), by: "The video its release names on Discogs".into(), secs: track.duration_ms / 1000 }));
+    }
     if found.is_empty() {
         return Err("No versions were found".into());
     }

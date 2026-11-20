@@ -334,6 +334,9 @@ struct App {
     /// The official music video of each song (by uri), if it has one that can be shown
     /// in step with it; `None` while being asked.
     video_kind: std::collections::HashMap<String, Option<Option<video::Picture>>>,
+    /// The song switched to another version, whose video is asked about afresh once
+    /// the new audio plays; and whether the switch was seen to begin.
+    rematched: Option<(String, bool)>,
     /// The video on screen: its id, the decoder, and the picture last shown.
     video: Option<(String, video::Video, Option<egui::TextureHandle>)>,
     /// Offline mode with made-up data, for working on the look.
@@ -741,6 +744,7 @@ impl App {
             big_art: None,
             video_on: config::load().video,
             video_kind: Default::default(),
+            rematched: None,
             video: None,
             demo: std::env::args().any(|a| a == "--demo"),
         };
