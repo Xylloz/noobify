@@ -390,6 +390,16 @@ pub fn finish() {
         .arg(format!("/RELAUNCHARGS={}", args.join(" ")))
         .arg(format!("/LOG={}", setup_log().display()))
         .spawn();
+    // Windows' Smart App Control (or a work PC's app policy) runs only programs it
+    // already trusts, and a new version's setup is new to it. That is no crash.
+    if let Err(e) = &started {
+        if matches!(e.raw_os_error(), Some(4551 | 1260)) {
+            log::warn!("update: Windows blocked the setup program ({e})");
+            let page = if manifest.page.is_empty() { String::new() } else { format!("\n\nYou can get it from {} instead.", manifest.page) };
+            crate::alert(&format!("Windows blocked the update to noobify {}. Its Smart App Control (or this PC's app policy) only runs programs it already trusts, and this one is too new to it.\n\nnoobify is unchanged and works as usual.{page}", manifest.version));
+            return;
+        }
+    }
     if let Err(e) = started {
         crate::report_fatal(&format!("The update could not be started ({e}).\n\nnoobify is unchanged: start it again as usual."), true);
     }
