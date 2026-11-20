@@ -14,7 +14,7 @@ Your Discord status now stands level with Spotify's, and friends can listen alon
 - **Listen along on Discord**: Friends see Join on your noobify status. It opens noobify for them and plays your song from the moment you're at.
 
 ### Improved
-- **Discord status like Spotify's**: The member list says the song you're playing, not just noobify, and the song and artist on your status link to them.
+- **Discord status like Spotify's**: The member list says the song you're playing, not just noobify. Your status shows the artists under the song with noobify's logo on the cover, and the song and artist link to them.
 
 ### Fixed
 - **Blocked updates explained**: When Windows' Smart App Control blocks an update, noobify says so plainly instead of calling it a crash.
