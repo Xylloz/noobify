@@ -188,18 +188,27 @@ pub fn find(artist: &str, title: &str) -> Option<Track> {
 
 /// The songs that answer a search, best first. The catalogue's own order puts a parody
 /// or a cover with the searched words in its title beside the song itself, so each is
-/// weighed again: a searched word found in the artist's name counts for more than one
-/// found in the title (whoever searches "kendrick lamar humble" means his song), then
-/// how much it is played. A song missing some of the words stays out when others have
-/// them all. `found` is each song with the catalogue's measure of how played it is.
+/// weighed again by how well the searched words fill its title and its artist's name:
+/// "humble" fills Kendrick Lamar's "HUMBLE." but only a quarter of "Humble (Kendrick
+/// Lamar parody)", and "redbone" fills both Childish Gambino's song and the band's name.
+/// What is in brackets or after a dash ("Remastered 2011", "Single Version") is not
+/// part of the title for this. Between songs that fit alike, the more played comes
+/// first. A song missing some of the words stays out when others have them all.
+/// `found` is each song with the catalogue's measure of how played it is.
 fn answering(query: &str, found: Vec<(Track, u64)>) -> Vec<Track> {
     let words: Vec<String> = query.split_whitespace().map(crate::lyrics::norm).filter(|w| !w.is_empty()).collect();
+    let words_of = |s: &str| -> Vec<String> { s.split_whitespace().map(crate::lyrics::norm).filter(|w| !w.is_empty()).collect() };
+    // The share of `of`'s words that were searched.
+    let fill = |of: &[String]| if of.is_empty() { 0.0 } else { of.iter().filter(|w| words.contains(w)).count() as f32 / of.len() as f32 };
     let mut scored: Vec<(f32, bool, Track)> = found
         .into_iter()
         .map(|(t, rank)| {
             let (by, title) = (crate::lyrics::norm(&t.artists), crate::lyrics::norm(&t.name));
-            let (in_by, in_title) = (words.iter().filter(|w| by.contains(w.as_str())).count(), words.iter().filter(|w| !by.contains(w.as_str()) && title.contains(w.as_str())).count());
-            (in_by as f32 * 1.5 + in_title as f32 + (rank as f32 / 1_000_000.0).min(1.0), in_by + in_title == words.len(), t)
+            let whole = words.iter().all(|w| by.contains(w.as_str()) || title.contains(w.as_str()));
+            let bare = t.name.split(['(', '[']).next().unwrap_or_default().split(" - ").next().unwrap_or_default();
+            let lead = t.artists.split([',', '&']).next().unwrap_or_default();
+            let score = fill(&words_of(bare)) + fill(&words_of(lead)) + 0.5 * (rank as f32 / 1_000_000.0).min(1.0);
+            (score, whole, t)
         })
         .collect();
     if scored.iter().any(|(_, whole, _)| *whole) {
@@ -287,5 +296,28 @@ mod tests {
         ];
         let order: Vec<String> = answering("kendrick lamar humble", found).into_iter().map(|t| t.artists).collect();
         assert_eq!(order, ["Kendrick Lamar", "The Key of Awesome"]);
+    }
+
+    #[test]
+    fn a_song_titled_like_the_search_is_not_buried_under_a_band_named_like_it() {
+        let song = |name: &str, by: &str| Track { name: name.into(), artists: by.into(), ..Default::default() };
+        let found = vec![
+            (song("Come and Get Your Love (Single Version)", "Redbone"), 700_000),
+            (song("The Witch Queen of New Orleans", "Redbone"), 400_000),
+            (song("Wovoka", "Redbone"), 200_000),
+            (song("Redbone (Acoustic)", "The Lullabeats"), 300_000),
+            (song("Redbone", "Childish Gambino"), 900_000),
+        ];
+        let order: Vec<String> = answering("redbone", found).into_iter().map(|t| t.name).collect();
+        assert_eq!(order[0], "Redbone");
+        assert_eq!(order[1], "Come and Get Your Love (Single Version)");
+    }
+
+    #[test]
+    fn a_remaster_is_still_the_song_and_leads_its_covers() {
+        let song = |name: &str, by: &str| Track { name: name.into(), artists: by.into(), ..Default::default() };
+        let found = vec![(song("Bohemian Rhapsody", "Pentatonix"), 500_000), (song("Bohemian Rhapsody - Remastered 2011", "Queen"), 950_000)];
+        let order: Vec<String> = answering("bohemian rhapsody", found).into_iter().map(|t| t.artists).collect();
+        assert_eq!(order, ["Queen", "Pentatonix"]);
     }
 }
