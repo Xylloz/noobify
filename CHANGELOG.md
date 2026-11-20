@@ -17,7 +17,7 @@ A true black theme, your song on Discord, and better search and recommendations.
 ### Improved
 - **Search finds the song**: The song you mean now comes first far more often, ahead of covers, piano and sped-up versions, and bands that share its name. When the song isn't in the record catalogue at all, YouTube's best match leads instead of a cover.
 - **Recommendations follow what you really play**: Your taste is built from songs you listened to, not every song you started. One stray or skipped song no longer counts, and an artist only shapes it once you've played them a few times.
-- **Cleaner recommendations**: Similar songs and the songs added when the queue ends leave out mashups, karaoke, sped-up, slowed and AI covers, and regional uploads, unless you saved one yourself. Artists and songs you marked Not interested stay out of Similar on YouTube too.
+- **Cleaner recommendations**: Similar songs and the songs added when the queue ends leave out mashups, karaoke, sped-up, slowed and AI covers, and regional uploads, unless your own listening shows you like them. Artists and songs you marked Not interested stay out of Similar on YouTube too.
 - **The Dig learns from skips**: If you keep skipping songs from one kind of music in the Dig, it stops offering that kind.
 - **Smaller and quicker**: noobify itself is about a sixth smaller.
 
