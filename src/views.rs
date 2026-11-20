@@ -150,6 +150,13 @@ impl eframe::App for App {
             Some(Nav::Stats) => self.stats_ui(ui),
             _ => self.page_ui(ui),
         });
+        // Over every view, not only pages: the keys first, so the Escape that closes a
+        // window does not also leave the view under it.
+        let ctx = ui.ctx().clone();
+        self.keys(&ctx);
+        self.dialog_ui(&ctx);
+        self.news_ui(&ctx);
+        self.versions_ui(&ctx);
     }
 }
 
@@ -1022,10 +1029,6 @@ impl App {
             Some(Act::MoreReleases) => self.more_releases(&ctx),
             None => {}
         }
-        self.dialog_ui(&ctx);
-        self.news_ui(&ctx);
-        self.keys(&ctx);
-        self.versions_ui(&ctx);
     }
 
     /// The small "name this playlist" window.

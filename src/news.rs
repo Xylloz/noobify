@@ -13,7 +13,7 @@ pub const NEWS: &[(&str, &[Item])] = &[
             ("One Liked Songs", "Every liked song in one list, whatever it plays from. The separate Saved list is gone."),
             ("Undo", "Removing a song, a playlist or a like can be taken back from the message that follows."),
             ("Artist pages", "A big picture, popular songs, albums, singles and EPs, guest appearances, radio and similar artists."),
-            ("Lyrics your way", "Settings chooses how the sung line is lit: the whole line, or word by word."),
+            ("Lyrics your way", "Settings chooses how lyrics are highlighted: line by line, or word by word where the words' timing is known."),
             ("The record under its video", "A song's page shows its official music video while the sound stays the record's, uncensored, when the two can be lined up."),
             ("Dig by Discogs", "A new way to dig: records drawn from Discogs by genre, style, country, years and how few people own them."),
             ("Dig in the top bar", "The dig has its own tab beside Home, with its ways in along the top: Dig, Your crates, Right now, By sound and By place."),
