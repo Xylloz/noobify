@@ -7,6 +7,7 @@ mod player;
 mod probe;
 mod session;
 mod youtube;
+mod library;
 mod catalog;
 mod art;
 mod output;
@@ -48,8 +49,6 @@ enum Nav {
     Search(String),
     /// Songs similar to the seed in this card (its id is a Spotify uri).
     Radio(Card),
-    /// Videos saved from YouTube.
-    YtSaved,
     /// The big player: cover, lyrics and visualiser.
     NowPlaying,
     /// A pasted YouTube link.
@@ -68,8 +67,6 @@ enum Kind {
     Playlist,
     Liked,
     Radio,
-    /// The saved-videos entry in the sidebar.
-    YouTube,
     YtVideo,
     YtList,
 }
@@ -82,7 +79,6 @@ fn nav_for(kind: Kind, card: &Card) -> Nav {
         Kind::Playlist => Nav::Playlist(card.clone()),
         Kind::Liked => Nav::Liked,
         Kind::Radio => Nav::Radio(card.clone()),
-        Kind::YouTube => Nav::YtSaved,
         Kind::YtVideo | Kind::YtList => Nav::YouTube(card.id.clone()),
     }
 }
@@ -148,8 +144,6 @@ enum Msg {
     PlayAll(Vec<Track>),
     /// Go to this page: something looked up in the background has been found.
     Go(Nav),
-    /// A playlist edit finished: show the page again.
-    Refresh,
 }
 
 /// An edit to the user's playlists.
@@ -197,10 +191,6 @@ fn radio_card(t: &Track) -> Card {
     Card { id: t.uri.clone(), name: format!("{} Radio", t.name), sub: t.artists.clone(), art: t.art_big.clone().or(t.art.clone()), date: String::new() }
 }
 
-fn youtube_card(count: usize) -> Card {
-    Card { name: "Saved".into(), sub: format!("{count} from YouTube and SoundCloud"), ..Default::default() }
-}
-
 struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -213,6 +203,10 @@ struct App {
     player: Option<PlayerHandle>,
     user: String,
     playlists: Vec<Card>,
+    /// The playlists Spotify lists, less the hidden ones: what `playlists` is laid over.
+    spotify_lists: Vec<Card>,
+    /// The songs liked on Spotify and unliked here (see `library`).
+    unliked: std::collections::HashSet<String>,
     albums: Vec<Card>,
     artists: Vec<Card>,
     /// Sidebar chip: show only this kind of library item.
@@ -454,27 +448,6 @@ fn start_size() -> [f32; 2] {
     parsed.unwrap_or([1280.0, 800.0])
 }
 
-/// Puts songs from either service into a playlist. Spotify's go into Spotify's own
-/// list. YouTube's cannot, so noobify keeps them with the playlist itself (each one
-/// once) and fetches their audio ahead of time.
-fn add_songs(api: &Api, playlist: &str, songs: Vec<Track>) -> Result<(), String> {
-    let (videos, spotify): (Vec<Track>, Vec<Track>) = songs.into_iter().partition(|t| youtube::is_track(&t.uri));
-    if !videos.is_empty() {
-        youtube::preload(videos.iter().filter_map(|t| youtube::source_for(t, true)).collect());
-        youtube::edit_extras(playlist, |list| {
-            for t in videos {
-                if !list.iter().any(|x| x.uri == t.uri) {
-                    list.push(t);
-                }
-            }
-        });
-    }
-    if spotify.is_empty() {
-        return Ok(());
-    }
-    api.add_to_playlist(playlist, &spotify.into_iter().map(|t| t.uri).collect::<Vec<_>>())
-}
-
 /// Opens a web address in the user's browser. (egui's own way of doing this is not
 /// part of this build, so links went nowhere.)
 fn open_link(url: &str) {
@@ -713,7 +686,9 @@ impl App {
             api: None,
             player: None,
             user: String::new(),
-            playlists: Vec::new(),
+            playlists: library::playlists(&[]),
+            spotify_lists: Vec::new(),
+            unliked: library::unliked(),
             albums: Vec::new(),
             artists: Vec::new(),
             lib_filter: None,
@@ -852,7 +827,7 @@ impl App {
                 cfg.hidden.push(entry);
             }
         });
-        for list in [&mut self.playlists, &mut self.albums, &mut self.artists] {
+        for list in [&mut self.playlists, &mut self.spotify_lists, &mut self.albums, &mut self.artists] {
             list.retain(|x| x.id != c.id);
         }
         self.toast = Some((Instant::now(), format!("{} is hidden from noobify. Bring it back from the account menu", c.name)));
@@ -916,7 +891,8 @@ impl App {
         self.load_id.fetch_add(1, Ordering::Relaxed);
         self.api = None;
         self.player = None; // dropping the last handle stops the engine
-        self.playlists.clear();
+        self.spotify_lists.clear();
+        self.playlists = library::playlists(&[]);
         self.albums.clear();
         self.artists.clear();
         self.recent.clear();
@@ -970,10 +946,6 @@ impl App {
                 return;
             }
             Nav::NowPlaying | Nav::Settings | Nav::Stats => return,
-            Nav::YtSaved => {
-                self.page = Page { label: "youtube", title: "Saved".into(), sub: "Songs saved from YouTube and SoundCloud".into(), tracks: self.yt_saved.clone(), ..Default::default() };
-                return;
-            }
             Nav::Home => {
                 if let Some((at, page)) = &self.home_cache {
                     if at.elapsed() < HOME_TTL {
@@ -1021,7 +993,7 @@ impl App {
             let alive = || live.load(Ordering::Relaxed) == id;
             let result = (|| -> Result<(), String> {
                 match nav {
-                    Nav::Shelf(_) | Nav::YtSaved | Nav::NowPlaying | Nav::Settings | Nav::Stats => Ok(()),
+                    Nav::Shelf(_) | Nav::NowPlaying | Nav::Settings | Nav::Stats => Ok(()),
                     Nav::Radio(c) => {
                         let page = Page { label: "radio", title: c.name, sub: format!("Songs like {}", c.sub), art: c.art, ..Default::default() };
                         send(Msg::Page(id, page));
@@ -1279,7 +1251,10 @@ impl App {
                         if !api.connected() {
                             return Ok(());
                         }
-                        api.liked(|t| {
+                        // Spotify's liked songs, less the ones unliked here.
+                        let unliked = library::unliked();
+                        api.liked(|mut t| {
+                            t.retain(|t| !unliked.contains(&t.uri));
                             send(Msg::Tracks(id, t));
                             alive()
                         })
@@ -1287,6 +1262,20 @@ impl App {
                     Nav::Playlist(c) => {
                         let page = Page { label: "playlist", title: c.name, sub: c.sub, art: c.art, playlist_id: Some(c.id.clone()), ..Default::default() };
                         send(Msg::Page(id, page));
+                        // One made here is only the songs put into it here.
+                        if library::is_own(&c.id) {
+                            send(Msg::Tracks(id, youtube::extras(&c.id)));
+                            return Ok(());
+                        }
+                        // One of Spotify's: its songs, less the ones taken out here.
+                        let dropped = library::dropped(&c.id);
+                        let send = |m: Msg| match m {
+                            Msg::Tracks(id, mut t) => {
+                                t.retain(|t| !dropped.contains(&t.uri));
+                                send(Msg::Tracks(id, t))
+                            }
+                            other => send(other),
+                        };
                         let listed = api.playlist(&c.id, |t| {
                             send(Msg::Tracks(id, t));
                             alive()
@@ -1297,7 +1286,7 @@ impl App {
                             (Err(e), Some(player)) if e.contains("403") || e.contains("404") => player.playlist(&c.id).map(|tracks| send(Msg::Tracks(id, tracks))),
                             (listed, _) => listed,
                         };
-                        // The YouTube songs added to this playlist follow Spotify's.
+                        // The songs added to this playlist here follow Spotify's.
                         let videos = youtube::extras(&c.id);
                         if !videos.is_empty() {
                             send(Msg::Tracks(id, videos));
@@ -1435,7 +1424,8 @@ impl App {
     /// Looks up the liked state of songs not seen before.
     fn check_liked(&mut self, ctx: &egui::Context, tracks: &[Track]) {
         if matches!(self.nav, Some(Nav::Liked)) {
-            self.liked.extend(tracks.iter().map(|t| (t.uri.clone(), true)));
+            // (All but the ones liked here are there because Spotify lists them.)
+            self.liked.extend(tracks.iter().filter(|t| !self.yt_saved.iter().any(|s| s.uri == t.uri)).map(|t| (t.uri.clone(), true)));
             return;
         }
         let unknown: Vec<String> = tracks.iter().map(|t| &t.uri).filter(|u| u.starts_with("spotify:track:") && !self.liked.contains_key(*u)).cloned().collect();
@@ -1451,30 +1441,27 @@ impl App {
         });
     }
 
-    /// Likes or unlikes a song; YouTube videos are saved to the local YouTube list instead.
-    fn set_liked(&mut self, ctx: &egui::Context, track: Track, on: bool) {
-        if youtube::is_track(&track.uri) {
-            self.yt_saved.retain(|t| t.uri != track.uri);
-            if on {
-                // Saved videos go straight into the song bank.
+    /// Likes or unlikes a song, here only: a liked song is kept on this computer, and
+    /// one of Spotify's liked songs that is unliked is remembered as such. Spotify's own
+    /// list is never changed.
+    fn set_liked(&mut self, track: Track, on: bool) {
+        let on_spotify = self.liked.get(&track.uri).copied().unwrap_or(false);
+        self.yt_saved.retain(|t| t.uri != track.uri);
+        if on && !on_spotify {
+            // Liked songs from YouTube go straight into the song bank.
+            if youtube::is_track(&track.uri) {
                 youtube::preload(youtube::source_for(&track, true).into_iter().collect());
-                self.yt_saved.insert(0, track.clone());
             }
-            youtube::set_saved(&self.yt_saved);
-            if matches!(self.nav, Some(Nav::YtSaved)) {
-                self.page.tracks = self.yt_saved.clone();
-            } else if matches!(self.nav, Some(Nav::Liked)) && !on {
-                self.page.tracks.retain(|t| t.uri != track.uri);
-            }
-            return;
+            self.yt_saved.insert(0, track.clone());
         }
-        self.liked.insert(track.uri.clone(), on);
-        self.background(ctx, move |api, send| {
-            if let Err(e) = api.set_liked(&track.uri, on) {
-                send(Msg::Liked(vec![(track.uri.clone(), !on)]));
-                send(Msg::Toast(e));
-            }
-        });
+        youtube::set_saved(&self.yt_saved);
+        if on_spotify {
+            if on { self.unliked.remove(&track.uri) } else { self.unliked.insert(track.uri.clone()) };
+            library::set_unliked(&track.uri, !on);
+        }
+        if matches!(self.nav, Some(Nav::Liked)) && !on {
+            self.page.tracks.retain(|t| t.uri != track.uri);
+        }
     }
 
     /// Fetches lyrics for `track` unless they are already here or on their way.
@@ -1689,7 +1676,7 @@ impl App {
     }
 
     fn is_liked(&self, uri: &str) -> bool {
-        if youtube::is_track(uri) { self.yt_saved.iter().any(|t| t.uri == uri) } else { self.liked.get(uri).copied().unwrap_or(false) }
+        self.yt_saved.iter().any(|t| t.uri == uri) || (self.liked.get(uri).copied().unwrap_or(false) && !self.unliked.contains(uri))
     }
 
     /// The play button on a cover. A video plays alone (songs like it follow, as a
@@ -1820,42 +1807,51 @@ impl App {
         });
     }
 
+    /// Changes a playlist. All of it is kept here (see `library`): nothing is asked
+    /// of Spotify, whose own playlists stay as they are.
     fn edit(&mut self, ctx: &egui::Context, edit: Edit) {
-        match &edit {
-            Edit::Remove(_, t) => self.page.tracks.retain(|x| x.uri != t.uri),
-            Edit::Rename(_, name) => self.page.title = name.clone(),
-            Edit::Delete(_) => self.go(ctx, Nav::Home),
-            _ => {}
-        }
-        self.background(ctx, move |api, send| {
-            let done = match edit {
-                // YouTube songs cannot go into Spotify's own list, so noobify keeps them
-                // with the playlist itself and fetches their audio ahead of time.
-                Edit::Create(name, with) => api.create_playlist(&name).and_then(|c| add_songs(api, &c.id, with).map(|_| format!("Created \"{name}\""))),
-                Edit::Add(list, songs) => {
-                    let n = songs.len();
-                    add_songs(api, &list.id, songs).map(|_| if n == 1 { format!("Added to \"{}\"", list.name) } else { format!("Added {n} songs to \"{}\"", list.name) })
-                }
-                Edit::Remove(id, t) if youtube::is_track(&t.uri) => {
-                    youtube::edit_extras(&id, |list| list.retain(|x| x.uri != t.uri));
-                    Ok(format!("Removed \"{}\"", t.name))
-                }
-                Edit::Remove(id, t) => api.remove_from_playlist(&id, &t.uri).map(|_| format!("Removed \"{}\"", t.name)),
-                Edit::Rename(id, name) => api.rename_playlist(&id, &name).map(|_| format!("Renamed to \"{name}\"")),
-                Edit::Delete(id) => api.delete_playlist(&id).map(|_| {
-                    youtube::edit_extras(&id, Vec::clear);
-                    "Playlist removed from your library".to_owned()
-                }),
-            };
-            let failed = done.is_err();
-            send(Msg::Toast(done.unwrap_or_else(|e| e)));
-            if let Ok(lists) = api.playlists() {
-                send(Msg::Library(Kind::Playlist, lists));
+        // Songs from YouTube are fetched ahead of time, to play at once from the playlist.
+        let fetch = |songs: &[Track]| youtube::preload(songs.iter().filter(|t| youtube::is_track(&t.uri)).filter_map(|t| youtube::source_for(t, true)).collect());
+        let done = match edit {
+            Edit::Create(name, with) => {
+                fetch(&with);
+                library::add(&library::create(&name).id, with);
+                format!("Created \"{name}\"")
             }
-            if failed {
-                send(Msg::Refresh); // put back what was changed on screen
+            Edit::Add(list, songs) => {
+                let n = songs.len();
+                fetch(&songs);
+                library::add(&list.id, songs);
+                if n == 1 { format!("Added to \"{}\"", list.name) } else { format!("Added {n} songs to \"{}\"", list.name) }
             }
-        });
+            Edit::Remove(id, t) => {
+                self.page.tracks.retain(|x| x.uri != t.uri);
+                library::remove(&id, &t.uri);
+                format!("Removed \"{}\"", t.name)
+            }
+            Edit::Rename(id, name) => {
+                self.page.title = name.clone();
+                library::rename(&id, &name);
+                format!("Renamed to \"{name}\"")
+            }
+            Edit::Delete(id) => {
+                if self.page.playlist_id.as_deref() == Some(id.as_str()) {
+                    self.go(ctx, Nav::Home);
+                }
+                if library::is_own(&id) {
+                    library::delete(&id);
+                    "Playlist deleted".to_owned()
+                } else {
+                    // One of Spotify's: it leaves noobify and stays on Spotify.
+                    if let Some(card) = self.playlists.iter().find(|c| c.id == id).cloned() {
+                        self.hide_from_library(&card);
+                    }
+                    return;
+                }
+            }
+        };
+        self.playlists = library::playlists(&self.spotify_lists);
+        self.toast = Some((Instant::now(), done));
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -1894,7 +1890,10 @@ impl App {
                     let hidden = config::load().hidden;
                     cards.retain(|c| !hidden.iter().any(|(id, _)| *id == c.id));
                     match kind {
-                        Kind::Playlist => self.playlists = cards,
+                        Kind::Playlist => {
+                            self.playlists = library::playlists(&cards);
+                            self.spotify_lists = cards;
+                        }
                         Kind::Album => self.albums = cards,
                         Kind::Artist => self.artists = cards,
                         _ => {}
@@ -1971,11 +1970,6 @@ impl App {
                 Msg::PlayAll(tracks) => {
                     if let Some(pl) = &self.player {
                         pl.play_tracks(tracks, 0);
-                    }
-                }
-                Msg::Refresh => {
-                    if let Some(nav) = self.nav.clone() {
-                        self.go(ctx, nav);
                     }
                 }
                 Msg::Tiles(id, tiles) if id == current => self.fresh.as_mut().unwrap_or(&mut self.page).tiles = tiles,
