@@ -709,6 +709,14 @@ pub fn card(cr: &Crate, art: Option<String>) -> Card {
 /// A crate's songs: single tracks, one per uploader, none that were already played
 /// here, with the less-played ones nudged towards the front.
 pub fn gems(cr: &Crate, max: usize) -> Vec<Track> {
+    gems_at(cr, max, 0, u64::MAX)
+}
+
+/// The same from another corner of the crate: `turn` is added to the day wherever the
+/// day decides what is looked at and in which order, so each turn gives other songs;
+/// and nothing with more than `most_plays` plays is taken.
+pub fn gems_at(cr: &Crate, max: usize, salt: u64, most_plays: u64) -> Vec<Track> {
+    let day = || day() + salt;
     // Different corners of the crate on different days.
     // (Asking for "45 rpm" or "b-side" was tried and pulls in records from anywhere.)
     const ANGLES: [&str; 6] = [" rare", " obscure", " deep cuts", " vinyl", " underground", " forgotten"];
@@ -728,7 +736,9 @@ pub fn gems(cr: &Crate, max: usize) -> Vec<Track> {
         // Only the top of each search: further down YouTube drifts off the subject.
         (from_lists.into_iter().chain(searches).flat_map(|j| j.join().unwrap_or_default()).collect(), sounds.join().unwrap_or_default())
     });
-    let picked = pick(found, max, if cr.now { 0.0 } else { 0.6 });
+    let found: Vec<(Track, u64)> = found.into_iter().filter(|(_, plays)| *plays <= most_plays).collect();
+    let sounds: Vec<(Track, u64)> = sounds.into_iter().filter(|(_, plays)| *plays <= most_plays).collect();
+    let picked = pick_at(found, max, if cr.now { 0.0 } else { 0.6 }, salt);
     // From SoundCloud too, one to YouTube's two: single songs that have been listened
     // to, one per uploader, starting somewhere else in the answers each day.
     let heard = history();
@@ -759,7 +769,9 @@ pub fn gems(cr: &Crate, max: usize) -> Vec<Track> {
 /// none already played here, in a shuffled order. `lean` says how much less-played
 /// songs are favoured: 0 not at all (plays do not matter), 0.6 a gentle nudge, which
 /// is what a crate uses. Well-known songs still turn up; they just do not lead.
-pub fn pick(found: Vec<(Track, u64)>, max: usize, lean: f32) -> Vec<Track> {
+/// The shuffle is the one of `turn` days from now.
+fn pick_at(found: Vec<(Track, u64)>, max: usize, lean: f32, turn: u64) -> Vec<Track> {
+    let day = || day() + turn;
     let heard: Vec<(String, String)> = history().into_iter().map(|t| (t.uri, t.artists.to_lowercase())).collect();
     let mut ranked: Vec<(f32, Track)> = Vec::new();
     for (place, (t, views)) in found.into_iter().enumerate() {
@@ -922,4 +934,144 @@ pub fn home() -> Home {
         crate_cards.push(Card { name: "Every crate".into(), ..all_card() });
         Home { crates: crate_cards, scenes: new_cards.join().unwrap_or_default(), from_crate: old.join().ok().flatten(), from_scene: new.join().ok().flatten() }
     })
+}
+
+// ---- Digging: an endless shuffle through the crates, kept to what is asked for.
+
+/// What a dig is kept to. Nothing chosen in a row means all of it.
+#[derive(Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Filter {
+    /// 0 a plain shuffle, 1 leaning to the listener's own kinds of music, 2 only
+    /// what is being made now, 3 what was saved while digging.
+    pub mode: u8,
+    /// The kinds of music wanted: bit `f` for `FAMILIES[f]`.
+    pub sounds: u8,
+    /// The parts of the world wanted: bit `r` for `REGIONS[r]`.
+    pub places: u16,
+    /// The times wanted: bit `e` for `ERAS[e]`.
+    pub eras: u8,
+    /// How far from the well-known: an index into `DEPTHS`.
+    pub depth: u8,
+}
+
+/// The times a crate can be from; the last is the scenes of today.
+pub const ERAS: [&str; 7] = ["Before 1970", "1970s", "1980s", "1990s", "2000s", "2010s on", "Right now"];
+/// How far down to dig, each with the most plays a song may have.
+pub const DEPTHS: [(&str, u64); 3] = [("Anything", u64::MAX), ("Under 250K plays", 250_000), ("Under 25K plays", 25_000)];
+pub const MODES: [&str; 4] = ["Shuffle", "For you", "Trending", "Favourites"];
+
+/// Which of `ERAS` a crate is from, read from its place ("Nigeria, 1970s"; a span
+/// like "1960s–70s" counts from its first year).
+fn era(cr: &Crate) -> usize {
+    if cr.now {
+        return 6;
+    }
+    let digits: Vec<char> = cr.place.chars().collect();
+    let year = digits.windows(4).find(|w| w.iter().all(char::is_ascii_digit)).and_then(|w| w.iter().collect::<String>().parse::<u32>().ok()).unwrap_or(1970);
+    match year {
+        ..1970 => 0,
+        1970..1980 => 1,
+        1980..1990 => 2,
+        1990..2000 => 3,
+        2000..2010 => 4,
+        _ => 5,
+    }
+}
+
+impl Filter {
+    fn takes(&self, cr: &Crate) -> bool {
+        let wanted = |bits: u32, bit: usize| bits == 0 || bits & (1 << bit) != 0;
+        wanted(self.sounds as u32, cr.family as usize) && wanted(self.places as u32, cr.region as usize) && if self.mode == 2 { cr.now } else { wanted(self.eras as u32, era(cr)) }
+    }
+
+    /// The crates this dig goes through.
+    pub fn crates(&self) -> Vec<&'static Crate> {
+        CRATES.iter().filter(|cr| self.takes(cr)).collect()
+    }
+}
+
+/// A number that is another one every time it is asked for.
+fn chance() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    let mut x = now ^ LAST.fetch_add(0x9E3779B97F4A7C15, std::sync::atomic::Ordering::Relaxed);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xFF51AFD7ED558CCD);
+    x ^ (x >> 33)
+}
+
+fn dug_file() -> std::path::PathBuf {
+    crate::config::dir().join("dug.json")
+}
+
+/// The songs a dig has put forward, so those saved from one can be told apart.
+pub fn dug() -> Vec<String> {
+    std::fs::read(dug_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// The next stretch of a dig: a few songs from each of a handful of crates drawn by
+/// lot from those the filter takes, each named for its crate, and none of `have`.
+/// "For you" draws the listener's own kinds of music more often than the rest.
+pub fn stream(filter: &Filter, have: &[String]) -> Vec<Track> {
+    let mut pool = filter.crates();
+    if pool.is_empty() {
+        return Vec::new();
+    }
+    if filter.mode == 1 {
+        // In the lane counts three times, next door twice, anywhere else once.
+        let (lane, door, _) = piles();
+        let again = |pile: &[&'static Crate], times: usize| -> Vec<&'static Crate> { pool.iter().filter(|c| pile.iter().any(|p| p.name == c.name)).flat_map(|c| std::iter::repeat_n(*c, times)).collect() };
+        let more: Vec<&Crate> = again(&lane, 2).into_iter().chain(again(&door, 1)).collect();
+        pool.extend(more);
+    }
+    let mut drawn: Vec<&Crate> = Vec::new();
+    for _ in 0..40 {
+        let cr = pool[(chance() % pool.len() as u64) as usize];
+        if drawn.len() < 5 && !drawn.iter().any(|d| d.name == cr.name) {
+            drawn.push(cr);
+        }
+    }
+    let most = DEPTHS[(filter.depth as usize).min(DEPTHS.len() - 1)].1;
+    let found: Vec<Vec<Track>> = std::thread::scope(|s| {
+        let jobs: Vec<_> = drawn.iter().map(|cr| s.spawn(move || gems_at(cr, 6, chance() % 365, most).into_iter().map(|t| Track { album: format!("{} · {}", cr.name, cr.place), ..t }).collect::<Vec<_>>())).collect();
+        jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
+    });
+    // The crates take turns, so two songs in a row are never from the same one.
+    let mut out: Vec<Track> = Vec::new();
+    for i in 0..6 {
+        for t in found.iter().filter_map(|songs| songs.get(i)) {
+            if !have.contains(&t.uri) && !out.iter().any(|o| o.uri == t.uri) {
+                out.push(t.clone());
+            }
+        }
+    }
+    let mut known = dug();
+    known.extend(out.iter().map(|t| t.uri.clone()));
+    let from = known.len().saturating_sub(3000);
+    let _ = crate::config::save(dug_file(), serde_json::to_string(&known[from..]).unwrap_or_default());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_crate_is_from_the_time_its_place_names() {
+        let at = |place: &'static str, now| era(&Crate { name: "", place, region: 0, family: 0, query: "", now });
+        assert_eq!(at("Ghana, 1960s–70s", false), 0);
+        assert_eq!(at("Nigeria, 1970s", false), 1);
+        assert_eq!(at("USA, early 1980s", false), 2);
+        assert_eq!(at("USA & Britain", true), 6);
+    }
+
+    #[test]
+    fn nothing_chosen_takes_every_crate() {
+        assert_eq!(Filter::default().crates().len(), CRATES.len());
+        let jazz = Filter { sounds: 1 << 1, ..Default::default() };
+        assert!(!jazz.crates().is_empty() && jazz.crates().iter().all(|c| c.family == 1));
+        let now = Filter { mode: 2, ..Default::default() };
+        assert!(now.crates().iter().all(|c| c.now));
+    }
 }

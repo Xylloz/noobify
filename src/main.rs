@@ -133,6 +133,8 @@ enum Msg {
     Library(Kind, Vec<Card>),
     Recent(Vec<Track>),
     Page(u64, Page),
+    /// The next stretch of a dig, for the page it was asked from.
+    Dug(u64, Vec<Track>),
     Tiles(u64, Vec<(Kind, Card)>),
     Tracks(u64, Vec<Track>),
     Section(u64, Section),
@@ -274,6 +276,10 @@ struct App {
     /// Which of the stats page's four figures is opened into its list: 0 none, 1 every
     /// listen, 2 every song, 3 every artist, 4 the days listened.
     stats_open: u8,
+    /// The next stretch of the Dig page is being fetched.
+    dig_more: bool,
+    /// The last stretch asked for came back empty: it is not asked for again unasked.
+    dig_dry: bool,
     /// The SoundCloud profile's rows in the library, and whether they were asked for.
     sc_cards: Vec<Card>,
     sc_asked: bool,
@@ -692,6 +698,8 @@ impl App {
             stats_day: None,
             stats_more: 0,
             stats_open: 0,
+            dig_more: false,
+            dig_dry: false,
             sc_cards: Vec::new(),
             sc_asked: false,
             lyric_at: usize::MAX,
@@ -906,6 +914,8 @@ impl App {
         // For looking at a page straight away: `--find "words"` starts on that search.
         match std::env::args().skip_while(|a| a != "--find").nth(1) {
             _ if std::env::args().any(|a| a == "--settings") => self.go(ctx, Nav::Settings),
+            // (`--find crates:dig` starts on the Dig page.)
+            Some(q) if q.starts_with("crates:") => self.go(ctx, Nav::YouTube(q)),
             Some(q) => self.go(ctx, Nav::Search(q)),
             None => self.go(ctx, Nav::Home),
         }
@@ -966,6 +976,7 @@ impl App {
         self.page_error = None;
         self.filter.clear();
         self.loading = false;
+        self.dig_dry = false;
 
         // Pages that need no network.
         match &nav {
@@ -1030,6 +1041,24 @@ impl App {
                         let page = Page { label: "radio", title: c.name, sub: format!("Songs like {}", c.sub), art: c.art, ..Default::default() };
                         send(Msg::Page(id, page));
                         send(Msg::Tracks(id, radio(&c.id)?));
+                        Ok(())
+                    }
+                    Nav::YouTube(url) if url == "crates:dig" => {
+                        // An endless shuffle through the crates the filter takes.
+                        let filter = config::load().dig;
+                        let among = filter.crates().len();
+                        let sub = match filter.mode {
+                            3 => "What you saved while digging".to_owned(),
+                            _ if among == 0 => "No crate fits all of that. Take a filter off.".to_owned(),
+                            _ => format!("An endless shuffle through {among} crate{}. It keeps going as you listen.", if among == 1 { "" } else { "s" }),
+                        };
+                        send(Msg::Page(id, Page { label: "dig", title: "Dig".into(), sub, ..Default::default() }));
+                        if filter.mode == 3 {
+                            let dug = dig::dug();
+                            send(Msg::Tracks(id, youtube::saved().into_iter().rev().filter(|t| dug.contains(&t.uri)).collect()));
+                        } else {
+                            send(Msg::Tracks(id, dig::stream(&filter, &[])));
+                        }
                         Ok(())
                     }
                     Nav::YouTube(url) if url.starts_with("crates:") => {
@@ -1972,6 +2001,19 @@ impl App {
                 Msg::Tracks(id, t) if id == current => {
                     self.check_liked(ctx, &t);
                     self.fresh.as_mut().unwrap_or(&mut self.page).tracks.extend(t);
+                }
+                Msg::Dug(id, more) => {
+                    (self.dig_more, self.dig_dry) = (false, more.is_empty());
+                    if id == current && self.page.label == "dig" {
+                        // Listening from this page, the dig goes on in the queue too.
+                        if let Some(player) = &self.player {
+                            let playing = player.state.lock().unwrap().current().map(|t| t.uri.clone());
+                            if playing.is_some_and(|uri| self.page.tracks.iter().any(|t| t.uri == uri)) {
+                                player.enqueue_all(more.clone());
+                            }
+                        }
+                        self.page.tracks.extend(more);
+                    }
                 }
                 Msg::Section(id, s) if id == current => self.fresh.as_mut().unwrap_or(&mut self.page).sections.push(s),
                 Msg::Done(id, result) if id == current => {
