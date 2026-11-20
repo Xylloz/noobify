@@ -757,6 +757,18 @@ pub fn credits(text: &str, name: &str) -> bool {
 
 /// `subjects` are the artists (or kinds of music) played lately, `terms` the kinds of
 /// music the listener leans to; `heard` is left out of the answer.
+/// Words that mark an upload as made for another scene than most listeners here: the
+/// regional film and pop labels and languages whose uploads flood YouTube's mixes and
+/// trending lists, and their non-stop mashups.
+pub const ELSEWHERE: [&str; 22] = ["punjabi", "hindi", "bollywood", "bhojpuri", "haryanvi", "tamil", "telugu", "desi", "marathi", "bengali", "gujarati", "kannada", "malayalam", "urdu", "nepali", "lyrical", "t-series", "zee music", "speed records", "saregama", "tiktok mashup", "nonstop"];
+
+/// Whether `text` (a title with its channel, lower case) is from that other scene: it
+/// names one of those, as a word of its own, or is written in an Indian script.
+pub fn elsewhere(text: &str) -> bool {
+    let word = |w: &str| text.match_indices(w).any(|(at, _)| !text[..at].chars().next_back().is_some_and(char::is_alphanumeric) && !text[at + w.len()..].chars().next().is_some_and(char::is_alphanumeric));
+    text.chars().any(|c| ('\u{0900}'..='\u{0DFF}').contains(&c)) || ELSEWHERE.iter().any(|w| word(w))
+}
+
 pub fn trending(subjects: &[String], terms: &[&str], heard: &[Track]) -> Trending {
     // YouTube's search filters: put up this month or this year, videos only; `PLAYS`
     // in the name means most played first, `LONG` over 20 minutes.
@@ -765,7 +777,6 @@ pub fn trending(subjects: &[String], terms: &[&str], heard: &[Track]) -> Trendin
     const MONTH: &str = "EgQIBBAB";
     const LONG_MONTH: &str = "EgYIBBABGAI%3D";
     const LONG_YEAR_PLAYS: &str = "CAMSBggFEAEYAg%3D%3D";
-    const ELSEWHERE: [&str; 22] = ["punjabi", "hindi", "bollywood", "bhojpuri", "haryanvi", "tamil", "telugu", "desi", "marathi", "bengali", "gujarati", "kannada", "malayalam", "urdu", "nepali", "lyrical", "t-series", "zee music", "speed records", "saregama", "tiktok mashup", "nonstop"];
     const FLIP: [&str; 7] = ["mashup", "remix", "edit", "flip", "bootleg", "blend", " x "];
     // Each question: which shelf it is for, what to ask, with which filter, and, when it
     // is about an artist, their name: the answers have to be about them.

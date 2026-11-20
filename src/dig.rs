@@ -336,15 +336,29 @@ pub fn trending() -> crate::youtube::Trending {
 }
 
 /// What plays after this song where it comes from: YouTube's mix for a video,
-/// SoundCloud's related tracks for a SoundCloud track.
+/// SoundCloud's related tracks for a SoundCloud track. Without what was turned down,
+/// and without what strays from the song (see `strays`).
 pub fn similar(t: &Track) -> Vec<Track> {
-    if crate::youtube::is_sound(&t.uri) {
+    let found = if crate::youtube::is_sound(&t.uri) {
         crate::youtube::sound_related(t)
     } else if crate::youtube::is_video(&t.uri) {
         crate::youtube::mix(t.uri.trim_start_matches("youtube:"))
     } else {
         Vec::new()
-    }
+    };
+    found.into_iter().filter(|x| !unwanted(x) && !strays(t, x)).collect()
+}
+
+/// Whether `x` is a different kind of upload than the song `seed` it was offered for:
+/// a mashup, a sped-up or slowed copy, an AI cover, or a regional upload (see
+/// `youtube::elsewhere`), after a song that is none of those. YouTube's mixes slip
+/// them in after nearly anything; after a mashup, more mashups are fair.
+pub fn strays(seed: &Track, x: &Track) -> bool {
+    const COPIES: [&str; 13] = ["mashup", "mash up", "bootleg", "nonstop", "non stop", "jukebox", "ai cover", "ai version", "suno", "sped up", "slowed", "nightcore", "8d audio"];
+    let text = |t: &Track| format!(" {} {} ", t.name, t.artists).to_lowercase();
+    let (seed, x) = (text(seed), text(x));
+    let copy = |s: &str| COPIES.iter().any(|w| said(s, w) > 0);
+    (copy(&x) && !copy(&seed)) || (crate::youtube::elsewhere(&x) && !crate::youtube::elsewhere(&seed))
 }
 
 /// How much of each family of sound the listener plays, from 0 to 1, worked out from
@@ -1173,6 +1187,27 @@ fn from_crates(filter: &Filter, have: &[String], each: &mut dyn FnMut(Vec<Track>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mashups_and_regional_uploads_stay_out_of_a_songs_mix() {
+        let t = |name: &str, by: &str| super::Track { name: name.into(), artists: by.into(), ..Default::default() };
+        let seed = t("SZA - Snooze (Official Video)", "SZA");
+        for off in [
+            t("SZA x Arijit Singh Mashup 2025 | Nonstop Love Mashup", "DJ Something"),
+            t("Snooze but it's an AI cover", "Covers"),
+            t("Snooze (sped up)", "speedy"),
+            t("Tum Hi Ho Lofi Hindi Song", "Lofi Beats"),
+            t("Kesariya | Bollywood Romantic", "T-Series"),
+            t("तेरे बिना", "Music"),
+        ] {
+            assert!(super::strays(&seed, &off), "{}", off.name);
+        }
+        for fine in [t("Frank Ocean - Thinkin Bout You", "Frank Ocean"), t("Kill Bill (Remix)", "SZA"), t("Desire", "Years & Years")] {
+            assert!(!super::strays(&seed, &fine), "{}", fine.name);
+        }
+        // After a mashup, more of them are what was asked for.
+        assert!(!super::strays(&t("Best Mashup 2025", "DJ"), &t("Love Mashup", "DJ")));
+    }
+
     use super::*;
 
     #[test]
