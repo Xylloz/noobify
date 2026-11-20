@@ -116,4 +116,6 @@ cat "$notes"
 
 if [ -n "$publish" ]; then
     gh release create "v$version" "$setup" "$zip" dist/latest.json --repo "$NOOBIFY_RELEASE_REPO" --title "noobify $version" --notes-file "$notes"
+    # The source is marked at what was published.
+    git tag "v$version" 2>/dev/null || echo "(the tag v$version already exists)"
 fi

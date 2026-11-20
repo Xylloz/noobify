@@ -420,7 +420,7 @@ fn report_fatal(what: &str, tell: bool) {
 }
 
 /// A message box, for what has to be said when there is no window to say it in.
-fn alert(text: &str) {
+pub(crate) fn alert(text: &str) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
