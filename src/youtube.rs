@@ -1217,7 +1217,7 @@ fn download(source: &Source, strict: bool, quick: bool) -> Result<Child, String>
         Source::Match(..) if chosen.is_some() => vec![watch_url(&chosen.unwrap_or_default())],
         // The video that fits the song best; if that one would not download, the
         // second time round takes the next best.
-        Source::Match(query, secs, _) => match ranked(query, *secs).into_iter().nth(if strict { 0 } else { 1 }) {
+        Source::Match(query, secs, key) => match ranked(query, *secs, key, !strict).into_iter().nth(if strict { 0 } else { 1 }) {
             Some(id) => {
                 let _ = crate::config::save(base.with_extension("id"), &id);
                 vec![watch_url(&id)]
@@ -1482,7 +1482,7 @@ pub fn warm(tracks: &[Track]) {
             } else if let Some(Source::Match(query, secs, key)) = source_for(t, true) {
                 // Not for a song already in the bank or matched by hand.
                 if !banked(|set| set.contains(&clean(&key))) && !refused() {
-                    ranked(&query, secs);
+                    ranked(&query, secs, &key, false);
                 }
             }
         }
@@ -1603,7 +1603,7 @@ pub fn use_version(track: &Track, want: Option<String>) -> Result<(), String> {
     let mut ids = Vec::new();
     if want.is_none() {
         let found = dump(&[&format!("ytsearch8:{query}")])?;
-        ids = ranked(&query, secs);
+        ids = ranked(&query, secs, &key, true);
         for id in entries(&found).filter_map(track_id) {
             if !ids.contains(&id) {
                 ids.push(id);
@@ -1786,8 +1786,22 @@ pub fn fits(query: &str, secs: u32) -> Vec<String> {
     records.chain(candidates(query).iter().map(|(_, name, by, length, plays)| format!("{:>5} {:>4}s {name} | {by}", fit_of(artist, title, secs, name, by, *length, *plays).map(|f| format!("{f:.2}")).unwrap_or("-".into()), *length as u32))).collect()
 }
 
-/// The videos for a song, the best fit first. Found once and kept for a month.
-fn ranked(query: &str, secs: u32) -> Vec<String> {
+/// The videos for a song, the best fit first. A song whose record names its own
+/// video (a Discogs release lists them; `key` says which song it is) has that one
+/// first, and nothing is searched for unless `further` asks for the ones after it.
+fn ranked(query: &str, secs: u32, key: &str, further: bool) -> Vec<String> {
+    let Some(named) = key.strip_prefix("dg-").and_then(crate::discogs::video) else { return searched(query, secs) };
+    let mut ids = vec![named];
+    if further {
+        let more: Vec<String> = searched(query, secs).into_iter().filter(|id| *id != ids[0]).collect();
+        ids.extend(more);
+    }
+    ids
+}
+
+/// The videos a search finds for a song, the best fit first. Found once and kept for
+/// a month.
+fn searched(query: &str, secs: u32) -> Vec<String> {
     // ("match2": since the records of YouTube Music are asked too.)
     kept(&format!("match2 {query} {secs}"), 720, |ids: &Vec<String>| ids.is_empty(), || {
         let (artist, title) = query.split_once(" - ").unwrap_or(("", query));
@@ -1853,7 +1867,7 @@ pub fn ensure(source: Source) -> Arc<Cache> {
         // know and leaves the audio alone when there is no answer, as when offline.)
         let now = format!("{MATCHER} {query}");
         let check = was.as_deref() != Some(now.as_str()) && complete.exists() && !path.with_extension("pick").exists();
-        let best = if check { ranked(query, match &source { Source::Match(_, secs, _) => *secs, _ => 0 }).into_iter().next() } else { None };
+        let best = if check { ranked(query, match &source { Source::Match(_, secs, _) => *secs, _ => 0 }, &key, false).into_iter().next() } else { None };
         if best.as_ref().is_some_and(|best| std::fs::read_to_string(path.with_extension("id")).map(|id| id.trim() != best).unwrap_or(true)) {
             for ext in ["ok", "audio", "id", "loud"] {
                 let _ = std::fs::remove_file(path.with_extension(ext));

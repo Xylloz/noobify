@@ -377,7 +377,7 @@ impl App {
         }
 
         let mut discogs = None;
-        row(ui, "Discogs token", "Optional and free, made at discogs.com/settings/developers. Unlocks digging by genre, style, country and year.", |ui| discogs = field(ui, "discogs-token", &cfg.discogs_token, "optional", true));
+        row(ui, "Discogs token", "Optional and free, made at discogs.com/settings/developers. Digging through Discogs works without it; with it more can be dug in a minute and covers come sooner.", |ui| discogs = field(ui, "discogs-token", &cfg.discogs_token, "optional", true));
         if let Some(text) = discogs {
             config::update(|c| c.discogs_token = text);
         }
