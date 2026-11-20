@@ -47,7 +47,7 @@ fn line(ui: &mut Ui, share: f32, name: &str, about: &str, control: impl FnOnce(&
 
 /// A one-line text box for a saved setting. What is typed is held until Enter or
 /// until the box is left; then it is given back, if it differs from what was saved.
-fn field(ui: &mut Ui, id: &str, saved: &str, hint: &str, secret: bool) -> Option<String> {
+pub(crate) fn field(ui: &mut Ui, id: &str, saved: &str, hint: &str, secret: bool) -> Option<String> {
     let id = egui::Id::NULL.with(("setting", id));
     let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| saved.to_owned());
     let width = (ui.available_width() - 8.0).clamp(90.0, 220.0);
@@ -374,6 +374,12 @@ impl App {
                 config::update(|c| c.soundcloud_token = text);
                 (self.sc_asked, self.sc_cards) = (false, Vec::new());
             }
+        }
+
+        let mut discogs = None;
+        row(ui, "Discogs token", "Optional and free, made at discogs.com/settings/developers. Unlocks digging by genre, style, country and year.", |ui| discogs = field(ui, "discogs-token", &cfg.discogs_token, "optional", true));
+        if let Some(text) = discogs {
+            config::update(|c| c.discogs_token = text);
         }
 
         let (mut key, mut secret) = (None, None);
