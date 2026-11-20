@@ -11,8 +11,13 @@
 #   ./package.sh             the YouTube edition: no Spotify anywhere, no Client ID inside
 #   ./package.sh --spotify   with Spotify sign-in and this computer's Client ID, for people
 #                            whose Spotify email was added to the developer app
+#
+# NOOBIFY_UPDATE_URL, when set, is built in as where this noobify looks for updates
+# (see src/update.rs); without it the build never looks. release.sh sets it.
 set -euo pipefail
 cd "$(dirname "$0")"
+# Windows programs started from here only see the variables named in WSLENV.
+export WSLENV="NOOBIFY_UPDATE_URL:${WSLENV:-}"
 
 appdata="$(wslpath "$(cmd.exe /c 'echo %APPDATA%' 2>/dev/null | tr -d '\r')")"
 packages="$(wslpath "$(cmd.exe /c 'echo %LOCALAPPDATA%' 2>/dev/null | tr -d '\r')")/Microsoft/WinGet/Packages"

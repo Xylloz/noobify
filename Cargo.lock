@@ -2421,6 +2421,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "ureq",
  "windows-sys 0.61.2",

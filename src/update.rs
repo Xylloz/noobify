@@ -1,0 +1,442 @@
+//! Keeps noobify up to date.
+//!
+//! A build made with `NOOBIFY_UPDATE_URL` set looks there for a small manifest:
+//!   { "version": "0.2.0", "url": "https://.../Noobify-0.2.0-setup.exe",
+//!     "sha256": "<hex>", "notes": "what is new", "page": "https://.../releases" }
+//! (`notes` and `page` may be left out). A build made without it never looks anywhere.
+//!
+//! An installed copy downloads the setup program the manifest names, and offers it
+//! only once its SHA-256 is the manifest's; restarting then runs it silently and it
+//! starts noobify again (see `[Run]` in installer.iss). A portable copy, unzipped
+//! somewhere of the user's choosing, only says that a newer version is out.
+
+use crate::config;
+use eframe::egui;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
+/// A day between looks, and an hour between asking whether a day has passed: noobify
+/// can stay open for days, or be asleep with the computer when one ends.
+const DAY: u64 = 86_400;
+const HOUR: Duration = Duration::from_secs(3600);
+/// No setup program is anywhere near this size; a download that is has gone wrong.
+const LIMIT: u64 = 1 << 30;
+
+/// What the manifest says about the newest version.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Default, Debug)]
+#[serde(default)]
+pub struct Manifest {
+    pub version: String,
+    /// The setup program.
+    pub url: String,
+    pub sha256: String,
+    pub notes: String,
+    /// Where a person gets the new version by hand.
+    pub page: String,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum State {
+    /// This build was made without an update address.
+    Off,
+    Unchecked,
+    Checking,
+    Current,
+    /// A newer version is out and nothing has been downloaded: a portable copy, or
+    /// "Update automatically" is off.
+    Available(Manifest),
+    /// With how much has arrived, in percent.
+    Downloading(Manifest, u8),
+    /// Downloaded and verified: restarting installs it.
+    Ready(Manifest),
+    Failed(String),
+}
+
+impl State {
+    /// The state in a sentence, for the Settings page.
+    pub fn words(&self) -> String {
+        match self {
+            State::Off => "This copy does not look for updates.".to_owned(),
+            State::Unchecked => "Has not looked for updates yet.".to_owned(),
+            State::Checking => "Looking for updates...".to_owned(),
+            State::Current => "Up to date.".to_owned(),
+            State::Available(m) if installed() => format!("noobify {} is out.", m.version),
+            State::Available(m) => format!("noobify {} is out. This copy was unzipped, not installed, so it is replaced by hand.", m.version),
+            State::Downloading(m, percent) => format!("Downloading noobify {}: {percent}%", m.version),
+            State::Ready(m) => format!("noobify {} is ready. Restarting installs it.", m.version),
+            State::Failed(why) => format!("Update failed: {why}"),
+        }
+    }
+}
+
+static STATE: Mutex<State> = Mutex::new(State::Off);
+/// One check or download at a time.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+/// The window, to redraw when the state changes and to close for the restart.
+static WINDOW: OnceLock<egui::Context> = OnceLock::new();
+/// Set by `restart`: once the window has closed, `finish` runs the setup program.
+static APPLY: AtomicBool = AtomicBool::new(false);
+/// The verified setup program, held open from the moment it is checked until noobify
+/// is gone, so nothing can swap the file between the check and the run.
+static HELD: Mutex<Option<(PathBuf, std::fs::File)>> = Mutex::new(None);
+
+/// Where this build looks for the manifest.
+fn source() -> Option<&'static str> {
+    option_env!("NOOBIFY_UPDATE_URL").map(str::trim).filter(|url| !url.is_empty())
+}
+
+pub fn state() -> State {
+    STATE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn set(state: State) {
+    if !matches!(state, State::Downloading(_, percent) if percent > 0) {
+        crate::trace(&format!("update: {}", state.words()));
+    }
+    *STATE.lock().unwrap_or_else(|e| e.into_inner()) = state;
+    if let Some(window) = WINDOW.get() {
+        window.request_repaint();
+    }
+}
+
+/// Whether setup put this copy here: its uninstaller sits beside the program. Only
+/// such a copy can be updated in place; a portable one is wherever it was unzipped.
+pub fn installed() -> bool {
+    static IS: OnceLock<bool> = OnceLock::new();
+    *IS.get_or_init(|| std::env::current_exe().is_ok_and(|exe| exe.with_file_name("unins000.exe").exists()))
+}
+
+/// Downloaded setup programs, and the log of the last one run.
+fn folder() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map_or_else(config::dir, |local| PathBuf::from(local).join("noobify")).join("updates")
+}
+
+pub fn setup_log() -> PathBuf {
+    folder().join("setup.log")
+}
+
+/// A version as numbers: "0.10.2" is [0, 10, 2]. None for anything else.
+fn parse(version: &str) -> Option<Vec<u64>> {
+    let parts: Option<Vec<u64>> = version.trim().split('.').map(|part| part.parse().ok()).collect();
+    parts.filter(|parts| parts.len() <= 4)
+}
+
+/// Whether `version` is a later one than `than`. Compared as numbers, so 0.10.0 is
+/// after 0.9.9; a version that cannot be read is never newer.
+fn newer(version: &str, than: &str) -> bool {
+    let (Some(mut a), Some(mut b)) = (parse(version), parse(than)) else { return false };
+    let len = a.len().max(b.len());
+    a.resize(len, 0);
+    b.resize(len, 0);
+    a > b
+}
+
+/// Whether an address may be fetched: https, so nobody on the way can change what
+/// arrives. Plain http is taken from this computer only, where there is no way.
+fn trusted(url: &str) -> bool {
+    url.starts_with("https://") || local(url)
+}
+
+fn local(url: &str) -> bool {
+    ["http://127.0.0.1", "http://localhost"].iter().any(|own| url.strip_prefix(own).is_some_and(|rest| rest.starts_with([':', '/']) || rest.is_empty()))
+}
+
+fn agent(url: &str, patience: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder().timeout_global(Some(patience)).https_only(!local(url)).build().into()
+}
+
+/// The file a version's setup program is saved as. None for a version that is not
+/// numbers and dots, which keeps a manifest from naming a file anywhere else.
+fn installer(version: &str) -> Option<PathBuf> {
+    let name: Vec<String> = parse(version)?.iter().map(u64::to_string).collect();
+    Some(folder().join(format!("noobify-{}-setup.exe", name.join("."))))
+}
+
+/// Starts looking for updates: a few seconds after the window opens, then once a day.
+pub fn start(window: &egui::Context) {
+    let _ = WINDOW.set(window.clone());
+    if source().is_none() {
+        return;
+    }
+    set(State::Unchecked);
+    std::thread::spawn(|| {
+        tidy();
+        std::thread::sleep(Duration::from_secs(5));
+        // What the last look found still holds until the next one: a download that
+        // was ready is offered again, one that was cut short is fetched again.
+        if let Some(seen) = config::load().update_seen {
+            let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            consider(seen);
+        }
+        loop {
+            if crate::now_secs().saturating_sub(config::load().update_checked) >= DAY {
+                check();
+            }
+            std::thread::sleep(HOUR);
+        }
+    });
+}
+
+/// Clears out setup programs that are no longer wanted: all but one for a version
+/// newer than this. After an update that leaves none.
+fn tidy() {
+    let tried = config::load().update_tried;
+    if !tried.is_empty() && !newer(&tried, CURRENT) {
+        config::update(|c| c.update_tried.clear());
+    }
+    let Ok(files) = std::fs::read_dir(folder()) else { return };
+    for file in files.flatten().map(|f| f.path()) {
+        let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let version = name.strip_prefix("noobify-").and_then(|n| n.strip_suffix("-setup.exe"));
+        let wanted = version.is_some_and(|v| newer(v, CURRENT)) || file == setup_log();
+        if !wanted {
+            let _ = std::fs::remove_file(&file);
+        }
+    }
+}
+
+/// The "Check for updates" button: looks now, and tries again what failed before.
+pub fn check_now() {
+    std::thread::spawn(|| {
+        config::update(|c| c.update_tried.clear());
+        check();
+    });
+}
+
+fn check() {
+    let Some(url) = source() else { return };
+    let Ok(_turn) = ONE_AT_A_TIME.try_lock() else { return };
+    let before = state();
+    set(State::Checking);
+    match fetch(url) {
+        Ok(manifest) => {
+            config::update(|c| (c.update_checked, c.update_seen) = (crate::now_secs(), Some(manifest.clone())));
+            consider(manifest);
+        }
+        // Not written down as a look, so the next hour tries again. An update that
+        // was already found stays on offer.
+        Err(_) if matches!(before, State::Available(_) | State::Ready(_)) => set(before),
+        Err(e) => set(State::Failed(format!("could not look for updates: {e}"))),
+    }
+}
+
+fn fetch(url: &str) -> Result<Manifest, String> {
+    if !trusted(url) {
+        return Err("the update address is not https".into());
+    }
+    let mut answer = agent(url, Duration::from_secs(10)).get(url).call().map_err(|e| e.to_string())?;
+    answer.body_mut().read_json().map_err(|e| e.to_string())
+}
+
+/// Decides what a manifest means for this copy, and acts on it.
+fn consider(manifest: Manifest) {
+    if !newer(&manifest.version, CURRENT) {
+        return set(State::Current);
+    }
+    let cfg = config::load();
+    if !installed() {
+        set(State::Available(manifest));
+    } else if cfg.update_tried == manifest.version {
+        // Setup ran for this version and noobify is still the old one. Running it
+        // again on every start would close noobify each time for nothing.
+        set(State::Failed(format!("noobify {} did not install. Setup's log is {}", manifest.version, setup_log().display())));
+    } else if !cfg.update_auto {
+        set(State::Available(manifest));
+    } else {
+        download(manifest);
+    }
+}
+
+/// The "Download" button, for when "Update automatically" is off.
+pub fn download_now() {
+    std::thread::spawn(|| {
+        let Ok(_turn) = ONE_AT_A_TIME.try_lock() else { return };
+        if let State::Available(manifest) = state() {
+            download(manifest);
+        }
+    });
+}
+
+/// Makes the setup program of `manifest` ready to run: downloaded and verified.
+fn download(manifest: Manifest) {
+    let Some(file) = installer(&manifest.version) else { return set(State::Failed("the update's version could not be read".into())) };
+    // Already here from an earlier run.
+    let have = std::fs::File::open(&file).and_then(digest);
+    if !have.is_ok_and(|have| have.eq_ignore_ascii_case(&manifest.sha256)) {
+        set(State::Downloading(manifest.clone(), 0));
+        if let Err(e) = pull(&manifest, &file) {
+            return set(State::Failed(e));
+        }
+    }
+    set(State::Ready(manifest));
+    // `--apply-update` installs it without waiting to be asked, for testing the
+    // whole way through with nobody at the window.
+    if std::env::args().any(|a| a == "--apply-update") {
+        restart();
+    }
+}
+
+/// Downloads the setup program to `file`. It only gets that name once every byte has
+/// arrived and their SHA-256 is the manifest's; anything else is deleted.
+fn pull(manifest: &Manifest, file: &Path) -> Result<(), String> {
+    if !trusted(&manifest.url) {
+        return Err("the download address is not https".into());
+    }
+    let part = file.with_extension("part");
+    let done = (|| -> Result<String, String> {
+        std::fs::create_dir_all(folder()).map_err(|e| e.to_string())?;
+        let answer = agent(&manifest.url, Duration::from_secs(1800)).get(&manifest.url).call().map_err(|e| e.to_string())?;
+        let size = answer.body().content_length();
+        let mut body = answer.into_body().into_reader().take(LIMIT);
+        let mut out = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+        let mut hash = Sha256::new();
+        let mut chunk = vec![0u8; 1 << 16];
+        let (mut got, mut shown) = (0u64, 0u8);
+        loop {
+            let n = body.read(&mut chunk).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&chunk[..n]);
+            out.write_all(&chunk[..n]).map_err(|e| e.to_string())?;
+            got += n as u64;
+            let percent = size.filter(|&size| size > 0).map_or(0, |size| (got * 100 / size).min(100) as u8);
+            if percent != shown {
+                shown = percent;
+                set(State::Downloading(manifest.clone(), percent));
+            }
+        }
+        out.sync_all().map_err(|e| e.to_string())?;
+        Ok(format!("{:x}", hash.finalize()))
+    })();
+    let moved = match done {
+        Ok(sum) if sum.eq_ignore_ascii_case(&manifest.sha256) => std::fs::rename(&part, file).map_err(|e| e.to_string()),
+        Ok(_) => Err("the download was not the file the update named, so it was thrown away".into()),
+        Err(e) => Err(format!("the download did not finish: {e}")),
+    };
+    if moved.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    moved
+}
+
+/// The SHA-256 of a file, in hex.
+fn digest(mut file: std::fs::File) -> std::io::Result<String> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+/// Opens a file so that, for as long as it stays open, others can read and run it
+/// but not change, replace or delete it.
+fn open_held(file: &Path) -> std::io::Result<std::fs::File> {
+    let mut how = std::fs::OpenOptions::new();
+    how.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        how.share_mode(1); // FILE_SHARE_READ
+    }
+    how.open(file)
+}
+
+/// Installs the update that is ready: verifies the setup program one last time, then
+/// closes the window. `finish` runs setup once noobify has put its things away.
+pub fn restart() {
+    std::thread::spawn(|| {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let State::Ready(manifest) = state() else { return };
+        let Some(file) = installer(&manifest.version) else { return };
+        // The file has sat on disk since it was downloaded, so it is read again, through
+        // the handle that then keeps it from being changed.
+        let held = open_held(&file).and_then(|held| Ok((digest(held.try_clone()?)?, held)));
+        match held {
+            Ok((sum, held)) if sum.eq_ignore_ascii_case(&manifest.sha256) => {
+                *HELD.lock().unwrap_or_else(|e| e.into_inner()) = Some((file, held));
+                APPLY.store(true, Ordering::SeqCst);
+                if let Some(window) = WINDOW.get() {
+                    window.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            _ => {
+                let _ = std::fs::remove_file(&file);
+                set(State::Failed("the downloaded update was changed or lost, so it was not run. Check for updates to fetch it again.".into()));
+            }
+        }
+    });
+}
+
+/// Called when the window has closed. If that was for an update, runs the setup
+/// program: silently, closing whatever still uses noobify's files, and with the word
+/// that makes it start noobify again the way this one was started.
+pub fn finish() {
+    if !APPLY.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some((file, _held)) = HELD.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let State::Ready(manifest) = state() else { return };
+    // Arguments with spaces or quotes would not survive the trip through setup's
+    // command line; noobify has none that matter.
+    let args: Vec<String> = std::env::args().skip(1).filter(|a| a != "--apply-update" && !a.contains([' ', '"'])).collect();
+    config::update(|c| c.update_tried = manifest.version.clone());
+    let started = std::process::Command::new(&file)
+        .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/FORCECLOSEAPPLICATIONS", "/RELAUNCH"])
+        .arg(format!("/RELAUNCHARGS={}", args.join(" ")))
+        .arg(format!("/LOG={}", setup_log().display()))
+        .spawn();
+    if let Err(e) = started {
+        crate::report_fatal(&format!("The update could not be started ({e}).\n\nnoobify is unchanged: start it again as usual."), true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_compare_as_numbers() {
+        assert!(newer("0.10.0", "0.9.9"));
+        assert!(newer("0.2.0", "0.1.1"));
+        assert!(newer("1.0", "0.99.99"));
+        assert!(newer("0.1.1.1", "0.1.1"));
+        assert!(!newer("0.9.9", "0.10.0"));
+    }
+
+    #[test]
+    fn the_same_version_is_not_newer() {
+        assert!(!newer("0.1.1", "0.1.1"));
+        assert!(!newer("0.1", "0.1.0"));
+        assert!(!newer(CURRENT, CURRENT));
+    }
+
+    #[test]
+    fn garbage_is_not_newer() {
+        for version in ["", "latest", "v9.9.9", "9.9.9-beta", "9..9", "-1.0.0", "9.9.9.9.9", "..\\..\\evil"] {
+            assert!(!newer(version, "0.1.1"), "{version:?}");
+            assert!(installer(version).is_none(), "{version:?}");
+        }
+    }
+
+    #[test]
+    fn only_https_or_this_computer() {
+        assert!(trusted("https://example.com/latest.json"));
+        assert!(trusted("http://127.0.0.1:8000/latest.json"));
+        assert!(trusted("http://localhost/latest.json"));
+        assert!(!trusted("http://example.com/latest.json"));
+        assert!(!trusted("http://127.0.0.1.example.com/latest.json"));
+        assert!(!trusted("http://localhost.example.com/latest.json"));
+        assert!(!trusted("file:///C:/latest.json"));
+    }
+
+    #[test]
+    fn a_manifest_reads_with_or_without_the_optional_parts() {
+        let m: Manifest = serde_json::from_str(r#"{ "version": "0.2.0", "url": "https://example.com/s.exe", "sha256": "ab" }"#).unwrap();
+        assert_eq!((m.version.as_str(), m.notes.as_str(), m.page.as_str()), ("0.2.0", "", ""));
+    }
+}
