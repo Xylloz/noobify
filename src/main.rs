@@ -20,6 +20,7 @@ mod eq;
 mod video;
 mod details;
 mod lyrics;
+mod scenes;
 mod viz;
 mod theme;
 mod views;
@@ -331,6 +332,10 @@ struct App {
     full_place: Option<(Option<egui::Pos2>, egui::Vec2, bool)>,
     /// How hard the bass is hitting right now (0 to 1), for the background glow.
     pulse: f32,
+    /// The visualiser's beat, from 1 as a kick lands down to 0.
+    beat: f32,
+    /// What the big visualiser's scenes remember between frames.
+    scene: scenes::Scene,
     search: String,
     filter: String,
     show_queue: bool,
@@ -757,6 +762,8 @@ impl App {
             mini_wanted: std::env::args().any(|a| a == "--mini"),
             full_place: None,
             pulse: 0.0,
+            beat: 0.0,
+            scene: Default::default(),
             api: None,
             player: None,
             user: String::new(),
