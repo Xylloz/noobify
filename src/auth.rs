@@ -89,12 +89,6 @@ impl Auth {
         !self.client_id.is_empty()
     }
 
-    /// The token, when the sign-in was as Spotify's own player: the playback session
-    /// accepts it too, so nothing has to be approved a second time.
-    pub fn player_token(&self) -> Option<String> {
-        (self.client_id == player_id()).then(|| self.token().ok()).flatten()
-    }
-
     /// A valid access token, refreshed when close to expiry.
     pub fn token(&self) -> Result<String, String> {
         if !self.connected() {

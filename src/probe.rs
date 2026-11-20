@@ -21,6 +21,28 @@ impl log::Log for Stderr {
     fn flush(&self) {}
 }
 
+/// `--probe-session`: connects the playback session with the token of the saved
+/// sign-in, never the browser, with librespot's log on screen.
+pub fn session() {
+    use librespot_core::{Session, SessionConfig, authentication::Credentials};
+    let _ = log::set_logger(&Stderr);
+    log::set_max_level(log::LevelFilter::Debug);
+    let cfg = config::load();
+    let token = match Auth::resume(&cfg.client_id, &cfg.refresh_token).and_then(|a| a.token()) {
+        Ok(t) => t,
+        Err(e) => return println!("sign-in failed: {e}"),
+    };
+    println!("signed in as the player itself: {}", cfg.client_id == crate::auth::player_id());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let session = Session::new(SessionConfig::default(), None);
+        match session.connect(Credentials::with_access_token(token), false).await {
+            Ok(()) => println!("SESSION OK as {}", session.username().len()),
+            Err(e) => println!("SESSION FAILED: {e:?}"),
+        }
+    });
+}
+
 /// `--probe-play`: plays one track for a few seconds with librespot's log on screen.
 pub fn play() {
     use librespot_playback::{audio_backend, config::{AudioFormat, PlayerConfig}, mixer::{self, MixerConfig}, player::Player};
@@ -28,7 +50,7 @@ pub fn play() {
     log::set_max_level(log::LevelFilter::Debug);
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let session = match crate::session::open(|| println!("APPROVE IN BROWSER"), None).await {
+        let session = match crate::session::open({ let cfg = config::load(); Auth::resume(&cfg.client_id, &cfg.refresh_token).and_then(|a| a.token()) }).await {
             Ok(s) => s,
             Err(e) => return println!("session failed: {e}"),
         };
@@ -419,7 +441,7 @@ pub fn run() {
     }
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let session = match crate::session::open(|| println!("APPROVE IN BROWSER"), None).await {
+        let session = match crate::session::open({ let cfg = config::load(); Auth::resume(&cfg.client_id, &cfg.refresh_token).and_then(|a| a.token()) }).await {
             Ok(s) => s,
             Err(e) => return println!("session failed: {e}"),
         };

@@ -410,6 +410,9 @@ fn main() -> eframe::Result {
             report_fatal(&format!("a background task crashed: {info}"), false);
         }
     }));
+    if std::env::args().any(|a| a == "--probe-session") {
+        return Ok(probe::session());
+    }
     if std::env::args().any(|a| a == "--probe-play") {
         probe::play();
         return Ok(());

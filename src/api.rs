@@ -58,9 +58,10 @@ pub struct Api {
 }
 
 impl Api {
-    /// See `Auth::player_token`.
-    pub fn player_token(&self) -> Option<String> {
-        self.auth.player_token()
+    /// The sign-in's token. The playback session takes it as well, whichever way
+    /// the sign-in was made, so nothing has to be approved a second time.
+    pub fn token(&self) -> Result<String, String> {
+        self.auth.token()
     }
 }
 
