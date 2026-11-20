@@ -24,6 +24,7 @@ mod lastfm;
 mod stats;
 mod remote;
 mod logo;
+mod update;
 
 use api::{Api, Card, Track};
 use auth::Auth;
@@ -448,6 +449,8 @@ fn main() -> eframe::Result {
     if let Err(e) = &run {
         report_fatal(&format!("noobify could not open its window: {e}\n\nThis is often a graphics driver without OpenGL 2.0 or newer: a virtual machine, Remote Desktop, or a missing driver."), true);
     }
+    // The window is closed and everything is saved: the moment to hand over to setup.
+    update::finish();
     run
 }
 
@@ -659,6 +662,7 @@ impl App {
         theme::install_fonts(ctx);
         theme::apply(ctx, theme::pal());
         remote::window(ctx);
+        update::start(ctx);
 
         let (tx, rx) = channel();
         let cfg = config::load();

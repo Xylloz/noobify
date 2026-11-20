@@ -70,11 +70,19 @@ pub struct Config {
     pub lastfm_user: String,
     pub lastfm_session: String,
     pub scrobble: bool,
+    /// Updates: download a newer version when one is found (true), or only say so.
+    pub update_auto: bool,
+    /// When the update manifest was last fetched (seconds since 1970), what it said,
+    /// and the version setup was last run for: still being older than that on the
+    /// next start means the update failed.
+    pub update_checked: u64,
+    pub update_seen: Option<crate::update::Manifest>,
+    pub update_tried: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { client_id: String::new(), refresh_token: String::new(), volume: 0.7, audio_from_youtube: true, lyrics: true, level_volume: true, bank_gb: 3, media_keys: true, viz_style: 0, viz_in_bar: true, theme: 0, autoplay: true, mini_pos: None, font: 1, eq_on: false, eq: [0.0; 10], drift: true, theme_list: 1, video: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true }
+        Self { client_id: String::new(), refresh_token: String::new(), volume: 0.7, audio_from_youtube: true, lyrics: true, level_volume: true, bank_gb: 3, media_keys: true, viz_style: 0, viz_in_bar: true, theme: 0, autoplay: true, mini_pos: None, font: 1, eq_on: false, eq: [0.0; 10], drift: true, theme_list: 1, video: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_checked: 0, update_seen: None, update_tried: String::new() }
     }
 }
 
