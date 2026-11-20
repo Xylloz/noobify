@@ -14,6 +14,7 @@ mod art;
 mod output;
 mod captions;
 mod dig;
+mod discogs;
 mod eq;
 mod video;
 mod details;
@@ -1031,6 +1032,7 @@ impl App {
                         let among = filter.crates().len();
                         let sub = match filter.mode {
                             3 => "What you saved while digging".to_owned(),
+                            4 => discogs::about(),
                             _ if among == 0 => "No crate fits all of that. Take a filter off.".to_owned(),
                             _ => format!("An endless shuffle through {among} crate{}. It keeps going as you listen.", if among == 1 { "" } else { "s" }),
                         };
@@ -1096,6 +1098,12 @@ impl App {
                                 send(Msg::Section(id, shelf(title, kind, cards)));
                             }
                         }
+                        Ok(())
+                    }
+                    Nav::YouTube(url) if discogs::is_found(&url) => {
+                        // A song from Discogs opens as the release it is on.
+                        let (title, sub, art, tracks) = discogs::opened(&url).ok_or("That release could not be found")?;
+                        send(Msg::Page(id, Page { label: "album", title, sub, art, tracks, ..Default::default() }));
                         Ok(())
                     }
                     Nav::YouTube(url) if catalog::is_found(&url) => {
@@ -1708,10 +1716,10 @@ impl App {
     /// The play button on a cover. A video plays alone (songs like it follow, as a
     /// radio would pick them); anything else is fetched and played from its first song.
     fn play_card(&mut self, ctx: &egui::Context, kind: Kind, c: Card) {
-        if kind == Kind::YtVideo && catalog::is_found(&c.id) {
+        if kind == Kind::YtVideo && youtube::is_record(&c.id) {
             let (tx, ctx) = (self.tx.clone(), ctx.clone());
             std::thread::spawn(move || {
-                let _ = tx.send(match catalog::song(&c.id) {
+                let _ = tx.send(match if discogs::is_found(&c.id) { discogs::song(&c.id) } else { catalog::song(&c.id) } {
                     Some(song) => Msg::PlayAll(vec![song]),
                     None => Msg::Toast(format!("Could not find {}", c.name)),
                 });

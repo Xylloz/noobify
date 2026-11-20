@@ -77,6 +77,10 @@ pub struct Config {
     pub lastfm_user: String,
     pub lastfm_session: String,
     pub scrobble: bool,
+    /// Discogs: the listener's personal access token, which unlocks digging through
+    /// its catalogue, and what that dig is kept to (see `discogs::Wanted`).
+    pub discogs_token: String,
+    pub discogs: crate::discogs::Wanted,
     /// Updates: download a newer version when one is found (true), or only say so.
     pub update_auto: bool,
     /// When the update manifest was last fetched (seconds since 1970), what it said,
@@ -89,7 +93,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), refresh_token: String::new(), volume: 0.7, audio_from_youtube: true, lyrics: true, level_volume: true, bank_gb: 3, media_keys: true, viz_style: 0, viz_in_bar: true, theme: 0, autoplay: true, mini_pos: None, font: 1, eq_on: false, eq: [0.0; 10], drift: true, theme_list: 1, video: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_checked: 0, update_seen: None, update_tried: String::new() }
+        Self { client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), refresh_token: String::new(), volume: 0.7, audio_from_youtube: true, lyrics: true, level_volume: true, bank_gb: 3, media_keys: true, viz_style: 0, viz_in_bar: true, theme: 0, autoplay: true, mini_pos: None, font: 1, eq_on: false, eq: [0.0; 10], drift: true, theme_list: 1, video: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_checked: 0, update_seen: None, update_tried: String::new(), discogs_token: String::new(), discogs: Default::default() }
     }
 }
 

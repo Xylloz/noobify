@@ -1,0 +1,569 @@
+//! Digging by Discogs' catalogue of records: releases drawn by lot from its database
+//! search (api.discogs.com), kept to a genre, a style, a country and some years, and
+//! each turned into a couple of songs. It is optional: it needs the listener's own
+//! personal access token, which is free and is typed into Settings.
+//! Nothing is played from there: a song found here is `discogs:<release>-<n>` (the
+//! n-th track of that release), and its audio is matched on YouTube by artist, title
+//! and length like a song from the other catalogue.
+
+use crate::api::Track;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// A song known only from Discogs.
+pub fn is_found(uri: &str) -> bool {
+    uri.starts_with("discogs:")
+}
+
+/// What a dig through Discogs is kept to. Nothing chosen in a row means all of it.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Wanted {
+    /// One of `GENRES`, and one of that genre's styles; empty for any.
+    pub genre: String,
+    pub style: String,
+    /// Where the record was released, as Discogs names countries ("US", "Japan").
+    pub country: String,
+    /// The times wanted: bit `e` for `dig::ERAS[e]`.
+    pub eras: u8,
+    /// How few owners a record may have: an index into `RARITIES`.
+    pub rarity: u8,
+}
+
+/// Discogs' own genres (all but "Non-Music"), each with the styles most often filed
+/// under it. The styles are a hand-picked short list: Discogs has several hundred.
+pub const GENRES: [(&str, &[&str]); 14] = [
+    ("Blues", &["Chicago Blues", "Country Blues", "Delta Blues", "Electric Blues", "Harmonica Blues", "Jump Blues", "Louisiana Blues", "Modern Electric Blues", "Piano Blues", "Rhythm & Blues", "Texas Blues"]),
+    ("Brass & Military", &["Brass Band", "Marches", "Military", "Pipe & Drum"]),
+    ("Children's", &["Educational", "Nursery Rhymes", "Story"]),
+    ("Classical", &["Baroque", "Choral", "Classical", "Contemporary", "Impressionist", "Medieval", "Modern", "Neo-Classical", "Opera", "Renaissance", "Romantic"]),
+    ("Electronic", &["Ambient", "Breakbeat", "Deep House", "Disco", "Downtempo", "Drum n Bass", "Dub", "Electro", "Experimental", "House", "IDM", "Italo-Disco", "Jungle", "Minimal", "New Wave", "Synth-pop", "Tech House", "Techno", "Trance", "Trip Hop", "UK Garage"]),
+    ("Folk, World, & Country", &["African", "Bluegrass", "Celtic", "Country", "Fado", "Flamenco", "Folk", "Gospel", "Highlife", "Hindustani", "Laïkó", "Polka", "Raï"]),
+    ("Funk / Soul", &["Afrobeat", "Boogie", "Contemporary R&B", "Disco", "Free Funk", "Funk", "Gospel", "Neo Soul", "New Jack Swing", "P.Funk", "Psychedelic", "Rhythm & Blues", "Soul", "Swingbeat"]),
+    ("Hip Hop", &["Boom Bap", "Conscious", "Crunk", "Cut-up/DJ", "Electro", "G-Funk", "Gangsta", "Hardcore Hip-Hop", "Instrumental", "Jazzy Hip-Hop", "Pop Rap", "Thug Rap", "Trap", "Trip Hop", "Turntablism"]),
+    ("Jazz", &["Afro-Cuban Jazz", "Avant-garde Jazz", "Big Band", "Bop", "Bossa Nova", "Contemporary Jazz", "Cool Jazz", "Dixieland", "Easy Listening", "Free Jazz", "Fusion", "Hard Bop", "Jazz-Funk", "Latin Jazz", "Modal", "Post Bop", "Smooth Jazz", "Soul-Jazz", "Spiritual Jazz", "Swing"]),
+    ("Latin", &["Afro-Cuban", "Bolero", "Boogaloo", "Bossanova", "Cha-Cha", "Cumbia", "Guaracha", "Mambo", "MPB", "Merengue", "Ranchera", "Reggaeton", "Rumba", "Salsa", "Samba", "Son", "Tango"]),
+    ("Pop", &["Ballad", "Bubblegum", "Chanson", "City Pop", "Europop", "Indie Pop", "J-pop", "K-pop", "Kayōkyoku", "Schlager", "Vocal"]),
+    ("Reggae", &["Calypso", "Dancehall", "Dub", "Lovers Rock", "Ragga", "Reggae", "Reggae-Pop", "Rocksteady", "Roots Reggae", "Ska", "Soca"]),
+    ("Rock", &["Alternative Rock", "Art Rock", "Blues Rock", "Classic Rock", "Folk Rock", "Garage Rock", "Hard Rock", "Heavy Metal", "Indie Rock", "Krautrock", "New Wave", "Pop Rock", "Post-Punk", "Prog Rock", "Psychedelic Rock", "Punk", "Rock & Roll", "Shoegaze", "Soft Rock", "Surf"]),
+    ("Stage & Screen", &["Musical", "Score", "Soundtrack", "Theme"]),
+];
+
+/// Countries with a chip of their own, spelled as Discogs spells them; any other can
+/// be typed.
+pub const COUNTRIES: [&str; 18] = ["US", "UK", "Germany", "France", "Italy", "Japan", "Brazil", "Jamaica", "Nigeria", "Ghana", "Netherlands", "Spain", "Sweden", "Turkey", "India", "Colombia", "Mexico", "USSR"];
+
+/// How rare a record may be asked to be, each with the number of Discogs members
+/// owning it that it must stay under.
+pub const RARITIES: [(&str, u64); 3] = [("Anything", u64::MAX), ("Under 500 owners", 500), ("Under 50 owners", 50)];
+
+/// The styles to choose from within a genre; none while no genre is chosen.
+pub fn styles(genre: &str) -> &'static [&'static str] {
+    GENRES.iter().find(|g| g.0 == genre).map_or(&[], |g| g.1)
+}
+
+/// A release as the search lists it: enough to decide whether to look inside.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Hit {
+    id: u64,
+    /// "Artist - Title", as Discogs gives it.
+    title: String,
+    /// How many members own it.
+    have: u64,
+    /// Its cover, small and large. Discogs leaves these empty for some records.
+    art: Option<String>,
+    art_big: Option<String>,
+}
+
+/// One page of a search, and how many pages there are of it.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Found {
+    pages: u64,
+    hits: Vec<Hit>,
+}
+
+/// One song on a release. `secs` is 0 when Discogs does not say how long it is.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Song {
+    title: String,
+    artists: String,
+    secs: u32,
+}
+
+/// What is kept of a release once it is looked inside.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Release {
+    title: String,
+    /// Where and when it came out, for the line under its title.
+    country: String,
+    year: u64,
+    art: Option<String>,
+    art_big: Option<String>,
+    songs: Vec<Song>,
+}
+
+/// Some text of an answer, when it is there and not empty.
+fn words(v: &Value) -> Option<String> {
+    v.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// An artist's name as people write it: Discogs marks a name it spells differently
+/// with "*" and tells namesakes apart with a number ("Starlight (12)").
+fn plain(name: &str) -> String {
+    let name = name.trim().trim_end_matches('*');
+    match name.rsplit_once(" (") {
+        Some((before, number)) if number.len() > 1 && number.ends_with(')') && number[..number.len() - 1].chars().all(|c| c.is_ascii_digit()) => before.trim_end_matches('*').to_owned(),
+        _ => name.to_owned(),
+    }
+}
+
+/// The artists of a release or of one track on it, as one line: each by the name
+/// printed on this record (`anv`) when that differs from their usual one.
+fn artists(v: &Value) -> String {
+    let names = v.as_array().into_iter().flatten().filter_map(|a| words(&a["anv"]).or_else(|| words(&a["name"]))).map(|n| plain(&n));
+    names.collect::<Vec<_>>().join(", ")
+}
+
+/// A length as Discogs writes it ("4:45", "1:02:03") in seconds; 0 when it is not given.
+fn seconds(text: &str) -> u32 {
+    let parts: Option<Vec<u32>> = text.trim().split(':').map(|p| p.parse().ok()).collect();
+    match parts {
+        Some(parts) if parts.len() <= 3 => parts.iter().fold(0u32, |all, p| all.saturating_mul(60).saturating_add(*p)),
+        _ => 0,
+    }
+}
+
+/// One page of search results, read from Discogs' answer.
+fn found(v: &Value) -> Found {
+    let hits = v["results"].as_array().into_iter().flatten().filter_map(|r| {
+        Some(Hit { id: r["id"].as_u64()?, title: words(&r["title"])?, have: r["community"]["have"].as_u64().unwrap_or(0), art: words(&r["thumb"]), art_big: words(&r["cover_image"]) })
+    });
+    Found { pages: v["pagination"]["pages"].as_u64().unwrap_or(0), hits: hits.collect() }
+}
+
+/// A release, read from Discogs' answer: its songs are the entries of the tracklist
+/// that are tracks (not the headings between them), each by its own artists when the
+/// record names them (a compilation does) and by the record's otherwise.
+fn release(v: &Value) -> Option<Release> {
+    let by = artists(&v["artists"]);
+    let songs = v["tracklist"].as_array()?.iter().filter(|t| t["type_"].as_str().is_none_or(|kind| kind == "track")).filter_map(|t| {
+        let own = artists(&t["artists"]);
+        Some(Song { title: words(&t["title"])?, artists: if own.is_empty() { by.clone() } else { own }, secs: seconds(t["duration"].as_str().unwrap_or_default()) })
+    });
+    Some(Release {
+        title: words(&v["title"])?,
+        country: v["country"].as_str().unwrap_or_default().to_owned(),
+        year: v["year"].as_u64().unwrap_or(0),
+        art: words(&v["thumb"]),
+        art_big: words(&v["images"][0]["uri"]),
+        songs: songs.collect(),
+    })
+}
+
+/// The songs of a release as tracks to play. The search's cover is used when it has
+/// one (it is the sharper), the release's own otherwise.
+fn tracks(id: u64, r: &Release, hit: Option<&Hit>) -> Vec<Track> {
+    let art = hit.and_then(|h| h.art.clone()).or(r.art.clone());
+    let art_big = hit.and_then(|h| h.art_big.clone()).or(r.art_big.clone()).or(art.clone());
+    let made = r.songs.iter().enumerate().filter(|(_, s)| !s.artists.is_empty()).map(|(n, s)| Track {
+        uri: format!("discogs:{id}-{n}"),
+        name: s.title.clone(),
+        artists: s.artists.clone(),
+        album: r.title.clone(),
+        art: art.clone().or(art_big.clone()),
+        art_big: art_big.clone(),
+        duration_ms: s.secs.saturating_mul(1000),
+        ..Default::default()
+    });
+    made.collect()
+}
+
+/// A number after `x` that looks nothing like it, for drawing lots from one seed.
+fn mixed(x: u64) -> u64 {
+    let mut x = x.wrapping_add(0x9E3779B97F4A7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D049BB133111EB);
+    x ^ (x >> 31)
+}
+
+/// The same things in an order decided by `lot`.
+fn shuffled<T>(mut all: Vec<T>, lot: u64) -> Vec<T> {
+    let mut lot = lot;
+    for i in (1..all.len()).rev() {
+        lot = mixed(lot);
+        all.swap(i, (lot % (i as u64 + 1)) as usize);
+    }
+    all
+}
+
+/// At most `max` songs of a release, chosen by lot: single songs only (not a side-long
+/// suite or a few seconds of talk; one of unknown length is taken on trust).
+fn picked(all: Vec<Track>, max: usize, lot: u64) -> Vec<Track> {
+    let songs: Vec<Track> = all.into_iter().filter(|t| t.duration_ms == 0 || (60_000..=900_000).contains(&t.duration_ms)).collect();
+    shuffled(songs, lot).into_iter().take(max).collect()
+}
+
+/// The releases of a page to look inside: at most `count`, by lot, each owned by
+/// fewer than `under` members.
+fn chosen(hits: Vec<Hit>, under: u64, count: usize, lot: u64) -> Vec<Hit> {
+    shuffled(hits.into_iter().filter(|h| h.have < under).collect(), lot).into_iter().take(count).collect()
+}
+
+/// The years the chosen times cover, as of `this_year`; none when no time is chosen.
+/// ("Before 1970" goes back to 1950: earlier than that little is on YouTube.)
+fn years(eras: u8, this_year: u32) -> Vec<u32> {
+    let spans = [(1950, 1969), (1970, 1979), (1980, 1989), (1990, 1999), (2000, 2009), (2010, this_year), (this_year - 1, this_year)];
+    let mut all: Vec<u32> = spans.iter().enumerate().filter(|(e, _)| eras & (1 << e) != 0).flat_map(|(_, (from, to))| *from..=*to).collect();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+fn encode(q: &str) -> String {
+    q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// The search for what is wanted, without its page. One year is asked for at a time,
+/// drawn by lot from the times chosen: Discogs hands out only the first 10,000
+/// results of a search, and a year at a time reaches the rest. With a rarity asked
+/// for, the least-owned come first, so that the pages in reach are the rare ones.
+fn query(w: &Wanted, year: Option<u32>) -> String {
+    let mut q = "database/search?type=release&per_page=50".to_owned();
+    for (name, value) in [("genre", &w.genre), ("style", &w.style), ("country", &w.country)] {
+        if !value.trim().is_empty() {
+            q += &format!("&{name}={}", encode(value.trim()));
+        }
+    }
+    if let Some(year) = year {
+        q += &format!("&year={year}");
+    }
+    if w.rarity > 0 {
+        q += "&sort=have&sort_order=asc";
+    }
+    q
+}
+
+/// Which page of a search to ask for: any of those Discogs will hand out (the first
+/// 10,000 results, 200 pages of 50), or the first while it is not known how many
+/// there are.
+fn page_at(pages: u64, lot: u64) -> u64 {
+    1 + lot % pages.clamp(1, 200)
+}
+
+/// How long to wait (in ms) before asking again, so that no more than `most`
+/// questions go out in any minute: `asked` is when the earlier ones went, oldest first.
+fn pause(asked: &[u64], now: u64, most: usize) -> u64 {
+    let recent: Vec<u64> = asked.iter().copied().filter(|at| at + 60_000 > now).collect();
+    if recent.len() < most {
+        return 0;
+    }
+    (recent[recent.len() - most] + 60_000).saturating_sub(now)
+}
+
+/// Waits for a turn to ask Discogs, which allows 60 questions a minute with a token
+/// and 25 without; a little under that is kept to.
+fn wait_turn(with_token: bool) {
+    static ASKED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    let ms = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    loop {
+        let wait = {
+            let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+            let now = ms();
+            asked.retain(|at| at + 60_000 > now);
+            let wait = pause(&asked, now, if with_token { 55 } else { 20 });
+            if wait == 0 {
+                asked.push(now);
+            }
+            wait
+        };
+        if wait == 0 {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(wait.min(2_000)));
+    }
+}
+
+/// One answer from Discogs, or in a few words why there is none. The token goes in a
+/// header and nowhere else: not into what is kept on disk, and not into an error.
+fn ask(path: &str, token: &str) -> Result<Value, String> {
+    wait_turn(!token.is_empty());
+    let mut asking = ureq::get(&format!("https://api.discogs.com/{path}")).header("User-Agent", concat!("noobify/", env!("CARGO_PKG_VERSION")));
+    if !token.is_empty() {
+        asking = asking.header("Authorization", &format!("Discogs token={token}"));
+    }
+    match asking.call() {
+        Ok(mut answer) => answer.body_mut().read_json().map_err(|_| "Discogs gave an answer that could not be read.".to_owned()),
+        Err(ureq::Error::StatusCode(401 | 403)) => Err("Discogs did not take that token. Check it in Settings.".to_owned()),
+        Err(ureq::Error::StatusCode(429)) => Err("Discogs asks for a pause: too many questions in a minute. Try again shortly.".to_owned()),
+        Err(_) => Err("Discogs is not answering.".to_owned()),
+    }
+}
+
+/// One page of a search, kept for a day.
+fn search(query: &str, page: u64, token: &str) -> Result<Found, String> {
+    let mut trouble = None;
+    let got = crate::youtube::kept(&format!("discogs {query}&page={page}"), 24, |f: &Found| f.hits.is_empty(), || match ask(&format!("{query}&page={page}"), token) {
+        Ok(v) => found(&v),
+        Err(e) => {
+            trouble = Some(e);
+            Found::default()
+        }
+    });
+    trouble.map_or(Ok(got), Err)
+}
+
+/// A release looked inside, kept for a week: records do not change.
+fn looked_up(id: u64, token: &str) -> Option<Release> {
+    crate::youtube::kept(&format!("discogs release {id}"), 168, |r: &Option<Release>| r.is_none(), || ask(&format!("releases/{id}"), token).ok().and_then(|v| release(&v)))
+}
+
+fn pages_file() -> std::path::PathBuf {
+    crate::config::dir().join("discogs-pages.json")
+}
+
+/// How many pages each search asked so far has, so the next draw from it can be any
+/// of them without asking for the first again.
+fn pages_known() -> std::collections::HashMap<String, u64> {
+    std::fs::read(pages_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn remember_pages(query: &str, pages: u64) {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut known = pages_known();
+    if known.get(query) == Some(&pages) {
+        return;
+    }
+    // Started over now and then, so years of digging do not pile up here.
+    if known.len() >= 2_000 {
+        known.clear();
+    }
+    known.insert(query.to_owned(), pages);
+    let _ = crate::config::save(pages_file(), serde_json::to_string(&known).unwrap_or_default());
+}
+
+fn this_year() -> u32 {
+    1970 + (crate::now_secs() / 31_556_952) as u32
+}
+
+/// The last thing that went wrong when asking Discogs, for the Dig page to say.
+static TROUBLE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Why the last draw brought nothing, when that was Discogs' doing.
+pub fn trouble() -> Option<String> {
+    TROUBLE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Whether the listener has given a token, which is what unlocks all of this.
+pub fn unlocked() -> bool {
+    !crate::config::load().discogs_token.trim().is_empty()
+}
+
+/// The line under the Dig page's title in this mode. Nothing without a token: the
+/// page then says how to get one instead.
+pub fn about() -> String {
+    if unlocked() { "Records drawn by lot from Discogs' catalogue, two songs from each. It keeps going as you listen.".to_owned() } else { String::new() }
+}
+
+/// The next stretch of a dig through Discogs: one page of the search for what is
+/// wanted, some fifteen of its releases by lot, and two songs by lot from each; none
+/// of `have`. Nothing without a token.
+pub fn dig(have: &[String]) -> Vec<Track> {
+    let cfg = crate::config::load();
+    let token = cfg.discogs_token.trim();
+    if token.is_empty() {
+        return Vec::new();
+    }
+    let drawn = draw(&cfg.discogs, token, have);
+    *TROUBLE.lock().unwrap_or_else(|e| e.into_inner()) = drawn.as_ref().err().cloned();
+    drawn.unwrap_or_default()
+}
+
+fn draw(w: &Wanted, token: &str, have: &[String]) -> Result<Vec<Track>, String> {
+    use crate::dig::chance;
+    let all = years(w.eras, this_year());
+    let asked = query(w, (!all.is_empty()).then(|| all[(chance() % all.len().max(1) as u64) as usize]));
+    // One search a draw. Only when a remembered page is no longer there (the
+    // catalogue moved on) is the first asked for instead.
+    let page = page_at(pages_known().get(&asked).copied().unwrap_or(0), chance());
+    let mut found = search(&asked, page, token);
+    if page > 1 && !found.as_ref().is_ok_and(|f| !f.hits.is_empty()) {
+        found = search(&asked, 1, token);
+    }
+    let found = found?;
+    remember_pages(&asked, found.pages);
+    let under = RARITIES[(w.rarity as usize).min(RARITIES.len() - 1)].1;
+    let hits = chosen(found.hits, under, 15, chance());
+    let songs: Vec<Vec<Track>> = std::thread::scope(|s| {
+        let jobs: Vec<_> = hits.iter().map(|hit| s.spawn(move || looked_up(hit.id, token).map(|r| picked(tracks(hit.id, &r, Some(hit)), 2, chance())).unwrap_or_default())).collect();
+        jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
+    });
+    // The releases take turns, so two songs in a row are never from the same one.
+    let mut out: Vec<Track> = Vec::new();
+    for i in 0..2 {
+        for t in songs.iter().filter_map(|of| of.get(i)) {
+            if !have.contains(&t.uri) && !crate::dig::unwanted(t) && !out.iter().any(|o| o.uri == t.uri) {
+                out.push(t.clone());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The release and the place on it that a song's uri names.
+fn named(uri: &str) -> Option<(u64, usize)> {
+    let (id, n) = uri.strip_prefix("discogs:")?.split_once('-')?;
+    Some((id.parse().ok()?, n.parse().ok()?))
+}
+
+/// The song with this uri.
+pub fn song(uri: &str) -> Option<Track> {
+    let (_, _, _, all) = opened(uri)?;
+    all.into_iter().find(|t| t.uri == uri)
+}
+
+/// The whole release a song is on, to open as a page: its title, where and when it
+/// came out, its cover and its songs.
+pub fn opened(uri: &str) -> Option<(String, String, Option<String>, Vec<Track>)> {
+    let (id, _) = named(uri)?;
+    let r = looked_up(id, crate::config::load().discogs_token.trim())?;
+    let all = tracks(id, &r, None);
+    let by = all.first().map(|t| t.artists.clone()).filter(|by| all.iter().all(|t| t.artists == *by)).unwrap_or_else(|| "Various".to_owned());
+    let when = [by, r.country.clone(), if r.year > 0 { r.year.to_string() } else { String::new() }];
+    let sub = when.iter().filter(|part| !part.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
+    Some((r.title.clone(), sub, r.art_big.clone().or(r.art.clone()), all))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A search answer in the shape Discogs documents (and gave on 2026-11-20).
+    const SEARCH: &str = r#"{"pagination":{"page":1,"pages":413,"per_page":50,"items":2063,"urls":{}},"results":[
+        {"country":"Japan","year":"1975","format":["Vinyl","LP"],"label":["Baystate"],"type":"release","genre":["Jazz"],"style":["Hard Bop","Modal"],"id":1272912,"master_id":0,"uri":"/release/1272912","catno":"RVJ-6001","title":"Oscar Peterson Trio* - West Side Story","thumb":"https://i.discogs.com/small.jpeg","cover_image":"https://i.discogs.com/large.jpeg","resource_url":"https://api.discogs.com/releases/1272912","community":{"want":26,"have":52}},
+        {"country":"South Africa","year":"1983","type":"release","genre":["Funk / Soul"],"style":["Boogie"],"id":12031925,"title":"Starlight (12) - Family Affair","thumb":"","cover_image":"","community":{"want":101,"have":3}},
+        {"type":"release","title":"No id - Left out"}]}"#;
+
+    /// A release in the same way: a heading among its tracks, one track by a guest.
+    const RELEASE: &str = r#"{"id":249504,"year":1987,"country":"UK","title":"Never Gonna Give You Up","artists":[{"name":"Rick Astley (2)","anv":"","join":"","id":72872}],"thumb":"https://i.discogs.com/thumb.jpeg","images":[{"type":"primary","uri":"https://i.discogs.com/full.jpeg","uri150":"https://i.discogs.com/150.jpeg"}],"community":{"have":4188,"want":300},"tracklist":[
+        {"position":"","type_":"heading","title":"Side A","duration":""},
+        {"position":"A","type_":"track","title":"Never Gonna Give You Up","duration":"3:32"},
+        {"position":"B1","type_":"track","title":"Never Gonna Give You Up (Instrumental)","duration":""},
+        {"position":"B2","type_":"track","title":"A Guest Spot","duration":"1:02:03","artists":[{"name":"Somebody Else*","anv":"S. Else","join":"&"},{"name":"Another (3)","anv":""}]}]}"#;
+
+    #[test]
+    fn a_search_answer_gives_its_releases_and_how_many_pages_there_are() {
+        let f = found(&serde_json::from_str(SEARCH).unwrap());
+        assert_eq!(f.pages, 413);
+        assert_eq!(f.hits.iter().map(|h| (h.id, h.have)).collect::<Vec<_>>(), [(1272912, 52), (12031925, 3)]);
+        assert_eq!(f.hits[0].title, "Oscar Peterson Trio* - West Side Story");
+        assert_eq!(f.hits[0].art_big.as_deref(), Some("https://i.discogs.com/large.jpeg"));
+        // An empty cover is no cover.
+        assert!(f.hits[1].art.is_none() && f.hits[1].art_big.is_none());
+        assert!(found(&Value::Null).hits.is_empty());
+    }
+
+    #[test]
+    fn a_release_gives_its_tracks_and_not_its_headings() {
+        let r = release(&serde_json::from_str(RELEASE).unwrap()).unwrap();
+        assert_eq!((r.title.as_str(), r.country.as_str(), r.year), ("Never Gonna Give You Up", "UK", 1987));
+        assert_eq!(r.songs.iter().map(|s| (s.title.as_str(), s.artists.as_str(), s.secs)).collect::<Vec<_>>(), [
+            ("Never Gonna Give You Up", "Rick Astley", 212),
+            ("Never Gonna Give You Up (Instrumental)", "Rick Astley", 0),
+            ("A Guest Spot", "S. Else, Another", 3723),
+        ]);
+        assert!(release(&Value::Null).is_none());
+    }
+
+    #[test]
+    fn songs_are_named_for_their_release_and_carry_its_cover() {
+        let r = release(&serde_json::from_str(RELEASE).unwrap()).unwrap();
+        let hit = Hit { id: 249504, art_big: Some("https://i.discogs.com/large.jpeg".into()), ..Default::default() };
+        let all = tracks(249504, &r, Some(&hit));
+        assert_eq!(all.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>(), ["discogs:249504-0", "discogs:249504-1", "discogs:249504-2"]);
+        assert_eq!((all[0].album.as_str(), all[0].duration_ms), ("Never Gonna Give You Up", 212_000));
+        // The search's large cover, and the release's own small one beside it.
+        assert_eq!((all[0].art_big.as_deref(), all[0].art.as_deref()), (Some("https://i.discogs.com/large.jpeg"), Some("https://i.discogs.com/thumb.jpeg")));
+        assert_eq!(tracks(249504, &r, None)[0].art_big.as_deref(), Some("https://i.discogs.com/full.jpeg"));
+        assert_eq!(named(&all[2].uri), Some((249504, 2)));
+        assert!(is_found(&all[0].uri) && named("deezer:5").is_none());
+    }
+
+    #[test]
+    fn two_songs_at_most_are_picked_and_never_an_hour_long_one() {
+        let r = release(&serde_json::from_str(RELEASE).unwrap()).unwrap();
+        for lot in 0..20 {
+            let two = picked(tracks(1, &r, None), 2, lot);
+            assert_eq!(two.len(), 2);
+            assert!(two.iter().all(|t| t.name != "A Guest Spot") && two[0].uri != two[1].uri);
+        }
+        // Another lot, another order.
+        let orders: std::collections::HashSet<String> = (0..20).map(|lot| picked(tracks(1, &r, None), 2, lot)[0].uri.clone()).collect();
+        assert_eq!(orders.len(), 2);
+    }
+
+    #[test]
+    fn only_releases_rare_enough_are_looked_inside() {
+        let hits = || found(&serde_json::from_str(SEARCH).unwrap()).hits;
+        assert_eq!(chosen(hits(), u64::MAX, 15, 7).len(), 2);
+        assert_eq!(chosen(hits(), 50, 15, 7).iter().map(|h| h.id).collect::<Vec<_>>(), [12031925]);
+        assert_eq!(chosen(hits(), u64::MAX, 1, 7).len(), 1);
+    }
+
+    #[test]
+    fn names_lose_the_marks_discogs_adds() {
+        assert_eq!(plain("Starlight (12)"), "Starlight");
+        assert_eq!(plain("Oscar Peterson Trio*"), "Oscar Peterson Trio");
+        assert_eq!(plain("Various* (2)"), "Various");
+        // A bracket that is part of the name stays.
+        assert_eq!(plain("Sunny (Day)"), "Sunny (Day)");
+        assert_eq!(plain("Chicago ()"), "Chicago ()");
+    }
+
+    #[test]
+    fn lengths_are_read_in_seconds() {
+        assert_eq!((seconds("4:45"), seconds("1:02:03"), seconds(""), seconds("about 3")), (285, 3723, 0, 0));
+    }
+
+    #[test]
+    fn the_times_chosen_become_years() {
+        assert!(years(0, 2026).is_empty());
+        assert_eq!(years(1 << 1, 2026), (1970..=1979).collect::<Vec<_>>());
+        assert_eq!((years(1, 2026)[0], years(1, 2026).len()), (1950, 20));
+        // "2010s on" and "Right now" overlap; no year is there twice.
+        assert_eq!(years(1 << 5 | 1 << 6, 2026), (2010..=2026).collect::<Vec<_>>());
+        assert_eq!(years(1 << 6, 2026), [2025, 2026]);
+    }
+
+    #[test]
+    fn the_search_asks_for_what_is_wanted_and_nothing_else() {
+        assert_eq!(query(&Wanted::default(), None), "database/search?type=release&per_page=50");
+        let w = Wanted { genre: "Funk / Soul".into(), style: "Rhythm & Blues".into(), country: " Japan ".into(), eras: 0, rarity: 1 };
+        assert_eq!(query(&w, Some(1975)), "database/search?type=release&per_page=50&genre=Funk%20%2F%20Soul&style=Rhythm%20%26%20Blues&country=Japan&year=1975&sort=have&sort_order=asc");
+    }
+
+    #[test]
+    fn a_page_is_drawn_from_those_discogs_hands_out() {
+        // Not known yet: the first.
+        assert_eq!(page_at(0, 99), 1);
+        assert!((0..500).all(|lot| (1..=41).contains(&page_at(41, lot))));
+        // 10,000 results at 50 a page is as far as it goes.
+        assert_eq!((0..5000).map(|lot| page_at(2000, lot)).max(), Some(200));
+    }
+
+    #[test]
+    fn questions_wait_once_a_minute_is_full() {
+        assert_eq!(pause(&[1_000, 2_000], 3_000, 3), 0);
+        // Three in the last minute: the next goes when the oldest of them is a minute old.
+        assert_eq!(pause(&[1_000, 2_000, 2_500], 3_000, 3), 58_000);
+        // Ones older than a minute do not count.
+        assert_eq!(pause(&[1_000, 2_000, 2_500], 61_500, 3), 0);
+        assert_eq!(pause(&[1_000, 2_000, 2_500, 50_000], 61_500, 3), 500);
+    }
+
+    #[test]
+    fn every_genre_has_styles_to_choose_from() {
+        assert!(GENRES.iter().all(|g| !g.1.is_empty()));
+        assert!(styles("Jazz").contains(&"Hard Bop") && styles("").is_empty());
+    }
+}
