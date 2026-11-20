@@ -724,6 +724,29 @@ pub struct Trending {
     pub mixes: Vec<Card>,
 }
 
+/// Whether `text` credits the artist `name` (both lower case): the name as whole
+/// words, not as letters inside another word. A short name is also a common word
+/// somewhere ("Ye" is "this" in Hindi, and matched every Hindi title with it), so one
+/// of up to four letters has to stand where a credit does: alone, or set off by a
+/// dash, "x", "&", a comma, "ft", brackets or the word "remix" and its like.
+pub fn credits(text: &str, name: &str) -> bool {
+    const BEFORE: [&str; 13] = [" x", "&", ",", "ft.", "ft", "feat.", "feat", "(", "[", "-", "–", "|", "by"];
+    const AFTER: [&str; 15] = ["x ", "&", ",", "-", "–", "|", ")", "]", "(", "ft", "feat", "type beat", "remix", "mashup", "edit"];
+    let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+    !name.is_empty()
+        && text.match_indices(name).any(|(at, _)| {
+            let (before, after) = (&text[..at], &text[at + name.len()..]);
+            if !edge(before.chars().next_back()) || !edge(after.chars().next()) {
+                return false;
+            }
+            if name.chars().count() > 4 || name.contains(' ') {
+                return true;
+            }
+            let (before, after) = (before.trim_end(), after.trim_start());
+            (before.is_empty() || BEFORE.iter().any(|s| before.ends_with(s))) && (after.is_empty() || AFTER.iter().any(|s| after.starts_with(s)))
+        })
+}
+
 /// `subjects` are the artists (or kinds of music) played lately, `terms` the kinds of
 /// music the listener leans to; `heard` is left out of the answer.
 pub fn trending(subjects: &[String], terms: &[&str], heard: &[Track]) -> Trending {
@@ -745,13 +768,12 @@ pub fn trending(subjects: &[String], terms: &[&str], heard: &[Track]) -> Trendin
     for t in terms.iter().take(3) {
         asks.push((0, (*t).to_owned(), MONTH, None));
     }
-    for s in subjects.iter().take(3) {
+    // Mashups and remixes are asked for by artist only. Asked for by kind of music
+    // ("house mashup"), what comes back is whatever was uploaded this month, which
+    // is mostly throwaway edits nobody chose.
+    for s in subjects.iter().take(6) {
         asks.push((1, format!("{s} mashup"), YEAR_PLAYS, Some(s.to_lowercase())));
         asks.push((1, format!("{s} remix"), YEAR_PLAYS, Some(s.to_lowercase())));
-    }
-    for t in terms.iter().take(3) {
-        asks.push((1, format!("{t} mashup"), MONTH, None));
-        asks.push((1, format!("{t} edit"), MONTH, None));
     }
     for t in terms.iter().take(4) {
         asks.push((2, format!("{t} mix"), LONG_MONTH, None));
@@ -764,13 +786,23 @@ pub fn trending(subjects: &[String], terms: &[&str], heard: &[Track]) -> Trendin
             .iter()
             .map(|(shelf, query, filter, about)| {
                 s.spawn(move || {
-                    let mut found: Vec<(Track, u64)> = search_with(&if about.is_none() && *shelf == 0 { format!("new {query} songs") } else { query.clone() }, filter)
+                    let mut found: Vec<(Track, u64)> = search_badged(&if about.is_none() && *shelf == 0 { format!("new {query} songs") } else { query.clone() }, filter)
                         .into_iter()
+                        // A popular song has to come from somewhere that stands for it:
+                        // the artist's own channel, one YouTube has verified, a label's
+                        // own upload, or a video named official. Anyone can put a kind of
+                        // music or an artist's name (which is a word in some language)
+                        // in a title.
+                        .filter(|(t, _, verified)| {
+                            *shelf != 0 || *verified || t.artists.ends_with(" - Topic") || t.name.to_lowercase().contains("official") || about.as_ref().is_some_and(|a| credits(&t.artists.to_lowercase(), a))
+                        })
+                        .map(|(t, plays, _)| (t, plays))
                         .filter(|(t, _)| {
                             let (title, by) = (t.name.to_lowercase(), t.artists.to_lowercase());
                             let fits = match shelf {
                                 0 => (60_000..=600_000).contains(&t.duration_ms),
-                                1 => (60_000..=600_000).contains(&t.duration_ms) && FLIP.iter().any(|w| title.contains(w)),
+                                // ("Type beats" are instrumentals for sale, not edits of a song.)
+                                1 => (60_000..=600_000).contains(&t.duration_ms) && FLIP.iter().any(|w| title.contains(w)) && !title.contains("type beat"),
                                 _ => t.duration_ms >= 1_200_000,
                             };
                             // Asked for by kind of music, the most played uploads anywhere are
@@ -779,17 +811,20 @@ pub fn trending(subjects: &[String], terms: &[&str], heard: &[Track]) -> Trendin
                             // signs of that scene, and enough plays to count as popular. (An
                             // artist the listener plays is never held to this.)
                             let local = || !(title.clone() + &by).chars().any(|c| c.is_alphabetic() && c as u32 > 0x24F) && !ELSEWHERE.iter().any(|w| title.contains(w) || by.contains(w));
-                            fits && match about {
-                                Some(a) => title.contains(a.as_str()) || by.contains(a.as_str()),
-                                None => local(),
-                            }
+                            // Songs made by a machine are nobody's find.
+                            let made_up = credits(&title, "ai") || credits(&by, "ai") || title.contains("ai cover") || title.contains("ai remix") || title.contains("ai hit");
+                            fits && !made_up
+                                && match about {
+                                    Some(a) => credits(&title, a) || credits(&by, a),
+                                    None => local(),
+                                }
                         })
                         .collect();
-                    if about.is_none() {
-                        // YouTube's own order (asked as a viewer in the USA) is kept; sorting
-                        // by plays was tried and puts the biggest audience first again.
-                        found.retain(|(_, plays)| *plays >= 20_000);
-                    }
+                    // YouTube's own order (asked as a viewer in the USA) is kept; sorting
+                    // by plays was tried and puts the biggest audience first again. An
+                    // edit of an artist's song needs fewer plays to be worth showing
+                    // than a song that is meant to be popular.
+                    found.retain(|(_, plays)| *plays >= if about.is_none() { 20_000 } else { 5_000 });
                     found.into_iter().take(6).map(|(t, _)| t).collect::<Vec<_>>()
                 })
             })
@@ -947,6 +982,12 @@ pub fn search_recent(query: &str) -> Vec<(Track, u64)> {
 
 /// A search through one of YouTube's filters (`params`, as its own pages send them).
 fn search_with(query: &str, params: &str) -> Vec<(Track, u64)> {
+    search_badged(query, params).into_iter().map(|(t, plays, _)| (t, plays)).collect()
+}
+
+/// The same, each with whether the channel it is on is one YouTube has verified as
+/// an artist's own (the note beside the name; the plain tick only says "well known").
+fn search_badged(query: &str, params: &str) -> Vec<(Track, u64, bool)> {
     let Some(v) = direct("search", serde_json::json!({ "query": query, "params": params })) else { return Vec::new() };
     let mut found = Vec::new();
     find(&v, "videoRenderer", &mut found);
@@ -954,7 +995,8 @@ fn search_with(query: &str, params: &str) -> Vec<(Track, u64)> {
         .into_iter()
         .filter_map(|v| {
             let views: String = v["viewCountText"]["simpleText"].as_str()?.chars().filter(char::is_ascii_digit).collect();
-            Some((listed(v, "ownerText")?, views.parse().ok()?))
+            let verified = v["ownerBadges"].as_array().is_some_and(|b| b.iter().any(|b| b["metadataBadgeRenderer"]["style"].as_str().is_some_and(|s| s.contains("VERIFIED_ARTIST"))));
+            Some((listed(v, "ownerText")?, views.parse().ok()?, verified))
         })
         .collect()
 }
@@ -1325,7 +1367,10 @@ pub fn source_for(track: &Track, match_spotify: bool) -> Option<Source> {
     if !found && (!match_spotify || !track.uri.starts_with("spotify:track:")) {
         return None;
     }
-    let artist = track.credits.first().map(|c| c.0.as_str()).unwrap_or(&track.artists);
+    // Everyone credited, not the first name alone: that one may be a group's sign
+    // ("¥$") that no search and no upload's title can be checked against.
+    let credited = track.credits.iter().take(3).map(|c| c.0.as_str()).collect::<Vec<_>>().join(", ");
+    let artist = if credited.is_empty() { &track.artists } else { &credited };
     let key = format!("{}-{}", if found { "dz" } else { "sp" }, track.uri.rsplit(':').next().unwrap_or_default());
     Some(Source::Match(format!("{artist} - {}", track.name), track.duration_ms / 1000, key))
 }
@@ -1599,16 +1644,23 @@ const NOT_THE_RECORD: [(&str, f32); 30] = [
 /// service is given by its title, who put it up, its length in seconds and its plays.
 fn fit_of(artist: &str, title: &str, secs: u32, name: &str, by: &str, length: f64, plays: f64) -> Option<f32> {
     let (low, norm) = (name.to_lowercase(), crate::lyrics::norm);
-    let (want_title, want_artist) = (norm(title), norm(artist.split([',', '&']).next().unwrap_or(artist)));
+    let want_title = norm(title);
+    // Any of the song's artists will do; a name with nothing to compare is left out.
+    let want_artists: Vec<String> = artist.split([',', '&']).map(norm).filter(|a| a.chars().count() > 1).collect();
     let (has_title, has_by) = (crate::lyrics::norm(name), norm(by));
     // The whole title, or most of its words.
     let words: Vec<String> = title.split_whitespace().map(norm).filter(|w| !w.is_empty()).collect();
     let titled = if !want_title.is_empty() && has_title.contains(&want_title) { 1.0 } else { words.iter().filter(|w| has_title.contains(w.as_str())).count() as f32 / words.len().max(1) as f32 };
-    let credited = want_artist.len() > 1 && (has_by.contains(&want_artist) || low.chars().filter(|c| c.is_alphanumeric()).collect::<String>().contains(&want_artist));
-    if titled < 0.6 || (!credited && titled < 1.0) {
+    let squeezed: String = low.chars().filter(|c| c.is_alphanumeric()).collect();
+    // A name that is all signs can still be the very name of the channel.
+    let own_channel = artist.split(',').any(|a| !a.trim().is_empty() && a.trim().eq_ignore_ascii_case(by.trim().trim_end_matches(" - Topic")));
+    let credited = own_channel || want_artists.iter().any(|a| has_by.contains(a.as_str()) || squeezed.contains(a.as_str()));
+    let off = (length - secs as f64).abs();
+    // Without the artist anywhere, only the very title at the very length can be the
+    // song: plenty of songs share a title ("Burn"), few its length to the second too.
+    if titled < 0.6 || (!credited && (titled < 1.0 || secs == 0 || off > 3.0)) {
         return None;
     }
-    let off = (length - secs as f64).abs();
     let timed = match (secs, length) {
         (0, _) => 0.5,
         (_, l) if l <= 0.0 => 0.3,
@@ -1626,7 +1678,7 @@ fn fit_of(artist: &str, title: &str, secs: u32, name: &str, by: &str, length: f6
         // Named as on the record and exactly as long: the artist's own upload of it,
         // on a channel that goes by another name.
         score += 0.30;
-    } else if low.contains("official audio") || (off <= 3.0 && secs > 0 && (low.contains("official") || has_by == want_artist)) {
+    } else if low.contains("official audio") || (off <= 3.0 && secs > 0 && (low.contains("official") || want_artists.contains(&has_by))) {
         // A video is often cut longer than the record; only the record's own length counts.
         score += 0.10;
     }
@@ -1699,6 +1751,27 @@ pub fn ensure(source: Source) -> Arc<Cache> {
     let mut active = ACTIVE.lock().unwrap();
     if let Some((_, cache)) = active.iter().find(|(k, _)| *k == key) {
         return cache.clone();
+    }
+    // A match is kept with what was searched for. Audio that was matched to a search
+    // since put differently may be another song altogether, so it is matched afresh;
+    // a version chosen by hand stays.
+    if let Source::Match(query, ..) = &source {
+        let asked = path.with_extension("q");
+        let was = std::fs::read_to_string(&asked).ok();
+        let stale = match &was {
+            Some(was) => was != query,
+            None => query.split_once(" - ").is_some_and(|(artists, _)| artists.contains(", ")),
+        };
+        if stale && complete.exists() && !path.with_extension("pick").exists() {
+            for ext in ["ok", "audio", "id", "loud"] {
+                let _ = std::fs::remove_file(path.with_extension(ext));
+            }
+            banked(|set| set.remove(&key));
+        }
+        if was.as_deref() != Some(query.as_str()) {
+            let _ = std::fs::create_dir_all(bank());
+            let _ = crate::config::save(&asked, query);
+        }
     }
     if complete.exists() {
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -2030,5 +2103,36 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event))
                 return Ok(());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::credits;
+
+    #[test]
+    fn a_short_name_has_to_stand_where_a_credit_does() {
+        for title in ["ye - cash cow (remix)", "cash cow - ye remix", "kanye west & ye mashup", "like that remix (ft. ye)", "ye"] {
+            assert!(credits(title, "ye"), "{title}");
+        }
+        for title in ["ye samaa samaa hai ye pyar dj remix", "ye aankhen ye mast remix", "zikiri ye zarza remix", "mera dil ye pukare aaja dj remix", "yeat remix"] {
+            assert!(!credits(title, "ye"), "{title}");
+        }
+    }
+
+    #[test]
+    fn a_song_is_matched_by_any_of_its_artists() {
+        let fit = |name: &str, by: &str, secs: f64| super::fit_of("¥$, Kanye West, Ty Dolla $ign", "BURN", 111, name, by, secs, 1e6);
+        assert!(fit("Kanye West & Ty Dolla $ign – BURN (Lyrics)", "musicismylife", 112.0).is_some());
+        // Another song of the same name, by nobody credited.
+        assert!(fit("yama✕WurtS - BURN", "yama", 137.0).is_none());
+        assert!(fit("Usher - Burn (Official Video)", "Usher", 120.0).is_none());
+    }
+
+    #[test]
+    fn a_longer_name_only_has_to_be_whole_words() {
+        assert!(credits("mf doom doomsday remix", "mf doom"));
+        assert!(credits("drake type beat", "drake"));
+        assert!(!credits("drakeo the ruler remix", "drake"));
     }
 }
