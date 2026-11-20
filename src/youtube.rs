@@ -1471,12 +1471,7 @@ pub fn fetch_ahead(track: &Track) {
 pub fn warm(tracks: &[Track]) {
     let tracks: Vec<Track> = tracks.iter().take(5).cloned().collect();
     std::thread::spawn(move || {
-        let from_youtube = config::load().audio_from_youtube;
         for (n, t) in tracks.iter().enumerate() {
-            // A Spotify song only when its audio comes from here.
-            if t.uri.starts_with("spotify:") && !from_youtube {
-                continue;
-            }
             if n == 0 {
                 fetch_ahead(t);
             } else if let Some(Source::Match(query, secs, key)) = source_for(t, true) {

@@ -2,9 +2,8 @@
 //! queue kept here so tracks keep advancing even when the window is not repainting.
 
 use crate::api::{Album, Api, Card, Track};
-use serde_json::json;
 use crate::youtube;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use librespot_core::{Session, SpotifyUri};
 use librespot_metadata::Metadata;
 use librespot_playback::{
@@ -186,8 +185,6 @@ pub struct PlayerHandle {
     mixer: Arc<dyn Mixer>,
     /// Bits of the volume as an `f32`, for YouTube playback.
     volume: Arc<AtomicU32>,
-    /// See `Config::audio_from_youtube`.
-    pub from_youtube: Arc<AtomicBool>,
 }
 
 impl PlayerHandle {
@@ -220,18 +217,13 @@ impl PlayerHandle {
             .build()
             .map_err(|e| e.to_string())?;
         let volume_bits = Arc::new(AtomicU32::new(volume.to_bits()));
-        let from_youtube = Arc::new(AtomicBool::new(crate::config::load().audio_from_youtube));
         let engine = Engine {
-            from_youtube: from_youtube.clone(),
             tx: tx.clone(),
             volume: volume_bits.clone(),
             yt: None,
             yt_count: 0,
             api,
-            remote: false,
-            remote_started: false,
-            remote_volume: None,
-            remote_batch: Vec::new(),
+            refused: false,
             state: state.clone(),
             mixer: mixer.clone(),
             offline,
@@ -241,7 +233,7 @@ impl PlayerHandle {
             events: None,
         };
         std::thread::spawn(move || rt.block_on(engine.run(rx)));
-        let handle = Self { state, tx, mixer, volume: volume_bits, from_youtube };
+        let handle = Self { state, tx, mixer, volume: volume_bits };
         handle.set_volume(volume);
         let _ = handle.tx.send(Cmd::Connect);
         crate::remote::serve(handle.clone());
@@ -468,36 +460,16 @@ impl PlayerHandle {
     }
 }
 
-/// Launches the official Spotify app, minimised. Returns whether something was started.
-fn start_spotify_app() -> bool {
-    use std::process::Command;
-    let installed = std::env::var_os("APPDATA").map(|d| std::path::PathBuf::from(d).join("Spotify").join("Spotify.exe")).filter(|p| p.exists());
-    match installed {
-        Some(exe) => Command::new(exe).arg("--minimized").spawn().is_ok(),
-        // Store installs and other systems: open the `spotify:` link instead.
-        None if cfg!(windows) => Command::new("cmd").args(["/C", "start", "", "/min", "spotify:"]).spawn().is_ok(),
-        None => false,
-    }
-}
-
 struct Engine {
-    from_youtube: Arc<AtomicBool>,
     tx: UnboundedSender<Cmd>,
     volume: Arc<AtomicU32>,
     /// The YouTube video playing now, with its number.
     yt: Option<(u64, youtube::Playback)>,
     yt_count: u64,
     api: Option<Api>,
-    /// Spotify refused to stream to this app, so the official Spotify app does the
-    /// playing and noobify drives it by remote control.
-    remote: bool,
-    /// The remote track has been seen playing (so "stopped at 0:00" means it finished).
-    remote_started: bool,
-    /// Volume last sent to the official app, in percent.
-    remote_volume: Option<u32>,
-    /// The songs handed to the official app in one go, so it moves from one to the
-    /// next by itself with no gap.
-    remote_batch: Vec<String>,
+    /// Spotify refused to stream to this app, so Spotify songs take their audio from
+    /// YouTube and SoundCloud from then on.
+    refused: bool,
     state: Arc<Mutex<State>>,
     mixer: Arc<dyn Mixer>,
     /// Demo mode: never contact Spotify.
@@ -517,14 +489,8 @@ async fn next_event(events: &mut Option<PlayerEventChannel>) -> Option<PlayerEve
 
 impl Engine {
     async fn run(mut self, mut rx: UnboundedReceiver<Cmd>) {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
             tokio::select! {
-                _ = tick.tick() => {
-                    if !self.remote_poll().await {
-                        continue;
-                    }
-                }
                 cmd = rx.recv() => match cmd {
                     Some(cmd) => self.command(cmd).await,
                     None => break,
@@ -648,17 +614,6 @@ impl Engine {
                     }
                     return;
                 }
-                if self.remote {
-                    let path = match cmd {
-                        Cmd::Play => "/me/player/play".to_owned(),
-                        Cmd::Seek(ms) => format!("/me/player/seek?position_ms={ms}"),
-                        _ => "/me/player/pause".to_owned(),
-                    };
-                    if let Err(e) = self.remote_put(path, json!({})).await {
-                        self.fail(e);
-                    }
-                    return;
-                }
                 match (self.connect().await, cmd) {
                     (Err(e), _) => self.fail(e),
                     (Ok(p), Cmd::Play) => p.play(),
@@ -681,16 +636,11 @@ impl Engine {
             s.error = None;
             s.set_pos(0);
         }
-        // Spotify songs also go to YouTube when Spotify refuses this app the audio
-        // and the user prefers that to running the official app.
+        // Spotify songs also go to YouTube once Spotify has refused this app the audio.
         let source = self.youtube_source(&track);
         if let Some(source) = source {
             if let Some(p) = &self.player {
                 p.stop();
-            }
-            if self.remote && self.remote_started {
-                self.remote_started = false;
-                let _ = self.remote_put("/me/player/pause".into(), json!({})).await;
             }
             self.yt_count += 1;
             let (number, tx, notify) = (self.yt_count, self.tx.clone(), self.notify.clone());
@@ -704,9 +654,6 @@ impl Engine {
             youtube::preload(next.iter().filter_map(|t| self.youtube_source(t)).collect());
             return;
         }
-        if self.remote {
-            return self.remote_load(&track.uri).await;
-        }
         match (self.connect().await, SpotifyUri::from_uri(&track.uri)) {
             (Ok(player), Ok(uri)) => player.load(uri, true, 0),
             (Err(e), _) => self.fail(e),
@@ -715,139 +662,9 @@ impl Engine {
     }
 
     /// Where to get this track's audio from YouTube, or `None` for Spotify's own
-    /// streaming. Spotify songs go to YouTube when Spotify refuses this app the audio
-    /// and the user prefers that to running the official app.
+    /// streaming. Spotify songs go to YouTube once Spotify has refused this app the audio.
     fn youtube_source(&self, track: &Track) -> Option<youtube::Source> {
-        youtube::source_for(track, self.remote && self.from_youtube.load(Ordering::Relaxed))
-    }
-
-    async fn remote_put(&self, path: String, body: serde_json::Value) -> Result<(), String> {
-        let api = self.api.clone().ok_or("Not signed in")?;
-        tokio::task::spawn_blocking(move || api.put(&path, &body)).await.map_err(|e| e.to_string())?
-    }
-
-    /// Plays `uri` in the official Spotify app.
-    async fn remote_load(&mut self, uri: &str) {
-        self.remote_started = false;
-        // Hand over the songs that follow as well, so the official app plays straight
-        // through. With shuffle or repeat on, noobify picks each next song itself.
-        self.remote_batch = {
-            let s = self.state.lock().unwrap();
-            let rest = s.index.map(|i| &s.queue[i..]).unwrap_or_default();
-            let plain = !s.shuffle && s.repeat == Repeat::Off;
-            rest.iter().take(if plain { 80 } else { 1 }).map(|t| t.uri.clone()).take_while(|u| !youtube::is_track(u)).collect()
-        };
-        if self.remote_batch.is_empty() {
-            self.remote_batch.push(uri.to_owned());
-        }
-        let body = json!({ "uris": self.remote_batch });
-        let mut sent = self.remote_put("/me/player/play".into(), body.clone()).await;
-        if sent.is_err() {
-            // Nothing is active: use a Spotify app that is open, starting one if needed.
-            let mut device = self.remote_device().await;
-            if device.is_none() && start_spotify_app() {
-                self.state.lock().unwrap().error = Some("Starting the Spotify app…".into());
-                (self.notify)();
-                for _ in 0..20 {
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    device = self.remote_device().await;
-                    if device.is_some() {
-                        break;
-                    }
-                }
-                self.state.lock().unwrap().error = None;
-            }
-            sent = match device {
-                Some(id) => self.remote_put(format!("/me/player/play?device_id={id}"), body).await,
-                None => Err("Spotify will not stream straight to noobify on this account. Open the Spotify app (it can stay minimised), then press play.".into()),
-            };
-        }
-        match sent {
-            Err(e) => self.fail(e),
-            Ok(()) => {
-                // The order is noobify's to decide: keep the official app's own shuffle and repeat off.
-                let _ = self.remote_put("/me/player/shuffle?state=false".into(), json!({})).await;
-                let _ = self.remote_put("/me/player/repeat?state=off".into(), json!({})).await;
-            }
-        }
-    }
-
-    /// The first Spotify app that is open and signed in.
-    async fn remote_device(&self) -> Option<String> {
-        let api = self.api.clone();
-        let found = tokio::task::spawn_blocking(move || api?.get("/me/player/devices").ok()).await.ok().flatten()?;
-        found["devices"][0]["id"].as_str().map(str::to_owned)
-    }
-
-    /// Follows the official app while it plays for us. Returns whether anything changed.
-    async fn remote_poll(&mut self) -> bool {
-        if !self.remote || self.yt.is_some() {
-            return false;
-        }
-        let cur = {
-            let s = self.state.lock().unwrap();
-            match s.current() {
-                Some(t) if !s.ended && !youtube::is_track(&t.uri) => t.uri.clone(),
-                _ => return false,
-            }
-        };
-        // Pass the volume slider on to the official app.
-        let percent = (f32::from_bits(self.volume.load(Ordering::Relaxed)) * 100.0).round() as u32;
-        if self.remote_volume != Some(percent) && self.remote_put(format!("/me/player/volume?volume_percent={percent}"), json!({})).await.is_ok() {
-            self.remote_volume = Some(percent);
-        }
-        let api = self.api.clone();
-        let Some(v) = tokio::task::spawn_blocking(move || api?.get("/me/player").ok()).await.ok().flatten() else { return false };
-        let item = v["item"]["uri"].as_str().unwrap_or_default();
-        if item != cur {
-            // The official app moved on by itself. Follow it if that is the song our
-            // queue expects next; otherwise tell it what to play.
-            if !self.remote_started || !self.remote_batch.iter().any(|u| u == item) {
-                return false; // not ours: the Spotify app is busy with something else
-            }
-            let mut s = self.state.lock().unwrap();
-            if s.current().is_none_or(|t| t.uri != cur) {
-                return false;
-            }
-            if !s.advance(true) {
-                (s.playing, s.loading, s.ended) = (false, false, true);
-                s.set_pos(0);
-                drop(s);
-                let _ = self.remote_put("/me/player/pause".into(), json!({})).await;
-            } else if s.current().is_some_and(|t| t.uri == item) {
-                (s.playing, s.loading) = (v["is_playing"].as_bool().unwrap_or(false), false);
-                s.set_pos(v["progress_ms"].as_u64().unwrap_or(0) as u32);
-            } else {
-                let _ = self.tx.send(Cmd::LoadCurrent);
-            }
-            return true;
-        }
-        let (playing, pos) = (v["is_playing"].as_bool().unwrap_or(false), v["progress_ms"].as_u64().unwrap_or(0) as u32);
-        let mut s = self.state.lock().unwrap();
-        if s.current().is_none_or(|t| t.uri != cur) {
-            return false;
-        }
-        if let (Some(ms), Some(i)) = (v["item"]["duration_ms"].as_u64(), s.index) {
-            s.queue[i].duration_ms = ms as u32;
-        }
-        if playing {
-            self.remote_started = true;
-            (s.playing, s.loading, s.error) = (true, false, None);
-            s.set_pos(pos);
-        } else if self.remote_started && pos == 0 {
-            // Stopped back at the start: the song finished.
-            self.remote_started = false;
-            if s.advance(true) {
-                let _ = self.tx.send(Cmd::LoadCurrent);
-            } else {
-                (s.playing, s.loading, s.ended) = (false, false, true);
-            }
-            s.set_pos(0);
-        } else {
-            s.playing = false;
-            s.set_pos(pos);
-        }
-        true
+        youtube::source_for(track, self.refused)
     }
 
     fn youtube_event(&mut self, number: u64, ev: youtube::Event) {
@@ -1177,8 +994,8 @@ impl Engine {
                 }
             }
             PlayerEvent::Unavailable { .. } if self.api.is_some() => {
-                // Spotify would not hand this app the audio. Let the official app play instead.
-                self.remote = true;
+                // Spotify would not hand this app the audio: find it elsewhere.
+                self.refused = true;
                 let _ = self.tx.send(Cmd::LoadCurrent);
             }
             PlayerEvent::EndOfTrack { .. } | PlayerEvent::Unavailable { .. } => {
