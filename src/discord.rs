@@ -10,7 +10,7 @@ use std::time::Duration;
 
 /// noobify's application on Discord: its name is what the profile says it is playing,
 /// and its icon sits beside the song's cover. Not a secret; it only names the app.
-const APP_ID: &str = "";
+const APP_ID: &str = "1573427918020026541";
 
 /// Whether this build can show it (it has noobify's Discord application).
 pub fn available() -> bool {
@@ -147,5 +147,21 @@ mod tests {
         assert_eq!(a["timestamps"]["end"], 201000);
         assert_eq!(a["assets"]["large_image"], "https://i.scdn.co/image/1");
         assert!(super::activity(None).is_null());
+    }
+
+    /// Against the Discord app running on this PC: `cargo test discord_live -- --ignored`.
+    #[test]
+    #[ignore]
+    fn discord_live() {
+        use serde_json::json;
+        let mut p = super::connect().expect("Discord answers the handshake");
+        let t = json!({"name": "Redbone", "artists": ["Childish Gambino"], "album": "Awaken, My Love!", "art": "https://e-cdns-images.dzcdn.net/images/cover/0e0f4b6d0e9a5f6b8f3e6b7e0b3f0b5e/500x500-000000-80-0-0.jpg", "duration_ms": 326000});
+        let start = crate::now_secs() as i64 * 1000;
+        super::frame(&mut p, 1, &json!({"cmd": "SET_ACTIVITY", "args": {"pid": std::process::id(), "activity": super::activity(Some((&t, start)))}, "nonce": "1"})).unwrap();
+        let answer = super::reply(&mut p).unwrap();
+        println!("set: evt {} name {}", answer["evt"], answer["data"]["name"]);
+        assert_ne!(answer["evt"], "ERROR", "{answer}");
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        super::send(&mut p, &super::activity(None)).unwrap();
     }
 }
