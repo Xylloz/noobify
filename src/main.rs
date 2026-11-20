@@ -110,9 +110,6 @@ struct Page {
     title: String,
     sub: String,
     art: Option<String>,
-    /// An artist's page: what Spotify writes about them, when it does.
-    #[serde(default)]
-    about: String,
     /// Set on playlist pages, so songs can be removed and the playlist renamed.
     playlist_id: Option<String>,
     /// Quick-access tiles at the top of Home.
@@ -294,8 +291,6 @@ struct App {
     dig_more: bool,
     /// An artist's page shows all ten of the popular songs, not the first five.
     popular_all: bool,
-    /// And the whole of what is written about them, not its opening.
-    about_all: bool,
     /// The next stretch of an opened row of releases is being fetched.
     releases_loading: bool,
     /// The last stretch asked for came back empty: it is not asked for again unasked.
@@ -738,7 +733,6 @@ impl App {
             stats_open: 0,
             dig_more: false,
             popular_all: false,
-            about_all: false,
             releases_loading: false,
             dig_dry: false,
             sc_cards: Vec::new(),
@@ -1059,7 +1053,7 @@ impl App {
         self.filter.clear();
         self.loading = false;
         self.dig_dry = false;
-        (self.popular_all, self.about_all) = (false, false);
+        self.popular_all = false;
         self.releases_loading = false;
 
         // Pages that need no network.
@@ -1489,7 +1483,7 @@ impl App {
                         // own picture at its largest, and the name as Spotify spells it.
                         let name = if artist.name.is_empty() { c.name.clone() } else { artist.name.clone() };
                         let art = artist.portrait.clone().or(c.art.clone());
-                        send(Msg::Page(id, Page { label: "artist", title: name.clone(), sub: artist_facts(&artist), art: art.clone(), about: artist.about.clone(), tracks: artist.top.clone(), ..Default::default() }));
+                        send(Msg::Page(id, Page { label: "artist", title: name.clone(), sub: artist_facts(&artist), art: art.clone(), tracks: artist.top.clone(), ..Default::default() }));
                         // A row of each kind of release, as Spotify files them (a mixtape
                         // is among the albums there). Only a row's worth is looked up now;
                         // the rest wait, by id, for "Show all".
@@ -2287,7 +2281,6 @@ impl App {
                 label: "artist",
                 title: c.name.clone(),
                 sub: "Since 2014 · 12 albums · 12 singles and EPs".into(),
-                about: "Vela is a made-up band for looking at this page without an account. They have been at it since 2014, mostly at night. Everything after this sentence only shows once the whole text is asked for, which is how a long biography stays out of the way of the records.".into(),
                 tracks: tracks[..10].to_vec(),
                 sections: vec![
                     shelf("Albums", Kind::Album, Self::demo_cards("2024 · Album")),

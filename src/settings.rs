@@ -230,8 +230,8 @@ impl App {
                 config::update(|c| c.lyrics = on);
             }
         });
-        row(ui, "Light the sung line", "Word by word follows the words as they are heard, which only some songs have times for. \"Words always\" reckons the rest, and can run ahead or behind.", |ui| {
-            if let Some(mode) = choice(ui, &["Whole line", "Words when timed", "Words always"], self.lyric_words.min(2) as usize) {
+        row_wide(ui, "Lyric highlighting", "Word by word needs exact word timing; songs without it highlight the line.", |ui| {
+            if let Some(mode) = choice(ui, &["Line by line", "Word by word"], self.lyric_words.min(1) as usize) {
                 self.lyric_words = mode as u8;
                 config::update(|c| c.lyric_words = mode as u8);
             }
