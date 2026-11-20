@@ -1380,7 +1380,7 @@ impl App {
         }
 
         let full = ui.max_rect();
-        let mut open = None;
+        let (mut open, mut to_page) = (None, false);
         // The transport controls own the middle (107 either side of centre); each side
         // block gets what is left of its half and sizes itself to that.
         let side = (full.width() / 2.0 - 107.0 - 10.0).max(120.0);
@@ -1390,8 +1390,8 @@ impl App {
         let compact = full.width() < 1160.0;
         let (row, art) = if compact { (full.with_max_y(full.top() + 40.0), 40.0) } else { (full, 58.0) };
         let left_w = side.min(326.0);
-        // Like, add and download follow the title; the last two go when room is very short.
-        let actions = if left_w >= 250.0 { 3.0 } else { 1.0 };
+        // Save and download follow the title; download goes when room is very short.
+        let actions = if left_w >= 250.0 { 2.0 } else { 1.0 };
         let name_w = (left_w - art - 18.0 - actions * 32.0).max(40.0);
         ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| ui.horizontal_centered(|ui| {
             ui.allocate_ui_with_layout(vec2(left_w, row.height()), Layout::left_to_right(Align::Center), |ui| {
@@ -1403,17 +1403,19 @@ impl App {
                     };
                     return;
                 };
-                let (rect, _) = ui.allocate_exact_size(vec2(art, art), Sense::hover());
+                // The cover and the title open the song's own page (and close it again).
+                let on_page = matches!(self.nav, Some(Nav::NowPlaying));
+                let page_hint = if on_page { "Close the song's page" } else { "Open the song's page: cover, lyrics and video" };
+                let (rect, cover_resp) = ui.allocate_exact_size(vec2(art, art), Sense::click());
                 cover(ui, rect, t.art.as_deref(), 3.0, &t.album, Kind::Album);
+                to_page = cover_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(page_hint).clicked();
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.set_max_width(name_w);
                     ui.set_min_width(name_w);
                     ui.add_space(((row.height() - 36.0) / 2.0 - 1.0).max(0.0));
                     let title = ui.add(Label::new(RichText::new(&t.name).size(14.0).strong().family(theme::bold())).truncate().sense(Sense::click()));
-                    if title.on_hover_text("Go to album").clicked() && !t.album_id.is_empty() {
-                        open = Some(Nav::Album(t.album_id.clone()));
-                    }
+                    to_page |= title.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(page_hint).clicked();
                     let text = match &error {
                         Some(e) => RichText::new(e).size(12.0).color(theme::danger()),
                         None => RichText::new(&t.artists).size(12.0).color(p.dim),
@@ -1443,23 +1445,48 @@ impl App {
                 // in a playlist.
                 ui.spacing_mut().item_spacing.x = 0.0;
                 {
+                    // One button saves the song. Not saved yet, a click puts it in the
+                    // library; once it is there, a click opens where else it can go (a
+                    // playlist) and the way to take it out again. A right-click opens
+                    // that either way.
                     let liked = self.is_liked(&t.uri);
-                    let hint = if liked { "Remove from your library" } else { "Save to your library" };
-                    if ctl(ui, icons().heart, 15.0, if liked { p.accent } else { p.dim.gamma_multiply(0.6) }, hint).clicked() {
+                    let hint = if liked { "Saved to your library. Click to add it to a playlist or remove it" } else { "Save to your library (right-click for playlists)" };
+                    let heart = ctl(ui, icons().heart, 15.0, if liked { p.accent } else { p.dim.gamma_multiply(0.6) }, hint);
+                    if !liked && heart.clicked() {
                         let ctx = ui.ctx().clone();
-                        self.set_liked(&ctx, t.clone(), !liked);
+                        self.set_liked(&ctx, t.clone(), true);
                     }
-                    if actions < 3.0 {
-                        return;
+                    let (mut pick, mut unlike, mut like) = (None, false, false);
+                    let mut choices = |ui: &mut Ui| {
+                        if liked && ui.button("Remove from your library").clicked() {
+                            unlike = true;
+                            ui.close();
+                        }
+                        if !liked && ui.button("Save to your library").clicked() {
+                            like = true;
+                            ui.close();
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Add to a playlist").size(11.5).color(p.dim));
+                        if let Some(act) = playlist_choices(ui, &self.playlists, &t.name, || vec![t.clone()]) {
+                            pick = Some(act);
+                        }
+                    };
+                    if liked {
+                        egui::Popup::menu(&heart).show(&mut choices);
                     }
-                    // The song playing goes into a playlist from here, whichever service it is from.
-                    let add = ctl(ui, "\u{f067}", 14.0, p.dim.gamma_multiply(0.6), "Add to playlist");
-                    let mut pick = None;
-                    egui::Popup::menu(&add).show(|ui| pick = playlist_choices(ui, &self.playlists, &t.name, || vec![t.clone()]));
+                    egui::Popup::context_menu(&heart).show(&mut choices);
+                    if unlike || like {
+                        let ctx = ui.ctx().clone();
+                        self.set_liked(&ctx, t.clone(), !unlike);
+                    }
                     match pick {
                         Some(Act::Edit(edit)) => self.edit(&ui.ctx().clone(), edit),
                         Some(Act::Ask(dialog)) => self.dialog = Some(dialog),
                         _ => {}
+                    }
+                    if actions < 2.0 {
+                        return;
                     }
                     // And out of noobify altogether, as a file.
                     let save = ctl(ui, "\u{f019}", 14.0, p.dim.gamma_multiply(0.6), "Download this song as a file");
@@ -1599,6 +1626,9 @@ impl App {
         ui.painter().text(track.left_center() - vec2(12.0, 0.0), Align2::RIGHT_CENTER, elapsed, font.clone(), p.dim);
         ui.painter().text(track.right_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, time(dur), font, p.dim);
 
+        if to_page {
+            if matches!(self.nav, Some(Nav::NowPlaying)) { self.go_back(&ctx) } else { self.open(&ctx, Nav::NowPlaying) }
+        }
         if let Some(nav) = open {
             self.open(&ctx, nav);
         }

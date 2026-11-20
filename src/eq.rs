@@ -41,7 +41,9 @@ pub struct Eq {
     bands: Vec<[f32; 5]>,
     /// Filter memory per band, for the left and right channel.
     memory: Vec<[[f32; 2]; 2]>,
-    /// Turned down by as much as the loudest band is turned up, so boosts never clip.
+    /// Turned down by half as much as the loudest band is turned up. By all of it, a
+    /// boost was never heard as one: "Bass boost" left the bass where it was and made
+    /// everything else quieter. The peaks the other half lets through are rounded off.
     headroom: f32,
 }
 
@@ -77,7 +79,7 @@ impl Eq {
         // Memory is kept where the number of bands is unchanged, so dragging a slider
         // does not click.
         self.memory.resize(self.bands.len(), [[0.0; 2]; 2]);
-        self.headroom = 10f32.powf(-most / 20.0);
+        self.headroom = 10f32.powf(-most / 40.0);
     }
 
     /// One stereo sample through every band.
@@ -95,8 +97,16 @@ impl Eq {
                 *x = y;
             }
         }
-        (x[0], x[1])
+        (soft(x[0]), soft(x[1]))
     }
+}
+
+/// Leaves a sample alone up to 0.8 of full scale and bends what is above towards 1,
+/// so a boosted peak is rounded off, not cut off.
+#[inline]
+fn soft(x: f32) -> f32 {
+    const KNEE: f32 = 0.8;
+    if x.abs() <= KNEE { x } else { x.signum() * (KNEE + (1.0 - KNEE) * ((x.abs() - KNEE) / (1.0 - KNEE)).tanh()) }
 }
 
 #[cfg(test)]
@@ -108,7 +118,8 @@ mod tests {
         let rate = 48000.0;
         let (mut peak_in, mut peak_out) = (0.0f32, 0.0f32);
         for n in 0..48000 {
-            let x = (std::f32::consts::TAU * hz * n as f32 / rate).sin() * 0.5;
+            // (Quiet enough that no peak reaches where they are rounded off.)
+            let x = (std::f32::consts::TAU * hz * n as f32 / rate).sin() * 0.25;
             let (y, _) = eq.run(x, x);
             if n > 24000 {
                 (peak_in, peak_out) = (peak_in.max(x.abs()), peak_out.max(y.abs()));
@@ -124,10 +135,11 @@ mod tests {
         set(true, &gains);
         let mut eq = Eq::new();
         eq.sync(48000.0);
-        // Everything is turned down 6 dB for headroom, so the boosted band ends level.
-        assert!((change(&mut eq, 62.0) - 0.0).abs() < 0.3, "62 Hz: {}", change(&mut eq, 62.0));
-        assert!((change(&mut eq, 4000.0) + 12.0).abs() < 0.3, "4 kHz: {}", change(&mut eq, 4000.0));
-        assert!((change(&mut eq, 600.0) + 6.0).abs() < 0.5, "600 Hz: {}", change(&mut eq, 600.0));
+        // Everything is turned down 3 dB (half the boost) for headroom, so the boosted
+        // band is heard 3 dB up, and the rest 3 dB down.
+        assert!((change(&mut eq, 62.0) - 3.0).abs() < 0.3, "62 Hz: {}", change(&mut eq, 62.0));
+        assert!((change(&mut eq, 4000.0) + 9.0).abs() < 0.3, "4 kHz: {}", change(&mut eq, 4000.0));
+        assert!((change(&mut eq, 600.0) + 3.0).abs() < 0.5, "600 Hz: {}", change(&mut eq, 600.0));
         set(false, &gains);
         eq.sync(48000.0);
         assert!(change(&mut eq, 62.0).abs() < 0.01);
