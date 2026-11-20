@@ -1,69 +1,168 @@
 //! "Listening to" on the listener's Discord profile, when they switch it on in
-//! Settings. Discord's desktop app takes it over a local pipe (its RPC): a handshake
-//! naming noobify's Discord application, then the song as an activity, which Discord
-//! counts down from its start and end times by itself. So this only speaks when the
-//! song changes, pauses or jumps, and holds no more than one small connection.
+//! Settings, as Spotify's is: the song in the member list, its cover, its progress,
+//! links to the song and the artist, and Join, which plays the same song from the same
+//! moment in a friend's noobify (listening along). Discord's desktop app takes it over a
+//! local pipe (its RPC): a handshake naming noobify's Discord application, then the
+//! song as an activity, which Discord counts down from its start and end times by
+//! itself. So this only speaks when the song changes, pauses or jumps, and holds no
+//! more than one small connection.
 
 use serde_json::{Value, json};
 use std::io::{Read, Write};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// noobify's application on Discord: its name is what the profile says it is playing,
 /// and its icon sits beside the song's cover. Not a secret; it only names the app.
 const APP_ID: &str = "1573427918020026541";
+
+/// Join secrets Discord handed over (a friend clicked Join), waiting to be played.
+static JOINS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Whether this build can show it (it has noobify's Discord application).
 pub fn available() -> bool {
     !APP_ID.is_empty()
 }
 
-/// Starts the thread (once, from `remote::serve`). It sleeps while the setting is off.
+/// Starts the thread (once, from `remote::serve`). It keeps a connection while
+/// Discord runs even with the setting off, so a friend's Join still reaches this
+/// noobify; only the listener's own song stays private until they switch it on.
 pub fn start() {
     if !available() {
         return;
     }
     std::thread::spawn(|| {
         let mut pipe: Option<std::fs::File> = None;
+        let mut next_try = Instant::now();
         // What Discord was last told: the song and when it started, or nothing.
         let mut told: Option<(String, i64)> = None;
+        // Whether Discord shows anything of ours that would have to be cleared.
+        let mut shown = false;
         loop {
-            std::thread::sleep(Duration::from_secs(3));
-            if !crate::config::load().discord {
-                if let Some(mut p) = pipe.take() {
-                    let _ = send(&mut p, &activity(None));
-                }
-                told = None;
-                continue;
-            }
+            std::thread::sleep(Duration::from_secs(1));
             if pipe.is_none() {
+                if Instant::now() < next_try {
+                    continue;
+                }
                 pipe = connect();
-                told = None;
-                if pipe.is_none() {
+                (told, shown) = (None, false);
+                let Some(p) = pipe.as_mut() else {
                     // Discord isn't running; look again in a while.
-                    std::thread::sleep(Duration::from_secs(12));
+                    next_try = Instant::now() + Duration::from_secs(15);
+                    continue;
+                };
+                register_launch();
+                if frame(p, 1, &json!({"cmd": "SUBSCRIBE", "evt": "ACTIVITY_JOIN", "nonce": "join"})).and_then(|()| reply(p)).is_err() {
+                    pipe = None;
                     continue;
                 }
             }
+            let p = pipe.as_mut().unwrap();
+            if let Err(e) = waiting(p) {
+                log::info!("discord: lost the connection ({e})");
+                pipe = None;
+                continue;
+            }
+            let joins = std::mem::take(&mut *JOINS.lock().unwrap_or_else(|e| e.into_inner()));
+            for secret in joins {
+                join(&secret);
+            }
+            let on = crate::config::load().discord;
             let now = crate::remote::state();
-            let playing = now["playing"] == true && now["track"].is_object();
+            let playing = on && now["playing"] == true && now["track"].is_object();
             let start = crate::now_secs() as i64 * 1000 - now["position_ms"].as_i64().unwrap_or(0);
             let song = now["track"]["uri"].as_str().unwrap_or_default().to_owned();
             // A song carries on as told while its start stays put; a seek moves it.
             let same = match (&told, playing) {
                 (Some((uri, at)), true) => *uri == song && (at - start).abs() < 3000,
-                (None, false) => true,
+                (None, false) => !shown,
                 _ => false,
             };
             if same {
                 continue;
             }
-            let p = pipe.as_mut().unwrap();
             match send(p, &activity(playing.then_some((&now["track"], start)))) {
-                Ok(()) => told = playing.then_some((song, start)),
+                Ok(()) => (told, shown) = (playing.then_some((song, start)), playing),
                 Err(e) => {
                     log::info!("discord: lost the connection ({e})");
                     pipe = None;
                 }
+            }
+        }
+    });
+}
+
+/// Reads what Discord sent by itself since last time (a friend's Join), without
+/// waiting when it sent nothing.
+fn waiting(p: &mut std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    loop {
+        let mut ready = 0u32;
+        let ok = unsafe { windows_sys::Win32::System::Pipes::PeekNamedPipe(p.as_raw_handle() as _, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut ready, std::ptr::null_mut()) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if ready < 8 {
+            return Ok(());
+        }
+        let (op, body) = read_frame(p)?;
+        heard(p, op, &body)?;
+    }
+}
+
+/// Tells Windows how Discord starts noobify when a friend clicks Join and noobify is
+/// not running (as Discord's own SDK does): a link kind of its own, "discord-<app>".
+fn register_launch() {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+    let Ok(exe) = std::env::current_exe() else { return };
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let key = format!(r"Software\Classes\discord-{APP_ID}");
+    let set = |sub: &str, name: Option<&str>, value: &str| {
+        let (sub, value) = (wide(sub), wide(value));
+        let name = name.map(wide);
+        unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, sub.as_ptr(), name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()), REG_SZ, value.as_ptr().cast(), (value.len() * 2) as u32) };
+    };
+    set(&key, None, &format!("URL:Run game {APP_ID} protocol"));
+    set(&key, Some("URL Protocol"), "");
+    set(&format!(r"{key}\DefaultIcon"), None, &exe.display().to_string());
+    set(&format!(r"{key}\shell\open\command"), None, &format!("\"{}\"", exe.display()));
+}
+
+/// The secret on the listener's activity that a friend's Join hands to their noobify:
+/// the song, enough to find it, and when it started. Discord takes 128 characters.
+fn secret(t: &Value, start: i64) -> String {
+    let clean = |s: &str| s.replace(['\t', '\n'], " ");
+    let artists = t["artists"].as_array().and_then(|a| a.first()).and_then(Value::as_str).unwrap_or_default();
+    let mut out = format!("1\t{start}\t{}\t{}\t{}\t{}", clean(t["uri"].as_str().unwrap_or_default()), t["duration_ms"].as_u64().unwrap_or(0), clean(t["name"].as_str().unwrap_or_default()), clean(artists));
+    while out.chars().count() > 128 {
+        out.pop();
+    }
+    out
+}
+
+/// Plays the song a friend is listening to, from where they are in it.
+fn join(secret: &str) {
+    let parts: Vec<&str> = secret.split('\t').collect();
+    let [_, start, uri, dur, name, artists, ..] = parts[..] else { return };
+    let (Ok(start), Some(player)) = (start.parse::<i64>(), crate::remote::player()) else { return };
+    let track = crate::api::Track { uri: uri.to_owned(), name: name.to_owned(), artists: artists.to_owned(), duration_ms: dur.parse().unwrap_or(0), ..Default::default() };
+    log::info!("discord: listening along to {} by {}", track.name, track.artists);
+    let uri = uri.to_owned();
+    std::thread::spawn(move || {
+        player.play_tracks(vec![track], 0);
+        // Once it plays, to where the friend is now.
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(250));
+            let s = player.state.lock().unwrap();
+            let ready = s.current().is_some_and(|t| t.uri == uri) && !s.loading;
+            drop(s);
+            if ready {
+                let at = crate::now_secs() as i64 * 1000 - start;
+                if at > 0 {
+                    player.seek(at as u32);
+                }
+                break;
             }
         }
     });
@@ -74,7 +173,8 @@ fn connect() -> Option<std::fs::File> {
     (0..10).find_map(|i| {
         let mut p = std::fs::OpenOptions::new().read(true).write(true).open(format!(r"\\.\pipe\discord-ipc-{i}")).ok()?;
         frame(&mut p, 0, &json!({"v": 1, "client_id": APP_ID})).ok()?;
-        let ready = reply(&mut p).ok()?;
+        // (READY comes as an event, which `reply` would pass over.)
+        let (_, ready) = read_frame(&mut p).ok()?;
         (ready["evt"] == "READY").then_some(p)
     })
 }
@@ -90,13 +190,28 @@ fn activity(song: Option<(&Value, i64)>) -> Value {
         if s.chars().count() < 2 { format!("{s:<2}") } else { s }
     };
     let artists = t["artists"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+    let name = t["name"].as_str().unwrap_or("Unknown");
+    let lead = artists.split(", ").next().unwrap_or_default();
+    let song = song_url(t["uri"].as_str().unwrap_or_default(), name, lead);
+    let search = |q: &str| format!("https://www.youtube.com/results?search_query={}", crate::api::encode(q));
     let mut a = json!({
         "type": 2,
-        "details": line(t["name"].as_str().unwrap_or("Unknown")),
+        // As Spotify's does, the member list says the song ("Listening to Redbone"),
+        // not the app.
+        "status_display_type": 2,
+        "details": line(name),
+        "details_url": song,
         "state": line(&artists),
         "timestamps": {"start": start},
-        "assets": {"large_text": line(t["album"].as_str().unwrap_or("noobify"))},
+        "assets": {"large_text": line(t["album"].as_str().unwrap_or("noobify")), "large_url": song},
+        // Join (seen by everyone but the listener) plays the song along in their
+        // noobify. Discord takes this or buttons, not both; the song's title links to it.
+        "party": {"id": format!("noobify-{}", std::process::id()), "size": [1, 10]},
+        "secrets": {"join": secret(t, start)},
     });
+    if !lead.is_empty() {
+        a["state_url"] = json!(search(lead));
+    }
     if let Some(ms) = t["duration_ms"].as_i64().filter(|ms| *ms > 0) {
         a["timestamps"]["end"] = json!(start + ms);
     }
@@ -104,6 +219,21 @@ fn activity(song: Option<(&Value, i64)>) -> Value {
         a["assets"]["large_image"] = json!(art);
     }
     a
+}
+
+/// The song itself on the web: its video on YouTube when it is one, or else the
+/// song's page on Spotify or Deezer; or failing those, a YouTube search for it.
+fn song_url(uri: &str, name: &str, artist: &str) -> String {
+    if let Some(id) = uri.strip_prefix("youtube:").filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
+        return format!("https://www.youtube.com/watch?v={id}");
+    }
+    if let Some(id) = uri.strip_prefix("spotify:track:") {
+        return format!("https://open.spotify.com/track/{id}");
+    }
+    if let Some(id) = uri.strip_prefix("deezer:").filter(|id| id.chars().all(|c| c.is_ascii_digit())) {
+        return format!("https://www.deezer.com/track/{id}");
+    }
+    format!("https://www.youtube.com/results?search_query={}", crate::api::encode(&format!("{artist} {name}")))
 }
 
 fn send(p: &mut std::fs::File, activity: &Value) -> std::io::Result<()> {
@@ -126,13 +256,44 @@ fn frame(p: &mut std::fs::File, op: u32, body: &Value) -> std::io::Result<()> {
     p.write_all(&out)
 }
 
+/// The answer to what was just sent. Anything Discord sends by itself on the way
+/// (a Join, a ping) is dealt with and passed over.
 fn reply(p: &mut std::fs::File) -> std::io::Result<Value> {
+    loop {
+        let (op, body) = read_frame(p)?;
+        if !heard(p, op, &body)? {
+            return Ok(body);
+        }
+    }
+}
+
+/// One message from Discord: its kind and its JSON.
+fn read_frame(p: &mut std::fs::File) -> std::io::Result<(u32, Value)> {
     let mut head = [0u8; 8];
     p.read_exact(&mut head)?;
+    let op = u32::from_le_bytes(head[0..4].try_into().unwrap());
     let len = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
     let mut body = vec![0u8; len.min(1 << 20)];
     p.read_exact(&mut body)?;
-    Ok(serde_json::from_slice(&body).unwrap_or(Value::Null))
+    Ok((op, serde_json::from_slice(&body).unwrap_or(Value::Null)))
+}
+
+/// Deals with a message Discord sent by itself: true when it was one (a friend's
+/// Join is kept for the thread; a ping is answered; a goodbye ends the connection).
+fn heard(p: &mut std::fs::File, op: u32, body: &Value) -> std::io::Result<bool> {
+    match op {
+        2 => Err(std::io::Error::other(format!("Discord closed it: {}", body["message"]))),
+        3 => frame(p, 4, body).map(|()| true),
+        _ if body["cmd"] == "DISPATCH" => {
+            if body["evt"] == "ACTIVITY_JOIN" {
+                if let Some(secret) = body["data"]["secret"].as_str() {
+                    JOINS.lock().unwrap_or_else(|e| e.into_inner()).push(secret.to_owned());
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 #[cfg(test)]
@@ -147,6 +308,18 @@ mod tests {
         assert_eq!(a["timestamps"]["end"], 201000);
         assert_eq!(a["assets"]["large_image"], "https://i.scdn.co/image/1");
         assert!(super::activity(None).is_null());
+        // The song in the member list, each line a link, and the buttons.
+        let yt = serde_json::json!({"uri": "youtube:abc_-1", "name": "Redbone", "artists": ["Childish Gambino"], "album": "Awaken", "duration_ms": 1000});
+        let a = super::activity(Some((&yt, 0)));
+        assert_eq!(a["status_display_type"], 2);
+        assert_eq!(a["details_url"], "https://www.youtube.com/watch?v=abc_-1");
+        assert_eq!(a["state_url"], "https://www.youtube.com/results?search_query=Childish%20Gambino");
+        // Join carries the song and its start, and comes back whole.
+        let secret = a["secrets"]["join"].as_str().unwrap();
+        assert_eq!(secret, "1\t0\tyoutube:abc_-1\t1000\tRedbone\tChildish Gambino");
+        let long = serde_json::json!({"uri": "youtube:abc", "name": "x".repeat(300), "artists": ["A"]});
+        assert_eq!(super::secret(&long, 5).chars().count(), 128);
+        assert_eq!(super::song_url("file:C:/x.mp3", "X", "A"), "https://www.youtube.com/results?search_query=A%20X");
     }
 
     /// Against the Discord app running on this PC: `cargo test discord_live -- --ignored`.
@@ -159,9 +332,18 @@ mod tests {
         let start = crate::now_secs() as i64 * 1000;
         super::frame(&mut p, 1, &json!({"cmd": "SET_ACTIVITY", "args": {"pid": std::process::id(), "activity": super::activity(Some((&t, start)))}, "nonce": "1"})).unwrap();
         let answer = super::reply(&mut p).unwrap();
-        println!("set: evt {} name {}", answer["evt"], answer["data"]["name"]);
+        println!("set: evt {} name {}\nkept: {}", answer["evt"], answer["data"]["name"], answer["data"]);
         assert_ne!(answer["evt"], "ERROR", "{answer}");
+        // Discord keeps what makes it Spotify's equal: the song in the member list, the
+        // links, and Join.
+        for kept in ["status_display_type", "details_url", "state_url", "party", "secrets"] {
+            assert!(!answer["data"][kept].is_null(), "Discord dropped {kept}");
+        }
         std::thread::sleep(std::time::Duration::from_secs(6));
+        super::send(&mut p, &super::activity(None)).unwrap();
+        // Join events are taken without logging in to Discord.
+        super::frame(&mut p, 1, &json!({"cmd": "SUBSCRIBE", "evt": "ACTIVITY_JOIN", "nonce": "3"})).unwrap();
+        assert_eq!(super::reply(&mut p).unwrap()["data"]["evt"], "ACTIVITY_JOIN");
         super::send(&mut p, &super::activity(None)).unwrap();
     }
 }

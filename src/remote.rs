@@ -77,7 +77,7 @@ pub fn serve(player: PlayerHandle) {
     });
 }
 
-fn player() -> Option<PlayerHandle> {
+pub(crate) fn player() -> Option<PlayerHandle> {
     PLAYER.lock().unwrap().clone()
 }
 
