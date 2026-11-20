@@ -474,7 +474,7 @@ impl App {
                         to_stats = true;
                         ui.close();
                     }
-                    if !crate::youtube_edition() && ui.button(if self.no_spotify { "Connect Spotify" } else { "Sign out" }).clicked() {
+                    if ui.button(if self.no_spotify { "Connect Spotify" } else { "Sign out" }).clicked() {
                         self.sign_out();
                         ui.close();
                     }

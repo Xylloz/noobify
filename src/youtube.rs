@@ -14,7 +14,8 @@ use std::time::Duration;
 fn missing() -> String {
     if own_tools().is_some() {
         "yt-dlp.exe is missing from noobify's tools folder. Antivirus software sometimes removes it: restore or allow it there, or unzip noobify again."
-    } else if crate::youtube_edition() {
+    } else if std::env::current_exe().is_ok_and(|exe| exe.with_file_name("LICENSES.txt").exists()) {
+        // (A copy made for other people, which that file comes with, had the folder.)
         "The tools folder that came with noobify is missing. It has to stay next to noobify.exe: unzip noobify again and keep the folder together."
     } else {
         "YouTube needs yt-dlp. Install it with: winget install yt-dlp.yt-dlp (then restart noobify)"

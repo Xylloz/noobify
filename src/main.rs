@@ -75,13 +75,6 @@ enum Kind {
 }
 
 /// Where clicking a card of this kind leads.
-/// Whether this copy was handed out as a YouTube player only: a file named
-/// `youtube-only` sits beside the program. Such a copy never shows anything of Spotify.
-fn youtube_edition() -> bool {
-    static IS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *IS.get_or_init(|| std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("youtube-only").exists())).unwrap_or(false))
-}
-
 fn nav_for(kind: Kind, card: &Card) -> Nav {
     match kind {
         Kind::Album => Nav::Album(card.id.clone()),
@@ -756,7 +749,7 @@ impl App {
         app.watch_wallpaper(ctx);
         if app.demo {
             app.start_demo(ctx);
-        } else if cfg.youtube_only || youtube_edition() {
+        } else if cfg.youtube_only {
             app.start_without_spotify(ctx);
         } else if !cfg.client_id.is_empty() && !cfg.refresh_token.is_empty() {
             app.sign_in(ctx, Some(cfg.refresh_token));
