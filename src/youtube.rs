@@ -1700,7 +1700,101 @@ pub fn same_recording(record: &Track, upload: &Track) -> bool {
     let credited = record.credits.iter().take(3).map(|c| c.0.as_str()).collect::<Vec<_>>().join(", ");
     let artist = if credited.is_empty() { &record.artists } else { &credited };
     let fit = fit_of(artist, &record.name, record.duration_ms / 1000, &upload.name, &upload.artists, upload.duration_ms as f64 / 1000.0, 0.0);
-    fit.is_some_and(|fit| fit >= 0.6) && !upload.name.to_lowercase().contains("video")
+    fit.is_some_and(|fit| fit >= 0.6) && !own_picture(&upload.name, crate::video::known_kind(&video_id(upload)))
+}
+
+/// Whether an upload titled `name` is a picture to choose for itself, a music video,
+/// going by what YouTube says it is (`kind`) and not by a word in its title: plenty of
+/// official videos are titled with the song's name alone, and plenty of fans' uploads
+/// say "official video". YouTube files a label's "official audio" and lyric videos as
+/// music videos too, though, and those are the record with a still: only there does
+/// the title decide. A label's audio is never a picture, whatever it is titled. Where
+/// YouTube has no word on it (somebody's own upload, or one not asked about yet) the
+/// title is all there is to go by, as it was for every upload before.
+fn own_picture(name: &str, kind: Option<crate::video::Kind>) -> bool {
+    match kind {
+        Some(crate::video::Kind::Video) => !still_titled(name),
+        Some(crate::video::Kind::Record) => false,
+        Some(crate::video::Kind::Other) | None => name.to_lowercase().contains("video") && !still_titled(name),
+    }
+}
+
+/// Whether a title says the upload is the sound with a still or the words on screen:
+/// "(Official Audio)", "(Lyric Video)", "[Visualizer]".
+fn still_titled(name: &str) -> bool {
+    let low = name.to_lowercase();
+    ["audio", "lyric", "visualizer", "visualiser"].iter().any(|word| low.contains(word))
+}
+
+/// What YouTube Music lists for a search through one of its filters (`params`, as its
+/// own pages send them). `None` when it could not be asked.
+fn music_search(query: &str, params: &str) -> Option<Value> {
+    let body = serde_json::json!({ "query": query, "params": params, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en", "gl": "US" } } });
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(6))).build().into();
+    agent.post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false").send_json(&body).ok()?.body_mut().read_json::<Value>().ok()
+}
+
+/// All the text in column `n` of a row of YouTube Music's listings.
+fn column(v: &Value, n: usize) -> String {
+    v["flexColumns"][n]["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"].as_array().map(|runs| runs.iter().filter_map(|r| r["text"].as_str()).collect()).unwrap_or_default()
+}
+
+/// "4:13" or "1:02:03" in seconds.
+fn clock_secs(text: &str) -> Option<f64> {
+    text.trim().split(':').try_fold(0.0, |sum, part| part.parse::<f64>().ok().map(|n| sum * 60.0 + n))
+}
+
+/// What YouTube says the upload in a row of YouTube Music's listings is.
+fn row_kind(v: &Value) -> Option<crate::video::Kind> {
+    let mut said = Vec::new();
+    find(v, "musicVideoType", &mut said);
+    said.first().and_then(|kind| kind.as_str()).map(crate::video::Kind::named)
+}
+
+/// The videos YouTube Music has for a search, each with its plays and what YouTube
+/// says it is: an official music video, or somebody's upload. One request tells it for
+/// all twenty, where asking about each video takes a request apiece; every answer is
+/// remembered (see `video::kind`). `None` when it could not be asked. A video is named
+/// here as the record is, not by its own title on YouTube.
+pub(crate) fn music_videos(query: &str) -> Option<Vec<(Track, u64, crate::video::Kind)>> {
+    // (`params` is the Videos filter.)
+    let v = music_search(query, "EgWKAQIQAWoKEAkQBRAKEAMQBA%3D%3D")?;
+    let mut rows = Vec::new();
+    find(&v, "musicResponsiveListItemRenderer", &mut rows);
+    let found: Vec<(Track, u64, crate::video::Kind)> = rows
+        .into_iter()
+        .filter_map(|v| {
+            let id = v["playlistItemData"]["videoId"].as_str().filter(|id| id.len() == 11)?;
+            // "Artist & Other • 593M views • 4:13"
+            let about = column(v, 1);
+            let parts: Vec<&str> = about.split('•').map(str::trim).collect();
+            let track = Track { uri: format!("youtube:{id}"), name: column(v, 0), artists: parts.first()?.to_string(), album: "YouTube".into(), art: thumb(id), art_big: thumb(id), duration_ms: (clock_secs(parts.last()?)? * 1000.0) as u32, ..Default::default() };
+            Some((track, parts.get(1).and_then(|plays| count(plays)).unwrap_or(0), row_kind(v)?))
+        })
+        .collect();
+    crate::video::note_kinds(found.iter().map(|(t, _, kind)| (video_id(t), *kind)));
+    Some(found)
+}
+
+/// Videos matching a search, as `search` gives them, with what YouTube says each one
+/// is found out on the way (asked of YouTube Music at the same time, so it costs no
+/// wait): `same_recording` then knows a music video from the record by more than
+/// its title. An upload that answer did not cover is asked about afterwards, for the
+/// next search to know.
+pub fn search_songs(query: &str) -> Vec<Track> {
+    let found = std::thread::scope(|s| {
+        s.spawn(|| music_videos(query));
+        search(query)
+    });
+    let unknown: Vec<String> = found.iter().map(video_id).filter(|id| id.len() == 11 && crate::video::known_kind(id).is_none()).collect();
+    if !unknown.is_empty() && !refused() {
+        std::thread::spawn(move || {
+            for some in unknown.chunks(4) {
+                std::thread::scope(|s| some.iter().for_each(|id| drop(s.spawn(move || crate::video::kind(id)))));
+            }
+        });
+    }
+    found
 }
 
 /// YouTube's uploads for a search as (id, title, channel, seconds, plays). Asked of
@@ -1730,15 +1824,12 @@ struct Release {
 /// The records YouTube Music has for a search: its "Songs", which are the audio the
 /// labels delivered, not videos.
 fn releases(query: &str) -> Vec<Release> {
-    // (`params` is the Songs filter, as its own pages send it.)
-    let body = serde_json::json!({ "query": query, "params": "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D", "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en", "gl": "US" } } });
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(6))).build().into();
-    let Some(v) = agent.post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false").send_json(&body).ok().and_then(|mut r| r.body_mut().read_json::<Value>().ok()) else { return Vec::new() };
+    // (`params` is the Songs filter.)
+    let Some(v) = music_search(query, "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D") else { return Vec::new() };
     let mut found = Vec::new();
     find(&v, "musicResponsiveListItemRenderer", &mut found);
-    let column = |v: &Value, n: usize| -> String {
-        v["flexColumns"][n]["musicResponsiveListItemFlexColumnRenderer"]["text"]["runs"].as_array().map(|runs| runs.iter().filter_map(|r| r["text"].as_str()).collect()).unwrap_or_default()
-    };
+    // (What YouTube says each one is comes with the answer: remembered, for free.)
+    crate::video::note_kinds(found.iter().filter_map(|v| Some((v["playlistItemData"]["videoId"].as_str()?.to_owned(), row_kind(v)?))));
     found
         .into_iter()
         .filter_map(|v| {
@@ -1746,7 +1837,7 @@ fn releases(query: &str) -> Vec<Release> {
             // "Artist & Other • Album • 2:57"
             let about = column(v, 1);
             let parts: Vec<&str> = about.split('•').map(str::trim).collect();
-            let secs = parts.last()?.split(':').try_fold(0.0, |sum, part| part.parse::<f64>().ok().map(|n| sum * 60.0 + n))?;
+            let secs = clock_secs(parts.last()?)?;
             let explicit = v["badges"].as_array().is_some_and(|b| b.iter().any(|b| b["musicInlineBadgeRenderer"]["icon"]["iconType"] == "MUSIC_EXPLICIT_BADGE"));
             Some(Release { id, title: column(v, 0), artists: parts.first()?.to_string(), secs, plays: count(&column(v, 2)).unwrap_or(0) as f64, explicit })
         })
@@ -2234,5 +2325,28 @@ mod tests {
         assert!(credits("mf doom doomsday remix", "mf doom"));
         assert!(credits("drake type beat", "drake"));
         assert!(!credits("drakeo the ruler remix", "drake"));
+    }
+
+    #[test]
+    fn a_music_video_is_known_by_what_youtube_says_not_by_its_title() {
+        use crate::video::Kind;
+        // An official video titled with the song's name alone is still a video.
+        assert!(super::own_picture("Kendrick Lamar - HUMBLE.", Some(Kind::Video)));
+        // The label's audio is the record, whatever the title says.
+        assert!(!super::own_picture("HUMBLE. (Official Video)", Some(Kind::Record)));
+        // Filed as music videos, but the record with a still or its words.
+        assert!(!super::own_picture("Cardi B - WAP feat. Megan Thee Stallion [Official Audio]", Some(Kind::Video)));
+        assert!(!super::own_picture("Cardi B - WAP [Official Lyric Video]", Some(Kind::Video)));
+        // Where YouTube has no word, the title is what there is.
+        assert!(super::own_picture("Kendrick Lamar - HUMBLE. (Official Video)", None));
+        assert!(!super::own_picture("Kendrick Lamar - HUMBLE.", None));
+        assert!(!super::own_picture("HUMBLE. (Lyric Video)", Some(Kind::Other)));
+    }
+
+    #[test]
+    fn a_clock_is_read_in_seconds() {
+        assert_eq!(super::clock_secs("4:13"), Some(253.0));
+        assert_eq!(super::clock_secs(" 1:02:03 "), Some(3723.0));
+        assert_eq!(super::clock_secs("593M views"), None);
     }
 }
