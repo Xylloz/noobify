@@ -135,8 +135,8 @@ enum Msg {
     Versions(String, Result<Vec<youtube::Version>, String>),
     Chapters(String, Vec<(u32, String)>),
     Suggested(String, Vec<Track>),
-    /// Whether a YouTube video (by id) is an official music video.
-    VideoKind(String, bool),
+    /// The official music video to show for a song (by uri), if it has one.
+    VideoKind(String, Option<video::Picture>),
     /// A song's backdrop is ready: (song uri, its sharpest cover url, blurred cover).
     Backdrop(String, String, egui::ColorImage),
     Tempo(String, Option<(f32, String)>),
@@ -331,8 +331,9 @@ struct App {
     big_art: Option<(String, String)>,
     /// Show music videos in Now Playing when the song has one.
     video_on: bool,
-    /// Which YouTube videos are official music videos; `None` while being asked.
-    video_kind: std::collections::HashMap<String, Option<bool>>,
+    /// The official music video of each song (by uri), if it has one that can be shown
+    /// in step with it; `None` while being asked.
+    video_kind: std::collections::HashMap<String, Option<Option<video::Picture>>>,
     /// The video on screen: its id, the decoder, and the picture last shown.
     video: Option<(String, video::Video, Option<egui::TextureHandle>)>,
     /// Offline mode with made-up data, for working on the look.
@@ -1382,7 +1383,7 @@ impl App {
                         // (they know their album and artist), then YouTube's uploads.
                         let videos = {
                             let q = q.clone();
-                            std::thread::spawn(move || youtube::search(&q))
+                            std::thread::spawn(move || youtube::search_songs(&q))
                         };
                         let sounds = {
                             let q = q.clone();
@@ -1539,21 +1540,21 @@ impl App {
         Vec::new()
     }
 
-    /// Whether `track` has an official music video. Asks YouTube the first time (the
-    /// answer arrives a moment later), so this is false until it is known.
-    fn has_video(&mut self, ctx: &egui::Context, track: &Track) -> bool {
-        let Some(id) = track.uri.strip_prefix("youtube:") else { return false };
-        match self.video_kind.get(id) {
-            Some(known) => known.unwrap_or(false),
+    /// The official music video to show for `track`: its own picture when the song is
+    /// that video, or the video found for a song that plays from the record (see
+    /// `video::picture_for`). Asked the first time (the answer arrives a moment later,
+    /// or some seconds later for a record), so this is `None` until it is known.
+    fn has_video(&mut self, ctx: &egui::Context, track: &Track) -> Option<video::Picture> {
+        match self.video_kind.get(&track.uri) {
+            Some(known) => known.clone().flatten(),
             None => {
-                self.video_kind.insert(id.to_owned(), None);
-                let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), id.to_owned());
+                self.video_kind.insert(track.uri.clone(), None);
+                let (tx, ctx, track) = (self.tx.clone(), ctx.clone(), track.clone());
                 std::thread::spawn(move || {
-                    let is = video::is_music_video(&id).unwrap_or(false);
-                    let _ = tx.send(Msg::VideoKind(id, is));
+                    let _ = tx.send(Msg::VideoKind(track.uri.clone(), video::picture_for(&track)));
                     ctx.request_repaint();
                 });
-                false
+                None
             }
         }
     }
@@ -1999,8 +2000,8 @@ impl App {
                         self.chapters = Some((uri, list));
                     }
                 }
-                Msg::VideoKind(id, is) => {
-                    self.video_kind.insert(id, Some(is));
+                Msg::VideoKind(uri, picture) => {
+                    self.video_kind.insert(uri, Some(picture));
                 }
                 Msg::Suggested(uri, tracks) => {
                     if self.suggested.as_ref().is_some_and(|(u, _)| *u == uri) {
@@ -2144,11 +2145,14 @@ impl App {
         self.recent = Self::demo_tracks().into_iter().rev().take(20).collect();
         let repaint = ctx.clone();
         if let Ok(p) = PlayerHandle::start(true, None, Arc::new(move || repaint.request_repaint()), self.volume) {
-            // `--video <id>` puts a YouTube video on, to look at the music video player.
+            // `--video <id>` puts a YouTube video on, to look at the music video player;
+            // `--video <id> "<title>" "<artist>"` a record by its name, whose video is
+            // then looked for and shown under it.
+            let named = |n: usize, or: &str| std::env::args().skip_while(|a| a != "--video").nth(n).filter(|a| !a.starts_with("--")).unwrap_or(or.into());
             match std::env::args().skip_while(|a| a != "--video").nth(1) {
                 Some(id) => {
                     self.video_on = true;
-                    let song = Track { uri: format!("youtube:{id}"), name: "Music video".into(), artists: "Demo".into(), art_big: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")), duration_ms: 240_000, ..Self::demo_tracks().remove(0) };
+                    let song = Track { uri: format!("youtube:{id}"), name: named(2, "Music video"), artists: named(3, "Demo"), art_big: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")), duration_ms: 240_000, ..Self::demo_tracks().remove(0) };
                     p.play_tracks(vec![song], 0);
                 }
                 None => p.play_tracks(Self::demo_tracks(), 2),

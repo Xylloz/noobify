@@ -40,7 +40,7 @@ fn parse(v: &Value, timed: bool) -> Option<Vec<Line>> {
 }
 
 /// Drops "(Official Video)", "[Remastered]" and the like.
-fn unbracketed(s: &str) -> String {
+pub(crate) fn unbracketed(s: &str) -> String {
     let (mut out, mut depth) = (String::new(), 0u32);
     for c in s.chars() {
         match c {
