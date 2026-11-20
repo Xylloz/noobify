@@ -261,6 +261,26 @@ async fn first_cover(session: &Session, id: &str) -> Option<String> {
     crate::player::tracks_of(session, &[first]).await.pop()?.art_big
 }
 
+/// Spotify's own lyrics for one of its songs (`id`), each line with its time when
+/// Spotify has them timed.
+pub async fn lyrics(session: &Session, id: &str) -> Option<Vec<(Option<u32>, String)>> {
+    let id = librespot_core::SpotifyId::from_base62(id).ok()?;
+    let bytes = session.spclient().get_lyrics(&id).await.ok()?;
+    let found: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let timed = found["lyrics"]["syncType"] == "LINE_SYNCED";
+    let lines: Vec<(Option<u32>, String)> = found["lyrics"]["lines"]
+        .as_array()?
+        .iter()
+        .map(|line| {
+            let words = line["words"].as_str().unwrap_or_default().trim();
+            // (A lone note marks a stretch with no words; here that is an empty line.)
+            let at = line["startTimeMs"].as_str().and_then(|ms| ms.parse().ok()).filter(|_| timed);
+            (at, if words.chars().all(|c| c == '♪' || c.is_whitespace()) { String::new() } else { words.to_owned() })
+        })
+        .collect();
+    (!lines.is_empty()).then_some(lines)
+}
+
 /// The uris of the listener's liked songs, newest first.
 pub async fn liked(session: &Session) -> Result<Vec<String>, String> {
     Ok(kept(session, "collection").await?.into_iter().map(|(uri, _)| uri).filter(|uri| uri.starts_with("spotify:track:")).collect())

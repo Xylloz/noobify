@@ -230,6 +230,12 @@ impl App {
                 config::update(|c| c.lyrics = on);
             }
         });
+        row(ui, "Light the sung line", "Word by word follows the words as they are heard, which only some songs have times for. \"Words always\" reckons the rest, and can run ahead or behind.", |ui| {
+            if let Some(mode) = choice(ui, &["Whole line", "Words when timed", "Words always"], self.lyric_words.min(2) as usize) {
+                self.lyric_words = mode as u8;
+                config::update(|c| c.lyric_words = mode as u8);
+            }
+        });
         row(ui, "Music videos", "In Now Playing, for songs that have an official one.", |ui| {
             if switch(ui, self.video_on) {
                 self.video_on = !self.video_on;

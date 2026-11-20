@@ -309,6 +309,8 @@ struct App {
     spectrum: Vec<f32>,
     spectrum_peaks: Vec<f32>,
     show_lyrics: bool,
+    /// How the sung line is lit (see `Config::lyric_words`).
+    lyric_words: u8,
     /// The window is shrunk to a small always-on-top player.
     mini: bool,
     mini_wanted: bool,
@@ -413,6 +415,9 @@ fn main() -> eframe::Result {
             report_fatal(&format!("a background task crashed: {info}"), false);
         }
     }));
+    if let Some(most) = std::env::args().skip_while(|a| a != "--probe-lyrics").nth(1) {
+        return Ok(probe::lyrics(most.parse().unwrap_or(20)));
+    }
     if std::env::args().any(|a| a == "--probe-library") {
         return Ok(probe::library());
     }
@@ -716,6 +721,7 @@ impl App {
             spectrum: Vec::new(),
             spectrum_peaks: Vec::new(),
             show_lyrics: config::load().lyrics,
+            lyric_words: config::load().lyric_words,
             mini: false,
             mini_wanted: std::env::args().any(|a| a == "--mini"),
             full_place: None,
@@ -1529,10 +1535,16 @@ impl App {
             self.lyrics = Some((track.uri.clone(), Some((0..40).map(|i| (Some(i * 4000), format!("Demo lyric line number {}", i + 1))).collect())));
             return;
         }
-        let (tx, ctx, track) = (self.tx.clone(), ctx.clone(), track.clone());
+        let (tx, ctx, track, player) = (self.tx.clone(), ctx.clone(), track.clone(), self.player.clone().filter(|_| self.api.is_some()));
         std::thread::spawn(move || {
-            let (lines, heard) = lyrics::fetch_heard(&track);
-            let _ = tx.send(Msg::Lyrics(track.uri.clone(), lines, heard));
+            // Spotify's own words for one of its songs, read through the session.
+            let spotify = |t: &Track| {
+                let id = t.uri.strip_prefix("spotify:track:")?.to_owned();
+                player.as_ref()?.through(|session| async move { shelf::lyrics(&session, &id).await }).ok()?
+            };
+            let found = lyrics::fetch_heard(&track, &spotify);
+            trace(&format!("lyrics: {} lines from {}, {} words heard", found.lines.len(), found.source, found.heard.len()));
+            let _ = tx.send(Msg::Lyrics(track.uri.clone(), found.lines, found.heard));
             ctx.request_repaint();
         });
     }

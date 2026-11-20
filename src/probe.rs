@@ -43,6 +43,40 @@ pub fn session() {
     });
 }
 
+/// `--probe-lyrics <n>`: for the last `n` different songs played whose audio is in
+/// the song bank, what lyrics are found, whether their lines are timed, and for how
+/// many of those lines the words' own times are known from what is heard.
+pub fn lyrics(most: usize) {
+    let player = crate::player::PlayerHandle::start(false, None, std::sync::Arc::new(|| {}), 0.0).ok();
+    let spotify = |t: &crate::api::Track| {
+        let id = t.uri.strip_prefix("spotify:track:")?.to_owned();
+        player.as_ref()?.through(|session| async move { crate::shelf::lyrics(&session, &id).await }).ok()?
+    };
+    let mut songs: Vec<crate::api::Track> = Vec::new();
+    for t in crate::dig::history().into_iter().rev() {
+        if songs.len() < most && !songs.iter().any(|s| s.uri == t.uri) && crate::youtube::matched_id(&t).is_some() && crate::youtube::length_of(&t).is_some() {
+            songs.push(t);
+        }
+    }
+    let (mut with_words, mut with_times, mut lines_timed, mut lines_known, mut any_known) = (0, 0, 0, 0, 0);
+    for t in &songs {
+        let found = crate::lyrics::fetch_heard(t, &spotify);
+        let timed: Vec<(usize, u32)> = found.lines.iter().enumerate().filter(|(_, l)| !l.1.is_empty()).filter_map(|(i, l)| Some((i, l.0?))).collect();
+        let known = timed.iter().filter(|(i, start)| {
+            let end = found.lines[i + 1..].iter().find_map(|l| l.0);
+            crate::lyrics::sung(&found.lines[*i].1, *start, end, end.unwrap_or(start + 5000), &found.heard).1
+        }).count();
+        with_words += !found.lines.is_empty() as usize;
+        with_times += !timed.is_empty() as usize;
+        lines_timed += timed.len();
+        lines_known += known;
+        any_known += (known * 2 >= timed.len().max(1) && !timed.is_empty()) as usize;
+        let off = crate::youtube::length_of(t).map_or(0, |ms| ms as i64 - t.duration_ms as i64) / 1000;
+        println!("{:8} {:>3} lines {:>3} timed {:>3} word-timed  heard {:+}s  {:28} {}", t.uri.split(':').next().unwrap_or_default(), found.lines.len(), timed.len(), known, off, found.source, format!("{} - {}", t.artists, t.name).chars().take(46).collect::<String>());
+    }
+    println!("{} songs: {with_words} with words, {with_times} with timed lines, {any_known} with most lines word-timed; {lines_known} of {lines_timed} timed lines have their words' times", songs.len());
+}
+
 /// `--probe-library`: what the session says the listener's Spotify library holds.
 /// Counts and a few names only.
 pub fn library() {
