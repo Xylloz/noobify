@@ -8,6 +8,9 @@
 //!         "bpm":n|null,"section":"intro|verse|chorus|drop|outro","lift":0..1,"pos":seconds}
 //!                                   the song's vibe (see `vibe`): colours[0] is the one the
 //!                                   visualiser shows in front now; sent when it changes
+//!        {"t":"m","song":uri,"bpm":n,"beat0":s,"bars":4,"sections":[{"at":s,"kind":..,"energy":0..1}],
+//!         "drops":[s..],"peaks":[s..],"bar_energy":[0..1 per bar from beat0]}
+//!                                   the song's map, worked out ahead from its audio, once a song
 //!   in:  {"cmd":"toggle"|"next"|"prev"}   {"cmd":"seek","ms":12345}
 //!        {"cmd":"volume","v":0.7}   between 0 and 1
 //!        {"cmd":"show"}             bring the window forward (a second noobify sends this)
@@ -147,6 +150,8 @@ fn write(mut stream: TcpStream) {
     let mut silent = false;
     // The vibe as last sent, without its position, and when.
     let (mut vibe_sent, mut vibe_at) = (String::new(), Instant::now() - Duration::from_secs(60));
+    // The song whose map was sent.
+    let mut mapped = Value::Null;
     let step = Duration::from_millis(1000 / RATE);
     loop {
         let began = Instant::now();
@@ -185,6 +190,13 @@ fn write(mut stream: TcpStream) {
                 }
                 (vibe_sent, vibe_at) = (key, Instant::now());
             }
+        }
+        // The song's map, once it is ready, once a song.
+        if let Some(map) = crate::vibe::map_message().filter(|m| m["song"] != mapped) {
+            if writeln!(stream, "{map}").is_err() {
+                return;
+            }
+            mapped = map["song"].clone();
         }
         std::thread::sleep(step.saturating_sub(began.elapsed()));
     }
