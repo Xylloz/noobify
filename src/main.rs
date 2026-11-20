@@ -92,7 +92,14 @@ struct Section {
     cards: Vec<Card>,
     /// Show a single row with a "Show all" link, instead of the full grid.
     shelf: bool,
+    /// Releases that belong here and are known only by id so far: an artist can have
+    /// hundreds, so they are looked up a stretch at a time once the row is opened.
+    #[serde(default)]
+    more: Vec<String>,
 }
+
+/// How many of an artist's releases of one kind are looked up at a time.
+const RELEASES_AT_ONCE: usize = 48;
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct Page {
@@ -102,6 +109,9 @@ struct Page {
     title: String,
     sub: String,
     art: Option<String>,
+    /// An artist's page: what Spotify writes about them, when it does.
+    #[serde(default)]
+    about: String,
     /// Set on playlist pages, so songs can be removed and the playlist renamed.
     playlist_id: Option<String>,
     /// Quick-access tiles at the top of Home.
@@ -122,6 +132,8 @@ enum Msg {
     Tiles(u64, Vec<(Kind, Card)>),
     Tracks(u64, Vec<Track>),
     Section(u64, Section),
+    /// The next stretch of the releases a row was opened on.
+    Releases(u64, Result<Vec<Card>, String>),
     Done(u64, Result<(), String>),
     Liked(Vec<(String, bool)>),
     Lyrics(String, Vec<lyrics::Line>, Vec<(u32, String)>),
@@ -274,6 +286,12 @@ struct App {
     stats_open: u8,
     /// The next stretch of the Dig page is being fetched.
     dig_more: bool,
+    /// An artist's page shows all ten of the popular songs, not the first five.
+    popular_all: bool,
+    /// And the whole of what is written about them, not its opening.
+    about_all: bool,
+    /// The next stretch of an opened row of releases is being fetched.
+    releases_loading: bool,
     /// The last stretch asked for came back empty: it is not asked for again unasked.
     dig_dry: bool,
     /// The SoundCloud profile's rows in the library, and whether they were asked for.
@@ -637,7 +655,23 @@ fn distinct_albums(tracks: &[Track]) -> Vec<Card> {
 }
 
 fn shelf(title: &str, kind: Kind, cards: Vec<Card>) -> Section {
-    Section { title: title.into(), kind, cards, shelf: true }
+    Section { title: title.into(), kind, cards, shelf: true, more: Vec::new() }
+}
+
+/// The station that plays songs like an artist's.
+fn artist_radio(id: &str, name: &str, art: Option<String>) -> Card {
+    let uri = if catalog::is_found(id) { id.to_owned() } else { format!("spotify:artist:{id}") };
+    Card { id: uri, name: format!("{name} Radio"), sub: name.to_owned(), art, date: String::new() }
+}
+
+/// The line under an artist's name: only what Spotify's session really says, which
+/// is where the work begins and how much of it there is (it gives no listener counts).
+fn artist_facts(a: &player::Artist) -> String {
+    let count = |n: usize, one: &str, many: &str| (n > 0).then(|| format!("{n} {}", if n == 1 { one } else { many }));
+    let since = a.since.map(|year| format!("Since {year}"));
+    let [albums, singles, compilations, guest] = &a.groups;
+    let facts = [since, count(albums.len(), "album", "albums"), count(singles.len(), "single or EP", "singles and EPs"), count(compilations.len(), "compilation", "compilations"), count(guest.len(), "guest appearance", "guest appearances")];
+    facts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
 
 impl App {
@@ -687,6 +721,9 @@ impl App {
             stats_more: 0,
             stats_open: 0,
             dig_more: false,
+            popular_all: false,
+            about_all: false,
+            releases_loading: false,
             dig_dry: false,
             sc_cards: Vec::new(),
             sc_asked: false,
@@ -716,7 +753,7 @@ impl App {
             spotify_lists: Vec::new(),
             unliked: library::unliked(),
             albums: Vec::new(),
-            artists: Vec::new(),
+            artists: library::artists(&[]),
             lib_filter: None,
             recent: Vec::new(),
             history: std::fs::read(history_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
@@ -946,6 +983,39 @@ impl App {
         self.go(ctx, nav);
     }
 
+    /// Looks up the next stretch of the releases the open row still has by id only.
+    fn more_releases(&mut self, ctx: &egui::Context) {
+        let (Some(section), Some(player), false) = (self.page.sections.first_mut(), self.player.clone(), self.releases_loading) else { return };
+        if section.more.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = section.more.drain(..section.more.len().min(RELEASES_AT_ONCE)).collect();
+        self.releases_loading = true;
+        let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.load_id.load(Ordering::Relaxed));
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Releases(id, player.albums(&ids)));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Follows an artist, or stops. Like the rest of the library this is kept here:
+    /// nothing changes on Spotify, and one followed there is only hidden.
+    fn follow(&mut self, artist: Card, on: bool) {
+        let here = library::artists(&[]).iter().any(|a| a.id == artist.id);
+        library::follow(&artist, on);
+        if on {
+            config::update(|cfg| cfg.hidden.retain(|(id, _)| *id != artist.id));
+            self.artists.retain(|a| a.id != artist.id);
+            self.say(format!("Following {}", artist.name), None);
+            self.artists.insert(0, artist);
+        } else if here {
+            self.artists.retain(|a| a.id != artist.id);
+            self.say(format!("No longer following {}", artist.name), None);
+        } else {
+            self.hide_from_library(&artist);
+        }
+    }
+
     fn go_back(&mut self, ctx: &egui::Context) {
         if let Some(prev) = self.back.pop() {
             self.forward.extend(self.nav.take());
@@ -969,11 +1039,15 @@ impl App {
         self.filter.clear();
         self.loading = false;
         self.dig_dry = false;
+        (self.popular_all, self.about_all) = (false, false);
+        self.releases_loading = false;
 
         // Pages that need no network.
         match &nav {
             Nav::Shelf(s) => {
                 self.page = Page { title: s.title.clone(), sections: vec![Section { title: String::new(), shelf: false, ..s.clone() }], ..Default::default() };
+                // Unless the row has more behind it than it has shown.
+                self.more_releases(ctx);
                 return;
             }
             Nav::NowPlaying | Nav::Settings | Nav::Stats => return,
@@ -1028,7 +1102,8 @@ impl App {
                     Nav::Radio(c) => {
                         let page = Page { label: "radio", title: c.name, sub: format!("Songs like {}", c.sub), art: c.art, ..Default::default() };
                         send(Msg::Page(id, page));
-                        send(Msg::Tracks(id, radio(&c.id)?));
+                        // An artist known only from the catalogue has a station there.
+                        send(Msg::Tracks(id, if catalog::is_found(&c.id) { catalog::radio(&c.id) } else { radio(&c.id)? }));
                         Ok(())
                     }
                     Nav::YouTube(url) if url == "crates:dig" => {
@@ -1052,7 +1127,7 @@ impl App {
                     }
                     Nav::YouTube(url) if url.starts_with("crates:") => {
                         // Every crate, three ways: for this listener, by sound, by place.
-                        let grid = |title: &str, cards: Vec<Card>| Section { title: title.into(), kind: Kind::YtList, cards, shelf: false };
+                        let grid = |title: &str, cards: Vec<Card>| Section { title: title.into(), kind: Kind::YtList, cards, shelf: false, more: Vec::new() };
                         let all: Vec<Card> = {
                             let jobs: Vec<_> = (0..dig::REGIONS.len() as u8).map(|r| std::thread::spawn(move || dig::region_cards(r))).collect();
                             jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
@@ -1341,10 +1416,18 @@ impl App {
                     }
                     Nav::Artist(c) if catalog::is_found(&c.id) => {
                         send(Msg::Page(id, Page { label: "artist", title: c.name.clone(), art: c.art.clone(), ..Default::default() }));
-                        send(Msg::Tracks(id, catalog::top(&c.id, 10)));
-                        for (title, kind, cards) in [("Albums and singles", Kind::Album, catalog::releases(&c.id)), ("Fans also like", Kind::Artist, catalog::related(&c.id))] {
+                        // The card that led here may carry a small picture or none (a
+                        // song's artist link is only a name): the page is filled in from
+                        // the artist's own entry.
+                        let (name, art, facts) = catalog::about(&c.id).unwrap_or((c.name.clone(), None, String::new()));
+                        let art = art.or(c.art.clone());
+                        send(Msg::Page(id, Page { label: "artist", title: name.clone(), sub: facts, art: art.clone(), tracks: catalog::top(&c.id, 10), ..Default::default() }));
+                        let [albums, singles, compilations] = catalog::discography(&c.id);
+                        let station = vec![artist_radio(&c.id, &name, art)];
+                        let rows = [("Albums", Kind::Album, albums), ("Singles and EPs", Kind::Album, singles), ("Compilations", Kind::Album, compilations), ("Radio", Kind::Radio, station), ("Fans also like", Kind::Artist, catalog::related(&c.id))];
+                        for (title, kind, cards) in rows {
                             if !cards.is_empty() && alive() {
-                                send(Msg::Section(id, Section { title: title.into(), kind, cards, shelf: false }));
+                                send(Msg::Section(id, shelf(title, kind, cards)));
                             }
                         }
                         Ok(())
@@ -1365,20 +1448,40 @@ impl App {
                     }
                     Nav::Artist(c) => {
                         send(Msg::Page(id, Page { label: "artist", title: c.name.clone(), art: c.art.clone(), ..Default::default() }));
-                        // Popular songs and similar artists come through the playback session;
-                        // the Web API stopped giving them to apps like this one.
-                        let (tracks, related) = match session_player.as_ref().map(|p| p.artist(&c.id)) {
-                            Some(Ok(found)) => found,
-                            _ => (api.artist_top_tracks(&c.id).unwrap_or_default(), Vec::new()),
+                        // The whole page comes through the playback session; the Web API
+                        // stopped giving most of it to apps like this one.
+                        let (player, artist) = match session_player.as_ref().map(|p| (p, p.artist(&c.id))) {
+                            Some((player, Ok(artist))) => (player, artist),
+                            // Without a session, the little the Web API still has.
+                            _ => {
+                                send(Msg::Tracks(id, api.artist_top_tracks(&c.id).unwrap_or_default()));
+                                send(Msg::Section(id, shelf("Albums and singles", Kind::Album, api.artist_albums(&c.id)?)));
+                                return Ok(());
+                            }
                         };
-                        send(Msg::Tracks(id, tracks));
-                        let cards = match session_player.as_ref().map(|p| p.releases(&c.id, 30)) {
-                            Some(Ok(cards)) if !cards.is_empty() => cards,
-                            _ => api.artist_albums(&c.id)?,
-                        };
-                        send(Msg::Section(id, Section { title: "Albums and singles".into(), kind: Kind::Album, cards, shelf: false }));
-                        if !related.is_empty() {
-                            send(Msg::Section(id, Section { title: "Fans also like".into(), kind: Kind::Artist, cards: related, shelf: false }));
+                        // The card that led here may carry a small picture or none (a
+                        // song's artist link is only a name): the page shows the artist's
+                        // own picture at its largest, and the name as Spotify spells it.
+                        let name = if artist.name.is_empty() { c.name.clone() } else { artist.name.clone() };
+                        let art = artist.portrait.clone().or(c.art.clone());
+                        send(Msg::Page(id, Page { label: "artist", title: name.clone(), sub: artist_facts(&artist), art: art.clone(), about: artist.about.clone(), tracks: artist.top.clone(), ..Default::default() }));
+                        // A row of each kind of release, as Spotify files them (a mixtape
+                        // is among the albums there). Only a row's worth is looked up now;
+                        // the rest wait, by id, for "Show all".
+                        for (title, ids) in ["Albums", "Singles and EPs", "Compilations", "Appears on"].into_iter().zip(&artist.groups) {
+                            if ids.is_empty() || !alive() {
+                                continue;
+                            }
+                            let (first, rest) = ids.split_at(ids.len().min(12));
+                            let cards = player.albums(first)?;
+                            send(Msg::Section(id, Section { more: rest.to_vec(), ..shelf(title, Kind::Album, cards) }));
+                        }
+                        // Stations: the artist's, and one from each of the best known songs.
+                        let stations: Vec<Card> = [artist_radio(&c.id, &name, art)].into_iter().chain(artist.top.iter().take(5).map(radio_card)).collect();
+                        send(Msg::Section(id, shelf("Radio", Kind::Radio, stations)));
+                        let related = player.similar(&c.id, artist.related).unwrap_or_default();
+                        if !related.is_empty() && alive() {
+                            send(Msg::Section(id, shelf("Fans also like", Kind::Artist, related)));
                         }
                         Ok(())
                     }
@@ -1759,7 +1862,7 @@ impl App {
                     _ => need().and_then(|api| api.album(&c.id)).map(|a| a.tracks),
                 },
                 Kind::Artist => match session_player.as_ref().map(|p| p.artist(&c.id)) {
-                    Some(Ok((tracks, _))) => Ok(tracks),
+                    Some(Ok(artist)) => Ok(artist.top),
                     _ => need().and_then(|api| api.artist_top_tracks(&c.id)),
                 },
                 _ => need().and_then(|api| {
@@ -1944,6 +2047,14 @@ impl App {
                     let id = self.client_id.trim().to_owned();
                     config::update(|c| c.client_id = id);
                     self.signed_in(ctx, auth);
+                    // The artists followed here lead the library's, whether or not
+                    // Spotify's own list arrives.
+                    self.artists = library::artists(&self.artists);
+                    // For looking at an artist's page straight away: `--artist <spotify id>`,
+                    // by its id alone, as a song's artist link opens it.
+                    if let Some(id) = std::env::args().skip_while(|a| a != "--artist").nth(1) {
+                        self.open(ctx, Nav::Artist(Card { id, sub: "Artist".into(), ..Default::default() }));
+                    }
                 }
                 Msg::Auth(Err(e)) => {
                     self.signing_in = false;
@@ -1965,7 +2076,7 @@ impl App {
                             self.spotify_lists = cards;
                         }
                         Kind::Album => self.albums = cards,
-                        Kind::Artist => self.artists = cards,
+                        Kind::Artist => self.artists = library::artists(&cards),
                         _ => {}
                     }
                     // Kept for the next start, so the sidebar is there straight away.
@@ -2061,6 +2172,14 @@ impl App {
                     }
                 }
                 Msg::Section(id, s) if id == current => self.fresh.as_mut().unwrap_or(&mut self.page).sections.push(s),
+                Msg::Releases(id, found) if id == current => {
+                    self.releases_loading = false;
+                    match (found, self.page.sections.first_mut()) {
+                        (Ok(cards), Some(section)) => section.cards.extend(cards),
+                        (Err(e), _) => self.page_error = Some(e),
+                        _ => {}
+                    }
+                }
                 Msg::Done(id, result) if id == current => {
                     self.loading = false;
                     match (self.fresh.take(), &result) {
@@ -2078,6 +2197,12 @@ impl App {
                     }
                     if matches!(self.nav, Some(Nav::Home)) && self.page_error.is_none() {
                         self.home_cache = Some((Instant::now(), self.page.clone()));
+                    }
+                    // For looking at a row opened in full: `--shelf "Appears on"` opens
+                    // the row of that name once its page is there.
+                    let wanted = std::env::args().skip_while(|a| a != "--shelf").nth(1);
+                    if let Some(row) = wanted.and_then(|title| self.page.sections.iter().find(|s| s.title == title).cloned()) {
+                        self.open(ctx, Nav::Shelf(row));
                     }
                 }
                 _ => {} // results for a page the user already left
@@ -2125,8 +2250,15 @@ impl App {
             Nav::Artist(c) => Page {
                 label: "artist",
                 title: c.name.clone(),
-                tracks: tracks[..5].to_vec(),
-                sections: vec![Section { title: "Albums and singles".into(), kind: Kind::Album, cards: Self::demo_cards(&c.name), shelf: false }],
+                sub: "Since 2014 · 12 albums · 12 singles and EPs".into(),
+                about: "Vela is a made-up band for looking at this page without an account. They have been at it since 2014, mostly at night. Everything after this sentence only shows once the whole text is asked for, which is how a long biography stays out of the way of the records.".into(),
+                tracks: tracks[..10].to_vec(),
+                sections: vec![
+                    shelf("Albums", Kind::Album, Self::demo_cards("2024 · Album")),
+                    shelf("Singles and EPs", Kind::Album, Self::demo_cards("2023 · Single")),
+                    shelf("Radio", Kind::Radio, [artist_radio("demo", &c.name, None)].into_iter().chain(tracks[..5].iter().map(radio_card)).collect()),
+                    shelf("Fans also like", Kind::Artist, Self::demo_cards("Artist")),
+                ],
                 ..Default::default()
             },
             Nav::Search(q) => Page {

@@ -106,12 +106,62 @@ pub fn related(artist: &str) -> Vec<Card> {
     list(&get(&format!("artist/{}/related?limit=20", number(artist)))).filter_map(artist_card).collect()
 }
 
-/// An artist's albums and singles, newest first.
-pub fn releases(artist: &str) -> Vec<Card> {
-    let mut cards: Vec<Card> = list(&get(&format!("artist/{}/albums?limit=60", number(artist)))).filter_map(|v| album_card(v, "")).collect();
-    cards.sort_by(|a, b| b.date.cmp(&a.date));
-    cards.dedup_by(|a, b| crate::lyrics::norm(&a.name) == crate::lyrics::norm(&b.name));
-    cards
+/// An artist's page as the catalogue fills it in: the name, the picture at its
+/// largest, and the figures the catalogue really has (its own count of fans and of
+/// releases).
+pub fn about(artist: &str) -> Option<(String, Option<String>, String)> {
+    let v = get(&format!("artist/{}", number(artist)));
+    let name = v["name"].as_str()?.to_owned();
+    // An artist with no picture is given a grey stand-in, whose address has no name in it.
+    let picture = ["picture_xl", "picture_big", "picture_medium"].iter().find_map(|k| v[*k].as_str()).filter(|u| !u.contains("/artist//")).map(str::to_owned);
+    let count = |n: u64, one: &str, many: &str| format!("{} {}", grouped(n), if n == 1 { one } else { many });
+    let facts = [(v["nb_fan"].as_u64(), "fan on Deezer", "fans on Deezer"), (v["nb_album"].as_u64(), "release", "releases")];
+    let facts: Vec<String> = facts.iter().filter_map(|(n, one, many)| n.filter(|n| *n > 0).map(|n| count(n, one, many))).collect();
+    Some((name, picture, facts.join(" · ")))
+}
+
+/// A count with its thousands set apart: 1,234,567.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
+}
+
+/// An artist's releases as the catalogue files them, each kind newest first: the
+/// albums, the singles and EPs, the compilations. Under its name each says when it
+/// came out and what it is.
+pub fn discography(artist: &str) -> [Vec<Card>; 3] {
+    let mut kinds: [Vec<Card>; 3] = Default::default();
+    for v in list(&get(&format!("artist/{}/albums?limit=100", number(artist)))) {
+        let (kind, what) = match v["record_type"].as_str().unwrap_or_default() {
+            "single" => (1, "Single"),
+            "ep" => (1, "EP"),
+            "compile" | "compilation" => (2, "Compilation"),
+            _ => (0, "Album"),
+        };
+        let Some(mut card) = album_card(v, "") else { continue };
+        card.sub = match card.date.get(..4) {
+            Some(year) => format!("{year} · {what}"),
+            None => what.to_owned(),
+        };
+        kinds[kind].push(card);
+    }
+    for cards in &mut kinds {
+        cards.sort_by(|a, b| b.date.cmp(&a.date));
+        cards.dedup_by(|a, b| crate::lyrics::norm(&a.name) == crate::lyrics::norm(&b.name));
+    }
+    kinds
+}
+
+/// The catalogue's station for an artist: songs by them and by those around them.
+pub fn radio(artist: &str) -> Vec<Track> {
+    list(&get(&format!("artist/{}/radio", number(artist)))).filter_map(|v| track(v, None)).collect()
 }
 
 /// An album: its card and its songs in order.

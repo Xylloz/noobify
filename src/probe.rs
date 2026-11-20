@@ -353,7 +353,16 @@ pub fn run() {
             Ok(p) => {
                 match p.artist(&id) {
                     Err(e) => println!("artist failed: {e}"),
-                    Ok((t, r)) => println!("{} top: {:?}\n{} related: {:?}", t.len(), t.iter().take(4).map(|t| t.name.clone()).collect::<Vec<_>>(), r.len(), r.iter().take(4).map(|c| (c.name.clone(), c.art.is_some())).collect::<Vec<_>>()),
+                    Ok(a) => {
+                        println!("{} / picture {:?} / since {:?} / about {} letters", a.name, a.portrait, a.since, a.about.len());
+                        println!("{} top: {:?}", a.top.len(), a.top.iter().take(4).map(|t| t.name.clone()).collect::<Vec<_>>());
+                        for (name, ids) in ["albums", "singles and EPs", "compilations", "appears on"].iter().zip(&a.groups) {
+                            let first = p.albums(&ids[..ids.len().min(4)]).unwrap_or_default();
+                            println!("{} {name}: {:?}", ids.len(), first.iter().map(|c| format!("{} ({})", c.name, c.sub)).collect::<Vec<_>>());
+                        }
+                        let r = p.similar(&id, a.related).unwrap_or_default();
+                        println!("{} similar: {:?}", r.len(), r.iter().take(4).map(|c| (c.name.clone(), c.art.is_some())).collect::<Vec<_>>());
+                    }
                 }
                 if let Some(album) = std::env::args().skip_while(|a| a != "--album").nth(1) {
                     match p.album(&album) {
