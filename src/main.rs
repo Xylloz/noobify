@@ -873,7 +873,19 @@ impl App {
         }
         self.refresh_library(ctx);
         self.api = Some(api);
-        self.go(ctx, Nav::Home);
+        self.start_page(ctx);
+    }
+
+    /// Opens the page noobify starts on: Home, unless a page was asked for to look at
+    /// straight away (`--find "words"` starts on that search).
+    fn start_page(&mut self, ctx: &egui::Context) {
+        match std::env::args().skip_while(|a| a != "--find").nth(1) {
+            _ if std::env::args().any(|a| a == "--settings") => self.go(ctx, Nav::Settings),
+            // (`--find crates:dig` starts on the Dig page.)
+            Some(q) if q.starts_with("crates:") => self.go(ctx, Nav::YouTube(q)),
+            Some(q) => self.go(ctx, Nav::Search(q)),
+            None => self.go(ctx, Nav::Home),
+        }
     }
 
     /// Fetches the library sidebar (playlists, saved albums, followed artists) in the
@@ -954,14 +966,7 @@ impl App {
             Err(e) => self.notice = Some(format!("Audio is unavailable: {e}")),
         }
         self.api = Some(Api::new(Auth::none()));
-        // For looking at a page straight away: `--find "words"` starts on that search.
-        match std::env::args().skip_while(|a| a != "--find").nth(1) {
-            _ if std::env::args().any(|a| a == "--settings") => self.go(ctx, Nav::Settings),
-            // (`--find crates:dig` starts on the Dig page.)
-            Some(q) if q.starts_with("crates:") => self.go(ctx, Nav::YouTube(q)),
-            Some(q) => self.go(ctx, Nav::Search(q)),
-            None => self.go(ctx, Nav::Home),
-        }
+        self.start_page(ctx);
     }
 
     fn sign_out(&mut self) {
@@ -1516,17 +1521,21 @@ impl App {
                             let q = q.clone();
                             std::thread::spawn(move || youtube::sound_search(&q, 20))
                         };
-                        // Without Spotify, the open catalogue says which records there are.
+                        // The open catalogue says which records there are: without Spotify,
+                        // and when Spotify will not answer (it limits how often its search
+                        // may be asked), so the records still lead and not whatever
+                        // upload YouTube puts first.
                         let records = {
-                            let (q, on) = (q.clone(), !api.connected());
-                            std::thread::spawn(move || if on { catalog::search(&q) } else { Default::default() })
+                            let q = q.clone();
+                            std::thread::spawn(move || catalog::search(&q))
                         };
                         let spotify = if api.connected() { api.search(&q) } else { Ok(Default::default()) };
-                        let (records, albums, artists) = records.join().unwrap_or_default();
+                        let from_catalogue = !api.connected() || spotify.is_err();
+                        let (records, albums, artists) = if from_catalogue { records.join().unwrap_or_default() } else { Default::default() };
                         let mut tracks = videos.join().unwrap_or_default();
                         let found = match spotify {
                             Ok(found) => Some(found),
-                            Err(e) if tracks.is_empty() => return Err(e),
+                            Err(e) if tracks.is_empty() && records.is_empty() => return Err(e),
                             Err(_) => None,
                         };
                         let from_spotify = found.as_ref().map_or(0, |f| f.tracks.len());
@@ -1547,7 +1556,7 @@ impl App {
                         let lead = known.len();
                         tracks.splice(0..0, known);
                         tracks.extend(rest);
-                        let sub = if api.connected() { format!("{from_spotify} from Spotify, {from_youtube} from YouTube") } else if lead > 0 { format!("{lead} records, then {from_youtube} from YouTube") } else { format!("{from_youtube} from YouTube") };
+                        let sub = if !from_catalogue { format!("{from_spotify} from Spotify, {from_youtube} from YouTube") } else if lead > 0 { format!("{lead} records, then {from_youtube} from YouTube") } else { format!("{from_youtube} from YouTube") };
                         youtube::warm(&tracks);
                         send(Msg::Page(id, Page { label: "search", title: format!("\"{q}\""), sub, tracks, ..Default::default() }));
                         // SoundCloud's answers have a shelf of their own under the songs.
@@ -1556,7 +1565,7 @@ impl App {
                             send(Msg::Section(id, shelf("On SoundCloud", Kind::YtVideo, sounds)));
                         }
                         let r = found.unwrap_or_default();
-                        let (albums, artists) = if api.connected() { (r.albums, r.artists) } else { (albums, artists) };
+                        let (albums, artists) = if from_catalogue { (albums, artists) } else { (r.albums, r.artists) };
                         for (title, kind, cards) in [("Albums", Kind::Album, albums), ("Artists", Kind::Artist, artists), ("Playlists", Kind::Playlist, r.playlists)] {
                             if !cards.is_empty() {
                                 send(Msg::Section(id, shelf(title, kind, cards)));

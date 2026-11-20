@@ -779,6 +779,26 @@ impl App {
                 if let Some(empty) = empty {
                     ui.label(RichText::new(empty).color(p.dim));
                 }
+                // A dig that brought nothing up can be drawn again.
+                if self.page.label == "dig" && crate::dig::endless() {
+                    ui.add_space(14.0);
+                    ui.label(RichText::new("Nothing came up this time.").size(15.0));
+                    ui.label(RichText::new("The crates did not answer, or nothing fits these filters.").color(p.dim));
+                    ui.add_space(6.0);
+                    if ui.button("Dig again").clicked() {
+                        act = self.nav.clone().map(Act::Reload);
+                    }
+                }
+            }
+            // A dig takes a few seconds to bring its first songs up: say so, where they
+            // will be, so the page is not just its filters meanwhile.
+            if self.page.label == "dig" && self.page.tracks.is_empty() && self.loading && self.page_error.is_none() {
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Pulling records out of the crates…").size(15.0));
+                });
+                ui.label(RichText::new("The songs appear here in a few seconds, with Play at the top. It keeps adding more as you listen.").color(p.dim));
             }
             if let Some((at, text)) = &self.toast {
                 if at.elapsed().as_secs() < 8 {
