@@ -1,39 +1,47 @@
-//! What is new in each version, shown once after an update and from Settings. Written
-//! for the person using noobify: what they can now do, newest version first.
+//! What is new in each version, shown once after an update and from Settings, read
+//! from CHANGELOG.md: written for the person using noobify, newest version first.
 
-/// One thing that is new: what it is in a few words, then a sentence about it.
+/// One change: its name in a few words, then a sentence or two about it.
 pub type Item = (&'static str, &'static str);
 
-pub const NEWS: &[(&str, &[Item])] = &[
-    (
-        "0.3.0",
-        &[
-            ("Your library is your own", "Playlists you make are kept on this computer and take songs from anywhere, with or without Spotify."),
-            ("Spotify is never changed", "Remove a Spotify playlist, take a song out of one, or unlike a song: it only leaves noobify."),
-            ("One Liked Songs", "Every liked song in one list, whatever it plays from. The separate Saved list is gone."),
-            ("Undo", "Removing a song, a playlist or a like can be taken back from the message that follows."),
-            ("Artist pages", "A big picture, popular songs, albums, singles and EPs, guest appearances, radio and similar artists."),
-            ("Lyrics your way", "Settings chooses how lyrics are highlighted: line by line, or word by word where the words' timing is known."),
-            ("The record under its video", "A song's page shows its official music video while the sound stays the record's, uncensored, when the two can be lined up."),
-            ("Dig by Discogs", "A new way to dig: records drawn from Discogs by genre, style, country, years and how few people own them."),
-            ("Dig in the top bar", "The dig has its own tab beside Home, with its ways in along the top: Dig, Your crates, Right now, By sound and By place."),
-            ("New visualisers", "Stage, a club's wall of light, and Aurora, soft waves of light with sparks on the kicks. Classic is as it was."),
-            ("Artists you can click", "An artist's name leads to their page wherever it shows, even for a song playing from someone's upload."),
-            ("Back and forward", "The mouse's side buttons, or Alt with the arrow keys. Escape leaves Settings, Stats and the big player."),
-            ("Simpler Spotify sign-in", "One button, and no second browser tab."),
-        ],
-    ),
-    ("0.2.1", &[("Spotify sign-in fixed", "It no longer opens a browser tab to ask for approval when a song plays.")]),
-    (
-        "0.2.0",
-        &[
-            ("Dig", "An endless shuffle through the crates."),
-            ("Listening stats", "A reworked stats page."),
-            ("Better matches", "Songs are matched by every credited artist, and the record as it was made is preferred to a cleaned-up one."),
-            ("Updates", "New versions install themselves."),
-        ],
-    ),
-];
+/// One version's notes: its number, a one-line summary, and its changes in groups
+/// ("New", "Improved", "Changed", "Fixed"), in the order the changelog gives them.
+pub struct Version {
+    pub number: &'static str,
+    pub summary: &'static str,
+    pub groups: Vec<(&'static str, Vec<Item>)>,
+}
+
+/// CHANGELOG.md, the one place the notes are written: the GitHub release is cut from
+/// the same file (see release.sh), so the app and the release never disagree.
+const CHANGELOG: &str = include_str!("../CHANGELOG.md");
+
+static NEWS: std::sync::LazyLock<Vec<Version>> = std::sync::LazyLock::new(|| parse(CHANGELOG));
+
+/// Reads `## version`, a summary line, `### group` headings and `- **name**: about`
+/// entries. Anything else (the file's own introduction) is skipped.
+fn parse(text: &'static str) -> Vec<Version> {
+    let mut out: Vec<Version> = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if let Some(number) = line.strip_prefix("## ") {
+            out.push(Version { number: number.trim(), summary: "", groups: Vec::new() });
+        } else if let Some(v) = out.last_mut() {
+            if let Some(group) = line.strip_prefix("### ") {
+                v.groups.push((group.trim(), Vec::new()));
+            } else if let Some(entry) = line.strip_prefix("- **") {
+                let (name, about) = entry.split_once("**").unwrap_or((entry, ""));
+                let about = about.trim_start_matches(':').trim();
+                match v.groups.last_mut() {
+                    Some(g) => g.1.push((name, about)),
+                    None => v.groups.push(("New", vec![(name, about)])),
+                }
+            } else if !line.is_empty() && v.summary.is_empty() && v.groups.is_empty() {
+                v.summary = line;
+            }
+        }
+    }
+    out
+}
 
 /// The numbers of a version, to compare two of them.
 fn parts(version: &str) -> Vec<u32> {
@@ -41,8 +49,8 @@ fn parts(version: &str) -> Vec<u32> {
 }
 
 /// What came after the version `seen`, newest first; everything when it is unknown.
-pub fn since(seen: &str) -> Vec<&'static (&'static str, &'static [Item])> {
-    NEWS.iter().filter(|(version, _)| seen.is_empty() || parts(version) > parts(seen)).collect()
+pub fn since(seen: &str) -> Vec<&'static Version> {
+    NEWS.iter().filter(|v| seen.is_empty() || parts(v.number) > parts(seen)).collect()
 }
 
 #[cfg(test)]
@@ -51,10 +59,24 @@ mod tests {
 
     #[test]
     fn only_what_came_after_the_version_last_seen_is_news() {
-        let versions = |seen: &str| since(seen).iter().map(|n| n.0).collect::<Vec<_>>();
+        let versions = |seen: &str| since(seen).iter().map(|v| v.number).collect::<Vec<_>>();
         assert_eq!(versions("0.2.1"), ["0.3.0"]);
         assert_eq!(versions("0.2.0"), ["0.3.0", "0.2.1"]);
         assert!(versions("0.10.0").is_empty());
         assert_eq!(versions("").len(), NEWS.len());
+    }
+
+    #[test]
+    fn the_changelog_reads_as_versions_with_grouped_entries() {
+        let newest = &NEWS[0];
+        assert_eq!(newest.number, crate::update::CURRENT, "CHANGELOG.md's newest version is not this build's");
+        assert!(!newest.summary.is_empty());
+        for v in NEWS.iter() {
+            assert!(!v.groups.is_empty(), "{} has no changes", v.number);
+            for (group, items) in &v.groups {
+                assert!(["New", "Improved", "Changed", "Fixed"].contains(group), "{}: unknown group {group}", v.number);
+                assert!(items.iter().all(|(name, about)| !name.is_empty() && !about.is_empty()), "{}: an entry lacks its name or sentence", v.number);
+            }
+        }
     }
 }

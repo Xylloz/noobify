@@ -12,13 +12,15 @@
 #                          https://github.com/<repo>/releases/download/v<version>
 #   NOOBIFY_DOWNLOAD_PAGE  a page for people to fetch a new version by hand, which is
 #                          all a portable (zip) copy can offer: <repo>/releases/latest
-#   NOOBIFY_NOTES          optional: a line about what is new.
+#   NOOBIFY_NOTES          optional: the one line an update offer shows, in place of
+#                          the summary line under this version in CHANGELOG.md.
 #
 #   ./release.sh             build, test, write dist/latest.json, list what to upload
 #   ./release.sh --publish   then also create the release with gh
 #
-# To release: raise `version` in Cargo.toml, commit, then
-#   NOOBIFY_NOTES="what is new" ./release.sh --publish
+# To release: raise `version` in Cargo.toml, write its section of CHANGELOG.md (the
+# app's What's new and the GitHub release's notes both come from it), commit, then
+#   ./release.sh --publish
 #
 # Copies already out there learn of the release when latest.json is replaced where
 # THEIR build looks, so upload it last, after the setup program it names.
@@ -60,6 +62,29 @@ setup="$(ls "dist/Noobify-$version-setup.exe" 2>/dev/null || true)"
 zip="dist/Noobify-$version.zip"
 [ -n "$setup" ] || { echo "release.sh: no setup program was built; Inno Setup 6 is needed (winget install JRSoftware.InnoSetup)" >&2; exit 1; }
 
+# The release's notes: this version's section of CHANGELOG.md, word for word, then how
+# to install it.
+notes="dist/notes-$version.md"
+NOOBIFY_VERSION="$version" NOOBIFY_SETUP="$(basename "$setup")" NOOBIFY_ZIP="$(basename "$zip")" python3 - > "$notes" <<'EOF'
+import os, re, sys
+env = os.environ
+text = open("CHANGELOG.md", encoding="utf-8").read()
+found = re.search(r"^## " + re.escape(env["NOOBIFY_VERSION"]) + r"\s*$(.*?)(?=^## |\Z)", text, re.M | re.S)
+if not found:
+    sys.exit("release.sh: CHANGELOG.md has no section for " + env["NOOBIFY_VERSION"])
+print(found.group(1).strip())
+print()
+print("### Install")
+print(f"- **Windows installer (recommended)**: download `{env['NOOBIFY_SETUP']}` and run it. Installed copies update themselves from then on.")
+print(f"- **Portable**: unzip `{env['NOOBIFY_ZIP']}` anywhere and run `noobify.exe`. A portable copy says when a new version is out, but you replace it by hand.")
+print()
+print("Your settings, history and saved songs are kept when you install over an earlier version.")
+EOF
+[ -s "$notes" ] || exit 1
+# The one line an update offer shows: the summary under this version's heading.
+: "${NOOBIFY_NOTES:=$(sed -n '1p' "$notes")}"
+export NOOBIFY_NOTES
+
 sum="$(sha256sum "$setup" | cut -d' ' -f1)"
 NOOBIFY_VERSION="$version" NOOBIFY_SETUP="$(basename "$setup")" NOOBIFY_SUM="$sum" python3 - > dist/latest.json <<'EOF'
 import json, os
@@ -85,7 +110,10 @@ echo "  ${NOOBIFY_DOWNLOAD_BASE%/}/$(basename "$setup")"
 echo "  ${NOOBIFY_UPDATE_URL:-<the NOOBIFY_UPDATE_URL of the copies to be updated>}"
 echo
 cat dist/latest.json
+echo
+echo "Release notes ($notes):"
+cat "$notes"
 
 if [ -n "$publish" ]; then
-    gh release create "v$version" "$setup" "$zip" dist/latest.json --repo "$NOOBIFY_RELEASE_REPO" --title "noobify $version" --notes "${NOOBIFY_NOTES:-noobify $version}"
+    gh release create "v$version" "$setup" "$zip" dist/latest.json --repo "$NOOBIFY_RELEASE_REPO" --title "noobify $version" --notes-file "$notes"
 fi

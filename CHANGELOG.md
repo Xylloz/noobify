@@ -1,0 +1,56 @@
+# Changelog
+
+Every version of noobify, newest first. The app's What's new window and each GitHub
+release are made from this file, so they always say the same thing.
+
+Each version has a one-line summary, then its changes under **New**, **Improved**,
+**Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
+
+## 0.3.0
+
+Your library becomes your own, artists get real pages, and the dig gets a home of its own.
+
+### New
+- **Your own playlists**: Playlists you make are kept on this computer and can hold songs from anywhere, with or without Spotify.
+- **Artist pages**: A big picture, popular songs, albums, singles and EPs, guest appearances, radio and similar artists.
+- **Dig by Discogs**: Records drawn from Discogs by genre, style, country, years and how few people own them.
+- **The record under its video**: A song's page plays its official music video while the sound stays the record's, uncensored, whenever the two can be lined up.
+- **New visualisers**: Stage, a club's wall of light, and Aurora, soft waves of light with sparks on the kicks. Classic is unchanged.
+- **Undo**: Removing a song, a playlist or a like can be taken back from the message that follows.
+- **Back and forward**: The mouse's side buttons, or Alt with the arrow keys, move through where you have been. Escape leaves Settings, Stats and the big player.
+
+### Improved
+- **Clickable artists**: An artist's name opens their page wherever it shows. This includes songs playing from someone's YouTube or SoundCloud upload, which now name the record's real artists.
+- **The dig has its own tab**: It sits beside Home, with a tab bar for each way in: Dig, Your crates, Right now, By sound and By place.
+- **Lyrics your way**: Settings chooses how lyrics are highlighted: line by line, or word by word where the timing of the words is known.
+- **Lyrics beside the cover**: The sung line sits level with the middle of the cover, with or without a visualiser.
+- **Simpler Spotify sign-in**: One button, and no second browser tab.
+
+### Changed
+- **Spotify is never changed**: Removing a Spotify playlist, taking a song out of one or unliking a song only changes noobify, never your Spotify account.
+- **One Liked Songs**: Every liked song is in one list, wherever it plays from. The separate Saved list is gone.
+- **No more Spotify app playback**: The "Play without the Spotify app" switch is gone. When Spotify won't stream a song to noobify, it always plays from YouTube or SoundCloud instead.
+- **Two visualisers retired**: Bars and Halo are gone. If you used either one, you now get Stage.
+
+### Fixed
+- **What's new from Settings**: The Show button opens this window again, wherever you are in the app.
+- **Top bar outline**: The bottom edge under the logo is no longer cut off.
+
+## 0.2.1
+
+A quick fix for Spotify sign-in.
+
+### Fixed
+- **Spotify sign-in**: Playing a song no longer opens a browser tab asking for approval.
+
+## 0.2.0
+
+The dig arrives, stats are reworked, and noobify updates itself.
+
+### New
+- **Dig**: An endless shuffle through the crates.
+- **Updates**: New versions download and install themselves.
+
+### Improved
+- **Listening stats**: The stats page is reworked.
+- **Better matches**: Songs are matched using every credited artist, and the original record is preferred over a cleaned-up version.
