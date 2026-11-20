@@ -760,7 +760,7 @@ pub fn credits(text: &str, name: &str) -> bool {
 /// Words that mark an upload as made for another scene than most listeners here: the
 /// regional film and pop labels and languages whose uploads flood YouTube's mixes and
 /// trending lists, and their non-stop mashups.
-pub const ELSEWHERE: [&str; 22] = ["punjabi", "hindi", "bollywood", "bhojpuri", "haryanvi", "tamil", "telugu", "desi", "marathi", "bengali", "gujarati", "kannada", "malayalam", "urdu", "nepali", "lyrical", "t-series", "zee music", "speed records", "saregama", "tiktok mashup", "nonstop"];
+pub const ELSEWHERE: [&str; 24] = ["filmi", "shemaroo", "punjabi", "hindi", "bollywood", "bhojpuri", "haryanvi", "tamil", "telugu", "desi", "marathi", "bengali", "gujarati", "kannada", "malayalam", "urdu", "nepali", "lyrical", "t-series", "zee music", "speed records", "saregama", "tiktok mashup", "nonstop"];
 
 /// Whether `text` (a title with its channel, lower case) is from that other scene: it
 /// names one of those, as a word of its own, or is written in an Indian script.
