@@ -408,6 +408,12 @@ impl App {
                 Some(2) => self.go_forward(&ctx),
                 _ => {}
             }
+            // The dig: not a list of one's own, so it is here and not in the library.
+            ui.add_space(8.0);
+            let digging = matches!(&self.nav, Some(Nav::YouTube(u)) if u.starts_with("crate"));
+            if chip(ui, "Dig", digging) && !digging {
+                self.open(&ctx, Nav::YouTube("crates:dig".into()));
+            }
 
             // Search sits alone in the middle of the bar, whatever is either side of it.
             let search_w = (full.width() * 0.4).clamp(180.0, 560.0).min((full.width() - 2.0 * (ui.cursor().left() - full.left() + 12.0)).max(180.0));
@@ -530,14 +536,6 @@ impl App {
             if wanted(Kind::Playlist) && lib_row(ui, Kind::Liked, &liked_card(), matches!(self.nav, Some(Nav::Liked))) {
                 open = Some(Nav::Liked);
             }
-            let crates = crate::dig::all_card();
-            if wanted(Kind::Playlist) && lib_row(ui, Kind::YtList, &crates, matches!(&self.nav, Some(Nav::YouTube(u)) if u.starts_with("crate"))) {
-                // Straight to the dig; the crates themselves are a chip away.
-                open = Some(Nav::YouTube("crates:dig".into()));
-            }
-            if wanted(Kind::Playlist) && lib_row(ui, Kind::YouTube, &crate::youtube_card(self.yt_saved.len()), matches!(self.nav, Some(Nav::YtSaved))) {
-                open = Some(Nav::YtSaved);
-            }
             // The SoundCloud profile saved in Settings: its likes and playlists.
             if !self.sc_asked {
                 self.sc_asked = true;
@@ -567,7 +565,9 @@ impl App {
                         open = Some(nav_for(kind, c));
                     }
                     row.context_menu(|ui| {
-                        if ui.button("Hide from noobify").on_hover_text("Takes it out of this list only. Nothing changes on Spotify, and it can be brought back from the account menu.").clicked() {
+                        // One made here is deleted; one of Spotify's only leaves this list.
+                        let (label, hint) = if kind == Kind::Playlist && crate::library::is_own(&c.id) { ("Delete playlist", "Deletes this playlist and what was put in it.") } else { ("Remove from library", "Takes it out of noobify only. Nothing changes on Spotify, and it can be brought back from the account menu.") };
+                        if ui.button(label).on_hover_text(hint).clicked() {
                             hide = Some(c.clone());
                             ui.close();
                         }
@@ -580,7 +580,12 @@ impl App {
             }
         });
         if let Some(c) = hide {
-            self.hide_from_library(&c);
+            if crate::library::is_own(&c.id) {
+                self.edit(&ctx, Edit::Delete(c.id.clone()));
+            } else {
+                self.hide_from_library(&c);
+            }
+
         }
         if let Some(nav) = open {
             self.open(&ctx, nav);
@@ -692,7 +697,7 @@ impl App {
                                         act = Some(Act::Ask(NameDialog { heading: "Rename playlist", text: self.page.title.clone(), rename: Some(id.clone()), with: Vec::new() }));
                                         ui.close();
                                     }
-                                    if ui.button("Remove from your library").clicked() {
+                                    if ui.button(if crate::library::is_own(&id) { "Delete playlist" } else { "Remove from your library" }).clicked() {
                                         act = Some(Act::Edit(Edit::Delete(id.clone())));
                                         ui.close();
                                     }
@@ -785,7 +790,7 @@ impl App {
                             Some(false) => act = Some(Act::Open(nav_for(s.kind, c))),
                             None => {}
                         }
-                        if !is_home || matches!(s.kind, Kind::Liked | Kind::YouTube) || c.id.starts_with("crates:") {
+                        if !is_home || s.kind == Kind::Liked || c.id.starts_with("crates:") {
                             continue;
                         }
                         // What it says shapes what Home, the crates and Up next put forward.
@@ -873,7 +878,7 @@ impl App {
                 });
                 self.versions = Some((track, None));
             }
-            Some(Act::Like(t, on)) => self.set_liked(&ctx, t, on),
+            Some(Act::Like(t, on)) => self.set_liked(t, on),
             Some(Act::FindAlbum(t)) => self.find_album(&ctx, t),
             Some(Act::Edit(edit)) => self.edit(&ctx, edit),
             Some(Act::Ask(dialog)) => self.dialog = Some(dialog),
@@ -1443,8 +1448,7 @@ impl App {
                     let hint = if liked { "Saved to your library. Click to add it to a playlist or remove it" } else { "Save to your library (right-click for playlists)" };
                     let heart = ctl(ui, icons().heart, 15.0, if liked { p.accent } else { p.dim.gamma_multiply(0.6) }, hint);
                     if !liked && heart.clicked() {
-                        let ctx = ui.ctx().clone();
-                        self.set_liked(&ctx, t.clone(), true);
+                        self.set_liked(t.clone(), true);
                     }
                     let (mut pick, mut unlike, mut like) = (None, false, false);
                     let mut choices = |ui: &mut Ui| {
@@ -1467,8 +1471,7 @@ impl App {
                     }
                     egui::Popup::context_menu(&heart).show(&mut choices);
                     if unlike || like {
-                        let ctx = ui.ctx().clone();
-                        self.set_liked(&ctx, t.clone(), !unlike);
+                        self.set_liked(t.clone(), !unlike);
                     }
                     match pick {
                         Some(Act::Edit(edit)) => self.edit(&ui.ctx().clone(), edit),
@@ -3016,7 +3019,7 @@ fn card(ui: &mut Ui, c: &Card, kind: Kind, width: f32) -> (Option<bool>, egui::R
     text_in(ui, Rect::from_min_size(pos2(rect.left(), art.bottom() + 26.0), vec2(width, 16.0)), &c.sub, 12.0, p.dim);
     // Anything with songs behind it can be played from its cover: the button shows
     // while the pointer is on the card, and a click on it does not open the page.
-    let playable = !matches!(kind, Kind::Liked | Kind::YouTube | Kind::Radio) && !c.id.starts_with("crates:");
+    let playable = !matches!(kind, Kind::Liked | Kind::Radio) && !c.id.starts_with("crates:");
     if playable && (resp.hovered() || resp.is_pointer_button_down_on()) {
         let button = Rect::from_center_size(art.right_bottom() - vec2(26.0, 26.0), vec2(36.0, 36.0));
         let over = ui.rect_contains_pointer(button);

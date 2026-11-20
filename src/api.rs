@@ -238,13 +238,6 @@ impl Api {
         self.change("PUT", &[path.to_owned()], body).map(|_| ())
     }
 
-    /// Adds a song to Liked Songs, or removes it.
-    pub fn set_liked(&self, uri: &str, on: bool) -> Result<(), String> {
-        let id = uri.rsplit(':').next().unwrap_or_default();
-        let paths = [format!("/me/library?uris={}", encode(uri)), format!("/me/tracks?ids={id}")];
-        self.change(if on { "PUT" } else { "DELETE" }, &paths, &Value::Null).map(|_| ())
-    }
-
     /// Which of these songs are in Liked Songs.
     pub fn are_liked(&self, uris: &[String]) -> Result<Vec<(String, bool)>, String> {
         let mut out = Vec::new();
@@ -257,38 +250,6 @@ impl Api {
             out.extend(chunk.iter().cloned().zip(flags.iter().map(|f| f.as_bool().unwrap_or(false))));
         }
         Ok(out)
-    }
-
-    pub fn create_playlist(&self, name: &str) -> Result<Card, String> {
-        let body = serde_json::json!({ "name": name, "public": false });
-        let me = self.get("/me").map(|v| s(&v["id"])).unwrap_or_default();
-        let v = self.change("POST", &["/me/playlists".to_owned(), format!("/users/{me}/playlists")], &body)?;
-        playlist_card(&v).ok_or_else(|| "Spotify did not return the new playlist".to_owned())
-    }
-
-    /// Adds songs to the end of a playlist, a hundred per request (Spotify's limit).
-    pub fn add_to_playlist(&self, id: &str, uris: &[String]) -> Result<(), String> {
-        for some in uris.chunks(100) {
-            let body = serde_json::json!({ "uris": some });
-            self.change("POST", &[format!("/playlists/{id}/items"), format!("/playlists/{id}/tracks")], &body)?;
-        }
-        Ok(())
-    }
-
-    pub fn remove_from_playlist(&self, id: &str, uri: &str) -> Result<(), String> {
-        self.change("DELETE", &[format!("/playlists/{id}/items")], &serde_json::json!({ "items": [{ "uri": uri }] }))
-            .or_else(|_| self.change("DELETE", &[format!("/playlists/{id}/tracks")], &serde_json::json!({ "tracks": [{ "uri": uri }] })))
-            .map(|_| ())
-    }
-
-    pub fn rename_playlist(&self, id: &str, name: &str) -> Result<(), String> {
-        self.change("PUT", &[format!("/playlists/{id}")], &serde_json::json!({ "name": name })).map(|_| ())
-    }
-
-    /// Removes a playlist from the library (Spotify has no true delete).
-    pub fn delete_playlist(&self, id: &str) -> Result<(), String> {
-        let paths = [format!("/me/library?uris={}", encode(&format!("spotify:playlist:{id}"))), format!("/playlists/{id}/followers")];
-        self.change("DELETE", &paths, &Value::Null).map(|_| ())
     }
 
     /// Walks a paged listing, handing each page to `f`. Stops early when `f` returns false.
