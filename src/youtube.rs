@@ -1692,6 +1692,16 @@ fn fit_of(artist: &str, title: &str, secs: u32, name: &str, by: &str, length: f6
     Some(score)
 }
 
+/// Whether `upload` is the recording `record` (a song from Spotify or the catalogue)
+/// with no picture of its own: the label's audio, an "official audio" or a lyric
+/// video. Its music video, a live take or a remix is something else to choose.
+pub fn same_recording(record: &Track, upload: &Track) -> bool {
+    let credited = record.credits.iter().take(3).map(|c| c.0.as_str()).collect::<Vec<_>>().join(", ");
+    let artist = if credited.is_empty() { &record.artists } else { &credited };
+    let fit = fit_of(artist, &record.name, record.duration_ms / 1000, &upload.name, &upload.artists, upload.duration_ms as f64 / 1000.0, 0.0);
+    fit.is_some_and(|fit| fit >= 0.6) && !upload.name.to_lowercase().contains("video")
+}
+
 /// YouTube's uploads for a search as (id, title, channel, seconds, plays). Asked of
 /// YouTube directly, which takes a few tenths of a second; through yt-dlp, which takes
 /// a few seconds, only when that gives nothing.

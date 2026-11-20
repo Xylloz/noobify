@@ -2689,6 +2689,21 @@ fn export_choices(ui: &mut Ui) -> Option<u8> {
     picked
 }
 
+/// Where a song is from, for a list that holds songs from more than one place: the
+/// name, and the colour that place goes by.
+fn source_of(t: &Track) -> (&'static str, Color32) {
+    if crate::youtube::is_sound(&t.uri) {
+        ("SoundCloud", Color32::from_rgb(255, 119, 51))
+    } else if crate::catalog::is_found(&t.uri) {
+        // A record from the open catalogue: played from the label's own audio.
+        ("Release", pal().accent)
+    } else if crate::youtube::is_track(&t.uri) {
+        ("YouTube", Color32::from_rgb(240, 84, 84))
+    } else {
+        ("Spotify", Color32::from_rgb(30, 215, 96))
+    }
+}
+
 fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&str>, animate: bool, thumbs: bool, info: &RowInfo, act: &mut Option<Act>) {
     const HEADER: f32 = 26.0;
     let p = pal();
@@ -2703,6 +2718,8 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
     let flex = (width - 44.0 - 96.0).max(100.0);
     // A narrow table gives the album column's room to the titles.
     let with_album = width >= 540.0;
+    // Songs from more than one place each say where they are from.
+    let mixed = tracks.first().is_some_and(|first| tracks.iter().any(|t| source_of(t).0 != source_of(first).0));
     let cols = [0.0, 44.0, if with_album { 44.0 + flex * 0.6 } else { width - 124.0 }, width - 124.0, width - 60.0, width];
     let cell = |row: Rect, c: usize| Rect::from_min_max(pos2(row.left() + cols[c] + 10.0, row.top()), pos2(row.left() + cols[c + 1] - 8.0, row.bottom()));
 
@@ -2767,7 +2784,16 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
         }
         if with_album {
             // The album's name leads to the album.
-            let at = cell(rect, 2);
+            let mut at = cell(rect, 2);
+            if mixed {
+                // A small tag at the end of the column: a dot in the place's colour, and its name.
+                let (name, colour) = source_of(t);
+                let tag = Rect::from_min_max(pos2(at.right() - 84.0, rect.center().y - 9.0), pos2(at.right(), rect.center().y + 9.0));
+                ui.painter().rect_filled(tag, 9.0, colour.gamma_multiply(0.12));
+                ui.painter().circle_filled(pos2(tag.left() + 10.0, tag.center().y), 3.0, colour);
+                ui.painter().text(pos2(tag.left() + 18.0, tag.center().y), Align2::LEFT_CENTER, name, FontId::proportional(10.5), p.text.gamma_multiply(0.85));
+                at.set_right(tag.left() - 8.0);
+            }
             let link = (!t.album_id.is_empty()).then(|| ui.interact(at.shrink2(vec2(0.0, 12.0)), ui.scope_id().with(("album", index)), Sense::click()));
             text_in(ui, at, &t.album, 13.0, if link.as_ref().is_some_and(|l| l.hovered()) { p.text } else { p.dim });
             if link.is_some_and(|l| l.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()) {
