@@ -267,9 +267,11 @@ impl App {
             }
         });
         row_wide(ui, "Visualiser", "", |ui| {
-            if let Some(style) = choice(ui, &["Bars", "Wave", "Blocks", "Classic", "Off"], self.viz_style.min(4) as usize) {
-                self.viz_style = style as u8;
-                config::update(|c| c.viz_style = style as u8);
+            let names = crate::scenes::LOOKS.map(|l| l.1);
+            if let Some(at) = choice(ui, &names, crate::scenes::place(self.viz_style)) {
+                let style = crate::scenes::LOOKS[at].0;
+                self.viz_style = style;
+                config::update(|c| c.viz_style = style);
             }
         });
         row(ui, "Spectrum behind the player bar", "", |ui| {

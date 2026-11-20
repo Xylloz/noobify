@@ -191,11 +191,12 @@ impl App {
     fn update_spectrum(&mut self, ctx: &egui::Context) {
         const BANDS: usize = 96;
         let playing = self.demo || self.player.as_ref().is_some_and(|p| p.state.lock().unwrap().playing);
-        let shown = !self.mini && ((matches!(self.nav, Some(Nav::NowPlaying)) && self.viz_style != 4) || self.viz_in_bar);
-        let settling = self.spectrum.iter().any(|b| *b > 0.01);
+        let shown = !self.mini && ((matches!(self.nav, Some(Nav::NowPlaying)) && self.viz_style != crate::scenes::OFF) || self.viz_in_bar);
+        let settling = self.spectrum.iter().any(|b| *b > 0.01) || self.scene.settling();
         if !shown || !(playing || settling) || (self.api.is_none() && !self.demo) {
             self.spectrum.clear();
             self.pulse = 0.0;
+            self.beat = 0.0;
             return;
         }
         if self.viz.is_none() && self.viz_error.is_none() {
@@ -217,12 +218,13 @@ impl App {
         }
         (self.spectrum, self.spectrum_peaks) = (bars.to_vec(), peaks);
         // The glow swells with the bass and kicks on each beat.
-        self.pulse = (bass * 0.65 + viz.beat() * 0.35).min(1.0);
+        self.beat = viz.beat();
+        self.pulse = (bass * 0.65 + self.beat * 0.35).min(1.0);
         // Animate only while the window is in use; in the background it costs nothing.
         if ctx.input(|i| i.focused) {
             // The big visualiser moves at the screen's own rate; the faint wave behind
             // the player bar does not need that and keeps to 30 frames a second.
-            let big = matches!(self.nav, Some(Nav::NowPlaying)) && self.viz_style != 4;
+            let big = matches!(self.nav, Some(Nav::NowPlaying)) && self.viz_style != crate::scenes::OFF;
             if big { ctx.request_repaint() } else { ctx.request_repaint_after(Duration::from_millis(33)) }
         }
     }
@@ -1215,7 +1217,7 @@ impl App {
 
         let full = ui.available_rect_before_wrap().shrink2(vec2(18.0, 6.0));
         // Without lyrics the visualiser gets more room; without a visualiser it gets none.
-        let viz_h = if self.viz.is_none() || self.viz_style == 4 { 0.0 } else if has_words { (full.height() * 0.26).clamp(80.0, 190.0) } else { (full.height() * 0.3).clamp(90.0, 230.0) };
+        let viz_h = if self.viz.is_none() || self.viz_style == crate::scenes::OFF { 0.0 } else if has_words { (full.height() * 0.26).clamp(80.0, 190.0) } else { (full.height() * 0.3).clamp(90.0, 230.0) };
         let top = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - viz_h - if viz_h > 0.0 { 18.0 } else { 0.0 }));
         // Narrow windows stack the cover above the lyrics instead of beside them.
         let stacked = has_words && top.width() < 620.0;
@@ -1249,9 +1251,10 @@ impl App {
 
         // Lyrics on/off, top right.
         let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(full.right() - 330.0, full.top()), pos2(full.right(), full.top() + 24.0))).layout(Layout::right_to_left(Align::Min)));
-        const STYLES: [&str; 5] = ["Bars", "Wave", "Blocks", "Classic", "No visualiser"];
-        if self.viz.is_some() && chip(&mut corner, STYLES[self.viz_style.min(4) as usize], self.viz_style != 4) {
-            self.viz_style = (self.viz_style + 1) % 5;
+        use crate::scenes::{LOOKS, OFF, place};
+        let name = if self.viz_style == OFF { "No visualiser" } else { LOOKS[place(self.viz_style)].1 };
+        if self.viz.is_some() && chip(&mut corner, name, self.viz_style != OFF) {
+            self.viz_style = LOOKS[(place(self.viz_style) + 1) % LOOKS.len()].0;
             let style = self.viz_style;
             config::update(|c| c.viz_style = style);
         }
@@ -1471,7 +1474,11 @@ impl App {
 
         if viz_h > 0.0 {
             let area = snap(ui, Rect::from_min_max(pos2(full.left(), full.bottom() - viz_h), full.max));
-            draw_spectrum(ui, area, &self.spectrum, &self.spectrum_peaks, self.viz_style);
+            if matches!(self.viz_style, crate::scenes::CLASSIC | crate::scenes::BARS) {
+                draw_spectrum(ui, area, &self.spectrum, &self.spectrum_peaks, self.viz_style == crate::scenes::BARS);
+            } else {
+                self.scene.draw(ui, area, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, glint());
+            }
         }
     }
 
@@ -2398,70 +2405,34 @@ fn draw_wave(ui: &Ui, area: Rect, floor: f32, values: &[f32], strength: f32, out
     }
 }
 
-/// The big visualiser in one of its looks (see `Config::viz_style`). `bars` and `peaks`
-/// run from bass to treble.
-fn draw_spectrum(ui: &Ui, area: Rect, bars: &[f32], peaks: &[f32], style: u8) {
+/// The bar visualisers: rounded bars, each with a falling peak marker and a faint
+/// reflection. Classic runs bass to treble, left to right; Bars (`mirror`) puts the
+/// bass in the middle and the treble out to both sides, in one flowing outline.
+/// `bars` and `peaks` run from bass to treble. (The other looks are in `scenes`.)
+fn draw_spectrum(ui: &Ui, area: Rect, bars: &[f32], peaks: &[f32], mirror: bool) {
     let p = pal();
     let floor = (area.top() + area.height() * 0.74).round(); // marks above, reflection below
     let (up, down) = (floor - area.top(), area.bottom() - floor);
     let painter = ui.painter();
-    if style == 1 {
-        // Wave: a soft second curve behind the main one gives it depth.
-        let mut values = mirrored(&bars[..(bars.len() * 4 / 5).max(1).min(bars.len())], (area.width() / 9.0) as usize);
-        // Both ends ease down to the floor, so the wave never stops at a cliff.
-        let n = values.len();
-        for (i, v) in values.iter_mut().enumerate() {
-            let edge = (i.min(n - 1 - i) as f32 / (n as f32 * 0.14)).min(1.0);
-            *v *= edge * edge * (3.0 - 2.0 * edge);
-        }
-        let back: Vec<f32> = values.iter().map(|h| h * 0.64).collect();
-        draw_wave(ui, Rect::from_min_max(pos2(area.left(), area.top() + up * 0.1), area.max), floor, &back, 0.6, false);
-        draw_wave(ui, area, floor, &values, 1.0, true);
-        // Reflection: the same shape upside down, fading away.
-        let mut mesh = egui::Mesh::default();
-        for (i, h) in values.iter().enumerate() {
-            let k = i as f32 / (values.len() - 1).max(1) as f32;
-            let color = spectrum_color((k - 0.5).abs() * 2.0);
-            let x = area.left() + area.width() * k;
-            mesh.colored_vertex(pos2(x, floor + 2.0), color.gamma_multiply(0.22));
-            mesh.colored_vertex(pos2(x, floor + 2.0 + h * down), Color32::TRANSPARENT);
-            if i > 0 {
-                let n = (i * 2) as u32;
-                mesh.add_triangle(n - 2, n - 1, n);
-                mesh.add_triangle(n - 1, n, n + 1);
-            }
-        }
-        painter.add(egui::Shape::mesh(mesh));
-        painter.hline(area.x_range(), floor + 1.0, Stroke::new(1.0, p.accent.gamma_multiply(0.22)));
-        return;
-    }
-
     // Bars grow with the window so a wide one is not a thicket of hairlines.
-    let (bar, gap) = if style == 2 {
-        (9.0, 3.0)
-    } else {
-        let bar = (area.width() / 120.0).clamp(6.0, 11.0).round();
-        (bar, (bar * 0.5).round())
-    };
-    // The top fifth of the bands is nearly always silent; mirrored, it would leave
-    // both edges flat, so those layouts stop short of it.
-    let most = (bars.len() * 4 / 5).max(1).min(bars.len());
+    let bar = (area.width() / 120.0).clamp(6.0, 11.0).round();
+    let gap = (bar * 0.5).round();
     let fit = ((area.width() + gap) / (bar + gap)).floor() as usize;
-    // Classic runs bass to treble, left to right; the others mirror out from the centre.
-    let (heights, tops, count) = if style == 3 {
-        let n = fit.clamp(8, 160);
-        (resample(bars, n), resample(peaks, n), n)
-    } else {
+    let (heights, tops, count) = if mirror {
+        // The top fifth of the bands is nearly always silent; mirrored, it would leave
+        // both edges flat, so this stops short of it.
+        let most = (bars.len() * 4 / 5).max(1).min(bars.len());
         let n = (fit / 2 * 2).clamp(8, 220);
-        let mut heights = mirrored(&bars[..most], n);
-        if style == 0 {
-            // A light blend with the neighbours gives the row one flowing outline.
-            let raw = heights.clone();
-            for i in 1..n.saturating_sub(1) {
-                heights[i] = raw[i] * 0.6 + (raw[i - 1] + raw[i + 1]) * 0.2;
-            }
+        let raw = mirrored(&bars[..most], n);
+        // A light blend with the neighbours gives the row one flowing outline.
+        let mut heights = raw.clone();
+        for i in 1..n.saturating_sub(1) {
+            heights[i] = raw[i] * 0.6 + (raw[i - 1] + raw[i + 1]) * 0.2;
         }
         (heights, mirrored(&peaks[..most.min(peaks.len())], n), n)
+    } else {
+        let n = fit.clamp(8, 160);
+        (resample(bars, n), resample(peaks, n), n)
     };
     let mut tips = Vec::new();
     let left = area.center().x - (count as f32 * (bar + gap) - gap) / 2.0;
@@ -2478,28 +2449,8 @@ fn draw_spectrum(ui: &Ui, area: Rect, bars: &[f32], peaks: &[f32], style: u8) {
     let mut caps = Vec::new();
     for (i, (h, peak)) in heights.iter().zip(&tops).enumerate() {
         let k = i as f32 / (count - 1) as f32;
-        let color = spectrum_color(if style == 3 { k } else { (k - 0.5).abs() * 2.0 });
+        let color = spectrum_color(if mirror { (k - 0.5).abs() * 2.0 } else { k });
         let x = (left + i as f32 * (bar + gap)).round();
-        if style == 2 {
-            // Blocks: a stack of lit cells, like an LED meter, with the peak as one cell.
-            const CELL: f32 = 5.0;
-            const SPACE: f32 = 2.0;
-            let cells = (up / (CELL + SPACE)).floor().max(1.0);
-            let lit = (h * cells).round() as usize;
-            let cell = |n: usize| Rect::from_min_size(pos2(x, floor - (n + 1) as f32 * (CELL + SPACE) + SPACE), vec2(bar, CELL));
-            for n in 0..lit.max(1) {
-                let level = n as f32 / cells;
-                let shade = mix(color, glint(), level * 0.5).gamma_multiply(0.45 + 0.55 * level);
-                quad(cell(n), shade, shade);
-            }
-            let held = (peak * cells).round() as usize;
-            if held > lit {
-                caps.push((cell(held), mix(color, glint(), 0.5).gamma_multiply(0.85)));
-            }
-            let mirror = Rect::from_min_max(pos2(x, floor + 3.0), pos2(x + bar, floor + 3.0 + (h * down).max(1.0)));
-            quad(mirror, color.gamma_multiply(0.18), Color32::TRANSPARENT);
-            continue;
-        }
         let rect = Rect::from_min_max(pos2(x, (floor - (h * up).max(2.0)).round()), pos2(x + bar, floor));
         // A wide, faint halo behind each bar reads as glow.
         quad(rect.expand2(vec2(3.0, 0.0)).with_min_y(rect.top() - 6.0), Color32::TRANSPARENT, color.gamma_multiply(0.10 + 0.12 * h));
