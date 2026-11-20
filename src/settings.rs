@@ -146,6 +146,13 @@ impl App {
                 config::update(|c| c.autoplay = !cfg.autoplay);
             }
         });
+        if cfg.autoplay {
+            row_wide(ui, "Songs it adds", "By the artist you were just playing, or by artists like them.", |ui| {
+                if let Some(reach) = choice(ui, &["Mostly that artist", "A mix", "Mostly others"], cfg.reach.min(2) as usize) {
+                    config::update(|c| c.reach = reach as u8);
+                }
+            });
+        }
         row(ui, "Keyboard media keys", "Play, next and previous. Changes when noobify next starts.", |ui| {
             if switch(ui, cfg.media_keys) {
                 config::update(|c| c.media_keys = !cfg.media_keys);
@@ -168,12 +175,7 @@ impl App {
             self.eq_ui(ui);
         }
 
-        heading(ui, "UP NEXT AND HOME");
-        row_wide(ui, "Up next stays", "How far it goes from the artist of the song it follows.", |ui| {
-            if let Some(reach) = choice(ui, &["With the artist", "Nearby", "Wide"], cfg.reach.min(2) as usize) {
-                config::update(|c| c.reach = reach as u8);
-            }
-        });
+        heading(ui, "SUGGESTIONS AND HOME");
         let held = dig::skipped();
         let about = match held {
             0 => "A song skipped early three times is no longer suggested.".to_owned(),
