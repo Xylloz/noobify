@@ -82,14 +82,6 @@ fn youtube_edition() -> bool {
     *IS.get_or_init(|| std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("youtube-only").exists())).unwrap_or(false))
 }
 
-/// The Spotify Client ID that came with this copy: the first line of `client-id.txt`
-/// beside the program, when there is one.
-fn shipped_client_id() -> Option<String> {
-    let file = std::env::current_exe().ok()?.parent()?.join("client-id.txt");
-    let id = std::fs::read_to_string(file).ok()?.lines().next()?.trim().to_owned();
-    (id.len() == 32 && id.chars().all(|c| c.is_ascii_alphanumeric())).then_some(id)
-}
-
 fn nav_for(kind: Kind, card: &Card) -> Nav {
     match kind {
         Kind::Album => Nav::Album(card.id.clone()),
@@ -223,8 +215,6 @@ struct App {
     signing_in: bool,
     /// Running as a YouTube player only, without a Spotify account.
     no_spotify: bool,
-    /// The Client ID came with this copy of noobify, so the setup steps are not shown.
-    shipped_id: bool,
     notice: Option<String>,
     api: Option<Api>,
     player: Option<PlayerHandle>,
@@ -279,8 +269,6 @@ struct App {
     stats_open: u8,
     /// The next stretch of the Dig page is being fetched.
     dig_more: bool,
-    /// The sign-in screen shows the steps for one's own Spotify developer app.
-    own_app: bool,
     /// The last stretch asked for came back empty: it is not asked for again unasked.
     dig_dry: bool,
     /// The SoundCloud profile's rows in the library, and whether they were asked for.
@@ -683,7 +671,6 @@ impl App {
             client_id: cfg.client_id.clone(),
             signing_in: false,
             no_spotify: false,
-            shipped_id: false,
             notice: None,
             liked: Default::default(),
             yt_saved: {
@@ -708,7 +695,6 @@ impl App {
             stats_more: 0,
             stats_open: 0,
             dig_more: false,
-            own_app: false,
             dig_dry: false,
             sc_cards: Vec::new(),
             sc_asked: false,
@@ -774,10 +760,6 @@ impl App {
             app.start_without_spotify(ctx);
         } else if !cfg.client_id.is_empty() && !cfg.refresh_token.is_empty() {
             app.sign_in(ctx, Some(cfg.refresh_token));
-        } else if let Some(id) = shipped_client_id().filter(|_| cfg.client_id.is_empty()) {
-            // A copy handed to friends carries the Client ID they were added to.
-            app.client_id = id;
-            app.shipped_id = true;
         }
         app
     }
@@ -1906,10 +1888,6 @@ impl App {
                 }
                 Msg::Auth(Err(e)) => {
                     self.signing_in = false;
-                    // The box is for one's own app; the direct sign-in leaves it empty.
-                    if self.client_id == auth::player_id() {
-                        self.client_id.clear();
-                    }
                     self.notice = Some(e);
                 }
                 Msg::Me(name, premium) => {

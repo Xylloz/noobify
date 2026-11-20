@@ -359,74 +359,17 @@ impl App {
                     ui.label("Waiting for Spotify. Approve access in your browser if it opened.");
                     return;
                 }
-                // A copy that came with its Client ID needs none of the setup.
-                // Nor does anyone else: signing in directly is the way in. Going through
-                // one's own developer app is there for whoever wants it, folded away.
-                let own_app = !self.shipped_id && (self.own_app || !(self.client_id.trim().is_empty() || self.client_id == crate::auth::player_id()));
-                if own_app {
-                ui.allocate_ui(vec2(540.0, 0.0), |ui| {
-                    tile(false).inner_margin(20).show(ui, |ui| {
-                        ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-                            ui.label(RichText::new("With your own developer app").strong().family(theme::bold()));
-                            ui.label(RichText::new("Leave the box empty to sign in directly, with no setup. Fill it in to go through your own Spotify app instead, the way Spotify intends for other players.").size(12.0).color(p.dim));
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("1. Create an app in the");
-                                if ui.link("Spotify developer dashboard").clicked() {
-                                    crate::open_link("https://developer.spotify.com/dashboard");
-                                }
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("2. Add this redirect URI to it:");
-                                ui.add(Label::new(RichText::new(crate::auth::REDIRECT_URI).color(p.accent)).selectable(true));
-                                if ui.small_button("Copy").clicked() {
-                                    ui.ctx().copy_text(crate::auth::REDIRECT_URI.to_owned());
-                                }
-                            });
-                            ui.label("3. Tick \"Web API\", save, then paste the app's Client ID here:");
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                let paste = ui.button("Paste");
-                                let field = ui.add(egui::TextEdit::singleline(&mut self.client_id).hint_text("Client ID").desired_width(f32::INFINITY));
-                                if paste.clicked() {
-                                    // Ask the system for the clipboard; it arrives as a paste into the focused field.
-                                    self.client_id.clear();
-                                    field.request_focus();
-                                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
-                                }
-                            });
-                        });
-                    });
-                });
-                }
-                ui.add_space(12.0);
-                // A Client ID is exactly 32 letters and digits; say so when something else is pasted.
-                let id = self.client_id.trim();
-                let ready = id.len() == 32 && id.chars().all(|c| c.is_ascii_alphanumeric());
-                if !ready && !id.is_empty() {
-                    let why = if id.starts_with("http") {
-                        "That is the redirect URI. Paste the Client ID from your app's page on the dashboard instead."
-                    } else {
-                        "That does not look like a Client ID. It is 32 letters and digits, shown on your app's dashboard page."
-                    };
-                    ui.colored_label(theme::danger(), why);
-                    ui.add_space(6.0);
-                }
                 let button = egui::Button::new(RichText::new("  Sign in with Spotify  ").size(16.0)).fill(p.accent.gamma_multiply(0.6));
-                if ui.add_enabled(ready || id.is_empty(), button).clicked() {
-                    // No Client ID: sign in as Spotify's own player.
-                    if id.is_empty() {
-                        self.client_id = crate::auth::player_id();
-                    }
+                if ui.add(button).clicked() {
+                    // As Spotify's own player, with nothing to set up; or through the
+                    // listener's own developer app, when Settings names one.
+                    let own = config::load().own_app_id;
+                    self.client_id = if crate::auth::is_client_id(&own) { own } else { crate::auth::player_id() };
                     let ctx = ui.ctx().clone();
                     self.sign_in(&ctx, None);
                 }
                 ui.add_space(8.0);
-                let needs = if self.shipped_id { "Needs your Spotify email added by whoever gave you noobify." } else { "Brings in your library, playlists and search. The music itself plays from YouTube and SoundCloud." };
-                ui.label(RichText::new(needs).size(12.0).color(p.dim));
-                if !self.shipped_id && !own_app && ui.link(RichText::new("Use my own Spotify developer app").size(12.0)).clicked() {
-                    self.own_app = true;
-                }
+                ui.label(RichText::new("Brings in your library, playlists and search. The music itself plays from YouTube and SoundCloud.").size(12.0).color(p.dim));
                 ui.add_space(18.0);
                 if ui.add(egui::Button::new(RichText::new("  Continue without Spotify  ").size(14.0))).clicked() {
                     let ctx = ui.ctx().clone();

@@ -5,6 +5,9 @@ use std::path::PathBuf;
 #[serde(default)]
 pub struct Config {
     pub client_id: String,
+    /// The Client ID of the listener's own Spotify developer app, for signing in
+    /// through it; empty for nearly everyone, who sign in directly.
+    pub own_app_id: String,
     pub refresh_token: String,
     pub volume: f32,
     /// When Spotify refuses to stream to this app: take each song's audio from
@@ -84,7 +87,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { client_id: String::new(), refresh_token: String::new(), volume: 0.7, audio_from_youtube: true, lyrics: true, level_volume: true, bank_gb: 3, media_keys: true, viz_style: 0, viz_in_bar: true, theme: 0, autoplay: true, mini_pos: None, font: 1, eq_on: false, eq: [0.0; 10], drift: true, theme_list: 1, video: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_checked: 0, update_seen: None, update_tried: String::new() }
+        Self { client_id: String::new(), own_app_id: String::new(), refresh_token: String::new(), volume: 0.7, audio_from_youtube: true, lyrics: true, level_volume: true, bank_gb: 3, media_keys: true, viz_style: 0, viz_in_bar: true, theme: 0, autoplay: true, mini_pos: None, font: 1, eq_on: false, eq: [0.0; 10], drift: true, theme_list: 1, video: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_checked: 0, update_seen: None, update_tried: String::new() }
     }
 }
 
