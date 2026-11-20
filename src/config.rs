@@ -27,7 +27,7 @@ pub struct Config {
     pub viz_style: u8,
     /// A faint live spectrum behind the player bar.
     pub viz_in_bar: bool,
-    /// Colour theme: 0 follows the wallpaper, 1 dark, 2 ember, 3 paper, 4 midnight (all black).
+    /// Colour theme, in `theme::THEMES`: 0 desktop (follows the wallpaper), 1 dark, 2 midnight, 3 light, 4 ember.
     pub theme: u8,
     /// When the queue is on its last song, add similar songs so the music carries on.
     pub autoplay: bool,
@@ -65,8 +65,8 @@ pub struct Config {
     pub home_crates: bool,
     /// What the Dig page is kept to (see `dig::Filter`).
     pub dig: crate::dig::Filter,
-    /// Which list of themes `theme` counts in; settings from before the list was cut
-    /// to four have 0 here and are moved over once.
+    /// Which list of themes `theme` counts in (see `theme::migrated`); a setting from an
+    /// earlier list is moved over once.
     #[serde(default)]
     pub theme_list: u8,
     /// Show the playing song on the listener's Discord profile (see `discord`).
@@ -98,7 +98,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), refresh_token: String::new(), volume: 0.7, lyrics: true, level_volume: true, bank_gb: 3, media_keys: true, viz_style: 0, viz_in_bar: true, theme: 0, autoplay: true, mini_pos: None, font: 1, eq_on: false, eq: [0.0; 10], drift: true, cover_wash: 1, theme_list: 1, discord: false, video: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_checked: 0, update_seen: None, update_tried: String::new(), discogs_token: String::new(), discogs: Default::default() }
+        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), refresh_token: String::new(), volume: 0.7, lyrics: true, level_volume: true, bank_gb: 3, media_keys: true, viz_style: 0, viz_in_bar: true, theme: 0, autoplay: true, mini_pos: None, font: 1, eq_on: false, eq: [0.0; 10], drift: true, cover_wash: 1, theme_list: 2, discord: false, video: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_checked: 0, update_seen: None, update_tried: String::new(), discogs_token: String::new(), discogs: Default::default() }
     }
 }
 

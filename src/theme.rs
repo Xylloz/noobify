@@ -139,18 +139,19 @@ pub struct Rice {
 }
 
 /// Reads the wallpaper and derives the palette and backdrop. Slow-ish; run off the UI thread.
-/// The themes, in the order the settings list them. The first follows the wallpaper.
-/// Midnight came last, so it is saved as 4 and settings from before keep their theme.
-pub const THEMES: [&str; 5] = ["Wallpaper", "Dark", "Ember", "Paper", "Midnight"];
+/// The themes, in the order the settings list them, most used first. Desktop takes its
+/// colours from the desktop's wallpaper and is where everyone starts.
+pub const THEMES: [&str; 5] = ["Desktop", "Dark", "Midnight", "Light", "Ember"];
 
-/// Where a theme saved before the list was cut down to four now lives (the old order
-/// was Wallpaper, Midnight, Synthwave, Paper, Frost, Ember, Black).
-pub fn migrated(old: u8) -> u8 {
-    match old {
-        0 => 0,
-        3 => 3,
-        5 => 2,
-        6 => 4,
+/// Where a theme saved in an earlier list now lives. List 0 was Wallpaper, Midnight,
+/// Synthwave, Paper, Frost, Ember, Black; list 1 was Wallpaper, Dark, Ember, Paper,
+/// Midnight. Anything else falls back to Dark.
+pub fn migrated(old: u8, list: u8) -> u8 {
+    match (list, old) {
+        (_, 0) => 0,
+        (0, 3) | (1, 3) => 3,
+        (0, 5) | (1, 2) => 4,
+        (0, 6) | (1, 4) => 2,
         _ => 1,
     }
 }
@@ -162,14 +163,14 @@ impl Palette {
         let c = Color32::from_rgb;
         match theme {
             // Charcoal warmed by firelight: orange and amber.
-            2 => Self { bg: c(15, 10, 8), tile: rgba([36, 25, 20], 150), border: c(88, 58, 42), hover: c(62, 42, 31), text: c(248, 237, 227), dim: c(188, 164, 147), accent: c(255, 138, 64), accent2: c(255, 202, 122) },
+            4 => Self { bg: c(15, 10, 8), tile: rgba([36, 25, 20], 150), border: c(88, 58, 42), hover: c(62, 42, 31), text: c(248, 237, 227), dim: c(188, 164, 147), accent: c(255, 138, 64), accent2: c(255, 202, 122) },
             // The light theme: warm off-white paper, tiles a shade brighter and nearly
             // solid so the cover behind only tints them, near-black ink, and accents deep
             // enough to read as text on the paper and to carry pale text as a fill.
             3 => Self { bg: c(240, 236, 228), tile: rgba([252, 250, 246], 218), border: c(206, 198, 186), hover: c(229, 223, 212), text: c(30, 26, 22), dim: c(102, 94, 84), accent: c(194, 60, 26), accent2: c(22, 104, 138) },
-            // All black: solid black tiles told apart by a faint edge, so nothing shows
-            // through them, and moonlight accents.
-            4 => Self { bg: c(0, 0, 0), tile: c(0, 0, 0), border: c(34, 34, 40), hover: c(20, 20, 24), text: c(232, 232, 238), dim: c(138, 138, 150), accent: c(150, 172, 255), accent2: c(206, 176, 255) },
+            // All black, like Discord's darkest look: solid black tiles told apart by a
+            // barely-there edge, soft white text, and one deep blue for what is chosen.
+            2 => Self { bg: c(0, 0, 0), tile: c(0, 0, 0), border: c(24, 24, 28), hover: c(15, 15, 18), text: c(221, 222, 226), dim: c(128, 131, 140), accent: c(96, 110, 245), accent2: c(122, 162, 255) },
             // Dark: near-black and neutral with one green accent.
             _ => Self { bg: c(9, 9, 10), tile: rgba([27, 27, 30], 140), border: c(44, 44, 48), hover: c(40, 40, 44), text: c(240, 240, 240), dim: c(158, 158, 164), accent: c(48, 215, 110), accent2: c(126, 200, 255) },
         }
@@ -256,7 +257,10 @@ pub fn compute() -> Rice {
     let theme = std::env::args().skip_while(|a| a != "--theme").nth(1).and_then(|n| n.parse().ok()).unwrap_or_else(|| crate::config::load().theme);
     if theme != 0 {
         WALLPAPER.store(false, Ordering::Relaxed);
-        return Rice { palette: Palette::fixed(theme), backdrop: Some(glow(Palette::fixed(theme))) };
+        // Light and Ember glow softly from two corners, like paper in the sun and a fire;
+        // Dark and Midnight stay plain.
+        let p = Palette::fixed(theme);
+        return Rice { palette: p, backdrop: (theme >= 3).then(|| glow(p)) };
     }
     WALLPAPER.store(true, Ordering::Relaxed);
     let fallback = Rice { palette: Palette::build((250.0, 0.3), (265.0, 0.7), (200.0, 0.6)), backdrop: None };

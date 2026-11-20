@@ -479,8 +479,8 @@ fn main() -> eframe::Result {
             .with_min_inner_size([860.0, 540.0]),
         ..Default::default()
     };
-    if config::load().theme_list == 0 {
-        config::update(|c| (c.theme, c.theme_list) = (theme::migrated(c.theme), 1));
+    if config::load().theme_list < 2 {
+        config::update(|c| (c.theme, c.theme_list) = (theme::migrated(c.theme, c.theme_list), 2));
     }
     let settings = config::load();
     eq::set(settings.eq_on, &settings.eq);
