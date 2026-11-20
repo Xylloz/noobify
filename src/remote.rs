@@ -5,6 +5,7 @@
 //!   out: {"t":"s", ...}             the track and playback state, when it changes and once a second
 //!        {"t":"f","b":[..],"k":n}   spectrum bars (0-255, bass first) and the beat accent (0-255)
 //!   in:  {"cmd":"toggle"|"next"|"prev"}   {"cmd":"seek","ms":12345}
+//!        {"cmd":"show"}             bring the window forward (a second noobify sends this)
 
 use crate::player::PlayerHandle;
 use serde_json::{Value, json};
@@ -22,6 +23,24 @@ const RATE: u64 = 30;
 /// The player the feed reports on. Signing in replaces the offline player, so the
 /// listener outlives any one of them.
 static PLAYER: Mutex<Option<PlayerHandle>> = Mutex::new(None);
+/// The window, for "show".
+static APP_WINDOW: std::sync::OnceLock<eframe::egui::Context> = std::sync::OnceLock::new();
+
+/// Tells the feed which window "show" brings forward.
+pub fn window(ctx: &eframe::egui::Context) {
+    let _ = APP_WINDOW.set(ctx.clone());
+}
+
+/// Asks the noobify that is already running to come forward. False if it did not answer.
+pub fn show_running() -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&([127, 0, 0, 1], PORT).into(), Duration::from_millis(800)) else { return false };
+    // Windows only lets a window take the foreground if the app in front allows it.
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX);
+    }
+    writeln!(stream, "{}", json!({"cmd": "show"})).is_ok()
+}
 
 /// Starts the feed (once) and points it at `player`. Does nothing more if the port is taken.
 pub fn serve(player: PlayerHandle) {
@@ -50,6 +69,15 @@ fn read(stream: TcpStream) {
     for line in BufReader::new(stream).lines() {
         let Ok(line) = line else { return };
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+        if msg["cmd"] == "show" {
+            if let Some(ctx) = APP_WINDOW.get() {
+                use eframe::egui::ViewportCommand;
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                ctx.request_repaint();
+            }
+            continue;
+        }
         let Some(player) = player() else { continue };
         match msg["cmd"].as_str() {
             Some("toggle") => player.toggle(),

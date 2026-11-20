@@ -29,6 +29,9 @@ done
 # ffmpeg is GPL software: its licence travels with it.
 find "$packages"/Gyan.FFmpeg* -maxdepth 2 -name LICENSE | head -1 | xargs -I{} cp {} "$out/tools/ffmpeg-LICENSE.txt"
 
+# So is the font built into noobify.exe (SIL Open Font License).
+cp assets/JetBrainsMono-OFL.txt "$out/font-LICENSE.txt"
+
 if [ "${1:-}" != "--spotify" ]; then
     # The marker that makes noobify start as a YouTube player and hide Spotify.
     : > "$out/youtube-only"
@@ -47,6 +50,13 @@ noobify
    program is not signed. Click "More info", then "Run anyway".
 
 __SIGNIN__
+If something goes wrong
+-----------------------
+Tell whoever gave you noobify, and send them:
+- the version shown at the bottom of Settings (this is noobify __VERSION__),
+- the files crash.log and last-failure.txt from %APPDATA%\noobify, if they exist
+  (paste %APPDATA%\noobify into the address bar of a folder window).
+
 Good to know
 ------------
 - Everything noobify needs is in the "tools" folder (yt-dlp, ffmpeg, Deno). Keep it
@@ -61,6 +71,8 @@ ffmpeg (https://ffmpeg.org) is licensed under the GPL; see tools\ffmpeg-LICENSE.
 This build is from https://www.gyan.dev/ffmpeg/builds/, where its source is linked.
 yt-dlp (https://github.com/yt-dlp/yt-dlp) is in the public domain (Unlicense).
 Deno (https://deno.com) is MIT licensed.
+noobify.exe contains JetBrainsMono Nerd Font (https://www.nerdfonts.com), licensed
+under the SIL Open Font License; see font-LICENSE.txt.
 EOF
 if [ -e "$out/youtube-only" ]; then
     signin='noobify is a YouTube music player: search, play, save, crates, lyrics, music\nvideos and downloads. There is nothing to sign in to.\n'
@@ -68,10 +80,11 @@ else
     signin='Signing in\n----------\nWith Spotify:    needs Spotify Premium, and the person who gave you noobify has to\n                 add your Spotify email to their app first. Then "Sign in with Spotify".\nWithout Spotify: click "Continue without Spotify" for a YouTube-only player. Spotify\n                 can be connected later from the account menu (top right).\n'
     sed -i '/youtube-only/d' "$out/README.txt"
 fi
-sed -i "s|__SIGNIN__|$signin|" "$out/README.txt"
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+sed -i "s|__SIGNIN__|$signin|; s|__VERSION__|$version|" "$out/README.txt"
 sed -i 's/$/\r/' "$out/README.txt"
 
-zip="dist/Noobify-$([ -e "$out/youtube-only" ] && echo youtube || echo spotify)-$(date +%Y%m%d).zip"
+zip="dist/Noobify-$([ -e "$out/youtube-only" ] && echo youtube || echo spotify)-$version.zip"
 rm -f "$zip"
 powershell.exe -NoProfile -Command "Compress-Archive -Path '$(wslpath -w dist/package/Noobify)' -DestinationPath '$(wslpath -w "$zip")'"
 du -sh "$out"/* "$out"/tools/* "$zip"

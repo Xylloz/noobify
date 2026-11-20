@@ -334,7 +334,70 @@ struct App {
     demo: bool,
 }
 
+/// Records why noobify died in crash.log in the settings folder, and with `tell` says
+/// so in a message box. There is no console, so without this a crash or a failed
+/// start is only a window that vanishes or never appears.
+fn report_fatal(what: &str, tell: bool) {
+    use std::io::Write;
+    let _ = std::fs::create_dir_all(config::dir());
+    let log = config::dir().join("crash.log");
+    let secs = now_secs();
+    let (y, m, d) = stats::civil((secs / 86_400) as i64);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+        let _ = writeln!(f, "{y}-{m:02}-{d:02} {:02}:{:02} UTC  noobify {}  {what}", secs % 86_400 / 3600, secs % 3600 / 60, env!("CARGO_PKG_VERSION"));
+    }
+    if tell {
+        alert(&format!("{what}\n\nThis was saved to {}", log.display()));
+    }
+}
+
+/// A message box, for what has to be said when there is no window to say it in.
+fn alert(text: &str) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (text, title) = (wide(text), wide("noobify"));
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+    }
+    #[cfg(not(windows))]
+    eprintln!("noobify: {text}");
+}
+
+/// Whether noobify.exe was opened straight out of the zip: Windows then unpacks the
+/// program alone into the temporary folder, without its tools and settings beside it.
+fn started_inside_zip() -> bool {
+    let Ok(exe) = std::env::current_exe().and_then(std::fs::canonicalize) else { return false };
+    let Ok(temp) = std::fs::canonicalize(std::env::temp_dir()) else { return false };
+    exe.starts_with(temp) && !exe.with_file_name("tools").is_dir()
+}
+
+/// Whether a noobify is running already. Claims the name for this one if not; the
+/// claim lasts as long as the program does.
+fn already_running() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+        let name: Vec<u16> = "Local\\noobify-is-running".encode_utf16().chain([0]).collect();
+        windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        GetLastError() == ERROR_ALREADY_EXISTS
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 fn main() -> eframe::Result {
+    // A crash on the main thread closes noobify, so it is announced; one in a
+    // background task is only written down.
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default(info);
+        if std::thread::current().name() == Some("main") {
+            report_fatal(&format!("noobify crashed and has to close.\n{info}"), true);
+        } else {
+            report_fatal(&format!("a background task crashed: {info}"), false);
+        }
+    }));
     if std::env::args().any(|a| a == "--probe-play") {
         probe::play();
         return Ok(());
@@ -346,6 +409,18 @@ fn main() -> eframe::Result {
     // `--offscreen` keeps a test run out of the way: off the desktop, never focused,
     // not on the taskbar. It can still be captured.
     let offscreen = std::env::args().any(|a| a == "--offscreen");
+    if started_inside_zip() {
+        alert("noobify was opened from inside the zip file, so the rest of it is missing.\n\nExtract the whole Noobify folder first (right-click the zip, Extract All), then run noobify.exe from the extracted folder.");
+        return Ok(());
+    }
+    // Two at once would share one settings folder and overwrite each other's saves.
+    // A test run off-screen is left alone, so it can run beside the real one.
+    if !offscreen && already_running() {
+        if !remote::show_running() {
+            alert("noobify is already running, but its window did not answer.\n\nClose it from the taskbar or Task Manager, then start noobify again.");
+        }
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: if offscreen { egui::ViewportBuilder::default().with_position([-6000.0, -6000.0]).with_active(false).with_taskbar(false) } else { egui::ViewportBuilder::default() }
             .with_title("noobify")
@@ -366,7 +441,11 @@ fn main() -> eframe::Result {
     youtube::keep_current();
     // A video left behind by a run that was cut short.
     let _ = std::fs::remove_dir_all(config::dir().join("video"));
-    eframe::run_native("noobify", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    let run = eframe::run_native("noobify", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));
+    if let Err(e) = &run {
+        report_fatal(&format!("noobify could not open its window: {e}\n\nThis is often a graphics driver without OpenGL 2.0 or newer: a virtual machine, Remote Desktop, or a missing driver."), true);
+    }
+    run
 }
 
 /// The window's size at launch. `--size 860x540` sets it, for looking at the layout
@@ -576,6 +655,7 @@ impl App {
         ctx.add_bytes_loader(Arc::new(art::Loader::new()));
         theme::install_fonts(ctx);
         theme::apply(ctx, theme::pal());
+        remote::window(ctx);
 
         let (tx, rx) = channel();
         let cfg = config::load();
@@ -1442,7 +1522,7 @@ impl App {
         self.history.truncate(600);
         if let Ok(json) = serde_json::to_vec(&self.history) {
             std::thread::spawn(move || {
-                let _ = std::fs::write(history_file(), json);
+                let _ = crate::config::save(history_file(), json);
             });
         }
     }
@@ -1791,7 +1871,7 @@ impl App {
                     // Kept for the next start, so the sidebar is there straight away.
                     if let Ok(json) = serde_json::to_string(&(&self.playlists, &self.albums, &self.artists)) {
                         let _ = std::fs::create_dir_all(config::dir().join("pages"));
-                        let _ = std::fs::write(config::dir().join("pages").join("library.json"), json);
+                        let _ = crate::config::save(config::dir().join("pages").join("library.json"), json);
                     }
                 }
                 Msg::Recent(tracks) => self.recent = tracks,
@@ -1885,7 +1965,7 @@ impl App {
                     if self.page_error.is_none() {
                         if let (Some(file), Ok(json)) = (self.nav.as_ref().and_then(snapshot_file), serde_json::to_string(&self.page)) {
                             let _ = std::fs::create_dir_all(config::dir().join("pages"));
-                            let _ = std::fs::write(file, json);
+                            let _ = crate::config::save(file, json);
                         }
                     }
                     if matches!(self.nav, Some(Nav::Home)) && self.page_error.is_none() {

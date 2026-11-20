@@ -47,7 +47,7 @@ fn fetch(url: &str) -> Result<Arc<[u8]>, String> {
     }
     let mut response = ureq::get(url).call().map_err(|e| e.to_string())?;
     let bytes = response.body_mut().read_to_vec().map_err(|e| e.to_string())?;
-    let _ = std::fs::write(file, &bytes);
+    let _ = crate::config::save(file, &bytes);
     Ok(bytes.into())
 }
 
