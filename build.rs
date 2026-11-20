@@ -17,7 +17,14 @@ fn main() {
     }
     let path = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("noobify.ico");
     std::fs::write(&path, ico()).unwrap();
-    winresource::WindowsResource::new().set_icon(path.to_str().unwrap()).compile().unwrap();
+    // The version, product and file description come from Cargo.toml by themselves;
+    // these two complete what Explorer shows under Properties, Details.
+    winresource::WindowsResource::new()
+        .set_icon(path.to_str().unwrap())
+        .set("CompanyName", "xylloz")
+        .set("LegalCopyright", "Copyright (c) 2026 xylloz")
+        .compile()
+        .unwrap();
 }
 
 /// An .ico file holding the logo at each of `SIZES`, as 32-bit bitmaps.
