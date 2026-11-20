@@ -878,7 +878,8 @@ impl Engine {
                     });
                 }
                 // An upload does not say which record it is: the catalogue does, and
-                // with that the song leads on to its album and its artist.
+                // with that the song is named as the record, its artists credited (each
+                // a link to their page) and its album known; the uploader is kept.
                 if let Some(track) = s.current().filter(|t| t.album_id.is_empty() && youtube::is_track(&t.uri)).cloned() {
                     let (state, notify) = (self.state.clone(), self.notify.clone());
                     std::thread::spawn(move || {
@@ -888,7 +889,10 @@ impl Engine {
                         let mut s = state.lock().unwrap();
                         for t in s.queue.iter_mut().filter(|t| t.uri == track.uri && t.album_id.is_empty()) {
                             (t.album, t.album_id) = (found.album.clone(), found.album_id.clone());
-                            if t.artist_id.is_empty() {
+                            if t.credits.is_empty() && !found.credits.is_empty() {
+                                t.uploader = std::mem::replace(&mut t.artists, found.artists.clone());
+                                (t.name, t.credits, t.artist_id) = (found.name.clone(), found.credits.clone(), found.artist_id.clone());
+                            } else if t.artist_id.is_empty() {
                                 t.artist_id = found.artist_id.clone();
                             }
                         }
@@ -1055,7 +1059,8 @@ impl Engine {
                     false => format!("{:04} · {what}", album.date.year()),
                 };
                 let date = format!("{:04}-{:02}-{:02}", album.date.year(), album.date.month() as u8, album.date.day());
-                Some((i, Card { id, name: album.name.clone(), sub, art: Some(format!("https://i.scdn.co/image/{}", cover.id.to_base16().ok()?)), date }))
+                let by = album.artists.0.iter().map(|a| (a.name.clone(), a.id.to_id().unwrap_or_default())).collect();
+                Some((i, Card { id, name: album.name.clone(), sub, art: Some(format!("https://i.scdn.co/image/{}", cover.id.to_base16().ok()?)), date, by }))
             });
         }
         let mut cards: Vec<(usize, Card)> = jobs.join_all().await.into_iter().flatten().collect();
@@ -1089,6 +1094,7 @@ impl Engine {
             sub: album.artists.0.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "),
             art: tracks.first().and_then(|t| t.art_big.clone()),
             date: format!("{:04}", album.date.year()),
+            by: album.artists.0.iter().map(|a| (a.name.clone(), a.id.to_id().unwrap_or_default())).collect(),
         };
         Ok(Album { card, tracks })
     }
@@ -1128,6 +1134,7 @@ impl Engine {
                     art: image(&m["image_url"], "ab67616d00004851"),
                     art_big: image(&m["image_url"], "ab67616d00001e02"),
                     duration_ms: 0, // filled in when the track starts playing
+                    uploader: String::new(),
                 })
             })
             .collect())
@@ -1240,6 +1247,7 @@ let mut tracks = Vec::with_capacity(uris.len());
                 art: image("ab67616d00004851"),
                 art_big: image("ab67616d00001e02"),
                 duration_ms: t.duration.max(0) as u32,
+                uploader: String::new(),
                 credits,
             });
         }

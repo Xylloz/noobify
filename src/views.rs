@@ -676,7 +676,16 @@ impl App {
                     }
                     ui.add(Label::new(RichText::new(&self.page.title).size(if is_home { 24.0 } else if round { 44.0 } else { 32.0 }).strong().family(theme::bold())).truncate());
                     if !self.page.sub.is_empty() {
-                        ui.label(RichText::new(&self.page.sub).color(p.dim));
+                        match album_by(&self.page) {
+                            Some(by) => {
+                                if let Some(nav) = linked_line(ui, &by, p.dim) {
+                                    act = Some(Act::Open(nav));
+                                }
+                            }
+                            None => {
+                                ui.label(RichText::new(&self.page.sub).color(p.dim));
+                            }
+                        }
                     }
                     if self.page.label == "crates" || self.page.label == "dig" {
                         // Digging through them, or the crates themselves four ways.
@@ -718,7 +727,7 @@ impl App {
                             if let Some(id) = &artist {
                                 // The artist as the page has them, picture and all, is what
                                 // the library keeps and what the station is named for.
-                                let me = Card { id: id.clone(), name: self.page.title.clone(), sub: "Artist".into(), art: self.page.art.clone(), date: String::new() };
+                                let me = Card { id: id.clone(), name: self.page.title.clone(), sub: "Artist".into(), art: self.page.art.clone(), date: String::new(), by: Vec::new() };
                                 let following = self.artists.iter().any(|a| a.id == *id);
                                 if chip(ui, if following { "Following" } else { "Follow" }, following) {
                                     act = Some(Act::Follow(me.clone(), !following));
@@ -893,11 +902,12 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(CARD_GAP, CARD_GAP);
                     for c in cards.iter().copied() {
-                        let (clicked, resp) = card(ui, c, s.kind, card_w.floor());
-                        match clicked {
-                            Some(true) => act = Some(Act::PlayCard(s.kind, c.clone())),
-                            Some(false) => act = Some(Act::Open(nav_for(s.kind, c))),
-                            None => {}
+                        let (clicked, resp, to_artist) = card(ui, c, s.kind, card_w.floor());
+                        match (clicked, to_artist) {
+                            (_, Some(nav)) => act = Some(Act::Open(nav)),
+                            (Some(true), _) => act = Some(Act::PlayCard(s.kind, c.clone())),
+                            (Some(false), _) => act = Some(Act::Open(nav_for(s.kind, c))),
+                            _ => {}
                         }
                         if !is_home || s.kind == Kind::Liked || c.id.starts_with("crates:") {
                             continue;
@@ -1335,7 +1345,7 @@ impl App {
         if centred {
             // Centred text cannot be split into links, so the whole line opens the first artist.
             let line = words_ui.add(Label::new(RichText::new(&t.artists).size(14.0).color(p.dim)).truncate().sense(Sense::click()));
-            if line.clicked() && !t.artist_id.is_empty() {
+            if uploaded_by(line, &t.uploader).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !t.artist_id.is_empty() {
                 self.open(&ctx, artist_nav(&t));
             }
         } else {
@@ -1639,7 +1649,7 @@ impl App {
                             ui.set_max_width(if album.is_some() { whole * 0.55 } else { whole });
                             ui.add(Label::new(text).truncate().sense(Sense::click()))
                         });
-                        if by.inner.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !t.artist_id.is_empty() {
+                        if uploaded_by(by.inner, &t.uploader).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !t.artist_id.is_empty() {
                             open = Some(artist_nav(t));
                         }
                         if let Some(album) = album {
@@ -2003,7 +2013,10 @@ impl App {
         cover(ui, Rect::from_center_size(rect.center(), vec2(side, side)), art, 5.0, &cur.album, Kind::Album);
         ui.add_space(8.0);
         ui.add(Label::new(RichText::new(&cur.name).size(16.0).strong().family(theme::bold()).color(p.accent)).truncate());
-        ui.add(Label::new(RichText::new(&cur.artists).color(p.dim)).truncate());
+        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+        if let Some(nav) = credit_links(ui, line, &cur, 14.0, usize::MAX - 1) {
+            self.open(&ui.ctx().clone(), nav);
+        }
         ui.add_space(14.0);
 
         let upcoming = len.saturating_sub(index + 1);
@@ -2151,6 +2164,63 @@ impl App {
     }
 }
 
+/// For an upload matched to its record, says on hover whose upload it plays from.
+fn uploaded_by(resp: egui::Response, uploader: &str) -> egui::Response {
+    if uploader.is_empty() { resp } else { resp.on_hover_text(format!("Uploaded by {uploader}")) }
+}
+
+/// An album's artists as links, then the rest of its line (the year): the names
+/// are the album's own, and each one's page is found among its songs' credits.
+/// Nothing when none of them can be linked.
+fn album_by(page: &crate::Page) -> Option<Vec<(String, Option<Nav>)>> {
+    if page.label != "album" {
+        return None;
+    }
+    let (names, rest) = page.sub.split_once(" · ").map_or((page.sub.as_str(), ""), |(a, b)| (a, b));
+    let credits = || page.tracks.iter().flat_map(|t| t.credits.iter().chain(std::iter::once(&(t.artists.clone(), t.artist_id.clone())).filter(|_| t.credits.is_empty())).cloned().collect::<Vec<_>>());
+    let page_of = |name: &str| {
+        credits().into_iter().find(|(n, id)| !id.is_empty() && crate::lyrics::norm(n) == crate::lyrics::norm(name)).map(|(n, id)| Nav::Artist(Card { id, name: n, sub: "Artist".into(), ..Default::default() }))
+    };
+    let mut parts = Vec::new();
+    for (i, name) in names.split(", ").enumerate() {
+        if i > 0 {
+            parts.push((", ".to_owned(), None));
+        }
+        parts.push((name.to_owned(), page_of(name)));
+    }
+    if parts.iter().all(|p| p.1.is_none()) {
+        return None;
+    }
+    if !rest.is_empty() {
+        parts.push((format!(" · {rest}"), None));
+    }
+    Some(parts)
+}
+
+/// A line of text where some parts are links, underlined on hover. Gives the page
+/// of the part clicked.
+fn linked_line(ui: &mut Ui, parts: &[(String, Option<Nav>)], color: Color32) -> Option<Nav> {
+    let mut open = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (text, nav) in parts {
+            let Some(nav) = nav else {
+                ui.label(RichText::new(text).color(color));
+                continue;
+            };
+            let resp = ui.add(Label::new(RichText::new(text).color(color)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.hovered() {
+                ui.painter().hline(resp.rect.x_range(), resp.rect.bottom() - 1.0, Stroke::new(1.0, pal().text));
+            }
+            if resp.clicked() {
+                open = Some(nav.clone());
+            }
+        }
+    });
+    open
+}
+
+/// The page of a song's first artist.
 fn artist_nav(t: &Track) -> Nav {
     let name = t.artists.split(", ").next().unwrap_or_default().to_owned();
     Nav::Artist(Card { id: t.artist_id.clone(), name, sub: "Artist".into(), ..Default::default() })
@@ -2189,18 +2259,38 @@ fn portrait(ui: &Ui, rect: Rect, url: &str) {
 fn credit_links(ui: &Ui, rect: Rect, t: &Track, size: f32, row: usize) -> Option<Nav> {
     let p = pal();
     if t.credits.iter().all(|(_, id)| id.is_empty()) {
-        text_in(ui, rect, &t.artists, size, p.dim);
-        return None;
+        // No credits to split up: the whole line is the one artist's link, when the
+        // song knows their page.
+        if t.artist_id.is_empty() {
+            text_in(ui, rect, &t.artists, size, p.dim);
+            return None;
+        }
+        let galley = ui.painter().layout_no_wrap(t.artists.clone(), FontId::proportional(size), p.dim);
+        let at = snap(ui, Rect::from_min_size(pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley.size())).intersect(rect);
+        let resp = uploaded_by(ui.interact(at, ui.scope_id().with(("credit", row, usize::MAX)), Sense::click()), &t.uploader);
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            ui.painter().with_clip_rect(rect).hline(at.x_range(), at.bottom() - 1.0, Stroke::new(1.0, p.text));
+        }
+        text_in(ui, rect, &t.artists, size, if resp.hovered() { p.text } else { p.dim });
+        return resp.clicked().then(|| artist_nav(t));
     }
+    name_links(ui, rect, &t.credits, size, row, &t.uploader)
+}
+
+/// Artists' names in a line, `names` as (name, id), each with a page a link to it.
+/// `uploader`, when known, is said on hover. Gives the page of the one clicked.
+fn name_links(ui: &Ui, rect: Rect, names: &[(String, String)], size: f32, row: impl std::hash::Hash + Copy + std::fmt::Debug, uploader: &str) -> Option<Nav> {
+    let p = pal();
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let (mut x, mut open) = (rect.left(), None);
-    for (i, (name, id)) in t.credits.iter().enumerate() {
+    for (i, (name, id)) in names.iter().enumerate() {
         if x >= rect.right() {
             break;
         }
         let galley = painter.layout_no_wrap(name.clone(), FontId::proportional(size), p.dim);
         let at = snap(ui, Rect::from_min_size(pos2(x, rect.center().y - galley.size().y / 2.0), galley.size()));
-        let resp = ui.interact(at.intersect(rect), ui.scope_id().with(("credit", row, i)), Sense::click());
+        let resp = uploaded_by(ui.interact(at.intersect(rect), ui.scope_id().with(("credit", row, i)), Sense::click()), uploader);
         if resp.hovered() && !id.is_empty() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             painter.hline(at.x_range(), at.bottom() - 1.0, Stroke::new(1.0, p.text));
@@ -2210,7 +2300,7 @@ fn credit_links(ui: &Ui, rect: Rect, t: &Track, size: f32, row: usize) -> Option
         if resp.clicked() && !id.is_empty() {
             open = Some(Nav::Artist(Card { id: id.clone(), name: name.clone(), sub: "Artist".into(), ..Default::default() }));
         }
-        if i + 1 < t.credits.len() {
+        if i + 1 < names.len() {
             let comma = painter.layout_no_wrap(", ".to_owned(), FontId::proportional(size), p.dim);
             let w = comma.size().x;
             painter.galley(pos2(x, at.top()), comma, p.dim);
@@ -3263,24 +3353,34 @@ fn playlist_choices(ui: &mut Ui, playlists: &[Card], name: &str, songs: impl Fn(
 /// A cover with a title and subtitle underneath. Returns true when clicked.
 /// A cover with its name underneath. Some(false) when it was clicked (open it),
 /// Some(true) when the play button on a video's cover was (play it right here).
-fn card(ui: &mut Ui, c: &Card, kind: Kind, width: f32) -> (Option<bool>, egui::Response) {
+/// A card: its cover, name and subtitle. Gives `Some(true)` when its play button was
+/// clicked, `Some(false)` when the card was, and the page of an artist named in the
+/// subtitle when that was.
+fn card(ui: &mut Ui, c: &Card, kind: Kind, width: f32) -> (Option<bool>, egui::Response, Option<Nav>) {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, width + 46.0), Sense::click());
     let rect = snap(ui, rect);
     if !ui.is_rect_visible(rect) {
-        return (None, resp);
+        return (None, resp, None);
     }
     let p = pal();
-    if resp.hovered() {
+    // The artists, when the subtitle is their names, link to their pages (drawn over
+    // the card, so a click on one does not also open it).
+    let line = Rect::from_min_size(pos2(rect.left(), rect.top() + width + 26.0), vec2(width, 16.0));
+    let names = c.by.iter().map(|b| b.0.as_str()).collect::<Vec<_>>().join(", ");
+    let linked = !c.by.is_empty() && c.by.iter().any(|b| !b.1.is_empty()) && names == c.sub;
+    // (Over an artist's name the card is still the one hovered.)
+    let hovered = resp.hovered() || (linked && ui.rect_contains_pointer(line));
+    if hovered {
         ui.painter().rect_filled(rect.expand(7.0), 6.0, p.hover);
     }
     let art = Rect::from_min_size(rect.min, vec2(width, width));
     cover(ui, art, c.art.as_deref(), if kind == Kind::Artist { width / 2.0 } else { 4.0 }, &c.name, kind);
     text_in(ui, Rect::from_min_size(pos2(rect.left(), art.bottom() + 7.0), vec2(width, 18.0)), &c.name, 14.0, p.text);
-    text_in(ui, Rect::from_min_size(pos2(rect.left(), art.bottom() + 26.0), vec2(width, 16.0)), &c.sub, 12.0, p.dim);
+    let to_artist = if linked { name_links(ui, line, &c.by, 12.0, ("card", resp.id), "") } else { text_in(ui, line, &c.sub, 12.0, p.dim); None };
     // Anything with songs behind it can be played from its cover: the button shows
     // while the pointer is on the card, and a click on it does not open the page.
     let playable = !matches!(kind, Kind::Liked | Kind::Radio) && !c.id.starts_with("crates:");
-    if playable && (resp.hovered() || resp.is_pointer_button_down_on()) {
+    if playable && (hovered || resp.is_pointer_button_down_on()) {
         let button = Rect::from_center_size(art.right_bottom() - vec2(26.0, 26.0), vec2(36.0, 36.0));
         let over = ui.rect_contains_pointer(button);
         let c0 = button.center();
@@ -3291,9 +3391,9 @@ fn card(ui: &mut Ui, c: &Card, kind: Kind, width: f32) -> (Option<bool>, egui::R
         if over {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             if resp.clicked() {
-                return (Some(true), resp);
+                return (Some(true), resp, None);
             }
         }
     }
-    (resp.clicked().then_some(false), resp)
+    (resp.clicked().then_some(false), resp, to_artist)
 }

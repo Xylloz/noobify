@@ -17,6 +17,9 @@ pub struct Track {
     pub artist_id: String,
     /// Every credited artist as (name, id), for links to each one.
     pub credits: Vec<(String, String)>,
+    /// Who put an upload up, once the record it carries is known: `name` and
+    /// `artists` are then the record's own. Empty otherwise.
+    pub uploader: String,
     pub album: String,
     pub album_id: String,
     /// Small cover for rows.
@@ -36,6 +39,9 @@ pub struct Card {
     pub art: Option<String>,
     /// Release date for albums (`YYYY-MM-DD`), empty otherwise.
     pub date: String,
+    /// The artists `sub` names, as (name, id), when it names them: each one is a link
+    /// to their page.
+    pub by: Vec<(String, String)>,
 }
 
 #[derive(Default)]
@@ -109,6 +115,7 @@ fn track(v: &Value, album: Option<&Card>) -> Option<Track> {
         art,
         art_big,
         duration_ms: v["duration_ms"].as_u64().unwrap_or(0) as u32,
+        uploader: String::new(),
     })
 }
 
@@ -119,6 +126,7 @@ fn album_card(v: &Value) -> Option<Card> {
         sub: artist_names(&v["artists"]),
         art: image(&v["images"], 200),
         date: s(&v["release_date"]),
+        by: v["artists"].as_array().into_iter().flatten().map(|a| (s(&a["name"]), s(&a["id"]))).collect(),
     })
 }
 
@@ -129,6 +137,7 @@ fn artist_card(v: &Value) -> Option<Card> {
         sub: "Artist".into(),
         art: image(&v["images"], 200),
         date: String::new(),
+        by: Vec::new(),
     })
 }
 
@@ -139,6 +148,7 @@ fn playlist_card(v: &Value) -> Option<Card> {
         sub: s(&v["owner"]["display_name"]),
         art: image(&v["images"], 200),
         date: String::new(),
+        by: Vec::new(),
     })
 }
 

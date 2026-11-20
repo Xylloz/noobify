@@ -67,7 +67,7 @@ pub fn norm(s: &str) -> String {
 
 /// The (artist, title) to look for, and whether the artist can be relied on.
 pub fn wanted(t: &Track) -> (String, String, bool) {
-    if !crate::youtube::is_track(&t.uri) || crate::youtube::is_record(&t.uri) {
+    if !crate::youtube::is_track(&t.uri) || crate::youtube::is_record(&t.uri) || !t.uploader.is_empty() {
         return (t.credits.first().map(|c| c.0.clone()).unwrap_or_else(|| t.artists.clone()), t.name.clone(), true);
     }
     // Video titles are usually "Artist - Song (Official Video)".
@@ -280,7 +280,7 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), heard
     *source = "LRCLIB";
 
     let mut exact = format!("get?track_name={}&artist_name={}&duration={}", encode(&title), encode(&artist), secs as u32);
-    if !crate::youtube::is_track(&t.uri) || crate::youtube::is_record(&t.uri) {
+    if !crate::youtube::is_track(&t.uri) || crate::youtube::is_record(&t.uri) || !t.uploader.is_empty() {
         exact.push_str(&format!("&album_name={}", encode(&t.album)));
     }
     if let Some(lines) = get(&exact).and_then(|v| best(vec![v])) {
