@@ -37,3 +37,10 @@ opt-level = 2
 [profile.release]
 lto = "thin"
 strip = true
+
+# What is shipped (package.sh): the whole program optimised as one, about a sixth
+# smaller and a little quicker, for a build several times as long.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
