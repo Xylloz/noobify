@@ -57,6 +57,7 @@ fn track(v: &Value, album: Option<&Value>) -> Option<Track> {
         art: album["cover_medium"].as_str().map(str::to_owned),
         art_big: album["cover_xl"].as_str().or(album["cover_big"].as_str()).map(str::to_owned),
         duration_ms: v["duration"].as_u64().unwrap_or(0) as u32 * 1000,
+        uploader: String::new(),
     })
 }
 
@@ -71,16 +72,17 @@ pub fn song(uri: &str) -> Option<Track> {
 
 /// A cover to click for a song from the catalogue.
 pub fn song_card(t: &Track) -> Card {
-    Card { id: t.uri.clone(), name: t.name.clone(), sub: t.artists.clone(), art: t.art_big.clone().or(t.art.clone()), date: String::new() }
+    Card { id: t.uri.clone(), name: t.name.clone(), sub: t.artists.clone(), art: t.art_big.clone().or(t.art.clone()), date: String::new(), by: t.credits.clone() }
 }
 
 fn artist_card(v: &Value) -> Option<Card> {
-    Some(Card { id: id_of(v)?, name: v["name"].as_str()?.to_owned(), sub: "Artist".into(), art: v["picture_big"].as_str().or(v["picture_medium"].as_str()).map(str::to_owned), date: String::new() })
+    Some(Card { id: id_of(v)?, name: v["name"].as_str()?.to_owned(), sub: "Artist".into(), art: v["picture_big"].as_str().or(v["picture_medium"].as_str()).map(str::to_owned), by: Vec::new(), date: String::new() })
 }
 
 fn album_card(v: &Value, by: &str) -> Option<Card> {
     let by = v["artist"]["name"].as_str().unwrap_or(by);
-    Some(Card { id: id_of(v)?, name: v["title"].as_str()?.to_owned(), sub: by.to_owned(), art: v["cover_big"].as_str().or(v["cover_medium"].as_str()).map(str::to_owned), date: v["release_date"].as_str().unwrap_or_default().to_owned() })
+    let named = id_of(&v["artist"]).map(|id| vec![(by.to_owned(), id)]).unwrap_or_default();
+    Some(Card { by: named, id: id_of(v)?, name: v["title"].as_str()?.to_owned(), sub: by.to_owned(), art: v["cover_big"].as_str().or(v["cover_medium"].as_str()).map(str::to_owned), date: v["release_date"].as_str().unwrap_or_default().to_owned() })
 }
 
 /// The artist of this name, when the catalogue has one that is spelled the same.

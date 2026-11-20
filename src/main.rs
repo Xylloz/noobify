@@ -214,7 +214,7 @@ struct NameDialog {
 
 /// The seed card for a song's radio.
 fn radio_card(t: &Track) -> Card {
-    Card { id: t.uri.clone(), name: format!("{} Radio", t.name), sub: t.artists.clone(), art: t.art_big.clone().or(t.art.clone()), date: String::new() }
+    Card { id: t.uri.clone(), name: format!("{} Radio", t.name), sub: t.artists.clone(), art: t.art_big.clone().or(t.art.clone()), date: String::new(), by: t.credits.clone() }
 }
 
 struct App {
@@ -662,6 +662,7 @@ fn distinct_albums(tracks: &[Track]) -> Vec<Card> {
                 sub: t.artists.clone(),
                 art: t.art_big.clone(),
                 date: String::new(),
+                by: t.credits.clone(),
             });
         }
     }
@@ -675,7 +676,7 @@ fn shelf(title: &str, kind: Kind, cards: Vec<Card>) -> Section {
 /// The station that plays songs like an artist's.
 fn artist_radio(id: &str, name: &str, art: Option<String>) -> Card {
     let uri = if catalog::is_found(id) { id.to_owned() } else { format!("spotify:artist:{id}") };
-    Card { id: uri, name: format!("{name} Radio"), sub: name.to_owned(), art, date: String::new() }
+    Card { id: uri, name: format!("{name} Radio"), sub: name.to_owned(), art, date: String::new(), by: vec![(name.to_owned(), id.to_owned())] }
 }
 
 /// The line under an artist's name: only what Spotify's session really says, which
