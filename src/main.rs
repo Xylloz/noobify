@@ -1360,14 +1360,25 @@ impl App {
                         let spotify = if api.connected() { api.search(&q) } else { Ok(Default::default()) };
                         let (records, albums, artists) = records.join().unwrap_or_default();
                         let mut tracks = videos.join().unwrap_or_default();
-                        let from_youtube = tracks.len();
                         let found = match spotify {
                             Ok(found) => Some(found),
                             Err(e) if tracks.is_empty() => return Err(e),
                             Err(_) => None,
                         };
                         let from_spotify = found.as_ref().map_or(0, |f| f.tracks.len());
-                        let mut known: Vec<Track> = found.iter().flat_map(|f| f.tracks.iter().cloned()).chain(records).collect();
+                        let mut known: Vec<Track> = Vec::new();
+                        // A song is often listed once per album, single and deluxe edition
+                        // it is on: the first of those alike stands for them all.
+                        for t in found.iter().flat_map(|f| f.tracks.iter().cloned()).chain(records) {
+                            let alike = |k: &Track| lyrics::norm(&k.name) == lyrics::norm(&t.name) && lead_artist(k) == lead_artist(&t) && k.duration_ms.abs_diff(t.duration_ms) <= 2000;
+                            if !known.iter().any(alike) {
+                                known.push(t);
+                            }
+                        }
+                        // And an upload that is one of those very recordings, with no
+                        // picture of its own, is that song a second time.
+                        tracks.retain(|t| !known.iter().any(|k| youtube::same_recording(k, t)));
+                        let from_youtube = tracks.len();
                         let rest = known.split_off(known.len().min(5));
                         let lead = known.len();
                         tracks.splice(0..0, known);
