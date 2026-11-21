@@ -1359,16 +1359,6 @@ impl App {
             let on = self.show_lyrics;
             config::update(|c| c.lyrics = on);
         }
-        // The song's vibe, quietly: a dot of its colour and its name.
-        let vibe_on = crate::vibe::ON.load(std::sync::atomic::Ordering::Relaxed);
-        if let (true, false, Some((name, feel, section))) = (vibe_on, self.viz_style == OFF || self.viz.is_none(), crate::vibe::label()) {
-            corner.add_space(6.0);
-            let resp = corner.label(RichText::new(name).size(12.0).color(pal().dim));
-            let dot = pos2(resp.rect.left() - 7.0, resp.rect.center().y);
-            corner.painter().circle_filled(dot, 3.5, spectrum_color(0.0));
-            corner.add_space(10.0);
-            resp.on_hover_text(format!("This song's vibe: {name}, {feel}. Now: {section}."));
-        }
 
         // Cover, title and artists.
         let info = if has_words && !stacked {

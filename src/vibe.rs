@@ -37,258 +37,240 @@ const fn c(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-pub const VIBES: [Vibe; 18] = [
+pub const VIBES: [Vibe; 26] = [
+    Vibe {
+        name: "flamingo",
+        feel: "hot pink into coral, loud and sweet",
+        colors: [c(74, 10, 46), c(255, 45, 149), c(255, 111, 181), c(255, 138, 92)],
+        energy: 0.8,
+        valence: 0.85,
+        suits: [0.4, 0.0, 0.0, 0.4, 0.2, 0.0, 0.9],
+        muted: false,
+    },
     Vibe {
         name: "velvet",
         feel: "wine and plum, late and close",
-        colors: [
-            c(70, 16, 40),
-            c(168, 44, 98),
-            c(232, 102, 158),
-            c(255, 178, 206),
-        ],
+        colors: [c(60, 10, 36), c(168, 35, 94), c(224, 80, 142), c(255, 122, 184)],
         energy: 0.4,
         valence: 0.45,
         suits: [0.8, 0.3, 0.0, 0.1, 0.3, 0.0, 0.3],
         muted: false,
     },
     Vibe {
-        name: "smoke",
-        feel: "teal and slate with a glint of brass, a low-lit room",
-        colors: [
-            c(18, 40, 48),
-            c(52, 136, 146),
-            c(128, 200, 194),
-            c(228, 192, 122),
-        ],
-        energy: 0.3,
-        valence: 0.4,
-        suits: [0.3, 0.9, 0.0, 0.0, 0.1, 0.2, 0.0],
-        muted: false,
-    },
-    Vibe {
-        name: "neon",
-        feel: "magenta and cyan, a club at two in the morning",
-        colors: [
-            c(44, 10, 74),
-            c(228, 50, 196),
-            c(64, 222, 255),
-            c(214, 255, 250),
-        ],
+        name: "crimson",
+        feel: "blood red and flame, fierce",
+        colors: [c(42, 0, 8), c(208, 20, 46), c(255, 59, 78), c(255, 122, 60)],
         energy: 0.9,
-        valence: 0.7,
-        suits: [0.1, 0.0, 0.0, 0.9, 0.1, 0.0, 0.4],
+        valence: 0.25,
+        suits: [0.1, 0.0, 0.5, 0.1, 0.5, 0.0, 0.0],
         muted: false,
     },
     Vibe {
-        name: "grove",
-        feel: "moss and fern, daylight through leaves",
-        colors: [
-            c(22, 46, 24),
-            c(84, 150, 76),
-            c(168, 216, 126),
-            c(238, 228, 156),
-        ],
-        energy: 0.35,
-        valence: 0.6,
-        suits: [0.1, 0.2, 0.2, 0.0, 0.0, 0.9, 0.1],
-        muted: false,
-    },
-    Vibe {
-        name: "glacier",
-        feel: "ice blue and lavender, still and open",
-        colors: [
-            c(24, 36, 72),
-            c(100, 154, 232),
-            c(180, 216, 255),
-            c(216, 194, 255),
-        ],
-        energy: 0.2,
-        valence: 0.5,
-        suits: [0.0, 0.2, 0.0, 0.4, 0.1, 0.2, 0.2],
-        muted: false,
-    },
-    Vibe {
-        name: "concrete",
-        feel: "steel blue with acid lime, the city at street level",
-        colors: [
-            c(26, 32, 44),
-            c(86, 114, 154),
-            c(180, 198, 216),
-            c(198, 255, 70),
-        ],
-        energy: 0.7,
+        name: "scarlet",
+        feel: "red into violet, seductive",
+        colors: [c(42, 4, 24), c(200, 16, 46), c(255, 45, 106), c(168, 60, 255)],
+        energy: 0.6,
         valence: 0.4,
-        suits: [0.1, 0.0, 0.1, 0.3, 0.9, 0.0, 0.0],
+        suits: [0.6, 0.2, 0.2, 0.3, 0.5, 0.0, 0.3],
         muted: false,
     },
     Vibe {
         name: "ember",
         feel: "red-orange, amps turned up",
-        colors: [
-            c(62, 14, 8),
-            c(214, 70, 36),
-            c(255, 140, 72),
-            c(255, 214, 142),
-        ],
+        colors: [c(58, 12, 6), c(224, 64, 28), c(255, 122, 48), c(255, 179, 64)],
         energy: 0.8,
         valence: 0.45,
         suits: [0.3, 0.0, 0.8, 0.0, 0.1, 0.1, 0.0],
         muted: false,
     },
     Vibe {
-        name: "dusk",
-        feel: "violet into rose, the hour after sunset",
-        colors: [
-            c(36, 20, 64),
-            c(128, 76, 186),
-            c(232, 124, 172),
-            c(255, 192, 172),
-        ],
-        energy: 0.35,
-        valence: 0.55,
-        suits: [0.4, 0.1, 0.1, 0.3, 0.1, 0.1, 0.4],
-        muted: false,
-    },
-    Vibe {
-        name: "tide",
-        feel: "deep sea into aqua, rolling",
-        colors: [
-            c(8, 34, 52),
-            c(24, 124, 156),
-            c(76, 212, 202),
-            c(204, 255, 240),
-        ],
-        energy: 0.55,
-        valence: 0.55,
-        suits: [0.1, 0.1, 0.0, 0.4, 0.1, 0.4, 0.2],
-        muted: false,
-    },
-    Vibe {
-        name: "bloom",
-        feel: "coral, peach and mint, sun on your face",
-        colors: [
-            c(80, 28, 48),
-            c(242, 112, 132),
-            c(255, 184, 164),
-            c(154, 240, 202),
-        ],
+        name: "sunset",
+        feel: "orange, magenta and purple, the sky on fire",
+        colors: [c(42, 12, 48), c(255, 106, 44), c(255, 61, 127), c(155, 77, 255)],
         energy: 0.65,
-        valence: 0.85,
-        suits: [0.4, 0.0, 0.0, 0.1, 0.0, 0.1, 0.8],
+        valence: 0.7,
+        suits: [0.5, 0.1, 0.1, 0.3, 0.2, 0.1, 0.6],
         muted: false,
     },
     Vibe {
-        name: "ash",
-        feel: "silver and charcoal with one cold red, stark",
-        colors: [
-            c(22, 22, 26),
-            c(124, 124, 136),
-            c(212, 212, 222),
-            c(232, 62, 72),
-        ],
-        energy: 0.6,
-        valence: 0.2,
-        suits: [0.0, 0.1, 0.5, 0.3, 0.4, 0.0, 0.0],
-        muted: true,
-    },
-    Vibe {
-        name: "sunrise",
-        feel: "gold into rose, the first warm light",
-        colors: [
-            c(70, 30, 20),
-            c(240, 164, 64),
-            c(255, 212, 124),
-            c(255, 124, 144),
-        ],
-        energy: 0.6,
-        valence: 0.9,
-        suits: [0.5, 0.1, 0.0, 0.0, 0.0, 0.2, 0.4],
-        muted: false,
-    },
-    Vibe {
-        name: "abyss",
-        feel: "indigo and electric blue, deep and heavy",
-        colors: [
-            c(8, 10, 40),
-            c(44, 56, 176),
-            c(96, 146, 255),
-            c(176, 126, 255),
-        ],
-        energy: 0.75,
-        valence: 0.25,
-        suits: [0.0, 0.0, 0.3, 0.6, 0.4, 0.0, 0.0],
-        muted: false,
-    },
-    Vibe {
-        name: "candy",
-        feel: "bubblegum, lilac and lemon, pure fun",
-        colors: [
-            c(60, 20, 70),
-            c(255, 112, 202),
-            c(204, 154, 255),
-            c(255, 240, 124),
-        ],
+        name: "citrus",
+        feel: "lemon and lime, sharp and sunny",
+        colors: [c(42, 42, 4), c(245, 208, 0), c(198, 240, 0), c(255, 138, 0)],
         energy: 0.8,
-        valence: 0.95,
-        suits: [0.1, 0.0, 0.0, 0.3, 0.0, 0.0, 0.9],
+        valence: 0.9,
+        suits: [0.3, 0.0, 0.0, 0.3, 0.1, 0.1, 0.7],
+        muted: false,
+    },
+    Vibe {
+        name: "gold",
+        feel: "gold and amber, a warm glow",
+        colors: [c(58, 36, 0), c(240, 164, 0), c(255, 210, 63), c(255, 94, 58)],
+        energy: 0.55,
+        valence: 0.75,
+        suits: [0.7, 0.5, 0.1, 0.0, 0.4, 0.3, 0.3],
         muted: false,
     },
     Vibe {
         name: "jungle",
         feel: "emerald and gold, humid and alive",
-        colors: [
-            c(6, 40, 28),
-            c(24, 164, 104),
-            c(116, 232, 154),
-            c(242, 222, 96),
-        ],
+        colors: [c(4, 40, 26), c(16, 176, 100), c(63, 240, 140), c(242, 212, 60)],
         energy: 0.75,
         valence: 0.7,
         suits: [0.4, 0.1, 0.0, 0.4, 0.1, 0.3, 0.1],
         muted: false,
     },
     Vibe {
-        name: "haze",
-        feel: "dusty mauve and sage, a slow afternoon",
-        colors: [
-            c(40, 32, 40),
-            c(154, 124, 144),
-            c(204, 194, 174),
-            c(154, 194, 164),
-        ],
+        name: "acid",
+        feel: "neon green on black, a warehouse rave",
+        colors: [c(6, 26, 6), c(57, 255, 20), c(166, 255, 0), c(0, 229, 255)],
+        energy: 0.95,
+        valence: 0.6,
+        suits: [0.0, 0.0, 0.1, 0.9, 0.3, 0.0, 0.1],
+        muted: false,
+    },
+    Vibe {
+        name: "grove",
+        feel: "moss and fern, daylight through leaves",
+        colors: [c(20, 48, 26), c(63, 154, 74), c(127, 211, 106), c(216, 232, 90)],
+        energy: 0.35,
+        valence: 0.6,
+        suits: [0.1, 0.2, 0.2, 0.0, 0.0, 0.9, 0.1],
+        muted: false,
+    },
+    Vibe {
+        name: "mint",
+        feel: "mint and aqua, a cool breeze",
+        colors: [c(6, 42, 38), c(31, 209, 160), c(111, 255, 210), c(90, 180, 255)],
+        energy: 0.5,
+        valence: 0.75,
+        suits: [0.2, 0.2, 0.0, 0.4, 0.0, 0.2, 0.6],
+        muted: false,
+    },
+    Vibe {
+        name: "tide",
+        feel: "deep sea into aqua, rolling",
+        colors: [c(4, 32, 58), c(10, 134, 176), c(25, 211, 211), c(92, 255, 224)],
+        energy: 0.55,
+        valence: 0.55,
+        suits: [0.1, 0.1, 0.0, 0.4, 0.1, 0.4, 0.2],
+        muted: false,
+    },
+    Vibe {
+        name: "neon",
+        feel: "magenta and cyan, a club at two in the morning",
+        colors: [c(34, 8, 62), c(240, 32, 200), c(32, 216, 255), c(138, 92, 255)],
+        energy: 0.9,
+        valence: 0.7,
+        suits: [0.1, 0.0, 0.0, 0.9, 0.1, 0.0, 0.4],
+        muted: false,
+    },
+    Vibe {
+        name: "electric",
+        feel: "electric blue, bright and sharp",
+        colors: [c(4, 16, 74), c(20, 80, 255), c(63, 160, 255), c(0, 240, 255)],
+        energy: 0.85,
+        valence: 0.5,
+        suits: [0.0, 0.0, 0.3, 0.8, 0.4, 0.0, 0.2],
+        muted: false,
+    },
+    Vibe {
+        name: "glacier",
+        feel: "ice blue and lavender, still and open",
+        colors: [c(20, 32, 80), c(74, 140, 240), c(140, 196, 255), c(180, 140, 255)],
         energy: 0.2,
+        valence: 0.5,
+        suits: [0.0, 0.2, 0.0, 0.4, 0.1, 0.2, 0.2],
+        muted: false,
+    },
+    Vibe {
+        name: "midnight",
+        feel: "navy and moonlit blue, a cool night drive",
+        colors: [c(5, 10, 36), c(31, 63, 153), c(79, 127, 224), c(127, 216, 255)],
+        energy: 0.35,
+        valence: 0.35,
+        suits: [0.2, 0.7, 0.0, 0.3, 0.5, 0.1, 0.0],
+        muted: false,
+    },
+    Vibe {
+        name: "abyss",
+        feel: "indigo and electric blue, deep and heavy",
+        colors: [c(6, 8, 42), c(42, 46, 192), c(90, 108, 255), c(192, 64, 255)],
+        energy: 0.75,
+        valence: 0.25,
+        suits: [0.0, 0.0, 0.3, 0.6, 0.4, 0.0, 0.0],
+        muted: false,
+    },
+    Vibe {
+        name: "ultraviolet",
+        feel: "deep purple into UV pink, after dark",
+        colors: [c(20, 4, 46), c(106, 28, 208), c(160, 76, 255), c(255, 60, 224)],
+        energy: 0.7,
         valence: 0.45,
-        suits: [0.3, 0.4, 0.0, 0.1, 0.4, 0.1, 0.0],
-        muted: true,
+        suits: [0.0, 0.1, 0.3, 0.7, 0.5, 0.0, 0.2],
+        muted: false,
+    },
+    Vibe {
+        name: "lilac",
+        feel: "lilac and orchid, dreamy",
+        colors: [c(38, 18, 56), c(154, 92, 224), c(208, 140, 255), c(255, 138, 216)],
+        energy: 0.3,
+        valence: 0.65,
+        suits: [0.3, 0.2, 0.1, 0.3, 0.0, 0.1, 0.6],
+        muted: false,
+    },
+    Vibe {
+        name: "dusk",
+        feel: "violet into rose, the hour after sunset",
+        colors: [c(32, 18, 62), c(122, 68, 192), c(224, 106, 168), c(255, 138, 122)],
+        energy: 0.35,
+        valence: 0.55,
+        suits: [0.4, 0.1, 0.1, 0.3, 0.1, 0.1, 0.4],
+        muted: false,
+    },
+    Vibe {
+        name: "synth",
+        feel: "pink, purple and blue, a retro night drive",
+        colors: [c(18, 10, 58), c(255, 42, 138), c(138, 60, 255), c(41, 200, 255)],
+        energy: 0.75,
+        valence: 0.65,
+        suits: [0.1, 0.0, 0.1, 0.8, 0.2, 0.0, 0.5],
+        muted: false,
     },
     Vibe {
         name: "storm",
         feel: "slate and lightning violet, charged",
-        colors: [
-            c(20, 24, 40),
-            c(74, 84, 126),
-            c(154, 144, 232),
-            c(242, 242, 255),
-        ],
+        colors: [c(18, 22, 40), c(68, 80, 138), c(138, 128, 240), c(168, 150, 255)],
         energy: 0.85,
         valence: 0.2,
         suits: [0.0, 0.0, 0.7, 0.4, 0.2, 0.0, 0.0],
         muted: false,
     },
     Vibe {
-        name: "crimson",
-        feel: "blood red and blush, fierce",
-        colors: [
-            c(40, 0, 10),
-            c(204, 24, 54),
-            c(255, 84, 96),
-            c(255, 204, 206),
-        ],
-        energy: 0.9,
-        valence: 0.25,
-        suits: [0.1, 0.0, 0.5, 0.1, 0.5, 0.0, 0.0],
+        name: "smoke",
+        feel: "teal and slate with a glint of brass, a low-lit room",
+        colors: [c(16, 38, 46), c(47, 138, 148), c(108, 200, 192), c(232, 184, 80)],
+        energy: 0.3,
+        valence: 0.4,
+        suits: [0.3, 0.9, 0.0, 0.0, 0.1, 0.2, 0.0],
         muted: false,
+    },
+    Vibe {
+        name: "ash",
+        feel: "silver and charcoal with one cold red, stark",
+        colors: [c(22, 22, 26), c(112, 112, 128), c(184, 184, 200), c(240, 48, 62)],
+        energy: 0.6,
+        valence: 0.2,
+        suits: [0.0, 0.1, 0.5, 0.3, 0.4, 0.0, 0.0],
+        muted: true,
+    },
+    Vibe {
+        name: "haze",
+        feel: "dusty mauve and sage, a slow afternoon",
+        colors: [c(40, 32, 40), c(154, 112, 144), c(200, 168, 192), c(138, 192, 160)],
+        energy: 0.2,
+        valence: 0.45,
+        suits: [0.3, 0.4, 0.0, 0.1, 0.4, 0.1, 0.0],
+        muted: true,
     },
 ];
 
@@ -404,6 +386,13 @@ struct Song {
     now: usize,
     was: usize,
     turned: Instant,
+    /// The vibe's partner for this song, a neighbour on the colour wheel, and how far
+    /// the colours have moved into it (0 to 1): choruses, drops and builds move in,
+    /// verses come back, and a long stretch of one part sways between the two.
+    alt: usize,
+    shift: f32,
+    /// How long the song has been in its present section, in seconds.
+    held: f32,
     /// Whether it was looked at again once the song's real energy was heard.
     rethought: bool,
     // Loudness: quick, over a few seconds, over the song so far.
@@ -509,6 +498,22 @@ fn scores(s: &Song, lately: &[usize]) -> Vec<f32> {
         .collect()
 }
 
+/// Picks the partner of `s`'s vibe: of those whose main colour sits a little round
+/// the colour wheel from its own (far enough to be seen, near enough to blend), the
+/// one that fits the song best.
+fn pair(s: &mut Song, lately: &[usize]) {
+    let scores = scores(s, lately);
+    let (home, _) = hue_of(VIBES[s.now].colors[1]);
+    let apart = |i: usize| {
+        let d = (hue_of(VIBES[i].colors[1]).0 - home).abs() % 360.0;
+        d.min(360.0 - d)
+    };
+    s.alt = (0..VIBES.len())
+        .filter(|&i| i != s.now && !VIBES[i].muted && (35.0..=160.0).contains(&apart(i)))
+        .max_by(|a, b| scores[*a].total_cmp(&scores[*b]))
+        .unwrap_or((s.now + 1) % VIBES.len());
+}
+
 /// A song as nothing is known of it yet but its words.
 fn fresh(uri: &str, family: [f32; 7]) -> Song {
     Song {
@@ -520,6 +525,9 @@ fn fresh(uri: &str, family: [f32; 7]) -> Song {
         now: 0,
         was: 0,
         turned: Instant::now(),
+        alt: 0,
+        shift: 0.0,
+        held: 0.0,
         rethought: false,
         quick: 0.0,
         slow: 0.0,
@@ -544,6 +552,7 @@ pub fn song(track: &crate::api::Track) {
     let previous = SONG.lock().unwrap().as_ref().map(|old| old.now);
     let lately = LATELY.lock().unwrap().clone();
     s.now = choose(&s, &lately);
+    pair(&mut s, &lately);
     s.was = previous.unwrap_or(s.now);
     LATELY.lock().unwrap().push(s.now);
     {
@@ -597,6 +606,7 @@ fn update(uri: &str, f: impl FnOnce(&mut Song)) {
         let best = choose(s, &others);
         if best != s.now {
             (s.was, s.now, s.turned) = (s.now, best, Instant::now());
+            pair(s, &others);
             let mut lately = LATELY.lock().unwrap();
             if let Some(last) = lately.last_mut() {
                 *last = best;
@@ -682,6 +692,7 @@ pub fn hear(bars: &[f32]) {
     }
     let step = (want - s.lift).clamp(-dt * 0.35, dt * 0.35);
     s.lift += step;
+    let before = s.section;
     // The section from the map when there is one; otherwise a rough guess from the
     // lift and the clock.
     if let Some(m) = &s.map {
@@ -721,6 +732,22 @@ pub fn hear(bars: &[f32]) {
             s.section
         };
     }
+    // The partner's share: by the part of the song it is in, a long stretch of one
+    // part swaying between the two every twenty seconds or so. Into a drop it moves
+    // in under a second; otherwise over a couple.
+    s.held = if s.section == before { s.held + dt } else { 0.0 };
+    let part = s.section;
+    let mut target: f32 = match part {
+        "chorus" | "drop" => 1.0,
+        "bridge" | "break" => 0.7,
+        "build" => 0.45,
+        _ => 0.0,
+    };
+    if s.held > 30.0 && ((s.held - 30.0) / 20.0) as u32 % 2 == 0 {
+        target = if target > 0.5 { 0.35 } else { 0.6 };
+    }
+    let secs = if part == "drop" { 0.7 } else { 2.5 };
+    s.shift += (target - s.shift) * (dt / secs).min(1.0);
     // Once the song's real energy has been heard, its vibe may change, once.
     if !s.rethought && s.heard > 20.0 {
         s.rethought = true;
@@ -736,6 +763,7 @@ pub fn hear(bars: &[f32]) {
             .unwrap_or(s.now);
         if best != s.now && scores[best] > scores[s.now] + 0.35 {
             (s.was, s.now, s.turned) = (s.now, best, Instant::now());
+            pair(s, &others);
             drop(lately);
             if let Some(last) = LATELY.lock().unwrap().last_mut() {
                 *last = best;
@@ -751,17 +779,9 @@ pub fn now() -> Option<([Color32; 4], f32, f32)> {
     let s = song.as_ref()?;
     let k = (s.turned.elapsed().as_secs_f32() / 3.0).min(1.0);
     let k = k * k * (3.0 - 2.0 * k);
-    let (a, b) = (&VIBES[s.was].colors, &VIBES[s.now].colors);
-    let colors = std::array::from_fn(|i| a[i].lerp_to_gamma(b[i], k));
+    let (a, b, c) = (&VIBES[s.was].colors, &VIBES[s.now].colors, &VIBES[s.alt].colors);
+    let colors = std::array::from_fn(|i| a[i].lerp_to_gamma(b[i], k).lerp_to_gamma(c[i], s.shift));
     Some((colors, s.lift, s.loud))
-}
-
-/// The playing song's vibe, for showing: its name, what it feels like, and the
-/// section the song is in now.
-pub fn label() -> Option<(&'static str, &'static str, &'static str)> {
-    let song = SONG.lock().unwrap();
-    let s = song.as_ref()?;
-    Some((VIBES[s.now].name, VIBES[s.now].feel, s.section))
 }
 
 /// Whether a change of vibe is still fading in, so the window keeps drawing.
@@ -791,6 +811,7 @@ pub fn message(pos_secs: f32) -> Option<serde_json::Value> {
         "t": "v",
         "song": s.uri,
         "name": v.name,
+        "feel": v.feel,
         "colors": [rgb(front), rgb(colors[3]), rgb(colors[1]), rgb(colors[0])],
         "energy": round(energy),
         "valence": round(v.valence),
@@ -843,7 +864,7 @@ mod tests {
             let extra = lately.len().saturating_sub(6);
             lately.drain(..extra);
         }
-        let warm = count[6] + count[11];
+        let warm: usize = ["ember", "gold", "sunset", "citrus"].iter().map(|w| count[VIBES.iter().position(|v| v.name == *w).unwrap()]).sum();
         assert!(warm < 40, "warm vibes {warm} of 200: {count:?}");
         assert!(
             count.iter().filter(|c| **c > 0).count() >= 12,
@@ -855,9 +876,40 @@ mod tests {
         );
     }
 
+    /// The vibes go round the whole colour wheel, and none of them ends in white: the
+    /// bright end and the flare keep their colour (the muted two aside).
+    #[test]
+    fn the_vibes_cover_the_rainbow_in_colour() {
+        let mut wheel = [false; 12];
+        for v in &VIBES {
+            let (hue, _) = hue_of(v.colors[1]);
+            wheel[(hue / 30.0) as usize % 12] |= !v.muted;
+            if !v.muted {
+                for c in &v.colors[1..] {
+                    assert!(hue_of(*c).1 >= 0.3, "{} has a whitish colour {c:?}", v.name);
+                }
+            }
+        }
+        assert!(wheel.iter().filter(|w| **w).count() >= 10, "{wheel:?}");
+    }
+
+    /// Every vibe has a partner to move into for a chorus: another colour, a little
+    /// round the wheel.
+    #[test]
+    fn every_vibe_has_a_partner_round_the_wheel() {
+        for now in 0..VIBES.len() {
+            let mut s = fresh("song", [0.0; 7]);
+            s.now = now;
+            pair(&mut s, &[]);
+            let (a, b) = (hue_of(VIBES[now].colors[1]).0, hue_of(VIBES[s.alt].colors[1]).0);
+            let d = (a - b).abs() % 360.0;
+            assert!(s.alt != now && (VIBES[now].muted || (35.0..=160.0).contains(&d.min(360.0 - d))), "{} with {}", VIBES[now].name, VIBES[s.alt].name);
+        }
+    }
+
     #[test]
     fn a_blue_cover_leans_to_blue_vibes() {
-        let blues = ["glacier", "abyss", "tide", "smoke", "concrete", "storm"];
+        let blues = ["glacier", "abyss", "tide", "smoke", "electric", "midnight", "storm", "mint"];
         let mut hits = 0;
         for n in 0..40 {
             let mut s = fresh(&format!("song{n}"), [0.0; 7]);
