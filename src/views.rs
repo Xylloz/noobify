@@ -1340,7 +1340,7 @@ impl App {
             self.want_lyrics(&ctx, &t);
         }
         self.want_facts(&ctx, &t);
-        if playing && ctx.input(|i| i.focused) {
+        if playing && (ctx.input(|i| i.focused) || crate::bench()) {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         let lines = if self.show_lyrics { self.lyrics.as_ref().and_then(|(_, l)| l.clone()) } else { Some(Vec::new()) };
@@ -1562,7 +1562,18 @@ impl App {
             if now.is_some_and(|i| i != self.lyric_at) && self.lyric_at == usize::MAX {
                 ctx.data_mut(|d| d.remove::<f64>(hold)); // a new song starts in place
             }
-            let follow = now.is_some() && ctx.data(|d| d.get_temp::<f64>(hold)).is_none_or(|at| time - at > 4.0);
+            // Scrolled to once for each line (and again when the space changes, or after a
+            // pause by hand): asked every frame, egui starts the scroll over each time, so
+            // it never arrives and the window is redrawn without end.
+            let scrolled = egui::Id::NULL.with(("lyrics-scrolled", &t.uri));
+            let place = (now, area.size().x.round() as i32, area.size().y.round() as i32);
+            if by_hand {
+                ctx.data_mut(|d| d.remove::<(Option<usize>, i32, i32)>(scrolled));
+            }
+            let follow = now.is_some() && ctx.data(|d| d.get_temp::<f64>(hold)).is_none_or(|at| time - at > 4.0) && ctx.data(|d| d.get_temp(scrolled)) != Some(place);
+            if follow {
+                ctx.data_mut(|d| d.insert_temp(scrolled, place));
+            }
             let mut seek = None;
             // Each song has its own scroll position, starting at the top: one shared by all
             // songs left a new song wherever the last one ended until its first line was sung.
@@ -1687,7 +1698,7 @@ impl App {
         };
         if playing {
             // Animate smoothly only while the window is in use; tick once a second otherwise.
-            let focused = ctx.input(|i| i.focused);
+            let focused = ctx.input(|i| i.focused) || crate::bench();
             ctx.request_repaint_after(Duration::from_millis(if focused { 120 } else { 1000 }));
         }
         let dur = cur.as_ref().map_or(0, |t| t.duration_ms);

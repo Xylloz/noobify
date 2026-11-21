@@ -789,10 +789,11 @@ pub(crate) fn offscreen() -> bool {
     *OFF.get_or_init(|| std::env::args().any(|a| a == "--offscreen" || a == "--bench"))
 }
 
-/// A `--bench` run: a test run whose window is on the screen.
+/// A `--bench` run: a test run whose window is on the screen, animating as if it
+/// had the focus (with `--blur`, as it does without the focus).
 pub(crate) fn bench() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::args().any(|a| a == "--bench"))
+    *ON.get_or_init(|| std::env::args().any(|a| a == "--bench") && !std::env::args().any(|a| a == "--blur"))
 }
 
 fn trace(what: &str) {

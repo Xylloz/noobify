@@ -46,6 +46,7 @@ fn private_bytes() -> usize {
 
 /// While tracing, writes a line every five seconds, from a thread of its own (a window
 /// in the background draws seldom, and the lines must keep coming).
+static CAUSES: std::sync::Mutex<std::collections::BTreeMap<String, u32>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// Frames drawn, for the frame rate in the lines.
 static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -55,6 +56,11 @@ pub fn report(ctx: &eframe::egui::Context) {
         return;
     }
     FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // What asked for this frame, counted (shown in the next line).
+    for cause in ctx.repaint_causes() {
+        let file = cause.file.rsplit(['/', '\\']).next().unwrap_or(cause.file);
+        *CAUSES.lock().unwrap().entry(format!("{file}:{}", cause.line)).or_default() += 1;
+    }
     let ctx = ctx.clone();
     STARTED.call_once(move || {
         std::thread::spawn(move || {
@@ -92,6 +98,10 @@ fn line(ctx: &eframe::egui::Context) {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let frames = FRAMES.load(std::sync::atomic::Ordering::Relaxed);
     let fps = (frames - LAST.swap(frames, std::sync::atomic::Ordering::Relaxed)) as f64 / 5.0;
+    let mut causes: Vec<(u32, String)> = std::mem::take(&mut *CAUSES.lock().unwrap()).into_iter().map(|(k, n)| (n, k)).collect();
+    causes.sort_by(|a, b| b.cmp(a));
+    let causes: Vec<String> = causes.iter().take(3).map(|(n, k)| format!("{k}x{n}")).collect();
+    crate::trace(&format!("repaints by {}", causes.join(" ")));
     crate::trace(&format!(
         "mem fps {:.0} private {:.0} heap {:.0} | textures: font {:.1}, {count} pictures {:.1} (largest {}) | loaders: files {:.1}, decoded {:.1}",
         fps,
