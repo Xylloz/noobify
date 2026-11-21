@@ -6,6 +6,25 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.3.5
+
+Colours that run the whole rainbow and move with the song, cleaner Home shelves, and a quicker For you.
+
+### Improved
+- **Visualiser colours**: 26 moods instead of 18, with far more red, pink, purple and blue, and none fading to white. Colours now shift into a second mood for choruses, drops and builds, and drift back for verses.
+- **For you opens at once**: Its songs are found in the background while you listen, so the tab no longer starts from scratch.
+- **Your corner of the title bar**: Without Spotify it shows your name and a round mark instead of "YouTube". Its menu says whether Spotify is connected and marks Listening stats and Settings. You can change the name in Settings.
+- **Songs from YouTube know their album**: A song playing from an upload finds its record, so it shows the album, and the artist's name opens their page.
+- **The logo goes Home**: Clicking noobify's logo or name in the title bar takes you Home.
+
+### Changed
+- **Mixes and sets**: Home has one shelf of mixes and sets from the artists you play, in place of two that repeated each other. Every one is a real mix or DJ set, not a long video about something else.
+- **Saving a song**: Choose WAV or MP3. The untouched original stream is no longer offered.
+- **The mood's name** no longer sits above the lyrics.
+
+### Fixed
+- **Blocked updates**: When Windows blocks an update, noobify opens that version's GitHub page and starts again as it was. Settings explains how to install it from there.
+
 ## 0.3.2
 
 Your Discord status now stands level with Spotify's, and friends can listen along.
