@@ -127,3 +127,17 @@ fn a_mix_title_is_a_mix_and_nothing_else() {
         assert!(!is_mix_title(no), "{no}");
     }
 }
+
+/// An upload of 90210 finds its record (album, artist page) in the catalogue.
+#[test]
+#[ignore]
+fn record_of_an_upload() {
+    let t = Track { uri: "youtube:x".into(), name: "90210".into(), artists: "Travis Scott".into(), duration_ms: 339_000, ..Default::default() };
+    let (artist, title, sure) = crate::lyrics::wanted(&t);
+    let r = crate::catalog::find(&artist, &title);
+    println!("{artist} / {title} / sure {sure}: {:?}", r.as_ref().map(|r| (&r.album, &r.album_id, &r.artist_id)));
+    println!("artist page: {:?}", crate::catalog::artist("Travis Scott").map(|c| c.id));
+    let r = r.expect("no record");
+    println!("record {} ms; sure {sure}", r.duration_ms);
+    assert!(!r.album_id.is_empty());
+}

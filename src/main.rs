@@ -152,6 +152,8 @@ enum Msg {
     /// The uploads a song could play from, for the song with this uri.
     Versions(String, Result<Vec<youtube::Version>, String>),
     Chapters(String, Vec<(u32, String)>),
+    /// The record an upload plays (by its uri), when the catalogue has it.
+    Record(String, Track),
     Suggested(String, Vec<Track>),
     /// The official music video to show for a song (by uri), if it has one.
     VideoKind(String, Option<video::Picture>),
@@ -257,6 +259,8 @@ struct App {
     signing_in: bool,
     /// Running as a YouTube player only, without a Spotify account.
     no_spotify: bool,
+    /// The upload whose record was last looked up (see `want_record`).
+    record_of: String,
     notice: Option<String>,
     /// Why the Spotify library in the sidebar could not be read, when it could not.
     library_error: Option<String>,
@@ -658,6 +662,21 @@ fn discover(track: &Track, player: &PlayerHandle, heard: &[Track]) -> Vec<Track>
     out
 }
 
+/// The artist called `name` (only exactly that, letter case and accents aside): on
+/// Spotify when signed in to it, else in the open catalogue.
+fn artist_named(api: &api::Api, spotify: bool, name: &str) -> Option<Card> {
+    let want = lyrics::norm(name);
+    if want.is_empty() {
+        return None;
+    }
+    if spotify {
+        if let Some(c) = api.search(name).ok().and_then(|r| r.artists.into_iter().find(|a| lyrics::norm(&a.name) == want)) {
+            return Some(c);
+        }
+    }
+    catalog::artist(name)
+}
+
 /// Where the last copy of a page is kept so it can be shown at once next time.
 /// Searches and one-off pages are not kept.
 fn snapshot_file(nav: &Nav) -> Option<std::path::PathBuf> {
@@ -666,7 +685,7 @@ fn snapshot_file(nav: &Nav) -> Option<std::path::PathBuf> {
         Nav::Liked => "liked".to_owned(),
         Nav::Playlist(c) => format!("playlist-{}", c.id),
         Nav::Album(id) => format!("album-{id}"),
-        Nav::Artist(c) => format!("artist-{}", c.id),
+        Nav::Artist(c) if !c.id.is_empty() => format!("artist-{}", c.id),
         _ => return None,
     };
     let safe: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
@@ -745,6 +764,7 @@ impl App {
             client_id: cfg.client_id.clone(),
             signing_in: false,
             no_spotify: false,
+            record_of: String::new(),
             notice: None,
             library_error: None,
             library_read: false,
@@ -1141,6 +1161,7 @@ impl App {
         let (tx, ctx, live) = (self.tx.clone(), ctx.clone(), self.load_id.clone());
         let (playlists, player) = (self.playlists.clone(), self.player.clone());
         let session_player = player.clone();
+        let spotify = !self.no_spotify;
         let radio = move |uri: &str| player.as_ref().ok_or("Audio is unavailable".to_owned()).and_then(|p| p.radio(uri));
         std::thread::spawn(move || {
             let send = |m: Msg| {
@@ -1156,6 +1177,12 @@ impl App {
             };
             let alive = || live.load(Ordering::Relaxed) == id;
             let result = (|| -> Result<(), String> {
+                // A song from an upload knows its artist only by name: their page is
+                // found by it, on Spotify when signed in, else in the open catalogue.
+                let nav = match nav {
+                    Nav::Artist(c) if c.id.is_empty() => Nav::Artist(artist_named(&api, spotify, &c.name).ok_or(format!("No page was found for {}", c.name))?),
+                    nav => nav,
+                };
                 match nav {
                     Nav::Shelf(_) | Nav::NowPlaying | Nav::Settings | Nav::Stats => Ok(()),
                     Nav::Radio(c) => {
@@ -1694,6 +1721,27 @@ impl App {
         });
     }
 
+    /// Looks up, once, the record a playing upload is of, so it shows its album and
+    /// its artist's page like any record does (see `Msg::Record`).
+    fn want_record(&mut self, ctx: &egui::Context, track: &Track) {
+        if self.record_of == track.uri || self.demo || !youtube::is_track(&track.uri) || youtube::is_record(&track.uri) || !track.album_id.is_empty() {
+            return;
+        }
+        self.record_of = track.uri.clone();
+        let (tx, ctx, track) = (self.tx.clone(), ctx.clone(), track.clone());
+        std::thread::spawn(move || {
+            // The record has to credit the artist named and carry the title. When the
+            // artist is only the channel's name, it also has to be as long as the
+            // upload, give or take a few seconds: a video with an intro is left be.
+            let (artist, title, sure) = lyrics::wanted(&track);
+            let fits = |r: &Track| sure || (track.duration_ms > 0 && r.duration_ms.abs_diff(track.duration_ms) <= 6_000);
+            if let Some(record) = catalog::find(&artist, &title).filter(|r| !r.album_id.is_empty() && fits(r)) {
+                let _ = tx.send(Msg::Record(track.uri.clone(), record));
+                ctx.request_repaint();
+            }
+        });
+    }
+
     /// Chapters of the track that is playing; empty for anything without them.
     fn chapters_for(&mut self, ctx: &egui::Context, track: &Track) -> Vec<(u32, String)> {
         if let Some((uri, list)) = &self.chapters {
@@ -2190,6 +2238,19 @@ impl App {
                         self.lyric_heard = heard;
                         self.lyrics = Some((uri, Some(lines)));
                         self.lyric_at = usize::MAX;
+                    }
+                }
+                Msg::Record(uri, record) => {
+                    // Kept on the song in the queue itself, so everything showing it
+                    // (the bar, Now playing, the Discord status) has it.
+                    if let Some(player) = &self.player {
+                        let mut s = player.state.lock().unwrap();
+                        for t in s.queue.iter_mut().filter(|t| t.uri == uri && t.album_id.is_empty()) {
+                            (t.album, t.album_id) = (record.album.clone(), record.album_id.clone());
+                            if t.artist_id.is_empty() {
+                                (t.artist_id, t.credits) = (record.artist_id.clone(), record.credits.clone());
+                            }
+                        }
                     }
                 }
                 Msg::Chapters(uri, list) => {

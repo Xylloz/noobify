@@ -90,6 +90,7 @@ impl eframe::App for App {
         let playing_now = self.player.as_ref().and_then(|p| p.state.lock().unwrap().current().cloned());
         if let Some(t) = &playing_now {
             self.want_art(&ctx, t);
+            self.want_record(&ctx, t);
             self.note_played(t);
         }
         let at = self.player.as_ref().map_or(0, |p| p.state.lock().unwrap().position_ms());
@@ -1415,7 +1416,7 @@ impl App {
         if centred {
             // Centred text cannot be split into links, so the whole line opens the first artist.
             let line = words_ui.add(Label::new(RichText::new(&t.artists).size(14.0).color(p.dim)).truncate().sense(Sense::click()));
-            if uploaded_by(line, &t.uploader).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !t.artist_id.is_empty() {
+            if uploaded_by(line, &t.uploader).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !t.artists.is_empty() {
                 self.open(&ctx, artist_nav(&t));
             }
         } else {
@@ -1712,7 +1713,7 @@ impl App {
                             ui.set_max_width(if album.is_some() { whole * 0.55 } else { whole });
                             ui.add(Label::new(text).truncate().sense(Sense::click()))
                         });
-                        if uploaded_by(by.inner, &t.uploader).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !t.artist_id.is_empty() {
+                        if uploaded_by(by.inner, &t.uploader).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !t.artists.is_empty() {
                             open = Some(artist_nav(t));
                         }
                         if let Some(album) = album {
@@ -2322,9 +2323,9 @@ fn portrait(ui: &Ui, rect: Rect, url: &str) {
 fn credit_links(ui: &Ui, rect: Rect, t: &Track, size: f32, row: usize) -> Option<Nav> {
     let p = pal();
     if t.credits.iter().all(|(_, id)| id.is_empty()) {
-        // No credits to split up: the whole line is the one artist's link, when the
-        // song knows their page.
-        if t.artist_id.is_empty() {
+        // No credits to split up: the whole line is the first artist's link (by name,
+        // when the song does not know their page: see `artist_named`).
+        if t.artists.is_empty() {
             text_in(ui, rect, &t.artists, size, p.dim);
             return None;
         }
@@ -3385,7 +3386,7 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
                 *act = Some(if t.album_id.is_empty() { Act::FindAlbum(t.clone()) } else { Act::Open(Nav::Album(t.album_id.clone())) });
                 ui.close();
             }
-            if !t.artist_id.is_empty() && ui.button("Go to artist").clicked() {
+            if !t.artists.is_empty() && ui.button("Go to artist").clicked() {
                 *act = Some(Act::Open(artist_nav(t)));
                 ui.close();
             }
