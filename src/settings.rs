@@ -217,7 +217,8 @@ impl App {
                 self.unfold(Unfolded::Hidden);
             }
             if self.unfolded == Unfolded::Hidden {
-                if let Some(back) = taken_back(ui, "hidden", &cfg.hidden, "Show again") {
+                let named: Vec<(String, String)> = cfg.hidden.iter().map(|(id, name)| (id.clone(), if name.trim().is_empty() { "Untitled playlist".to_owned() } else { name.clone() })).collect();
+                if let Some(back) = taken_back(ui, "hidden", &named, "Show again") {
                     self.unhide(ctx, back.as_deref());
                 }
             }

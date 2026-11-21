@@ -17,6 +17,8 @@ const CARD_GAP: f32 = 16.0;
 enum Act {
     /// Load this page again.
     Reload(Nav),
+    /// Take a playlist that is gone off the library list, and leave its page.
+    Remove(Card),
     /// Take back the removal the message on screen is about.
     Undo,
     /// Not interested: (kind, key, label) as `dig::pass` takes them.
@@ -855,9 +857,19 @@ impl App {
             if let Some(e) = self.page_error.as_ref().or(self.notice.as_ref()) {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(theme::danger(), e);
-                    // A page that failed to load can be asked for again.
-                    if self.page_error.is_some() && ui.link("Try again").clicked() {
-                        act = self.nav.clone().map(Act::Reload);
+                    // A playlist that is gone can only be taken off the list; any other
+                    // page that failed to load can be asked for again.
+                    match &self.nav {
+                        Some(Nav::Playlist(c)) if self.page_error.as_deref() == Some(crate::PLAYLIST_GONE) => {
+                            if ui.link("Remove from library").on_hover_text("Takes it out of noobify only. It can be brought back from Settings.").clicked() {
+                                act = Some(Act::Remove(c.clone()));
+                            }
+                        }
+                        _ => {
+                            if self.page_error.is_some() && ui.link("Try again").clicked() {
+                                act = self.nav.clone().map(Act::Reload);
+                            }
+                        }
                     }
                 });
             }
@@ -1088,6 +1100,10 @@ impl App {
             Some(Act::PlayCard(kind, c)) => self.play_card(&ctx, kind, c),
             Some(Act::Undo) => self.undo(&ctx),
             Some(Act::Reload(nav)) => self.go(&ctx, nav),
+            Some(Act::Remove(c)) => {
+                self.hide_from_library(&c);
+                self.go(&ctx, Nav::Home);
+            }
             Some(Act::Rematch(track)) => {
                 // The uploads are looked up off the UI thread; the window shows meanwhile.
                 let (tx, wake, song) = (self.tx.clone(), ctx.clone(), track.clone());

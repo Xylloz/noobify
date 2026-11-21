@@ -47,6 +47,9 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 /// How long a loaded Home screen is reused before it is fetched again.
+/// What a playlist page says when Spotify will not share its songs.
+pub(crate) const PLAYLIST_GONE: &str = "Spotify won't share this playlist's songs: its owner deleted it or made it private.";
+
 const HOME_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Clone)]

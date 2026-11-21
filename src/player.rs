@@ -744,7 +744,12 @@ impl Engine {
         self.connect().await?;
         let session = self.session.clone().ok_or("Not connected to Spotify")?;
         let uri = SpotifyUri::from_uri(&format!("spotify:playlist:{id}")).map_err(|e| e.to_string())?;
-        let list = Playlist::get(&session, &uri).await.map_err(|e| e.to_string())?;
+        // Spotify refuses a playlist its owner deleted or made private, though it
+        // stays in the lists of those who followed it.
+        let list = Playlist::get(&session, &uri).await.map_err(|e| {
+            let said = e.to_string();
+            if said.contains("403") || said.contains("404") || said.contains("Permission denied") || said.contains("not found") { crate::PLAYLIST_GONE.to_owned() } else { said }
+        })?;
         let uris: Vec<SpotifyUri> = list.tracks().filter(|u| matches!(u, SpotifyUri::Track { .. })).take(600).cloned().collect();
         Ok(tracks_of(&session, &uris).await)
     }

@@ -115,7 +115,9 @@ pub async fn playlists(session: &Session) -> Result<Vec<Listed>, String> {
                 _ => 1,
             });
             let own = inner(attributes, 3).first().filter(|p| !p.is_empty()).map(|p| format!("https://i.scdn.co/image/{}", p.iter().map(|b| format!("{b:02x}")).collect::<String>()));
-            found.push(Some(Listed { id: id.to_owned(), name: text(attributes, 1), owner: text(about, 5), art: sized.map(|(_, url)| url).or(own) }));
+            // (A playlist can have no name at all.)
+            let name = Some(text(attributes, 1)).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Untitled playlist".to_owned());
+            found.push(Some(Listed { id: id.to_owned(), name, owner: text(about, 5), art: sized.map(|(_, url)| url).or(own) }));
         }
         if total.is_none_or(|total| found.len() >= total) || found.len() == before {
             break;
