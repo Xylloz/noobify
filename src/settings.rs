@@ -293,11 +293,27 @@ impl App {
             });
         }
         self.equaliser_row(ui);
-        row(ui, "Media keys", "Your keyboard's play, next and previous keys. Takes effect the next time noobify starts.", |ui| {
-            if switch(ui, cfg.media_keys) {
-                config::update(|c| c.media_keys = !cfg.media_keys);
+
+        heading(ui, "SHORTCUTS");
+        row(ui, "Work from anywhere", "Ctrl+Alt+Space plays or pauses, Ctrl+Alt+← and → skip, Ctrl+Alt+↑ and ↓ turn noobify up and down, from any app and most games. While on, other apps don't get these keys.", |ui| {
+            if switch(ui, cfg.global_keys) {
+                config::update(|c| c.global_keys = !cfg.global_keys);
+                crate::player::hotkeys_changed();
             }
         });
+        let taken = crate::player::TAKEN.lock().unwrap().clone();
+        if cfg.global_keys && !taken.is_empty() {
+            ui.label(RichText::new(format!("Another app already uses {}, so noobify can't.", taken.join(", "))).size(12.0).color(theme::pal().dim));
+        }
+        row(ui, "Media keys", "Your keyboard's or headset's play, next and previous keys, from any app.", |ui| {
+            if switch(ui, cfg.media_keys) {
+                config::update(|c| c.media_keys = !cfg.media_keys);
+                crate::player::hotkeys_changed();
+            }
+        });
+        if ui.link("See every shortcut").on_hover_text("Ctrl+/ from anywhere in noobify").clicked() {
+            self.shortcuts = true;
+        }
 
         heading(ui, "RECOMMENDATIONS");
         let held = dig::skipped();

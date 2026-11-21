@@ -1066,10 +1066,8 @@ impl App {
         let repaint = ctx.clone();
         match PlayerHandle::start(false, Some(api.clone()), Arc::new(move || repaint.request_repaint()), self.volume) {
             Ok(p) => {
-                if config::load().media_keys {
-                    let repaint = ctx.clone();
-                    p.media_keys(move || repaint.request_repaint());
-                }
+                let repaint = ctx.clone();
+                p.media_keys(move || repaint.request_repaint());
                 self.player = Some(p);
             }
             Err(e) => self.notice = Some(format!("Audio is unavailable: {e}")),
@@ -1160,10 +1158,8 @@ impl App {
         let repaint = ctx.clone();
         match PlayerHandle::start(true, None, Arc::new(move || repaint.request_repaint()), self.volume) {
             Ok(p) => {
-                if config::load().media_keys {
-                    let repaint = ctx.clone();
-                    p.media_keys(move || repaint.request_repaint());
-                }
+                let repaint = ctx.clone();
+                p.media_keys(move || repaint.request_repaint());
                 self.player = Some(p);
             }
             Err(e) => self.notice = Some(format!("Audio is unavailable: {e}")),

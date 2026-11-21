@@ -3,7 +3,7 @@
 
 use crate::api::{Album, Api, Card, Track};
 use crate::youtube;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use librespot_core::{Session, SpotifyUri};
 use librespot_metadata::Metadata;
 use librespot_playback::{
@@ -349,37 +349,20 @@ impl PlayerHandle {
         let _ = self.tx.send(Cmd::LoadCurrent);
     }
 
-    /// Lets the keyboard's (or headset's) media keys drive playback, whichever
-    /// window is in front. `woke` is called after each key so the screen updates.
+    /// Lets the keyboard's (or headset's) media keys, and the shortcuts that work
+    /// anywhere (`keys::GLOBAL`), drive this player whichever window is in front.
+    /// `woke` is called after each key so the screen updates. One thread holds the
+    /// keys for the whole run and drives whichever player is the latest, so a new
+    /// player (signing in) takes them over instead of leaving them with the old one.
     #[cfg(windows)]
     pub fn media_keys(&self, woke: impl Fn() + Send + 'static) {
         if crate::offscreen() {
             return;
         }
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
-        let player = self.clone();
-        std::thread::spawn(move || unsafe {
-            // Hot keys belong to the thread that registers them, which then waits for them.
-            for (id, key) in [(1, VK_MEDIA_PLAY_PAUSE), (2, VK_MEDIA_NEXT_TRACK), (3, VK_MEDIA_PREV_TRACK), (4, VK_MEDIA_STOP)] {
-                RegisterHotKey(std::ptr::null_mut(), id, 0, key as u32);
-            }
-            let mut msg: MSG = std::mem::zeroed();
-            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                if msg.message == WM_HOTKEY {
-                    match msg.wParam {
-                        1 => player.toggle(),
-                        2 => player.next(),
-                        3 => player.prev(),
-                        _ => {
-                            if player.state.lock().unwrap().playing {
-                                player.toggle();
-                            }
-                        }
-                    }
-                    woke();
-                }
-            }
+        *HOTKEY_PLAYER.lock().unwrap() = Some((self.clone(), Box::new(woke)));
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            std::thread::spawn(hotkeys);
         });
     }
 
@@ -1078,4 +1061,100 @@ let mut tracks = Vec::with_capacity(uris.len());
         }
     }
 tracks
+}
+
+/// The player the keys drive, and how to wake the window after one.
+#[cfg(windows)]
+static HOTKEY_PLAYER: Mutex<Option<(PlayerHandle, Box<dyn Fn() + Send>)>> = Mutex::new(None);
+/// The thread holding the keys, to tell when Settings change.
+#[cfg(windows)]
+static HOTKEY_THREAD: AtomicU32 = AtomicU32::new(0);
+/// The shortcuts that work anywhere which another program already holds, as shown.
+pub static TAKEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+/// A shortcut outside noobify changed the volume, for the window to take up.
+pub static VOLUME_NUDGED: AtomicBool = AtomicBool::new(false);
+
+/// Settings changed which keys noobify holds: take them again, at once.
+pub fn hotkeys_changed() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
+        let thread = HOTKEY_THREAD.load(Ordering::Relaxed);
+        if thread != 0 {
+            PostThreadMessageW(thread, WM_APP, 0, 0);
+        }
+    }
+}
+
+/// Holds the media keys and `keys::GLOBAL` as Settings say, and carries them out.
+#[cfg(windows)]
+fn hotkeys() {
+    use crate::keys::{Anywhere, GLOBAL};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, WM_APP, WM_HOTKEY};
+    const MEDIA: [u16; 4] = [VK_MEDIA_PLAY_PAUSE, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP];
+    // Hot keys belong to the thread that registers them, which then waits for them.
+    let take = || unsafe {
+        for id in 1..=(MEDIA.len() + GLOBAL.len()) as i32 {
+            UnregisterHotKey(std::ptr::null_mut(), id);
+        }
+        let cfg = crate::config::load();
+        if cfg.media_keys {
+            for (n, key) in MEDIA.iter().enumerate() {
+                RegisterHotKey(std::ptr::null_mut(), n as i32 + 1, 0, *key as u32);
+            }
+        }
+        let mut taken = Vec::new();
+        if cfg.global_keys {
+            for (n, g) in GLOBAL.iter().enumerate() {
+                let mods = MOD_CONTROL | MOD_ALT | if g.repeat { 0 } else { MOD_NOREPEAT };
+                if RegisterHotKey(std::ptr::null_mut(), (MEDIA.len() + n) as i32 + 1, mods, g.vk as u32) == 0 {
+                    taken.push(g.keys);
+                }
+            }
+        }
+        *TAKEN.lock().unwrap() = taken;
+    };
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        // The thread's message queue, made before anyone is told where to post.
+        PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+        HOTKEY_THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
+        take();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            if msg.message == WM_APP {
+                take();
+                continue;
+            }
+            if msg.message != WM_HOTKEY {
+                continue;
+            }
+            let held = HOTKEY_PLAYER.lock().unwrap();
+            let Some((player, woke)) = held.as_ref() else { continue };
+            let volume = |step: f32| {
+                player.set_volume(player.volume() + step);
+                VOLUME_NUDGED.store(true, Ordering::Relaxed);
+            };
+            match msg.wParam {
+                1 => player.toggle(),
+                2 => player.next(),
+                3 => player.prev(),
+                4 => {
+                    if player.state.lock().unwrap().playing {
+                        player.toggle();
+                    }
+                }
+                id => match GLOBAL.get(id - MEDIA.len() - 1).map(|g| g.act) {
+                    Some(Anywhere::PlayPause) => player.toggle(),
+                    Some(Anywhere::Next) => player.next(),
+                    Some(Anywhere::Prev) => player.prev(),
+                    Some(Anywhere::Louder) => volume(0.05),
+                    Some(Anywhere::Quieter) => volume(-0.05),
+                    None => {}
+                },
+            }
+            woke();
+        }
+    }
 }

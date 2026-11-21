@@ -2,9 +2,14 @@
 //! (Ctrl+/) and the hints in tooltips, so the three can never disagree.
 //!
 //! The choices follow what people know from other players and from Windows: Space
-//! plays, the arrows seek, Ctrl with the arrows skips and sets the volume, Alt with
-//! them goes back and forward like a browser. Single letters (M, L, Q) only work
-//! while nothing is being typed; the Ctrl ones that open a place work while typing too.
+//! plays, the arrows seek, Ctrl with the arrows skips and sets the volume (as in
+//! Spotify), Alt with them goes back and forward like a browser, / searches (as on
+//! YouTube). The places people go most are one letter each: H Home, D Dig, N Now
+//! Playing. Single keys only work while nothing is being typed, so typing "h" in a
+//! search never leaves the page; the Ctrl ones that open a place work while typing too.
+//!
+//! `GLOBAL` are the few that work from anywhere on the computer, over other apps and
+//! most games: Ctrl+Alt with Space or an arrow (see `player::media_keys`).
 
 use eframe::egui::{self, Key};
 
@@ -64,7 +69,7 @@ pub const PLAYBACK: &str = "Playback";
 pub const GOING: &str = "Getting around";
 
 /// Every shortcut, in the order the sheet lists them.
-pub const ALL: [Shortcut; 22] = [
+pub const ALL: [Shortcut; 23] = [
     s(Act::PlayPause, Key::Space, Held::Nothing, "Space", "Play or pause", PLAYBACK, false),
     s(Act::Next, Key::ArrowRight, Held::Ctrl, "Ctrl+→", "Next song (or chapter)", PLAYBACK, false),
     s(Act::Prev, Key::ArrowLeft, Held::Ctrl, "Ctrl+←", "Previous song (or chapter)", PLAYBACK, false),
@@ -76,10 +81,11 @@ pub const ALL: [Shortcut; 22] = [
     s(Act::Shuffle, Key::S, Held::Ctrl, "Ctrl+S", "Shuffle on or off", PLAYBACK, false),
     s(Act::Repeat, Key::R, Held::Ctrl, "Ctrl+R", "Repeat: off, all, this song", PLAYBACK, false),
     s(Act::Like, Key::L, Held::Nothing, "L", "Save the song, or unsave it", PLAYBACK, false),
+    s(Act::Home, Key::H, Held::Nothing, "H", "Home", GOING, false),
+    s(Act::Dig, Key::D, Held::Nothing, "D", "Dig", GOING, false),
+    s(Act::NowPlaying, Key::N, Held::Nothing, "N", "Now Playing, and back", GOING, false),
+    s(Act::Search, Key::Slash, Held::Nothing, "/", "Search", GOING, false),
     s(Act::Search, Key::K, Held::Ctrl, "Ctrl+K", "Search", GOING, true),
-    s(Act::Home, Key::Num1, Held::Ctrl, "Ctrl+1", "Home", GOING, true),
-    s(Act::Dig, Key::Num2, Held::Ctrl, "Ctrl+2", "Dig", GOING, true),
-    s(Act::NowPlaying, Key::Num3, Held::Ctrl, "Ctrl+3", "Now Playing", GOING, true),
     s(Act::Queue, Key::Q, Held::Nothing, "Q", "Show or hide the queue", GOING, false),
     s(Act::PageBack, Key::ArrowLeft, Held::Alt, "Alt+←", "Back (or the mouse's back button)", GOING, false),
     s(Act::PageForward, Key::ArrowRight, Held::Alt, "Alt+→", "Forward", GOING, false),
@@ -88,6 +94,36 @@ pub const ALL: [Shortcut; 22] = [
     s(Act::Shortcuts, Key::Slash, Held::Ctrl, "Ctrl+/", "These shortcuts", GOING, true),
     // The same as Ctrl+/, for whoever reaches for "?" as in many apps.
     s(Act::Shortcuts, Key::Questionmark, Held::Shift, "?", "These shortcuts", GOING, false),
+];
+
+pub const ANYWHERE: &str = "Anywhere on your PC";
+
+/// What a shortcut that works anywhere does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Anywhere {
+    PlayPause,
+    Prev,
+    Next,
+    Louder,
+    Quieter,
+}
+
+/// A shortcut that works whichever window is in front: Ctrl+Alt and `vk`, a Windows
+/// virtual-key code. `repeat` ones go on while held (the volume).
+pub struct Global {
+    pub act: Anywhere,
+    pub vk: u16,
+    pub repeat: bool,
+    pub keys: &'static str,
+    pub what: &'static str,
+}
+
+pub const GLOBAL: [Global; 5] = [
+    Global { act: Anywhere::PlayPause, vk: 0x20, repeat: false, keys: "Ctrl+Alt+Space", what: "Play or pause" },
+    Global { act: Anywhere::Next, vk: 0x27, repeat: false, keys: "Ctrl+Alt+→", what: "Next song" },
+    Global { act: Anywhere::Prev, vk: 0x25, repeat: false, keys: "Ctrl+Alt+←", what: "Previous song" },
+    Global { act: Anywhere::Louder, vk: 0x26, repeat: true, keys: "Ctrl+Alt+↑", what: "noobify louder" },
+    Global { act: Anywhere::Quieter, vk: 0x28, repeat: true, keys: "Ctrl+Alt+↓", what: "noobify quieter" },
 ];
 
 /// The keys for `act`, as shown.

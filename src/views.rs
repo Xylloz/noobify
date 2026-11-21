@@ -113,6 +113,14 @@ impl eframe::App for App {
         }
         crate::art::trim(&ctx);
         crate::mem::report(&ctx);
+        // Ctrl+Alt+Up/Down from another app set the player's volume: show and keep it.
+        if crate::player::VOLUME_NUDGED.swap(false, std::sync::atomic::Ordering::Relaxed)
+            && let Some(v) = self.player.as_ref().map(|p| p.volume())
+        {
+            self.volume = v;
+            self.muted = None;
+            config::update(|c| c.volume = v);
+        }
         self.update_spectrum(&ctx);
         if self.mini || !matches!(self.nav, Some(Nav::NowPlaying)) {
             self.video = None; // the picture is only decoded while it can be seen
@@ -503,7 +511,7 @@ impl App {
             let (hint, shortcut) = hints
                 .iter()
                 .map(|h| (format!("{lead}{h}"), true))
-                .find(|(h, _)| fits(h, 112.0))
+                .find(|(h, _)| fits(h, 32.0 + 14.0 + keycaps_w(ui.painter(), keys::keys(Hot::Search)) + 16.0))
                 .unwrap_or_else(|| (format!("{lead}Search"), false));
             ui.add_space((start - ui.cursor().left()).max(10.0));
             let search = ui
@@ -557,7 +565,7 @@ impl App {
                 let chip = profile_chip(ui, &name);
                 let mut sign = false;
                 egui::Popup::menu(&chip).show(|ui| {
-                    ui.set_width(210.0);
+                    ui.set_width(236.0);
                     ui.horizontal(|ui| {
                         let (mark, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
                         avatar(ui, mark, &name);
@@ -569,8 +577,11 @@ impl App {
                     });
                     ui.separator();
                     let item = |ui: &mut Ui, icon: &str, text: &str, keys: &str| {
-                        let r = ui.add(egui::Button::new(RichText::new(format!("{icon}{}{text}", theme::gap()))).min_size(vec2(ui.available_width(), 26.0)));
-                        if !keys.is_empty() {
+                        let words = format!("{icon}{}{text}", theme::gap());
+                        let r = ui.add(egui::Button::new(RichText::new(&words)).min_size(vec2(ui.available_width(), 26.0)));
+                        // The keys only where they fit beside the words; never over them.
+                        let used = ui.painter().layout_no_wrap(words, egui::TextStyle::Button.resolve(ui.style()), p.text).size().x + ui.spacing().button_padding.x;
+                        if !keys.is_empty() && used + 14.0 + keycaps_w(ui.painter(), keys) + 6.0 <= r.rect.width() {
                             keycaps(ui.painter(), r.rect.right_center() - vec2(6.0, 0.0), keys, 0.8);
                         }
                         r.clicked()
@@ -1272,26 +1283,47 @@ impl App {
                 });
             });
             ui.add_space(8.0);
-            egui::ScrollArea::vertical().max_height(room.y - 150.0).show(ui, |ui| {
-                for group in [keys::PLAYBACK, keys::GOING] {
+            egui::ScrollArea::vertical().max_height(room.y - 150.0).min_scrolled_height(room.y - 150.0).show(ui, |ui| {
+                let group_head = |ui: &mut Ui, group: &str| {
                     ui.label(RichText::new(group.to_uppercase()).size(11.5).strong().family(theme::bold()).color(p.accent));
                     let line = ui.cursor().left_top();
                     ui.painter().hline(line.x..=line.x + ui.available_width(), line.y + 2.0, Stroke::new(1.0, p.accent.gamma_multiply(0.3)));
                     ui.add_space(6.0);
+                };
+                // One row a thing to do, with every way of doing it ("/" or Ctrl+K).
+                let row = |ui: &mut Ui, what: &str, ways: &[&str], alpha: f32| {
+                    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 25.0), Sense::hover());
+                    let used = ui.painter().text(row.left_center(), Align2::LEFT_CENTER, what, FontId::proportional(13.0), p.text.gamma_multiply(alpha)).width();
+                    // In a narrow window: the first way alone, or the words alone, never overlapping.
+                    let room = row.width() - used - 14.0;
+                    let width = |ways: &[&str]| ways.iter().map(|w| keycaps_w(ui.painter(), w) + 10.0).sum::<f32>();
+                    let ways = if width(ways) <= room { ways } else if width(&ways[..1]) <= room { &ways[..1] } else { &[] };
+                    let mut right = row.right() - 2.0;
+                    for way in ways.iter().rev() {
+                        right -= keycaps(ui.painter(), pos2(right, row.center().y), way, alpha) + 10.0;
+                    }
+                };
+                for group in [keys::PLAYBACK, keys::GOING] {
+                    group_head(ui, group);
                     let mut seen = Vec::new();
-                    // One row a thing to do; "?" is the same as Ctrl+/ and not listed twice.
                     for s in keys::ALL.iter().filter(|s| s.group == group) {
                         if seen.contains(&s.act) {
                             continue;
                         }
                         seen.push(s.act);
-                        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 25.0), Sense::hover());
-                        ui.painter().text(row.left_center(), Align2::LEFT_CENTER, s.what, FontId::proportional(13.0), p.text);
-                        keycaps(ui.painter(), row.right_center() - vec2(2.0, 0.0), s.keys, 1.0);
+                        let ways: Vec<&str> = keys::ALL.iter().filter(|o| o.act == s.act).map(|o| o.keys).collect();
+                        row(ui, s.what, &ways, 1.0);
                     }
                     ui.add_space(12.0);
                 }
-                ui.label(RichText::new("Single keys and arrows work whenever you are not typing.").size(12.0).color(p.dim));
+                group_head(ui, keys::ANYWHERE);
+                let on = config::load().global_keys;
+                for g in &keys::GLOBAL {
+                    row(ui, g.what, &[g.keys], if on { 1.0 } else { 0.45 });
+                }
+                ui.add_space(4.0);
+                let note = if on { "These work over other apps and most games, as do your keyboard's media keys. Single keys and arrows above work in noobify whenever you aren't typing." } else { "Turned off in Settings, under Shortcuts. Single keys and arrows above work in noobify whenever you aren't typing." };
+                ui.add(Label::new(RichText::new(note).size(12.0).color(p.dim)).wrap());
             });
         });
         if shown.is_some_and(|s| s.response.clicked_elsewhere()) {
@@ -3582,11 +3614,12 @@ fn caps(painter: &egui::Painter, keys: &str, alpha: f32) -> Vec<(std::sync::Arc<
         .collect()
 }
 
-/// Keys as small caps, "Ctrl+K" as two, ending at `right`.
-fn keycaps(painter: &egui::Painter, right: egui::Pos2, keys: &str, alpha: f32) {
+/// Keys as small caps, "Ctrl+K" as two, ending at `right`. Gives their width.
+fn keycaps(painter: &egui::Painter, right: egui::Pos2, keys: &str, alpha: f32) -> f32 {
     let p = pal();
     let caps = caps(painter, keys, alpha);
-    let mut x = right.x - caps.iter().map(|(_, w)| w + 3.0).sum::<f32>() + 3.0;
+    let width = caps_w(&caps);
+    let mut x = right.x - width;
     for (galley, w) in caps {
         let cap = Rect::from_min_size(pos2(x, right.y - 9.0), vec2(w, 18.0));
         painter.rect_filled(cap, 4.0, p.hover.gamma_multiply(alpha));
@@ -3594,6 +3627,16 @@ fn keycaps(painter: &egui::Painter, right: egui::Pos2, keys: &str, alpha: f32) {
         painter.galley(cap.center() - galley.size() / 2.0, galley, p.dim);
         x += w + 3.0;
     }
+    width
+}
+
+/// How wide `keycaps` draws `keys`.
+fn keycaps_w(painter: &egui::Painter, keys: &str) -> f32 {
+    caps_w(&caps(painter, keys, 1.0))
+}
+
+fn caps_w(caps: &[(std::sync::Arc<egui::Galley>, f32)]) -> f32 {
+    caps.iter().map(|(_, w)| w + 3.0).sum::<f32>() - 3.0
 }
 
 /// Paints the song table, drawing only the rows currently scrolled into view.
