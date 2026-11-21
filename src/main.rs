@@ -302,6 +302,11 @@ struct App {
     ready: std::collections::HashMap<String, (Instant, Page)>,
     /// Pages being got ready in the background, by their load id.
     ahead: std::collections::HashMap<u64, (String, Page)>,
+    /// For each page loading ahead: starting it at once, and holding the rest back
+    /// meanwhile, when it is opened before it is ready.
+    hurry: std::collections::HashMap<u64, Hurry>,
+    /// A page that was loading ahead when it was opened: the page on screen follows it.
+    following: Option<u64>,
     /// The card the pointer rests on and since when: held long enough, its page is
     /// got ready.
     hovering: Option<(String, Instant)>,
@@ -737,6 +742,18 @@ fn page_key(nav: &Nav) -> Option<String> {
     })
 }
 
+/// A page loading ahead: its place in the queue, and where it holds a `Waited`.
+struct Hurry {
+    ticket: jobs::Ticket,
+    waited: Arc<std::sync::Mutex<Option<jobs::Waited>>>,
+}
+
+/// Where the Dig made ready ahead is kept between runs, so the first Dig after
+/// starting opens at once too: (its key, when it was made, the page).
+fn dig_file() -> std::path::PathBuf {
+    config::dir().join("pages").join("dig-next.json")
+}
+
 /// A Dig made ready ahead: a fresh shuffle each time it is opened, so it is used once.
 fn is_dig(key: &str) -> bool {
     key.starts_with("dig-")
@@ -905,6 +922,8 @@ impl App {
             load_id: Arc::new(AtomicU64::new(0)),
             ready: std::collections::HashMap::new(),
             ahead: std::collections::HashMap::new(),
+            hurry: std::collections::HashMap::new(),
+            following: None,
             hovering: None,
             home_redone: None,
             home_for: String::new(),
@@ -935,6 +954,9 @@ impl App {
             config::update(|c| c.seen_version = update::CURRENT.to_owned());
         }
         app.watch_wallpaper(ctx);
+        if !app.demo {
+            app.dig_from_disk();
+        }
         if app.demo {
             app.start_demo(ctx);
         } else if cfg.youtube_only {
@@ -1140,7 +1162,7 @@ impl App {
         }
         let ids: Vec<String> = section.more.drain(..section.more.len().min(RELEASES_AT_ONCE)).collect();
         self.releases_loading = true;
-        let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.load_id.load(Ordering::Relaxed));
+        let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.page_id());
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Releases(id, player.albums(&ids)));
             ctx.request_repaint();
@@ -1181,6 +1203,7 @@ impl App {
 
     fn go(&mut self, ctx: &egui::Context, nav: Nav) {
         let id = self.load_id.fetch_add(1, Ordering::Relaxed) + 1;
+        self.following = None;
         self.visit += 1;
         self.nav = Some(nav.clone());
         self.page = Page::default();
@@ -1216,11 +1239,30 @@ impl App {
                 let tracks = self.page.tracks.clone();
                 self.check_liked(ctx, &tracks);
                 if dig {
+                    let _ = std::fs::remove_file(dig_file());
                     // And the next one, for coming back.
                     self.warm_page(ctx, nav, false, jobs::Pri::Idle);
                 }
                 return;
             }
+        }
+        // Still loading ahead: that load is the page's now, started at once if it had
+        // not been, rather than a second one begun beside it.
+        if let Some(ahead) = page_key(&nav).and_then(|key| self.ahead.iter().find(|(_, (k, _))| *k == key).map(|(id, _)| *id)) {
+            let (key, page) = self.ahead.remove(&ahead).unwrap();
+            if let Some(hurry) = self.hurry.remove(&ahead) {
+                if page.tracks.is_empty() && page.sections.is_empty() {
+                    *hurry.waited.lock().unwrap() = Some(jobs::waited());
+                }
+                hurry.ticket.now();
+            }
+            trace(&format!("following {key}"));
+            let tracks = page.tracks.clone();
+            self.check_liked(ctx, &tracks);
+            self.page = page;
+            self.loading = true;
+            self.following = Some(ahead);
+            return;
         }
         if self.demo {
             self.page = self.demo_page(&nav);
@@ -1243,6 +1285,18 @@ impl App {
         self.fetch(ctx, api, nav, id, self.load_id.clone(), None);
     }
 
+    /// The Dig made ready ahead in an earlier run, if it is for the filter as now set.
+    fn dig_from_disk(&mut self) {
+        let Some(key) = page_key(&Nav::YouTube("crates:dig".into())) else { return };
+        let kept = std::fs::read_to_string(dig_file()).ok().and_then(|s| serde_json::from_str::<(String, u64, Page)>(&s).ok());
+        if let Some((k, made, page)) = kept {
+            // A week at most: what the crates hold moves on.
+            if k == key && now_secs().saturating_sub(made) < 7 * 86400 && !page.tracks.is_empty() {
+                self.ready.insert(key, (Instant::now(), page));
+            }
+        }
+    }
+
     /// Gets a page ready in the background, so it opens at once when clicked. `again`:
     /// even if a fresh copy is there (Home, once the song changes what it shows).
     fn warm_page(&mut self, ctx: &egui::Context, nav: Nav, again: bool, pri: jobs::Pri) {
@@ -1256,7 +1310,9 @@ impl App {
         let id = (1 << 62) + self.ahead.keys().max().map_or(0, |n| n - (1 << 62)) + 1;
         trace(&format!("ahead {key}"));
         self.ahead.insert(id, (key, Page::default()));
-        self.fetch(ctx, api, nav, id, Arc::new(AtomicU64::new(id)), Some(pri));
+        if let Some(hurry) = self.fetch(ctx, api, nav, id, Arc::new(AtomicU64::new(id)), Some(pri)) {
+            self.hurry.insert(id, hurry);
+        }
     }
 
     /// The pointer resting on an artist or album: after a moment, their page is got ready.
@@ -1292,7 +1348,14 @@ impl App {
             }
             Msg::Done(_, result) => {
                 let (key, page) = self.ahead.remove(&id).unwrap();
+                self.hurry.remove(&id);
                 trace(&format!("ready {key}: {} songs, {} rows, {result:?}", page.tracks.len(), page.sections.len()));
+                if result.is_ok() && is_dig(&key) && !page.tracks.is_empty() {
+                    if let Ok(json) = serde_json::to_string(&(&key, now_secs(), &page)) {
+                        let _ = std::fs::create_dir_all(config::dir().join("pages"));
+                        let _ = crate::config::save(dig_file(), json);
+                    }
+                }
                 if result.is_ok() {
                     if let (Some(file), Ok(json)) = (snapshot_path(&key), serde_json::to_string(&page)) {
                         let _ = std::fs::create_dir_all(config::dir().join("pages"));
@@ -1352,9 +1415,12 @@ impl App {
     /// it stops early once `live` no longer holds `id`.
     /// `pri`: None for the page on screen, which the listener is waiting for (it holds
     /// queued work back until it has something to show); else when its turn comes.
-    fn fetch(&self, ctx: &egui::Context, api: Api, nav: Nav, id: u64, live: Arc<AtomicU64>, pri: Option<jobs::Pri>) {
+    /// Loads a page: at once when `pri` is None (it is being waited for), else queued,
+    /// returning how to hurry it.
+    fn fetch(&self, ctx: &egui::Context, api: Api, nav: Nav, id: u64, live: Arc<AtomicU64>, pri: Option<jobs::Pri>) -> Option<Hurry> {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        let waited = std::sync::Mutex::new(pri.is_none().then(jobs::waited));
+        let waited = Arc::new(std::sync::Mutex::new(pri.is_none().then(jobs::waited)));
+        let held = waited.clone();
         let (playlists, player) = (self.playlists.clone(), self.player.clone());
         let session_player = player.clone();
         let spotify = !self.no_spotify;
@@ -1838,9 +1904,22 @@ impl App {
             send(Msg::Done(id, result));
         };
         match pri {
-            None => drop(std::thread::spawn(run)),
-            Some(pri) => jobs::later(pri, run),
+            None => {
+                std::thread::spawn(run);
+                None
+            }
+            Some(pri) => Some(Hurry { ticket: jobs::queued(pri, run), waited: held }),
         }
+    }
+
+    /// The id the page on screen is loaded under.
+    fn page_id(&self) -> u64 {
+        self.following.unwrap_or_else(|| self.load_id.load(Ordering::Relaxed))
+    }
+
+    /// Gets the Dig ready in the background, for whenever it is opened.
+    fn warm_dig(&mut self, ctx: &egui::Context) {
+        self.warm_page(ctx, Nav::YouTube("crates:dig".into()), false, jobs::Pri::Idle);
     }
 
     /// Runs `work` against the Web API on a worker thread.
@@ -2394,7 +2473,7 @@ impl App {
             self.volume = v;
             self.muted = None;
         }
-        let current = self.load_id.load(Ordering::Relaxed);
+        let current = self.page_id();
         while let Ok(msg) = self.rx.try_recv() {
             let page_id = match &msg {
                 Msg::Page(id, _) | Msg::Tiles(id, _) | Msg::Tracks(id, _) | Msg::Section(id, _) | Msg::Covers(id, _) | Msg::Done(id, _) | Msg::Dug(id, _) | Msg::Releases(id, _) => Some(*id),
@@ -2591,6 +2670,10 @@ impl App {
                             let nav = self.nav.clone().unwrap();
                             self.warm_page(ctx, nav, false, jobs::Pri::Idle);
                         } else {
+                            // Home in full: the Dig is got ready next, for a click on it.
+                            if key == "home" {
+                                self.warm_dig(ctx);
+                            }
                             self.keep_ready(key, self.page.clone());
                         }
                     }

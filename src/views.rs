@@ -958,7 +958,7 @@ impl App {
                     .inner;
                 if !self.dig_more && (asked || (near_end && !self.dig_dry)) {
                     self.dig_more = true;
-                    let (tx, ctx, id) = (self.tx.clone(), ui.ctx().clone(), self.load_id.load(std::sync::atomic::Ordering::Relaxed));
+                    let (tx, ctx, id) = (self.tx.clone(), ui.ctx().clone(), self.page_id());
                     let have: Vec<String> = self.page.tracks.iter().map(|t| t.uri.clone()).collect();
                     std::thread::spawn(move || {
                         let _ = tx.send(crate::Msg::Dug(id, crate::dig::stream(&config::load().dig, &have)));

@@ -100,10 +100,38 @@ pub fn busy() -> bool {
 
 /// Runs `job` when its turn comes (see the module's notes).
 pub fn later(pri: Pri, job: impl FnOnce() + Send + 'static) {
+    drop(queued(pri, job));
+}
+
+/// A queued job that can be told not to wait its turn after all.
+pub struct Ticket(std::sync::Arc<Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>>);
+
+impl Ticket {
+    /// The listener now waits for it: it starts at once, unless it already has.
+    pub fn now(&self) {
+        if let Some(job) = self.0.lock().unwrap().take() {
+            std::thread::spawn(job);
+        }
+    }
+}
+
+/// `later`, with a ticket for hurrying it.
+pub fn queued(pri: Pri, job: impl FnOnce() + Send + 'static) -> Ticket {
     start();
+    let cell: std::sync::Arc<Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>> = std::sync::Arc::new(Mutex::new(Some(Box::new(job))));
+    let mine = cell.clone();
     let queue = if pri == Pri::Soon { &SOON } else { &IDLE };
-    queue.jobs.lock().unwrap().push_back((pri, Box::new(job)));
+    queue.jobs.lock().unwrap().push_back((
+        pri,
+        Box::new(move || {
+            let job = mine.lock().unwrap().take();
+            if let Some(job) = job {
+                job();
+            }
+        }),
+    ));
     queue.ready.notify_one();
+    Ticket(cell)
 }
 
 /// Waits until work of this kind may start.
