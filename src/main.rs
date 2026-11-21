@@ -8,6 +8,7 @@ mod discord;
 #[cfg(test)]
 mod stress;
 mod bank;
+mod jobs;
 mod player;
 mod probe;
 mod session;
@@ -831,7 +832,7 @@ impl App {
                 let saved = youtube::saved();
                 bank::start();
                 youtube::set_levelling(config::load().level_volume);
-                youtube::preload(saved.iter().filter_map(|t| youtube::source_for(t, true)).collect());
+                youtube::preload(jobs::Pri::Idle, saved.iter().filter_map(|t| youtube::source_for(t, true)).collect());
                 saved
             },
             toast: None,
@@ -1213,7 +1214,7 @@ impl App {
                 self.check_liked(ctx, &tracks);
                 if dig {
                     // And the next one, for coming back.
-                    self.warm_page(ctx, nav, false);
+                    self.warm_page(ctx, nav, false, jobs::Pri::Idle);
                 }
                 return;
             }
@@ -1236,12 +1237,12 @@ impl App {
             self.page = page;
             self.fresh = Some(Page::default());
         }
-        self.fetch(ctx, api, nav, id, self.load_id.clone());
+        self.fetch(ctx, api, nav, id, self.load_id.clone(), None);
     }
 
     /// Gets a page ready in the background, so it opens at once when clicked. `again`:
     /// even if a fresh copy is there (Home, once the song changes what it shows).
-    fn warm_page(&mut self, ctx: &egui::Context, nav: Nav, again: bool) {
+    fn warm_page(&mut self, ctx: &egui::Context, nav: Nav, again: bool, pri: jobs::Pri) {
         let (Some(api), Some(key)) = (self.api.clone(), page_key(&nav).filter(|_| keeps(&nav))) else { return };
         let fresh = self.ready.get(&key).is_some_and(|(at, _)| at.elapsed() < fresh_for(&key));
         // A few at a time, so hovering along a row does not start a crowd of loads.
@@ -1252,7 +1253,7 @@ impl App {
         let id = (1 << 62) + self.ahead.keys().max().map_or(0, |n| n - (1 << 62)) + 1;
         trace(&format!("ahead {key}"));
         self.ahead.insert(id, (key, Page::default()));
-        self.fetch(ctx, api, nav, id, Arc::new(AtomicU64::new(id)));
+        self.fetch(ctx, api, nav, id, Arc::new(AtomicU64::new(id)), Some(pri));
     }
 
     /// The pointer resting on an artist or album: after a moment, their page is got ready.
@@ -1261,7 +1262,7 @@ impl App {
         match &self.hovering {
             Some((k, since)) if *k == key => {
                 if since.elapsed() >= Duration::from_millis(250) {
-                    self.warm_page(ctx, nav, false);
+                    self.warm_page(ctx, nav, false, jobs::Pri::Soon);
                 }
             }
             _ => {
@@ -1318,7 +1319,7 @@ impl App {
         }
         self.home_for = t.uri.clone();
         self.home_redone = Some(Instant::now());
-        self.warm_page(ctx, Nav::Home, true);
+        self.warm_page(ctx, Nav::Home, true, jobs::Pri::Idle);
     }
 
     /// Once typing pauses, the words are searched for on YouTube and in the open
@@ -1335,25 +1336,32 @@ impl App {
         if words.chars().count() < 3 || youtube::is_link(&words) || self.demo {
             return;
         }
-        std::thread::spawn({
+        jobs::later(jobs::Pri::Soon, {
             let words = words.clone();
             move || drop(youtube::search_songs(&words))
         });
         if self.no_spotify || self.api.as_ref().is_some_and(|a| !a.connected()) {
-            std::thread::spawn(move || drop(catalog::search(&words)));
+            jobs::later(jobs::Pri::Soon, move || drop(catalog::search(&words)));
         }
     }
 
     /// Loads `nav`'s page on a worker thread, sending it piece by piece under `id`;
     /// it stops early once `live` no longer holds `id`.
-    fn fetch(&self, ctx: &egui::Context, api: Api, nav: Nav, id: u64, live: Arc<AtomicU64>) {
+    /// `pri`: None for the page on screen, which the listener is waiting for (it holds
+    /// queued work back until it has something to show); else when its turn comes.
+    fn fetch(&self, ctx: &egui::Context, api: Api, nav: Nav, id: u64, live: Arc<AtomicU64>, pri: Option<jobs::Pri>) {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        let waited = std::sync::Mutex::new(pri.is_none().then(jobs::waited));
         let (playlists, player) = (self.playlists.clone(), self.player.clone());
         let session_player = player.clone();
         let spotify = !self.no_spotify;
         let radio = move |uri: &str| player.as_ref().ok_or("Audio is unavailable".to_owned()).and_then(|p| p.radio(uri));
-        std::thread::spawn(move || {
+        let run = move || {
             let send = |m: Msg| {
+                // Something to show: queued work need hold back no longer.
+                if matches!(m, Msg::Tracks(..) | Msg::Section(..) | Msg::Tiles(..) | Msg::Done(..)) {
+                    waited.lock().unwrap().take();
+                }
                 match &m {
                     Msg::Page(_, p) => trace(&format!("page {}", p.title)),
                     Msg::Section(_, s) => trace(&format!("section {}", s.title)),
@@ -1825,7 +1833,11 @@ impl App {
                 }
             })();
             send(Msg::Done(id, result));
-        });
+        };
+        match pri {
+            None => drop(std::thread::spawn(run)),
+            Some(pri) => jobs::later(pri, run),
+        }
     }
 
     /// Runs `work` against the Web API on a worker thread.
@@ -1870,7 +1882,7 @@ impl App {
         if on && !on_spotify {
             // Liked songs from YouTube go straight into the song bank.
             if youtube::is_track(&track.uri) {
-                youtube::preload(youtube::source_for(&track, true).into_iter().collect());
+                youtube::preload(jobs::Pri::Soon, youtube::source_for(&track, true).into_iter().collect());
             }
             self.yt_saved.insert(0, track.clone());
         }
@@ -1935,7 +1947,7 @@ impl App {
         }
         self.record_of = track.uri.clone();
         let (tx, ctx, track) = (self.tx.clone(), ctx.clone(), track.clone());
-        std::thread::spawn(move || {
+        jobs::later(jobs::Pri::Idle, move || {
             // The record has to credit the artist named and carry the title. When the
             // artist is only the channel's name, it also has to be as long as the
             // upload, give or take a few seconds: a video with an intro is left be.
@@ -2097,7 +2109,9 @@ impl App {
         let Some(player) = self.player.clone() else { return };
         let (tx, ctx, track, demo) = (self.tx.clone(), ctx.clone(), track.clone(), self.demo);
         let heard: Vec<Track> = self.history.iter().map(|(_, t)| t.clone()).chain(self.recent.iter().cloned()).collect();
-        std::thread::spawn(move || {
+        // Made ready while nothing else is going on; at once if For you is on screen.
+        let shown = self.show_queue && self.queue_tab == 1;
+        let find = move || {
             let found = if demo {
                 player.state.lock().unwrap().queue.iter().rev().take(8).filter(|t| t.uri != track.uri).cloned().collect()
             } else {
@@ -2105,7 +2119,12 @@ impl App {
             };
             let _ = tx.send(Msg::Suggested(track.uri, found));
             ctx.request_repaint();
-        });
+        };
+        if shown {
+            std::thread::spawn(find);
+        } else {
+            jobs::later(jobs::Pri::Idle, find);
+        }
     }
 
     /// Switches between the full window and a small player that stays on top.
@@ -2292,7 +2311,7 @@ impl App {
     /// of Spotify, whose own playlists stay as they are.
     fn edit(&mut self, ctx: &egui::Context, edit: Edit) {
         // Songs from YouTube are fetched ahead of time, to play at once from the playlist.
-        let fetch = |songs: &[Track]| youtube::preload(songs.iter().filter(|t| youtube::is_track(&t.uri)).filter_map(|t| youtube::source_for(t, true)).collect());
+        let fetch = |songs: &[Track]| youtube::preload(jobs::Pri::Idle, songs.iter().filter(|t| youtube::is_track(&t.uri)).filter_map(|t| youtube::source_for(t, true)).collect());
         let mut undo = None;
         let done = match edit {
             Edit::Create(name, with) => {
@@ -2567,7 +2586,7 @@ impl App {
                         if is_dig(&key) {
                             // Coming back to the Dig finds the next shuffle ready.
                             let nav = self.nav.clone().unwrap();
-                            self.warm_page(ctx, nav, false);
+                            self.warm_page(ctx, nav, false, jobs::Pri::Idle);
                         } else {
                             self.keep_ready(key, self.page.clone());
                         }

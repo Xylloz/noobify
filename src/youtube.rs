@@ -1275,6 +1275,14 @@ pub struct Cache {
     why: Mutex<String>,
 }
 
+impl Cache {
+    /// How much of the audio has arrived, and whether it has all come (or given up).
+    #[cfg(test)]
+    pub fn arrived(&self) -> (u64, bool) {
+        (self.bytes.load(Ordering::Relaxed), self.done.load(Ordering::Relaxed))
+    }
+}
+
 /// Until when (in seconds since 1970) YouTube is taken to be refusing this computer:
 /// it now and then answers every download with "confirm you're not a bot" for a while.
 /// Asking again and again only keeps that going, so everything that is not the song
@@ -1508,7 +1516,7 @@ pub fn fetch_ahead(track: &Track) {
 /// left to wait for. One download and a handful of quick searches per page.
 pub fn warm(tracks: &[Track]) {
     let tracks: Vec<Track> = tracks.iter().take(5).cloned().collect();
-    std::thread::spawn(move || {
+    crate::jobs::later(crate::jobs::Pri::Soon, move || {
         for (n, t) in tracks.iter().enumerate() {
             if n == 0 {
                 fetch_ahead(t);
@@ -1835,7 +1843,7 @@ fn ask_songs(query: &str) -> Vec<Track> {
     });
     let unknown: Vec<String> = found.iter().map(video_id).filter(|id| id.len() == 11 && crate::video::known_kind(id).is_none()).collect();
     if !unknown.is_empty() && !refused() {
-        std::thread::spawn(move || {
+        crate::jobs::later(crate::jobs::Pri::Idle, move || {
             for some in unknown.chunks(4) {
                 std::thread::scope(|s| some.iter().for_each(|id| drop(s.spawn(move || crate::video::kind(id)))));
             }
@@ -2137,16 +2145,18 @@ pub fn ensure(source: Source) -> Arc<Cache> {
     cache
 }
 
-/// Fetches these into the bank one after another, in the background.
-pub fn preload(sources: Vec<Source>) {
-    std::thread::spawn(move || {
-        for source in sources {
+/// Fetches these into the bank behind what the listener is waiting for, one whole
+/// song after another (see `jobs::fetch`): `Soon` for the next songs in the queue,
+/// `Idle` for saved ones.
+pub fn preload(pri: crate::jobs::Pri, sources: Vec<Source>) {
+    for source in sources {
+        crate::jobs::fetch(pri, move || {
             let cache = ensure(source);
             while !cache.done.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(200));
             }
-        }
-    });
+        });
+    }
 }
 
 fn fill(cache: &Cache, source: &Source, quick: bool) {
@@ -2258,15 +2268,17 @@ pub fn play(source: Source, volume: Arc<AtomicU32>, on: impl Fn(Event) + Send + 
     let ctl = Arc::new(Ctl::default());
     let shared = ctl.clone();
     std::thread::spawn(move || {
+        // Everything queued waits until this song has started.
+        let mut waited = crate::jobs::waited();
         let cache = ensure(source);
-        if let Err(e) = stream(&cache, &shared, &volume, &on) {
+        if let Err(e) = stream(&cache, &shared, &volume, &on, &mut waited) {
             on(Event::Failed(e));
         }
     });
     Playback(ctl)
 }
 
-fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event)) -> Result<(), String> {
+fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event), waited: &mut crate::jobs::Waited) -> Result<(), String> {
     const FRAMES: usize = 2048;
     let stopped = || ctl.stop.load(Ordering::Relaxed);
     let done = || cache.done.load(Ordering::Relaxed);
@@ -2277,6 +2289,7 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event))
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    waited.done();
     if cache.bytes.load(Ordering::Relaxed) == 0 {
         let why = cache.why.lock().unwrap().clone();
         return Err(if why.is_empty() { "Could not play this video".into() } else { why });

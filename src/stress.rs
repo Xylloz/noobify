@@ -183,3 +183,66 @@ fn bank_plan() {
     println!("would let go of {} songs ({never} never played), {:.2} GB; {:.2} GB left", gone.len(), gone.iter().map(|s| s.bytes).sum::<u64>() as f64 / 1e9, left as f64 / 1e9);
     println!("looking over the bank took {looked:?}, planning {planned:?}");
 }
+
+/// Times what a listener waits for, against the real services, cold (nothing known
+/// yet) and then warm (asked again). Run it with a home of its own, so nothing of
+/// this PC's is used or changed:
+/// `APPDATA=<empty folder> cargo test --release -- --ignored benchmark --nocapture`.
+#[test]
+#[ignore]
+fn benchmark() {
+    use std::time::{Duration, Instant};
+    assert!(!crate::config::dir().join("config.json").exists(), "give the benchmark an empty APPDATA of its own");
+    let time = |f: &mut dyn FnMut() -> usize| {
+        let t = Instant::now();
+        let n = f();
+        (t.elapsed(), n)
+    };
+    let mut rows: Vec<(String, Duration, Duration, usize)> = Vec::new();
+    let mut twice = |name: &str, f: &mut dyn FnMut() -> usize| {
+        let (cold, n) = time(f);
+        let (warm, _) = time(f);
+        println!("{name:<34} cold {:>7.0} ms   warm {:>7.0} ms   ({n})", cold.as_secs_f64() * 1e3, warm.as_secs_f64() * 1e3);
+        rows.push((name.to_owned(), cold, warm, n));
+    };
+    let q = "travis scott goosebumps";
+    twice("YouTube search", &mut || crate::youtube::search_songs(q).len());
+    twice("Catalogue search (Deezer)", &mut || crate::catalog::search(q).0.len());
+    twice("SoundCloud search", &mut || crate::youtube::sound_search(q, 20).len());
+    twice("Artist found by name", &mut || crate::catalog::artist("Travis Scott").map_or(0, |_| 1));
+    let id = crate::catalog::artist("Travis Scott").map(|c| c.id).unwrap_or_default();
+    twice("Artist's top songs", &mut || crate::catalog::top(&id, 10).len());
+    let seeds = crate::catalog::top(&id, 3);
+    twice("Home's YouTube shelves", &mut || {
+        let s = crate::youtube::home_shelves(&seeds);
+        s.finds.len() + s.long.len() + s.playlists.len()
+    });
+    twice("Dig: first songs", &mut || crate::dig::stream(&crate::dig::Filter::default(), &[]).len());
+    // A song starting: its first audio arriving, then the whole of it; then again,
+    // from the bank.
+    let song = || crate::youtube::ensure(crate::youtube::Source::Video("2a8PgqWrc_4".into()));
+    let t = Instant::now();
+    let cache = song();
+    let mut first = None;
+    while t.elapsed() < Duration::from_secs(90) {
+        let (bytes, done) = cache.arrived();
+        if bytes > 0 && first.is_none() {
+            first = Some(t.elapsed());
+        }
+        if done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let whole = t.elapsed();
+    let t = Instant::now();
+    let again = song().arrived();
+    println!(
+        "{:<34} first audio {:>5.0} ms   whole {:>6.0} ms   from the bank {:.1} ms ({} bytes)",
+        "Song start (YouTube)",
+        first.unwrap_or_default().as_secs_f64() * 1e3,
+        whole.as_secs_f64() * 1e3,
+        t.elapsed().as_secs_f64() * 1e3,
+        again.0
+    );
+}

@@ -1081,7 +1081,7 @@ impl App {
                 let sources: Vec<_> = self.page.tracks.iter().filter(|t| !crate::youtube::is_banked(t)).filter_map(|t| crate::youtube::source_for(t, true)).collect();
                 let text = if sources.is_empty() { "Everything here is already downloaded".to_owned() } else { format!("Downloading {} song{} in the background", sources.len(), if sources.len() == 1 { "" } else { "s" }) };
                 self.toast = Some((std::time::Instant::now(), text));
-                crate::youtube::preload(sources);
+                crate::youtube::preload(crate::jobs::Pri::Soon, sources);
             }
             Some(Act::Export(track, kind)) => self.export(&ctx, track, kind),
             Some(Act::Pass(what)) => self.not_interested(&what),

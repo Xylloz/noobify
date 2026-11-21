@@ -651,7 +651,7 @@ impl Engine {
             self.yt = Some((number, playback));
             // Fetch the next few songs into the bank, so they start without a wait.
             let next = self.state.lock().unwrap().coming(4);
-            youtube::preload(next.iter().filter_map(|t| self.youtube_source(t)).collect());
+            youtube::preload(crate::jobs::Pri::Soon, next.iter().filter_map(|t| self.youtube_source(t)).collect());
             return;
         }
         match (self.connect().await, SpotifyUri::from_uri(&track.uri)) {

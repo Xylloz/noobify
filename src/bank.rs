@@ -135,10 +135,12 @@ pub fn again() {
 pub fn start() {
     std::thread::spawn(|| {
         let mut last = Instant::now();
+        crate::jobs::wait_turn(crate::jobs::Pri::Idle);
         tidy();
         loop {
             std::thread::sleep(Duration::from_secs(20));
             if AGAIN.swap(false, Ordering::Relaxed) || last.elapsed() > Duration::from_secs(1800) {
+                crate::jobs::wait_turn(crate::jobs::Pri::Idle);
                 tidy();
                 last = Instant::now();
             }
