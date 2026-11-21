@@ -1273,9 +1273,15 @@ impl App {
     /// Every keyboard shortcut, by group: Ctrl+/ or ?, or Keyboard shortcuts in the
     /// account menu. Escape, the shortcut again, or a click outside closes it.
     fn shortcuts_ui(&mut self, ctx: &egui::Context) {
+        let since = egui::Id::new("shortcuts-since");
         if !self.shortcuts {
+            ctx.data_mut(|d| d.remove::<u64>(since));
             return;
         }
+        // The frame it opened in: the click that opened it (a link in Settings) is not
+        // also a click outside it that closes it.
+        let frame_nr = ctx.cumulative_frame_nr();
+        let opened = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(since, || frame_nr));
         let p = pal();
         let room = ctx.content_rect().size();
         let mut close = ctx.input(|i| i.key_pressed(Key::Escape)) || keys::hit(ctx, Hot::Shortcuts);
@@ -1334,7 +1340,7 @@ impl App {
                 ui.add(Label::new(RichText::new(note).size(12.0).color(p.dim)).wrap());
             });
         });
-        if shown.is_some_and(|s| s.response.clicked_elsewhere()) {
+        if opened < frame_nr && shown.is_some_and(|s| s.response.clicked_elsewhere()) {
             close = true;
         }
         if close {
