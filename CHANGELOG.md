@@ -11,6 +11,7 @@ Each version has a one-line summary, then its changes under **New**, **Improved*
 A clearer Settings page, colours that run the whole rainbow and move with the song, and pages that are ready before you click.
 
 ### Improved
+- **Keyboard shortcuts**: Volume, shuffle, repeat, saving a song, the queue, and Home, Dig and Now Playing all have keys now. Hovering a control shows its keys, and Ctrl+/ (or Keyboard shortcuts in your menu) lists them all.
 - **Performance settings**: A new Performance section in Settings shows how much memory noobify is using and marks what costs the most: music videos (high), the Now Playing visualiser (medium). Each has a lighter choice, such as videos only while noobify is focused, and Lightest sets them all at once. Everything keeps working with any of them.
 - **Music videos on**: A song's official video now shows in Now Playing by default, in place of the cover. Turn it off, or keep it to when noobify is focused, in Settings under Performance.
 - **Keeps moving in the background**: Visualisers and music videos carry on while you're in another window and noobify is still in view. They rest when it's minimized, or whenever you're elsewhere if you choose Pause.
