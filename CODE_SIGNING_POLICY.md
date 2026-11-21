@@ -32,8 +32,9 @@ asks of it:
   (lyrics).
 - **Accounts the user connects**: Spotify, SoundCloud, Last.fm (scrobbling) and
   Discogs, only once signed in to from Settings.
-- **Discord status**: off until switched on in Settings; it talks to the Discord app
-  running on the same computer, which shows the playing song on the user's profile.
+- **Discord status**: on unless switched off in Settings; it talks only to the Discord
+  app running on the same computer (nothing goes over the network from noobify), which
+  shows the playing song on the user's profile if the user lets Discord share activity.
 - **Updates**: once a day, noobify reads a small file from this project's GitHub
   releases to see whether a newer version is out.
 

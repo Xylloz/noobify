@@ -8,7 +8,7 @@ Each version has a one-line summary, then its changes under **New**, **Improved*
 
 ## 0.3.5
 
-Colours that run the whole rainbow and move with the song, cleaner Home shelves, and a quicker For you.
+A clearer Settings page, colours that run the whole rainbow and move with the song, and pages that are ready before you click.
 
 ### Improved
 - **Visualiser colours**: 26 moods instead of 18, with far more red, pink, purple and blue, and none fading to white. Colours now shift into a second mood for choruses, drops and builds, and drift back for verses.
@@ -16,13 +16,22 @@ Colours that run the whole rainbow and move with the song, cleaner Home shelves,
 - **Your corner of the title bar**: Without Spotify it shows your name and a round mark instead of "YouTube". Its menu says whether Spotify is connected and marks Listening stats and Settings. You can change the name in Settings.
 - **Songs from YouTube know their album**: A song playing from an upload finds its record, so it shows the album, and the artist's name opens their page.
 - **The logo goes Home**: Clicking noobify's logo or name in the title bar takes you Home.
+- **Pages ready before you click**: Home updates in the background as you listen. Artist and album pages start loading while your pointer rests on them. Search starts looking while you type. The next Dig shuffle is ready when you come back.
+- **Settings, rewritten**: Grouped into Playback, Recommendations, Now Playing, Appearance, Connections, Storage and Updates, each setting saying plainly what it does. Keys and tokens are under Advanced at the end. Nothing is cut off in a narrow window.
+- **Discord status**: On by default. Settings says whether Discord is connected and how to show it to friends.
+- **Opening the side panel**: A labelled Queue button in the player bar opens and closes it, and the panel has a close button in place of the small arrow.
+- **For you and Recent**: For you says which song its picks are like and has one Add all to queue button. Recent's day and hour headings take less room.
 
 ### Changed
 - **Mixes and sets**: Home has one shelf of mixes and sets from the artists you play, in place of two that repeated each other. Every one is a real mix or DJ set, not a long video about something else.
 - **Saving a song**: Choose WAV or MP3. The untouched original stream is no longer offered.
 - **The mood's name** no longer sits above the lyrics.
+- **The Visualiser setting** now picks the player bar's own: a wave, bars or none. Now Playing keeps its own visualiser, switched there.
+- **The equaliser** moved to Settings, as a list of sounds with Custom for its bands. Its button left the player bar.
+- **Removed**: Cover behind the app, and the switch for crates on Home.
 
 ### Fixed
+- **The Desktop theme with a plain colour desktop**: It no longer shows an old wallpaper Windows kept a copy of; it follows the wallpaper that is actually set.
 - **Blocked updates**: When Windows blocks an update, noobify opens that version's GitHub page and starts again as it was. Settings explains how to install it from there.
 
 ## 0.3.2
