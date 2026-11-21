@@ -38,6 +38,7 @@ A clearer Settings page, colours that run the whole rainbow and move with the so
 ### Fixed
 - **The Desktop theme with a plain colour desktop**: It no longer shows an old wallpaper Windows kept a copy of; it follows the wallpaper that is actually set.
 - **Pages open at the top**: A page, a Show all list, or the side panel's For you, Recent and Queue no longer open scrolled down to where the last one was.
+- **You can see what's clickable**: The pointer turns into a hand over everything that can be clicked (covers, cards, rows, links, buttons), and a cover lightens a touch under it.
 - **Sharper song rows**: The + beside a song is drawn on whole pixels, so its four arms are even at any display scale. The YouTube, SoundCloud, Spotify and Release tags are larger, outlined, and as wide as their names.
 - **Playlists that are gone**: A playlist its owner deleted or made private now says so, with a button to remove it from your library, instead of "Permission denied … 403". A playlist with no name shows as "Untitled playlist".
 - **Blocked updates**: When Windows blocks an update, noobify opens that version's GitHub page and starts again as it was. Settings explains how to install it from there.

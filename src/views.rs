@@ -169,6 +169,7 @@ impl eframe::App for App {
         self.dialog_ui(&ctx);
         self.news_ui(&ctx);
         self.versions_ui(&ctx);
+        point_at_clickable(&ctx);
     }
 }
 
@@ -3246,6 +3247,46 @@ fn icon_at(ui: &Ui, center: egui::Pos2, icon: &str, size: f32, color: Color32) {
     ui.painter().galley(pos2((at.x * px).round() / px, (at.y * px).round() / px), galley, color);
 }
 
+/// Whatever the pointer is on that takes a click shows the pointing hand, so it is
+/// plain it can be clicked: every card, cover, row and link, drawn by egui or here.
+/// Not what is dragged (the title bar, the seek and volume bars), nor where something
+/// has set a cursor of its own (text being typed, a resize edge).
+fn point_at_clickable(ctx: &egui::Context) {
+    if ctx.output(|o| o.cursor_icon) != egui::CursorIcon::Default {
+        return;
+    }
+    let hovered: Vec<egui::Id> = ctx.interaction_snapshot(|s| s.hovered.iter().copied().collect());
+    let clickable = hovered.into_iter().filter_map(|id| ctx.read_response(id)).any(|r| r.enabled() && r.sense.senses_click() && !r.sense.senses_drag());
+    if clickable {
+        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn clickable_things_show_the_pointing_hand() {
+    // A clickable square, a plain one and a dragged one; the pointer on each in turn.
+    let cursor_over = |at: egui::Pos2| {
+        let ctx = egui::Context::default();
+        let mut cursor = egui::CursorIcon::Default;
+        for _ in 0..3 {
+            let input = egui::RawInput { events: vec![egui::Event::PointerMoved(at)], screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 100.0))), ..Default::default() };
+            let out = ctx.run_ui(input, |ui| {
+                ui.interact(Rect::from_min_size(pos2(0.0, 0.0), vec2(50.0, 50.0)), egui::Id::new("click"), Sense::click());
+                ui.interact(Rect::from_min_size(pos2(100.0, 0.0), vec2(50.0, 50.0)), egui::Id::new("plain"), Sense::hover());
+                ui.interact(Rect::from_min_size(pos2(200.0, 0.0), vec2(50.0, 50.0)), egui::Id::new("drag"), Sense::click_and_drag());
+                point_at_clickable(ui.ctx());
+            });
+            cursor = out.platform_output.cursor_icon;
+        }
+        cursor
+    };
+    assert_eq!(cursor_over(pos2(25.0, 25.0)), egui::CursorIcon::PointingHand);
+    assert_eq!(cursor_over(pos2(125.0, 25.0)), egui::CursorIcon::Default);
+    assert_eq!(cursor_over(pos2(225.0, 25.0)), egui::CursorIcon::Default);
+    assert_eq!(cursor_over(pos2(325.0, 25.0)), egui::CursorIcon::Default);
+}
+
 /// A plus drawn as two bars on whole screen pixels, so its four arms are always the
 /// same length (a font's "+" lands between pixels at small sizes, one arm short).
 fn plus_at(ui: &Ui, center: egui::Pos2, size: f32, color: Color32) {
@@ -3660,7 +3701,12 @@ fn card(ui: &mut Ui, c: &Card, kind: Kind, width: f32) -> (Option<bool>, egui::R
         ui.painter().rect_filled(rect.expand(7.0), 6.0, p.hover);
     }
     let art = Rect::from_min_size(rect.min, vec2(width, width));
-    cover(ui, art, c.art.as_deref(), if kind == Kind::Artist { width / 2.0 } else { 4.0 }, &c.name, kind);
+    let round = if kind == Kind::Artist { width / 2.0 } else { 4.0 };
+    cover(ui, art, c.art.as_deref(), round, &c.name, kind);
+    // The cover lightens a touch under the pointer, so the card plainly answers it.
+    if hovered {
+        ui.painter().rect_filled(art, round, Color32::from_white_alpha(18));
+    }
     text_in(ui, Rect::from_min_size(pos2(rect.left(), art.bottom() + 7.0), vec2(width, 18.0)), &c.name, 14.0, p.text);
     let to_artist = if linked { name_links(ui, line, &c.by, 12.0, ("card", resp.id), "") } else { text_in(ui, line, &c.sub, 12.0, p.dim); None };
     // Anything with songs behind it can be played from its cover: the button shows
