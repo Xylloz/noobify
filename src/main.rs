@@ -1339,11 +1339,8 @@ impl App {
                         if trending.flips.len() >= 5 {
                             send(Msg::Section(id, shelf("Mashups, edits and remixes", Kind::YtVideo, std::mem::take(&mut trending.flips))));
                         }
-                        if !trending.mixes.is_empty() {
-                            send(Msg::Section(id, shelf("Trending mixes and sets", Kind::YtVideo, std::mem::take(&mut trending.mixes))));
-                        }
                         if !yt.long.is_empty() {
-                            send(Msg::Section(id, shelf("Long mixes and sets", Kind::YtVideo, std::mem::take(&mut yt.long))));
+                            send(Msg::Section(id, shelf("Mixes and sets", Kind::YtVideo, std::mem::take(&mut yt.long))));
                         }
                         if !yt.playlists.is_empty() {
                             send(Msg::Section(id, shelf("Playlists around what you played", Kind::YtList, std::mem::take(&mut yt.playlists))));

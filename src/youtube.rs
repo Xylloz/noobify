@@ -728,8 +728,6 @@ pub struct Trending {
     pub songs: Vec<Card>,
     /// Mashups, edits, remixes and flips.
     pub flips: Vec<Card>,
-    /// Long mixes and sets put up lately.
-    pub mixes: Vec<Card>,
 }
 
 /// Whether `text` credits the artist `name` (both lower case): the name as whole
@@ -771,12 +769,10 @@ pub fn elsewhere(text: &str) -> bool {
 
 pub fn trending(subjects: &[String], terms: &[&str], heard: &[Track]) -> Trending {
     // YouTube's search filters: put up this month or this year, videos only; `PLAYS`
-    // in the name means most played first, `LONG` over 20 minutes.
+    // in the name means most played first.
     const MONTH_PLAYS: &str = "CAMSBAgEEAE%3D";
     const YEAR_PLAYS: &str = "CAMSBAgFEAE%3D";
     const MONTH: &str = "EgQIBBAB";
-    const LONG_MONTH: &str = "EgYIBBABGAI%3D";
-    const LONG_YEAR_PLAYS: &str = "CAMSBggFEAEYAg%3D%3D";
     const FLIP: [&str; 7] = ["mashup", "remix", "edit", "flip", "bootleg", "blend", " x "];
     // Each question: which shelf it is for, what to ask, with which filter, and, when it
     // is about an artist, their name: the answers have to be about them.
@@ -794,12 +790,7 @@ pub fn trending(subjects: &[String], terms: &[&str], heard: &[Track]) -> Trendin
         asks.push((1, format!("{s} mashup"), YEAR_PLAYS, Some(s.to_lowercase())));
         asks.push((1, format!("{s} remix"), YEAR_PLAYS, Some(s.to_lowercase())));
     }
-    for t in terms.iter().take(4) {
-        asks.push((2, format!("{t} mix"), LONG_MONTH, None));
-    }
-    for s in subjects.iter().take(2) {
-        asks.push((2, format!("{s} mix"), LONG_YEAR_PLAYS, Some(s.to_lowercase())));
-    }
+    // (Mixes and sets are Home's own shelf, from the artists played: see `long_mixes`.)
     let regional = crate::dig::regional_ok();
     let answers: Vec<Vec<Track>> = std::thread::scope(|s| {
         let jobs: Vec<_> = asks
@@ -866,10 +857,10 @@ pub fn trending(subjects: &[String], terms: &[&str], heard: &[Track]) -> Trendin
         music_only(out).into_iter().take(24).collect()
     };
     std::thread::scope(|s| {
-        let (songs, flips, mixes) = (s.spawn(|| shelf(0)), s.spawn(|| shelf(1)), s.spawn(|| shelf(2)));
+        let (songs, flips) = (s.spawn(|| shelf(0)), s.spawn(|| shelf(1)));
         let songs = songs.join().unwrap_or_default();
         let flips: Vec<Track> = flips.join().unwrap_or_default().into_iter().filter(|t| !songs.iter().any(|k| k.uri == t.uri)).collect();
-        Trending { songs: songs.iter().map(video_card).collect(), flips: flips.iter().map(video_card).collect(), mixes: mixes.join().unwrap_or_default().iter().map(long_card).collect() }
+        Trending { songs: songs.iter().map(video_card).collect(), flips: flips.iter().map(video_card).collect() }
     })
 }
 
@@ -881,20 +872,41 @@ fn encode(q: &str) -> String {
     q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-/// Long uploads (20 minutes or more) about `topic`: DJ sets and compilation mixes.
+/// Long uploads (20 minutes or more) about `topic` (an artist, or a kind of music):
+/// DJ sets and mixes of their songs. Each has to be YouTube's Music, name the topic,
+/// read as a mix or a set, and have been played: a search for "<artist> mix" also
+/// answers with long videos about anything (a boat refit, a rollercoaster), AI-made
+/// mixes and endless regional mashups. When YouTube cannot say which are music, none
+/// are shown rather than all.
 pub fn long_mixes(topic: &str) -> Vec<Card> {
-    let quick: Vec<Card> = music_only(direct_search(&format!("{topic} mix")).into_iter().filter(|t| t.duration_ms >= 1_200_000).collect()).iter().map(long_card).collect();
-    if !quick.is_empty() {
-        return quick;
-    }
-    let Ok(v) = dump(&[&format!("ytsearch25:{topic} mix")]) else { return Vec::new() };
-    entries(&v)
-        .filter_map(|e| {
-            let (id, secs) = (e["id"].as_str()?, e["duration"].as_f64()? as u32);
-            let length = if secs >= 3600 { format!("{} h {} min", secs / 3600, secs % 3600 / 60) } else { format!("{} min", secs / 60) };
-            (secs >= 1200).then(|| Card { id: watch_url(id), name: text(&e["title"]), sub: format!("{length} · {}", channel(e)), art: thumb(id), date: String::new(), by: Vec::new() })
+    // YouTube's search filter: videos only, over 20 minutes.
+    const LONG: &str = "EgQQARgC";
+    let about = topic.to_lowercase();
+    let regional = crate::dig::regional_ok();
+    let found: Vec<Track> = search_with(&format!("{topic} mix"), LONG)
+        .into_iter()
+        .filter(|(t, plays)| {
+            let (title, by) = (t.name.to_lowercase(), t.artists.to_lowercase());
+            *plays >= 10_000
+                && t.duration_ms >= 1_200_000
+                && is_mix_title(&title)
+                && (credits(&title, &about) || credits(&by, &about))
+                && (regional || !elsewhere(&format!(" {title} {by} ")))
         })
-        .collect()
+        .map(|(t, _)| t)
+        .collect();
+    music_only(found).iter().map(long_card).collect()
+}
+
+/// Whether a long video's title (lower case) says it is a mix or a set of songs, and
+/// nothing that marks it as something else (an episode, a podcast, a review) or as
+/// made by a machine.
+pub fn is_mix_title(title: &str) -> bool {
+    const MIX: [&str; 12] = ["mix", "set", "dj ", "live at", "boiler room", "b2b", "best of", "greatest hits", "playlist", "full album", "megamix", "medley"];
+    const NOT: [&str; 22] = [" ai ", "ai mix", "ai music", "ai generated", "suno", "nonstop", "non stop", "non-stop", "jukebox", "episode", " ep ", "ep.", "podcast", "interview", "reaction", "vlog", "transformation", "explained", "documentary", "gameplay", "review", "tutorial"];
+    let padded = format!(" {title} ");
+    let word = |w: &str| padded.match_indices(w).any(|(at, _)| !padded[..at].chars().next_back().is_some_and(char::is_alphanumeric) && !padded[at + w.len()..].chars().next().is_some_and(|c| c.is_alphanumeric() && c != 'e' && c != 's'));
+    MIX.iter().any(|w| word(w.trim()) || padded.contains(w)) && !NOT.iter().any(|w| padded.contains(w))
 }
 
 pub fn video_card(t: &Track) -> Card {

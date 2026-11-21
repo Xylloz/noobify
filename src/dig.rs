@@ -306,15 +306,14 @@ pub fn trending() -> crate::youtube::Trending {
         }
     }
     let terms = terms();
-    // SoundCloud is where edits and DJ sets live: it is asked alongside, and its
-    // answers are mixed in one to YouTube's two.
+    // SoundCloud is where edits live: it is asked alongside, and its answers are mixed
+    // in one to YouTube's two.
     const FLIP: [&str; 6] = ["mashup", "remix", "edit", "flip", "bootleg", "blend"];
     let ok = |t: &Track, plays: u64| plays >= 2_000 && !unwanted(t) && !played.iter().any(|h| h.uri == t.uri);
-    let (mut found, flips, sets) = std::thread::scope(|s| {
+    let (mut found, flips) = std::thread::scope(|s| {
         let flips: Vec<_> = subjects.iter().take(3).map(|about| s.spawn(move || (about.to_lowercase(), crate::youtube::sound_search(&format!("{about} remix"), 12)))).collect();
-        let sets: Vec<_> = terms.iter().take(2).map(|term| s.spawn(move || crate::youtube::sound_search(&format!("{term} mix"), 12))).collect();
         let found = crate::youtube::trending(&subjects, &terms, &played);
-        (found, flips.into_iter().filter_map(|j| j.join().ok()).collect::<Vec<_>>(), sets.into_iter().filter_map(|j| j.join().ok()).collect::<Vec<_>>())
+        (found, flips.into_iter().filter_map(|j| j.join().ok()).collect::<Vec<_>>())
     });
     // The artists and the kinds of music take turns.
     let in_turn = |lists: Vec<Vec<Track>>| -> Vec<Card> {
@@ -328,10 +327,8 @@ pub fn trending() -> crate::youtube::Trending {
             ok(t, *plays) && (90_000..=600_000).contains(&t.duration_ms) && FLIP.iter().any(|w| title.contains(w)) && (crate::youtube::credits(&title, &about) || crate::youtube::credits(&t.artists.to_lowercase(), &about))
         }).map(|(t, _)| t).take(4).collect()
     }).collect());
-    let sets = in_turn(sets.into_iter().map(|list| list.into_iter().filter(|(t, plays)| ok(t, *plays) && t.duration_ms >= 1_200_000).map(|(t, _)| t).take(4).collect()).collect());
     let same = |a: &Card, b: &Card| crate::lyrics::norm(&a.name) == crate::lyrics::norm(&b.name);
     found.flips = crate::youtube::blend(std::mem::take(&mut found.flips), flips, same);
-    found.mixes = crate::youtube::blend(std::mem::take(&mut found.mixes), sets, same);
     found
 }
 

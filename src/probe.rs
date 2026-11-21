@@ -387,7 +387,7 @@ pub fn run() {
         let begun = std::time::Instant::now();
         let trending = crate::dig::trending();
         println!("terms {:?}; trending in {:.1}s", crate::dig::terms(), begun.elapsed().as_secs_f32());
-        for (title, cards) in [("popular this month", &trending.songs), ("mashups, edits, remixes", &trending.flips), ("mixes", &trending.mixes)] {
+        for (title, cards) in [("popular this month", &trending.songs), ("mashups, edits, remixes", &trending.flips)] {
             println!("{title}: {}", cards.len());
             for c in cards.iter().take(9) {
                 println!("      {} | {}", c.name.chars().take(64).collect::<String>(), c.sub);

@@ -101,3 +101,29 @@ fn stress_search() {
     }
     println!("TOTAL {} queries. Records: first {first}, top 3 {top3}, missing {missing}. Page: first {shown_first}, top 3 {shown_top3}", wanted.len());
 }
+
+/// Home's "Mixes and sets" for a spread of artists and kinds of music: every card
+/// printed, so a stray (a long video that is not a mix) shows.
+#[test]
+#[ignore]
+fn stress_mixes() {
+    let topics = std::env::var("NOOB_TOPICS").unwrap_or_else(|_| "Kanye West|Travis Scott|Drake|Daft Punk|Fred again..|Kendrick Lamar|house|drum and bass|Wuki|Taylor Swift|Metallica|lofi hip hop".into());
+    for topic in topics.split('|') {
+        let cards = crate::youtube::long_mixes(topic);
+        println!("{topic}: {}", cards.len());
+        for c in cards.iter().take(8) {
+            println!("    {} | {}", c.name.chars().take(70).collect::<String>(), c.sub);
+        }
+    }
+}
+
+#[test]
+fn a_mix_title_is_a_mix_and_nothing_else() {
+    use crate::youtube::is_mix_title;
+    for yes in ["the best of kanye west mix", "wuki - beats i can't release (the mixtape vol 2)", "travis scott dj set", "fred again.. boiler room london", "drake playlist 2025"] {
+        assert!(is_mix_title(yes), "{yes}");
+    }
+    for no in ["ep 307 transforming the engine room", "what are the most extreme rollercoasters", "kanye west ai mix", "bollywood nonstop mashup", "travis scott interview"] {
+        assert!(!is_mix_title(no), "{no}");
+    }
+}
