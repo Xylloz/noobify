@@ -103,7 +103,7 @@ fn choice(ui: &mut Ui, names: &[&str], now: usize) -> Option<usize> {
 /// Opens a folder in the file manager.
 fn reveal(folder: &std::path::Path) {
     let _ = std::fs::create_dir_all(folder);
-    let _ = std::process::Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(folder).spawn();
+    let _ = crate::procs::outside(std::process::Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" }).arg(folder));
 }
 
 /// Which list is unfolded under its line.

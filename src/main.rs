@@ -9,6 +9,7 @@ mod discord;
 mod stress;
 mod bank;
 mod jobs;
+mod procs;
 mod player;
 mod probe;
 mod session;
@@ -488,6 +489,7 @@ fn already_running() -> bool {
 }
 
 fn main() -> eframe::Result {
+    procs::join();
     // A crash on the main thread closes noobify, so it is announced; one in a
     // background task is only written down.
     let default = std::panic::take_hook();
@@ -585,7 +587,7 @@ fn open_link(url: &str) {
         return;
     }
     #[cfg(windows)]
-    let done = std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).spawn();
+    let done = procs::outside(std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]));
     #[cfg(not(windows))]
     let done = std::process::Command::new("xdg-open").arg(url).spawn();
     if done.is_err() {
@@ -2364,7 +2366,7 @@ impl App {
                     #[cfg(windows)]
                     let _ = {
                         use std::os::windows::process::CommandExt;
-                        std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", file.display())).spawn()
+                        procs::outside(std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", file.display())))
                     };
                     format!("Saved {} to {}", file.file_name().and_then(|n| n.to_str()).unwrap_or_default(), folder.display())
                 }

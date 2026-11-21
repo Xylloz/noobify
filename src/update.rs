@@ -394,7 +394,7 @@ pub fn page_of(m: &Manifest) -> String {
 /// Opens a web page in the listener's browser, with no window of noobify's to ask.
 fn open_page(url: &str) {
     if url.starts_with("https://") {
-        let _ = std::process::Command::new("explorer").arg(url).spawn();
+        let _ = crate::procs::outside(std::process::Command::new("explorer").arg(url));
     }
 }
 
@@ -411,11 +411,13 @@ pub fn finish() {
     // command line; noobify has none that matter.
     let args: Vec<String> = std::env::args().skip(1).filter(|a| a != "--apply-update" && !a.contains([' ', '"'])).collect();
     config::update(|c| c.update_tried = manifest.version.clone());
-    let started = std::process::Command::new(&file)
-        .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/FORCECLOSEAPPLICATIONS", "/RELAUNCH"])
-        .arg(format!("/RELAUNCHARGS={}", args.join(" ")))
-        .arg(format!("/LOG={}", setup_log().display()))
-        .spawn();
+    // Outside noobify's job: setup closes noobify, and must not close with it.
+    let started = crate::procs::outside(
+        std::process::Command::new(&file)
+            .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/FORCECLOSEAPPLICATIONS", "/RELAUNCH"])
+            .arg(format!("/RELAUNCHARGS={}", args.join(" ")))
+            .arg(format!("/LOG={}", setup_log().display())),
+    );
     // Windows' Smart App Control (or a work PC's app policy) runs only programs it
     // already trusts, and a new version's setup is new to it. That is no crash.
     // So the listener is sent to the release page to install it themselves, and
@@ -430,7 +432,7 @@ pub fn finish() {
                 manifest.version, manifest.version
             ));
             open_page(&page);
-            let _ = std::process::Command::new(std::env::current_exe().unwrap_or_default()).args(&args).spawn();
+            let _ = crate::procs::outside(std::process::Command::new(std::env::current_exe().unwrap_or_default()).args(&args));
             return;
         }
     }
