@@ -1456,8 +1456,9 @@ impl App {
                         let still = if t.uri.ends_with(&id) { sharp.or(t.art_big.as_deref()).unwrap_or_default() } else { &of_video };
                         let bars = if still.ends_with("/sddefault.jpg") || still.ends_with("/hqdefault.jpg") { 0.125 } else { 0.0 };
                         if !still.is_empty() {
-                            crate::art::touch(still);
-                            egui::Image::new(still).uv(Rect::from_min_max(pos2(0.0, bars), pos2(1.0, 1.0 - bars))).corner_radius(6.0).paint_at(ui, art);
+                            let uri = crate::art::sized(still, art.width().max(art.height()) * ui.pixels_per_point());
+                            crate::art::touch(&uri);
+                            egui::Image::new(uri).uv(Rect::from_min_max(pos2(0.0, bars), pos2(1.0, 1.0 - bars))).corner_radius(6.0).paint_at(ui, art);
                         }
                     }
                 }
@@ -2378,25 +2379,30 @@ fn icon_button(ui: &mut Ui, icon: &str, size: f32, color: Color32, hint: &str) -
 }
 
 /// A cover image. YouTube thumbnails are wide, so only their middle square is shown.
-fn art_image(url: &str) -> egui::Image<'_> {
-    crate::art::touch(url);
-    let image = egui::Image::new(url);
-    if !url.contains("ytimg.com") {
-        return image;
-    }
+/// A cover to be drawn filling `rect`, decoded at the size it is drawn (see `art`).
+fn art_image(ui: &Ui, url: &str, rect: Rect) -> egui::Image<'static> {
     // Video stills are wide; covers show their middle square. The 4:3 sizes also
     // carry black bars above and below the picture, which are left out.
-    let bars = if url.ends_with("/sddefault.jpg") || url.ends_with("/hqdefault.jpg") { 0.125 } else { 0.0 };
+    let still = url.contains("ytimg.com");
+    let bars = if still && (url.ends_with("/sddefault.jpg") || url.ends_with("/hqdefault.jpg")) { 0.125 } else { 0.0 };
+    // Only part of a still is shown: enough of it is decoded for that part to fill the rect.
+    let (part_w, part_h) = if still { (0.56, 1.0 - 2.0 * bars) } else { (1.0, 1.0) };
+    let px = ui.pixels_per_point();
+    let uri = crate::art::sized(url, (rect.width() * px / part_w).max(rect.height() * px / part_h));
+    crate::art::touch(&uri);
+    let image = egui::Image::new(uri);
+    if !still {
+        return image;
+    }
     image.uv(Rect::from_min_max(pos2(0.22, bars), pos2(0.78, 1.0 - bars)))
 }
 
 /// An artist's picture at the head of their page. It is the largest Spotify has
-/// (640 pixels and up) drawn far smaller, so it is scaled down through mipmaps:
-/// read straight off the full picture it would shimmer and lose its edges.
+/// (640 pixels and up) drawn far smaller: decoded at the size it is drawn, it keeps
+/// its edges without the mipmaps it once needed.
 fn portrait(ui: &Ui, rect: Rect, url: &str) {
     let rect = snap(ui, rect);
-    let smooth = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
-    art_image(url).texture_options(smooth).corner_radius(rect.width() / 2.0).paint_at(ui, rect);
+    art_image(ui, url, rect).corner_radius(rect.width() / 2.0).paint_at(ui, rect);
     ui.painter().circle_stroke(rect.center(), rect.width() / 2.0 - 0.5, Stroke::new(1.0, pal().text.gamma_multiply(0.14)));
 }
 
@@ -2524,7 +2530,7 @@ pub(crate) fn cover(ui: &Ui, rect: Rect, art: Option<&str>, radius: f32, seed: &
         ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, p.text.gamma_multiply(0.14)), egui::StrokeKind::Inside);
     };
     match (art, kind) {
-        (Some(url), _) => art_image(url).corner_radius(radius).paint_at(ui, rect),
+        (Some(url), _) => art_image(ui, url, rect).corner_radius(radius).paint_at(ui, rect),
         (None, Kind::Liked) => {
             ui.painter().rect_filled(rect, radius, p.accent.gamma_multiply(0.85));
             icon_at(ui, rect.center(), icons().heart, rect.height() * 0.38, p.bg);
@@ -3221,7 +3227,7 @@ fn quick_tiles(ui: &mut Ui, tiles: &[(Kind, Card)]) -> Option<Nav> {
         let art = Rect::from_min_size(rect.min, vec2(H, H));
         let corners = egui::CornerRadius { nw: 5, sw: 5, ne: 0, se: 0 };
         match &c.art {
-            Some(url) => art_image(url).corner_radius(corners).paint_at(ui, art),
+            Some(url) => art_image(ui, url, art).corner_radius(corners).paint_at(ui, art),
             None => cover(ui, art, None, 5.0, &c.name, *kind),
         }
         let text = Rect::from_min_max(pos2(art.right() + 12.0, rect.top()), pos2(rect.right() - 10.0, rect.bottom()));

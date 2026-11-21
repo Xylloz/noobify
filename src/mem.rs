@@ -75,7 +75,8 @@ fn line(ctx: &eframe::egui::Context) {
         } else {
             pictures += meta.bytes_used();
             count += 1;
-            biggest.push((meta.bytes_used(), format!("{}x{}", meta.size[0], meta.size[1])));
+            let name = meta.name.rsplit('/').next().unwrap_or(&meta.name);
+            biggest.push((meta.bytes_used(), format!("{name} {}x{}", meta.size[0], meta.size[1])));
         }
     }
     biggest.sort_by(|a, b| b.0.cmp(&a.0));

@@ -4,6 +4,13 @@
 //! texture) until told otherwise, so a long session of browsing grows without limit.
 //! Here the files live in a folder on disk, a few workers fetch them, and pictures
 //! that have not been drawn for a while are dropped from memory again.
+//!
+//! A picture is held once, as a texture, at the size it is drawn: it is asked for by
+//! its address and a size step (`sized`), decoded here scaled down to that step with
+//! a fine filter, and the file and the pixels are let go once the texture is made
+//! (egui's `reduce_texture_memory`). A cover drawn 200 pixels wide no longer holds
+//! all of its 640, three times over; and scaled down here it is sharper than the
+//! GPU's plain shrinking made it.
 
 use eframe::egui::{self, load};
 use std::collections::HashMap;
@@ -12,8 +19,12 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Pictures kept in memory before the least recently drawn ones are dropped.
-const KEEP: usize = 180;
+/// Memory the pictures may take as textures before the least recently drawn ones
+/// are dropped (and no more than `MOST` of them).
+const BUDGET: usize = 48 * 1024 * 1024;
+const MOST: usize = 400;
+/// The sizes a picture is decoded at: the first at least as large as it is drawn.
+const STEPS: [u32; 8] = [96, 160, 256, 384, 512, 768, 1024, 1536];
 /// Disk space the saved covers may take.
 const DISK_LIMIT: u64 = 150 * 1024 * 1024;
 
@@ -40,6 +51,24 @@ fn file_for(url: &str) -> PathBuf {
     dir().join(format!("{hash:016x}"))
 }
 
+/// The address to draw `url` by when it fills `px` screen pixels at most (its width
+/// or height, whichever is larger): the picture decoded at the next size step up, or
+/// in full past the largest step.
+pub fn sized(url: &str, px: f32) -> String {
+    match STEPS.iter().find(|s| **s as f32 >= px) {
+        Some(step) => format!("{url}#px={step}"),
+        None => url.to_owned(),
+    }
+}
+
+/// The picture's own address, and the size it is to be decoded at.
+fn plain(uri: &str) -> (&str, Option<u32>) {
+    match uri.rsplit_once("#px=") {
+        Some((url, px)) => (url, px.parse().ok()),
+        None => (uri, None),
+    }
+}
+
 fn fetch(url: &str) -> Result<Arc<[u8]>, String> {
     let file = file_for(url);
     if let Ok(bytes) = std::fs::read(&file) {
@@ -62,7 +91,7 @@ impl Loader {
             std::thread::spawn(move || {
                 loop {
                     let Ok((url, ctx)) = queue.lock().unwrap().recv() else { break };
-                    let entry = match fetch(&url) {
+                    let entry = match fetch(plain(&url).0) {
                         Ok(bytes) => Entry::Ready(bytes),
                         Err(e) => Entry::Failed(e, Instant::now()),
                     };
@@ -111,6 +140,102 @@ impl load::BytesLoader for Loader {
 
     fn byte_size(&self) -> usize {
         self.entries.lock().unwrap().values().map(|e| if let Entry::Ready(b) = e { b.len() } else { 0 }).sum()
+    }
+}
+
+enum Picture {
+    Pending,
+    Ready(Arc<egui::ColorImage>),
+    Failed(String),
+}
+
+/// Decodes the pictures asked for with a size step (`sized`), scaled down to it.
+pub struct Shrink {
+    pictures: Arc<Mutex<HashMap<String, Picture>>>,
+    jobs: Sender<(String, Arc<[u8]>, u32, egui::Context)>,
+}
+
+impl Shrink {
+    pub fn new() -> Self {
+        let pictures: Arc<Mutex<HashMap<String, Picture>>> = Default::default();
+        let (jobs, queue) = channel::<(String, Arc<[u8]>, u32, egui::Context)>();
+        let queue = Arc::new(Mutex::new(queue));
+        // Decoding is work for the CPU alone: a few at a time, off the window's thread.
+        for _ in 0..3 {
+            let (queue, pictures) = (queue.clone(), pictures.clone());
+            std::thread::spawn(move || {
+                loop {
+                    let Ok((uri, bytes, px, ctx)) = queue.lock().unwrap().recv() else { break };
+                    let done = match image::load_from_memory(&bytes) {
+                        Ok(picture) => Picture::Ready(Arc::new(shrunk(picture, px))),
+                        Err(e) => Picture::Failed(e.to_string()),
+                    };
+                    if let Some(slot) = pictures.lock().unwrap().get_mut(&uri) {
+                        *slot = done;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+        }
+        Self { pictures, jobs }
+    }
+}
+
+/// `picture` no larger than `px` on its longer side (never made larger), as egui's.
+fn shrunk(picture: image::DynamicImage, px: u32) -> egui::ColorImage {
+    let rgba = picture.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let rgba = if w.max(h) > px {
+        let scale = px as f32 / w.max(h) as f32;
+        let (nw, nh) = (((w as f32 * scale).round() as u32).max(1), ((h as f32 * scale).round() as u32).max(1));
+        image::imageops::resize(&rgba, nw, nh, image::imageops::FilterType::CatmullRom)
+    } else {
+        rgba
+    };
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+}
+
+impl load::ImageLoader for Shrink {
+    fn id(&self) -> &str {
+        "noobify::shrink"
+    }
+
+    fn load(&self, ctx: &egui::Context, uri: &str, _: load::SizeHint) -> load::ImageLoadResult {
+        let Some(px) = plain(uri).1 else { return Err(load::LoadError::NotSupported) };
+        {
+            let pictures = self.pictures.lock().unwrap();
+            match pictures.get(uri) {
+                Some(Picture::Ready(image)) => return Ok(load::ImagePoll::Ready { image: image.clone() }),
+                Some(Picture::Pending) => return Ok(load::ImagePoll::Pending { size: None }),
+                Some(Picture::Failed(why)) => return Err(load::LoadError::Loading(why.clone())),
+                None => {}
+            }
+        }
+        match ctx.try_load_bytes(uri)? {
+            load::BytesPoll::Pending { size } => Ok(load::ImagePoll::Pending { size }),
+            load::BytesPoll::Ready { bytes, .. } => {
+                let bytes: Arc<[u8]> = match bytes {
+                    load::Bytes::Shared(shared) => shared,
+                    load::Bytes::Static(once) => once.into(),
+                };
+                self.pictures.lock().unwrap().insert(uri.to_owned(), Picture::Pending);
+                let _ = self.jobs.send((uri.to_owned(), bytes, px, ctx.clone()));
+                Ok(load::ImagePoll::Pending { size: None })
+            }
+        }
+    }
+
+    fn forget(&self, uri: &str) {
+        self.pictures.lock().unwrap().remove(uri);
+    }
+
+    fn forget_all(&self) {
+        self.pictures.lock().unwrap().clear();
+    }
+
+    fn byte_size(&self) -> usize {
+        self.pictures.lock().unwrap().values().map(|p| if let Picture::Ready(i) = p { i.pixels.len() * 4 } else { 0 }).sum()
     }
 }
 
@@ -175,20 +300,34 @@ pub fn touch(url: &str) {
     }
 }
 
-/// Once a frame: when more pictures are held than allowed, lets go of the ones that
-/// have gone longest without being drawn. They come back from disk if needed again.
+/// Once a frame (looked at every half second or so): when the pictures take more
+/// memory than allowed, lets go of the ones that have gone longest without being
+/// drawn. They come back from disk if needed again.
 pub fn trim(ctx: &egui::Context) {
     let stale: Vec<String> = {
         let mut used = USED.lock().unwrap();
         used.0 += 1;
         let frame = used.0;
-        let Some(map) = used.1.as_mut().filter(|m| m.len() > KEEP + 40) else { return };
+        if frame % 30 != 0 {
+            return;
+        }
+        let Some(map) = used.1.as_mut() else { return };
+        // What each picture takes, as the texture it is now.
+        let sizes: HashMap<String, usize> = ctx.tex_manager().read().allocated().filter(|(_, m)| map.contains_key(&m.name)).map(|(_, m)| (m.name.clone(), m.bytes_used())).collect();
+        let mut held: usize = sizes.values().sum();
+        if held <= BUDGET && map.len() <= MOST {
+            return;
+        }
         let mut idle: Vec<(u64, String)> = map.iter().filter(|(_, at)| frame - **at > 90).map(|(url, at)| (*at, url.clone())).collect();
         idle.sort();
-        let drop = map.len().saturating_sub(KEEP).min(idle.len());
-        let stale: Vec<String> = idle.into_iter().take(drop).map(|(_, url)| url).collect();
-        for url in &stale {
-            map.remove(url);
+        let mut stale = Vec::new();
+        for (_, url) in idle {
+            if held <= BUDGET && map.len() <= MOST {
+                break;
+            }
+            held -= sizes.get(&url).copied().unwrap_or(0);
+            map.remove(&url);
+            stale.push(url);
         }
         stale
     };

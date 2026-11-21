@@ -840,8 +840,11 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = &cc.egui_ctx;
         egui_extras::install_image_loaders(ctx);
-        // Covers come through our own loader: saved on disk, bounded in memory.
+        // Covers come through our own loaders: saved on disk, decoded at the size they
+        // are drawn, held once (as the texture) and bounded in memory.
         ctx.add_bytes_loader(Arc::new(art::Loader::new()));
+        ctx.add_image_loader(Arc::new(art::Shrink::new()));
+        ctx.options_mut(|o| o.reduce_texture_memory = true);
         theme::install_fonts(ctx);
         theme::apply(ctx, theme::pal());
         remote::window(ctx);
