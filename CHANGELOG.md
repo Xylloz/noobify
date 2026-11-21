@@ -8,7 +8,7 @@ Each version has a one-line summary, then its changes under **New**, **Improved*
 
 ## 0.3.6
 
-Windows' media panel, and a quicker search.
+Windows' media panel, a far quicker search, and songs that start sooner.
 
 ### New
 - **Windows' media panel**: The song, its cover and play, pause and skip show in Windows' volume and media panel and on the lock screen, as they do for a browser or Spotify. The keyboard's media keys go through it too. Turn it off in Settings under Shortcuts.
@@ -17,6 +17,10 @@ Windows' media panel, and a quicker search.
 - **Quicker search**: SoundCloud's results arrive in under a second instead of 6 to 10, and albums and artists no longer wait for them. Songs only SoundCloud subscribers can hear are still left out. Search, the Dig and finding a song to play are all quicker for it.
 - **Songs start sooner**: Resting the pointer on a song for a moment starts fetching it, so clicking it plays in well under a second instead of two or three. Songs you only pass over aren't fetched.
 - **SoundCloud on Discord**: A song playing from SoundCloud links to its SoundCloud page on your Discord status, not to a YouTube search.
+- **Settings say less**: Each setting's description fits in a line or two, and uses the room beside its buttons.
+
+### Fixed
+- **See every shortcut**: The link in Settings under Shortcuts opens the list again.
 
 ## 0.3.5
 
