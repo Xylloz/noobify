@@ -60,8 +60,8 @@ mod tests {
     #[test]
     fn only_what_came_after_the_version_last_seen_is_news() {
         let versions = |seen: &str| since(seen).iter().map(|v| v.number).collect::<Vec<_>>();
-        assert_eq!(versions("0.3.0"), ["0.3.5", "0.3.2", "0.3.1"]);
-        assert_eq!(versions("0.2.1"), ["0.3.5", "0.3.2", "0.3.1", "0.3.0"]);
+        assert_eq!(versions("0.3.0"), ["0.3.6", "0.3.5", "0.3.2", "0.3.1"]);
+        assert_eq!(versions("0.2.1"), ["0.3.6", "0.3.5", "0.3.2", "0.3.1", "0.3.0"]);
         assert!(versions("0.10.0").is_empty());
         assert_eq!(versions("").len(), NEWS.len());
     }
