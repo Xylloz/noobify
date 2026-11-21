@@ -353,6 +353,9 @@ impl PlayerHandle {
     /// window is in front. `woke` is called after each key so the screen updates.
     #[cfg(windows)]
     pub fn media_keys(&self, woke: impl Fn() + Send + 'static) {
+        if crate::offscreen() {
+            return;
+        }
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP};
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
         let player = self.clone();

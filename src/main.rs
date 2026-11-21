@@ -521,7 +521,7 @@ fn main() -> eframe::Result {
     }
     // `--offscreen` keeps a test run out of the way: off the desktop, never focused,
     // not on the taskbar. It can still be captured.
-    let offscreen = std::env::args().any(|a| a == "--offscreen");
+    let offscreen = offscreen();
     if started_inside_zip() {
         alert("noobify was opened from inside the zip file, so the rest of it is missing.\n\nExtract the whole Noobify folder first (right-click the zip, Extract All), then run noobify.exe from the extracted folder.");
         return Ok(());
@@ -776,6 +776,15 @@ fn keeps(nav: &Nav) -> bool {
 
 /// With `--trace`, notes how long after launch each step finished, in trace.log
 /// in the settings folder. For finding what is slow.
+/// A test run (`--offscreen`): off the desktop, and with nothing that reaches past
+/// it either. It makes no sound, leaves the media keys and the feed for plugins to
+/// the real noobify, shows nothing on Discord and looks for no updates, so a test
+/// can never be heard or mistaken for the real one.
+pub(crate) fn offscreen() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::args().any(|a| a == "--offscreen"))
+}
+
 fn trace(what: &str) {
     use std::io::Write;
     static START: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();

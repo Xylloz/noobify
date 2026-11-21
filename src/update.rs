@@ -164,6 +164,9 @@ fn installer(version: &str) -> Option<PathBuf> {
 
 /// Starts looking for updates: a few seconds after the window opens, then once a day.
 pub fn start(window: &egui::Context) {
+    if crate::offscreen() {
+        return;
+    }
     let _ = WINDOW.set(window.clone());
     if source().is_none() {
         return;

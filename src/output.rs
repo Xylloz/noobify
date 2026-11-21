@@ -63,7 +63,8 @@ impl Output {
                         DEVICE_DELAY_MS.store(ahead.as_millis().min(2000) as u32, Ordering::Relaxed);
                     }
                     let v = f32::from_bits(shared.volume.load(Ordering::Relaxed));
-                    let target = if shared.paused.load(Ordering::Relaxed) { 0.0 } else { v * v };
+                    // (A test run plays everything, but silently.)
+                    let target = if shared.paused.load(Ordering::Relaxed) || crate::offscreen() { 0.0 } else { v * v };
                     eq.sync(rate);
                     let mut queue = shared.queue.lock().unwrap();
                     for frame in out.chunks_mut(channels) {
