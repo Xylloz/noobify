@@ -17,6 +17,8 @@
 #
 #   ./release.sh             build, test, write dist/latest.json, list what to upload
 #   ./release.sh --publish   then also create the release with gh
+#   --packaged               use what package.sh already made in dist (the GitHub
+#                            build tests, packages and signs in steps of its own)
 #
 # To release: raise `version` in Cargo.toml, write its section of CHANGELOG.md (the
 # app's What's new and the GitHub release's notes both come from it), commit, then
@@ -28,9 +30,13 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 publish=""
+packaged=""
+# python3 here, python on a GitHub runner.
+python="${PYTHON:-python3}"
 for arg in "$@"; do
     case "$arg" in
         --publish) publish=1 ;;
+        --packaged) packaged=1 ;;
         *) echo "release.sh: unknown argument $arg" >&2; exit 2 ;;
     esac
 done
@@ -52,11 +58,13 @@ if [ -n "$(git status --porcelain)" ]; then
     exit 1
 fi
 
-export WSLENV="NOOBIFY_UPDATE_URL:${WSLENV:-}"
+command -v wslpath >/dev/null 2>&1 && export WSLENV="NOOBIFY_UPDATE_URL:${WSLENV:-}"
 [ -n "$NOOBIFY_UPDATE_URL" ] || echo "release.sh: NOOBIFY_UPDATE_URL is not set: this build will not look for updates" >&2
 
-cargo.exe test --release -q
-./package.sh
+if [ -z "$packaged" ]; then
+    cargo.exe test --release -q
+    ./package.sh
+fi
 
 setup="$(ls "dist/Noobify-$version-setup.exe" 2>/dev/null || true)"
 zip="dist/Noobify-$version.zip"
@@ -65,7 +73,7 @@ zip="dist/Noobify-$version.zip"
 # The release's notes: this version's section of CHANGELOG.md, word for word, then how
 # to install it.
 notes="dist/notes-$version.md"
-NOOBIFY_VERSION="$version" NOOBIFY_SETUP="$(basename "$setup")" NOOBIFY_ZIP="$(basename "$zip")" python3 - > "$notes" <<'EOF'
+NOOBIFY_VERSION="$version" NOOBIFY_SETUP="$(basename "$setup")" NOOBIFY_ZIP="$(basename "$zip")" "$python" - > "$notes" <<'EOF'
 import os, re, sys
 env = os.environ
 text = open("CHANGELOG.md", encoding="utf-8").read()
@@ -86,7 +94,7 @@ EOF
 export NOOBIFY_NOTES
 
 sum="$(sha256sum "$setup" | cut -d' ' -f1)"
-NOOBIFY_VERSION="$version" NOOBIFY_SETUP="$(basename "$setup")" NOOBIFY_SUM="$sum" python3 - > dist/latest.json <<'EOF'
+NOOBIFY_VERSION="$version" NOOBIFY_SETUP="$(basename "$setup")" NOOBIFY_SUM="$sum" "$python" - > dist/latest.json <<'EOF'
 import json, os
 env = os.environ
 manifest = {

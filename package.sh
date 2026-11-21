@@ -6,7 +6,13 @@
 # Either way nothing else has to be installed to run noobify.
 #
 # The tools are copied from this computer's winget installs (yt-dlp, Deno, ffmpeg),
-# so they are the versions noobify was last run and tested with here.
+# so they are the versions noobify was last run and tested with here; or, when
+# NOOBIFY_TOOLS names a folder (the release build on GitHub), from there: yt-dlp.exe,
+# deno.exe, ffmpeg.exe and ffmpeg-LICENSE.txt.
+#
+# It runs in WSL here, or in Git Bash on a GitHub runner (.github/workflows/release.yml).
+# NOOBIFY_SKIP_BUILD=1 packages the noobify.exe already in target/dist (built, and
+# signed, by an earlier step) instead of building it.
 #
 # There is one edition: it plays from YouTube and SoundCloud, and Spotify can be signed
 # in to for one's library, with nothing to set up.
@@ -19,24 +25,41 @@ cd "$(dirname "$0")"
 # Where releases are put (see release.sh).
 export NOOBIFY_RELEASE_REPO="${NOOBIFY_RELEASE_REPO:-Xylloz/noobify-releases}"
 export NOOBIFY_UPDATE_URL="${NOOBIFY_UPDATE_URL-https://github.com/$NOOBIFY_RELEASE_REPO/releases/latest/download/latest.json}"
-# Windows programs started from here only see the variables named in WSLENV.
-export WSLENV="NOOBIFY_UPDATE_URL:${WSLENV:-}"
+# Windows paths, and the folders programs are found in, from WSL or from Git Bash.
+if command -v wslpath >/dev/null 2>&1; then
+    winpath() { wslpath -w "$1"; }
+    # Windows programs started from WSL only see the variables named in WSLENV.
+    export WSLENV="NOOBIFY_UPDATE_URL:${WSLENV:-}"
+    localappdata="$(wslpath "$(cmd.exe /c 'echo %LOCALAPPDATA%' 2>/dev/null | tr -d '\r')")"
+    programs86="/mnt/c/Program Files (x86)"
+else
+    winpath() { cygpath -w "$1"; }
+    localappdata="$(cygpath -u "$LOCALAPPDATA")"
+    programs86="/c/Program Files (x86)"
+fi
 
-packages="$(wslpath "$(cmd.exe /c 'echo %LOCALAPPDATA%' 2>/dev/null | tr -d '\r')")/Microsoft/WinGet/Packages"
+packages="$localappdata/Microsoft/WinGet/Packages"
 out="dist/package/Noobify"
 
-cargo.exe build --profile dist
+[ "${NOOBIFY_SKIP_BUILD:-}" = 1 ] || cargo.exe build --profile dist
 rm -rf dist/package && mkdir -p "$out/tools"
 cp target/dist/noobify.exe "$out/"
 
 # One of each tool, wherever winget unpacked it.
-for want in "yt-dlp.yt-dlp*:yt-dlp.exe" "DenoLand.Deno*:deno.exe" "Gyan.FFmpeg*:ffmpeg.exe"; do
-    found="$(find "$packages"/${want%%:*} -name "${want##*:}" 2>/dev/null | head -1)"
-    [ -n "$found" ] || { echo "missing ${want##*:}: install it with winget first" >&2; exit 1; }
-    cp "$found" "$out/tools/"
-done
-# ffmpeg is GPL software: its licence travels with it.
-find "$packages"/Gyan.FFmpeg* -maxdepth 2 -name LICENSE | head -1 | xargs -I{} cp {} "$out/tools/ffmpeg-LICENSE.txt"
+# (ffmpeg is GPL software: its licence travels with it.)
+if [ -n "${NOOBIFY_TOOLS:-}" ]; then
+    for file in yt-dlp.exe deno.exe ffmpeg.exe ffmpeg-LICENSE.txt; do
+        [ -f "$NOOBIFY_TOOLS/$file" ] || { echo "missing $NOOBIFY_TOOLS/$file" >&2; exit 1; }
+        cp "$NOOBIFY_TOOLS/$file" "$out/tools/"
+    done
+else
+    for want in "yt-dlp.yt-dlp*:yt-dlp.exe" "DenoLand.Deno*:deno.exe" "Gyan.FFmpeg*:ffmpeg.exe"; do
+        found="$(find "$packages"/${want%%:*} -name "${want##*:}" 2>/dev/null | head -1)"
+        [ -n "$found" ] || { echo "missing ${want##*:}: install it with winget first" >&2; exit 1; }
+        cp "$found" "$out/tools/"
+    done
+    find "$packages"/Gyan.FFmpeg* -maxdepth 2 -name LICENSE | head -1 | xargs -I{} cp {} "$out/tools/ffmpeg-LICENSE.txt"
+fi
 
 # So is the font built into noobify.exe (SIL Open Font License).
 cp assets/JetBrainsMono-OFL.txt "$out/font-LICENSE.txt"
@@ -93,11 +116,11 @@ sed -i 's/$/\r/' "$out/README.txt" "$out/LICENSES.txt"
 
 zip="dist/Noobify-$version.zip"
 rm -f "$zip"
-powershell.exe -NoProfile -Command "Compress-Archive -Path '$(wslpath -w dist/package/Noobify)' -DestinationPath '$(wslpath -w "$zip")'"
+powershell.exe -NoProfile -Command "Compress-Archive -Path '$(winpath dist/package/Noobify)' -DestinationPath '$(winpath "$zip")'"
 du -sh "$out"/* "$out"/tools/* "$zip"
 
 # The installer, when Inno Setup is on this computer.
-iscc="$(find "$(dirname "$(dirname "$packages")")/../Programs/Inno Setup 6" "/mnt/c/Program Files (x86)/Inno Setup 6" -maxdepth 1 -name ISCC.exe 2>/dev/null | head -1 || true)"
+iscc="$(find "$localappdata/Programs/Inno Setup 6" "$programs86/Inno Setup 6" -maxdepth 1 -name ISCC.exe 2>/dev/null | head -1 || true)"
 if [ -z "$iscc" ]; then
     echo "no installer built: Inno Setup 6 is not installed (winget install JRSoftware.InnoSetup)" >&2
     exit 0
@@ -105,5 +128,5 @@ fi
 setup="$(basename "$zip" .zip)-setup"
 icon="$(ls -t target/dist/build/noobify-*/out/noobify.ico | head -1)"
 rm -f "dist/$setup.exe"
-"$iscc" /Q "/DAppVersion=$version" "/DSourceDir=$(wslpath -w "$out")" "/DIconFile=$(wslpath -w "$icon")" "/DOutputName=$setup" installer.iss
+"$iscc" /Q "/DAppVersion=$version" "/DSourceDir=$(winpath "$out")" "/DIconFile=$(winpath "$icon")" "/DOutputName=$setup" installer.iss
 du -sh "dist/$setup.exe"
