@@ -3,6 +3,7 @@
 use crate::api::{Card, Track};
 use crate::player::Repeat;
 use crate::theme::{self, icons, pal};
+use crate::keys::{self, Act as Hot};
 use crate::{App, Edit, Kind, NameDialog, Nav, config, liked_card, nav_for};
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Frame, Key, Label, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
@@ -170,6 +171,7 @@ impl eframe::App for App {
         self.dialog_ui(&ctx);
         self.news_ui(&ctx);
         self.versions_ui(&ctx);
+        self.shortcuts_ui(&ctx);
         point_at_clickable(&ctx);
     }
 }
@@ -501,7 +503,7 @@ impl App {
             let (hint, shortcut) = hints
                 .iter()
                 .map(|h| (format!("{lead}{h}"), true))
-                .find(|(h, _)| fits(h, 76.0))
+                .find(|(h, _)| fits(h, 112.0))
                 .unwrap_or_else(|| (format!("{lead}Search"), false));
             ui.add_space((start - ui.cursor().left()).max(10.0));
             let search = ui
@@ -528,9 +530,9 @@ impl App {
                     search.request_focus();
                 }
             } else if !search.has_focus() && shortcut {
-                ui.painter().text(pos2(search.rect.right() - 14.0, search.rect.center().y), Align2::RIGHT_CENTER, "Ctrl K", FontId::monospace(12.0), p.dim.gamma_multiply(0.6));
+                keycaps(ui.painter(), pos2(search.rect.right() - 16.0, search.rect.center().y), keys::keys(Hot::Search), 0.7);
             }
-            if ui.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
+            if keys::hit(ui.ctx(), Hot::Search) {
                 search.request_focus();
             }
             if search.changed() {
@@ -550,12 +552,12 @@ impl App {
                 // The listener's own corner: their name with a round mark, and under it
                 // their stats, Settings and the Spotify connection.
                 let name = self.profile_name();
-                let mut to_settings = ui.input(|i| i.modifiers.command && i.key_pressed(Key::Comma));
+                let mut to_settings = keys::hit(ui.ctx(), Hot::Settings);
                 let mut to_stats = false;
                 let chip = profile_chip(ui, &name);
                 let mut sign = false;
                 egui::Popup::menu(&chip).show(|ui| {
-                    ui.set_min_width(230.0);
+                    ui.set_width(210.0);
                     ui.horizontal(|ui| {
                         let (mark, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
                         avatar(ui, mark, &name);
@@ -566,13 +568,23 @@ impl App {
                         });
                     });
                     ui.separator();
-                    let item = |ui: &mut Ui, icon: &str, text: &str, keys: &str| ui.add(egui::Button::new(RichText::new(format!("{icon}{}{text}", theme::gap()))).shortcut_text(keys).min_size(vec2(ui.available_width(), 26.0))).clicked();
+                    let item = |ui: &mut Ui, icon: &str, text: &str, keys: &str| {
+                        let r = ui.add(egui::Button::new(RichText::new(format!("{icon}{}{text}", theme::gap()))).min_size(vec2(ui.available_width(), 26.0)));
+                        if !keys.is_empty() {
+                            keycaps(ui.painter(), r.rect.right_center() - vec2(6.0, 0.0), keys, 0.8);
+                        }
+                        r.clicked()
+                    };
                     if item(ui, "\u{f080}", "Listening stats", "") {
                         to_stats = true;
                         ui.close();
                     }
-                    if item(ui, "\u{f013}", "Settings", "Ctrl+,") {
+                    if item(ui, "\u{f013}", "Settings", keys::keys(Hot::Settings)) {
                         to_settings = true;
+                        ui.close();
+                    }
+                    if item(ui, "\u{f11c}", "Keyboard shortcuts", keys::keys(Hot::Shortcuts)) {
+                        self.shortcuts = true;
                         ui.close();
                     }
                     ui.separator();
@@ -1207,21 +1219,86 @@ impl App {
     fn keys(&mut self, ctx: &egui::Context) {
         let over = self.dialog.is_some() || self.versions.is_some() || self.news.is_some();
         let typing = ctx.egui_wants_keyboard_input();
+        let acts = keys::pressed(ctx);
         let (back, forward, escape) = ctx.input(|i| {
-            let alt = i.modifiers.alt && !typing;
             (
-                i.pointer.button_pressed(egui::PointerButton::Extra1) || (alt && i.key_pressed(Key::ArrowLeft)),
-                i.pointer.button_pressed(egui::PointerButton::Extra2) || (alt && i.key_pressed(Key::ArrowRight)),
+                i.pointer.button_pressed(egui::PointerButton::Extra1) || acts.contains(&Hot::PageBack),
+                i.pointer.button_pressed(egui::PointerButton::Extra2) || acts.contains(&Hot::PageForward),
                 i.key_pressed(Key::Escape) && !typing,
             )
         });
-        if over {
+        if acts.contains(&Hot::Shortcuts) && !over {
+            self.shortcuts = !self.shortcuts;
             return;
+        }
+        if over || self.shortcuts {
+            return;
+        }
+        let digging = matches!(&self.nav, Some(Nav::YouTube(u)) if u.starts_with("crate"));
+        for act in &acts {
+            match act {
+                Hot::Home if !matches!(self.nav, Some(Nav::Home)) => self.open(ctx, Nav::Home),
+                Hot::Dig if !digging => self.open(ctx, Nav::YouTube("crates:dig".into())),
+                Hot::NowPlaying if matches!(self.nav, Some(Nav::NowPlaying)) => self.go_back(ctx),
+                Hot::NowPlaying => self.open(ctx, Nav::NowPlaying),
+                _ => {}
+            }
         }
         if back || (escape && matches!(self.nav, Some(Nav::Settings | Nav::Stats | Nav::NowPlaying))) {
             self.go_back(ctx);
         } else if forward {
             self.go_forward(ctx);
+        }
+    }
+
+    /// Every keyboard shortcut, by group: Ctrl+/ or ?, or Keyboard shortcuts in the
+    /// account menu. Escape, the shortcut again, or a click outside closes it.
+    fn shortcuts_ui(&mut self, ctx: &egui::Context) {
+        if !self.shortcuts {
+            return;
+        }
+        let p = pal();
+        let room = ctx.content_rect().size();
+        let mut close = ctx.input(|i| i.key_pressed(Key::Escape)) || keys::hit(ctx, Hot::Shortcuts);
+        let frame = Frame::window(&ctx.global_style()).inner_margin(egui::Margin::symmetric(24, 20));
+        let shown = egui::Window::new("Keyboard shortcuts").title_bar(false).frame(frame).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.set_width(360.0f32.min(room.x - 80.0));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Keyboard shortcuts").size(19.0).strong().family(theme::bold()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ctl(ui, "\u{f00d}", 12.0, p.dim, "Close\tEsc").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().max_height(room.y - 150.0).show(ui, |ui| {
+                for group in [keys::PLAYBACK, keys::GOING] {
+                    ui.label(RichText::new(group.to_uppercase()).size(11.5).strong().family(theme::bold()).color(p.accent));
+                    let line = ui.cursor().left_top();
+                    ui.painter().hline(line.x..=line.x + ui.available_width(), line.y + 2.0, Stroke::new(1.0, p.accent.gamma_multiply(0.3)));
+                    ui.add_space(6.0);
+                    let mut seen = Vec::new();
+                    // One row a thing to do; "?" is the same as Ctrl+/ and not listed twice.
+                    for s in keys::ALL.iter().filter(|s| s.group == group) {
+                        if seen.contains(&s.act) {
+                            continue;
+                        }
+                        seen.push(s.act);
+                        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 25.0), Sense::hover());
+                        ui.painter().text(row.left_center(), Align2::LEFT_CENTER, s.what, FontId::proportional(13.0), p.text);
+                        keycaps(ui.painter(), row.right_center() - vec2(2.0, 0.0), s.keys, 1.0);
+                    }
+                    ui.add_space(12.0);
+                }
+                ui.label(RichText::new("Single keys and arrows work whenever you are not typing.").size(12.0).color(p.dim));
+            });
+        });
+        if shown.is_some_and(|s| s.response.clicked_elsewhere()) {
+            close = true;
+        }
+        if close {
+            self.shortcuts = false;
         }
     }
 
@@ -1722,23 +1799,45 @@ impl App {
                 (false, _) => player.prev(),
             }
         };
-        if !ctx.egui_wants_keyboard_input() {
-            let (space, left, right, mute, cmd) = ui.input(|i| {
-                // (With Alt the arrows go back and forward a page, see `keys`.)
-                (i.key_pressed(Key::Space), i.key_pressed(Key::ArrowLeft) && !i.modifiers.alt, i.key_pressed(Key::ArrowRight) && !i.modifiers.alt, i.key_pressed(Key::M), i.modifiers.command)
-            });
-            if space {
-                player.toggle();
-            }
-            match (left, right, cmd) {
-                (true, _, true) => skip(false),
-                (_, true, true) => skip(true),
-                (true, _, false) => player.seek(pos.saturating_sub(5000)),
-                (_, true, false) if dur > 0 => player.seek((pos + 5000).min(dur.saturating_sub(1000))),
+        for act in keys::pressed(&ctx) {
+            match act {
+                Hot::PlayPause => player.toggle(),
+                Hot::Next => skip(true),
+                Hot::Prev => skip(false),
+                Hot::Back5 => player.seek(pos.saturating_sub(5000)),
+                Hot::Ahead5 if dur > 0 => player.seek((pos + 5000).min(dur.saturating_sub(1000))),
+                Hot::Louder | Hot::Quieter => {
+                    // From where it was before muting, so Ctrl+Up after M unmutes.
+                    let step = if act == Hot::Louder { 0.05 } else { -0.05 };
+                    let v = (self.muted.take().unwrap_or(self.volume) + step).clamp(0.0, 1.0);
+                    self.volume = v;
+                    player.set_volume(v);
+                    config::update(|c| c.volume = v);
+                }
+                Hot::Mute => self.toggle_mute(&player),
+                Hot::Shuffle => {
+                    let mut s = player.state.lock().unwrap();
+                    s.shuffle = !s.shuffle;
+                }
+                Hot::Repeat => {
+                    let mut s = player.state.lock().unwrap();
+                    s.repeat = match s.repeat {
+                        Repeat::Off => Repeat::All,
+                        Repeat::All => Repeat::Track,
+                        Repeat::Track => Repeat::Off,
+                    };
+                }
+                Hot::Like => {
+                    if let Some(t) = cur.clone() {
+                        let liked = self.is_liked(&t.uri);
+                        self.set_liked(t, !liked);
+                    }
+                }
+                Hot::Queue => {
+                    self.show_queue = !self.show_queue;
+                    self.side_visit += 1;
+                }
                 _ => {}
-            }
-            if mute {
-                self.toggle_mute(&player);
             }
         }
 
@@ -1814,7 +1913,7 @@ impl App {
                     // that either way.
                     let liked = self.is_liked(&t.uri);
                     let hint = if liked { "Saved to your library. Click to add it to a playlist or remove it" } else { "Save to your library (right-click for playlists)" };
-                    let heart = ctl(ui, icons().heart, 15.0, if liked { p.accent } else { p.dim.gamma_multiply(0.6) }, hint);
+                    let heart = ctl(ui, icons().heart, 15.0, if liked { p.accent } else { p.dim.gamma_multiply(0.6) }, &keys::hint(hint, Hot::Like));
                     if !liked && heart.clicked() {
                         self.set_liked(t.clone(), true);
                     }
@@ -1864,7 +1963,7 @@ impl App {
                 // side panel (queue, For you, recent) and Now Playing.
                 let wordless = side < 330.0;
                 let queue_words = if wordless { icons().queue.to_owned() } else { format!("{}{}Queue", icons().queue, theme::gap()) };
-                if pill(ui, &queue_words, self.show_queue, if self.show_queue { "Hide the queue, For you and Recent" } else { "Show the queue, For you and Recent" }) {
+                if pill(ui, &queue_words, self.show_queue, &keys::hint(if self.show_queue { "Hide the queue, For you and Recent" } else { "Show the queue, For you and Recent" }, Hot::Queue)) {
                     self.show_queue = !self.show_queue;
                     self.side_visit += 1;
                 }
@@ -1878,6 +1977,7 @@ impl App {
                 let vol_w = (side - 300.0).min(84.0);
                 if vol_w >= 36.0 {
                     let (rect, vol) = ui.allocate_exact_size(vec2(vol_w, 16.0), Sense::click_and_drag());
+                    let vol = hover(vol, "Volume\tCtrl+↑↓");
                     if let Some(v) = paint_bar(ui, rect, &vol, self.volume, p.accent2) {
                         self.volume = v;
                         self.muted = None;
@@ -1893,7 +1993,7 @@ impl App {
                     v if v < 0.5 => icons().volume_low,
                     _ => icons().volume,
                 };
-                if ctl(ui, icon, 16.0, p.dim, "Mute (M)").clicked() {
+                if ctl(ui, icon, 16.0, p.dim, &keys::hint("Mute", Hot::Mute)).clicked() {
                     self.toggle_mute(&player);
                 }
                 // The way into the big view (cover, lyrics, visualiser, song details) is the
@@ -1901,7 +2001,7 @@ impl App {
                 ui.add_space(6.0);
                 let big = matches!(self.nav, Some(Nav::NowPlaying));
                 let words = if wordless { "\u{f001}".to_owned() } else { format!("\u{f001}{}Lyrics", theme::gap()) };
-                if pill(ui, &words, big, "Now playing: cover, lyrics, visualiser and song details") {
+                if pill(ui, &words, big, &keys::hint("Now playing: cover, lyrics, visualiser and song details", Hot::NowPlaying)) {
                     if big { self.go_back(&ctx) } else { self.open(&ctx, Nav::NowPlaying) }
                 }
             });
@@ -1915,23 +2015,23 @@ impl App {
         let dot = |ui: &Ui, dx: f32, color: Color32| {
             ui.painter().circle_filled(pos2(cx + dx, y + 14.0), 1.6, color);
         };
-        if ctl_at(ui, at(-92.0, 30.0), "shuffle", icons().shuffle, 14.0, if shuffle { p.accent } else { p.dim }, "Shuffle").clicked() {
+        if ctl_at(ui, at(-92.0, 30.0), "shuffle", icons().shuffle, 14.0, if shuffle { p.accent } else { p.dim }, &keys::hint("Shuffle", Hot::Shuffle)).clicked() {
             player.state.lock().unwrap().shuffle = !shuffle;
         }
         if shuffle {
             dot(ui, -92.0, p.accent);
         }
-        if ctl_at(ui, at(-48.0, 32.0), "prev", icons().prev, 16.0, p.text, "Previous (Ctrl+Left)").clicked() {
+        if ctl_at(ui, at(-48.0, 32.0), "prev", icons().prev, 16.0, p.text, &keys::hint("Previous", Hot::Prev)).clicked() {
             skip(false);
         }
         let play = at(0.0, 36.0);
         let resp = ui.interact(play, ui.scope_id().with("play"), Sense::click());
         let glyph = if loading { PlayGlyph::Loading } else if playing { PlayGlyph::Pause } else { PlayGlyph::Play };
         paint_play(ui, play, &resp, glyph);
-        if resp.on_hover_text(if playing { "Pause (Space)" } else { "Play (Space)" }).clicked() {
+        if hover(resp, &keys::hint(if playing { "Pause" } else { "Play" }, Hot::PlayPause)).clicked() {
             player.toggle();
         }
-        if ctl_at(ui, at(48.0, 32.0), "next", icons().next, 16.0, p.text, "Next (Ctrl+Right)").clicked() {
+        if ctl_at(ui, at(48.0, 32.0), "next", icons().next, 16.0, p.text, &keys::hint("Next", Hot::Next)).clicked() {
             skip(true);
         }
         let (color, hint, then) = match repeat {
@@ -1939,7 +2039,7 @@ impl App {
             Repeat::All => (p.accent, "Repeat: all", Repeat::Track),
             Repeat::Track => (p.accent, "Repeat: this song only", Repeat::Off),
         };
-        if ctl_at(ui, at(92.0, 30.0), "repeat", icons().repeat, 14.0, color, hint).clicked() {
+        if ctl_at(ui, at(92.0, 30.0), "repeat", icons().repeat, 14.0, color, &keys::hint(hint, Hot::Repeat)).clicked() {
             player.state.lock().unwrap().repeat = then;
         }
         if repeat != Repeat::Off {
@@ -2016,7 +2116,7 @@ impl App {
             painter.with_clip_rect(Rect::from_min_max(pos2(at.x, at.y - r), pos2(at.x + r, at.y + r))).circle_filled(at, r - 2.0, b);
         };
         let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Theme (Ctrl+T for the next one)");
+        let resp = hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), &keys::hint("Theme", Hot::Theme));
         if resp.hovered() {
             ui.painter().rect_filled(rect, 6.0, p.hover);
         }
@@ -2038,7 +2138,7 @@ impl App {
                 }
             }
         });
-        if ui.input(|i| i.modifiers.command && i.key_pressed(Key::T)) && !ui.ctx().egui_wants_keyboard_input() {
+        if keys::hit(ui.ctx(), Hot::Theme) {
             pick = Some((now + 1) % theme::THEMES.len() as u8);
         }
         if let Some(theme) = pick {
@@ -2393,9 +2493,7 @@ fn artist_nav(t: &Track) -> Nav {
 }
 
 fn icon_button(ui: &mut Ui, icon: &str, size: f32, color: Color32, hint: &str) -> bool {
-    ui.add(egui::Button::new(RichText::new(icon).size(size).color(color)).frame(false))
-        .on_hover_text(hint)
-        .clicked()
+    hover(ui.add(egui::Button::new(RichText::new(icon).size(size).color(color)).frame(false)), hint).clicked()
 }
 
 /// A cover image. YouTube thumbnails are wide, so only their middle square is shown.
@@ -3097,10 +3195,10 @@ fn nav_pill(ui: &mut Ui, at: Option<usize>, can_back: bool, can_forward: bool, n
 
     let (arrows, _) = ui.allocate_exact_size(vec2(60.0, H), Sense::hover());
     let arrows = snap(ui, arrows);
-    for (i, icon, enabled, hint) in [(1, icons().back, can_back, "Back (Alt+Left)"), (2, icons().forward, can_forward, "Forward (Alt+Right)")] {
+    for (i, icon, enabled, what, act) in [(1, icons().back, can_back, "Back", Hot::PageBack), (2, icons().forward, can_forward, "Forward", Hot::PageForward)] {
         let cell = Rect::from_min_size(pos2(arrows.left() + (i - 1) as f32 * 30.0, arrows.top()), vec2(30.0, H));
         let color = if enabled { p.text } else { p.dim.gamma_multiply(0.45) };
-        if ctl_at(ui, cell.shrink2(vec2(1.0, 3.0)), hint, icon, 12.0, color, hint).clicked() && enabled {
+        if ctl_at(ui, cell.shrink2(vec2(1.0, 3.0)), what, icon, 12.0, color, &keys::hint(what, act)).clicked() && enabled {
             clicked = Some(i);
         }
     }
@@ -3146,7 +3244,7 @@ fn nav_pill(ui: &mut Ui, at: Option<usize>, can_back: bool, can_forward: bool, n
         if named {
             ui.painter().text(pos2(tab.left() + 35.0, tab.center().y), Align2::LEFT_CENTER, name, font.clone(), ink);
         }
-        if resp.on_hover_text(hint).clicked() {
+        if hover(resp, &keys::hint(hint, if which == 0 { Hot::Home } else { Hot::Dig })).clicked() {
             clicked = Some(which);
         }
     }
@@ -3390,21 +3488,21 @@ fn pill(ui: &mut Ui, words: &str, on: bool, hint: &str) -> bool {
     let p = pal();
     let label = RichText::new(words).size(12.0).color(if on { p.bg } else { p.text });
     let button = egui::Button::new(label).corner_radius(14).min_size(vec2(0.0, 28.0)).fill(if on { p.accent } else { p.hover }).stroke(Stroke::new(1.0, if on { p.accent } else { p.border }));
-    ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked()
+    hover(ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand), hint).clicked()
 }
 
 fn ctl(ui: &mut Ui, icon: &str, size: f32, color: Color32, hint: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
     let rect = snap(ui, rect);
     paint_ctl(ui, rect, &resp, icon, size, color);
-    resp.on_hover_text(hint)
+    hover(resp, hint)
 }
 
 /// A round icon control at an exact position.
 fn ctl_at(ui: &Ui, rect: Rect, id: &str, icon: &str, size: f32, color: Color32, hint: &str) -> egui::Response {
     let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click());
     paint_ctl(ui, rect, &resp, icon, size, color);
-    resp.on_hover_text(hint)
+    hover(resp, hint)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -3452,7 +3550,50 @@ fn play_button(ui: &mut Ui, hint: &str) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::click());
     let rect = snap(ui, rect);
     paint_play(ui, rect, &resp, PlayGlyph::Play);
-    resp.on_hover_text(hint).clicked()
+    hover(resp, hint).clicked()
+}
+
+/// A tooltip. A hint made by `keys::hint` ("words\tkeys") shows its keys after the
+/// words as small key caps, so shortcuts are learned where the mouse already is.
+fn hover(resp: egui::Response, hint: &str) -> egui::Response {
+    match hint.split_once('\t') {
+        None => resp.on_hover_text(hint),
+        Some((what, keys)) => resp.on_hover_ui(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(what);
+                ui.add_space(6.0);
+                let caps = caps(ui.painter(), keys, 1.0);
+                let width = caps.iter().map(|(_, w)| w + 3.0).sum::<f32>() - 3.0;
+                let (rect, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
+                keycaps(ui.painter(), rect.right_center(), keys, 1.0);
+            });
+        }),
+    }
+}
+
+/// Each key of "Ctrl+K" laid out for a cap, with the cap's width.
+fn caps(painter: &egui::Painter, keys: &str, alpha: f32) -> Vec<(std::sync::Arc<egui::Galley>, f32)> {
+    keys.split('+')
+        .map(|key| {
+            let galley = painter.layout_no_wrap(key.to_owned(), FontId::proportional(11.0), pal().dim.gamma_multiply(alpha));
+            let w = (galley.size().x + 10.0).max(18.0);
+            (galley, w)
+        })
+        .collect()
+}
+
+/// Keys as small caps, "Ctrl+K" as two, ending at `right`.
+fn keycaps(painter: &egui::Painter, right: egui::Pos2, keys: &str, alpha: f32) {
+    let p = pal();
+    let caps = caps(painter, keys, alpha);
+    let mut x = right.x - caps.iter().map(|(_, w)| w + 3.0).sum::<f32>() + 3.0;
+    for (galley, w) in caps {
+        let cap = Rect::from_min_size(pos2(x, right.y - 9.0), vec2(w, 18.0));
+        painter.rect_filled(cap, 4.0, p.hover.gamma_multiply(alpha));
+        painter.rect_stroke(cap, 4.0, Stroke::new(1.0, p.border.gamma_multiply(alpha)), egui::StrokeKind::Inside);
+        painter.galley(cap.center() - galley.size() / 2.0, galley, p.dim);
+        x += w + 3.0;
+    }
 }
 
 /// Paints the song table, drawing only the rows currently scrolled into view.

@@ -11,6 +11,7 @@ mod bank;
 mod jobs;
 mod procs;
 mod mem;
+mod keys;
 mod player;
 mod probe;
 mod session;
@@ -404,6 +405,8 @@ struct App {
     typed: Option<(String, Instant)>,
     filter: String,
     show_queue: bool,
+    /// The keyboard shortcut sheet is open (Ctrl+/).
+    shortcuts: bool,
     /// Side panel tab: 0 queue, 1 suggestions, 2 recently played.
     queue_tab: usize,
     /// Counts the pages opened, and the side panel's tabs shown: each list is scrolled
@@ -980,6 +983,7 @@ impl App {
             side_visit: 0,
             filter: String::new(),
             show_queue: true,
+            shortcuts: std::env::args().any(|a| a == "--keys"),
             queue_tab: 0,
             suggested: None,
             volume: cfg.volume,
