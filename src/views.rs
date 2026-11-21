@@ -521,23 +521,43 @@ impl App {
                 ui.add_space(8.0);
                 self.theme_switcher(ui);
                 ui.add_space(6.0);
-                let name = format!("{}{}{}", icons().user, theme::gap(), self.user);
+                // The listener's own corner: their name with a round mark, and under it
+                // their stats, Settings and the Spotify connection.
+                let name = self.profile_name();
                 let mut to_settings = ui.input(|i| i.modifiers.command && i.key_pressed(Key::Comma));
                 let mut to_stats = false;
-                ui.menu_button(RichText::new(name).color(p.text), |ui| {
-                    if ui.button("Settings").on_hover_text("Ctrl+,").clicked() {
-                        to_settings = true;
-                        ui.close();
-                    }
-                    if ui.button("Listening stats").clicked() {
+                let chip = profile_chip(ui, &name);
+                let mut sign = false;
+                egui::Popup::menu(&chip).show(|ui| {
+                    ui.set_min_width(230.0);
+                    ui.horizontal(|ui| {
+                        let (mark, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                        avatar(ui, mark, &name);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&name).strong().color(p.text));
+                            let (dot, words) = if self.no_spotify { (p.dim, "Spotify not connected") } else { (Color32::from_rgb(30, 215, 96), "Spotify connected") };
+                            ui.label(RichText::new(format!("\u{25cf} {words}")).size(11.5).color(dot));
+                        });
+                    });
+                    ui.separator();
+                    let item = |ui: &mut Ui, icon: &str, text: &str, keys: &str| ui.add(egui::Button::new(RichText::new(format!("{icon}{}{text}", theme::gap()))).shortcut_text(keys).min_size(vec2(ui.available_width(), 26.0))).clicked();
+                    if item(ui, "\u{f080}", "Listening stats", "") {
                         to_stats = true;
                         ui.close();
                     }
-                    if ui.button(if self.no_spotify { "Connect Spotify" } else { "Sign out" }).clicked() {
-                        self.sign_out();
+                    if item(ui, "\u{f013}", "Settings", "Ctrl+,") {
+                        to_settings = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if item(ui, if self.no_spotify { "\u{f1bc}" } else { "\u{f08b}" }, if self.no_spotify { "Connect Spotify" } else { "Sign out of Spotify" }, "") {
+                        sign = true;
                         ui.close();
                     }
                 });
+                if sign {
+                    self.sign_out();
+                }
                 if to_settings && !matches!(self.nav, Some(Nav::Settings)) {
                     self.open(&ctx, Nav::Settings);
                 }
@@ -3217,6 +3237,35 @@ fn play_button(ui: &mut Ui, hint: &str) -> bool {
 }
 
 /// Paints the song table, drawing only the rows currently scrolled into view.
+/// The listener's mark: the first letter of their name on a disc of the accent colour.
+fn avatar(ui: &Ui, rect: Rect, name: &str) {
+    let p = pal();
+    let letter: String = name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
+    ui.painter().circle_filled(rect.center(), rect.width() / 2.0, p.accent);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, letter, FontId::new(rect.width() * 0.5, theme::bold()), Color32::from_gray(24));
+}
+
+/// The account chip at the right of the title bar: the mark, the name and a small
+/// arrow that says it opens.
+fn profile_chip(ui: &mut Ui, name: &str) -> egui::Response {
+    let p = pal();
+    let font = FontId::proportional(13.5);
+    let label = ui.painter().layout_no_wrap(name.to_owned(), font.clone(), p.text);
+    let w = 6.0 + 22.0 + 8.0 + label.size().x.min(140.0) + 8.0 + 10.0 + 8.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+    let rect = snap(ui, rect);
+    let hot = resp.hovered() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+    if hot {
+        ui.painter().rect_filled(rect, 15.0, p.hover);
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    avatar(ui, Rect::from_center_size(pos2(rect.left() + 6.0 + 11.0, rect.center().y), vec2(22.0, 22.0)), name);
+    let text = Rect::from_min_size(pos2(rect.left() + 36.0, rect.center().y - label.size().y / 2.0), vec2(label.size().x.min(140.0), label.size().y));
+    ui.painter().with_clip_rect(text).galley(text.min, label, p.text);
+    ui.painter().text(pos2(rect.right() - 13.0, rect.center().y), Align2::CENTER_CENTER, "\u{f107}", FontId::proportional(12.0), if hot { p.text } else { p.dim });
+    resp.on_hover_text("Your stats, Settings and Spotify")
+}
+
 /// The kinds of file a song can be saved as: 0 MP3, 1 WAV.
 /// Where it goes is asked once one is picked.
 fn export_choices(ui: &mut Ui) -> Option<u8> {

@@ -1012,7 +1012,7 @@ impl App {
     fn start_without_spotify(&mut self, ctx: &egui::Context) {
         config::update(|c| c.youtube_only = true);
         self.no_spotify = true;
-        self.user = "YouTube".into();
+        self.user.clear();
         let repaint = ctx.clone();
         match PlayerHandle::start(true, None, Arc::new(move || repaint.request_repaint()), self.volume) {
             Ok(p) => {
@@ -1719,6 +1719,23 @@ impl App {
             let _ = tx.send(Msg::Lyrics(track.uri.clone(), found.lines, found.heard));
             ctx.request_repaint();
         });
+    }
+
+    /// The name the listener goes by: Spotify's when signed in to it, else the one
+    /// set in Settings, else their Windows account's.
+    pub(crate) fn profile_name(&self) -> String {
+        if !self.no_spotify && !self.user.is_empty() {
+            return self.user.clone();
+        }
+        let set = config::load().profile_name;
+        if !set.trim().is_empty() {
+            return set.trim().to_owned();
+        }
+        let mut name: Vec<char> = std::env::var("USERNAME").unwrap_or_default().chars().collect();
+        if let Some(c) = name.first_mut() {
+            *c = c.to_uppercase().next().unwrap_or(*c);
+        }
+        if name.is_empty() { "You".to_owned() } else { name.into_iter().collect() }
     }
 
     /// Looks up, once, the record a playing upload is of, so it shows its album and
