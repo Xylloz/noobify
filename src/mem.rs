@@ -44,6 +44,28 @@ pub(crate) fn private_bytes() -> usize {
     0
 }
 
+/// What Windows' heaps hold committed, all of them: Rust's allocations and those of
+/// the C libraries noobify loads. Private memory beyond this is the graphics driver's,
+/// thread stacks, and mapped files.
+fn heaps_committed() -> usize {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Memory::{GetProcessHeaps, HEAP_SUMMARY, HeapSummary};
+        let mut heaps = [std::ptr::null_mut(); 64];
+        let n = (GetProcessHeaps(heaps.len() as u32, heaps.as_mut_ptr()) as usize).min(heaps.len());
+        return heaps[..n]
+            .iter()
+            .map(|&h| {
+                let mut s: HEAP_SUMMARY = std::mem::zeroed();
+                s.cb = std::mem::size_of::<HEAP_SUMMARY>() as u32;
+                if HeapSummary(h, 0, &mut s) != 0 { s.cbCommitted } else { 0 }
+            })
+            .sum();
+    }
+    #[allow(unreachable_code)]
+    0
+}
+
 /// While tracing, writes a line every five seconds, from a thread of its own (a window
 /// in the background draws seldom, and the lines must keep coming).
 static CAUSES: std::sync::Mutex<std::collections::BTreeMap<String, u32>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
@@ -79,7 +101,12 @@ fn line(ctx: &eframe::egui::Context) {
     #[cfg(not(feature = "memprobe"))]
     let heap = 0;
     let (mut font, mut pictures, mut count, mut biggest) = (0usize, 0usize, 0usize, Vec::new());
-    for (_, meta) in ctx.tex_manager().read().allocated() {
+    // Textures made since the start, live or not: ids are handed out in order.
+    let mut made = 0u64;
+    for (id, meta) in ctx.tex_manager().read().allocated() {
+        if let eframe::egui::TextureId::Managed(n) = id {
+            made = made.max(*n);
+        }
         if meta.name.contains("font") {
             font += meta.bytes_used();
         } else {
@@ -103,9 +130,10 @@ fn line(ctx: &eframe::egui::Context) {
     let causes: Vec<String> = causes.iter().take(3).map(|(n, k)| format!("{k}x{n}")).collect();
     crate::trace(&format!("repaints by {}", causes.join(" ")));
     crate::trace(&format!(
-        "mem fps {:.0} private {:.0} heap {:.0} | textures: font {:.1}, {count} pictures {:.1} (largest {}) | loaders: files {:.1}, decoded {:.1}",
+        "mem fps {:.0} private {:.0} heaps {:.0} heap {:.0} | textures: font {:.1}, {count} pictures {:.1} ({made} made; largest {}) | loaders: files {:.1}, decoded {:.1}",
         fps,
         mb(private_bytes()),
+        mb(heaps_committed()),
         mb(heap),
         mb(font),
         mb(pictures),

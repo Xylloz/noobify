@@ -2566,6 +2566,36 @@ impl App {
                 self.open(ctx, Nav::NowPlaying);
             }
         }
+        // For finding memory that grows: `--soak` lives a long session in a few minutes,
+        // a new place every 6 seconds (Home, the Dig, searches, Now Playing, Stats),
+        // playing the songs of every third page it opens. `--soak pages` only moves
+        // between pages; `--soak songs` stays put and only plays.
+        if std::env::args().any(|a| a == "--soak") {
+            let only = std::env::args().skip_while(|a| a != "--soak").nth(1).unwrap_or_default();
+            static BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            static STEP: AtomicU64 = AtomicU64::new(0);
+            let step = BEGAN.get_or_init(Instant::now).elapsed().as_secs() / 6 + 1;
+            if STEP.swap(step, Ordering::Relaxed) != step {
+                const FINDS: [&str; 8] = ["daft punk", "kendrick lamar", "aphex twin", "taylor swift", "burial", "fela kuti", "radiohead", "bad bunny"];
+                if step % 3 == 0 && !self.page.tracks.is_empty() && only != "pages" {
+                    if let Some(player) = &self.player {
+                        player.play_tracks(self.page.tracks.clone(), 0);
+                    }
+                }
+                let nav = match step % 6 {
+                    0 => Nav::Home,
+                    1 => Nav::YouTube("crates:dig".into()),
+                    3 => Nav::NowPlaying,
+                    5 if step % 12 == 5 => Nav::Stats,
+                    _ => Nav::Search(FINDS[(step as usize / 2) % FINDS.len()].into()),
+                };
+                if only != "songs" {
+                    trace(&format!("soak {step}: {}", page_key(&nav).unwrap_or_else(|| "now playing or stats".into())));
+                    self.open(ctx, nav);
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
         let current = self.page_id();
         while let Ok(msg) = self.rx.try_recv() {
             let page_id = match &msg {
