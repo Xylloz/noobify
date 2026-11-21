@@ -16,6 +16,7 @@ A clearer Settings page, colours that run the whole rainbow and move with the so
 - **Your corner of the title bar**: Without Spotify it shows your name and a round mark instead of "YouTube". Its menu says whether Spotify is connected and marks Listening stats and Settings. You can change the name in Settings.
 - **Songs from YouTube know their album**: A song playing from an upload finds its record, so it shows the album, and the artist's name opens their page.
 - **The logo goes Home**: Clicking noobify's logo or name in the title bar takes you Home.
+- **Skyline theme**: A city at night by catzz.work, with colours picked up from it, for anyone who wants that look without setting it as their wallpaper.
 - **Pages ready before you click**: Home updates in the background as you listen. Artist and album pages start loading while your pointer rests on them. Search starts looking while you type. The next Dig shuffle is ready when you come back.
 - **Settings, rewritten**: Grouped into Playback, Recommendations, Now Playing, Appearance, Connections, Storage and Updates, each setting saying plainly what it does. Keys and tokens are under Advanced at the end. Nothing is cut off in a narrow window.
 - **Discord status**: On by default. Settings says whether Discord is connected and how to show it to friends.

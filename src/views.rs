@@ -213,7 +213,13 @@ impl App {
                 let min = pos2((w.left() / m.x).rem_euclid(1.0), (w.top() / m.y).rem_euclid(1.0));
                 Rect::from_min_size(min, vec2(w.width() / m.x, w.height() / m.y))
             }
-            _ => Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            // A theme's own picture fills the window, cut to its shape, never stretched.
+            _ => {
+                let (pic, win) = (tex.size_vec2(), area.size());
+                let (pa, wa) = (pic.x / pic.y.max(1.0), win.x / win.y.max(1.0));
+                let (w, h) = if pa > wa { (wa / pa, 1.0) } else { (1.0, pa / wa) };
+                Rect::from_center_size(pos2(0.5, 0.5), vec2(w, h))
+            }
         };
         ui.painter().image(tex.id(), area, uv, Color32::WHITE);
     }

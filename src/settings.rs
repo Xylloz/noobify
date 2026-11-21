@@ -257,7 +257,7 @@ impl App {
 
         heading(ui, "APPEARANCE");
         let mut theme_picked = None;
-        row_wide(ui, "Theme", "Desktop takes its colours from your wallpaper. Ctrl+T switches to the next theme.", |ui| theme_picked = choice(ui, &theme::THEMES, cfg.theme as usize));
+        row_wide(ui, "Theme", "Desktop takes its colours from your wallpaper; Skyline's city is by catzz.work. Ctrl+T switches to the next theme.", |ui| theme_picked = choice(ui, &theme::THEMES, cfg.theme as usize));
         if let Some(t) = theme_picked {
             self.set_theme(ctx, t as u8);
         }

@@ -23,4 +23,6 @@ by GitHub Actions; see [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md).
 ## License
 
 [MIT](LICENSE). noobify comes with yt-dlp (Unlicense), ffmpeg (GPL) and Deno (MIT),
-each under its own license.
+each under its own license. The Skyline theme's picture (`assets/skyline.jpg`) is
+artwork by [catzz.work](https://catzz.work), credited to the artist and not covered
+by the MIT license.

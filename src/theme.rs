@@ -158,10 +158,15 @@ pub struct Rice {
     pub backdrop: Option<ColorImage>,
 }
 
-/// Reads the wallpaper and derives the palette and backdrop. Slow-ish; run off the UI thread.
 /// The themes, in the order the settings list them, most used first. Desktop takes its
-/// colours from the desktop's wallpaper and is where everyone starts.
-pub const THEMES: [&str; 5] = ["Desktop", "Dark", "Midnight", "Light", "Ember"];
+/// colours from the desktop's wallpaper and is where everyone starts; Skyline is a
+/// picture that comes with noobify (`SKYLINE`).
+pub const THEMES: [&str; 6] = ["Desktop", "Dark", "Midnight", "Light", "Ember", "Skyline"];
+
+/// Skyline's picture: a city at night by catzz.work (https://catzz.work), shipped with
+/// the artist's work credited; it is not under noobify's MIT license (see LICENSES.txt).
+const SKYLINE_THEME: u8 = 5;
+static SKYLINE: &[u8] = include_bytes!("../assets/skyline.jpg");
 
 /// Where a theme saved in an earlier list now lives. List 0 was Wallpaper, Midnight,
 /// Synthwave, Paper, Frost, Ember, Black; list 1 was Wallpaper, Dark, Ember, Paper,
@@ -212,6 +217,10 @@ impl Palette {
 pub fn swatch(theme: u8) -> (Color32, Color32, Color32) {
     if theme == 0 {
         return (Color32::from_rgb(52, 56, 66), Color32::from_rgb(214, 218, 226), Color32::from_rgb(128, 150, 190));
+    }
+    if theme == SKYLINE_THEME {
+        // (Close to what it works out from the picture: night blue and lamplight.)
+        return (Color32::from_rgb(22, 26, 36), Color32::from_rgb(236, 184, 112), Color32::from_rgb(128, 160, 220));
     }
     let p = Palette::fixed(theme);
     (p.bg, p.accent, p.accent2)
@@ -272,9 +281,17 @@ fn glow(p: Palette) -> ColorImage {
     ColorImage::from_rgb([W, H], &pixels)
 }
 
+/// Reads the theme's picture, if it has one, and derives the palette and backdrop.
+/// Slow-ish; run off the UI thread.
 pub fn compute() -> Rice {
     // `--theme N` picks a theme for one run without changing the saved choice.
     let theme = std::env::args().skip_while(|a| a != "--theme").nth(1).and_then(|n| n.parse().ok()).unwrap_or_else(|| crate::config::load().theme);
+    let fallback = Rice { palette: Palette::build((250.0, 0.3), (265.0, 0.7), (200.0, 0.6)), backdrop: None };
+    if theme == SKYLINE_THEME {
+        // Its own picture, laid over the window rather than lined up with the desktop.
+        WALLPAPER.store(false, Ordering::Relaxed);
+        return image::load_from_memory(SKYLINE).map_or(fallback, |img| from_picture(img.to_rgb8()));
+    }
     if theme != 0 {
         WALLPAPER.store(false, Ordering::Relaxed);
         // Light and Ember glow softly from two corners, like paper in the sun and a fire;
@@ -283,14 +300,19 @@ pub fn compute() -> Rice {
         return Rice { palette: p, backdrop: (theme >= 3).then(|| glow(p)) };
     }
     WALLPAPER.store(true, Ordering::Relaxed);
-    let fallback = Rice { palette: Palette::build((250.0, 0.3), (265.0, 0.7), (200.0, 0.6)), backdrop: None };
     let Some(path) = wallpaper_path() else { return fallback };
     let reader = match image::ImageReader::open(&path).and_then(|r| r.with_guessed_format()) {
         Ok(r) => r,
         Err(_) => return fallback,
     };
     let Ok(img) = reader.decode() else { return fallback };
-    let img = img.to_rgb8();
+    from_picture(img.to_rgb8())
+}
+
+/// A theme made from a picture: colours picked up from it, and the picture, blurred
+/// and dimmed, behind everything.
+fn from_picture(img: image::RgbImage) -> Rice {
+    let fallback = Rice { palette: Palette::build((250.0, 0.3), (265.0, 0.7), (200.0, 0.6)), backdrop: None };
 
     // Two hue votes over a thumbnail: `area` finds the colour that covers the most of
     // the picture (it tints the surfaces), `vivid` finds the one that pops (the accent).
