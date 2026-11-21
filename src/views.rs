@@ -239,8 +239,14 @@ impl App {
             self.spectrum.clear();
             self.pulse = 0.0;
             self.beat = 0.0;
+            // Listening to the speakers costs a little all the time: stopped after a while
+            // with nothing to show, started again when a visualiser is.
+            if self.viz_idle.get_or_insert_with(std::time::Instant::now).elapsed() > Duration::from_secs(10) {
+                self.viz = None;
+            }
             return;
         }
+        self.viz_idle = None;
         if self.viz.is_none() && self.viz_error.is_none() {
             match crate::viz::Viz::start() {
                 Ok(v) => self.viz = Some(v),
@@ -262,9 +268,9 @@ impl App {
         // The glow swells with the bass and kicks on each beat.
         self.beat = viz.beat();
         self.pulse = (bass * 0.65 + self.beat * 0.35).min(1.0);
-        // Animate only while the window is in use; in the background it costs nothing.
-        // (A `--bench` window animates without taking the focus, so drawing can be timed.)
-        if ctx.input(|i| i.focused) || crate::bench() {
+        // Animate while the window can be seen (focused or not, unless the visualisers
+        // are set to rest in the background); minimized it costs nothing.
+        if crate::lively(ctx, self.calm) {
             // The big visualiser moves at the screen's own rate; the faint wave behind
             // the player bar does not need that and keeps to 30 frames a second.
             let big = matches!(self.nav, Some(Nav::NowPlaying)) && self.viz_style != crate::scenes::OFF;
@@ -1340,7 +1346,7 @@ impl App {
             self.want_lyrics(&ctx, &t);
         }
         self.want_facts(&ctx, &t);
-        if playing && (ctx.input(|i| i.focused) || crate::bench()) {
+        if playing && crate::lively(&ctx, self.calm) {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
         let lines = if self.show_lyrics { self.lyrics.as_ref().and_then(|(_, l)| l.clone()) } else { Some(Vec::new()) };
@@ -1375,7 +1381,9 @@ impl App {
         // wide picture instead of a square.
         let picture = self.has_video(&ctx, &t);
         let has_video = picture.is_some();
-        let wide = has_video && self.video_on;
+        // Set to play only while focused (or minimized), the cover shows instead and the
+        // video is let go; it picks up where the song is when the window is back.
+        let wide = has_video && self.video_on && crate::lively(&ctx, self.video_focus);
         let side = if wide && !has_words {
             ((top.height() - TEXT_H) * 16.0 / 9.0).min(top.width()).clamp(160.0, 1600.0)
         } else if wide && stacked {
@@ -1410,7 +1418,7 @@ impl App {
         corner.spacing_mut().item_spacing.x = 6.0;
         use crate::scenes::{LOOKS, OFF, place};
         let name = if self.viz_style == OFF { "No visualiser" } else { LOOKS[place(self.viz_style)].1 };
-        if self.viz.is_some() && switch(&mut corner, name, self.viz_style != OFF, "Change the visualiser's look") {
+        if self.viz_error.is_none() && switch(&mut corner, name, self.viz_style != OFF, "Change the visualiser's look") {
             self.viz_style = LOOKS[(place(self.viz_style) + 1) % LOOKS.len()].0;
             let style = self.viz_style;
             config::update(|c| c.viz_style = style);
@@ -1697,9 +1705,9 @@ impl App {
             (s.current().cloned(), s.playing, s.loading, s.position_ms(), s.shuffle, s.repeat, s.error.clone().filter(|_| !self.demo))
         };
         if playing {
-            // Animate smoothly only while the window is in use; tick once a second otherwise.
-            let focused = ctx.input(|i| i.focused) || crate::bench();
-            ctx.request_repaint_after(Duration::from_millis(if focused { 120 } else { 1000 }));
+            // Animate smoothly while the window can be seen; tick once a second otherwise.
+            let lively = crate::lively(&ctx, self.calm);
+            ctx.request_repaint_after(Duration::from_millis(if lively { 120 } else { 1000 }));
         }
         let dur = cur.as_ref().map_or(0, |t| t.duration_ms);
         let chapters = cur.as_ref().map(|t| self.chapters_for(&ctx, t)).unwrap_or_default();

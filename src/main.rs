@@ -368,6 +368,8 @@ struct App {
     chapters: Option<(String, Vec<(u32, String)>)>,
     viz: Option<viz::Viz>,
     viz_error: Option<String>,
+    /// Since when no visualiser has been shown: the capture is closed after a while.
+    viz_idle: Option<Instant>,
     viz_style: u8,
     /// The player bar's visualiser (see `Config::bar_viz`).
     bar_viz: u8,
@@ -425,6 +427,9 @@ struct App {
     big_art: Option<(String, String)>,
     /// Show music videos in Now Playing when the song has one.
     video_on: bool,
+    /// Music videos and visualisers only while the window has the focus (see `Config`).
+    video_focus: bool,
+    calm: bool,
     /// The official music video of each song (by uri), if it has one that can be shown
     /// in step with it; `None` while being asked.
     video_kind: std::collections::HashMap<String, Option<Option<video::Picture>>>,
@@ -789,6 +794,17 @@ pub(crate) fn offscreen() -> bool {
     *OFF.get_or_init(|| std::env::args().any(|a| a == "--offscreen" || a == "--bench"))
 }
 
+/// Whether the window can be seen: not minimized (nor covered, where Windows says).
+pub(crate) fn in_view(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().minimized != Some(true) && i.viewport().occluded != Some(true))
+}
+
+/// Whether what moves should move now: while the window can be seen, and, when
+/// `only_focused`, while it has the focus. Minimized, everything rests.
+pub(crate) fn lively(ctx: &egui::Context, only_focused: bool) -> bool {
+    in_view(ctx) && (!only_focused || bench() || ctx.input(|i| i.focused))
+}
+
 /// A `--bench` run: a test run whose window is on the screen, animating as if it
 /// had the focus (with `--blur`, as it does without the focus).
 pub(crate) fn bench() -> bool {
@@ -970,6 +986,9 @@ impl App {
             art_for: String::new(),
             big_art: None,
             video_on: config::load().video,
+            video_focus: config::load().video_focus,
+            calm: config::load().calm,
+            viz_idle: None,
             video_kind: Default::default(),
             rematched: None,
             video: None,

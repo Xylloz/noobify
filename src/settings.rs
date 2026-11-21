@@ -20,22 +20,75 @@ fn heading(ui: &mut Ui, title: &str) {
 /// One setting: its name and a few words about it on the left, its control on the
 /// right. Controls are laid out from the right edge, so the last one added is leftmost.
 fn row(ui: &mut Ui, name: &str, about: &str, control: impl FnOnce(&mut Ui)) {
-    line(ui, 0.64, name, about, control);
+    line(ui, 0.64, name, None, about, control);
 }
 
 /// The same for a control that needs more room: a row of choices.
 fn row_wide(ui: &mut Ui, name: &str, about: &str, control: impl FnOnce(&mut Ui)) {
-    line(ui, 0.36, name, about, control);
+    line(ui, 0.36, name, None, about, control);
 }
 
-fn line(ui: &mut Ui, share: f32, name: &str, about: &str, control: impl FnOnce(&mut Ui)) {
+/// What a setting costs the computer, said beside its name. Only the ones that cost
+/// something worth knowing carry one; the rest are light.
+#[derive(Clone, Copy)]
+enum Cost {
+    /// Measured: a music video takes some 170 MB more and a steady share of the CPU.
+    High,
+    /// The big visualiser draws at the screen's full rate: a percent or two of the CPU.
+    Medium,
+    /// A choice that gives back only a little.
+    Small,
+}
+
+/// A row of choices whose setting costs the computer something, with a tag saying how much.
+fn row_cost(ui: &mut Ui, name: &str, cost: Cost, about: &str, control: impl FnOnce(&mut Ui)) {
+    line(ui, 0.36, name, Some(cost), about, control);
+}
+
+/// The tag beside a setting's name: a dot and a word or two in a soft pill, like the
+/// tags that say where a song plays from.
+fn cost_tag(ui: &mut Ui, cost: Cost) {
+    let p = theme::pal();
+    let (words, colour) = match cost {
+        Cost::High => ("High use", egui::Color32::from_rgb(240, 84, 84)),
+        Cost::Medium => ("Medium use", egui::Color32::from_rgb(232, 160, 48)),
+        Cost::Small => ("Small saving", p.dim),
+    };
+    let galley = ui.painter().layout_no_wrap(words.to_owned(), egui::FontId::proportional(11.0), p.text);
+    let (tag, _) = ui.allocate_exact_size(vec2(9.0 + 6.0 + 5.0 + galley.size().x + 9.0, 18.0), Sense::hover());
+    ui.painter().rect_filled(tag, 9.0, colour.gamma_multiply(if p.light() { 0.14 } else { 0.16 }));
+    ui.painter().rect_stroke(tag, 9.0, egui::Stroke::new(1.0, colour.gamma_multiply(0.32)), egui::StrokeKind::Inside);
+    ui.painter().circle_filled(pos2(tag.left() + 11.0, tag.center().y), 2.5, colour);
+    let ink = galley.mesh_bounds;
+    let y = if ink.is_finite() { tag.center().y - ink.center().y } else { tag.center().y - galley.size().y / 2.0 };
+    ui.painter().galley(pos2(tag.left() + 19.0, (y * ui.pixels_per_point()).round() / ui.pixels_per_point()), galley, p.text);
+}
+
+/// A setting's name, with its cost tag when it has one.
+fn name_line(ui: &mut Ui, name: &str, cost: Option<Cost>) {
+    let p = theme::pal();
+    match cost {
+        None => {
+            ui.label(RichText::new(name).size(13.5).color(p.text));
+        }
+        Some(cost) => {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(RichText::new(name).size(13.5).color(p.text));
+                cost_tag(ui, cost);
+            });
+        }
+    }
+}
+
+fn line(ui: &mut Ui, share: f32, name: &str, cost: Option<Cost>, about: &str, control: impl FnOnce(&mut Ui)) {
     let p = theme::pal();
     ui.add_space(3.0);
     // A row of choices with too little room beside its words goes under them, so
     // neither is cut off in a narrow window.
     if share < 0.5 && ui.available_width() < 640.0 {
         ui.spacing_mut().item_spacing.y = 1.0;
-        ui.label(RichText::new(name).size(13.5).color(p.text));
+        name_line(ui, name, cost);
         if !about.is_empty() {
             ui.label(RichText::new(about).size(11.5).color(p.dim));
         }
@@ -49,7 +102,7 @@ fn line(ui: &mut Ui, share: f32, name: &str, about: &str, control: impl FnOnce(&
         ui.vertical(|ui| {
             ui.set_width(ui.available_width() * share);
             ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(name).size(13.5).color(p.text));
+            name_line(ui, name, cost);
             if !about.is_empty() {
                 ui.label(RichText::new(about).size(11.5).color(p.dim));
             }
@@ -136,6 +189,77 @@ impl App {
                 });
             });
         });
+    }
+
+    /// Performance: what costs the computer something, the choices that give it back,
+    /// and what each gives up. The defaults keep everything moving while noobify can
+    /// be seen; the lighter choices rest it while you're elsewhere, and nothing stops
+    /// working in any of them.
+    fn performance(&mut self, ui: &mut Ui) {
+        use crate::scenes::{LOOKS, OFF, STAGE, place};
+        let p = theme::pal();
+        heading(ui, "PERFORMANCE");
+        ui.add_space(2.0);
+        let used = crate::mem::private_bytes() as f64 / 1048576.0;
+        let now = if used > 0.0 { format!("noobify is using {used:.0} MB of memory right now. ") } else { String::new() };
+        ui.label(RichText::new(format!("{now}The defaults are already light. The choices below give a little more back on an older PC, and everything keeps working with any of them.")).size(11.5).color(p.dim));
+        ui.add_space(4.0);
+
+        // The four choices together, as the two ends: everything as it comes, or the lightest.
+        let lightest = !self.video_on && self.viz_style == OFF && self.bar_viz == 3 && self.calm;
+        let default = !self.video_on && !self.video_focus && self.viz_style != OFF && self.bar_viz == 1 && !self.calm;
+        let mut preset = None;
+        row_wide(ui, "Start from", "Lightest turns off the video and both visualisers and lets the rest sleep while you're in another window. Change any of them after.", |ui| {
+            preset = choice(ui, &["Default", "Lightest"], if default { 0 } else if lightest { 1 } else { usize::MAX });
+        });
+        if let Some(which) = preset {
+            let light = which == 1;
+            (self.video_on, self.video_focus, self.bar_viz, self.calm) = (false, light, if light { 3 } else { 1 }, light);
+            self.viz_style = if light { OFF } else { STAGE };
+            let (bar, style, calm) = (self.bar_viz, self.viz_style, self.calm);
+            config::update(|c| (c.video, c.video_focus, c.bar_viz, c.viz_style, c.calm) = (false, light, bar, style, calm));
+        }
+
+        let mut video = None;
+        row_cost(ui, "Music videos", Cost::High, "The official video in place of the cover. While one plays it takes about 170 MB more memory and a steady share of the CPU. When focused: the cover shows while you're in another window, and the video picks up with the song when you're back.", |ui| {
+            video = choice(ui, &["Always", "When focused", "Off"], if !self.video_on { 2 } else if self.video_focus { 1 } else { 0 });
+        });
+        if let Some(at) = video {
+            (self.video_on, self.video_focus) = (at != 2, at == 1);
+            let (on, focus) = (self.video_on, self.video_focus);
+            config::update(|c| (c.video, c.video_focus) = (on, focus));
+        }
+
+        let mut look = None;
+        let names: Vec<&str> = LOOKS.iter().map(|(_, name)| *name).collect();
+        row_cost(ui, "Now Playing visualiser", Cost::Medium, "Moves at your screen's full rate while Now Playing is open: a percent or two of the CPU. Nothing when Now Playing is closed.", |ui| {
+            look = choice(ui, &names, place(self.viz_style));
+        });
+        if let Some(at) = look {
+            self.viz_style = LOOKS[at].0;
+            let style = self.viz_style;
+            config::update(|c| c.viz_style = style);
+        }
+
+        let mut bar = None;
+        row_wide(ui, "Player bar visualiser", "The moving spectrum behind the player bar. Light: 30 frames a second, well under 1% of the CPU.", |ui| {
+            bar = choice(ui, &["Wave", "Bars", "Off"], self.bar_viz.clamp(1, 3) as usize - 1);
+        });
+        if let Some(at) = bar {
+            self.bar_viz = at as u8 + 1;
+            let style = self.bar_viz;
+            config::update(|c| c.bar_viz = style);
+        }
+
+        let mut calm = None;
+        row_cost(ui, "Visualisers in the background", Cost::Small, "While another window has the focus but noobify can still be seen. Pausing saves only a percent or two of the CPU, with Now Playing open. Minimized, noobify always rests.", |ui| {
+            calm = choice(ui, &["Keep moving", "Pause"], self.calm as usize);
+        });
+        if let Some(at) = calm {
+            self.calm = at == 1;
+            let on = self.calm;
+            config::update(|c| c.calm = on);
+        }
     }
 
     fn unfold(&mut self, which: Unfolded) {
@@ -238,13 +362,6 @@ impl App {
                 config::update(|c| c.lyric_words = mode as u8);
             }
         });
-        row(ui, "Music videos", "Plays the official video in place of the cover, when there is one.", |ui| {
-            if switch(ui, self.video_on) {
-                self.video_on = !self.video_on;
-                let on = self.video_on;
-                config::update(|c| c.video = on);
-            }
-        });
         row(ui, "Sync lyrics and video", "If they run ahead of the sound (Bluetooth headphones, a mixer), slide right until they match.", |ui| {
             let mut delay = crate::output::EXTRA_DELAY_MS.load(Ordering::Relaxed);
             let slider = ui.add(egui::Slider::new(&mut delay, -300..=800).step_by(10.0).suffix(" ms"));
@@ -268,19 +385,14 @@ impl App {
                 theme::install_fonts(ctx);
             }
         });
-        row_wide(ui, "Player bar visualiser", "The moving spectrum behind the player bar. Now Playing has its own: switch it there.", |ui| {
-            if let Some(at) = choice(ui, &["Wave", "Bars", "Off"], self.bar_viz.clamp(1, 3) as usize - 1) {
-                let style = at as u8 + 1;
-                self.bar_viz = style;
-                config::update(|c| c.bar_viz = style);
-            }
-        });
         row(ui, "Colours match each song", "Visualisers take colours that fit the song's cover and mood, and shift with its chorus and drops. Off: the theme's colours.", |ui| {
             if switch(ui, cfg.drift) {
                 config::update(|c| c.drift = !cfg.drift);
                 crate::vibe::ON.store(!cfg.drift, Ordering::Relaxed);
             }
         });
+
+        self.performance(ui);
 
         heading(ui, "CONNECTIONS");
         if self.no_spotify {

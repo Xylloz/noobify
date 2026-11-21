@@ -11,6 +11,8 @@ Each version has a one-line summary, then its changes under **New**, **Improved*
 A clearer Settings page, colours that run the whole rainbow and move with the song, and pages that are ready before you click.
 
 ### Improved
+- **Performance settings**: A new Performance section in Settings shows how much memory noobify is using and marks what costs the most: music videos (high), the Now Playing visualiser (medium). Each has a lighter choice, such as videos only while noobify is focused, and Lightest sets them all at once. Everything keeps working with any of them.
+- **Keeps moving in the background**: Visualisers and music videos carry on while you're in another window and noobify is still in view. They rest when it's minimized, or whenever you're elsewhere if you choose Pause.
 - **Less memory**: noobify uses about half the memory it did. Fonts for other scripts are no longer copied into memory, and each cover is kept once, at the size it's drawn, which also makes small covers sharper.
 - **Visualiser colours**: 26 moods instead of 18, with far more red, pink, purple and blue, and none fading to white. Colours now shift into a second mood for choruses, drops and builds, and drift back for verses.
 - **For you opens at once**: Its songs are found in the background while you listen, so the tab no longer starts from scratch.
@@ -38,6 +40,7 @@ A clearer Settings page, colours that run the whole rainbow and move with the so
 - **Removed**: Cover behind the app, and the switch for crates on Home.
 
 ### Fixed
+- **Now Playing at rest**: The lyrics no longer kept the window redrawing at full speed when nothing was moving.
 - **The Desktop theme with a plain colour desktop**: It no longer shows an old wallpaper Windows kept a copy of; it follows the wallpaper that is actually set.
 - **Pages open at the top**: A page, a Show all list, or the side panel's For you, Recent and Queue no longer open scrolled down to where the last one was.
 - **Now Playing lines up**: The lyrics start level with the top of the cover, and the Lyrics, Video and look switches always sit top right just above them, while lyrics load too, restyled as outlined pills.

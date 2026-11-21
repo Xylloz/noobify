@@ -30,7 +30,7 @@ mod counting {
     static A: Counting = Counting;
 }
 
-fn private_bytes() -> usize {
+pub(crate) fn private_bytes() -> usize {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
