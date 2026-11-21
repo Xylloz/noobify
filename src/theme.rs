@@ -485,9 +485,19 @@ pub fn mono_text() -> bool {
 /// then Japanese, Chinese, Korean, Thai and the Indian scripts. Of each group the
 /// first file found is used.
 const FALLBACKS: [&[&str]; 7] = [&["segoeui.ttf"], &["seguisym.ttf"], &["YuGothR.ttc", "msgothic.ttc"], &["msyh.ttc"], &["malgun.ttf"], &["LeelawUI.ttf"], &["Nirmala.ttc", "Nirmala.ttf"]];
-/// Those fonts once read. They are tens of megabytes, so they are read in the
-/// background: the window opens without them and they join a moment later.
-static FALLBACK: std::sync::OnceLock<Vec<(String, std::sync::Arc<FontData>)>> = std::sync::OnceLock::new();
+
+/// A font file, mapped from disk rather than read: the pages are the system's own,
+/// shared with every other program using the font, and only the parts drawn from
+/// are brought into memory. (Read whole, the fallbacks alone took some 56 MB.)
+fn mapped(dirs: &[PathBuf], file: &str) -> Option<FontData> {
+    dirs.iter().find_map(|d| {
+        let f = std::fs::File::open(d.join(file)).ok()?;
+        // Safe enough: font files are not rewritten while in use (Windows holds
+        // them open itself), and the map is only ever read.
+        let map = unsafe { memmap2::Mmap::map(&f) }.ok()?;
+        Some(FontData::from_blob(std::sync::Arc::new(map), 0))
+    })
+}
 
 pub fn install_fonts(ctx: &egui::Context) {
     // `--font N` on the command line overrides the setting, for trying one out.
@@ -516,7 +526,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     for d in ["/usr/share/fonts/TTF", "/usr/share/fonts/truetype/jetbrains-mono", "/usr/share/fonts/JetBrainsMonoNerd"] {
         dirs.push(d.into());
     }
-    let find = |file: &str| dirs.iter().find_map(|d| std::fs::read(d.join(file)).ok());
+    let find = |file: &str| mapped(&dirs, file);
     let mut fonts = FontDefinitions::default();
     // Each family lists its fonts in order; a character missing from one is taken
     // from the next, which is how icons reach text set in Segoe UI.
@@ -525,8 +535,8 @@ pub fn install_fonts(ctx: &egui::Context) {
     fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "nerd".into());
     text.insert(0, "nerd".into());
     let mut heavy = text.clone();
-    if let Some(bytes) = (!regular.is_empty()).then(|| find(regular)).flatten() {
-        fonts.font_data.insert("ui".into(), FontData::from_owned(bytes).into());
+    if let Some(font) = (!regular.is_empty()).then(|| find(regular)).flatten() {
+        fonts.font_data.insert("ui".into(), font.into());
         text.insert(0, "ui".into());
         heavy.insert(0, "ui".into());
         if choice != 0 {
@@ -534,28 +544,15 @@ pub fn install_fonts(ctx: &egui::Context) {
             fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "ui".into());
         }
     }
-    if let Some(bytes) = (!heavier.is_empty()).then(|| find(heavier)).flatten() {
-        fonts.font_data.insert("ui-bold".into(), FontData::from_owned(bytes).into());
+    if let Some(font) = (!heavier.is_empty()).then(|| find(heavier)).flatten() {
+        fonts.font_data.insert("ui-bold".into(), font.into());
         heavy.insert(0, "ui-bold".into());
     }
-    match FALLBACK.get() {
-        Some(extra) => {
-            for (name, data) in extra {
-                fonts.font_data.insert(name.clone(), data.clone());
-                text.push(name.clone());
-                heavy.push(name.clone());
-                fonts.families.entry(FontFamily::Monospace).or_default().push(name.clone());
-            }
-        }
-        None => {
-            let (ctx, dirs) = (ctx.clone(), dirs.clone());
-            std::thread::spawn(move || {
-                let read = |file: &&str| Some((format!("fallback-{file}"), std::sync::Arc::new(FontData::from_owned(dirs.iter().find_map(|d| std::fs::read(d.join(file)).ok())?))));
-                FALLBACK.get_or_init(|| FALLBACKS.iter().filter_map(|files| files.iter().find_map(read)).collect());
-                install_fonts(&ctx);
-                ctx.request_repaint();
-            });
-        }
+    for (name, font) in FALLBACKS.iter().filter_map(|files| files.iter().find_map(|file| Some((format!("fallback-{file}"), find(file)?)))) {
+        fonts.font_data.insert(name.clone(), font.into());
+        text.push(name.clone());
+        heavy.push(name.clone());
+        fonts.families.entry(FontFamily::Monospace).or_default().push(name);
     }
     fonts.families.insert(FontFamily::Proportional, text);
     fonts.families.insert(bold(), heavy);
