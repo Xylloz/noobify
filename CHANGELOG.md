@@ -14,7 +14,7 @@ Windows' media panel, and a quicker search.
 - **Windows' media panel**: The song, its cover and play, pause and skip show in Windows' volume and media panel and on the lock screen, as they do for a browser or Spotify. The keyboard's media keys go through it too. Turn it off in Settings under Shortcuts.
 
 ### Improved
-- **Quicker search**: Albums and artists show at once instead of waiting for SoundCloud, whose results now come in last, below them.
+- **Quicker search**: SoundCloud's results arrive in under a second instead of 6 to 10, and albums and artists no longer wait for them. Songs only SoundCloud subscribers can hear are still left out. Search, the Dig and finding a song to play are all quicker for it.
 - **SoundCloud on Discord**: A song playing from SoundCloud links to its SoundCloud page on your Discord status, not to a YouTube search.
 
 ## 0.3.5

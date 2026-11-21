@@ -1273,7 +1273,7 @@ impl App {
     /// Every keyboard shortcut, by group: Ctrl+/ or ?, or Keyboard shortcuts in the
     /// account menu. Escape, the shortcut again, or a click outside closes it.
     fn shortcuts_ui(&mut self, ctx: &egui::Context) {
-        let since = egui::Id::new("shortcuts-since");
+        let since = egui::Id::NULL.with("shortcuts-since");
         if !self.shortcuts {
             ctx.data_mut(|d| d.remove::<u64>(since));
             return;

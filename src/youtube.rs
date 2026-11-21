@@ -215,12 +215,6 @@ fn sound_pages<R>(f: impl FnOnce(&mut std::collections::HashMap<String, String>)
     f(pages.get_or_insert_with(|| std::fs::read(config::dir().join("soundcloud.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()))
 }
 
-/// A SoundCloud song's own page on soundcloud.com, once it has been seen in a list.
-pub fn sound_page(uri: &str) -> Option<String> {
-    let id = uri.strip_prefix("soundcloud:")?;
-    sound_pages(|pages| pages.get(id).cloned())
-}
-
 fn save_sound_pages() {
     if let Ok(json) = sound_pages(|pages| serde_json::to_vec(pages)) {
         let _ = crate::config::save(config::dir().join("soundcloud.json"), json);
@@ -299,13 +293,106 @@ pub fn sound_account() -> Vec<Card> {
 
 /// SoundCloud's answers to a search, each with how often it was played. Songs that
 /// are for subscribers only are not among them.
+///
+/// Asked of SoundCloud's own web API, as its site does: about half a second, and each
+/// answer says whether it can be played, so `sound_playable` has nothing left to ask.
+/// yt-dlp (5 to 8 seconds, then about 4 more to check each song) only when that fails.
 pub fn sound_search(query: &str, count: usize) -> Vec<(Track, u64)> {
     kept(&format!("search {count} {query}"), 6, Vec::is_empty, || {
+        if let Some(found) = sound_api_search(query, count) {
+            return found;
+        }
         let Ok(v) = dump(&[&format!("scsearch{count}:{query}")]) else { return Vec::new() };
         let found: Vec<(Track, u64)> = entries(&v).filter_map(|e| Some((sound(e)?, e["view_count"].as_u64().unwrap_or(0)))).collect();
         save_sound_pages();
         found
     })
+}
+
+/// The key SoundCloud's own site uses for its API, read from its scripts: kept in
+/// memory and on disk, and read again when SoundCloud stops taking it.
+static SOUND_KEY: Mutex<Option<String>> = Mutex::new(None);
+
+fn sound_key(fresh: bool) -> Option<String> {
+    let file = config::dir().join("soundcloud-key.txt");
+    let mut key = SOUND_KEY.lock().unwrap();
+    if !fresh {
+        if let Some(k) = key.clone().or_else(|| std::fs::read_to_string(&file).ok().map(|s| s.trim().to_owned()).filter(|s| s.len() == 32)) {
+            *key = Some(k.clone());
+            return Some(k);
+        }
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build().into();
+    let page = agent.get("https://soundcloud.com/").header("User-Agent", BROWSER).call().ok()?.body_mut().read_to_string().ok()?;
+    // The key is in one of the site's own scripts, usually the last.
+    let scripts: Vec<&str> = page.split("src=\"").skip(1).filter_map(|s| s.split('"').next()).filter(|u| u.starts_with("https://a-v2.sndcdn.com/assets/") && u.ends_with(".js")).collect();
+    let found = scripts.iter().rev().find_map(|url| {
+        let js = agent.get(*url).call().ok()?.body_mut().with_config().limit(16 << 20).read_to_string().ok()?;
+        let at = js.find("client_id:\"")? + "client_id:\"".len();
+        let k: String = js[at..].chars().take_while(char::is_ascii_alphanumeric).collect();
+        (k.len() == 32).then_some(k)
+    })?;
+    let _ = crate::config::save(&file, found.as_bytes());
+    *key = Some(found.clone());
+    Some(found)
+}
+
+/// A browser's name, for pages that answer browsers differently.
+const BROWSER: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36";
+
+/// `sound_search` through SoundCloud's API; None when it can't be reached, so yt-dlp
+/// is asked instead.
+fn sound_api_search(query: &str, count: usize) -> Option<Vec<(Track, u64)>> {
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false).build().into();
+    let url = |key: &str| format!("https://api-v2.soundcloud.com/search/tracks?q={}&limit={count}&client_id={key}", crate::api::encode(query));
+    let mut answer = agent.get(&url(&sound_key(false)?)).header("User-Agent", BROWSER).call().ok()?;
+    // A key SoundCloud has since changed: read the new one, once.
+    if matches!(answer.status().as_u16(), 401 | 403) {
+        answer = agent.get(&url(&sound_key(true)?)).header("User-Agent", BROWSER).call().ok()?;
+    }
+    if !answer.status().is_success() {
+        return None;
+    }
+    let v: Value = answer.body_mut().read_json().ok()?;
+    let (found, answers) = sound_api_tracks(&v);
+    note_sound(&answers);
+    save_sound_pages();
+    Some(found)
+}
+
+/// The tracks in an API answer, with whether each can be played: a stream that is
+/// neither locked (encrypted) nor only the 30 seconds anyone may hear. Those that
+/// can't are left out of the tracks but still noted, so they are never asked about.
+fn sound_api_tracks(v: &Value) -> (Vec<(Track, u64)>, Vec<(String, bool)>) {
+    let mut found = Vec::new();
+    let mut answers = Vec::new();
+    for t in v["collection"].as_array().into_iter().flatten() {
+        let Some(id) = t["id"].as_u64().map(|n| n.to_string()) else { continue };
+        let open = t["policy"].as_str() != Some("BLOCK")
+            && t["media"]["transcodings"].as_array().into_iter().flatten().any(|c| !c["snipped"].as_bool().unwrap_or(false) && matches!(c["format"]["protocol"].as_str(), Some("hls" | "progressive")));
+        answers.push((id.clone(), open));
+        if let Some(page) = t["permalink_url"].as_str().filter(|u| u.contains("//soundcloud.com/")) {
+            sound_pages(|pages| pages.insert(id.clone(), page.to_owned()));
+        }
+        if !open {
+            continue;
+        }
+        // Covers come as "-large" (100 px); the same address names other sizes.
+        let art = t["artwork_url"].as_str().or(t["user"]["avatar_url"].as_str()).filter(|u| u.contains("-large."));
+        let sized = |size: &str| art.map(|u| u.replace("-large.", &format!("-{size}.")));
+        let track = Track {
+            uri: format!("soundcloud:{id}"),
+            name: text(&t["title"]),
+            artists: text(&t["user"]["username"]),
+            album: "SoundCloud".into(),
+            art: sized("t300x300"),
+            art_big: sized("t500x500"),
+            duration_ms: t["duration"].as_u64().unwrap_or(0) as u32,
+            ..Default::default()
+        };
+        found.push((track, t["playback_count"].as_u64().unwrap_or(0)));
+    }
+    (found, answers)
 }
 
 /// Full details of these SoundCloud pages, a few yt-dlp at a time (it takes about a
@@ -2425,6 +2512,24 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event),
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn soundcloud_api_answers_say_what_plays() {
+        let hls = |protocol: &str, snipped: bool| serde_json::json!({"format": {"protocol": protocol}, "snipped": snipped});
+        let track = |id: u64, policy: &str, codes: Vec<serde_json::Value>| serde_json::json!({"id": id, "title": "T", "user": {"username": "U"}, "policy": policy, "duration": 214000, "playback_count": 9, "permalink_url": format!("https://soundcloud.com/u/t{id}"), "artwork_url": "https://i1.sndcdn.com/artworks-x-large.jpg", "media": {"transcodings": codes}});
+        let v = serde_json::json!({"collection": [
+            track(1, "MONETIZE", vec![hls("hls", false)]),
+            track(2, "MONETIZE", vec![hls("ctr-encrypted-hls", false), hls("cbc-encrypted-hls", false)]),
+            track(3, "SNIP", vec![hls("hls", true)]),
+            track(4, "BLOCK", vec![hls("progressive", false)]),
+        ]});
+        let (found, answers) = super::sound_api_tracks(&v);
+        assert_eq!(answers, vec![("1".into(), true), ("2".into(), false), ("3".into(), false), ("4".into(), false)]);
+        assert_eq!(found.len(), 1);
+        let (t, plays) = &found[0];
+        assert_eq!((t.uri.as_str(), t.duration_ms, *plays), ("soundcloud:1", 214000, 9));
+        assert_eq!(t.art_big.as_deref(), Some("https://i1.sndcdn.com/artworks-x-t500x500.jpg"));
+    }
+
     use super::credits;
 
     #[test]

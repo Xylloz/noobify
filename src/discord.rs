@@ -253,7 +253,7 @@ fn song_url(uri: &str, name: &str, artist: &str) -> String {
     }
     // A SoundCloud song opens on SoundCloud: its page, or a search there for it.
     if uri.starts_with("soundcloud:") {
-        return crate::youtube::sound_page(uri).unwrap_or_else(|| format!("https://soundcloud.com/search/sounds?q={}", crate::api::encode(&format!("{artist} {name}"))));
+        return crate::youtube::sound_link(uri).unwrap_or_else(|| format!("https://soundcloud.com/search/sounds?q={}", crate::api::encode(&format!("{artist} {name}"))));
     }
     format!("https://www.youtube.com/results?search_query={}", crate::api::encode(&format!("{artist} {name}")))
 }
