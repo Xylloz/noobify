@@ -154,7 +154,7 @@ pub fn run() {
     if let Some(id) = std::env::args().skip_while(|a| a != "--yt-play").nth(1) {
         let volume = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0.001f32.to_bits()));
         let begun = std::time::Instant::now();
-        let _playing = crate::youtube::play(if id.contains(' ') { crate::youtube::Source::Match(id, 369, "probe-match".into()) } else { crate::youtube::Source::Video(id) }, volume, move |ev| match ev {
+        let _playing = crate::youtube::play(if id.contains(' ') { crate::youtube::Source::Match(id, 369, "probe-match".into()) } else { crate::youtube::Source::Video(id, std::env::args().skip_while(|a| a != "--as").nth(1).map(|song| (song, 0))) }, volume, move |ev| match ev {
             crate::youtube::Event::Playing(ms) => println!("EVENT playing at {ms} (t={:.1}s)", begun.elapsed().as_secs_f32()),
             crate::youtube::Event::Paused(ms) => println!("EVENT paused at {ms}"),
             crate::youtube::Event::Ended => println!("EVENT ended"),

@@ -367,7 +367,7 @@ pub fn picture_for(track: &Track) -> Option<Picture> {
 pub fn find_picture(track: &Track, say: &mut dyn FnMut(String)) -> Option<Picture> {
     let source = crate::youtube::source_for(track, true)?;
     let (artist, title) = match &source {
-        crate::youtube::Source::Video(id) => {
+        crate::youtube::Source::Video(id, _) => {
             let said = if id.starts_with("soundcloud:") { Some(Kind::Other) } else { crate::youtube::kind_of(track) };
             let Some(said) = said else {
                 say(format!("YouTube would not say what {id} is"));

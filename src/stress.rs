@@ -220,7 +220,7 @@ fn benchmark() {
     twice("Dig: first songs", &mut || crate::dig::stream(&crate::dig::Filter::default(), &[]).len());
     // A song starting: its first audio arriving, then the whole of it; then again,
     // from the bank.
-    let song = || crate::youtube::ensure(crate::youtube::Source::Video("2a8PgqWrc_4".into()));
+    let song = || crate::youtube::ensure(crate::youtube::Source::Video("2a8PgqWrc_4".into(), None));
     let t = Instant::now();
     let cache = song();
     let mut first = None;

@@ -1311,7 +1311,9 @@ impl Drop for Playback {
 
 /// What to play: a known video, or the best match for a song from elsewhere.
 pub enum Source {
-    Video(String),
+    /// An upload's id, and the song it is ("artist - title" and its length in seconds)
+    /// when that is known, so another upload of it can stand in when this one won't play.
+    Video(String, Option<(String, u32)>),
     /// Search words ("artist - title"), the song's length in seconds (0 if unknown),
     /// and a name to file the audio under.
     Match(String, u32, String),
@@ -1331,7 +1333,7 @@ fn download(source: &Source, strict: bool, quick: bool) -> Result<Child, String>
         args
     };
     let what: Vec<String> = match source {
-        Source::Video(id) => vec![watch_url(id)],
+        Source::Video(id, _) => vec![watch_url(id)],
         Source::Match(..) if chosen.is_some() => vec![watch_url(&chosen.unwrap_or_default())],
         // The video that fits the song best; if that one would not download, the
         // second time round takes the next best.
@@ -1377,19 +1379,49 @@ impl Cache {
 }
 
 /// Until when (in seconds since 1970) YouTube is taken to be refusing this computer:
-/// it now and then answers every download with "confirm you're not a bot" for a while.
-/// Asking again and again only keeps that going, so everything that is not the song
-/// being played holds off until then.
+/// it now and then answers every download with "Too Many Requests" or "confirm you're
+/// not a bot" for a while. Asking again and again only keeps that going, so everything
+/// from YouTube holds off until then.
 static REFUSED_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn refused() -> bool {
     crate::now_secs() < REFUSED_UNTIL.load(Ordering::Relaxed)
 }
 
+/// The videos YouTube lately wanted a signed-in viewer for, with when.
+static GATED: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+/// Notes what a refusal from YouTube says, and whether it is the whole computer that
+/// is refused. "Confirm you're not a bot" for one video is often that video's alone:
+/// YouTube asks it of some uploads while others still play. Only "Too Many Requests",
+/// or a second video refused within ten minutes, is the computer.
+fn note_refusal(gated: &mut Vec<(String, u64)>, id: &str, error: &str, now: u64) -> bool {
+    if error.contains("Too Many Requests") || error.contains("HTTP Error 429") {
+        return true;
+    }
+    if !error.contains("not a bot") {
+        return false;
+    }
+    gated.retain(|(other, at)| other != id && now.saturating_sub(*at) < 600);
+    let others = !gated.is_empty();
+    gated.push((id.to_owned(), now));
+    others
+}
+
+/// Videos YouTube said are gone: taken down, private, or never there.
+static GONE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether asking for this video again is no use: YouTube wanted a sign-in for it
+/// lately, or said it is gone.
+fn gated(source: &Source) -> bool {
+    let Source::Video(id, _) = source else { return false };
+    GATED.lock().unwrap().iter().any(|(g, _)| g == id) || GONE.lock().unwrap().contains(id)
+}
+
 /// Whether asking for this again should wait: YouTube is refusing, and this is not from
 /// SoundCloud.
 fn held_off(source: &Source) -> bool {
-    refused() && !matches!(source, Source::Video(id) if id.starts_with("soundcloud:"))
+    refused() && !matches!(source, Source::Video(id, _) if id.starts_with("soundcloud:"))
 }
 
 /// yt-dlp's error in words for the listener.
@@ -1398,8 +1430,10 @@ fn reason(said: &str) -> String {
     let has = |words: &[&str]| words.iter().any(|w| s.contains(w));
     if has(&["requested format is not available", "drm protected"]) {
         "This one is for SoundCloud's subscribers only".into()
-    } else if has(&["not a bot", "too many requests", "429"]) {
+    } else if has(&["too many requests", "429"]) || (has(&["not a bot"]) && refused()) {
         "YouTube is refusing this computer for now. Songs you played before still work".into()
+    } else if has(&["not a bot"]) {
+        "YouTube won't play this video without a sign-in".into()
     } else if has(&["confirm your age", "age-restricted", "inappropriate for some users"]) {
         "YouTube keeps this video behind an age check".into()
     } else if has(&["in your country", "geo"]) {
@@ -1500,7 +1534,7 @@ fn clean(key: &str) -> String {
 
 pub(crate) fn key_of(source: &Source) -> String {
     match source {
-        Source::Video(id) => clean(id),
+        Source::Video(id, _) => clean(id),
         Source::Match(_, _, key) => clean(key),
     }
 }
@@ -1509,16 +1543,17 @@ pub(crate) fn key_of(source: &Source) -> String {
 /// artist and title when `match_spotify` is set, and is `None` otherwise.
 pub fn source_for(track: &Track, match_spotify: bool) -> Option<Source> {
     let found = is_record(&track.uri);
-    if is_track(&track.uri) && !found {
-        return Some(Source::Video(track.uri.trim_start_matches("youtube:").to_owned()));
-    }
-    if !found && (!match_spotify || !track.uri.starts_with("spotify:track:")) {
-        return None;
-    }
     // Everyone credited, not the first name alone: that one may be a group's sign
     // ("¥$") that no search and no upload's title can be checked against.
     let credited = track.credits.iter().take(3).map(|c| c.0.as_str()).collect::<Vec<_>>().join(", ");
     let artist = if credited.is_empty() { &track.artists } else { &credited };
+    if is_track(&track.uri) && !found {
+        let song = (!track.name.is_empty() && !artist.is_empty() && !track.uri.contains("soundcloud:")).then(|| (format!("{artist} - {}", track.name), track.duration_ms / 1000));
+        return Some(Source::Video(track.uri.trim_start_matches("youtube:").to_owned(), song));
+    }
+    if !found && (!match_spotify || !track.uri.starts_with("spotify:track:")) {
+        return None;
+    }
     let from = if crate::discogs::is_found(&track.uri) { "dg" } else if found { "dz" } else { "sp" };
     let key = format!("{from}-{}", track.uri.rsplit(':').next().unwrap_or_default());
     Some(Source::Match(format!("{artist} - {}", track.name), track.duration_ms / 1000, key))
@@ -2007,11 +2042,12 @@ pub(crate) fn kind_of(track: &Track) -> Option<crate::video::Kind> {
 /// was, or else the match. `None` for a song not fetched yet.
 pub(crate) fn matched_id(track: &Track) -> Option<String> {
     let source = source_for(track, true)?;
-    if let Source::Video(id) = &source {
-        return Some(id.clone());
-    }
     let base = bank().join(key_of(&source));
     let last = |ext: &str| std::fs::read_to_string(base.with_extension(ext)).ok().and_then(|s| s.lines().last().map(|l| l.trim().to_owned())).filter(|id| !id.is_empty());
+    if let Source::Video(id, _) = &source {
+        // (`.id` only when another upload stood in for this one.)
+        return last("id").or_else(|| Some(id.clone()));
+    }
     last("pick").or_else(|| last("id"))
 }
 
@@ -2140,10 +2176,7 @@ fn searched(query: &str, secs: u32) -> Vec<String> {
         // among them. Asking it takes several seconds, which a song YouTube plainly has
         // (right title, artist and length score 0.6 and up) is not made to wait for.
         if scored.first().is_none_or(|(best, _)| *best < 0.6) {
-            let sounds = sound_search(query, 10).into_iter().filter_map(|(t, plays)| Some((fit_of(artist, title, secs, &t.name, &t.artists, t.duration_ms as f64 / 1000.0, plays as f64)?, t)));
-            let sounds: Vec<(f32, Track)> = sounds.collect();
-            let free = sound_playable(sounds.iter().map(|(_, t)| t.clone()).collect());
-            scored.extend(sounds.into_iter().filter(|(_, t)| free.iter().any(|f| f.uri == t.uri)).map(|(fit, t)| (fit, t.uri)));
+            scored.extend(sound_fits(query, artist, title, secs));
             scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         }
         crate::trace(&format!("match: {query} ({secs}s) -> {:?}", scored.iter().take(3).collect::<Vec<_>>()));
@@ -2153,6 +2186,15 @@ fn searched(query: &str, secs: u32) -> Vec<String> {
         }
         scored.into_iter().map(|(_, id)| id).collect()
     })
+}
+
+/// SoundCloud's free-to-play uploads of a song, each with how well it fits, best first.
+fn sound_fits(query: &str, artist: &str, title: &str, secs: u32) -> Vec<(f32, String)> {
+    let sounds: Vec<(f32, Track)> = sound_search(query, 10).into_iter().filter_map(|(t, plays)| Some((fit_of(artist, title, secs, &t.name, &t.artists, t.duration_ms as f64 / 1000.0, plays as f64)?, t))).collect();
+    let free = sound_playable(sounds.iter().map(|(_, t)| t.clone()).collect());
+    let mut fits: Vec<(f32, String)> = sounds.into_iter().filter(|(_, t)| free.iter().any(|f| f.uri == t.uri)).map(|(fit, t)| (fit, t.uri)).collect();
+    fits.sort_by(|a, b| b.0.total_cmp(&a.0));
+    fits
 }
 
 fn track_id(v: &Value) -> Option<String> {
@@ -2215,14 +2257,17 @@ pub fn ensure(source: Source) -> Arc<Cache> {
     std::thread::spawn(move || {
         // The quick way first, then the thorough one for the few videos that need it.
         fill(&job, &source, true);
-        if job.bytes.load(Ordering::Relaxed) == 0 && !held_off(&source) {
+        if job.bytes.load(Ordering::Relaxed) == 0 && !held_off(&source) && !gated(&source) {
             crate::trace("audio: quick way gave nothing, trying the thorough way");
             fill(&job, &source, false);
         }
-        if job.bytes.load(Ordering::Relaxed) == 0 && !held_off(&source) {
+        if job.bytes.load(Ordering::Relaxed) == 0 && !held_off(&source) && !gated(&source) {
             // YouTube now and then refuses a download outright; another go usually works.
             std::thread::sleep(Duration::from_millis(1500));
             fill(&job, &source, false);
+        }
+        if job.bytes.load(Ordering::Relaxed) == 0 {
+            stand_in(&job, &source);
         }
         if job.bytes.load(Ordering::Relaxed) > 0 {
             let _ = crate::config::save(&complete, b"");
@@ -2236,6 +2281,38 @@ pub fn ensure(source: Source) -> Arc<Cache> {
         job.done.store(true, Ordering::Relaxed);
     });
     cache
+}
+
+/// When a song's own video gives nothing (YouTube wants a sign-in for it, or it was
+/// taken down), the same song from another upload, found as a Spotify song's would be:
+/// another YouTube upload, or SoundCloud's while YouTube is refusing this computer.
+/// It is banked as the song's, so it starts at once next time; `.id` says which it was.
+fn stand_in(job: &Cache, source: &Source) {
+    let Source::Video(id, Some((query, secs))) = source else { return };
+    if id.starts_with("soundcloud:") {
+        return;
+    }
+    let mut others: Vec<String> = searched(query, *secs).into_iter().filter(|other| other != id && (other.starts_with("soundcloud:") || !refused())).take(2).collect();
+    if others.is_empty() {
+        let (artist, title) = query.split_once(" - ").unwrap_or(("", query));
+        others = sound_fits(query, artist, title, *secs).into_iter().map(|(_, uri)| uri).take(2).collect();
+    }
+    if others.is_empty() {
+        return;
+    }
+    for other in &others {
+        crate::trace(&format!("audio: {id} gave nothing; {other} stands in for {query}"));
+        let other_source = Source::Video(other.clone(), None);
+        fill(job, &other_source, true);
+        if job.bytes.load(Ordering::Relaxed) == 0 && !held_off(&other_source) && !gated(&other_source) {
+            fill(job, &other_source, false);
+        }
+        if job.bytes.load(Ordering::Relaxed) > 0 {
+            let _ = crate::config::save(bank().join(key_of(source)).with_extension("id"), other);
+            return;
+        }
+    }
+    *job.why.lock().unwrap() = "Neither this video nor another upload of the song would play".into();
 }
 
 /// Fetches these into the bank behind what the listener is waiting for, one whole
@@ -2287,11 +2364,18 @@ fn fill(cache: &Cache, source: &Source, quick: bool) {
             if let Some(error) = said.lines().rev().find(|l| l.contains("ERROR")) {
                 crate::trace(&format!("audio: {error}"));
                 let _ = crate::config::save(config::dir().join("last-failure.txt"), error);
-                if error.contains("[youtube]") && (error.contains("not a bot") || error.contains("Too Many Requests")) {
-                    REFUSED_UNTIL.store(crate::now_secs() + 600, Ordering::Relaxed);
+                if let (Source::Video(id, _) | Source::Match(id, ..), true) = (source, error.contains("[youtube]")) {
+                    // (A match's own id is not the video's, but each match is one song.)
+                    if ["is unavailable", "Private video", "has been removed", "no longer available"].iter().any(|w| error.contains(w)) {
+                        GONE.lock().unwrap().push(id.clone());
+                    }
+                    if note_refusal(&mut GATED.lock().unwrap(), id, error, crate::now_secs()) {
+                        crate::trace("audio: YouTube is refusing this computer; holding off for ten minutes");
+                        REFUSED_UNTIL.store(crate::now_secs() + 600, Ordering::Relaxed);
+                    }
                 }
                 // A SoundCloud track that turned out to be locked is not put forward again.
-                if let (Source::Video(id), true) = (source, error.contains("DRM") || error.contains("Requested format")) {
+                if let (Source::Video(id, _), true) = (source, error.contains("DRM") || error.contains("Requested format")) {
                     if let Some(id) = id.strip_prefix("soundcloud:") {
                         note_sound(&[(id.to_owned(), false)]);
                     }
@@ -2512,6 +2596,22 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event),
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_video_wanting_a_sign_in_is_not_the_whole_computer_refused() {
+        use super::note_refusal;
+        let bot = "ERROR: [youtube] a: Sign in to confirm you're not a bot.";
+        let mut gated = Vec::new();
+        assert!(!note_refusal(&mut gated, "a", bot, 1000));
+        // The same video again is still that video's.
+        assert!(!note_refusal(&mut gated, "a", bot, 1100));
+        // Another video within ten minutes: the computer.
+        assert!(note_refusal(&mut gated, "b", bot, 1200));
+        // Long after, a refusal is one video's again.
+        assert!(!note_refusal(&mut gated, "c", bot, 5000));
+        assert!(note_refusal(&mut Vec::new(), "d", "ERROR: [youtube] d: HTTP Error 429: Too Many Requests", 0));
+        assert!(!note_refusal(&mut Vec::new(), "e", "ERROR: [youtube] e: Video unavailable", 0));
+    }
+
     #[test]
     fn soundcloud_api_answers_say_what_plays() {
         let hls = |protocol: &str, snipped: bool| serde_json::json!({"format": {"protocol": protocol}, "snipped": snipped});
