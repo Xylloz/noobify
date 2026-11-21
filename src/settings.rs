@@ -263,7 +263,7 @@ impl App {
             self.set_theme(ctx, t as u8);
         }
         row_wide(ui, "Font", "", |ui| {
-            if let Some(font) = choice(ui, &["Segoe UI", "JetBrains", "Cascadia", "Consolas"], cfg.font.min(3) as usize) {
+            if let Some(font) = choice(ui, &["Segoe UI", "JetBrains", "Cascadia", "Bahnschrift"], cfg.font.min(3) as usize) {
                 config::update(|c| c.font = font as u8);
                 theme::install_fonts(ctx);
             }

@@ -554,6 +554,9 @@ fn main() -> eframe::Result {
     if config::load().discord_rev == 0 {
         config::update(|c| (c.discord, c.discord_rev) = (true, 1));
     }
+    if config::load().font_list == 0 {
+        config::update(|c| (c.font, c.font_list) = (if c.font == 3 { 1 } else { c.font }, 1));
+    }
     if config::load().theme_list < 2 {
         config::update(|c| (c.theme, c.theme_list) = (theme::migrated(c.theme, c.theme_list), 2));
     }

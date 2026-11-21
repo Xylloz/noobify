@@ -504,11 +504,13 @@ pub fn install_fonts(ctx: &egui::Context) {
     let choice = std::env::args().skip_while(|a| a != "--font").nth(1).and_then(|n| n.parse().ok()).unwrap_or_else(|| crate::config::load().font);
     // The regular and heavier files of the text font. JetBrains Mono is the icon
     // font itself, so it needs no file of its own.
-    MONO_TEXT.store(choice != 0, Ordering::Relaxed);
+    MONO_TEXT.store(matches!(choice, 1 | 2), Ordering::Relaxed);
     let (regular, heavier) = match choice {
         1 => ("", ""),
         2 => ("CascadiaCode.ttf", ""),
-        3 => ("consola.ttf", "consolab.ttf"),
+        // Every Windows from 10 on has it. Like Segoe UI it keeps times and small
+        // labels in JetBrains Mono.
+        3 => ("bahnschrift.ttf", ""),
         _ => ("segoeui.ttf", "seguisb.ttf"),
     };
     const NERD: &[u8] = include_bytes!("../assets/JetBrainsMonoNerdFont-Regular.ttf");
@@ -539,7 +541,7 @@ pub fn install_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("ui".into(), font.into());
         text.insert(0, "ui".into());
         heavy.insert(0, "ui".into());
-        if choice != 0 {
+        if matches!(choice, 1 | 2) {
             // A monospace choice is used for everything, times and labels included.
             fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "ui".into());
         }
