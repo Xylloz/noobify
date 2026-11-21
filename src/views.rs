@@ -85,7 +85,7 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
         // Once a song is on, its cover is the backdrop everywhere; the wallpaper is for
@@ -107,6 +107,14 @@ impl eframe::App for App {
             self.want_home(&ctx, t);
         }
         self.note_listening(playing_now.as_ref().map(|t| (t, at)));
+        if !self.panel_tried {
+            self.panel_tried = true;
+            self.panel = crate::panel::Panel::new(frame);
+        }
+        if let Some(panel) = &mut self.panel {
+            let playing = self.player.as_ref().is_some_and(|p| p.state.lock().unwrap().playing);
+            panel.sync(playing_now.as_ref(), playing, at);
+        }
         self.paint_backdrop(ui);
         if self.api.is_none() && !self.demo {
             return self.login_ui(ui);

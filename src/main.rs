@@ -12,6 +12,7 @@ mod jobs;
 mod procs;
 mod mem;
 mod keys;
+mod panel;
 mod player;
 mod probe;
 mod session;
@@ -407,6 +408,9 @@ struct App {
     show_queue: bool,
     /// The keyboard shortcut sheet is open (Ctrl+/).
     shortcuts: bool,
+    /// noobify in Windows' media panel; None until the window exists, or if it can't be.
+    panel: Option<panel::Panel>,
+    panel_tried: bool,
     /// Side panel tab: 0 queue, 1 suggestions, 2 recently played.
     queue_tab: usize,
     /// Counts the pages opened, and the side panel's tabs shown: each list is scrolled
@@ -984,6 +988,8 @@ impl App {
             filter: String::new(),
             show_queue: true,
             shortcuts: std::env::args().any(|a| a == "--keys"),
+            panel: None,
+            panel_tried: false,
             queue_tab: 0,
             suggested: None,
             volume: cfg.volume,
@@ -2837,6 +2843,8 @@ impl App {
                 }
                 None => p.play_tracks(Self::demo_tracks(), 2),
             }
+            let repaint = ctx.clone();
+            p.media_keys(move || repaint.request_repaint());
             self.player = Some(p);
         }
         self.go(ctx, Nav::Home);

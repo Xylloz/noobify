@@ -305,7 +305,7 @@ impl App {
         if cfg.global_keys && !taken.is_empty() {
             ui.label(RichText::new(format!("Another app already uses {}, so noobify can't.", taken.join(", "))).size(12.0).color(theme::pal().dim));
         }
-        row(ui, "Media keys", "Your keyboard's or headset's play, next and previous keys, from any app.", |ui| {
+        row(ui, "Media keys", "Your keyboard's or headset's play, next and previous keys, and noobify in Windows' media panel (by the volume flyout, in Quick Settings and on the lock screen).", |ui| {
             if switch(ui, cfg.media_keys) {
                 config::update(|c| c.media_keys = !cfg.media_keys);
                 crate::player::hotkeys_changed();

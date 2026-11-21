@@ -3,7 +3,7 @@
 
 use crate::api::{Album, Api, Card, Track};
 use crate::youtube;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use librespot_core::{Session, SpotifyUri};
 use librespot_metadata::Metadata;
 use librespot_playback::{
@@ -356,10 +356,12 @@ impl PlayerHandle {
     /// player (signing in) takes them over instead of leaving them with the old one.
     #[cfg(windows)]
     pub fn media_keys(&self, woke: impl Fn() + Send + 'static) {
+        // The media panel drives this player too, so it is kept even in a test run,
+        // which only must not take the keys from the desktop.
+        *HOTKEY_PLAYER.lock().unwrap() = Some((self.clone(), Box::new(woke)));
         if crate::offscreen() {
             return;
         }
-        *HOTKEY_PLAYER.lock().unwrap() = Some((self.clone(), Box::new(woke)));
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
             std::thread::spawn(hotkeys);
@@ -1074,8 +1076,38 @@ pub static TAKEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 /// A shortcut outside noobify changed the volume, for the window to take up.
 pub static VOLUME_NUDGED: AtomicBool = AtomicBool::new(false);
 
+/// Counts changes to the key settings, for the media panel to follow them.
+static KEYS_GEN: AtomicU64 = AtomicU64::new(0);
+/// noobify is in Windows' media panel, which then brings it the media keys.
+static PANEL: AtomicBool = AtomicBool::new(false);
+
+pub fn keys_gen() -> u64 {
+    KEYS_GEN.load(Ordering::Relaxed)
+}
+
+/// In the media panel or out of it: in it, Windows brings the media keys (to the
+/// player used last), so noobify stops holding them itself.
+pub fn set_panel(on: bool) {
+    PANEL.store(on, Ordering::Relaxed);
+    retake();
+}
+
+/// Carries out a button from the media panel on the current player.
+#[cfg(windows)]
+pub fn drive(act: impl FnOnce(&PlayerHandle)) {
+    if let Some((player, woke)) = HOTKEY_PLAYER.lock().unwrap().as_ref() {
+        act(player);
+        woke();
+    }
+}
+
 /// Settings changed which keys noobify holds: take them again, at once.
 pub fn hotkeys_changed() {
+    KEYS_GEN.fetch_add(1, Ordering::Relaxed);
+    retake();
+}
+
+fn retake() {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
@@ -1100,7 +1132,7 @@ fn hotkeys() {
             UnregisterHotKey(std::ptr::null_mut(), id);
         }
         let cfg = crate::config::load();
-        if cfg.media_keys {
+        if cfg.media_keys && !PANEL.load(Ordering::Relaxed) {
             for (n, key) in MEDIA.iter().enumerate() {
                 RegisterHotKey(std::ptr::null_mut(), n as i32 + 1, 0, *key as u32);
             }
