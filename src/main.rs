@@ -392,6 +392,11 @@ struct App {
     show_queue: bool,
     /// Side panel tab: 0 queue, 1 suggestions, 2 recently played.
     queue_tab: usize,
+    /// Counts the pages opened, and the side panel's tabs shown: each list is scrolled
+    /// by its own id, so a page or tab always opens at its top (egui would otherwise
+    /// keep the last one's place, the areas being in the same spot).
+    visit: u64,
+    side_visit: u64,
     /// Songs like the one playing (its uri, then the songs; None while loading).
     suggested: Option<(String, Option<Vec<Track>>)>,
     volume: f32,
@@ -901,6 +906,8 @@ impl App {
             fresh: None,
             search: String::new(),
             typed: None,
+            visit: 0,
+            side_visit: 0,
             filter: String::new(),
             show_queue: true,
             queue_tab: 0,
@@ -1169,6 +1176,7 @@ impl App {
 
     fn go(&mut self, ctx: &egui::Context, nav: Nav) {
         let id = self.load_id.fetch_add(1, Ordering::Relaxed) + 1;
+        self.visit += 1;
         self.nav = Some(nav.clone());
         self.page = Page::default();
         self.fresh = None;
@@ -2691,6 +2699,11 @@ impl App {
         }
         if std::env::args().any(|a| a == "--no-queue") {
             self.show_queue = false;
+        }
+        // `--side 1` or `--side 2` opens the side panel on For you or Recent.
+        if let Some(tab) = std::env::args().skip_while(|a| a != "--side").nth(1).and_then(|t| t.parse().ok()) {
+            self.queue_tab = tab;
+            self.side_visit += 1;
         }
     }
 }

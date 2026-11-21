@@ -1149,7 +1149,7 @@ impl App {
         };
 
         // `--stats-at 600` in the demo starts the page scrolled down, for looking at it.
-        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        let mut area = egui::ScrollArea::vertical().id_salt(("stats", self.visit)).auto_shrink([false, false]);
         if let Some(at) = std::env::args().skip_while(|a| a != "--stats-at").nth(1).and_then(|n| n.parse().ok()).filter(|_| self.demo && ui.input(|i| i.time) < 3.0) {
             area = area.vertical_scroll_offset(at);
         }

@@ -119,7 +119,7 @@ pub enum Unfolded {
 impl App {
     pub(crate) fn settings_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        let mut area = egui::ScrollArea::vertical().id_salt(("settings", self.visit)).auto_shrink([false, false]);
         // `--settings 400` shows the page scrolled that far down, for looking at it.
         if let Some(down) = std::env::args().skip_while(|a| a != "--settings").nth(1).and_then(|n| n.parse::<f32>().ok()) {
             area = area.vertical_scroll_offset(down);

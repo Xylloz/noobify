@@ -615,7 +615,8 @@ impl App {
         let mut hide: Option<Card> = None;
         let mut again = false;
         let wanted = |kind: Kind| self.lib_filter.is_none_or(|f| f == kind);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        // The library keeps its place while pages change beside it.
+        egui::ScrollArea::vertical().id_salt("library").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             if wanted(Kind::Playlist) && lib_row(ui, Kind::Liked, &liked_card(), matches!(self.nav, Some(Nav::Liked))) {
                 open = Some(Nav::Liked);
@@ -724,7 +725,7 @@ impl App {
         // For looking further down a page than a window is tall: `--scroll 900`.
         static SCROLL: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
         let down = *SCROLL.get_or_init(|| std::env::args().skip_while(|a| a != "--scroll").nth(1).and_then(|n| n.parse().ok()));
-        let area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        let area = egui::ScrollArea::vertical().id_salt(("page", self.visit)).auto_shrink([false, false]);
         down.map_or(area.clone(), |y| area.vertical_scroll_offset(y)).show(ui, |ui| {
             // (Inside the header's row a layout has no right edge of its own.)
             let page_right = ui.max_rect().right();
@@ -1813,6 +1814,7 @@ impl App {
                 let queue_words = if wordless { icons().queue.to_owned() } else { format!("{}{}Queue", icons().queue, theme::gap()) };
                 if pill(ui, &queue_words, self.show_queue, if self.show_queue { "Hide the queue, For you and Recent" } else { "Show the queue, For you and Recent" }) {
                     self.show_queue = !self.show_queue;
+                    self.side_visit += 1;
                 }
                 if ctl(ui, "\u{f066}", 14.0, p.dim, "Mini player: a small window that stays on top").clicked() {
                     self.set_mini(&ctx, true);
@@ -2007,6 +2009,7 @@ impl App {
                 }
                 if tab.clicked() {
                     self.queue_tab = recent;
+                    self.side_visit += 1;
                 }
                 ui.add_space(8.0);
             }
@@ -2061,7 +2064,7 @@ impl App {
                 Row::Song(_) => 50.0,
             }).collect();
             let total: f32 = heights.iter().sum();
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show_viewport(ui, |ui, view| {
+            egui::ScrollArea::vertical().id_salt(("recent", self.side_visit)).auto_shrink([false, false]).show_viewport(ui, |ui, view| {
                 let (origin, width) = (ui.max_rect().min, ui.available_width());
                 ui.set_height(total);
                 let mut y = 0.0;
@@ -2090,6 +2093,7 @@ impl App {
                 // That song alone, then songs like it: the queue fills up as a radio would.
                 player.play_tracks(vec![t], 0);
                 self.queue_tab = 0;
+                self.side_visit += 1;
             }
             return;
         }
@@ -2163,7 +2167,7 @@ impl App {
         let mut remove = None;
         let mut jump = None;
         let mut pass = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 50.0, upcoming, |ui, rows| {
+        egui::ScrollArea::vertical().id_salt(("queue", self.side_visit)).auto_shrink([false, false]).show_rows(ui, 50.0, upcoming, |ui, rows| {
             // Copy just the visible slice so the engine is not blocked while painting.
             let visible: Vec<(usize, Track)> = {
                 let s = player.state.lock().unwrap();
@@ -2212,6 +2216,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if list.is_some() && icon_button(ui, "\u{f01e}", 13.0, p.dim, "Find a different batch") {
                     self.suggested = None;
+                    self.side_visit += 1;
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.add(Label::new(RichText::new(&cur.name).size(12.5).color(p.text)).truncate());
@@ -2245,7 +2250,9 @@ impl App {
             return;
         }
         let (mut play, mut add, mut pass) = (None, None, None);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 50.0, fresh.len(), |ui, rows| {
+        // A new batch starts at its top too.
+        let batch = self.suggested.as_ref().map(|(uri, _)| uri.clone()).unwrap_or_default();
+        egui::ScrollArea::vertical().id_salt(("for-you", self.side_visit, batch)).auto_shrink([false, false]).show_rows(ui, 50.0, fresh.len(), |ui, rows| {
             for i in rows {
                 let (start, pressed) = song_row_with(ui, fresh[i], false, &[("+", "Add to queue"), ("\u{f00d}", "Not interested: stop suggesting it")]);
                 if start {

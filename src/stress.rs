@@ -141,3 +141,21 @@ fn record_of_an_upload() {
     println!("record {} ms; sure {sure}", r.duration_ms);
     assert!(!r.album_id.is_empty());
 }
+
+/// Every list that scrolls says which place it keeps (`id_salt`), or is a short box
+/// inside a dialog (`max_height`). Left to egui, a scroll area takes an id from where it
+/// is drawn, so a page opened where the last one was would open as far down as that
+/// one had been scrolled.
+#[test]
+fn every_scrolling_list_keeps_its_own_place() {
+    let files = [("views.rs", include_str!("views.rs")), ("settings.rs", include_str!("settings.rs")), ("stats.rs", include_str!("stats.rs")), ("main.rs", include_str!("main.rs"))];
+    let mut loose = Vec::new();
+    for (name, text) in files {
+        for (i, line) in text.lines().enumerate() {
+            if line.contains("ScrollArea::vertical()") && !line.contains("id_salt") && !line.contains("max_height") {
+                loose.push(format!("{name}:{}", i + 1));
+            }
+        }
+    }
+    assert!(loose.is_empty(), "scroll areas without their own id: {loose:?}");
+}

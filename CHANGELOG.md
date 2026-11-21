@@ -32,6 +32,7 @@ A clearer Settings page, colours that run the whole rainbow and move with the so
 
 ### Fixed
 - **The Desktop theme with a plain colour desktop**: It no longer shows an old wallpaper Windows kept a copy of; it follows the wallpaper that is actually set.
+- **Pages open at the top**: A page, a Show all list, or the side panel's For you, Recent and Queue no longer open scrolled down to where the last one was.
 - **Blocked updates**: When Windows blocks an update, noobify opens that version's GitHub page and starts again as it was. Settings explains how to install it from there.
 
 ## 0.3.2
