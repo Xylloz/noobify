@@ -33,6 +33,9 @@ publish=""
 packaged=""
 # python3 here, python on a GitHub runner.
 python="${PYTHON:-python3}"
+# UTF-8 in and out: Windows' Python would otherwise write cp1252, which has no
+# arrows or other symbols the changelog uses.
+export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
 for arg in "$@"; do
     case "$arg" in
         --publish) publish=1 ;;
