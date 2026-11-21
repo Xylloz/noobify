@@ -251,6 +251,10 @@ fn song_url(uri: &str, name: &str, artist: &str) -> String {
     if let Some(id) = uri.strip_prefix("deezer:").filter(|id| id.chars().all(|c| c.is_ascii_digit())) {
         return format!("https://www.deezer.com/track/{id}");
     }
+    // A SoundCloud song opens on SoundCloud: its page, or a search there for it.
+    if uri.starts_with("soundcloud:") {
+        return crate::youtube::sound_page(uri).unwrap_or_else(|| format!("https://soundcloud.com/search/sounds?q={}", crate::api::encode(&format!("{artist} {name}"))));
+    }
     format!("https://www.youtube.com/results?search_query={}", crate::api::encode(&format!("{artist} {name}")))
 }
 
@@ -342,6 +346,7 @@ mod tests {
         let long = serde_json::json!({"uri": "youtube:abc", "name": "x".repeat(300), "artists": ["A"]});
         assert_eq!(super::secret(&long, 5).chars().count(), 128);
         assert_eq!(super::song_url("file:C:/x.mp3", "X", "A"), "https://www.youtube.com/results?search_query=A%20X");
+        assert_eq!(super::song_url("soundcloud:0", "X", "A"), "https://soundcloud.com/search/sounds?q=A%20X");
     }
 
     /// The logo as a picture for Discord (the badge on a song's cover, and the app's

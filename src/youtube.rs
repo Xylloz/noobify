@@ -215,6 +215,12 @@ fn sound_pages<R>(f: impl FnOnce(&mut std::collections::HashMap<String, String>)
     f(pages.get_or_insert_with(|| std::fs::read(config::dir().join("soundcloud.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()))
 }
 
+/// A SoundCloud song's own page on soundcloud.com, once it has been seen in a list.
+pub fn sound_page(uri: &str) -> Option<String> {
+    let id = uri.strip_prefix("soundcloud:")?;
+    sound_pages(|pages| pages.get(id).cloned())
+}
+
 fn save_sound_pages() {
     if let Ok(json) = sound_pages(|pages| serde_json::to_vec(pages)) {
         let _ = crate::config::save(config::dir().join("soundcloud.json"), json);
