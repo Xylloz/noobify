@@ -23,6 +23,9 @@ pub struct Config {
     pub level_volume: bool,
     /// How much disk the song bank may use, in GB.
     pub bank_gb: u32,
+    /// When the song bank is full: 0 the least wanted songs make room, 1 everything but
+    /// saved and liked songs goes.
+    pub bank_full: u8,
     /// The keyboard's play/pause, next and previous keys control noobify.
     pub media_keys: bool,
     /// Visualiser look: 0 stage, 2 aurora, 3 classic, 4 off (see `scenes::LOOKS`).
@@ -108,7 +111,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), refresh_token: String::new(), volume: 0.7, lyrics: true, level_volume: true, bank_gb: 3, media_keys: true, viz_style: 0, viz_in_bar: true, bar_viz: 0, theme: 0, autoplay: true, mini_pos: None, font: 1, eq_on: false, eq: [0.0; 10], drift: true, theme_list: 2, discord: true, discord_rev: 0, dig_list: 1, video: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), discogs_token: String::new(), discogs: Default::default() }
+        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), refresh_token: String::new(), volume: 0.7, lyrics: true, level_volume: true, bank_gb: 3, bank_full: 0, media_keys: true, viz_style: 0, viz_in_bar: true, bar_viz: 0, theme: 0, autoplay: true, mini_pos: None, font: 1, eq_on: false, eq: [0.0; 10], drift: true, theme_list: 2, discord: true, discord_rev: 0, dig_list: 1, video: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), discogs_token: String::new(), discogs: Default::default() }
     }
 }
 

@@ -1320,6 +1320,20 @@ fn bank() -> std::path::PathBuf {
     config::dir().join("songbank")
 }
 
+pub(crate) fn bank_dir() -> std::path::PathBuf {
+    bank()
+}
+
+/// Songs being fetched or played from the bank right now, which must stay.
+pub(crate) fn busy() -> Vec<String> {
+    ACTIVE.lock().unwrap().iter().map(|(k, _)| k.clone()).collect()
+}
+
+/// A song taken out of the bank (see `bank::tidy`).
+pub(crate) fn forget_banked(key: &str) {
+    banked(|set| set.remove(key));
+}
+
 /// Downloads in progress, by file name, so nothing is fetched twice at once.
 /// Whether decoded audio is levelled to a common loudness.
 /// Measures how loud a complete song in the bank is as a whole (EBU R128, the measure
@@ -1383,7 +1397,7 @@ fn clean(key: &str) -> String {
     key.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect()
 }
 
-fn key_of(source: &Source) -> String {
+pub(crate) fn key_of(source: &Source) -> String {
     match source {
         Source::Video(id) => clean(id),
         Source::Match(_, _, key) => clean(key),
@@ -1534,36 +1548,6 @@ pub fn decode_mono(path: &std::path::Path, from: u32, secs: u32, rate: usize) ->
     cmd.args(["-vn", "-ac", "1", "-ar", &rate.to_string(), "-f", "f32le", "pipe:1"]);
     let bytes = cmd.stderr(Stdio::null()).output().map(|o| o.stdout).unwrap_or_default();
     bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
-}
-
-/// (songs, bytes) held in the bank. Counted at most every few seconds.
-pub fn bank_stats() -> (usize, u64) {
-    static LAST: Mutex<Option<(std::time::Instant, (usize, u64))>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap();
-    if let Some((at, stats)) = *last {
-        if at.elapsed() < Duration::from_secs(3) {
-            return stats;
-        }
-    }
-    let files = std::fs::read_dir(bank()).into_iter().flatten().flatten();
-    let sizes: Vec<u64> = files.filter(|e| e.path().extension().is_some_and(|x| x == "audio")).filter_map(|e| Some(e.metadata().ok()?.len())).collect();
-    let stats = (sizes.len(), sizes.iter().sum());
-    *last = Some((std::time::Instant::now(), stats));
-    stats
-}
-
-/// Empties the bank, apart from anything playing or downloading right now.
-pub fn clear_bank() {
-    let busy: Vec<String> = ACTIVE.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
-    for e in std::fs::read_dir(bank()).into_iter().flatten().flatten() {
-        let path = e.path();
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned();
-        let audio = path.extension().is_some_and(|x| x == "audio" || x == "ok");
-        if audio && !busy.contains(&stem) && std::fs::remove_file(path.with_extension("audio")).is_ok() {
-            let _ = std::fs::remove_file(path.with_extension("ok"));
-        }
-    }
-    *BANKED.lock().unwrap() = None;
 }
 
 /// One upload that could be a song's audio, for choosing between by hand.
@@ -2142,6 +2126,7 @@ pub fn ensure(source: Source) -> Arc<Cache> {
         if job.bytes.load(Ordering::Relaxed) > 0 {
             let _ = crate::config::save(&complete, b"");
             banked(|set| set.insert(key.clone()));
+            crate::bank::added(job.bytes.load(Ordering::Relaxed));
             measure(&job.path);
         } else {
             let _ = std::fs::remove_file(&job.path);
@@ -2162,37 +2147,6 @@ pub fn preload(sources: Vec<Source>) {
             }
         }
     });
-}
-
-/// Keeps the bank under about 3 GB by dropping the songs unused for longest.
-pub fn tidy_bank() {
-    let limit = config::load().bank_gb.max(1) as u64 * 1024 * 1024 * 1024;
-    let mut files: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = std::fs::read_dir(bank())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "audio"))
-        .filter_map(|e| {
-            let m = e.metadata().ok()?;
-            // A file without its "complete" marker is a download that was cut short.
-            if !e.path().with_extension("ok").exists() {
-                let _ = std::fs::remove_file(e.path());
-                return None;
-            }
-            Some((m.accessed().or(m.modified()).ok()?, m.len(), e.path()))
-        })
-        .collect();
-    files.sort();
-    let mut total: u64 = files.iter().map(|f| f.1).sum();
-    for (_, size, path) in files {
-        if total <= limit {
-            break;
-        }
-        let _ = std::fs::remove_file(path.with_extension("ok"));
-        let _ = std::fs::remove_file(path.with_extension("loud"));
-        let _ = std::fs::remove_file(path);
-        total -= size;
-    }
 }
 
 fn fill(cache: &Cache, source: &Source, quick: bool) {

@@ -1,0 +1,322 @@
+//! Keeps the song bank (see `youtube::ensure`) worth having: the songs you keep and
+//! come back to stay, the ones that were only fetched ahead and never played go by
+//! themselves, and when it is full the least wanted make room.
+//!
+//! Nothing new is recorded for this: the listening history and the play log say what
+//! was played, how often and when; saved and liked songs say what is kept for good; the folder says how big each
+//! song is and when it came. `plan` decides from those alone, so it can be tested, and
+//! looked at against a real bank without touching it.
+
+use crate::api::Track;
+use crate::config;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const DAY: u64 = 86_400;
+/// Fetched ahead (the next songs in a queue, the first of a page) and not played
+/// within this long: it was a guess that did not come true.
+const UNPLAYED_DAYS: u64 = 2;
+/// Played, but not again for this long, and not one of your own: let go.
+const FORGOTTEN_DAYS: u64 = 90;
+/// Played this often within `FAVOURITE_DAYS`: kept like a saved song.
+const FAVOURITE_PLAYS: u32 = 3;
+const FAVOURITE_DAYS: u64 = 180;
+/// Played within this long: kept, whatever else.
+const RECENT_DAYS: u64 = 7;
+/// Making room goes this far under the limit, so it is not done again with each
+/// song that comes in.
+const ROOM: f64 = 0.9;
+/// The files that belong to one song besides its audio (its loudness, matched
+/// upload, the search it was matched by, its map and chapters). A version picked
+/// by hand (".pick") is the listener's choice and stays.
+const BESIDES: [&str; 8] = ["ok", "loud", "id", "q", "info", "chapters", "map", "video"];
+
+/// One song in the bank, as `plan` sees it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Song {
+    pub key: String,
+    pub bytes: u64,
+    /// When it came into the bank (unix seconds).
+    pub got: u64,
+    /// When it was last played, if ever.
+    pub last: Option<u64>,
+    /// How often it was played within `FAVOURITE_DAYS`.
+    pub plays: u32,
+    /// Saved or liked.
+    pub saved: bool,
+}
+
+/// Why a song is always kept, if it is.
+fn kept(s: &Song, now: u64) -> bool {
+    s.saved || s.plays >= FAVOURITE_PLAYS || s.last.is_some_and(|at| at + RECENT_DAYS * DAY > now)
+}
+
+/// What to remove from the bank (keys), and what it then holds. `only_saved`: when it
+/// is full, everything but saved songs goes, instead of only enough to make room.
+pub fn plan(songs: &[Song], limit: u64, only_saved: bool, now: u64) -> (Vec<String>, u64) {
+    let mut out = Vec::new();
+    let mut left: Vec<&Song> = Vec::new();
+    for s in songs {
+        let stale = match s.last {
+            None => s.got + UNPLAYED_DAYS * DAY < now,
+            Some(at) => at + FORGOTTEN_DAYS * DAY < now,
+        };
+        if stale && !kept(s, now) {
+            out.push(s.key.clone());
+        } else {
+            left.push(s);
+        }
+    }
+    let mut total: u64 = left.iter().map(|s| s.bytes).sum();
+    if total > limit {
+        if only_saved {
+            for s in left.iter().filter(|s| !s.saved) {
+                out.push(s.key.clone());
+                total -= s.bytes;
+            }
+        } else {
+            // Least wanted first: long unplayed, played less, and the largest (a two
+            // hour mix weighs as much as forty songs) a little sooner.
+            let worth = |s: &Song| {
+                let used = s.last.unwrap_or(0).max(s.got) as i64;
+                used + s.plays.min(10) as i64 * 7 * DAY as i64 - if s.bytes > 80_000_000 { 14 * DAY as i64 } else { 0 }
+            };
+            let mut spare: Vec<&&Song> = left.iter().filter(|s| !kept(s, now)).collect();
+            spare.sort_by_key(|s| worth(s));
+            let goal = (limit as f64 * ROOM) as u64;
+            for s in spare {
+                if total <= goal {
+                    break;
+                }
+                out.push(s.key.clone());
+                total -= s.bytes;
+            }
+        }
+    }
+    (out, total)
+}
+
+/// What the bank holds, for Settings: songs, bytes, and how many of those are kept
+/// for good (saved, liked and played often) and their bytes.
+#[derive(Clone, Copy, Default)]
+pub struct Held {
+    pub songs: usize,
+    pub bytes: u64,
+    pub kept: usize,
+    pub kept_bytes: u64,
+}
+
+static HELD: Mutex<Option<Held>> = Mutex::new(None);
+static AGAIN: AtomicBool = AtomicBool::new(false);
+
+/// What the bank holds, as of its last look (it looks again after every song it gets).
+pub fn held() -> Held {
+    HELD.lock().unwrap().unwrap_or_default()
+}
+
+/// A song came into the bank: counted at once, and the bank tidied soon.
+pub fn added(bytes: u64) {
+    if let Some(h) = HELD.lock().unwrap().as_mut() {
+        h.songs += 1;
+        h.bytes += bytes;
+    }
+    AGAIN.store(true, Ordering::Relaxed);
+}
+
+/// Something that changes what the bank should hold (its limit, say): tidied soon.
+pub fn again() {
+    AGAIN.store(true, Ordering::Relaxed);
+}
+
+/// Starts the keeper: it tidies now, after songs come in (once things are quiet for a
+/// little), and every half hour.
+pub fn start() {
+    std::thread::spawn(|| {
+        let mut last = Instant::now();
+        tidy();
+        loop {
+            std::thread::sleep(Duration::from_secs(20));
+            if AGAIN.swap(false, Ordering::Relaxed) || last.elapsed() > Duration::from_secs(1800) {
+                tidy();
+                last = Instant::now();
+            }
+        }
+    });
+}
+
+/// The bank as it is now, for `plan`.
+pub fn songs() -> Vec<Song> {
+    let now = crate::now_secs();
+    let mut plays: HashMap<String, (u64, u32)> = HashMap::new();
+    for p in crate::stats::load() {
+        let Some(key) = key_for(&p.uri) else { continue };
+        let e = plays.entry(key).or_default();
+        e.0 = e.0.max(p.at);
+        if p.at + FAVOURITE_DAYS * DAY > now {
+            e.1 += 1;
+        }
+    }
+    // The listening history goes back further than the log of listens, and has every
+    // song started, also those not listened to long enough to count as a listen.
+    let history = std::fs::read_to_string(config::dir().join("history.json")).ok();
+    for (at, t) in history.and_then(|s| serde_json::from_str::<Vec<(u64, serde_json::Value)>>(&s).ok()).unwrap_or_default() {
+        let Some(key) = t["uri"].as_str().and_then(key_for) else { continue };
+        let e = plays.entry(key).or_default();
+        e.0 = e.0.max(at);
+    }
+    let saved: HashSet<String> = saved_uris().iter().filter_map(|u| key_for(u)).collect();
+    let mut songs = Vec::new();
+    for e in std::fs::read_dir(crate::youtube::bank_dir()).into_iter().flatten().flatten() {
+        let path = e.path();
+        if path.extension().is_none_or(|x| x != "audio") || !path.with_extension("ok").exists() {
+            continue;
+        }
+        let (Some(key), Ok(meta)) = (path.file_stem().and_then(|s| s.to_str()).map(str::to_owned), e.metadata()) else { continue };
+        let got = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(now, |d| d.as_secs());
+        let (last, plays) = plays.get(&key).map_or((None, 0), |(at, n)| (Some(*at), *n));
+        songs.push(Song { saved: saved.contains(&key), key, bytes: meta.len(), got, last, plays });
+    }
+    songs
+}
+
+/// Saved songs, and Spotify's liked ones as last seen on the Liked Songs page.
+fn saved_uris() -> Vec<String> {
+    let mut uris: Vec<String> = crate::youtube::saved().into_iter().map(|t| t.uri).collect();
+    let liked = std::fs::read_to_string(config::dir().join("pages").join("liked.json")).ok();
+    if let Some(page) = liked.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) {
+        uris.extend(page["tracks"].as_array().into_iter().flatten().filter_map(|t| t["uri"].as_str().map(str::to_owned)));
+    }
+    uris
+}
+
+/// The name a song's audio is kept under in the bank.
+fn key_for(uri: &str) -> Option<String> {
+    let track = Track { uri: uri.to_owned(), ..Default::default() };
+    crate::youtube::source_for(&track, true).map(|s| crate::youtube::key_of(&s))
+}
+
+/// Looks the bank over and lets go of what `plan` says, a download cut short, and the
+/// leftovers of songs no longer there.
+pub fn tidy() {
+    let cfg = config::load();
+    let limit = cfg.bank_gb.max(1) as u64 * 1_000_000_000;
+    let now = crate::now_secs();
+    let songs = songs();
+    let (out, _) = plan(&songs, limit, cfg.bank_full == 1, now);
+    let busy = crate::youtube::busy();
+    let mut gone = HashSet::new();
+    for key in out.iter().filter(|k| !busy.contains(k)) {
+        if remove(key) {
+            gone.insert(key.clone());
+        }
+    }
+    // Leftovers: a download that never finished, and a song's notes without its audio.
+    let dir = crate::youtube::bank_dir();
+    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let path = e.path();
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        if busy.iter().any(|b| b == stem) {
+            continue;
+        }
+        let ext = path.extension().and_then(|x| x.to_str()).unwrap_or_default();
+        let unfinished = ext == "audio" && !path.with_extension("ok").exists();
+        let orphan = BESIDES.contains(&ext) && !path.with_extension("audio").exists();
+        if unfinished || orphan {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    let left: Vec<&Song> = songs.iter().filter(|s| !gone.contains(&s.key)).collect();
+    let held = Held {
+        songs: left.len(),
+        bytes: left.iter().map(|s| s.bytes).sum(),
+        kept: left.iter().filter(|s| kept(s, now)).count(),
+        kept_bytes: left.iter().filter(|s| kept(s, now)).map(|s| s.bytes).sum(),
+    };
+    *HELD.lock().unwrap() = Some(held);
+    if !gone.is_empty() {
+        crate::trace(&format!("song bank: let go of {} songs", gone.len()));
+    }
+}
+
+/// Removes one song from the bank. The audio goes first: while it is being played it
+/// cannot be, and then its notes stay with it.
+fn remove(key: &str) -> bool {
+    let base = crate::youtube::bank_dir().join(key);
+    if std::fs::remove_file(base.with_extension("audio")).is_err() {
+        return false;
+    }
+    for ext in BESIDES {
+        let _ = std::fs::remove_file(base.with_extension(ext));
+    }
+    crate::youtube::forget_banked(key);
+    true
+}
+
+/// Empties the bank of everything but saved and liked songs (and anything playing or
+/// arriving right now).
+pub fn clear_unsaved() {
+    let busy = crate::youtube::busy();
+    for s in songs().iter().filter(|s| !s.saved && !busy.contains(&s.key)) {
+        remove(&s.key);
+    }
+    AGAIN.store(true, Ordering::Relaxed);
+    tidy();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_800_000_000;
+    const MB: u64 = 1_000_000;
+
+    fn song(key: &str, mb: u64, got_days: u64, last_days: Option<u64>, plays: u32, saved: bool) -> Song {
+        Song { key: key.into(), bytes: mb * MB, got: NOW - got_days * DAY, last: last_days.map(|d| NOW - d * DAY), plays, saved }
+    }
+
+    #[test]
+    fn songs_never_played_go_by_themselves() {
+        let songs = [song("guess", 4, 3, None, 0, false), song("fresh-guess", 4, 1, None, 0, false), song("played", 4, 30, Some(20), 1, false)];
+        let (out, _) = plan(&songs, 10_000 * MB, false, NOW);
+        assert_eq!(out, ["guess"]);
+    }
+
+    #[test]
+    fn saved_and_favourite_songs_always_stay() {
+        let songs = [song("saved", 4, 400, None, 0, true), song("favourite", 4, 400, Some(200), 3, false), song("old", 4, 400, Some(200), 1, false)];
+        // Even far over the limit.
+        let (out, total) = plan(&songs, MB, false, NOW);
+        assert_eq!(out, ["old"]);
+        assert_eq!(total, 8 * MB);
+    }
+
+    #[test]
+    fn a_full_bank_makes_room_from_the_least_wanted() {
+        let songs = [
+            song("last-week", 40, 60, Some(10), 1, false),
+            song("yesterday", 40, 60, Some(1), 1, false),
+            song("month-ago", 40, 60, Some(30), 1, false),
+            song("mix", 200, 60, Some(12), 1, false),
+            song("saved", 40, 60, None, 0, true),
+        ];
+        // 360 MB held, 300 allowed: down to 270. The song played a month ago goes, then
+        // the mix (its size counts against it); yesterday's stays whatever happens.
+        let (out, total) = plan(&songs, 300 * MB, false, NOW);
+        assert_eq!(out, ["month-ago", "mix"]);
+        assert_eq!(total, 120 * MB);
+        let (out, _) = plan(&songs, 120 * MB, false, NOW);
+        assert_eq!(out, ["month-ago", "mix", "last-week"]);
+    }
+
+    #[test]
+    fn full_with_only_saved_keeps_only_saved() {
+        let songs = [song("a", 40, 1, Some(1), 5, false), song("b", 40, 1, None, 0, false), song("saved", 40, 60, None, 0, true)];
+        let (out, total) = plan(&songs, 100 * MB, true, NOW);
+        assert_eq!(out, ["a", "b"]);
+        assert_eq!(total, 40 * MB);
+        // Not full: nothing goes.
+        assert!(plan(&songs, 200 * MB, true, NOW).0.is_empty());
+    }
+}

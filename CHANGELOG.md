@@ -17,6 +17,7 @@ A clearer Settings page, colours that run the whole rainbow and move with the so
 - **Songs from YouTube know their album**: A song playing from an upload finds its record, so it shows the album, and the artist's name opens their page.
 - **The logo goes Home**: Clicking noobify's logo or name in the title bar takes you Home.
 - **Skyline theme**: A city at night by catzz.work, with colours picked up from it, for anyone who wants that look without setting it as their wallpaper.
+- **A song bank that looks after itself**: Saved, liked and often played songs always stay. Songs fetched ahead but never played clear out after two days, and songs not played in three months go too. When it's full, the songs you've gone longest without make room, and long mixes go a little sooner. You can choose instead to keep only saved songs when it's full. Clear now keeps your saved and liked songs.
 - **Pages ready before you click**: Home updates in the background as you listen. Artist and album pages start loading while your pointer rests on them. Search starts looking while you type. The next Dig shuffle is ready when you come back.
 - **Settings, rewritten**: Grouped into Playback, Recommendations, Now Playing, Appearance, Connections, Storage and Updates, each setting saying plainly what it does. Keys and tokens are under Advanced at the end. Nothing is cut off in a narrow window.
 - **Discord status**: On by default. Settings says whether Discord is connected and how to show it to friends.

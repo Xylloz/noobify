@@ -321,20 +321,33 @@ impl App {
         self.lastfm_rows(ui, ctx, &cfg, false);
 
         heading(ui, "STORAGE");
-        let (songs, bytes) = youtube::bank_stats();
-        let size = if bytes < 1_000_000_000 { format!("{} MB", bytes / 1_000_000) } else { format!("{:.1} GB", bytes as f64 / 1e9) };
-        let about = format!("Songs you've played are kept so they start instantly: {songs} now, {size}. The oldest go first when it's full.");
+        let held = crate::bank::held();
+        let size = |bytes: u64| if bytes < 1_000_000_000 { format!("{} MB", bytes / 1_000_000) } else { format!("{:.1} GB", bytes as f64 / 1e9) };
+        let about = format!(
+            "Songs start instantly from here: {} songs, {}. Your saved, liked and most played songs always stay ({} of them, {}); songs fetched ahead but never played clear out by themselves.",
+            held.songs,
+            size(held.bytes),
+            held.kept,
+            size(held.kept_bytes)
+        );
         let mut cleared = None;
         row_wide(ui, "Song bank", &about, |ui| {
             const LIMITS: [u32; 4] = [1, 3, 10, 25];
             let now = LIMITS.iter().position(|gb| *gb == cfg.bank_gb).unwrap_or(usize::MAX);
             if let Some(i) = choice(ui, &["1 GB", "3 GB", "10 GB", "25 GB"], now) {
                 config::update(|c| c.bank_gb = LIMITS[i]);
+                crate::bank::again();
+            }
+        });
+        row_wide(ui, "When the bank is full", "Make room: the songs you've gone longest without go first. Keep only saved: everything but saved and liked songs goes.", |ui| {
+            if let Some(i) = choice(ui, &["Make room", "Keep only saved"], cfg.bank_full.min(1) as usize) {
+                config::update(|c| c.bank_full = i as u8);
+                crate::bank::again();
             }
             ui.add_space(10.0);
-            if chip(ui, "Clear", false) {
-                youtube::clear_bank();
-                cleared = Some("Song bank cleared");
+            if chip(ui, "Clear all but saved", false) {
+                std::thread::spawn(crate::bank::clear_unsaved);
+                cleared = Some("Cleared all but your saved and liked songs");
             }
         });
         let about = format!("Covers and pages kept to open quickly: {:.0} MB of 150 MB.", crate::art::disk_bytes() as f64 / 1e6);

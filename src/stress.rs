@@ -159,3 +159,27 @@ fn every_scrolling_list_keeps_its_own_place() {
     }
     assert!(loose.is_empty(), "scroll areas without their own id: {loose:?}");
 }
+
+/// What the song bank's keeper would do with this PC's bank, without doing it:
+/// `cargo test --release -- --ignored bank_plan --nocapture`. Also times looking the
+/// bank over.
+#[test]
+#[ignore]
+fn bank_plan() {
+    let t = std::time::Instant::now();
+    let songs = crate::bank::songs();
+    let looked = t.elapsed();
+    let cfg = crate::config::load();
+    let now = crate::now_secs();
+    let t = std::time::Instant::now();
+    let (out, left) = crate::bank::plan(&songs, cfg.bank_gb.max(1) as u64 * 1_000_000_000, cfg.bank_full == 1, now);
+    let planned = t.elapsed();
+    let total: u64 = songs.iter().map(|s| s.bytes).sum();
+    let gone: Vec<&crate::bank::Song> = songs.iter().filter(|s| out.contains(&s.key)).collect();
+    let never = gone.iter().filter(|s| s.last.is_none()).count();
+    let saved = songs.iter().filter(|s| s.saved).count();
+    let played = songs.iter().filter(|s| s.last.is_some()).count();
+    println!("bank: {} songs, {:.2} GB; {saved} saved, {played} ever played", songs.len(), total as f64 / 1e9);
+    println!("would let go of {} songs ({never} never played), {:.2} GB; {:.2} GB left", gone.len(), gone.iter().map(|s| s.bytes).sum::<u64>() as f64 / 1e9, left as f64 / 1e9);
+    println!("looking over the bank took {looked:?}, planning {planned:?}");
+}

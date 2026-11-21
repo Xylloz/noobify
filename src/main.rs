@@ -7,6 +7,7 @@ mod vibe;
 mod discord;
 #[cfg(test)]
 mod stress;
+mod bank;
 mod player;
 mod probe;
 mod session;
@@ -828,7 +829,7 @@ impl App {
             liked: Default::default(),
             yt_saved: {
                 let saved = youtube::saved();
-                youtube::tidy_bank();
+                bank::start();
                 youtube::set_levelling(config::load().level_volume);
                 youtube::preload(saved.iter().filter_map(|t| youtube::source_for(t, true)).collect());
                 saved
