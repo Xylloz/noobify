@@ -1940,17 +1940,21 @@ impl App {
                         let sub = if !from_catalogue { format!("{from_spotify} from Spotify, {from_youtube} from YouTube") } else if lead > 0 { format!("{lead} records, then {from_youtube} from YouTube") } else { format!("{from_youtube} from YouTube") };
                         youtube::warm(&tracks);
                         send(Msg::Page(id, Page { label: "search", title: format!("\"{q}\""), sub, tracks, ..Default::default() }));
-                        // SoundCloud's answers have a shelf of their own under the songs.
-                        let sounds: Vec<Card> = youtube::sound_playable(sounds.join().unwrap_or_default().into_iter().map(|(t, _)| t).collect()).iter().map(youtube::video_card).collect();
-                        if !sounds.is_empty() {
-                            send(Msg::Section(id, shelf("On SoundCloud", Kind::YtVideo, sounds)));
-                        }
                         let r = found.unwrap_or_default();
                         let (albums, artists) = if from_catalogue { (albums, artists) } else { (r.albums, r.artists) };
                         for (title, kind, cards) in [("Albums", Kind::Album, albums), ("Artists", Kind::Artist, artists), ("Playlists", Kind::Playlist, r.playlists)] {
                             if !cards.is_empty() {
                                 send(Msg::Section(id, shelf(title, kind, cards)));
                             }
+                        }
+                        // SoundCloud's answers come last, in a shelf of their own: its search
+                        // takes 3 to 5 seconds, and finding which of its songs anyone may play
+                        // (most need a subscription when signed out) about 4 more, so the
+                        // albums and artists, known long before, no longer wait for it. Added
+                        // at the end, so nothing on the page moves when it arrives.
+                        let sounds: Vec<Card> = youtube::sound_playable(sounds.join().unwrap_or_default().into_iter().map(|(t, _)| t).collect()).iter().map(youtube::video_card).collect();
+                        if !sounds.is_empty() {
+                            send(Msg::Section(id, shelf("On SoundCloud", Kind::YtVideo, sounds)));
                         }
                         Ok(())
                     }
