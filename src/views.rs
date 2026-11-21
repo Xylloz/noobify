@@ -99,6 +99,10 @@ impl eframe::App for App {
         if let Some(t) = playing_now.as_ref().filter(|_| at >= 4_000) {
             self.want_suggestions(&ctx, t);
         }
+        // Home too, once the song has really been listened to.
+        if let Some(t) = playing_now.as_ref().filter(|_| at >= 20_000) {
+            self.want_home(&ctx, t);
+        }
         self.note_listening(playing_now.as_ref().map(|t| (t, at)));
         self.paint_backdrop(ui);
         if self.api.is_none() && !self.demo {
@@ -512,6 +516,10 @@ impl App {
             if ui.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
                 search.request_focus();
             }
+            if search.changed() {
+                self.typed = Some((self.search.trim().to_owned(), std::time::Instant::now()));
+            }
+            self.search_ahead(&ctx);
             if search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.search.trim().is_empty() {
                 let q = self.search.trim().to_owned();
                 self.open(&ctx, if crate::youtube::is_link(&q) { Nav::YouTube(q) } else { Nav::Search(q) });
@@ -603,6 +611,7 @@ impl App {
         });
         ui.add_space(6.0);
         let mut open = None;
+        let mut warm = None;
         let mut hide: Option<Card> = None;
         let mut again = false;
         let wanted = |kind: Kind| self.lib_filter.is_none_or(|f| f == kind);
@@ -639,6 +648,9 @@ impl App {
                     if row.clicked() {
                         open = Some(nav_for(kind, c));
                     }
+                    if row.hovered() && matches!(kind, Kind::Album | Kind::Artist) {
+                        warm = Some(nav_for(kind, c));
+                    }
                     row.context_menu(|ui| {
                         // One made here is deleted; one of Spotify's only leaves this list.
                         let (label, hint) = if kind == Kind::Playlist && crate::library::is_own(&c.id) { ("Delete playlist", "Deletes this playlist and what was put in it.") } else { ("Remove from library", "Takes it out of noobify only. Nothing changes on Spotify, and it can be brought back from the account menu.") };
@@ -669,6 +681,9 @@ impl App {
             }
 
         }
+        if let Some(nav) = warm {
+            self.hover_card(&ctx, nav);
+        }
         if let Some(nav) = open {
             self.open(&ctx, nav);
         }
@@ -677,6 +692,7 @@ impl App {
     fn page_ui(&mut self, ui: &mut Ui) {
         let p = pal();
         let ctx = ui.ctx().clone();
+        let mut warm = None;
         let mut act = None;
         let needle = self.filter.trim().to_lowercase();
         let shown: Vec<usize> = (0..self.page.tracks.len())
@@ -967,6 +983,9 @@ impl App {
                             (Some(false), _) => act = Some(Act::Open(nav_for(s.kind, c))),
                             _ => {}
                         }
+                        if resp.hovered() && matches!(s.kind, Kind::Album | Kind::Artist) {
+                            warm = Some(nav_for(s.kind, c));
+                        }
                         if !is_home || s.kind == Kind::Liked || c.id.starts_with("crates:") {
                             continue;
                         }
@@ -1015,6 +1034,9 @@ impl App {
             }
         });
 
+        if let Some(nav) = warm {
+            self.hover_card(&ctx, nav);
+        }
         let list = || -> Vec<Track> { shown.iter().map(|&j| self.page.tracks[j].clone()).collect() };
         match act {
             Some(Act::Play(i)) => {

@@ -1813,7 +1813,38 @@ pub(crate) fn music_videos(query: &str) -> Option<Vec<(Track, u64, crate::video:
 /// wait): `same_recording` then knows a music video from the record by more than
 /// its title. An upload that answer did not cover is asked about afterwards, for the
 /// next search to know.
+///
+/// The last few searches are remembered for a few minutes, and one still being asked
+/// is waited for rather than asked again: a search started while its words were being
+/// typed (see `App::typed`) is the one Enter then shows.
 pub fn search_songs(query: &str) -> Vec<Track> {
+    type Asked = (std::time::Instant, Arc<std::sync::OnceLock<Vec<Track>>>);
+    static RECENT: Mutex<Vec<(String, Asked)>> = Mutex::new(Vec::new());
+    let key = query.trim().to_lowercase();
+    let cell = {
+        let mut recent = RECENT.lock().unwrap();
+        recent.retain(|(_, (at, _))| at.elapsed() < std::time::Duration::from_secs(180));
+        match recent.iter().find(|(k, _)| *k == key) {
+            Some((_, (_, cell))) => cell.clone(),
+            None => {
+                let cell = Arc::new(std::sync::OnceLock::new());
+                recent.push((key, (std::time::Instant::now(), cell.clone())));
+                if recent.len() > 12 {
+                    recent.remove(0);
+                }
+                cell
+            }
+        }
+    };
+    let found = cell.get_or_init(|| ask_songs(query)).clone();
+    if found.is_empty() {
+        // Nothing found may be a moment offline: the next search asks again.
+        RECENT.lock().unwrap().retain(|(_, (_, c))| !Arc::ptr_eq(c, &cell));
+    }
+    found
+}
+
+fn ask_songs(query: &str) -> Vec<Track> {
     let found = std::thread::scope(|s| {
         s.spawn(|| music_videos(query));
         search(query)

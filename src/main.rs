@@ -292,7 +292,17 @@ struct App {
     loading: bool,
     /// Identifies the newest page load; older workers see it change and stop.
     load_id: Arc<AtomicU64>,
-    home_cache: Option<(Instant, Page)>,
+    /// Pages loaded and still fresh (see `HOME_TTL`), by `page_key`: Home, and artist
+    /// and album pages, opened before or got ready ahead (`warm_page`).
+    ready: std::collections::HashMap<String, (Instant, Page)>,
+    /// Pages being got ready in the background, by their load id.
+    ahead: std::collections::HashMap<u64, (String, Page)>,
+    /// The card the pointer rests on and since when: held long enough, its page is
+    /// got ready.
+    hovering: Option<(String, Instant)>,
+    /// When Home was last got ready again because the song changed.
+    home_redone: Option<Instant>,
+    home_for: String,
     /// While a page saved from last time is on screen, the fresh copy is gathered
     /// here and swapped in whole, so the page never empties and refills.
     fresh: Option<Page>,
@@ -375,6 +385,9 @@ struct App {
     /// What the big visualiser's scenes remember between frames.
     scene: scenes::Scene,
     search: String,
+    /// The search box's words as last changed, and when: after a pause in typing they
+    /// are searched for in the background (`search_ahead`).
+    typed: Option<(String, Instant)>,
     filter: String,
     show_queue: bool,
     /// Side panel tab: 0 queue, 1 suggestions, 2 recently played.
@@ -687,16 +700,48 @@ fn artist_named(api: &api::Api, spotify: bool, name: &str) -> Option<Card> {
 /// Where the last copy of a page is kept so it can be shown at once next time.
 /// Searches and one-off pages are not kept.
 fn snapshot_file(nav: &Nav) -> Option<std::path::PathBuf> {
-    let name = match nav {
+    page_key(nav).as_deref().and_then(snapshot_path)
+}
+
+/// The file for the page known as `key` (see `page_key`).
+fn snapshot_path(key: &str) -> Option<std::path::PathBuf> {
+    let safe: String = key.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    (!is_dig(key)).then(|| config::dir().join("pages").join(format!("{safe}.json")))
+}
+
+/// What a page is known by, for keeping a copy of it; None for one not kept.
+fn page_key(nav: &Nav) -> Option<String> {
+    Some(match nav {
         Nav::Home => "home".to_owned(),
         Nav::Liked => "liked".to_owned(),
         Nav::Playlist(c) => format!("playlist-{}", c.id),
         Nav::Album(id) => format!("album-{id}"),
         Nav::Artist(c) if !c.id.is_empty() => format!("artist-{}", c.id),
+        // A shuffle through the crates as the filter is now set.
+        Nav::YouTube(url) if url == "crates:dig" => {
+            let mut hash = 0xcbf29ce484222325u64;
+            serde_json::to_string(&config::load().dig).unwrap_or_default().bytes().for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
+            format!("dig-{hash:016x}")
+        }
         _ => return None,
-    };
-    let safe: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-    Some(config::dir().join("pages").join(format!("{safe}.json")))
+    })
+}
+
+/// A Dig made ready ahead: a fresh shuffle each time it is opened, so it is used once.
+fn is_dig(key: &str) -> bool {
+    key.starts_with("dig-")
+}
+
+/// How long a page kept in memory is as good as a fresh one. A Dig made ready ahead
+/// keeps longer: its songs are counted as dug already, and wasting them costs songs.
+fn fresh_for(key: &str) -> Duration {
+    if is_dig(key) { Duration::from_secs(1800) } else { HOME_TTL }
+}
+
+/// Pages that change little while noobify is open, so a copy a few minutes old is as
+/// good as a fresh one: they are kept in memory, and can be got ready ahead.
+fn keeps(nav: &Nav) -> bool {
+    matches!(nav, Nav::Home | Nav::Album(_)) || matches!(nav, Nav::Artist(c) if !c.id.is_empty()) || matches!(nav, Nav::YouTube(u) if u == "crates:dig")
 }
 
 /// With `--trace`, notes how long after launch each step finished, in trace.log
@@ -848,9 +893,14 @@ impl App {
             page_error: None,
             loading: false,
             load_id: Arc::new(AtomicU64::new(0)),
-            home_cache: None,
+            ready: std::collections::HashMap::new(),
+            ahead: std::collections::HashMap::new(),
+            hovering: None,
+            home_redone: None,
+            home_for: String::new(),
             fresh: None,
             search: String::new(),
+            typed: None,
             filter: String::new(),
             show_queue: true,
             queue_tab: 0,
@@ -1052,7 +1102,8 @@ impl App {
         self.recent.clear();
         self.back.clear();
         self.forward.clear();
-        self.home_cache = None;
+        self.ready.clear();
+        self.ahead.clear();
         self.fresh = None;
         // Saved pages belong to the account that was signed in.
         let _ = std::fs::remove_dir_all(config::dir().join("pages"));
@@ -1137,15 +1188,26 @@ impl App {
                 return;
             }
             Nav::NowPlaying | Nav::Settings | Nav::Stats => return,
-            Nav::Home => {
-                if let Some((at, page)) = &self.home_cache {
-                    if at.elapsed() < HOME_TTL {
-                        self.page = page.clone();
-                        return;
-                    }
-                }
-            }
             _ => {}
+        }
+        // Opened a little while ago, or got ready ahead of the click.
+        if let Some(key) = page_key(&nav).filter(|_| keeps(&nav)) {
+            let dig = is_dig(&key);
+            let page = match self.ready.get(&key) {
+                Some((at, _)) if at.elapsed() >= fresh_for(&key) => None,
+                Some(_) if dig => self.ready.remove(&key).map(|(_, page)| page),
+                found => found.map(|(_, page)| page.clone()),
+            };
+            if let Some(page) = page {
+                self.page = page;
+                let tracks = self.page.tracks.clone();
+                self.check_liked(ctx, &tracks);
+                if dig {
+                    // And the next one, for coming back.
+                    self.warm_page(ctx, nav, false);
+                }
+                return;
+            }
         }
         if self.demo {
             self.page = self.demo_page(&nav);
@@ -1165,7 +1227,118 @@ impl App {
             self.page = page;
             self.fresh = Some(Page::default());
         }
-        let (tx, ctx, live) = (self.tx.clone(), ctx.clone(), self.load_id.clone());
+        self.fetch(ctx, api, nav, id, self.load_id.clone());
+    }
+
+    /// Gets a page ready in the background, so it opens at once when clicked. `again`:
+    /// even if a fresh copy is there (Home, once the song changes what it shows).
+    fn warm_page(&mut self, ctx: &egui::Context, nav: Nav, again: bool) {
+        let (Some(api), Some(key)) = (self.api.clone(), page_key(&nav).filter(|_| keeps(&nav))) else { return };
+        let fresh = self.ready.get(&key).is_some_and(|(at, _)| at.elapsed() < fresh_for(&key));
+        // A few at a time, so hovering along a row does not start a crowd of loads.
+        if self.demo || (fresh && !again) || self.ahead.values().any(|(k, _)| *k == key) || self.ahead.len() >= 3 {
+            return;
+        }
+        // Their own ids, apart from the page on screen (which `load_id` counts).
+        let id = (1 << 62) + self.ahead.keys().max().map_or(0, |n| n - (1 << 62)) + 1;
+        trace(&format!("ahead {key}"));
+        self.ahead.insert(id, (key, Page::default()));
+        self.fetch(ctx, api, nav, id, Arc::new(AtomicU64::new(id)));
+    }
+
+    /// The pointer resting on an artist or album: after a moment, their page is got ready.
+    fn hover_card(&mut self, ctx: &egui::Context, nav: Nav) {
+        let Some(key) = page_key(&nav) else { return };
+        match &self.hovering {
+            Some((k, since)) if *k == key => {
+                if since.elapsed() >= Duration::from_millis(250) {
+                    self.warm_page(ctx, nav, false);
+                }
+            }
+            _ => {
+                self.hovering = Some((key, Instant::now()));
+                ctx.request_repaint_after(Duration::from_millis(260));
+            }
+        }
+    }
+
+    /// A page got ready in the background takes in what its loader sends.
+    fn take_ahead(&mut self, id: u64, msg: Msg) {
+        let Some((_, page)) = self.ahead.get_mut(&id) else { return };
+        match msg {
+            Msg::Page(_, p) => *page = p,
+            Msg::Tiles(_, tiles) => page.tiles = tiles,
+            Msg::Tracks(_, t) => page.tracks.extend(t),
+            Msg::Section(_, s) => page.sections.push(s),
+            Msg::Covers(_, found) => {
+                for card in page.sections.iter_mut().flat_map(|s| s.cards.iter_mut()).filter(|c| c.art.is_none()) {
+                    if let Some(art) = found.iter().find(|f| f.id == card.id).and_then(|f| f.art.clone()) {
+                        card.art = Some(art);
+                    }
+                }
+            }
+            Msg::Done(_, result) => {
+                let (key, page) = self.ahead.remove(&id).unwrap();
+                trace(&format!("ready {key}: {} songs, {} rows, {result:?}", page.tracks.len(), page.sections.len()));
+                if result.is_ok() {
+                    if let (Some(file), Ok(json)) = (snapshot_path(&key), serde_json::to_string(&page)) {
+                        let _ = std::fs::create_dir_all(config::dir().join("pages"));
+                        let _ = crate::config::save(file, json);
+                    }
+                    self.keep_ready(key, page);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Keeps a loaded page for opening again, the oldest going past a few dozen.
+    fn keep_ready(&mut self, key: String, page: Page) {
+        self.ready.insert(key, (Instant::now(), page));
+        while self.ready.len() > 40 {
+            let Some(oldest) = self.ready.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone()) else { break };
+            self.ready.remove(&oldest);
+        }
+    }
+
+    /// Home is made from what you play: once a song has been listened into, Home is
+    /// made again in the background, at most every couple of minutes.
+    fn want_home(&mut self, ctx: &egui::Context, t: &Track) {
+        if self.home_for == t.uri || self.home_redone.is_some_and(|at| at.elapsed() < Duration::from_secs(120)) {
+            return;
+        }
+        self.home_for = t.uri.clone();
+        self.home_redone = Some(Instant::now());
+        self.warm_page(ctx, Nav::Home, true);
+    }
+
+    /// Once typing pauses, the words are searched for on YouTube and in the open
+    /// catalogue in the background: Enter then finds the answers already there.
+    fn search_ahead(&mut self, ctx: &egui::Context) {
+        let Some((words, at)) = &self.typed else { return };
+        let wait = Duration::from_millis(450);
+        if at.elapsed() < wait {
+            ctx.request_repaint_after(wait - at.elapsed());
+            return;
+        }
+        let words = words.clone();
+        self.typed = None;
+        if words.chars().count() < 3 || youtube::is_link(&words) || self.demo {
+            return;
+        }
+        std::thread::spawn({
+            let words = words.clone();
+            move || drop(youtube::search_songs(&words))
+        });
+        if self.no_spotify || self.api.as_ref().is_some_and(|a| !a.connected()) {
+            std::thread::spawn(move || drop(catalog::search(&words)));
+        }
+    }
+
+    /// Loads `nav`'s page on a worker thread, sending it piece by piece under `id`;
+    /// it stops early once `live` no longer holds `id`.
+    fn fetch(&self, ctx: &egui::Context, api: Api, nav: Nav, id: u64, live: Arc<AtomicU64>) {
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
         let (playlists, player) = (self.playlists.clone(), self.player.clone());
         let session_player = player.clone();
         let spotify = !self.no_spotify;
@@ -2192,6 +2365,14 @@ impl App {
         }
         let current = self.load_id.load(Ordering::Relaxed);
         while let Ok(msg) = self.rx.try_recv() {
+            let page_id = match &msg {
+                Msg::Page(id, _) | Msg::Tiles(id, _) | Msg::Tracks(id, _) | Msg::Section(id, _) | Msg::Covers(id, _) | Msg::Done(id, _) | Msg::Dug(id, _) | Msg::Releases(id, _) => Some(*id),
+                _ => None,
+            };
+            if let Some(id) = page_id.filter(|id| self.ahead.contains_key(id)) {
+                self.take_ahead(id, msg);
+                continue;
+            }
             match msg {
                 Msg::Rice(rice) => {
                     theme::apply(ctx, rice.palette);
@@ -2373,8 +2554,14 @@ impl App {
                             let _ = crate::config::save(file, json);
                         }
                     }
-                    if matches!(self.nav, Some(Nav::Home)) && self.page_error.is_none() {
-                        self.home_cache = Some((Instant::now(), self.page.clone()));
+                    if let Some(key) = self.nav.as_ref().filter(|n| keeps(n) && self.page_error.is_none()).and_then(page_key) {
+                        if is_dig(&key) {
+                            // Coming back to the Dig finds the next shuffle ready.
+                            let nav = self.nav.clone().unwrap();
+                            self.warm_page(ctx, nav, false);
+                        } else {
+                            self.keep_ready(key, self.page.clone());
+                        }
                     }
                     // For looking at a row opened in full: `--shelf "Appears on"` opens
                     // the row of that name once its page is there.
