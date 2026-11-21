@@ -55,6 +55,9 @@ pub enum State {
     Downloading(Manifest, u8),
     /// Downloaded and verified: restarting installs it.
     Ready(Manifest),
+    /// Windows would not run this version's setup (see `finish`); it is installed
+    /// from the release page instead.
+    Blocked(Manifest),
     Failed(String),
 }
 
@@ -70,6 +73,7 @@ impl State {
             State::Available(m) => format!("noobify {} is out. This copy was unzipped, not installed, so it is replaced by hand.", m.version),
             State::Downloading(m, percent) => format!("Downloading noobify {}: {percent}%", m.version),
             State::Ready(m) => format!("noobify {} is ready. Restarting installs it.", m.version),
+            State::Blocked(m) => format!("Windows blocked the update to noobify {}: its Smart App Control only runs apps it already knows. Install it from GitHub instead: download Noobify-{}-setup.exe and run it. Your settings and songs are kept.", m.version, m.version),
             State::Failed(why) => format!("Update failed: {why}"),
         }
     }
@@ -186,9 +190,12 @@ pub fn start(window: &egui::Context) {
 /// Clears out setup programs that are no longer wanted: all but one for a version
 /// newer than this. After an update that leaves none.
 fn tidy() {
-    let tried = config::load().update_tried;
-    if !tried.is_empty() && !newer(&tried, CURRENT) {
+    let cfg = config::load();
+    if !cfg.update_tried.is_empty() && !newer(&cfg.update_tried, CURRENT) {
         config::update(|c| c.update_tried.clear());
+    }
+    if !cfg.update_blocked.is_empty() && !newer(&cfg.update_blocked, CURRENT) {
+        config::update(|c| c.update_blocked.clear());
     }
     let Ok(files) = std::fs::read_dir(folder()) else { return };
     for file in files.flatten().map(|f| f.path()) {
@@ -242,6 +249,8 @@ fn consider(manifest: Manifest) {
     let cfg = config::load();
     if !installed() {
         set(State::Available(manifest));
+    } else if cfg.update_blocked == manifest.version {
+        set(State::Blocked(manifest));
     } else if cfg.update_tried == manifest.version {
         // Setup ran for this version and noobify is still the old one. Running it
         // again on every start would close noobify each time for nothing.
@@ -372,6 +381,23 @@ pub fn restart() {
     });
 }
 
+/// The release's page on GitHub: that version's own page when the manifest gives the
+/// latest one.
+pub fn page_of(m: &Manifest) -> String {
+    let page = if m.page.starts_with("https://") { m.page.clone() } else { "https://github.com/Xylloz/noobify-releases/releases/latest".to_owned() };
+    match page.strip_suffix("/latest") {
+        Some(base) => format!("{base}/tag/v{}", m.version),
+        None => page,
+    }
+}
+
+/// Opens a web page in the listener's browser, with no window of noobify's to ask.
+fn open_page(url: &str) {
+    if url.starts_with("https://") {
+        let _ = std::process::Command::new("explorer").arg(url).spawn();
+    }
+}
+
 /// Called when the window has closed. If that was for an update, runs the setup
 /// program: silently, closing whatever still uses noobify's files, and with the word
 /// that makes it start noobify again the way this one was started.
@@ -392,11 +418,19 @@ pub fn finish() {
         .spawn();
     // Windows' Smart App Control (or a work PC's app policy) runs only programs it
     // already trusts, and a new version's setup is new to it. That is no crash.
+    // So the listener is sent to the release page to install it themselves, and
+    // noobify comes back as it was.
     if let Err(e) = &started {
         if matches!(e.raw_os_error(), Some(4551 | 1260)) {
             log::warn!("update: Windows blocked the setup program ({e})");
-            let page = if manifest.page.is_empty() { String::new() } else { format!("\n\nYou can get it from {} instead.", manifest.page) };
-            crate::alert(&format!("Windows blocked the update to noobify {}. Its Smart App Control (or this PC's app policy) only runs programs it already trusts, and this one is too new to it.\n\nnoobify is unchanged and works as usual.{page}", manifest.version));
+            config::update(|c| (c.update_blocked, c.update_tried) = (manifest.version.clone(), String::new()));
+            let page = page_of(&manifest);
+            crate::alert(&format!(
+                "Windows blocked the update to noobify {}. Its Smart App Control only runs apps it already knows, and this version is new to it.\n\nInstall it from GitHub instead: its page opens when you click OK. Download Noobify-{}-setup.exe there and run it. Your settings and songs are kept.\n\nnoobify starts again as it was.",
+                manifest.version, manifest.version
+            ));
+            open_page(&page);
+            let _ = std::process::Command::new(std::env::current_exe().unwrap_or_default()).args(&args).spawn();
             return;
         }
     }
@@ -408,6 +442,13 @@ pub fn finish() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blocked_update_points_at_its_own_release() {
+        let m = Manifest { version: "0.3.3".into(), page: "https://github.com/Xylloz/noobify-releases/releases/latest".into(), ..Default::default() };
+        assert_eq!(page_of(&m), "https://github.com/Xylloz/noobify-releases/releases/tag/v0.3.3");
+        assert_eq!(page_of(&Manifest { version: "1.0".into(), ..Default::default() }), "https://github.com/Xylloz/noobify-releases/releases/tag/v1.0");
+    }
 
     #[test]
     fn versions_compare_as_numbers() {
