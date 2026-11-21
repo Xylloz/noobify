@@ -1357,6 +1357,9 @@ impl App {
         // Without lyrics the visualiser gets more room; without a visualiser it gets none.
         let viz_h = if self.viz.is_none() || self.viz_style == crate::scenes::OFF { 0.0 } else if has_words { (full.height() * 0.26).clamp(80.0, 190.0) } else { (full.height() * 0.3).clamp(90.0, 230.0) };
         let top = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - viz_h - if viz_h > 0.0 { 18.0 } else { 0.0 }));
+        // Room above the cover and lyrics for their switches (Lyrics, Video, the look).
+        const SWITCHES: f32 = 36.0;
+        let top = Rect::from_min_max(pos2(top.left(), top.top() + SWITCHES), top.max);
         // Narrow windows stack the cover above the lyrics instead of beside them.
         let stacked = has_words && top.width() < 620.0;
         // Tempo, key and samples each take a line under the artist when they are known.
@@ -1387,26 +1390,6 @@ impl App {
 
         let art_h = if wide { side * 9.0 / 16.0 } else { side };
 
-        // Lyrics on/off, top right.
-        let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(full.right() - 330.0, full.top()), pos2(full.right(), full.top() + 24.0))).layout(Layout::right_to_left(Align::Min)));
-        use crate::scenes::{LOOKS, OFF, place};
-        let name = if self.viz_style == OFF { "No visualiser" } else { LOOKS[place(self.viz_style)].1 };
-        if self.viz.is_some() && chip(&mut corner, name, self.viz_style != OFF) {
-            self.viz_style = LOOKS[(place(self.viz_style) + 1) % LOOKS.len()].0;
-            let style = self.viz_style;
-            config::update(|c| c.viz_style = style);
-        }
-        if has_video && chip(&mut corner, "Video", self.video_on) {
-            self.video_on = !self.video_on;
-            let on = self.video_on;
-            config::update(|c| c.video = on);
-        }
-        if chip(&mut corner, "Lyrics", self.show_lyrics) {
-            self.show_lyrics = !self.show_lyrics;
-            let on = self.show_lyrics;
-            config::update(|c| c.lyrics = on);
-        }
-
         // Cover, title and artists.
         let info = if has_words && !stacked {
             Rect::from_min_size(pos2(top.left(), top.center().y - (art_h + TEXT_H) / 2.0), vec2(side, art_h + TEXT_H))
@@ -1416,6 +1399,30 @@ impl App {
             Rect::from_center_size(top.center(), vec2(top.width().min(side.max(420.0)), art_h + TEXT_H))
         };
         let art = if stacked { Rect::from_min_size(info.min, vec2(side, art_h)) } else { Rect::from_min_size(pos2(info.center().x - side / 2.0, info.top()), vec2(side, art_h)) };
+        // The switches sit on the top edge of what they change: above the cover and
+        // lyrics, at their right end (the cover's, when it is alone in the middle).
+        let edge = if has_words { top.right() } else { art.right() };
+        let row = Rect::from_min_max(pos2(edge - 360.0, info.top() - 10.0 - 24.0), pos2(edge, info.top() - 10.0));
+        let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Max)));
+        corner.spacing_mut().item_spacing.x = 6.0;
+        use crate::scenes::{LOOKS, OFF, place};
+        let name = if self.viz_style == OFF { "No visualiser" } else { LOOKS[place(self.viz_style)].1 };
+        if self.viz.is_some() && switch(&mut corner, name, self.viz_style != OFF, "Change the visualiser's look") {
+            self.viz_style = LOOKS[(place(self.viz_style) + 1) % LOOKS.len()].0;
+            let style = self.viz_style;
+            config::update(|c| c.viz_style = style);
+        }
+        if has_video && switch(&mut corner, "Video", self.video_on, "Show the music video in place of the cover") {
+            self.video_on = !self.video_on;
+            let on = self.video_on;
+            config::update(|c| c.video = on);
+        }
+        if switch(&mut corner, "Lyrics", self.show_lyrics, "Show the lyrics beside the cover") {
+            self.show_lyrics = !self.show_lyrics;
+            let on = self.show_lyrics;
+            config::update(|c| c.lyrics = on);
+        }
+
         // A soft shadow lifts the cover off the backdrop.
         // On the light theme it is a fraction as strong: black on paper reads as a grey box.
         let soften = if pal().light() { 3 } else { 1 };
@@ -1524,14 +1531,13 @@ impl App {
 
         // Lyrics, following the song when they are synced.
         if has_words {
-            // Beside the cover the lyrics take the whole height below the chips, the same
-            // distance short of the bottom, so the sung line (held in the middle) is level
-            // with the middle of the cover and its title.
+            // Beside the cover the lyrics start level with its top and end level with
+            // the bottom of its title, so the sung line (held in the middle) is level with
+            // the middle of the cover and its title.
             let area = if stacked {
                 Rect::from_min_max(pos2(top.left(), info.bottom() + 14.0), top.max)
             } else {
-                const CHIPS: f32 = 34.0;
-                Rect::from_min_max(pos2(info.right() + 40.0, top.top() + CHIPS), pos2(top.right(), top.bottom() - CHIPS))
+                Rect::from_min_max(pos2(info.right() + 40.0, info.top()), pos2(top.right(), info.bottom()))
             };
             let mut right = ui.new_child(egui::UiBuilder::new().max_rect(area));
             // The lines fade by themselves; the scroll area's own edge shading would show
@@ -2926,6 +2932,25 @@ pub(crate) fn chip(ui: &mut Ui, label: &str, on: bool) -> bool {
         ui.add(egui::Button::new(text).fill(fill).corner_radius(6).wrap_mode(egui::TextWrapMode::Extend)).clicked()
     })
     .inner
+}
+
+/// A switch over Now Playing: a small pill, filled softly with the accent and ringed
+/// with it while on, only outlined while off. True when clicked.
+fn switch(ui: &mut Ui, label: &str, on: bool, hint: &str) -> bool {
+    let p = pal();
+    let words = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(12.5), if on { p.text } else { p.dim });
+    let (rect, resp) = ui.allocate_exact_size(vec2(words.size().x + 26.0, 24.0), Sense::click());
+    let rect = snap(ui, rect);
+    let hot = resp.hovered();
+    let (fill, ring) = if on { (p.accent.gamma_multiply(if hot { 0.32 } else { 0.22 }), p.accent.gamma_multiply(0.75)) } else { (if hot { p.hover } else { Color32::TRANSPARENT }, p.text.gamma_multiply(if hot { 0.35 } else { 0.2 })) };
+    ui.painter().rect_filled(rect, 12.0, fill);
+    ui.painter().rect_stroke(rect, 12.0, Stroke::new(1.0, ring), egui::StrokeKind::Inside);
+    let ink = words.mesh_bounds;
+    let px = ui.pixels_per_point();
+    let y = if ink.is_finite() { rect.center().y - ink.center().y } else { rect.center().y - words.size().y / 2.0 };
+    let color = if hot && !on { p.text } else if on { p.text } else { p.dim };
+    ui.painter().galley(pos2(((rect.center().x - words.size().x / 2.0) * px).round() / px, (y * px).round() / px), words, color);
+    resp.on_hover_text(hint).clicked()
 }
 
 /// A small button in the top bar while there is an update to act on; nothing
