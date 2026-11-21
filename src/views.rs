@@ -594,7 +594,7 @@ impl App {
                         to_settings = true;
                         ui.close();
                     }
-                    if item(ui, "\u{f11c}", "Keyboard shortcuts", keys::keys(Hot::Shortcuts)) {
+                    if item(ui, "\u{f11c}", "Shortcuts", keys::keys(Hot::Shortcuts)) {
                         self.shortcuts = true;
                         ui.close();
                     }
