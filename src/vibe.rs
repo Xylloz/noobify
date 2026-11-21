@@ -412,11 +412,9 @@ struct Song {
     map: Option<crate::details::SongMap>,
 }
 
-/// The settings, kept here so a frame need not read the settings file: whether the
-/// visualiser follows the song's vibe, and where the cover shows (see
-/// `Config::cover_wash`).
+/// The setting, kept here so a frame need not read the settings file: whether the
+/// visualiser follows the song's vibe.
 pub static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-pub static WASH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
 static SONG: Mutex<Option<Song>> = Mutex::new(None);
 /// The vibes of the last few songs, newest last, so the next song tends to another.

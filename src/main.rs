@@ -347,7 +347,8 @@ struct App {
     viz: Option<viz::Viz>,
     viz_error: Option<String>,
     viz_style: u8,
-    viz_in_bar: bool,
+    /// The player bar's visualiser (see `Config::bar_viz`).
+    bar_viz: u8,
     eq_on: bool,
     /// Each equaliser band's gain in dB.
     eq: [f32; 10],
@@ -515,13 +516,19 @@ fn main() -> eframe::Result {
     if config::load().dig_list == 0 {
         config::update(|c| (c.dig.mode, c.dig_list) = (if c.dig.mode == 0 { 1 } else { c.dig.mode }, 1));
     }
+    if config::load().bar_viz == 0 {
+        config::update(|c| c.bar_viz = if c.viz_in_bar { 1 } else { 3 });
+    }
+    // The Discord status starts on from 0.3.5, also for those who had never touched it.
+    if config::load().discord_rev == 0 {
+        config::update(|c| (c.discord, c.discord_rev) = (true, 1));
+    }
     if config::load().theme_list < 2 {
         config::update(|c| (c.theme, c.theme_list) = (theme::migrated(c.theme, c.theme_list), 2));
     }
     let settings = config::load();
     eq::set(settings.eq_on, &settings.eq);
     vibe::ON.store(settings.drift, std::sync::atomic::Ordering::Relaxed);
-    vibe::WASH.store(settings.cover_wash, std::sync::atomic::Ordering::Relaxed);
     output::EXTRA_DELAY_MS.store(settings.sound_delay, std::sync::atomic::Ordering::Relaxed);
     youtube::keep_current();
     // A video left behind by a run that was cut short.
@@ -807,7 +814,7 @@ impl App {
             viz: None,
             viz_error: None,
             viz_style: std::env::args().skip_while(|a| a != "--viz").nth(1).and_then(|n| n.parse().ok()).map_or(crate::scenes::known(config::load().viz_style), crate::scenes::known),
-            viz_in_bar: config::load().viz_in_bar,
+            bar_viz: config::load().bar_viz,
             eq_on: config::load().eq_on,
             eq: config::load().eq,
             eq_dirty: false,
@@ -1377,7 +1384,7 @@ impl App {
                         }
                         // Last of all here, for digging: scenes of today and crates of old records, near the listener's
                         // taste and further out, each with the songs of one of them.
-                        let mut dug = from_crates.take().and_then(|h| h.join().ok()).filter(|_| config::load().home_crates);
+                        let mut dug = from_crates.take().and_then(|h| h.join().ok());
                         if let Some(dug) = dug.as_mut() {
                             if !dug.scenes.is_empty() {
                                 send(Msg::Section(id, shelf("Scenes right now", Kind::YtList, std::mem::take(&mut dug.scenes))));

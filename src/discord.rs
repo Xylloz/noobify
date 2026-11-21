@@ -19,6 +19,9 @@ const APP_ID: &str = "1573427918020026541";
 /// Join secrets Discord handed over (a friend clicked Join), waiting to be played.
 static JOINS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Whether noobify is talking to the Discord app right now, for Settings to say.
+pub static LINKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether this build can show it (it has noobify's Discord application).
 pub fn available() -> bool {
     !APP_ID.is_empty()
@@ -40,6 +43,7 @@ pub fn start() {
         let mut shown = false;
         loop {
             std::thread::sleep(Duration::from_secs(1));
+            LINKED.store(pipe.is_some(), std::sync::atomic::Ordering::Relaxed);
             if pipe.is_none() {
                 if Instant::now() < next_try {
                     continue;

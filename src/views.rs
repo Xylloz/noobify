@@ -178,9 +178,8 @@ impl App {
     /// window, which makes the tiles read as frosted glass.
     fn paint_backdrop(&self, ui: &mut Ui) {
         let area = ui.max_rect();
-        // The playing song's cover: behind everything, or faintly over the theme's own
-        // backdrop on Now Playing alone, or not at all (see `Config::cover_wash`).
-        let wash = crate::vibe::WASH.load(std::sync::atomic::Ordering::Relaxed);
+        // The playing song's cover, faintly over the theme's own backdrop, on Now
+        // Playing alone.
         let cover = |ui: &mut Ui, tint: Color32| {
             if let Some(tex) = &self.art_backdrop {
                 // Fill the window without squashing the square cover: use its middle band.
@@ -189,10 +188,7 @@ impl App {
                 ui.painter().image(tex.id(), area, uv, tint);
             }
         };
-        if wash == 2 && self.art_backdrop.is_some() {
-            return cover(ui, Color32::WHITE);
-        }
-        let faint = wash == 1 && matches!(self.nav, Some(Nav::NowPlaying)) && !pal().black();
+        let faint = matches!(self.nav, Some(Nav::NowPlaying)) && !pal().black();
         self.paint_theme_backdrop(ui, area);
         if faint {
             cover(ui, Color32::WHITE.gamma_multiply(0.42));
@@ -223,7 +219,7 @@ impl App {
     fn update_spectrum(&mut self, ctx: &egui::Context) {
         const BANDS: usize = 96;
         let playing = self.demo || self.player.as_ref().is_some_and(|p| p.state.lock().unwrap().playing);
-        let shown = !self.mini && ((matches!(self.nav, Some(Nav::NowPlaying)) && self.viz_style != crate::scenes::OFF) || self.viz_in_bar);
+        let shown = !self.mini && ((matches!(self.nav, Some(Nav::NowPlaying)) && self.viz_style != crate::scenes::OFF) || self.bar_viz < 3);
         let settling = self.spectrum.iter().any(|b| *b > 0.01) || self.scene.settling() || crate::vibe::fading();
         if !shown || !(playing || settling) || (self.api.is_none() && !self.demo) {
             self.spectrum.clear();
@@ -1585,22 +1581,11 @@ impl App {
     /// Bottom tile: what is playing on the left, transport controls and the seek bar
     /// dead-centre, volume and queue on the right.
     /// The equaliser: on/off, ready-made shapes, and a slider per band.
-    pub(crate) fn eq_ui(&mut self, ui: &mut Ui) {
+    /// The equaliser's ten bands, for shaping it by hand (Settings → Equaliser → Custom).
+    pub(crate) fn eq_bands(&mut self, ui: &mut Ui) {
         use crate::eq;
         let p = pal();
         let before = (self.eq_on, self.eq);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Equaliser").strong().family(theme::bold()));
-            ui.checkbox(&mut self.eq_on, "On");
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.set_max_width(330.0);
-            for (name, shape) in eq::PRESETS {
-                if ui.selectable_label(self.eq == shape, RichText::new(name).size(12.0)).clicked() {
-                    (self.eq, self.eq_on) = (shape, true);
-                }
-            }
-        });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;
@@ -1627,11 +1612,16 @@ impl App {
 
     fn player_bar(&mut self, ui: &mut Ui) {
         let Some(player) = self.player.clone() else { return };
-        if self.viz_in_bar && !self.spectrum.is_empty() {
-            // A faint wave of the music along the bottom of the bar, behind everything.
+        if self.bar_viz < 3 && !self.spectrum.is_empty() {
+            // A faint wave (or row of bars) of the music along the bottom of the bar,
+            // behind everything.
             let area = ui.max_rect().expand2(vec2(8.0, 6.0));
             let area = Rect::from_min_max(pos2(area.left(), area.top() + area.height() * 0.35), area.max);
-            draw_wave(ui, area, area.bottom(), &mirrored(&self.spectrum, (area.width() / 7.0) as usize), 0.5, false);
+            if self.bar_viz == 2 {
+                draw_bar_bars(ui, area, &mirrored(&self.spectrum, (area.width() / 9.0) as usize));
+            } else {
+                draw_wave(ui, area, area.bottom(), &mirrored(&self.spectrum, (area.width() / 7.0) as usize), 0.5, false);
+            }
         }
         let ctx = ui.ctx().clone();
         let p = pal();
@@ -1795,17 +1785,21 @@ impl App {
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if ctl(ui, icons().queue, 16.0, if self.show_queue { p.accent } else { p.dim }, "Queue").clicked() {
+                // The two labelled buttons open the two views beside the page: the
+                // side panel (queue, For you, recent) and Now Playing.
+                let wordless = side < 330.0;
+                let queue_words = if wordless { icons().queue.to_owned() } else { format!("{}{}Queue", icons().queue, theme::gap()) };
+                if pill(ui, &queue_words, self.show_queue, if self.show_queue { "Hide the queue, For you and Recent" } else { "Show the queue, For you and Recent" }) {
                     self.show_queue = !self.show_queue;
                 }
                 if ctl(ui, "\u{f066}", 14.0, p.dim, "Mini player: a small window that stays on top").clicked() {
                     self.set_mini(&ctx, true);
                 }
                 ui.add_space(4.0);
-                // Four round controls, the Lyrics button and the gaps come to 250; the
-                // volume slider takes what is left, and goes when that is too little to use.
-                let wordless = side < 250.0;
-                let vol_w = (side - 250.0).min(84.0);
+                // Two round controls, the two labelled buttons and the gaps come to
+                // about 300; the volume slider takes what is left, and goes when that
+                // is too little to use.
+                let vol_w = (side - 300.0).min(84.0);
                 if vol_w >= 36.0 {
                     let (rect, vol) = ui.allocate_exact_size(vec2(vol_w, 16.0), Sense::click_and_drag());
                     if let Some(v) = paint_bar(ui, rect, &vol, self.volume, p.accent2) {
@@ -1826,22 +1820,12 @@ impl App {
                 if ctl(ui, icon, 16.0, p.dim, "Mute (M)").clicked() {
                     self.toggle_mute(&player);
                 }
-                let eq = ctl(ui, "\u{f1de}", 14.0, if self.eq_on { p.accent } else { p.dim }, "Equaliser");
-                egui::Popup::menu(&eq).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| self.eq_ui(ui));
-                // Saved once the mouse is let go, not on every step of a drag.
-                if self.eq_dirty && !ui.input(|i| i.pointer.any_down()) {
-                    self.eq_dirty = false;
-                    let (on, gains) = (self.eq_on, self.eq);
-                    config::update(|c| (c.eq_on, c.eq) = (on, gains));
-                }
                 // The way into the big view (cover, lyrics, visualiser, song details) is the
                 // one labelled button here, nearest the transport controls.
                 ui.add_space(6.0);
                 let big = matches!(self.nav, Some(Nav::NowPlaying));
                 let words = if wordless { "\u{f001}".to_owned() } else { format!("\u{f001}{}Lyrics", theme::gap()) };
-                let label = RichText::new(words).size(12.0).color(if big { p.bg } else { p.text });
-                let pill = egui::Button::new(label).corner_radius(14).min_size(vec2(0.0, 28.0)).fill(if big { p.accent } else { p.hover }).stroke(Stroke::new(1.0, if big { p.accent } else { p.border }));
-                if ui.add(pill).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Now playing: cover, lyrics, visualiser and song details").clicked() {
+                if pill(ui, &words, big, "Now playing: cover, lyrics, visualiser and song details") {
                     if big { self.go_back(&ctx) } else { self.open(&ctx, Nav::NowPlaying) }
                 }
             });
@@ -2005,7 +1989,7 @@ impl App {
                 ui.add_space(8.0);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon_button(ui, "\u{f054}", 12.0, p.dim, "Hide this panel (the queue button in the player bar brings it back)") {
+                if ctl(ui, "\u{f00d}", 13.0, p.dim, "Hide this panel. The Queue button in the player bar brings it back.").clicked() {
                     self.show_queue = false;
                 }
             });
@@ -2047,23 +2031,37 @@ impl App {
                 return;
             }
             let mut play = None;
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 50.0, rows.len(), |ui, shown| {
-                for i in shown {
-                    match &rows[i] {
-                        Row::Head(text) => {
-                            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
-                            ui.painter().text(rect.left_bottom() + vec2(2.0, -10.0), Align2::LEFT_BOTTOM, *text, FontId::proportional(12.0), p.accent2);
-                        }
-                        Row::Song(t) => {
-                            let (start, queue) = song_row_with(ui, t, false, &[("+", "Add to queue")]);
-                            if start {
-                                play = Some((*t).clone());
+            // A heading is shorter than a song: the first sits right at the top, the
+            // others leave a little room above. Only the rows in view are drawn.
+            let heights: Vec<f32> = rows.iter().enumerate().map(|(i, r)| match r {
+                Row::Head(_) if i == 0 => 22.0,
+                Row::Head(_) => 34.0,
+                Row::Song(_) => 50.0,
+            }).collect();
+            let total: f32 = heights.iter().sum();
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show_viewport(ui, |ui, view| {
+                let (origin, width) = (ui.max_rect().min, ui.available_width());
+                ui.set_height(total);
+                let mut y = 0.0;
+                for (row, h) in rows.iter().zip(&heights) {
+                    if y + h >= view.min.y && y <= view.max.y {
+                        let rect = Rect::from_min_size(origin + vec2(0.0, y), vec2(width, *h));
+                        match row {
+                            Row::Head(text) => {
+                                ui.painter().text(rect.left_bottom() + vec2(2.0, -6.0), Align2::LEFT_BOTTOM, *text, FontId::proportional(12.0), p.accent2);
                             }
-                            if queue.is_some() {
-                                player.enqueue((*t).clone(), false);
+                            Row::Song(t) => {
+                                let (start, queue) = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| song_row_with(ui, t, false, &[("+", "Add to queue")])).inner;
+                                if start {
+                                    play = Some((*t).clone());
+                                }
+                                if queue.is_some() {
+                                    player.enqueue((*t).clone(), false);
+                                }
                             }
                         }
                     }
+                    y += h;
                 }
             });
             if let Some(t) = play {
@@ -2185,22 +2183,30 @@ impl App {
         // Songs already waiting in the queue are not offered again.
         let queued: std::collections::HashSet<String> = player.state.lock().unwrap().queue.iter().map(|t| t.uri.clone()).collect();
         let fresh: Vec<&Track> = list.iter().flatten().filter(|t| !queued.contains(&t.uri) && !crate::dig::unwanted(t)).collect();
-        // One heading row: queue everything, what these are based on, and a fresh batch.
+        // What these are like, a fresh batch, and one button to queue them all.
         ui.horizontal(|ui| {
-            if !fresh.is_empty() && play_button(ui, "Queue all") {
-                player.enqueue_all(fresh.iter().map(|t| (*t).clone()).collect());
-                self.toast = Some((std::time::Instant::now(), format!("Added {} songs to the queue", fresh.len())));
-            }
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.label(RichText::new("More like").size(12.5).color(p.dim));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if list.is_some() && icon_button(ui, "\u{f01e}", 14.0, p.dim, "Find a different batch") {
+                if list.is_some() && icon_button(ui, "\u{f01e}", 13.0, p.dim, "Find a different batch") {
                     self.suggested = None;
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(Label::new(RichText::new(format!("New finds from {}", cur.name)).color(p.dim)).truncate());
+                    ui.add(Label::new(RichText::new(&cur.name).size(12.5).color(p.text)).truncate());
                 });
             });
         });
-        ui.add_space(6.0);
+        if !fresh.is_empty() {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if pill(ui, &format!("+{}Add all to queue", theme::gap()), false, "Adds these songs after what's queued") {
+                    player.enqueue_all(fresh.iter().map(|t| (*t).clone()).collect());
+                    self.toast = Some((std::time::Instant::now(), format!("Added {} songs to the queue", fresh.len())));
+                }
+                ui.label(RichText::new(format!("{} songs", fresh.len())).size(12.0).color(p.dim));
+            });
+        }
+        ui.add_space(8.0);
         let Some(list) = &list else {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -2563,6 +2569,24 @@ fn draw_wave(ui: &Ui, area: Rect, floor: f32, values: &[f32], strength: f32, out
         let p = pal();
         ui.painter().add(egui::Shape::line(line.clone(), Stroke::new(5.0, p.accent.gamma_multiply(0.12))));
         ui.painter().add(egui::Shape::line(line, Stroke::new(1.5, mix(p.accent, glint(), 0.35).gamma_multiply(0.9))));
+    }
+}
+
+/// Faint rounded bars along the bottom of the player bar, one per value, coloured
+/// like the rest of the visualisers.
+fn draw_bar_bars(ui: &Ui, area: Rect, values: &[f32]) {
+    if values.is_empty() {
+        return;
+    }
+    let step = area.width() / values.len() as f32;
+    let w = (step * 0.6).max(2.0);
+    for (i, h) in values.iter().enumerate() {
+        let k = i as f32 / (values.len().max(2) - 1) as f32;
+        let color = spectrum_color((k - 0.5).abs() * 2.0);
+        let x = area.left() + step * (i as f32 + 0.5);
+        let top = area.bottom() - (h * area.height()).max(2.0);
+        let rect = snap(ui, Rect::from_min_max(pos2(x - w / 2.0, top), pos2(x + w / 2.0, area.bottom())));
+        ui.painter().rect_filled(rect, egui::CornerRadius { nw: (w / 2.0) as u8, ne: (w / 2.0) as u8, sw: 0, se: 0 }, color.gamma_multiply(0.18 + 0.3 * h));
     }
 }
 
@@ -3169,6 +3193,15 @@ fn icon_at(ui: &Ui, center: egui::Pos2, icon: &str, size: f32, color: Color32) {
 }
 
 /// A round icon control laid out by the surrounding `ui`.
+/// A rounded, labelled button of the player bar, filled with the accent while what it
+/// opens is open. True when clicked.
+fn pill(ui: &mut Ui, words: &str, on: bool, hint: &str) -> bool {
+    let p = pal();
+    let label = RichText::new(words).size(12.0).color(if on { p.bg } else { p.text });
+    let button = egui::Button::new(label).corner_radius(14).min_size(vec2(0.0, 28.0)).fill(if on { p.accent } else { p.hover }).stroke(Stroke::new(1.0, if on { p.accent } else { p.border }));
+    ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked()
+}
+
 fn ctl(ui: &mut Ui, icon: &str, size: f32, color: Color32, hint: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
     let rect = snap(ui, rect);

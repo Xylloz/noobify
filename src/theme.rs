@@ -113,9 +113,17 @@ pub fn wallpaper_path() -> Option<PathBuf> {
         return Some(p.into());
     }
     let mut candidates = Vec::new();
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        // Windows keeps a copy of whatever wallpaper is currently set here.
-        candidates.push(PathBuf::from(appdata).join("Microsoft/Windows/Themes/TranscodedWallpaper"));
+    #[cfg(windows)]
+    {
+        // What Windows says is set now. Empty means a plain colour: then there is no
+        // picture, though the copy below still holds the last one there was (which is
+        // how a dark plain desktop came to show some old wallpaper).
+        let set = desktop_wallpaper()?;
+        candidates.push(PathBuf::from(set));
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            // Windows' own copy of it, for a picture since moved or deleted.
+            candidates.push(PathBuf::from(appdata).join("Microsoft/Windows/Themes/TranscodedWallpaper"));
+        }
     }
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
@@ -126,6 +134,18 @@ pub fn wallpaper_path() -> Option<PathBuf> {
         candidates.push(home.join(".config/noobify/wallpaper"));
     }
     candidates.into_iter().find(|p| p.is_file())
+}
+
+/// The desktop's wallpaper as Windows has it set: its file, or None for a plain colour.
+#[cfg(windows)]
+fn desktop_wallpaper() -> Option<String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETDESKWALLPAPER, SystemParametersInfoW};
+    let mut buf = [0u16; 1024];
+    // SAFETY: the buffer is as long as the length given, in characters.
+    let ok = unsafe { SystemParametersInfoW(SPI_GETDESKWALLPAPER, buf.len() as u32, buf.as_mut_ptr().cast(), 0) };
+    let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+    let path = String::from_utf16_lossy(&buf[..len]);
+    (ok != 0 && !path.trim().is_empty()).then_some(path)
 }
 
 pub fn modified(path: &std::path::Path) -> Option<SystemTime> {

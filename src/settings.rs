@@ -31,6 +31,19 @@ fn row_wide(ui: &mut Ui, name: &str, about: &str, control: impl FnOnce(&mut Ui))
 fn line(ui: &mut Ui, share: f32, name: &str, about: &str, control: impl FnOnce(&mut Ui)) {
     let p = theme::pal();
     ui.add_space(3.0);
+    // A row of choices with too little room beside its words goes under them, so
+    // neither is cut off in a narrow window.
+    if share < 0.5 && ui.available_width() < 640.0 {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.label(RichText::new(name).size(13.5).color(p.text));
+        if !about.is_empty() {
+            ui.label(RichText::new(about).size(11.5).color(p.dim));
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(control);
+        ui.add_space(4.0);
+        return;
+    }
     ui.horizontal(|ui| {
         ui.set_min_height(if about.is_empty() { 28.0 } else { 38.0 });
         ui.vertical(|ui| {
@@ -77,7 +90,9 @@ fn switch(ui: &mut Ui, on: bool) -> bool {
 /// One of several: a chip per choice, in reading order. The one clicked, if any.
 fn choice(ui: &mut Ui, names: &[&str], now: usize) -> Option<usize> {
     let mut picked = None;
-    for (i, name) in names.iter().enumerate().rev() {
+    // Laid out from the right edge, the last added is leftmost: then they go in backwards.
+    let order: Vec<usize> = if ui.layout().prefer_right_to_left() { (0..names.len()).rev().collect() } else { (0..names.len()).collect() };
+    for (i, name) in order.into_iter().map(|i| (i, names[i])) {
         if chip(ui, name, i == now) && i != now {
             picked = Some(i);
         }
@@ -135,66 +150,51 @@ impl App {
         ui.label(RichText::new("Settings").size(26.0).family(theme::bold()).color(p.text));
 
         heading(ui, "PLAYBACK");
-        row(ui, "Even out volume", "Each song is measured once and played at the same loudness.", |ui| {
+        row(ui, "Even out volume", "Plays every song at the same loudness, so none is much louder than the last.", |ui| {
             if switch(ui, cfg.level_volume) {
                 youtube::set_levelling(!cfg.level_volume);
                 config::update(|c| c.level_volume = !cfg.level_volume);
             }
         });
-        row(ui, "Keep playing when the queue ends", "Similar songs are added.", |ui| {
+        row(ui, "Autoplay", "When your queue runs out, keeps going with songs like the last one.", |ui| {
             if switch(ui, cfg.autoplay) {
                 config::update(|c| c.autoplay = !cfg.autoplay);
             }
         });
         if cfg.autoplay {
-            row_wide(ui, "Songs it adds", "By the artist you were just playing, or by artists like them.", |ui| {
-                if let Some(reach) = choice(ui, &["Mostly that artist", "A mix", "Mostly others"], cfg.reach.min(2) as usize) {
+            row_wide(ui, "Autoplay sticks to", "Whether autoplay stays with the artist you were playing or finds others like them.", |ui| {
+                if let Some(reach) = choice(ui, &["Same artist", "Both", "New artists"], cfg.reach.min(2) as usize) {
                     config::update(|c| c.reach = reach as u8);
                 }
             });
         }
-        row(ui, "Keyboard media keys", "Play, next and previous. Changes when noobify next starts.", |ui| {
+        self.equaliser_row(ui);
+        row(ui, "Media keys", "Your keyboard's play, next and previous keys. Takes effect the next time noobify starts.", |ui| {
             if switch(ui, cfg.media_keys) {
                 config::update(|c| c.media_keys = !cfg.media_keys);
             }
         });
-        let (mut flip, mut bands) = (false, false);
-        row(ui, "Equaliser", "", |ui| {
-            flip = switch(ui, self.eq_on);
-            bands = chip(ui, "Bands", self.unfolded == Unfolded::Equaliser);
-        });
-        if flip {
-            self.eq_on = !self.eq_on;
-            crate::eq::set(self.eq_on, &self.eq);
-            self.eq_dirty = true;
-        }
-        if bands {
-            self.unfold(Unfolded::Equaliser);
-        }
-        if self.unfolded == Unfolded::Equaliser {
-            self.eq_ui(ui);
-        }
 
-        heading(ui, "SUGGESTIONS AND HOME");
+        heading(ui, "RECOMMENDATIONS");
         let held = dig::skipped();
         let about = match held {
-            0 => "A song skipped early three times is no longer suggested.".to_owned(),
-            n => format!("A song skipped early three times is no longer suggested: {n} now."),
+            0 => "A song you skip in its first seconds three times stops being suggested.".to_owned(),
+            n => format!("A song you skip in its first seconds three times stops being suggested. {n} so far."),
         };
         row(ui, "Learn from skips", &about, |ui| {
             if switch(ui, cfg.skip_memory) {
                 dig::set_skip_memory(!cfg.skip_memory);
                 config::update(|c| c.skip_memory = !cfg.skip_memory);
             }
-            if held > 0 && chip(ui, "Forget", false) {
+            if held > 0 && chip(ui, "Reset", false) {
                 dig::forget_skips();
             }
         });
         let passed = dig::passed();
         let mut open = false;
-        row(ui, "Not interested", "Artists, songs and crates you turned down.", |ui| {
+        row(ui, "Not interested", "Artists, songs and crates you've marked Not interested. They're never suggested.", |ui| {
             if passed.is_empty() {
-                ui.label(RichText::new("None").size(12.0).color(p.dim));
+                ui.label(RichText::new("None yet").size(12.0).color(p.dim));
             } else {
                 open = chip(ui, &format!("{} · Show", passed.len()), self.unfolded == Unfolded::Passed);
             }
@@ -208,35 +208,43 @@ impl App {
                 dig::unpass(back.as_deref());
             }
         }
-        row(ui, "Crates and scenes on Home", "Rows for digging further out, at the end of Home.", |ui| {
-            if switch(ui, cfg.home_crates) {
-                config::update(|c| c.home_crates = !cfg.home_crates);
-                self.home_cache = None;
+        if !cfg.hidden.is_empty() {
+            let mut open = false;
+            row(ui, "Hidden from your library", "Playlists you hid here. Nothing changes on Spotify.", |ui| {
+                open = chip(ui, &format!("{} · Show", cfg.hidden.len()), self.unfolded == Unfolded::Hidden);
+            });
+            if open {
+                self.unfold(Unfolded::Hidden);
             }
-        });
+            if self.unfolded == Unfolded::Hidden {
+                if let Some(back) = taken_back(ui, "hidden", &cfg.hidden, "Show again") {
+                    self.unhide(ctx, back.as_deref());
+                }
+            }
+        }
 
-        heading(ui, "LYRICS AND VIDEO");
-        row(ui, "Lyrics", "", |ui| {
+        heading(ui, "NOW PLAYING");
+        row(ui, "Lyrics", "Shows the words beside the cover when a song has them.", |ui| {
             if switch(ui, self.show_lyrics) {
                 self.show_lyrics = !self.show_lyrics;
                 let on = self.show_lyrics;
                 config::update(|c| c.lyrics = on);
             }
         });
-        row_wide(ui, "Lyric highlighting", "Word by word needs exact word timing; songs without it highlight the line.", |ui| {
+        row_wide(ui, "Highlight lyrics", "Word by word where the timing is known; otherwise line by line.", |ui| {
             if let Some(mode) = choice(ui, &["Line by line", "Word by word"], self.lyric_words.min(1) as usize) {
                 self.lyric_words = mode as u8;
                 config::update(|c| c.lyric_words = mode as u8);
             }
         });
-        row(ui, "Music videos", "In Now Playing, for songs that have an official one.", |ui| {
+        row(ui, "Music videos", "Plays the official video in place of the cover, when there is one.", |ui| {
             if switch(ui, self.video_on) {
                 self.video_on = !self.video_on;
                 let on = self.video_on;
                 config::update(|c| c.video = on);
             }
         });
-        row(ui, "Hold lyrics and video back", "For sound that arrives late: wireless headphones, a mixer.", |ui| {
+        row(ui, "Sync lyrics and video", "If they run ahead of the sound (Bluetooth headphones, a mixer), slide right until they match.", |ui| {
             let mut delay = crate::output::EXTRA_DELAY_MS.load(Ordering::Relaxed);
             let slider = ui.add(egui::Slider::new(&mut delay, -300..=800).step_by(10.0).suffix(" ms"));
             if slider.changed() {
@@ -249,7 +257,7 @@ impl App {
 
         heading(ui, "APPEARANCE");
         let mut theme_picked = None;
-        row_wide(ui, "Theme", "Ctrl+T steps to the next one.", |ui| theme_picked = choice(ui, &theme::THEMES, cfg.theme as usize));
+        row_wide(ui, "Theme", "Desktop takes its colours from your wallpaper. Ctrl+T switches to the next theme.", |ui| theme_picked = choice(ui, &theme::THEMES, cfg.theme as usize));
         if let Some(t) = theme_picked {
             self.set_theme(ctx, t as u8);
         }
@@ -259,38 +267,63 @@ impl App {
                 theme::install_fonts(ctx);
             }
         });
-        row_wide(ui, "Visualiser", "", |ui| {
-            let names = crate::scenes::LOOKS.map(|l| l.1);
-            if let Some(at) = choice(ui, &names, crate::scenes::place(self.viz_style)) {
-                let style = crate::scenes::LOOKS[at].0;
-                self.viz_style = style;
-                config::update(|c| c.viz_style = style);
+        row_wide(ui, "Player bar visualiser", "The moving spectrum behind the player bar. Now Playing has its own: switch it there.", |ui| {
+            if let Some(at) = choice(ui, &["Wave", "Bars", "Off"], self.bar_viz.clamp(1, 3) as usize - 1) {
+                let style = at as u8 + 1;
+                self.bar_viz = style;
+                config::update(|c| c.bar_viz = style);
             }
         });
-        row(ui, "Spectrum behind the player bar", "", |ui| {
-            if switch(ui, self.viz_in_bar) {
-                self.viz_in_bar = !self.viz_in_bar;
-                let on = self.viz_in_bar;
-                config::update(|c| c.viz_in_bar = on);
-            }
-        });
-        row(ui, "Colours follow each song", "The visualiser takes a palette that fits the song's cover, sound and feel, and brightens as the song lifts. Off: the theme's own colours.", |ui| {
+        row(ui, "Colours match each song", "Visualisers take colours that fit the song's cover and mood, and shift with its chorus and drops. Off: the theme's colours.", |ui| {
             if switch(ui, cfg.drift) {
                 config::update(|c| c.drift = !cfg.drift);
                 crate::vibe::ON.store(!cfg.drift, Ordering::Relaxed);
             }
         });
-        row(ui, "Cover behind the app", "The playing song's cover, blurred, behind the page.", |ui| {
-            if let Some(at) = choice(ui, &["Off", "Now Playing", "Everywhere"], cfg.cover_wash.min(2) as usize) {
-                config::update(|c| c.cover_wash = at as u8);
-                crate::vibe::WASH.store(at as u8, Ordering::Relaxed);
+
+        heading(ui, "CONNECTIONS");
+        if self.no_spotify {
+            let mut named = None;
+            row(ui, "Your name", "What the top-right corner calls you. Stays on this PC.", |ui| named = field(ui, "profile-name", &cfg.profile_name, &self.profile_name(), false));
+            if let Some(name) = named {
+                config::update(|c| c.profile_name = name);
             }
-        });
+        }
+        let about = if self.no_spotify { "Adds your playlists, liked songs and Spotify's own mixes.".to_owned() } else { format!("Signed in as {}.", self.user) };
+        let mut out = false;
+        row(ui, "Spotify", &about, |ui| out = chip(ui, if self.no_spotify { "Connect" } else { "Sign out" }, self.no_spotify));
+        if out {
+            self.sign_out();
+        }
+        if crate::discord::available() {
+            let linked = crate::discord::LINKED.load(Ordering::Relaxed);
+            let about = match (cfg.discord, linked) {
+                (false, _) => "Shows the song you're playing on your Discord profile.",
+                (true, true) => "Connected. If friends can't see it: in Discord, User Settings → Activity Privacy → turn on Share my activity.",
+                (true, false) => "Waiting for the Discord app. It shows up once Discord is open on this PC.",
+            };
+            row(ui, "Discord status", about, |ui| {
+                if switch(ui, cfg.discord) {
+                    config::update(|c| c.discord = !cfg.discord);
+                }
+            });
+        }
+        let mut sound = None;
+        row(ui, "SoundCloud", "Your SoundCloud likes and playlists in your library. Type your profile name or paste its link.", |ui| sound = field(ui, "sc-user", &cfg.soundcloud_user, "profile name or link", false));
+        if let Some(text) = sound {
+            match youtube::sound_profile(&text) {
+                Some(_) | None if text.is_empty() => config::update(|c| c.soundcloud_user.clear()),
+                Some(name) => config::update(|c| c.soundcloud_user = name),
+                None => self.toast = Some((std::time::Instant::now(), "That is not a SoundCloud profile name or link".into())),
+            }
+            (self.sc_asked, self.sc_cards) = (false, Vec::new());
+        }
+        self.lastfm_rows(ui, ctx, &cfg, false);
 
         heading(ui, "STORAGE");
         let (songs, bytes) = youtube::bank_stats();
         let size = if bytes < 1_000_000_000 { format!("{} MB", bytes / 1_000_000) } else { format!("{:.1} GB", bytes as f64 / 1e9) };
-        let about = format!("{songs} song{} · {size}, kept so they start at once.", if songs == 1 { "" } else { "s" });
+        let about = format!("Songs you've played are kept so they start instantly: {songs} now, {size}. The oldest go first when it's full.");
         let mut cleared = None;
         row_wide(ui, "Song bank", &about, |ui| {
             const LIMITS: [u32; 4] = [1, 3, 10, 25];
@@ -304,7 +337,7 @@ impl App {
                 cleared = Some("Song bank cleared");
             }
         });
-        let about = format!("{:.0} MB of 150 MB. Fetched again as you browse.", crate::art::disk_bytes() as f64 / 1e6);
+        let about = format!("Covers and pages kept to open quickly: {:.0} MB of 150 MB.", crate::art::disk_bytes() as f64 / 1e6);
         row(ui, "Covers and pages", &about, |ui| {
             if chip(ui, "Clear", false) {
                 crate::art::clear_disk();
@@ -316,10 +349,7 @@ impl App {
             self.toast = Some((std::time::Instant::now(), what.into()));
         }
         let folder = youtube::exports();
-        row(ui, "Downloads", &folder.display().to_string(), |ui| {
-            if chip(ui, "Open", false) {
-                reveal(&folder);
-            }
+        row(ui, "Downloads", &format!("Songs you download go to {}.", folder.display()), |ui| {
             if chip(ui, "Change", false) {
                 let (start, ctx) = (folder.clone(), ctx.clone());
                 std::thread::spawn(move || {
@@ -329,145 +359,153 @@ impl App {
                     }
                 });
             }
-        });
-        let data = config::dir();
-        row(ui, "noobify's own files", &data.display().to_string(), |ui| {
             if chip(ui, "Open", false) {
-                reveal(&data);
+                reveal(&folder);
             }
         });
-        if !cfg.hidden.is_empty() {
-            let mut open = false;
-            row(ui, "Hidden from the library", "Hidden here only; nothing changes on Spotify.", |ui| {
-                open = chip(ui, &format!("{} · Show", cfg.hidden.len()), self.unfolded == Unfolded::Hidden);
-            });
-            if open {
-                self.unfold(Unfolded::Hidden);
-            }
-            if self.unfolded == Unfolded::Hidden {
-                if let Some(back) = taken_back(ui, "hidden", &cfg.hidden, "Show again") {
-                    self.unhide(ctx, back.as_deref());
-                }
-            }
+
+        updates(ui, ctx, &cfg);
+        let mut show = false;
+        row(ui, "What's new", "What changed in this version and the ones before.", |ui| show = chip(ui, "Show", false));
+        if show {
+            self.news = Some(String::new());
         }
 
-        heading(ui, "ACCOUNTS");
-        {
-            if self.no_spotify {
-                let mut named = None;
-                row(ui, "Your name", "What the corner of the title bar calls you. Kept on this computer only.", |ui| named = super::settings::field(ui, "profile-name", &cfg.profile_name, &self.profile_name(), false));
-                if let Some(name) = named {
-                    config::update(|c| c.profile_name = name);
-                }
-            }
-            let about = if self.no_spotify { "Not connected.".to_owned() } else { format!("Signed in as {}.", self.user) };
-            let mut out = false;
-            row(ui, "Spotify", &about, |ui| out = chip(ui, if self.no_spotify { "Connect" } else { "Sign out" }, false));
-            if out {
-                self.sign_out();
-            }
-            // For whoever would rather go through an app of their own than sign in as
-            // Spotify's player: only its Client ID, which is asked for nowhere else.
-            let mut own = None;
-            row(ui, "Own Spotify app (advanced)", &format!("Leave empty. Or the Client ID of your own Spotify developer app, with {} as its redirect URI, to sign in through it the next time.", crate::auth::REDIRECT_URI), |ui| own = field(ui, "own-app", &cfg.own_app_id, "Client ID", false));
-            if let Some(text) = own {
-                let text = text.trim().to_owned();
-                if text.is_empty() || crate::auth::is_client_id(&text) {
-                    config::update(|c| c.own_app_id = text);
-                }
-            }
-        }
-        row(ui, "YouTube", "No account needed.", |_| {});
-        if crate::discord::available() {
-            row(ui, "Discord status", "Shows the song you're listening to on your Discord profile while Discord is open.", |ui| {
-                if switch(ui, cfg.discord) {
-                    config::update(|c| c.discord = !cfg.discord);
-                }
-            });
-        }
-        let mut sound = None;
-        row(ui, "SoundCloud profile", "Its likes and playlists join your library. A profile's name or a link to it.", |ui| sound = field(ui, "sc-user", &cfg.soundcloud_user, "name or link", false));
-        if let Some(text) = sound {
-            match youtube::sound_profile(&text) {
-                Some(_) | None if text.is_empty() => config::update(|c| c.soundcloud_user.clear()),
-                Some(name) => config::update(|c| c.soundcloud_user = name),
-                None => self.toast = Some((std::time::Instant::now(), "That is not a SoundCloud profile name or link".into())),
-            }
-            (self.sc_asked, self.sc_cards) = (false, Vec::new());
-        }
+        // For the few who want them: keys and tokens of their own.
+        heading(ui, "ADVANCED");
         if !cfg.soundcloud_user.is_empty() {
             let mut token = None;
-            row(ui, "SoundCloud token", "Only for private likes and playlists: the oauth_token cookie of soundcloud.com in your browser.", |ui| token = field(ui, "sc-token", &cfg.soundcloud_token, "optional", true));
+            row(ui, "SoundCloud token", "Only for private likes and playlists: the oauth_token cookie from soundcloud.com in your browser.", |ui| token = field(ui, "sc-token", &cfg.soundcloud_token, "optional", true));
             if let Some(text) = token {
                 config::update(|c| c.soundcloud_token = text);
                 (self.sc_asked, self.sc_cards) = (false, Vec::new());
             }
         }
-
         let mut discogs = None;
-        row(ui, "Discogs token", "Optional and free, made at discogs.com/settings/developers. Digging through Discogs works without it; with it more can be dug in a minute and covers come sooner.", |ui| discogs = field(ui, "discogs-token", &cfg.discogs_token, "optional", true));
+        row(ui, "Discogs token", "Optional and free from discogs.com/settings/developers. Digging through Discogs goes faster with it.", |ui| discogs = field(ui, "discogs-token", &cfg.discogs_token, "optional", true));
         if let Some(text) = discogs {
             config::update(|c| c.discogs_token = text);
         }
+        self.lastfm_rows(ui, ctx, &cfg, true);
+        let mut own = None;
+        row(ui, "Own Spotify app", &format!("Leave empty. Or your Spotify developer app's Client ID (redirect URI {}) to sign in through it.", crate::auth::REDIRECT_URI), |ui| own = field(ui, "own-app", &cfg.own_app_id, "Client ID", false));
+        if let Some(text) = own {
+            let text = text.trim().to_owned();
+            if text.is_empty() || crate::auth::is_client_id(&text) {
+                config::update(|c| c.own_app_id = text);
+            }
+        }
+        let data = config::dir();
+        row(ui, "noobify's files", "Your settings, history and song bank.", |ui| {
+            if chip(ui, "Open", false) {
+                reveal(&data);
+            }
+        });
+    }
 
-        let (mut key, mut secret) = (None, None);
-        row(ui, "Last.fm API key", "Adds what Last.fm's listeners play alongside a song to the songs added when the queue ends.", |ui| key = field(ui, "lastfm-key", &cfg.lastfm_key, "API key", false));
-        if let Some(text) = key {
-            config::update(|c| c.lastfm_key = text);
-        }
-        if !cfg.lastfm_key.is_empty() {
-            row(ui, "Last.fm shared secret", "Needed to connect your account and scrobble.", |ui| secret = field(ui, "lastfm-secret", &cfg.lastfm_secret, "shared secret", true));
-            if let Some(text) = secret {
-                config::update(|c| c.lastfm_secret = text);
-            }
-        }
-        if !cfg.lastfm_key.is_empty() && !cfg.lastfm_secret.is_empty() {
-            let user = crate::lastfm::user();
-            let about = user.as_ref().map_or("Not connected. Plays are sent to your profile once it is.".to_owned(), |name| format!("Connected as {name}."));
-            let (mut flip, mut link) = (false, false);
-            row(ui, "Scrobble to Last.fm", &about, |ui| {
-                if user.is_some() {
-                    flip = switch(ui, cfg.scrobble);
+    /// The equaliser: one of its shapes from a list, or Custom, which shows its bands.
+    fn equaliser_row(&mut self, ui: &mut Ui) {
+        let presets = crate::eq::PRESETS;
+        let shaping = self.unfolded == Unfolded::Equaliser;
+        let now = if !self.eq_on { "Off".to_owned() } else if shaping { "Custom".to_owned() } else { presets.iter().find(|(n, shape)| *shape == self.eq && *n != "Flat").map_or("Custom".to_owned(), |(n, _)| n.to_string()) };
+        let (mut pick, mut custom) = (None, false);
+        row(ui, "Equaliser", "Shapes the sound: more bass, clearer voices, and so on.", |ui| {
+            egui::ComboBox::from_id_salt("eq").selected_text(&now).width(130.0).show_ui(ui, |ui| {
+                if ui.selectable_label(now == "Off", "Off").clicked() {
+                    pick = Some(None);
                 }
-                link = chip(ui, if user.is_some() { "Disconnect" } else { "Connect" }, false);
+                for (name, shape) in presets.iter().filter(|(n, _)| *n != "Flat") {
+                    if ui.selectable_label(now == *name, *name).clicked() {
+                        pick = Some(Some(*shape));
+                    }
+                }
+                if ui.selectable_label(now == "Custom", "Custom…").clicked() {
+                    custom = true;
+                }
             });
-            if flip {
-                config::update(|c| c.scrobble = !cfg.scrobble);
-            }
-            match (link, user.is_some()) {
-                (true, true) => crate::lastfm::disconnect(),
-                (true, false) => {
-                    // Last.fm's page opens in the browser; the account is picked up
-                    // here as soon as noobify is approved on it.
-                    let (tx, wake) = (self.tx.clone(), ctx.clone());
-                    std::thread::spawn(move || {
-                        let said = match crate::lastfm::start_connect() {
-                            Err(e) => e,
-                            Ok((page, token)) => {
-                                crate::open_link(&page);
-                                let mut done = Err("Last.fm was not approved in time. Try Connect again.".to_owned());
-                                for _ in 0..40 {
-                                    std::thread::sleep(std::time::Duration::from_secs(3));
-                                    if let Ok(name) = crate::lastfm::finish_connect(&token) {
-                                        done = Ok(format!("Connected to Last.fm as {name}"));
-                                        break;
-                                    }
-                                }
-                                done.unwrap_or_else(|e| e)
-                            }
-                        };
-                        let _ = tx.send(crate::Msg::Toast(said));
-                        wake.request_repaint();
-                    });
-                }
-                _ => {}
-            }
+        });
+        match pick {
+            Some(None) => (self.eq_on, self.unfolded) = (false, Unfolded::None),
+            Some(Some(shape)) => (self.eq, self.eq_on, self.unfolded) = (shape, true, Unfolded::None),
+            None => {}
         }
-        updates(ui, ctx, &cfg);
-        let mut show = false;
-        row(ui, "What's new", "What changed in this version and the ones before it.", |ui| show = chip(ui, "Show", false));
-        if show {
-            self.news = Some(String::new());
+        if custom {
+            self.eq_on = true;
+            self.unfolded = Unfolded::Equaliser;
+        }
+        if pick.is_some() || custom {
+            crate::eq::set(self.eq_on, &self.eq);
+            self.eq_dirty = true;
+        }
+        if self.unfolded == Unfolded::Equaliser && self.eq_on {
+            self.eq_bands(ui);
+        }
+        if self.eq_dirty && !ui.input(|i| i.pointer.any_down()) {
+            self.eq_dirty = false;
+            let (on, gains) = (self.eq_on, self.eq);
+            config::update(|c| (c.eq_on, c.eq) = (on, gains));
+        }
+    }
+
+    /// Last.fm: scrobbling under Connections once its keys are in, the keys themselves
+    /// under Advanced (`keys`).
+    fn lastfm_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, keys: bool) {
+        if keys {
+            let (mut key, mut secret) = (None, None);
+            row(ui, "Last.fm API key", "From last.fm/api. Lets autoplay use what Last.fm listeners play alongside a song.", |ui| key = field(ui, "lastfm-key", &cfg.lastfm_key, "API key", false));
+            if let Some(text) = key {
+                config::update(|c| c.lastfm_key = text);
+            }
+            if !cfg.lastfm_key.is_empty() {
+                row(ui, "Last.fm shared secret", "Needed to scrobble. It comes with the API key.", |ui| secret = field(ui, "lastfm-secret", &cfg.lastfm_secret, "shared secret", true));
+                if let Some(text) = secret {
+                    config::update(|c| c.lastfm_secret = text);
+                }
+            }
+            return;
+        }
+        if cfg.lastfm_key.is_empty() || cfg.lastfm_secret.is_empty() {
+            return;
+        }
+        let user = crate::lastfm::user();
+        let about = user.as_ref().map_or("Sends the songs you play to your Last.fm profile once connected.".to_owned(), |name| format!("Sending your plays to {name}."));
+        let (mut flip, mut link) = (false, false);
+        row(ui, "Last.fm", &about, |ui| {
+            if user.is_some() {
+                flip = switch(ui, cfg.scrobble);
+            }
+            link = chip(ui, if user.is_some() { "Disconnect" } else { "Connect" }, false);
+        });
+        if flip {
+            config::update(|c| c.scrobble = !cfg.scrobble);
+        }
+        match (link, user.is_some()) {
+            (true, true) => crate::lastfm::disconnect(),
+            (true, false) => {
+                // Last.fm's page opens in the browser; the account is picked up
+                // here as soon as noobify is approved on it.
+                let (tx, wake) = (self.tx.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let said = match crate::lastfm::start_connect() {
+                        Err(e) => e,
+                        Ok((page, token)) => {
+                            crate::open_link(&page);
+                            let mut done = Err("Last.fm was not approved in time. Try Connect again.".to_owned());
+                            for _ in 0..40 {
+                                std::thread::sleep(std::time::Duration::from_secs(3));
+                                if let Ok(name) = crate::lastfm::finish_connect(&token) {
+                                    done = Ok(format!("Connected to Last.fm as {name}"));
+                                    break;
+                                }
+                            }
+                            done.unwrap_or_else(|e| e)
+                        }
+                    };
+                    let _ = tx.send(crate::Msg::Toast(said));
+                    wake.request_repaint();
+                });
+            }
+            _ => {}
         }
     }
 }
@@ -498,7 +536,7 @@ fn updates(ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
         ui.label(RichText::new(m.notes.trim()).size(11.5).color(theme::pal().dim));
     }
     if state != State::Off && installed {
-        row(ui, "Update automatically", "Downloads a newer version when there is one. Off: only says so.", |ui| {
+        row(ui, "Update automatically", "Downloads new versions by itself, ready for your next restart. Off: it only tells you.", |ui| {
             if switch(ui, cfg.update_auto) {
                 let on = !cfg.update_auto;
                 config::update(|c| c.update_auto = on);
