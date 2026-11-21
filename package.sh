@@ -128,7 +128,10 @@ if [ -z "$iscc" ]; then
     exit 0
 fi
 setup="$(basename "$zip" .zip)-setup"
-icon="$(ls -t target/dist/build/noobify-*/out/noobify.ico | head -1)"
+# The icon build.rs made, wherever this Cargo keeps build output (its layout changes
+# between versions), the newest if there are several.
+icon="$(find target/dist -name noobify.ico -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2-)"
+[ -f "$icon" ] || { echo "noobify.ico not found under target/dist: build noobify first" >&2; exit 1; }
 rm -f "dist/$setup.exe"
 "$iscc" /Q "/DAppVersion=$version" "/DSourceDir=$(winpath "$out")" "/DIconFile=$(winpath "$icon")" "/DOutputName=$setup" installer.iss
 du -sh "dist/$setup.exe"
