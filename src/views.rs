@@ -94,6 +94,11 @@ impl eframe::App for App {
             self.note_played(t);
         }
         let at = self.player.as_ref().map_or(0, |p| p.state.lock().unwrap().position_ms());
+        // For you is made ready in the background a few seconds into a song (a song
+        // skipped at once costs nothing), so the tab opens with it already there.
+        if let Some(t) = playing_now.as_ref().filter(|_| at >= 4_000) {
+            self.want_suggestions(&ctx, t);
+        }
         self.note_listening(playing_now.as_ref().map(|t| (t, at)));
         self.paint_backdrop(ui);
         if self.api.is_none() && !self.demo {
