@@ -6,6 +6,17 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.3.6
+
+Windows' media panel, and a quicker search.
+
+### New
+- **Windows' media panel**: The song, its cover and play, pause and skip show in Windows' volume and media panel and on the lock screen, as they do for a browser or Spotify. The keyboard's media keys go through it too. Turn it off in Settings under Shortcuts.
+
+### Improved
+- **Quicker search**: Albums and artists show at once instead of waiting for SoundCloud, whose results now come in last, below them.
+- **SoundCloud on Discord**: A song playing from SoundCloud links to its SoundCloud page on your Discord status, not to a YouTube search.
+
 ## 0.3.5
 
 A clearer Settings page, colours that run the whole rainbow and move with the song, and pages that are ready before you click.
