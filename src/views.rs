@@ -25,6 +25,8 @@ enum Act {
     /// Not interested: (kind, key, label) as `dig::pass` takes them.
     Pass(Vec<(u8, String, String)>),
     Play(usize),
+    /// The pointer is on this song's row: after a moment, its sound starts arriving.
+    Rest(usize),
     Shuffle,
     Enqueue(Track, bool),
     Open(Nav),
@@ -1098,6 +1100,11 @@ impl App {
         }
         let list = || -> Vec<Track> { shown.iter().map(|&j| self.page.tracks[j].clone()).collect() };
         match act {
+            Some(Act::Rest(i)) => {
+                if let Some(t) = self.page.tracks.get(i).cloned() {
+                    self.rest_on_song(&ctx, t);
+                }
+            }
             Some(Act::Play(i)) => {
                 if let Some(pl) = &self.player {
                     if matches!(self.nav, Some(Nav::Search(_))) {
@@ -3758,6 +3765,9 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
         let button = ui.interact(number, ui.scope_id().with(("play", index)), Sense::click());
         if button.clicked() {
             *act = Some(if current { Act::Toggle } else { Act::Play(index) });
+        }
+        if hot && !current && act.is_none() {
+            *act = Some(Act::Rest(index));
         }
         if hot {
             let (c, ink) = (pos2(rect.left() + 20.0, rect.center().y), if button.hovered() { p.accent } else { p.text });

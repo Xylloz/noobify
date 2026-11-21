@@ -314,6 +314,8 @@ struct App {
     /// The card the pointer rests on and since when: held long enough, its page is
     /// got ready.
     hovering: Option<(String, Instant)>,
+    /// The song row the pointer rests on, since when, and whether its sound was asked for.
+    resting: Option<(String, Instant, bool)>,
     /// When Home was last got ready again because the song changed.
     home_redone: Option<Instant>,
     home_for: String,
@@ -978,6 +980,7 @@ impl App {
             hurry: std::collections::HashMap::new(),
             following: None,
             hovering: None,
+            resting: None,
             home_redone: None,
             home_for: String::new(),
             fresh: None,
@@ -1382,6 +1385,25 @@ impl App {
             _ => {
                 self.hovering = Some((key, Instant::now()));
                 ctx.request_repaint_after(Duration::from_millis(260));
+            }
+        }
+    }
+
+    /// The pointer resting on a song: after a moment its sound starts arriving, as the
+    /// first song of a page does, so a click on it starts at once rather than waiting
+    /// for YouTube (about two and a half seconds for a song not in the bank). A song
+    /// only passed over is never fetched.
+    fn rest_on_song(&mut self, ctx: &egui::Context, t: api::Track) {
+        match &mut self.resting {
+            Some((uri, since, asked)) if *uri == t.uri => {
+                if !*asked && since.elapsed() >= Duration::from_millis(400) {
+                    *asked = true;
+                    jobs::later(jobs::Pri::Soon, move || youtube::fetch_ahead(&t));
+                }
+            }
+            _ => {
+                self.resting = Some((t.uri.clone(), Instant::now(), false));
+                ctx.request_repaint_after(Duration::from_millis(410));
             }
         }
     }

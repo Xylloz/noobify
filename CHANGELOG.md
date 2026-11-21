@@ -15,6 +15,7 @@ Windows' media panel, and a quicker search.
 
 ### Improved
 - **Quicker search**: SoundCloud's results arrive in under a second instead of 6 to 10, and albums and artists no longer wait for them. Songs only SoundCloud subscribers can hear are still left out. Search, the Dig and finding a song to play are all quicker for it.
+- **Songs start sooner**: Resting the pointer on a song for a moment starts fetching it, so clicking it plays in well under a second instead of two or three. Songs you only pass over aren't fetched.
 - **SoundCloud on Discord**: A song playing from SoundCloud links to its SoundCloud page on your Discord status, not to a YouTube search.
 
 ## 0.3.5
