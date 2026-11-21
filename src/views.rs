@@ -442,10 +442,18 @@ impl App {
         title_drag(ui, full.expand(8.0));
         ui.horizontal_centered(|ui| {
             ui.add_space(2.0);
-            let (mark, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+            // The logo and the name go Home, as in most apps.
+            let (mark, logo) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
             paint_logo(ui, mark);
             ui.add_space(3.0);
-            ui.label(wordmark(18.0));
+            let name = ui.add(egui::Label::new(wordmark(18.0)).sense(Sense::click()).selectable(false));
+            let brand = logo.union(name);
+            if brand.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if brand.on_hover_text("Home").clicked() && !matches!(self.nav, Some(Nav::Home)) {
+                self.open(&ctx, Nav::Home);
+            }
             ui.add_space(18.0);
 
             // Back and forward, then the two places to start from.
@@ -3208,14 +3216,13 @@ fn play_button(ui: &mut Ui, hint: &str) -> bool {
 }
 
 /// Paints the song table, drawing only the rows currently scrolled into view.
-/// The kinds of file a song can be saved as: 0 MP3, 1 WAV, 2 the original stream.
+/// The kinds of file a song can be saved as: 0 MP3, 1 WAV.
 /// Where it goes is asked once one is picked.
 fn export_choices(ui: &mut Ui) -> Option<u8> {
     let mut picked = None;
     let kinds = [
         ("WAV", 1, "The source audio decoded once, 24-bit at its own sample rate: drops straight into a DAW or sampler"),
         ("MP3", 0, "320 kbps, small and plays anywhere; packed a second time, so a touch below the WAV"),
-        ("Original", 2, "The stream exactly as YouTube sent it (Opus, or AAC), untouched; not every program opens it"),
     ];
     for (name, kind, hint) in kinds {
         if ui.button(name).on_hover_text(hint).clicked() {

@@ -1427,9 +1427,9 @@ pub fn export_name(track: &Track) -> String {
 }
 
 /// Saves a song as a file named `named` (or "Artist - Title"), and says where. `kind` is 0 for MP3,
-/// 1 for WAV, 2 for the original stream exactly as YouTube sent it. The song bank holds
-/// that stream untouched (the best audio YouTube has for the video, fetched first if
-/// need be), so every kind is made straight from the source: the WAV is it decoded
+/// 1 for WAV. The song bank holds the stream as YouTube sent it, so the WAV is made
+/// straight from the source (the best audio YouTube has for the video, fetched first if
+/// need be): it is decoded
 /// once, at its own rate and 24 bits so nothing more is lost; only MP3 packs it again.
 pub fn export(track: &Track, kind: u8, folder: &std::path::Path, named: Option<&str>) -> Result<std::path::PathBuf, String> {
     let cache = ensure(source_for(track, true).ok_or("There is no audio to save for this song")?);
@@ -1448,8 +1448,7 @@ pub fn export(track: &Track, kind: u8, folder: &std::path::Path, named: Option<&
     // own kind of file, so the first that takes it is the one.
     let ways: &[(&str, &[&str])] = match kind {
         0 => &[("mp3", &["-c:a", "libmp3lame", "-b:a", "320k"])],
-        1 => &[("wav", &["-c:a", "pcm_s24le"])],
-        _ => &[("opus", &["-c:a", "copy"]), ("m4a", &["-c:a", "copy"])],
+        _ => &[("wav", &["-c:a", "pcm_s24le"])],
     };
     let mut said = String::new();
     for (ending, how) in ways {
