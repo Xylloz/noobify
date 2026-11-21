@@ -263,7 +263,8 @@ impl App {
         self.beat = viz.beat();
         self.pulse = (bass * 0.65 + self.beat * 0.35).min(1.0);
         // Animate only while the window is in use; in the background it costs nothing.
-        if ctx.input(|i| i.focused) {
+        // (A `--bench` window animates without taking the focus, so drawing can be timed.)
+        if ctx.input(|i| i.focused) || crate::bench() {
             // The big visualiser moves at the screen's own rate; the faint wave behind
             // the player bar does not need that and keeps to 30 frames a second.
             let big = matches!(self.nav, Some(Nav::NowPlaying)) && self.viz_style != crate::scenes::OFF;

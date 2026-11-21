@@ -521,21 +521,21 @@ fn main() -> eframe::Result {
     }
     // `--offscreen` keeps a test run out of the way: off the desktop, never focused,
     // not on the taskbar. It can still be captured.
-    let offscreen = offscreen();
+    let offscreen = std::env::args().any(|a| a == "--offscreen");
     if started_inside_zip() {
         alert("noobify was opened from inside the zip file, so the rest of it is missing.\n\nExtract the whole Noobify folder first (right-click the zip, Extract All), then run noobify.exe from the extracted folder.");
         return Ok(());
     }
     // Two at once would share one settings folder and overwrite each other's saves.
     // A test run off-screen is left alone, so it can run beside the real one.
-    if !offscreen && already_running() {
+    if !crate::offscreen() && already_running() {
         if !remote::show_running() {
             alert("noobify is already running, but its window did not answer.\n\nClose it from the taskbar or Task Manager, then start noobify again.");
         }
         return Ok(());
     }
     let options = eframe::NativeOptions {
-        viewport: if offscreen { egui::ViewportBuilder::default().with_position([-6000.0, -6000.0]).with_active(false).with_taskbar(false) } else { egui::ViewportBuilder::default() }
+        viewport: if offscreen { egui::ViewportBuilder::default().with_position([-6000.0, -6000.0]).with_active(false).with_taskbar(false) } else if crate::offscreen() { egui::ViewportBuilder::default().with_active(false) } else { egui::ViewportBuilder::default() }
             .with_title("noobify")
             // The app draws its own title bar: the top bar moves the window and holds its buttons.
             .with_decorations(false)
@@ -779,10 +779,17 @@ fn keeps(nav: &Nav) -> bool {
 /// A test run (`--offscreen`): off the desktop, and with nothing that reaches past
 /// it either. It makes no sound, leaves the media keys and the feed for plugins to
 /// the real noobify, shows nothing on Discord and looks for no updates, so a test
-/// can never be heard or mistaken for the real one.
+/// can never be heard or mistaken for the real one. `--bench` is the same, but the
+/// window is on the screen (drawing costs are only real for a window that is seen).
 pub(crate) fn offscreen() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::args().any(|a| a == "--offscreen"))
+    *OFF.get_or_init(|| std::env::args().any(|a| a == "--offscreen" || a == "--bench"))
+}
+
+/// A `--bench` run: a test run whose window is on the screen.
+pub(crate) fn bench() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::args().any(|a| a == "--bench"))
 }
 
 fn trace(what: &str) {
@@ -2489,12 +2496,15 @@ impl App {
             self.muted = None;
         }
         // For measuring noobify while it plays: `--play-page` plays the page opened
-        // first, once its songs are in.
+        // first, once its songs are in (and with `--now`, then shows Now Playing).
         static PLAYED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !self.loading && !self.page.tracks.is_empty() && std::env::args().any(|a| a == "--play-page") && !PLAYED.swap(true, Ordering::Relaxed) {
             if let Some(player) = &self.player {
                 trace(&format!("play-page {}", self.page.tracks[0].name));
                 player.play_tracks(self.page.tracks.clone(), 0);
+            }
+            if std::env::args().any(|a| a == "--now") {
+                self.open(ctx, Nav::NowPlaying);
             }
         }
         let current = self.page_id();

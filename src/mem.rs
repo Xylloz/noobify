@@ -46,11 +46,15 @@ fn private_bytes() -> usize {
 
 /// While tracing, writes a line every five seconds, from a thread of its own (a window
 /// in the background draws seldom, and the lines must keep coming).
+/// Frames drawn, for the frame rate in the lines.
+static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn report(ctx: &eframe::egui::Context) {
     static STARTED: std::sync::Once = std::sync::Once::new();
     if !std::env::args().any(|a| a == "--trace") {
         return;
     }
+    FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let ctx = ctx.clone();
     STARTED.call_once(move || {
         std::thread::spawn(move || {
@@ -84,8 +88,13 @@ fn line(ctx: &eframe::egui::Context) {
     let bytes: usize = loaders.bytes.lock().iter().map(|l| l.byte_size()).sum();
     let images: usize = loaders.image.lock().iter().map(|l| l.byte_size()).sum();
     let big: Vec<String> = biggest.iter().take(4).map(|(b, s)| format!("{s}={:.1}", mb(*b))).collect();
+    // Frames since the last line (they come every 5 seconds).
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let frames = FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+    let fps = (frames - LAST.swap(frames, std::sync::atomic::Ordering::Relaxed)) as f64 / 5.0;
     crate::trace(&format!(
-        "mem private {:.0} heap {:.0} | textures: font {:.1}, {count} pictures {:.1} (largest {}) | loaders: files {:.1}, decoded {:.1}",
+        "mem fps {:.0} private {:.0} heap {:.0} | textures: font {:.1}, {count} pictures {:.1} (largest {}) | loaders: files {:.1}, decoded {:.1}",
+        fps,
         mb(private_bytes()),
         mb(heap),
         mb(font),
