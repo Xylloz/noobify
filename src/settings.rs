@@ -20,12 +20,12 @@ fn heading(ui: &mut Ui, title: &str) {
 /// One setting: its name and a few words about it on the left, its control on the
 /// right. Controls are laid out from the right edge, so the last one added is leftmost.
 fn row(ui: &mut Ui, name: &str, about: &str, control: impl FnOnce(&mut Ui)) {
-    line(ui, 0.64, name, None, about, control);
+    line(ui, false, name, None, about, control);
 }
 
 /// The same for a control that needs more room: a row of choices.
 fn row_wide(ui: &mut Ui, name: &str, about: &str, control: impl FnOnce(&mut Ui)) {
-    line(ui, 0.36, name, None, about, control);
+    line(ui, true, name, None, about, control);
 }
 
 /// What a setting costs the computer, said beside its name. Only the ones that cost
@@ -42,7 +42,7 @@ enum Cost {
 
 /// A row of choices whose setting costs the computer something, with a tag saying how much.
 fn row_cost(ui: &mut Ui, name: &str, cost: Cost, about: &str, control: impl FnOnce(&mut Ui)) {
-    line(ui, 0.36, name, Some(cost), about, control);
+    line(ui, true, name, Some(cost), about, control);
 }
 
 /// The tag beside a setting's name: a dot and a word or two in a soft pill, like the
@@ -81,12 +81,14 @@ fn name_line(ui: &mut Ui, name: &str, cost: Option<Cost>) {
     }
 }
 
-fn line(ui: &mut Ui, share: f32, name: &str, cost: Option<Cost>, about: &str, control: impl FnOnce(&mut Ui)) {
+/// Keep a description to two lines, three at most in a narrow window: say what it does
+/// and what it costs, not how it works.
+fn line(ui: &mut Ui, wide: bool, name: &str, cost: Option<Cost>, about: &str, control: impl FnOnce(&mut Ui)) {
     let p = theme::pal();
     ui.add_space(3.0);
     // A row of choices with too little room beside its words goes under them, so
     // neither is cut off in a narrow window.
-    if share < 0.5 && ui.available_width() < 640.0 {
+    if wide && ui.available_width() < 640.0 {
         ui.spacing_mut().item_spacing.y = 1.0;
         name_line(ui, name, cost);
         if !about.is_empty() {
@@ -97,17 +99,24 @@ fn line(ui: &mut Ui, share: f32, name: &str, cost: Option<Cost>, about: &str, co
         ui.add_space(4.0);
         return;
     }
-    ui.horizontal(|ui| {
-        ui.set_min_height(if about.is_empty() { 28.0 } else { 38.0 });
-        ui.vertical(|ui| {
-            ui.set_width(ui.available_width() * share);
-            ui.spacing_mut().item_spacing.y = 1.0;
-            name_line(ui, name, cost);
-            if !about.is_empty() {
-                ui.label(RichText::new(about).size(11.5).color(p.dim));
-            }
+    // The control first, from the right edge; the words take all the room it leaves
+    // (up to a comfortable line length), so they wrap no more than they must.
+    let height = if about.is_empty() { 28.0 } else { 38.0 };
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), height), Layout::right_to_left(Align::Center), |ui| {
+        ui.set_min_height(height);
+        control(ui);
+        ui.add_space(16.0);
+        let room = ui.available_width();
+        ui.allocate_ui_with_layout(vec2(room, height), Layout::left_to_right(Align::Center), |ui| {
+            ui.vertical(|ui| {
+                ui.set_max_width(room.min(460.0));
+                ui.spacing_mut().item_spacing.y = 1.0;
+                name_line(ui, name, cost);
+                if !about.is_empty() {
+                    ui.label(RichText::new(about).size(11.5).color(p.dim));
+                }
+            });
         });
-        ui.with_layout(Layout::right_to_left(Align::Center), control);
     });
 }
 
@@ -202,14 +211,14 @@ impl App {
         ui.add_space(2.0);
         let used = crate::mem::private_bytes() as f64 / 1048576.0;
         let now = if used > 0.0 { format!("noobify is using {used:.0} MB of memory right now. ") } else { String::new() };
-        ui.label(RichText::new(format!("{now}The defaults are already light. The choices below give a little more back on an older PC, and everything keeps working with any of them.")).size(11.5).color(p.dim));
+        ui.label(RichText::new(format!("{now}The defaults are already light; these give a little more back on an older PC.")).size(11.5).color(p.dim));
         ui.add_space(4.0);
 
         // The four choices together, as the two ends: everything as it comes, or the lightest.
         let lightest = !self.video_on && self.viz_style == OFF && self.bar_viz == 3 && self.calm;
         let default = self.video_on && !self.video_focus && self.viz_style != OFF && self.bar_viz == 1 && !self.calm;
         let mut preset = None;
-        row_wide(ui, "Start from", "Lightest turns off the video and both visualisers and lets the rest sleep while you're in another window. Change any of them after.", |ui| {
+        row_wide(ui, "Start from", "Lightest turns off videos and visualisers, and rests while you're elsewhere.", |ui| {
             preset = choice(ui, &["Default", "Lightest"], if default { 0 } else if lightest { 1 } else { usize::MAX });
         });
         if let Some(which) = preset {
@@ -221,7 +230,7 @@ impl App {
         }
 
         let mut video = None;
-        row_cost(ui, "Music videos", Cost::High, "The official video in place of the cover. While one plays it takes about 170 MB more memory and a steady share of the CPU. When focused: the cover shows while you're in another window, and the video picks up with the song when you're back.", |ui| {
+        row_cost(ui, "Music videos", Cost::High, "The official video instead of the cover: about 170 MB more and some CPU while it plays.", |ui| {
             video = choice(ui, &["Always", "When focused", "Off"], if !self.video_on { 2 } else if self.video_focus { 1 } else { 0 });
         });
         if let Some(at) = video {
@@ -232,7 +241,7 @@ impl App {
 
         let mut look = None;
         let names: Vec<&str> = LOOKS.iter().map(|(_, name)| *name).collect();
-        row_cost(ui, "Now Playing visualiser", Cost::Medium, "Moves at your screen's full rate while Now Playing is open: a percent or two of the CPU. Nothing when Now Playing is closed.", |ui| {
+        row_cost(ui, "Now Playing visualiser", Cost::Medium, "A percent or two of the CPU, and only while Now Playing is open.", |ui| {
             look = choice(ui, &names, place(self.viz_style));
         });
         if let Some(at) = look {
@@ -242,7 +251,7 @@ impl App {
         }
 
         let mut bar = None;
-        row_wide(ui, "Player bar visualiser", "The moving spectrum behind the player bar. Light: 30 frames a second, well under 1% of the CPU.", |ui| {
+        row_wide(ui, "Player bar visualiser", "The spectrum behind the player bar. Under 1% of the CPU.", |ui| {
             bar = choice(ui, &["Wave", "Bars", "Off"], self.bar_viz.clamp(1, 3) as usize - 1);
         });
         if let Some(at) = bar {
@@ -252,7 +261,7 @@ impl App {
         }
 
         let mut calm = None;
-        row_cost(ui, "Visualisers in the background", Cost::Small, "While another window has the focus but noobify can still be seen. Pausing saves only a percent or two of the CPU, with Now Playing open. Minimized, noobify always rests.", |ui| {
+        row_cost(ui, "Visualisers in the background", Cost::Small, "When noobify is in view but another window is focused. Pausing saves a percent or two.", |ui| {
             calm = choice(ui, &["Keep moving", "Pause"], self.calm as usize);
         });
         if let Some(at) = calm {
@@ -295,7 +304,7 @@ impl App {
         self.equaliser_row(ui);
 
         heading(ui, "SHORTCUTS");
-        row(ui, "Work from anywhere", "Ctrl+Alt+Space plays or pauses, Ctrl+Alt+← and → skip, Ctrl+Alt+↑ and ↓ turn noobify up and down, from any app and most games. While on, other apps don't get these keys.", |ui| {
+        row(ui, "Work from anywhere", "Ctrl+Alt with Space or the arrows plays, skips and sets the volume, from any app.", |ui| {
             if switch(ui, cfg.global_keys) {
                 config::update(|c| c.global_keys = !cfg.global_keys);
                 crate::player::hotkeys_changed();
@@ -305,7 +314,7 @@ impl App {
         if cfg.global_keys && !taken.is_empty() {
             ui.label(RichText::new(format!("Another app already uses {}, so noobify can't.", taken.join(", "))).size(12.0).color(theme::pal().dim));
         }
-        row(ui, "Media keys", "Your keyboard's or headset's play, next and previous keys, and noobify in Windows' media panel (by the volume flyout, in Quick Settings and on the lock screen).", |ui| {
+        row(ui, "Media keys", "Your keyboard's or headset's play and skip keys, and Windows' media panel.", |ui| {
             if switch(ui, cfg.media_keys) {
                 config::update(|c| c.media_keys = !cfg.media_keys);
                 crate::player::hotkeys_changed();
@@ -318,8 +327,8 @@ impl App {
         heading(ui, "RECOMMENDATIONS");
         let held = dig::skipped();
         let about = match held {
-            0 => "A song you skip in its first seconds three times stops being suggested.".to_owned(),
-            n => format!("A song you skip in its first seconds three times stops being suggested. {n} so far."),
+            0 => "Songs you skip early three times stop being suggested.".to_owned(),
+            n => format!("Songs you skip early three times stop being suggested. {n} so far."),
         };
         row(ui, "Learn from skips", &about, |ui| {
             if switch(ui, cfg.skip_memory) {
@@ -378,7 +387,7 @@ impl App {
                 config::update(|c| c.lyric_words = mode as u8);
             }
         });
-        row(ui, "Sync lyrics and video", "If they run ahead of the sound (Bluetooth headphones, a mixer), slide right until they match.", |ui| {
+        row(ui, "Sync lyrics and video", "If they run ahead of the sound (Bluetooth, a mixer), slide right until they match.", |ui| {
             let mut delay = crate::output::EXTRA_DELAY_MS.load(Ordering::Relaxed);
             let slider = ui.add(egui::Slider::new(&mut delay, -300..=800).step_by(10.0).suffix(" ms"));
             if slider.changed() {
@@ -391,7 +400,7 @@ impl App {
 
         heading(ui, "APPEARANCE");
         let mut theme_picked = None;
-        row_wide(ui, "Theme", "Desktop takes its colours from your wallpaper; Skyline's city is by catzz.work. Ctrl+T switches to the next theme.", |ui| theme_picked = choice(ui, &theme::THEMES, cfg.theme as usize));
+        row_wide(ui, "Theme", "Desktop follows your wallpaper. Skyline's city is by catzz.work. Ctrl+T for the next.", |ui| theme_picked = choice(ui, &theme::THEMES, cfg.theme as usize));
         if let Some(t) = theme_picked {
             self.set_theme(ctx, t as u8);
         }
@@ -401,7 +410,7 @@ impl App {
                 theme::install_fonts(ctx);
             }
         });
-        row(ui, "Colours match each song", "Visualisers take colours that fit the song's cover and mood, and shift with its chorus and drops. Off: the theme's colours.", |ui| {
+        row(ui, "Colours match each song", "Visualisers take the song's colours and shift with its drops. Off: the theme's.", |ui| {
             if switch(ui, cfg.drift) {
                 config::update(|c| c.drift = !cfg.drift);
                 crate::vibe::ON.store(!cfg.drift, Ordering::Relaxed);
@@ -428,8 +437,8 @@ impl App {
             let linked = crate::discord::LINKED.load(Ordering::Relaxed);
             let about = match (cfg.discord, linked) {
                 (false, _) => "Shows the song you're playing on your Discord profile.",
-                (true, true) => "Connected. If friends can't see it: in Discord, User Settings → Activity Privacy → turn on Share my activity.",
-                (true, false) => "Waiting for the Discord app. It shows up once Discord is open on this PC.",
+                (true, true) => "Connected. Friends can't see it? Discord → Activity Privacy → Share my activity.",
+                (true, false) => "Waiting for Discord to open on this PC.",
             };
             row(ui, "Discord status", about, |ui| {
                 if switch(ui, cfg.discord) {
@@ -453,7 +462,7 @@ impl App {
         let held = crate::bank::held();
         let size = |bytes: u64| if bytes < 1_000_000_000 { format!("{} MB", bytes / 1_000_000) } else { format!("{:.1} GB", bytes as f64 / 1e9) };
         let about = format!(
-            "Songs start instantly from here: {} songs, {}. Your saved, liked and most played songs always stay ({} of them, {}); songs fetched ahead but never played clear out by themselves.",
+            "Songs start instantly from here: {} songs, {}. Saved, liked and most played always stay ({}, {}).",
             held.songs,
             size(held.bytes),
             held.kept,
@@ -468,7 +477,7 @@ impl App {
                 crate::bank::again();
             }
         });
-        row_wide(ui, "When the bank is full", "Make room: the songs you've gone longest without go first. Keep only saved: everything but saved and liked songs goes.", |ui| {
+        row_wide(ui, "When the bank is full", "Make room drops the songs you've gone longest without. Keep only saved keeps saved and liked.", |ui| {
             if let Some(i) = choice(ui, &["Make room", "Keep only saved"], cfg.bank_full.min(1) as usize) {
                 config::update(|c| c.bank_full = i as u8);
                 crate::bank::again();
@@ -517,20 +526,20 @@ impl App {
         heading(ui, "ADVANCED");
         if !cfg.soundcloud_user.is_empty() {
             let mut token = None;
-            row(ui, "SoundCloud token", "Only for private likes and playlists: the oauth_token cookie from soundcloud.com in your browser.", |ui| token = field(ui, "sc-token", &cfg.soundcloud_token, "optional", true));
+            row(ui, "SoundCloud token", "For private likes and playlists: the oauth_token cookie from soundcloud.com.", |ui| token = field(ui, "sc-token", &cfg.soundcloud_token, "optional", true));
             if let Some(text) = token {
                 config::update(|c| c.soundcloud_token = text);
                 (self.sc_asked, self.sc_cards) = (false, Vec::new());
             }
         }
         let mut discogs = None;
-        row(ui, "Discogs token", "Optional and free from discogs.com/settings/developers. Digging through Discogs goes faster with it.", |ui| discogs = field(ui, "discogs-token", &cfg.discogs_token, "optional", true));
+        row(ui, "Discogs token", "Free from discogs.com/settings/developers. Makes digging faster.", |ui| discogs = field(ui, "discogs-token", &cfg.discogs_token, "optional", true));
         if let Some(text) = discogs {
             config::update(|c| c.discogs_token = text);
         }
         self.lastfm_rows(ui, ctx, &cfg, true);
         let mut own = None;
-        row(ui, "Own Spotify app", &format!("Leave empty. Or your Spotify developer app's Client ID (redirect URI {}) to sign in through it.", crate::auth::REDIRECT_URI), |ui| own = field(ui, "own-app", &cfg.own_app_id, "Client ID", false));
+        row(ui, "Own Spotify app", &format!("Leave empty, or your own Spotify app's Client ID (redirect URI {}).", crate::auth::REDIRECT_URI), |ui| own = field(ui, "own-app", &cfg.own_app_id, "Client ID", false));
         if let Some(text) = own {
             let text = text.trim().to_owned();
             if text.is_empty() || crate::auth::is_client_id(&text) {
