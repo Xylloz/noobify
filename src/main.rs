@@ -2611,7 +2611,12 @@ impl App {
         let acts = ["The Lamplighters", "Mono Harbor", "Vela", "Quiet Engines"];
         (0..60)
             .map(|i| Track {
-                uri: format!("spotify:track:demo{i}"),
+                // From each place a song can come from, as a real list would be.
+                uri: match i % 5 {
+                    1 => format!("youtube:demo{i}"),
+                    3 => format!("soundcloud:demo{i}"),
+                    _ => format!("spotify:track:demo{i}"),
+                },
                 name: format!("{} {}", names[i % names.len()], ["", "II", "(Live)", "(Demo)"][i / 8 % 4]).trim().to_owned(),
                 artists: acts[i % acts.len()].into(),
                 album: names[(i / 4) % names.len()].into(),

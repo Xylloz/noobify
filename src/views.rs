@@ -3236,11 +3236,57 @@ fn paint_ctl(ui: &Ui, rect: Rect, resp: &egui::Response, icon: &str, size: f32, 
 /// give every glyph different margins, so centring the line box leaves many of them
 /// visibly off to one side.
 fn icon_at(ui: &Ui, center: egui::Pos2, icon: &str, size: f32, color: Color32) {
+    if icon == "+" {
+        return plus_at(ui, center, size, color);
+    }
     let galley = ui.painter().layout_no_wrap(icon.to_owned(), FontId::proportional(size), color);
     let ink = galley.mesh_bounds;
     let at = if ink.is_finite() && ink.width() > 0.0 { center - ink.center().to_vec2() } else { center - galley.size() / 2.0 };
     let px = ui.pixels_per_point();
     ui.painter().galley(pos2((at.x * px).round() / px, (at.y * px).round() / px), galley, color);
+}
+
+/// A plus drawn as two bars on whole screen pixels, so its four arms are always the
+/// same length (a font's "+" lands between pixels at small sizes, one arm short).
+fn plus_at(ui: &Ui, center: egui::Pos2, size: f32, color: Color32) {
+    let (across, down) = plus_bars(center, size, ui.pixels_per_point());
+    ui.painter().rect_filled(across, 0.0, color);
+    ui.painter().rect_filled(down, 0.0, color);
+}
+
+/// The two bars of `plus_at`, in points, each edge on a whole screen pixel.
+fn plus_bars(center: egui::Pos2, size: f32, px: f32) -> (Rect, Rect) {
+    let thick = (size * 0.12 * px).round().max(1.0);
+    // The arms either side of the crossing are equal when length and thickness are
+    // both odd or both even.
+    let mut long = (size * 0.62 * px).round();
+    if (long - thick) % 2.0 != 0.0 {
+        long += 1.0;
+    }
+    // The middle on a pixel's centre for odd bars, on a pixel's edge for even ones.
+    let snap = |v: f32| if thick % 2.0 == 1.0 { (v * px).floor() + 0.5 } else { (v * px).round() };
+    let (cx, cy) = (snap(center.x), snap(center.y));
+    let bar = |w: f32, h: f32| Rect::from_center_size(pos2(cx / px, cy / px), vec2(w / px, h / px));
+    (bar(long, thick), bar(thick, long))
+}
+
+#[cfg(test)]
+#[test]
+fn the_plus_has_four_equal_arms_on_whole_pixels() {
+    for px in [1.0, 1.25, 1.5, 1.75, 2.0] {
+        for size in [12.0, 14.0, 15.0, 16.0, 17.0, 20.0] {
+            for at in [pos2(100.0, 50.0), pos2(100.3, 50.7), pos2(33.5, 12.25)] {
+                let (across, down) = plus_bars(at, size, px);
+                let d = |v: f32| v * px;
+                for v in [across.left(), across.right(), across.top(), across.bottom(), down.left(), down.right(), down.top(), down.bottom()] {
+                    assert!((d(v) - d(v).round()).abs() < 1e-3, "edge off a pixel: px {px} size {size}");
+                }
+                let (left, right) = (d(down.left() - across.left()), d(across.right() - down.right()));
+                let (up, below) = (d(across.top() - down.top()), d(down.bottom() - across.bottom()));
+                assert!((left - right).abs() < 1e-3 && (up - below).abs() < 1e-3 && (left - up).abs() < 1e-3, "arms {left} {right} {up} {below}: px {px} size {size}");
+            }
+        }
+    }
 }
 
 /// A round icon control laid out by the surrounding `ui`.
@@ -3459,12 +3505,18 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
             // The album's name leads to the album.
             let mut at = cell(rect, 2);
             if mixed {
-                // A small tag at the end of the column: a dot in the place's colour, and its name.
+                // A small tag at the end of the column: a dot in the place's colour, and
+                // its name, the tag as wide as the name needs.
                 let (name, colour) = source_of(t);
-                let tag = Rect::from_min_max(pos2(at.right() - 84.0, rect.center().y - 9.0), pos2(at.right(), rect.center().y + 9.0));
-                ui.painter().rect_filled(tag, 9.0, colour.gamma_multiply(0.12));
-                ui.painter().circle_filled(pos2(tag.left() + 10.0, tag.center().y), 3.0, colour);
-                ui.painter().text(pos2(tag.left() + 18.0, tag.center().y), Align2::LEFT_CENTER, name, FontId::proportional(10.5), p.text.gamma_multiply(0.85));
+                let words = ui.painter().layout_no_wrap(name.to_owned(), FontId::proportional(11.5), p.text);
+                let w = 9.0 + 6.0 + 6.0 + words.size().x + 9.0;
+                let tag = snap(ui, Rect::from_min_max(pos2(at.right() - w, rect.center().y - 10.0), pos2(at.right(), rect.center().y + 10.0)));
+                ui.painter().rect_filled(tag, 10.0, colour.gamma_multiply(if p.light() { 0.14 } else { 0.16 }));
+                ui.painter().rect_stroke(tag, 10.0, Stroke::new(1.0, colour.gamma_multiply(0.32)), egui::StrokeKind::Inside);
+                ui.painter().circle_filled(pos2(tag.left() + 12.0, tag.center().y), 3.0, colour);
+                let ink = words.mesh_bounds;
+                let y = if ink.is_finite() { tag.center().y - ink.center().y } else { tag.center().y - words.size().y / 2.0 };
+                ui.painter().galley(pos2(tag.left() + 21.0, (y * ui.pixels_per_point()).round() / ui.pixels_per_point()), words, p.text);
                 at.set_right(tag.left() - 8.0);
             }
             let link = (!t.album_id.is_empty()).then(|| ui.interact(at.shrink2(vec2(0.0, 12.0)), ui.scope_id().with(("album", index)), Sense::click()));
