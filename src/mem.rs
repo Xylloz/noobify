@@ -1,0 +1,96 @@
+//! Where memory goes. With `--trace`, every few seconds a line in trace.log: the
+//! process's private memory, the heap (when built with the `memprobe` feature, which
+//! counts every allocation), the textures (font atlas, pictures) and what egui's
+//! loaders hold (picture files, decoded pixels).
+
+use std::time::Duration;
+
+#[cfg(feature = "memprobe")]
+mod counting {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    pub static HEAP: AtomicUsize = AtomicUsize::new(0);
+    pub struct Counting;
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            HEAP.fetch_add(l.size(), Ordering::Relaxed);
+            unsafe { System.alloc(l) }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            HEAP.fetch_sub(l.size(), Ordering::Relaxed);
+            unsafe { System.dealloc(p, l) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+            HEAP.fetch_add(new, Ordering::Relaxed);
+            HEAP.fetch_sub(l.size(), Ordering::Relaxed);
+            unsafe { System.realloc(p, l, new) }
+        }
+    }
+    #[global_allocator]
+    static A: Counting = Counting;
+}
+
+fn private_bytes() -> usize {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut c: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut _, c.cb) != 0 {
+            return c.PrivateUsage;
+        }
+    }
+    0
+}
+
+/// While tracing, writes a line every five seconds, from a thread of its own (a window
+/// in the background draws seldom, and the lines must keep coming).
+pub fn report(ctx: &eframe::egui::Context) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    if !std::env::args().any(|a| a == "--trace") {
+        return;
+    }
+    let ctx = ctx.clone();
+    STARTED.call_once(move || {
+        std::thread::spawn(move || {
+            loop {
+                line(&ctx);
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+    });
+}
+
+fn line(ctx: &eframe::egui::Context) {
+    let mb = |b: usize| b as f64 / 1048576.0;
+    #[cfg(feature = "memprobe")]
+    let heap = counting::HEAP.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(feature = "memprobe"))]
+    let heap = 0;
+    let (mut font, mut pictures, mut count, mut biggest) = (0usize, 0usize, 0usize, Vec::new());
+    for (_, meta) in ctx.tex_manager().read().allocated() {
+        if meta.name.contains("font") {
+            font += meta.bytes_used();
+        } else {
+            pictures += meta.bytes_used();
+            count += 1;
+            biggest.push((meta.bytes_used(), format!("{}x{}", meta.size[0], meta.size[1])));
+        }
+    }
+    biggest.sort_by(|a, b| b.0.cmp(&a.0));
+    let loaders = ctx.loaders();
+    let bytes: usize = loaders.bytes.lock().iter().map(|l| l.byte_size()).sum();
+    let images: usize = loaders.image.lock().iter().map(|l| l.byte_size()).sum();
+    let big: Vec<String> = biggest.iter().take(4).map(|(b, s)| format!("{s}={:.1}", mb(*b))).collect();
+    crate::trace(&format!(
+        "mem private {:.0} heap {:.0} | textures: font {:.1}, {count} pictures {:.1} (largest {}) | loaders: files {:.1}, decoded {:.1}",
+        mb(private_bytes()),
+        mb(heap),
+        mb(font),
+        mb(pictures),
+        big.join(" "),
+        mb(bytes),
+        mb(images)
+    ));
+}

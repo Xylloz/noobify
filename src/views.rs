@@ -111,6 +111,7 @@ impl eframe::App for App {
             return self.login_ui(ui);
         }
         crate::art::trim(&ctx);
+        crate::mem::report(&ctx);
         self.update_spectrum(&ctx);
         if self.mini || !matches!(self.nav, Some(Nav::NowPlaying)) {
             self.video = None; // the picture is only decoded while it can be seen
@@ -1391,18 +1392,19 @@ impl App {
         let art_h = if wide { side * 9.0 / 16.0 } else { side };
 
         // Cover, title and artists.
+        // Beside the lyrics the cover starts at the top, so the switches sit on the top
+        // edge of the cover and lyrics.
         let info = if has_words && !stacked {
-            Rect::from_min_size(pos2(top.left(), top.center().y - (art_h + TEXT_H) / 2.0), vec2(side, art_h + TEXT_H))
+            Rect::from_min_size(top.min, vec2(side, art_h + TEXT_H))
         } else if stacked {
             Rect::from_min_size(top.min, vec2(top.width(), art_h))
         } else {
             Rect::from_center_size(top.center(), vec2(top.width().min(side.max(420.0)), art_h + TEXT_H))
         };
         let art = if stacked { Rect::from_min_size(info.min, vec2(side, art_h)) } else { Rect::from_min_size(pos2(info.center().x - side / 2.0, info.top()), vec2(side, art_h)) };
-        // The switches sit on the top edge of what they change: above the cover and
-        // lyrics, at their right end (the cover's, when it is alone in the middle).
-        let edge = if has_words { top.right() } else { art.right() };
-        let row = Rect::from_min_max(pos2(edge - 360.0, info.top() - 10.0 - 24.0), pos2(edge, info.top() - 10.0));
+        // The switches always sit top right, in the room kept for them: the same place
+        // in every layout, and while lyrics are being looked for.
+        let row = Rect::from_min_max(pos2(top.right() - 360.0, top.top() - 10.0 - 24.0), pos2(top.right(), top.top() - 10.0));
         let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Max)));
         corner.spacing_mut().item_spacing.x = 6.0;
         use crate::scenes::{LOOKS, OFF, place};

@@ -10,6 +10,7 @@ mod stress;
 mod bank;
 mod jobs;
 mod procs;
+mod mem;
 mod player;
 mod probe;
 mod session;
@@ -2474,6 +2475,15 @@ impl App {
         if let Some(v) = self.player.as_ref().map(|p| p.volume()).filter(|v| (v - self.volume).abs() > 0.0005) {
             self.volume = v;
             self.muted = None;
+        }
+        // For measuring noobify while it plays: `--play-page` plays the page opened
+        // first, once its songs are in.
+        static PLAYED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !self.loading && !self.page.tracks.is_empty() && std::env::args().any(|a| a == "--play-page") && !PLAYED.swap(true, Ordering::Relaxed) {
+            if let Some(player) = &self.player {
+                trace(&format!("play-page {}", self.page.tracks[0].name));
+                player.play_tracks(self.page.tracks.clone(), 0);
+            }
         }
         let current = self.page_id();
         while let Ok(msg) = self.rx.try_recv() {
