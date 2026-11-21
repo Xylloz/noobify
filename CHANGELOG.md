@@ -11,6 +11,7 @@ Each version has a one-line summary, then its changes under **New**, **Improved*
 A clearer Settings page, colours that run the whole rainbow and move with the song, and pages that are ready before you click.
 
 ### Improved
+- **Less memory**: noobify uses about half the memory it did. Fonts for other scripts are no longer copied into memory, and each cover is kept once, at the size it's drawn, which also makes small covers sharper.
 - **Visualiser colours**: 26 moods instead of 18, with far more red, pink, purple and blue, and none fading to white. Colours now shift into a second mood for choruses, drops and builds, and drift back for verses.
 - **For you opens at once**: Its songs are found in the background while you listen, so the tab no longer starts from scratch.
 - **Your corner of the title bar**: Without Spotify it shows your name and a round mark instead of "YouTube". Its menu says whether Spotify is connected and marks Listening stats and Settings. You can change the name in Settings.
@@ -33,6 +34,7 @@ A clearer Settings page, colours that run the whole rainbow and move with the so
 - **The mood's name** no longer sits above the lyrics.
 - **The Visualiser setting** now picks the player bar's own: a wave, bars or none. Now Playing keeps its own visualiser, switched there.
 - **The equaliser** moved to Settings, as a list of sounds with Custom for its bands. Its button left the player bar.
+- **Bahnschrift** replaces Consolas in the font choices: it's clearer on every theme. If you used Consolas, you're moved to JetBrains Mono.
 - **Removed**: Cover behind the app, and the switch for crates on Home.
 
 ### Fixed
