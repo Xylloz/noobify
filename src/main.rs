@@ -556,6 +556,10 @@ fn main() -> eframe::Result {
         config::update(|c| c.bar_viz = if c.viz_in_bar { 1 } else { 3 });
     }
     // The Discord status starts on from 0.3.5, also for those who had never touched it.
+    // Music videos start on from 0.3.5, also for those who had never touched them.
+    if config::load().video_rev == 0 {
+        config::update(|c| (c.video, c.video_rev) = (true, 1));
+    }
     if config::load().discord_rev == 0 {
         config::update(|c| (c.discord, c.discord_rev) = (true, 1));
     }

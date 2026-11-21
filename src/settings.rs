@@ -207,17 +207,17 @@ impl App {
 
         // The four choices together, as the two ends: everything as it comes, or the lightest.
         let lightest = !self.video_on && self.viz_style == OFF && self.bar_viz == 3 && self.calm;
-        let default = !self.video_on && !self.video_focus && self.viz_style != OFF && self.bar_viz == 1 && !self.calm;
+        let default = self.video_on && !self.video_focus && self.viz_style != OFF && self.bar_viz == 1 && !self.calm;
         let mut preset = None;
         row_wide(ui, "Start from", "Lightest turns off the video and both visualisers and lets the rest sleep while you're in another window. Change any of them after.", |ui| {
             preset = choice(ui, &["Default", "Lightest"], if default { 0 } else if lightest { 1 } else { usize::MAX });
         });
         if let Some(which) = preset {
             let light = which == 1;
-            (self.video_on, self.video_focus, self.bar_viz, self.calm) = (false, light, if light { 3 } else { 1 }, light);
+            (self.video_on, self.video_focus, self.bar_viz, self.calm) = (!light, false, if light { 3 } else { 1 }, light);
             self.viz_style = if light { OFF } else { STAGE };
             let (bar, style, calm) = (self.bar_viz, self.viz_style, self.calm);
-            config::update(|c| (c.video, c.video_focus, c.bar_viz, c.viz_style, c.calm) = (false, light, bar, style, calm));
+            config::update(|c| (c.video, c.video_focus, c.bar_viz, c.viz_style, c.calm) = (!light, false, bar, style, calm));
         }
 
         let mut video = None;

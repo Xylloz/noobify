@@ -12,6 +12,7 @@ A clearer Settings page, colours that run the whole rainbow and move with the so
 
 ### Improved
 - **Performance settings**: A new Performance section in Settings shows how much memory noobify is using and marks what costs the most: music videos (high), the Now Playing visualiser (medium). Each has a lighter choice, such as videos only while noobify is focused, and Lightest sets them all at once. Everything keeps working with any of them.
+- **Music videos on**: A song's official video now shows in Now Playing by default, in place of the cover. Turn it off, or keep it to when noobify is focused, in Settings under Performance.
 - **Keeps moving in the background**: Visualisers and music videos carry on while you're in another window and noobify is still in view. They rest when it's minimized, or whenever you're elsewhere if you choose Pause.
 - **Less memory**: noobify uses about half the memory it did. Fonts for other scripts are no longer copied into memory, and each cover is kept once, at the size it's drawn, which also makes small covers sharper.
 - **Visualiser colours**: 26 moods instead of 18, with far more red, pink, purple and blue, and none fading to white. Colours now shift into a second mood for choruses, drops and builds, and drift back for verses.
