@@ -47,7 +47,9 @@ pub fn show_running() -> bool {
     unsafe {
         windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX);
     }
-    writeln!(stream, "{}", json!({"cmd": "show"})).is_ok()
+    // Opened by Discord for a friend's Join: the Join waits for the running one.
+    let discord = std::env::args().any(|a| a == "--discord");
+    writeln!(stream, "{}", json!({"cmd": "show", "discord": discord})).is_ok()
 }
 
 /// Starts the feed (once) and points it at `player`. While the port is taken it keeps trying.
@@ -89,6 +91,9 @@ fn read(stream: TcpStream) {
         let Ok(line) = line else { return };
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
         if msg["cmd"] == "show" {
+            if msg["discord"] == true {
+                crate::discord::wake();
+            }
             if let Some(ctx) = APP_WINDOW.get() {
                 use eframe::egui::ViewportCommand;
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));

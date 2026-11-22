@@ -19,7 +19,26 @@ const APP_ID: &str = "1573427918020026541";
 /// Join secrets Discord handed over (a friend clicked Join), waiting to be played.
 static JOINS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Whether noobify is talking to the Discord app right now, for Settings to say.
+/// Until when to hold a connection with nothing to show: Discord started noobify
+/// (or a second one) for a friend's Join, which it hands over once noobify connects.
+static WAKE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Discord asked for noobify (`--discord`, which the link Discord opens adds): connect
+/// for a minute to take the Join it has waiting.
+pub fn wake() {
+    *WAKE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + Duration::from_secs(60));
+}
+
+/// Whether Discord is running on this PC: its pipe is there to connect to (asked
+/// without connecting).
+fn discord_running() -> bool {
+    (0..10).any(|i| {
+        let name: Vec<u16> = format!(r"\\.\pipe\discord-ipc-{i}").encode_utf16().chain([0]).collect();
+        unsafe { windows_sys::Win32::System::Pipes::WaitNamedPipeW(name.as_ptr(), 1) != 0 }
+    })
+}
+
+/// Whether Discord is running (and so noobify's status can show), for Settings to say.
 pub static LINKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether this build can show it (it has noobify's Discord application).
@@ -27,12 +46,16 @@ pub fn available() -> bool {
     !APP_ID.is_empty()
 }
 
-/// Starts the thread (once, from `remote::serve`). It keeps a connection while
-/// Discord runs even with the setting off, so a friend's Join still reaches this
-/// noobify; only the listener's own song stays private until they switch it on.
+/// Starts the thread (once, from `remote::serve`). It only holds a connection while
+/// a song shows, as Spotify does: Discord shows an app that is connected with nothing
+/// to say as "Playing noobify", so a pause, the setting off, or nothing playing closes
+/// it. A friend's Join still arrives: Discord opens noobify for it (`wake`).
 pub fn start() {
     if !available() {
         return;
+    }
+    if std::env::args().any(|a| a == "--discord") {
+        wake();
     }
     std::thread::spawn(|| {
         let mut pipe: Option<std::fs::File> = None;
@@ -44,6 +67,31 @@ pub fn start() {
         let mut shown = false;
         loop {
             std::thread::sleep(Duration::from_secs(1));
+            // Listening along shows the listener in their friend's party, setting or no:
+            // joining asked for it.
+            let on = crate::config::load().discord || crate::along::following().is_some();
+            let now = crate::remote::state();
+            // A song on its way changes nothing yet: the last stays up until it plays.
+            if now["loading"] == true && told.is_some() {
+                continue;
+            }
+            share(on);
+            let playing = on && now["playing"] == true && now["track"].is_object();
+            let woken = {
+                let mut wake = WAKE.lock().unwrap_or_else(|e| e.into_inner());
+                if wake.is_some_and(|until| Instant::now() > until) {
+                    *wake = None;
+                }
+                wake.is_some()
+            };
+            if !playing && !woken {
+                if let Some(mut p) = pipe.take() {
+                    let _ = send(&mut p, &json!(null));
+                    (told, shown) = (None, false);
+                }
+                LINKED.store(discord_running(), std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
             LINKED.store(pipe.is_some(), std::sync::atomic::Ordering::Relaxed);
             if pipe.is_none() {
                 if Instant::now() < next_try {
@@ -70,16 +118,11 @@ pub fn start() {
             }
             let joins = std::mem::take(&mut *JOINS.lock().unwrap_or_else(|e| e.into_inner()));
             for secret in joins {
+                *WAKE.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 join(&secret);
             }
-            // Listening along shows the listener in their friend's party, setting or no:
-            // joining asked for it.
-            let on = crate::config::load().discord || crate::along::following().is_some();
-            let now = crate::remote::state();
-            let playing = on && now["playing"] == true && now["track"].is_object();
             let start = crate::now_secs() as i64 * 1000 - now["position_ms"].as_i64().unwrap_or(0);
             let song = now["track"]["uri"].as_str().unwrap_or_default().to_owned();
-            share(on);
             let (size, room) = (crate::along::party_size(), crate::along::room());
             // A song carries on as told while its start stays put; a seek moves it.
             let same = match (&told, playing) {
@@ -107,10 +150,6 @@ pub fn start() {
 pub(crate) fn share(on: bool) {
     let Some(player) = crate::remote::player() else { return };
     let s = player.state.lock().unwrap();
-    // A song on its way changes nothing yet (and doesn't close the room between songs).
-    if s.loading && on {
-        return;
-    }
     let track = s.current().filter(|_| on).cloned();
     let (pos, playing) = (s.position_ms(), s.playing);
     drop(s);
@@ -150,7 +189,7 @@ fn register_launch() {
     set(&key, None, &format!("URL:Run game {APP_ID} protocol"));
     set(&key, Some("URL Protocol"), "");
     set(&format!(r"{key}\DefaultIcon"), None, &exe.display().to_string());
-    set(&format!(r"{key}\shell\open\command"), None, &format!("\"{}\"", exe.display()));
+    set(&format!(r"{key}\shell\open\command"), None, &format!("\"{}\" --discord", exe.display()));
 }
 
 /// The secret on the listener's activity that a friend's Join hands to their noobify:
@@ -220,17 +259,19 @@ fn activity(song: Option<(&Value, i64)>) -> Value {
     // A YouTube upload's album is only "YouTube"; the song names itself then.
     let album = t["album"].as_str().filter(|a| !a.is_empty() && *a != "YouTube").unwrap_or(name);
     let search = |q: &str| format!("https://www.youtube.com/results?search_query={}", crate::api::encode(q));
+    // Discord refuses a whole status for one link or picture over 256 characters.
+    let fits = |u: &String| u.len() <= 256;
     let mut a = json!({
         "type": 2,
         // As Spotify's does, the member list says the song ("Listening to Redbone"),
         // not the app.
         "status_display_type": 2,
         "details": line(name),
-        "details_url": song,
+        "details_url": Some(&song).filter(|u| fits(u)),
         "state": line(&artists),
         "timestamps": {"start": start},
         // noobify's logo sits on the cover, as Spotify's does on theirs.
-        "assets": {"large_text": line(album), "large_url": song, "small_image": LOGO, "small_text": "noobify", "small_url": PAGE},
+        "assets": {"large_text": line(album), "large_url": Some(&song).filter(|u| fits(u)), "small_image": LOGO, "small_text": "noobify", "small_url": PAGE},
         // Join (seen by everyone but the listener) plays the song along in their
         // noobify. Discord takes this or buttons, not both; the song's title links to it.
         // Everyone listening along shows in it (a friend of a friend's Join joins the
@@ -238,13 +279,13 @@ fn activity(song: Option<(&Value, i64)>) -> Value {
         "party": {"id": crate::along::party_id(&crate::along::room()), "size": [crate::along::party_size().min(10), 10]},
         "secrets": {"join": secret()},
     });
-    if !artists.is_empty() {
-        a["state_url"] = json!(search(&artists));
+    if let Some(url) = Some(search(&artists)).filter(|u| !artists.is_empty() && fits(u)) {
+        a["state_url"] = json!(url);
     }
     if let Some(ms) = t["duration_ms"].as_i64().filter(|ms| *ms > 0) {
         a["timestamps"]["end"] = json!(start + ms);
     }
-    if let Some(art) = t["art"].as_str().filter(|u| u.starts_with("https://")) {
+    if let Some(art) = t["art"].as_str().filter(|u| u.starts_with("https://") && u.len() <= 256) {
         a["assets"]["large_image"] = json!(art);
     }
     a
@@ -286,8 +327,23 @@ fn send(p: &mut std::fs::File, activity: &Value) -> std::io::Result<()> {
     let nonce = format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
     frame(p, 1, &json!({"cmd": "SET_ACTIVITY", "args": {"pid": std::process::id(), "activity": activity}, "nonce": nonce}))?;
     let answer = reply(p)?;
-    if answer["evt"] == "ERROR" {
-        log::info!("discord: {}", answer["data"]["message"]);
+    if answer["evt"] == "ERROR" && !activity.is_null() {
+        // Refused (a field Discord won't take): the song plainly, rather than Discord's
+        // bare "Playing noobify" for the whole song.
+        log::info!("discord: refused ({}), showing the song plainly", answer["data"]["message"]);
+        let mut plain = activity.clone();
+        for (at, field) in [("", "details_url"), ("", "state_url"), ("assets", "large_url"), ("assets", "large_image"), ("assets", "small_url")] {
+            let place = if at.is_empty() { &mut plain } else { &mut plain[at] };
+            if let Some(o) = place.as_object_mut() {
+                o.remove(field);
+            }
+        }
+        let nonce = format!("{nonce}p");
+        frame(p, 1, &json!({"cmd": "SET_ACTIVITY", "args": {"pid": std::process::id(), "activity": plain}, "nonce": nonce}))?;
+        let answer = reply(p)?;
+        if answer["evt"] == "ERROR" {
+            log::info!("discord: refused again ({})", answer["data"]["message"]);
+        }
     }
     Ok(())
 }
@@ -368,6 +424,11 @@ mod tests {
         assert_eq!(a["secrets"]["join"], format!("2\t{}", crate::along::room()));
         assert_eq!(a["party"]["id"], crate::along::party_id(&crate::along::room()));
         assert_eq!(a["party"]["size"], serde_json::json!([1, 10]));
+        // Nothing over Discord's 256 characters, which would lose the whole status.
+        let many = serde_json::json!({"uri": "youtube:abc", "name": "X", "artists": "A ".repeat(200), "art": format!("https://x/{}", "y".repeat(300))});
+        let a = super::activity(Some((&many, 0)));
+        assert!(a["state_url"].is_null() && a["assets"]["large_image"].is_null());
+        assert!(a["details_url"].as_str().unwrap().len() <= 256);
         assert_eq!(super::song_url("file:C:/x.mp3", "X", "A"), "https://www.youtube.com/results?search_query=A%20X");
         assert_eq!(super::song_url("soundcloud:0", "X", "A"), "https://soundcloud.com/search/sounds?q=A%20X");
     }
