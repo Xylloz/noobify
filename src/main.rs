@@ -152,7 +152,8 @@ enum Msg {
     Releases(u64, Result<Vec<Card>, String>),
     Done(u64, Result<(), String>),
     Liked(Vec<(String, bool)>),
-    Lyrics(String, Vec<lyrics::Line>, Vec<(u32, String)>),
+    /// The lyrics found for a song, and whether to keep them (`Found::timed_to_upload`).
+    Lyrics(String, Vec<lyrics::Line>, Vec<(u32, String)>, bool),
     /// Portraits, covers and albums for the stats page.
     StatsLooks(stats::Looks),
     /// The listening log was added to from outside; what to say about it.
@@ -342,6 +343,8 @@ struct App {
     /// that opening them is instant, and what is still on its way.
     lyric_kept: std::collections::VecDeque<(String, Vec<lyrics::Line>, Vec<(u32, String)>)>,
     lyric_asked: std::collections::HashSet<String>,
+    /// The second of the song `lyrics_ahead` last looked at the next one in.
+    lyric_second: u32,
     /// Every word heard in the video playing and when, for lighting lyrics word by word.
     lyric_heard: Vec<(u32, String)>,
     hearing: Option<Hearing>,
@@ -1011,6 +1014,7 @@ impl App {
             big_art: None,
             lyric_kept: Default::default(),
             lyric_asked: Default::default(),
+            lyric_second: u32::MAX,
             video_on: config::load().video,
             video_focus: config::load().video_focus,
             calm: config::load().calm,
@@ -2106,7 +2110,15 @@ impl App {
         let (pos, dur) = (s.position_ms(), cur.duration_ms);
         let next = (dur > 0 && dur.saturating_sub(pos) < 30_000).then(|| s.coming(1).into_iter().next()).flatten();
         drop(s);
-        for t in [(pos > 3000).then_some(cur), next].into_iter().flatten() {
+        // A song's words are timed by the upload it plays from, so they wait until that
+        // is found (looked at once a second).
+        let second = pos / 1000;
+        if second == std::mem::replace(&mut self.lyric_second, second) {
+            return;
+        }
+        let wanted = |t: &Track| !self.lyric_kept.iter().any(|(u, ..)| *u == t.uri) && !self.lyric_asked.contains(&t.uri) && lyrics::upload_known(t);
+        let ask: Vec<Track> = [(pos > 3000).then_some(cur), next].into_iter().flatten().filter(|t| wanted(t)).collect();
+        for t in ask {
             self.ask_lyrics(ctx, &t);
         }
     }
@@ -2125,7 +2137,7 @@ impl App {
             };
             let found = lyrics::fetch_heard(&track, &spotify);
             trace(&format!("lyrics: {} lines from {}, {} words heard", found.lines.len(), found.source, found.heard.len()));
-            let _ = tx.send(Msg::Lyrics(track.uri.clone(), found.lines, found.heard));
+            let _ = tx.send(Msg::Lyrics(track.uri.clone(), found.lines, found.heard, found.timed_to_upload));
             ctx.request_repaint();
         });
     }
@@ -2727,12 +2739,17 @@ impl App {
                         (self.stats_looks, self.stats) = (looks, None);
                     }
                 }
-                Msg::Lyrics(uri, lines, heard) => {
+                Msg::Lyrics(uri, lines, heard, keep) => {
                     self.lyric_asked.remove(&uri);
                     if self.lyrics.as_ref().is_some_and(|(u, _)| *u == uri) {
                         self.lyric_heard = heard.clone();
                         self.lyrics = Some((uri.clone(), Some(lines.clone())));
                         self.lyric_at = usize::MAX;
+                    }
+                    // Fetched before the upload was known, they lack its timing: shown if
+                    // wanted now, and fetched again when the song plays.
+                    if !keep {
+                        continue;
                     }
                     self.lyric_kept.retain(|(u, ..)| *u != uri);
                     self.lyric_kept.push_front((uri, lines, heard));

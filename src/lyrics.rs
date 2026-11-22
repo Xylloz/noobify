@@ -98,6 +98,15 @@ pub struct Found {
     pub heard: Vec<(u32, String)>,
     /// Where the words and their times came from, in a few words.
     pub source: &'static str,
+    /// Whether the upload the song plays from was known: its captions time the words.
+    /// Fetched before it was, they are for showing now, not for keeping.
+    pub timed_to_upload: bool,
+}
+
+/// Whether the upload a song will be heard from is known yet (always, for a song
+/// that is itself the upload, from SoundCloud or on this PC).
+pub fn upload_known(t: &Track) -> bool {
+    t.uri.starts_with("youtube:") || crate::youtube::is_track(&t.uri) || crate::youtube::matched_id(t).is_some()
 }
 
 /// The lyrics, with the words heard in the upload the song plays from when YouTube
@@ -105,7 +114,7 @@ pub struct Found {
 /// can be asked.
 pub fn fetch_heard(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync)) -> Found {
     let mut found = Found::default();
-    found.lines = find(t, spotify, &mut found.heard, &mut found.source);
+    found.lines = find(t, spotify, &mut found.heard, &mut found.source, &mut found.timed_to_upload);
     found
 }
 
@@ -161,7 +170,7 @@ pub fn sung(line: &str, start: u32, end: Option<u32>, pos: u32, heard: &[(u32, S
     }).count())
 }
 
-fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), heard: &mut Vec<(u32, String)>, source: &mut &'static str) -> Vec<Line> {
+fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), heard: &mut Vec<(u32, String)>, source: &mut &'static str, known: &mut bool) -> Vec<Line> {
     let secs = (t.duration_ms / 1000) as f64;
     if secs > 15.0 * 60.0 {
         return Vec::new(); // a mix or a full album, not one song
@@ -176,6 +185,7 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), heard
         let own = s.spawn(|| spotify(t).filter(|l| l.iter().any(|l| !l.1.is_empty())));
         (heard_from(t), own.join().ok().flatten())
     });
+    *known = upload.is_some() || (crate::youtube::is_track(&t.uri) && !t.uri.starts_with("youtube:"));
     // How long what is heard runs: times written for a record of another length are
     // not this audio's.
     let clock = heard_secs.unwrap_or(secs);
