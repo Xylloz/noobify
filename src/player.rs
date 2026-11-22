@@ -522,8 +522,11 @@ impl Engine {
             }
             _ => {
                 let backend = audio_backend::find(None).ok_or("No audio output backend available")?;
+                // Spotify's best ("Very high", 320 kbps Ogg Vorbis), as its desktop app
+                // plays it for Premium (which streaming through librespot needs anyway);
+                // librespot goes down the list when a song has no such file.
                 let p = Player::new(
-                    PlayerConfig::default(),
+                    PlayerConfig { bitrate: librespot_playback::config::Bitrate::Bitrate320, ..PlayerConfig::default() },
                     session.clone(),
                     self.mixer.get_soft_volume(),
                     move || backend(None, AudioFormat::default()),

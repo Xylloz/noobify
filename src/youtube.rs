@@ -1500,14 +1500,24 @@ fn measure(path: &std::path::Path) {
     BUSY.lock().unwrap().retain(|p| p != path);
 }
 
-/// By how many dB to turn a measured song up or down to reach -14 LUFS: never so far up
-/// that its highest peak would clip (it stays 1 dB under full scale).
+/// The loudness every song is levelled to: -11 LUFS, Spotify's "Loud" setting. At -14
+/// (its "Normal") noobify at full volume was quieter than Spotify's desktop app.
+const LOUDNESS: f32 = -11.0;
+
+/// What follows the levelling: a limiter that holds peaks 1 dB under full scale, so a
+/// song turned up never clips. It only touches the odd peak; `level=false` keeps it from
+/// changing the volume itself.
+const LIMITER: &str = "alimiter=limit=0.891:attack=5:release=50:level=false";
+
+/// By how many dB to turn a measured song up or down to reach `LOUDNESS`. Up only so
+/// far that the limiter takes at most 4 dB off its highest peak, so a quiet, open
+/// recording isn't squashed to be as loud as a modern master.
 fn gain(path: &std::path::Path) -> Option<f32> {
     let note = std::fs::read_to_string(path.with_extension("loud")).ok()?;
     let mut parts = note.split(' ').map(|p| p.parse::<f32>().ok());
     let (lufs, peak) = (parts.next()??, parts.next()??);
     // Silence measures as -70 and below: nothing to level.
-    (lufs > -60.0).then(|| (-14.0 - lufs).clamp(-15.0, 12.0).min(-1.0 - peak))
+    (lufs > -60.0).then(|| (LOUDNESS - lufs).clamp(-15.0, 12.0).min(3.0 - peak))
 }
 
 static LEVEL: AtomicBool = AtomicBool::new(true);
@@ -2419,20 +2429,19 @@ fn decoder(path: &std::path::Path, from_ms: u32, following: bool, rate: u32) -> 
     let soxr = *SOXR.get_or_init(|| tool("ffmpeg").args(["-hide_banner", "-buildconf"]).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--enable-libsoxr")));
     let resample = if soxr { format!("aresample={rate}:resampler=soxr:precision=28") } else { format!("aresample={rate}") };
     if LEVEL.load(Ordering::Relaxed) {
-        // Every song at the same perceived loudness (-14 LUFS, as streaming services do).
-        // A song whose loudness has been measured is simply turned up or down as a
-        // whole, which leaves its own louds and quiets as they were made. Only the
-        // first play of a song still arriving is levelled as it goes.
-        match gain(path) {
-            Some(db) => cmd.args(["-af", &format!("volume={db:.2}dB,{resample}")]),
-            None => {
-                if path.with_extension("ok").exists() {
-                    let path = path.to_owned();
-                    std::thread::spawn(move || measure(&path));
-                }
-                cmd.args(["-af", &format!("loudnorm=I=-14:TP=-1.5:LRA=11,{resample}")])
+        // Every song at the same perceived loudness (`LOUDNESS`). A song is turned up
+        // or down as a whole, which leaves its own louds and quiets as they were made.
+        // One not measured yet (its first play, while it arrives) gets what most
+        // songs need, and the exact amount from then on. (This used ffmpeg's loudnorm,
+        // which levels as it goes by squeezing the music's dynamics: audibly flatter.)
+        let db = gain(path).unwrap_or_else(|| {
+            if path.with_extension("ok").exists() {
+                let path = path.to_owned();
+                std::thread::spawn(move || measure(&path));
             }
-        };
+            -2.0
+        });
+        cmd.args(["-af", &format!("volume={db:.2}dB,{LIMITER},{resample}")]);
     } else {
         cmd.args(["-af", &resample]);
     }
