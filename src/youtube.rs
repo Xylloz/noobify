@@ -611,27 +611,76 @@ pub fn open(url: &str) -> Result<Lookup, String> {
 
 /// The uploader's chapter markers for a video, as (start in ms, title). Long mixes
 /// usually mark each song this way. Remembered on disk, since they never change.
+/// SoundCloud has no chapters, but a mix's description usually lists its songs with
+/// the time each starts: those become its chapters.
 pub fn chapters(id: &str) -> Vec<(u32, String)> {
-    if id.starts_with("soundcloud:") {
-        return Vec::new();
-    }
+    let page = if is_sound(id) {
+        match sound_link(id) {
+            Some(page) => Some(page),
+            None => return Vec::new(), // not known yet: asked again next time
+        }
+    } else {
+        None
+    };
     let id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
     let file = bank().join(format!("{id}.chapters"));
     if let Some(known) = std::fs::read_to_string(&file).ok().and_then(|s| serde_json::from_str(&s).ok()) {
         return known;
     }
-    let Ok(v) = dump(&[&watch_url(&id)]) else { return Vec::new() };
-    let list: Vec<(u32, String)> = v["chapters"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| Some(((c["start_time"].as_f64()? * 1000.0) as u32, text(&c["title"]))))
-        .collect();
+    let Ok(v) = dump(&[page.as_deref().unwrap_or(&watch_url(&id))]) else { return Vec::new() };
+    let list: Vec<(u32, String)> = match page {
+        Some(_) => chapters_in(&text(&v["description"]), (v["duration"].as_f64().unwrap_or(0.0) * 1000.0) as u32),
+        None => v["chapters"].as_array().into_iter().flatten().filter_map(|c| Some(((c["start_time"].as_f64()? * 1000.0) as u32, text(&c["title"])))).collect(),
+    };
     // A single chapter is just the whole video.
     let list = if list.len() < 2 { Vec::new() } else { list };
     let _ = std::fs::create_dir_all(bank());
     let _ = crate::config::save(file, serde_json::to_string(&list).unwrap_or_default());
     list
+}
+
+/// A tracklist in a description: lines with a time in them ("00:00 Artist - Song",
+/// "[1:02:03] Song", "3. Song 12:40"), as (start in ms, the rest of the line). Only
+/// when there are at least three, in order, within the mix's length (`length_ms`, 0
+/// when not known): a lone time in a description is something else.
+fn chapters_in(description: &str, length_ms: u32) -> Vec<(u32, String)> {
+    const EDGES: &[char] = &['[', ']', '(', ')', '-', '–', '—', '|', ':', '.', ',', ' ', '\t', '~', '@'];
+    let time = |w: &str| -> Option<u32> {
+        let parts: Vec<&str> = w.trim_matches(EDGES).split(':').collect();
+        if !(2..=3).contains(&parts.len()) || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+            return None;
+        }
+        let n: Vec<u32> = parts.iter().map(|p| p.parse().unwrap_or(0)).collect();
+        // Minutes and seconds after the first part are two digits, under 60.
+        if parts[1..].iter().any(|p| p.len() != 2) || n[1..].iter().any(|v| *v >= 60) {
+            return None;
+        }
+        Some(n.iter().fold(0, |t, v| t * 60 + v) * 1000)
+    };
+    let mut list: Vec<(u32, String)> = Vec::new();
+    for line in description.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        // The time leads the line (perhaps after a number: "3. 12:40 Song"), or ends it.
+        let spot = [0, 1].into_iter().filter(|i| *i < words.len()).find(|&i| time(words[i]).is_some() && (i == 0 || words[0].trim_end_matches(['.', ')']).bytes().all(|b| b.is_ascii_digit()))).or_else(|| words.len().checked_sub(1).filter(|&i| i > 0 && time(words[i]).is_some()));
+        let Some(spot) = spot else { continue };
+        let at = time(words[spot]).unwrap_or(0);
+        let rest: Vec<&str> = words.iter().enumerate().filter(|(i, _)| *i != spot && !(spot == 1 && *i == 0)).map(|(_, w)| *w).collect();
+        let mut title = rest.join(" ");
+        // A track number left in front ("03." or "3)") goes too.
+        if let Some((num, after)) = title.split_once(' ')
+            && num.trim_end_matches(['.', ')']).bytes().all(|b| b.is_ascii_digit())
+            && num.ends_with(['.', ')'])
+        {
+            title = after.to_owned();
+        }
+        let title = title.trim_matches(EDGES).to_owned();
+        if !title.is_empty() {
+            list.push((at, title));
+        }
+    }
+    let ordered = list.windows(2).all(|w| w[0].0 < w[1].0);
+    let within = length_ms == 0 || list.iter().all(|(at, _)| *at < length_ms);
+    if list.len() >= 3 && ordered && within { list } else { Vec::new() }
 }
 
 /// Videos matching a search, best first.
@@ -2607,6 +2656,21 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event),
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chapters_in_descriptions() {
+        let mix = "Thanks for listening!\n\nTracklist:\n00:00 Burial - Archangel\n03:58 Four Tet - Lush\n[1:02:03] Floating Points - Silhouettes\nFollow me on IG @someone";
+        assert_eq!(super::chapters_in(mix, 4_000_000), vec![(0, "Burial - Archangel".into()), (238_000, "Four Tet - Lush".into()), (3_723_000, "Floating Points - Silhouettes".into())]);
+        let numbered = "1. Song One 0:00\n2. Song Two 4:10\n3) Song Three 8:45";
+        assert_eq!(super::chapters_in(numbered, 0).iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), ["Song One", "Song Two", "Song Three"]);
+        let colons = "00:00: adjustors1k - ID\n2:59: JaWh - ID\n7:33: Kettama - Picanya 2400";
+        assert_eq!(super::chapters_in(colons, 3_568_331), vec![(0, "adjustors1k - ID".into()), (179_000, "JaWh - ID".into()), (453_000, "Kettama - Picanya 2400".into())]);
+        // A lone time, or times out of order, aren't a tracklist.
+        assert!(super::chapters_in("Recorded live 21:30 at the club", 0).is_empty());
+        assert!(super::chapters_in("05:00 a\n01:00 b\n09:00 c", 0).is_empty());
+        // Nor are times past the end of the mix.
+        assert!(super::chapters_in("00:00 a\n10:00 b\n20:00 c", 900_000).is_empty());
+    }
+
     #[test]
     fn one_video_wanting_a_sign_in_is_not_the_whole_computer_refused() {
         use super::note_refusal;

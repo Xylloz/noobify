@@ -2283,7 +2283,7 @@ impl App {
         if self.demo && track.duration_ms > 0 {
             let list = (0..5).map(|i| (track.duration_ms / 5 * i, format!("Demo chapter {}", i + 1))).collect();
             self.chapters = Some((track.uri.clone(), list));
-        } else if youtube::is_video(&track.uri) {
+        } else if youtube::is_video(&track.uri) || youtube::is_sound(&track.uri) {
             let (tx, ctx, uri) = (self.tx.clone(), ctx.clone(), track.uri.clone());
             std::thread::spawn(move || {
                 let list = youtube::chapters(uri.trim_start_matches("youtube:"));
