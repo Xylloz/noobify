@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Runs check.sh before a push (see there), and makes sure a version tag being pushed
+# is the version in Cargo.toml, which GitHub's release build would refuse later.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 | tr '+' '.')"
+while read -r local_ref _ _ _; do
+    case "$local_ref" in
+        refs/tags/v*)
+            [ "${local_ref#refs/tags/}" = "v$version" ] || { echo "pre-push: tag ${local_ref#refs/tags/}, but Cargo.toml says $version" >&2; exit 1; } ;;
+    esac
+done
+exec ./check.sh

@@ -11,22 +11,18 @@
 #   variable SIGNPATH_ORGANIZATION_ID
 # Until SignPath is set up, the build runs unsigned, as releases have so far.
 #
-# Every push to main or next rehearses the same release, up to but not including
-# signing and publishing, so a step that only fails on the runner shows up then and
-# not on release day.
+# Nothing else runs here: pushes are checked on the developer's machine first
+# (check.sh, through .githooks/pre-push), in a minute instead of twenty.
 
 name: release
 
 on:
   push:
     tags: ["v*"]
-    branches: [main, next]
   workflow_dispatch:
 
-# A newer push to a branch replaces its rehearsal still running; a tag always finishes.
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 permissions:
   contents: read
@@ -151,8 +147,3 @@ jobs:
           PYTHON: python
         run: ./release.sh --packaged --publish
 
-      - name: Rehearse the release notes and manifest
-        if: github.ref_type != 'tag'
-        env:
-          PYTHON: python
-        run: ./release.sh --packaged

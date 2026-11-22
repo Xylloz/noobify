@@ -17,6 +17,8 @@
 #
 #   ./release.sh             build, test, write dist/latest.json, list what to upload
 #   ./release.sh --publish   then also create the release with gh
+#   ./release.sh --check     only that this version's notes and manifest can be made
+#                            (check.sh runs it before every push)
 #   --packaged               use what package.sh already made in dist (the GitHub
 #                            build tests, packages and signs in steps of its own)
 #
@@ -37,6 +39,7 @@ cd "$(dirname "$0")"
 
 publish=""
 packaged=""
+check=""
 # python3 here, python on a GitHub runner.
 python="${PYTHON:-python3}"
 # UTF-8 in and out: Windows' Python would otherwise write cp1252, which has no
@@ -46,6 +49,7 @@ for arg in "$@"; do
     case "$arg" in
         --publish) publish=1 ;;
         --packaged) packaged=1 ;;
+        --check) check=1 ;;
         *) echo "release.sh: unknown argument $arg" >&2; exit 2 ;;
     esac
 done
@@ -61,7 +65,7 @@ case "$NOOBIFY_DOWNLOAD_BASE" in
 esac
 
 # A release is exactly what is committed, so it can be built again later.
-if [ -n "$(git status --porcelain)" ]; then
+if [ -z "$check" ] && [ -n "$(git status --porcelain)" ]; then
     echo "release.sh: there are uncommitted changes; commit or stash them first" >&2
     git status --short >&2
     exit 1
@@ -70,18 +74,20 @@ fi
 command -v wslpath >/dev/null 2>&1 && export WSLENV="NOOBIFY_UPDATE_URL:${WSLENV:-}"
 [ -n "$NOOBIFY_UPDATE_URL" ] || echo "release.sh: NOOBIFY_UPDATE_URL is not set: this build will not look for updates" >&2
 
-if [ -z "$packaged" ]; then
+if [ -z "$packaged" ] && [ -z "$check" ]; then
     cargo.exe test --release -q
     ./package.sh
 fi
 
 setup="$(ls "dist/Noobify-$version-setup.exe" 2>/dev/null || true)"
 zip="dist/Noobify-$version.zip"
+[ -n "$check" ] && setup="dist/Noobify-$version-setup.exe"
 [ -n "$setup" ] || { echo "release.sh: no setup program was built; Inno Setup 6 is needed (winget install JRSoftware.InnoSetup)" >&2; exit 1; }
 
 # The release's notes: this version's section of CHANGELOG.md, word for word, then how
 # to install it.
 notes="dist/notes-$version.md"
+[ -z "$check" ] || notes="$(mktemp)"
 NOOBIFY_VERSION="$version" NOOBIFY_SETUP="$(basename "$setup")" NOOBIFY_ZIP="$(basename "$zip")" "$python" - > "$notes" <<'EOF'
 import os, re, sys
 env = os.environ
@@ -101,6 +107,11 @@ EOF
 # The one line an update offer shows: the summary under this version's heading.
 : "${NOOBIFY_NOTES:=$(sed -n '1p' "$notes")}"
 export NOOBIFY_NOTES
+if [ -n "$check" ]; then
+    rm -f "$notes"
+    [ -n "$NOOBIFY_NOTES" ] || { echo "release.sh: $version's section of CHANGELOG.md has no summary line" >&2; exit 1; }
+    exit 0
+fi
 
 sum="$(sha256sum "$setup" | cut -d' ' -f1)"
 NOOBIFY_VERSION="$version" NOOBIFY_SETUP="$(basename "$setup")" NOOBIFY_SUM="$sum" "$python" - > dist/latest.json <<'EOF'
