@@ -6,6 +6,24 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.3.9
+
+Desktop follows Wallpaper Engine, video wallpapers can move behind noobify, songs have their menu everywhere, and SoundCloud mixes get chapters.
+
+### New
+- **Wallpaper Engine**: With the Desktop theme and Wallpaper Engine running, noobify takes its colours and backdrop from the wallpaper Wallpaper Engine shows on its monitor, instead of the Windows one.
+- **Moving video wallpapers**: Turn it on under Theme and a Wallpaper Engine video wallpaper plays behind noobify too, blurred like the still one. It keeps its own time, so opening noobify or changing songs picks up where the video would be by now, and its loop never jumps. It rests while noobify is out of sight, in the mini player or on battery.
+- **Wallpaper moves with the music**: Another switch under Theme: the Desktop wallpaper brightens a little on each kick and bass note.
+- **Chapters for SoundCloud mixes**: A SoundCloud mix whose description lists its tracklist with times now has chapters, like YouTube mixes.
+
+### Improved
+- **Add to a playlist from anywhere**: Right-click the playing song on Now Playing (its cover, video or title) or in the player bar for the same menu songs have in lists. Now Playing has the heart too, and after saving a song, a second click on the heart adds it to a playlist.
+- **Wallpapers fill the screen**: Desktop's wallpaper now fills the screen the way Windows does, cut to shape instead of stretched, and a new wallpaper fades in over the old one.
+- **Sound**: Songs that need converting to your speakers' sample rate are converted more carefully.
+
+### Fixed
+- **Song menu**: A song's right-click menu listed Save to your library twice.
+
 ## 0.3.8.1
 
 Better sound, a volume bar that goes quieter and louder like Spotify's, and Liked Songs that say when they're loading.
