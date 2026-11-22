@@ -976,6 +976,27 @@ impl App {
                 });
                 ui.label(RichText::new("The songs appear here in a few seconds, with Play at the top. It keeps adding more as you listen.").color(p.dim));
             }
+            // A playlist (Liked Songs most of all) arrives a batch at a time: say that more
+            // is on the way, and how many are in so far, so a short list is not taken
+            // for the whole of it. (Not while the last copy is shown and a new one is read
+            // behind it: that one is whole.)
+            if self.page.label == "playlist" && self.loading && self.fresh.is_none() && self.page_error.is_none() {
+                let n = self.page.tracks.len();
+                let what = match (&self.nav, n) {
+                    (Some(Nav::Liked), 0) => "Getting your liked songs from Spotify…".to_owned(),
+                    (Some(Nav::Liked), n) => format!("{n} liked songs so far. Getting the rest from Spotify…"),
+                    (_, 0) => "Getting this playlist's songs…".to_owned(),
+                    (_, n) => format!("{n} songs so far. Getting the rest…"),
+                };
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(what).color(p.dim));
+                });
+                if matches!(self.nav, Some(Nav::Liked)) {
+                    ui.label(RichText::new("A few thousand songs can take a minute the first time. After that they open straight away.").size(12.0).color(p.dim));
+                }
+            }
             if let Some((at, text)) = &self.toast {
                 if at.elapsed().as_secs() < 8 {
                     ui.horizontal(|ui| {

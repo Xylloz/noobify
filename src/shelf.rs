@@ -129,6 +129,12 @@ pub async fn playlists(session: &Session) -> Result<Vec<Listed>, String> {
 /// What the listener keeps of one kind, newest first, as (uri, when added in seconds):
 /// `"collection"` is their liked songs and saved albums, `"artist"` who they follow.
 pub async fn kept(session: &Session, set: &str) -> Result<Vec<(String, u64)>, String> {
+    kept_pages(session, set, false).await
+}
+
+/// `kept`, or only its first page (300) when `first`: enough to show something while
+/// a big collection is read in full.
+async fn kept_pages(session: &Session, set: &str, first: bool) -> Result<Vec<(String, u64)>, String> {
     let mut headers = http::HeaderMap::new();
     headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/vnd.collection-v2.spotify.proto"));
     let (mut found, mut page) = (Vec::new(), String::new());
@@ -155,7 +161,7 @@ pub async fn kept(session: &Session, set: &str) -> Result<Vec<(String, u64)>, St
             }
         }
         page = text(&bytes, 2);
-        if page.is_empty() {
+        if page.is_empty() || first {
             break;
         }
     }
@@ -287,6 +293,34 @@ pub async fn lyrics(session: &Session, id: &str) -> Option<Vec<(Option<u32>, Str
 /// The uris of the listener's liked songs, newest first.
 pub async fn liked(session: &Session) -> Result<Vec<String>, String> {
     Ok(kept(session, "collection").await?.into_iter().map(|(uri, _)| uri).filter(|uri| uri.starts_with("spotify:track:")).collect())
+}
+
+/// The newest of the liked songs, from one page of the collection: a list of 4000
+/// takes 14 pages, and the Liked Songs page shows these while the rest are read.
+pub async fn liked_first(session: &Session) -> Result<Vec<String>, String> {
+    Ok(kept_pages(session, "collection", true).await?.into_iter().map(|(uri, _)| uri).filter(|uri| uri.starts_with("spotify:track:")).collect())
+}
+
+/// The liked songs, read once and shared for a few minutes: every page that opens asks
+/// which of its songs are liked, and each of them reading the whole collection again
+/// (fourteen pages for 4000 songs) crowded out the Liked Songs page itself. Asked
+/// while a read is under way, it waits for that read rather than starting another.
+pub fn liked_shared(player: &crate::player::PlayerHandle) -> Result<std::sync::Arc<Vec<String>>, String> {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    static LIKED: Mutex<Option<(Instant, Arc<Vec<String>>)>> = Mutex::new(None);
+    static READING: Mutex<()> = Mutex::new(());
+    let fresh = || LIKED.lock().unwrap().as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(300)).map(|(_, l)| l.clone());
+    if let Some(l) = fresh() {
+        return Ok(l);
+    }
+    let _one = READING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(l) = fresh() {
+        return Ok(l);
+    }
+    let l = Arc::new(player.through(|session| async move { liked(&session).await })??);
+    *LIKED.lock().unwrap() = Some((Instant::now(), l.clone()));
+    Ok(l)
 }
 
 /// The songs behind some of those uris.

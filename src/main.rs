@@ -1148,6 +1148,9 @@ impl App {
                     send(Msg::Library(Kind::Playlist, playlists));
                     send(Msg::Library(Kind::Album, albums));
                     send(Msg::Library(Kind::Artist, artists));
+                    // Then the liked songs' list, read once for every page that asks
+                    // what is liked, and for Liked Songs to open without the wait.
+                    let _ = shelf::liked_shared(&player);
                 }
                 Ok((_, Err(e))) | Err(e) => send(Msg::LibraryFailed(e)),
             }
@@ -1820,12 +1823,23 @@ impl App {
                         if !api.connected() {
                             return Ok(());
                         }
-                        // Spotify's liked songs, less the ones unliked here, a hundred at
-                        // a time so the first are on screen while the rest are read.
+                        // Spotify's liked songs, less the ones unliked here. The newest fifty
+                        // first, from one page of the collection, so a long list shows
+                        // something within a second or two; then the rest, a hundred at a
+                        // time, once the whole list is read.
                         let player = session_player.as_ref().ok_or("Spotify is not connected")?;
                         let unliked = library::unliked();
-                        let mut uris = player.through(|session| async move { shelf::liked(&session).await })??;
-                        uris.retain(|uri| !unliked.contains(uri));
+                        let mut shown = std::collections::HashSet::new();
+                        if let Ok(Ok(first)) = player.through(|session| async move { shelf::liked_first(&session).await }) {
+                            let some: Vec<String> = first.into_iter().filter(|uri| !unliked.contains(uri)).take(50).collect();
+                            if !some.is_empty() {
+                                let songs = player.through(|session| async move { shelf::songs(&session, &some).await })?;
+                                shown.extend(songs.iter().map(|t| t.uri.clone()));
+                                send(Msg::Tracks(id, songs));
+                            }
+                        }
+                        let mut uris = (*shelf::liked_shared(player)?).clone();
+                        uris.retain(|uri| !unliked.contains(uri) && !shown.contains(uri));
                         for some in uris.chunks(100) {
                             if !alive() {
                                 break;
@@ -2059,7 +2073,7 @@ impl App {
         self.liked.extend(unknown.iter().map(|u| (u.clone(), false)));
         let Some(player) = self.player.clone() else { return };
         self.background(ctx, move |_, send| {
-            if let Ok(Ok(liked)) = player.through(|session| async move { shelf::liked(&session).await }) {
+            if let Ok(liked) = shelf::liked_shared(&player) {
                 send(Msg::Liked(unknown.into_iter().map(|uri| (liked.contains(&uri), uri)).map(|(on, uri)| (uri, on)).collect()));
             }
         });
