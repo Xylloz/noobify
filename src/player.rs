@@ -208,7 +208,7 @@ impl PlayerHandle {
             planned: Vec::new(),
             rng: seed,
         }));
-        let mixer = mixer::find(None).ok_or("No audio mixer available")?(MixerConfig::default())
+        let mixer = mixer::find(None).ok_or("No audio mixer available")?(MixerConfig { volume_ctrl: librespot_playback::config::VolumeCtrl::Linear, ..MixerConfig::default() })
             .map_err(|e| e.to_string())?;
         let (tx, rx) = unbounded_channel();
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -385,7 +385,7 @@ impl PlayerHandle {
     }
 
     pub fn set_volume(&self, v: f32) {
-        self.mixer.set_volume((v.clamp(0.0, 1.0) * u16::MAX as f32) as u16);
+        self.mixer.set_volume((loudness(v.clamp(0.0, 1.0)) * u16::MAX as f32) as u16);
         self.volume.store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
@@ -1100,6 +1100,13 @@ pub fn drive(act: impl FnOnce(&PlayerHandle)) {
         act(player);
         woke();
     }
+}
+
+/// The gain for a volume slider at `v` (0 to 1), the same for every source. Squared, as
+/// before, the bottom third was all but silent (10% was 40 dB down); to the power 1.5
+/// it is 30 dB down there and 9 dB at half, closer to how Spotify's slider feels.
+pub fn loudness(v: f32) -> f32 {
+    v.clamp(0.0, 1.0).powf(1.5)
 }
 
 /// Settings changed which keys noobify holds: take them again, at once.

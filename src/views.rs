@@ -1942,7 +1942,7 @@ impl App {
                 Hot::Back5 => player.seek(pos.saturating_sub(5000)),
                 Hot::Ahead5 if dur > 0 => player.seek((pos + 5000).min(dur.saturating_sub(1000))),
                 Hot::Louder | Hot::Quieter => {
-                    // From where it was before muting, so Ctrl+Up after M unmutes.
+                    // From where it was before muting, so ↑ after M unmutes.
                     let step = if act == Hot::Louder { 0.05 } else { -0.05 };
                     let v = (self.muted.take().unwrap_or(self.volume) + step).clamp(0.0, 1.0);
                     self.volume = v;
@@ -2116,11 +2116,34 @@ impl App {
                 let vol_w = (side - 300.0 - if along { 76.0 } else { 0.0 }).min(84.0);
                 if vol_w >= 36.0 {
                     let (rect, vol) = ui.allocate_exact_size(vec2(vol_w, 16.0), Sense::click_and_drag());
-                    let vol = hover(vol, "Volume\tCtrl+↑↓");
+                    let vol = hover(vol, "Volume\t↑↓ or scroll");
                     if let Some(v) = paint_bar(ui, rect, &vol, self.volume, p.accent2) {
                         self.volume = v;
                         self.muted = None;
                         player.set_volume(v);
+                    }
+                    // The wheel over the bar: 5% a notch, up for louder. (Read from the
+                    // wheel's own events: the scroll delta is sped up for long lists.)
+                    let wheel: f32 = if vol.hovered() {
+                        ui.input(|i| {
+                            i.events
+                                .iter()
+                                .map(|e| match e {
+                                    egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => delta.y / 50.0,
+                                    egui::Event::MouseWheel { delta, .. } => delta.y.signum(),
+                                    _ => 0.0,
+                                })
+                                .sum()
+                        })
+                    } else {
+                        0.0
+                    };
+                    if wheel != 0.0 {
+                        let v = (self.volume + wheel * 0.05).clamp(0.0, 1.0);
+                        self.volume = v;
+                        self.muted = None;
+                        player.set_volume(v);
+                        config::update(|c| c.volume = v);
                     }
                     if vol.drag_stopped() || vol.clicked() {
                         let v = self.volume;

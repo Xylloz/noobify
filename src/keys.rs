@@ -2,8 +2,8 @@
 //! (Ctrl+/) and the hints in tooltips, so the three can never disagree.
 //!
 //! The choices follow what people know from other players and from Windows: Space
-//! plays, the arrows seek, Ctrl with the arrows skips and sets the volume (as in
-//! Spotify), Alt with them goes back and forward like a browser, / searches (as on
+//! plays, left and right seek, up and down set the volume, Ctrl with left and right
+//! skips (as in Spotify), Alt with them goes back and forward like a browser, / searches (as on
 //! YouTube). The places people go most are one letter each: H Home, D Dig, N Now
 //! Playing. Single keys only work while nothing is being typed, so typing "h" in a
 //! search never leaves the page; the Ctrl ones that open a place work while typing too.
@@ -75,8 +75,8 @@ pub const ALL: [Shortcut; 23] = [
     s(Act::Prev, Key::ArrowLeft, Held::Ctrl, "Ctrl+←", "Previous song (or chapter)", PLAYBACK, false),
     s(Act::Ahead5, Key::ArrowRight, Held::Nothing, "→", "Forward 5 seconds", PLAYBACK, false),
     s(Act::Back5, Key::ArrowLeft, Held::Nothing, "←", "Back 5 seconds", PLAYBACK, false),
-    s(Act::Louder, Key::ArrowUp, Held::Ctrl, "Ctrl+↑", "Volume up", PLAYBACK, false),
-    s(Act::Quieter, Key::ArrowDown, Held::Ctrl, "Ctrl+↓", "Volume down", PLAYBACK, false),
+    s(Act::Louder, Key::ArrowUp, Held::Nothing, "↑", "Volume up", PLAYBACK, false),
+    s(Act::Quieter, Key::ArrowDown, Held::Nothing, "↓", "Volume down", PLAYBACK, false),
     s(Act::Mute, Key::M, Held::Nothing, "M", "Mute or unmute", PLAYBACK, false),
     s(Act::Shuffle, Key::S, Held::Ctrl, "Ctrl+S", "Shuffle on or off", PLAYBACK, false),
     s(Act::Repeat, Key::R, Held::Ctrl, "Ctrl+R", "Repeat: off, all, this song", PLAYBACK, false),

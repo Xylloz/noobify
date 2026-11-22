@@ -64,7 +64,7 @@ impl Output {
                     }
                     let v = f32::from_bits(shared.volume.load(Ordering::Relaxed));
                     // (A test run plays everything, but silently.)
-                    let target = if shared.paused.load(Ordering::Relaxed) || crate::offscreen() { 0.0 } else { v * v };
+                    let target = if shared.paused.load(Ordering::Relaxed) || crate::offscreen() { 0.0 } else { crate::player::loudness(v) };
                     eq.sync(rate);
                     let mut queue = shared.queue.lock().unwrap();
                     for frame in out.chunks_mut(channels) {
