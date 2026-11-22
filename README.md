@@ -7,6 +7,50 @@ Discord status, with friends able to listen along.
 
 Written in Rust with [egui](https://github.com/emilk/egui). Free, MIT.
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Xylloz/noobify-releases/main/brand/now-playing.png" alt="Now Playing with synced lyrics, in the Skyline theme" width="880">
+</p>
+
+<table>
+  <tr>
+    <td width="50%"><img src="https://raw.githubusercontent.com/Xylloz/noobify-releases/main/brand/home.png" alt="Home, in the Midnight theme"></td>
+    <td width="50%"><img src="https://raw.githubusercontent.com/Xylloz/noobify-releases/main/brand/stage.png" alt="The Stage visualiser, in the Ember theme"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>Home</b> · Midnight</sub></td>
+    <td align="center"><sub><b>Stage visualiser</b> · Ember</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="https://raw.githubusercontent.com/Xylloz/noobify-releases/main/brand/stats.png" alt="Listening stats"></td>
+    <td width="50%"><img src="https://raw.githubusercontent.com/Xylloz/noobify-releases/main/brand/liked.png" alt="Liked Songs, in the Ember theme"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub><b>Listening stats</b> · Midnight</sub></td>
+    <td align="center"><sub><b>Liked Songs</b> · Ember</sub></td>
+  </tr>
+</table>
+
+## Features
+
+- **One library for everything**: YouTube, SoundCloud and, if you sign in, your Spotify
+  playlists and liked songs, all played from YouTube and SoundCloud. Paste any playlist
+  link and it opens as a normal playlist.
+- **Synced lyrics** from LRCLIB, line by line or word by word, and **music videos** lined
+  up with the record.
+- **The Dig**: crates by sound, place and era, and Discogs digging by how few people own
+  a record. **For you**: suggestions from what you really play.
+- **Listening stats**: time listened, top artists and songs, every play, streaks, with
+  Spotify history import.
+- **Themes and visualisers**: Skyline, Desktop (follows your wallpaper and Wallpaper
+  Engine, video wallpapers included), Dark, Midnight, Light and Ember.
+- **Discord**: your song on your status, and friends can join and listen along.
+- **Chapters** for long YouTube and SoundCloud mixes, **downloads** as MP3 or WAV,
+  **Last.fm** scrobbling, global hotkeys and Windows' media panel.
+- **Updates itself**, verified, and never asks for admin rights.
+
+The [releases page](https://github.com/Xylloz/noobify-releases) has the full tour for
+people installing it.
+
 **[Download it](https://github.com/Xylloz/noobify-releases/releases/latest)**: run
 `Noobify-<version>-setup.exe`. Installed copies update themselves. What's in each
 version is in [CHANGELOG.md](CHANGELOG.md).
@@ -29,6 +73,15 @@ winget install DenoLand.Deno
 ```
 
 Run with `--offscreen` to keep a test window off the desktop and unfocused.
+
+### Demo mode and screenshots
+
+`--demo` runs with made-up songs and no accounts. Handy flags with it: `--now` (Now
+Playing), `--page liked|album|artist`, `--stats [span] --stats-all`, `--stats-open N`,
+`--theme N` (0 Desktop, 1 Dark, 2 Midnight, 3 Light, 4 Ember, 5 Skyline), `--size WxH`
+and `--no-queue`. Set `NOOBIFY_DEMO_ART` to a folder of covers (`01.jpg`, `02.jpg`...)
+and the demo uses them, with lyrics and a visualiser that moves without sound; that's
+how the screenshots above are made.
 
 ## Checks
 
@@ -78,6 +131,7 @@ fourth number (`version = "0.3.6+1"`, tagged `v0.3.6.1`); `release.sh` explains.
 | `src/lyrics.rs`, `captions.rs` | Lyrics from LRCLIB, timed against YouTube captions |
 | `src/video.rs` | Music videos lined up with the record |
 | `src/viz.rs`, `scenes.rs`, `vibe.rs`, `theme.rs` | Visualisers, song colours, themes |
+| `src/wallpaper.rs` | Wallpaper Engine, and video wallpapers behind the Desktop theme |
 | `src/discord.rs`, `along.rs`, `link.rs` | Discord status, listening along, `noobify://` links |
 | `src/panel.rs`, `keys.rs` | Windows' media panel, keyboard shortcuts |
 | `src/update.rs`, `news.rs` | Updates, and What's new |

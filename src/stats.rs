@@ -271,7 +271,7 @@ fn demo() -> Vec<Play> {
             let (a, s) = ((i * i / 7) as usize % artists.len(), (i * 5 / 3) as usize % songs.len());
             let a = if i % 3 == 0 { a.min(2) } else { a };
             let name = if i < 5 { format!("Fresh Cut {}", i + 1) } else if i % 23 < 4 && i < 400 { "On A Loop".to_owned() } else { songs[s].to_owned() };
-            Some(Play { at, ms: 120_000 + (i % 7) as u32 * 21_000, uri: format!("{}:demo{a}{s}", from[(i % 4) as usize]), name, artist: artists[a].into(), album: albums[(a + s) % albums.len()].into(), art: None, dur: 260_000, from: String::new() })
+            Some(Play { at, ms: 120_000 + (i % 7) as u32 * 21_000, uri: format!("{}:demo{a}{s}", from[(i % 4) as usize]), name, artist: artists[a].into(), album: albums[(a + s) % albums.len()].into(), art: crate::App::demo_art(s), dur: 260_000, from: String::new() })
         })
         .collect();
     plays.sort_by_key(|p| p.at);

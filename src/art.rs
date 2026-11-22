@@ -114,6 +114,11 @@ impl load::BytesLoader for Loader {
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str) -> load::BytesLoadResult {
+        // A picture on this PC (the demo's covers, see `App::demo_art`).
+        if let Some(path) = uri.strip_prefix("file://") {
+            let bytes = std::fs::read(plain(path).0).map_err(|e| load::LoadError::Loading(e.to_string()))?;
+            return Ok(load::BytesPoll::Ready { size: None, bytes: load::Bytes::Shared(bytes.into()), mime: None });
+        }
         if !uri.starts_with("http://") && !uri.starts_with("https://") {
             return Err(load::LoadError::NotSupported);
         }

@@ -874,6 +874,12 @@ pub(crate) fn lively(ctx: &egui::Context, only_focused: bool) -> bool {
     in_view(ctx) && (!only_focused || bench() || ctx.input(|i| i.focused))
 }
 
+/// A demo run for screenshots (NOOBIFY_DEMO_ART names a folder of covers): covers on
+/// everything, and a visualiser that moves though nothing is heard.
+pub(crate) fn showcase() -> bool {
+    std::env::var_os("NOOBIFY_DEMO_ART").is_some()
+}
+
 /// A `--bench` run: a test run whose window is on the screen, animating as if it
 /// had the focus (with `--blur`, as it does without the focus).
 pub(crate) fn bench() -> bool {
@@ -2175,7 +2181,26 @@ impl App {
         self.lyrics = Some((track.uri.clone(), None));
         self.lyric_heard.clear();
         if self.demo {
-            self.lyrics = Some((track.uri.clone(), Some((0..40).map(|i| (Some(i * 4000), format!("Demo lyric line number {}", i + 1))).collect())));
+            // Words of our own, so the demo looks like a song with lyrics.
+            const WORDS: [&str; 16] = [
+                "We left the porch light on for you",
+                "The harbour hums a song we knew",
+                "Salt in the air and static on the line",
+                "I count the waves to pass the time",
+                "Low tide, low tide",
+                "Everything we lost comes washing back tonight",
+                "Low tide, low tide",
+                "Hold me where the water meets the light",
+                "Paper boats and evening news",
+                "Neon spilling on our shoes",
+                "You said forever like it's easy to say",
+                "I said it back, then drifted away",
+                "Low tide, low tide",
+                "Every little thing is coming back to shore",
+                "Low tide, low tide",
+                "I don't need the ocean anymore",
+            ];
+            self.lyrics = Some((track.uri.clone(), Some((0..40).map(|i| (Some(i * 4000), WORDS[i as usize % WORDS.len()].to_owned())).collect())));
             return;
         }
         if let Some((_, lines, heard)) = self.lyric_kept.iter().find(|(uri, ..)| *uri == track.uri) {
@@ -2281,7 +2306,8 @@ impl App {
             }
         }
         self.chapters = Some((track.uri.clone(), Vec::new()));
-        if self.demo && track.duration_ms > 0 {
+        // (Not in screenshots: a single song with chapters would look odd.)
+        if self.demo && track.duration_ms > 0 && !showcase() {
             let list = (0..5).map(|i| (track.duration_ms / 5 * i, format!("Demo chapter {}", i + 1))).collect();
             self.chapters = Some((track.uri.clone(), list));
         } else if youtube::is_video(&track.uri) || youtube::is_sound(&track.uri) {
@@ -2999,6 +3025,14 @@ impl App {
         }
     }
 
+    /// A demo cover for the `i`th name, from the pictures in NOOBIFY_DEMO_ART (01.jpg,
+    /// 02.jpg...), for screenshots (see `showcase`); none without it.
+    pub(crate) fn demo_art(i: usize) -> Option<String> {
+        let dir = std::env::var("NOOBIFY_DEMO_ART").ok()?;
+        let count = std::fs::read_dir(&dir).ok()?.filter(|e| e.as_ref().is_ok_and(|e| e.path().extension().is_some_and(|x| x == "jpg"))).count();
+        (count > 0).then(|| format!("file://{}/{:02}.jpg", dir.replace('\\', "/"), i % count + 1))
+    }
+
     fn demo_tracks() -> Vec<Track> {
         let names = ["Night Drive", "Paper Lanterns", "Low Tide", "Static Bloom", "Glass Hours", "Ember Line", "Slow Orbit", "Kite Season"];
         let acts = ["The Lamplighters", "Mono Harbor", "Vela", "Quiet Engines"];
@@ -3014,6 +3048,8 @@ impl App {
                 artists: acts[i % acts.len()].into(),
                 album: names[(i / 4) % names.len()].into(),
                 duration_ms: 150_000 + (i as u32 * 7919) % 120_000,
+                art: Self::demo_art(i % names.len()),
+                art_big: Self::demo_art(i % names.len()),
                 ..Default::default()
             })
             .collect()
@@ -3021,7 +3057,7 @@ impl App {
 
     fn demo_cards(sub: &str) -> Vec<Card> {
         let names = ["Night Drive", "Paper Lanterns", "Low Tide", "Static Bloom", "Glass Hours", "Ember Line", "Slow Orbit", "Kite Season", "Harbor Lights", "Soft Machines", "Violet Hour", "Tin Roof"];
-        names.iter().map(|n| Card { id: n.to_string(), name: n.to_string(), sub: sub.into(), ..Default::default() }).collect()
+        names.iter().enumerate().map(|(i, n)| Card { id: n.to_string(), name: n.to_string(), sub: sub.into(), art: Self::demo_art(i), ..Default::default() }).collect()
     }
 
     fn demo_page(&self, nav: &Nav) -> Page {

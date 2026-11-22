@@ -336,6 +336,19 @@ impl App {
         }
         let Some(viz) = &mut self.viz else { return };
         let (bars, peaks) = viz.bars(BANDS, ctx.input(|i| i.stable_dt).min(0.1), playing);
+        let mut bars = bars.to_vec();
+        let mut kick = None;
+        if self.demo && crate::showcase() {
+            // Screenshots are silent: music made up, a kick twice a second on a bass-heavy slope.
+            let t = ctx.input(|i| i.time) as f32;
+            let k = (-((t * 2.0).fract()) * 6.0).exp();
+            for (i, b) in bars.iter_mut().enumerate() {
+                let f = i as f32 / BANDS as f32;
+                let wobble = 0.5 + 0.5 * (t * 3.1 + f * 17.0).sin() * (t * 1.7 + f * 9.0).cos();
+                *b = ((1.0 - f).powf(1.3) * (0.35 + 0.4 * wobble) + k * (1.0 - f * 4.0).max(0.0) * 0.45).clamp(0.0, 1.0);
+            }
+            kick = Some(k);
+        }
         let bass = bars.iter().take(8).sum::<f32>() / 8.0;
         // The song's vibe hears it too, to breathe with it.
         if playing {
@@ -347,7 +360,7 @@ impl App {
         }
         (self.spectrum, self.spectrum_peaks) = (bars.to_vec(), peaks);
         // The glow swells with the bass and kicks on each beat.
-        self.beat = viz.beat();
+        self.beat = kick.unwrap_or_else(|| viz.beat());
         self.pulse = (bass * 0.65 + self.beat * 0.35).min(1.0);
         // Animate while the window can be seen (focused or not, unless the visualisers
         // are set to rest in the background); minimized it costs nothing.
