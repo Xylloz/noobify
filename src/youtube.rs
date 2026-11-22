@@ -1417,6 +1417,9 @@ pub struct Cache {
     done: AtomicBool,
     /// What yt-dlp said when nothing arrived.
     why: Mutex<String>,
+    /// Nobody wants this song any more (skipped past before it had all come): the
+    /// download stops, and what came is thrown away (see `let_go`).
+    cancel: AtomicBool,
 }
 
 impl Cache {
@@ -2272,8 +2275,8 @@ pub fn ensure(source: Source) -> Arc<Cache> {
     let key = key_of(&source);
     let path = bank().join(format!("{key}.audio"));
     let complete = path.with_extension("ok"); // written only once the whole file is saved
-    if let Some((_, cache)) = ACTIVE.lock().unwrap().iter().find(|(k, _)| *k == key) {
-        return cache.clone();
+    if let Some(cache) = running(&key) {
+        return cache;
     }
     // A match is kept with what was searched for. Audio that was matched to a search
     // since put differently may be another song altogether, so it is matched afresh;
@@ -2301,34 +2304,43 @@ pub fn ensure(source: Source) -> Arc<Cache> {
     }
     let mut active = ACTIVE.lock().unwrap();
     if let Some((_, cache)) = active.iter().find(|(k, _)| *k == key) {
+        if cache.cancel.load(Ordering::Relaxed) {
+            // Let go of just now: once it has cleared out, this starts afresh.
+            drop(active);
+            return ensure(source);
+        }
         return cache.clone();
     }
     if complete.exists() {
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if size > 0 {
-            return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Default::default() });
+            return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Default::default(), cancel: Default::default() });
         }
     }
     let _ = std::fs::create_dir_all(bank());
-    let cache = Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default() });
+    let cache = Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default() });
     active.push((key.clone(), cache.clone()));
     let job = cache.clone();
     std::thread::spawn(move || {
+        let empty = || job.bytes.load(Ordering::Relaxed) == 0 && !job.cancel.load(Ordering::Relaxed);
         // The quick way first, then the thorough one for the few videos that need it.
         fill(&job, &source, true);
-        if job.bytes.load(Ordering::Relaxed) == 0 && !held_off(&source) && !gated(&source) {
+        if empty() && !held_off(&source) && !gated(&source) {
             crate::trace("audio: quick way gave nothing, trying the thorough way");
             fill(&job, &source, false);
         }
-        if job.bytes.load(Ordering::Relaxed) == 0 && !held_off(&source) && !gated(&source) {
+        if empty() && !held_off(&source) && !gated(&source) {
             // YouTube now and then refuses a download outright; another go usually works.
             std::thread::sleep(Duration::from_millis(1500));
             fill(&job, &source, false);
         }
-        if job.bytes.load(Ordering::Relaxed) == 0 {
+        if empty() {
             stand_in(&job, &source);
         }
-        if job.bytes.load(Ordering::Relaxed) > 0 {
+        if job.cancel.load(Ordering::Relaxed) {
+            crate::trace("audio: skipped past, download stopped");
+            let _ = std::fs::remove_file(&job.path);
+        } else if job.bytes.load(Ordering::Relaxed) > 0 {
             let _ = crate::config::save(&complete, b"");
             banked(|set| set.insert(key.clone()));
             crate::bank::added(job.bytes.load(Ordering::Relaxed));
@@ -2340,6 +2352,31 @@ pub fn ensure(source: Source) -> Arc<Cache> {
         job.done.store(true, Ordering::Relaxed);
     });
     cache
+}
+
+/// The download of this song under way, if there is one. One that was let go of is
+/// waited out (it stops within moments), so a fresh one never shares its file.
+fn running(key: &str) -> Option<Arc<Cache>> {
+    loop {
+        let found = ACTIVE.lock().unwrap().iter().find(|(k, _)| k == key).map(|(_, c)| c.clone());
+        match found {
+            Some(c) if c.cancel.load(Ordering::Relaxed) => std::thread::sleep(Duration::from_millis(20)),
+            other => return other,
+        }
+    }
+}
+
+/// Done with a song: if it is still coming and nothing else wants it (not the bank's
+/// fetching ahead, nor a song playing it), its download stops. Skipping through a
+/// queue would otherwise leave a download running for every song passed, crowding
+/// out the one landed on, and enough at once get this computer refused by YouTube.
+pub fn let_go(cache: Arc<Cache>) {
+    let active = ACTIVE.lock().unwrap();
+    // Held by the list of downloads, the download itself and this.
+    // (It stays listed until it has cleared out: see `running`.)
+    if !cache.done.load(Ordering::Relaxed) && Arc::strong_count(&cache) <= 3 && active.iter().any(|(_, c)| Arc::ptr_eq(c, &cache)) {
+        cache.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 /// When a song's own video gives nothing (YouTube wants a sign-in for it, or it was
@@ -2360,6 +2397,9 @@ fn stand_in(job: &Cache, source: &Source) {
         return;
     }
     for other in &others {
+        if job.cancel.load(Ordering::Relaxed) {
+            return;
+        }
         crate::trace(&format!("audio: {id} gave nothing; {other} stands in for {query}"));
         let other_source = Source::Video(other.clone(), None);
         fill(job, &other_source, true);
@@ -2372,6 +2412,40 @@ fn stand_in(job: &Cache, source: &Source) {
         }
     }
     *job.why.lock().unwrap() = "Neither this video nor another upload of the song would play".into();
+}
+
+/// Whether this song's audio is all in the bank already.
+fn in_bank(source: &Source) -> bool {
+    bank().join(key_of(source)).with_extension("ok").exists()
+}
+
+/// Every song asked of YouTube, for the tests.
+#[cfg(test)]
+pub(crate) static ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The queue's next songs to fetch ahead (see `ahead`), by key.
+static AHEAD: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Fetches the queue's next songs into the bank, in place of the ones asked for
+/// before: a song that is no longer coming up (skipped past, or the queue changed) is
+/// not fetched after all, and its download stops if it had started. `now` is the song
+/// starting, which is kept if it was being fetched ahead.
+pub fn ahead(now: Option<&Source>, sources: Vec<Source>) {
+    *AHEAD.lock().unwrap() = now.into_iter().chain(&sources).map(key_of).collect();
+    for source in sources {
+        let key = key_of(&source);
+        let wanted = move || AHEAD.lock().unwrap().contains(&key);
+        crate::jobs::fetch(crate::jobs::Pri::Soon, move || {
+            if !wanted() {
+                return;
+            }
+            let cache = ensure(source);
+            while !cache.done.load(Ordering::Relaxed) && wanted() {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            let_go(cache);
+        });
+    }
 }
 
 /// Fetches these into the bank behind what the listener is waiting for, one whole
@@ -2390,9 +2464,17 @@ pub fn preload(pri: crate::jobs::Pri, sources: Vec<Source>) {
 
 fn fill(cache: &Cache, source: &Source, quick: bool) {
     use std::io::Write;
+    if cache.cancel.load(Ordering::Relaxed) {
+        return;
+    }
     let Ok(mut file) = std::fs::File::create(&cache.path) else { return };
     crate::trace("audio: asking YouTube");
+    #[cfg(test)]
+    ASKED.lock().unwrap().push(key_of(source));
     for strict in [true, false] {
+        if cache.cancel.load(Ordering::Relaxed) {
+            return;
+        }
         let Ok(mut child) = download(source, strict, quick) else { break };
         let Some(mut out) = child.stdout.take() else { break };
         // What it has to say for itself, read alongside so it never blocks on a full pipe.
@@ -2407,7 +2489,7 @@ fn fill(cache: &Cache, source: &Source, quick: bool) {
         let mut chunk = [0u8; 32 * 1024];
         loop {
             match out.read(&mut chunk) {
-                Ok(n) if n > 0 && file.write_all(&chunk[..n]).is_ok() => {
+                Ok(n) if n > 0 && !cache.cancel.load(Ordering::Relaxed) && file.write_all(&chunk[..n]).is_ok() => {
                     let _ = file.flush();
                     if cache.bytes.fetch_add(n as u64, Ordering::Relaxed) == 0 {
                         crate::trace("audio: first bytes arrived");
@@ -2504,13 +2586,29 @@ fn decoder(path: &std::path::Path, from_ms: u32, following: bool, rate: u32) -> 
 pub fn play(source: Source, volume: Arc<AtomicU32>, on: impl Fn(Event) + Send + 'static) -> Playback {
     let ctl = Arc::new(Ctl::default());
     let shared = ctl.clone();
+    // When the last song started only a moment ago, the listener is skipping through:
+    // one not in the bank yet is asked of YouTube only once they stop on it.
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let skipping = LAST.lock().unwrap().replace(std::time::Instant::now()).is_some_and(|t| t.elapsed() < Duration::from_millis(800));
     std::thread::spawn(move || {
         // Everything queued waits until this song has started.
         let mut waited = crate::jobs::waited();
+        if skipping && !in_bank(&source) {
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(50));
+                if shared.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+        }
         let cache = ensure(source);
         if let Err(e) = stream(&cache, &shared, &volume, &on, &mut waited) {
-            on(Event::Failed(e));
+            // (Not for a song already skipped past: a newer one is on.)
+            if !shared.stop.load(Ordering::Relaxed) {
+                on(Event::Failed(e));
+            }
         }
+        let_go(cache);
     });
     Playback(ctl)
 }

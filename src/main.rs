@@ -2220,7 +2220,7 @@ impl App {
         if self.demo {
             return;
         }
-        let mut s = player.state.lock().unwrap();
+        let s = player.state.lock().unwrap();
         let Some(cur) = s.current().cloned() else { return };
         if !s.playing || s.loading {
             return;

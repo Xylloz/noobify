@@ -1262,7 +1262,7 @@ impl App {
             }
             Some(Act::Shuffle) => {
                 if let (Some(pl), false) = (&self.player, shown.is_empty()) {
-                    pl.state.lock().unwrap().shuffle = true;
+                    pl.state.lock().unwrap().set_shuffle(true);
                     let start = (ui.input(|i| i.time) * 1000.0) as usize % shown.len();
                     pl.play_tracks(list(), start);
                 }
@@ -2055,7 +2055,7 @@ impl App {
         let p = pal();
         let (cur, playing, loading, pos, shuffle, repeat, error) = {
             let s = player.state.lock().unwrap();
-            (s.current().cloned(), s.playing, s.loading, s.position_ms(), s.shuffle, s.repeat, s.error.clone().filter(|_| !self.demo))
+            (s.current().cloned(), s.playing, s.loading, s.position_ms(), s.shuffle(), s.repeat, s.error.clone().filter(|_| !self.demo))
         };
         if playing {
             // Animate smoothly while the window can be seen; tick once a second otherwise.
@@ -2093,7 +2093,8 @@ impl App {
                 Hot::Mute => self.toggle_mute(&player),
                 Hot::Shuffle => {
                     let mut s = player.state.lock().unwrap();
-                    s.shuffle = !s.shuffle;
+                    let on = !s.shuffle();
+                    s.set_shuffle(on);
                 }
                 Hot::Repeat => {
                     let mut s = player.state.lock().unwrap();
@@ -2298,7 +2299,7 @@ impl App {
             ui.painter().circle_filled(pos2(cx + dx, y + 14.0), 1.6, color);
         };
         if ctl_at(ui, at(-92.0, 30.0), "shuffle", icons().shuffle, 14.0, if shuffle { p.accent } else { p.dim }, &keys::hint("Shuffle", Hot::Shuffle)).clicked() {
-            player.state.lock().unwrap().shuffle = !shuffle;
+            player.state.lock().unwrap().set_shuffle(!shuffle);
         }
         if shuffle {
             dot(ui, -92.0, p.accent);
@@ -2532,9 +2533,9 @@ impl App {
             return;
         }
 
-        let (len, index, cur, pos) = {
+        let (coming, cur, pos) = {
             let s = player.state.lock().unwrap();
-            (s.queue.len(), s.index.unwrap_or(0), s.current().cloned(), s.position_ms())
+            (s.upcoming(), s.current().cloned(), s.position_ms())
         };
         let Some(cur) = cur else {
             ui.label(RichText::new("Nothing queued. Double-click a song to play it.").color(p.dim));
@@ -2556,7 +2557,7 @@ impl App {
         }
         ui.add_space(14.0);
 
-        let upcoming = len.saturating_sub(index + 1);
+        let upcoming = coming.len();
         // A video with chapters lists them here, with the one playing marked.
         let chapters = self.chapters_for(&ui.ctx().clone(), &cur);
         if !chapters.is_empty() {
@@ -2605,7 +2606,7 @@ impl App {
             // Copy just the visible slice so the engine is not blocked while painting.
             let visible: Vec<(usize, Track)> = {
                 let s = player.state.lock().unwrap();
-                rows.filter_map(|r| s.queue.get(index + 1 + r).map(|t| (index + 1 + r, t.clone()))).collect()
+                rows.filter_map(|r| coming.get(r).and_then(|&i| s.queue.get(i).map(|t| (i, t.clone())))).collect()
             };
             for (i, t) in visible {
                 let (start, pressed) = song_row_with(ui, &t, false, &[("\u{f00d}", "Remove from queue"), ("\u{f05e}", "Not interested: remove it and stop suggesting it")]);

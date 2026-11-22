@@ -28,16 +28,19 @@ pub struct State {
     pub index: Option<usize>,
     pub playing: bool,
     pub loading: bool,
-    pub shuffle: bool,
+    shuffle: bool,
     pub repeat: Repeat,
     pub error: Option<String>,
     /// The queue ran out; pressing play starts the current track over.
     ended: bool,
     pos_ms: u32,
     pos_at: Instant,
-    history: Vec<usize>,
-    /// With shuffle on: the songs already chosen to come next, so they can be fetched early.
-    planned: Vec<usize>,
+    /// Shuffle's play order: every queue index once, the song playing at `at`. It is
+    /// dealt once, when shuffle goes on or a new queue starts, so going back and forth
+    /// walks the same order (as in any music player) and what is fetched ahead is what
+    /// plays. Kept only while shuffle is on.
+    order: Vec<usize>,
+    at: usize,
     rng: u64,
 }
 
@@ -65,6 +68,119 @@ impl State {
         (self.rng % n as u64) as usize
     }
 
+    pub fn shuffle(&self) -> bool {
+        self.shuffle
+    }
+
+    /// Turns shuffle on (dealing a fresh order, the song playing first) or off (the
+    /// queue's own order carries on from the song playing).
+    pub fn set_shuffle(&mut self, on: bool) {
+        if on && !self.shuffle {
+            self.shuffle = true;
+            self.deal();
+        }
+        self.shuffle = on;
+    }
+
+    /// A new shuffled order: the song playing, then everything else at random.
+    fn deal(&mut self) {
+        let len = self.queue.len();
+        let cur = self.index.filter(|i| *i < len);
+        let mut rest: Vec<usize> = (0..len).filter(|i| Some(*i) != cur).collect();
+        for i in (1..rest.len()).rev() {
+            let j = self.random(i + 1);
+            rest.swap(i, j);
+        }
+        self.order = cur.into_iter().chain(rest).collect();
+        self.at = 0;
+    }
+
+    /// The queue indices still to come, in the order they will play.
+    pub fn upcoming(&self) -> Vec<usize> {
+        let Some(cur) = self.index else { return Vec::new() };
+        if self.shuffle { self.order.get(self.at + 1..).unwrap_or_default().to_vec() } else { (cur + 1..self.queue.len()).collect() }
+    }
+
+    /// Plays queue entry `index` next: picked from the songs still to come (the ones
+    /// before it count as passed), or from anywhere else.
+    fn go_to(&mut self, index: usize) {
+        if self.shuffle && self.index != Some(index) {
+            match self.order.iter().position(|i| *i == index) {
+                Some(p) if p > self.at => self.at = p,
+                found => {
+                    if let Some(p) = found {
+                        self.order.remove(p);
+                        self.at = self.at.saturating_sub(1);
+                    }
+                    self.at = (self.at + 1).min(self.order.len());
+                    self.order.insert(self.at, index);
+                }
+            }
+        }
+        self.index = Some(index);
+    }
+
+    /// Back one song: the one heard before this, in the order they played.
+    fn back(&mut self) {
+        let Some(cur) = self.index else { return };
+        self.index = Some(if self.shuffle {
+            self.at = self.at.saturating_sub(1);
+            self.order.get(self.at).copied().unwrap_or(cur)
+        } else {
+            cur.saturating_sub(1)
+        });
+    }
+
+    /// Songs added at the end of the queue. With shuffle on they are dealt in among
+    /// what is still to come. True when the first of them starts playing.
+    fn append(&mut self, tracks: Vec<Track>) -> bool {
+        let start = self.index.is_none() && !tracks.is_empty();
+        for t in tracks {
+            self.queue.push(t);
+            let new = self.queue.len() - 1;
+            if self.index.is_none() {
+                self.index = Some(new);
+                if self.shuffle {
+                    self.deal();
+                }
+            } else if self.shuffle {
+                let from = (self.at + 1).min(self.order.len());
+                let slot = from + self.random(self.order.len() - from + 1);
+                self.order.insert(slot, new);
+            }
+        }
+        start
+    }
+
+    /// Takes a song that isn't playing out of the queue; the rest keep their order.
+    fn take_out(&mut self, index: usize) {
+        self.queue.remove(index);
+        if let Some(cur) = self.index.filter(|cur| *cur > index) {
+            self.index = Some(cur - 1);
+        }
+        if let Some(p) = self.order.iter().position(|i| *i == index) {
+            self.order.remove(p);
+            if p < self.at {
+                self.at -= 1;
+            }
+        }
+        self.order.iter_mut().filter(|i| **i > index).for_each(|i| *i -= 1);
+    }
+
+    /// One song right after the one playing.
+    fn insert_next(&mut self, track: Track) -> bool {
+        let Some(i) = self.index else { return self.append(vec![track]) };
+        self.queue.insert(i + 1, track);
+        for h in self.order.iter_mut().filter(|h| **h > i) {
+            *h += 1;
+        }
+        if self.shuffle {
+            let at = (self.at + 1).min(self.order.len());
+            self.order.insert(at, i + 1);
+        }
+        false
+    }
+
     /// The index that would follow the current one in plain (unshuffled) order.
     fn linear_next(&self) -> Option<usize> {
         let next = self.index? + 1;
@@ -77,20 +193,12 @@ impl State {
         }
     }
 
-    /// The next `count` tracks in the order they will play. With shuffle on this
-    /// settles that order, so what is fetched ahead is what actually plays.
-    pub fn coming(&mut self, count: usize) -> Vec<Track> {
+    /// The next `count` tracks in the order they will play.
+    pub fn coming(&self, count: usize) -> Vec<Track> {
         let Some(cur) = self.index else { return Vec::new() };
         let len = self.queue.len();
         let order: Vec<usize> = if self.shuffle {
-            let history = self.history.clone();
-            self.planned.retain(|i| *i < len && *i != cur && !history.contains(i));
-            let mut left: Vec<usize> = (0..len).filter(|i| *i != cur && !history.contains(i) && !self.planned.contains(i)).collect();
-            while self.planned.len() < count && !left.is_empty() {
-                let pick = self.random(left.len());
-                self.planned.push(left.swap_remove(pick));
-            }
-            self.planned.iter().copied().take(count).collect()
+            self.upcoming().into_iter().take(count).collect()
         } else {
             (1..=count).map(|n| cur + n).map(|i| if self.repeat == Repeat::All && len > 0 { i % len } else { i }).filter(|i| *i < len && *i != cur).collect()
         };
@@ -110,19 +218,18 @@ impl State {
             std::thread::spawn(move || crate::dig::heard_out(&t, !auto));
         }
         let next = if self.shuffle {
-            self.history.push(cur);
-            let mut left: Vec<usize> = (0..self.queue.len()).filter(|i| !self.history.contains(i)).collect();
-            if left.is_empty() && self.repeat == Repeat::All {
-                self.history.clear();
-                left = (0..self.queue.len()).filter(|&i| i != cur || self.queue.len() == 1).collect();
-            }
-            self.planned.retain(|i| left.contains(i) && *i != cur);
-            if !self.planned.is_empty() {
-                Some(self.planned.remove(0))
-            } else if left.is_empty() {
-                None
+            if self.at + 1 < self.order.len() {
+                self.at += 1;
+                Some(self.order[self.at])
+            } else if self.repeat == Repeat::All && !self.queue.is_empty() {
+                // Another time round, in a new order that doesn't start with this song.
+                self.deal();
+                if self.order.len() > 1 {
+                    self.order.rotate_left(1);
+                }
+                Some(self.order[0])
             } else {
-                Some(left[self.random(left.len())])
+                None
             }
         } else {
             self.linear_next()
@@ -139,7 +246,9 @@ impl State {
 
 enum Cmd {
     Connect,
-    LoadCurrent,
+    /// Start the queue's current song. Each asks with the next number of `loads`; only
+    /// the newest is carried out, so a burst of skips starts just the song landed on.
+    LoadCurrent(u64),
     Play,
     Pause,
     Seek(u32),
@@ -162,6 +271,12 @@ enum Cmd {
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
+/// Asks the engine to start the current song (see `Cmd::LoadCurrent`).
+fn load_current(tx: &UnboundedSender<Cmd>, loads: &AtomicU64) {
+    let n = loads.fetch_add(1, Ordering::SeqCst) + 1;
+    let _ = tx.send(Cmd::LoadCurrent(n));
+}
+
 /// What the playback session knows of an artist.
 #[derive(Default)]
 pub struct Artist {
@@ -182,6 +297,7 @@ pub struct Artist {
 pub struct PlayerHandle {
     pub state: Arc<Mutex<State>>,
     tx: UnboundedSender<Cmd>,
+    loads: Arc<AtomicU64>,
     mixer: Arc<dyn Mixer>,
     /// Bits of the volume as an `f32`, for YouTube playback.
     volume: Arc<AtomicU32>,
@@ -204,8 +320,8 @@ impl PlayerHandle {
             ended: false,
             pos_ms: 0,
             pos_at: Instant::now(),
-            history: Vec::new(),
-            planned: Vec::new(),
+            order: Vec::new(),
+            at: 0,
             rng: seed,
         }));
         let mixer = mixer::find(None).ok_or("No audio mixer available")?(MixerConfig { volume_ctrl: librespot_playback::config::VolumeCtrl::Linear, ..MixerConfig::default() })
@@ -217,8 +333,10 @@ impl PlayerHandle {
             .build()
             .map_err(|e| e.to_string())?;
         let volume_bits = Arc::new(AtomicU32::new(volume.to_bits()));
+        let loads = Arc::new(AtomicU64::new(0));
         let engine = Engine {
             tx: tx.clone(),
+            loads: loads.clone(),
             volume: volume_bits.clone(),
             yt: None,
             yt_count: 0,
@@ -233,7 +351,7 @@ impl PlayerHandle {
             events: None,
         };
         std::thread::spawn(move || rt.block_on(engine.run(rx)));
-        let handle = Self { state, tx, mixer, volume: volume_bits };
+        let handle = Self { state, tx, loads, mixer, volume: volume_bits };
         handle.set_volume(volume);
         let _ = handle.tx.send(Cmd::Connect);
         crate::remote::serve(handle.clone());
@@ -244,22 +362,20 @@ impl PlayerHandle {
     pub fn play_tracks(&self, tracks: Vec<Track>, index: usize) {
         let mut s = self.state.lock().unwrap();
         s.queue = tracks;
-        s.history.clear();
-        s.planned.clear();
         s.index = Some(index);
+        if s.shuffle {
+            s.deal();
+        }
         drop(s);
-        let _ = self.tx.send(Cmd::LoadCurrent);
+        load_current(&self.tx, &self.loads);
     }
 
     pub fn jump(&self, index: usize) {
         let mut s = self.state.lock().unwrap();
         if index < s.queue.len() {
-            if let Some(cur) = s.index {
-                s.history.push(cur);
-            }
-            s.index = Some(index);
+            s.go_to(index);
             drop(s);
-            let _ = self.tx.send(Cmd::LoadCurrent);
+            load_current(&self.tx, &self.loads);
         }
     }
 
@@ -269,54 +385,43 @@ impl PlayerHandle {
         if index >= s.queue.len() || s.index == Some(index) {
             return;
         }
-        s.queue.remove(index);
-        if let Some(cur) = s.index.filter(|cur| *cur > index) {
-            s.index = Some(cur - 1);
-        }
-        let s = &mut *s;
-        for list in [&mut s.history, &mut s.planned] {
-            list.retain(|i| *i != index);
-            list.iter_mut().filter(|i| **i > index).for_each(|i| *i -= 1);
-        }
+        s.take_out(index);
     }
 
     /// Drops everything after the current song.
     pub fn clear_upcoming(&self) {
         let mut s = self.state.lock().unwrap();
         let Some(cur) = s.index else { return };
-        s.queue.truncate(cur + 1);
-        s.history.retain(|i| *i <= cur);
-        s.planned.clear();
+        if !s.shuffle {
+            s.queue.truncate(cur + 1);
+            return;
+        }
+        // What has played stays, in the order it played (Back still walks it).
+        let heard: Vec<usize> = s.order.iter().take(s.at + 1).copied().collect();
+        let mut kept = heard.clone();
+        kept.sort_unstable();
+        let queue = std::mem::take(&mut s.queue);
+        s.queue = kept.iter().map(|&i| queue[i].clone()).collect();
+        let new = |i: usize| kept.binary_search(&i).unwrap_or(0);
+        s.order = heard.iter().map(|&i| new(i)).collect();
+        s.at = s.order.len().saturating_sub(1);
+        s.index = Some(new(cur));
     }
 
     /// Adds several songs to the end of the queue.
     pub fn enqueue_all(&self, tracks: Vec<Track>) {
-        for t in tracks {
-            self.enqueue(t, false);
+        if self.state.lock().unwrap().append(tracks) {
+            load_current(&self.tx, &self.loads);
         }
     }
 
     /// Inserts right after the current track, or appends to the end.
     pub fn enqueue(&self, track: Track, next: bool) {
         let mut s = self.state.lock().unwrap();
-        let start_now = s.index.is_none();
-        match s.index {
-            Some(i) if next => {
-                // Shift remembered shuffle history past the insertion point.
-                for h in s.history.iter_mut().filter(|h| **h > i) {
-                    *h += 1;
-                }
-                for h in s.planned.iter_mut().filter(|h| **h > i) {
-                    *h += 1;
-                }
-                s.queue.insert(i + 1, track);
-            }
-            _ => s.queue.push(track),
-        }
-        if start_now {
-            s.index = Some(s.queue.len() - 1);
-            drop(s);
-            let _ = self.tx.send(Cmd::LoadCurrent);
+        let start = if next { s.insert_next(track) } else { s.append(vec![track]) };
+        drop(s);
+        if start {
+            load_current(&self.tx, &self.loads);
         }
     }
 
@@ -325,28 +430,33 @@ impl PlayerHandle {
         if s.index.is_none() {
             return;
         }
-        let cmd = if s.ended { Cmd::LoadCurrent } else if s.playing { Cmd::Pause } else { Cmd::Play };
-        let _ = self.tx.send(cmd);
+        if s.ended {
+            load_current(&self.tx, &self.loads);
+        } else {
+            let _ = self.tx.send(if s.playing { Cmd::Pause } else { Cmd::Play });
+        }
     }
 
     pub fn next(&self) {
         if self.state.lock().unwrap().advance(false) {
-            let _ = self.tx.send(Cmd::LoadCurrent);
+            load_current(&self.tx, &self.loads);
         }
     }
 
     /// Restarts the track, or goes to the previous one when near the start.
     pub fn prev(&self) {
         let mut s = self.state.lock().unwrap();
-        let Some(cur) = s.index else { return };
+        if s.index.is_none() {
+            return;
+        }
         if s.position_ms() > 3000 {
             drop(s);
             self.seek(0);
             return;
         }
-        s.index = Some(if s.shuffle { s.history.pop().unwrap_or(cur) } else { cur.saturating_sub(1) });
+        s.back();
         drop(s);
-        let _ = self.tx.send(Cmd::LoadCurrent);
+        load_current(&self.tx, &self.loads);
     }
 
     /// Lets the keyboard's (or headset's) media keys, and the shortcuts that work
@@ -450,6 +560,8 @@ impl PlayerHandle {
 
 struct Engine {
     tx: UnboundedSender<Cmd>,
+    /// How many times the current song was asked for (see `Cmd::LoadCurrent`).
+    loads: Arc<AtomicU64>,
     volume: Arc<AtomicU32>,
     /// The YouTube video playing now, with its number.
     yt: Option<(u64, youtube::Playback)>,
@@ -549,7 +661,10 @@ impl Engine {
                     self.fail(e);
                 }
             }
-            Cmd::LoadCurrent => {
+            Cmd::LoadCurrent(n) => {
+                if n != self.loads.load(Ordering::SeqCst) {
+                    return; // a newer ask is on its way, for the song landed on
+                }
                 self.load().await;
                 self.top_up().await;
             }
@@ -560,13 +675,13 @@ impl Engine {
                     self.yt = None;
                     self.state.lock().unwrap().loading = true;
                 }
-                let (tx, state, notify) = (self.tx.clone(), self.state.clone(), self.notify.clone());
+                let (tx, loads, state, notify) = (self.tx.clone(), self.loads.clone(), self.state.clone(), self.notify.clone());
                 std::thread::spawn(move || {
                     if let Err(e) = youtube::use_version(&track, want) {
                         state.lock().unwrap().error = Some(e);
                     }
                     if current {
-                        let _ = tx.send(Cmd::LoadCurrent);
+                        load_current(&tx, &loads);
                     }
                     notify();
                 });
@@ -642,7 +757,7 @@ impl Engine {
             self.yt = Some((number, playback));
             // Fetch the next few songs into the bank, so they start without a wait.
             let next = self.state.lock().unwrap().coming(4);
-            youtube::preload(crate::jobs::Pri::Soon, next.iter().filter_map(|t| self.youtube_source(t)).collect());
+            youtube::ahead(self.youtube_source(&track).as_ref(), next.iter().filter_map(|t| self.youtube_source(t)).collect());
             return;
         }
         match (self.connect().await, SpotifyUri::from_uri(&track.uri)) {
@@ -715,7 +830,7 @@ impl Engine {
             }
             youtube::Event::Ended => {
                 if s.advance(true) {
-                    let _ = self.tx.send(Cmd::LoadCurrent);
+                    load_current(&self.tx, &self.loads);
                 } else {
                     (s.playing, s.loading, s.ended) = (false, false, true);
                     s.set_pos(0);
@@ -750,7 +865,7 @@ impl Engine {
     async fn top_up(&mut self) {
         const ADD: usize = 10;
         let cur = {
-            let mut s = self.state.lock().unwrap();
+            let s = self.state.lock().unwrap();
             if s.repeat != Repeat::Off || !s.coming(1).is_empty() {
                 return;
             }
@@ -764,7 +879,7 @@ impl Engine {
             let mut s = state.lock().unwrap();
             if s.current().is_some_and(|t| t.uri == playing) {
                 let fresh: Vec<Track> = found.into_iter().filter(|t| !s.queue.iter().any(|q| q.uri == t.uri) && !crate::dig::unwanted(t)).take(ADD).collect();
-                s.queue.extend(fresh);
+                s.append(fresh);
             }
         };
         if youtube::is_track(&cur.uri) {
@@ -983,8 +1098,8 @@ impl Engine {
                 }
             }
             PlayerEvent::TimeToPreloadNextTrack { .. } => {
-                if !s.shuffle && s.repeat != Repeat::Track {
-                    let next = s.linear_next().and_then(|i| SpotifyUri::from_uri(&s.queue[i].uri).ok());
+                if s.repeat != Repeat::Track {
+                    let next = s.coming(1).first().and_then(|t| SpotifyUri::from_uri(&t.uri).ok());
                     if let Some(uri) = next {
                         player.preload(uri);
                     }
@@ -993,7 +1108,7 @@ impl Engine {
             PlayerEvent::Unavailable { .. } if self.api.is_some() => {
                 // Spotify would not hand this app the audio: find it elsewhere.
                 self.refused = true;
-                let _ = self.tx.send(Cmd::LoadCurrent);
+                load_current(&self.tx, &self.loads);
             }
             PlayerEvent::EndOfTrack { .. } | PlayerEvent::Unavailable { .. } => {
                 let unavailable = matches!(ev, PlayerEvent::Unavailable { .. });
@@ -1001,7 +1116,7 @@ impl Engine {
                 let more = s.advance(!unavailable);
                 drop(s);
                 if more {
-                    let _ = self.tx.send(Cmd::LoadCurrent);
+                    load_current(&self.tx, &self.loads);
                 } else {
                     let mut s = self.state.lock().unwrap();
                     s.playing = false;
@@ -1199,5 +1314,111 @@ fn hotkeys() {
             }
             woke();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(n: usize) -> State {
+        State {
+            queue: (0..n).map(|i| Track { uri: format!("t{i}"), ..Default::default() }).collect(),
+            index: Some(0),
+            playing: false,
+            loading: false,
+            shuffle: false,
+            repeat: Repeat::Off,
+            error: None,
+            ended: false,
+            pos_ms: 0,
+            pos_at: Instant::now(),
+            order: Vec::new(),
+            at: 0,
+            rng: 0x9e3779b97f4a7c15,
+        }
+    }
+
+    /// A skip at the very start of a song (paused, so not counted as heard or skipped).
+    fn skip(s: &mut State) -> bool {
+        s.advance(false)
+    }
+
+    #[test]
+    fn shuffle_is_dealt_once_and_walked_both_ways() {
+        let mut s = state(20);
+        s.set_shuffle(true);
+        let planned = s.upcoming();
+        assert_eq!(planned.len(), 19);
+        let mut heard = vec![0];
+        for _ in 0..8 {
+            assert!(skip(&mut s));
+            heard.push(s.index.unwrap());
+        }
+        assert_eq!(&heard[1..], &planned[..8]);
+        // Back and forth, at random, walks the same order: nothing is dealt again.
+        for _ in 0..5 {
+            s.back();
+        }
+        assert_eq!(s.index, Some(heard[3]));
+        for _ in 0..2 {
+            skip(&mut s);
+        }
+        s.back();
+        skip(&mut s);
+        skip(&mut s);
+        assert_eq!(s.index, Some(heard[6]));
+        assert_eq!(s.upcoming(), planned[6..]);
+        // Every song once, then the end.
+        while skip(&mut s) {}
+        assert_eq!(s.at, 19);
+        let mut all = s.order.clone();
+        all.sort_unstable();
+        assert_eq!(all, (0..20).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn queue_changes_keep_the_order() {
+        let mut s = state(10);
+        s.set_shuffle(true);
+        skip(&mut s);
+        skip(&mut s);
+        let before: Vec<String> = s.upcoming().iter().map(|&i| s.queue[i].uri.clone()).collect();
+        // Play next goes right after the song playing.
+        s.insert_next(Track { uri: "next".into(), ..Default::default() });
+        assert_eq!(s.coming(1)[0].uri, "next");
+        // Removing a song leaves the rest as they were.
+        let gone = s.upcoming()[3];
+        let gone_uri = s.queue[gone].uri.clone();
+        s.take_out(gone);
+        let after: Vec<String> = s.upcoming().iter().map(|&i| s.queue[i].uri.clone()).collect();
+        let want: Vec<String> = std::iter::once("next".to_owned()).chain(before.into_iter().filter(|u| *u != gone_uri)).collect();
+        assert_eq!(after, want);
+        // Picking a song further down skips to it; Back returns to the one before.
+        let pick = s.upcoming()[4];
+        let was = s.upcoming()[3];
+        s.go_to(pick);
+        assert_eq!(s.index, Some(pick));
+        s.back();
+        assert_eq!(s.index, Some(was));
+        // Songs added later are dealt in among what is still to come.
+        s.append((0..5).map(|i| Track { uri: format!("new{i}"), ..Default::default() }).collect());
+        let mut all = s.order.clone();
+        all.sort_unstable();
+        assert_eq!(all, (0..s.queue.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn repeat_all_deals_a_new_round() {
+        let mut s = state(5);
+        s.repeat = Repeat::All;
+        s.set_shuffle(true);
+        for _ in 0..4 {
+            skip(&mut s);
+        }
+        let last = s.index;
+        assert!(skip(&mut s));
+        assert_ne!(s.index, last);
+        assert_eq!(s.upcoming().len(), 4);
     }
 }

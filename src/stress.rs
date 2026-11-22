@@ -246,3 +246,52 @@ fn benchmark() {
         again.0
     );
 }
+
+/// Skipping about fast, forward and back, lands on the right song and plays it, and
+/// only that song is fetched: the ones passed on the way never reach YouTube. Plays
+/// at no volume, into a profile of its own (run with APPDATA and LOCALAPPDATA set to
+/// an empty folder): `cargo test --release skip_burst -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn skip_burst() {
+    use std::time::{Duration, Instant};
+    assert!(std::env::var("APPDATA").is_ok_and(|a| a.contains("Temp")), "needs a profile of its own");
+    let song = |id: &str| Track { uri: format!("youtube:{id}"), name: format!("song {id}"), ..Default::default() };
+    // Only the songs it should land on are real; the rest are never asked for.
+    let mut queue: Vec<Track> = (0..12).map(|i| song(&format!("nosuchvid{i:02}"))).collect();
+    queue[5] = song("2a8PgqWrc_4");
+    queue[3] = song("dQw4w9WgXcQ");
+    let player = crate::player::PlayerHandle::start(true, None, std::sync::Arc::new(|| {}), 0.0).unwrap();
+    let wait_playing = |want: usize, secs: u64| {
+        let start = Instant::now();
+        loop {
+            let s = player.state.lock().unwrap();
+            if s.index == Some(want) && s.playing && !s.loading {
+                return start.elapsed();
+            }
+            assert!(start.elapsed() < Duration::from_secs(secs), "stuck: on {:?}, playing {}, loading {}, error {:?}", s.index, s.playing, s.loading, s.error);
+            drop(s);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    player.play_tracks(queue, 0);
+    // Next 7, back 3, on 1, back 1, on 1: song 5, at 60-140 ms a press.
+    for (i, forward) in [true, true, true, true, true, true, true, false, false, false, true, false, true].into_iter().enumerate() {
+        std::thread::sleep(Duration::from_millis(60 + (i as u64 * 37) % 80));
+        if forward { player.next() } else { player.prev() }
+    }
+    println!("landed on 5, playing after {:?}", wait_playing(5, 60));
+    // Again while it plays: back and forth onto song 3.
+    for forward in [true, true, false, false, false, false, true, false] {
+        std::thread::sleep(Duration::from_millis(70));
+        if forward { player.next() } else { player.prev() }
+    }
+    println!("landed on 3, playing after {:?}", wait_playing(3, 60));
+    // Asked of YouTube: the songs landed on, the first song (started at once) and the
+    // first skip after a song had been playing a while (a lone skip starts at once
+    // too). None of the songs passed in between.
+    let asked = crate::youtube::ASKED.lock().unwrap().clone();
+    println!("asked of YouTube: {asked:?}");
+    let passed: Vec<&String> = asked.iter().filter(|k| k.contains("nosuchvid") && !k.contains("nosuchvid00") && !k.contains("nosuchvid06")).collect();
+    assert!(passed.is_empty(), "songs skipped past were fetched: {passed:?}");
+}
