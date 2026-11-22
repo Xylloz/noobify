@@ -32,12 +32,18 @@ asks of it:
   (lyrics).
 - **Accounts the user connects**: Spotify, SoundCloud, Last.fm (scrobbling) and
   Discogs, only once signed in to from Settings.
-- **Discord status**: on unless switched off in Settings; it talks only to the Discord
-  app running on the same computer (nothing goes over the network from noobify), which
-  shows the playing song on the user's profile if the user lets Discord share activity.
+- **Discord status**: on unless switched off in Settings; it talks to the Discord app
+  running on the same computer, which shows the playing song on the user's profile if
+  the user lets Discord share activity.
+- **Listening along**: while the Discord status is on and a song plays, noobify keeps a
+  room open on this project's relay (a Cloudflare Worker, source in `relay/`), so
+  friends who click Join on Discord can follow along. The relay passes on the song
+  playing, where it is and whether it's paused, to at most nine listeners. It is told no
+  names or accounts and keeps only the room's key. Clicking a song's title on someone's
+  Discord status opens a page on the same relay that hands the song to noobify.
 - **Updates**: once a day, noobify reads a small file from this project's GitHub
   releases to see whether a newer version is out.
 
 What it sends is what each request needs: a search, a song's name, the account's
 sign-in. Settings, history and saved songs stay on the user's computer, in
-`%APPDATA%\noobify`. noobify has no servers of its own and collects nothing.
+`%APPDATA%\noobify`. The relay above is noobify's only server, and it collects nothing.
