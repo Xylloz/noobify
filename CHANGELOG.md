@@ -15,7 +15,7 @@ Paste any playlist link, Play on noobify from Discord, a clearer first start, an
 - **Play on noobify**: Clicking the song's title on someone's Discord status plays it in your noobify, opening noobify first if it's closed. Friends without noobify get a page that offers it.
 
 ### Improved
-- **First start**: The sign-in choices sit on a solid card that any wallpaper can't wash out, and new installs start on the Skyline theme.
+- **First start**: The sign-in choices sit on a solid card, so a busy wallpaper can't make them hard to read, and new installs start on the Skyline theme.
 - **Liked Songs**: The newest fifty show within a second or two of opening, even with thousands liked, and the page says how many are in while the rest arrive. It's read once right after connecting Spotify, instead of again by every page.
 - **The Dig digs deeper**: It leans firmly toward smaller artists and songs you haven't heard, For you included. A well-known artist shows up with one of their lesser-known songs instead of the hit, and type beats, slowed edits and parodies stay out.
 - **Lyrics**: Lines fade out at the top and bottom of the lyrics panel instead of being cut off.
