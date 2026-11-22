@@ -2427,7 +2427,9 @@ fn decoder(path: &std::path::Path, from_ms: u32, following: bool, rate: u32) -> 
     // SoX resampler when this ffmpeg has it.
     static SOXR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let soxr = *SOXR.get_or_init(|| tool("ffmpeg").args(["-hide_banner", "-buildconf"]).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--enable-libsoxr")));
-    let resample = if soxr { format!("aresample={rate}:resampler=soxr:precision=28") } else { format!("aresample={rate}") };
+    // Without soxr, ffmpeg's own at its careful settings (a longer filter, finer
+    // steps, the pass band out to 21.7 kHz) rather than its quick defaults.
+    let resample = if soxr { format!("aresample={rate}:resampler=soxr:precision=28") } else { format!("aresample={rate}:filter_size=128:phase_shift=14:cutoff=0.985") };
     if LEVEL.load(Ordering::Relaxed) {
         // Every song at the same perceived loudness (`LOUDNESS`). A song is turned up
         // or down as a whole, which leaves its own louds and quiets as they were made.
