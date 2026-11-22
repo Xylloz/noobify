@@ -85,7 +85,6 @@ fourth number (`version = "0.3.6+1"`, tagged `v0.3.6.1`); `release.sh` explains.
 | `src/mem.rs`, `jobs.rs` | Where memory goes (`--trace`), what runs when |
 | `relay/` | The listen-along relay and "Play on noobify" page (Cloudflare Worker) |
 | `assets/` | Fonts and the Skyline picture |
-| `docs/` | Notes and plans |
 
 ## The relay
 

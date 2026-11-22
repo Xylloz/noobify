@@ -17,6 +17,7 @@ Paste any playlist link, Play on noobify from Discord, a clearer first start, an
 ### Improved
 - **First start**: The sign-in choices sit on a solid card that any wallpaper can't wash out, and new installs start on the Skyline theme.
 - **Liked Songs**: The newest fifty show within a second or two of opening, even with thousands liked, and the page says how many are in while the rest arrive. It's read once right after connecting Spotify, instead of again by every page.
+- **The Dig digs deeper**: It leans firmly toward smaller artists and songs you haven't heard, For you included. A well-known artist shows up with one of their lesser-known songs instead of the hit, and type beats, slowed edits and parodies stay out.
 - **Lyrics**: Lines fade out at the top and bottom of the lyrics panel instead of being cut off.
 - **Updates**: If Windows stops an update from installing, noobify reopens as it was, and says what happened and how to finish it by hand.
 - **Setup**: Closes every open noobify before installing, wherever it runs from, so running it over an open copy no longer means doing it twice.
