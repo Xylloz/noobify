@@ -437,43 +437,69 @@ impl App {
             title_drag(ui, strip);
             let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(strip.shrink(8.0)).layout(Layout::right_to_left(Align::Center)));
             window_buttons(&mut corner);
-            ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() * 0.16);
-                let (mark, _) = ui.allocate_exact_size(vec2(76.0, 76.0), Sense::hover());
-                paint_logo(ui, mark);
-                ui.add_space(14.0);
-                ui.label(wordmark(38.0));
-                ui.label(RichText::new("music, minus the bloat").color(p.dim));
-                ui.add_space(28.0);
-                if self.signing_in {
-                    ui.spinner();
-                    ui.add_space(8.0);
-                    ui.label("Waiting for Spotify. Approve access in your browser if it opened.");
-                    return;
-                }
-                let button = egui::Button::new(RichText::new("  Sign in with Spotify  ").size(16.0)).fill(p.accent.gamma_multiply(0.6));
-                if ui.add(button).clicked() {
-                    // As Spotify's own player, with nothing to set up; or through the
-                    // listener's own developer app, when Settings names one.
-                    let own = config::load().own_app_id;
-                    self.client_id = if crate::auth::is_client_id(&own) { own } else { crate::auth::player_id() };
-                    let ctx = ui.ctx().clone();
-                    self.sign_in(&ctx, None);
-                }
-                ui.add_space(8.0);
-                ui.label(RichText::new("Brings in your library, playlists and search. The music itself plays from YouTube and SoundCloud.").size(12.0).color(p.dim));
-                ui.add_space(18.0);
-                if ui.add(egui::Button::new(RichText::new("  Continue without Spotify  ").size(14.0))).clicked() {
-                    let ctx = ui.ctx().clone();
-                    self.start_without_spotify(&ctx);
-                }
-                ui.add_space(6.0);
-                ui.label(RichText::new("A YouTube music player: search, play, save, crates and downloads. Spotify can be connected later from the account menu.").size(12.0).color(p.dim));
-                if let Some(n) = &self.notice {
-                    ui.add_space(12.0);
-                    ui.colored_label(theme::danger(), n);
-                }
-            });
+            // Everything on one solid card: whatever the wallpaper behind (a bright or
+            // moving one), the words stay readable.
+            let width = (ui.max_rect().width() - 32.0).min(440.0);
+            let top = (ui.max_rect().height() * 0.12).max(52.0);
+            let card = Rect::from_min_size(pos2(ui.max_rect().center().x - width / 2.0, ui.max_rect().top() + top), vec2(width, 0.0));
+            let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(card.min, vec2(width, ui.max_rect().bottom() - card.top() - 16.0))));
+            Frame::new()
+                .fill(p.bg.gamma_multiply(1.0).to_opaque())
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(16.0)
+                .shadow(egui::Shadow { offset: [0, 8], blur: 32, spread: 0, color: Color32::from_black_alpha(110) })
+                .inner_margin(egui::Margin::symmetric(28, 30))
+                .show(&mut inside, |ui| {
+                    ui.set_width(width - 56.0);
+                    ui.vertical_centered(|ui| {
+                        let (mark, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
+                        paint_logo(ui, mark);
+                        ui.add_space(10.0);
+                        ui.label(wordmark(34.0));
+                        ui.label(RichText::new("music, minus the bloat").color(p.dim));
+                        ui.add_space(24.0);
+                        let full = ui.available_width();
+                        let wide = |words: &str, fill: Color32, text: Color32| egui::Button::new(RichText::new(words).size(15.0).color(text)).fill(fill).corner_radius(10.0).min_size(vec2(full, 42.0));
+                        if self.signing_in {
+                            ui.spinner();
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Waiting for Spotify").size(15.0).color(p.text));
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Approve noobify in the browser tab that opened. Changed your mind? Cancel and continue without Spotify.").size(12.5).color(p.dim));
+                            ui.add_space(16.0);
+                            // A sign-in left in the browser is given up on by itself, too.
+                            let stale = self.sign_in_began.is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(300));
+                            if ui.add(wide("Cancel", p.hover, p.text)).clicked() {
+                                self.cancel_sign_in(None);
+                            } else if stale {
+                                self.cancel_sign_in(Some("Spotify sign-in timed out. Try again when you're ready."));
+                            }
+                            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                            return;
+                        }
+                        if ui.add(wide("Sign in with Spotify", p.accent, Color32::WHITE)).clicked() {
+                            // As Spotify's own player, with nothing to set up; or through the
+                            // listener's own developer app, when Settings names one.
+                            let own = config::load().own_app_id;
+                            self.client_id = if crate::auth::is_client_id(&own) { own } else { crate::auth::player_id() };
+                            let ctx = ui.ctx().clone();
+                            self.sign_in(&ctx, None);
+                        }
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Brings in your library, playlists and search. The music itself plays from YouTube and SoundCloud.").size(12.5).color(p.dim));
+                        ui.add_space(18.0);
+                        if ui.add(wide("Continue without Spotify", p.hover, p.text)).clicked() {
+                            let ctx = ui.ctx().clone();
+                            self.start_without_spotify(&ctx);
+                        }
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Search, play, save, crates and downloads from YouTube and SoundCloud. Connect Spotify any time from the account menu.").size(12.5).color(p.dim));
+                        if let Some(n) = &self.notice {
+                            ui.add_space(14.0);
+                            ui.colored_label(theme::danger(), n);
+                        }
+                    });
+                });
         });
     }
 

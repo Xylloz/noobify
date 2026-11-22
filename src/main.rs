@@ -271,6 +271,10 @@ struct App {
     rx: Receiver<Msg>,
     client_id: String,
     signing_in: bool,
+    /// When the browser sign-in began, to give up on it after a while; and whether
+    /// the listener cancelled it (so its ending says nothing).
+    sign_in_began: Option<Instant>,
+    sign_in_cancelled: bool,
     /// Running as a YouTube player only, without a Spotify account.
     no_spotify: bool,
     /// The upload whose record was last looked up (see `want_record`).
@@ -908,6 +912,8 @@ impl App {
             rx,
             client_id: cfg.client_id.clone(),
             signing_in: false,
+            sign_in_began: None,
+            sign_in_cancelled: false,
             no_spotify: false,
             record_of: String::new(),
             notice: None,
@@ -1066,6 +1072,7 @@ impl App {
     /// Signs in on a worker thread: silently with a stored token, else through the browser.
     fn sign_in(&mut self, ctx: &egui::Context, refresh: Option<String>) {
         self.signing_in = true;
+        (self.sign_in_began, self.sign_in_cancelled) = (refresh.is_none().then(Instant::now), false);
         self.notice = None;
         let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.client_id.trim().to_owned());
         std::thread::spawn(move || {
@@ -1076,6 +1083,14 @@ impl App {
             let _ = tx.send(Msg::Auth(result));
             ctx.request_repaint();
         });
+    }
+
+    /// Stops waiting for the browser sign-in: back to the choices, as before it began.
+    pub(crate) fn cancel_sign_in(&mut self, why: Option<&str>) {
+        (self.signing_in, self.sign_in_began, self.sign_in_cancelled) = (false, None, true);
+        self.notice = why.map(str::to_owned);
+        let id = self.client_id.trim().to_owned();
+        std::thread::spawn(move || crate::auth::cancel_login(&id));
     }
 
     fn signed_in(&mut self, ctx: &egui::Context, auth: Arc<Auth>) {
@@ -2698,7 +2713,9 @@ impl App {
                 }
                 Msg::Auth(Err(e)) => {
                     self.signing_in = false;
-                    self.notice = Some(e);
+                    if !std::mem::take(&mut self.sign_in_cancelled) {
+                        self.notice = Some(e);
+                    }
                 }
                 Msg::Me(name) => self.user = name,
                 Msg::LibraryFailed(why) => self.library_error = Some(why),

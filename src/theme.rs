@@ -159,8 +159,9 @@ pub struct Rice {
 }
 
 /// The themes, in the order the settings list them, most used first. Desktop takes its
-/// colours from the desktop's wallpaper and is where everyone starts; Skyline is a
-/// picture that comes with noobify (`SKYLINE`).
+/// colours from the desktop's wallpaper; Skyline is a picture that comes with noobify
+/// (`SKYLINE`) and is where everyone starts, since it looks the same on every PC (a
+/// bright or moving wallpaper made Desktop's first screen hard to read).
 pub const THEMES: [&str; 6] = ["Desktop", "Dark", "Midnight", "Light", "Ember", "Skyline"];
 
 /// Skyline's picture: a city at night by catzz.work (https://catzz.work), shipped with

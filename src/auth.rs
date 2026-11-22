@@ -58,6 +58,18 @@ fn client(client_id: &str, browser: bool) -> Result<OAuthClient, String> {
     b.build().map_err(|e| e.to_string())
 }
 
+/// Ends a browser sign-in that is still waiting (the listener went back to noobify
+/// instead): its listener is called as the browser would, with no code, so it stops
+/// and frees its port for the next try.
+pub fn cancel_login(client_id: &str) {
+    let back = if client_id == player_id() { PLAYER_REDIRECT_URI } else { REDIRECT_URI };
+    let Some(addr) = back.strip_prefix("http://").and_then(|r| r.split('/').next()).and_then(|a| a.parse::<std::net::SocketAddr>().ok()) else { return };
+    if let Ok(mut s) = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(1)) {
+        use std::io::Write;
+        let _ = s.write_all(b"GET /login?error=cancelled HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    }
+}
+
 impl Auth {
     /// Full browser sign-in (authorization code + PKCE). Blocks until approved.
     pub fn login(client_id: &str) -> Result<Arc<Auth>, String> {
