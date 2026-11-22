@@ -1575,7 +1575,7 @@ impl App {
         if let Some(picture) = picture.filter(|_| wide) {
             let art = snap(ui, art);
             // The picture's place in the video: a record begins some way into its video.
-            let (id, pos) = (picture.id.clone(), picture.at(pos));
+            let (id, pos_heard, pos) = (picture.id.clone(), pos, picture.at(pos));
             if self.video.as_ref().is_none_or(|(of, _, _)| *of != id) {
                 let wake = ctx.clone();
                 self.video = Some((id.clone(), crate::video::Video::open(&id, pos, move || wake.request_repaint()), None));
@@ -1589,6 +1589,8 @@ impl App {
                     }
                 }
                 match shown {
+                    // (Where the video doesn't have the song, the cover stands in.)
+                    Some(_) if !picture.shows(pos_heard) => cover(ui, art, sharp.or(t.art_big.as_deref()).or(t.art.as_deref()), 6.0, &t.album, Kind::Album),
                     Some(tex) => egui::Image::from_texture(&*tex).corner_radius(6.0).paint_at(ui, art),
                     None => {
                         // Until the first picture arrives: the video's own still, uncropped.
@@ -3479,9 +3481,9 @@ fn clickable_things_show_the_pointing_hand() {
         for _ in 0..3 {
             let input = egui::RawInput { events: vec![egui::Event::PointerMoved(at)], screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 100.0))), ..Default::default() };
             let out = ctx.run_ui(input, |ui| {
-                ui.interact(Rect::from_min_size(pos2(0.0, 0.0), vec2(50.0, 50.0)), egui::Id::new("click"), Sense::click());
-                ui.interact(Rect::from_min_size(pos2(100.0, 0.0), vec2(50.0, 50.0)), egui::Id::new("plain"), Sense::hover());
-                ui.interact(Rect::from_min_size(pos2(200.0, 0.0), vec2(50.0, 50.0)), egui::Id::new("drag"), Sense::click_and_drag());
+                ui.interact(Rect::from_min_size(pos2(0.0, 0.0), vec2(50.0, 50.0)), egui::Id::NULL.with("click"), Sense::click());
+                ui.interact(Rect::from_min_size(pos2(100.0, 0.0), vec2(50.0, 50.0)), egui::Id::NULL.with("plain"), Sense::hover());
+                ui.interact(Rect::from_min_size(pos2(200.0, 0.0), vec2(50.0, 50.0)), egui::Id::NULL.with("drag"), Sense::click_and_drag());
                 point_at_clickable(ui.ctx());
             });
             cursor = out.platform_output.cursor_icon;

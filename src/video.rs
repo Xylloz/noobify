@@ -122,12 +122,21 @@ pub fn is_music_video(id: &str) -> Option<bool> {
 pub struct Picture {
     pub id: String,
     pub pieces: Vec<(u32, i32)>,
+    /// Stretches of the song (ms, from and to) that the video doesn't have: a verse
+    /// it cuts, a part it plays over. The cover shows there instead of a picture out
+    /// of step.
+    pub off: Vec<(u32, u32)>,
 }
 
 impl Picture {
     /// The picture of an upload under its own sound: in step by nature.
     fn own(id: &str) -> Self {
-        Self { id: id.to_owned(), pieces: vec![(0, 0)] }
+        Self { id: id.to_owned(), pieces: vec![(0, 0)], off: Vec::new() }
+    }
+
+    /// Whether the video has the song at `pos_ms`, so its picture is shown there.
+    pub fn shows(&self, pos_ms: u32) -> bool {
+        !self.off.iter().any(|(from, to)| (*from..*to).contains(&pos_ms))
     }
 
     /// Where in the video the picture for the sound at `pos_ms` is.
@@ -192,16 +201,19 @@ pub struct Fit {
     /// not), and how many of them are the same sound as the video where they lie.
     pub parts: usize,
     pub agreeing: usize,
+    /// The song's stretches (ms) whose parts are not the same sound in the video.
+    pub off: Vec<(u32, u32)>,
 }
 
 impl Fit {
-    /// Whether the picture can be shown in step with the song from start to end:
-    /// nine in ten of its parts are the same sound in the video, in no more than five
-    /// pieces. The tenth allows for an ending that fades out differently or a few
-    /// seconds the video does not have; a video that is another take of the song, or
-    /// that leaves the record for longer, loses far more than that.
+    /// Whether the picture can be shown in step with the song: six in ten of its
+    /// parts are the same sound in the video, in no more than five pieces, and the
+    /// picture is shown only over those (`off` is the rest, where the cover shows).
+    /// That lets in a video that cuts a verse, plays a scene over the song or ends
+    /// differently, while one that is another take of the song, whose parts hardly
+    /// ever agree, still shows nothing.
     pub fn holds(&self) -> bool {
-        self.parts >= 3 && self.agreeing * 10 >= self.parts * 9 && self.pieces.len() <= 5
+        self.parts >= 3 && self.agreeing * 10 >= self.parts * 6 && self.pieces.len() <= 5
     }
 }
 
@@ -241,7 +253,7 @@ fn line_up(song: &[f32], video: &[f32]) -> Option<Fit> {
         }
     }
     if places.is_empty() {
-        return Some(Fit { pieces: vec![(0, 0)], parts: sounding.iter().filter(|s| **s).count(), agreeing: 0 });
+        return Some(Fit { pieces: vec![(0, 0)], parts: sounding.iter().filter(|s| **s).count(), agreeing: 0, off: Vec::new() });
     }
     // How alike every part is at every such place, and the best way through them.
     let at = |k: usize, lag: i64| (lag - 1..=lag + 1).map(|lag| alike(song, video, lag, starts[k], starts[k] + PART)).fold(0.0f32, f32::max);
@@ -282,8 +294,19 @@ fn line_up(song: &[f32], video: &[f32]) -> Option<Fit> {
     // The video as the song would see it, and the parts counted against that.
     let lag_at = |i: usize| pieces.iter().rev().find(|(from, _)| *from <= i).map_or(0, |piece| piece.1);
     let seen: Vec<f32> = (0..song.len()).map(|i| usize::try_from(i as i64 + lag_at(i)).ok().filter(|&j| (j as i64) < m).map_or(0.0, |j| video[j])).collect();
-    let agreeing = (0..starts.len()).filter(|&k| sounding[k] && (-1..=1).any(|lag| alike(song, &seen, lag, starts[k], starts[k] + PART) >= SAME)).count();
-    Some(Fit { pieces: pieces.into_iter().map(|(from, lag)| ((from * HOP_MS) as u32, (lag * HOP_MS as i64) as i32)).collect(), parts: sounding.iter().filter(|s| **s).count(), agreeing })
+    let agrees: Vec<bool> = (0..starts.len()).map(|k| sounding[k] && (-1..=1).any(|lag| alike(song, &seen, lag, starts[k], starts[k] + PART) >= SAME)).collect();
+    let agreeing = agrees.iter().filter(|a| **a).count();
+    // The sounding parts that don't agree, joined where they meet. (The last part
+    // reaches to the song's end.)
+    let mut off: Vec<(u32, u32)> = Vec::new();
+    for k in (0..starts.len()).filter(|&k| sounding[k] && !agrees[k]) {
+        let (from, to) = ((starts[k] * HOP_MS) as u32, (if k + 1 == starts.len() { song.len() } else { starts[k] + PART } * HOP_MS) as u32);
+        match off.last_mut() {
+            Some(last) if last.1 == from => last.1 = to,
+            _ => off.push((from, to)),
+        }
+    }
+    Some(Fit { pieces: pieces.into_iter().map(|(from, lag)| ((from * HOP_MS) as u32, (lag * HOP_MS as i64) as i32)).collect(), parts: sounding.iter().filter(|s| **s).count(), agreeing, off })
 }
 
 /// Whether a video's picture moves, told from what yt-dlp lists of its streams (each
@@ -332,26 +355,35 @@ fn sound_of(id: &str) -> Option<Vec<f32>> {
 
 /// What is noted about a song's video, read back: `Some(None)` for "it has none that
 /// lines up". Nothing when the note is about audio from another upload (`from`) than
-/// the song has now. A note reads "<audio's id> <video's id> <from>:<later> ...",
-/// or "<audio's id> -".
+/// the song has now. A note reads "<audio's id> <video's id> <from>:<later> ...
+/// [!<from>-<to> ...]" (the stretches the video doesn't have), or "<audio's id> --".
+/// (An older "<audio's id> -" was written when a video had to agree all but
+/// throughout; it is asked again.)
 fn noted(note: &str, from: &str) -> Option<Option<Picture>> {
     let mut words = note.split_whitespace();
     if words.next()? != from {
         return None;
     }
     let id = words.next()?;
-    if id == "-" {
-        return Some(None);
+    match id {
+        "--" => return Some(None),
+        "-" => return None,
+        _ => {}
     }
-    let pieces: Vec<(u32, i32)> = words.map(|piece| piece.split_once(':').and_then(|(from, later)| Some((from.parse().ok()?, later.parse().ok()?)))).collect::<Option<_>>()?;
-    (!pieces.is_empty()).then(|| Some(Picture { id: id.to_owned(), pieces }))
+    let (off, pieces): (Vec<&str>, Vec<&str>) = words.partition(|w| w.starts_with('!'));
+    let pieces: Vec<(u32, i32)> = pieces.iter().map(|piece| piece.split_once(':').and_then(|(from, later)| Some((from.parse().ok()?, later.parse().ok()?)))).collect::<Option<_>>()?;
+    let off: Vec<(u32, u32)> = off.iter().map(|w| w[1..].split_once('-').and_then(|(from, to)| Some((from.parse().ok()?, to.parse().ok()?)))).collect::<Option<_>>()?;
+    (!pieces.is_empty()).then(|| Some(Picture { id: id.to_owned(), pieces, off }))
 }
 
 /// The note `noted` reads back.
 fn note_of(from: &str, picture: Option<&Picture>) -> String {
     match picture {
-        Some(p) => format!("{from} {} {}", p.id, p.pieces.iter().map(|(from, later)| format!("{from}:{later}")).collect::<Vec<_>>().join(" ")),
-        None => format!("{from} -"),
+        Some(p) => {
+            let words = p.pieces.iter().map(|(from, later)| format!("{from}:{later}")).chain(p.off.iter().map(|(from, to)| format!("!{from}-{to}")));
+            format!("{from} {} {}", p.id, words.collect::<Vec<_>>().join(" "))
+        }
+        None => format!("{from} --"),
     }
 }
 
@@ -424,9 +456,10 @@ pub fn find_picture(track: &Track, say: &mut dyn FnMut(String)) -> Option<Pictur
             continue;
         };
         let pieces: Vec<String> = fit.pieces.iter().map(|(from, later)| format!("from {:.1} s of the song {:+.2} s", *from as f32 / 1000.0, *later as f32 / 1000.0)).collect();
-        say(format!("{id} ({secs} s): {} of {} parts agree, {}: {}", fit.agreeing, fit.parts, pieces.join("; "), if fit.holds() { "lines up" } else { "does not line up" }));
+        let off: Vec<String> = fit.off.iter().map(|(from, to)| format!("{:.0}-{:.0} s", *from as f32 / 1000.0, *to as f32 / 1000.0)).collect();
+        say(format!("{id} ({secs} s): {} of {} parts agree, {}{}: {}", fit.agreeing, fit.parts, pieces.join("; "), if off.is_empty() { String::new() } else { format!(", cover over {}", off.join(", ")) }, if fit.holds() { "lines up" } else { "does not line up" }));
         if fit.holds() {
-            picture = Some(Picture { id: id.clone(), pieces: fit.pieces });
+            picture = Some(Picture { id: id.clone(), pieces: fit.pieces, off: fit.off });
             break;
         }
     }
@@ -658,6 +691,25 @@ fn work(s: &Shared, id: &str, wake: &dyn Fn()) -> Option<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_note_keeps_the_stretches_the_video_does_not_have() {
+        let p = Picture { id: "vid".into(), pieces: vec![(0, 25_280), (120_000, 40_300)], off: vec![(60_000, 80_000)] };
+        let note = note_of("aud", Some(&p));
+        assert_eq!(note, "aud vid 0:25280 120000:40300 !60000-80000");
+        let back = noted(&note, "aud").unwrap().unwrap();
+        assert_eq!((back.pieces, back.off), (p.pieces, p.off));
+        assert!(back_shows(&note, 59_999) && !back_shows(&note, 60_000) && back_shows(&note, 80_000));
+        // None that lines up is kept; the old "none" is asked again.
+        assert!(noted("aud --", "aud").unwrap().is_none());
+        assert!(noted("aud -", "aud").is_none());
+        // A note from before stretches were kept reads as before.
+        assert!(noted("aud vid 0:140", "aud").unwrap().unwrap().off.is_empty());
+    }
+
+    fn back_shows(note: &str, ms: u32) -> bool {
+        noted(note, "aud").unwrap().unwrap().shows(ms)
+    }
+
     /// A made-up outline `steps` long: a hit now and then, as drums and syllables
     /// make, different for every `seed`.
     fn sound(seed: u64, steps: usize) -> Vec<f32> {
@@ -690,7 +742,7 @@ mod tests {
         assert_eq!(fit.pieces, vec![(0, -3000)]);
         assert!(fit.holds(), "{fit:?}");
         // What cannot be shown yet holds the first picture.
-        assert_eq!(Picture { id: String::new(), pieces: fit.pieces }.at(1000), 0);
+        assert_eq!(Picture { id: String::new(), pieces: fit.pieces, off: Vec::new() }.at(1000), 0);
     }
 
     #[test]
@@ -703,7 +755,7 @@ mod tests {
         assert_eq!((fit.pieces[0], fit.pieces[1].1), ((0, 14_000), 38_000));
         // The change is found to a fifth of a second or so.
         assert!(fit.pieces[1].0.abs_diff((cut * HOP_MS) as u32) <= 400, "{fit:?}");
-        let picture = Picture { id: String::new(), pieces: fit.pieces };
+        let picture = Picture { id: String::new(), pieces: fit.pieces, off: Vec::new() };
         assert_eq!((picture.at(60_000), picture.at(120_000)), (74_000, 158_000));
     }
 
@@ -726,12 +778,17 @@ mod tests {
     }
 
     #[test]
-    fn a_video_without_a_verse_of_the_record_does_not_line_up() {
+    fn a_video_without_a_verse_shows_the_cover_over_it() {
         // The middle third is something else: another take, or a part played live.
         let song = song();
         let video = [song[..6 * PART].to_vec(), sound(5, 6 * PART), song[12 * PART..].to_vec()].concat();
         let fit = line_up(&song, &video).unwrap();
-        assert!(!fit.holds() && fit.agreeing <= 13, "{fit:?}");
+        assert!(fit.holds(), "{fit:?}");
+        let ms = |parts: usize| (parts * PART * HOP_MS) as u32;
+        assert_eq!(fit.off, vec![(ms(6), ms(12))], "{fit:?}");
+        // Less than six in ten the same: nothing shown.
+        let video = [song[..5 * PART].to_vec(), sound(5, 13 * PART)].concat();
+        assert!(!line_up(&song, &video).unwrap().holds());
     }
 
     #[test]
@@ -748,7 +805,7 @@ mod tests {
 
     #[test]
     fn a_note_is_read_back_as_it_was_written() {
-        let picture = Picture { id: "hsm4poTWjMs".into(), pieces: vec![(0, 13_980), (85_400, 38_220)] };
+        let picture = Picture { id: "hsm4poTWjMs".into(), pieces: vec![(0, 13_980), (85_400, 38_220)], off: Vec::new() };
         assert_eq!(noted(&note_of("-tmSSWl-ZoA", Some(&picture)), "-tmSSWl-ZoA"), Some(Some(picture.clone())));
         assert_eq!(noted(&note_of("-tmSSWl-ZoA", None), "-tmSSWl-ZoA"), Some(None));
         // Noted for other audio than the song has now: not known.
