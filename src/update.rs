@@ -58,6 +58,9 @@ pub enum State {
     /// Windows would not run this version's setup (see `finish`); it is installed
     /// from the release page instead.
     Blocked(Manifest),
+    /// Setup ran for this version and noobify is still the old one (setup's log
+    /// says why): installed from the release page, or tried again.
+    NotInstalled(Manifest),
     Failed(String),
 }
 
@@ -74,6 +77,7 @@ impl State {
             State::Downloading(m, percent) => format!("Downloading noobify {}: {percent}%", m.version),
             State::Ready(m) => format!("noobify {} is ready. Restarting installs it.", m.version),
             State::Blocked(m) => format!("Windows blocked the update to noobify {}: its Smart App Control only runs apps it already knows. Install it from GitHub instead: download Noobify-{}-setup.exe and run it. Your settings and songs are kept.", m.version, m.version),
+            State::NotInstalled(m) => format!("The update to noobify {} didn't finish installing, so this is still {}, which works as before. Click Try again, or install it yourself: download Noobify-{}-setup.exe from GitHub and run it. Your settings and songs are kept.", m.version, CURRENT, m.version),
             State::Failed(why) => format!("Update failed: {why}"),
         }
     }
@@ -257,7 +261,8 @@ fn consider(manifest: Manifest) {
     } else if cfg.update_tried == manifest.version {
         // Setup ran for this version and noobify is still the old one. Running it
         // again on every start would close noobify each time for nothing.
-        set(State::Failed(format!("noobify {} did not install. Setup's log is {}", manifest.version, setup_log().display())));
+        log::warn!("update: {} did not install; setup's log is {}", manifest.version, setup_log().display());
+        set(State::NotInstalled(manifest));
     } else if !cfg.update_auto {
         set(State::Available(manifest));
     } else {

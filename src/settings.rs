@@ -673,11 +673,11 @@ fn updates(ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
             State::Ready(_) if chip(ui, "Restart to update", true) => update::restart(),
             State::Available(_) if installed && chip(ui, "Download", true) => update::download_now(),
             State::Available(m) if !installed && m.page.starts_with("https://") && chip(ui, "Download page", true) => ctx.open_url(egui::OpenUrl::new_tab(&m.page)),
-            State::Blocked(m) if chip(ui, "Get it on GitHub", true) => ctx.open_url(egui::OpenUrl::new_tab(update::page_of(m))),
+            State::Blocked(m) | State::NotInstalled(m) if chip(ui, "Get it on GitHub", true) => ctx.open_url(egui::OpenUrl::new_tab(update::page_of(m))),
             _ => {}
         }
         let busy = matches!(state, State::Checking | State::Downloading(..));
-        if !busy && state != State::Off && chip(ui, if matches!(state, State::Failed(_)) { "Try again" } else { "Check for updates" }, false) {
+        if !busy && state != State::Off && chip(ui, if matches!(state, State::Failed(_) | State::NotInstalled(_)) { "Try again" } else { "Check for updates" }, false) {
             update::check_now();
         }
     });
