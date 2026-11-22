@@ -118,6 +118,7 @@ impl eframe::App for App {
             let playing = self.player.as_ref().is_some_and(|p| p.state.lock().unwrap().playing);
             panel.sync(playing_now.as_ref(), playing, at);
         }
+        self.follow_wallpaper(&ctx);
         self.paint_backdrop(ui);
         if self.api.is_none() && !self.demo {
             return self.login_ui(ui);
@@ -224,29 +225,78 @@ impl App {
         }
     }
 
-    /// The theme's own backdrop: the wallpaper lined up with the desktop, the theme's
-    /// picture, or its plain background colour.
-    fn paint_theme_backdrop(&self, ui: &mut Ui, area: Rect) {
-        // Themes without a wallpaper get their plain background colour.
-        let Some(tex) = &self.backdrop else {
-            ui.painter().rect_filled(area, 0.0, pal().bg);
+    /// Keeps the moving wallpaper (see `wallpaper`) told where the window is and
+    /// whether it could be seen, and takes its newest picture.
+    fn follow_wallpaper(&mut self, ctx: &egui::Context) {
+        if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
+            let c = r.center() * ctx.pixels_per_point();
+            crate::wallpaper::note_window(c.x, c.y);
+        }
+        if self.backdrop_was.as_ref().is_some_and(|(_, since)| since.elapsed().as_secs_f32() > 1.0) {
+            self.backdrop_was = None; // faded out
+        }
+        let seen = theme::wallpapered() && !self.mini && crate::in_view(ctx);
+        crate::wallpaper::want(ctx, seen);
+        if !seen || !crate::wallpaper::playing() {
+            self.moving = None;
             return;
+        }
+        if let Some((n, img)) = crate::wallpaper::frame(self.moving.as_ref().map_or(0, |m| m.1)) {
+            match &mut self.moving {
+                Some((tex, at, _)) => {
+                    tex.set(img, egui::TextureOptions::LINEAR);
+                    *at = n;
+                }
+                None => self.moving = Some((ctx.load_texture("moving-wallpaper", img, egui::TextureOptions::LINEAR), n, std::time::Instant::now())),
+            }
+        }
+    }
+
+    /// The theme's own backdrop: the wallpaper lined up with the desktop, the theme's
+    /// picture, or its plain background colour. A change fades from the old one, and a
+    /// moving wallpaper fades in over its still picture.
+    fn paint_theme_backdrop(&self, ui: &mut Ui, area: Rect) {
+        const FADE: f32 = 0.6;
+        // Themes without a wallpaper get their plain background colour.
+        ui.painter().rect_filled(area, 0.0, pal().bg);
+        let fading = |since: std::time::Instant| (since.elapsed().as_secs_f32() / FADE).min(1.0);
+        if let Some((tex, since)) = &self.backdrop_was
+            && fading(*since) < 1.0
+        {
+            self.paint_picture(ui, area, tex, 1.0);
+        }
+        let mut alpha = self.backdrop_was.as_ref().map_or(1.0, |(_, since)| fading(*since));
+        if let Some(tex) = &self.backdrop {
+            self.paint_picture(ui, area, tex, alpha);
+        }
+        if let Some((tex, _, since)) = &self.moving {
+            alpha = fading(*since);
+            self.paint_picture(ui, area, tex, alpha);
+        }
+        if alpha < 1.0 {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// One backdrop picture, at `alpha`: a wallpaper fills the monitor as Windows and
+    /// Wallpaper Engine fill it (cut to the screen's shape, never squashed) and lines up
+    /// with the desktop; a theme's own picture fills the window the same way.
+    fn paint_picture(&self, ui: &mut Ui, area: Rect, tex: &egui::TextureHandle, alpha: f32) {
+        let cover = |pic: egui::Vec2, into: egui::Vec2| {
+            let (pa, wa) = (pic.x / pic.y.max(1.0), into.x / into.y.max(1.0));
+            let (w, h) = if pa > wa { (wa / pa, 1.0) } else { (1.0, pa / wa) };
+            Rect::from_center_size(pos2(0.5, 0.5), vec2(w, h))
         };
         let (window, monitor) = ui.input(|i| (i.viewport().inner_rect, i.viewport().monitor_size));
         let uv = match (window, monitor) {
             (Some(w), Some(m)) if m.x > 0.0 && m.y > 0.0 && theme::wallpapered() => {
+                let screen = cover(tex.size_vec2(), m);
                 let min = pos2((w.left() / m.x).rem_euclid(1.0), (w.top() / m.y).rem_euclid(1.0));
-                Rect::from_min_size(min, vec2(w.width() / m.x, w.height() / m.y))
+                Rect::from_min_size(screen.min + min.to_vec2() * screen.size(), vec2(w.width() / m.x, w.height() / m.y) * screen.size())
             }
-            // A theme's own picture fills the window, cut to its shape, never stretched.
-            _ => {
-                let (pic, win) = (tex.size_vec2(), area.size());
-                let (pa, wa) = (pic.x / pic.y.max(1.0), win.x / win.y.max(1.0));
-                let (w, h) = if pa > wa { (wa / pa, 1.0) } else { (1.0, pa / wa) };
-                Rect::from_center_size(pos2(0.5, 0.5), vec2(w, h))
-            }
+            _ => cover(tex.size_vec2(), area.size()),
         };
-        ui.painter().image(tex.id(), area, uv, Color32::WHITE);
+        ui.painter().image(tex.id(), area, uv, Color32::WHITE.gamma_multiply(alpha));
     }
 
     /// Reads the sound once per frame for everything that draws a visualiser. Runs only

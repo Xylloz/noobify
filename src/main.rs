@@ -35,6 +35,7 @@ mod lyrics;
 mod scenes;
 mod viz;
 mod theme;
+mod wallpaper;
 mod views;
 mod settings;
 mod lastfm;
@@ -446,6 +447,11 @@ struct App {
     /// Fraction of the song the user is dragging the seek bar to.
     seeking: Option<f32>,
     backdrop: Option<egui::TextureHandle>,
+    /// The backdrop before a change of wallpaper or theme, fading out, and since when.
+    backdrop_was: Option<(egui::TextureHandle, Instant)>,
+    /// A video wallpaper playing (see `wallpaper`): its newest picture, that picture's
+    /// number, and when it first showed (it fades in over the still one).
+    moving: Option<(egui::TextureHandle, u64, Instant)>,
     /// The playing song's blurred cover, shown instead of the wallpaper once a song
     /// has played, and the song it was last asked for.
     art_backdrop: Option<egui::TextureHandle>,
@@ -599,6 +605,7 @@ fn main() -> eframe::Result {
     let settings = config::load();
     eq::set(settings.eq_on, &settings.eq);
     vibe::ON.store(settings.drift, std::sync::atomic::Ordering::Relaxed);
+    wallpaper::MOVING.store(settings.moving_wallpaper, std::sync::atomic::Ordering::Relaxed);
     output::EXTRA_DELAY_MS.store(settings.sound_delay, std::sync::atomic::Ordering::Relaxed);
     youtube::keep_current();
     // A video left behind by a run that was cut short.
@@ -1049,6 +1056,8 @@ impl App {
             muted: None,
             seeking: None,
             backdrop: None,
+            backdrop_was: None,
+            moving: None,
             art_backdrop: None,
             art_for: String::new(),
             big_art: None,
@@ -2762,6 +2771,8 @@ impl App {
                     theme::apply(ctx, rice.palette);
                     // The taskbar icon follows the wallpaper too.
                     ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(theme::icon(rice.palette)))));
+                    // The old one fades out under the new, as the colours do.
+                    self.backdrop_was = self.backdrop.take().map(|t| (t, Instant::now()));
                     self.backdrop = rice.backdrop.map(|img| ctx.load_texture("backdrop", img, egui::TextureOptions::LINEAR));
                 }
                 Msg::Auth(Ok(auth)) => {

@@ -404,6 +404,14 @@ impl App {
         if let Some(t) = theme_picked {
             self.set_theme(ctx, t as u8);
         }
+        if cfg.theme == 0 {
+            row(ui, "Moving video wallpapers", "With a Wallpaper Engine video wallpaper, the video plays behind noobify too. Off: its still picture.", |ui| {
+                if switch(ui, cfg.moving_wallpaper) {
+                    config::update(|c| c.moving_wallpaper = !cfg.moving_wallpaper);
+                    crate::wallpaper::MOVING.store(!cfg.moving_wallpaper, Ordering::Relaxed);
+                }
+            });
+        }
         row_wide(ui, "Font", "", |ui| {
             if let Some(font) = choice(ui, &["Segoe UI", "JetBrains", "Cascadia", "Bahnschrift"], cfg.font.min(3) as usize) {
                 config::update(|c| c.font = font as u8);

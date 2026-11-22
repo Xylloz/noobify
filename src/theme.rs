@@ -107,10 +107,14 @@ impl Palette {
     }
 }
 
-/// Where the current desktop wallpaper lives, if we can tell.
+/// Where the current desktop wallpaper lives, if we can tell: Wallpaper Engine's
+/// wallpaper while it runs (its preview picture), else the Windows one.
 pub fn wallpaper_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("NOOBIFY_WALLPAPER") {
         return Some(p.into());
+    }
+    if let Some(engine) = crate::wallpaper::engine() {
+        return Some(engine.still);
     }
     let mut candidates = Vec::new();
     #[cfg(windows)]
@@ -288,6 +292,8 @@ pub fn compute() -> Rice {
     // `--theme N` picks a theme for one run without changing the saved choice.
     let theme = std::env::args().skip_while(|a| a != "--theme").nth(1).and_then(|n| n.parse().ok()).unwrap_or_else(|| crate::config::load().theme);
     let fallback = Rice { palette: Palette::build((250.0, 0.3), (265.0, 0.7), (200.0, 0.6)), backdrop: None };
+    // Only Desktop has a moving wallpaper, and only for a video one.
+    crate::wallpaper::set_source(None);
     if theme == SKYLINE_THEME {
         // Its own picture, laid over the window rather than lined up with the desktop.
         WALLPAPER.store(false, Ordering::Relaxed);
@@ -301,23 +307,40 @@ pub fn compute() -> Rice {
         return Rice { palette: p, backdrop: (theme >= 3).then(|| glow(p)) };
     }
     WALLPAPER.store(true, Ordering::Relaxed);
-    let Some(path) = wallpaper_path() else { return fallback };
+    let engine = crate::wallpaper::engine().filter(|_| std::env::var_os("NOOBIFY_WALLPAPER").is_none());
+    let Some(path) = engine.as_ref().map(|e| e.still.clone()).or_else(wallpaper_path) else { return fallback };
     let reader = match image::ImageReader::open(&path).and_then(|r| r.with_guessed_format()) {
         Ok(r) => r,
         Err(_) => return fallback,
     };
     let Ok(img) = reader.decode() else { return fallback };
-    from_picture(img.to_rgb8())
+    let img = img.to_rgb8();
+    // A video wallpaper: its colours from across the whole loop, so they hold still
+    // while it plays, and the video for the moving backdrop.
+    if let Some(engine) = engine
+        && let Some(video) = engine.video
+    {
+        let palette = crate::wallpaper::sampled(&video).map_or_else(|| palette_of(&img), |frames| palette_of(&frames));
+        crate::wallpaper::set_source(Some((video, engine.since)));
+        return Rice { palette, backdrop: Some(backdrop_of(&img, palette)) };
+    }
+    from_picture(img)
 }
 
 /// A theme made from a picture: colours picked up from it, and the picture, blurred
 /// and dimmed, behind everything.
 fn from_picture(img: image::RgbImage) -> Rice {
+    let palette = palette_of(&img);
+    Rice { palette, backdrop: Some(backdrop_of(&img, palette)) }
+}
+
+/// The colours a picture gives.
+fn palette_of(img: &image::RgbImage) -> Palette {
     let fallback = Rice { palette: Palette::build((250.0, 0.3), (265.0, 0.7), (200.0, 0.6)), backdrop: None };
 
     // Two hue votes over a thumbnail: `area` finds the colour that covers the most of
     // the picture (it tints the surfaces), `vivid` finds the one that pops (the accent).
-    let small = image::imageops::thumbnail(&img, 128, 72);
+    let small = image::imageops::thumbnail(img, 128, 72);
     const BINS: usize = 36;
     let (mut area, mut vivid, mut sat_sum) = ([0f32; BINS], [0f32; BINS], [0f32; BINS]);
     for p in small.pixels() {
@@ -360,10 +383,13 @@ fn from_picture(img: image::RgbImage) -> Rice {
         }
         _ => fallback.palette, // greyscale wallpaper: nothing to pick up
     };
+    palette
+}
 
-    // Backdrop: small, blurred and dimmed so text on top stays readable.
+/// A picture as a backdrop: small, blurred and dimmed so text on top stays readable.
+fn backdrop_of(img: &image::RgbImage, palette: Palette) -> ColorImage {
     let (w, h) = (480, (480 * img.height() / img.width().max(1)).max(1));
-    let blurred = image::imageops::blur(&image::imageops::thumbnail(&img, w, h), 5.0);
+    let blurred = image::imageops::blur(&image::imageops::thumbnail(img, w, h), 5.0);
     let [br, bg, bb, _] = palette.bg.to_array();
     let mut pixels = blurred.into_raw();
     for px in pixels.chunks_exact_mut(3) {
@@ -371,8 +397,7 @@ fn from_picture(img: image::RgbImage) -> Rice {
             *c = (*c as f32 * 0.74 + base as f32 * 0.26) as u8;
         }
     }
-    let backdrop = ColorImage::from_rgb([w as usize, h as usize], &pixels);
-    Rice { palette, backdrop: Some(backdrop) }
+    ColorImage::from_rgb([w as usize, h as usize], &pixels)
 }
 
 /// Typical saturation of a hue bin. `area` sums sqrt(sat), so this is an estimate that
