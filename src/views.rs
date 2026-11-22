@@ -263,25 +263,34 @@ impl App {
         if let Some((tex, since)) = &self.backdrop_was
             && fading(*since) < 1.0
         {
-            self.paint_picture(ui, area, tex, 1.0);
+            self.paint_picture(ui, area, tex, Color32::WHITE);
         }
         let mut alpha = self.backdrop_was.as_ref().map_or(1.0, |(_, since)| fading(*since));
         if let Some(tex) = &self.backdrop {
-            self.paint_picture(ui, area, tex, alpha);
+            self.paint_picture(ui, area, tex, Color32::WHITE.gamma_multiply(alpha));
         }
         if let Some((tex, _, since)) = &self.moving {
             alpha = fading(*since);
-            self.paint_picture(ui, area, tex, alpha);
+            self.paint_picture(ui, area, tex, Color32::WHITE.gamma_multiply(alpha));
+        }
+        // With the music: the wallpaper once more, added on top, as much as the bass.
+        if theme::wallpapered() && self.pulse > 0.01 && crate::wallpaper::BEAT.load(std::sync::atomic::Ordering::Relaxed) {
+            let lift = (self.pulse * 0.16 * 255.0) as u8;
+            let glow = Color32::from_rgba_premultiplied(lift, lift, lift, 0);
+            if let Some(tex) = self.moving.as_ref().map(|m| &m.0).or(self.backdrop.as_ref()) {
+                self.paint_picture(ui, area, tex, glow);
+            }
         }
         if alpha < 1.0 {
             ui.ctx().request_repaint();
         }
     }
 
-    /// One backdrop picture, at `alpha`: a wallpaper fills the monitor as Windows and
+    /// One backdrop picture, in `tint` (white faded for a fade; with alpha 0 it adds
+    /// light instead, for the bass): a wallpaper fills the monitor as Windows and
     /// Wallpaper Engine fill it (cut to the screen's shape, never squashed) and lines up
     /// with the desktop; a theme's own picture fills the window the same way.
-    fn paint_picture(&self, ui: &mut Ui, area: Rect, tex: &egui::TextureHandle, alpha: f32) {
+    fn paint_picture(&self, ui: &mut Ui, area: Rect, tex: &egui::TextureHandle, tint: Color32) {
         let cover = |pic: egui::Vec2, into: egui::Vec2| {
             let (pa, wa) = (pic.x / pic.y.max(1.0), into.x / into.y.max(1.0));
             let (w, h) = if pa > wa { (wa / pa, 1.0) } else { (1.0, pa / wa) };
@@ -296,7 +305,7 @@ impl App {
             }
             _ => cover(tex.size_vec2(), area.size()),
         };
-        ui.painter().image(tex.id(), area, uv, Color32::WHITE.gamma_multiply(alpha));
+        ui.painter().image(tex.id(), area, uv, tint);
     }
 
     /// Reads the sound once per frame for everything that draws a visualiser. Runs only
@@ -304,7 +313,8 @@ impl App {
     fn update_spectrum(&mut self, ctx: &egui::Context) {
         const BANDS: usize = 96;
         let playing = self.demo || self.player.as_ref().is_some_and(|p| p.state.lock().unwrap().playing);
-        let shown = !self.mini && ((matches!(self.nav, Some(Nav::NowPlaying)) && self.viz_style != crate::scenes::OFF) || self.bar_viz < 3);
+        let beat_wall = theme::wallpapered() && self.backdrop.is_some() && crate::wallpaper::BEAT.load(std::sync::atomic::Ordering::Relaxed);
+        let shown = !self.mini && ((matches!(self.nav, Some(Nav::NowPlaying)) && self.viz_style != crate::scenes::OFF) || self.bar_viz < 3 || beat_wall);
         let settling = self.spectrum.iter().any(|b| *b > 0.01) || self.scene.settling() || crate::vibe::fading();
         if !shown || !(playing || settling) || (self.api.is_none() && !self.demo) {
             self.spectrum.clear();

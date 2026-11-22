@@ -63,6 +63,8 @@ pub struct Config {
     /// Desktop with a Wallpaper Engine video wallpaper: the video plays behind noobify
     /// too. Off, its still preview shows.
     pub moving_wallpaper: bool,
+    /// Desktop's wallpaper brightens a little with the bass of what is playing.
+    pub wallpaper_beat: bool,
     /// Hold lyrics and video back by this many ms, for sound that reaches the ears late
     /// (through a mixer or wireless headphones). Negative brings them forward.
     pub sound_delay: i32,
@@ -125,7 +127,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), refresh_token: String::new(), volume: 0.7, lyrics: true, level_volume: true, bank_gb: 3, bank_full: 0, media_keys: true, global_keys: true, viz_style: 0, viz_in_bar: true, bar_viz: 0, theme: 5, autoplay: true, mini_pos: None, font: 1, font_list: 0, eq_on: false, eq: [0.0; 10], drift: true, theme_list: 2, discord: true, discord_rev: 0, dig_list: 1, video: true, video_focus: false, video_rev: 0, calm: false, moving_wallpaper: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), discogs_token: String::new(), discogs: Default::default() }
+        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), refresh_token: String::new(), volume: 0.7, lyrics: true, level_volume: true, bank_gb: 3, bank_full: 0, media_keys: true, global_keys: true, viz_style: 0, viz_in_bar: true, bar_viz: 0, theme: 5, autoplay: true, mini_pos: None, font: 1, font_list: 0, eq_on: false, eq: [0.0; 10], drift: true, theme_list: 2, discord: true, discord_rev: 0, dig_list: 1, video: true, video_focus: false, video_rev: 0, calm: false, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), discogs_token: String::new(), discogs: Default::default() }
     }
 }
 

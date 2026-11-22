@@ -411,6 +411,12 @@ impl App {
                     crate::wallpaper::MOVING.store(!cfg.moving_wallpaper, Ordering::Relaxed);
                 }
             });
+            row(ui, "Wallpaper moves with the music", "It brightens a little on each kick and bass note.", |ui| {
+                if switch(ui, cfg.wallpaper_beat) {
+                    config::update(|c| c.wallpaper_beat = !cfg.wallpaper_beat);
+                    crate::wallpaper::BEAT.store(!cfg.wallpaper_beat, Ordering::Relaxed);
+                }
+            });
         }
         row_wide(ui, "Font", "", |ui| {
             if let Some(font) = choice(ui, &["Segoe UI", "JetBrains", "Cascadia", "Bahnschrift"], cfg.font.min(3) as usize) {

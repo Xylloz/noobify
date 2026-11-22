@@ -244,6 +244,8 @@ fn on_battery() -> bool {
 
 /// The setting: video wallpapers play behind noobify (off, the preview stays still).
 pub static MOVING: AtomicBool = AtomicBool::new(false);
+/// The setting: the wallpaper brightens a little with the bass.
+pub static BEAT: AtomicBool = AtomicBool::new(false);
 /// The window wants it now: Desktop on, the window in view, not the mini player.
 static WANTED: AtomicBool = AtomicBool::new(false);
 /// The video to play and when its clock began, set with each new theme.
