@@ -337,6 +337,10 @@ struct App {
     dialog: Option<NameDialog>,
     /// Lyrics for the song with this uri; `None` while they are being fetched.
     lyrics: Option<(String, Option<Vec<lyrics::Line>>)>,
+    /// The lyrics of the last songs played or coming next, fetched as they play so
+    /// that opening them is instant, and what is still on its way.
+    lyric_kept: std::collections::VecDeque<(String, Vec<lyrics::Line>, Vec<(u32, String)>)>,
+    lyric_asked: std::collections::HashSet<String>,
     /// Every word heard in the video playing and when, for lighting lyrics word by word.
     lyric_heard: Vec<(u32, String)>,
     hearing: Option<Hearing>,
@@ -1004,6 +1008,8 @@ impl App {
             art_backdrop: None,
             art_for: String::new(),
             big_art: None,
+            lyric_kept: Default::default(),
+            lyric_asked: Default::default(),
             video_on: config::load().video,
             video_focus: config::load().video_focus,
             calm: config::load().calm,
@@ -2062,7 +2068,8 @@ impl App {
         }
     }
 
-    /// Fetches lyrics for `track` unless they are already here or on their way.
+    /// Shows the lyrics of `track`: at once when they were fetched ahead, or else as
+    /// soon as they come.
     fn want_lyrics(&mut self, ctx: &egui::Context, track: &Track) {
         if self.lyrics.as_ref().is_some_and(|(uri, _)| *uri == track.uri) {
             return;
@@ -2071,6 +2078,41 @@ impl App {
         self.lyric_heard.clear();
         if self.demo {
             self.lyrics = Some((track.uri.clone(), Some((0..40).map(|i| (Some(i * 4000), format!("Demo lyric line number {}", i + 1))).collect())));
+            return;
+        }
+        if let Some((_, lines, heard)) = self.lyric_kept.iter().find(|(uri, ..)| *uri == track.uri) {
+            self.lyric_heard = heard.clone();
+            self.lyrics = Some((track.uri.clone(), Some(lines.clone())));
+            self.lyric_at = usize::MAX;
+            return;
+        }
+        self.ask_lyrics(ctx, track);
+    }
+
+    /// Fetches the lyrics of the song playing a few seconds in, and of the next one
+    /// in its last half minute, so they are there before they are opened. (One small
+    /// request to LRCLIB a song, and the captions of its upload.)
+    pub(crate) fn lyrics_ahead(&mut self, ctx: &egui::Context) {
+        let Some(player) = self.player.clone() else { return };
+        if self.demo {
+            return;
+        }
+        let mut s = player.state.lock().unwrap();
+        let Some(cur) = s.current().cloned() else { return };
+        if !s.playing || s.loading {
+            return;
+        }
+        let (pos, dur) = (s.position_ms(), cur.duration_ms);
+        let next = (dur > 0 && dur.saturating_sub(pos) < 30_000).then(|| s.coming(1).into_iter().next()).flatten();
+        drop(s);
+        for t in [(pos > 3000).then_some(cur), next].into_iter().flatten() {
+            self.ask_lyrics(ctx, &t);
+        }
+    }
+
+    /// Fetches lyrics for `track` unless they are already here or on their way.
+    fn ask_lyrics(&mut self, ctx: &egui::Context, track: &Track) {
+        if self.lyric_kept.iter().any(|(uri, ..)| *uri == track.uri) || !self.lyric_asked.insert(track.uri.clone()) {
             return;
         }
         let (tx, ctx, track, player) = (self.tx.clone(), ctx.clone(), track.clone(), self.player.clone().filter(|_| self.api.is_some()));
@@ -2685,11 +2727,15 @@ impl App {
                     }
                 }
                 Msg::Lyrics(uri, lines, heard) => {
+                    self.lyric_asked.remove(&uri);
                     if self.lyrics.as_ref().is_some_and(|(u, _)| *u == uri) {
-                        self.lyric_heard = heard;
-                        self.lyrics = Some((uri, Some(lines)));
+                        self.lyric_heard = heard.clone();
+                        self.lyrics = Some((uri.clone(), Some(lines.clone())));
                         self.lyric_at = usize::MAX;
                     }
+                    self.lyric_kept.retain(|(u, ..)| *u != uri);
+                    self.lyric_kept.push_front((uri, lines, heard));
+                    self.lyric_kept.truncate(20);
                 }
                 Msg::Record(uri, record) => {
                     // Kept on the song in the queue itself, so everything showing it

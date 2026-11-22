@@ -79,7 +79,7 @@ impl State {
 
     /// The next `count` tracks in the order they will play. With shuffle on this
     /// settles that order, so what is fetched ahead is what actually plays.
-    fn coming(&mut self, count: usize) -> Vec<Track> {
+    pub fn coming(&mut self, count: usize) -> Vec<Track> {
         let Some(cur) = self.index else { return Vec::new() };
         let len = self.queue.len();
         let order: Vec<usize> = if self.shuffle {

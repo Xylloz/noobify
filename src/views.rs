@@ -98,6 +98,7 @@ impl eframe::App for App {
             self.want_record(&ctx, t);
             self.note_played(t);
         }
+        self.lyrics_ahead(&ctx);
         let at = self.player.as_ref().map_or(0, |p| p.state.lock().unwrap().position_ms());
         // For you is made ready in the background a few seconds into a song (a song
         // skipped at once costs nothing), so the tab opens with it already there.
