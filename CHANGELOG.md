@@ -6,6 +6,28 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.3.8
+
+Paste any playlist link, Play on noobify from Discord, a clearer first start, and Liked Songs that show up quickly.
+
+### New
+- **Paste a playlist link**: A Spotify, YouTube or SoundCloud playlist link in the search box opens it as a normal playlist page as soon as it's pasted. Play it, save the whole thing with Save to library, or add songs one by one. Spotify album, artist and song links work too.
+- **Play on noobify**: Clicking the song's title on someone's Discord status plays it in your noobify, opening noobify first if it's closed. Friends without noobify get a page that offers it.
+
+### Improved
+- **First start**: The sign-in choices sit on a solid card that any wallpaper can't wash out, and new installs start on the Skyline theme.
+- **Liked Songs**: The newest fifty show within a second or two of opening, even with thousands liked, and the page says how many are in while the rest arrive. It's read once right after connecting Spotify, instead of again by every page.
+- **Lyrics**: Lines fade out at the top and bottom of the lyrics panel instead of being cut off.
+- **Updates**: If Windows stops an update from installing, noobify reopens as it was, and says what happened and how to finish it by hand.
+- **Setup**: Closes every open noobify before installing, wherever it runs from, so running it over an open copy no longer means doing it twice.
+- **Discord**: Your status only shows while a song plays, as Spotify's does, instead of "Playing noobify" whenever it's open.
+
+### Fixed
+- **Spotify sign-in**: Going back to noobify without finishing the sign-in no longer leaves it waiting forever. There's a Cancel button, and it gives up after five minutes.
+- **Spotify links in search**: Pasting one no longer ends in a "rate limit" error.
+- **Search box**: The text cursor starts after the magnifying glass instead of under it.
+- **Lyrics timing**: Lyrics fetched ahead for the next song follow the line being sung again.
+
 ## 0.3.7
 
 Listening along that really follows your friend, lyrics that are already there, and music videos for more songs.
