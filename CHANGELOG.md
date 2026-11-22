@@ -6,6 +6,18 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.3.8.1
+
+Better sound, a volume bar that goes quieter and louder like Spotify's, and Liked Songs that say when they're loading.
+
+### Improved
+- **Sound**: Songs are no longer squeezed flatter by the volume levelling on their first play. Each one is turned up or down as a whole and otherwise left as it was mastered. Songs Spotify plays itself now come at 320 kbps instead of 160.
+- **Louder at the top**: Even out volume now levels songs to Spotify's "Loud" setting instead of "Normal", so full volume is as loud as Spotify's.
+- **Volume bar**: The low end is no longer almost silent, and scrolling over the bar turns it up or down. The up and down arrow keys set the volume, without Ctrl.
+
+### Fixed
+- **Liked Songs**: After updating, a short list from before could pass for the whole thing with no sign more was coming. The full list now replaces it as it arrives, with the count of songs loaded so far.
+
 ## 0.3.8
 
 Paste any playlist link, Play on noobify from Discord, a clearer first start, and Liked Songs that show up quickly.

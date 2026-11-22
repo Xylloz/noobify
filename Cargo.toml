@@ -1,6 +1,6 @@
 [package]
 name = "noobify"
-version = "0.3.8"
+version = "0.3.8+1"
 edition = "2024"
 
 [dependencies]
