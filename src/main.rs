@@ -128,6 +128,9 @@ struct Page {
     art: Option<String>,
     /// Set on playlist pages, so songs can be removed and the playlist renamed.
     playlist_id: Option<String>,
+    /// A playlist not in the library (opened from a link): it can be saved to it whole.
+    #[serde(default)]
+    keepable: bool,
     /// Quick-access tiles at the top of Home.
     tiles: Vec<(Kind, Card)>,
     tracks: Vec<Track>,
@@ -751,6 +754,36 @@ fn artist_named(api: &api::Api, spotify: bool, name: &str) -> Option<Card> {
     catalog::artist(name)
 }
 
+/// The page a link put in the search box stands for: a Spotify playlist, album, artist
+/// or song (`open.spotify.com/...` or `spotify:...`), or a YouTube or SoundCloud video,
+/// playlist or set. None for anything else, which is searched for.
+fn pasted(text: &str) -> Option<Nav> {
+    let text = text.trim();
+    if youtube::is_link(text) {
+        return Some(Nav::YouTube(text.to_owned()));
+    }
+    let rest = text.strip_prefix("spotify:").map(|r| r.replacen(':', "/", 1)).or_else(|| {
+        let after = text.split_once("open.spotify.com/")?.1;
+        // A link can carry a language first (`intl-de/`) and a share code after (`?si=`).
+        let after = after.split_once('/').filter(|(first, _)| first.starts_with("intl-")).map_or(after, |(_, r)| r);
+        Some(after.split(['?', '#']).next().unwrap_or_default().to_owned())
+    })?;
+    let (kind, id) = rest.split_once('/')?;
+    let id = id.trim_end_matches('/');
+    if id.len() != 22 || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let card = Card { id: id.to_owned(), ..Default::default() };
+    match kind {
+        "playlist" => Some(Nav::Playlist(card)),
+        "album" => Some(Nav::Album(id.to_owned())),
+        "artist" => Some(Nav::Artist(card)),
+        // A song opens on its album, as on Spotify's own page for it.
+        "track" => Some(Nav::Album(format!("track:{id}"))),
+        _ => None,
+    }
+}
+
 /// Where the last copy of a page is kept so it can be shown at once next time.
 /// Searches and one-off pages are not kept.
 fn snapshot_file(nav: &Nav) -> Option<std::path::PathBuf> {
@@ -1122,7 +1155,7 @@ impl App {
             _ if std::env::args().any(|a| a == "--settings") => self.go(ctx, Nav::Settings),
             // (`--find crates:dig` starts on the Dig page.)
             Some(q) if q.starts_with("crates:") => self.go(ctx, Nav::YouTube(q)),
-            Some(q) => self.go(ctx, Nav::Search(q)),
+            Some(q) => self.go(ctx, pasted(&q).unwrap_or(Nav::Search(q))),
             None => self.go(ctx, Nav::Home),
         }
     }
@@ -1508,7 +1541,7 @@ impl App {
         }
         let words = words.clone();
         self.typed = None;
-        if words.chars().count() < 3 || youtube::is_link(&words) || self.demo {
+        if words.chars().count() < 3 || pasted(&words).is_some() || self.demo {
             return;
         }
         jobs::later(jobs::Pri::Soon, {
@@ -1668,7 +1701,7 @@ impl App {
                         let topic = youtube::topic(&found.title);
                         let seed = found.tracks.first().cloned().unwrap_or_default();
                         let first = seed.uri.clone();
-                        let page = Page { label: "youtube", title: found.title, sub: found.sub, art: found.art, tracks: found.tracks, ..Default::default() };
+                        let page = Page { label: "youtube", title: found.title, sub: found.sub, art: found.art, tracks: found.tracks, keepable: !found.single, ..Default::default() };
                         send(Msg::Page(id, page));
                         if found.single && alive() {
                             // Similar songs, from YouTube's own mix for this video.
@@ -1848,8 +1881,18 @@ impl App {
                         }
                         Ok(())
                     }
-                    Nav::Playlist(c) => {
-                        let page = Page { label: "playlist", title: c.name, sub: c.sub, art: c.art, playlist_id: Some(c.id.clone()), ..Default::default() };
+                    Nav::Playlist(mut c) => {
+                        // One that came from a pasted link: its name and picture first, and
+                        // it is not the library's (until saved), so it can't be renamed or
+                        // taken out, only kept.
+                        let mine = library::is_own(&c.id) || playlists.iter().any(|p| p.id == c.id);
+                        if c.name.is_empty() {
+                            let player = session_player.as_ref().ok_or("Connect Spotify to open Spotify playlists")?;
+                            let pid = c.id.clone();
+                            let (name, about, art) = player.through(|session| async move { shelf::about_playlist(&session, &pid).await })??;
+                            (c.name, c.sub, c.art) = (name, about, art);
+                        }
+                        let page = Page { label: "playlist", title: c.name, sub: c.sub, art: c.art, playlist_id: mine.then(|| c.id.clone()), keepable: !mine, ..Default::default() };
                         send(Msg::Page(id, page));
                         // One made here is only the songs put into it here.
                         if library::is_own(&c.id) {
@@ -1909,6 +1952,16 @@ impl App {
                         Ok(())
                     }
                     Nav::Album(album) => {
+                        // A pasted link to a song: the album it is on.
+                        let album = match album.strip_prefix("track:") {
+                            Some(song) => {
+                                let player = session_player.as_ref().ok_or("Connect Spotify to open Spotify links")?;
+                                let uri = librespot_core::SpotifyUri::from_uri(&format!("spotify:track:{song}")).map_err(|e| e.to_string())?;
+                                let found = player.through(|session| async move { crate::player::tracks_of(&session, &[uri]).await })?;
+                                found.into_iter().next().map(|t| t.album_id).filter(|a| !a.is_empty()).ok_or("Spotify doesn't know that song")?
+                            }
+                            None => album,
+                        };
                         let a = match (api.album(&album), &session_player) {
                             (Err(_), Some(player)) => player.album(&album)?,
                             (a, _) => a?,
@@ -3055,6 +3108,26 @@ impl App {
         if let Some(tab) = std::env::args().skip_while(|a| a != "--side").nth(1).and_then(|t| t.parse().ok()) {
             self.queue_tab = tab;
             self.side_visit += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod pasted_links {
+    use super::{Nav, pasted};
+
+    #[test]
+    fn spotify_links_open_their_page() {
+        let id = "37i9dQZF1DXcBWIGoYBM5M";
+        assert!(matches!(pasted(&format!("https://open.spotify.com/playlist/{id}?si=abc123")), Some(Nav::Playlist(c)) if c.id == id && c.name.is_empty()));
+        assert!(matches!(pasted(&format!("https://open.spotify.com/intl-de/album/{id}")), Some(Nav::Album(a)) if a == id));
+        assert!(matches!(pasted(&format!("spotify:artist:{id}")), Some(Nav::Artist(c)) if c.id == id));
+        assert!(matches!(pasted(&format!(" https://open.spotify.com/track/{id} ")), Some(Nav::Album(a)) if a == format!("track:{id}")));
+        assert!(matches!(pasted("https://www.youtube.com/playlist?list=PL123"), Some(Nav::YouTube(_))));
+        assert!(matches!(pasted("https://soundcloud.com/someone/sets/a-set"), Some(Nav::YouTube(_))));
+        // Words, and links that only look like one, are searched for.
+        for text in ["daft punk", "https://open.spotify.com/playlist/short", "https://open.spotify.com/show/37i9dQZF1DXcBWIGoYBM5M", "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M/../x"] {
+            assert!(pasted(text).is_none(), "{text}");
         }
     }
 }

@@ -295,6 +295,25 @@ pub async fn liked(session: &Session) -> Result<Vec<String>, String> {
     Ok(kept(session, "collection").await?.into_iter().map(|(uri, _)| uri).filter(|uri| uri.starts_with("spotify:track:")).collect())
 }
 
+/// A playlist's name, description and picture, for one opened from a link.
+pub async fn about_playlist(session: &Session, id: &str) -> Result<(String, String, Option<String>), String> {
+    let uri = SpotifyUri::from_uri(&format!("spotify:playlist:{id}")).map_err(|e| e.to_string())?;
+    let list = librespot_metadata::Playlist::get(session, &uri).await.map_err(|e| {
+        let said = e.to_string();
+        if said.contains("403") || said.contains("404") || said.contains("Permission denied") || said.contains("not found") { crate::PLAYLIST_GONE.to_owned() } else { said }
+    })?;
+    let a = &list.attributes;
+    let name = Some(a.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Untitled playlist".to_owned());
+    let mut art = (!a.picture.is_empty()).then(|| format!("https://i.scdn.co/image/{}", a.picture.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+    if art.is_none() {
+        let first = list.tracks().find(|u| matches!(u, SpotifyUri::Track { .. })).cloned();
+        if let Some(first) = first {
+            art = crate::player::tracks_of(session, &[first]).await.pop().and_then(|t| t.art_big);
+        }
+    }
+    Ok((name, a.description.clone(), art))
+}
+
 /// The newest of the liked songs, from one page of the collection: a list of 4000
 /// takes 14 pages, and the Liked Songs page shows these while the rest are read.
 pub async fn liked_first(session: &Session) -> Result<Vec<String>, String> {

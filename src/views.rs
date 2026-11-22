@@ -553,6 +553,7 @@ impl App {
                 .find(|(h, _)| fits(h, GLASS + 14.0 + keycaps_w(ui.painter(), keys::keys(Hot::Search)) + 16.0))
                 .unwrap_or_else(|| ("Search".to_owned(), false));
             ui.add_space((start - ui.cursor().left()).max(10.0));
+            let searched_before = self.search.len();
             let search = ui
                 .scope(|ui| {
                     // A full pill: fully rounded ends, lit border while typing.
@@ -587,9 +588,11 @@ impl App {
                 self.typed = Some((self.search.trim().to_owned(), std::time::Instant::now()));
             }
             self.search_ahead(&ctx);
-            if search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.search.trim().is_empty() {
+            // A link opens its page: pasted, straight away; typed, on Enter.
+            let pasted_now = search.changed() && self.search.len() >= searched_before + 12 && crate::pasted(&self.search).is_some();
+            if pasted_now || (search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.search.trim().is_empty()) {
                 let q = self.search.trim().to_owned();
-                self.open(&ctx, if crate::youtube::is_link(&q) { Nav::YouTube(q) } else { Nav::Search(q) });
+                self.open(&ctx, crate::pasted(&q).unwrap_or(Nav::Search(q)));
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -892,6 +895,15 @@ impl App {
                                 }
                             } else {
                                 ui.label(RichText::new(format!("{n} song{}", if n == 1 { "" } else { "s" })).color(p.dim));
+                            }
+                            // A playlist opened from a link (Spotify's, YouTube's, SoundCloud's)
+                            // can be kept whole in one click, as a playlist of your own.
+                            if self.page.keepable {
+                                let name = self.page.title.trim().to_owned();
+                                let kept = self.playlists.iter().any(|c| c.name == name);
+                                if chip(ui, if kept { "In your library" } else { "Save to library" }, kept) && !kept {
+                                    act = Some(Act::Edit(Edit::Create(name, self.page.tracks.clone())));
+                                }
                             }
                             if n > 15 {
                                 ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(format!("{}  filter", icons().search)).desired_width(170.0));
