@@ -2909,6 +2909,13 @@ impl App {
                 Msg::Tracks(id, t) if id == current => {
                     self.check_liked(ctx, &t);
                     self.fresh.as_mut().unwrap_or(&mut self.page).tracks.extend(t);
+                    // A saved copy smaller than what is now arriving (one kept from a
+                    // load cut short, or from before Spotify was connected) gives way at
+                    // once, so the list grows on screen and says it is still loading,
+                    // instead of the short copy passing for the whole of it.
+                    if self.fresh.as_ref().is_some_and(|f| f.tracks.len() > self.page.tracks.len()) {
+                        self.page = self.fresh.take().unwrap();
+                    }
                 }
                 Msg::Dug(id, more) => {
                     (self.dig_more, self.dig_dry) = (false, more.is_empty());
