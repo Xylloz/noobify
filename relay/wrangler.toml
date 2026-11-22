@@ -1,0 +1,13 @@
+# noobify's listen-along relay: one room per listener sharing on Discord, which
+# passes their song on to the friends who joined. Deploy: npx wrangler deploy
+name = "noobify-relay"
+main = "src/index.js"
+compatibility_date = "2026-10-01"
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "Room"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room"]

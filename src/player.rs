@@ -753,7 +753,8 @@ impl Engine {
             }
             s.current().cloned()
         };
-        let Some(cur) = cur.filter(|_| crate::config::load().autoplay) else { return };
+        // Not while listening along: the friend's next song comes instead.
+        let Some(cur) = cur.filter(|_| crate::config::load().autoplay && crate::along::following().is_none()) else { return };
         // Only if that song is still the one playing when the answer arrives.
         let playing = cur.uri.clone();
         let add = move |state: &Mutex<State>, found: Vec<Track>| {

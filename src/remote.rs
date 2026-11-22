@@ -53,6 +53,9 @@ pub fn show_running() -> bool {
 /// Starts the feed (once) and points it at `player`. While the port is taken it keeps trying.
 pub fn serve(player: PlayerHandle) {
     let first = PLAYER.lock().unwrap().replace(player).is_none();
+    if first {
+        crate::along::from_args();
+    }
     if !first || crate::offscreen() {
         return;
     }

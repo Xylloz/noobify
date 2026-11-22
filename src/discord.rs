@@ -37,8 +37,9 @@ pub fn start() {
     std::thread::spawn(|| {
         let mut pipe: Option<std::fs::File> = None;
         let mut next_try = Instant::now();
-        // What Discord was last told: the song and when it started, or nothing.
-        let mut told: Option<(String, i64)> = None;
+        // What Discord was last told: the song, when it started and the party's size
+        // and room, or nothing.
+        let mut told: Option<(String, i64, usize, String)> = None;
         // Whether Discord shows anything of ours that would have to be cleared.
         let mut shown = false;
         loop {
@@ -71,14 +72,18 @@ pub fn start() {
             for secret in joins {
                 join(&secret);
             }
-            let on = crate::config::load().discord;
+            // Listening along shows the listener in their friend's party, setting or no:
+            // joining asked for it.
+            let on = crate::config::load().discord || crate::along::following().is_some();
             let now = crate::remote::state();
             let playing = on && now["playing"] == true && now["track"].is_object();
             let start = crate::now_secs() as i64 * 1000 - now["position_ms"].as_i64().unwrap_or(0);
             let song = now["track"]["uri"].as_str().unwrap_or_default().to_owned();
+            share(on);
+            let (size, room) = (crate::along::party_size(), crate::along::room());
             // A song carries on as told while its start stays put; a seek moves it.
             let same = match (&told, playing) {
-                (Some((uri, at)), true) => *uri == song && (at - start).abs() < 3000,
+                (Some((uri, at, n, r)), true) => *uri == song && (at - start).abs() < 3000 && *n == size && *r == room,
                 (None, false) => !shown,
                 _ => false,
             };
@@ -86,7 +91,7 @@ pub fn start() {
                 continue;
             }
             match send(p, &activity(playing.then_some((&now["track"], start)))) {
-                Ok(()) => (told, shown) = (playing.then_some((song, start)), playing),
+                Ok(()) => (told, shown) = (playing.then_some((song, start, size, room)), playing),
                 Err(e) => {
                     log::info!("discord: lost the connection ({e})");
                     pipe = None;
@@ -94,6 +99,22 @@ pub fn start() {
             }
         }
     });
+}
+
+/// Hands the listener's song to their listening-along room while Discord shows it
+/// (paused songs too, so friends pause with them), with every detail of it: its cover
+/// as well, which a friend's noobify would otherwise have to look up.
+pub(crate) fn share(on: bool) {
+    let Some(player) = crate::remote::player() else { return };
+    let s = player.state.lock().unwrap();
+    // A song on its way changes nothing yet (and doesn't close the room between songs).
+    if s.loading && on {
+        return;
+    }
+    let track = s.current().filter(|_| on).cloned();
+    let (pos, playing) = (s.position_ms(), s.playing);
+    drop(s);
+    crate::along::share(track.as_ref().map(|t| (t, pos, playing)));
 }
 
 /// Reads what Discord sent by itself since last time (a friend's Join), without
@@ -133,18 +154,19 @@ fn register_launch() {
 }
 
 /// The secret on the listener's activity that a friend's Join hands to their noobify:
-/// the song, enough to find it, and when it started. Discord takes 128 characters.
-fn secret(t: &Value, start: i64) -> String {
-    let clean = |s: &str| s.replace(['\t', '\n'], " ");
-    let mut out = format!("1\t{start}\t{}\t{}\t{}\t{}", clean(t["uri"].as_str().unwrap_or_default()), t["duration_ms"].as_u64().unwrap_or(0), clean(t["name"].as_str().unwrap_or_default()), clean(&artists_of(t)));
-    while out.chars().count() > 128 {
-        out.pop();
-    }
-    out
+/// the listening-along room to follow them in.
+fn secret() -> String {
+    format!("2\t{}", crate::along::room())
 }
 
-/// Plays the song a friend is listening to, from where they are in it.
+/// Listens along with the friend whose Join was clicked: in their room, or, for a
+/// noobify too old to have one, just the song they were playing, from where they are.
 fn join(secret: &str) {
+    if let Some(room) = secret.strip_prefix("2\t") {
+        log::info!("discord: listening along");
+        crate::along::follow(room.trim());
+        return;
+    }
     let parts: Vec<&str> = secret.split('\t').collect();
     let [_, start, uri, dur, name, artists, ..] = parts[..] else { return };
     let (Ok(start), Some(player)) = (start.parse::<i64>(), crate::remote::player()) else { return };
@@ -211,8 +233,10 @@ fn activity(song: Option<(&Value, i64)>) -> Value {
         "assets": {"large_text": line(album), "large_url": song, "small_image": LOGO, "small_text": "noobify", "small_url": PAGE},
         // Join (seen by everyone but the listener) plays the song along in their
         // noobify. Discord takes this or buttons, not both; the song's title links to it.
-        "party": {"id": format!("noobify-{}", std::process::id()), "size": [1, 10]},
-        "secrets": {"join": secret(t, start)},
+        // Everyone listening along shows in it (a friend of a friend's Join joins the
+        // same room).
+        "party": {"id": crate::along::party_id(&crate::along::room()), "size": [crate::along::party_size().min(10), 10]},
+        "secrets": {"join": secret()},
     });
     if !artists.is_empty() {
         a["state_url"] = json!(search(&artists));
@@ -340,11 +364,10 @@ mod tests {
         assert_eq!(a["assets"]["small_image"], super::LOGO);
         assert_eq!(a["details_url"], "https://www.youtube.com/watch?v=abc_-1");
         assert_eq!(a["state_url"], "https://www.youtube.com/results?search_query=Childish%20Gambino");
-        // Join carries the song and its start, and comes back whole.
-        let secret = a["secrets"]["join"].as_str().unwrap();
-        assert_eq!(secret, "1\t0\tyoutube:abc_-1\t1000\tRedbone\tChildish Gambino");
-        let long = serde_json::json!({"uri": "youtube:abc", "name": "x".repeat(300), "artists": ["A"]});
-        assert_eq!(super::secret(&long, 5).chars().count(), 128);
+        // Join hands over the room to listen along in, and the party is the room's.
+        assert_eq!(a["secrets"]["join"], format!("2\t{}", crate::along::room()));
+        assert_eq!(a["party"]["id"], crate::along::party_id(&crate::along::room()));
+        assert_eq!(a["party"]["size"], serde_json::json!([1, 10]));
         assert_eq!(super::song_url("file:C:/x.mp3", "X", "A"), "https://www.youtube.com/results?search_query=A%20X");
         assert_eq!(super::song_url("soundcloud:0", "X", "A"), "https://soundcloud.com/search/sounds?q=A%20X");
     }

@@ -2032,7 +2032,9 @@ impl App {
                 // Two round controls, the two labelled buttons and the gaps come to
                 // about 300; the volume slider takes what is left, and goes when that
                 // is too little to use.
-                let vol_w = (side - 300.0).min(84.0);
+                // Listening along with a friend: says so, and leaves on a click.
+                let along = crate::along::following().is_some();
+                let vol_w = (side - 300.0 - if along { 76.0 } else { 0.0 }).min(84.0);
                 if vol_w >= 36.0 {
                     let (rect, vol) = ui.allocate_exact_size(vec2(vol_w, 16.0), Sense::click_and_drag());
                     let vol = hover(vol, "Volume\tCtrl+↑↓");
@@ -2053,6 +2055,12 @@ impl App {
                 };
                 if ctl(ui, icon, 16.0, p.dim, &keys::hint("Mute", Hot::Mute)).clicked() {
                     self.toggle_mute(&player);
+                }
+                if along {
+                    ui.add_space(6.0);
+                    if pill(ui, "Along", true, "Listening along with a friend: their songs play here as they play them. Click to stop") {
+                        crate::along::leave();
+                    }
                 }
                 // The way into the big view (cover, lyrics, visualiser, song details) is the
                 // one labelled button here, nearest the transport controls.
