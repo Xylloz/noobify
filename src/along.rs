@@ -23,7 +23,12 @@ use tokio_tungstenite::tungstenite::Message;
 const RELAY: &str = "https://relay.example.invalid";
 
 fn relay() -> String {
-    std::env::var("NOOBIFY_RELAY").unwrap_or_else(|_| RELAY.to_owned()).trim_end_matches('/').replacen("http", "ws", 1)
+    site().replacen("http", "ws", 1)
+}
+
+/// The relay's web address, which also serves the "Play on noobify" page.
+pub fn site() -> String {
+    std::env::var("NOOBIFY_RELAY").unwrap_or_else(|_| RELAY.to_owned()).trim_end_matches('/').to_owned()
 }
 
 /// A random id of `len` characters a URL takes as it is, from the system's own

@@ -6,6 +6,7 @@ mod config;
 mod vibe;
 mod discord;
 mod along;
+mod link;
 #[cfg(test)]
 mod stress;
 mod bank;

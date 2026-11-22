@@ -49,7 +49,8 @@ pub fn show_running() -> bool {
     }
     // Opened by Discord for a friend's Join: the Join waits for the running one.
     let discord = std::env::args().any(|a| a == "--discord");
-    writeln!(stream, "{}", json!({"cmd": "show", "discord": discord})).is_ok()
+    // Opened for a "Play on noobify" link: the open one plays it.
+    writeln!(stream, "{}", json!({"cmd": "show", "discord": discord, "open": crate::link::from_args()})).is_ok()
 }
 
 /// Starts the feed (once) and points it at `player`. While the port is taken it keeps trying.
@@ -60,6 +61,10 @@ pub fn serve(player: PlayerHandle) {
     }
     if !first || crate::offscreen() {
         return;
+    }
+    crate::link::register();
+    if let Some(link) = crate::link::from_args() {
+        crate::link::play(&link);
     }
     crate::discord::start();
     std::thread::spawn(move || {
@@ -93,6 +98,9 @@ fn read(stream: TcpStream) {
         if msg["cmd"] == "show" {
             if msg["discord"] == true {
                 crate::discord::wake();
+            }
+            if let Some(link) = msg["open"].as_str() {
+                crate::link::play(link);
             }
             if let Some(ctx) = APP_WINDOW.get() {
                 use eframe::egui::ViewportCommand;

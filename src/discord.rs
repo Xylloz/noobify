@@ -255,7 +255,7 @@ fn activity(song: Option<(&Value, i64)>) -> Value {
     };
     let artists = artists_of(t);
     let name = t["name"].as_str().unwrap_or("Unknown");
-    let song = song_url(t["uri"].as_str().unwrap_or_default(), name, &artists);
+    let song = play_url(t["uri"].as_str().unwrap_or_default(), name, &artists);
     // A YouTube upload's album is only "YouTube"; the song names itself then.
     let album = t["album"].as_str().filter(|a| !a.is_empty() && *a != "YouTube").unwrap_or(name);
     let search = |q: &str| format!("https://www.youtube.com/results?search_query={}", crate::api::encode(q));
@@ -303,6 +303,26 @@ fn artists_of(t: &Value) -> String {
         Value::String(s) => s.clone(),
         Value::Array(a) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
         _ => String::new(),
+    }
+}
+
+/// Where the song's title and cover lead, as Spotify's open the song in Spotify: the
+/// "Play on noobify" page, which plays it in a friend's noobify (or offers noobify,
+/// and the song on the web). A song only on this PC goes to the web as before.
+fn play_url(uri: &str, name: &str, artist: &str) -> String {
+    let playable = ["youtube:", "soundcloud:", "spotify:track:", "deezer:"].iter().any(|p| uri.starts_with(p)) && uri.len() <= 64;
+    if !playable {
+        return song_url(uri, name, artist);
+    }
+    // Within Discord's 256 characters: the title and artists shortened if need be.
+    let base = format!("{}/play?u={}", crate::along::site(), crate::api::encode(uri));
+    let (mut name, mut artist): (Vec<char>, Vec<char>) = (name.chars().collect(), artist.chars().collect());
+    loop {
+        let url = format!("{base}&t={}&a={}", crate::api::encode(&name.iter().collect::<String>()), crate::api::encode(&artist.iter().collect::<String>()));
+        if url.len() <= 256 || (name.len() <= 8 && artist.is_empty()) {
+            return url;
+        }
+        if artist.len() > name.len() / 2 { artist.pop() } else { name.pop() };
     }
 }
 
@@ -418,7 +438,8 @@ mod tests {
         assert_eq!(a["state"], "Childish Gambino");
         assert_eq!(a["assets"]["large_text"], "Redbone");
         assert_eq!(a["assets"]["small_image"], super::LOGO);
-        assert_eq!(a["details_url"], "https://www.youtube.com/watch?v=abc_-1");
+        assert_eq!(a["details_url"], format!("{}/play?u=youtube%3Aabc_-1&t=Redbone&a=Childish%20Gambino", crate::along::site()));
+        assert_eq!(super::song_url("youtube:abc_-1", "Redbone", "Childish Gambino"), "https://www.youtube.com/watch?v=abc_-1");
         assert_eq!(a["state_url"], "https://www.youtube.com/results?search_query=Childish%20Gambino");
         // Join hands over the room to listen along in, and the party is the room's.
         assert_eq!(a["secrets"]["join"], format!("2\t{}", crate::along::room()));

@@ -61,6 +61,14 @@ Type: files; Name: "{app}\client-id.txt"
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
+[Registry]
+; noobify:// links (the "Play on noobify" page on a friend's Discord status) open
+; the installed noobify, which plays the song.
+Root: HKCU; Subkey: "Software\Classes\noobify"; ValueType: string; ValueData: "URL:noobify"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\noobify"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\noobify\DefaultIcon"; ValueType: string; ValueData: "{app}\{#AppExe}"
+Root: HKCU; Subkey: "Software\Classes\noobify\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" --open ""%1"""
+
 [Run]
 ; The checkbox on the wizard's last page.
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
@@ -89,6 +97,35 @@ begin
   for I := 1 to ParamCount do
     if CompareText(ParamStr(I), '/RELAUNCH') = 0 then
       Result := True;
+end;
+
+{ Whether this run installed everything (an update that stops short of it puts
+  the noobify it closed back as it was, below). }
+var
+  Installed: Boolean;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    Installed := True;
+end;
+
+{ An update noobify started (/RELAUNCH) that failed, or was stopped, opens the
+  noobify it closed again, so it can be used as before; noobify then says the update
+  didn't install and how to install it by hand. }
+procedure DeinitializeSetup();
+var
+  Exe: String;
+  Code: Integer;
+begin
+  if Installed or not Relaunch() then
+    Exit;
+  try
+    Exe := ExpandConstant('{app}\{#AppExe}');
+    if FileExists(Exe) then
+      Exec(Exe, ExpandConstant('{param:RELAUNCHARGS}'), '', SW_SHOW, ewNoWait, Code);
+  except
+  end;
 end;
 
 { Whether the installed noobify is running: Windows lets nobody write to the file
