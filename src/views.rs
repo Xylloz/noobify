@@ -1922,7 +1922,9 @@ impl App {
                 let on_page = matches!(self.nav, Some(Nav::NowPlaying));
                 let page_hint = if on_page { "Close the song's page" } else { "Open the song's page: cover, lyrics and video" };
                 let (rect, cover_resp) = ui.allocate_exact_size(vec2(art, art), Sense::click());
-                cover(ui, rect, t.art.as_deref(), 3.0, &t.album, Kind::Album);
+                // (A song that came without a cover shows the one looked up for it.)
+                let found = self.big_art.as_ref().filter(|(uri, _)| *uri == t.uri).map(|(_, url)| url.as_str());
+                cover(ui, rect, t.art.as_deref().or(found), 3.0, &t.album, Kind::Album);
                 to_page = cover_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(page_hint).clicked();
                 ui.add_space(4.0);
                 ui.vertical(|ui| {

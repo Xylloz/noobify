@@ -168,6 +168,8 @@ enum Msg {
     VideoKind(String, Option<video::Picture>),
     /// A song's backdrop is ready: (song uri, its sharpest cover url, blurred cover).
     Backdrop(String, String, egui::ColorImage),
+    /// No cover could be found for this song.
+    NoBackdrop(String),
     Tempo(String, Option<(f32, String)>),
     Samples(String, Vec<details::Link>, Vec<details::Link>),
     Toast(String),
@@ -2211,7 +2213,15 @@ impl App {
             urls.push(url.clone());
         }
         let (tx, ctx, uri, wide) = (self.tx.clone(), ctx.clone(), track.uri.clone(), video.is_some());
+        // A song that came without a cover (one a friend's Join handed over carries only
+        // its name) has it looked up by artist and title.
+        let lookup = urls.is_empty().then(|| (track.artists.clone(), track.name.clone()));
         std::thread::spawn(move || {
+            if let Some((artist, name)) = lookup {
+                if let Some(found) = crate::catalog::find(&artist, &name) {
+                    urls.extend([found.art_big, found.art].into_iter().flatten());
+                }
+            }
             for url in urls {
                 let bytes = ureq::get(&url).call().ok().and_then(|mut r| r.body_mut().read_to_vec().ok());
                 // YouTube answers a missing size with a tiny grey placeholder.
@@ -2223,6 +2233,9 @@ impl App {
                     return;
                 }
             }
+            // None to be had: the last song's picture is not left standing in for it.
+            let _ = tx.send(Msg::NoBackdrop(uri));
+            ctx.request_repaint();
         });
     }
 
@@ -2721,6 +2734,12 @@ impl App {
                     if uri == self.art_for {
                         self.art_backdrop = Some(ctx.load_texture("art-backdrop", image, egui::TextureOptions::LINEAR));
                         self.big_art = Some((uri, url));
+                    }
+                }
+                Msg::NoBackdrop(uri) => {
+                    if uri == self.art_for {
+                        self.art_backdrop = None;
+                        self.big_art = None;
                     }
                 }
                 Msg::Toast(text) => self.toast = Some((Instant::now(), text)),
