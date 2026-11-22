@@ -6,6 +6,20 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.3.7
+
+Listening along that really follows your friend, lyrics that are already there, and music videos for more songs.
+
+### New
+- **Listen along for real**: Clicking Join on a friend's Discord status now follows them song after song. Their pauses and jumps happen in your noobify too, and you show in their Discord party with everyone else listening (2/10, 3/10…). Play something of your own, pause, or click Along in the player bar to stop. You both need 0.3.7.
+
+### Improved
+- **Lyrics at once**: A song's lyrics are fetched while it plays, and the next song's before it starts, so opening them shows them straight away.
+- **Music videos for more songs**: A song's video now shows even when it has an intro, a skit or a different verse. You still hear the record, the video plays in time with it, and the cover shows over the parts the video doesn't share with the song.
+
+### Fixed
+- **Covers**: A song without a cover, such as one joined from a friend, has its cover looked up. The previous song's picture no longer stays up for the next one.
+
 ## 0.3.6.1
 
 Fixes for 0.3.6.
