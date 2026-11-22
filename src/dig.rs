@@ -859,13 +859,16 @@ pub fn card(cr: &Crate, art: Option<String>) -> Card {
 /// A crate's songs: single tracks, one per uploader, none that were already played
 /// here, with the less-played ones nudged towards the front.
 pub fn gems(cr: &Crate, max: usize) -> Vec<Track> {
-    gems_at(cr, max, 0, u64::MAX)
+    gems_at(cr, max, 0, u64::MAX, false)
 }
 
 /// The same from another corner of the crate: `turn` is added to the day wherever the
 /// day decides what is looked at and in which order, so each turn gives other songs;
-/// and nothing with more than `most_plays` plays is taken.
-pub fn gems_at(cr: &Crate, max: usize, salt: u64, most_plays: u64) -> Vec<Track> {
+/// and nothing with more than `most_plays` plays is taken. `digging`: for the Dig
+/// page, whose point is finding what the listener doesn't know yet: the less-played
+/// songs lead firmly (a scene of today's too, which otherwise goes by YouTube's order),
+/// and a scene of today is also asked for its underground every other day.
+pub fn gems_at(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool) -> Vec<Track> {
     let day = || day() + salt;
     // Different corners of the crate on different days.
     // (Asking for "45 rpm" or "b-side" was tried and pulls in records from anywhere.)
@@ -873,7 +876,8 @@ pub fn gems_at(cr: &Crate, max: usize, salt: u64, most_plays: u64) -> Vec<Track>
     let turn = (day() as usize + cr.name.len()) % ANGLES.len();
     // A scene of today is asked about as it is now: what went up this past year, and
     // plays do not come into it.
-    let asks = [cr.query.to_owned(), if cr.now { format!("{} new", cr.query) } else { format!("{}{}", cr.query, ANGLES[turn]) }];
+    let now_ask = if digging && day() % 2 == 1 { "underground" } else { "new" };
+    let asks = [cr.query.to_owned(), if cr.now { format!("{} {now_ask}", cr.query) } else { format!("{}{}", cr.query, ANGLES[turn]) }];
     let look = if cr.now { crate::youtube::search_recent } else { crate::youtube::search_counted };
     // Two places to look: playlists that people who know the scene put together (the
     // main source; which two of them changes by the day), and plain searches.
@@ -888,14 +892,21 @@ pub fn gems_at(cr: &Crate, max: usize, salt: u64, most_plays: u64) -> Vec<Track>
     });
     let found: Vec<(Track, u64)> = found.into_iter().filter(|(_, plays)| *plays <= most_plays).collect();
     let sounds: Vec<(Track, u64)> = sounds.into_iter().filter(|(_, plays)| *plays <= most_plays).collect();
-    let picked = pick_at(found, max, if cr.now { 0.0 } else { 0.6 }, salt);
+    let lean = match (digging, cr.now) {
+        (true, false) => 1.2,
+        (true, true) => 0.9,
+        (false, false) => 0.6,
+        (false, true) => 0.0,
+    };
+    let picked = pick_at(found, max, lean, salt);
     // From SoundCloud too, one to YouTube's two: single songs that have been listened
     // to, one per uploader, starting somewhere else in the answers each day.
     let heard = history();
     let mut by: Vec<String> = Vec::new();
     let mut sounds: Vec<Track> = sounds
         .into_iter()
-        .filter(|(t, plays)| *plays >= 500 && (100_000..=600_000).contains(&t.duration_ms) && !unwanted(t) && !heard.iter().any(|h| h.uri == t.uri))
+        // (On the Dig, nothing SoundCloud has played a million times: those are known.)
+        .filter(|(t, plays)| *plays >= 500 && (!digging || (*plays < 1_000_000 && !dig_junk(&t.name.to_lowercase()))) && (100_000..=600_000).contains(&t.duration_ms) && !unwanted(t) && !heard.iter().any(|h| h.uri == t.uri))
         .map(|(t, _)| t)
         .filter(|t| {
             let new = !by.contains(&t.artists);
@@ -918,7 +929,10 @@ pub fn gems_at(cr: &Crate, max: usize, salt: u64, most_plays: u64) -> Vec<Track>
 /// From songs with their play counts, a varied handful: single tracks, one per uploader,
 /// none already played here, in a shuffled order. `lean` says how much less-played
 /// songs are favoured: 0 not at all (plays do not matter), 0.6 a gentle nudge, which
-/// is what a crate uses. Well-known songs still turn up; they just do not lead.
+/// is what a crate uses, about 1 firm, for the Dig. Well-known songs still turn up;
+/// they just do not lead. An artist with several songs among them is represented by
+/// the one ranked highest, so with a lean, by a lesser-known song of theirs rather
+/// than the hit YouTube lists first.
 /// The shuffle is the one of `turn` days from now.
 fn pick_at(found: Vec<(Track, u64)>, max: usize, lean: f32, turn: u64) -> Vec<Track> {
     let day = || day() + turn;
@@ -929,10 +943,16 @@ fn pick_at(found: Vec<(Track, u64)>, max: usize, lean: f32, turn: u64) -> Vec<Tr
         // One song, not a mix or a whole album; and not the machine-made "lost tapes"
         // that fill the very bottom of YouTube, which nobody has listened to.
         let song = (100_000..=600_000).contains(&t.duration_ms) && !["full album", "playlist", "compilation", " mix", "hour", "lofi", "lo-fi", "ai "].iter().any(|w| title.contains(w));
+        // Dug for (a firm lean): a real record by its artist, heard by a few thousand
+        // people at least, not a beat for sale, an edit, a parody or a clip.
+        let digging = lean >= 0.9;
+        if digging && (views < 5_000 || dig_junk(&title)) {
+            continue;
+        }
         if !song || views < 1_500 || unwanted(&t) || heard.iter().any(|(uri, by)| *uri == t.uri || (!by.is_empty() && *by == t.artists.to_lowercase())) {
             continue;
         }
-        if ranked.iter().any(|(_, r)| r.uri == t.uri || r.artists == t.artists) {
+        if ranked.iter().any(|(_, r)| r.uri == t.uri) {
             continue;
         }
         // YouTube's own order says how well it fits; the fewer plays, the further up it moves.
@@ -942,6 +962,14 @@ fn pick_at(found: Vec<(Track, u64)>, max: usize, lean: f32, turn: u64) -> Vec<Tr
         ranked.push(((views as f32).log10() * lean + shuffle * 2.0, t));
     }
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // One per artist: the first of theirs in the order, after the lean has had its say.
+    let mut seen: Vec<String> = Vec::new();
+    ranked.retain(|(_, t)| {
+        let by = t.artists.to_lowercase();
+        let new = !seen.contains(&by);
+        seen.push(by);
+        new
+    });
     // Only music: checked a batch at a time, down the order, until there is enough.
     let mut picked: Vec<Track> = Vec::new();
     let ranked: Vec<Track> = ranked.into_iter().map(|(_, t)| t).collect();
@@ -953,6 +981,17 @@ fn pick_at(found: Vec<(Track, u64)>, max: usize, lean: f32, turn: u64) -> Vec<Tr
     }
     picked.truncate(max);
     picked
+}
+
+/// Uploads the Dig leaves out: beats and instrumentals for sale, slowed or sped-up
+/// edits, "X but it's Y" parodies, battles, compilations of footage and old-school
+/// beat tapes. A dig is for records worth finding, and these crowd the bottom of
+/// YouTube, where the Dig looks.
+fn dig_junk(title: &str) -> bool {
+    const WORDS: [&str; 26] = [
+        "sampled beat", "gym", "motivational", "historical", "evolution of", "documentary", "type beat", "instrumental", "[free]", "(free)", "free beat", "rap beat", "hip hop beat", "prod. by", "slowed", "sped up", "reverb", "nightcore", " edit", "but it's", "but its", " vs ", " battle", "footage", "8d audio", "bass boosted",
+    ];
+    WORDS.iter().any(|w| title.replace("radio edit", "").contains(w))
 }
 
 /// The next songs after `cur`, staying with what was asked for: more by the same
@@ -1261,7 +1300,7 @@ fn from_crates(filter: &Filter, have: &[String], each: &mut dyn FnMut(Vec<Track>
         for cr in &drawn {
             let tx = tx.clone();
             s.spawn(move || {
-                let songs = gems_at(cr, 6, chance() % 365, most).into_iter().map(|t| Track { album: format!("{} · {}", cr.name, cr.place), ..t }).collect::<Vec<_>>();
+                let songs = gems_at(cr, 6, chance() % 365, most, true).into_iter().map(|t| Track { album: format!("{} · {}", cr.name, cr.place), ..t }).collect::<Vec<_>>();
                 let _ = tx.send(songs);
             });
         }
@@ -1297,6 +1336,20 @@ mod tests {
         }
     }
 
+    /// What the Dig brings up for one filter, live: `NOOB_DIG=16 cargo test dig_live -- --ignored`
+    /// (the number is `Filter::sounds`; mode is For you).
+    #[test]
+    #[ignore]
+    fn dig_live() {
+        let sounds = std::env::var("NOOB_DIG").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
+        let filter = super::Filter { mode: 1, sounds, ..Default::default() };
+        super::from_crates(&filter, &[], &mut |songs| {
+            for t in songs {
+                println!("{} | {} | {}", t.album, t.artists, t.name);
+            }
+        });
+    }
+
     /// Real YouTube mixes, showing what is left out: `NOOB_SEEDS=id,id cargo test mix_live -- --ignored`.
     #[test]
     #[ignore]
@@ -1308,6 +1361,16 @@ mod tests {
             for t in &all {
                 println!("{} {} | {}", if super::strays(&seed, t, false) { "OUT" } else { " in" }, t.name, t.artists);
             }
+        }
+    }
+
+    #[test]
+    fn the_dig_leaves_out_beats_edits_and_parodies() {
+        for junk in ["Skepta x Chip Type Beat - \"Roman\"", "[FREE] UK Grime Instrumental 'Raging Flow' (Prod. Lean6am)", "lahdeedah (Jersey Club) - Slowed", "CUPHEAD RAP but it's Jersey Club.", "1990s Vs 2020s RAP BATTLE Freestyle", "Deja Vu 92.3 Footage | Tinchy Stryder", "SKEPTA VS DEVILMAN | WIZE EDIT"] {
+            assert!(super::dig_junk(&junk.to_lowercase()), "{junk}");
+        }
+        for fine in ["J Nazier - In My Soul [Official Video]", "Slew Dem - Risky Roadz 2 Freestyles", "C-Bo - \"Deadly Game\" (feat. X-Raided)", "Tyson Tyler - Universal Language (Official Video)", "Young Cellski - Livin In The Bay 1994"] {
+            assert!(!super::dig_junk(&fine.to_lowercase()), "{fine}");
         }
     }
 
