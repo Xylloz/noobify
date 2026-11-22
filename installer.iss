@@ -110,6 +110,55 @@ begin
   end;
 end;
 
+{ Whether any noobify is open: the installed one, or a copy run from anywhere else
+  (a portable folder, say). }
+function NoobifyOpen(): Boolean;
+var
+  Code: Integer;
+begin
+  Result := Exec(ExpandConstant('{cmd}'), '/C tasklist /FI "IMAGENAME eq {#AppExe}" /NH | find /I "{#AppExe}"', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
+{ Waits up to five seconds for every noobify to have closed. }
+function AllClosed(): Boolean;
+var
+  I: Integer;
+begin
+  for I := 1 to 20 do
+  begin
+    Result := not NoobifyOpen();
+    if Result then
+      Exit;
+    Sleep(250);
+  end;
+end;
+
+{ Installing by hand, every noobify that is open is closed first, after one OK:
+  Windows won't replace a program that is running, and a copy left open elsewhere
+  would answer when the new one starts, in its place (one noobify runs at a time).
+  The last page then offers to open the new version. (An update noobify makes runs
+  silently and closes the installed noobify itself.) }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Code: Integer;
+begin
+  Result := '';
+  if WizardSilent or not NoobifyOpen() then
+    Exit;
+  if MsgBox('{#AppName} is open. Setup will close it to update it, and can open the new version when it''s done.', mbInformation, MB_OKCANCEL) <> IDOK then
+  begin
+    Result := 'Close {#AppName}, then click Back and Next to go on.';
+    Exit;
+  end;
+  { Asked to close as if its window's X were clicked, then made to. }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  if AllClosed() then
+    Exit;
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  if not AllClosed() then
+    Result := '{#AppName} could not be closed. Close it, then click Back and Next to go on.';
+end;
+
 { The uninstaller cannot remove a noobify that is running. Asked, a person can close
   it; a silent run gives up and leaves everything as it was. }
 function InitializeUninstall(): Boolean;
