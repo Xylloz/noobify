@@ -6,6 +6,17 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.3.9.1
+
+Shuffle that stays put, skipping that never jams the player, and smoother buttons in the player bar.
+
+### Improved
+- **Shuffle**: Turning shuffle on deals one order and sticks to it. Next, Back and the queue panel all follow the same order, so going back and forth no longer reshuffles anything, as in Spotify. Play next still comes right after the song playing, and songs added later are shuffled in among what's left.
+- **Player bar**: The Lyrics and Queue buttons press in evenly when clicked, the round controls ease in and out, and play and pause turn into each other.
+
+### Fixed
+- **Skipping fast**: Pressing next and back quickly could leave the player stuck loading. Every song skipped past started a download that kept going, until YouTube refused the computer for a while. Now only the song you land on is fetched, and downloads nobody wants any more stop.
+
 ## 0.3.9
 
 Desktop follows Wallpaper Engine, video wallpapers can move behind noobify, songs have their menu everywhere, and SoundCloud mixes get chapters.
