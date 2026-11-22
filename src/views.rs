@@ -1749,13 +1749,23 @@ impl App {
             // songs left a new song wherever the last one ended until its first line was sung.
             egui::ScrollArea::vertical().id_salt(("lyrics", &t.uri)).auto_shrink([false, false]).show(&mut right, |ui| {
                 ui.spacing_mut().item_spacing.y = if listing { 2.0 } else { 10.0 };
-                // No lead-in: the first lines sit at the top until the song moves past them.
-                ui.add_space(if listing { area.height() * 0.06 } else { 0.0 });
+                // Lines fade out as they near the top or bottom of the space, instead of
+                // being cut off part-way through by its edge.
+                let fade_room = (area.height() * 0.14).clamp(28.0, 72.0);
+                // The first lines start clear of the fade, and sit there until the song
+                // moves past them.
+                ui.add_space(fade_room);
+                let edge = |ui: &Ui, tall: f32| {
+                    let middle = ui.cursor().top() + tall / 2.0;
+                    let room = (middle - area.top()).min(area.bottom() - middle);
+                    (room / fade_room).clamp(0.0, 1.0).powf(1.4)
+                };
                 for (i, (ms, words)) in lines.iter().enumerate() {
                     let here = now == Some(i);
+                    let fade = edge(ui, if here { big } else { small } * 1.35);
                     // Lines fade with distance from the one being sung.
                     let away = now.map_or(2.0, |n| (i as f32 - n as f32).abs());
-                    let color = if here { p.accent } else { p.text.gamma_multiply((0.9 - away * 0.09).max(0.38)) };
+                    let color = if here { p.accent } else { p.text.gamma_multiply((0.9 - away * 0.09).max(0.38)) }.gamma_multiply(fade);
                     let text = RichText::new(if words.is_empty() { "\u{f001}" } else { words.as_str() }).size(if here { big } else { small }).color(color);
                     let resp = if listing {
                         chapter_row(ui, ms.unwrap_or(0), words, here, 16.0, color)
@@ -1767,7 +1777,7 @@ impl App {
                             Some(done) => {
                                 let mut job = egui::text::LayoutJob::default();
                                 for (n, word) in words.split_whitespace().enumerate() {
-                                    let ink = if n < done { p.accent } else { p.text.gamma_multiply(0.62) };
+                                    let ink = if n < done { p.accent } else { p.text.gamma_multiply(0.62) }.gamma_multiply(fade);
                                     job.append(&format!("{}{word}", if n == 0 { "" } else { " " }), 0.0, egui::TextFormat { font_id: FontId::new(big, theme::bold()), color: ink, ..Default::default() });
                                 }
                                 ui.add(Label::new(job).wrap().selectable(false).sense(Sense::click()))
