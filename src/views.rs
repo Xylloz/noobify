@@ -1244,13 +1244,6 @@ impl App {
                     pl.play_tracks(list(), start);
                 }
             }
-            Some(Act::Enqueue(t, next)) => {
-                if let Some(pl) = &self.player {
-                    self.toast = Some((std::time::Instant::now(), format!("{} · {}", if next { "Playing next" } else { "Added to queue" }, t.name)));
-                    pl.enqueue(t, next);
-                }
-            }
-            Some(Act::Open(nav)) => self.open(&ctx, nav),
             Some(Act::Toggle) => {
                 if let Some(pl) = &self.player {
                     pl.toggle();
@@ -1262,7 +1255,6 @@ impl App {
                 self.toast = Some((std::time::Instant::now(), text));
                 crate::youtube::preload(crate::jobs::Pri::Soon, sources);
             }
-            Some(Act::Export(track, kind)) => self.export(&ctx, track, kind),
             Some(Act::Pass(what)) => self.not_interested(&what),
             Some(Act::PlayCard(kind, c)) => self.play_card(&ctx, kind, c),
             Some(Act::Undo) => self.undo(&ctx),
@@ -1271,7 +1263,25 @@ impl App {
                 self.hide_from_library(&c);
                 self.go(&ctx, Nav::Home);
             }
-            Some(Act::Rematch(track)) => {
+            Some(Act::Follow(artist, on)) => self.follow(artist, on),
+            Some(Act::MoreReleases) => self.more_releases(&ctx),
+            Some(song) => self.song_act(&ctx, song),
+            None => {}
+        }
+    }
+
+    /// Carries out what was picked for one song (from its menu, wherever it was).
+    fn song_act(&mut self, ctx: &egui::Context, act: Act) {
+        match act {
+            Act::Enqueue(t, next) => {
+                if let Some(pl) = &self.player {
+                    self.toast = Some((std::time::Instant::now(), format!("{} · {}", if next { "Playing next" } else { "Added to queue" }, t.name)));
+                    pl.enqueue(t, next);
+                }
+            }
+            Act::Open(nav) => self.open(ctx, nav),
+            Act::Export(track, kind) => self.export(ctx, track, kind),
+            Act::Rematch(track) => {
                 // The uploads are looked up off the UI thread; the window shows meanwhile.
                 let (tx, wake, song) = (self.tx.clone(), ctx.clone(), track.clone());
                 std::thread::spawn(move || {
@@ -1280,14 +1290,54 @@ impl App {
                 });
                 self.versions = Some((track, None));
             }
-            Some(Act::Like(t, on)) => self.set_liked(t, on),
-            Some(Act::FindAlbum(t)) => self.find_album(&ctx, t),
-            Some(Act::Edit(edit)) => self.edit(&ctx, edit),
-            Some(Act::Ask(dialog)) => self.dialog = Some(dialog),
-            Some(Act::Follow(artist, on)) => self.follow(artist, on),
-            Some(Act::MoreReleases) => self.more_releases(&ctx),
-            None => {}
+            Act::Like(t, on) => self.set_liked(t, on),
+            Act::FindAlbum(t) => self.find_album(ctx, t),
+            Act::Edit(edit) => self.edit(ctx, edit),
+            Act::Ask(dialog) => self.dialog = Some(dialog),
+            _ => {}
         }
+    }
+
+    /// The heart: saving a song, and where else it can go. Not saved yet, a click puts
+    /// it in the library (and says the next click is for playlists); saved, a click
+    /// opens the playlists to add it to and the way to take it out again. A right-click
+    /// opens that either way. (One button rather than a heart and a plus.)
+    fn heart(&mut self, ui: &mut Ui, t: &Track) -> egui::Response {
+        let p = pal();
+        let liked = self.is_liked(&t.uri);
+        let hint = if liked { "Saved. Click to add it to a playlist, or remove it" } else { "Save to your library. Then click again to add it to a playlist" };
+        let heart = ctl(ui, icons().heart, 15.0, if liked { p.accent } else { p.dim.gamma_multiply(0.6) }, &keys::hint(hint, Hot::Like));
+        if !liked && heart.clicked() {
+            self.set_liked(t.clone(), true);
+            self.toast = Some((std::time::Instant::now(), format!("Saved · {} · click the heart again for playlists", t.name)));
+        }
+        let (mut pick, mut unlike, mut like) = (None, false, false);
+        let mut choices = |ui: &mut Ui| {
+            if liked && ui.button("Remove from your library").clicked() {
+                unlike = true;
+                ui.close();
+            }
+            if !liked && ui.button("Save to your library").clicked() {
+                like = true;
+                ui.close();
+            }
+            ui.separator();
+            ui.label(RichText::new("Add to a playlist").size(11.5).color(p.dim));
+            if let Some(act) = playlist_choices(ui, &self.playlists, &t.name, || vec![t.clone()]) {
+                pick = Some(act);
+            }
+        };
+        if liked {
+            egui::Popup::menu(&heart).show(&mut choices);
+        }
+        egui::Popup::context_menu(&heart).show(&mut choices);
+        if unlike || like {
+            self.set_liked(t.clone(), !unlike);
+        }
+        if let Some(act) = pick {
+            self.song_act(&ui.ctx().clone(), act);
+        }
+        heart
     }
 
     /// The small "name this playlist" window.
@@ -1630,6 +1680,9 @@ impl App {
         // A song with an official music video can show it where the cover is, as a
         // wide picture instead of a square.
         let picture = self.has_video(&ctx, &t);
+        // Right-click the picture or the title for everything that can be done with it.
+        let liked = self.is_liked(&t.uri);
+        let mut song_pick = None;
         let has_video = picture.is_some();
         // Set to play only while focused (or minimized), the cover shows instead and the
         // video is let go; it picks up where the song is when the window is back.
@@ -1726,21 +1779,36 @@ impl App {
                 ui.painter().rect_stroke(art, 6.0, Stroke::new(1.0, p.text.gamma_multiply(0.14)), egui::StrokeKind::Inside);
             }
             // A click on the picture pauses and resumes, as on any video.
-            if ui.interact(art, ui.scope_id().with("music-video"), Sense::click()).clicked() {
+            let pic = ui.interact(art, ui.scope_id().with("music-video"), Sense::click());
+            if pic.clicked() {
                 player.toggle();
             }
+            pic.context_menu(|ui| song_menu(ui, &t, liked, &self.playlists, None, &mut song_pick));
             if playing {
                 ctx.request_repaint_after(Duration::from_millis(16)); // pictures are due many times a second
             }
         } else {
             self.video = None;
             cover(ui, art, sharp.or(t.art_big.as_deref()).or(t.art.as_deref()), 6.0, &t.album, Kind::Album);
+            ui.interact(art, ui.scope_id().with("song-cover"), Sense::click()).context_menu(|ui| song_menu(ui, &t, liked, &self.playlists, None, &mut song_pick));
+        }
+        // The heart in the cover's corner: save the song, then add it to playlists.
+        {
+            let corner = Rect::from_min_size(art.right_bottom() - vec2(40.0, 40.0), vec2(32.0, 32.0));
+            ui.painter().circle_filled(corner.center(), 15.0, p.bg.gamma_multiply(0.72));
+            let mut at = ui.new_child(egui::UiBuilder::new().max_rect(corner));
+            self.heart(&mut at, &t);
         }
         let centred = !has_words;
         let text = if stacked { Rect::from_min_max(pos2(art.right() + 16.0, art.top()), info.max) } else { Rect::from_min_max(pos2(info.left(), art.bottom() + 12.0), info.max) };
         let layout = if centred { Layout::top_down(Align::Center) } else { Layout::top_down(Align::Min) };
         let mut words_ui = ui.new_child(egui::UiBuilder::new().max_rect(text).layout(layout));
-        words_ui.add(Label::new(RichText::new(&t.name).size(if stacked { 18.0 } else { 23.0 }).strong().family(theme::bold())).truncate());
+        words_ui
+            .add(Label::new(RichText::new(&t.name).size(if stacked { 18.0 } else { 23.0 }).strong().family(theme::bold())).truncate().sense(Sense::click()))
+            .context_menu(|ui| song_menu(ui, &t, liked, &self.playlists, None, &mut song_pick));
+        if let Some(act) = song_pick.take() {
+            self.song_act(&ctx, act);
+        }
         if centred {
             // Centred text cannot be split into links, so the whole line opens the first artist.
             let line = words_ui.add(Label::new(RichText::new(&t.artists).size(14.0).color(p.dim)).truncate().sense(Sense::click()));
@@ -2057,14 +2125,21 @@ impl App {
                 // (A song that came without a cover shows the one looked up for it.)
                 let found = self.big_art.as_ref().filter(|(uri, _)| *uri == t.uri).map(|(_, url)| url.as_str());
                 cover(ui, rect, t.art.as_deref().or(found), 3.0, &t.album, Kind::Album);
-                to_page = cover_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(page_hint).clicked();
+                // Right-click either for everything else that can be done with the song.
+                let liked = self.is_liked(&t.uri);
+                let mut song_pick = None;
+                let cover_resp = cover_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(page_hint);
+                to_page = cover_resp.clicked();
+                cover_resp.context_menu(|ui| song_menu(ui, t, liked, &self.playlists, None, &mut song_pick));
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.set_max_width(name_w);
                     ui.set_min_width(name_w);
                     ui.add_space(((row.height() - 36.0) / 2.0 - 1.0).max(0.0));
                     let title = ui.add(Label::new(RichText::new(&t.name).size(14.0).strong().family(theme::bold())).truncate().sense(Sense::click()));
-                    to_page |= title.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(page_hint).clicked();
+                    let title = title.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(page_hint);
+                    to_page |= title.clicked();
+                    title.context_menu(|ui| song_menu(ui, t, liked, &self.playlists, None, &mut song_pick));
                     let text = match &error {
                         Some(e) => RichText::new(e).size(12.0).color(theme::danger()),
                         None => RichText::new(&t.artists).size(12.0).color(p.dim),
@@ -2094,43 +2169,9 @@ impl App {
                 // in a playlist.
                 ui.spacing_mut().item_spacing.x = 0.0;
                 {
-                    // One button saves the song. Not saved yet, a click puts it in the
-                    // library; once it is there, a click opens where else it can go (a
-                    // playlist) and the way to take it out again. A right-click opens
-                    // that either way.
-                    let liked = self.is_liked(&t.uri);
-                    let hint = if liked { "Saved to your library. Click to add it to a playlist or remove it" } else { "Save to your library (right-click for playlists)" };
-                    let heart = ctl(ui, icons().heart, 15.0, if liked { p.accent } else { p.dim.gamma_multiply(0.6) }, &keys::hint(hint, Hot::Like));
-                    if !liked && heart.clicked() {
-                        self.set_liked(t.clone(), true);
-                    }
-                    let (mut pick, mut unlike, mut like) = (None, false, false);
-                    let mut choices = |ui: &mut Ui| {
-                        if liked && ui.button("Remove from your library").clicked() {
-                            unlike = true;
-                            ui.close();
-                        }
-                        if !liked && ui.button("Save to your library").clicked() {
-                            like = true;
-                            ui.close();
-                        }
-                        ui.separator();
-                        ui.label(RichText::new("Add to a playlist").size(11.5).color(p.dim));
-                        if let Some(act) = playlist_choices(ui, &self.playlists, &t.name, || vec![t.clone()]) {
-                            pick = Some(act);
-                        }
-                    };
-                    if liked {
-                        egui::Popup::menu(&heart).show(&mut choices);
-                    }
-                    egui::Popup::context_menu(&heart).show(&mut choices);
-                    if unlike || like {
-                        self.set_liked(t.clone(), !unlike);
-                    }
-                    match pick {
-                        Some(Act::Edit(edit)) => self.edit(&ui.ctx().clone(), edit),
-                        Some(Act::Ask(dialog)) => self.dialog = Some(dialog),
-                        _ => {}
+                    self.heart(ui, &t);
+                    if let Some(act) = song_pick.take() {
+                        self.song_act(&ui.ctx().clone(), act);
                     }
                     if actions < 2.0 {
                         return;
@@ -4015,73 +4056,73 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
         if resp.double_clicked() {
             *act = Some(Act::Play(index));
         }
-        resp.context_menu(|ui| {
-            if ui.button("Play next").clicked() {
-                *act = Some(Act::Enqueue(t.clone(), true));
+        resp.context_menu(|ui| song_menu(ui, t, liked, info.playlists, info.playlist_id, act));
+    }
+}
+
+/// What can be done with a song, on a right-click: in a list, on Now Playing and in
+/// the player bar alike. `playlist_id` is the playlist it is listed in, if any.
+fn song_menu(ui: &mut Ui, t: &Track, liked: bool, playlists: &[Card], playlist_id: Option<&str>, act: &mut Option<Act>) {
+        if ui.button("Play next").clicked() {
+            *act = Some(Act::Enqueue(t.clone(), true));
+            ui.close();
+        }
+        if ui.button("Add to queue").clicked() {
+            *act = Some(Act::Enqueue(t.clone(), false));
+            ui.close();
+        }
+        if ui.button(if liked { "Remove from your library" } else { "Save to your library" }).clicked() {
+            *act = Some(Act::Like(t.clone(), !liked));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Go to album").clicked() {
+            // An upload's album is not known until it is looked up.
+            *act = Some(if t.album_id.is_empty() { Act::FindAlbum(t.clone()) } else { Act::Open(Nav::Album(t.album_id.clone())) });
+            ui.close();
+        }
+        if !t.artists.is_empty() && ui.button("Go to artist").clicked() {
+            *act = Some(Act::Open(artist_nav(t)));
+            ui.close();
+        }
+        if let Some(page) = crate::youtube::sound_link(&t.uri) {
+            if ui.button("Open on SoundCloud").clicked() {
+                crate::open_link(&page);
                 ui.close();
             }
-            if ui.button("Add to queue").clicked() {
-                *act = Some(Act::Enqueue(t.clone(), false));
+        }
+        if crate::youtube::is_video(&t.uri) {
+            if ui.button("Similar on YouTube").clicked() {
+                *act = Some(Act::Open(Nav::YouTube(crate::youtube::link(t))));
                 ui.close();
             }
-            if ui.button(if liked { "Remove from your library" } else { "Save to your library" }).clicked() {
-                *act = Some(Act::Like(t.clone(), !liked));
+        } else {
+            if ui.button("Wrong version? Choose another").on_hover_text("Shows the uploads this song could play from. The one you pick is remembered").clicked() {
+                *act = Some(Act::Rematch(t.clone()));
                 ui.close();
             }
-            ui.separator();
-            if ui.button("Go to album").clicked() {
-                // An upload's album is not known until it is looked up.
-                *act = Some(if t.album_id.is_empty() { Act::FindAlbum(t.clone()) } else { Act::Open(Nav::Album(t.album_id.clone())) });
+            if ui.button("Go to song radio").clicked() {
+                *act = Some(Act::Open(Nav::Radio(crate::radio_card(t))));
                 ui.close();
             }
-            if !t.artists.is_empty() && ui.button("Go to artist").clicked() {
-                *act = Some(Act::Open(artist_nav(t)));
-                ui.close();
-            }
-            if ui.button(if liked { "Remove from your library" } else { "Save to your library" }).clicked() {
-                *act = Some(Act::Like(t.clone(), !liked));
-                ui.close();
-            }
-            if let Some(page) = crate::youtube::sound_link(&t.uri) {
-                if ui.button("Open on SoundCloud").clicked() {
-                    crate::open_link(&page);
-                    ui.close();
-                }
-            }
-            if crate::youtube::is_video(&t.uri) {
-                if ui.button("Similar on YouTube").clicked() {
-                    *act = Some(Act::Open(Nav::YouTube(crate::youtube::link(t))));
-                    ui.close();
-                }
-            } else {
-                if ui.button("Wrong version? Choose another").on_hover_text("Shows the uploads this song could play from. The one you pick is remembered").clicked() {
-                    *act = Some(Act::Rematch(t.clone()));
-                    ui.close();
-                }
-                if ui.button("Go to song radio").clicked() {
-                    *act = Some(Act::Open(Nav::Radio(crate::radio_card(t))));
-                    ui.close();
-                }
-            }
-            ui.separator();
-            ui.menu_button("Add to playlist", |ui| {
-                if let Some(edit) = playlist_choices(ui, info.playlists, &t.name, || vec![t.clone()]) {
-                    *act = Some(edit);
-                }
-            });
-            ui.menu_button("Download", |ui| {
-                if let Some(kind) = export_choices(ui) {
-                    *act = Some(Act::Export(t.clone(), kind));
-                }
-            });
-            if let Some(id) = info.playlist_id {
-                if ui.button("Remove from this playlist").clicked() {
-                    *act = Some(Act::Edit(Edit::Remove(id.to_owned(), t.clone())));
-                    ui.close();
-                }
+        }
+        ui.separator();
+        ui.menu_button("Add to playlist", |ui| {
+            if let Some(edit) = playlist_choices(ui, playlists, &t.name, || vec![t.clone()]) {
+                *act = Some(edit);
             }
         });
-    }
+        ui.menu_button("Download", |ui| {
+            if let Some(kind) = export_choices(ui) {
+                *act = Some(Act::Export(t.clone(), kind));
+            }
+        });
+        if let Some(id) = playlist_id {
+            if ui.button("Remove from this playlist").clicked() {
+                *act = Some(Act::Edit(Edit::Remove(id.to_owned(), t.clone())));
+                ui.close();
+            }
+        }
 }
 
 /// The inside of an "add to playlist" menu: a new playlist, or one of the listener's
