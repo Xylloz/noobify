@@ -543,13 +543,15 @@ impl App {
             // The longest hint that fits beside the shortcut; the shortcut goes first when
             // there is no room for both.
             let fits = |text: &str, extra: f32| ui.painter().layout_no_wrap(text.to_owned(), egui::TextStyle::Body.resolve(ui.style()), p.dim).size().x + extra <= search_w;
-            let lead = format!("{}{}", icons().search, theme::gap());
-            let hints = ["Search songs, or paste a YouTube or SoundCloud link", "Search songs, or paste a link", "Search songs", "Search"];
+            // The magnifying glass is drawn in the pill, not written into the hint, so the
+            // typing starts after it rather than under it.
+            const GLASS: f32 = 40.0;
+            let hints = ["Search songs, or paste a Spotify, YouTube or SoundCloud link", "Search songs, or paste a link", "Search songs", "Search"];
             let (hint, shortcut) = hints
                 .iter()
-                .map(|h| (format!("{lead}{h}"), true))
-                .find(|(h, _)| fits(h, 32.0 + 14.0 + keycaps_w(ui.painter(), keys::keys(Hot::Search)) + 16.0))
-                .unwrap_or_else(|| (format!("{lead}Search"), false));
+                .map(|h| (h.to_string(), true))
+                .find(|(h, _)| fits(h, GLASS + 14.0 + keycaps_w(ui.painter(), keys::keys(Hot::Search)) + 16.0))
+                .unwrap_or_else(|| ("Search".to_owned(), false));
             ui.add_space((start - ui.cursor().left()).max(10.0));
             let search = ui
                 .scope(|ui| {
@@ -563,10 +565,11 @@ impl App {
                         egui::TextEdit::singleline(&mut self.search)
                             .hint_text(hint)
                             .desired_width(search_w)
-                            .margin(vec2(16.0, 10.0)),
+                            .margin(egui::Margin { left: GLASS as i8, right: 36, top: 10, bottom: 10 }),
                     )
                 })
                 .inner;
+            ui.painter().text(pos2(search.rect.left() + 22.0, search.rect.center().y), Align2::CENTER_CENTER, icons().search, egui::TextStyle::Body.resolve(ui.style()), if search.has_focus() { p.text } else { p.dim });
             // Inside the pill's right end: a clear button, or the shortcut while it is empty.
             let end = Rect::from_center_size(pos2(search.rect.right() - 20.0, search.rect.center().y), vec2(24.0, 24.0));
             if !self.search.is_empty() {
