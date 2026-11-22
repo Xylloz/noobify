@@ -6,6 +6,10 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.3.6.1
+
+Fixes for 0.3.6.
+
 ## 0.3.6
 
 Windows' media panel, a far quicker search, and songs that start sooner.

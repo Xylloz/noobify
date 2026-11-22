@@ -359,7 +359,7 @@ fn wait_turn(with_token: bool) {
 /// header and nowhere else: not into what is kept on disk, and not into an error.
 fn ask(path: &str, token: &str) -> Result<Value, String> {
     wait_turn(!token.is_empty());
-    let mut asking = ureq::get(&format!("https://api.discogs.com/{path}")).header("User-Agent", concat!("noobify/", env!("CARGO_PKG_VERSION")));
+    let mut asking = ureq::get(&format!("https://api.discogs.com/{path}")).header("User-Agent", concat!("noobify/", env!("NOOBIFY_VERSION")));
     if !token.is_empty() {
         asking = asking.header("Authorization", &format!("Discogs token={token}"));
     }

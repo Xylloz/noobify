@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
+pub const CURRENT: &str = env!("NOOBIFY_VERSION");
 /// A day between looks, and an hour between asking whether a day has passed: noobify
 /// can stay open for days, or be asleep with the computer when one ends.
 const DAY: u64 = 86_400;

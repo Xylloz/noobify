@@ -461,7 +461,7 @@ fn report_fatal(what: &str, tell: bool) {
     let secs = now_secs();
     let (y, m, d) = stats::civil((secs / 86_400) as i64);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
-        let _ = writeln!(f, "{y}-{m:02}-{d:02} {:02}:{:02} UTC  noobify {}  {what}", secs % 86_400 / 3600, secs % 3600 / 60, env!("CARGO_PKG_VERSION"));
+        let _ = writeln!(f, "{y}-{m:02}-{d:02} {:02}:{:02} UTC  noobify {}  {what}", secs % 86_400 / 3600, secs % 3600 / 60, update::CURRENT);
     }
     if tell {
         alert(&format!("{what}\n\nThis was saved to {}", log.display()));

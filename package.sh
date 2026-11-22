@@ -112,7 +112,7 @@ under the SIL Open Font License; see font-LICENSE.txt.
 The Skyline theme's picture is artwork by catzz.work (https://catzz.work). It belongs
 to the artist and is not covered by noobify's MIT license.
 EOF
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 | tr '+' '.')"
 sed -i "s|__VERSION__|$version|" "$out/README.txt"
 sed -i 's/$/\r/' "$out/README.txt" "$out/LICENSES.txt"
 

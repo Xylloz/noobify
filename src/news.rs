@@ -48,9 +48,16 @@ fn parts(version: &str) -> Vec<u32> {
     version.split('.').map(|n| n.parse().unwrap_or(0)).collect()
 }
 
+/// Whether this is a hotfix (a fourth number, 0.3.6.1): its changelog entry is one line
+/// for the record and never shown, so a hotfix arrives without a What's new.
+pub fn hotfix(version: &str) -> bool {
+    version.split('.').count() > 3
+}
+
 /// What came after the version `seen`, newest first; everything when it is unknown.
+/// Hotfixes are left out.
 pub fn since(seen: &str) -> Vec<&'static Version> {
-    NEWS.iter().filter(|v| seen.is_empty() || parts(v.number) > parts(seen)).collect()
+    NEWS.iter().filter(|v| !hotfix(v.number) && (seen.is_empty() || parts(v.number) > parts(seen))).collect()
 }
 
 #[cfg(test)]
@@ -63,7 +70,16 @@ mod tests {
         assert_eq!(versions("0.3.0"), ["0.3.6", "0.3.5", "0.3.2", "0.3.1"]);
         assert_eq!(versions("0.2.1"), ["0.3.6", "0.3.5", "0.3.2", "0.3.1", "0.3.0"]);
         assert!(versions("0.10.0").is_empty());
-        assert_eq!(versions("").len(), NEWS.len());
+        assert_eq!(versions("").len(), NEWS.iter().filter(|v| !hotfix(v.number)).count());
+    }
+
+    #[test]
+    fn a_hotfix_brings_no_news_and_the_next_version_still_does() {
+        let mut news = parse("## 0.3.7\n\nMore.\n\n### New\n- **A**: b.\n\n## 0.3.6.1\n\nFixes for 0.3.6.\n\n## 0.3.6\n\nSome.\n\n### New\n- **C**: d.\n");
+        news.retain(|v| !hotfix(v.number));
+        assert_eq!(news.iter().map(|v| v.number).collect::<Vec<_>>(), ["0.3.7", "0.3.6"]);
+        assert!(parts("0.3.7") > parts("0.3.6.1") && parts("0.3.6.1") > parts("0.3.6"));
+        assert!(since("0.3.6").iter().all(|v| !hotfix(v.number)));
     }
 
     #[test]
@@ -72,7 +88,8 @@ mod tests {
         assert_eq!(newest.number, crate::update::CURRENT, "CHANGELOG.md's newest version is not this build's");
         assert!(!newest.summary.is_empty());
         for v in NEWS.iter() {
-            assert!(!v.groups.is_empty(), "{} has no changes", v.number);
+            // (A hotfix's entry is its summary alone.)
+            assert!(!v.groups.is_empty() || hotfix(v.number), "{} has no changes", v.number);
             for (group, items) in &v.groups {
                 assert!(["New", "Improved", "Changed", "Fixed"].contains(group), "{}: unknown group {group}", v.number);
                 assert!(items.iter().all(|(name, about)| !name.is_empty() && !about.is_empty()), "{}: an entry lacks its name or sentence", v.number);

@@ -24,6 +24,12 @@
 # app's What's new and the GitHub release's notes both come from it), commit, then
 #   ./release.sh --publish
 #
+# A hotfix is a fourth number: 0.3.6.1, written `version = "0.3.6+1"` in Cargo.toml
+# (Cargo holds three numbers; the app reads it as 0.3.6.1) and tagged v0.3.6.1. Its
+# CHANGELOG.md section is one line, "Fixes for 0.3.6.", which is all the release and
+# the update offer say; the app shows no What's new for it. Say what was fixed in the
+# commits.
+#
 # Copies already out there learn of the release when latest.json is replaced where
 # THEIR build looks, so upload it last, after the setup program it names.
 set -euo pipefail
@@ -43,7 +49,7 @@ for arg in "$@"; do
         *) echo "release.sh: unknown argument $arg" >&2; exit 2 ;;
     esac
 done
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 | tr '+' '.')"
 export NOOBIFY_RELEASE_REPO="${NOOBIFY_RELEASE_REPO:-Xylloz/noobify-releases}"
 site="https://github.com/$NOOBIFY_RELEASE_REPO/releases"
 export NOOBIFY_UPDATE_URL="${NOOBIFY_UPDATE_URL-$site/latest/download/latest.json}"

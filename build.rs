@@ -12,15 +12,27 @@ const SIZES: [usize; 6] = [16, 24, 32, 48, 64, 256];
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/logo.rs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    // noobify's version as people see it: a hotfix is a fourth number (0.3.6.1), which
+    // Cargo can't hold, so Cargo.toml writes it as build metadata (0.3.6+1).
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap().replace('+', ".");
+    println!("cargo:rustc-env=NOOBIFY_VERSION={version}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    // Windows' own version number, with the hotfix as its fourth part.
+    let n: Vec<u64> = version.split('.').map(|p| p.parse().unwrap_or(0)).chain(std::iter::repeat(0)).take(4).collect();
+    let packed = n[0] << 48 | n[1] << 32 | n[2] << 16 | n[3];
     let path = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("noobify.ico");
     std::fs::write(&path, ico()).unwrap();
     // The version, product and file description come from Cargo.toml by themselves;
     // these two complete what Explorer shows under Properties, Details.
     winresource::WindowsResource::new()
         .set_icon(path.to_str().unwrap())
+        .set_version_info(winresource::VersionInfo::FILEVERSION, packed)
+        .set_version_info(winresource::VersionInfo::PRODUCTVERSION, packed)
+        .set("FileVersion", &version)
+        .set("ProductVersion", &version)
         .set("CompanyName", "xylloz")
         .set("LegalCopyright", "Copyright (c) 2026 xylloz")
         .compile()
