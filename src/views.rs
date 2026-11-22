@@ -3660,11 +3660,12 @@ fn paint_bar(ui: &Ui, rect: Rect, resp: &egui::Response, frac: f32, color: Color
 
 fn paint_ctl(ui: &Ui, rect: Rect, resp: &egui::Response, icon: &str, size: f32, color: Color32) {
     let p = pal();
-    if resp.hovered() {
-        ui.painter().rect_filled(rect.shrink(1.0), 5.0, p.hover);
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), 0.12);
+    if lit > 0.0 {
+        ui.painter().rect_filled(rect.shrink(1.0), 5.0, p.hover.gamma_multiply(lit));
     }
-    let size = if resp.is_pointer_button_down_on() { size - 1.0 } else { size };
-    let color = if resp.hovered() && color == p.dim { p.text } else { color };
+    let size = size * (1.0 - 0.1 * pressed(ui, resp));
+    let color = if color == p.dim { p.dim.lerp_to_gamma(p.text, lit) } else { color };
     icon_at(ui, rect.center(), icon, size, color);
 }
 
@@ -3768,11 +3769,36 @@ fn the_plus_has_four_equal_arms_on_whole_pixels() {
 /// A round icon control laid out by the surrounding `ui`.
 /// A rounded, labelled button of the player bar, filled with the accent while what it
 /// opens is open. True when clicked.
+///
+/// Painted here rather than as an egui button: a button's hover and press growth
+/// comes out of its margins, which in the bar's right-to-left row pulled one pill
+/// out on its left side only and left another as it was. This one keeps its place
+/// and presses in about its own centre, as the round controls do.
 fn pill(ui: &mut Ui, words: &str, on: bool, hint: &str) -> bool {
     let p = pal();
-    let label = RichText::new(words).size(12.0).color(if on { p.bg } else { p.text });
-    let button = egui::Button::new(label).corner_radius(14).min_size(vec2(0.0, 28.0)).fill(if on { p.accent } else { p.hover }).stroke(Stroke::new(1.0, if on { p.accent } else { p.border }));
-    hover(ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand), hint).clicked()
+    let family = egui::TextStyle::Button.resolve(ui.style()).family;
+    let width = ui.painter().layout_no_wrap(words.to_owned(), FontId::new(12.0, family.clone()), p.text).size().x;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width + ui.spacing().button_padding.x * 2.0 + 1.0, 28.0), Sense::click());
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), 0.12);
+    let down = pressed(ui, &resp);
+    let rect = snap(ui, rect).shrink2(vec2(3.0, 2.0) * down);
+    let (fill, edge, ink) = if on {
+        (p.accent.lerp_to_gamma(Color32::WHITE, 0.12 * lit - 0.08 * down), p.accent, p.bg)
+    } else {
+        (p.hover.lerp_to_gamma(p.accent, 0.18 * lit), p.border.lerp_to_gamma(p.accent, lit), p.text)
+    };
+    ui.painter().rect(rect, rect.height() / 2.0, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    let text = ui.painter().layout_no_wrap(words.to_owned(), FontId::new(12.0 - 0.6 * down, family), ink);
+    let at = rect.center() - text.size() / 2.0;
+    let px = ui.pixels_per_point();
+    ui.painter().galley(pos2((at.x * px).round() / px, (at.y * px).round() / px), text, ink);
+    hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), hint).clicked()
+}
+
+/// How far in a control is pressed, from 0 to 1, eased both ways so a click reads
+/// as a press and release rather than a flicker.
+fn pressed(ui: &Ui, resp: &egui::Response) -> f32 {
+    ui.ctx().animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), 0.08)
 }
 
 fn ctl(ui: &mut Ui, icon: &str, size: f32, color: Color32, hint: &str) -> egui::Response {
@@ -3799,33 +3825,33 @@ enum PlayGlyph {
 /// Paints the accent play/pause button. The glyph is drawn as shapes rather than
 /// font icons, so its edges stay sharp and it sits exactly in the middle.
 fn paint_play(ui: &Ui, rect: Rect, resp: &egui::Response, glyph: PlayGlyph) {
-    let rect = snap(ui, rect);
     let p = pal();
-    let fill = if resp.is_pointer_button_down_on() {
-        p.accent.gamma_multiply(0.82)
-    } else if resp.hovered() {
-        p.accent.lerp_to_gamma(Color32::WHITE, 0.14)
-    } else {
-        p.accent
-    };
+    let down = pressed(ui, resp);
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), 0.12);
+    let rect = snap(ui, rect).shrink(1.5 * down);
+    let fill = p.accent.lerp_to_gamma(Color32::WHITE, 0.14 * lit * (1.0 - down)).gamma_multiply(1.0 - 0.18 * down);
     ui.painter().rect_filled(rect, 7.0, fill);
     // Thin light rim on top of the fill gives the button a defined edge.
     ui.painter().rect_stroke(rect, 7.0, Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.28)), egui::StrokeKind::Inside);
     let c = rect.center();
     let s = rect.height() * 0.17;
-    match glyph {
-        PlayGlyph::Play => {
-            // Shifted right so the triangle's visual weight is centred.
-            let points = vec![pos2(c.x - s * 0.72, c.y - s), pos2(c.x + s * 1.08, c.y), pos2(c.x - s * 0.72, c.y + s)];
-            ui.painter().add(egui::Shape::convex_polygon(points, p.bg, Stroke::NONE));
+    if glyph == PlayGlyph::Loading {
+        return egui::Spinner::new().color(p.bg).paint_at(ui, Rect::from_center_size(c, vec2(s * 2.6, s * 2.6)));
+    }
+    // Play and pause turn into each other: one shrinks and fades as the other grows in.
+    let t = ui.ctx().animate_bool_with_time(resp.id.with("glyph"), glyph == PlayGlyph::Pause, 0.14);
+    if t < 1.0 {
+        // Shifted right so the triangle's visual weight is centred.
+        let k = s * (1.0 - 0.35 * t);
+        let points = vec![pos2(c.x - k * 0.72, c.y - k), pos2(c.x + k * 1.08, c.y), pos2(c.x - k * 0.72, c.y + k)];
+        ui.painter().add(egui::Shape::convex_polygon(points, p.bg.gamma_multiply(1.0 - t), Stroke::NONE));
+    }
+    if t > 0.0 {
+        let k = s * (0.65 + 0.35 * t);
+        for dx in [-k * 0.62, k * 0.62] {
+            let bar = Rect::from_center_size(pos2(c.x + dx, c.y), vec2(k * 0.62, k * 2.0));
+            ui.painter().rect_filled(bar, 1.0, p.bg.gamma_multiply(t));
         }
-        PlayGlyph::Pause => {
-            for dx in [-s * 0.62, s * 0.62] {
-                let bar = Rect::from_center_size(pos2(c.x + dx, c.y), vec2(s * 0.62, s * 2.0));
-                ui.painter().rect_filled(bar, 1.0, p.bg);
-            }
-        }
-        PlayGlyph::Loading => egui::Spinner::new().color(p.bg).paint_at(ui, Rect::from_center_size(c, vec2(s * 2.6, s * 2.6))),
     }
 }
 
