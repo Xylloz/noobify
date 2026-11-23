@@ -2108,6 +2108,7 @@ impl App {
 
     fn player_bar(&mut self, ui: &mut Ui) {
         let Some(player) = self.player.clone() else { return };
+        along_requests(ui.ctx(), ui.max_rect());
         if self.bar_viz < 3 && !self.spectrum.is_empty() {
             // A faint wave (or row of bars) of the music along the bottom of the bar,
             // behind everything.
@@ -2294,8 +2295,10 @@ impl App {
                 // Two round controls, the two labelled buttons and the gaps come to
                 // about 300; the volume slider takes what is left, and goes when that
                 // is too little to use.
-                // Listening along with a friend: says so, and leaves on a click.
-                let along = crate::along::following().is_some();
+                // Listening along: with a friend (leaves on a click), asking a friend to
+                // be let in (stops asking), or as the host of friends (ends the party).
+                let hosting = crate::along::hosting();
+                let along = crate::along::following().is_some() || crate::along::knocking() || hosting > 0;
                 let vol_w = (side - 300.0 - if along { 76.0 } else { 0.0 }).min(84.0);
                 if vol_w >= 36.0 {
                     let (rect, vol) = ui.allocate_exact_size(vec2(vol_w, 16.0), Sense::click_and_drag());
@@ -2341,10 +2344,21 @@ impl App {
                 if ctl(ui, icon, 16.0, p.dim, &keys::hint("Mute", Hot::Mute)).clicked() {
                     self.toggle_mute(&player);
                 }
-                if along {
+                if crate::along::following().is_some() {
                     ui.add_space(6.0);
-                    if pill(ui, "Along", true, "Listening along with a friend: you both hear the same song, and either of you can pause, skip, jump or pick another. Click to stop") {
+                    if pill(ui, "Along", true, "Listening along with a friend: you both hear the same song, and either of you can pause, skip, jump or pick another. Click to leave") {
                         crate::along::leave();
+                    }
+                } else if crate::along::knocking() {
+                    ui.add_space(6.0);
+                    if pill(ui, "Asking…", false, "Waiting for your friend to let you listen along. Click to stop asking") {
+                        crate::along::stop_knocking();
+                    }
+                } else if hosting > 0 {
+                    ui.add_space(6.0);
+                    let who = if hosting == 1 { "A friend is".to_owned() } else { format!("{hosting} friends are") };
+                    if pill(ui, &format!("Party · {hosting}"), true, &format!("{who} listening along: they hear what you play, and can pause, skip or pick songs too. Click to end the party for everyone")) {
+                        crate::along::end_party();
                     }
                 }
                 // The way into the big view (cover, lyrics, visualiser, song details) is the
@@ -3842,6 +3856,44 @@ fn the_plus_has_four_equal_arms_on_whole_pixels() {
 /// comes out of its margins, which in the bar's right-to-left row pulled one pill
 /// out on its left side only and left another as it was. This one keeps its place
 /// and presses in about its own centre, as the round controls do.
+/// Friends asking to listen along, each with Accept and Decline, over the top of the
+/// player bar (`bar`), where the host sees them whatever page is open.
+fn along_requests(ctx: &egui::Context, bar: Rect) {
+    let asks = crate::along::requests();
+    if asks.is_empty() {
+        return;
+    }
+    let p = pal();
+    egui::Area::new(egui::Id::unique("along-requests"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos2(bar.center().x - 190.0, bar.top() - 12.0 - 52.0 * asks.len() as f32))
+        .show(ctx, |ui| {
+            for r in &asks {
+                egui::Frame::new()
+                    .fill(p.tile)
+                    .stroke(egui::Stroke::new(1.0, p.border))
+                    .corner_radius(12.0)
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(352.0);
+                        ui.horizontal(|ui| {
+                            let name: String = r.name.chars().take(28).collect();
+                            ui.label(RichText::new(format!("{name} wants to listen along")).size(13.0).color(p.text));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if pill(ui, "Decline", false, "Say no: they aren't told why") {
+                                    crate::along::answer(r, false);
+                                }
+                                if pill(ui, "Accept", true, "They hear what you play, and can pause, skip or pick songs too") {
+                                    crate::along::answer(r, true);
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+        });
+}
+
 fn pill(ui: &mut Ui, words: &str, on: bool, hint: &str) -> bool {
     let p = pal();
     let family = egui::TextStyle::Button.resolve(ui.style()).family;

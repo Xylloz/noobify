@@ -4,8 +4,14 @@
 //! Discord follows it there, song after song, through pauses and jumps, until they
 //! play something themselves or leave.
 //!
-//! The room's id travels in Discord's Join secret (see `discord::secret`). Its host
-//! holds a key besides, so only they say what plays; a friend who presses play,
+//! Listening along is opt-in on both sides: a friend comes in by the host's Discord
+//! invite (or by Join, which Discord has the host accept), or by knocking: the song's
+//! title on the host's Discord status leads to a page that asks the host's noobify,
+//! by the friend's Discord name, and the host lets them in or not (see `knock`).
+//! A room has a public door (its name on the relay, in that link) and a token that
+//! lets a listener in, which travels only in Discord's Join secret (see
+//! `discord::secret`) and to a knock that was let in. Its host holds a key besides,
+//! so only they say what plays; a friend who presses play,
 //! pause, next or back, jumps in the song or picks another asks the host's noobify,
 //! which does it and tells the whole room (see `ask`). The relay tells everyone
 //! how many are in the room, which both sides show on Discord as the party's size,
@@ -16,7 +22,7 @@ use crate::api::Track;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -75,7 +81,8 @@ pub fn from_args() {
                     None => std::thread::sleep(Duration::from_millis(200)),
                 }
             };
-            note(&format!("room {}", own_room().0));
+            let r = own_room().0;
+            note(&format!("room {} {}", r.door, r.token));
             player.play_tracks(vec![Track { uri: format!("youtube:{id}"), name: "Shared".into(), ..Default::default() }], 0);
             let mut n = 0;
             loop {
@@ -92,13 +99,16 @@ pub fn from_args() {
         });
         return;
     }
-    let Some(room) = std::env::args().skip_while(|a| a != "--along").nth(1).filter(|_| crate::offscreen()) else { return };
+    // `--along <door> [<token>]`.
+    let mut args = std::env::args().skip_while(|a| a != "--along").skip(1);
+    let Some(door) = args.next().filter(|_| crate::offscreen()) else { return };
+    let token = args.next().filter(|t| !t.starts_with("--")).unwrap_or_default();
     TESTING.store(true, Ordering::Relaxed);
     std::thread::spawn(move || {
         while crate::remote::player().is_none() {
             std::thread::sleep(Duration::from_millis(200));
         }
-        follow(&room);
+        follow(Room { door, token });
     });
 }
 
@@ -109,16 +119,32 @@ fn say(msg: &str) {
     }
 }
 
-/// This noobify's own room while it runs, and its key as the room's host.
-fn own_room() -> &'static (String, String) {
-    static ROOM: OnceLock<(String, String)> = OnceLock::new();
-    ROOM.get_or_init(|| (random_id(22), random_id(32)))
+/// A listening-along room: its door, public (the room's name on the relay, where
+/// friends knock), and the token that lets a listener in. An older host's room has
+/// no token: its id was its only secret.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Room {
+    pub door: String,
+    pub token: String,
+}
+
+/// This noobify's own room, and its key as the room's host: the same while it runs,
+/// and a new one after it ends a party.
+static OWN: Mutex<Option<(Room, String)>> = Mutex::new(None);
+
+fn own_room() -> (Room, String) {
+    OWN.lock().unwrap().get_or_insert_with(|| (Room { door: random_id(22), token: random_id(22) }, random_id(32))).clone()
 }
 
 /// The room friends join to listen along: this noobify's own, or, while it listens
 /// along itself, the one it follows (so a friend of a friend joins the same room).
-pub fn room() -> String {
-    following().map(|f| f.room).unwrap_or_else(|| own_room().0.clone())
+pub fn room() -> Room {
+    following().map(|f| f.room).unwrap_or_else(|| own_room().0)
+}
+
+/// Whether `s` could be a door or token: what the relay takes.
+fn fits_relay(s: &str) -> bool {
+    (16..=40).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 /// How many are in the room `room()` names, the host included.
@@ -184,10 +210,11 @@ pub fn share(now: Option<(&Track, u32, bool)>) {
 fn host() {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
     rt.block_on(async {
-        let (room, key) = own_room();
-        let url = format!("{}/room/{room}?as=host&key={key}", relay());
         let mut wait = Duration::from_secs(2);
         while SHARED.lock().unwrap().is_some() {
+            // (Asked each time: a party ended moves this noobify to a new room.)
+            let (room, key) = own_room();
+            let url = format!("{}/room/{}?as=host&key={key}&token={}", relay(), room.door, room.token);
             let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&url).await else {
                 tokio::time::sleep(wait).await;
                 wait = (wait * 2).min(Duration::from_secs(60));
@@ -205,6 +232,14 @@ fn host() {
                             if let Some(n) = v["listeners"].as_u64() {
                                 LISTENERS.store(n as usize, Ordering::Relaxed);
                             }
+                            if let (Some(id), Some(name)) = (v["knock"]["id"].as_str(), v["knock"]["name"].as_str()) {
+                                note("a friend knocked");
+                                asked_to_join(Request { id: id.to_owned(), name: name.to_owned(), discord: false });
+                            }
+                            if let Some(id) = v["gone"].as_str() {
+                                REQUESTS.lock().unwrap().retain(|r| r.discord || r.id != id);
+                                crate::remote::repaint();
+                            }
                             if v["ask"].is_object() {
                                 obey(&v["ask"]);
                                 // Told to the room at once, not at the next second.
@@ -216,10 +251,30 @@ fn host() {
                         _ => break,
                     },
                     _ = tick.tick() => {
+                        // The host's answers to knocks, and the end of a party.
+                        let out = std::mem::take(&mut *OUTBOX.lock().unwrap());
+                        let mut ended = false;
+                        for msg in out {
+                            ended |= msg["end"] == true;
+                            if ws.send(Message::text(msg.to_string())).await.is_err() {
+                                break;
+                            }
+                        }
+                        if ended {
+                            // A new room: the old one's door, token and invites are done with.
+                            note("ended the party");
+                            *OWN.lock().unwrap() = None;
+                            LISTENERS.store(0, Ordering::Relaxed);
+                            REQUESTS.lock().unwrap().retain(|r| r.discord);
+                            let _ = ws.close(None).await;
+                            crate::discord::wake();
+                            break;
+                        }
                         let now = SHARED.lock().unwrap().clone();
                         let Some(now) = now else {
                             let _ = ws.close(None).await;
                             LISTENERS.store(0, Ordering::Relaxed);
+                            REQUESTS.lock().unwrap().retain(|r| r.discord);
                             return;
                         };
                         if sent.as_ref() != Some(&now) {
@@ -232,8 +287,166 @@ fn host() {
                 }
             }
             LISTENERS.store(0, Ordering::Relaxed);
+            // Knocks at a room the host isn't in can't be answered.
+            REQUESTS.lock().unwrap().retain(|r| r.discord);
+            crate::remote::repaint();
         }
     });
+}
+
+/// Someone asking to listen along, for the host to let in or not: a knock at the
+/// room's door (`id` the relay's), or Discord's Ask to Join (`id` the Discord user's).
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub id: String,
+    pub name: String,
+    discord: bool,
+}
+
+static REQUESTS: Mutex<Vec<Request>> = Mutex::new(Vec::new());
+
+/// What the host's noobify tells the relay next: answers to knocks, an ended party.
+static OUTBOX: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
+/// Those asking to listen along, oldest first.
+pub fn requests() -> Vec<Request> {
+    REQUESTS.lock().unwrap().clone()
+}
+
+fn asked_to_join(r: Request) {
+    let mut all = REQUESTS.lock().unwrap();
+    all.retain(|o| !(o.discord == r.discord && o.id == r.id));
+    all.push(r);
+    // A handful at most; the oldest go unanswered.
+    let extra = all.len().saturating_sub(5);
+    all.drain(..extra);
+    drop(all);
+    crate::remote::repaint();
+}
+
+/// Discord's Ask to Join from the user `id` (named `name`), for the host to answer.
+pub fn asked_on_discord(id: &str, name: &str) {
+    asked_to_join(Request { id: id.to_owned(), name: name.to_owned(), discord: true });
+}
+
+/// The host lets `r` in, or not.
+pub fn answer(r: &Request, yes: bool) {
+    REQUESTS.lock().unwrap().retain(|o| !(o.discord == r.discord && o.id == r.id));
+    note(if yes { "let a friend in" } else { "turned a friend down" });
+    if r.discord {
+        crate::discord::answer(&r.id, yes);
+    } else {
+        OUTBOX.lock().unwrap().push(json!({ if yes { "let" } else { "no" }: r.id }));
+    }
+}
+
+/// Ends this noobify's listening party for everyone in it: they are told and go back
+/// to their own music, and the room is closed for good (a new one takes its place,
+/// so old invites lead nowhere).
+pub fn end_party() {
+    if following().is_none() && LISTENERS.load(Ordering::Relaxed) > 0 {
+        OUTBOX.lock().unwrap().push(json!({"end": true}));
+    }
+}
+
+/// How many friends listen along with this noobify, as their host.
+pub fn hosting() -> usize {
+    if following().is_some() { 0 } else { LISTENERS.load(Ordering::Relaxed) }
+}
+
+// ---- Knocking: asking a friend to let this noobify listen along ----
+
+/// The door knocked at while waiting for an answer, and how to stop waiting.
+static KNOCKING: Mutex<Option<(String, Arc<AtomicBool>)>> = Mutex::new(None);
+
+/// Whether this noobify is waiting to be let in somewhere.
+pub fn knocking() -> bool {
+    KNOCKING.lock().unwrap().is_some()
+}
+
+/// Stops waiting to be let in.
+pub fn stop_knocking() {
+    if let Some((_, stop)) = KNOCKING.lock().unwrap().take() {
+        stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Asks the host of the room at `door` (from the "Ask to listen along" page) to let
+/// this noobify listen along, by the listener's Discord name, and follows the room
+/// once let in.
+pub fn knock(door: &str) {
+    if !fits_relay(door) || door == own_room().0.door || following().is_some_and(|f| f.room.door == door) {
+        return;
+    }
+    stop_knocking();
+    let stop = Arc::new(AtomicBool::new(false));
+    *KNOCKING.lock().unwrap() = Some((door.to_owned(), stop.clone()));
+    crate::remote::repaint();
+    let door = door.to_owned();
+    std::thread::spawn(move || {
+        let said = knock_at(&door, &stop);
+        let mut k = KNOCKING.lock().unwrap();
+        if k.as_ref().is_some_and(|(d, _)| *d == door) {
+            *k = None;
+        }
+        drop(k);
+        match said {
+            Ok(token) if !stop.load(Ordering::Relaxed) => follow(Room { door, token }),
+            Ok(_) => {}
+            Err(why) if !stop.load(Ordering::Relaxed) => say(why),
+            Err(_) => {}
+        }
+        crate::remote::repaint();
+    });
+}
+
+/// Knocks and waits for the host's answer: the room's token, or why not.
+fn knock_at(door: &str, stop: &AtomicBool) -> Result<String, &'static str> {
+    let name = crate::discord::my_name().unwrap_or_else(|| "A friend (not signed in to Discord)".into());
+    let url = format!("{}/room/{door}?as=knock&name={}", relay(), crate::api::encode(&name));
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| "Couldn't ask to listen along")?;
+    rt.block_on(async {
+        let (mut ws, _) = match tokio_tungstenite::connect_async(&url).await {
+            Ok(ws) => ws,
+            Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status() == 429 => return Err("Your friend's listening party is full"),
+            Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status() == 410 => return Err("That listening party has ended"),
+            Err(tokio_tungstenite::tungstenite::Error::Http(_)) => return Err("Your friend isn't sharing what they play right now"),
+            Err(_) => return Err("Couldn't reach the listening-along service"),
+        };
+        note("knocked; waiting to be let in");
+        let began = Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            tokio::select! {
+                got = ws.next() => match got {
+                    Some(Ok(Message::Text(text))) => {
+                        let v: Value = serde_json::from_str(&text).unwrap_or_default();
+                        if let Some(token) = v["token"].as_str().filter(|t| fits_relay(t)) {
+                            return Ok(token.to_owned());
+                        }
+                        if v["no"] == true {
+                            return Err("Your friend didn't let you in this time");
+                        }
+                        if v["gone"] == true || v["ended"] == true {
+                            return Err("Your friend stopped sharing before answering");
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    _ => return Err("Your friend stopped sharing before answering"),
+                },
+                _ = tick.tick() => {
+                    if stop.load(Ordering::Relaxed) {
+                        let _ = ws.close(None).await;
+                        return Err("");
+                    }
+                    if began.elapsed() > Duration::from_secs(180) {
+                        let _ = ws.close(None).await;
+                        return Err("Your friend didn't answer");
+                    }
+                }
+            }
+        }
+    })
 }
 
 // ---- Following: listening along in someone else's room ----
@@ -306,7 +519,7 @@ const MOST_ASKED: usize = 25;
 /// The room being followed, while listening along.
 #[derive(Clone)]
 pub struct Follow {
-    pub room: String,
+    pub room: Room,
     listeners: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     /// Whether the room's host (and relay) take asks, and whether the room plays.
@@ -386,14 +599,16 @@ pub fn leave() {
     }
 }
 
-/// Starts listening along in `room` (a friend's Join on Discord), leaving any other.
-pub fn follow(room: &str) {
-    if room == own_room().0 || !room.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') || !(16..=40).contains(&room.len()) {
+/// Starts listening along in `room` (a friend's Join or invite on Discord, or a knock
+/// let in), leaving any other.
+pub fn follow(room: Room) {
+    if room.door == own_room().0.door || !fits_relay(&room.door) || !(room.token.is_empty() || fits_relay(&room.token)) {
         return;
     }
+    stop_knocking();
     leave();
     let (asks, asked) = tokio::sync::mpsc::unbounded_channel();
-    let f = Follow { room: room.to_owned(), listeners: Default::default(), stop: Default::default(), ctl: Default::default(), playing: Default::default(), asks };
+    let f = Follow { room, listeners: Default::default(), stop: Default::default(), ctl: Default::default(), playing: Default::default(), asks };
     *FOLLOWING.lock().unwrap() = Some(f.clone());
     // Nothing of its own is shared while it follows.
     *SHARED.lock().unwrap() = None;
@@ -418,7 +633,10 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
     CARRYING.with(|c| c.set(true));
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
     rt.block_on(async {
-        let url = format!("{}/room/{}?as=listener", relay(), f.room);
+        let url = match f.room.token.as_str() {
+            "" => format!("{}/room/{}?as=listener", relay(), f.room.door),
+            token => format!("{}/room/{}?as=listener&token={token}", relay(), f.room.door),
+        };
         let mut along: Option<Along> = None;
         // How long the room has had no host, to give up on it in the end.
         let mut alone_since: Option<Instant> = None;
@@ -446,6 +664,11 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
                             }
                             if v["host"] == false {
                                 alone_since.get_or_insert_with(Instant::now);
+                            }
+                            if v["ended"] == true {
+                                say("Your friend ended the listening party");
+                                leave();
+                                return;
                             }
                             if let Some(now) = v.get("now").filter(|n| n.is_object()) {
                                 alone_since = None;

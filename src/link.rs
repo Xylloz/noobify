@@ -61,6 +61,18 @@ pub fn playable(uri: &str) -> bool {
     ["youtube:", "soundcloud:", "spotify:track:", "deezer:"].iter().any(|p| uri.starts_with(p)) && uri.len() < 80 && !uri.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+/// Carries out a `noobify://` link: `along?d=<door>` asks a friend to listen along
+/// with them (see `along::knock`); a song plays.
+pub fn open(link: &str) {
+    if let Some(query) = link.strip_prefix("noobify://along").map(|r| r.trim_start_matches('/')).and_then(|r| r.strip_prefix('?')) {
+        if let Some(door) = query.split('&').find_map(|p| p.strip_prefix("d=")) {
+            crate::along::knock(&decode(door));
+        }
+        return;
+    }
+    play(link);
+}
+
 /// Plays the song in `link` now, and brings the window forward.
 pub fn play(link: &str) {
     let Some(track) = song(link) else { return };

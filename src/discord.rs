@@ -19,6 +19,29 @@ const APP_ID: &str = "1573427918020026541";
 /// Join secrets Discord handed over (a friend clicked Join), waiting to be played.
 static JOINS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// The host's answers to Discord's Ask to Join, to send: the asking user's id, and
+/// whether they are let in.
+static ANSWERS: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+
+/// The name Discord shows for the person signed in to it here, once known.
+static MY_NAME: Mutex<Option<String>> = Mutex::new(None);
+
+/// The name Discord shows for whoever is signed in to it on this PC (asked of Discord
+/// the first time), for a friend to see who asks to listen along with them.
+pub fn my_name() -> Option<String> {
+    if let Some(name) = MY_NAME.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Some(name);
+    }
+    drop(connect());
+    MY_NAME.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Answers a friend's Ask to Join on Discord: lets them in to listen along, or not.
+pub fn answer(user: &str, yes: bool) {
+    ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).push((user.to_owned(), yes));
+    wake();
+}
+
 /// Until when to hold a connection with nothing to show: Discord started noobify
 /// (or a second one) for a friend's Join, which it hands over once noobify connects.
 static WAKE: Mutex<Option<Instant>> = Mutex::new(None);
@@ -62,7 +85,7 @@ pub fn start() {
         let mut next_try = Instant::now();
         // What Discord was last told: the song, when it started and the party's size
         // and room, or nothing.
-        let mut told: Option<(String, i64, usize, String)> = None;
+        let mut told: Option<(String, i64, usize, crate::along::Room)> = None;
         // Whether Discord shows anything of ours that would have to be cleared.
         let mut shown = false;
         loop {
@@ -109,6 +132,9 @@ pub fn start() {
                     pipe = None;
                     continue;
                 }
+                // A friend's Ask to Join, for the host to accept in noobify. (Not every
+                // Discord sends these to apps; it is no loss when one says no.)
+                let _ = frame(p, 1, &json!({"cmd": "SUBSCRIBE", "evt": "ACTIVITY_JOIN_REQUEST", "nonce": "asks"})).and_then(|()| reply(p));
             }
             let p = pipe.as_mut().unwrap();
             if let Err(e) = waiting(p) {
@@ -120,6 +146,12 @@ pub fn start() {
             for secret in joins {
                 *WAKE.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 join(&secret);
+            }
+            let answers = std::mem::take(&mut *ANSWERS.lock().unwrap_or_else(|e| e.into_inner()));
+            for (user, yes) in answers {
+                let cmd = if yes { "SEND_ACTIVITY_JOIN_INVITE" } else { "CLOSE_ACTIVITY_REQUEST" };
+                let said = frame(p, 1, &json!({"cmd": cmd, "args": {"user_id": user}, "nonce": format!("answer-{user}")})).and_then(|()| reply(p));
+                log::info!("discord: {cmd}: {}", said.map(|v| v["evt"].to_string()).unwrap_or_else(|e| e.to_string()));
             }
             let start = crate::now_secs() as i64 * 1000 - now["position_ms"].as_i64().unwrap_or(0);
             let song = now["track"]["uri"].as_str().unwrap_or_default().to_owned();
@@ -194,16 +226,24 @@ fn register_launch() {
 
 /// The secret on the listener's activity that a friend's Join hands to their noobify:
 /// the listening-along room to follow them in.
+/// "3", the room's door and its token (a "2" and the room alone came from noobify
+/// before knocking, whose rooms had no token).
 fn secret() -> String {
-    format!("2\t{}", crate::along::room())
+    let room = crate::along::room();
+    format!("3\t{}\t{}", room.door, room.token)
 }
 
 /// Listens along with the friend whose Join was clicked: in their room, or, for a
 /// noobify too old to have one, just the song they were playing, from where they are.
 fn join(secret: &str) {
-    if let Some(room) = secret.strip_prefix("2\t") {
+    if let Some((door, token)) = secret.strip_prefix("3\t").and_then(|r| r.split_once('\t')) {
         log::info!("discord: listening along");
-        crate::along::follow(room.trim());
+        crate::along::follow(crate::along::Room { door: door.trim().to_owned(), token: token.trim().to_owned() });
+        return;
+    }
+    if let Some(room) = secret.strip_prefix("2\t") {
+        log::info!("discord: listening along (an older noobify's room)");
+        crate::along::follow(crate::along::Room { door: room.trim().to_owned(), token: String::new() });
         return;
     }
     let parts: Vec<&str> = secret.split('\t').collect();
@@ -239,7 +279,14 @@ fn connect() -> Option<std::fs::File> {
         frame(&mut p, 0, &json!({"v": 1, "client_id": APP_ID})).ok()?;
         // (READY comes as an event, which `reply` would pass over.)
         let (_, ready) = read_frame(&mut p).ok()?;
-        (ready["evt"] == "READY").then_some(p)
+        if ready["evt"] != "READY" {
+            return None;
+        }
+        let user = &ready["data"]["user"];
+        if let Some(name) = user["global_name"].as_str().or(user["username"].as_str()).filter(|n| !n.is_empty()) {
+            *MY_NAME.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.to_owned());
+        }
+        Some(p)
     })
 }
 
@@ -255,7 +302,8 @@ fn activity(song: Option<(&Value, i64)>) -> Value {
     };
     let artists = artists_of(t);
     let name = t["name"].as_str().unwrap_or("Unknown");
-    let song = play_url(t["uri"].as_str().unwrap_or_default(), name, &artists);
+    // The song's page asks to listen along too, at the room's door.
+    let song = play_url(t["uri"].as_str().unwrap_or_default(), name, &artists, Some(&crate::along::room().door));
     // A YouTube upload's album is only "YouTube"; the song names itself then.
     let album = t["album"].as_str().filter(|a| !a.is_empty() && *a != "YouTube").unwrap_or(name);
     let search = |q: &str| format!("https://www.youtube.com/results?search_query={}", crate::api::encode(q));
@@ -271,12 +319,12 @@ fn activity(song: Option<(&Value, i64)>) -> Value {
         "state": line(&artists),
         "timestamps": {"start": start},
         // noobify's logo sits on the cover, as Spotify's does on theirs.
-        "assets": {"large_text": line(album), "large_url": Some(&song).filter(|u| fits(u)), "small_image": LOGO, "small_text": "noobify", "small_url": PAGE},
+        "assets": {"large_text": line(album), "large_url": Some(&song).filter(|u| fits(u)), "small_image": LOGO, "small_text": "noobify: click the song to ask to listen along", "small_url": PAGE},
         // Join (seen by everyone but the listener) plays the song along in their
         // noobify. Discord takes this or buttons, not both; the song's title links to it.
         // Everyone listening along shows in it (a friend of a friend's Join joins the
         // same room).
-        "party": {"id": crate::along::party_id(&crate::along::room()), "size": [crate::along::party_size().min(10), 10]},
+        "party": {"id": crate::along::party_id(&crate::along::room().door), "size": [crate::along::party_size().min(10), 10]},
         "secrets": {"join": secret()},
     });
     if let Some(url) = Some(search(&artists)).filter(|u| !artists.is_empty() && fits(u)) {
@@ -309,13 +357,14 @@ fn artists_of(t: &Value) -> String {
 /// Where the song's title and cover lead, as Spotify's open the song in Spotify: the
 /// "Play on noobify" page, which plays it in a friend's noobify (or offers noobify,
 /// and the song on the web). A song only on this PC goes to the web as before.
-fn play_url(uri: &str, name: &str, artist: &str) -> String {
+fn play_url(uri: &str, name: &str, artist: &str, door: Option<&str>) -> String {
     let playable = ["youtube:", "soundcloud:", "spotify:track:", "deezer:"].iter().any(|p| uri.starts_with(p)) && uri.len() <= 64;
     if !playable {
         return song_url(uri, name, artist);
     }
     // Within Discord's 256 characters: the title and artists shortened if need be.
-    let base = format!("{}/play?u={}", crate::along::site(), crate::api::encode(uri));
+    let door = door.map(|d| format!("&d={d}")).unwrap_or_default();
+    let base = format!("{}/play?u={}{door}", crate::along::site(), crate::api::encode(uri));
     let (mut name, mut artist): (Vec<char>, Vec<char>) = (name.chars().collect(), artist.chars().collect());
     loop {
         let url = format!("{base}&t={}&a={}", crate::api::encode(&name.iter().collect::<String>()), crate::api::encode(&artist.iter().collect::<String>()));
@@ -412,6 +461,13 @@ fn heard(p: &mut std::fs::File, op: u32, body: &Value) -> std::io::Result<bool> 
                     JOINS.lock().unwrap_or_else(|e| e.into_inner()).push(secret.to_owned());
                 }
             }
+            if body["evt"] == "ACTIVITY_JOIN_REQUEST" {
+                let user = &body["data"]["user"];
+                if let Some(id) = user["id"].as_str() {
+                    let name = user["global_name"].as_str().or(user["username"].as_str()).unwrap_or("Someone on Discord");
+                    crate::along::asked_on_discord(id, name);
+                }
+            }
             Ok(true)
         }
         _ => Ok(false),
@@ -438,12 +494,13 @@ mod tests {
         assert_eq!(a["state"], "Childish Gambino");
         assert_eq!(a["assets"]["large_text"], "Redbone");
         assert_eq!(a["assets"]["small_image"], super::LOGO);
-        assert_eq!(a["details_url"], format!("{}/play?u=youtube%3Aabc_-1&t=Redbone&a=Childish%20Gambino", crate::along::site()));
+        assert_eq!(a["details_url"], format!("{}/play?u=youtube%3Aabc_-1&d={}&t=Redbone&a=Childish%20Gambino", crate::along::site(), crate::along::room().door));
         assert_eq!(super::song_url("youtube:abc_-1", "Redbone", "Childish Gambino"), "https://www.youtube.com/watch?v=abc_-1");
         assert_eq!(a["state_url"], "https://www.youtube.com/results?search_query=Childish%20Gambino");
         // Join hands over the room to listen along in, and the party is the room's.
-        assert_eq!(a["secrets"]["join"], format!("2\t{}", crate::along::room()));
-        assert_eq!(a["party"]["id"], crate::along::party_id(&crate::along::room()));
+        let room = crate::along::room();
+        assert_eq!(a["secrets"]["join"], format!("3\t{}\t{}", room.door, room.token));
+        assert_eq!(a["party"]["id"], crate::along::party_id(&room.door));
         assert_eq!(a["party"]["size"], serde_json::json!([1, 10]));
         // Nothing over Discord's 256 characters, which would lose the whole status.
         let many = serde_json::json!({"uri": "youtube:abc", "name": "X", "artists": "A ".repeat(200), "art": format!("https://x/{}", "y".repeat(300))});

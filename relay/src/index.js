@@ -8,7 +8,13 @@
 // host for something (play, pause, a jump, next, back, another song): the ask goes to
 // the host alone, whose noobify does it and tells the room as for any change.
 //
-// Nothing is kept but the host's key: the song lives in the room's memory while the
+// Listening along is opt-in on both sides. The room's door (its id here) is public:
+// it is in the link on the host's Discord status, and anyone may knock there, by
+// name, for the host to let in or not. Getting in takes the room's token besides,
+// which the host's Discord invites carry, and which a knock that was let in is
+// handed. A host that ends the party closes the room for good.
+//
+// Nothing is kept but the host's key and the token: the song lives in the room's memory while the
 // room is open. Messages are small and few, and a room holds at most ten.
 
 const ROOM_ID = /^[A-Za-z0-9_-]{16,40}$/;
@@ -20,6 +26,9 @@ const MOST_BYTES = 8 * 1024;
 const MOST_PER_10S = 30;
 // A listener asks for something now and then; a burst of skips at most.
 const MOST_ASKS_PER_10S = 15;
+// Knocks waiting on the host at once.
+const MOST_KNOCKS = 5;
+const NAME = (s) => (s || "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 64);
 const ASKS = new Set(["play", "pause", "seek", "next", "prev", "song", "queue"]);
 
 const LOGO = "https://raw.githubusercontent.com/Xylloz/noobify-releases/main/brand/noobify.png";
@@ -49,6 +58,9 @@ function playPage(url) {
     return Response.redirect(GET, 302);
   }
   const open = `noobify://play?u=${encodeURIComponent(uri)}&t=${encodeURIComponent(title)}&a=${encodeURIComponent(artist)}`;
+  // While the friend shares: their room's door, to ask to listen along.
+  const door = url.searchParams.get("d") || "";
+  const along = ROOM_ID.test(door) ? `noobify://along?d=${door}` : "";
   const art = uri.startsWith("youtube:") ? `https://i.ytimg.com/vi/${uri.slice(8)}/hqdefault.jpg` : LOGO;
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -69,16 +81,19 @@ a.btn{display:block;margin-top:14px;padding:12px;border-radius:999px;text-decora
 .play{background:var(--accent);color:#fff}.get{background:#262633;color:var(--text)}
 .web{display:inline-block;margin-top:16px;color:var(--dim);font-size:14px}
 small{display:block;margin-top:18px;color:var(--dim);font-size:13px}
+.note{font-size:13px;margin:8px 0 4px}
 </style></head><body><main>
 <div class="brand"><img src="${LOGO}" alt="">noobify</div>
 <img class="cover" src="${escape(art)}" alt="">
 <h1>${escape(title)}</h1>${artist ? `<p>${escape(artist)}</p>` : ""}
-<a class="btn play" href="${escape(open)}">Play on noobify</a>
+${along ? `<a class="btn play" href="${escape(along)}">Ask to listen along</a>
+<p class="note">Your friend gets a request in noobify. Once they accept, you hear what they hear, and either of you can pause, skip or pick the next song.</p>
+<a class="btn get" href="${escape(open)}">Just play this song</a>` : `<a class="btn play" href="${escape(open)}">Play on noobify</a>`}
 <a class="btn get" href="${GET}">Get noobify for Windows. It's free</a>
 <a class="web" href="${escape(onTheWeb(uri, title, artist))}">or listen on the web</a>
 <small>noobify plays YouTube, SoundCloud and your Spotify library in one place, with lyrics, music videos and listening along with friends on Discord.</small>
 </main>
-<script>location.href=${JSON.stringify(open)};</script>
+${along ? "" : `<script>location.href=${JSON.stringify(open)};</script>`}
 </body></html>`;
   return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=3600" } });
 }
@@ -116,6 +131,10 @@ export class Room {
     const role = url.searchParams.get("as");
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
+    if (await this.state.storage.get("ended")) {
+      return new Response("this party has ended\n", { status: 410 });
+    }
+    const token = await this.state.storage.get("token");
     if (role === "host") {
       const key = url.searchParams.get("key") || "";
       if (!KEY.test(key)) {
@@ -128,6 +147,10 @@ export class Room {
       if (!kept) {
         await this.state.storage.put("key", key);
       }
+      const asked = url.searchParams.get("token") || "";
+      if (!token && ROOM_ID.test(asked)) {
+        await this.state.storage.put("token", asked);
+      }
       // A host that comes back replaces its old connection.
       for (const old of this.state.getWebSockets("host")) {
         old.close(4000, "replaced");
@@ -135,6 +158,10 @@ export class Room {
       this.state.acceptWebSocket(server, ["host"]);
       server.serializeAttachment({ role: "host", sent: [] });
     } else if (role === "listener") {
+      // (A room without a token is an older host's, whose id was its only secret.)
+      if (token && url.searchParams.get("token") !== token) {
+        return new Response("not let in\n", { status: 403 });
+      }
       if (this.state.getWebSockets("listener").length >= MOST_LISTENERS) {
         return new Response("room is full\n", { status: 429 });
       }
@@ -144,8 +171,24 @@ export class Room {
       if (now) {
         server.send(JSON.stringify({ now, listeners: this.listeners(), asks: true }));
       }
+    } else if (role === "knock") {
+      const name = NAME(url.searchParams.get("name"));
+      if (!name) {
+        return new Response("a knock says who\n", { status: 400 });
+      }
+      if (!token || this.state.getWebSockets("host").length === 0) {
+        return new Response("not sharing\n", { status: 404 });
+      }
+      if (this.state.getWebSockets("knock").length >= MOST_KNOCKS || this.state.getWebSockets("listener").length >= MOST_LISTENERS) {
+        return new Response("room is full\n", { status: 429 });
+      }
+      const id = crypto.randomUUID().slice(0, 12);
+      this.state.acceptWebSocket(server, ["knock"]);
+      server.serializeAttachment({ role: "knock", id, name });
+      this.toHost({ knock: { id, name } });
+      return new Response(null, { status: 101, webSocket: client });
     } else {
-      return new Response("as=host or as=listener\n", { status: 400 });
+      return new Response("as=host, as=listener or as=knock\n", { status: 400 });
     }
     this.tellCount();
     return new Response(null, { status: 101, webSocket: client });
@@ -169,9 +212,20 @@ export class Room {
     } catch {
       return;
     }
+    if (seen.role === "knock") {
+      return; // a knock only waits
+    }
     if (seen.role !== "host") {
       ws.serializeAttachment({ ...seen, sent });
       this.passAsk(said);
+      return;
+    }
+    if (said && (typeof said.let === "string" || typeof said.no === "string")) {
+      this.answerKnock(said.let || said.no, typeof said.let === "string");
+      return;
+    }
+    if (said && said.end === true) {
+      this.end();
       return;
     }
     if (!said || typeof said.now !== "object") {
@@ -183,6 +237,38 @@ export class Room {
     for (const l of this.state.getWebSockets("listener")) {
       try {
         l.send(out);
+      } catch {}
+    }
+  }
+
+  // The host's answer to a knock: the token to come in with, or no.
+  async answerKnock(id, yes) {
+    const token = await this.state.storage.get("token");
+    for (const k of this.state.getWebSockets("knock")) {
+      if ((k.deserializeAttachment() || {}).id !== id) continue;
+      try {
+        k.send(JSON.stringify(yes && token ? { token } : { no: true }));
+        k.close(1000, yes ? "let in" : "not let in");
+      } catch {}
+    }
+  }
+
+  // The host ended the party: everyone is told, and the room is closed for good.
+  async end() {
+    await this.state.storage.put("ended", true);
+    for (const s of this.state.getWebSockets("listener").concat(this.state.getWebSockets("knock"))) {
+      try {
+        s.send(JSON.stringify({ ended: true }));
+        s.close(4001, "ended");
+      } catch {}
+    }
+  }
+
+  toHost(msg) {
+    const out = JSON.stringify(msg);
+    for (const h of this.state.getWebSockets("host")) {
+      try {
+        h.send(out);
       } catch {}
     }
   }
@@ -213,6 +299,15 @@ export class Room {
           l.send(out);
         } catch {}
       }
+      // Knocks can't be answered without the host.
+      for (const k of this.state.getWebSockets("knock")) {
+        try {
+          k.send(JSON.stringify({ gone: true }));
+          k.close(1000, "host left");
+        } catch {}
+      }
+    } else if (seen.role === "knock") {
+      this.toHost({ gone: seen.id });
     } else {
       this.tellCount();
     }

@@ -35,6 +35,13 @@ static PLAYER: Mutex<Option<PlayerHandle>> = Mutex::new(None);
 /// The window, for "show".
 static APP_WINDOW: std::sync::OnceLock<eframe::egui::Context> = std::sync::OnceLock::new();
 
+/// Has the window drawn again soon: something it shows changed on another thread.
+pub fn repaint() {
+    if let Some(ctx) = APP_WINDOW.get() {
+        ctx.request_repaint();
+    }
+}
+
 /// Tells the feed which window "show" brings forward.
 pub fn window(ctx: &eframe::egui::Context) {
     let _ = APP_WINDOW.set(ctx.clone());
@@ -113,7 +120,7 @@ pub fn serve(player: PlayerHandle) {
     }
     crate::link::register();
     if let Some(link) = crate::link::from_args() {
-        crate::link::play(&link);
+        crate::link::open(&link);
     }
     crate::discord::start();
     std::thread::spawn(move || {
@@ -150,7 +157,7 @@ fn read(stream: TcpStream) {
                 crate::discord::wake();
             }
             if let Some(link) = msg["open"].as_str() {
-                crate::link::play(link);
+                crate::link::open(link);
             }
             if let Some(ctx) = APP_WINDOW.get() {
                 use eframe::egui::ViewportCommand;
