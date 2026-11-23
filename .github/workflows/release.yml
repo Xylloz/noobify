@@ -145,6 +145,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
           PYTHON: python
+          # The setup program went through SignPath (above) when it is set up.
+          NOOBIFY_SIGNED: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && '1' || '' }}
         run: ./release.sh --packaged --publish
 
       # VirusTotal's scan of the files, added to the release's notes and the download

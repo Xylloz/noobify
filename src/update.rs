@@ -39,7 +39,26 @@ pub struct Manifest {
     pub notes: String,
     /// Where a person gets the new version by hand.
     pub page: String,
+    /// Whether the setup program is code signed. Smart App Control (see
+    /// `smart_app_control_on`) runs a signed one; an unsigned one it doesn't know it
+    /// blocks, whether noobify starts it or the person does.
+    pub signed: bool,
 }
+
+/// Whether Windows' Smart App Control is on (not merely evaluating). It then runs only
+/// programs that are signed or that Microsoft already knows, so an unsigned new version
+/// can't be installed at all: not by noobify, and not by hand from a download.
+pub fn smart_app_control_on() -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name) = (wide(r"SYSTEM\CurrentControlSet\Control\CI\Policy"), wide("VerifiedAndReputablePolicyState"));
+    let (mut value, mut size) = (0u32, 4u32);
+    let read = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut value as *mut u32).cast(), &mut size) };
+    read == 0 && value == 1
+}
+
+/// What a page about this says, for when Smart App Control blocks a version.
+pub const BLOCKED_HELP: &str = "https://github.com/Xylloz/noobify-releases#if-windows-warns-you";
 
 #[derive(Clone, PartialEq)]
 pub enum State {
@@ -76,7 +95,7 @@ impl State {
             State::Available(m) => format!("noobify {} is out. This copy was unzipped, not installed, so it is replaced by hand.", m.version),
             State::Downloading(m, percent) => format!("Downloading noobify {}: {percent}%", m.version),
             State::Ready(m) => format!("noobify {} is ready. Restarting installs it.", m.version),
-            State::Blocked(m) => format!("Windows blocked the update to noobify {}: its Smart App Control only runs apps it already knows. Install it from GitHub instead: download Noobify-{}-setup.exe and run it. Your settings and songs are kept.", m.version, m.version),
+            State::Blocked(m) => format!("noobify {} is out, but Windows' Smart App Control won't run it. It only runs apps that are signed or that it already knows, and noobify isn't signed yet. Running the installer yourself gets blocked the same way. {} keeps working as it is, and updates come through once noobify is signed.", m.version, CURRENT),
             State::NotInstalled(m) => format!("The update to noobify {} didn't finish installing, so this is still {}, which works as before. Click Try again, or install it yourself: download Noobify-{}-setup.exe from GitHub and run it. Your settings and songs are kept.", m.version, CURRENT, m.version),
             State::Failed(why) => format!("Update failed: {why}"),
         }
@@ -258,6 +277,9 @@ fn consider(manifest: Manifest) {
         set(State::Available(manifest));
     } else if cfg.update_blocked == manifest.version {
         set(State::Blocked(manifest));
+    } else if !manifest.signed && smart_app_control_on() {
+        // Its setup would be blocked: no use downloading it, or restarting for it.
+        set(State::Blocked(manifest));
     } else if cfg.update_tried == manifest.version {
         // Setup ran for this version and noobify is still the old one. Running it
         // again on every start would close noobify each time for nothing.
@@ -399,13 +421,6 @@ pub fn page_of(m: &Manifest) -> String {
     }
 }
 
-/// Opens a web page in the listener's browser, with no window of noobify's to ask.
-fn open_page(url: &str) {
-    if url.starts_with("https://") {
-        let _ = crate::procs::outside(std::process::Command::new("explorer").arg(url));
-    }
-}
-
 /// Called when the window has closed. If that was for an update, runs the setup
 /// program: silently, closing whatever still uses noobify's files, and with the word
 /// that makes it start noobify again the way this one was started.
@@ -431,18 +446,16 @@ pub fn finish() {
     );
     // Windows' Smart App Control (or a work PC's app policy) runs only programs it
     // already trusts, and a new version's setup is new to it. That is no crash.
-    // So the listener is sent to the release page to install it themselves, and
-    // noobify comes back as it was.
+    // Running it by hand is blocked the same way, so the listener is told so plainly
+    // rather than sent off to download it, and noobify comes back as it was.
     if let Err(e) = &started {
         if matches!(e.raw_os_error(), Some(4551 | 1260)) {
             log::warn!("update: Windows blocked the setup program ({e})");
             config::update(|c| (c.update_blocked, c.update_tried) = (manifest.version.clone(), String::new()));
-            let page = page_of(&manifest);
             crate::alert(&format!(
-                "Windows blocked the update to noobify {}. Its Smart App Control only runs apps it already knows, and this version is new to it.\n\nInstall it from GitHub instead: its page opens when you click OK. Download Noobify-{}-setup.exe there and run it. Your settings and songs are kept.\n\nnoobify starts again as it was.",
-                manifest.version, manifest.version
+                "Windows' Smart App Control blocked the update to noobify {}.\n\nIt only runs apps that are signed or that it already knows, and noobify isn't signed yet. Running the installer yourself would be blocked the same way, so there's no need to download it.\n\nnoobify {} keeps working as it is and starts again when you click OK. Updates come through once noobify is signed.",
+                manifest.version, CURRENT
             ));
-            open_page(&page);
             let _ = crate::procs::outside(std::process::Command::new(std::env::current_exe().unwrap_or_default()).args(&args));
             return;
         }

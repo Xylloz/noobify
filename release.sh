@@ -123,6 +123,9 @@ manifest = {
     "sha256": env["NOOBIFY_SUM"],
     "notes": env.get("NOOBIFY_NOTES", ""),
 }
+# Copies with Smart App Control on install only a signed setup (see update.rs).
+if env.get("NOOBIFY_SIGNED") == "1":
+    manifest["signed"] = True
 if env.get("NOOBIFY_DOWNLOAD_PAGE"):
     manifest["page"] = env["NOOBIFY_DOWNLOAD_PAGE"]
 print(json.dumps(manifest, indent=2))
