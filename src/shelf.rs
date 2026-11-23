@@ -9,14 +9,14 @@
 use librespot_core::Session;
 
 /// One field of a protobuf message: its number and what it holds.
-enum Field<'a> {
+pub(crate) enum Field<'a> {
     Number(u64),
     Bytes(&'a [u8]),
 }
 
 /// The fields of a protobuf message, in the order they come. (The two messages read
 /// here are not among those librespot has types for.)
-fn fields(mut bytes: &[u8]) -> Vec<(u64, Field<'_>)> {
+pub(crate) fn fields(mut bytes: &[u8]) -> Vec<(u64, Field<'_>)> {
     fn varint(bytes: &mut &[u8]) -> Option<u64> {
         let mut value = 0u64;
         for shift in (0..64).step_by(7) {
@@ -55,8 +55,16 @@ fn text(message: &[u8], number: u64) -> String {
     inner(message, number).first().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default()
 }
 
+/// The number in field `number`, if there is one.
+pub(crate) fn number(message: &[u8], number: u64) -> Option<u64> {
+    fields(message).into_iter().find_map(|(n, f)| match f {
+        Field::Number(v) if n == number => Some(v),
+        _ => None,
+    })
+}
+
 /// Every length-delimited field `number` of a message.
-fn inner(message: &[u8], number: u64) -> Vec<&[u8]> {
+pub(crate) fn inner(message: &[u8], number: u64) -> Vec<&[u8]> {
     fields(message).into_iter().filter_map(|(n, f)| match f {
         Field::Bytes(b) if n == number => Some(b),
         _ => None,
@@ -117,6 +125,11 @@ pub async fn playlists(session: &Session) -> Result<Vec<Listed>, String> {
             let own = inner(attributes, 3).first().filter(|p| !p.is_empty()).map(|p| format!("https://i.scdn.co/image/{}", p.iter().map(|b| format!("{b:02x}")).collect::<String>()));
             // (A playlist can have no name at all.)
             let name = Some(text(attributes, 1)).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "Untitled playlist".to_owned());
+            // Its revision and length: what says whether the copy kept here is current
+            // (see `lists`), without asking for the playlist itself.
+            if let Some(revision) = inner(about, 1).first() {
+                crate::lists::note_latest(id, revision, number(about, 3).map(|n| n as usize));
+            }
             found.push(Some(Listed { id: id.to_owned(), name, owner: text(about, 5), art: sized.map(|(_, url)| url).or(own) }));
         }
         if total.is_none_or(|total| found.len() >= total) || found.len() == before {
@@ -318,8 +331,19 @@ impl Listing {
     }
 }
 
-/// A playlist's songs by uri, in its order, however long it is: one request.
-pub async fn playlist_uris(session: &Session, id: &str) -> Result<Listing, String> {
+impl Listing {
+    /// What a playlist lists, from all its items (songs, local files and episodes).
+    pub fn of(items: &[String]) -> Self {
+        let episodes = items.iter().filter(|u| u.starts_with("spotify:episode:")).count();
+        let uris = items.iter().filter(|u| u.starts_with("spotify:track:") || u.starts_with("spotify:local:")).cloned().collect();
+        Listing { uris, episodes }
+    }
+}
+
+/// All of a playlist's items by uri, in its order, however long it is, and its
+/// revision: one request. (Kept and brought up to date by `lists`, which is what
+/// asks for this.)
+pub async fn playlist_items(session: &Session, id: &str) -> Result<(Vec<String>, Vec<u8>), String> {
     use librespot_metadata::{Metadata, Playlist};
     let uri = SpotifyUri::from_uri(&format!("spotify:playlist:{id}")).map_err(|e| e.to_string())?;
     // Spotify refuses a playlist its owner deleted or made private, though it
@@ -328,9 +352,7 @@ pub async fn playlist_uris(session: &Session, id: &str) -> Result<Listing, Strin
         let said = e.to_string();
         if said.contains("403") || said.contains("404") || said.contains("Permission denied") || said.contains("not found") { crate::PLAYLIST_GONE.to_owned() } else { said }
     })?;
-    let episodes = list.tracks().filter(|u| matches!(u, SpotifyUri::Episode { .. })).count();
-    let uris = list.tracks().filter(|u| matches!(u, SpotifyUri::Track { .. } | SpotifyUri::Local { .. })).filter_map(|u| u.to_uri().ok()).collect();
-    Ok(Listing { uris, episodes })
+    Ok((list.tracks().filter_map(|u| u.to_uri().ok()).collect(), list.revision.clone()))
 }
 
 /// A local file in a playlist (`spotify:local:artist:album:title:seconds`, each part

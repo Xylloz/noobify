@@ -20,6 +20,7 @@ mod probe;
 mod session;
 mod youtube;
 mod library;
+mod lists;
 mod saveto;
 mod shelf;
 mod news;
@@ -1406,8 +1407,9 @@ impl App {
                     // Then, quietly, every song of the liked songs and the playlists is
                     // looked up and kept (see `player::tracks_of`), so each of them
                     // opens whole at once, the first time too. Only songs not looked up
-                    // before are asked for, so after the first run this is a request a
-                    // playlist.
+                    // before are asked for, and only playlists that changed since they
+                    // were kept are asked about (see `lists`): after the first run,
+                    // usually nothing at all.
                     // Only one at a time (a retry of the library starts this again).
                     static FILLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if FILLING.swap(true, Ordering::SeqCst) {
@@ -1415,12 +1417,18 @@ impl App {
                     }
                     std::thread::sleep(Duration::from_secs(15));
                     let mut all: Vec<String> = liked.map(|l| (*l).clone()).unwrap_or_default();
+                    let mut asked = 0;
                     for id in lists {
-                        if let Ok(Ok(listing)) = player.through(|session| async move { shelf::playlist_uris(&session, &id).await }) {
+                        if let Ok(Ok((listing, spotify))) = player.through(|session| async move { crate::lists::listing(&session, &id).await }) {
                             all.extend(listing.uris);
+                            if spotify {
+                                // (Gently, the first time, when every one is read.)
+                                asked += 1;
+                                std::thread::sleep(Duration::from_millis(1000));
+                            }
                         }
-                        std::thread::sleep(Duration::from_millis(200));
                     }
+                    log::info!("lists: {asked} playlists asked about, the rest as kept");
                     // A song in several playlists is looked up once.
                     shelf::fill(&player, crate::player::unknown(&all));
                     FILLING.store(false, Ordering::SeqCst);
@@ -2181,13 +2189,15 @@ impl App {
                         // Read through the playback session: Spotify's Web API will not
                         // list other people's playlists for this app, and limits how
                         // often it may be asked at all.
+                        // (Spotify's own songs, so a song also added here isn't listed twice.)
+                        let mut theirs: Vec<String> = Vec::new();
                         let listed = match &session_player {
                             // Songs looked up before (see `player::tracks_of`) come at
                             // once; the others a batch at a time, in the playlist's order.
                             Some(player) => (|| {
                                 let pid = c.id.clone();
-                                let listing = player.through(|session| async move { shelf::playlist_uris(&session, &pid).await })??;
-                                library::remember_listing(&c.id, &listing.uris);
+                                let (listing, _) = player.through(|session| async move { lists::listing(&session, &pid).await })??;
+                                theirs.clone_from(&listing.uris);
                                 let total = listing.uris.iter().filter(|u| !dropped.contains(*u)).count();
                                 send(Msg::Expect(id, total, listing.note()));
                                 let uris = listing.uris;
@@ -2213,7 +2223,8 @@ impl App {
                             }),
                         };
                         // The songs added to this playlist here follow Spotify's.
-                        let videos = youtube::extras(&c.id);
+                        let mut videos = youtube::extras(&c.id);
+                        videos.retain(|t| !theirs.contains(&t.uri));
                         if !videos.is_empty() {
                             send(Msg::Tracks(id, videos));
                         }

@@ -181,7 +181,7 @@ pub fn add(id: &str, mut songs: Vec<Track>) {
             });
         }
     });
-    let listed = LISTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|l| l.get(id).cloned()).unwrap_or_default();
+    let listed = crate::lists::songs(id).unwrap_or_default();
     songs.retain(|t| !back.contains(&t.uri) && !listed.contains(&t.uri));
     youtube::edit_extras(id, |list| {
         for t in songs {
@@ -225,21 +225,11 @@ pub fn tidy_covers(from_spotify: &[Card]) {
     }
 }
 
-/// The songs of Spotify's playlists as Spotify lists them, by id, as read this session
-/// (opening a playlist, or "Save to" asking).
-static LISTED: std::sync::Mutex<Option<HashMap<String, std::collections::HashSet<String>>>> = std::sync::Mutex::new(None);
-
-/// Remembers the songs Spotify lists in its playlist `id`.
-pub fn remember_listing(id: &str, uris: &[String]) {
-    LISTED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id.to_owned(), uris.iter().cloned().collect());
-}
-
 /// Whether each of the playlists `ids` holds the song `uri`: `None` for one of
-/// Spotify's whose songs haven't been read this session (see `remember_listing`).
+/// Spotify's with no current copy kept here (see `lists`).
 pub fn holding(uri: &str, ids: &[String]) -> HashMap<String, Option<bool>> {
     let added = youtube::added_to(uri);
     let own = load();
-    let listed = LISTED.lock().unwrap_or_else(|e| e.into_inner());
     ids.iter()
         .map(|id| {
             let held = if added.contains(id) {
@@ -249,7 +239,7 @@ pub fn holding(uri: &str, ids: &[String]) -> HashMap<String, Option<bool>> {
                 Some(false)
             } else {
                 let dropped = own.dropped.get(id).is_some_and(|d| d.iter().any(|u| u == uri));
-                listed.as_ref().and_then(|l| l.get(id)).map(|songs| songs.contains(uri) && !dropped)
+                crate::lists::holds(id, uri).map(|held| held && !dropped)
             };
             (id.clone(), held)
         })
@@ -302,7 +292,7 @@ mod tests {
         let theirs = "37i9dQZF1DXcBWIGoYBM5M".to_owned();
         let unread = "0000000000000000000000".to_owned();
         let ids = [mine.clone(), theirs.clone(), unread.clone()];
-        super::remember_listing(&theirs, &[song.uri.clone()]);
+        crate::lists::keep(&theirs, b"revision", vec![song.uri.clone()]);
         let held = super::holding(&song.uri, &ids);
         assert_eq!((held[&mine], held[&theirs], held[&unread]), (Some(false), Some(true), None));
         // Ticked into one made here, unticked out of Spotify's.

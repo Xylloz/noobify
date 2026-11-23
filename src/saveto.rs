@@ -10,7 +10,6 @@ use crate::views::{cover, ctl_at, icon_at, text_in};
 use crate::{App, Edit, Kind, NameDialog, library};
 use eframe::egui::{self, Align2, Color32, FontId, Key, Rect, Sense, Stroke, Ui, pos2, vec2};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 
 /// The id Liked Songs goes by among the playlists here.
 const LIKED: &str = "liked";
@@ -29,8 +28,8 @@ pub struct SaveTo {
     /// song was in then.
     order: Vec<String>,
     saved_in: usize,
-    /// Whether the song is in each, by id; `None` while Spotify is asked.
-    held: Arc<Mutex<HashMap<String, Option<bool>>>>,
+    /// Whether the song is in each, by id, as far as is known here.
+    held: HashMap<String, bool>,
     /// The number of songs added here to each playlist, for the line under its name.
     added: HashMap<String, usize>,
     /// The frame it opened on: that frame's click is the one that opened it.
@@ -63,33 +62,10 @@ impl App {
             order.push(LIKED.to_owned());
         }
         order.extend(ids.iter().filter(|id| !is_in(id)).cloned());
-        let unknown: Vec<String> = held.iter().filter(|(_, h)| h.is_none()).map(|(id, _)| id.clone()).collect();
-        let held = Arc::new(Mutex::new(held));
-        if !unknown.is_empty() {
-            self.ask_spotify(ctx, &track.uri, unknown, &held);
-        }
+        // (A Spotify playlist with no current copy kept here shows as not holding it:
+        // nothing is asked of Spotify from here. Ticking it can't list a song twice.)
+        let held = held.into_iter().map(|(id, h)| (id, h.unwrap_or(false))).collect();
         self.save_to = Some(SaveTo { track, from, find: String::new(), order, saved_in, held, added: crate::youtube::added_counts(), opened: ctx.cumulative_pass_nr() });
-    }
-
-    /// Reads the songs of Spotify's playlists `ids` (one at a time, the way opening
-    /// them does), ticking each as it comes. It stops when the panel closes.
-    fn ask_spotify(&self, ctx: &egui::Context, uri: &str, ids: Vec<String>, held: &Arc<Mutex<HashMap<String, Option<bool>>>>) {
-        let (player, held, ctx, uri) = (self.player.clone(), Arc::downgrade(held), ctx.clone(), uri.to_owned());
-        std::thread::spawn(move || {
-            for id in ids {
-                let Some(held) = held.upgrade() else { return };
-                let pid = id.clone();
-                let listed = player.as_ref().and_then(|p| p.through(|session| async move { crate::shelf::playlist_uris(&session, &pid).await }).ok()?.ok());
-                if let Some(listing) = &listed {
-                    library::remember_listing(&id, &listing.uris);
-                }
-                // One that can't be read now counts as not holding the song: ticking it
-                // still adds it here.
-                let now = library::holding(&uri, std::slice::from_ref(&id)).remove(&id).flatten().unwrap_or(false);
-                held.lock().unwrap().insert(id, Some(now));
-                ctx.request_repaint();
-            }
-        });
     }
 
     /// Draws "Save to" while it is open, and carries out what is clicked in it.
@@ -106,7 +82,7 @@ impl App {
 
         let mut toggle: Option<(String, bool)> = None;
         let (mut close, mut new) = (false, false);
-        let held = s.held.lock().unwrap().clone();
+        let held = s.held.clone();
         let shown = egui::Area::new(egui::Id::unique("save-to"))
             .order(egui::Order::Foreground)
             .pivot(pivot)
@@ -179,15 +155,11 @@ impl App {
                                     ui.add_space(2.0);
                                 }
                                 let card = self.playlists.iter().find(|c| c.id == **id);
-                                let mark = match held.get(*id).copied().flatten() {
-                                    Some(true) => Mark::On,
-                                    Some(false) => Mark::Off,
-                                    None => Mark::Asking,
-                                };
+                                let mark = if held.get(*id).copied().unwrap_or(false) { Mark::On } else { Mark::Off };
                                 let (name, sub) = describe(id, card, &s.added);
                                 let pictured = if **id == LIKED { Some((&*LIKED_CARD, true)) } else { card.map(|c| (c, false)) };
                                 let resp = place_row(ui, pictured, &name, &sub, mark);
-                                if resp.clicked() && mark != Mark::Asking {
+                                if resp.clicked() {
                                     toggle = Some(((*id).clone(), mark == Mark::Off));
                                 }
                             }
@@ -208,7 +180,7 @@ impl App {
 
         let track = s.track.clone();
         if let Some((id, on)) = toggle {
-            s.held.lock().unwrap().insert(id.clone(), Some(on));
+            s.held.insert(id.clone(), on);
             self.put(ctx, &track, &id, on);
         }
         if new {
@@ -256,13 +228,17 @@ fn describe(id: &str, card: Option<&Card>, added: &HashMap<String, usize>) -> (S
         return ("Liked Songs".to_owned(), "Your library".to_owned());
     }
     let Some(c) = card else { return (String::new(), String::new()) };
+    let songs = |n: usize| if n == 1 { "1 song".to_owned() } else { format!("{n} songs") };
+    let added = added.get(id).copied().unwrap_or(0);
     let sub = if library::is_own(id) {
-        let n = added.get(id).copied().unwrap_or(0);
-        if n == 1 { "1 song".to_owned() } else { format!("{n} songs") }
-    } else if c.sub.is_empty() {
-        "Spotify playlist".to_owned()
+        songs(added)
     } else {
-        format!("Spotify · {}", c.sub)
+        // Spotify's count (from the list of playlists, see `lists`) and those added here.
+        match crate::lists::length(id) {
+            Some(n) => format!("Spotify · {}", songs(n + added)),
+            None if c.sub.is_empty() => "Spotify playlist".to_owned(),
+            None => format!("Spotify · {}", c.sub),
+        }
     };
     (c.name.clone(), sub)
 }
@@ -271,8 +247,6 @@ fn describe(id: &str, card: Option<&Card>, added: &HashMap<String, usize>) -> (S
 enum Mark {
     On,
     Off,
-    /// Spotify is being asked whether it is in there.
-    Asking,
     /// The "New playlist" row.
     New,
 }
@@ -281,7 +255,7 @@ enum Mark {
 fn place_row(ui: &mut Ui, card: Option<(&Card, bool)>, name: &str, sub: &str, mark: Mark) -> egui::Response {
     let p = pal();
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
-    let resp = resp.on_hover_cursor(if mark == Mark::Asking { egui::CursorIcon::Default } else { egui::CursorIcon::PointingHand });
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if resp.hovered() {
         ui.painter().rect_filled(rect, 8.0, p.hover);
     }
@@ -313,12 +287,9 @@ fn place_row(ui: &mut Ui, card: Option<(&Card, bool)>, name: &str, sub: &str, ma
             let ring = if resp.hovered() { p.text } else { p.dim.gamma_multiply(0.8) };
             ui.painter().circle_stroke(tick, 9.5, Stroke::new(1.5, ring));
         }
-        Mark::Asking => {
-            ui.put(Rect::from_center_size(tick, vec2(16.0, 16.0)), egui::Spinner::new().size(14.0).color(p.dim));
-        }
         Mark::New => {}
     }
-    if mark == Mark::Asking { resp.on_hover_text("Checking with Spotify whether the song is in it") } else { resp }
+    resp
 }
 
 /// Black or white, whichever reads better on `fill`.

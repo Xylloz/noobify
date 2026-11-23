@@ -537,7 +537,7 @@ impl PlayerHandle {
     pub fn playlist(&self, id: &str) -> Result<Vec<Track>, String> {
         let id = id.to_owned();
         self.through(|session| async move {
-            let listing = crate::shelf::playlist_uris(&session, &id).await?;
+            let listing = crate::lists::listing(&session, &id).await?.0;
             Ok(crate::shelf::songs(&session, &listing.uris).await)
         })?
     }
