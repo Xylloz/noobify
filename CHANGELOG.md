@@ -6,6 +6,22 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.3.9.8
+
+Save a song to as many playlists as you like from the heart, give your playlists covers, and Spotify playlists are kept in noobify instead of read again at every start.
+
+### New
+- **Save to**: Click the heart to save a song to Liked Songs. Click it again to choose where else it goes: every playlist is listed with a tick by the ones it's already in, and you can tick or untick as many as you like. There's a search box and a New playlist button too. Changes are saved as you click. It also opens from the heart on a saved song's row, a right-click on the heart, or "Add to playlists…" in a song's menu.
+- **Playlist covers**: A playlist shows its first song's cover unless it has one of its own. To use your own picture, click the cover at the top of the playlist (or ··· → Change cover…) and pick a JPEG, PNG, GIF or WebP. ··· → Use the first song's cover (or Use Spotify's cover) puts the original back.
+
+### Improved
+- **Spotify playlists are kept in noobify**: Once read, a playlist's songs are kept on your PC and show straight away. noobify only asks Spotify what changed since, and only for playlists that did change. Before, every start read every playlist again.
+- Labels and placeholders across noobify start with a capital letter: Playlist, Album, Title, Time, Filter, Nothing playing, See all and more.
+
+### Fixed
+- Adding a song back to a Spotify playlist it had been removed from could list it twice.
+- After you changed a playlist's cover or name, the sidebar could show the old one for a moment when noobify started.
+
 ## 0.3.9.7
 
 Listening along works both ways and is easier to find, YouTube refuses noobify less often and lets go sooner, and you can keep your visualiser one colour.
