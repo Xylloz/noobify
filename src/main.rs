@@ -536,6 +536,57 @@ fn started_inside_zip() -> bool {
     exe.starts_with(temp) && !exe.with_file_name("tools").is_dir()
 }
 
+/// A yes-or-no question in a message box, for before there is a window.
+fn ask(text: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_YESNO, MessageBoxW};
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (text, title) = (wide(text), wide("noobify"));
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING) == IDYES }
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Ends every other running copy of this very noobify.exe (the same file, so never
+/// another install or anything else), and waits for them to be gone. How many it ended.
+fn close_others() -> usize {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject};
+        let Ok(me) = std::env::current_exe().and_then(std::fs::canonicalize) else { return 0 };
+        let mut ids = vec![0u32; 4096];
+        let mut got = 0u32;
+        if K32EnumProcesses(ids.as_mut_ptr(), (ids.len() * 4) as u32, &mut got) == 0 {
+            return 0;
+        }
+        let mut ended = 0;
+        for &id in &ids[..got as usize / 4] {
+            if id == 0 || id == GetCurrentProcessId() {
+                continue;
+            }
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, id);
+            if process.is_null() {
+                continue;
+            }
+            let mut name = vec![0u16; 1024];
+            let mut len = name.len() as u32;
+            let path = (QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, name.as_mut_ptr(), &mut len) != 0).then(|| std::path::PathBuf::from(String::from_utf16_lossy(&name[..len as usize])));
+            if path.and_then(|p| std::fs::canonicalize(p).ok()).is_some_and(|p| p == me) && TerminateProcess(process, 1) != 0 {
+                WaitForSingleObject(process, 3000);
+                ended += 1;
+            }
+            CloseHandle(process);
+        }
+        ended
+    }
+    #[cfg(not(windows))]
+    0
+}
+
 /// Whether a noobify is running already. Claims the name for this one if not; the
 /// claim lasts as long as the program does.
 fn already_running() -> bool {
@@ -589,10 +640,18 @@ fn main() -> eframe::Result {
     }
     // Two at once would share one settings folder and overwrite each other's saves.
     // A test run off-screen is left alone, so it can run beside the real one.
-    if !crate::offscreen() && already_running() {
-        if !remote::show_running() {
-            alert("noobify is already running, but its window did not answer.\n\nClose it from the taskbar or Task Manager, then start noobify again.");
+    // One that is running but stuck (its window gone or frozen) would otherwise swallow
+    // every start: it is offered to be closed, and this one carries on.
+    let running = !crate::offscreen() && already_running();
+    if running && !remote::show_running() {
+        if !ask("noobify is already open, but it isn't responding.\n\nClose it and start noobify again?") {
+            return Ok(());
         }
+        if close_others() == 0 {
+            alert("noobify couldn't close the one that's stuck.\n\nClose noobify.exe in Task Manager (Ctrl+Shift+Esc, then End task), and start noobify again.");
+            return Ok(());
+        }
+    } else if running {
         return Ok(());
     }
     let options = eframe::NativeOptions {

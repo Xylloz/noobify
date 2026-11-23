@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 47886;
@@ -39,9 +40,31 @@ pub fn window(ctx: &eframe::egui::Context) {
     let _ = APP_WINDOW.set(ctx.clone());
 }
 
-/// Asks the noobify that is already running to come forward. False if it did not answer.
+/// Frames the window has drawn: how "show" tells a window that is alive from a
+/// noobify that is still running but whose window is stuck or gone.
+static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Called at the start of every frame.
+pub fn drew() {
+    FRAMES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// What "show" says back once the window has drawn since being asked.
+const SHOWN: &str = r#"{"t":"shown"}"#;
+
+/// Asks the noobify that is already running to come forward, and waits for its window
+/// to draw. False if it did not answer, or answered but its window never drew: it is
+/// running, but stuck.
 pub fn show_running() -> bool {
-    let Ok(mut stream) = TcpStream::connect_timeout(&([127, 0, 0, 1], PORT).into(), Duration::from_millis(800)) else { return false };
+    // One that was opened a moment ago may not be listening yet: a few seconds' grace.
+    let open = Instant::now() + Duration::from_secs(4);
+    let mut stream = loop {
+        match TcpStream::connect_timeout(&([127, 0, 0, 1], PORT).into(), Duration::from_millis(800)) {
+            Ok(stream) => break stream,
+            Err(_) if Instant::now() < open => std::thread::sleep(Duration::from_millis(300)),
+            Err(_) => return false,
+        }
+    };
     // Windows only lets a window take the foreground if the app in front allows it.
     #[cfg(windows)]
     unsafe {
@@ -50,7 +73,33 @@ pub fn show_running() -> bool {
     // Opened by Discord for a friend's Join: the Join waits for the running one.
     let discord = std::env::args().any(|a| a == "--discord");
     // Opened for a "Play on noobify" link: the open one plays it.
-    writeln!(stream, "{}", json!({"cmd": "show", "discord": discord, "open": crate::link::from_args()})).is_ok()
+    if writeln!(stream, "{}", json!({"cmd": "show", "discord": discord, "open": crate::link::from_args()})).is_err() {
+        return false;
+    }
+    // The feed sends its state all the while; the answer comes in among it. (A
+    // noobify from before this answer existed never sends it, and counts as stuck.)
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut heard = Vec::new();
+    let mut buf = [0u8; 4096];
+    while Instant::now() < deadline {
+        match std::io::Read::read(&mut stream, &mut buf) {
+            Ok(0) => return false,
+            Ok(n) => {
+                heard.extend_from_slice(&buf[..n]);
+                if heard.windows(SHOWN.len()).any(|w| w == SHOWN.as_bytes()) {
+                    return true;
+                }
+                // Only the end could still hold the start of the answer.
+                if heard.len() > 64 * 1024 {
+                    heard.drain(..heard.len() - SHOWN.len());
+                }
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// Starts the feed (once) and points it at `player`. While the port is taken it keeps trying.
@@ -92,6 +141,7 @@ pub(crate) fn player() -> Option<PlayerHandle> {
 }
 
 fn read(stream: TcpStream) {
+    let mut reply = stream.try_clone().ok();
     for line in BufReader::new(stream).lines() {
         let Ok(line) = line else { return };
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
@@ -104,9 +154,20 @@ fn read(stream: TcpStream) {
             }
             if let Some(ctx) = APP_WINDOW.get() {
                 use eframe::egui::ViewportCommand;
+                let before = FRAMES.load(Ordering::Relaxed);
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
                 ctx.request_repaint();
+                // Said only once the window has really drawn, so the noobify asking
+                // knows this one is alive. One write, so it can't land inside a line
+                // the feed is sending.
+                let drawn = (0..60).any(|_| {
+                    std::thread::sleep(Duration::from_millis(50));
+                    FRAMES.load(Ordering::Relaxed) > before
+                });
+                if let (true, Some(out)) = (drawn, reply.as_mut()) {
+                    let _ = out.write_all(format!("{SHOWN}\n").as_bytes());
+                }
             }
             continue;
         }

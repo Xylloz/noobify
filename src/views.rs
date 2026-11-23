@@ -68,6 +68,7 @@ impl eframe::App for App {
     /// stock, and spinning the wheel quickly builds up speed (up to four times), so a
     /// long list can be crossed in a couple of flicks. egui then eases each step in.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        crate::remote::drew();
         static SPIN: std::sync::Mutex<Option<(std::time::Instant, f32)>> = std::sync::Mutex::new(None);
         let mut spin = SPIN.lock().unwrap();
         for event in &mut raw.events {
