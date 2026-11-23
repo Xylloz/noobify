@@ -162,6 +162,46 @@ fn choice(ui: &mut Ui, names: &[&str], now: usize) -> Option<usize> {
     picked
 }
 
+/// Every vibe as a swatch of its four colours, deep end to flare, the kept one ringed;
+/// its name and feel on hover. The one clicked, if another.
+fn vibe_swatches(ui: &mut Ui) -> Option<&'static str> {
+    let p = theme::pal();
+    let kept = crate::vibe::kept().map(|v| v.name);
+    let mut picked = None;
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for v in &crate::vibe::VIBES {
+            let (rect, resp) = ui.allocate_exact_size(vec2(44.0, 22.0), Sense::click());
+            let on = kept == Some(v.name);
+            let painter = ui.painter_at(rect.expand(3.0));
+            // The four colours side by side, in a pill: the ends rounded.
+            for (i, c) in v.colors.iter().enumerate() {
+                let x0 = rect.left() + rect.width() * i as f32 / 4.0;
+                let x1 = rect.left() + rect.width() * (i + 1) as f32 / 4.0;
+                let r = 11u8;
+                let corners = match i {
+                    0 => egui::CornerRadius { nw: r, sw: r, ne: 0, se: 0 },
+                    3 => egui::CornerRadius { nw: 0, sw: 0, ne: r, se: r },
+                    _ => egui::CornerRadius::ZERO,
+                };
+                painter.rect_filled(egui::Rect::from_x_y_ranges(x0..=x1, rect.y_range()), corners, *c);
+            }
+            let ring = if on { egui::Stroke::new(2.0, p.text) } else if resp.hovered() { egui::Stroke::new(1.5, p.dim) } else { egui::Stroke::NONE };
+            painter.rect_stroke(rect.expand(2.5), 13.5, ring, egui::StrokeKind::Inside);
+            let mut name = v.name.to_owned();
+            if let Some(first) = name.get_mut(0..1) {
+                first.make_ascii_uppercase();
+            }
+            if resp.on_hover_text(format!("{name}: {}", v.feel)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
+                picked = Some(v.name);
+            }
+        }
+    });
+    ui.add_space(4.0);
+    picked
+}
+
 /// Opens a folder in the file manager.
 fn reveal(folder: &std::path::Path) {
     let _ = std::fs::create_dir_all(folder);
@@ -424,12 +464,32 @@ impl App {
                 theme::install_fonts(ctx);
             }
         });
-        row(ui, "Colours match each song", "Visualisers take the song's colours and shift with its drops. Off: the theme's.", |ui| {
-            if switch(ui, cfg.drift) {
-                config::update(|c| c.drift = !cfg.drift);
-                crate::vibe::ON.store(!cfg.drift, Ordering::Relaxed);
+        // The visualisers' colours: each song's vibe, one vibe kept for all, or the theme's.
+        let kept = cfg.drift && crate::vibe::kept().is_some();
+        let now = if !cfg.drift { 2 } else if kept { 1 } else { 0 };
+        let about = match now {
+            0 => "Visualisers take each song's colours and shift with its drops.",
+            1 => "Visualisers keep the colours you pick, whatever plays.",
+            _ => "Visualisers take the theme's colours.",
+        };
+        let mut way = None;
+        row_wide(ui, "Visualiser colours", about, |ui| way = choice(ui, &["Each song's", "Pick one", "Theme's"], now));
+        if let Some(way) = way {
+            // Picking one starts from the vibe of the song playing, so nothing jumps.
+            let name = match way {
+                1 => crate::vibe::current().unwrap_or(&crate::vibe::VIBES[0]).name.to_owned(),
+                _ => String::new(),
+            };
+            crate::vibe::keep(&name);
+            crate::vibe::ON.store(way != 2, Ordering::Relaxed);
+            config::update(|c| (c.drift, c.viz_vibe) = (way != 2, name));
+        }
+        if kept {
+            if let Some(name) = vibe_swatches(ui) {
+                crate::vibe::keep(name);
+                config::update(|c| c.viz_vibe = name.to_owned());
             }
-        });
+        }
 
         self.performance(ui);
 

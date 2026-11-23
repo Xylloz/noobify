@@ -416,6 +416,27 @@ struct Song {
 /// visualiser follows the song's vibe.
 pub static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// The one vibe picked to keep (an index into `VIBES`), whatever plays; past the end
+/// for each song's own.
+static KEPT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Keeps the vibe called `name` for every song, still: no change between songs, no
+/// rising and sinking with them. An unknown name (or none) gives each song its own.
+pub fn keep(name: &str) {
+    let at = VIBES.iter().position(|v| v.name == name).unwrap_or(usize::MAX);
+    KEPT.store(at, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The vibe kept for every song, if one is.
+pub fn kept() -> Option<&'static Vibe> {
+    VIBES.get(KEPT.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The vibe the song playing has now, if any.
+pub fn current() -> Option<&'static Vibe> {
+    SONG.lock().unwrap().as_ref().map(|s| &VIBES[s.now])
+}
+
 static SONG: Mutex<Option<Song>> = Mutex::new(None);
 /// The vibes of the last few songs, newest last, so the next song tends to another.
 static LATELY: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -773,6 +794,11 @@ pub fn hear(bars: &[f32]) {
 /// Where the colours are now: the four colours of the vibe (faded from the last one
 /// for a few seconds after a change), the lift, and the loudness. `None` with no song.
 pub fn now() -> Option<([Color32; 4], f32, f32)> {
+    // A kept vibe stays put: its colours as they are, at a steady middle lift, with or
+    // without a song.
+    if let Some(v) = kept() {
+        return Some((v.colors, 0.5, 0.5));
+    }
     let song = SONG.lock().unwrap();
     let s = song.as_ref()?;
     let k = (s.turned.elapsed().as_secs_f32() / 3.0).min(1.0);
@@ -784,7 +810,8 @@ pub fn now() -> Option<([Color32; 4], f32, f32)> {
 
 /// Whether a change of vibe is still fading in, so the window keeps drawing.
 pub fn fading() -> bool {
-    SONG.lock()
+    kept().is_none()
+        && SONG.lock()
         .unwrap()
         .as_ref()
         .is_some_and(|s| s.turned.elapsed().as_secs_f32() < 3.0)
@@ -796,7 +823,7 @@ pub fn message(pos_secs: f32) -> Option<serde_json::Value> {
     let (colors, lift, _) = now()?;
     let song = SONG.lock().unwrap();
     let s = song.as_ref()?;
-    let v = &VIBES[s.now];
+    let v = kept().unwrap_or(&VIBES[s.now]);
     let front = colors[1].lerp_to_gamma(colors[2], lift * 0.8);
     let rgb = |c: Color32| [c.r(), c.g(), c.b()];
     let energy = if s.heard > 4.0 {

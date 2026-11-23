@@ -687,6 +687,7 @@ fn main() -> eframe::Result {
     let settings = config::load();
     eq::set(settings.eq_on, &settings.eq);
     vibe::ON.store(settings.drift, std::sync::atomic::Ordering::Relaxed);
+    vibe::keep(&settings.viz_vibe);
     wallpaper::MOVING.store(settings.moving_wallpaper, std::sync::atomic::Ordering::Relaxed);
     wallpaper::BEAT.store(settings.wallpaper_beat, std::sync::atomic::Ordering::Relaxed);
     output::EXTRA_DELAY_MS.store(settings.sound_delay, std::sync::atomic::Ordering::Relaxed);
