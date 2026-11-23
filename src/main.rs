@@ -2592,6 +2592,9 @@ impl App {
     fn has_video(&mut self, ctx: &egui::Context, track: &Track) -> Option<video::Picture> {
         match self.video_kind.get(&track.uri) {
             Some(known) => known.clone().flatten(),
+            // Not while YouTube refuses this computer: asking keeps the refusal going.
+            // It is asked once that is over.
+            None if youtube::refused() => None,
             None => {
                 self.video_kind.insert(track.uri.clone(), None);
                 let (tx, ctx, track) = (self.tx.clone(), ctx.clone(), track.clone());
@@ -3174,7 +3177,13 @@ impl App {
                     }
                 }
                 Msg::VideoKind(uri, picture) => {
-                    self.video_kind.insert(uri, Some(picture));
+                    // No video because YouTube began refusing meanwhile isn't an answer:
+                    // it is asked again later.
+                    if picture.is_none() && youtube::refused() {
+                        self.video_kind.remove(&uri);
+                    } else {
+                        self.video_kind.insert(uri, Some(picture));
+                    }
                 }
                 Msg::Suggested(uri, tracks) => {
                     if self.suggested.as_ref().is_some_and(|(u, _)| *u == uri) {

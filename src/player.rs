@@ -792,7 +792,9 @@ impl Engine {
             });
             self.yt = Some((number, playback));
             // Fetch the next few songs into the bank, so they start without a wait.
-            let next = self.state.lock().unwrap().coming(4);
+            // Two: enough to start each next song at once, without asking YouTube for
+            // songs that may well be skipped.
+            let next = self.state.lock().unwrap().coming(2);
             youtube::ahead(self.youtube_source(&track).as_ref(), next.iter().filter_map(|t| self.youtube_source(t)).collect());
             return;
         }

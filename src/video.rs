@@ -341,10 +341,14 @@ fn sound_of(id: &str) -> Option<Vec<f32>> {
         .args(["--print", "%(formats.:.{height,vcodec,vbr})j", "-f", "worstaudio/bestaudio/worst", "-o"])
         .arg(&file.0)
         .arg(format!("https://www.youtube.com/watch?v={id}"))
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .output()
         .ok()?;
     if !fetched.status.success() {
+        // A refusal of the whole computer holds everything from YouTube off.
+        if let Some(error) = String::from_utf8_lossy(&fetched.stderr).lines().rev().find(|l| l.contains("ERROR")) {
+            crate::youtube::saw_error(id, error);
+        }
         return None;
     }
     if !moving(&serde_json::from_slice(&fetched.stdout).ok()?) {
@@ -397,6 +401,12 @@ pub fn picture_for(track: &Track) -> Option<Picture> {
 
 /// `picture_for`, telling `say` how it went.
 pub fn find_picture(track: &Track, say: &mut dyn FnMut(String)) -> Option<Picture> {
+    // Every step below asks YouTube something; while it refuses this computer, asking
+    // only keeps that going.
+    if crate::youtube::refused() {
+        say("YouTube is refusing this computer for now: not looked for".into());
+        return None;
+    }
     let source = crate::youtube::source_for(track, true)?;
     let (artist, title) = match &source {
         crate::youtube::Source::Video(id, _) => {
@@ -442,6 +452,10 @@ pub fn find_picture(track: &Track, say: &mut dyn FnMut(String)) -> Option<Pictur
     let song = outline(&crate::youtube::decode_mono(&audio, 0, 1200, RATE));
     let (mut picture, mut sure) = (None, true);
     for (id, secs) in found.iter().filter(|(id, secs)| *id != from && *secs <= 1200).take(3) {
+        if crate::youtube::refused() {
+            sure = false;
+            break;
+        }
         let Some(sound) = sound_of(id) else {
             say(format!("{id}: its sound could not be fetched"));
             sure = false;
@@ -573,6 +587,9 @@ fn work(s: &Shared, id: &str, wake: &dyn Fn()) -> Option<()> {
     let stopped = || s.stop.load(Ordering::Relaxed);
     // Anything left behind by an earlier run goes first; one video is kept at a time.
     let _ = std::fs::remove_dir_all(folder());
+    if crate::youtube::refused() {
+        return None;
+    }
     std::fs::create_dir_all(folder()).ok()?;
     let file = Temp(folder().join(format!("{id}.video")));
     // At most 720p, and H.264 when there is one: every PC decodes it cheaply. The whole

@@ -1436,8 +1436,43 @@ impl Cache {
 /// from YouTube holds off until then.
 static REFUSED_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// When YouTube last refused this computer, and how many times in a row (each within
+/// half an hour of the one before).
+static REFUSALS: Mutex<(u64, usize)> = Mutex::new((0, 0));
+
 pub fn refused() -> bool {
     crate::now_secs() < REFUSED_UNTIL.load(Ordering::Relaxed)
+}
+
+/// How long to hold off after a refusal: short at first, as most pass within minutes,
+/// so the first song asked for after it tries again soon; longer each time YouTube
+/// still refuses, so a long one isn't kept going.
+fn hold_for(in_a_row: usize) -> u64 {
+    [120, 300, 600, 1200, 2400][in_a_row.min(4)]
+}
+
+/// Holds everything from YouTube off for a while: it refused this computer.
+fn hold_off(now: u64) {
+    let mut r = REFUSALS.lock().unwrap();
+    let in_a_row = if r.0 > 0 && now.saturating_sub(r.0) < 1800 { r.1 + 1 } else { 0 };
+    *r = (now, in_a_row);
+    let secs = hold_for(in_a_row);
+    crate::trace(&format!("audio: YouTube is refusing this computer; holding off for {} min", secs / 60));
+    REFUSED_UNTIL.store(now + secs, Ordering::Relaxed);
+}
+
+/// Notes what YouTube said when asked for video `id` outside the song bank (the music
+/// videos): a refusal of the whole computer holds everything off, as for songs.
+pub(crate) fn saw_error(id: &str, error: &str) {
+    let now = crate::now_secs();
+    if note_refusal(&mut GATED.lock().unwrap(), id, error, now) {
+        hold_off(now);
+    }
+}
+
+/// How many whole minutes until YouTube is asked again, while it refuses.
+fn minutes_left() -> u64 {
+    REFUSED_UNTIL.load(Ordering::Relaxed).saturating_sub(crate::now_secs()).div_ceil(60).max(1)
 }
 
 /// The videos YouTube lately wanted a signed-in viewer for, with when.
@@ -1483,7 +1518,7 @@ fn reason(said: &str) -> String {
     if has(&["requested format is not available", "drm protected"]) {
         "This one is for SoundCloud's subscribers only".into()
     } else if has(&["too many requests", "429"]) || (has(&["not a bot"]) && refused()) {
-        "YouTube is refusing this computer for now. Songs you played before still work".into()
+        format!("YouTube is refusing this computer for now; noobify tries again in {} min. Songs you played before still work", minutes_left())
     } else if has(&["not a bot"]) {
         "YouTube won't play this video without a sign-in".into()
     } else if has(&["confirm your age", "age-restricted", "inappropriate for some users"]) {
@@ -2461,9 +2496,15 @@ pub fn ahead(now: Option<&Source>, sources: Vec<Source>) {
 pub fn preload(pri: crate::jobs::Pri, sources: Vec<Source>) {
     for source in sources {
         crate::jobs::fetch(pri, move || {
+            // Saved songs come in slowly, a few a minute, so a big list doesn't ask
+            // YouTube for everything at once (one already here costs nothing).
+            let fetched = pri == crate::jobs::Pri::Idle && !banked(|set| set.contains(&clean(&key_of(&source))));
             let cache = ensure(source);
             while !cache.done.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(200));
+            }
+            if fetched {
+                std::thread::sleep(Duration::from_secs(15));
             }
         });
     }
@@ -2517,9 +2558,9 @@ fn fill(cache: &Cache, source: &Source, quick: bool) {
                     if ["is unavailable", "Private video", "has been removed", "no longer available"].iter().any(|w| error.contains(w)) {
                         GONE.lock().unwrap().push(id.clone());
                     }
-                    if note_refusal(&mut GATED.lock().unwrap(), id, error, crate::now_secs()) {
-                        crate::trace("audio: YouTube is refusing this computer; holding off for ten minutes");
-                        REFUSED_UNTIL.store(crate::now_secs() + 600, Ordering::Relaxed);
+                    let now = crate::now_secs();
+                    if note_refusal(&mut GATED.lock().unwrap(), id, error, now) {
+                        hold_off(now);
                     }
                 }
                 // A SoundCloud track that turned out to be locked is not put forward again.
@@ -2774,6 +2815,14 @@ mod tests {
         assert!(super::chapters_in("05:00 a\n01:00 b\n09:00 c", 0).is_empty());
         // Nor are times past the end of the mix.
         assert!(super::chapters_in("00:00 a\n10:00 b\n20:00 c", 900_000).is_empty());
+    }
+
+    #[test]
+    fn a_refusal_is_waited_out_briefly_at_first_and_longer_if_it_goes_on() {
+        use super::hold_for;
+        assert_eq!(hold_for(0), 120);
+        assert!((0..4).all(|n| hold_for(n) < hold_for(n + 1)));
+        assert_eq!(hold_for(9), hold_for(4));
     }
 
     #[test]
