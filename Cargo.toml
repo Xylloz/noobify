@@ -58,3 +58,8 @@ strip = true
 inherits = "release"
 lto = "fat"
 codegen-units = 1
+
+# librespot-core with one change: a free Spotify account no longer ends the process
+# (see vendor/librespot-core/NOOBIFY.md).
+[patch.crates-io]
+librespot-core = { path = "vendor/librespot-core" }

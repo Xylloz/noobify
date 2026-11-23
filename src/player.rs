@@ -782,7 +782,14 @@ impl Engine {
     /// Where to get this track's audio from YouTube, or `None` for Spotify's own
     /// streaming. Spotify songs go to YouTube once Spotify has refused this app the audio.
     fn youtube_source(&self, track: &Track) -> Option<youtube::Source> {
-        youtube::source_for(track, self.refused)
+        youtube::source_for(track, self.refused || self.free())
+    }
+
+    /// Whether the account is a free one: Spotify streams its audio to Premium only, so
+    /// its songs go to YouTube from the start rather than after a refusal. (librespot
+    /// itself ended the process for these accounts; see vendor/librespot-core.)
+    fn free(&self) -> bool {
+        self.session.as_ref().and_then(|s| s.get_user_attribute("type")).is_some_and(|t| t != "premium")
     }
 
     fn youtube_event(&mut self, number: u64, ev: youtube::Event) {
