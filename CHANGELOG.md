@@ -6,6 +6,15 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.3.9.6
+
+Free Spotify accounts work again, noobify can't get stuck closing itself on start, and a clear word when Windows blocks an update.
+
+### Fixed
+- **Free Spotify accounts**: Connecting a free Spotify account closed noobify straight away, and again on every start after that. Free accounts now work: your playlists, liked songs and artists show up, and the songs play from YouTube.
+- **Closing on start**: If a noobify got stuck in the background, every new start quietly closed itself. Now noobify asks whether to close the stuck one and opens normally.
+- **Blocked updates**: When Windows' Smart App Control is on, it blocks new noobify versions until they're signed, even if you run the installer yourself. noobify now says so plainly, skips downloading an update it can't install, and keeps working as it is. Before, it sent you off to download the installer, which got blocked too.
+
 ## 0.3.9.5
 
 Playlists and liked songs that open whole and fast, a sign-in that survives restarts and updates, and a player bar that keeps still.
