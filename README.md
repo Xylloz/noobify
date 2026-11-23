@@ -3,6 +3,9 @@
 A music player for Windows. YouTube and SoundCloud in one place, plus your Spotify
 library if you want it.
 
+We wanted a proper music player for YouTube, without the clunkiness of listening on
+YouTube or the weight of the Spotify desktop app. So we made one.
+
 It has search, crates to dig through, suggestions from what you actually play, synced
 lyrics, music videos, visualisers and downloads. Your song shows on your Discord status,
 and friends can listen along.
@@ -45,9 +48,9 @@ people installing it. What changed in each version is in [CHANGELOG.md](CHANGELO
 - **It plays the real song.** Sped-up edits, lyric videos, live versions and covers are
   skipped in favour of the actual record. If it picks wrong, choose another upload and it
   remembers.
-- **Your Spotify library, played from YouTube and SoundCloud.** Playlists, liked songs and
-  artist pages, including playlists with thousands of songs and the local files in them.
-  It only reads your account.
+- **Your Spotify, YouTube and SoundCloud music, all in one place.** One library and one
+  queue for all three. Spotify playlists with thousands of songs open fine, local files
+  in them included. It only reads your Spotify account.
 - **Free listen-along on Discord.** Your song shows on your status, and friends can join
   and hear the same thing at the same moment. Nobody needs Premium.
 - **Lyrics and videos in sync.** Synced lyrics from LRCLIB, word by word when the timing's
