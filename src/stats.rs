@@ -931,7 +931,7 @@ fn bars(ui: &mut Ui, s: &Summary, open: Option<i64>, todo: &mut Option<Todo>) {
         let mean = heard.iter().sum::<u64>() / heard.len() as u64;
         let y = y_of(mean);
         ui.painter().add(egui::Shape::dashed_line(&[pos2(chart.left(), y), pos2(chart.right(), y)], Stroke::new(1.0, p.accent2.gamma_multiply(0.8)), 4.0, 4.0));
-        ui.painter().text(pos2(chart.right(), y - 3.0), Align2::RIGHT_BOTTOM, format!("average {}", length(mean)), FontId::proportional(10.5), p.accent2);
+        ui.painter().text(pos2(chart.right(), y - 3.0), Align2::RIGHT_BOTTOM, format!("Average {}", length(mean)), FontId::proportional(10.5), p.accent2);
     }
     let said = said.unwrap_or_else(|| format!("Listening time per {}{}", s.unit, if s.unit == "day" { "  ·  click a day to see what you played" } else { "" }));
     ui.painter().text(area.left_top(), Align2::LEFT_TOP, said, FontId::proportional(11.5), p.dim);
@@ -1260,7 +1260,7 @@ impl App {
                             let what = if *figure == 1 && *what != "day streak" { what.trim_end_matches('s') } else { what };
                             ui.painter().text(inner.left_bottom(), Align2::LEFT_BOTTOM, what, FontId::proportional(12.0), p.dim);
                             // The arrow says there is a list behind the figure.
-                            ui.painter().text(inner.right_bottom(), Align2::RIGHT_BOTTOM, if lit { "close" } else { "see all" }, FontId::proportional(11.0), if resp.hovered() || lit { p.accent } else { p.dim.gamma_multiply(0.6) });
+                            ui.painter().text(inner.right_bottom(), Align2::RIGHT_BOTTOM, if lit { "Close" } else { "See all" }, FontId::proportional(11.0), if resp.hovered() || lit { p.accent } else { p.dim.gamma_multiply(0.6) });
                             if resp.clicked() {
                                 todo = Some(Todo::Open(i as u8 + 1));
                             }
@@ -1405,7 +1405,7 @@ impl App {
                             let most = s.sources.iter().copied().max().unwrap_or(0);
                             for (i, name) in ["Spotify", "YouTube", "SoundCloud"].iter().enumerate().filter(|(i, _)| *i > 0 || s.ever[*i]) {
                                 let ms = s.sources[i];
-                                share_row(ui, name, &if ms > 0 { length(ms) } else { "nothing yet".to_owned() }, ms as f32 / total as f32, ms > 0 && ms == most);
+                                share_row(ui, name, &if ms > 0 { length(ms) } else { "Nothing yet".to_owned() }, ms as f32 / total as f32, ms > 0 && ms == most);
                             }
                         });
                     };

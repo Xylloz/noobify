@@ -446,7 +446,7 @@ impl App {
             restore = ctl_at(ui, expand, "expand", "\u{f065}", 12.0, p.dim, "Back to the full window").clicked();
             let Some(t) = cur else {
                 cover(ui, art, None, 5.0, "", Kind::Album);
-                text_in(ui, Rect::from_min_max(pos2(left, full.top() + 2.0), pos2(expand.left() - 6.0, full.top() + 24.0)), "nothing playing", 13.0, p.dim);
+                text_in(ui, Rect::from_min_max(pos2(left, full.top() + 2.0), pos2(expand.left() - 6.0, full.top() + 24.0)), "Nothing playing", 13.0, p.dim);
                 return;
             };
             cover(ui, art, t.art.as_deref(), 5.0, &t.album, Kind::Album);
@@ -547,7 +547,7 @@ impl App {
                         paint_logo(ui, mark);
                         ui.add_space(10.0);
                         ui.label(wordmark(34.0));
-                        ui.label(RichText::new("music, minus the bloat").color(p.dim));
+                        ui.label(RichText::new("Music, minus the bloat").color(p.dim));
                         ui.add_space(24.0);
                         let full = ui.available_width();
                         let wide = |words: &str, fill: Color32, text: Color32| egui::Button::new(RichText::new(words).size(15.0).color(text)).fill(fill).corner_radius(10.0).min_size(vec2(full, 42.0));
@@ -952,7 +952,7 @@ impl App {
                 ui.vertical(|ui| {
                     if !is_home {
                         ui.add_space(if self.page.label.is_empty() { 0.0 } else if round { 30.0 } else { 14.0 });
-                        ui.label(RichText::new(self.page.label).size(12.0).color(p.accent2));
+                        ui.label(RichText::new(caption(self.page.label)).size(12.0).color(p.accent2));
                     }
                     ui.add(Label::new(RichText::new(&self.page.title).size(if is_home { 24.0 } else if round { 44.0 } else { 32.0 }).strong().family(theme::bold())).truncate());
                     if !self.page.sub.is_empty() {
@@ -1030,7 +1030,7 @@ impl App {
                                 }
                             }
                             if n > 15 {
-                                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(format!("{}  filter", icons().search)).desired_width(170.0));
+                                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(format!("{}  Filter", icons().search)).desired_width(170.0));
                             }
                             if self.page.playlist_id.is_none() {
                                 // Any list of songs (an album, a mix, a YouTube playlist, search
@@ -2231,7 +2231,7 @@ impl App {
                 let Some(t) = &cur else {
                     match &error {
                         Some(e) => ui.colored_label(theme::danger(), e),
-                        None => ui.label(RichText::new("nothing playing").color(p.dim)),
+                        None => ui.label(RichText::new("Nothing playing").color(p.dim)),
                     };
                     return;
                 };
@@ -3880,6 +3880,18 @@ fn the_plus_has_four_equal_arms_on_whole_pixels() {
 /// comes out of its margins, which in the bar's right-to-left row pulled one pill
 /// out on its left side only and left another as it was. This one keeps its place
 /// and presses in about its own centre, as the round controls do.
+/// How a page's kind (`Page::label`, which the code also goes by) is shown above its
+/// title: "playlist" as "Playlist".
+fn caption(label: &str) -> String {
+    match label {
+        "youtube" => "YouTube".to_owned(),
+        _ => {
+            let mut chars = label.chars();
+            chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+        }
+    }
+}
+
 /// Friends asking to listen along, each with Accept and Decline, over the top of the
 /// player bar (`bar`), where the host sees them whatever page is open.
 fn along_requests(ctx: &egui::Context, bar: Rect) {
@@ -4145,7 +4157,7 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
     let cell = |row: Rect, c: usize| Rect::from_min_max(pos2(row.left() + cols[c] + 10.0, row.top()), pos2(row.left() + cols[c + 1] - 8.0, row.bottom()));
 
     let header = Rect::from_min_size(area.min, vec2(width, HEADER - 6.0));
-    for (c, label) in ["#", "title", "album", "", "time"].into_iter().enumerate() {
+    for (c, label) in ["#", "Title", "Album", "", "Time"].into_iter().enumerate() {
         if c != 2 || with_album {
             text_in(ui, cell(header, c), label, 12.0, p.dim);
         }
