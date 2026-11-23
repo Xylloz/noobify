@@ -20,6 +20,7 @@ mod probe;
 mod session;
 mod youtube;
 mod library;
+mod saveto;
 mod shelf;
 mod news;
 mod catalog;
@@ -373,6 +374,8 @@ struct App {
     /// The "choose a version" window: the song, and its uploads once they are found.
     versions: Option<(Track, Option<Result<Vec<youtube::Version>, String>>)>,
     dialog: Option<NameDialog>,
+    /// "Save to": the song whose places are being picked (see `saveto`).
+    save_to: Option<saveto::SaveTo>,
     /// Lyrics for the song with this uri; `None` while they are being fetched.
     lyrics: Option<(String, Option<Vec<lyrics::Line>>)>,
     /// The lyrics of the last songs played or coming next, fetched as they play so
@@ -1130,6 +1133,7 @@ impl App {
             news: (std::env::args().any(|a| a == "--news") || (cfg.seen_version != update::CURRENT && config::dir().join("history.json").exists() && !std::env::args().any(|a| a == "--offscreen" || a == "--demo"))).then(|| cfg.seen_version.clone()),
             versions: None,
             dialog: None,
+            save_to: None,
             lyrics: None,
             lyric_heard: Vec::new(),
             hearing: None,
@@ -2183,6 +2187,7 @@ impl App {
                             Some(player) => (|| {
                                 let pid = c.id.clone();
                                 let listing = player.through(|session| async move { shelf::playlist_uris(&session, &pid).await })??;
+                                library::remember_listing(&c.id, &listing.uris);
                                 let total = listing.uris.iter().filter(|u| !dropped.contains(*u)).count();
                                 send(Msg::Expect(id, total, listing.note()));
                                 let uris = listing.uris;
@@ -3556,6 +3561,10 @@ impl App {
         if std::env::args().any(|a| a == "--versions") {
             let list = (1..=6).map(|i| youtube::Version { id: format!("demo{i}"), title: format!("Low Tide (Official Audio) take {i}"), by: "Vela - Topic".into(), secs: 160 + i * 3, current: i == 1 });
             self.versions = Some((Self::demo_tracks().remove(2), Some(Ok(list.collect()))));
+        }
+        if std::env::args().any(|a| a == "--save-to") {
+            // "Save to" for the demo's song, as from the player bar's heart.
+            self.open_save_to(ctx, Self::demo_tracks().remove(2), egui::Rect::from_center_size(egui::pos2(300.0, 659.0), egui::vec2(26.0, 26.0)));
         }
         if std::env::args().any(|a| a == "--no-queue") {
             self.show_queue = false;

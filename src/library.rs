@@ -167,12 +167,22 @@ pub fn delete(id: &str) {
 }
 
 /// Puts songs into a playlist, each one once; a song taken out of it before is back.
-pub fn add(id: &str, songs: Vec<Track>) {
+/// (One Spotify lists there already is only brought back, not added a second time.)
+pub fn add(id: &str, mut songs: Vec<Track>) {
+    let mut back = Vec::new();
     change(|own| {
         if let Some(dropped) = own.dropped.get_mut(id) {
-            dropped.retain(|uri| !songs.iter().any(|t| t.uri == *uri));
+            dropped.retain(|uri| {
+                let kept = !songs.iter().any(|t| t.uri == *uri);
+                if !kept {
+                    back.push(uri.clone());
+                }
+                kept
+            });
         }
     });
+    let listed = LISTED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|l| l.get(id).cloned()).unwrap_or_default();
+    songs.retain(|t| !back.contains(&t.uri) && !listed.contains(&t.uri));
     youtube::edit_extras(id, |list| {
         for t in songs {
             if !list.iter().any(|x| x.uri == t.uri) {
@@ -215,6 +225,37 @@ pub fn tidy_covers(from_spotify: &[Card]) {
     }
 }
 
+/// The songs of Spotify's playlists as Spotify lists them, by id, as read this session
+/// (opening a playlist, or "Save to" asking).
+static LISTED: std::sync::Mutex<Option<HashMap<String, std::collections::HashSet<String>>>> = std::sync::Mutex::new(None);
+
+/// Remembers the songs Spotify lists in its playlist `id`.
+pub fn remember_listing(id: &str, uris: &[String]) {
+    LISTED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id.to_owned(), uris.iter().cloned().collect());
+}
+
+/// Whether each of the playlists `ids` holds the song `uri`: `None` for one of
+/// Spotify's whose songs haven't been read this session (see `remember_listing`).
+pub fn holding(uri: &str, ids: &[String]) -> HashMap<String, Option<bool>> {
+    let added = youtube::added_to(uri);
+    let own = load();
+    let listed = LISTED.lock().unwrap_or_else(|e| e.into_inner());
+    ids.iter()
+        .map(|id| {
+            let held = if added.contains(id) {
+                Some(true)
+            } else if is_own(id) || !uri.starts_with("spotify:") {
+                // (Spotify lists only its own songs.)
+                Some(false)
+            } else {
+                let dropped = own.dropped.get(id).is_some_and(|d| d.iter().any(|u| u == uri));
+                listed.as_ref().and_then(|l| l.get(id)).map(|songs| songs.contains(uri) && !dropped)
+            };
+            (id.clone(), held)
+        })
+        .collect()
+}
+
 /// Puts back a playlist that was deleted, with its songs.
 pub fn restore(card: &Card, songs: Vec<Track>) {
     change(|own| own.lists.insert(0, (card.id.clone(), card.name.clone())));
@@ -251,6 +292,37 @@ pub fn set_unliked(uri: &str, on: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn save_to_knows_which_playlists_hold_a_song() {
+        // A profile of its own, never the real one.
+        let home = std::env::temp_dir().join(format!("noobify-test-saveto-{}", std::process::id()));
+        unsafe { std::env::set_var("APPDATA", &home) };
+        let song = crate::api::Track { uri: "spotify:track:aaaaaaaaaaaaaaaaaaaaaa".into(), name: "Song".into(), ..Default::default() };
+        let mine = super::create("Mine").id;
+        let theirs = "37i9dQZF1DXcBWIGoYBM5M".to_owned();
+        let unread = "0000000000000000000000".to_owned();
+        let ids = [mine.clone(), theirs.clone(), unread.clone()];
+        super::remember_listing(&theirs, &[song.uri.clone()]);
+        let held = super::holding(&song.uri, &ids);
+        assert_eq!((held[&mine], held[&theirs], held[&unread]), (Some(false), Some(true), None));
+        // Ticked into one made here, unticked out of Spotify's.
+        super::add(&mine, vec![song.clone()]);
+        super::remove(&theirs, &song.uri);
+        let held = super::holding(&song.uri, &ids);
+        assert_eq!((held[&mine], held[&theirs]), (Some(true), Some(false)));
+        // And back again: into Spotify's only as it was, not a second time.
+        super::remove(&mine, &song.uri);
+        super::add(&theirs, vec![song.clone()]);
+        let held = super::holding(&song.uri, &ids);
+        assert_eq!((held[&mine], held[&theirs]), (Some(false), Some(true)));
+        assert!(crate::youtube::extras(&theirs).is_empty());
+        super::add(&theirs, vec![song.clone()]);
+        assert!(crate::youtube::extras(&theirs).is_empty());
+        // A song not from Spotify is never in Spotify's own listing.
+        assert_eq!(super::holding("youtube:abcdefghijk", &ids)[&unread], Some(false));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn a_picked_cover_is_its_middle_square_kept_no_larger_than_needed() {
         // Wide: the middle, with the left and right cut off.

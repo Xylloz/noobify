@@ -1296,6 +1296,16 @@ pub fn extras(id: &str) -> Vec<Track> {
     all_extras().remove(id).unwrap_or_default()
 }
 
+/// The playlists `uri` was added to here, by id.
+pub fn added_to(uri: &str) -> std::collections::HashSet<String> {
+    all_extras().into_iter().filter(|(_, list)| list.iter().any(|t| t.uri == uri)).map(|(id, _)| id).collect()
+}
+
+/// How many songs were added here to each playlist, by id.
+pub fn added_counts() -> std::collections::HashMap<String, usize> {
+    all_extras().into_iter().map(|(id, list)| (id, list.len())).collect()
+}
+
 /// The cover of the first song added to each playlist that has one, by playlist id.
 pub fn first_covers() -> std::collections::HashMap<String, String> {
     all_extras().into_iter().filter_map(|(id, list)| Some((id, list.iter().find_map(|t| t.art.clone())?))).collect()
