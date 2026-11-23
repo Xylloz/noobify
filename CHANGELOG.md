@@ -6,6 +6,24 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.3.9.7
+
+Listening along works both ways and is easier to find, YouTube refuses noobify less often and lets go sooner, and you can keep your visualiser one colour.
+
+### New
+- **Ask to listen along**: Click the song on a friend's Discord status, then "Ask to listen along". Your friend gets a request in noobify with your Discord name and can accept or decline. Discord's own invites and Ask to Join still work too.
+- **Everyone in the party controls**: Anyone listening along can play, pause, skip, go back, jump in the song, pick another or add to the queue, and it happens for everyone.
+- **End the party**: While friends listen along, the player bar says "Party · 2". Click it to end the party for everyone.
+- **Pick one colour**: Settings → Visualiser colours: each song's, one vibe you pick (it stays put), or the theme's.
+
+### Improved
+- **YouTube refusing noobify**: noobify asks YouTube for less (music videos, captions and the songs ahead all hold off while YouTube refuses, and two songs are fetched ahead instead of four). After a refusal it tries again in 2 minutes instead of 10, waiting longer only if YouTube still refuses, and says when it will try again.
+
+### Fixed
+- **Listening along stopped after a few songs**: When your copy of a song ended a moment before your friend's next one arrived, noobify thought you'd paused and quietly left the party. It now waits for the next song.
+
+Both you and your friend need 0.3.9.7 to listen along together.
+
 ## 0.3.9.6
 
 Free Spotify accounts work again, noobify can't get stuck closing itself on start, and a clear word when Windows blocks an update.
