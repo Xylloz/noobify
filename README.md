@@ -1,11 +1,13 @@
 # noobify
 
-A music player for Windows: YouTube and SoundCloud in one place, with your Spotify
-library if you want it. Search, crates to dig through, recommendations from what you
-really play, synced lyrics, music videos, visualisers, downloads, and your song on your
-Discord status, with friends able to listen along.
+A music player for Windows. YouTube and SoundCloud in one place, plus your Spotify
+library if you want it.
 
-Written in Rust with [egui](https://github.com/emilk/egui). Free, MIT.
+It has search, crates to dig through, suggestions from what you actually play, synced
+lyrics, music videos, visualisers and downloads. Your song shows on your Discord status,
+and friends can listen along.
+
+Written in Rust with [egui](https://github.com/emilk/egui). Free and MIT licensed.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/Xylloz/noobify-releases/main/brand/now-playing.png" alt="Now Playing with synced lyrics, in the Skyline theme" width="880">
@@ -30,41 +32,53 @@ Written in Rust with [egui](https://github.com/emilk/egui). Free, MIT.
   </tr>
 </table>
 
-## Features
+## Get it
 
-- **One library for everything**: YouTube, SoundCloud and, if you sign in, your Spotify
-  playlists and liked songs, all played from YouTube and SoundCloud. Paste any playlist
-  link and it opens as a normal playlist.
-- **Synced lyrics** from LRCLIB, line by line or word by word, and **music videos** lined
-  up with the record.
-- **The Dig**: crates by sound, place and era, and Discogs digging by how few people own
-  a record. **For you**: suggestions from what you really play.
-- **Listening stats**: time listened, top artists and songs, every play, streaks, with
-  Spotify history import.
-- **Themes and visualisers**: Skyline, Desktop (follows your wallpaper and Wallpaper
-  Engine, video wallpapers included), Dark, Midnight, Light and Ember.
-- **Discord**: your song on your status, and friends can join and listen along.
-- **Chapters** for long YouTube and SoundCloud mixes, **downloads** as MP3 or WAV,
-  **Last.fm** scrobbling, global hotkeys and Windows' media panel.
-- **Updates itself**, verified, and never asks for admin rights.
+**[Download the latest version](https://github.com/Xylloz/noobify-releases/releases/latest)**
+and run `Noobify-<version>-setup.exe`. Installed copies update themselves.
 
 The [releases page](https://github.com/Xylloz/noobify-releases) has the full tour for
-people installing it.
+people installing it. What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
 
-**[Download it](https://github.com/Xylloz/noobify-releases/releases/latest)**: run
-`Noobify-<version>-setup.exe`. Installed copies update themselves. What's in each
-version is in [CHANGELOG.md](CHANGELOG.md).
+## What makes it different
+
+- **It plays the real song.** Sped-up edits, lyric videos, live versions and covers are
+  skipped in favour of the actual record. If it picks wrong, choose another upload and it
+  remembers.
+- **Your Spotify library, played from YouTube and SoundCloud.** Playlists, liked songs and
+  artist pages, including playlists with thousands of songs and the local files in them.
+  It only reads your account.
+- **Free listen-along on Discord.** Your song shows on your status, and friends can join
+  and hear the same thing at the same moment. Nobody needs Premium.
+- **Lyrics and videos in sync.** Synced lyrics from LRCLIB, word by word when the timing's
+  there, and the official music video lined up with the record.
+- **Music you haven't heard.** The Dig has crates by sound, place and era, plus Discogs
+  records sorted by how few people own them. For you suggests from what you actually play.
+- **Stats whenever you want.** Time listened, top artists and songs, every play and
+  streaks. Import your Spotify history to start with years of it.
+- **Native and light.** Rust and egui, not a browser. Songs you've played are kept on your
+  PC, so replays start instantly.
+
+## Everything else
+
+- Paste any Spotify, YouTube or SoundCloud playlist link to open it.
+- Your own playlists, kept on your PC, with songs from anywhere.
+- Chapters for long mixes, and downloads as MP3 or WAV.
+- Themes and visualisers. The Desktop theme follows your wallpaper, Wallpaper Engine and
+  video wallpapers included.
+- Last.fm scrobbling, a global play/pause hotkey, media keys and Windows' media panel.
+- Updates itself. Downloads are verified, and it never asks for admin rights.
 
 ## Building
 
-On Windows, with Rust stable (2024 edition):
+You need Windows and Rust stable (2024 edition):
 
 ```
 cargo build --release
 ```
 
-noobify plays YouTube and SoundCloud through yt-dlp, ffmpeg and Deno. A release carries
-them in `tools\` next to `noobify.exe`; a build of your own finds winget's copies:
+noobify plays YouTube and SoundCloud through yt-dlp, ffmpeg and Deno. A release ships
+them in `tools\` next to `noobify.exe`. Your own build uses winget's copies instead:
 
 ```
 winget install yt-dlp.yt-dlp
@@ -72,16 +86,27 @@ winget install Gyan.FFmpeg
 winget install DenoLand.Deno
 ```
 
-Run with `--offscreen` to keep a test window off the desktop and unfocused.
+Add `--offscreen` to keep a test window off your desktop and unfocused.
 
 ### Demo mode and screenshots
 
-`--demo` runs with made-up songs and no accounts. Handy flags with it: `--now` (Now
-Playing), `--page liked|album|artist`, `--stats [span] --stats-all`, `--stats-open N`,
-`--theme N` (0 Desktop, 1 Dark, 2 Midnight, 3 Light, 4 Ember, 5 Skyline), `--size WxH`
-and `--no-queue`. Set `NOOBIFY_DEMO_ART` to a folder of covers (`01.jpg`, `02.jpg`...)
-and the demo uses them, with lyrics and a visualiser that moves without sound; that's
-how the screenshots above are made.
+`--demo` runs with example songs and no accounts. These flags go well with it:
+
+| Flag | What it does |
+| --- | --- |
+| `--now` | Opens Now Playing |
+| `--page liked\|album\|artist` | Opens that page |
+| `--stats [span] --stats-all` | Opens listening stats |
+| `--stats-open N` | Opens stats with a section expanded |
+| `--theme N` | 0 Desktop, 1 Dark, 2 Midnight, 3 Light, 4 Ember, 5 Skyline |
+| `--size WxH` | Sets the window size |
+| `--no-queue` | Hides the queue panel |
+| `--no-lyrics` | Hides the lyrics on Now Playing |
+
+Set `NOOBIFY_DEMO_ART` to a folder of covers (`01.jpg`, `02.jpg` and so on) and the demo
+uses them, with a visualiser that moves without sound. If the folder also has a `set.json`
+(real songs, covers, artist photos and lyrics), the demo uses those instead of its own
+songs. That's how the screenshots above are made.
 
 ## Checks
 
@@ -89,9 +114,11 @@ how the screenshots above are made.
 ./check.sh
 ```
 
-No warnings, the tests, and that this version's release notes and update manifest can
-be made. It takes a minute or two here, against twenty on GitHub's runners, so it runs
-on this machine rather than in CI. To run it before every push:
+This checks for warnings, runs the tests, and makes sure this version's release notes and
+update manifest can be built. It takes a minute or two locally, compared with about
+twenty on GitHub's runners, so it runs locally rather than in CI.
+
+To run it before every push:
 
 ```
 git config core.hooksPath .githooks
@@ -99,35 +126,41 @@ git config core.hooksPath .githooks
 
 ## Releasing
 
-1. Raise `version` in `Cargo.toml`.
+1. Bump `version` in `Cargo.toml`.
 2. Write its section of `CHANGELOG.md`: a one-line summary, then **New**, **Improved**,
    **Changed** and **Fixed**. The app's What's new window, the GitHub release and the
-   update offer all come from it.
+   update offer all come from this.
 3. Commit, then tag and push: `git tag v0.3.8 && git push origin v0.3.8`.
 
-[`.github/workflows/release.yml`](.github/workflows/release.yml) then tests, builds with
-the `dist` profile, fetches the tools, packages the zip and the installer (Inno Setup 6,
-[`installer.iss`](installer.iss)), and publishes to
-[noobify-releases](https://github.com/Xylloz/noobify-releases) with `release.sh`, uploading
-`latest.json` last. Signing through SignPath is wired in and runs once the project's
-SignPath variables are set; see [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md).
+[`.github/workflows/release.yml`](.github/workflows/release.yml) takes it from there:
 
-`package.sh` and `release.sh` also run by hand, in WSL or Git Bash. A hotfix is a
-fourth number (`version = "0.3.6+1"`, tagged `v0.3.6.1`); `release.sh` explains.
+- runs the tests
+- builds with the `dist` profile and fetches the tools
+- packages the zip and the installer (Inno Setup 6, [`installer.iss`](installer.iss))
+- publishes to [noobify-releases](https://github.com/Xylloz/noobify-releases) with
+  `release.sh`, uploading `latest.json` last
+
+Code signing through SignPath is already wired in. It turns on once the project's SignPath
+variables are set. See [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md).
+
+You can also run `package.sh` and `release.sh` by hand, in WSL or Git Bash.
+
+For a hotfix, add a fourth number: `version = "0.3.6+1"`, tagged `v0.3.6.1`. `release.sh`
+explains the details.
 
 ## Layout
 
 | Where | What |
 | --- | --- |
-| `src/main.rs` | The app: state, sign-in, and the loop that ties the rest together |
+| `src/main.rs` | The app: state, sign-in, and the loop that ties everything together |
 | `src/views.rs` | Everything that paints: pages, tiles, widgets |
 | `src/settings.rs` | The Settings page |
 | `src/player.rs`, `output.rs`, `eq.rs` | Playback, sound output, the equaliser |
-| `src/youtube.rs`, `procs.rs`, `bank.rs` | yt-dlp and ffmpeg, the helper processes, the song bank |
+| `src/youtube.rs`, `procs.rs`, `bank.rs` | yt-dlp and ffmpeg, helper processes, the song bank |
 | `src/api.rs`, `auth.rs`, `session.rs`, `shelf.rs` | Spotify: Web API, sign-in, the playback session, the library |
 | `src/library.rs` | Your own playlists and likes |
-| `src/catalog.rs`, `details.rs` | Which record a song is, its tempo and key |
-| `src/dig.rs`, `discogs.rs` | Crates and digging by Discogs |
+| `src/catalog.rs`, `details.rs` | Which record a song is, plus its tempo and key |
+| `src/dig.rs`, `discogs.rs` | Crates and Discogs digging |
 | `src/lyrics.rs`, `captions.rs` | Lyrics from LRCLIB, timed against YouTube captions |
 | `src/video.rs` | Music videos lined up with the record |
 | `src/viz.rs`, `scenes.rs`, `vibe.rs`, `theme.rs` | Visualisers, song colours, themes |
@@ -136,16 +169,18 @@ fourth number (`version = "0.3.6+1"`, tagged `v0.3.6.1`); `release.sh` explains.
 | `src/panel.rs`, `keys.rs` | Windows' media panel, keyboard shortcuts |
 | `src/update.rs`, `news.rs` | Updates, and What's new |
 | `src/stats.rs`, `lastfm.rs` | Listening stats, Last.fm |
-| `src/mem.rs`, `jobs.rs` | Where memory goes (`--trace`), what runs when |
-| `relay/` | The listen-along relay and "Play on noobify" page (Cloudflare Worker) |
+| `src/mem.rs`, `jobs.rs` | Memory tracking (`--trace`), background job scheduling |
+| `relay/` | The listen-along relay and the "Play on noobify" page (Cloudflare Worker) |
 | `assets/` | Fonts and the Skyline picture |
 
 ## The relay
 
-Listening along goes through a Cloudflare Worker with one Durable Object per room. It
-passes the host's song, pauses and jumps to up to nine friends, and keeps nothing but
-the host's key. It also serves the "Play on noobify" page that a song's title on Discord
-opens.
+Listening along runs through a Cloudflare Worker, with one Durable Object per room. It
+passes the host's song, pauses and skips to up to nine friends, and stores nothing but the
+host's key.
+
+It also serves the "Play on noobify" page that opens when someone clicks a song's title on
+Discord.
 
 ```
 cd relay
@@ -154,17 +189,18 @@ node test.mjs http://127.0.0.1:8787   # a host and two listeners against it
 npx wrangler deploy
 ```
 
-Point a build at a local relay with `NOOBIFY_RELAY=http://127.0.0.1:8787`.
+To point a build at a local relay, set `NOOBIFY_RELAY=http://127.0.0.1:8787`.
 
 ## Contributing
 
-Issues and pull requests are welcome. Run `./check.sh` first. Commits are titled
-`Area: what changed`, plainly, like the ones in `git log`. A change people will notice
-gets a line in `CHANGELOG.md` under the next version.
+Issues and pull requests are welcome. Please run `./check.sh` first.
+
+Title commits `Area: what changed`, in plain words, like the ones in `git log`. If people
+will notice the change, add a line for it in `CHANGELOG.md` under the next version.
 
 ## License
 
-[MIT](LICENSE). noobify comes with yt-dlp (Unlicense), ffmpeg (GPL) and Deno (MIT),
-each under its own license. The Skyline theme's picture (`assets/skyline.jpg`) is
-artwork by [catzz.work](https://catzz.work), credited to the artist and not covered by
-the MIT license.
+[MIT](LICENSE). noobify ships with yt-dlp (Unlicense), ffmpeg (GPL) and Deno (MIT), each
+under its own license. The Skyline theme's picture (`assets/skyline.jpg`) is artwork by
+[catzz.work](https://catzz.work). It's credited to the artist and isn't covered by the MIT
+license.
