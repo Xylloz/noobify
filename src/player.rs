@@ -261,8 +261,6 @@ enum Cmd {
     Album(String, std::sync::mpsc::Sender<Result<Album, String>>),
     /// News from the YouTube playback with this number.
     Yt(u64, youtube::Event),
-    /// The songs of a playlist, read through the playback session.
-    Playlist(String, std::sync::mpsc::Sender<Result<Vec<Track>, String>>),
     /// The connected session, and the runtime it lives on.
     Session(std::sync::mpsc::Sender<Result<(Session, tokio::runtime::Handle), String>>),
     /// Swap this song's YouTube match for another version.
@@ -502,10 +500,14 @@ impl PlayerHandle {
     /// Songs similar to `uri` (a track, artist or album). Blocks: call from a worker thread.
     /// A playlist's songs by way of the playback session. The Web API refuses this app
     /// the contents of playlists the user does not own; this does not. Blocks.
+    /// All the songs of a playlist, read beside the player (a long one takes a while
+    /// the first time, and must not hold up play and skip meanwhile).
     pub fn playlist(&self, id: &str) -> Result<Vec<Track>, String> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.tx.send(Cmd::Playlist(id.to_owned(), tx)).map_err(|e| e.to_string())?;
-        rx.recv_timeout(std::time::Duration::from_secs(60)).map_err(|_| "Spotify did not answer".to_owned())?
+        let id = id.to_owned();
+        self.through(|session| async move {
+            let uris = crate::shelf::playlist_uris(&session, &id).await?;
+            Ok(crate::shelf::songs(&session, &uris).await)
+        })?
     }
 
     /// Reads something through the playback session without holding the player up:
@@ -686,9 +688,6 @@ impl Engine {
                     notify();
                 });
             }
-            Cmd::Playlist(id, reply) => {
-                let _ = reply.send(self.playlist(&id).await);
-            }
             Cmd::Session(reply) => {
                 let session = self.connect().await.and_then(|_| self.session.clone().ok_or("Not connected to Spotify".to_owned()));
                 let _ = reply.send(session.map(|s| (s, tokio::runtime::Handle::current())));
@@ -842,22 +841,6 @@ impl Engine {
                 self.yt = None;
             }
         }
-    }
-
-    async fn playlist(&mut self, id: &str) -> Result<Vec<Track>, String> {
-        use librespot_core::SpotifyUri;
-        use librespot_metadata::{Metadata, Playlist};
-        self.connect().await?;
-        let session = self.session.clone().ok_or("Not connected to Spotify")?;
-        let uri = SpotifyUri::from_uri(&format!("spotify:playlist:{id}")).map_err(|e| e.to_string())?;
-        // Spotify refuses a playlist its owner deleted or made private, though it
-        // stays in the lists of those who followed it.
-        let list = Playlist::get(&session, &uri).await.map_err(|e| {
-            let said = e.to_string();
-            if said.contains("403") || said.contains("404") || said.contains("Permission denied") || said.contains("not found") { crate::PLAYLIST_GONE.to_owned() } else { said }
-        })?;
-        let uris: Vec<SpotifyUri> = list.tracks().filter(|u| matches!(u, SpotifyUri::Track { .. })).take(600).cloned().collect();
-        Ok(tracks_of(&session, &uris).await)
     }
 
     /// When the song now starting is the last one queued, adds a few similar songs
@@ -1151,37 +1134,88 @@ fn portrait(artist: &librespot_metadata::Artist, most: i32) -> Option<String> {
 }
 
 pub(crate) async fn tracks_of(session: &Session, uris: &[SpotifyUri]) -> Vec<Track> {
-let mut tracks = Vec::with_capacity(uris.len());
-    for chunk in uris.chunks(24) {
+    // Songs looked up before come from what was kept; only the others are asked for.
+    let keys: Vec<String> = uris.iter().map(|u| u.to_uri().unwrap_or_default()).collect();
+    let mut have: Vec<Option<Track>> = with_known(|known| keys.iter().map(|k| known.get(k).cloned()).collect());
+    let missing: Vec<usize> = (0..uris.len()).filter(|&i| have[i].is_none()).collect();
+    let mut found = Vec::new();
+    for chunk in missing.chunks(24) {
         let mut jobs = tokio::task::JoinSet::new();
-        for (i, uri) in chunk.iter().cloned().enumerate() {
-            let session = session.clone();
+        for &i in chunk {
+            let (session, uri) = (session.clone(), uris[i].clone());
             jobs.spawn(async move { (i, librespot_metadata::Track::get(&session, &uri).await.ok()) });
         }
-        let mut got: Vec<(usize, Option<librespot_metadata::Track>)> = jobs.join_all().await;
-        got.sort_by_key(|g| g.0);
-        for t in got.into_iter().filter_map(|g| g.1) {
-            let image = |size: &str| {
-                let hex = t.album.covers.first()?.id.to_base16().ok()?;
-                Some(format!("https://i.scdn.co/image/{}", if hex.starts_with("ab67616d") { format!("{size}{}", &hex[16..]) } else { hex }))
-            };
-            let credits: Vec<(String, String)> = t.artists.iter().map(|a| (a.name.clone(), a.id.to_id().unwrap_or_default())).collect();
-            tracks.push(Track {
-                uri: t.id.to_uri().unwrap_or_default(),
-                name: t.name.clone(),
-                artists: credits.iter().map(|c| c.0.as_str()).collect::<Vec<_>>().join(", "),
-                artist_id: credits.first().map(|c| c.1.clone()).unwrap_or_default(),
-                album: t.album.name.clone(),
-                album_id: t.album.id.to_id().unwrap_or_default(),
-                art: image("ab67616d00004851"),
-                art_big: image("ab67616d00001e02"),
-                duration_ms: t.duration.max(0) as u32,
-                uploader: String::new(),
-                credits,
-            });
+        for (i, t) in jobs.join_all().await {
+            if let Some(t) = t {
+                let track = track_from(&t);
+                found.push((keys[i].clone(), track.clone()));
+                have[i] = Some(track);
+            }
         }
     }
-tracks
+    keep_known(found);
+    have.into_iter().flatten().collect()
+}
+
+/// A song as the playback session describes it.
+fn track_from(t: &librespot_metadata::Track) -> Track {
+    let image = |size: &str| {
+        let hex = t.album.covers.first()?.id.to_base16().ok()?;
+        Some(format!("https://i.scdn.co/image/{}", if hex.starts_with("ab67616d") { format!("{size}{}", &hex[16..]) } else { hex }))
+    };
+    let credits: Vec<(String, String)> = t.artists.iter().map(|a| (a.name.clone(), a.id.to_id().unwrap_or_default())).collect();
+    Track {
+        uri: t.id.to_uri().unwrap_or_default(),
+        name: t.name.clone(),
+        artists: credits.iter().map(|c| c.0.as_str()).collect::<Vec<_>>().join(", "),
+        artist_id: credits.first().map(|c| c.1.clone()).unwrap_or_default(),
+        album: t.album.name.clone(),
+        album_id: t.album.id.to_id().unwrap_or_default(),
+        art: image("ab67616d00004851"),
+        art_big: image("ab67616d00001e02"),
+        duration_ms: t.duration.max(0) as u32,
+        uploader: String::new(),
+        credits,
+    }
+}
+
+/// Every Spotify song looked up so far, by uri, kept between runs: a song does not
+/// change, so a playlist or the liked songs open with what is known at once, and only
+/// songs new to them are asked of Spotify (a request each).
+static KNOWN: Mutex<Option<std::collections::HashMap<String, Track>>> = Mutex::new(None);
+
+fn known_file() -> std::path::PathBuf {
+    crate::config::dir().join("pages").join("spotify-songs.json")
+}
+
+fn with_known<T>(f: impl FnOnce(&mut std::collections::HashMap<String, Track>) -> T) -> T {
+    let mut known = KNOWN.lock().unwrap();
+    f(known.get_or_insert_with(|| std::fs::read(known_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()))
+}
+
+/// Keeps these, and writes them down a moment later (once for a burst of them).
+fn keep_known(found: Vec<(String, Track)>) {
+    if found.is_empty() {
+        return;
+    }
+    with_known(|known| {
+        // (Far more than any library holds; past it the list starts over.)
+        if known.len() > 200_000 {
+            known.clear();
+        }
+        known.extend(found);
+    });
+    static WRITING: AtomicBool = AtomicBool::new(false);
+    if !WRITING.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            WRITING.store(false, Ordering::SeqCst);
+            if let Ok(json) = with_known(|known| serde_json::to_vec(known)) {
+                let _ = std::fs::create_dir_all(crate::config::dir().join("pages"));
+                let _ = crate::config::save(known_file(), json);
+            }
+        });
+    }
 }
 
 /// The player the keys drive, and how to wake the window after one.

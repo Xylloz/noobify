@@ -23,6 +23,9 @@ pub struct Config {
     pub level_volume: bool,
     /// How much disk the song bank may use, in GB.
     pub bank_gb: u32,
+    /// The bank's size was picked in Settings (not left at the default): a bigger
+    /// default later does not change it.
+    pub bank_set: bool,
     /// When the song bank is full: 0 the least wanted songs make room, 1 everything but
     /// saved and liked songs goes.
     pub bank_full: u8,
@@ -127,7 +130,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), refresh_token: String::new(), volume: 0.7, lyrics: true, level_volume: true, bank_gb: 3, bank_full: 0, media_keys: true, global_keys: true, viz_style: 0, viz_in_bar: true, bar_viz: 0, theme: 5, autoplay: true, mini_pos: None, font: 1, font_list: 0, eq_on: false, eq: [0.0; 10], drift: true, theme_list: 2, discord: true, discord_rev: 0, dig_list: 1, video: true, video_focus: false, video_rev: 0, calm: false, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), discogs_token: String::new(), discogs: Default::default() }
+        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), refresh_token: String::new(), volume: 0.7, lyrics: true, level_volume: true, bank_gb: 10, bank_set: false, bank_full: 0, media_keys: true, global_keys: true, viz_style: 0, viz_in_bar: true, bar_viz: 0, theme: 5, autoplay: true, mini_pos: None, font: 1, font_list: 0, eq_on: false, eq: [0.0; 10], drift: true, theme_list: 2, discord: true, discord_rev: 0, dig_list: 1, video: true, video_focus: false, video_rev: 0, calm: false, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), discogs_token: String::new(), discogs: Default::default() }
     }
 }
 
@@ -147,13 +150,19 @@ fn path() -> PathBuf {
 
 pub fn load() -> Config {
     let Ok(text) = std::fs::read_to_string(path()) else { return Config::default() };
-    serde_json::from_str(&text).unwrap_or_else(|e| {
+    let mut cfg: Config = serde_json::from_str(&text).unwrap_or_else(|e| {
         // Kept, not overwritten: the next save would otherwise replace it with the defaults.
         let aside = dir().join("config.damaged.json");
         let _ = std::fs::rename(path(), &aside);
         crate::report_fatal(&format!("the settings file could not be read ({e}); it was moved to {} and the settings start afresh", aside.display()), false);
         Config::default()
-    })
+    });
+    // The old default (3 GB) was too small to keep a library's songs: a bank never
+    // set by hand grows to the new one.
+    if !cfg.bank_set && cfg.bank_gb == 3 {
+        cfg.bank_gb = Config::default().bank_gb;
+    }
+    cfg
 }
 
 /// Read-modify-write, one at a time, so background threads never clobber each other's fields.

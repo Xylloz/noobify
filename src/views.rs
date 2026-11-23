@@ -1081,12 +1081,13 @@ impl App {
                 if matches!(self.nav, Some(Nav::Liked)) {
                     ui.label(RichText::new("A few thousand songs can take a minute the first time. After that they open straight away.").size(12.0).color(p.dim));
                 }
-            } else if matches!(self.nav, Some(Nav::Liked)) && self.loading && self.fresh.is_some() && self.page_error.is_none() {
+            } else if self.page.label == "playlist" && self.loading && self.fresh.is_some() && self.page_error.is_none() {
                 // The last copy is up while Spotify is asked again: say so, quietly.
+                let what = if matches!(self.nav, Some(Nav::Liked)) { "Checking Spotify for new liked songs…" } else { "Checking Spotify for changes to this playlist…" };
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new("Checking Spotify for new liked songs…").size(12.0).color(p.dim));
+                    ui.label(RichText::new(what).size(12.0).color(p.dim));
                 });
             }
             if let Some((at, text)) = &self.toast {

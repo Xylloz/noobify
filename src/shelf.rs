@@ -295,6 +295,19 @@ pub async fn liked(session: &Session) -> Result<Vec<String>, String> {
     Ok(kept(session, "collection").await?.into_iter().map(|(uri, _)| uri).filter(|uri| uri.starts_with("spotify:track:")).collect())
 }
 
+/// A playlist's songs by uri, in its order, however long it is: one request.
+pub async fn playlist_uris(session: &Session, id: &str) -> Result<Vec<String>, String> {
+    use librespot_metadata::{Metadata, Playlist};
+    let uri = SpotifyUri::from_uri(&format!("spotify:playlist:{id}")).map_err(|e| e.to_string())?;
+    // Spotify refuses a playlist its owner deleted or made private, though it
+    // stays in the lists of those who followed it.
+    let list = Playlist::get(session, &uri).await.map_err(|e| {
+        let said = e.to_string();
+        if said.contains("403") || said.contains("404") || said.contains("Permission denied") || said.contains("not found") { crate::PLAYLIST_GONE.to_owned() } else { said }
+    })?;
+    Ok(list.tracks().filter(|u| matches!(u, SpotifyUri::Track { .. })).filter_map(|u| u.to_uri().ok()).collect())
+}
+
 /// A playlist's name, description and picture, for one opened from a link.
 pub async fn about_playlist(session: &Session, id: &str) -> Result<(String, String, Option<String>), String> {
     let uri = SpotifyUri::from_uri(&format!("spotify:playlist:{id}")).map_err(|e| e.to_string())?;

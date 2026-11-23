@@ -1194,12 +1194,33 @@ impl App {
                     if let Some(name) = name {
                         send(Msg::Me(name));
                     }
+                    let lists: Vec<String> = playlists.iter().map(|c| c.id.clone()).filter(|id| !library::is_own(id)).collect();
                     send(Msg::Library(Kind::Playlist, playlists));
                     send(Msg::Library(Kind::Album, albums));
                     send(Msg::Library(Kind::Artist, artists));
                     // Then the liked songs' list, read once for every page that asks
                     // what is liked, and for Liked Songs to open without the wait.
-                    let _ = shelf::liked_shared(&player);
+                    let liked = shelf::liked_shared(&player);
+                    // Then, quietly, every song of the liked songs and the playlists is
+                    // looked up and kept (see `player::tracks_of`), so each of them
+                    // opens whole at once, the first time too. Only songs not looked up
+                    // before are asked for, so after the first run this is a request a
+                    // playlist.
+                    std::thread::sleep(Duration::from_secs(15));
+                    let fill = |uris: &[String]| {
+                        for some in uris.chunks(100) {
+                            let _ = player.through(|session| async move { shelf::songs(&session, some).await });
+                            std::thread::sleep(Duration::from_millis(300));
+                        }
+                    };
+                    if let Ok(liked) = liked {
+                        fill(&liked);
+                    }
+                    for id in lists {
+                        if let Ok(Ok(uris)) = player.through(|session| async move { shelf::playlist_uris(&session, &id).await }) {
+                            fill(&uris);
+                        }
+                    }
                 }
                 Ok((_, Err(e))) | Err(e) => send(Msg::LibraryFailed(e)),
             }
@@ -1928,7 +1949,26 @@ impl App {
                         // list other people's playlists for this app, and limits how
                         // often it may be asked at all.
                         let listed = match &session_player {
-                            Some(player) => player.playlist(&c.id).map(|tracks| send(Msg::Tracks(id, tracks))),
+                            // Songs looked up before (see `player::tracks_of`) come at
+                            // once; the others a batch at a time, in the playlist's order.
+                            Some(player) => (|| {
+                                let pid = c.id.clone();
+                                let uris = player.through(|session| async move { shelf::playlist_uris(&session, &pid).await })??;
+                                let (first, rest) = uris.split_at(uris.len().min(30));
+                                for (n, some) in std::iter::once(first).chain(rest.chunks(100)).enumerate() {
+                                    if !alive() {
+                                        break;
+                                    }
+                                    let songs = player.through(|session| async move { shelf::songs(&session, some).await })?;
+                                    // The first songs' sound starts arriving, as an album's
+                                    // does, so a click on Play starts at once.
+                                    if n == 0 {
+                                        youtube::warm(&songs);
+                                    }
+                                    send(Msg::Tracks(id, songs));
+                                }
+                                Ok(())
+                            })(),
                             None => api.playlist(&c.id, |t| {
                                 send(Msg::Tracks(id, t));
                                 alive()

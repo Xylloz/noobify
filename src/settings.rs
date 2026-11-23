@@ -487,7 +487,10 @@ impl App {
             const LIMITS: [u32; 4] = [1, 3, 10, 25];
             let now = LIMITS.iter().position(|gb| *gb == cfg.bank_gb).unwrap_or(usize::MAX);
             if let Some(i) = choice(ui, &["1 GB", "3 GB", "10 GB", "25 GB"], now) {
-                config::update(|c| c.bank_gb = LIMITS[i]);
+                config::update(|c| {
+                    c.bank_gb = LIMITS[i];
+                    c.bank_set = true;
+                });
                 crate::bank::again();
             }
         });
