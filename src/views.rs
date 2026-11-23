@@ -3438,7 +3438,7 @@ fn update_notice(ui: &mut Ui) -> Option<bool> {
     let (ready, labels, hint) = match crate::update::state() {
         State::Ready(m) => (true, ["Update ready: restart".to_owned(), "Update ready".to_owned()], format!("noobify {} is downloaded. Click to restart and install it.", m.version)),
         State::Available(m) => (false, [format!("noobify {} is out", m.version), "Update".to_owned()], "A newer noobify is out. Click to see it in Settings.".to_owned()),
-        State::Blocked(m) => (false, [format!("noobify {}: install from GitHub", m.version), "Update".to_owned()], "Windows blocked this update. Click to see how to install it in Settings.".to_owned()),
+        State::Blocked(m) => (false, [format!("noobify {} blocked by Windows", m.version), "Blocked".to_owned()], "Windows' Smart App Control won't run unsigned updates, even by hand. This version keeps working. Click for more in Settings.".to_owned()),
         State::NotInstalled(m) => (false, [format!("noobify {}: install from GitHub", m.version), "Update".to_owned()], "The update didn't finish installing; this version works as before. Click to see how to install it in Settings.".to_owned()),
         _ => return None,
     };
