@@ -178,6 +178,8 @@ enum Msg {
     StatsLooks(stats::Looks),
     /// The listening log was added to from outside; what to say about it.
     StatsChanged(String),
+    /// A playlist's cover was changed (the toast to show), or couldn't be (why).
+    Covered(String, Result<String, String>),
     /// The saved SoundCloud profile's rows for the library.
     SoundCloud(Vec<Card>),
     /// The uploads a song could play from, for the song with this uri.
@@ -222,6 +224,8 @@ enum Edit {
     Remove(String, Track),
     Rename(String, String),
     Delete(String),
+    /// Pick a picture as this playlist's cover, or (`false`) go back to the one it had.
+    Cover(String, bool),
 }
 
 /// A small window asking for a playlist name.
@@ -1168,7 +1172,11 @@ impl App {
             api: None,
             player: None,
             user: String::new(),
-            playlists: library::playlists(&[]),
+            playlists: {
+                // Covers of playlists deleted last time go (they stay a while for undo).
+                std::thread::spawn(|| library::tidy_covers(&[]));
+                library::playlists(&[])
+            },
             spotify_lists: Vec::new(),
             unliked: library::unliked(),
             albums: Vec::new(),
@@ -1330,8 +1338,13 @@ impl App {
     fn signed_in(&mut self, ctx: &egui::Context, auth: Arc<Auth>) {
         // The library as it was last time, until the fresh one arrives.
         let saved = std::fs::read_to_string(config::dir().join("pages").join("library.json")).ok().and_then(|s| serde_json::from_str(&s).ok());
-        if let Some((playlists, albums, artists)) = saved {
-            (self.playlists, self.albums, self.artists) = (playlists, albums, artists);
+        // (Spotify's playlists as Spotify lists them: the names and covers given them
+        // here, and the playlists made here, are laid over them as they are now.)
+        if let Some((spotify_lists, albums, artists)) = saved {
+            let spotify_lists: Vec<Card> = spotify_lists;
+            self.playlists = library::playlists(&spotify_lists.iter().filter(|c| !library::is_own(&c.id)).cloned().collect::<Vec<_>>());
+            (self.spotify_lists, self.albums, self.artists) = (spotify_lists, albums, artists);
+            self.spotify_lists.retain(|c| !library::is_own(&c.id));
         }
 
         let api = Api::new(auth);
@@ -2949,6 +2962,21 @@ impl App {
                 undo = Some(Undo::Song(id, t, added_here));
                 said
             }
+            Edit::Cover(id, pick) => {
+                let (tx, wake) = (self.tx.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let path = if pick {
+                        let Some(path) = rfd::FileDialog::new().set_title("Pick a picture for the playlist's cover").add_filter("Pictures", &["jpg", "jpeg", "png", "gif", "webp"]).pick_file() else { return };
+                        Some(path)
+                    } else {
+                        None
+                    };
+                    let said = library::set_cover(&id, path.as_deref()).map(|_| if pick { "Cover changed".to_owned() } else { "Cover put back".to_owned() });
+                    let _ = tx.send(Msg::Covered(id, said));
+                    wake.request_repaint();
+                });
+                return;
+            }
             Edit::Rename(id, name) => {
                 self.page.title = name.clone();
                 library::rename(&id, &name);
@@ -3119,7 +3147,7 @@ impl App {
                         _ => {}
                     }
                     // Kept for the next start, so the sidebar is there straight away.
-                    if let Ok(json) = serde_json::to_string(&(&self.playlists, &self.albums, &self.artists)) {
+                    if let Ok(json) = serde_json::to_string(&(&self.spotify_lists, &self.albums, &self.artists)) {
                         let _ = std::fs::create_dir_all(config::dir().join("pages"));
                         let _ = crate::config::save(config::dir().join("pages").join("library.json"), json);
                     }
@@ -3131,6 +3159,13 @@ impl App {
                 }
                 Msg::Liked(states) => self.liked.extend(states),
                 Msg::SoundCloud(cards) => self.sc_cards = cards,
+                Msg::Covered(id, said) => {
+                    self.playlists = library::playlists(&self.spotify_lists);
+                    if self.page.playlist_id.as_deref() == Some(id.as_str()) {
+                        self.page.art = self.playlists.iter().find(|c| c.id == id).and_then(|c| c.art.clone());
+                    }
+                    self.toast = Some((Instant::now(), said.unwrap_or_else(|e| e)));
+                }
                 Msg::StatsChanged(said) => {
                     self.toast = Some((Instant::now(), said));
                     self.stats = None;

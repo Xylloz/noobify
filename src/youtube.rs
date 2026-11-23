@@ -1296,6 +1296,11 @@ pub fn extras(id: &str) -> Vec<Track> {
     all_extras().remove(id).unwrap_or_default()
 }
 
+/// The cover of the first song added to each playlist that has one, by playlist id.
+pub fn first_covers() -> std::collections::HashMap<String, String> {
+    all_extras().into_iter().filter_map(|(id, list)| Some((id, list.iter().find_map(|t| t.art.clone())?))).collect()
+}
+
 /// Changes one playlist's YouTube songs and saves the result.
 pub fn edit_extras(id: &str, change: impl FnOnce(&mut Vec<Track>)) {
     let mut all = all_extras();

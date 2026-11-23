@@ -925,11 +925,27 @@ impl App {
                 if !is_home && (self.page.art.is_some() || !self.page.label.is_empty() && !["search", "dig", "crates"].contains(&self.page.label)) {
                     // An artist is met by their picture: theirs is the largest on any page.
                     let side = if round { 184.0 } else { 132.0 };
-                    let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+                    // A playlist of the library's: its cover is changed by a click.
+                    let list = self.page.playlist_id.clone().filter(|_| !self.demo);
+                    let (rect, hit) = ui.allocate_exact_size(vec2(side, side), if list.is_some() { Sense::click() } else { Sense::hover() });
                     let kind = if is_liked { Kind::Liked } else if round { Kind::Artist } else { Kind::Album };
-                    match (round, self.page.art.as_deref()) {
+                    // A playlist without a cover shows its first song's, once it is listed.
+                    let first = || self.page.tracks.iter().find_map(|t| t.art.as_deref());
+                    let art = self.page.art.as_deref().or_else(|| if list.is_some() { first() } else { None });
+                    match (round, art) {
                         (true, Some(url)) => portrait(ui, rect, url),
                         (_, art) => cover(ui, rect, art, if round { side / 2.0 } else { 4.0 }, &self.page.title, kind),
+                    }
+                    if let Some(id) = list {
+                        if hit.hovered() {
+                            // A veil and a pencil say the cover can be changed.
+                            ui.painter().rect_filled(rect, 4.0, Color32::from_black_alpha(110));
+                            ui.painter().text(rect.center() - vec2(0.0, 10.0), egui::Align2::CENTER_CENTER, "\u{f040}", FontId::proportional(22.0), Color32::WHITE);
+                            ui.painter().text(rect.center() + vec2(0.0, 16.0), egui::Align2::CENTER_CENTER, "Change cover", FontId::proportional(12.0), Color32::WHITE);
+                        }
+                        if hit.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            act = Some(Act::Edit(Edit::Cover(id, true)));
+                        }
                     }
                     ui.add_space(if round { 14.0 } else { 6.0 });
                 }
@@ -1034,6 +1050,14 @@ impl App {
                                 ui.menu_button(RichText::new("···").color(p.dim), |ui| {
                                     if ui.button("Rename playlist").clicked() {
                                         act = Some(Act::Ask(NameDialog { heading: "Rename playlist", text: self.page.title.clone(), rename: Some(id.clone()), with: Vec::new() }));
+                                        ui.close();
+                                    }
+                                    if ui.button("Change cover…").clicked() {
+                                        act = Some(Act::Edit(Edit::Cover(id.clone(), true)));
+                                        ui.close();
+                                    }
+                                    if crate::library::has_cover(&id) && ui.button(if crate::library::is_own(&id) { "Use the first song's cover" } else { "Use Spotify's cover" }).clicked() {
+                                        act = Some(Act::Edit(Edit::Cover(id.clone(), false)));
                                         ui.close();
                                     }
                                     if ui.button(if crate::library::is_own(&id) { "Delete playlist" } else { "Remove from your library" }).clicked() {

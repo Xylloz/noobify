@@ -23,6 +23,8 @@ struct Own {
     unliked: Vec<String>,
     /// The artists followed here, newest first.
     artists: Vec<Card>,
+    /// The pictures picked here as playlists' covers (files in `covers()`), by id.
+    covers: HashMap<String, String>,
 }
 
 fn file() -> std::path::PathBuf {
@@ -48,12 +50,81 @@ pub fn is_own(id: &str) -> bool {
 }
 
 /// The library's playlists: those made here, then Spotify's under the names they
-/// were given here.
+/// were given here. Each has the cover picked for it here, else Spotify's, else its
+/// first song's.
 pub fn playlists(from_spotify: &[Card]) -> Vec<Card> {
     let own = load();
-    let made = own.lists.iter().map(|(id, name)| Card { id: id.clone(), name: name.clone(), ..Default::default() });
-    let read = from_spotify.iter().map(|c| Card { name: own.names.get(&c.id).unwrap_or(&c.name).clone(), ..c.clone() });
+    let firsts = youtube::first_covers();
+    let picked = |id: &str| own.covers.get(id).filter(|f| std::path::Path::new(f.as_str()).exists()).map(|f| file_url(f));
+    let made = own.lists.iter().map(|(id, name)| Card { id: id.clone(), name: name.clone(), art: picked(id).or_else(|| firsts.get(id).cloned()), ..Default::default() });
+    let read = from_spotify.iter().map(|c| Card {
+        name: own.names.get(&c.id).unwrap_or(&c.name).clone(),
+        art: picked(&c.id).or_else(|| c.art.clone()).or_else(|| firsts.get(&c.id).cloned()),
+        ..c.clone()
+    });
     made.chain(read).collect()
+}
+
+/// Where the covers picked for playlists are kept.
+fn covers() -> std::path::PathBuf {
+    config::dir().join("covers")
+}
+
+fn file_url(path: &str) -> String {
+    format!("file://{}", path.replace('\\', "/"))
+}
+
+/// Whether a cover was picked here for the playlist `id`.
+pub fn has_cover(id: &str) -> bool {
+    load().covers.contains_key(id)
+}
+
+/// The side, in pixels, a picked cover is kept at: as large as noobify draws one.
+const COVER_SIDE: u32 = 640;
+
+/// The middle square of `picture`, no larger than a cover is kept.
+fn squared(picture: &image::DynamicImage) -> Result<image::DynamicImage, String> {
+    let side = picture.width().min(picture.height());
+    if side < 16 {
+        return Err("That picture is too small for a cover".into());
+    }
+    let square = picture.crop_imm((picture.width() - side) / 2, (picture.height() - side) / 2, side, side);
+    Ok(if side > COVER_SIDE { square.resize_exact(COVER_SIDE, COVER_SIDE, image::imageops::FilterType::Lanczos3) } else { square })
+}
+
+/// Makes the picture at `from` the playlist's cover (its middle square, kept here as
+/// a copy, so the original can move or go), or with `None` goes back to the cover it
+/// had. Gives the new cover's address.
+pub fn set_cover(id: &str, from: Option<&std::path::Path>) -> Result<Option<String>, String> {
+    let made = match from {
+        Some(from) => {
+            let picture = image::ImageReader::open(from)
+                .and_then(|r| r.with_guessed_format())
+                .map_err(|e| format!("Couldn't open that picture: {e}"))?
+                .decode()
+                .map_err(|_| "That picture couldn't be read. Try a JPEG, PNG, GIF or WebP".to_owned())?;
+            let square = squared(&picture)?;
+            let _ = std::fs::create_dir_all(covers());
+            // Named anew each time: a picture is remembered by its address while shown.
+            let safe: String = id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+            let file = covers().join(format!("{safe}-{now}.jpg"));
+            square.to_rgb8().save_with_format(&file, image::ImageFormat::Jpeg).map_err(|e| format!("Couldn't keep the cover: {e}"))?;
+            Some(file.to_string_lossy().into_owned())
+        }
+        None => None,
+    };
+    let mut old = None;
+    change(|own| {
+        old = match &made {
+            Some(file) => own.covers.insert(id.to_owned(), file.clone()),
+            None => own.covers.remove(id),
+        };
+    });
+    if let Some(old) = old {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(made.as_deref().map(file_url))
 }
 
 /// The library's artists: those followed here, then the ones followed on Spotify.
@@ -88,7 +159,8 @@ pub fn rename(id: &str, name: &str) {
     });
 }
 
-/// Deletes a playlist made here, songs and all.
+/// Deletes a playlist made here, songs and all. (A cover picked for it stays until
+/// the next start, so that undoing brings it back too; see `tidy_covers`.)
 pub fn delete(id: &str) {
     change(|own| own.lists.retain(|l| l.0 != id));
     youtube::edit_extras(id, Vec::clear);
@@ -126,6 +198,23 @@ pub fn remove(id: &str, uri: &str) -> bool {
     added_here
 }
 
+/// Lets go of the covers of playlists that are gone, and of files no playlist uses.
+pub fn tidy_covers(from_spotify: &[Card]) {
+    let mut keep = Vec::new();
+    change(|own| {
+        let lists = &own.lists;
+        own.covers.retain(|id, _| lists.iter().any(|l| l.0 == *id) || !is_own(id) && (from_spotify.is_empty() || from_spotify.iter().any(|c| c.id == *id)));
+        keep = own.covers.values().cloned().collect();
+    });
+    let Ok(files) = std::fs::read_dir(covers()) else { return };
+    for f in files.flatten() {
+        let path = f.path().to_string_lossy().into_owned();
+        if !keep.contains(&path) {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+}
+
 /// Puts back a playlist that was deleted, with its songs.
 pub fn restore(card: &Card, songs: Vec<Track>) {
     change(|own| own.lists.insert(0, (card.id.clone(), card.name.clone())));
@@ -158,4 +247,23 @@ pub fn set_unliked(uri: &str, on: bool) {
             own.unliked.push(uri.to_owned());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_picked_cover_is_its_middle_square_kept_no_larger_than_needed() {
+        // Wide: the middle, with the left and right cut off.
+        let mut wide = image::RgbImage::new(1600, 900);
+        for (x, _, px) in wide.enumerate_pixels_mut() {
+            *px = if (350..1250).contains(&x) { image::Rgb([200, 0, 0]) } else { image::Rgb([0, 0, 200]) };
+        }
+        let square = super::squared(&image::DynamicImage::ImageRgb8(wide)).unwrap().to_rgb8();
+        assert_eq!(square.dimensions(), (super::COVER_SIDE, super::COVER_SIDE));
+        assert!(square.pixels().all(|p| p[0] > 150 && p[2] < 50));
+        // Small: kept as it is, only squared.
+        let small = super::squared(&image::DynamicImage::new_rgb8(200, 300)).unwrap();
+        assert_eq!((small.width(), small.height()), (200, 200));
+        assert!(super::squared(&image::DynamicImage::new_rgb8(10, 300)).is_err());
+    }
 }
