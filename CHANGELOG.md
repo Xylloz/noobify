@@ -6,6 +6,27 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.3.9.5
+
+Playlists and liked songs that open whole and fast, a sign-in that survives restarts and updates, and a player bar that keeps still.
+
+### New
+- **Local files**: Local files in your Spotify playlists now show up and play, matched on YouTube by their names. The playlist says how many there are, and how many podcast episodes it can't show.
+- **Songs Spotify won't describe**: A song Spotify won't give details for, even after a few tries, stays in its place greyed out, with an × to take it out and a link to try again. Before, it quietly went missing.
+
+### Improved
+- **Playlists and liked songs**: Every song noobify looks up is kept, so a playlist opens with all it knows at once and only new songs are asked of Spotify. After you sign in, your playlists and liked songs are filled in quietly in the background, and the sidebar says how far along it is.
+- **Long playlists**: Playlists of any length load a batch at a time (there was a 600-song limit), saying "3,200 of 20,000" with a progress bar. Pressing Play before it's done carries on into the songs still arriving.
+- **Opening pages**: Big playlists no longer freeze the window when opened, a refresh that fails says you're seeing last time's copy, and a page that comes back emptier (Home while offline) no longer replaces the good copy.
+- **Song bank**: It now keeps 10 GB by default (it was 3 GB), unless you picked a size yourself, and it makes room when your drive is nearly full.
+- **Song menu**: The right-click menu is ordered by what you do: listening, keeping, going to, then fixing.
+
+### Fixed
+- **Signed out after a restart or update**: noobify now opens signed in straight away from what it saved. If Spotify can't be reached it says "Reconnecting to Spotify…" and catches up by itself, instead of saying the sign-in expired. It only asks you to sign in again if Spotify itself ended the sign-in, and an update can no longer close noobify while it is saving a new one.
+- **Player bar**: The Lyrics and Queue buttons no longer shift or stretch when a song starts. The lit border now fades in over the bar instead of pushing everything inside it.
+- **Lyrics**: The lyrics line up with the top of the cover again, and only lines cut off at the edge fade.
+- **Stuck loading**: A request to Spotify that never answers now ends with an error and a way to try again, instead of a spinner that never stops.
+
 ## 0.3.9.1
 
 Shuffle that stays put, skipping that never jams the player, and smoother buttons in the player bar.
