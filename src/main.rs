@@ -628,6 +628,9 @@ fn main() -> eframe::Result {
     if std::env::args().any(|a| a == "--probe-library") {
         return Ok(probe::library());
     }
+    if std::env::args().any(|a| a == "--probe-sync") {
+        return Ok(probe::sync());
+    }
     if std::env::args().any(|a| a == "--probe-session") {
         return Ok(probe::session());
     }

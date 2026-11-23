@@ -33,6 +33,7 @@ struct Store {
     /// known, and how copies were brought up to date: by changes, by reading whole.
     form: Option<usize>,
     by_changes: u32,
+    by_tail: u32,
     read_whole: u32,
     lists: HashMap<String, Kept>,
 }
@@ -137,7 +138,7 @@ pub async fn listing(session: &Session, id: &str) -> Result<(Listing, bool), Str
     let want = latest(id).and_then(|l| l.1);
     if let Some(copy) = kept(|all| all.get(id).cloned()) {
         match changes(session, id, &unhex(&copy.revision)).await {
-            Some(Changes::Ops(ops, to)) => match apply(copy.items, &ops) {
+            Some(Changes::Ops(ops, to)) => match apply(copy.items.clone(), &ops) {
                 Some(items) if want.is_none_or(|n| n == items.len()) => {
                     log::info!("lists: brought a playlist up to date from {} changes", ops.len());
                     keep(id, &to, items.clone());
@@ -152,11 +153,115 @@ pub async fn listing(session: &Session, id: &str) -> Result<(Listing, bool), Str
             }
             None => {}
         }
+        // Spotify couldn't say what changed: the copy's last songs on are read again,
+        // which catches songs added and recent ones changed.
+        let from = copy.items.len().saturating_sub(TAIL);
+        if let Some((fetched, total, to)) = read_from(session, id, from).await {
+            if let Some(items) = with_tail(copy.items, from, fetched, total).filter(|items| want.is_none_or(|n| n == items.len())) {
+                log::info!("lists: brought a playlist up to date from its last songs");
+                keep(id, &to, items.clone());
+                save(|s| s.by_tail += 1);
+                return Ok((Listing::of(&items), true));
+            }
+            log::info!("lists: a playlist changed before its last songs; reading it whole");
+        }
     }
     let (items, revision) = shelf::playlist_items(session, id).await?;
     keep(id, &revision, items.clone());
     save(|s| s.read_whole += 1);
     Ok((Listing::of(&items), true))
+}
+
+/// `--probe-sync`: for up to three kept playlists, whether Spotify gives their changes
+/// in each revision form, and whether their last songs can be read. Prints only
+/// counts and what Spotify answered, never names or ids.
+pub async fn probe(session: &Session) {
+    let ids: Vec<(String, Kept)> = kept(|all| all.iter().take(3).map(|(id, k)| (id.clone(), k.clone())).collect());
+    if ids.is_empty() {
+        return println!("no playlists kept yet: start noobify signed in first, and wait a minute");
+    }
+    for (n, (id, copy)) in ids.iter().enumerate() {
+        let n = n + 1;
+        for form in 0..FORMS {
+            let Some(rev) = revision_as(form, &unhex(&copy.revision)) else { continue };
+            let endpoint = format!("/playlist/v2/playlist/{id}/diff?revision={rev}&handlesContent=");
+            match session.spclient().request(&http::Method::GET, &endpoint, None, None).await {
+                Ok(body) => match read_changes(&body) {
+                    Some(Changes::Ops(ops, _)) => println!("playlist {n}, form {form}: CHANGES OK, {} changes", ops.len()),
+                    Some(Changes::Whole(items, _)) => println!("playlist {n}, form {form}: answered with the whole list, {} items", items.len()),
+                    None => println!("playlist {n}, form {form}: answered ({} bytes) but not readable", body.len()),
+                },
+                Err(e) => println!("playlist {n}, form {form}: refused: {}", e.to_string().chars().take(100).collect::<String>()),
+            }
+        }
+        let from = copy.items.len().saturating_sub(TAIL);
+        match read_from(session, id, from).await {
+            Some((fetched, total, _)) => println!(
+                "playlist {n}, last songs: OK, {} read of {total}; {}",
+                fetched.len(),
+                if with_tail(copy.items.clone(), from, fetched, total).is_some() { "lays over the copy" } else { "changed further up" }
+            ),
+            None => println!("playlist {n}, last songs: not given"),
+        }
+    }
+}
+
+/// How many of a copy's last songs are read again when Spotify can't say what changed.
+const TAIL: usize = 20;
+
+/// Reads the playlist `id` from the index `from` to its end, a page at a time: those
+/// items, how many it has in all, and its revision. `None` when it couldn't be read.
+async fn read_from(session: &Session, id: &str, from: usize) -> Option<(Vec<String>, usize, Vec<u8>)> {
+    const PAGE: usize = 100;
+    let mut items = Vec::new();
+    let mut revision = None;
+    loop {
+        let endpoint = format!("/playlist/v2/playlist/{id}?from={}&length={PAGE}", from + items.len());
+        let body = match session.spclient().request(&http::Method::GET, &endpoint, None, None).await {
+            Ok(body) => body,
+            Err(e) => {
+                log::info!("lists: a playlist's last songs not given: {}", e.to_string().chars().take(120).collect::<String>());
+                return None;
+            }
+        };
+        let total = shelf::number(&body, 2)? as usize;
+        let at = shelf::inner(&body, 1).first().map(|r| r.to_vec())?;
+        // (It changed while being read page by page: start over whole instead.)
+        if revision.as_ref().is_some_and(|r| *r != at) {
+            return None;
+        }
+        revision = Some(at);
+        let page = shelf::inner(&body, 5).first().map(|c| uris(c)).unwrap_or_default();
+        let got = page.len();
+        items.extend(page);
+        if from + items.len() >= total || got == 0 {
+            return (from + items.len() == total).then_some((items, total, revision?));
+        }
+    }
+}
+
+/// The uris of a list of items (`ListItems`).
+fn uris(contents: &[u8]) -> Vec<String> {
+    shelf::inner(contents, 3).into_iter().map(|item| String::from_utf8_lossy(shelf::inner(item, 1).first().copied().unwrap_or_default()).into_owned()).collect()
+}
+
+/// A copy with everything from the index `from` on swapped for what Spotify lists
+/// there now (`fetched`, of a playlist `total` long): `None` when the songs before
+/// `from` can't be taken as unchanged. That is when the first song read again isn't
+/// the one the copy has there: songs were added or taken out further up, moving
+/// everything along.
+fn with_tail(mut copy: Vec<String>, from: usize, fetched: Vec<String>, total: usize) -> Option<Vec<String>> {
+    if from > copy.len() || from + fetched.len() != total || fetched.iter().any(|u| u.is_empty()) {
+        return None;
+    }
+    if let Some(anchor) = copy.get(from) {
+        if fetched.first() != Some(anchor) {
+            return None;
+        }
+    }
+    copy.truncate(from);
+    copy.extend(fetched);
+    Some(copy)
 }
 
 /// What Spotify says changed in a playlist since a revision.
@@ -259,8 +364,7 @@ fn read_changes(body: &[u8]) -> Option<Changes> {
     if shelf::number(contents, 2).unwrap_or(0) != 0 {
         return None;
     }
-    let items = shelf::inner(contents, 3).into_iter().map(|item| String::from_utf8_lossy(shelf::inner(item, 1).first().copied().unwrap_or_default()).into_owned()).collect();
-    Some(Changes::Whole(items, revision?))
+    Some(Changes::Whole(uris(contents), revision?))
 }
 
 fn read_op(op: &[u8]) -> Op {
@@ -332,6 +436,23 @@ mod tests {
         assert_eq!(apply(copy.clone(), &[Op::Unsure]), None);
         assert_eq!(apply(copy.clone(), &[Op::Rem(2, 5)]), None);
         assert_eq!(apply(copy, &[Op::Add(Some(9), s(&["x"]))]), None);
+    }
+
+    #[test]
+    fn a_copys_last_songs_are_swapped_for_spotifys() {
+        use super::with_tail;
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let copy = s(&["a", "b", "c", "d"]);
+        // Two added at the end, and a recent one swapped.
+        assert_eq!(with_tail(copy.clone(), 2, s(&["c", "x", "e", "f"]), 6), Some(s(&["a", "b", "c", "x", "e", "f"])));
+        // The last ones taken out.
+        assert_eq!(with_tail(copy.clone(), 2, s(&["c"]), 3), Some(s(&["a", "b", "c"])));
+        // One taken out further up moves everything along: not guessed at.
+        assert_eq!(with_tail(copy.clone(), 2, s(&["d"]), 3), None);
+        // Spotify's count doesn't add up.
+        assert_eq!(with_tail(copy.clone(), 2, s(&["c", "d"]), 5), None);
+        // A copy shorter than the songs read again: all of it read.
+        assert_eq!(with_tail(s(&[]), 0, s(&["a"]), 1), Some(s(&["a"])));
     }
 
     #[test]

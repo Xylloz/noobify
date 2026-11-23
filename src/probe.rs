@@ -43,6 +43,14 @@ pub fn session() {
     });
 }
 
+/// `--probe-sync`: see `lists::probe`.
+pub fn sync() {
+    let Ok(player) = crate::player::PlayerHandle::start(false, None, std::sync::Arc::new(|| {}), 0.0) else { return println!("couldn't connect to Spotify") };
+    if let Err(e) = player.through(|session| async move { crate::lists::probe(&session).await }) {
+        println!("couldn't connect to Spotify: {e}");
+    }
+}
+
 /// `--probe-lyrics <n>`: for the last `n` different songs played whose audio is in
 /// the song bank, what lyrics are found, whether their lines are timed, and for how
 /// many of those lines the words' own times are known from what is heard.
