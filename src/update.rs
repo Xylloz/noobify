@@ -414,6 +414,9 @@ pub fn finish() {
         return;
     }
     let Some((file, _held)) = HELD.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    // Not while a new Spotify token is being got and saved (see `auth::EXCHANGING`):
+    // setup closes noobify, and the saved sign-in would be lost with it.
+    let _exchanging = crate::auth::EXCHANGING.lock().unwrap_or_else(|e| e.into_inner());
     let State::Ready(manifest) = state() else { return };
     // Arguments with spaces or quotes would not survive the trip through setup's
     // command line; noobify has none that matter.

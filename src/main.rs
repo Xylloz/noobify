@@ -141,6 +141,10 @@ struct Page {
 enum Msg {
     Rice(theme::Rice),
     Auth(Result<Arc<Auth>, String>),
+    /// Spotify could not be reached to renew the saved sign-in (why); trying again.
+    Reconnecting(String),
+    /// The saved sign-in renewed (Ok), or Spotify turned it down (Err: why).
+    Renewed(Result<(), String>),
     Me(String),
     LibraryFailed(String),
     Library(Kind, Vec<Card>),
@@ -288,6 +292,8 @@ struct App {
     library_error: Option<String>,
     /// Whether Spotify has answered with the library since noobify started.
     library_read: bool,
+    /// Renewing the saved sign-in is waiting for a network: why it failed last.
+    reconnecting: Option<String>,
     api: Option<Api>,
     player: Option<PlayerHandle>,
     user: String,
@@ -966,6 +972,7 @@ impl App {
             notice: None,
             library_error: None,
             library_read: false,
+            reconnecting: None,
             liked: Default::default(),
             yt_saved: {
                 let saved = youtube::saved();
@@ -1093,7 +1100,7 @@ impl App {
         } else if cfg.youtube_only {
             app.start_without_spotify(ctx);
         } else if !cfg.client_id.is_empty() && !cfg.refresh_token.is_empty() {
-            app.sign_in(ctx, Some(cfg.refresh_token));
+            app.resume(ctx, &cfg.refresh_token);
         }
         app
     }
@@ -1116,6 +1123,46 @@ impl App {
                 std::thread::sleep(Duration::from_secs(4));
             }
         });
+    }
+
+    /// Opens signed in from the saved sign-in at once: Home, the library and the pages
+    /// kept from last time show straight away, while the sign-in is renewed behind
+    /// them. Waiting on Spotify first left the start screen up, saying to approve a
+    /// browser tab that never opened, and any network trouble at that moment read as
+    /// "sign-in expired". Now only Spotify turning the sign-in down asks for it again.
+    fn resume(&mut self, ctx: &egui::Context, refresh: &str) {
+        let auth = Auth::saved(self.client_id.trim(), refresh);
+        self.signed_in(ctx, auth.clone());
+        self.artists = library::artists(&self.artists);
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let send = |m: Msg| {
+                let _ = tx.send(m);
+                ctx.request_repaint();
+            };
+            let mut wait = 2;
+            loop {
+                match auth.token() {
+                    Ok(_) => return send(Msg::Renewed(Ok(()))),
+                    Err(e) if crate::auth::refused(&e) => return send(Msg::Renewed(Err(e))),
+                    Err(e) => {
+                        send(Msg::Reconnecting(e));
+                        std::thread::sleep(Duration::from_secs(wait));
+                        wait = (wait * 2).min(60);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Spotify turned the saved sign-in down: back to the start screen to sign in
+    /// again, saying why. Unlike signing out, the pages kept stay for when it is back.
+    fn sign_in_ended(&mut self, why: &str) {
+        log::warn!("spotify refused the saved sign-in: {why}");
+        config::update(|c| c.refresh_token.clear());
+        self.load_id.fetch_add(1, Ordering::Relaxed);
+        (self.api, self.player, self.reconnecting) = (None, None, None);
+        self.notice = Some("Spotify ended noobify's sign-in (its access was removed, or it was signed in again elsewhere). Sign in to carry on: your library and pages are kept.".into());
     }
 
     /// Signs in on a worker thread: silently with a stored token, else through the browser.
@@ -2863,6 +2910,19 @@ impl App {
                     }
                 }
                 Msg::Me(name) => self.user = name,
+                Msg::Reconnecting(why) => self.reconnecting = Some(why),
+                Msg::Renewed(Ok(())) => {
+                    // Back online: what could not be read meanwhile is read now.
+                    if self.reconnecting.take().is_some() {
+                        if self.library_error.is_some() || !self.library_read {
+                            self.refresh_library(ctx);
+                        }
+                        if let Some(nav) = self.nav.clone().filter(|_| self.page_error.is_some()) {
+                            self.go(ctx, nav);
+                        }
+                    }
+                }
+                Msg::Renewed(Err(why)) => self.sign_in_ended(&why),
                 Msg::LibraryFailed(why) => self.library_error = Some(why),
                 Msg::Library(kind, mut cards) => {
                     self.library_read = true;
@@ -3027,6 +3087,11 @@ impl App {
                 }
                 Msg::Done(id, result) if id == current => {
                     self.loading = false;
+                    if let Some(why) = result.as_ref().err().filter(|e| crate::auth::refused(e)) {
+                        let why = why.clone();
+                        self.sign_in_ended(&why);
+                        continue;
+                    }
                     match (self.fresh.take(), &result) {
                         // The saved copy stays up if the fresh one could not be fetched.
                         (Some(_), Err(_)) => continue,

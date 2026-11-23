@@ -168,7 +168,8 @@ impl eframe::App for App {
         // The bar's controls stand 34 points tall; with the usual margins they would
         // overflow its 62 and the panel would cut off the tile's bottom edge.
         egui::Panel::top("top").exact_size(62.0).show_separator_line(false).frame(tile(false).inner_margin(egui::Margin::symmetric(12, 7))).show(ui, |ui| self.top_bar(ui));
-        egui::Panel::bottom("player").exact_size(96.0).show_separator_line(false).frame(tile(active)).show(ui, |ui| self.player_bar(ui));
+        let bar = egui::Panel::bottom("player").exact_size(96.0).show_separator_line(false).frame(tile(false)).show(ui, |ui| self.player_bar(ui));
+        lit_edge(ui, "bar", bar.response.rect.shrink(theme::GAP as f32 / 2.0), active);
         let window_w = ui.max_rect().width();
         if !focus {
             egui::Panel::left("library").default_size(280.0).size_range(210.0..=(window_w * 0.3).max(210.0)).show_separator_line(false).frame(tile(false)).show(ui, |ui| self.sidebar(ui));
@@ -199,8 +200,22 @@ impl eframe::App for App {
 /// Frame for one floating tile; the active one gets the accent border.
 fn tile(active: bool) -> Frame {
     let p = pal();
-    let stroke = if active { Stroke::new(1.5, p.accent) } else { Stroke::new(1.0, p.border) };
-    Frame::new().fill(p.tile).corner_radius(theme::RADIUS).stroke(stroke).inner_margin(12).outer_margin(theme::GAP / 2)
+    // Always the same width: a frame counts its border into its margins, so a thicker
+    // one while playing pushed everything inside it in by half a point (and the bar's
+    // buttons onto other pixels, stretching some of them). See `lit_edge`.
+    let edge = if active { p.accent } else { p.border };
+    Frame::new().fill(p.tile).corner_radius(theme::RADIUS).stroke(Stroke::new(1.0, edge)).inner_margin(12).outer_margin(theme::GAP / 2)
+}
+
+/// The accent border of a tile that is playing, fading in and out over its own,
+/// painted on top so nothing inside moves. `rect`: the tile's outer edge.
+fn lit_edge(ui: &Ui, name: &str, rect: Rect, active: bool) {
+    let lit = ui.ctx().animate_bool_with_time(egui::Id::unique(("lit-edge", name)), active, 0.25);
+    if lit > 0.0 {
+        let p = pal();
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique(("lit-edge-layer", name))));
+        painter.rect_stroke(rect, theme::RADIUS, Stroke::new(1.5, p.accent.gamma_multiply(lit)), egui::StrokeKind::Inside);
+    }
 }
 
 impl App {
@@ -412,7 +427,9 @@ impl App {
         }
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect().shrink(theme::GAP as f32 / 2.0)));
         let mut restore = false;
-        tile(playing).show(&mut ui, |ui| {
+        let lit = ui.max_rect();
+        lit_edge(&ui, "mini", lit, playing);
+        tile(false).show(&mut ui, |ui| {
             let full = ui.available_rect_before_wrap();
             ui.allocate_rect(full, Sense::hover());
             // Dragging any empty part moves the window.
@@ -818,7 +835,15 @@ impl App {
                     });
                 }
             }
-            if let Some(why) = &self.library_error {
+            if let Some(why) = &self.reconnecting {
+                // Offline (or Spotify unreachable) at start: what was kept is shown,
+                // and the sign-in is renewed by itself once Spotify answers.
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Reconnecting to Spotify…").size(12.0).color(p.dim)).on_hover_text(format!("Showing what was kept from last time. It updates by itself once Spotify answers.\n\n{why}"));
+                });
+            } else if let Some(why) = &self.library_error {
                 ui.add_space(8.0);
                 ui.label(RichText::new("Your Spotify library could not be read.").size(12.0).color(p.dim)).on_hover_text(why);
                 again = ui.link(RichText::new("Try again").size(12.0)).clicked();

@@ -70,6 +70,18 @@ pub fn cancel_login(client_id: &str) {
     }
 }
 
+/// Held from asking Spotify for a new token until the new refresh token is saved.
+/// Spotify replaces the refresh token each time, so noobify closing in between (as
+/// an update's setup closes it) would leave a saved one Spotify no longer accepts.
+/// The update waits for this (see `update::finish`).
+pub static EXCHANGING: Mutex<()> = Mutex::new(());
+
+/// Spotify itself turned the saved sign-in down (access removed, or the token
+/// replaced), as opposed to not being reachable: only then must one sign in again.
+pub fn refused(why: &str) -> bool {
+    why.contains("invalid_grant") || why.contains("invalid_client")
+}
+
 impl Auth {
     /// Full browser sign-in (authorization code + PKCE). Blocks until approved.
     pub fn login(client_id: &str) -> Result<Arc<Auth>, String> {
@@ -77,8 +89,16 @@ impl Auth {
         Ok(Self::from_token(client_id, t, ""))
     }
 
+    /// Signed in from the stored refresh token without asking Spotify first: the
+    /// access token is got the first time one is needed (see `token`), so noobify
+    /// opens signed in at once, with or without a network.
+    pub fn saved(client_id: &str, refresh: &str) -> Arc<Auth> {
+        Arc::new(Auth { client_id: client_id.to_owned(), tok: Mutex::new(Tok { access: String::new(), refresh: refresh.to_owned(), expires: Instant::now() }) })
+    }
+
     /// Silent sign-in from a stored refresh token.
     pub fn resume(client_id: &str, refresh: &str) -> Result<Arc<Auth>, String> {
+        let _exchanging = EXCHANGING.lock().unwrap_or_else(|e| e.into_inner());
         let t = client(client_id, false)?.refresh_token(refresh).map_err(|e| e.to_string())?;
         Ok(Self::from_token(client_id, t, refresh))
     }
@@ -115,6 +135,7 @@ impl Auth {
         if tok.expires > Instant::now() + Duration::from_secs(60) {
             return Ok(tok.access.clone());
         }
+        let _exchanging = EXCHANGING.lock().unwrap_or_else(|e| e.into_inner());
         let t = client(&self.client_id, false)?
             .refresh_token(&tok.refresh)
             .map_err(|e| format!("Could not refresh sign-in: {e}"))?;
