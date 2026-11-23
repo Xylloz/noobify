@@ -270,6 +270,13 @@ fn demo() -> Vec<Play> {
             }
             let (a, s) = ((i * i / 7) as usize % artists.len(), (i * 5 / 3) as usize % songs.len());
             let a = if i % 3 == 0 { a.min(2) } else { a };
+            if let Some(set) = crate::show_set() {
+                // Real songs: a few played far more than the rest, as people do.
+                let n = set.songs.len() as u64;
+                let k = if i % 3 == 0 { (i * i / 7) % 4 } else { (i * i / 7 + i * 5 / 3) % n };
+                let song = &set.songs[k as usize];
+                return Some(Play { at, ms: 120_000 + (i % 7) as u32 * 21_000, uri: format!("{}:demo{k}", from[(k % 4) as usize]), name: song.name.clone(), artist: song.artist.clone(), album: song.album.clone(), art: crate::show_pic(&song.cover), dur: song.secs * 1000, from: String::new() });
+            }
             let name = if i < 5 { format!("Fresh Cut {}", i + 1) } else if i % 23 < 4 && i < 400 { "On A Loop".to_owned() } else { songs[s].to_owned() };
             Some(Play { at, ms: 120_000 + (i % 7) as u32 * 21_000, uri: format!("{}:demo{a}{s}", from[(i % 4) as usize]), name, artist: artists[a].into(), album: albums[(a + s) % albums.len()].into(), art: crate::App::demo_art(s), dur: 260_000, from: String::new() })
         })
@@ -1119,6 +1126,10 @@ impl App {
         // done once for a span and a day, not on every frame.
         if self.stats.is_none() {
             let mut plays = if self.demo { demo() } else { load() };
+            // The showcase set's artists come with their portraits.
+            if let Some(set) = crate::show_set().filter(|_| self.demo && self.stats_looks.faces.is_empty()) {
+                self.stats_looks.faces = set.artists.iter().map(|a| (a.name.to_lowercase(), (a.name.clone(), crate::show_pic(&a.cover)))).collect();
+            }
             // Portraits, covers and albums are looked up in the background; the page
             // is drawn without them first and again once they are in.
             if !self.demo && !self.stats_looking {

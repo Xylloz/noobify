@@ -918,6 +918,50 @@ pub(crate) fn showcase() -> bool {
     std::env::var_os("NOOBIFY_DEMO_ART").is_some()
 }
 
+/// Real songs for screenshots, so they look like what people see: `set.json` in the
+/// NOOBIFY_DEMO_ART folder, beside the covers it names (fetched from Deezer and
+/// LRCLIB). Without it the demo has songs of its own.
+#[derive(serde::Deserialize, Default)]
+pub(crate) struct ShowSet {
+    pub songs: Vec<ShowSong>,
+    pub artists: Vec<ShowPic>,
+    pub playlists: Vec<ShowPic>,
+    /// The first song's lyrics: (ms, line).
+    pub lyrics: Vec<(u32, String)>,
+}
+
+#[derive(serde::Deserialize, Clone)]
+pub(crate) struct ShowSong {
+    pub name: String,
+    pub artist: String,
+    pub album: String,
+    pub secs: u32,
+    pub cover: String,
+}
+
+#[derive(serde::Deserialize, Clone)]
+pub(crate) struct ShowPic {
+    pub name: String,
+    pub cover: String,
+}
+
+pub(crate) fn show_set() -> Option<&'static ShowSet> {
+    static SET: std::sync::OnceLock<Option<(String, ShowSet)>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| {
+        let dir = std::env::var("NOOBIFY_DEMO_ART").ok()?;
+        let set: ShowSet = serde_json::from_slice(&std::fs::read(std::path::Path::new(&dir).join("set.json")).ok()?).ok()?;
+        (!set.songs.is_empty()).then(|| (dir.replace('\\', "/"), set))
+    })
+    .as_ref()
+    .map(|(_, s)| s)
+}
+
+/// A picture of the showcase set, by its file name.
+pub(crate) fn show_pic(file: &str) -> Option<String> {
+    let dir = std::env::var("NOOBIFY_DEMO_ART").ok()?;
+    Some(format!("file://{}/{file}", dir.replace('\\', "/")))
+}
+
 /// A `--bench` run: a test run whose window is on the screen, animating as if it
 /// had the focus (with `--blur`, as it does without the focus).
 pub(crate) fn bench() -> bool {
@@ -2336,6 +2380,10 @@ impl App {
         }
         self.lyrics = Some((track.uri.clone(), None));
         self.lyric_heard.clear();
+        if let Some(set) = show_set().filter(|s| self.demo && !s.lyrics.is_empty()) {
+            self.lyrics = Some((track.uri.clone(), Some(set.lyrics.iter().map(|(at, line)| (Some(*at), line.clone())).collect())));
+            return;
+        }
         if self.demo {
             // Words of our own, so the demo looks like a song with lyrics.
             const WORDS: [&str; 16] = [
@@ -3240,6 +3288,22 @@ impl App {
     }
 
     fn demo_tracks() -> Vec<Track> {
+        if let Some(set) = show_set() {
+            return set.songs.iter().enumerate().map(|(i, s)| Track {
+                uri: match i % 5 {
+                    1 => format!("youtube:demo{i}"),
+                    3 => format!("soundcloud:demo{i}"),
+                    _ => format!("spotify:track:demo{i}"),
+                },
+                name: s.name.clone(),
+                artists: s.artist.clone(),
+                album: s.album.clone(),
+                duration_ms: s.secs * 1000,
+                art: show_pic(&s.cover),
+                art_big: show_pic(&s.cover),
+                ..Default::default()
+            }).collect();
+        }
         let names = ["Night Drive", "Paper Lanterns", "Low Tide", "Static Bloom", "Glass Hours", "Ember Line", "Slow Orbit", "Kite Season"];
         let acts = ["The Lamplighters", "Mono Harbor", "Vela", "Quiet Engines"];
         (0..60)
@@ -3262,6 +3326,23 @@ impl App {
     }
 
     fn demo_cards(sub: &str) -> Vec<Card> {
+        if let Some(set) = show_set() {
+            let card = |name: &str, sub: &str, cover: &str| Card { id: name.to_owned(), name: name.to_owned(), sub: sub.to_owned(), art: show_pic(cover), ..Default::default() };
+            return match sub {
+                "Artist" => set.artists.iter().map(|a| card(&a.name, "Artist", &a.cover)).collect(),
+                "you" => set.playlists.iter().map(|p| card(&p.name, "you", &p.cover)).collect(),
+                _ => {
+                    // Each album once, in the order its songs come.
+                    let mut seen = std::collections::HashSet::new();
+                    let rotate = sub.len() % 5;
+                    let mut cards: Vec<Card> = set.songs.iter().filter(|s| seen.insert(s.album.clone())).map(|s| card(&s.album, if sub.contains('·') { sub } else { &s.artist }, &s.cover)).collect();
+                    // Shelves of the same albums start at different places.
+                    let by = rotate.min(cards.len().saturating_sub(1));
+                    cards.rotate_left(by);
+                    cards
+                }
+            };
+        }
         let names = ["Night Drive", "Paper Lanterns", "Low Tide", "Static Bloom", "Glass Hours", "Ember Line", "Slow Orbit", "Kite Season", "Harbor Lights", "Soft Machines", "Violet Hour", "Tin Roof"];
         names.iter().enumerate().map(|(i, n)| Card { id: n.to_string(), name: n.to_string(), sub: sub.into(), art: Self::demo_art(i), ..Default::default() }).collect()
     }
@@ -3282,12 +3363,21 @@ impl App {
             }
             Nav::Liked => Page { label: "playlist", title: "Liked Songs".into(), tracks, ..Default::default() },
             Nav::Playlist(c) => Page { label: "playlist", title: c.name.clone(), sub: c.sub.clone(), tracks, ..Default::default() },
-            Nav::Album(id) => Page { label: "album", title: id.clone(), sub: "Vela · 2024".into(), tracks: tracks[..12].to_vec(), ..Default::default() },
+            Nav::Album(id) => match show_set() {
+                Some(_) => {
+                    let first = tracks[0].clone();
+                    Page { label: "album", title: first.album.clone(), sub: first.artists.clone(), tracks: tracks.iter().filter(|t| t.album == first.album).cloned().collect(), ..Default::default() }
+                }
+                None => Page { label: "album", title: id.clone(), sub: "Vela · 2024".into(), tracks: tracks[..12].to_vec(), ..Default::default() },
+            },
             Nav::Artist(c) => Page {
                 label: "artist",
                 title: c.name.clone(),
                 sub: "Since 2014 · 12 albums · 12 singles and EPs".into(),
-                tracks: tracks[..10].to_vec(),
+                tracks: match show_set() {
+                    Some(_) => tracks.iter().filter(|t| t.artists == c.name).cloned().collect(),
+                    None => tracks[..10].to_vec(),
+                },
                 sections: vec![
                     shelf("Albums", Kind::Album, Self::demo_cards("2024 · Album")),
                     shelf("Singles and EPs", Kind::Album, Self::demo_cards("2023 · Single")),
@@ -3326,7 +3416,8 @@ impl App {
                     let song = Track { uri: format!("youtube:{id}"), name: named(2, "Music video"), artists: named(3, "Demo"), art_big: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")), duration_ms: 240_000, ..Self::demo_tracks().remove(0) };
                     p.play_tracks(vec![song], 0);
                 }
-                None => p.play_tracks(Self::demo_tracks(), 2),
+                // (The showcase set's lyrics are its first song's.)
+                None => p.play_tracks(Self::demo_tracks(), if show_set().is_some() { 0 } else { 2 }),
             }
             let repaint = ctx.clone();
             p.media_keys(move || repaint.request_repaint());
@@ -3364,6 +3455,9 @@ impl App {
         }
         if std::env::args().any(|a| a == "--no-queue") {
             self.show_queue = false;
+        }
+        if std::env::args().any(|a| a == "--no-lyrics") {
+            self.show_lyrics = false;
         }
         // `--side 1` or `--side 2` opens the side panel on For you or Recent.
         if let Some(tab) = std::env::args().skip_while(|a| a != "--side").nth(1).and_then(|t| t.parse().ok()) {
