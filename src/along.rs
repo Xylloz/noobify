@@ -5,7 +5,9 @@
 //! play something themselves or leave.
 //!
 //! The room's id travels in Discord's Join secret (see `discord::secret`). Its host
-//! holds a key besides, so only they can say what plays. The relay tells everyone
+//! holds a key besides, so only they say what plays; a friend who presses play,
+//! pause, next or back, jumps in the song or picks another asks the host's noobify,
+//! which does it and tells the whole room (see `ask`). The relay tells everyone
 //! how many are in the room, which both sides show on Discord as the party's size,
 //! with every member's picture. Nothing passes through it but songs: no names, no
 //! accounts; and nothing is kept.
@@ -159,7 +161,8 @@ pub fn share(now: Option<(&Track, u32, bool)>) {
                 start = before;
             }
         }
-        json!({"track": track, "start": start, "playing": playing})
+        // `ctl`: this host carries out what its listeners ask (older ones don't).
+        json!({"track": track, "start": start, "playing": playing, "ctl": true})
     });
     if *shared == said {
         return;
@@ -198,8 +201,15 @@ fn host() {
                 tokio::select! {
                     got = ws.next() => match got {
                         Some(Ok(Message::Text(text))) => {
-                            if let Some(n) = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["listeners"].as_u64()) {
+                            let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+                            if let Some(n) = v["listeners"].as_u64() {
                                 LISTENERS.store(n as usize, Ordering::Relaxed);
+                            }
+                            if v["ask"].is_object() {
+                                obey(&v["ask"]);
+                                // Told to the room at once, not at the next second.
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                crate::discord::share(true);
                             }
                         }
                         Some(Ok(_)) => {}
@@ -228,12 +238,137 @@ fn host() {
 
 // ---- Following: listening along in someone else's room ----
 
+/// Carries out on the host's player what a listener asked (see `ask`), if it is
+/// something a listener may ask.
+fn obey(ask: &Value) {
+    let Some(player) = crate::remote::player() else { return };
+    // A song from a listener: only one any noobify can play, and its cover only from
+    // the places covers come from (this noobify fetches it).
+    let song = |v: &Value| {
+        let mut t = serde_json::from_value::<Track>(v.clone()).ok().filter(|t| crate::link::playable(&t.uri))?;
+        for art in [&mut t.art, &mut t.art_big] {
+            if art.as_deref().is_some_and(|a| !cover_from_known_place(a)) {
+                *art = None;
+            }
+        }
+        Some(t)
+    };
+    let (playing, ended, there) = {
+        let s = player.state.lock().unwrap();
+        (s.playing, s.ended, s.current().is_some())
+    };
+    match ask["do"].as_str().unwrap_or("") {
+        "play" if !playing || ended => player.toggle(),
+        "pause" if playing && !ended => player.toggle(),
+        "seek" => {
+            if let Some(ms) = ask["ms"].as_u64() {
+                player.seek(ms.min(u32::MAX as u64) as u32);
+            }
+        }
+        "next" => player.next(),
+        "prev" => player.prev(),
+        "song" => {
+            let Some(t) = song(&ask["track"]) else { return };
+            note(&format!("a listener played {} by {}", t.name, t.artists));
+            if there {
+                // Played now, ahead of the host's own queue, which carries on after it.
+                player.enqueue(t, true);
+                player.next();
+            } else {
+                player.play_tracks(vec![t], 0);
+            }
+        }
+        "queue" => {
+            let tracks: Vec<Track> = ask["tracks"].as_array().into_iter().flatten().take(MOST_ASKED).filter_map(song).collect();
+            if ask["next"] == true {
+                for t in tracks.into_iter().rev() {
+                    player.enqueue(t, true);
+                }
+            } else {
+                player.enqueue_all(tracks);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Covers are only taken from the image servers of the places songs come from.
+fn cover_from_known_place(url: &str) -> bool {
+    let Some(host) = url.strip_prefix("https://").and_then(|r| r.split(['/', '?', '#', ':']).next()) else { return false };
+    ["scdn.co", "spotifycdn.com", "ytimg.com", "ggpht.com", "googleusercontent.com", "sndcdn.com", "dzcdn.net"]
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+/// The most songs one ask adds to the host's queue.
+const MOST_ASKED: usize = 25;
+
 /// The room being followed, while listening along.
 #[derive(Clone)]
 pub struct Follow {
     pub room: String,
     listeners: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
+    /// Whether the room's host (and relay) take asks, and whether the room plays.
+    ctl: Arc<AtomicBool>,
+    playing: Arc<AtomicBool>,
+    asks: tokio::sync::mpsc::UnboundedSender<Value>,
+}
+
+thread_local! {
+    /// Set on the thread that follows a room: what it does to the player is the room's
+    /// doing, not the listener's, so it isn't asked of the host.
+    static CARRYING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Something the listener did to their player while listening along.
+pub enum Ask {
+    Toggle,
+    Seek(u32),
+    Next,
+    Prev,
+    Song(Track),
+    Queue(Vec<Track>, bool),
+}
+
+/// While listening along in a room whose host takes asks, sends what the listener did
+/// to the host, who does it for the whole room (this player follows a moment later);
+/// true when it went there instead of being done here. Otherwise (not along, or an
+/// older host) false, and the player does it itself, as the listener's own.
+pub fn ask(what: Ask) -> bool {
+    if CARRYING.with(|c| c.get()) {
+        return false;
+    }
+    let Some(f) = following().filter(|f| f.ctl.load(Ordering::Relaxed)) else { return false };
+    let fits = |t: &Track| serde_json::to_string(t).map_or(0, |s| s.len()) < 2000;
+    let msg = match what {
+        Ask::Toggle => json!({"do": if f.playing.load(Ordering::Relaxed) { "pause" } else { "play" }}),
+        Ask::Seek(ms) => json!({"do": "seek", "ms": ms}),
+        Ask::Next => json!({"do": "next"}),
+        Ask::Prev => json!({"do": "prev"}),
+        Ask::Song(t) if fits(&t) && crate::link::playable(&t.uri) => json!({"do": "song", "track": t}),
+        Ask::Queue(tracks, next) => {
+            // As many as fit in one message to the relay.
+            let mut size = 0;
+            let tracks: Vec<Track> = tracks
+                .into_iter()
+                .filter(|t| fits(t) && crate::link::playable(&t.uri))
+                .take(MOST_ASKED)
+                .take_while(|t| {
+                    size += serde_json::to_string(t).map_or(0, |s| s.len()) + 1;
+                    size < 6000
+                })
+                .collect();
+            if tracks.is_empty() {
+                return true;
+            }
+            json!({"do": "queue", "tracks": tracks, "next": next})
+        }
+        // A song that can't be sent: played here, which leaves the room.
+        Ask::Song(_) => return false,
+    };
+    note(&format!("asking the host: {}", msg["do"]));
+    f.asks.send(json!({"ask": msg})).is_ok()
 }
 
 static FOLLOWING: Mutex<Option<Follow>> = Mutex::new(None);
@@ -257,11 +392,12 @@ pub fn follow(room: &str) {
         return;
     }
     leave();
-    let f = Follow { room: room.to_owned(), listeners: Default::default(), stop: Default::default() };
+    let (asks, asked) = tokio::sync::mpsc::unbounded_channel();
+    let f = Follow { room: room.to_owned(), listeners: Default::default(), stop: Default::default(), ctl: Default::default(), playing: Default::default(), asks };
     *FOLLOWING.lock().unwrap() = Some(f.clone());
     // Nothing of its own is shared while it follows.
     *SHARED.lock().unwrap() = None;
-    std::thread::spawn(move || listen(f));
+    std::thread::spawn(move || listen(f, asked));
 }
 
 /// What the room last said is playing, as this noobify has carried it out so far.
@@ -278,7 +414,8 @@ struct Along {
     made: Option<bool>,
 }
 
-fn listen(f: Follow) {
+fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
+    CARRYING.with(|c| c.set(true));
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
     rt.block_on(async {
         let url = format!("{}/room/{}?as=listener", relay(), f.room);
@@ -315,6 +452,8 @@ fn listen(f: Follow) {
                                 let Ok(track) = serde_json::from_value::<Track>(now["track"].clone()) else { continue };
                                 let same = along.as_ref().is_some_and(|a| a.track.uri == track.uri);
                                 let (start, playing) = (now["start"].as_i64().unwrap_or(0), now["playing"] == true);
+                                f.ctl.store(now["ctl"] == true && v["asks"] == true, Ordering::Relaxed);
+                                f.playing.store(playing, Ordering::Relaxed);
                                 match along.as_mut().filter(|_| same) {
                                     Some(a) => {
                                         // The host jumped: to be placed again.
@@ -330,6 +469,11 @@ fn listen(f: Follow) {
                         Some(Ok(_)) => {}
                         _ => break,
                     },
+                    Some(ask) = asked.recv() => {
+                        if ws.send(Message::text(ask.to_string())).await.is_err() {
+                            break;
+                        }
+                    }
                     _ = tick.tick() => {
                         if f.stop.load(Ordering::Relaxed) {
                             let _ = ws.close(None).await;
@@ -362,9 +506,9 @@ fn listen(f: Follow) {
 /// than the room's, that this didn't start).
 fn carry_out(a: &mut Along) -> bool {
     let Some(player) = crate::remote::player() else { return true };
-    let (current, playing, loading, pos) = {
+    let (current, playing, loading, pos, done) = {
         let s = player.state.lock().unwrap();
-        (s.current().map(|t| t.uri.clone()), s.playing, s.loading, s.position_ms())
+        (s.current().map(|t| t.uri.clone()), s.playing, s.loading, s.position_ms(), s.ended)
     };
     let ours = current.as_deref() == Some(a.track.uri.as_str());
     match a.asked {
@@ -388,13 +532,19 @@ fn carry_out(a: &mut Along) -> bool {
     if loading {
         return true;
     }
-    let ended = a.track.duration_ms > 0 && pos + 3000 >= a.track.duration_ms;
+    let there = (now_ms() - a.start).max(0) as u32;
+    // The song is over here, or nearly over in the room: the host's next one is on its
+    // way. (The copy here can run out first, being a different upload of it, or a
+    // moment ahead; the player then stops at the start, which isn't the listener
+    // pausing.)
+    let near_end = |ms: u32| a.track.duration_ms > 0 && ms + 3000 >= a.track.duration_ms;
+    // (Over here and the host jumped since: it starts again, from where the host is.)
+    let ended = near_end(pos) || (a.playing && near_end(there)) || (done && a.placed);
     // The listener paused while the room played on: they went their own way.
-    if a.made == Some(true) && a.playing && !playing && !ended {
+    if a.made == Some(true) && a.playing && !playing && !ended && !done {
         note("the listener paused: leaving");
         return false;
     }
-    let there = (now_ms() - a.start).max(0) as u32;
     if a.playing {
         if ended {
             return true; // the host's next song is on its way
@@ -447,6 +597,20 @@ mod tests {
         assert!((first - start() - 50_000).abs() < 1000);
         super::share(None);
         assert!(super::SHARED.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_listener_s_song_must_be_playable_and_its_cover_from_a_known_place() {
+        assert!(crate::link::playable("youtube:dQw4w9WgXcQ"));
+        assert!(crate::link::playable("spotify:track:4uLU6hMCjMI75M1A2tKUQC"));
+        assert!(!crate::link::playable("local:C:/Users/x/song.mp3"));
+        assert!(!crate::link::playable("youtube:a b"));
+        assert!(super::cover_from_known_place("https://i.scdn.co/image/ab67616d"));
+        assert!(super::cover_from_known_place("https://i.ytimg.com/vi/x/hqdefault.jpg"));
+        assert!(!super::cover_from_known_place("http://i.scdn.co/image/x"));
+        assert!(!super::cover_from_known_place("https://evil.example/i.scdn.co/x"));
+        assert!(!super::cover_from_known_place("https://notscdn.co/x"));
+        assert!(!super::cover_from_known_place("https://i.scdn.co.evil.example/x"));
     }
 
     #[test]

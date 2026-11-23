@@ -32,7 +32,7 @@ pub struct State {
     pub repeat: Repeat,
     pub error: Option<String>,
     /// The queue ran out; pressing play starts the current track over.
-    ended: bool,
+    pub ended: bool,
     pos_ms: u32,
     pos_at: Instant,
     /// Shuffle's play order: every queue index once, the song playing at `at`. It is
@@ -358,6 +358,12 @@ impl PlayerHandle {
 
     /// Replaces the queue and starts playing at `index`.
     pub fn play_tracks(&self, tracks: Vec<Track>, index: usize) {
+        // Listening along, the song is asked of the room's host instead.
+        if let Some(t) = tracks.get(index).filter(|t| !t.unloaded())
+            && crate::along::ask(crate::along::Ask::Song(t.clone()))
+        {
+            return;
+        }
         // Songs Spotify could not describe are left out; the chosen one keeps its place.
         let chosen = tracks.get(index).map(|t| t.uri.clone());
         let tracks: Vec<Track> = tracks.into_iter().filter(|t| !t.unloaded()).collect();
@@ -416,6 +422,9 @@ impl PlayerHandle {
     /// Adds several songs to the end of the queue.
     pub fn enqueue_all(&self, tracks: Vec<Track>) {
         let tracks: Vec<Track> = tracks.into_iter().filter(|t| !t.unloaded()).collect();
+        if !tracks.is_empty() && crate::along::ask(crate::along::Ask::Queue(tracks.clone(), false)) {
+            return;
+        }
         if !tracks.is_empty() && self.state.lock().unwrap().append(tracks) {
             load_current(&self.tx, &self.loads);
         }
@@ -423,6 +432,9 @@ impl PlayerHandle {
 
     /// Inserts right after the current track, or appends to the end.
     pub fn enqueue(&self, track: Track, next: bool) {
+        if crate::along::ask(crate::along::Ask::Queue(vec![track.clone()], next)) {
+            return;
+        }
         let mut s = self.state.lock().unwrap();
         let start = if next { s.insert_next(track) } else { s.append(vec![track]) };
         drop(s);
@@ -432,6 +444,9 @@ impl PlayerHandle {
     }
 
     pub fn toggle(&self) {
+        if crate::along::ask(crate::along::Ask::Toggle) {
+            return;
+        }
         let s = self.state.lock().unwrap();
         if s.index.is_none() {
             return;
@@ -444,6 +459,9 @@ impl PlayerHandle {
     }
 
     pub fn next(&self) {
+        if crate::along::ask(crate::along::Ask::Next) {
+            return;
+        }
         if self.state.lock().unwrap().advance(false) {
             load_current(&self.tx, &self.loads);
         }
@@ -451,6 +469,9 @@ impl PlayerHandle {
 
     /// Restarts the track, or goes to the previous one when near the start.
     pub fn prev(&self) {
+        if crate::along::ask(crate::along::Ask::Prev) {
+            return;
+        }
         let mut s = self.state.lock().unwrap();
         if s.index.is_none() {
             return;
@@ -492,6 +513,9 @@ impl PlayerHandle {
     }
 
     pub fn seek(&self, ms: u32) {
+        if crate::along::ask(crate::along::Ask::Seek(ms)) {
+            return;
+        }
         self.state.lock().unwrap().set_pos(ms);
         let _ = self.tx.send(Cmd::Seek(ms));
     }

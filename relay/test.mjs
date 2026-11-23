@@ -28,6 +28,16 @@ check(a.got.at(-1)?.now?.track?.name === "Two" && b.got.at(-1)?.now?.track?.name
 a.send(JSON.stringify({ now: { track: { name: "hijack" } } }));
 await wait(300);
 check(b.got.at(-1)?.now?.track?.name === "Two", "a listener can't change the song");
+check(b.got.at(-1)?.asks === true, "listeners are told they may ask");
+a.send(JSON.stringify({ ask: { do: "next" } }));
+a.send(JSON.stringify({ ask: { do: "format the disk" } }));
+await wait(300);
+const asks = host.got.filter((m) => m.ask);
+check(asks.length === 1 && asks[0].ask.do === "next", "a listener's ask reaches the host, and only one it may make");
+check(!b.got.some((m) => m.ask), "other listeners don't see asks");
+for (let i = 0; i < 40; i++) a.send(JSON.stringify({ ask: { do: "next" } }));
+await wait(500);
+check(host.got.filter((m) => m.ask).length <= 16, "a flood of asks is cut off");
 const thief = await open("as=host&key=someoneelse0123456789").then(() => true, () => false);
 check(!thief, "another key can't take over as host");
 a.close();

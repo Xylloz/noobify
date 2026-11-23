@@ -21,7 +21,7 @@ pub fn song(link: &str) -> Option<Track> {
     }
     // Only songs any noobify can find: a YouTube upload, a SoundCloud track, or a
     // record on Spotify or Deezer (looked up on YouTube without a Spotify account).
-    let ok = ["youtube:", "soundcloud:", "spotify:track:", "deezer:"].iter().any(|p| t.uri.starts_with(p));
+    let ok = playable(&t.uri);
     let clean = t.uri.chars().all(|c| c.is_ascii_alphanumeric() || ":-_".contains(c));
     (ok && clean && t.uri.len() <= 64 && !t.name.is_empty()).then_some(t)
 }
@@ -53,6 +53,12 @@ fn decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).chars().filter(|c| !c.is_control()).take(200).collect()
+}
+
+/// Whether any noobify can find this song: a YouTube upload, a SoundCloud track, or a
+/// record on Spotify or Deezer.
+pub fn playable(uri: &str) -> bool {
+    ["youtube:", "soundcloud:", "spotify:track:", "deezer:"].iter().any(|p| uri.starts_with(p)) && uri.len() < 80 && !uri.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 /// Plays the song in `link` now, and brings the window forward.

@@ -2343,7 +2343,7 @@ impl App {
                 }
                 if along {
                     ui.add_space(6.0);
-                    if pill(ui, "Along", true, "Listening along with a friend: their songs play here as they play them. Click to stop") {
+                    if pill(ui, "Along", true, "Listening along with a friend: you both hear the same song, and either of you can pause, skip, jump or pick another. Click to stop") {
                         crate::along::leave();
                     }
                 }

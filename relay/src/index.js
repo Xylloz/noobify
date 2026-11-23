@@ -4,7 +4,9 @@
 // secret Discord hands their friends) as its host, with a key only they know. Each
 // friend who clicks Join connects to the same room and is sent what the host is
 // playing, then every change: another song, a pause, a seek. The host is told how
-// many are listening, which Discord shows as the party's size.
+// many are listening, which Discord shows as the party's size. A friend may ask the
+// host for something (play, pause, a jump, next, back, another song): the ask goes to
+// the host alone, whose noobify does it and tells the room as for any change.
 //
 // Nothing is kept but the host's key: the song lives in the room's memory while the
 // room is open. Messages are small and few, and a room holds at most ten.
@@ -16,6 +18,9 @@ const MOST_LISTENERS = 9;
 const MOST_BYTES = 8 * 1024;
 // A host says something when the song changes, pauses or jumps: a few a second at most.
 const MOST_PER_10S = 30;
+// A listener asks for something now and then; a burst of skips at most.
+const MOST_ASKS_PER_10S = 15;
+const ASKS = new Set(["play", "pause", "seek", "next", "prev", "song", "queue"]);
 
 const LOGO = "https://raw.githubusercontent.com/Xylloz/noobify-releases/main/brand/noobify.png";
 const GET = "https://github.com/Xylloz/noobify-releases/releases/latest";
@@ -137,7 +142,7 @@ export class Room {
       server.serializeAttachment({ role: "listener" });
       const now = this.current();
       if (now) {
-        server.send(JSON.stringify({ now, listeners: this.listeners() }));
+        server.send(JSON.stringify({ now, listeners: this.listeners(), asks: true }));
       }
     } else {
       return new Response("as=host or as=listener\n", { status: 400 });
@@ -148,16 +153,13 @@ export class Room {
 
   webSocketMessage(ws, message) {
     const seen = ws.deserializeAttachment() || {};
-    if (seen.role !== "host") {
-      return; // listeners only listen
-    }
     if (typeof message !== "string" || message.length > MOST_BYTES) {
       ws.close(1009, "too big");
       return;
     }
     const at = Date.now();
     const sent = (seen.sent || []).filter((t) => at - t < 10_000);
-    if (sent.length >= MOST_PER_10S) {
+    if (sent.length >= (seen.role === "host" ? MOST_PER_10S : MOST_ASKS_PER_10S)) {
       return;
     }
     sent.push(at);
@@ -167,15 +169,34 @@ export class Room {
     } catch {
       return;
     }
+    if (seen.role !== "host") {
+      ws.serializeAttachment({ ...seen, sent });
+      this.passAsk(said);
+      return;
+    }
     if (!said || typeof said.now !== "object") {
       return;
     }
     this.now = said.now;
     ws.serializeAttachment({ role: "host", sent, now: said.now });
-    const out = JSON.stringify({ now: said.now, listeners: this.listeners() });
+    const out = JSON.stringify({ now: said.now, listeners: this.listeners(), asks: true });
     for (const l of this.state.getWebSockets("listener")) {
       try {
         l.send(out);
+      } catch {}
+    }
+  }
+
+  // A listener's ask, on to the host if it is one a listener may make.
+  passAsk(said) {
+    const ask = said && said.ask;
+    if (!ask || typeof ask !== "object" || !ASKS.has(ask.do)) {
+      return;
+    }
+    const out = JSON.stringify({ ask });
+    for (const h of this.state.getWebSockets("host")) {
+      try {
+        h.send(out);
       } catch {}
     }
   }
