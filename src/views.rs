@@ -3866,16 +3866,18 @@ fn along_requests(ctx: &egui::Context, bar: Rect) {
     let p = pal();
     egui::Area::new(egui::Id::unique("along-requests"))
         .order(egui::Order::Foreground)
-        .fixed_pos(pos2(bar.center().x - 190.0, bar.top() - 12.0 - 52.0 * asks.len() as f32))
+        .fixed_pos(pos2(bar.center().x - 250.0, bar.top() - 12.0 - 52.0 * asks.len() as f32))
         .show(ctx, |ui| {
             for r in &asks {
                 egui::Frame::new()
-                    .fill(p.tile)
-                    .stroke(egui::Stroke::new(1.0, p.border))
+                    // Solid, over whatever page is behind it.
+                    .fill(p.bg.to_opaque())
+                    .stroke(egui::Stroke::new(1.0, p.accent.gamma_multiply(0.6)))
+                    .shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(90) })
                     .corner_radius(12.0)
                     .inner_margin(egui::Margin::symmetric(14, 8))
                     .show(ui, |ui| {
-                        ui.set_width(352.0);
+                        ui.set_width(472.0);
                         ui.horizontal(|ui| {
                             let name: String = r.name.chars().take(28).collect();
                             ui.label(RichText::new(format!("{name} wants to listen along")).size(13.0).color(p.text));
