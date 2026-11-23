@@ -295,8 +295,31 @@ pub async fn liked(session: &Session) -> Result<Vec<String>, String> {
     Ok(kept(session, "collection").await?.into_iter().map(|(uri, _)| uri).filter(|uri| uri.starts_with("spotify:track:")).collect())
 }
 
+/// What a playlist lists, as far as it can be shown: its songs by uri in order (local
+/// files among them, see `local_song`), and how many podcast episodes it also has.
+pub struct Listing {
+    pub uris: Vec<String>,
+    pub episodes: usize,
+}
+
+impl Listing {
+    /// A line for the page on what it shows differently from Spotify, or nothing.
+    pub fn note(&self) -> String {
+        let local = self.uris.iter().filter(|u| u.starts_with("spotify:local:")).count();
+        let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+        let mut said = Vec::new();
+        if local > 0 {
+            said.push(format!("{} from your computer {} played from YouTube", plural(local, "local file"), if local == 1 { "is" } else { "are" }));
+        }
+        if self.episodes > 0 {
+            said.push(format!("{} {} not shown", plural(self.episodes, "podcast episode"), if self.episodes == 1 { "is" } else { "are" }));
+        }
+        if said.is_empty() { String::new() } else { format!("{}.", said.join(" · ")) }
+    }
+}
+
 /// A playlist's songs by uri, in its order, however long it is: one request.
-pub async fn playlist_uris(session: &Session, id: &str) -> Result<Vec<String>, String> {
+pub async fn playlist_uris(session: &Session, id: &str) -> Result<Listing, String> {
     use librespot_metadata::{Metadata, Playlist};
     let uri = SpotifyUri::from_uri(&format!("spotify:playlist:{id}")).map_err(|e| e.to_string())?;
     // Spotify refuses a playlist its owner deleted or made private, though it
@@ -305,7 +328,79 @@ pub async fn playlist_uris(session: &Session, id: &str) -> Result<Vec<String>, S
         let said = e.to_string();
         if said.contains("403") || said.contains("404") || said.contains("Permission denied") || said.contains("not found") { crate::PLAYLIST_GONE.to_owned() } else { said }
     })?;
-    Ok(list.tracks().filter(|u| matches!(u, SpotifyUri::Track { .. })).filter_map(|u| u.to_uri().ok()).collect())
+    let episodes = list.tracks().filter(|u| matches!(u, SpotifyUri::Episode { .. })).count();
+    let uris = list.tracks().filter(|u| matches!(u, SpotifyUri::Track { .. } | SpotifyUri::Local { .. })).filter_map(|u| u.to_uri().ok()).collect();
+    Ok(Listing { uris, episodes })
+}
+
+/// A local file in a playlist (`spotify:local:artist:album:title:seconds`, each part
+/// written as a web address writes it): Spotify plays it from the listener's own
+/// folders, which noobify has no list of, so it is matched on YouTube by its name.
+pub fn local_song(uri: &str) -> Option<Track> {
+    let parts: Vec<&str> = uri.strip_prefix("spotify:local:")?.split(':').collect();
+    let [artist, album, title, secs] = parts[..] else { return None };
+    let text = |s: &str| {
+        let s = s.replace('+', " ");
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            match (bytes[i], bytes.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok())) {
+                (b'%', Some(b)) => {
+                    out.push(b);
+                    i += 3;
+                }
+                (b, _) => {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).trim().to_owned()
+    };
+    let name = text(title);
+    Some(Track {
+        uri: uri.to_owned(),
+        name: if name.is_empty() { "Local file".to_owned() } else { name },
+        artists: text(artist),
+        album: text(album),
+        duration_ms: secs.parse::<u32>().unwrap_or(0) * 1000,
+        ..Default::default()
+    })
+}
+
+/// Marks a page as loading songs right now: the library being filled in behind
+/// steps aside for a few seconds (see `fill`).
+pub fn busy() {
+    BUSY.store(crate::now_secs(), std::sync::atomic::Ordering::Relaxed);
+}
+
+static BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The library being filled in behind, as (songs done, songs to do), for the sidebar.
+pub static FILLING: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
+
+/// Looks up and keeps every song of the library not looked up before, so each
+/// playlist and the liked songs open whole straight away. Quietly: a few at a time,
+/// waiting while a page loads its own songs or a song is starting, and saying how
+/// far it is in the sidebar when there are many.
+pub fn fill(player: &crate::player::PlayerHandle, uris: Vec<String>) {
+    use std::time::Duration;
+    if uris.is_empty() {
+        return;
+    }
+    let total = uris.len();
+    for (n, some) in uris.chunks(50).enumerate() {
+        *FILLING.lock().unwrap() = Some((n * 50, total));
+        while crate::now_secs().saturating_sub(BUSY.load(std::sync::atomic::Ordering::Relaxed)) < 4 || player.state.lock().unwrap().loading {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        if player.through(|session| async move { songs(&session, some).await }).is_err() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    *FILLING.lock().unwrap() = None;
 }
 
 /// A playlist's name, description and picture, for one opened from a link.
@@ -356,7 +451,48 @@ pub fn liked_shared(player: &crate::player::PlayerHandle) -> Result<std::sync::A
 }
 
 /// The songs behind some of those uris.
+/// Songs by uri, in the order given, gaps and all (see `Track::unloaded`): Spotify's
+/// described, local files made from their names.
 pub async fn songs(session: &Session, uris: &[String]) -> Vec<Track> {
-    let uris: Vec<SpotifyUri> = uris.iter().filter_map(|uri| SpotifyUri::from_uri(uri).ok()).collect();
-    crate::player::tracks_of(session, &uris).await
+    let spotify: Vec<SpotifyUri> = uris.iter().filter(|u| u.starts_with("spotify:track:")).filter_map(|uri| SpotifyUri::from_uri(uri).ok()).collect();
+    let mut described = crate::player::tracks_or_gaps(session, &spotify).await.into_iter();
+    uris.iter()
+        .filter_map(|uri| if uri.starts_with("spotify:track:") { if SpotifyUri::from_uri(uri).is_ok() { described.next() } else { None } } else { local_song(uri) })
+        .collect()
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::*;
+
+    #[test]
+    fn a_local_file_is_read_from_its_uri() {
+        let t = local_song("spotify:local:Burial:Untrue:Archangel+%28Live%29:238").unwrap();
+        assert_eq!((t.name.as_str(), t.artists.as_str(), t.album.as_str(), t.duration_ms), ("Archangel (Live)", "Burial", "Untrue", 238_000));
+        let bare = local_song("spotify:local:::Snomads+Island:127").unwrap();
+        assert_eq!((bare.name.as_str(), bare.artists.as_str()), ("Snomads Island", ""));
+        assert_eq!(local_song("spotify:local::::").unwrap().name, "Local file");
+        assert!(local_song("spotify:track:4uLU6hMCjMI75M1A2tKUQC").is_none());
+        // Played from YouTube by its name, under a key of its own.
+        match crate::youtube::source_for(&t, false) {
+            Some(crate::youtube::Source::Match(query, secs, key)) => assert!(query == "Burial - Archangel (Live)" && secs == 238 && key.starts_with("lo-")),
+            _ => panic!("a local file is matched on YouTube"),
+        }
+    }
+
+    #[test]
+    fn the_note_says_what_is_shown_differently() {
+        let l = |uris: &[&str], episodes| Listing { uris: uris.iter().map(|u| u.to_string()).collect(), episodes };
+        assert_eq!(l(&["spotify:track:a"], 0).note(), "");
+        assert_eq!(l(&["spotify:local:a:b:c:1"], 0).note(), "1 local file from your computer is played from YouTube.");
+        assert_eq!(l(&["spotify:local:a:b:c:1", "spotify:local:a:b:d:1"], 3).note(), "2 local files from your computer are played from YouTube · 3 podcast episodes are not shown.");
+    }
+
+    #[test]
+    fn a_song_spotify_would_not_describe_is_a_gap_that_never_plays() {
+        let gap = Track { uri: "spotify:track:4uLU6hMCjMI75M1A2tKUQC".into(), ..Default::default() };
+        assert!(gap.unloaded());
+        assert!(crate::youtube::source_for(&gap, true).is_none());
+        assert!(!local_song("spotify:local::::1").unwrap().unloaded());
+    }
 }

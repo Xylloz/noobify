@@ -29,6 +29,15 @@ pub struct Track {
     pub duration_ms: u32,
 }
 
+impl Track {
+    /// A Spotify song listed in a playlist or the liked songs that Spotify could not
+    /// describe, even after asking again: shown greyed out, so the list is whole and
+    /// it can be taken out, but never played (there is nothing to look it up by).
+    pub fn unloaded(&self) -> bool {
+        self.name.is_empty() && self.uri.starts_with("spotify:track:")
+    }
+}
+
 /// An album, artist or playlist shown as a clickable card.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]

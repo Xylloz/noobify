@@ -851,6 +851,16 @@ impl App {
                 ui.add_space(8.0);
                 ui.label(RichText::new("Loading your library…").size(12.0).color(p.dim));
             }
+            if let Some((done, total)) = *crate::shelf::FILLING.lock().unwrap() {
+                // Hundreds of songs new to noobify (the first run, mostly) take a while:
+                // said, so a playlist not yet whole is not a mystery.
+                if total >= 200 {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(format!("Getting your library ready · {} of {} songs", count(done), count(total))).size(12.0).color(p.dim))
+                        .on_hover_text("Every song of your playlists and liked songs is looked up once, so each opens whole straight away. Only songs new to noobify are.");
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                }
+            }
         });
         if again {
             self.refresh_library(&ctx);
@@ -877,12 +887,11 @@ impl App {
         let mut warm = None;
         let mut act = None;
         let needle = self.filter.trim().to_lowercase();
-        let shown: Vec<usize> = (0..self.page.tracks.len())
-            .filter(|&i| {
-                let t = &self.page.tracks[i];
-                needle.is_empty() || [&t.name, &t.artists, &t.album].iter().any(|f| f.to_lowercase().contains(&needle))
-            })
-            .collect();
+        if !needle.is_empty() && (self.lowered.0 != self.page.tracks.len() || self.lowered.1 != self.visit) {
+            let text = self.page.tracks.iter().map(|t| format!("{}\u{1}{}\u{1}{}", t.name, t.artists, t.album).to_lowercase()).collect();
+            self.lowered = (self.page.tracks.len(), self.visit, text);
+        }
+        let shown: Vec<usize> = (0..self.page.tracks.len()).filter(|&i| needle.is_empty() || self.lowered.2[i].contains(&needle)).collect();
         let (playing_uri, is_playing) = match &self.player {
             Some(pl) => {
                 let s = pl.state.lock().unwrap();
@@ -1091,18 +1100,26 @@ impl App {
             // for the whole of it. (Not while the last copy is shown and a new one is read
             // behind it: that one is whole.)
             if self.page.label == "playlist" && self.loading && self.fresh.is_none() && self.page_error.is_none() {
-                let n = self.page.tracks.len();
+                let (n, total) = (self.page.tracks.len(), self.page.total);
                 let what = match (&self.nav, n) {
                     (Some(Nav::Liked), 0) => "Getting your liked songs from Spotify…".to_owned(),
-                    (Some(Nav::Liked), n) => format!("{n} liked songs so far. Getting the rest from Spotify…"),
+                    (Some(Nav::Liked), n) if total > n => format!("{} of {} liked songs. Getting the rest from Spotify…", count(n), count(total)),
+                    (Some(Nav::Liked), n) => format!("{} liked songs so far. Getting the rest from Spotify…", count(n)),
                     (_, 0) => "Getting this playlist's songs…".to_owned(),
-                    (_, n) => format!("{n} songs so far. Getting the rest…"),
+                    (_, n) if total > n => format!("{} of {} songs. Getting the rest…", count(n), count(total)),
+                    (_, n) => format!("{} songs so far. Getting the rest…", count(n)),
                 };
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(RichText::new(what).color(p.dim));
                 });
+                if total > n && n > 0 {
+                    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width().min(320.0), 3.0), Sense::hover());
+                    ui.painter().rect_filled(bar, 1.5, p.hover);
+                    let done = Rect::from_min_size(bar.min, vec2(bar.width() * n as f32 / total as f32, bar.height()));
+                    ui.painter().rect_filled(done, 1.5, p.accent);
+                }
                 if matches!(self.nav, Some(Nav::Liked)) {
                     ui.label(RichText::new("A few thousand songs can take a minute the first time. After that they open straight away.").size(12.0).color(p.dim));
                 }
@@ -1114,6 +1131,25 @@ impl App {
                     ui.spinner();
                     ui.label(RichText::new(what).size(12.0).color(p.dim));
                 });
+            }
+            if self.page.label == "playlist" {
+                // What the list shows differently from Spotify, and songs Spotify would
+                // not describe (greyed out below), with a way to ask again.
+                if !self.page.note.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&self.page.note).size(12.0).color(p.dim));
+                }
+                let gaps = self.page.tracks.iter().filter(|t| t.unloaded()).count();
+                if gaps > 0 && !self.loading {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let words = if gaps == 1 { "1 song couldn't be got from Spotify. It's greyed out below.".to_owned() } else { format!("{} songs couldn't be got from Spotify. They're greyed out below.", count(gaps)) };
+                        ui.label(RichText::new(words).size(12.0).color(p.dim));
+                        if ui.link(RichText::new("Try again").size(12.0)).clicked() {
+                            act = self.nav.clone().map(Act::Reload);
+                        }
+                    });
+                }
             }
             if let Some((at, text)) = &self.toast {
                 if at.elapsed().as_secs() < 8 {
@@ -1268,6 +1304,12 @@ impl App {
             self.hover_card(&ctx, nav);
         }
         let list = || -> Vec<Track> { shown.iter().map(|&j| self.page.tracks[j].clone()).collect() };
+        // Played while the list is still arriving (whole, not filtered): the rest
+        // join the queue as they come (see `Msg::Tracks`).
+        if matches!(act, Some(Act::Play(_) | Act::Shuffle)) && !matches!(self.nav, Some(Nav::Search(_))) {
+            let follows = self.loading && self.fresh.is_none() && self.filter.trim().is_empty() && self.page.label == "playlist";
+            self.playing_from = follows.then(|| self.page_id());
+        }
         match act {
             Some(Act::Rest(i)) => {
                 if let Some(t) = self.page.tracks.get(i).cloned() {
@@ -1299,7 +1341,7 @@ impl App {
                 }
             }
             Some(Act::Download) => {
-                let sources: Vec<_> = self.page.tracks.iter().filter(|t| !crate::youtube::is_banked(t)).filter_map(|t| crate::youtube::source_for(t, true)).collect();
+                let sources: Vec<_> = self.page.tracks.iter().filter(|t| !t.unloaded() && !crate::youtube::is_banked(t)).filter_map(|t| crate::youtube::source_for(t, true)).collect();
                 let text = if sources.is_empty() { "Everything here is already downloaded".to_owned() } else { format!("Downloading {} song{} in the background", sources.len(), if sources.len() == 1 { "" } else { "s" }) };
                 self.toast = Some((std::time::Instant::now(), text));
                 crate::youtube::preload(crate::jobs::Pri::Soon, sources);
@@ -4035,6 +4077,10 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
         let index = shown[row];
         let t = &tracks[index];
         let rect = snap(ui, Rect::from_min_size(pos2(area.left(), top + row as f32 * ROW_H), vec2(width, ROW_H)));
+        if t.unloaded() {
+            gap_row(ui, rect, row, t, index, &cell, info, act);
+            continue;
+        }
         let resp = ui.interact(rect, ui.scope_id().with(("track", index)), Sense::click());
         // The pointer is "on the row" even when it is over the row's own buttons.
         let hot = ui.rect_contains_pointer(rect);
@@ -4135,9 +4181,47 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
     }
 }
 
+/// A number with thousands set apart: 12,480.
+fn count(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A song Spotify would not describe (see `Track::unloaded`): greyed out in its
+/// place, with an × to take it out of the list. It is asked for again next time.
+fn gap_row(ui: &mut Ui, rect: Rect, row: usize, t: &Track, index: usize, cell: &dyn Fn(Rect, usize) -> Rect, info: &RowInfo, act: &mut Option<Act>) {
+    let p = pal();
+    let faint = p.dim.gamma_multiply(0.6);
+    let hot = ui.rect_contains_pointer(rect);
+    text_in(ui, cell(rect, 0), &(row + 1).to_string(), 13.0, faint);
+    let (upper, lower) = cell(rect, 1).shrink2(vec2(0.0, 5.0)).split_top_bottom_at_fraction(0.54);
+    text_in(ui, upper, "Couldn't get this song from Spotify", 14.0, faint);
+    text_in(ui, lower, "It's asked for again next time", 12.0, faint);
+    let out = Rect::from_center_size(pos2(cell(rect, 3).right() - 18.0, rect.center().y), vec2(26.0, 26.0));
+    let take_out = match info.playlist_id {
+        Some(id) => Some(Act::Edit(Edit::Remove(id.to_owned(), t.clone()))),
+        None if (info.liked)(&t.uri) => Some(Act::Like(t.clone(), false)),
+        None => None,
+    };
+    if let Some(take_out) = take_out.filter(|_| hot) {
+        if ctl_at(ui, out, &format!("out{index}"), "\u{f00d}", 13.0, p.dim, "Take it out of this list").clicked() {
+            *act = Some(take_out);
+        }
+    }
+}
+
 /// What can be done with a song, on a right-click: in a list, on Now Playing and in
 /// the player bar alike. `playlist_id` is the playlist it is listed in, if any.
 fn song_menu(ui: &mut Ui, t: &Track, liked: bool, playlists: &[Card], playlist_id: Option<&str>, act: &mut Option<Act>) {
+        // In the order they are reached for: listening, keeping, going to, fixing.
+        // Listening: now-ish, later, or more like it.
         if ui.button("Play next").clicked() {
             *act = Some(Act::Enqueue(t.clone(), true));
             ui.close();
@@ -4146,50 +4230,24 @@ fn song_menu(ui: &mut Ui, t: &Track, liked: bool, playlists: &[Card], playlist_i
             *act = Some(Act::Enqueue(t.clone(), false));
             ui.close();
         }
-        if ui.button(if liked { "Remove from your library" } else { "Save to your library" }).clicked() {
-            *act = Some(Act::Like(t.clone(), !liked));
-            ui.close();
-        }
-        ui.separator();
-        if ui.button("Go to album").clicked() {
-            // An upload's album is not known until it is looked up.
-            *act = Some(if t.album_id.is_empty() { Act::FindAlbum(t.clone()) } else { Act::Open(Nav::Album(t.album_id.clone())) });
-            ui.close();
-        }
-        if !t.artists.is_empty() && ui.button("Go to artist").clicked() {
-            *act = Some(Act::Open(artist_nav(t)));
-            ui.close();
-        }
-        if let Some(page) = crate::youtube::sound_link(&t.uri) {
-            if ui.button("Open on SoundCloud").clicked() {
-                crate::open_link(&page);
-                ui.close();
-            }
-        }
         if crate::youtube::is_video(&t.uri) {
             if ui.button("Similar on YouTube").clicked() {
                 *act = Some(Act::Open(Nav::YouTube(crate::youtube::link(t))));
                 ui.close();
             }
-        } else {
-            if ui.button("Wrong version? Choose another").on_hover_text("Shows the uploads this song could play from. The one you pick is remembered").clicked() {
-                *act = Some(Act::Rematch(t.clone()));
-                ui.close();
-            }
-            if ui.button("Go to song radio").clicked() {
-                *act = Some(Act::Open(Nav::Radio(crate::radio_card(t))));
-                ui.close();
-            }
+        } else if ui.button("Go to song radio").clicked() {
+            *act = Some(Act::Open(Nav::Radio(crate::radio_card(t))));
+            ui.close();
         }
         ui.separator();
+        // Keeping: in the library, in a playlist, or out of this one.
+        if ui.button(if liked { "Remove from your library" } else { "Save to your library" }).clicked() {
+            *act = Some(Act::Like(t.clone(), !liked));
+            ui.close();
+        }
         ui.menu_button("Add to playlist", |ui| {
             if let Some(edit) = playlist_choices(ui, playlists, &t.name, || vec![t.clone()]) {
                 *act = Some(edit);
-            }
-        });
-        ui.menu_button("Download", |ui| {
-            if let Some(kind) = export_choices(ui) {
-                *act = Some(Act::Export(t.clone(), kind));
             }
         });
         if let Some(id) = playlist_id {
@@ -4198,6 +4256,34 @@ fn song_menu(ui: &mut Ui, t: &Track, liked: bool, playlists: &[Card], playlist_i
                 ui.close();
             }
         }
+        ui.separator();
+        // Going to: who made it, and what it is from.
+        if !t.artists.is_empty() && ui.button("Go to artist").clicked() {
+            *act = Some(Act::Open(artist_nav(t)));
+            ui.close();
+        }
+        if ui.button("Go to album").clicked() {
+            // An upload's album is not known until it is looked up.
+            *act = Some(if t.album_id.is_empty() { Act::FindAlbum(t.clone()) } else { Act::Open(Nav::Album(t.album_id.clone())) });
+            ui.close();
+        }
+        if let Some(page) = crate::youtube::sound_link(&t.uri) {
+            if ui.button("Open on SoundCloud").clicked() {
+                crate::open_link(&page);
+                ui.close();
+            }
+        }
+        ui.separator();
+        // Fixing and taking away: the version it plays, and a copy as a file.
+        if !crate::youtube::is_video(&t.uri) && ui.button("Wrong version? Choose another").on_hover_text("Shows the uploads this song could play from. The one you pick is remembered for good").clicked() {
+            *act = Some(Act::Rematch(t.clone()));
+            ui.close();
+        }
+        ui.menu_button("Download", |ui| {
+            if let Some(kind) = export_choices(ui) {
+                *act = Some(Act::Export(t.clone(), kind));
+            }
+        });
 }
 
 /// The inside of an "add to playlist" menu: a new playlist, or one of the listener's
@@ -4271,4 +4357,10 @@ fn card(ui: &mut Ui, c: &Card, kind: Kind, width: f32) -> (Option<bool>, egui::R
         }
     }
     (resp.clicked().then_some(false), resp, to_artist)
+}
+
+#[cfg(test)]
+#[test]
+fn counts_set_thousands_apart() {
+    assert_eq!([count(0), count(999), count(1000), count(12480), count(1234567)], ["0", "999", "1,000", "12,480", "1,234,567"]);
 }

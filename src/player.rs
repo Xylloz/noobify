@@ -358,6 +358,13 @@ impl PlayerHandle {
 
     /// Replaces the queue and starts playing at `index`.
     pub fn play_tracks(&self, tracks: Vec<Track>, index: usize) {
+        // Songs Spotify could not describe are left out; the chosen one keeps its place.
+        let chosen = tracks.get(index).map(|t| t.uri.clone());
+        let tracks: Vec<Track> = tracks.into_iter().filter(|t| !t.unloaded()).collect();
+        if tracks.is_empty() {
+            return;
+        }
+        let index = chosen.and_then(|uri| tracks.iter().position(|t| t.uri == uri)).unwrap_or(0);
         let mut s = self.state.lock().unwrap();
         s.queue = tracks;
         s.index = Some(index);
@@ -408,7 +415,8 @@ impl PlayerHandle {
 
     /// Adds several songs to the end of the queue.
     pub fn enqueue_all(&self, tracks: Vec<Track>) {
-        if self.state.lock().unwrap().append(tracks) {
+        let tracks: Vec<Track> = tracks.into_iter().filter(|t| !t.unloaded()).collect();
+        if !tracks.is_empty() && self.state.lock().unwrap().append(tracks) {
             load_current(&self.tx, &self.loads);
         }
     }
@@ -505,8 +513,8 @@ impl PlayerHandle {
     pub fn playlist(&self, id: &str) -> Result<Vec<Track>, String> {
         let id = id.to_owned();
         self.through(|session| async move {
-            let uris = crate::shelf::playlist_uris(&session, &id).await?;
-            Ok(crate::shelf::songs(&session, &uris).await)
+            let listing = crate::shelf::playlist_uris(&session, &id).await?;
+            Ok(crate::shelf::songs(&session, &listing.uris).await)
         })?
     }
 
@@ -516,7 +524,9 @@ impl PlayerHandle {
         let (tx, rx) = std::sync::mpsc::channel();
         self.tx.send(Cmd::Session(tx)).map_err(|e| e.to_string())?;
         let (session, runtime) = rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| "Spotify did not answer".to_owned())??;
-        Ok(runtime.block_on(ask(session)))
+        // However it goes, it ends: a request that never answers would otherwise leave
+        // a page loading for good.
+        runtime.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(120), ask(session)).await }).map_err(|_| "Spotify took too long to answer. Try again in a moment.".to_owned())
     }
 
     /// An artist: picture, most played songs, and which releases there are.
@@ -658,9 +668,12 @@ impl Engine {
         match cmd {
             // (Without a Spotify account there is nothing to connect to, and no fault in that.)
             Cmd::Connect if self.offline => {}
+            // Connecting ahead, so the first song starts sooner. Nothing is playing yet,
+            // so a failure here is no song's: the sidebar says when Spotify can't be
+            // reached, and the first song played connects (and says why not) itself.
             Cmd::Connect => {
                 if let Err(e) = self.connect().await {
-                    self.fail(e);
+                    log::warn!("connecting ahead to spotify: {e}");
                 }
             }
             Cmd::LoadCurrent(n) => {
@@ -1134,16 +1147,34 @@ fn portrait(artist: &librespot_metadata::Artist, most: i32) -> Option<String> {
 }
 
 pub(crate) async fn tracks_of(session: &Session, uris: &[SpotifyUri]) -> Vec<Track> {
-    // Songs looked up before come from what was kept; only the others are asked for.
+    tracks_or_gaps(session, uris).await.into_iter().filter(|t| !t.unloaded()).collect()
+}
+
+/// As `tracks_of`, but a song Spotify would not describe stays in its place as a
+/// gap (see `Track::unloaded`), for lists that must show all they hold.
+///
+/// Songs looked up before come from what was kept; only the others are asked for, a
+/// few at a time across all callers (see `LOOKUPS`), each given a while to answer.
+/// The ones that fail are asked again twice, more slowly, before they are left as
+/// gaps: a burst can be turned away for a moment, and that is no reason to lose them.
+pub(crate) async fn tracks_or_gaps(session: &Session, uris: &[SpotifyUri]) -> Vec<Track> {
     let keys: Vec<String> = uris.iter().map(|u| u.to_uri().unwrap_or_default()).collect();
     let mut have: Vec<Option<Track>> = with_known(|known| keys.iter().map(|k| known.get(k).cloned()).collect());
-    let missing: Vec<usize> = (0..uris.len()).filter(|&i| have[i].is_none()).collect();
     let mut found = Vec::new();
-    for chunk in missing.chunks(24) {
+    for (pass, pause) in [(0, 0u64), (1, 1500), (2, 5000)] {
+        let missing: Vec<usize> = (0..uris.len()).filter(|&i| have[i].is_none()).collect();
+        if missing.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
         let mut jobs = tokio::task::JoinSet::new();
-        for &i in chunk {
+        for i in missing {
             let (session, uri) = (session.clone(), uris[i].clone());
-            jobs.spawn(async move { (i, librespot_metadata::Track::get(&session, &uri).await.ok()) });
+            jobs.spawn(async move {
+                let _turn = LOOKUPS.acquire().await;
+                let asked = tokio::time::timeout(std::time::Duration::from_secs(15), librespot_metadata::Track::get(&session, &uri));
+                (i, asked.await.ok().and_then(|t| t.ok()))
+            });
         }
         for (i, t) in jobs.join_all().await {
             if let Some(t) = t {
@@ -1152,9 +1183,26 @@ pub(crate) async fn tracks_of(session: &Session, uris: &[SpotifyUri]) -> Vec<Tra
                 have[i] = Some(track);
             }
         }
+        if pass == 2 {
+            let left = have.iter().filter(|t| t.is_none()).count();
+            if left > 0 {
+                log::warn!("spotify would not describe {left} of {} songs", uris.len());
+            }
+        }
     }
     keep_known(found);
-    have.into_iter().flatten().collect()
+    have.into_iter().zip(keys).map(|(t, uri)| t.unwrap_or(Track { uri, ..Default::default() })).collect()
+}
+
+/// How many songs are asked of Spotify at once, by everything together: the liked
+/// songs being filled in behind and a playlist being opened share these, and leave
+/// the playback session room for the music itself.
+static LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
+
+/// Of these songs, the Spotify ones not looked up yet, each once.
+pub(crate) fn unknown(uris: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    with_known(|known| uris.iter().filter(|u| u.starts_with("spotify:track:") && !known.contains_key(*u) && seen.insert(u.as_str())).cloned().collect())
 }
 
 /// A song as the playback session describes it.
@@ -1184,8 +1232,10 @@ fn track_from(t: &librespot_metadata::Track) -> Track {
 /// songs new to them are asked of Spotify (a request each).
 static KNOWN: Mutex<Option<std::collections::HashMap<String, Track>>> = Mutex::new(None);
 
+/// Beside the settings, not with the pages: songs are the same whichever account is
+/// signed in, so signing out keeps them.
 fn known_file() -> std::path::PathBuf {
-    crate::config::dir().join("pages").join("spotify-songs.json")
+    crate::config::dir().join("spotify-songs.json")
 }
 
 fn with_known<T>(f: impl FnOnce(&mut std::collections::HashMap<String, Track>) -> T) -> T {
@@ -1205,13 +1255,15 @@ fn keep_known(found: Vec<(String, Track)>) {
         }
         known.extend(found);
     });
+    // Written at most every ten seconds, from a copy: a big library's list takes a
+    // moment to write, and lookups must not wait on it.
     static WRITING: AtomicBool = AtomicBool::new(false);
     if !WRITING.swap(true, Ordering::SeqCst) {
         std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_secs(3));
+            std::thread::sleep(std::time::Duration::from_secs(10));
             WRITING.store(false, Ordering::SeqCst);
-            if let Ok(json) = with_known(|known| serde_json::to_vec(known)) {
-                let _ = std::fs::create_dir_all(crate::config::dir().join("pages"));
+            let copy = with_known(|known| known.clone());
+            if let Ok(json) = serde_json::to_vec(&copy) {
                 let _ = crate::config::save(known_file(), json);
             }
         });

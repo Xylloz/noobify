@@ -34,7 +34,7 @@ rfd = { version = "0.15", default-features = false }
 # flyout, Quick Settings, the lock screen, and where media keys go.
 souvlaki = { version = "0.9.3", default-features = false }
 raw-window-handle = "0.6.2"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_Security", "Win32_Globalization", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Memory", "Win32_Graphics_Gdi", "Win32_System_Power"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_Security", "Win32_Globalization", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_JobObjects", "Win32_System_ProcessStatus", "Win32_System_Memory", "Win32_Graphics_Gdi", "Win32_System_Power", "Win32_Storage_FileSystem"] }
 
 [features]
 # Counts every allocation, for the memory lines of `--trace` (see src/mem.rs).

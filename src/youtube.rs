@@ -1613,7 +1613,14 @@ pub fn source_for(track: &Track, match_spotify: bool) -> Option<Source> {
         let song = (!track.name.is_empty() && !artist.is_empty() && !track.uri.contains("soundcloud:")).then(|| (format!("{artist} - {}", track.name), track.duration_ms / 1000));
         return Some(Source::Video(track.uri.trim_start_matches("youtube:").to_owned(), song));
     }
-    if !found && (!match_spotify || !track.uri.starts_with("spotify:track:")) {
+    // A local file in a Spotify playlist: never Spotify's to play, so always matched.
+    if track.uri.starts_with("spotify:local:") {
+        let mut hash = 0xcbf29ce484222325u64;
+        track.uri.bytes().for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
+        let query = if artist.is_empty() { track.name.clone() } else { format!("{artist} - {}", track.name) };
+        return Some(Source::Match(query, track.duration_ms / 1000, format!("lo-{hash:016x}")));
+    }
+    if !found && (!match_spotify || !track.uri.starts_with("spotify:track:")) || track.unloaded() {
         return None;
     }
     let from = if crate::discogs::is_found(&track.uri) { "dg" } else if found { "dz" } else { "sp" };

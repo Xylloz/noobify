@@ -136,11 +136,22 @@ struct Page {
     tiles: Vec<(Kind, Card)>,
     tracks: Vec<Track>,
     sections: Vec<Section>,
+    /// How many songs the list holds in all, once known: a long one arrives a batch
+    /// at a time, and says how far it is.
+    #[serde(default)]
+    total: usize,
+    /// What the list shows differently from Spotify (local files, episodes), or nothing.
+    #[serde(default)]
+    note: String,
 }
 
 enum Msg {
     Rice(theme::Rice),
     Auth(Result<Arc<Auth>, String>),
+    /// The copy of a page kept from last time, read from disk (see `go`).
+    Kept(u64, Page),
+    /// How many songs a list holds in all, and its note (see `Page::total`).
+    Expect(u64, usize, String),
     /// Spotify could not be reached to renew the saved sign-in (why); trying again.
     Reconnecting(String),
     /// The saved sign-in renewed (Ok), or Spotify turned it down (Err: why).
@@ -292,6 +303,12 @@ struct App {
     library_error: Option<String>,
     /// Whether Spotify has answered with the library since noobify started.
     library_read: bool,
+    /// Play was pressed on this page (its id) while its songs were still arriving:
+    /// the rest join the queue as they come.
+    playing_from: Option<u64>,
+    /// The page's songs in lower case (name, artists, album), for the filter: made
+    /// once per list, not every frame. (How many songs, which visit, the text.)
+    lowered: (usize, u64, Vec<String>),
     /// Renewing the saved sign-in is waiting for a network: why it failed last.
     reconnecting: Option<String>,
     api: Option<Api>,
@@ -810,6 +827,21 @@ fn snapshot_path(key: &str) -> Option<std::path::PathBuf> {
     (!is_dig(key)).then(|| config::dir().join("pages").join(format!("{safe}.json")))
 }
 
+/// Writes a page's copy for next time, on a worker: a long playlist's is megabytes.
+/// One that came back blank (Home while Spotify could not be reached) is not kept
+/// over the last good one.
+fn keep_page(file: std::path::PathBuf, page: Page) {
+    if page.tracks.is_empty() && page.sections.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        if let Ok(json) = serde_json::to_string(&page) {
+            let _ = std::fs::create_dir_all(config::dir().join("pages"));
+            let _ = crate::config::save(file, json);
+        }
+    });
+}
+
 /// What a page is known by, for keeping a copy of it; None for one not kept.
 fn page_key(nav: &Nav) -> Option<String> {
     Some(match nav {
@@ -973,6 +1005,8 @@ impl App {
             library_error: None,
             library_read: false,
             reconnecting: None,
+            playing_from: None,
+            lowered: Default::default(),
             liked: Default::default(),
             yt_saved: {
                 let saved = youtube::saved();
@@ -1253,21 +1287,22 @@ impl App {
                     // opens whole at once, the first time too. Only songs not looked up
                     // before are asked for, so after the first run this is a request a
                     // playlist.
+                    // Only one at a time (a retry of the library starts this again).
+                    static FILLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if FILLING.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
                     std::thread::sleep(Duration::from_secs(15));
-                    let fill = |uris: &[String]| {
-                        for some in uris.chunks(100) {
-                            let _ = player.through(|session| async move { shelf::songs(&session, some).await });
-                            std::thread::sleep(Duration::from_millis(300));
-                        }
-                    };
-                    if let Ok(liked) = liked {
-                        fill(&liked);
-                    }
+                    let mut all: Vec<String> = liked.map(|l| (*l).clone()).unwrap_or_default();
                     for id in lists {
-                        if let Ok(Ok(uris)) = player.through(|session| async move { shelf::playlist_uris(&session, &id).await }) {
-                            fill(&uris);
+                        if let Ok(Ok(listing)) = player.through(|session| async move { shelf::playlist_uris(&session, &id).await }) {
+                            all.extend(listing.uris);
                         }
+                        std::thread::sleep(Duration::from_millis(200));
                     }
+                    // A song in several playlists is looked up once.
+                    shelf::fill(&player, crate::player::unknown(&all));
+                    FILLING.store(false, Ordering::SeqCst);
                 }
                 Ok((_, Err(e))) | Err(e) => send(Msg::LibraryFailed(e)),
             }
@@ -1421,6 +1456,7 @@ impl App {
         self.dig_dry = false;
         self.popular_all = false;
         self.releases_loading = false;
+        self.playing_from = None;
 
         // Pages that need no network.
         match &nav {
@@ -1477,19 +1513,45 @@ impl App {
         }
         let Some(api) = self.api.clone() else { return };
         self.loading = true;
-        // Show what this page held last time at once; the fresh copy replaces it.
-        if let Some(mut page) = snapshot_file(&nav).and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| serde_json::from_str::<Page>(&s).ok()) {
-            page.label = match nav {
-                Nav::Liked | Nav::Playlist(_) => "playlist",
-                Nav::Album(_) => "album",
-                Nav::Artist(_) => "artist",
-                _ => "",
-            };
-            self.check_liked(&ctx.clone(), &page.tracks);
-            self.page = page;
-            self.fresh = Some(Page::default());
+        // Show what this page held last time at once; the fresh copy replaces it. A
+        // small copy is read here; a big one (a long playlist is megabytes) on a
+        // worker, so the click never freezes the window (see `Msg::Kept`).
+        if let Some(file) = snapshot_file(&nav) {
+            let small = std::fs::metadata(&file).is_ok_and(|m| m.len() < 256 * 1024);
+            let read = move || std::fs::read_to_string(file).ok().and_then(|s| serde_json::from_str::<Page>(&s).ok());
+            if small {
+                if let Some(page) = read() {
+                    self.show_kept(ctx, page);
+                }
+            } else {
+                let (tx, ctx) = (self.tx.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    if let Some(page) = read() {
+                        let _ = tx.send(Msg::Kept(id, page));
+                        ctx.request_repaint();
+                    }
+                });
+            }
         }
         self.fetch(ctx, api, nav, id, self.load_id.clone(), None);
+    }
+
+    /// Puts up the copy of the page kept from last time while the fresh one loads
+    /// behind it. What arrived before it carries on behind it too, and takes over once
+    /// it holds more, or is done (see `Msg::Tracks` and `Msg::Done`).
+    fn show_kept(&mut self, ctx: &egui::Context, mut page: Page) {
+        page.label = match self.nav {
+            Some(Nav::Liked | Nav::Playlist(_)) => "playlist",
+            Some(Nav::Album(_)) => "album",
+            Some(Nav::Artist(_)) => "artist",
+            _ => "",
+        };
+        if page.tracks.len() <= self.page.tracks.len() && page.sections.len() <= self.page.sections.len() {
+            return;
+        }
+        self.check_liked(ctx, &page.tracks);
+        let arrived = std::mem::replace(&mut self.page, page);
+        self.fresh = Some(arrived);
     }
 
     /// The Dig made ready ahead in an earlier run, if it is for the filter as now set.
@@ -1583,9 +1645,8 @@ impl App {
                     }
                 }
                 if result.is_ok() {
-                    if let (Some(file), Ok(json)) = (snapshot_path(&key), serde_json::to_string(&page)) {
-                        let _ = std::fs::create_dir_all(config::dir().join("pages"));
-                        let _ = crate::config::save(file, json);
+                    if let Some(file) = snapshot_path(&key) {
+                        keep_page(file, page.clone());
                     }
                     self.keep_ready(key, page);
                 }
@@ -1936,7 +1997,9 @@ impl App {
                     Nav::Liked => {
                         send(Msg::Page(id, Page { label: "playlist", title: "Liked Songs".into(), ..Default::default() }));
                         // Songs liked from YouTube lead; they are already on this computer.
-                        send(Msg::Tracks(id, youtube::saved()));
+                        let saved = youtube::saved();
+                        let from_youtube = saved.len();
+                        send(Msg::Tracks(id, saved));
                         if !api.connected() {
                             return Ok(());
                         }
@@ -1957,10 +2020,12 @@ impl App {
                         }
                         let mut uris = (*shelf::liked_shared(player)?).clone();
                         uris.retain(|uri| !unliked.contains(uri) && !shown.contains(uri));
+                        send(Msg::Expect(id, from_youtube + shown.len() + uris.len(), String::new()));
                         for some in uris.chunks(100) {
                             if !alive() {
                                 break;
                             }
+                            shelf::busy();
                             send(Msg::Tracks(id, player.through(|session| async move { shelf::songs(&session, some).await })?));
                         }
                         Ok(())
@@ -2000,17 +2065,21 @@ impl App {
                             // once; the others a batch at a time, in the playlist's order.
                             Some(player) => (|| {
                                 let pid = c.id.clone();
-                                let uris = player.through(|session| async move { shelf::playlist_uris(&session, &pid).await })??;
+                                let listing = player.through(|session| async move { shelf::playlist_uris(&session, &pid).await })??;
+                                let total = listing.uris.iter().filter(|u| !dropped.contains(*u)).count();
+                                send(Msg::Expect(id, total, listing.note()));
+                                let uris = listing.uris;
                                 let (first, rest) = uris.split_at(uris.len().min(30));
                                 for (n, some) in std::iter::once(first).chain(rest.chunks(100)).enumerate() {
                                     if !alive() {
                                         break;
                                     }
+                                    shelf::busy();
                                     let songs = player.through(|session| async move { shelf::songs(&session, some).await })?;
                                     // The first songs' sound starts arriving, as an album's
                                     // does, so a click on Play starts at once.
                                     if n == 0 {
-                                        youtube::warm(&songs);
+                                        youtube::warm(&songs.iter().filter(|t| !t.unloaded()).cloned().collect::<Vec<_>>());
                                     }
                                     send(Msg::Tracks(id, songs));
                                 }
@@ -3044,7 +3113,23 @@ impl App {
                     }
                 }
                 Msg::Tiles(id, tiles) if id == current => self.fresh.as_mut().unwrap_or(&mut self.page).tiles = tiles,
-                Msg::Tracks(id, t) if id == current => {
+                Msg::Kept(id, page) if id == current && self.loading => self.show_kept(ctx, page),
+                Msg::Expect(id, total, note) if id == current => {
+                    let page = self.fresh.as_mut().unwrap_or(&mut self.page);
+                    (page.total, page.note) = (total, note);
+                }
+                Msg::Tracks(id, mut t) if id == current => {
+                    // Taken out here while the list was loading: stays out.
+                    if let Some(Nav::Playlist(c)) = &self.nav {
+                        let dropped = library::dropped(&c.id);
+                        t.retain(|t| !dropped.contains(&t.uri));
+                    }
+                    // Play was pressed before all had arrived: the rest join the queue.
+                    if self.playing_from == Some(id) && self.fresh.is_none() {
+                        if let Some(player) = &self.player {
+                            player.enqueue_all(t.clone());
+                        }
+                    }
                     self.check_liked(ctx, &t);
                     self.fresh.as_mut().unwrap_or(&mut self.page).tracks.extend(t);
                     // A saved copy smaller than what is now arriving (one kept from a
@@ -3053,6 +3138,8 @@ impl App {
                     // instead of the short copy passing for the whole of it.
                     if self.fresh.as_ref().is_some_and(|f| f.tracks.len() > self.page.tracks.len()) {
                         self.page = self.fresh.take().unwrap();
+                        // What was playing came from the copy, which held these too.
+                        self.playing_from = None;
                     }
                 }
                 Msg::Dug(id, more) => {
@@ -3092,17 +3179,31 @@ impl App {
                         self.sign_in_ended(&why);
                         continue;
                     }
+                    self.playing_from = None;
+                    // Much emptier than the copy shown: rows that failed to load (as
+                    // Home's do while Spotify can't be reached), not a page that changed.
+                    let thin = |new: &Page, old: &Page| new.sections.len() * 2 < old.sections.len() || (new.tiles.is_empty() && !old.tiles.is_empty());
                     match (self.fresh.take(), &result) {
-                        // The saved copy stays up if the fresh one could not be fetched.
-                        (Some(_), Err(_)) => continue,
-                        (Some(fresh), Ok(_)) => self.page = fresh,
+                        // The saved copy stays up if the fresh one could not be fetched,
+                        // and says so.
+                        (Some(_), Err(e)) => {
+                            self.say(format!("Couldn't check for changes, so this is the copy from last time. ({e})"), None);
+                            continue;
+                        }
+                        (Some(fresh), Ok(_)) if thin(&fresh, &self.page) => continue,
+                        (Some(mut fresh), Ok(_)) => {
+                            if let Some(Nav::Playlist(c)) = &self.nav {
+                                let dropped = library::dropped(&c.id);
+                                fresh.tracks.retain(|t| !dropped.contains(&t.uri));
+                            }
+                            self.page = fresh;
+                        }
                         _ => {}
                     }
                     self.page_error = result.err();
                     if self.page_error.is_none() {
-                        if let (Some(file), Ok(json)) = (self.nav.as_ref().and_then(snapshot_file), serde_json::to_string(&self.page)) {
-                            let _ = std::fs::create_dir_all(config::dir().join("pages"));
-                            let _ = crate::config::save(file, json);
+                        if let Some(file) = self.nav.as_ref().and_then(snapshot_file) {
+                            keep_page(file, self.page.clone());
                         }
                     }
                     if let Some(key) = self.nav.as_ref().filter(|n| keeps(n) && self.page_error.is_none()).and_then(page_key) {

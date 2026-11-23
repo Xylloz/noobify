@@ -130,6 +130,37 @@ pub fn again() {
     AGAIN.store(true, Ordering::Relaxed);
 }
 
+/// What the bank may hold: the size set, unless the drive it is on is running out of
+/// room, when it gives way to keep a few GB free for everything else (it never goes
+/// below 1 GB). `holds`: what it holds now. True when the drive set the limit.
+pub fn limit_for(gb: u32, holds: u64) -> (u64, bool) {
+    const GB: u64 = 1_000_000_000;
+    let set = gb.max(1) as u64 * GB;
+    match free_space(&crate::youtube::bank_dir()) {
+        Some(free) => {
+            let room = (holds + free).saturating_sub(3 * GB).max(GB);
+            if room < set { (room, true) } else { (set, false) }
+        }
+        None => (set, false),
+    }
+}
+
+/// The space left for this program on the drive `dir` is on.
+#[cfg(windows)]
+fn free_space(dir: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let _ = std::fs::create_dir_all(dir);
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(not(windows))]
+fn free_space(_: &std::path::Path) -> Option<u64> {
+    None
+}
+
 /// Starts the keeper: it tidies now, after songs come in (once things are quiet for a
 /// little), and every half hour.
 pub fn start() {
@@ -203,9 +234,9 @@ fn key_for(uri: &str) -> Option<String> {
 /// leftovers of songs no longer there.
 pub fn tidy() {
     let cfg = config::load();
-    let limit = cfg.bank_gb.max(1) as u64 * 1_000_000_000;
     let now = crate::now_secs();
     let songs = songs();
+    let limit = limit_for(cfg.bank_gb, songs.iter().map(|s| s.bytes).sum()).0;
     let (out, _) = plan(&songs, limit, cfg.bank_full == 1, now);
     let busy = crate::youtube::busy();
     let mut gone = HashSet::new();

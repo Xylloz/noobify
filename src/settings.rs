@@ -476,11 +476,15 @@ impl App {
         let held = crate::bank::held();
         let size = |bytes: u64| if bytes < 1_000_000_000 { format!("{} MB", bytes / 1_000_000) } else { format!("{:.1} GB", bytes as f64 / 1e9) };
         let about = format!(
-            "Songs start instantly from here: {} songs, {}. Saved, liked and most played always stay ({}, {}).",
+            "Songs start instantly from here: {} songs, {}. Saved, liked and most played always stay ({}, {}).{}",
             held.songs,
             size(held.bytes),
             held.kept,
-            size(held.kept_bytes)
+            size(held.kept_bytes),
+            match crate::bank::limit_for(cfg.bank_gb, held.bytes) {
+                (room, true) => format!(" Your drive is nearly full, so it keeps to {} for now.", size(room)),
+                _ => String::new(),
+            }
         );
         let mut cleared = None;
         row_wide(ui, "Song bank", &about, |ui| {
