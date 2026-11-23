@@ -1930,16 +1930,15 @@ impl App {
             // songs left a new song wherever the last one ended until its first line was sung.
             egui::ScrollArea::vertical().id_salt(("lyrics", &t.uri)).auto_shrink([false, false]).show(&mut right, |ui| {
                 ui.spacing_mut().item_spacing.y = if listing { 2.0 } else { 10.0 };
-                // Lines fade out as they near the top or bottom of the space, instead of
-                // being cut off part-way through by its edge.
-                let fade_room = (area.height() * 0.14).clamp(28.0, 72.0);
-                // The first lines start clear of the fade, and sit there until the song
-                // moves past them.
-                ui.add_space(fade_room);
+                // No lead-in: the first lines sit level with the top of the cover until the
+                // song moves past them.
+                ui.add_space(if listing { area.height() * 0.06 } else { 0.0 });
+                // A line the space's edge cuts through fades by how much of it is cut off,
+                // instead of showing sliced in half; a line wholly in view stays as it is.
                 let edge = |ui: &Ui, tall: f32| {
-                    let middle = ui.cursor().top() + tall / 2.0;
-                    let room = (middle - area.top()).min(area.bottom() - middle);
-                    (room / fade_room).clamp(0.0, 1.0).powf(1.4)
+                    let top = ui.cursor().top();
+                    let seen = (top + tall).min(area.bottom()) - top.max(area.top());
+                    (seen / tall).clamp(0.0, 1.0).powf(1.5)
                 };
                 for (i, (ms, words)) in lines.iter().enumerate() {
                     let here = now == Some(i);
