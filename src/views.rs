@@ -224,10 +224,10 @@ impl eframe::App for App {
             ui.ctx().data_mut(|d| d.remove_temp::<f32>(egui::Id::unique("queue-left")));
         }
         if queue_on {
-            // Never narrower than the top bar's account corner needs to sit over it.
+            // At its narrowest, and at first, the top bar's account corner sits over it.
             let fit: f32 = ui.ctx().data(|d| d.get_temp(egui::Id::unique("queue-min"))).unwrap_or(0.0);
             let low = fit.max(240.0);
-            let shown = egui::Panel::right("queue").default_size(290.0).size_range(low..=(window_w * 0.3).max(low)).show_separator_line(false).frame(tile(false)).show(ui, |ui| {
+            let shown = egui::Panel::right("queue").default_size(low).size_range(low..=(window_w * 0.3).max(low)).show_separator_line(false).frame(tile(false)).show(ui, |ui| {
                 // Drawn in a space of the panel's own size: a line wider than the panel
                 // is cut off or wraps, and never widens the panel (which then stayed wide).
                 let room = ui.available_rect_before_wrap();
@@ -825,18 +825,13 @@ impl App {
                 // The listener's own corner: their name with a round mark, and under it
                 // their stats, Settings and the Spotify connection.
                 let name = self.profile_name();
-                // With the queue open, the mark sits right over the queue's left edge (where
-                // its words start): the space before it takes up the difference, and a queue
-                // too narrow for that is widened to fit.
+                // The corner keeps its place whatever the queue's width: it belongs to the
+                // top bar, not the queue. The queue's narrowest (and first) width is the one
+                // where the mark sits right over its left edge, where its words start.
                 if let Some(left) = ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("queue-left"))) {
-                    let chip_left = left - CHIP_PAD;
-                    let spare = ui.available_rect_before_wrap().right() - (chip_left + profile_chip_w(ui, &name));
-                    if spare > 0.0 {
-                        ui.add_space(spare);
-                    } else if spare < -0.5 {
-                        let w: f32 = ctx.data(|d| d.get_temp(egui::Id::unique("queue-w"))).unwrap_or(290.0);
-                        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("queue-min"), w - spare));
-                    }
+                    let spare = ui.available_rect_before_wrap().right() - (left - CHIP_PAD + profile_chip_w(ui, &name));
+                    let w: f32 = ctx.data(|d| d.get_temp(egui::Id::unique("queue-w"))).unwrap_or(290.0);
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("queue-min"), w - spare));
                 }
                 let mut to_settings = keys::hit(ui.ctx(), Hot::Settings);
                 let mut to_stats = false;
@@ -3385,8 +3380,9 @@ impl App {
                             Row::Head(text, n) => {
                                 // Big enough to catch while scrolling past. The name starts
                                 // where the songs' covers do; on the right, the fold
-                                // chevron at the songs' button column, and (on hover) a ×
-                                // that clears the section. The whole line folds it.
+                                // chevron under the panel's close ×, and (on hover) a Clear
+                                // beside it, as the queue's own Clear is written. The whole
+                                // line folds it.
                                 let line = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 26.0), rect.max);
                                 let hit = ui.interact(line, ui.scope_id().with(("recent-head", *text)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                                 let shut = self.recent_folded.contains(text);
@@ -3398,11 +3394,18 @@ impl App {
                                 let words = ui.painter().text(pos2(line.left() + 5.0, mid_y), Align2::LEFT_CENTER, *text, FontId::new(14.0, theme::bold()), p.accent2);
                                 ui.painter().text(pos2(words.right() + 8.0, mid_y), Align2::LEFT_CENTER, n.to_string(), FontId::monospace(12.0), p.dim);
                                 // A drawn chevron: down when open, right when shut.
-                                let c = pos2(line.right() - 17.0, mid_y);
+                                let c = pos2(line.right() - 11.0, mid_y);
                                 let pts = if shut { [c + vec2(-2.0, -4.5), c + vec2(2.5, 0.0), c + vec2(-2.0, 4.5)] } else { [c + vec2(-4.5, -2.0), c + vec2(0.0, 2.5), c + vec2(4.5, -2.0)] };
                                 ui.painter().add(egui::Shape::line(pts.to_vec(), Stroke::new(1.6, if over { p.text } else { p.dim })));
-                                let x = Rect::from_center_size(pos2(line.right() - 43.0, mid_y), vec2(22.0, 22.0));
-                                if over && ctl_at(ui, x, &format!("recent-clear-{text}"), "\u{f00d}", 12.0, p.dim, &format!("Clear {} from Recent", text.to_lowercase())).clicked() {
+                                let clear = over && {
+                                    let font = FontId::monospace(12.0);
+                                    let w = ui.painter().layout_no_wrap("Clear".into(), font.clone(), p.dim).size().x;
+                                    let at = Rect::from_center_size(pos2(line.right() - 28.0 - w / 2.0, mid_y), vec2(w + 8.0, 20.0));
+                                    let b = ui.interact(at, ui.scope_id().with(("recent-clear", *text)), Sense::click()).on_hover_text(format!("Clear {} from Recent", text.to_lowercase()));
+                                    ui.painter().text(at.center(), Align2::CENTER_CENTER, "Clear", font, if b.hovered() { p.text } else { p.dim });
+                                    b.clicked()
+                                };
+                                if clear {
                                     let now = crate::now_secs();
                                     let uris = self.history.iter().filter(|(at, _)| recent_group(now, *at) == *text).map(|(_, t)| t.uri.clone()).collect();
                                     forget = Some((uris, format!("Cleared {n} song{} from Recent", if *n == 1 { "" } else { "s" })));
@@ -3544,11 +3547,16 @@ impl App {
             for (r, i, t) in visible {
                 // The picked-up highlight goes behind the row, not over its cover and words.
                 let under = ui.painter().add(egui::Shape::Noop);
+                // Held and moved, the row is picked up. The handle lies under the row
+                // (its cover, Remove and Not interested take their clicks first) and
+                // senses clicks too, so a press only becomes a drag once the pointer
+                // has moved: egui picks up a drag-only handle the moment it's pressed,
+                // and every click on the row's buttons started a drag instead.
+                let slot = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 50.0));
+                let grip = ui.interact(slot, ui.scope_id().with(("queue-grip", r)), Sense::click_and_drag());
                 let (start, pressed, row) = song_row_with(ui, &t, false, &[("\u{f00d}", "Remove from queue"), ("\u{f05e}", "Not interested: remove it and stop suggesting it")]);
                 rects.push((r, row.rect));
                 row.context_menu(|ui| song_menu(ui, &t, self.is_liked(&t.uri), None, &mut pick));
-                // Held and moved, the row is picked up (a click still plays or opens).
-                let grip = ui.interact(row.rect, row.id.with("drag"), Sense::drag());
                 if grip.drag_started() {
                     drag = Some(r);
                 }
@@ -3680,7 +3688,7 @@ impl App {
                     add_all |= resp.clicked();
                     continue;
                 }
-                let (start, pressed, row) = song_row_with(ui, fresh[i], false, &[("+", "Add to queue"), ("\u{f00d}", "Not interested: stop suggesting it")]);
+                let (start, pressed, row) = song_row_with(ui, fresh[i], false, &[("+", "Add to queue"), ("\u{f05e}", "Not interested: stop suggesting it")]);
                 row.context_menu(|ui| song_menu(ui, fresh[i], self.is_liked(&fresh[i].uri), None, &mut pick));
                 if start {
                     play = Some(i);
