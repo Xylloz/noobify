@@ -896,7 +896,8 @@ impl App {
             let text = self.page.tracks.iter().map(|t| format!("{}\u{1}{}\u{1}{}", t.name, t.artists, t.album).to_lowercase()).collect();
             self.lowered = (self.page.tracks.len(), self.visit, text);
         }
-        let shown: Vec<usize> = (0..self.page.tracks.len()).filter(|&i| needle.is_empty() || self.lowered.2[i].contains(&needle)).collect();
+        // Songs Spotify hasn't described (yet: they're asked for again) aren't shown.
+        let shown: Vec<usize> = (0..self.page.tracks.len()).filter(|&i| !self.page.tracks[i].unloaded() && (needle.is_empty() || self.lowered.2[i].contains(&needle))).collect();
         let (playing_uri, is_playing) = match &self.player {
             Some(pl) => {
                 let s = pl.state.lock().unwrap();
@@ -1172,7 +1173,7 @@ impl App {
                 if gaps > 0 && !self.loading {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        let words = if gaps == 1 { "1 song couldn't be got from Spotify. It's greyed out below.".to_owned() } else { format!("{} songs couldn't be got from Spotify. They're greyed out below.", count(gaps)) };
+                        let words = if gaps == 1 { "1 song hasn't come from Spotify yet. It's asked for again in a moment, and shows up when it comes.".to_owned() } else { format!("{} songs haven't come from Spotify yet. They're asked for again in a moment, and show up as they come.", count(gaps)) };
                         ui.label(RichText::new(words).size(12.0).color(p.dim));
                         if ui.link(RichText::new("Try again").size(12.0)).clicked() {
                             act = self.nav.clone().map(Act::Reload);

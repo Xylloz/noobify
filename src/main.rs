@@ -168,6 +168,9 @@ enum Msg {
     Dug(u64, Vec<Track>),
     Tiles(u64, Vec<(Kind, Card)>),
     Tracks(u64, Vec<Track>),
+    /// Songs that Spotify wouldn't describe at first, got on asking again: each takes
+    /// its gap's place in the list.
+    Filled(u64, Vec<Track>),
     Section(u64, Section),
     /// Covers found after their cards were shown, matched to them by id.
     Covers(u64, Vec<Card>),
@@ -870,9 +873,32 @@ fn artist_named(api: &api::Api, spotify: bool, name: &str) -> Option<Card> {
 /// The page a link put in the search box stands for: a Spotify playlist, album, artist
 /// or song (`open.spotify.com/...` or `spotify:...`), or a YouTube or SoundCloud video,
 /// playlist or set. None for anything else, which is searched for.
+/// A short Spotify share link, as the phone app gives.
+fn short_spotify(text: &str) -> bool {
+    ["spotify.link/", "spoti.fi/"].iter().any(|h| text.contains(h)) && text.starts_with("https://")
+}
+
+/// Where a short share link leads (its first redirect), without following it further.
+fn follow_short(url: &str) -> Option<String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false).timeout_global(Some(Duration::from_secs(8))).build().into();
+    let answer = agent.get(url).call().ok()?;
+    answer.headers().get("location")?.to_str().ok().map(str::to_owned)
+}
+
+/// Puts songs got late into the gaps they left in `tracks` (see `Track::unloaded`).
+fn fill_gaps(tracks: &mut [Track], got: Vec<Track>) {
+    for t in got {
+        if let Some(gap) = tracks.iter_mut().find(|g| g.unloaded() && g.uri == t.uri) {
+            *gap = t;
+        }
+    }
+}
+
 fn pasted(text: &str) -> Option<Nav> {
     let text = text.trim();
-    if youtube::is_link(text) {
+    // A phone's share link (spotify.link/…, spoti.fi/…) is followed to the page it
+    // stands for once the page loads (see `Nav::YouTube`).
+    if youtube::is_link(text) || short_spotify(text) {
         return Some(Nav::YouTube(text.to_owned()));
     }
     let rest = text.strip_prefix("spotify:").map(|r| r.replacen(':', "/", 1)).or_else(|| {
@@ -1769,6 +1795,7 @@ impl App {
             Msg::Page(_, p) => *page = p,
             Msg::Tiles(_, tiles) => page.tiles = tiles,
             Msg::Tracks(_, t) => page.tracks.extend(t),
+            Msg::Filled(_, t) => fill_gaps(&mut page.tracks, t),
             Msg::Section(_, s) => page.sections.push(s),
             Msg::Covers(_, found) => {
                 for card in page.sections.iter_mut().flat_map(|s| s.cards.iter_mut()).filter(|c| c.art.is_none()) {
@@ -1982,6 +2009,12 @@ impl App {
                         let sub = if year.is_empty() { card.sub } else { format!("{} · {year}", card.sub) };
                         youtube::warm(&tracks);
                         send(Msg::Page(id, Page { label: "album", title: card.name, sub, art: card.art, tracks, ..Default::default() }));
+                        Ok(())
+                    }
+                    Nav::YouTube(url) if short_spotify(&url) => {
+                        let long = follow_short(&url).ok_or("That Spotify link couldn't be opened")?;
+                        let nav = pasted(&long).filter(|_| !short_spotify(&long)).ok_or("That Spotify link isn't a playlist, album, artist or song")?;
+                        send(Msg::Go(nav));
                         Ok(())
                     }
                     Nav::YouTube(url) => {
@@ -2215,6 +2248,7 @@ impl App {
                                 let total = listing.uris.iter().filter(|u| !dropped.contains(*u)).count();
                                 send(Msg::Expect(id, total, listing.note()));
                                 let uris = listing.uris;
+                                let mut gaps: Vec<String> = Vec::new();
                                 let (first, rest) = uris.split_at(uris.len().min(30));
                                 for (n, some) in std::iter::once(first).chain(rest.chunks(100)).enumerate() {
                                     if !alive() {
@@ -2227,7 +2261,29 @@ impl App {
                                     if n == 0 {
                                         youtube::warm(&songs.iter().filter(|t| !t.unloaded()).cloned().collect::<Vec<_>>());
                                     }
+                                    gaps.extend(songs.iter().filter(|t| t.unloaded()).map(|t| t.uri.clone()));
                                     send(Msg::Tracks(id, songs));
+                                }
+                                // Songs Spotify wouldn't describe (they stay hidden) are
+                                // asked for again, more slowly, while the page is open,
+                                // each shown in its place once it comes.
+                                for wait in [20, 60, 180] {
+                                    if gaps.is_empty() {
+                                        break;
+                                    }
+                                    for _ in 0..wait {
+                                        if !alive() {
+                                            return Ok(());
+                                        }
+                                        std::thread::sleep(Duration::from_secs(1));
+                                    }
+                                    let ask: Vec<librespot_core::SpotifyUri> = gaps.iter().filter_map(|u| librespot_core::SpotifyUri::from_uri(u).ok()).collect();
+                                    let got = player.through(|session| async move { player::tracks_of(&session, &ask).await }).unwrap_or_default();
+                                    gaps.retain(|u| !got.iter().any(|t| t.uri == *u));
+                                    log::info!("playlist: {} songs Spotify didn't describe came on asking again, {} still missing", got.len(), gaps.len());
+                                    if !got.is_empty() {
+                                        send(Msg::Filled(id, got));
+                                    }
                                 }
                                 Ok(())
                             })(),
@@ -3338,6 +3394,12 @@ impl App {
                         self.playing_from = None;
                     }
                 }
+                Msg::Filled(id, t) if id == current => {
+                    let page = self.fresh.as_mut().unwrap_or(&mut self.page);
+                    fill_gaps(&mut page.tracks, t);
+                    // (The filter's lower-cased copy is made again: the names changed.)
+                    self.lowered.0 = usize::MAX;
+                }
                 Msg::Dug(id, more) => {
                     (self.dig_more, self.dig_dry) = (false, more.is_empty());
                     if id == current && self.page.label == "dig" {
@@ -3636,5 +3698,27 @@ mod pasted_links {
         for text in ["daft punk", "https://open.spotify.com/playlist/short", "https://open.spotify.com/show/37i9dQZF1DXcBWIGoYBM5M", "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M/../x"] {
             assert!(pasted(text).is_none(), "{text}");
         }
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::{Nav, pasted};
+
+    #[test]
+    fn playlist_links_from_each_service_open() {
+        let is_yt = |t: &str| matches!(pasted(t), Some(Nav::YouTube(_)));
+        // YouTube: a playlist, one on YouTube Music, a video in a playlist, a short link.
+        assert!(is_yt("https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"));
+        assert!(is_yt("https://music.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"));
+        assert!(is_yt("https://youtu.be/dQw4w9WgXcQ?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"));
+        // SoundCloud: a set, and a phone's short link.
+        assert!(is_yt("https://soundcloud.com/someone/sets/some-set"));
+        assert!(is_yt("https://on.soundcloud.com/abc123"));
+        // Spotify: a link with a language and a share code, its uri, and a phone's short link.
+        assert!(matches!(pasted("https://open.spotify.com/intl-de/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc"), Some(Nav::Playlist(c)) if c.id == "37i9dQZF1DXcBWIGoYBM5M"));
+        assert!(matches!(pasted("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"), Some(Nav::Playlist(_))));
+        assert!(is_yt("https://spotify.link/ZcYhXRbPbBb"));
+        assert!(pasted("just some words").is_none());
     }
 }

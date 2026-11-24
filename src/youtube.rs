@@ -578,6 +578,16 @@ fn entries(v: &Value) -> impl Iterator<Item = &Value> {
     v["entries"].as_array().into_iter().flatten()
 }
 
+/// A playlist's placeholder for a video that is gone: YouTube keeps a deleted or
+/// private video's place in a playlist ("[Deleted video]", "[Private video]", with no
+/// uploader or length), and yt-dlp lists it. Asking again never brings it back.
+fn gone(v: &Value) -> bool {
+    let title = v["title"].as_str().unwrap_or_default();
+    let placeholder = title.is_empty() || (title.starts_with('[') && title.ends_with(']') && ["deleted", "private", "unavailable"].iter().any(|w| title.to_lowercase().contains(w)));
+    let nobody = v["channel"].as_str().or(v["uploader"].as_str()).is_none_or(str::is_empty) && v["duration"].is_null();
+    placeholder || (nobody && v["availability"].as_str().is_some_and(|a| a != "public" && a != "unlisted"))
+}
+
 /// What a pasted link turned out to be.
 pub struct Lookup {
     pub title: String,
@@ -589,6 +599,16 @@ pub struct Lookup {
 }
 
 pub fn open(url: &str) -> Result<Lookup, String> {
+    // A phone's short share link (on.soundcloud.com/…) is followed to the page itself.
+    let long;
+    let url = if url.contains("on.soundcloud.com/") {
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build().into();
+        use ureq::ResponseExt;
+        long = agent.get(url).call().map_err(|_| "That SoundCloud link couldn't be opened".to_owned())?.get_uri().to_string();
+        long.split('?').next().unwrap_or(&long)
+    } else {
+        url
+    };
     let v = dump(&[url])?;
     if v["_type"].as_str() == Some("playlist") {
         let tracks: Vec<Track> = if url.contains("soundcloud.com/") {
@@ -600,10 +620,20 @@ pub fn open(url: &str) -> Result<Lookup, String> {
             }
             free
         } else {
-            entries(&v).filter_map(track).collect()
+            entries(&v).filter(|e| !gone(e)).filter_map(track).collect()
         };
+        // Says how many were left out, so a shorter list than on YouTube isn't a mystery.
+        let left_out = if url.contains("soundcloud.com/") { 0 } else { entries(&v).filter(|e| gone(e)).count() };
+        let mut sub = channel(&v);
+        if left_out > 0 {
+            let note = format!("{left_out} deleted or private {} left out", if left_out == 1 { "video" } else { "videos" });
+            sub = if sub.is_empty() { note } else { format!("{sub} · {note}") };
+        }
+        if tracks.is_empty() {
+            return Err(if left_out > 0 { "Every video in this playlist was deleted or made private".into() } else { "This playlist is empty, or private".into() });
+        }
         let art = tracks.first().and_then(|t| t.art.clone());
-        return Ok(Lookup { title: text(&v["title"]), sub: channel(&v), art, tracks, single: false });
+        return Ok(Lookup { title: text(&v["title"]), sub, art, tracks, single: false });
     }
     let t = track(&v).ok_or(if url.contains("soundcloud.com/") { "That SoundCloud track is not there, or only a preview of it is free to play" } else { "That link is not a YouTube video or playlist" })?;
     Ok(Lookup { title: t.name.clone(), sub: t.artists.clone(), art: t.art.clone(), tracks: vec![t], single: true })
@@ -2854,6 +2884,12 @@ mod tests {
         assert!(!note_refusal(&mut gated, "c", bot, 5000));
         assert!(note_refusal(&mut Vec::new(), "d", "ERROR: [youtube] d: HTTP Error 429: Too Many Requests", 0));
         assert!(!note_refusal(&mut Vec::new(), "e", "ERROR: [youtube] e: Video unavailable", 0));
+        // A playlist's placeholders for videos that are gone aren't songs.
+        let j = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        assert!(super::gone(&j(r#"{"id":"aaaaaaaaaaa","title":"[Deleted video]","channel":null,"duration":null}"#)));
+        assert!(super::gone(&j(r#"{"id":"aaaaaaaaaaa","title":"[Private video]","channel":null,"duration":null}"#)));
+        assert!(!super::gone(&j(r#"{"id":"aaaaaaaaaaa","title":"Redbone","channel":"Childish Gambino","duration":327}"#)));
+        assert!(!super::gone(&j(r#"{"id":"aaaaaaaaaaa","title":"[Official Video]","channel":"X","duration":200}"#)));
     }
 
     #[test]
