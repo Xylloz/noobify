@@ -217,11 +217,14 @@ fn tile(active: bool) -> Frame {
 
 /// The accent border of a tile that is playing, fading in and out over its own,
 /// painted on top so nothing inside moves. `rect`: the tile's outer edge.
+///
+/// On the tile's own layer, after what's in it: a layer of its own sat level with
+/// popup windows (the shortcuts, "Wrong song?") and drew across them.
 fn lit_edge(ui: &Ui, name: &str, rect: Rect, active: bool) {
     let lit = ui.ctx().animate_bool_with_time(egui::Id::unique(("lit-edge", name)), active, 0.25);
     if lit > 0.0 {
         let p = pal();
-        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique(("lit-edge-layer", name))));
+        let painter = ui.ctx().layer_painter(ui.layer_id());
         painter.rect_stroke(rect, theme::RADIUS, Stroke::new(1.5, p.accent.gamma_multiply(lit)), egui::StrokeKind::Inside);
     }
 }
@@ -486,7 +489,6 @@ impl App {
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect().shrink(theme::GAP as f32 / 2.0)));
         let mut restore = false;
         let lit = ui.max_rect();
-        lit_edge(&ui, "mini", lit, playing);
         tile(false).show(&mut ui, |ui| {
             let full = ui.available_rect_before_wrap();
             ui.allocate_rect(full, Sense::hover());
@@ -574,6 +576,7 @@ impl App {
                 }
             }
         });
+        lit_edge(&ui, "mini", lit, playing);
         if restore {
             self.set_mini(&ctx, false);
         }
