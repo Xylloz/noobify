@@ -1,14 +1,11 @@
 # noobify
 
-A music player for Windows. YouTube and SoundCloud in one place, plus your Spotify
-library if you want it.
+A music player for Windows that puts Spotify, YouTube and SoundCloud in one place. One
+library, one queue, one search, for all of it.
 
-We wanted a proper music player for YouTube, without the clunkiness of listening on
-YouTube or the weight of the Spotify desktop app. So we made one.
-
-It has search, crates to dig through, suggestions from what you actually play, synced
-lyrics, music videos, visualisers and downloads. Your song shows on your Discord status,
-and friends can listen along.
+We got tired of choosing between listening on YouTube, which was never built for music,
+and the Spotify desktop app, which is heavy and keeps the good stuff behind Premium. So
+we made our own.
 
 Written in Rust with [egui](https://github.com/emilk/egui). Free and MIT licensed.
 
@@ -45,27 +42,54 @@ copies update themselves.
 The [releases page](https://github.com/Xylloz/noobify-releases) has the full tour for
 people installing it. What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
 
-## What makes it different
+## Why noobify
 
-- **It plays the real song.** Sped-up edits, lyric videos, live versions and covers are
-  skipped in favour of the actual record. If it picks wrong, choose another upload and it
+**Over listening on YouTube**
+
+- Just the music. No ads, no tab to keep open, and it keeps playing while you do other
+  things.
+- A real queue, playlists and a library, instead of whatever autoplay picks next.
+- Search finds the record you mean first. And everything that only exists on YouTube is
+  right there too: sped-up edits, live sets, bootleg remixes, covers. Search for it and
+  it plays like any other song. If a song plays the wrong upload, pick another and it
   remembers.
-- **Your Spotify, YouTube and SoundCloud music, all in one place.** One library and one
-  queue for all three. Spotify playlists with thousands of songs open fine, local files
-  in them included. It only reads your Spotify account.
-- **Free listen-along on Discord.** Your song shows on your status, and friends can join
-  and hear the same thing at the same moment. Nobody needs Premium.
-- **Lyrics and videos in sync.** Synced lyrics from LRCLIB, word by word when the timing's
-  there, and the official music video lined up with the record.
-- **Music you haven't heard.** The Dig has crates by sound, place and era, plus Discogs
-  records sorted by how few people own them. For you suggests from what you actually play.
-- **Stats whenever you want.** Time listened, top artists and songs, every play and
-  streaks. Import your Spotify history to start with years of it.
-- **Native and light.** Rust and egui, not a browser. Songs you've played are kept on your
-  PC, so replays start instantly.
+- Synced lyrics, word by word when the timing's there, and the official music video lined
+  up with the record when you feel like watching.
 
-## Everything else
+**Over the Spotify app**
 
+- Your playlists, liked songs and albums come straight over, even playlists with
+  thousands of songs. Local files in them show up and play too.
+- A free account plays whatever you pick, in any order.
+- About half the memory of the Spotify desktop app. It only reads your account and never
+  changes anything in it.
+- Listen along with friends on Discord for free. Nobody needs Premium.
+
+**Over SoundCloud**
+
+- SoundCloud tracks sit in the same library and queue as everything else, and your
+  SoundCloud likes and playlists show up in your library.
+- Search has a SoundCloud tab, so the underground stuff is one click away.
+
+**All in one place.** A Spotify playlist, a YouTube-only remix and a SoundCloud upload can
+sit in the same playlist and play one after another. Your library, your queue and your
+stats don't care where a song came from.
+
+**Fast, and no servers of ours.** noobify is a native app, not a website in a window. It
+talks to YouTube, Spotify and SoundCloud straight from your PC: no noobify account, and
+nothing of yours stored anywhere but your PC. The only thing we run is the small relay
+that makes listen-along work. Songs you play are kept on your PC, so replays start
+instantly, and searches and lyrics are kept too, so it asks those services far less often.
+If YouTube asks it to slow down anyway, noobify keeps playing what's already on your PC and
+fills in from SoundCloud until it's back.
+
+## Also in there
+
+- The Dig: crates by sound, place and era, plus Discogs records sorted by how few people
+  own them. For you suggests songs from what you actually play.
+- Listening stats: time listened, top artists and songs, every play and streaks. Import
+  your Spotify history to start with years of it.
+- Your song on your Discord status, with buttons for friends to listen along.
 - Paste any Spotify, YouTube or SoundCloud playlist link to open it.
 - Your own playlists, kept on your PC, with songs from anywhere.
 - Chapters for long mixes, and downloads as MP3 or WAV.
@@ -135,7 +159,7 @@ git config core.hooksPath .githooks
 2. Write its section of `CHANGELOG.md`: a one-line summary, then **New**, **Improved**,
    **Changed** and **Fixed**. The app's What's new window, the GitHub release and the
    update offer all come from this.
-3. Commit, then tag and push: `git tag v0.3.8 && git push origin v0.3.8`.
+3. Commit, then tag and push: `git tag v0.4.0 && git push origin v0.4.0`.
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) takes it from there:
 
