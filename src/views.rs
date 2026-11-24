@@ -3365,7 +3365,7 @@ fn credit_links(ui: &Ui, rect: Rect, t: &Track, size: f32, row: usize) -> Option
             return None;
         }
         let galley = ui.painter().layout_no_wrap(t.artists.clone(), FontId::proportional(size), p.dim);
-        let at = snap(ui, Rect::from_min_size(pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley.size())).intersect(rect);
+        let at = snap(ui, Rect::from_min_size(pos2(rect.left(), text_top(ui, &FontId::proportional(size), rect.center().y)), galley.size())).intersect(rect);
         let resp = uploaded_by(ui.interact(at, ui.scope_id().with(("credit", row, usize::MAX)), Sense::click()), &t.uploader);
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -3388,7 +3388,7 @@ fn name_links(ui: &Ui, rect: Rect, names: &[(String, String)], size: f32, row: i
             break;
         }
         let galley = painter.layout_no_wrap(name.clone(), FontId::proportional(size), p.dim);
-        let at = snap(ui, Rect::from_min_size(pos2(x, rect.center().y - galley.size().y / 2.0), galley.size()));
+        let at = snap(ui, Rect::from_min_size(pos2(x, text_top(ui, &FontId::proportional(size), rect.center().y)), galley.size()));
         let resp = uploaded_by(ui.interact(at.intersect(rect), ui.scope_id().with(("credit", row, i)), Sense::click()), uploader);
         if resp.hovered() && !id.is_empty() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -3459,11 +3459,22 @@ fn mono_in(ui: &Ui, rect: Rect, text: &str, size: f32, color: Color32) {
 }
 
 pub(crate) fn font_in(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32) {
+    let top = text_top(ui, &font, rect.center().y);
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
     let galley = ui.painter().layout_job(job);
-    let at = snap(ui, Rect::from_min_size(pos2(rect.left(), rect.center().y - galley.size().y / 2.0), galley.size())).min;
+    let at = snap(ui, Rect::from_min_size(pos2(rect.left(), top), galley.size())).min;
     ui.painter().galley(at, galley, color);
+}
+
+/// Where a line of text in `font` goes so its letters sit centred on `y`: by the
+/// height of its capitals (and figures), not its line box. Faces differ in the room
+/// above and below their letters, so centred by the box, the album beside a time in
+/// the fixed-width face sat a pixel or two off it, more at larger display scales.
+pub(crate) fn text_top(ui: &Ui, font: &FontId, y: f32) -> f32 {
+    let caps = ui.painter().layout_no_wrap("H".to_owned(), font.clone(), Color32::WHITE);
+    let ink = caps.mesh_bounds;
+    if ink.is_finite() && ink.height() > 0.0 { y - ink.center().y } else { y - caps.size().y / 2.0 }
 }
 
 /// Artwork, or a coloured placeholder with an icon when there is none.
