@@ -734,6 +734,7 @@ fn main() -> eframe::Result {
     wallpaper::BEAT.store(settings.wallpaper_beat, std::sync::atomic::Ordering::Relaxed);
     output::EXTRA_DELAY_MS.store(settings.sound_delay, std::sync::atomic::Ordering::Relaxed);
     youtube::keep_current();
+    std::thread::spawn(youtube::prune_kept);
     // A video left behind by a run that was cut short.
     let _ = std::fs::remove_dir_all(config::dir().join("video"));
     let run = eframe::run_native("noobify", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));
@@ -766,6 +767,13 @@ fn open_link(url: &str) {
     if done.is_err() {
         trace("link: could not be opened");
     }
+}
+
+/// Where a song's lyrics are kept.
+fn lyrics_file(uri: &str) -> std::path::PathBuf {
+    let mut hash = 0xcbf29ce484222325u64;
+    uri.bytes().for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
+    config::dir().join("lyrics").join(format!("{hash:016x}.json"))
 }
 
 fn history_file() -> std::path::PathBuf {
@@ -2722,6 +2730,17 @@ impl App {
         }
         let (tx, ctx, mut track, player) = (self.tx.clone(), ctx.clone(), track.clone(), self.player.clone().filter(|_| self.api.is_some()));
         std::thread::spawn(move || {
+            // Every song's words are kept on disk once found (a few KB each), so they
+            // show at once whenever it plays again and nothing is asked twice. A song
+            // with none is noted for a week, so an instrumental isn't asked each play.
+            let file = lyrics_file(&track.uri);
+            if let Some((when, lines, heard)) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, Vec<lyrics::Line>, Vec<(u32, String)>)>(&b).ok()) {
+                if !lines.is_empty() || now_secs() < when + 7 * 86_400 {
+                    let _ = tx.send(Msg::Lyrics(track.uri.clone(), lines, heard, true));
+                    ctx.request_repaint();
+                    return;
+                }
+            }
             // The record's own length, which says whether its lyrics' times hold for
             // what is heard. A song from a radio or a cover comes without it, and the
             // one filled in while it plays is the upload's, not the record's: without
@@ -2743,6 +2762,15 @@ impl App {
             };
             let found = lyrics::fetch_heard(&track, &spotify);
             trace(&format!("lyrics: {} lines from {}, {} words heard", found.lines.len(), found.source, found.heard.len()));
+            // Kept once timed to the upload that plays (fetched before it was known, they
+            // are fetched again). Not kept while YouTube refuses: its captions, which time
+            // the words one by one, were not asked.
+            if found.timed_to_upload && !youtube::refused() {
+                if let Ok(json) = serde_json::to_vec(&(now_secs(), &found.lines, &found.heard)) {
+                    let _ = std::fs::create_dir_all(config::dir().join("lyrics"));
+                    let _ = config::save(&file, json);
+                }
+            }
             let _ = tx.send(Msg::Lyrics(track.uri.clone(), found.lines, found.heard, found.timed_to_upload));
             ctx.request_repaint();
         });

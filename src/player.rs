@@ -924,6 +924,13 @@ impl Engine {
             // songs that may well be skipped.
             let next = self.state.lock().unwrap().coming(2);
             youtube::ahead(self.youtube_source(&track).as_ref(), next.iter().filter_map(|t| self.youtube_source(t)).collect());
+            // While YouTube refuses this computer, the next ten songs not here yet are
+            // looked for on SoundCloud, slowly, behind everything else: each one found
+            // plays (and stops being passed over) until YouTube answers again.
+            if youtube::refused() {
+                let later: Vec<youtube::Source> = self.state.lock().unwrap().coming(12).iter().skip(2).filter(|t| !playable_now(t)).take(10).filter_map(|t| self.youtube_source(t)).collect();
+                youtube::preload(crate::jobs::Pri::Idle, later);
+            }
             return;
         }
         match (self.connect().await, SpotifyUri::from_uri(&track.uri)) {

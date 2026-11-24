@@ -226,6 +226,17 @@ pub fn sound_link(uri: &str) -> Option<String> {
     sound_pages(|pages| pages.get(uri.strip_prefix("soundcloud:")?).cloned())
 }
 
+/// Clears out kept answers no longer wanted: a month old, past any keeping time used.
+pub fn prune_kept() {
+    let month = std::time::Duration::from_secs(30 * 86_400);
+    for entry in std::fs::read_dir(config::dir().join("pages")).into_iter().flatten().flatten() {
+        let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > month);
+        if old && entry.file_name().to_string_lossy().starts_with("sc-") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// An answer that took a while to get, kept on disk for `hours`. Empty answers are not
 /// kept, so a failed lookup is tried again.
 pub(crate) fn kept<T: serde::Serialize + serde::de::DeserializeOwned>(name: &str, hours: u64, empty: impl Fn(&T) -> bool, make: impl FnOnce() -> T) -> T {
@@ -1249,6 +1260,12 @@ fn search_with(query: &str, params: &str) -> Vec<(Track, u64)> {
 /// The same, each with whether the channel it is on is one YouTube has verified as
 /// an artist's own (the note beside the name; the plain tick only says "well known").
 fn search_badged(query: &str, params: &str) -> Vec<(Track, u64, bool)> {
+    // Kept three days (behind matching songs, official videos, playlists and trending,
+    // which ask the same words again and again).
+    kept(&format!("search {params} {}", query.trim().to_lowercase()), 72, Vec::is_empty, || search_badged_now(query, params))
+}
+
+fn search_badged_now(query: &str, params: &str) -> Vec<(Track, u64, bool)> {
     let Some(v) = direct("search", serde_json::json!({ "query": query, "params": params })) else { return Vec::new() };
     let mut found = Vec::new();
     find(&v, "videoRenderer", &mut found);
@@ -2216,9 +2233,15 @@ pub fn search_songs(query: &str) -> Vec<Track> {
 }
 
 fn ask_songs(query: &str) -> Vec<Track> {
-    let found = std::thread::scope(|s| {
-        s.spawn(|| music_videos(query));
-        search(query)
+    // A search's first answers are kept three days: what YouTube lists for the same
+    // words hardly changes in that time, and searches are asked again a lot (the same
+    // artist, the box typed into again). Only the first page; more is asked for live.
+    let key = format!("songs {}", query.trim().to_lowercase());
+    let found = kept(&key, 72, Vec::is_empty, || {
+        std::thread::scope(|s| {
+            s.spawn(|| music_videos(query));
+            search(query)
+        })
     });
     let unknown: Vec<String> = found.iter().map(video_id).filter(|id| id.len() == 11 && crate::video::known_kind(id).is_none()).collect();
     if !unknown.is_empty() && !refused() {
@@ -2501,6 +2524,14 @@ pub fn ensure(source: Source) -> Arc<Cache> {
         }
         return cache.clone();
     }
+    // SoundCloud's audio, standing in only while YouTube refused this computer: once
+    // it answers again, the song is matched as it should be.
+    if complete.exists() && path.with_extension("temp").exists() && !refused() {
+        for ext in ["ok", "audio", "id", "loud", "temp"] {
+            let _ = std::fs::remove_file(path.with_extension(ext));
+        }
+        banked(|set| set.remove(&key));
+    }
     if complete.exists() {
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if size > 0 {
@@ -2514,7 +2545,11 @@ pub fn ensure(source: Source) -> Arc<Cache> {
     std::thread::spawn(move || {
         let empty = || job.bytes.load(Ordering::Relaxed) == 0 && !job.cancel.load(Ordering::Relaxed);
         // The quick way first, then the thorough one for the few videos that need it.
-        fill(&job, &source, true);
+        // (Nothing is asked of YouTube while it refuses this computer: straight to
+        // another upload, from SoundCloud.)
+        if !held_off(&source) {
+            fill(&job, &source, true);
+        }
         if empty() && !held_off(&source) && !gated(&source) {
             crate::trace("audio: quick way gave nothing, trying the thorough way");
             fill(&job, &source, false);
@@ -2524,8 +2559,8 @@ pub fn ensure(source: Source) -> Arc<Cache> {
             std::thread::sleep(Duration::from_millis(1500));
             fill(&job, &source, false);
         }
-        if empty() {
-            stand_in(&job, &source);
+        if empty() && stand_in(&job, &source) && refused() {
+            let _ = crate::config::save(job.path.with_extension("temp"), b"");
         }
         if job.cancel.load(Ordering::Relaxed) {
             crate::trace("audio: skipped past, download stopped");
@@ -2573,28 +2608,30 @@ pub fn let_go(cache: Arc<Cache>) {
 /// taken down), the same song from another upload, found as a Spotify song's would be:
 /// another YouTube upload, or SoundCloud's while YouTube is refusing this computer.
 /// It is banked as the song's, so it starts at once next time; `.id` says which it was.
-fn stand_in(job: &Cache, source: &Source) {
+/// Whether one stood in.
+fn stand_in(job: &Cache, source: &Source) -> bool {
     // A song matched by search (a Spotify song's) gets SoundCloud's while YouTube
     // refuses this computer, as an upload does.
     let (id, query, secs) = match source {
         Source::Video(id, Some((query, secs))) => (id.as_str(), query, secs),
         Source::Match(query, secs, _) if refused() => ("", query, secs),
-        _ => return,
+        _ => return false,
     };
     if id.starts_with("soundcloud:") {
-        return;
+        return false;
     }
-    let mut others: Vec<String> = searched(query, *secs).into_iter().filter(|other| other != id && (other.starts_with("soundcloud:") || !refused())).take(2).collect();
+    // (While YouTube refuses, not even a search is asked of it.)
+    let mut others: Vec<String> = if refused() { Vec::new() } else { searched(query, *secs).into_iter().filter(|other| other != id).take(2).collect() };
     if others.is_empty() {
         let (artist, title) = query.split_once(" - ").unwrap_or(("", query));
         others = sound_fits(query, artist, title, *secs).into_iter().map(|(_, uri)| uri).take(2).collect();
     }
     if others.is_empty() {
-        return;
+        return false;
     }
     for other in &others {
         if job.cancel.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
         crate::trace(&format!("audio: {id} gave nothing; {other} stands in for {query}"));
         let other_source = Source::Video(other.clone(), None);
@@ -2604,10 +2641,11 @@ fn stand_in(job: &Cache, source: &Source) {
         }
         if job.bytes.load(Ordering::Relaxed) > 0 {
             let _ = crate::config::save(bank().join(key_of(source)).with_extension("id"), other);
-            return;
+            return true;
         }
     }
     *job.why.lock().unwrap() = "Neither this video nor another upload of the song would play".into();
+    false
 }
 
 /// Whether this song's audio is all in the bank already.

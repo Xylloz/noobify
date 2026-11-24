@@ -3155,19 +3155,7 @@ impl App {
             self.suggested = None;
             self.side_visit += 1;
         }
-        // Queue all of them: a text action as the queue's Clear is, beside the button.
-        let mut right = again.left() - 6.0;
-        if !fresh.is_empty() {
-            let add = ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(row.left(), row.top()), pos2(right, row.bottom()))).layout(Layout::right_to_left(Align::Center)), |ui| {
-                text_action(ui, "Add all", &format!("Add these {} songs to the queue", fresh.len()))
-            }).inner;
-            right = add.rect.left() - 8.0;
-            if add.clicked() {
-                player.enqueue_all(fresh.iter().map(|t| (*t).clone()).collect());
-                self.toast = Some((std::time::Instant::now(), format!("Added {} songs to the queue", fresh.len())));
-            }
-        }
-        let words = Rect::from_min_max(row.min, pos2(right, row.max.y));
+        let words = Rect::from_min_max(row.min, pos2(again.left() - 6.0, row.max.y));
         ui.scope_builder(egui::UiBuilder::new().max_rect(words).layout(Layout::left_to_right(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(RichText::new("More like").strong().family(theme::bold()));
@@ -3190,11 +3178,27 @@ impl App {
             ui.label(RichText::new("All of these are in your queue.").color(p.dim));
             return;
         }
-        let (mut play, mut add, mut pass, mut pick) = (None, None, None, None);
+        let (mut play, mut add, mut pass, mut pick, mut add_all) = (None, None, None, None, false);
         // A new batch starts at its top too.
         let batch = self.suggested.as_ref().map(|(uri, _)| uri.clone()).unwrap_or_default();
-        egui::ScrollArea::vertical().id_salt(("for-you", self.side_visit, batch)).auto_shrink([false, false]).show_rows(ui, 50.0, fresh.len(), |ui, rows| {
+        egui::ScrollArea::vertical().id_salt(("for-you", self.side_visit, batch)).auto_shrink([false, false]).show_rows(ui, 50.0, fresh.len() + 1, |ui, rows| {
             for i in rows {
+                // After the songs, one row to queue them all (kept out of the header,
+                // which it crowded).
+                if i == fresh.len() {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.hovered() {
+                        ui.painter().rect_filled(rect, 4.0, p.hover);
+                    }
+                    let ink = if resp.hovered() { p.text } else { p.dim };
+                    let disc = Rect::from_min_size(rect.min + vec2(5.0, 5.0), vec2(40.0, 40.0));
+                    ui.painter().rect_stroke(disc, 3.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+                    ui.painter().text(disc.center(), Align2::CENTER_CENTER, "+", FontId::proportional(18.0), ink);
+                    ui.painter().text(pos2(disc.right() + 10.0, rect.center().y), Align2::LEFT_CENTER, format!("Add all {} to the queue", fresh.len()), FontId::proportional(13.0), ink);
+                    add_all |= resp.clicked();
+                    continue;
+                }
                 let (start, pressed, row) = song_row_with(ui, fresh[i], false, &[("+", "Add to queue"), ("\u{f00d}", "Not interested: stop suggesting it")]);
                 row.context_menu(|ui| song_menu(ui, fresh[i], self.is_liked(&fresh[i].uri), None, &mut pick));
                 if start {
@@ -3207,6 +3211,10 @@ impl App {
                 }
             }
         });
+        if add_all {
+            player.enqueue_all(fresh.iter().map(|t| (*t).clone()).collect());
+            self.toast = Some((std::time::Instant::now(), format!("Added {} songs to the queue", fresh.len())));
+        }
         if let Some(act) = pick {
             self.song_act(&ui.ctx().clone(), act);
         }
