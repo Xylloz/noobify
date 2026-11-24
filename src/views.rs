@@ -708,8 +708,13 @@ impl App {
             }
 
             // Search sits alone in the middle of the bar, whatever is either side of it.
-            let search_w = (full.width() * 0.4).clamp(180.0, 560.0).min((full.width() - 2.0 * (ui.cursor().left() - full.left() + 12.0)).max(120.0));
-            let start = full.center().x - search_w / 2.0 - 16.0;
+            // Kept clear of the right end too (the account, theme and window buttons, as
+            // wide as they were last drawn). Where centred it would run under them, it
+            // takes the room between instead.
+            let right_w: f32 = ctx.data(|d| d.get_temp(egui::Id::unique("bar-right"))).unwrap_or(300.0);
+            let (left_edge, right_edge) = (ui.cursor().left() + 10.0, full.right() - right_w - 12.0);
+            let centred = (full.width() * 0.4).clamp(180.0, 560.0).min(full.width() - 2.0 * (ui.cursor().left() - full.left() + 12.0)).min(2.0 * (right_edge - full.center().x) - 32.0);
+            let (search_w, start) = if centred >= 160.0 { (centred, full.center().x - centred / 2.0 - 16.0) } else { ((right_edge - left_edge - 32.0).max(40.0), left_edge) };
             // The longest hint that fits beside the shortcut; the shortcut goes first when
             // there is no room for both.
             let fits = |text: &str, extra: f32| ui.painter().layout_no_wrap(text.to_owned(), egui::TextStyle::Body.resolve(ui.style()), p.dim).size().x + extra <= search_w;
@@ -768,7 +773,7 @@ impl App {
                 self.open(&ctx, crate::pasted(&q).unwrap_or(Nav::Search(q)));
             }
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let right = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 window_buttons(ui);
                 ui.add_space(8.0);
                 self.theme_switcher(ui);
@@ -839,6 +844,8 @@ impl App {
                     _ => {}
                 }
             });
+            let used = right.response.rect.width();
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("bar-right"), used));
         });
     }
 
@@ -2130,38 +2137,48 @@ impl App {
         }
         let has_words = !lines.is_empty();
 
+        // A song with an official music video can show it where the cover is, as a
+        // wide picture instead of a square.
+        let picture = self.has_video(&ctx, &t);
+        let has_video = picture.is_some();
+        // Set to play only while focused (or minimized), the cover shows instead and the
+        // video is let go; it picks up where the song is when the window is back.
+        let wide = has_video && self.video_on && crate::lively(&ctx, self.video_focus);
+        // Theater: the video is what's shown. The details come down to the title and
+        // artist, the visualiser steps aside, and lyrics stay only where there's room.
+        let theater = wide && self.theater;
         let full = ui.available_rect_before_wrap().shrink2(vec2(18.0, 6.0));
         // Without lyrics the visualiser gets more room; without a visualiser it gets none.
-        let viz_h = if self.viz.is_none() || self.viz_style == crate::scenes::OFF { 0.0 } else if has_words { (full.height() * 0.26).clamp(80.0, 190.0) } else { (full.height() * 0.3).clamp(90.0, 230.0) };
+        let viz_h = if theater || self.viz.is_none() || self.viz_style == crate::scenes::OFF { 0.0 } else if has_words { (full.height() * 0.26).clamp(80.0, 190.0) } else { (full.height() * 0.3).clamp(90.0, 230.0) };
         let top = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - viz_h - if viz_h > 0.0 { 18.0 } else { 0.0 }));
         // Room above the cover and lyrics for their switches (Lyrics, Video, the look).
         const SWITCHES: f32 = 36.0;
         let top = Rect::from_min_max(pos2(top.left(), top.top() + SWITCHES), top.max);
+        let has_words = has_words && !(theater && top.width() < 760.0);
         // Narrow windows stack the cover above the lyrics instead of beside them.
         let stacked = has_words && top.width() < 620.0;
         // Tempo, key and samples each take a line under the artist when they are known.
         let facts = self.facts.as_ref().filter(|(uri, _)| *uri == t.uri).map(|(_, f)| f);
         let tempo = facts.and_then(|f| f.tempo.clone()).flatten();
         let (uses, used_by) = facts.and_then(|f| f.samples.clone()).unwrap_or_default();
-        let fact_lines = tempo.is_some() as usize + !uses.is_empty() as usize + !used_by.is_empty() as usize;
+        // (Tempo and key share the album's line, or take one of their own without it.)
+        let own_line = tempo.is_some() && (t.album_id.is_empty() || t.album.is_empty() || !has_words);
+        let fact_lines = own_line as usize + !uses.is_empty() as usize + !used_by.is_empty() as usize;
         #[allow(non_snake_case)]
-        let TEXT_H: f32 = 84.0 + fact_lines as f32 * 19.0;
-        // A song with an official music video can show it where the cover is, as a
-        // wide picture instead of a square.
-        let picture = self.has_video(&ctx, &t);
+        let TEXT_H: f32 = if theater { 58.0 } else { 84.0 + fact_lines as f32 * 19.0 };
         // Right-click the picture or the title for everything that can be done with it.
         let liked = self.is_liked(&t.uri);
         let mut song_pick = None;
-        let has_video = picture.is_some();
-        // Set to play only while focused (or minimized), the cover shows instead and the
-        // video is let go; it picks up where the song is when the window is back.
-        let wide = has_video && self.video_on && crate::lively(&ctx, self.video_focus);
+        // Beside the lyrics the video takes the share of the width it was dragged to.
+        // Theater gives it more: the share dragged to, and a fifth more of the width.
+        let bump = if theater { 0.2 } else { 0.0 };
+        let share = (self.video_share + bump).clamp(0.3, 0.8);
         let side = if wide && !has_words {
-            ((top.height() - TEXT_H) * 16.0 / 9.0).min(top.width()).clamp(160.0, 1600.0)
+            ((top.height() - TEXT_H) * 16.0 / 9.0).min(top.width()).clamp(160.0, 3200.0)
         } else if wide && stacked {
             (top.height() * 0.34).clamp(70.0, 200.0) * 16.0 / 9.0
         } else if wide {
-            ((top.height() - TEXT_H) * 16.0 / 9.0).min(top.width() * 0.5).clamp(200.0, 1200.0)
+            ((top.height() - TEXT_H) * 16.0 / 9.0).min(top.width() * share).clamp(200.0, 2400.0)
         } else if !has_words {
             (top.height() - TEXT_H).min(top.width()).clamp(90.0, 460.0)
         } else if stacked {
@@ -2176,7 +2193,9 @@ impl App {
         // Beside the lyrics the cover starts at the top, so the switches sit on the top
         // edge of the cover and lyrics.
         let info = if has_words && !stacked {
-            Rect::from_min_size(top.min, vec2(side, art_h + TEXT_H))
+            // (Theater: level with the middle of the room, which the video now fills.)
+            let down = if theater { ((top.height() - art_h - TEXT_H) / 2.0).max(0.0) } else { 0.0 };
+            Rect::from_min_size(top.min + vec2(0.0, down), vec2(side, art_h + TEXT_H))
         } else if stacked {
             Rect::from_min_size(top.min, vec2(top.width(), art_h))
         } else {
@@ -2185,7 +2204,7 @@ impl App {
         let art = if stacked { Rect::from_min_size(info.min, vec2(side, art_h)) } else { Rect::from_min_size(pos2(info.center().x - side / 2.0, info.top()), vec2(side, art_h)) };
         // The switches always sit top right, in the room kept for them: the same place
         // in every layout, and while lyrics are being looked for.
-        let row = Rect::from_min_max(pos2(top.right() - 360.0, top.top() - 10.0 - 24.0), pos2(top.right(), top.top() - 10.0));
+        let row = Rect::from_min_max(pos2(top.right() - 440.0, top.top() - 10.0 - 24.0), pos2(top.right(), top.top() - 10.0));
         let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Max)));
         corner.spacing_mut().item_spacing.x = 6.0;
         use crate::scenes::{LOOKS, OFF, place};
@@ -2194,6 +2213,11 @@ impl App {
             self.viz_style = LOOKS[(place(self.viz_style) + 1) % LOOKS.len()].0;
             let style = self.viz_style;
             config::update(|c| c.viz_style = style);
+        }
+        if wide && switch(&mut corner, "Theater", self.theater, "Make the video the focus: the details come down to a line and the visualiser steps aside") {
+            self.theater = !self.theater;
+            let on = self.theater;
+            config::update(|c| c.theater = on);
         }
         if has_video && switch(&mut corner, "Video", self.video_on, "Show the music video in place of the cover") {
             self.video_on = !self.video_on;
@@ -2222,7 +2246,9 @@ impl App {
             let px = art.height().max(art.width() * 9.0 / 16.0) * ui.pixels_per_point();
             if self.video.as_ref().is_none_or(|(of, _, _)| *of != id) {
                 let wake = ctx.clone();
-                self.video = Some((id.clone(), crate::video::Video::open(&id, pos, px, move || wake.request_repaint()), None));
+                // A song that starts in full screen is fetched for the screen, not the page.
+                let open_px = if self.video_full { ctx.content_rect().height() * ui.pixels_per_point() } else { px };
+                self.video = Some((id.clone(), crate::video::Video::open(&id, pos, open_px, move || wake.request_repaint()), None));
             }
             if let Some((_, video, shown)) = &mut self.video {
                 video.want(px);
@@ -2307,18 +2333,39 @@ impl App {
                 self.open(&ctx, nav);
             }
         }
-        if !t.album_id.is_empty() && !t.album.is_empty() {
-            let line = words_ui.add(Label::new(RichText::new(&t.album).size(13.0).color(p.dim)).truncate().sense(Sense::click()));
-            if line.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Go to the album").clicked() {
+        let mut look_up = None;
+        let tempo_label = |ui: &mut Ui| {
+            if let Some((bpm, key)) = &tempo {
+                ui.label(RichText::new(format!("{key}  ·  {bpm:.0} BPM")).size(12.0).color(p.accent2)).on_hover_text("Estimated by noobify from the audio");
+            }
+        };
+        if theater {
+            // (Theater: the title and artist only.)
+        } else if !t.album_id.is_empty() && !t.album.is_empty() {
+            let mut go = false;
+            let mut album = |ui: &mut Ui| {
+                let line = ui.add(Label::new(RichText::new(&t.album).size(13.0).color(p.dim)).truncate().sense(Sense::click()));
+                go = line.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Go to the album").clicked();
+            };
+            if own_line {
+                album(&mut words_ui);
+                tempo_label(&mut words_ui);
+            } else {
+                // Beside the lyrics, the album then the tempo and key on one line.
+                words_ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    tempo_label(ui);
+                    album(ui);
+                });
+            }
+            if go {
                 self.open(&ctx, Nav::Album(t.album_id.clone()));
             }
-        }
-        let mut look_up = None;
-        if let Some((bpm, key)) = &tempo {
-            words_ui.label(RichText::new(format!("{key}  ·  {bpm:.0} BPM")).size(12.0).color(p.accent2)).on_hover_text("Estimated by noobify from the audio");
+        } else {
+            tempo_label(&mut words_ui);
         }
         for (label, list) in [("Samples", &uses), ("Sampled in", &used_by)] {
-            if list.is_empty() {
+            if list.is_empty() || theater {
                 continue;
             }
             let names: Vec<String> = list.iter().take(3).map(|(title, by)| if by.is_empty() { title.clone() } else { format!("{title} — {by}") }).collect();
@@ -2333,17 +2380,19 @@ impl App {
             self.search = q.clone();
             self.open(&ctx, Nav::Search(q));
         }
-        if searching {
+        if theater {
+            // (Theater: nothing more under the title.)
+        } else if searching {
             words_ui.label(RichText::new("Looking for lyrics…").size(12.0).color(p.dim.gamma_multiply(0.7)));
         } else if !has_words && self.show_lyrics {
             words_ui.label(RichText::new("No accurate lyrics found for this song").size(12.0).color(p.dim.gamma_multiply(0.7)));
         }
-        if let Some(page) = crate::youtube::sound_link(&t.uri) {
+        if let Some(page) = crate::youtube::sound_link(&t.uri).filter(|_| !theater) {
             if words_ui.link(RichText::new("Open on SoundCloud").size(12.0)).clicked() {
                 crate::open_link(&page);
             }
         }
-        if crate::youtube::is_video(&t.uri) && words_ui.link(RichText::new("Watch the video in your browser").size(12.0)).clicked() {
+        if !theater && crate::youtube::is_video(&t.uri) && words_ui.link(RichText::new("Open on YouTube").size(12.0)).clicked() {
             crate::open_link(&crate::youtube::link(&t));
         }
 
@@ -2357,6 +2406,25 @@ impl App {
             } else {
                 Rect::from_min_max(pos2(info.right() + 40.0, info.top()), pos2(top.right(), info.bottom()))
             };
+            // Between the video and the lyrics: a handle to give the video more or less
+            // of the width. It holds where it's left.
+            if wide && !stacked {
+                let gap = Rect::from_min_max(pos2(info.right() + 8.0, art.top()), pos2(info.right() + 32.0, art.bottom()));
+                let grip = ui.interact(gap, ui.scope_id().with("video-share"), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                if grip.hovered() || grip.dragged() {
+                    let line = Rect::from_center_size(gap.center(), vec2(3.0, (art.height() * 0.3).max(28.0)));
+                    ui.painter().rect_filled(line, 1.5, if grip.dragged() { p.accent } else { p.dim });
+                }
+                if grip.dragged() {
+                    // (From the width drawn: where height holds the video back, dragging on
+                    // doesn't store a share it can't have.)
+                    self.video_share = ((side + grip.drag_delta().x) / top.width() - bump).clamp(0.3, 0.75);
+                }
+                if grip.drag_stopped() {
+                    let s = self.video_share;
+                    config::update(|c| c.video_share = s);
+                }
+            }
             let mut right = ui.new_child(egui::UiBuilder::new().max_rect(area));
             // The lines fade by themselves; the scroll area's own edge shading would show
             // as a dark box over the backdrop.

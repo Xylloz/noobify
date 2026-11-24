@@ -515,6 +515,9 @@ struct App {
     big_art: Option<(String, String)>,
     /// Show music videos in Now Playing when the song has one.
     video_on: bool,
+    /// Theater and the video's share of the width (see `config`).
+    theater: bool,
+    video_share: f32,
     /// Music videos and visualisers only while the window has the focus (see `Config`).
     video_focus: bool,
     /// The music video fills the screen (see `video_full_ui`).
@@ -1353,6 +1356,8 @@ impl App {
             lyric_asked: Default::default(),
             lyric_second: u32::MAX,
             video_on: config::load().video,
+            theater: config::load().theater,
+            video_share: config::load().video_share,
             video_focus: config::load().video_focus,
             video_full: false,
             calm: config::load().calm,

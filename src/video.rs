@@ -34,7 +34,7 @@ use std::io::Read;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::api::Track;
 
@@ -498,6 +498,26 @@ fn tier_for(px: u32) -> u32 {
     TIERS.into_iter().find(|t| *t as f32 >= px as f32 * 0.9).unwrap_or(TIERS[TIERS.len() - 1])
 }
 
+/// How tall the last video was watched, in pixels (kept in `config::video_px`): each
+/// video is fetched at least that sharp, so someone who watches full screen gets it
+/// with one request per song instead of a second once the picture grows.
+static WATCHED: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn watched() -> u32 {
+    match WATCHED.load(Ordering::Relaxed) {
+        u32::MAX => {
+            let px = crate::config::load().video_px;
+            WATCHED.store(px, Ordering::Relaxed);
+            px
+        }
+        px => px,
+    }
+}
+
+/// How long the drawn size must hold before a sharper copy is asked for: a resize or
+/// the move to full screen passes through sizes on the way, each not worth a request.
+const SETTLE: Duration = Duration::from_millis(1500);
+
 struct Shared {
     /// Pictures decoded ahead of the sound, oldest first.
     frames: Mutex<VecDeque<Frame>>,
@@ -513,6 +533,12 @@ struct Shared {
     /// How tall the picture is drawn, in pixels: the most it has been, since a
     /// picture fetched sharper stays sharper.
     want_px: AtomicU32,
+    /// When `want_px` last grew.
+    grew: Mutex<Instant>,
+    /// A sharper copy was fetched for this song: one is the most a song asks for.
+    upgraded: AtomicBool,
+    /// A picture was put on screen (so how big it was drawn says how it's watched).
+    seen: AtomicBool,
     /// A sharper copy being fetched, once the picture is drawn larger than the one
     /// playing was fetched for; and the tallest the video comes in, once known.
     better: Mutex<Option<Fetch>>,
@@ -532,6 +558,9 @@ impl Shared {
             decoded_ms: AtomicU32::new(pos_ms),
             shown_ms: AtomicU32::new(pos_ms),
             want_px: AtomicU32::new(px as u32),
+            grew: Mutex::new(Instant::now()),
+            upgraded: AtomicBool::new(false),
+            seen: AtomicBool::new(false),
             better: Mutex::new(None),
             upgrading: AtomicBool::new(false),
             ceiling: AtomicU32::new(u32::MAX),
@@ -548,7 +577,17 @@ pub struct Video {
 
 impl Drop for Video {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
+        let s = &self.shared;
+        s.stop.store(true, Ordering::Relaxed);
+        // How big this one was watched is how the next is fetched; kept for next time
+        // too when that changes the copy asked for.
+        if s.seen.load(Ordering::Relaxed) && !s.failed.load(Ordering::Relaxed) {
+            let px = s.want_px.load(Ordering::Relaxed);
+            if tier_for(px) != tier_for(watched()) {
+                crate::config::update(|c| c.video_px = px);
+            }
+            WATCHED.store(px, Ordering::Relaxed);
+        }
     }
 }
 
@@ -575,7 +614,9 @@ impl Video {
     /// Notes the picture is drawn `px` pixels tall (on the page or full screen): drawn
     /// larger than it was fetched for, a sharper copy is fetched and swapped in.
     pub fn want(&self, px: f32) {
-        self.shared.want_px.fetch_max(px as u32, Ordering::Relaxed);
+        if self.shared.want_px.fetch_max(px as u32, Ordering::Relaxed) < px as u32 {
+            *self.shared.grew.lock().unwrap() = Instant::now();
+        }
     }
 
     /// Whether the picture has fallen behind the sound (just after a jump, or a jump
@@ -614,6 +655,7 @@ impl Video {
         }
         due.map(|(at, size, pixels)| {
             s.shown_ms.store(at, Ordering::Relaxed);
+            s.seen.store(true, Ordering::Relaxed);
             (size, pixels)
         })
     }
@@ -721,14 +763,17 @@ fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Option<Fetch> {
 }
 
 /// Fetches a sharper copy in the background when the picture is drawn larger than the
-/// one playing was fetched for (once that has arrived whole, and never twice for
-/// what the video doesn't come in).
+/// one playing was fetched for: once that has arrived whole, once the new size has
+/// held, and once a song at most (later growth is scaled up from it). Never twice for
+/// what the video doesn't come in, nor while YouTube is refusing.
 fn maybe_upgrade(s: &Arc<Shared>, id: &str, now: &Fetch) {
     let tier = tier_for(s.want_px.load(Ordering::Relaxed));
     let has_more = now.h >= now.tier as f32 * 0.9 && s.ceiling.load(Ordering::Relaxed) as f32 > now.h;
-    if tier <= now.tier || !has_more || !now.ok() || crate::youtube::refused() || s.better.lock().unwrap().is_some() || s.upgrading.swap(true, Ordering::Relaxed) {
+    let settled = s.grew.lock().unwrap().elapsed() >= SETTLE;
+    if tier <= now.tier || !has_more || !settled || s.upgraded.load(Ordering::Relaxed) || !now.ok() || crate::youtube::refused() || s.better.lock().unwrap().is_some() || s.upgrading.swap(true, Ordering::Relaxed) {
         return;
     }
+    s.upgraded.store(true, Ordering::Relaxed);
     let (job, id, (cur_tier, cur_h)) = (s.clone(), id.to_owned(), (now.tier, now.h));
     std::thread::spawn(move || {
         match fetch(&job, &id, tier) {
@@ -751,7 +796,7 @@ fn work(s: &Arc<Shared>, id: &str, wake: &dyn Fn()) -> Option<()> {
         return None;
     }
     std::fs::create_dir_all(folder()).ok()?;
-    let now = fetch(s, id, tier_for(s.want_px.load(Ordering::Relaxed)))?;
+    let now = fetch(s, id, tier_for(s.want_px.load(Ordering::Relaxed).max(watched())))?;
     if now.h < now.tier as f32 * 0.9 {
         s.ceiling.store(now.h as u32, Ordering::Relaxed);
     }
