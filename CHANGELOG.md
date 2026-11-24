@@ -6,6 +6,19 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.4.2
+
+Songs that YouTube won't play no longer get stuck loading, and the queue's songs can be clicked again.
+
+### Fixed
+- **Songs stuck loading while YouTube refuses**: When YouTube refuses your PC ("confirm you're not a bot"), a song plays from another upload on SoundCloud. If that swap happened as you pressed play, the song could spin for good with no sound. It now starts as soon as its first seconds arrive. If a song still loads for more than a minute, please tell us which one.
+- **Clicking a song in the queue**: Pressing a queued song's cover, its remove button or Not interested picked the song up to drag it instead. Now a song is only dragged once you move the mouse while holding it.
+
+### Changed
+- **Not interested**: The same circle-slash icon in For you as in the queue.
+- **Recent**: Each section's Clear is a word beside its arrow when you hover, and the arrows line up with the panel's close button.
+- **Your name in the top bar**: Stays put when you resize the queue panel. The queue's narrowest width, which is also its first, lines up under it.
+
 ## 0.4.1
 
 A fix for memory that grew while long mixes played, and moved music files are found again wherever they went on the same drive.
