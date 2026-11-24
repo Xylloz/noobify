@@ -305,3 +305,20 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), heard
     }
     or_captions(or_untimed(best(list(format!("search?q={}", encode(&format!("{artist} {title}"))))).unwrap_or_default()))
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::api::Track;
+
+    /// A mix (or a song with no title) has no words to look for: that answer is final,
+    /// so it is kept and not asked for again every second the song plays.
+    #[test]
+    fn songs_without_words_to_find_are_answered_for_good() {
+        let none = |_: &Track| None;
+        let mix = Track { uri: "youtube:HIr8vgRllxc".into(), name: "an hour of jungle".into(), duration_ms: 55 * 60_000, ..Default::default() };
+        let found = super::fetch_heard(&mix, &none);
+        assert!(found.lines.is_empty() && found.timed_to_upload);
+        let untitled = Track { uri: "youtube:aaaaaaaaaaa".into(), duration_ms: 180_000, ..Default::default() };
+        assert!(super::fetch_heard(&untitled, &none).timed_to_upload);
+    }
+}
