@@ -54,18 +54,17 @@ RestartApplications=no
 
 [Messages]
 WelcomeLabel1=Welcome to noobify
-WelcomeLabel2=This installs noobify {#AppVersion}, a free music player for YouTube and SoundCloud, with your Spotify library if you want it.%n%nIt installs for your Windows user only, so it never asks for administrator rights, and it keeps itself up to date from then on.
-WizardSelectTasks=Shortcuts and links
-SelectTasksDesc=Where noobify should be, and what it should open.
-SelectTasksLabel2=Untick anything you don't want, then click Next.
+WelcomeLabel2=This installs noobify {#AppVersion}, a free music player that puts Spotify, YouTube and SoundCloud in one place: one library, one queue, one search.%n%nIt installs for your Windows user only, so it never asks for administrator rights, and it keeps itself up to date from then on.
+WizardSelectTasks=Desktop shortcut
+SelectTasksDesc=noobify goes in the Start menu. It can go on your desktop too.
+SelectTasksLabel2=Untick it if you don't want one, then click Next.
 FinishedHeadingLabel=noobify is installed
 FinishedLabel=noobify is ready. Find it in the Start menu (and on your desktop, if you chose that).%n%nIt keeps itself up to date, and your settings, history and saved songs stay when it does.
 
 [Tasks]
-; All ticked: what most people want. (An update keeps what was chosen last time.)
+; Ticked: what most people want. The Start menu entry and noobify:// links (the
+; Discord buttons and listen-along) always go in, as before. (An update keeps what was chosen last time.)
 Name: "desktopicon"; Description: "Put a shortcut on the desktop"; GroupDescription: "Shortcuts:"
-Name: "startmenu"; Description: "Put noobify in the Start menu"; GroupDescription: "Shortcuts:"
-Name: "links"; Description: "Open noobify links in noobify (a friend's song on Discord, ""Ask to listen along"")"; GroupDescription: "Links:"
 
 [Files]
 ; README.txt is about the zip (unzip, then run), so it stays out.
@@ -77,16 +76,16 @@ Type: files; Name: "{app}\youtube-only"
 Type: files; Name: "{app}\client-id.txt"
 
 [Icons]
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: startmenu
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Registry]
 ; noobify:// links (the "Play on noobify" page on a friend's Discord status) open
 ; the installed noobify, which plays the song.
-Root: HKCU; Subkey: "Software\Classes\noobify"; ValueType: string; ValueData: "URL:noobify"; Flags: uninsdeletekey; Tasks: links
-Root: HKCU; Subkey: "Software\Classes\noobify"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: links
-Root: HKCU; Subkey: "Software\Classes\noobify\DefaultIcon"; ValueType: string; ValueData: "{app}\{#AppExe}"; Tasks: links
-Root: HKCU; Subkey: "Software\Classes\noobify\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" --open ""%1"""; Tasks: links
+Root: HKCU; Subkey: "Software\Classes\noobify"; ValueType: string; ValueData: "URL:noobify"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\noobify"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\noobify\DefaultIcon"; ValueType: string; ValueData: "{app}\{#AppExe}"
+Root: HKCU; Subkey: "Software\Classes\noobify\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" --open ""%1"""
 
 [Run]
 ; The checkbox on the wizard's last page.
