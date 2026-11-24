@@ -304,8 +304,6 @@ fn activity(song: Option<(&Value, i64)>) -> Value {
     let name = t["name"].as_str().unwrap_or("Unknown");
     // The song's page asks to listen along too, at the room's door.
     let song = play_url(t["uri"].as_str().unwrap_or_default(), name, &artists, Some(&crate::along::room().door));
-    // A YouTube upload's album is only "YouTube"; the song names itself then.
-    let album = t["album"].as_str().filter(|a| !a.is_empty() && *a != "YouTube").unwrap_or(name);
     let search = |q: &str| format!("https://www.youtube.com/results?search_query={}", crate::api::encode(q));
     // Discord refuses a whole status for one link or picture over 256 characters.
     let fits = |u: &String| u.len() <= 256;
@@ -323,7 +321,8 @@ fn activity(song: Option<(&Value, i64)>) -> Value {
         // offers noobify to a friend without it), and says so where it shows: the line
         // under the artists, and on the logo.
         "assets": {
-            "large_text": line(&format!("Click to listen along · {album}")),
+            // (Only that: the album beside it mostly said the song's name again.)
+            "large_text": "Click to listen along",
             "large_url": Some(&song).filter(|u| fits(u)),
             "small_image": LOGO,
             "small_text": "Listen along on noobify",
@@ -500,7 +499,7 @@ mod tests {
         assert_eq!(a["status_display_type"], 2);
         // The artists as the player gives them (one string), not the album "YouTube".
         assert_eq!(a["state"], "Childish Gambino");
-        assert_eq!(a["assets"]["large_text"], "Click to listen along · Redbone");
+        assert_eq!(a["assets"]["large_text"], "Click to listen along");
         assert_eq!(a["assets"]["small_image"], super::LOGO);
         // The logo asks to listen along too, rather than leading to the downloads.
         assert_eq!(a["assets"]["small_url"], a["details_url"]);
