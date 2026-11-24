@@ -842,24 +842,41 @@ impl App {
         let ctx = ui.ctx().clone();
         // A fixed-height row with the button pinned to the right edge, so it cannot
         // stretch or push the panel wider while it is being resized.
+        // The heading and the tabs start where the covers below do (the rows are inset
+        // for their hover); the new playlist button sits over the rows' right edge.
+        const INSET: f32 = 6.0;
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-        text_in(ui, row.with_max_x(row.right() - 30.0), &format!("{}{}Your Library", icons().playlist, theme::gap()), 15.0, p.text);
+        text_in(ui, Rect::from_min_max(row.min + vec2(INSET, 0.0), pos2(row.right() - 30.0, row.bottom())), &format!("{}{}Your Library", icons().playlist, theme::gap()), 15.0, p.text);
         let add = Rect::from_center_size(pos2(row.right() - 13.0, row.center().y), vec2(26.0, 26.0));
         if ctl_at(ui, add, "new-playlist", "+", 17.0, p.dim, "New playlist").clicked() {
             self.dialog = Some(NameDialog { heading: "New playlist", text: String::new(), rename: None, with: Vec::new() });
         }
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            // Close together, so all three stay on one line in a narrow library.
-            ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-            for (kind, label) in [(Kind::Playlist, "Playlists"), (Kind::Album, "Albums"), (Kind::Artist, "Artists")] {
-                let on = self.lib_filter == Some(kind);
-                if chip(ui, label, on) {
-                    self.lib_filter = if on { None } else { Some(kind) };
+        ui.add_space(8.0);
+        // What the library shows, as tabs like the side panel's: All is a tab of its own,
+        // so showing everything is a choice that can be seen, not a chip clicked off.
+        let (tabs, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+        ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_max(tabs.min + vec2(INSET, 0.0), tabs.max)).layout(Layout::left_to_right(Align::Center)), |ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            let counts = [None, Some(self.playlists.len() + self.sc_cards.len() + 1), Some(self.albums.len()), Some(self.artists.len())];
+            for ((kind, label), n) in [(None, "All"), (Some(Kind::Playlist), "Playlists"), (Some(Kind::Album), "Albums"), (Some(Kind::Artist), "Artists")].into_iter().zip(counts) {
+                let on = self.lib_filter == kind;
+                let text = RichText::new(label).size(12.5).monospace().color(if on { p.accent } else { p.dim });
+                let tab = ui.add(Label::new(text).selectable(false).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+                if on {
+                    ui.painter().hline(tab.rect.x_range(), tabs.bottom() - 1.0, Stroke::new(2.0, p.accent));
+                } else if tab.hovered() {
+                    ui.painter().text(tab.rect.left_top(), Align2::LEFT_TOP, label, FontId::monospace(12.5), p.text);
+                }
+                let tab = match n {
+                    Some(n) => tab.on_hover_text(format!("{n} {}", label.to_lowercase())),
+                    None => tab,
+                };
+                if tab.clicked() {
+                    self.lib_filter = kind;
                 }
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         let mut open = None;
         let mut warm = None;
         let mut hide: Option<Card> = None;
@@ -1089,14 +1106,6 @@ impl App {
                                 Some(Nav::Playlist(c)) => !crate::library::is_own(&c.id),
                                 _ => false,
                             };
-                            if spotify_list && icon_button(ui, "\u{f021}", 13.0, p.dim, "Check Spotify for changes") {
-                                match &self.nav {
-                                    Some(Nav::Liked) => crate::shelf::forget_liked(),
-                                    Some(Nav::Playlist(c)) => crate::lists::refresh(&c.id),
-                                    _ => {}
-                                }
-                                act = self.nav.clone().map(Act::Reload);
-                            }
                             let n = self.page.tracks.len();
                             if let Some(id) = &artist {
                                 // The artist as the page has them, picture and all, is what
@@ -1109,8 +1118,6 @@ impl App {
                                 if chip(ui, "Artist radio", false) {
                                     act = Some(Act::Open(Nav::Radio(crate::artist_radio(id, &me.name, me.art))));
                                 }
-                            } else {
-                                ui.label(RichText::new(format!("{n} song{}", if n == 1 { "" } else { "s" })).color(p.dim));
                             }
                             // A playlist opened from a link (Spotify's, YouTube's, SoundCloud's)
                             // can be kept whole in one click, as a playlist of your own.
@@ -1120,9 +1127,6 @@ impl App {
                                 if chip(ui, if kept { "In your library" } else { "Save to library" }, kept) && !kept {
                                     act = Some(Act::Edit(Edit::Create(name, self.page.tracks.clone())));
                                 }
-                            }
-                            if n > 15 {
-                                ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text(format!("{}  Filter", icons().search)).desired_width(170.0));
                             }
                             if self.page.playlist_id.is_none() {
                                 // Any list of songs (an album, a mix, a YouTube playlist, search
@@ -1158,6 +1162,27 @@ impl App {
                                     }
                                 });
                             }
+                            // On the right, about the list itself: finding a song in it,
+                            // and how many there are with the check for changes beside
+                            // the count it changes. (What can be done with the list is
+                            // on the left, the most used first.)
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                if n > 15 {
+                                    search_field(ui, &mut self.filter, "Filter", 200.0);
+                                }
+                                if spotify_list && icon_button(ui, "\u{f021}", 13.0, p.dim, "Check Spotify for changes") {
+                                    match &self.nav {
+                                        Some(Nav::Liked) => crate::shelf::forget_liked(),
+                                        Some(Nav::Playlist(c)) => crate::lists::refresh(&c.id),
+                                        _ => {}
+                                    }
+                                    act = self.nav.clone().map(Act::Reload);
+                                }
+                                if artist.is_none() {
+                                    ui.label(RichText::new(format!("{n} song{}", if n == 1 { "" } else { "s" })).color(p.dim));
+                                }
+                            });
                         });
                     }
                 });
@@ -1885,9 +1910,8 @@ impl App {
             let bytes: u64 = tracks.iter().filter(|t| !crate::youtube::is_banked(t)).map(|t| crate::bank::song_bytes(t.duration_ms)).sum();
             ("Download".to_owned(), p.dim, format!("Keep these songs on this PC so they play instantly, even offline: about {}", gb(bytes)))
         };
-        let label = RichText::new(format!("{}  {text}", "\u{f019}")).size(12.5).color(color);
-        let resp = ui.add(egui::Button::new(label).corner_radius(14).stroke(Stroke::new(1.0, color.gamma_multiply(0.45))).fill(Color32::TRANSPARENT));
-        hover(resp, &hint).clicked()
+        // Lit on hover as the other pills are (a plain button sank in instead).
+        outline_pill(ui, "\u{f019}", &text, color, &hint)
     }
 
     /// Asks before downloading a playlist: how many songs, the space they take and the
@@ -4323,6 +4347,55 @@ fn along_requests(ctx: &egui::Context, bar: Rect) {
                 ui.add_space(6.0);
             }
         });
+}
+
+/// A search field as every one in noobify is: the glass drawn inside its left end
+/// and the typing starting after it (a glass written into the hint put the cursor
+/// before it), the words on the field's middle line, and a clear button once
+/// something is typed.
+pub(crate) fn search_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> egui::Response {
+    let p = pal();
+    let field = ui
+        .scope(|ui| {
+            let v = ui.visuals_mut();
+            for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+                w.corner_radius = egui::CornerRadius::same(15);
+            }
+            // A hairline edge: on a dialog as dark as the field, it vanished.
+            v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
+            v.selection.stroke = Stroke::new(1.0, p.accent);
+            // (The font's line has more room above the capitals than below the
+            // baseline: one more point above centres the words.)
+            ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(width - 52.0).margin(egui::Margin { left: 30, right: 22, top: 7, bottom: 5 }))
+        })
+        .inner;
+    let glass = FontId::proportional(13.0);
+    ui.painter().text(pos2(field.rect.left() + 15.0, field.rect.center().y), Align2::CENTER_CENTER, icons().search, glass, if field.has_focus() { p.text } else { p.dim });
+    if !text.is_empty() {
+        let x = Rect::from_center_size(pos2(field.rect.right() - 13.0, field.rect.center().y), vec2(20.0, 20.0));
+        if ctl_at(ui, x, &format!("{:?}-clear", field.id), "\u{f00d}", 10.0, p.dim, "Clear").clicked() {
+            text.clear();
+            field.request_focus();
+        }
+    }
+    field
+}
+
+/// A pill drawn as a line around an icon and words, lit on hover as `pill` is (the
+/// playlist's Download).
+fn outline_pill(ui: &mut Ui, icon: &str, words: &str, color: Color32, hint: &str) -> bool {
+    let p = pal();
+    let font = FontId::new(12.5, egui::TextStyle::Button.resolve(ui.style()).family);
+    let line = ui.painter().layout_no_wrap(format!("{icon}  {words}"), font, color);
+    let (rect, resp) = ui.allocate_exact_size(vec2(line.size().x + 24.0, 28.0), Sense::click());
+    let rect = snap(ui, rect);
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), 0.12);
+    let fill = Color32::TRANSPARENT.lerp_to_gamma(p.hover.lerp_to_gamma(p.accent, 0.18), lit);
+    ui.painter().rect(rect, rect.height() / 2.0, fill, Stroke::new(1.0, color.gamma_multiply(0.45).lerp_to_gamma(p.accent, lit)), egui::StrokeKind::Inside);
+    let at = rect.center() - line.size() / 2.0;
+    let px = ui.pixels_per_point();
+    ui.painter().galley(pos2((at.x * px).round() / px, (at.y * px).round() / px), line, color);
+    hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), hint).clicked()
 }
 
 fn pill(ui: &mut Ui, words: &str, on: bool, hint: &str) -> bool {

@@ -5,7 +5,7 @@
 //! is made as it is clicked, so there is nothing to confirm or lose.
 
 use crate::api::{Card, Track};
-use crate::theme::{self, icons, pal};
+use crate::theme::{self, pal};
 use crate::views::{cover, ctl_at, icon_at, text_in};
 use crate::{App, Edit, Kind, NameDialog, library};
 use eframe::egui::{self, Align2, Color32, FontId, Key, Rect, Sense, Stroke, Ui, pos2, vec2};
@@ -112,13 +112,7 @@ impl App {
 
                         // Finding a playlist by name, in a long list.
                         if s.order.len() > FIND_FROM {
-                            let field = egui::Frame::new()
-                                .fill(p.tile)
-                                .stroke(Stroke::new(1.0, p.border))
-                                .corner_radius(8.0)
-                                .inner_margin(egui::Margin::symmetric(10, 7))
-                                .show(ui, |ui| ui.add(egui::TextEdit::singleline(&mut s.find).hint_text(format!("{}  Find a playlist", icons().search)).frame(egui::Frame::NONE).desired_width(WIDTH - 20.0)))
-                                .inner;
+                            let field = crate::views::search_field(ui, &mut s.find, "Find a playlist", WIDTH);
                             if ctx.cumulative_pass_nr() == s.opened + 1 {
                                 field.request_focus();
                             }
