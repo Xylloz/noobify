@@ -1990,14 +1990,29 @@ impl App {
             if by_hand {
                 ctx.data_mut(|d| d.remove::<(Option<usize>, i32, i32)>(scrolled));
             }
-            let follow = now.is_some() && ctx.data(|d| d.get_temp::<f64>(hold)).is_none_or(|at| time - at > 4.0) && ctx.data(|d| d.get_temp(scrolled)) != Some(place);
-            if follow {
+            let due = ctx.data(|d| d.get_temp::<f64>(hold)).is_none_or(|at| time - at > 4.0) && ctx.data(|d| d.get_temp(scrolled)) != Some(place);
+            let follow = now.is_some() && due;
+            // Before the first line is sung (or with words that have no times), the top:
+            // the scroll kept for a song played before, or a first frame still at the last
+            // song's position, otherwise left it at the bottom until its first line.
+            // Once each time the song comes up (a scroll by hand stays where it was left).
+            let topped = egui::Id::NULL.with(("lyrics-topped", &t.uri));
+            let to_top = now.is_none() && due && ctx.data(|d| d.get_temp::<bool>(topped)).is_none();
+            if to_top {
+                ctx.data_mut(|d| d.insert_temp(topped, true));
+            }
+            if now.is_some() {
+                ctx.data_mut(|d| d.remove::<bool>(topped));
+            }
+            if due {
                 ctx.data_mut(|d| d.insert_temp(scrolled, place));
             }
             let mut seek = None;
             // Each song has its own scroll position, starting at the top: one shared by all
             // songs left a new song wherever the last one ended until its first line was sung.
-            egui::ScrollArea::vertical().id_salt(("lyrics", &t.uri)).auto_shrink([false, false]).show(&mut right, |ui| {
+            let scroll = egui::ScrollArea::vertical().id_salt(("lyrics", &t.uri)).auto_shrink([false, false]);
+            let scroll = if to_top { scroll.vertical_scroll_offset(0.0) } else { scroll };
+            scroll.show(&mut right, |ui| {
                 ui.spacing_mut().item_spacing.y = if listing { 2.0 } else { 10.0 };
                 // No lead-in: the first lines sit level with the top of the cover until the
                 // song moves past them.

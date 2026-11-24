@@ -2553,8 +2553,22 @@ impl App {
         if self.lyric_kept.iter().any(|(uri, ..)| *uri == track.uri) || !self.lyric_asked.insert(track.uri.clone()) {
             return;
         }
-        let (tx, ctx, track, player) = (self.tx.clone(), ctx.clone(), track.clone(), self.player.clone().filter(|_| self.api.is_some()));
+        let (tx, ctx, mut track, player) = (self.tx.clone(), ctx.clone(), track.clone(), self.player.clone().filter(|_| self.api.is_some()));
         std::thread::spawn(move || {
+            // The record's own length, which says whether its lyrics' times hold for
+            // what is heard. A song from a radio or a cover comes without it, and the
+            // one filled in while it plays is the upload's, not the record's: without
+            // this, Spotify's timed lyrics were shown untimed.
+            if let (Some(p), Ok(uri)) = (player.as_ref(), librespot_core::SpotifyUri::from_uri(&track.uri)) {
+                if track.uri.starts_with("spotify:track:") {
+                    let uris = [uri];
+                    if let Ok(Some(ms)) = p.through(|session| async move { player::tracks_of(&session, &uris).await.first().map(|t| t.duration_ms) }) {
+                        if ms > 0 {
+                            track.duration_ms = ms;
+                        }
+                    }
+                }
+            }
             // Spotify's own words for one of its songs, read through the session.
             let spotify = |t: &Track| {
                 let id = t.uri.strip_prefix("spotify:track:")?.to_owned();
