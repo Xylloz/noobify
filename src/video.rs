@@ -760,9 +760,7 @@ fn work(s: &Arc<Shared>, id: &str, wake: &dyn Fn()) -> Option<()> {
 /// (swapped for a sharper copy when one comes).
 fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()> {
     let stopped = || s.stop.load(Ordering::Relaxed);
-    // The graphics card decodes when it can (ffmpeg falls back by itself); a decoder
-    // that gives nothing with it is tried once more without.
-    let (mut hw, mut failures, mut shown_any) = (true, 0, false);
+    let (mut failures, mut shown_any) = (0, false);
     while !stopped() {
         // A first part to read: the start of the file says what is in it.
         while !stopped() && !now.done() && now.bytes() < 64 * 1024 {
@@ -787,10 +785,10 @@ fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()
         let growing = !now.done();
         crate::trace(&format!("video: decoding {}x{} at {out_w}x{out_h}, {fps} a second, from {from} ms{}", now.w, now.h, if growing { " as it arrives" } else { "" }));
         let mut ffmpeg = crate::youtube::tool("ffmpeg");
-        ffmpeg.args(["-loglevel", "error"]);
-        if hw {
-            ffmpeg.args(["-hwaccel", "auto"]);
-        }
+        // Two threads: still a dozen times faster than playing for 1080p, at 75 MB
+        // where ffmpeg's one per core took 180 (each holds pictures of its own). The
+        // graphics card was tried: less CPU, but never under 150 MB, so not used.
+        ffmpeg.args(["-loglevel", "error", "-threads", "2"]);
         // A file still arriving: read on as it grows (given up after 3 seconds without
         // more), and found through by its pieces, as its index points past what's here.
         if growing {
@@ -885,10 +883,8 @@ fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()
             continue;
         }
         if count == 0 {
-            // Nothing came at all. Once may be a hiccup (or the graphics card); again
-            // and it will not work.
+            // Nothing came at all. Once may be a hiccup; again and it will not work.
             failures += 1;
-            hw = false;
             if failures > 2 {
                 return None;
             }
