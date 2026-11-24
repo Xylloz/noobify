@@ -342,6 +342,8 @@ struct App {
     lib_filter: Option<Kind>,
     /// The library folded into a rail of covers (see `config::lib_rail`).
     lib_rail: bool,
+    /// The window is too narrow for the library open: it shows folded, whatever was chosen.
+    lib_narrow: bool,
     recent: Vec<Track>,
     /// Every song played in noobify, newest first, with when (seconds since 1970).
     /// Kept on disk, so songs from days ago can be found again.
@@ -1309,6 +1311,7 @@ impl App {
             artists: library::artists(&[]),
             lib_filter: None,
             lib_rail: config::load().lib_rail,
+            lib_narrow: false,
             recent: Vec::new(),
             history: std::fs::read(history_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
             heard_uri: String::new(),
