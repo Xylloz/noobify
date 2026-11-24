@@ -987,7 +987,32 @@ impl App {
             self.lowered = (self.page.tracks.len(), self.visit, text);
         }
         // Songs Spotify hasn't described (yet: they're asked for again) aren't shown.
-        let shown: Vec<usize> = (0..self.page.tracks.len()).filter(|&i| !self.page.tracks[i].unloaded() && (needle.is_empty() || self.lowered.2[i].contains(&needle))).collect();
+        let mut shown: Vec<usize> = (0..self.page.tracks.len()).filter(|&i| !self.page.tracks[i].unloaded() && (needle.is_empty() || self.lowered.2[i].contains(&needle))).collect();
+        // A search's songs by where they're from: All (as it always was, SoundCloud's in
+        // their shelf below), or only YouTube's, SoundCloud's, or the records'.
+        let searching = matches!(self.nav, Some(Nav::Search(_)));
+        if !searching || self.search_tab.0 != self.visit {
+            self.search_tab = (self.visit, 0);
+        }
+        let source_tab = |t: &Track| match source_of(t).0 {
+            "YouTube" => 1u8,
+            "SoundCloud" => 2,
+            _ => 3,
+        };
+        let mut by_source = [0usize; 4];
+        if searching {
+            for &i in &shown {
+                by_source[source_tab(&self.page.tracks[i]) as usize] += 1;
+            }
+            let tab = self.search_tab.1;
+            shown.retain(|&i| {
+                let of = source_tab(&self.page.tracks[i]);
+                if tab == 0 { of != 2 } else { of == tab }
+            });
+        }
+        // The records come from Spotify when it answers the search, else from the open
+        // catalogue (named "Release" on each).
+        let records_from = if self.page.tracks.iter().any(|t| source_of(t).0 == "Spotify") { "Spotify" } else { "Releases" };
         let (playing_uri, is_playing) = match &self.player {
             Some(pl) => {
                 let s = pl.state.lock().unwrap();
@@ -1330,6 +1355,47 @@ impl App {
                     act = Some(Act::Open(nav));
                 }
                 ui.add_space(22.0);
+            }
+            if searching && !self.page.tracks.is_empty() {
+                // Tabs like the library's, each with how many songs it has; SoundCloud's
+                // arrive seconds after the rest, a dot while they're on their way.
+                let (tabs, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                ui.scope_builder(egui::UiBuilder::new().max_rect(tabs).layout(Layout::left_to_right(Align::Center)), |ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    let all = by_source[0] + by_source[1] + by_source[3];
+                    for (n, label) in [(0u8, "All"), (1, "YouTube"), (2, "SoundCloud"), (3, records_from)] {
+                        let count = if n == 0 { all } else { by_source[n as usize] };
+                        if n == 3 && count == 0 {
+                            continue;
+                        }
+                        let on = self.search_tab.1 == n;
+                        let waiting = n == 2 && count == 0 && self.loading;
+                        let figure = if waiting { "\u{2026}".to_owned() } else { count.to_string() };
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(label, 0.0, egui::TextFormat { font_id: FontId::monospace(12.5), color: if on { p.accent } else { p.dim }, ..Default::default() });
+                        job.append(&figure, 6.0, egui::TextFormat { font_id: FontId::monospace(11.0), color: p.dim.gamma_multiply(0.75), ..Default::default() });
+                        let tab = ui.add(Label::new(job).selectable(false).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if on {
+                            ui.painter().hline(tab.rect.x_range(), tabs.bottom() - 1.0, Stroke::new(2.0, p.accent));
+                        } else if tab.hovered() {
+                            ui.painter().hline(tab.rect.x_range(), tabs.bottom() - 1.0, Stroke::new(1.0, p.border));
+                        }
+                        let hint = match n {
+                            0 => "Everything found, as ranked: records first, then YouTube".to_owned(),
+                            1 => "Only uploads on YouTube".to_owned(),
+                            2 if waiting => "SoundCloud is still being searched".to_owned(),
+                            2 => "Only tracks on SoundCloud that play without a subscription".to_owned(),
+                            _ => format!("Only records from {}", if records_from == "Spotify" { "Spotify" } else { "the open catalogue" }),
+                        };
+                        if tab.on_hover_text(hint).clicked() {
+                            self.search_tab.1 = n;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                if shown.is_empty() && !(self.loading && self.search_tab.1 == 2) {
+                    ui.label(RichText::new(if self.search_tab.1 == 2 { "SoundCloud has nothing for this search that plays without a subscription." } else { "Nothing from here for this search." }).size(13.0).color(p.dim));
+                }
             }
             if !shown.is_empty() {
                 if round {

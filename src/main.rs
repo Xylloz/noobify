@@ -477,6 +477,9 @@ struct App {
     queue_drag: Option<usize>,
     /// Recent's sections folded shut ("Yesterday", "Earlier"…), for this session.
     recent_folded: std::collections::HashSet<&'static str>,
+    /// Which source a search's songs are shown from (0 for all), and the visit it was
+    /// chosen on: a new search starts on all.
+    search_tab: (u64, u8),
     /// The keyboard shortcut sheet is open (Ctrl+/).
     shortcuts: bool,
     /// noobify in Windows' media panel; None until the window exists, or if it can't be.
@@ -1328,6 +1331,7 @@ impl App {
             queue_drag: None,
             // The oldest section starts shut: what was just played is what is looked for.
             recent_folded: ["Earlier"].into_iter().collect(),
+            search_tab: (0, 0),
             shortcuts: std::env::args().any(|a| a == "--keys"),
             panel: None,
             panel_tried: false,
@@ -2572,9 +2576,13 @@ impl App {
                         // (most need a subscription when signed out) about 4 more, so the
                         // albums and artists, known long before, no longer wait for it. Added
                         // at the end, so nothing on the page moves when it arrives.
-                        let sounds: Vec<Card> = youtube::sound_playable(sounds.join().unwrap_or_default().into_iter().map(|(t, _)| t).collect()).iter().map(youtube::video_card).collect();
+                        // Its songs also join the list for its own tab (All leaves them out, so
+                        // nothing there moves).
+                        let sound_tracks = youtube::sound_playable(sounds.join().unwrap_or_default().into_iter().map(|(t, _)| t).collect());
+                        let sounds: Vec<Card> = sound_tracks.iter().map(youtube::video_card).collect();
                         if !sounds.is_empty() {
                             send(Msg::Section(id, shelf("On SoundCloud", Kind::YtVideo, sounds)));
+                            send(Msg::Tracks(id, sound_tracks));
                         }
                         Ok(())
                     }
