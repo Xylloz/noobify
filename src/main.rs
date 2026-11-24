@@ -1148,12 +1148,26 @@ fn artist_radio(id: &str, name: &str, art: Option<String>) -> Card {
 
 /// The line under an artist's name: only what Spotify's session really says, which
 /// is where the work begins and how much of it there is (it gives no listener counts).
-fn artist_facts(a: &player::Artist) -> String {
+/// The line under an artist's name, the same on every artist page whichever service
+/// filled it in: since when, how many of each kind of release, and how many follow
+/// them. `counts`: albums, singles and EPs, compilations, guest appearances.
+fn artist_facts(since: Option<u16>, counts: [usize; 4], followers: Option<u64>) -> String {
     let count = |n: usize, one: &str, many: &str| (n > 0).then(|| format!("{n} {}", if n == 1 { one } else { many }));
-    let since = a.since.map(|year| format!("Since {year}"));
-    let [albums, singles, compilations, guest] = &a.groups;
-    let facts = [since, count(albums.len(), "album", "albums"), count(singles.len(), "single or EP", "singles and EPs"), count(compilations.len(), "compilation", "compilations"), count(guest.len(), "guest appearance", "guest appearances")];
+    let [albums, singles, compilations, guest] = counts;
+    let facts = [
+        since.map(|year| format!("Since {year}")),
+        count(albums, "album", "albums"),
+        count(singles, "single or EP", "singles and EPs"),
+        count(compilations, "compilation", "compilations"),
+        count(guest, "guest appearance", "guest appearances"),
+        followers.map(|n| format!("{} {}", catalog::grouped(n), if n == 1 { "follower" } else { "followers" })),
+    ];
     facts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
+}
+
+/// The earliest year among these releases (their dates start with it).
+fn first_year(cards: &[&Card]) -> Option<u16> {
+    cards.iter().filter_map(|c| c.date.get(..4)?.parse().ok()).min()
 }
 
 impl App {
@@ -2384,10 +2398,14 @@ impl App {
                         // The card that led here may carry a small picture or none (a
                         // song's artist link is only a name): the page is filled in from
                         // the artist's own entry.
-                        let (name, art, facts) = catalog::about(&c.id).unwrap_or((c.name.clone(), None, String::new()));
+                        let (name, art, followers) = catalog::about(&c.id).unwrap_or((c.name.clone(), None, None));
                         let art = art.or(c.art.clone());
-                        send(Msg::Page(id, Page { label: "artist", title: name.clone(), sub: facts, art: art.clone(), tracks: catalog::top(&c.id, 10), ..Default::default() }));
+                        send(Msg::Page(id, Page { label: "artist", title: name.clone(), art: art.clone(), tracks: catalog::top(&c.id, 10), ..Default::default() }));
                         let [albums, singles, compilations] = catalog::discography(&c.id);
+                        // The same line as every artist page has.
+                        let since = first_year(&albums.iter().chain(&singles).chain(&compilations).collect::<Vec<_>>());
+                        let facts = artist_facts(since, [albums.len(), singles.len(), compilations.len(), 0], followers);
+                        send(Msg::Page(id, Page { label: "artist", title: name.clone(), sub: facts, art: art.clone(), tracks: catalog::top(&c.id, 10), ..Default::default() }));
                         let station = vec![artist_radio(&c.id, &name, art)];
                         let rows = [("Albums", Kind::Album, albums), ("Singles and EPs", Kind::Album, singles), ("Compilations", Kind::Album, compilations), ("Radio", Kind::Radio, station), ("Fans also like", Kind::Artist, catalog::related(&c.id))];
                         for (title, kind, cards) in rows {
@@ -2437,7 +2455,26 @@ impl App {
                         // own picture at its largest, and the name as Spotify spells it.
                         let name = if artist.name.is_empty() { c.name.clone() } else { artist.name.clone() };
                         let art = artist.portrait.clone().or(c.art.clone());
-                        send(Msg::Page(id, Page { label: "artist", title: name.clone(), sub: artist_facts(&artist), art: art.clone(), tracks: artist.top.clone(), ..Default::default() }));
+                        // Spotify's entry for some artists comes without their best known
+                        // songs, their albums or when they began (with the singles and the
+                        // rest there). The catalogue's entry for the same artist fills in
+                        // what is missing, so every artist's page is whole, and it says how
+                        // many follow them, which Spotify's doesn't.
+                        let found = catalog::artist(&name);
+                        let (top, followers) = match &found {
+                            Some(f) => (if artist.top.is_empty() { catalog::top(&f.id, 10) } else { artist.top.clone() }, catalog::about(&f.id).and_then(|a| a.2)),
+                            None => (artist.top.clone(), None),
+                        };
+                        let their_albums = match &found {
+                            Some(f) if artist.groups[0].is_empty() => catalog::discography(&f.id)[0].clone(),
+                            _ => Vec::new(),
+                        };
+                        let since = artist.since.or_else(|| first_year(&their_albums.iter().collect::<Vec<_>>()));
+                        let counts = [artist.groups[0].len().max(their_albums.len()), artist.groups[1].len(), artist.groups[2].len(), artist.groups[3].len()];
+                        send(Msg::Page(id, Page { label: "artist", title: name.clone(), sub: artist_facts(since, counts, followers), art: art.clone(), tracks: top.clone(), ..Default::default() }));
+                        if !their_albums.is_empty() && alive() {
+                            send(Msg::Section(id, shelf("Albums", Kind::Album, their_albums)));
+                        }
                         // A row of each kind of release, as Spotify files them (a mixtape
                         // is among the albums there). Only a row's worth is looked up now;
                         // the rest wait, by id, for "Show all".
@@ -2450,7 +2487,7 @@ impl App {
                             send(Msg::Section(id, Section { more: rest.to_vec(), ..shelf(title, Kind::Album, cards) }));
                         }
                         // Stations: the artist's, and one from each of the best known songs.
-                        let stations: Vec<Card> = [artist_radio(&c.id, &name, art)].into_iter().chain(artist.top.iter().take(5).map(radio_card)).collect();
+                        let stations: Vec<Card> = [artist_radio(&c.id, &name, art)].into_iter().chain(top.iter().take(5).map(radio_card)).collect();
                         send(Msg::Section(id, shelf("Radio", Kind::Radio, stations)));
                         let related = player.similar(&c.id, artist.related).unwrap_or_default();
                         if !related.is_empty() && alive() {

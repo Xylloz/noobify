@@ -108,22 +108,17 @@ pub fn related(artist: &str) -> Vec<Card> {
     list(&get(&format!("artist/{}/related?limit=20", number(artist)))).filter_map(artist_card).collect()
 }
 
-/// An artist's page as the catalogue fills it in: the name, the picture at its
-/// largest, and the figures the catalogue really has (its own count of fans and of
-/// releases).
-pub fn about(artist: &str) -> Option<(String, Option<String>, String)> {
+/// An artist's entry: the name, the picture at its largest, and how many follow them.
+pub fn about(artist: &str) -> Option<(String, Option<String>, Option<u64>)> {
     let v = get(&format!("artist/{}", number(artist)));
     let name = v["name"].as_str()?.to_owned();
     // An artist with no picture is given a grey stand-in, whose address has no name in it.
     let picture = ["picture_xl", "picture_big", "picture_medium"].iter().find_map(|k| v[*k].as_str()).filter(|u| !u.contains("/artist//")).map(str::to_owned);
-    let count = |n: u64, one: &str, many: &str| format!("{} {}", grouped(n), if n == 1 { one } else { many });
-    let facts = [(v["nb_fan"].as_u64(), "fan on Deezer", "fans on Deezer"), (v["nb_album"].as_u64(), "release", "releases")];
-    let facts: Vec<String> = facts.iter().filter_map(|(n, one, many)| n.filter(|n| *n > 0).map(|n| count(n, one, many))).collect();
-    Some((name, picture, facts.join(" · ")))
+    Some((name, picture, v["nb_fan"].as_u64().filter(|n| *n > 0)))
 }
 
 /// A count with its thousands set apart: 1,234,567.
-fn grouped(n: u64) -> String {
+pub fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, d) in digits.chars().enumerate() {
