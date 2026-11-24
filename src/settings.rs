@@ -574,7 +574,7 @@ impl App {
                 cleared = Some("Cleared all but your saved and liked songs");
             }
         });
-        let about = format!("Covers, lyrics and pages kept to open at once: {:.0} MB. Covers keep to {:.1} GB, a twentieth of the bank; lyrics go after 6 months unplayed.", crate::art::disk_bytes() as f64 / 1e6, crate::art::disk_limit() as f64 / 1e9);
+        let about = format!("Covers, lyrics and pages kept to open at once: {:.0} MB. Covers keep to {:.1} GB, a twentieth of the bank; lyrics go after 6 months unplayed.", crate::art::disk_bytes() as f64 / 1e6, crate::art::disk_limit(cfg.bank_gb) as f64 / 1e9);
         row(ui, "Covers, lyrics and pages", &about, |ui| {
             if chip(ui, "Clear", false) {
                 crate::art::clear_disk();

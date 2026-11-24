@@ -28,8 +28,8 @@ const STEPS: [u32; 8] = [96, 160, 256, 384, 512, 768, 1024, 1536];
 /// Disk space the saved covers may take: a twentieth of the song bank's size (half a
 /// GB for the usual 10 GB), between half a GB and 2 GB. Kept like the bank: the
 /// covers gone longest without being shown go first.
-pub fn disk_limit() -> u64 {
-    (crate::config::load().bank_gb as u64 * 50_000_000).clamp(500_000_000, 2_000_000_000)
+pub fn disk_limit(bank_gb: u32) -> u64 {
+    (bank_gb as u64 * 50_000_000).clamp(500_000_000, 2_000_000_000)
 }
 
 /// Bytes saved since the folder was last tidied: it is tidied again past 20 MB, so
@@ -342,7 +342,7 @@ fn tidy_disk() {
         })
         .collect();
     let mut total: u64 = files.iter().map(|f| f.1).sum();
-    let limit = disk_limit();
+    let limit = disk_limit(crate::config::load().bank_gb);
     files.sort();
     for (_, size, path) in files {
         if total <= limit {

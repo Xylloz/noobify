@@ -594,7 +594,9 @@ impl Video {
         let mut frames = s.frames.lock().unwrap();
         let ahead = frames.front().is_some_and(|(at, ..)| *at > pos_ms + 1500);
         let behind = s.decoded_ms.load(Ordering::Relaxed) + 3000 < pos_ms;
-        if (ahead || behind) && !s.restart.load(Ordering::Relaxed) {
+        // (A jump always sends the decoder there: past the end of the video it has
+        // stopped, and only a jump brings it back.)
+        if (ahead || behind || jumped) && !s.restart.load(Ordering::Relaxed) {
             frames.clear();
             s.from_ms.store(pos_ms, Ordering::Relaxed);
             s.decoded_ms.store(pos_ms, Ordering::Relaxed);
@@ -882,7 +884,12 @@ fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()
             }
             continue;
         }
-        if count == 0 {
+        if count > 0 {
+            failures = 0;
+        }
+        // Nothing from a file all here: from past its end (the song opened or jumped
+        // beyond a shorter video). It waits for a jump back, not marked failed.
+        if count == 0 && !now.ok() {
             // Nothing came at all. Once may be a hiccup; again and it will not work.
             failures += 1;
             if failures > 2 {

@@ -2750,7 +2750,9 @@ impl App {
             // Every song's words are kept on disk once found (a few KB each), so they
             // show at once whenever it plays again and nothing is asked twice. A song
             // with none is noted for a week, so an instrumental isn't asked each play.
-            let file = lyrics_file(&track.uri);
+            // Kept by the upload the song is heard from too: words timed to one are out
+            // of step with another (a version switched, a stand-in replaced).
+            let file = lyrics_file(&format!("{} {}", track.uri, youtube::matched_id(&track).unwrap_or_default()));
             if let Some((when, lines, heard)) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, Vec<lyrics::Line>, Vec<(u32, String)>)>(&b).ok()) {
                 if !lines.is_empty() || now_secs() < when + 7 * 86_400 {
                     art::used_now(&file);
@@ -3299,9 +3301,11 @@ impl App {
             Undo::Hidden(id) => self.unhide(ctx, Some(&id)),
             Undo::Liked(t) => self.set_liked(t, true),
             Undo::Recent(songs) => {
-                self.history.extend(songs);
+                // One entry a song: one played again since it was taken out keeps that
+                // newer play.
+                let here: std::collections::HashSet<String> = self.history.iter().map(|(_, t)| t.uri.clone()).collect();
+                self.history.extend(songs.into_iter().filter(|(_, t)| !here.contains(&t.uri)));
                 self.history.sort_by(|a, b| b.0.cmp(&a.0));
-                self.history.dedup_by(|a, b| a.1.uri == b.1.uri);
                 self.save_history();
             }
             Undo::Queue(songs) => {

@@ -260,23 +260,32 @@ impl State {
         // While YouTube refuses this computer, songs that would have to come from it
         // are passed over for the next one that plays without it (on this PC, or
         // from SoundCloud or Spotify). If none would, the next song is tried anyway.
-        let first = self.step();
-        let mut next = first;
+        // The walk is undone whole (where the shuffle is, and its order, which a lap
+        // under Repeat deals afresh) unless it finds one, so the songs to come stay
+        // as they were and the next is tried just as without a refusal.
+        let mut next = None;
         if youtube::refused() {
+            let before = (self.at, self.order.clone());
+            let mut walked = self.step();
             for _ in 0..self.queue.len() {
-                match next {
-                    Some(i) if !self.ready(i) => {
-                        self.index = Some(i);
-                        next = self.step();
+                match walked {
+                    Some(i) if self.ready(i) => {
+                        next = Some(i);
+                        break;
                     }
-                    _ => break,
+                    Some(i) => {
+                        self.index = Some(i);
+                        walked = self.step();
+                    }
+                    None => break,
                 }
             }
-            if next.is_some_and(|i| !self.ready(i)) {
+            if next.is_none() {
                 self.index = Some(cur);
-                next = first;
+                (self.at, self.order) = before;
             }
         }
+        let next = next.or_else(|| self.step());
         match next {
             Some(i) => {
                 self.index = Some(i);
@@ -929,7 +938,7 @@ impl Engine {
             // plays (and stops being passed over) until YouTube answers again.
             if youtube::refused() {
                 let later: Vec<youtube::Source> = self.state.lock().unwrap().coming(12).iter().skip(2).filter(|t| !playable_now(t)).take(10).filter_map(|t| self.youtube_source(t)).collect();
-                youtube::preload(crate::jobs::Pri::Idle, later);
+                youtube::stand_ins_ahead(later);
             }
             return;
         }

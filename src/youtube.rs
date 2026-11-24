@@ -2510,7 +2510,8 @@ pub fn ensure(source: Source) -> Arc<Cache> {
             banked(|set| set.remove(&key));
         }
         // Checked, or nothing to check: noted, so it is not asked again.
-        if was.as_deref() != Some(now.as_str()) && (!check || best.is_some()) {
+        // (Not when skipped only because YouTube refuses: checked once it answers.)
+        if was.as_deref() != Some(now.as_str()) && !refused() && (!check || best.is_some()) {
             let _ = std::fs::create_dir_all(bank());
             let _ = crate::config::save(&asked, &now);
         }
@@ -2523,14 +2524,6 @@ pub fn ensure(source: Source) -> Arc<Cache> {
             return ensure(source);
         }
         return cache.clone();
-    }
-    // SoundCloud's audio, standing in only while YouTube refused this computer: once
-    // it answers again, the song is matched as it should be.
-    if complete.exists() && path.with_extension("temp").exists() && !refused() {
-        for ext in ["ok", "audio", "id", "loud", "temp"] {
-            let _ = std::fs::remove_file(path.with_extension(ext));
-        }
-        banked(|set| set.remove(&key));
     }
     if complete.exists() {
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -2559,7 +2552,10 @@ pub fn ensure(source: Source) -> Arc<Cache> {
             std::thread::sleep(Duration::from_millis(1500));
             fill(&job, &source, false);
         }
-        if empty() && stand_in(&job, &source) && refused() {
+        // While refused the stand-in is SoundCloud's, kept only until YouTube answers
+        // (decided now: the refusal may well have lapsed by the time it's here).
+        let for_now = refused();
+        if empty() && stand_in(&job, &source) && for_now {
             let _ = crate::config::save(job.path.with_extension("temp"), b"");
         }
         if job.cancel.load(Ordering::Relaxed) {
@@ -2678,6 +2674,43 @@ pub fn ahead(now: Option<&Source>, sources: Vec<Source>) {
                 std::thread::sleep(Duration::from_millis(200));
             }
             let_go(cache);
+        });
+    }
+}
+
+/// The songs to come that SoundCloud is to be asked for while YouTube refuses (see
+/// `stand_ins_ahead`), and those it had nothing for this run.
+static STAND_INS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static NO_STAND_IN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// While YouTube refuses this computer, asks SoundCloud for the songs to come that
+/// aren't here, slowly and behind everything else. Like `ahead`, each call replaces
+/// the last: one no longer coming up isn't looked for, none is queued twice, and one
+/// SoundCloud had nothing for isn't asked again.
+pub fn stand_ins_ahead(sources: Vec<Source>) {
+    let fresh: Vec<Source> = {
+        let mut wanted = STAND_INS.lock().unwrap();
+        let before = std::mem::take(&mut *wanted);
+        let none = NO_STAND_IN.lock().unwrap();
+        let sources: Vec<Source> = sources.into_iter().filter(|s| !none.contains(&key_of(s))).collect();
+        *wanted = sources.iter().map(key_of).collect();
+        sources.into_iter().filter(|s| !before.contains(&key_of(s))).collect()
+    };
+    for source in fresh {
+        let key = key_of(&source);
+        crate::jobs::fetch(crate::jobs::Pri::Idle, move || {
+            if !refused() || !STAND_INS.lock().unwrap().contains(&key) || banked(|set| set.contains(&clean(&key))) {
+                return;
+            }
+            let cache = ensure(source);
+            while !cache.done.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if cache.bytes.load(Ordering::Relaxed) == 0 {
+                NO_STAND_IN.lock().unwrap().push(key.clone());
+            }
+            STAND_INS.lock().unwrap().retain(|k| *k != key);
+            std::thread::sleep(Duration::from_secs(15));
         });
     }
 }
@@ -2834,7 +2867,23 @@ fn decoder(path: &std::path::Path, from_ms: u32, following: bool, rate: u32) -> 
 }
 
 /// `volume` holds the bits of an `f32` between 0 and 1.
+/// Lets go of SoundCloud's audio standing in for a song while YouTube refused this
+/// computer, once it answers again, so the song is matched as it should be. Only as
+/// the song starts (in `play`): elsewhere it may be playing from that very file.
+fn drop_stand_in(source: &Source) {
+    let key = key_of(source);
+    let path = bank().join(format!("{key}.audio"));
+    if refused() || !path.with_extension("temp").exists() || ACTIVE.lock().unwrap().iter().any(|(k, _)| *k == key) {
+        return;
+    }
+    for ext in ["ok", "audio", "id", "loud", "temp"] {
+        let _ = std::fs::remove_file(path.with_extension(ext));
+    }
+    banked(|set| set.remove(&key));
+}
+
 pub fn play(source: Source, volume: Arc<AtomicU32>, on: impl Fn(Event) + Send + 'static) -> Playback {
+    drop_stand_in(&source);
     let ctl = Arc::new(Ctl::default());
     let shared = ctl.clone();
     // When the last song started only a moment ago, the listener is skipping through:
