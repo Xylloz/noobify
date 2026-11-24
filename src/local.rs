@@ -646,7 +646,7 @@ mod tests {
         // Renamed and moved up a folder: found again by its id.
         let moved = dir.join("a/renamed.wav");
         std::fs::rename(&first, &moved).unwrap();
-        assert_eq!(path(&t.uri).as_deref(), Some(moved.as_path()));
+        assert_eq!(path(&t.uri).map(same_file), Some(same_file(moved.clone())));
         // Edited: the new name stays with it.
         let e = edit(&t.uri, "New Name", "Someone", "An Album").unwrap();
         assert_eq!((e.name.as_str(), e.album.as_str()), ("New Name", "An Album"));
@@ -660,6 +660,12 @@ mod tests {
         assert!(!missing(&t.uri));
         change(|all| all.remove(&t.uri));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A path as Windows names the file in full: a file found by its id comes back by
+    /// its long name, where the temp folder may be written short (`RUNNER~1`).
+    fn same_file(p: PathBuf) -> PathBuf {
+        std::fs::canonicalize(&p).unwrap_or(p)
     }
 
     /// Moved where no search looks: found by the id Windows keeps for it; and the rest
@@ -680,9 +686,9 @@ mod tests {
         let far = dir.join(r"x\y\z\w\v\elsewhere");
         std::fs::create_dir_all(far.parent().unwrap()).unwrap();
         std::fs::rename(dir.join("album"), &far).unwrap();
-        assert_eq!(find(&songs[0].uri, false).as_deref(), Some(far.join("one.mp3").as_path()));
+        assert_eq!(find(&songs[0].uri, false).map(same_file), Some(same_file(far.join("one.mp3"))));
         // Its neighbour was followed there without being asked for.
-        assert_eq!(entry(&songs[1].uri).unwrap().path, far.join("two.mp3").to_string_lossy());
+        assert_eq!(same_file(entry(&songs[1].uri).unwrap().path.into()), same_file(far.join("two.mp3")));
         // In the Recycle Bin, or gone: not found.
         std::fs::remove_file(far.join("one.mp3")).unwrap();
         assert_eq!(find(&songs[0].uri, false), None);
