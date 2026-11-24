@@ -1216,10 +1216,11 @@ impl App {
                                     (name, _) => name,
                                 };
                                 let words = format!("{} {}%  vs the {before} before", if change >= 0 { "▲" } else { "▼" }, change.abs());
-                                ui.label(RichText::new(format!(" {words} ")).size(11.5).background_color(ink.gamma_multiply(0.16)).color(if p.light() { p.text } else { ink }));
+                                ui.add(egui::Label::new(RichText::new(format!(" {words} ")).size(11.5).background_color(ink.gamma_multiply(0.16)).color(if p.light() { p.text } else { ink })).extend());
                             }
                             if !cold && s.days_listened > 0 {
-                                ui.label(RichText::new(format!("{} on a day you listen", length(s.time / s.days_listened as u64))).size(12.0).color(p.dim));
+                                // (Whole, on the next line when it doesn't fit: never broken in two.)
+                                ui.add(egui::Label::new(RichText::new(format!("{} on a day you listen", length(s.time / s.days_listened as u64))).size(12.0).color(p.dim)).extend());
                             }
                         });
                         if cold {
@@ -1259,8 +1260,9 @@ impl App {
                             font_in(ui, inner.with_max_y(inner.top() + 26.0), &figure.to_string(), FontId::new(21.0, theme::bold()), if lit { p.accent } else { p.text });
                             let what = if *figure == 1 && *what != "day streak" { what.trim_end_matches('s') } else { what };
                             ui.painter().text(inner.left_bottom(), Align2::LEFT_BOTTOM, what, FontId::proportional(12.0), p.dim);
-                            // The arrow says there is a list behind the figure.
-                            ui.painter().text(inner.right_bottom(), Align2::RIGHT_BOTTOM, if lit { "Close" } else { "See all" }, FontId::proportional(11.0), if resp.hovered() || lit { p.accent } else { p.dim.gamma_multiply(0.6) });
+                            // Says there is a list behind the figure: level with the figure, where
+                            // it has room beside even the longest word under it ("day streak").
+                            ui.painter().text(pos2(inner.right(), inner.top() + 13.0), Align2::RIGHT_CENTER, if lit { "Close" } else { "See all" }, FontId::proportional(11.0), if resp.hovered() || lit { p.accent } else { p.dim.gamma_multiply(0.6) });
                             if resp.clicked() {
                                 todo = Some(Todo::Open(i as u8 + 1));
                             }
