@@ -172,12 +172,16 @@ pub fn sung(line: &str, start: u32, end: Option<u32>, pos: u32, heard: &[(u32, S
 
 fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), heard: &mut Vec<(u32, String)>, source: &mut &'static str, known: &mut bool) -> Vec<Line> {
     let secs = (t.duration_ms / 1000) as f64;
+    // Songs that have no words to look for have none whichever upload plays: known as
+    // final (and noted), else the song was asked about again every second it played.
     if secs > 15.0 * 60.0 {
+        *known = true;
         return Vec::new(); // a mix or a full album, not one song
     }
     let (artist, title, sure) = wanted(t);
     let (na, nt) = (norm(&artist), norm(&title));
     if nt.is_empty() {
+        *known = true;
         return Vec::new();
     }
     // The upload the song is heard from and Spotify's own words, asked at once.
