@@ -76,10 +76,43 @@ fn file_for(url: &str) -> PathBuf {
 /// or height, whichever is larger): the picture decoded at the next size step up, or
 /// in full past the largest step.
 pub fn sized(url: &str, px: f32) -> String {
+    let url = big_enough(url, px);
     match STEPS.iter().find(|s| **s as f32 >= px) {
         Some(step) => format!("{url}#px={step}"),
-        None => url.to_owned(),
+        None => url.into_owned(),
     }
+}
+
+/// The address of the same picture at a size that fills `px` pixels, where its host
+/// keeps it at several: a song's small cover (Spotify's is 64 pixels, kept in the
+/// play history and queue) stretched over a large tile was blurred. The next size up
+/// from the one needed, so it is only ever shrunk to fit.
+pub fn big_enough(url: &str, px: f32) -> std::borrow::Cow<'_, str> {
+    // Spotify: album covers at 64, 300 and 640; artists' pictures at 160, 320 and 640.
+    const LADDERS: [&[(&str, f32)]; 2] = [
+        &[("ab67616d00004851", 64.0), ("ab67616d00001e02", 300.0), ("ab67616d0000b273", 640.0)],
+        &[("ab6761610000f178", 160.0), ("ab67616100005174", 320.0), ("ab6761610000e5eb", 640.0)],
+    ];
+    if url.contains("scdn.co/image/") {
+        for ladder in LADDERS {
+            if let Some(at) = ladder.iter().position(|(mark, _)| url.contains(mark)) {
+                let want = ladder.iter().position(|(_, size)| *size >= px).unwrap_or(ladder.len() - 1);
+                if want > at {
+                    return url.replacen(ladder[at].0, ladder[want].0, 1).into();
+                }
+            }
+        }
+    }
+    // SoundCloud: 100 ("large"), 300 and 500.
+    if url.contains("sndcdn.com/") {
+        for (mark, size) in [("-large.", 100.0), ("-t300x300.", 300.0)] {
+            if url.contains(mark) && px > size {
+                let to = if px > 300.0 { "-t500x500." } else { "-t300x300." };
+                return url.replacen(mark, to, 1).into();
+            }
+        }
+    }
+    url.into()
 }
 
 /// The picture's own address, and the size it is to be decoded at.
@@ -370,5 +403,20 @@ pub fn trim(ctx: &egui::Context) {
     };
     for url in stale {
         ctx.forget_image(&url);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn small_covers_are_asked_for_larger_when_drawn_larger() {
+        let small = "https://i.scdn.co/image/ab67616d00004851abc";
+        assert_eq!(super::big_enough(small, 60.0), small);
+        assert_eq!(super::big_enough(small, 150.0), "https://i.scdn.co/image/ab67616d00001e02abc");
+        assert_eq!(super::big_enough(small, 500.0), "https://i.scdn.co/image/ab67616d0000b273abc");
+        // Never smaller than it is.
+        assert_eq!(super::big_enough("https://i.scdn.co/image/ab67616d0000b273abc", 50.0), "https://i.scdn.co/image/ab67616d0000b273abc");
+        assert_eq!(super::big_enough("https://i1.sndcdn.com/artworks-x-large.jpg", 200.0), "https://i1.sndcdn.com/artworks-x-t300x300.jpg");
+        assert_eq!(super::big_enough("https://i1.sndcdn.com/artworks-x-large.jpg", 80.0), "https://i1.sndcdn.com/artworks-x-large.jpg");
     }
 }
