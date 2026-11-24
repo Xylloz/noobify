@@ -225,6 +225,8 @@ enum Undo {
     Liked(Track),
     /// The songs Clear took out of the queue, back after the song playing.
     Queue(Vec<Track>),
+    /// Songs taken out of Recent, back in their places (with when they played).
+    Recent(Vec<(u64, Track)>),
 }
 
 enum Edit {
@@ -2842,11 +2844,27 @@ impl App {
         let oldest = now_secs().saturating_sub(30 * 86_400);
         self.history.retain(|(at, _)| *at >= oldest);
         self.history.truncate(600);
+        self.save_history();
+    }
+
+    /// Writes the history the Recent tab shows, off the screen's thread.
+    fn save_history(&self) {
         if let Ok(json) = serde_json::to_vec(&self.history) {
             std::thread::spawn(move || {
                 let _ = crate::config::save(history_file(), json);
             });
         }
+    }
+
+    /// Takes these songs out of Recent (by uri), with Undo.
+    fn forget_played(&mut self, uris: &std::collections::HashSet<String>, what: String) {
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.history).into_iter().partition(|(_, t)| uris.contains(&t.uri));
+        self.history = kept;
+        if gone.is_empty() {
+            return;
+        }
+        self.save_history();
+        self.say(what, Some(Undo::Recent(gone)));
     }
 
     /// Fetches the sharpest cover of `track` and turns it into the window backdrop,
@@ -2953,8 +2971,12 @@ impl App {
         let find = move || {
             let found = if demo {
                 player.state.lock().unwrap().queue.iter().rev().take(8).filter(|t| t.uri != track.uri).cloned().collect()
+            } else if youtube::refused() {
+                // Not while YouTube refuses this computer: asking keeps the refusal going.
+                Vec::new()
             } else {
-                discover(&track, &player, &heard)
+                // Kept for a few days: a song played again doesn't ask again.
+                youtube::kept(&format!("for-you {}", track.uri), 72, Vec::is_empty, || discover(&track, &player, &heard))
             };
             let _ = tx.send(Msg::Suggested(track.uri, found));
             ctx.request_repaint();
@@ -3230,6 +3252,12 @@ impl App {
             Undo::List(card, songs) => library::restore(&card, songs),
             Undo::Hidden(id) => self.unhide(ctx, Some(&id)),
             Undo::Liked(t) => self.set_liked(t, true),
+            Undo::Recent(songs) => {
+                self.history.extend(songs);
+                self.history.sort_by(|a, b| b.0.cmp(&a.0));
+                self.history.dedup_by(|a, b| a.1.uri == b.1.uri);
+                self.save_history();
+            }
             Undo::Queue(songs) => {
                 if let Some(player) = &self.player {
                     player.put_back(songs);

@@ -705,6 +705,9 @@ pub fn chapters(id: &str) -> Vec<(u32, String)> {
     if let Some(known) = std::fs::read_to_string(&file).ok().and_then(|s| serde_json::from_str(&s).ok()) {
         return known;
     }
+    if refused() && page.is_none() {
+        return Vec::new(); // asked again once YouTube answers
+    }
     let Ok(v) = dump(&[page.as_deref().unwrap_or(&watch_url(&id))]) else { return Vec::new() };
     let list: Vec<(u32, String)> = match page {
         Some(_) => chapters_in(&text(&v["description"]), (v["duration"].as_f64().unwrap_or(0.0) * 1000.0) as u32),
@@ -807,9 +810,14 @@ fn fill_lengths(tracks: &mut [Track]) {
 
 /// YouTube's own endless "mix" for a video: similar songs.
 pub fn mix(id: &str) -> Vec<Track> {
-    if id.starts_with("soundcloud:") {
-        return Vec::new(); // YouTube has no mix for a SoundCloud track
+    if id.starts_with("soundcloud:") || refused() {
+        return Vec::new(); // YouTube has no mix for a SoundCloud track; none asked while refused
     }
+    // Kept a day: For you and the queue's own picks both ask for the same song's.
+    kept(&format!("mix {id}"), 24, Vec::is_empty, || mix_now(id))
+}
+
+fn mix_now(id: &str) -> Vec<Track> {
     if let Some(v) = direct("next", serde_json::json!({ "videoId": id, "playlistId": format!("RD{id}") })) {
         let mut found = Vec::new();
         find(&v, "playlistPanelVideoRenderer", &mut found);
@@ -1576,6 +1584,11 @@ static REFUSALS: Mutex<(u64, usize)> = Mutex::new((0, 0));
 
 pub fn refused() -> bool {
     crate::now_secs() < REFUSED_UNTIL.load(Ordering::Relaxed)
+}
+
+/// How many minutes until YouTube is asked again, while it refuses.
+pub fn refused_minutes() -> u64 {
+    minutes_left()
 }
 
 /// How long to hold off after a refusal: short at first, as most pass within minutes,
@@ -2464,7 +2477,8 @@ pub fn ensure(source: Source) -> Arc<Cache> {
         // only if the match now names another upload, which costs one search to
         // know and leaves the audio alone when there is no answer, as when offline.)
         let now = format!("{MATCHER} {query}");
-        let check = was.as_deref() != Some(now.as_str()) && complete.exists() && !path.with_extension("pick").exists();
+        // (Never while YouTube refuses this computer: the audio here plays as it is.)
+        let check = was.as_deref() != Some(now.as_str()) && complete.exists() && !path.with_extension("pick").exists() && !refused();
         let best = if check { ranked(query, match &source { Source::Match(_, secs, _) => *secs, _ => 0 }, &key, false).into_iter().next() } else { None };
         if best.as_ref().is_some_and(|best| std::fs::read_to_string(path.with_extension("id")).map(|id| id.trim() != best).unwrap_or(true)) {
             for ext in ["ok", "audio", "id", "loud"] {
@@ -2560,7 +2574,13 @@ pub fn let_go(cache: Arc<Cache>) {
 /// another YouTube upload, or SoundCloud's while YouTube is refusing this computer.
 /// It is banked as the song's, so it starts at once next time; `.id` says which it was.
 fn stand_in(job: &Cache, source: &Source) {
-    let Source::Video(id, Some((query, secs))) = source else { return };
+    // A song matched by search (a Spotify song's) gets SoundCloud's while YouTube
+    // refuses this computer, as an upload does.
+    let (id, query, secs) = match source {
+        Source::Video(id, Some((query, secs))) => (id.as_str(), query, secs),
+        Source::Match(query, secs, _) if refused() => ("", query, secs),
+        _ => return,
+    };
     if id.starts_with("soundcloud:") {
         return;
     }
@@ -2633,7 +2653,12 @@ pub fn preload(pri: crate::jobs::Pri, sources: Vec<Source>) {
             // Saved songs come in slowly, a few a minute, so a big list doesn't ask
             // YouTube for everything at once (one already here costs nothing).
             let here = banked(|set| set.contains(&clean(&key_of(&source))));
-            let fetched = pri == crate::jobs::Pri::Idle && !here;
+            // One already here is left as it is: going through `ensure` would check its
+            // match against a fresh search, for every saved song at every start.
+            if here {
+                return;
+            }
+            let fetched = pri == crate::jobs::Pri::Idle;
             // Never fills the drive: a download stops at what's left for everything else.
             if !here && crate::bank::free().is_some_and(|f| f < crate::bank::reserve() + 200_000_000) {
                 crate::bank::STOPPED.store(true, Ordering::Relaxed);

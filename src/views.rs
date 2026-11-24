@@ -102,11 +102,10 @@ impl eframe::App for App {
         }
         self.lyrics_ahead(&ctx);
         let at = self.player.as_ref().map_or(0, |p| p.state.lock().unwrap().position_ms());
-        // For you is made ready in the background a few seconds into a song (a song
-        // skipped at once costs nothing), so the tab opens with it already there.
-        if let Some(t) = playing_now.as_ref().filter(|_| at >= 4_000) {
-            self.want_suggestions(&ctx, t);
-        }
+        // (For you is looked for when the tab is open, not for every song played: it
+        // costs a dozen requests to YouTube, and asking that much of it for a tab
+        // that may never be opened got this computer refused. Found once, a song's
+        // suggestions are kept for days, so it opens at once the next time.)
         // Home too, once the song has really been listened to.
         if let Some(t) = playing_now.as_ref().filter(|_| at >= 20_000) {
             self.want_home(&ctx, t);
@@ -1516,9 +1515,7 @@ impl App {
             }
             Some(Act::Shuffle) => {
                 if let (Some(pl), false) = (&self.player, shown.is_empty()) {
-                    pl.state.lock().unwrap().set_shuffle(true);
-                    let start = (ui.input(|i| i.time) * 1000.0) as usize % shown.len();
-                    pl.play_tracks(list(), start);
+                    pl.play_shuffled(list());
                 }
             }
             Some(Act::Toggle) => {
@@ -2595,6 +2592,16 @@ impl App {
                     self.set_mini(&ctx, true);
                 }
                 ui.add_space(4.0);
+                // While YouTube refuses this computer: said, and what noobify does about it.
+                if crate::youtube::refused() {
+                    let words = if wordless { "\u{f071}".to_owned() } else { format!("\u{f071}{}On this PC only", theme::gap()) };
+                    ui.add(Label::new(RichText::new(words).size(12.0).monospace().color(p.accent2)).selectable(false)).on_hover_text(format!(
+                        "YouTube is refusing noobify for now (it does that after a lot of requests). Until it answers again, in about {} min, shuffle and Next play songs already on this PC, and SoundCloud's, and pass the rest by; they're dimmed in lists. Nothing needs doing: it goes back to normal by itself.",
+                        crate::youtube::refused_minutes()
+                    ));
+                    ctx.request_repaint_after(Duration::from_secs(30));
+                    ui.add_space(4.0);
+                }
                 // Two round controls, the two labelled buttons and the gaps come to
                 // about 300; the volume slider takes what is left, and goes when that
                 // is too little to use.
@@ -2859,13 +2866,7 @@ impl App {
             let mut rows: Vec<Row> = Vec::new();
             let mut last = "";
             for (at, t) in &self.history {
-                let head = match now.saturating_sub(*at) / 3600 {
-                    0 => "Last hour",
-                    1..=23 => "Last 24 hours",
-                    24..=47 => "Yesterday",
-                    48..=167 => "This week",
-                    _ => "Earlier",
-                };
+                let head = recent_group(now, *at);
                 if head != last {
                     rows.push(Row::Head(head, 0));
                     last = head;
@@ -2878,6 +2879,8 @@ impl App {
                 }
             }
             let mut fold = None;
+            // Taken out of Recent: one song, or a whole section.
+            let mut forget: Option<(std::collections::HashSet<String>, String)> = None;
             if rows.is_empty() {
                 ui.label(RichText::new("Songs you play in noobify show up here, from Spotify, YouTube and SoundCloud alike, so you can find them again.").color(p.dim));
                 return;
@@ -2901,30 +2904,43 @@ impl App {
                         let rect = Rect::from_min_size(origin + vec2(0.0, y), vec2(width, *h));
                         match row {
                             Row::Head(text, n) => {
-                                // Big enough to catch while scrolling past; the whole
-                                // line folds the section.
-                                let line = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 24.0), rect.max);
+                                // Big enough to catch while scrolling past. The name starts
+                                // where the songs' covers do; on the right, the fold
+                                // chevron at the songs' button column, and (on hover) a ×
+                                // that clears the section. The whole line folds it.
+                                let line = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 26.0), rect.max);
                                 let hit = ui.interact(line, ui.scope_id().with(("recent-head", *text)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if hit.hovered() {
+                                let shut = self.recent_folded.contains(text);
+                                let over = ui.rect_contains_pointer(line);
+                                if over {
                                     ui.painter().rect_filled(line, 4.0, p.hover);
                                 }
-                                let shut = self.recent_folded.contains(text);
-                                let mid = line.left_center() + vec2(10.0, 0.0);
-                                ui.painter().text(mid, Align2::CENTER_CENTER, if shut { "\u{f054}" } else { "\u{f078}" }, FontId::proportional(10.0), p.dim);
-                                let words = ui.painter().text(mid + vec2(12.0, 0.0), Align2::LEFT_CENTER, *text, FontId::new(14.0, theme::bold()), p.accent2);
-                                ui.painter().text(pos2(words.right() + 8.0, mid.y), Align2::LEFT_CENTER, n.to_string(), FontId::monospace(12.0), p.dim);
-                                if hit.clicked() {
+                                let mid_y = line.center().y;
+                                let words = ui.painter().text(pos2(line.left() + 5.0, mid_y), Align2::LEFT_CENTER, *text, FontId::new(14.0, theme::bold()), p.accent2);
+                                ui.painter().text(pos2(words.right() + 8.0, mid_y), Align2::LEFT_CENTER, n.to_string(), FontId::monospace(12.0), p.dim);
+                                // A drawn chevron: down when open, right when shut.
+                                let c = pos2(line.right() - 17.0, mid_y);
+                                let pts = if shut { [c + vec2(-2.0, -4.5), c + vec2(2.5, 0.0), c + vec2(-2.0, 4.5)] } else { [c + vec2(-4.5, -2.0), c + vec2(0.0, 2.5), c + vec2(4.5, -2.0)] };
+                                ui.painter().add(egui::Shape::line(pts.to_vec(), Stroke::new(1.6, if over { p.text } else { p.dim })));
+                                let x = Rect::from_center_size(pos2(line.right() - 43.0, mid_y), vec2(22.0, 22.0));
+                                if over && ctl_at(ui, x, &format!("recent-clear-{text}"), "\u{f00d}", 12.0, p.dim, &format!("Clear {} from Recent", text.to_lowercase())).clicked() {
+                                    let now = crate::now_secs();
+                                    let uris = self.history.iter().filter(|(at, _)| recent_group(now, *at) == *text).map(|(_, t)| t.uri.clone()).collect();
+                                    forget = Some((uris, format!("Cleared {n} song{} from Recent", if *n == 1 { "" } else { "s" })));
+                                } else if hit.clicked() {
                                     fold = Some(*text);
                                 }
                             }
                             Row::Song(t) => {
-                                let (start, queue, row) = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| song_row_with(ui, t, false, &[("+", "Add to queue")])).inner;
+                                let (start, pressed, row) = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| song_row_with(ui, t, false, &[("\u{f00d}", "Remove from Recent"), ("+", "Add to queue")])).inner;
                                 row.context_menu(|ui| song_menu(ui, t, self.is_liked(&t.uri), None, &mut pick));
                                 if start {
                                     play = Some((*t).clone());
                                 }
-                                if queue.is_some() {
-                                    player.enqueue((*t).clone(), false);
+                                match pressed {
+                                    Some(0) => forget = Some(([t.uri.clone()].into_iter().collect(), format!("Removed \"{}\" from Recent", t.name))),
+                                    Some(_) => player.enqueue((*t).clone(), false),
+                                    None => {}
                                 }
                             }
                         }
@@ -2932,6 +2948,9 @@ impl App {
                     y += h;
                 }
             });
+            if let Some((uris, what)) = forget {
+                self.forget_played(&uris, what);
+            }
             if let Some(head) = fold {
                 if !self.recent_folded.remove(head) {
                     self.recent_folded.insert(head);
@@ -3163,7 +3182,8 @@ impl App {
             return;
         };
         if list.is_empty() {
-            ui.label(RichText::new("Nothing similar was found for this one.").color(p.dim));
+            let why = if crate::youtube::refused() { format!("YouTube is refusing noobify for now, so there are no suggestions. Try again in {} min.", crate::youtube::refused_minutes()) } else { "Nothing similar was found for this one.".to_owned() };
+            ui.label(RichText::new(why).color(p.dim));
             return;
         }
         if fresh.is_empty() {
@@ -3200,6 +3220,17 @@ impl App {
         if let Some(t) = pass {
             self.not_interested(&[(0, t.uri.clone(), format!("{} - {}", t.artists, t.name))]);
         }
+    }
+}
+
+/// Which of Recent's sections a song played at `at` is in.
+fn recent_group(now: u64, at: u64) -> &'static str {
+    match now.saturating_sub(at) / 3600 {
+        0 => "Last hour",
+        1..=23 => "Last 24 hours",
+        24..=47 => "Yesterday",
+        48..=167 => "This week",
+        _ => "Earlier",
     }
 }
 
@@ -4630,6 +4661,9 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
     }
     ui.painter().hline(area.x_range(), header.bottom(), Stroke::new(1.0, p.border));
 
+    // While YouTube refuses this computer, songs that would have to come from it are
+    // dimmed: shuffle and Next pass them by until it answers again.
+    let refused = crate::youtube::refused();
     for row in first..last {
         let index = shown[row];
         let t = &tracks[index];
@@ -4645,6 +4679,10 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
             ui.painter().rect_filled(rect, 4.0, p.hover);
         }
         let current = playing == Some(t.uri.as_str());
+        let waits = refused && !current && !crate::player::playable_now(t);
+        if waits {
+            resp.clone().on_hover_text(format!("Not on this PC yet, and YouTube is refusing noobify for now: it's passed over until YouTube answers again, in about {} min.", crate::youtube::refused_minutes()));
+        }
         // Hovering a row turns its number into a play (or pause) button.
         let number = Rect::from_min_max(rect.left_top(), pos2(rect.left() + 44.0, rect.bottom()));
         let button = ui.interact(number, ui.scope_id().with(("play", index)), Sense::click());
@@ -4681,10 +4719,13 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
         if thumbs {
             let art = Rect::from_min_size(pos2(title.left(), rect.center().y - 17.0), vec2(34.0, 34.0));
             cover(ui, art, t.art.as_deref(), 2.0, &t.album, Kind::Album);
+            if waits {
+                ui.painter().rect_filled(art, 2.0, p.bg.gamma_multiply(0.6));
+            }
             title.set_left(art.right() + 10.0);
         }
         let (upper, lower) = title.shrink2(vec2(0.0, 5.0)).split_top_bottom_at_fraction(0.54);
-        text_in(ui, upper, &t.name, 14.0, if current { p.accent } else { p.text });
+        text_in(ui, upper, &t.name, 14.0, if current { p.accent } else if waits { p.dim.gamma_multiply(0.7) } else { p.text });
         if let Some(nav) = credit_links(ui, lower, t, 12.0, index) {
             *act = Some(Act::Open(nav));
         }

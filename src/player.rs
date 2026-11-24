@@ -257,7 +257,44 @@ impl State {
         if let Some(t) = self.queue.get(cur).filter(|_| auto || (1500..30_000).contains(&at)).cloned() {
             std::thread::spawn(move || crate::dig::heard_out(&t, !auto));
         }
-        let next = if self.shuffle {
+        // While YouTube refuses this computer, songs that would have to come from it
+        // are passed over for the next one that plays without it (on this PC, or
+        // from SoundCloud or Spotify). If none would, the next song is tried anyway.
+        let first = self.step();
+        let mut next = first;
+        if youtube::refused() {
+            for _ in 0..self.queue.len() {
+                match next {
+                    Some(i) if !self.ready(i) => {
+                        self.index = Some(i);
+                        next = self.step();
+                    }
+                    _ => break,
+                }
+            }
+            if next.is_some_and(|i| !self.ready(i)) {
+                self.index = Some(cur);
+                next = first;
+            }
+        }
+        match next {
+            Some(i) => {
+                self.index = Some(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether queue entry `i` plays without asking YouTube: its audio is on this PC,
+    /// or it comes from SoundCloud, or from Spotify (for an account Spotify streams to).
+    pub fn ready(&self, i: usize) -> bool {
+        self.queue.get(i).is_some_and(playable_now)
+    }
+
+    /// The next entry in play order, moving shuffle's place on to it.
+    fn step(&mut self) -> Option<usize> {
+        if self.shuffle {
             if self.at + 1 < self.order.len() {
                 self.at += 1;
                 Some(self.order[self.at])
@@ -273,15 +310,16 @@ impl State {
             }
         } else {
             self.linear_next()
-        };
-        match next {
-            Some(i) => {
-                self.index = Some(i);
-                true
-            }
-            None => false,
         }
     }
+}
+
+/// Whether Spotify streams to this account (Premium, and not refused this app).
+static SPOTIFY_STREAMS: AtomicBool = AtomicBool::new(false);
+
+/// Whether a song plays without asking YouTube (see `State::ready`).
+pub fn playable_now(t: &Track) -> bool {
+    t.uri.starts_with("soundcloud:") || (t.uri.starts_with("spotify:track:") && SPOTIFY_STREAMS.load(Ordering::Relaxed)) || youtube::is_banked(t)
 }
 
 enum Cmd {
@@ -398,6 +436,21 @@ impl PlayerHandle {
     }
 
     /// Replaces the queue and starts playing at `index`.
+    /// Plays these shuffled, from a song picked at random: while YouTube refuses this
+    /// computer, one that plays without it, when there is one.
+    pub fn play_shuffled(&self, tracks: Vec<Track>) {
+        if tracks.is_empty() {
+            return;
+        }
+        let mut s = self.state.lock().unwrap();
+        s.set_shuffle(true);
+        let pick = s.random(tracks.len());
+        let refused = youtube::refused();
+        drop(s);
+        let start = if refused { (0..tracks.len()).map(|n| (pick + n) % tracks.len()).find(|&i| playable_now(&tracks[i])).unwrap_or(pick) } else { pick };
+        self.play_tracks(tracks, start);
+    }
+
     pub fn play_tracks(&self, tracks: Vec<Track>, index: usize) {
         // Listening along, the song is asked of the room's host instead.
         if let Some(t) = tracks.get(index).filter(|t| !t.unloaded())
@@ -883,6 +936,7 @@ impl Engine {
     /// Where to get this track's audio from YouTube, or `None` for Spotify's own
     /// streaming. Spotify songs go to YouTube once Spotify has refused this app the audio.
     fn youtube_source(&self, track: &Track) -> Option<youtube::Source> {
+        SPOTIFY_STREAMS.store(self.session.is_some() && !self.refused && !self.free(), Ordering::Relaxed);
         youtube::source_for(track, self.refused || self.free())
     }
 
