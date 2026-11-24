@@ -2852,6 +2852,41 @@ fn fill(cache: &Cache, source: &Source, quick: bool) {
     }
 }
 
+/// Whether a file is MP4 in pieces (its header declares fragments, `mvex`, or they
+/// have begun, `moof`), as SoundCloud's audio is. Read from the file's own start, which
+/// is there before any note about where it came from.
+fn fragmented(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut head = Vec::with_capacity(64 * 1024);
+    let read = std::fs::File::open(path).and_then(|f| f.take(64 * 1024).read_to_end(&mut head));
+    read.is_ok() && head.get(4..8) == Some(b"ftyp") && head.windows(4).any(|w| w == b"mvex" || w == b"moof")
+}
+
+#[cfg(test)]
+mod fragmented_tests {
+    /// SoundCloud's MP4 in pieces is told apart from a whole MP4 and from WebM by its
+    /// first bytes alone (an MP4 in pieces waited for ever unless read as a stream).
+    #[test]
+    fn mp4_in_pieces_is_known_by_its_first_bytes() {
+        let dir = std::env::temp_dir().join(format!("nb-frag-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let ftyp = b"\0\0\0\x1cftypiso5\0\0\x02\0iso5iso6mp41";
+        let pieces = file("pieces", &[&ftyp[..], b"\0\0\x03\x37moov....mvex...."].concat());
+        let whole = file("whole", &[&ftyp[..], b"\0\0\x03\x37moov....trak....mdat"].concat());
+        let webm = file("webm", b"\x1a\x45\xdf\xa3....moof is only words here");
+        assert!(super::fragmented(&pieces));
+        assert!(!super::fragmented(&whole));
+        assert!(!super::fragmented(&webm));
+        assert!(!super::fragmented(&dir.join("missing")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// ffmpeg decoding the cached file to raw samples from `from_ms`. While the file is
 /// still growing, `following` makes it wait for more data instead of stopping.
 fn decoder(path: &std::path::Path, from_ms: u32, following: bool, rate: u32) -> Result<Child, String> {
@@ -2863,9 +2898,9 @@ fn decoder(path: &std::path::Path, from_ms: u32, following: bool, rate: u32) -> 
         // SoundCloud's audio comes in pieces (fragmented MP4). ffmpeg looks for such a
         // file's index at its end, which a file that is still growing never reaches, so
         // it would wait for ever; read as a plain stream it starts at once.
-        // A matched song may have been found there too; its note says which upload it is.
-        let matched_there = std::fs::read_to_string(path.with_extension("id")).is_ok_and(|id| id.starts_with("soundcloud:")) || std::fs::read_to_string(path.with_extension("pick")).is_ok_and(|ids| ids.lines().last().is_some_and(|id| id.starts_with("soundcloud:")));
-        if matched_there || path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("soundcloud")) {
+        // Told by the file itself: a song standing in from SoundCloud while YouTube
+        // refuses starts playing before its note (`.id`) is written, and waited for ever.
+        if fragmented(path) {
             cmd.args(["-seekable", "0"]);
         }
     }
@@ -2983,6 +3018,32 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event),
         let mut bytes = [0u8; FRAMES * 8];
         let mut samples = [0f32; FRAMES * 2];
         out.pause(false);
+        // A decoder that waits for more of the file may sit in a read that never
+        // returns (nothing it can decode yet), where the check for the whole file
+        // having arrived is never reached: once it has, the waiting one is stopped,
+        // and its read ends, so a decoder that knows the real end takes over.
+        let over = AtomicBool::new(false);
+        // However this decoder's turn ends (an error too), the watcher is let go.
+        struct Over<'a>(&'a AtomicBool);
+        impl Drop for Over<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let next = std::thread::scope(|scope| -> Result<Option<u32>, String> {
+        let _over = Over(&over);
+        if following {
+            scope.spawn(|| {
+                while !over.load(Ordering::Relaxed) && !done() && !stopped() {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if done() && !over.load(Ordering::Relaxed) {
+                    if let Some(child) = ctl.decoder.lock().unwrap().as_mut() {
+                        let _ = child.kill();
+                    }
+                }
+            });
+        }
         let next = loop {
             // Where the listener is: what was decoded, less what is still queued.
             // (Right after a decoder is swapped in, the queue still holds sound from
@@ -3038,6 +3099,10 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event),
                 if stopped() {
                     break None;
                 }
+                if following && done() && ctl.seek.lock().unwrap().is_none() {
+                    // Stopped above, the whole file being here: on from this spot.
+                    break Some(from_ms + (frames * 1000 / rate) as u32);
+                }
                 if let Some(ms) = ctl.seek.lock().unwrap().take() {
                     out.clear();
                     break Some(ms);
@@ -3071,6 +3136,8 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event),
                 frames += FRAMES as u64;
             }
         };
+        Ok(next)
+        })?;
         if let Some(mut child) = ctl.decoder.lock().unwrap().take() {
             let _ = child.kill();
             let _ = child.wait();
