@@ -230,7 +230,7 @@ pub fn run() {
         // two and a half minutes half-way) and reports how the pictures kept up.
         println!("official music video: {:?}", crate::video::is_music_video(&id));
         let begun = std::time::Instant::now();
-        let video = crate::video::Video::open(&id, 60_000, || {});
+        let video = crate::video::Video::open(&id, 60_000, 540.0, || {});
         let (mut shown, mut first, mut late) = (0, None, 0u32);
         let mut jumped = None;
         while begun.elapsed().as_secs() < 24 && !video.failed() {

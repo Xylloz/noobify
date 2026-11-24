@@ -440,10 +440,12 @@ impl App {
         egui::Area::new(egui::Id::NULL.with("video-full")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
             ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
-            if let Some((_, _, Some(tex))) = &self.video {
+            if let Some((_, video, Some(tex))) = &self.video {
                 let size = tex.size_vec2();
                 let fit = (rect.width() / size.x).min(rect.height() / size.y);
                 let pic = Rect::from_center_size(rect.center(), size * fit);
+                // Full screen wants a sharper copy: fetched and swapped in as it comes.
+                video.want(pic.height() * ui.pixels_per_point());
                 egui::Image::from_texture(tex).paint_at(ui, pic);
             }
             // The pointer moved lately: the controls show for a couple of seconds.
@@ -2115,11 +2117,15 @@ impl App {
             let art = snap(ui, art);
             // The picture's place in the video: a record begins some way into its video.
             let (id, pos_heard, pos) = (picture.id.clone(), pos, picture.at(pos));
+            // How tall it is drawn, in pixels (a 16:9 picture's height in a square, or
+            // the square's): what decides how sharp a copy is fetched.
+            let px = art.height().max(art.width() * 9.0 / 16.0) * ui.pixels_per_point();
             if self.video.as_ref().is_none_or(|(of, _, _)| *of != id) {
                 let wake = ctx.clone();
-                self.video = Some((id.clone(), crate::video::Video::open(&id, pos, move || wake.request_repaint()), None));
+                self.video = Some((id.clone(), crate::video::Video::open(&id, pos, px, move || wake.request_repaint()), None));
             }
             if let Some((_, video, shown)) = &mut self.video {
+                video.want(px);
                 if let Some((size, pixels)) = video.frame(pos) {
                     let picture = egui::ColorImage::from_rgba_premultiplied(size, &pixels);
                     match shown {
@@ -2127,11 +2133,14 @@ impl App {
                         None => *shown = Some(ctx.load_texture("music-video", picture, egui::TextureOptions::LINEAR)),
                     }
                 }
+                // Fallen behind the sound (after a jump to a part still arriving): the
+                // still stands in rather than a picture stuck in place.
+                let behind = video.behind(pos);
                 match shown {
                     // (Where the video doesn't have the song, the cover stands in.)
                     Some(_) if !picture.shows(pos_heard) => cover(ui, art, sharp.or(t.art_big.as_deref()).or(t.art.as_deref()), 6.0, &t.album, Kind::Album),
-                    Some(tex) => egui::Image::from_texture(&*tex).corner_radius(6.0).paint_at(ui, art),
-                    None => {
+                    Some(tex) if !behind => egui::Image::from_texture(&*tex).corner_radius(6.0).paint_at(ui, art),
+                    _ => {
                         // Until the first picture arrives: the video's own still, uncropped.
                         let of_video = format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg");
                         let still = if t.uri.ends_with(&id) { sharp.or(t.art_big.as_deref()).unwrap_or_default() } else { &of_video };

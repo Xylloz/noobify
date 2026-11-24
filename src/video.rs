@@ -484,14 +484,23 @@ pub fn find_picture(track: &Track, say: &mut dyn FnMut(String)) -> Option<Pictur
     picture
 }
 
-/// One decoded picture: when it belongs in the song (ms) and its RGBA pixels.
-type Frame = (u32, Vec<u8>);
+/// One decoded picture: when it belongs in the song (ms), its size and RGBA pixels.
+type Frame = (u32, [usize; 2], Vec<u8>);
+
+/// The heights a video is fetched at: the first at least as tall as it is shown.
+/// (Above 1440 lines the pictures are more than a PC moves comfortably 30 times a
+/// second, and no window needs them.)
+const TIERS: [u32; 5] = [360, 480, 720, 1080, 1440];
+
+/// The height to fetch for a picture shown `px` pixels tall (a tenth smaller than
+/// shown still looks sharp).
+fn tier_for(px: u32) -> u32 {
+    TIERS.into_iter().find(|t| *t as f32 >= px as f32 * 0.9).unwrap_or(TIERS[TIERS.len() - 1])
+}
 
 struct Shared {
     /// Pictures decoded ahead of the sound, oldest first.
     frames: Mutex<VecDeque<Frame>>,
-    /// Width and height of the pictures, once known.
-    size: Mutex<Option<[usize; 2]>>,
     /// Where the decoder should (re)start from, when `restart` is set.
     from_ms: AtomicU32,
     restart: AtomicBool,
@@ -499,8 +508,37 @@ struct Shared {
     now_ms: AtomicU32,
     /// How far the decoder has got.
     decoded_ms: AtomicU32,
+    /// When the picture last put on screen belongs (or where the listener jumped to).
+    shown_ms: AtomicU32,
+    /// How tall the picture is drawn, in pixels: the most it has been, since a
+    /// picture fetched sharper stays sharper.
+    want_px: AtomicU32,
+    /// A sharper copy being fetched, once the picture is drawn larger than the one
+    /// playing was fetched for; and the tallest the video comes in, once known.
+    better: Mutex<Option<Fetch>>,
+    upgrading: AtomicBool,
+    ceiling: AtomicU32,
     stop: AtomicBool,
     failed: AtomicBool,
+}
+
+impl Shared {
+    fn new(pos_ms: u32, px: f32) -> Arc<Self> {
+        Arc::new(Shared {
+            frames: Mutex::new(VecDeque::new()),
+            from_ms: AtomicU32::new(pos_ms),
+            restart: AtomicBool::new(false),
+            now_ms: AtomicU32::new(pos_ms),
+            decoded_ms: AtomicU32::new(pos_ms),
+            shown_ms: AtomicU32::new(pos_ms),
+            want_px: AtomicU32::new(px as u32),
+            better: Mutex::new(None),
+            upgrading: AtomicBool::new(false),
+            ceiling: AtomicU32::new(u32::MAX),
+            stop: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        })
+    }
 }
 
 /// A music video being decoded. Dropping it stops everything.
@@ -515,18 +553,10 @@ impl Drop for Video {
 }
 
 impl Video {
-    /// Starts fetching and decoding the video `id` from `pos_ms` into the song.
-    pub fn open(id: &str, pos_ms: u32, wake: impl Fn() + Send + 'static) -> Self {
-        let shared = Arc::new(Shared {
-            frames: Mutex::new(VecDeque::new()),
-            size: Mutex::new(None),
-            from_ms: AtomicU32::new(pos_ms),
-            restart: AtomicBool::new(false),
-            now_ms: AtomicU32::new(pos_ms),
-            decoded_ms: AtomicU32::new(pos_ms),
-            stop: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-        });
+    /// Starts fetching and decoding the video `id` from `pos_ms` into the song, for a
+    /// picture drawn `px` pixels tall.
+    pub fn open(id: &str, pos_ms: u32, px: f32, wake: impl Fn() + Send + 'static) -> Self {
+        let shared = Shared::new(pos_ms, px);
         let (job, id) = (shared.clone(), id.to_owned());
         std::thread::spawn(move || {
             if work(&job, &id, &wake).is_none() && !job.stop.load(Ordering::Relaxed) {
@@ -542,28 +572,48 @@ impl Video {
         self.shared.failed.load(Ordering::Relaxed)
     }
 
+    /// Notes the picture is drawn `px` pixels tall (on the page or full screen): drawn
+    /// larger than it was fetched for, a sharper copy is fetched and swapped in.
+    pub fn want(&self, px: f32) {
+        self.shared.want_px.fetch_max(px as u32, Ordering::Relaxed);
+    }
+
+    /// Whether the picture has fallen behind the sound (just after a jump, or a jump
+    /// ahead of what has arrived): the still stands in, not a picture stuck in place.
+    pub fn behind(&self, pos_ms: u32) -> bool {
+        let shown = self.shared.shown_ms.load(Ordering::Relaxed);
+        pos_ms > shown + 700 || shown > pos_ms + 1500
+    }
+
     /// The picture that belongs on screen now that the sound is at `pos_ms`, if a new
     /// one is due: its size and pixels. Also notices when the listener has jumped
     /// elsewhere in the song and sends the decoder after them.
     pub fn frame(&self, pos_ms: u32) -> Option<([usize; 2], Vec<u8>)> {
         let s = &self.shared;
-        s.now_ms.store(pos_ms, Ordering::Relaxed);
-        let size = (*s.size.lock().unwrap())?;
+        let jumped = s.now_ms.swap(pos_ms, Ordering::Relaxed).abs_diff(pos_ms) > 1000;
         let mut frames = s.frames.lock().unwrap();
-        let ahead = frames.front().is_some_and(|(at, _)| *at > pos_ms + 1500);
+        let ahead = frames.front().is_some_and(|(at, ..)| *at > pos_ms + 1500);
         let behind = s.decoded_ms.load(Ordering::Relaxed) + 3000 < pos_ms;
         if (ahead || behind) && !s.restart.load(Ordering::Relaxed) {
             frames.clear();
             s.from_ms.store(pos_ms, Ordering::Relaxed);
             s.decoded_ms.store(pos_ms, Ordering::Relaxed);
+            // A jump gives the decoder a moment before the still stands in; a decoder
+            // sent on because it fell behind (waiting for a part on its way) doesn't.
+            if jumped {
+                s.shown_ms.store(pos_ms, Ordering::Relaxed);
+            }
             s.restart.store(true, Ordering::Relaxed);
             return None;
         }
         let mut due = None;
-        while frames.front().is_some_and(|(at, _)| *at <= pos_ms) {
+        while frames.front().is_some_and(|(at, ..)| *at <= pos_ms) {
             due = frames.pop_front();
         }
-        due.map(|(_, pixels)| (size, pixels))
+        due.map(|(at, size, pixels)| {
+            s.shown_ms.store(at, Ordering::Relaxed);
+            (size, pixels)
+        })
     }
 }
 
@@ -581,124 +631,280 @@ impl Drop for Temp {
     }
 }
 
-/// Fetches the video, then keeps a decoder running wherever the listener is.
-fn work(s: &Shared, id: &str, wake: &dyn Fn()) -> Option<()> {
-    use std::io::BufRead;
-    let stopped = || s.stop.load(Ordering::Relaxed);
-    // Anything left behind by an earlier run goes first; one video is kept at a time.
-    let _ = std::fs::remove_dir_all(folder());
-    if crate::youtube::refused() {
-        return None;
+/// A video's picture arriving in a file at one height, in the background. Dropped,
+/// the fetch stops and the file goes.
+struct Fetch {
+    file: Temp,
+    tier: u32,
+    /// Its size and frames a second, as YouTube gave them.
+    w: f32,
+    h: f32,
+    fps: f32,
+    done: Arc<AtomicBool>,
+    ok: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Fetch {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
     }
-    std::fs::create_dir_all(folder()).ok()?;
-    let file = Temp(folder().join(format!("{id}.video")));
-    // At most 720p, and H.264 when there is one: every PC decodes it cheaply. The whole
-    // picture track arrives in a few seconds (yt-dlp fetches it in fast pieces, where
-    // reading YouTube's stream directly is held to playing speed and seeks slowly), and
-    // from a file on disk every jump in the song is instant.
-    let mut fetch = crate::youtube::tool("yt-dlp")
-        .args(["--no-js-runtimes", "--no-warnings", "--no-playlist", "--no-part", "--force-overwrites", "--no-simulate"])
-        .args(["-f", "bv*[height<=720][vcodec^=avc1]/bv*[height<=720]/b[height<=720]", "--print", "%(width)s %(height)s %(fps)s", "-o"])
-        .arg(&file.0)
+}
+
+impl Fetch {
+    fn done(&self) -> bool {
+        self.done.load(Ordering::Relaxed)
+    }
+
+    fn ok(&self) -> bool {
+        self.done() && self.ok.load(Ordering::Relaxed)
+    }
+
+    fn bytes(&self) -> u64 {
+        std::fs::metadata(&self.file.0).map(|m| m.len()).unwrap_or(0)
+    }
+}
+
+/// Starts fetching the picture of `id` at up to `tier` lines, H.264 when there is one
+/// (every PC decodes it cheaply; above 1080 lines YouTube has VP9). Back once YouTube
+/// has said what it is sending, while it arrives.
+fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Option<Fetch> {
+    use std::io::BufRead;
+    let path = folder().join(format!("{id}-{tier}.video"));
+    let vp9 = if tier > 1080 { format!("bv*[height<={tier}][height>1080][vcodec^=vp9]/") } else { String::new() };
+    let format = format!("{vp9}bv*[height<={tier}][vcodec^=avc1]/bv*[height<={tier}][vcodec!^=av01]/b[height<={tier}]");
+    // In order from the start (yt-dlp fetches it in fast pieces, where reading
+    // YouTube's stream directly is held to playing speed and seeks slowly), and left
+    // as it comes (no fixing up afterwards, which would rewrite it while it is read).
+    let mut child = crate::youtube::tool("yt-dlp")
+        .args(["--no-js-runtimes", "--no-warnings", "--no-playlist", "--no-part", "--force-overwrites", "--no-simulate", "--fixup", "never"])
+        .args(["-f", &format, "--print", "%(width)s %(height)s %(fps)s", "-o"])
+        .arg(&path)
         .arg(format!("https://www.youtube.com/watch?v={id}"))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
     let mut first = String::new();
-    std::io::BufReader::new(fetch.stdout.take()?).read_line(&mut first).ok()?;
+    let read = child.stdout.take().map(|out| std::io::BufReader::new(out).read_line(&mut first));
     let mut facts = first.split_whitespace().map(|n| n.parse::<f32>().unwrap_or(0.0));
-    let (w, h, fps) = (facts.next()?, facts.next()?, facts.next()?);
-    if w < 16.0 || h < 16.0 {
-        let _ = fetch.kill();
+    let (w, h, fps) = (facts.next().unwrap_or(0.0), facts.next().unwrap_or(0.0), facts.next().unwrap_or(0.0));
+    if !matches!(read, Some(Ok(_))) || w < 16.0 || h < 16.0 || s.stop.load(Ordering::Relaxed) {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&path);
         return None;
     }
-    // Shown at up to 540 lines (plenty beside the lyrics, and half the bytes to move
-    // of 720), and at half speed for 50 and 60 frames-a-second videos.
-    let out_h = (h.min(540.0) as usize) & !1;
-    let out_w = ((w * out_h as f32 / h) as usize) & !1;
-    let fps = if fps > 0.0 { fps } else { 25.0 };
-    let fps = if fps > 40.0 { fps / 2.0 } else { fps };
-    *s.size.lock().unwrap() = Some([out_w, out_h]);
-    crate::trace(&format!("video: {w}x{h} shown at {out_w}x{out_h}, {fps} frames a second"));
-    let fetched = loop {
-        if stopped() {
-            let _ = fetch.kill();
-            let _ = fetch.wait();
-            return Some(());
-        }
-        match fetch.try_wait() {
-            Ok(Some(status)) => break status.success(),
-            Ok(None) => std::thread::sleep(Duration::from_millis(30)),
-            Err(_) => break false,
-        }
-    };
-    if !fetched {
-        return None;
-    }
-    crate::trace("video: fetched");
-    // The song has moved on while the video was arriving: start where it is now.
-    let now = s.now_ms.load(Ordering::Relaxed);
-    s.from_ms.store(now, Ordering::Relaxed);
-    s.decoded_ms.store(now, Ordering::Relaxed);
-    let url = file.0.to_string_lossy().into_owned();
+    let (done, ok, cancel) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (d, o, c, job, file) = (done.clone(), ok.clone(), cancel.clone(), s.clone(), path.clone());
+    std::thread::spawn(move || {
+        let good = loop {
+            if c.load(Ordering::Relaxed) || job.stop.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(&file);
+                break false;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(_) => break false,
+            }
+        };
+        o.store(good, Ordering::Relaxed);
+        d.store(true, Ordering::Relaxed);
+    });
+    crate::trace(&format!("video: fetching {w}x{h} ({tier} asked)"));
+    Some(Fetch { file: Temp(path), tier, w, h, fps, done, ok, cancel })
+}
 
-    let mut failures = 0;
+/// Fetches a sharper copy in the background when the picture is drawn larger than the
+/// one playing was fetched for (once that has arrived whole, and never twice for
+/// what the video doesn't come in).
+fn maybe_upgrade(s: &Arc<Shared>, id: &str, now: &Fetch) {
+    let tier = tier_for(s.want_px.load(Ordering::Relaxed));
+    let has_more = now.h >= now.tier as f32 * 0.9 && s.ceiling.load(Ordering::Relaxed) as f32 > now.h;
+    if tier <= now.tier || !has_more || !now.ok() || crate::youtube::refused() || s.better.lock().unwrap().is_some() || s.upgrading.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let (job, id, (cur_tier, cur_h)) = (s.clone(), id.to_owned(), (now.tier, now.h));
+    std::thread::spawn(move || {
+        match fetch(&job, &id, tier) {
+            Some(f) if f.h > cur_h => *job.better.lock().unwrap() = Some(f),
+            // The video comes no sharper: not asked again.
+            Some(f) => job.ceiling.store(f.h as u32, Ordering::Relaxed),
+            None => job.ceiling.store(cur_tier, Ordering::Relaxed),
+        }
+        job.upgrading.store(false, Ordering::Relaxed);
+    });
+}
+
+/// Fetches the video, and from the moment its first part is here keeps a decoder
+/// running wherever the listener is: reading the file as it grows, so the picture
+/// shows within a second or two rather than once all of it has arrived.
+fn work(s: &Arc<Shared>, id: &str, wake: &dyn Fn()) -> Option<()> {
+    // Anything left behind by an earlier run goes first; one video is kept at a time.
+    let _ = std::fs::remove_dir_all(folder());
+    if crate::youtube::refused() {
+        return None;
+    }
+    std::fs::create_dir_all(folder()).ok()?;
+    let now = fetch(s, id, tier_for(s.want_px.load(Ordering::Relaxed)))?;
+    if now.h < now.tier as f32 * 0.9 {
+        s.ceiling.store(now.h as u32, Ordering::Relaxed);
+    }
+    play(s, id, now, wake)
+}
+
+/// Keeps a decoder running wherever the listener is, on the picture `now` brings
+/// (swapped for a sharper copy when one comes).
+fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()> {
+    let stopped = || s.stop.load(Ordering::Relaxed);
+    // The graphics card decodes when it can (ffmpeg falls back by itself); a decoder
+    // that gives nothing with it is tried once more without.
+    let (mut hw, mut failures, mut shown_any) = (true, 0, false);
     while !stopped() {
+        // A first part to read: the start of the file says what is in it.
+        while !stopped() && !now.done() && now.bytes() < 64 * 1024 {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        if stopped() {
+            break;
+        }
+        if now.done() && !now.ok() && !shown_any {
+            return None;
+        }
+        // Shown at the size it is drawn (fetched for that), and at full speed up to
+        // 720 lines; above, 50 and 60 frames-a-second videos at half.
+        let want = s.want_px.load(Ordering::Relaxed) as f32;
+        let out_h = (now.h.min(want.max(360.0)) as usize) & !1;
+        let out_w = ((now.w * out_h as f32 / now.h) as usize) & !1;
+        let fps = if now.fps > 0.0 { now.fps } else { 25.0 };
+        let fps = if fps > 40.0 && out_h > 720 { fps / 2.0 } else { fps };
+        let size = [out_w, out_h];
         s.restart.store(false, Ordering::Relaxed);
         let from = s.from_ms.load(Ordering::Relaxed);
-        let mut child = crate::youtube::tool("ffmpeg")
-            .args(["-loglevel", "error", "-ss", &format!("{:.3}", from as f64 / 1000.0), "-i", &url, "-an"])
-            .args(["-vf", &format!("fps={fps},scale={out_w}:{out_h}"), "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
+        let growing = !now.done();
+        crate::trace(&format!("video: decoding {}x{} at {out_w}x{out_h}, {fps} a second, from {from} ms{}", now.w, now.h, if growing { " as it arrives" } else { "" }));
+        let mut ffmpeg = crate::youtube::tool("ffmpeg");
+        ffmpeg.args(["-loglevel", "error"]);
+        if hw {
+            ffmpeg.args(["-hwaccel", "auto"]);
+        }
+        // A file still arriving: read on as it grows (given up after 3 seconds without
+        // more), and found through by its pieces, as its index points past what's here.
+        if growing {
+            ffmpeg.args(["-fflags", "+ignidx", "-follow", "1", "-rw_timeout", "3000000"]);
+        }
+        let Ok(mut child) = ffmpeg
+            .args(["-ss", &format!("{:.3}", from as f64 / 1000.0), "-i"])
+            .arg(&now.file.0)
+            .args(["-an", "-vf", &format!("fps={fps},scale={out_w}:{out_h}"), "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .ok()?;
-        let mut pipe = child.stdout.take()?;
-        let mut count = 0u32;
-        let ended = loop {
-            let mut pixels = vec![0u8; out_w * out_h * 4];
-            if pipe.read_exact(&mut pixels).is_err() {
-                break true; // the video is over, or the stream broke
-            }
-            let at = from + (count as f32 * 1000.0 / fps) as u32;
-            count += 1;
-            // A few pictures ahead of the sound is enough; wait for room.
-            loop {
-                if stopped() || s.restart.load(Ordering::Relaxed) {
-                    break;
-                }
-                let mut frames = s.frames.lock().unwrap();
-                if frames.len() < 5 {
-                    frames.push_back((at, std::mem::take(&mut pixels)));
-                    s.decoded_ms.store(at, Ordering::Relaxed);
-                    break;
-                }
-                drop(frames);
-                std::thread::sleep(Duration::from_millis(4));
-            }
-            if count == 1 {
-                wake();
-            }
-            if stopped() || s.restart.load(Ordering::Relaxed) {
-                break false;
-            }
+        else {
+            return None;
         };
+        let Some(mut pipe) = child.stdout.take() else { return None };
+        // What ends this decoder early: the song ending, a jump, a sharper copy here,
+        // or the picture drawn larger than it decodes at.
+        let swap = || s.better.lock().unwrap().as_ref().is_some_and(|b| b.ok());
+        let grow = || s.want_px.load(Ordering::Relaxed) as f32 > out_h as f32 * 1.15 && (out_h as f32) < now.h - 1.0;
+        let (child, over, cut) = (Mutex::new(child), AtomicBool::new(false), AtomicBool::new(false));
+        let mut count = 0u32;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !over.load(Ordering::Relaxed) {
+                    if stopped() || s.restart.load(Ordering::Relaxed) || swap() || grow() {
+                        cut.store(true, Ordering::Relaxed);
+                        let _ = child.lock().unwrap().kill();
+                        break;
+                    }
+                    maybe_upgrade(s, id, &now);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            loop {
+                let mut pixels = vec![0u8; out_w * out_h * 4];
+                if pipe.read_exact(&mut pixels).is_err() {
+                    break; // the video is over, or the stream broke, or it was cut
+                }
+                let at = from + (count as f32 * 1000.0 / fps) as u32;
+                count += 1;
+                // A few pictures ahead of the sound is enough; wait for room.
+                while !cut.load(Ordering::Relaxed) {
+                    let mut frames = s.frames.lock().unwrap();
+                    // A jump since (set with the pictures cleared, under this lock): the
+                    // picture is from before it and is never shown.
+                    if s.restart.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if frames.len() < 5 {
+                        frames.push_back((at, size, std::mem::take(&mut pixels)));
+                        s.decoded_ms.store(at, Ordering::Relaxed);
+                        break;
+                    }
+                    drop(frames);
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+                if count == 1 {
+                    shown_any = true;
+                    wake();
+                }
+                if cut.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            over.store(true, Ordering::Relaxed);
+        });
+        let mut child = child.into_inner().unwrap();
         let _ = child.kill();
         let _ = child.wait();
-        if ended {
-            if count == 0 {
-                // Nothing came at all. Once may be a hiccup; again and it will not work.
-                failures += 1;
-                if failures > 2 {
-                    return None;
-                }
+        // A sharper copy has arrived whole: on from where the sound is, the pictures
+        // still to show staying until the new ones come (no gap, no jump).
+        let better = s.better.lock().unwrap().take_if(|b| b.done());
+        match better {
+            Some(b) if b.ok() => {
+                crate::trace(&format!("video: sharper copy, {}x{}", b.w, b.h));
+                now = b;
+                s.from_ms.store(s.now_ms.load(Ordering::Relaxed), Ordering::Relaxed);
+                continue;
             }
-            // Wait for the listener to go back in the song (or for the song to change).
-            s.decoded_ms.store(u32::MAX - 4000, Ordering::Relaxed);
-            while !stopped() && !s.restart.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(50));
+            Some(b) => s.ceiling.store(b.tier.min(now.h as u32), Ordering::Relaxed),
+            None => {}
+        }
+        if stopped() {
+            break;
+        }
+        if cut.load(Ordering::Relaxed) {
+            // A jump sets where to start; a larger picture goes on from the sound.
+            if !s.restart.load(Ordering::Relaxed) {
+                s.from_ms.store(s.now_ms.load(Ordering::Relaxed), Ordering::Relaxed);
             }
+            continue;
+        }
+        if count == 0 {
+            // Nothing came at all. Once may be a hiccup (or the graphics card); again
+            // and it will not work.
+            failures += 1;
+            hw = false;
+            if failures > 2 {
+                return None;
+            }
+            continue;
+        }
+        if !now.done() {
+            // Read up to what had arrived and waited 3 seconds for more (a slow line):
+            // on from where the sound is now.
+            s.from_ms.store(s.now_ms.load(Ordering::Relaxed), Ordering::Relaxed);
+            continue;
+        }
+        // The video is over: wait for the listener to go back in the song (or for the
+        // song to change).
+        s.decoded_ms.store(u32::MAX - 4000, Ordering::Relaxed);
+        while !stopped() && !s.restart.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
     Some(())
@@ -707,6 +913,115 @@ fn work(s: &Shared, id: &str, wake: &dyn Fn()) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A made-up video played against a pretend clock while its file arrives at a
+    /// download's pace (as `play` does one from YouTube): the picture shows within a
+    /// second or two, keeps time, never shows a picture from before a jump, puts the
+    /// still in place (not a stuck picture) while a part jumped to is on its way,
+    /// grows sharper when drawn larger, and stops at the end and when dropped.
+    /// Needs ffmpeg; run with `cargo test -- --ignored a_video_shows`.
+    #[test]
+    #[ignore]
+    fn a_video_shows_while_it_arrives() {
+        use std::time::Instant;
+        let dir = std::env::temp_dir().join(format!("noobify-video-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A minute at 720p in pieces with the index first, as YouTube's are.
+        let made = crate::youtube::tool("ffmpeg")
+            .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30", "-t", "60", "-c:v", "libx264", "-preset", "veryfast", "-g", "60", "-b:v", "3000k", "-f", "dash", "-single_file", "1"])
+            .arg(dir.join("made.mpd"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let whole = std::fs::read(dir.join("made-stream0.mp4")).unwrap();
+        let file = dir.join("arriving.video");
+        std::fs::write(&file, b"").unwrap();
+        let (done, ok, cancel) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        // About 2.5 MB a second: the whole minute takes around nine seconds.
+        let (d, o, path, bytes) = (done.clone(), ok.clone(), file.clone(), whole.len());
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let mut out = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            for piece in whole.chunks(128 * 1024) {
+                out.write_all(piece).unwrap();
+                out.flush().unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            o.store(true, Ordering::Relaxed);
+            d.store(true, Ordering::Relaxed);
+        });
+        let arriving = Fetch { file: Temp(file.clone()), tier: 720, w: 1280.0, h: 720.0, fps: 30.0, done, ok, cancel };
+        let s = Shared::new(0, 360.0);
+        s.ceiling.store(0, Ordering::Relaxed); // (no sharper copy to fetch)
+        let video = Video { shared: s.clone() };
+        let (ended_tx, ended) = std::sync::mpsc::channel();
+        let job = s.clone();
+        std::thread::spawn(move || {
+            let _ = ended_tx.send(play(&job, "test", arriving, &|| {}));
+        });
+        let written = || std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0) as f32 / bytes as f32;
+
+        // Plays from `from` for `secs`, checking each picture as it comes: what came
+        // first, how many, the last size, and how long the still stood in.
+        let run = |from: u32, secs: f32, floor: u32| {
+            let begun = Instant::now();
+            let (mut first, mut count, mut size, mut behind_ms) = (None, 0, [0, 0], 0u32);
+            while begun.elapsed().as_secs_f32() < secs {
+                let pos = from + begun.elapsed().as_millis() as u32;
+                if let Some((sz, pixels)) = video.frame(pos) {
+                    let at = s.shown_ms.load(Ordering::Relaxed);
+                    assert!(at >= floor, "a picture from {at} ms after jumping to {floor} ms");
+                    assert!(pixels.iter().step_by(997).any(|b| *b > 0), "a blank picture");
+                    assert_eq!(pixels.len(), sz[0] * sz[1] * 4);
+                    first.get_or_insert(begun.elapsed().as_secs_f32());
+                    count += 1;
+                    size = sz;
+                } else if video.behind(pos) {
+                    behind_ms += 8;
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            (first, count, size, behind_ms)
+        };
+
+        // The start, while little has arrived.
+        let (first, count, size, behind) = run(0, 4.0, 0);
+        let first = first.expect("no picture at all");
+        println!("first picture {first:.2}s ({:.0}% of the file here), {count} in 4 s, {size:?}, behind {behind} ms", written() * 100.0);
+        assert!(first < 2.0, "first picture after {first:.2}s");
+        assert!(count > 60 && behind < 300, "{count} pictures, behind {behind} ms");
+        assert_eq!(size, [640, 360]);
+
+        // A jump ahead of what has arrived: the still stands in, then pictures from
+        // there on, none from before.
+        let here = written();
+        let (first, count, _, behind) = run(50_000, 8.0, 49_900);
+        println!("jump to 0:50 with {:.0}% here: picture after {first:?}s, {count} pictures, still for {behind} ms", here * 100.0);
+        let first = first.expect("no picture after the jump ahead");
+        assert!(here < 0.8 || first < 1.0);
+        // (The still stood in from 0.7 s after the jump until the pictures came.)
+        assert!(first < 1.0 || behind as f32 > (first - 0.9) * 1000.0, "still for {behind} ms of {first:.1}s");
+        assert!(count > 100);
+
+        // Drawn larger: sharper pictures within a second or two, with no gap.
+        video.want(720.0);
+        let (_, count, size, behind) = run(58_000, 1.5, 0);
+        println!("drawn larger: {size:?}, {count} pictures, behind {behind} ms");
+        assert_eq!(size, [1280, 720]);
+        assert!(behind < 800, "behind {behind} ms while sharpening");
+
+        // Back to what has arrived: at once.
+        let (first, count, _, _) = run(10_000, 2.0, 9_900);
+        println!("jump back to 0:10: picture after {first:?}s, {count} pictures");
+        assert!(first.expect("no picture after the jump back") < 1.0);
+
+        // The end of the video, then the song moving on: it stops.
+        let (_, count, _, _) = run(57_000, 4.0, 56_900);
+        assert!(count > 30, "{count} pictures at the end");
+        drop(video);
+        assert!(ended.recv_timeout(Duration::from_secs(3)).is_ok(), "still decoding after being dropped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_note_keeps_the_stretches_the_video_does_not_have() {
