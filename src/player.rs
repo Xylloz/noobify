@@ -328,7 +328,7 @@ static SPOTIFY_STREAMS: AtomicBool = AtomicBool::new(false);
 
 /// Whether a song plays without asking YouTube (see `State::ready`).
 pub fn playable_now(t: &Track) -> bool {
-    t.uri.starts_with("soundcloud:") || (t.uri.starts_with("spotify:track:") && SPOTIFY_STREAMS.load(Ordering::Relaxed)) || youtube::is_banked(t)
+    t.uri.starts_with("soundcloud:") || (crate::local::is_local(&t.uri) && !crate::local::missing(&t.uri)) || (t.uri.starts_with("spotify:track:") && SPOTIFY_STREAMS.load(Ordering::Relaxed)) || youtube::is_banked(t)
 }
 
 enum Cmd {

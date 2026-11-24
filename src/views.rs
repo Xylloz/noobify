@@ -53,6 +53,23 @@ enum Act {
     Follow(Card, bool),
     /// Look up the next stretch of the releases in the open row.
     MoreReleases,
+    /// Something done to a song from a file on this computer (see `local`).
+    Local(Track, LocalDo),
+}
+
+/// What can be done to a local song, from its right-click menu.
+#[derive(Clone, Copy)]
+pub enum LocalDo {
+    /// Change its title, artist and album.
+    Edit,
+    /// Pick a picture as its cover.
+    Cover,
+    /// Go back to the file's own cover, or one found online.
+    NoCover,
+    /// Point it at the file by hand (it was moved somewhere not looked in).
+    Locate,
+    /// Show the file in Explorer.
+    Reveal,
 }
 
 /// What the song table needs to know beyond the songs themselves.
@@ -235,6 +252,8 @@ impl eframe::App for App {
         self.keys(&ctx);
         self.save_to_ui(&ctx);
         self.dialog_ui(&ctx);
+        self.file_drop(&ctx);
+        self.local_edit_ui(&ctx);
         self.download_ask_ui(&ctx);
         if crate::bank::STOPPED.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.toast = Some((std::time::Instant::now(), format!("Downloads stopped: noobify leaves {} free on your drive. Free up space and they go on.", gb(crate::bank::reserve()))));
@@ -980,6 +999,8 @@ impl App {
         let mut warm = None;
         let mut hide: Option<Card> = None;
         let mut again = false;
+        // Where each playlist's row is, for files dropped onto one (see `file_drop`).
+        let mut targets: Vec<(Rect, Card)> = Vec::new();
         // (The rail shows everything: its tabs are folded away with it.)
         let wanted = |kind: Kind| rail || self.lib_filter.is_none_or(|f| f == kind);
         // The library keeps its place while pages change beside it.
@@ -1016,6 +1037,9 @@ impl App {
                         _ => false,
                     };
                     let row = lib_row_at(ui, kind, c, here);
+                    if kind == Kind::Playlist && ui.is_rect_visible(row.rect) {
+                        targets.push((row.rect.intersect(ui.clip_rect()), c.clone()));
+                    }
                     if row.clicked() {
                         open = Some(nav_for(kind, c));
                     }
@@ -1032,6 +1056,7 @@ impl App {
                     });
                 }
             }
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("drop-lists"), targets));
             if rail {
                 // (No room for words: the rail's covers say it all.)
             } else if let Some(why) = &self.reconnecting {
@@ -1766,6 +1791,7 @@ impl App {
             Act::FindAlbum(t) => self.find_album(ctx, t),
             Act::Edit(edit) => self.edit(ctx, edit),
             Act::Ask(dialog) => self.dialog = Some(dialog),
+            Act::Local(t, what) => self.local_do(ctx, t, what),
             _ => {}
         }
     }
@@ -1863,7 +1889,7 @@ impl App {
     /// Going about by keys and the mouse's side buttons: back and forward, and Escape
     /// to leave a page that was opened over the music (Settings, Stats, the big player).
     fn keys(&mut self, ctx: &egui::Context) {
-        let over = self.dialog.is_some() || self.versions.is_some() || self.news.is_some() || self.save_to.is_some();
+        let over = self.dialog.is_some() || self.local_edit.is_some() || self.versions.is_some() || self.news.is_some() || self.save_to.is_some();
         let typing = ctx.egui_wants_keyboard_input();
         let acts = keys::pressed(ctx);
         let (back, forward, escape) = ctx.input(|i| {
@@ -2147,6 +2173,211 @@ impl App {
         } else if cancel {
             self.download_ask = None;
         }
+    }
+
+    pub fn local_do(&mut self, ctx: &egui::Context, t: Track, what: LocalDo) {
+        let (tx, wake) = (self.tx.clone(), ctx.clone());
+        match what {
+            LocalDo::Edit => {
+                let e = crate::local::entry(&t.uri).unwrap_or_default();
+                self.local_edit = Some(crate::LocalEdit { uri: t.uri, title: e.title, artist: e.artist, album: e.album });
+            }
+            LocalDo::Reveal => {
+                if let Some(file) = crate::local::path(&t.uri) {
+                    use std::os::windows::process::CommandExt;
+                    let _ = crate::procs::outside(std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", file.display())));
+                }
+            }
+            LocalDo::Cover | LocalDo::NoCover | LocalDo::Locate => {
+                // (The pickers wait on the listener: off the UI thread.)
+                std::thread::spawn(move || {
+                    let done = match what {
+                        LocalDo::Cover => {
+                            let Some(pic) = rfd::FileDialog::new().set_title(format!("Pick a cover for \"{}\"", t.name)).add_filter("Pictures", &["jpg", "jpeg", "png", "gif", "webp"]).pick_file() else { return };
+                            crate::local::set_cover(&t.uri, Some(&pic))
+                        }
+                        LocalDo::NoCover => crate::local::set_cover(&t.uri, None).map(|cleared| {
+                            // Looked for online again straight away.
+                            crate::local::find_covers(std::slice::from_ref(&t.uri)).pop().unwrap_or(cleared)
+                        }),
+                        _ => {
+                            let mut pick = rfd::FileDialog::new().set_title(format!("Where is \"{}\" now?", t.name)).add_filter("Music", &crate::local::KINDS);
+                            if let Some(dir) = crate::local::entry(&t.uri).and_then(|e| std::path::Path::new(&e.path).ancestors().skip(1).find(|d| d.is_dir()).map(|d| d.to_owned())) {
+                                pick = pick.set_directory(dir);
+                            }
+                            let Some(file) = pick.pick_file() else { return };
+                            crate::local::locate(&t.uri, &file).map(|_| t.clone())
+                        }
+                    };
+                    let _ = tx.send(match done {
+                        Ok(t) => crate::Msg::Local(t),
+                        Err(e) => crate::Msg::Toast(e),
+                    });
+                    wake.request_repaint();
+                });
+            }
+        }
+    }
+
+    /// Music files dragged in from Explorer: while held over the window, where they'd
+    /// go is shown; dropped, they're added there as local songs (see `local`). They go
+    /// to the playlist in the library they're dropped on, else the playlist open, else
+    /// one called "Local files" (made the first time).
+    fn file_drop(&mut self, ctx: &egui::Context) {
+        let (hovered, dropped) = ctx.input(|i| (i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>(), i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect::<Vec<_>>()));
+        if hovered.is_empty() && dropped.is_empty() {
+            return;
+        }
+        // (Windows doesn't move egui's pointer while something is dragged in from
+        // another app: where the mouse is comes from Windows itself.)
+        let at = crate::cursor_at(ctx).or_else(|| ctx.input(|i| i.pointer.latest_pos()));
+        let targets: Vec<(Rect, Card)> = ctx.data(|d| d.get_temp(egui::Id::unique("drop-lists"))).unwrap_or_default();
+        let over = at.and_then(|at| targets.iter().find(|(r, _)| r.contains(at))).cloned();
+        let open = match &self.nav {
+            Some(Nav::Playlist(c)) if c.id != "liked" => Some(c.clone()),
+            _ => None,
+        };
+        const CATCH_ALL: &str = "Local files";
+        let catch_all = self.playlists.iter().find(|c| c.name == CATCH_ALL && crate::library::is_own(&c.id)).cloned();
+        let into = over.as_ref().map(|(_, c)| c.clone()).or(open).or(catch_all);
+        let name = into.as_ref().map_or(CATCH_ALL.to_owned(), |c| c.name.clone());
+        if !hovered.is_empty() {
+            let p = pal();
+            let music = hovered.iter().filter(|f| f.is_dir() || crate::local::takes(f)).count();
+            let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("file-drop"));
+            let painter = ctx.layer_painter(layer);
+            let screen = ctx.content_rect();
+            painter.rect_filled(screen, 0.0, Color32::from_black_alpha(110));
+            if let Some((row, _)) = &over {
+                painter.rect_stroke(row.shrink(1.0), 6.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+            }
+            let words = if music == 0 {
+                "None of these are music files noobify plays (MP3, WAV, FLAC, M4A, OGG, Opus\u{2026})".to_owned()
+            } else {
+                let what = if hovered.iter().any(|f| f.is_dir()) { "this music".to_owned() } else if music == 1 { "1 song".to_owned() } else { format!("{music} songs") };
+                format!("Drop to add {what} to \u{201c}{name}\u{201d}")
+            };
+            let galley = painter.layout_no_wrap(words, egui::FontId::proportional(16.0), p.text);
+            let pill = Rect::from_center_size(pos2(screen.center().x, screen.bottom() - 120.0), galley.size() + vec2(36.0, 20.0));
+            painter.rect_filled(pill, pill.height() / 2.0, p.tile);
+            painter.rect_stroke(pill, pill.height() / 2.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+            painter.galley(pill.center() - galley.size() / 2.0, galley, p.text);
+            if over.is_none() && music > 0 {
+                let tip = painter.layout_no_wrap("Hold over a playlist in your library to add them there".to_owned(), egui::FontId::proportional(12.0), p.dim);
+                painter.galley(pos2(screen.center().x - tip.size().x / 2.0, pill.bottom() + 8.0), tip, p.dim);
+            }
+            ctx.request_repaint();
+        }
+        if dropped.is_empty() {
+            return;
+        }
+        // Tags are read off the UI thread (a folder can hold hundreds).
+        let (tx, wake) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let songs = crate::local::import(&dropped);
+            let _ = tx.send(crate::Msg::Dropped(into, songs));
+            wake.request_repaint();
+        });
+    }
+
+    /// Local songs dropped in, read: added to `into`, or to a new "Local files".
+    pub fn dropped(&mut self, ctx: &egui::Context, into: Option<Card>, songs: Vec<Track>) {
+        if songs.is_empty() {
+            self.toast = Some((std::time::Instant::now(), "None of those are music files noobify plays (MP3, WAV, FLAC, M4A, OGG, Opus\u{2026})".into()));
+            return;
+        }
+        // Covers for those without one, looked up after (one question each).
+        let uris: Vec<String> = songs.iter().filter(|t| t.art.is_none()).map(|t| t.uri.clone()).collect();
+        let (tx, wake) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            for t in crate::local::find_covers(&uris) {
+                let _ = tx.send(crate::Msg::Local(t));
+                wake.request_repaint();
+            }
+        });
+        let shown = into.as_ref().is_some_and(|c| matches!(&self.nav, Some(Nav::Playlist(x)) if x.id == c.id));
+        let name = into.as_ref().map_or("Local files".to_owned(), |c| c.name.clone());
+        // (The "Local files" made last time, if it's still there.)
+        let into = into.or_else(|| crate::library::playlists(&[]).into_iter().find(|c| c.name == "Local files" && crate::library::is_own(&c.id)));
+        match into {
+            Some(list) => {
+                // (Ones it holds already aren't added twice, nor said to be.)
+                let held: Vec<String> = crate::youtube::extras(&list.id).into_iter().map(|t| t.uri).collect();
+                let new: Vec<Track> = songs.into_iter().filter(|t| !held.contains(&t.uri)).collect();
+                if new.is_empty() {
+                    self.toast = Some((std::time::Instant::now(), format!("Already in \u{201c}{}\u{201d}", list.name)));
+                } else {
+                    self.edit(ctx, Edit::Add(list, new));
+                }
+            }
+            None => self.edit(ctx, Edit::Create("Local files".into(), songs)),
+        }
+        if std::env::args().any(|a| a == "--drop")
+            && let Some(list) = crate::library::playlists(&[]).into_iter().find(|c| c.name == name)
+        {
+            self.open(ctx, Nav::Playlist(list));
+            return;
+        }
+        // The open playlist shows them straight away.
+        if shown {
+            if let Some(nav) = self.nav.clone() {
+                self.go(ctx, nav);
+            }
+        }
+    }
+
+    /// The window for a local song's details: title, artist and album.
+    fn local_edit_ui(&mut self, ctx: &egui::Context) {
+        let Some(d) = &mut self.local_edit else { return };
+        let (mut done, mut cancel) = (false, ctx.input(|i| i.key_pressed(Key::Escape)));
+        egui::Window::new("Edit details").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            let p = pal();
+            egui::Grid::new("local-edit").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
+                for (label, text, hint) in [("Title", &mut d.title, "Song title"), ("Artist", &mut d.artist, "Who made it"), ("Album", &mut d.album, "What it's from (optional)")] {
+                    ui.label(RichText::new(label).color(p.dim));
+                    ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(280.0));
+                    ui.end_row();
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new("Shown this way everywhere in noobify; the file itself isn't changed.\nLyrics and a cover are found by artist and title.").size(12.0).color(p.dim));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                done = ui.button("Save").clicked() || ui.input(|i| i.key_pressed(Key::Enter));
+                cancel |= ui.button("Cancel").clicked();
+            });
+        });
+        if done && !d.title.trim().is_empty() {
+            let d = self.local_edit.take().unwrap();
+            if let Some(t) = crate::local::edit(&d.uri, &d.title, &d.artist, &d.album) {
+                self.local_changed(ctx, t.clone());
+                // Named anew: a cover is looked for again by the new name.
+                let (tx, wake) = (self.tx.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    for f in crate::local::find_covers(std::slice::from_ref(&t.uri)) {
+                        let _ = tx.send(crate::Msg::Local(f));
+                    }
+                    wake.request_repaint();
+                });
+            }
+        } else if cancel {
+            self.local_edit = None;
+        }
+    }
+
+    /// A local song changed (its details, cover or file): shown as it is now on the
+    /// page and in the queue.
+    pub fn local_changed(&mut self, ctx: &egui::Context, t: Track) {
+        for x in self.page.tracks.iter_mut().filter(|x| x.uri == t.uri) {
+            *x = t.clone();
+        }
+        if let Some(player) = &self.player {
+            let mut s = player.state.lock().unwrap();
+            for x in s.queue.iter_mut().filter(|x| x.uri == t.uri) {
+                *x = t.clone();
+            }
+        }
+        ctx.request_repaint();
     }
 
     fn dialog_ui(&mut self, ctx: &egui::Context) {
@@ -4925,7 +5156,10 @@ fn export_choices(ui: &mut Ui) -> Option<u8> {
 /// Where a song is from, for a list that holds songs from more than one place: the
 /// name, and the colour that place goes by.
 fn source_of(t: &Track) -> (&'static str, Color32) {
-    if crate::youtube::is_sound(&t.uri) {
+    if crate::local::is_local(&t.uri) {
+        // A file on this computer: grey, being no service's.
+        ("Local", Color32::from_gray(150))
+    } else if crate::youtube::is_sound(&t.uri) {
         ("SoundCloud", Color32::from_rgb(255, 119, 51))
     } else if crate::youtube::is_record(&t.uri) {
         // A record from the open catalogue or from Discogs: played from the label's own audio.
@@ -4982,8 +5216,12 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
             ui.painter().rect_filled(rect, 4.0, p.hover);
         }
         let current = playing == Some(t.uri.as_str());
-        let waits = refused && !current && !crate::player::playable_now(t);
-        if waits {
+        // A local song whose file isn't where it was (nor found nearby) is dimmed too.
+        let gone = crate::local::is_local(&t.uri) && crate::local::missing(&t.uri);
+        let waits = gone || refused && !current && !crate::player::playable_now(t);
+        if gone {
+            resp.clone().on_hover_text("This file isn't where it was any more, and noobify couldn't find where it went. Right-click it and pick Locate file\u{2026}");
+        } else if waits {
             resp.clone().on_hover_text(format!("Not on this PC yet, and YouTube is refusing noobify for now: it's passed over until YouTube answers again, in about {} min.", crate::youtube::refused_minutes()));
         }
         // Hovering a row turns its number into a play (or pause) button.
@@ -5035,7 +5273,8 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
         if with_album {
             // The album's name leads to the album.
             let mut at = cell(rect, 2);
-            if mixed {
+            // (A local song always says so, even in a list of nothing else.)
+            if mixed || crate::local::is_local(&t.uri) {
                 // A small tag at the end of the column: a dot in the place's colour, and
                 // its name, the tag as wide as the name needs.
                 let (name, colour) = source_of(t);
@@ -5131,7 +5370,29 @@ fn song_menu(ui: &mut Ui, t: &Track, liked: bool, playlist_id: Option<&str>, act
             *act = Some(Act::Enqueue(t.clone(), false));
             ui.close();
         }
-        if crate::youtube::is_video(&t.uri) {
+        let local = crate::local::is_local(&t.uri);
+        if local {
+            // A file of the listener's own: what it's called and looks like here, and
+            // where it is. (Nothing here changes the file itself.)
+            ui.separator();
+            let mut item = |ui: &mut Ui, label: &str, hint: &str, what: LocalDo| {
+                if ui.button(label).on_hover_text(hint).clicked() {
+                    *act = Some(Act::Local(t.clone(), what));
+                    ui.close();
+                }
+            };
+            item(ui, "Edit details\u{2026}", "Its title, artist and album as shown in noobify. The file itself isn't changed", LocalDo::Edit);
+            item(ui, "Change cover\u{2026}", "Pick a picture. It's kept by noobify, so it stays if the file moves", LocalDo::Cover);
+            if crate::local::entry(&t.uri).is_some_and(|e| e.cover.is_some() || e.art.is_some()) {
+                item(ui, "Remove cover", "Goes back to no cover, and one is looked for again by its artist and title", LocalDo::NoCover);
+            }
+            if crate::local::missing(&t.uri) {
+                item(ui, "Locate file\u{2026}", "Point noobify at where the file is now", LocalDo::Locate);
+            } else {
+                item(ui, "Show in folder", "Opens the folder the file is in", LocalDo::Reveal);
+                item(ui, "Use another file\u{2026}", "Plays this song from another file (a better copy, say), keeping its name, cover and place in playlists", LocalDo::Locate);
+            }
+        } else if crate::youtube::is_video(&t.uri) {
             if ui.button("Similar on YouTube").clicked() {
                 *act = Some(Act::Open(Nav::YouTube(crate::youtube::link(t))));
                 ui.close();
@@ -5164,7 +5425,7 @@ fn song_menu(ui: &mut Ui, t: &Track, liked: bool, playlist_id: Option<&str>, act
             *act = Some(Act::Open(artist_nav(t)));
             ui.close();
         }
-        if ui.button("Go to album").clicked() {
+        if !(local && t.album.is_empty()) && ui.button("Go to album").clicked() {
             // An upload's album is not known until it is looked up.
             *act = Some(if t.album_id.is_empty() { Act::FindAlbum(t.clone()) } else { Act::Open(Nav::Album(t.album_id.clone())) });
             ui.close();
@@ -5177,6 +5438,9 @@ fn song_menu(ui: &mut Ui, t: &Track, liked: bool, playlist_id: Option<&str>, act
         }
         ui.separator();
         // Fixing and taking away: the version it plays, and a copy as a file.
+        if local {
+            return;
+        }
         if !crate::youtube::is_video(&t.uri) && ui.button("Wrong version? Choose another").on_hover_text("Shows the uploads this song could play from. The one you pick is remembered for good").clicked() {
             *act = Some(Act::Rematch(t.clone()));
             ui.close();

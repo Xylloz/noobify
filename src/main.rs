@@ -20,6 +20,7 @@ mod probe;
 mod session;
 mod youtube;
 mod library;
+mod local;
 mod pin;
 mod lists;
 mod saveto;
@@ -151,6 +152,10 @@ struct Page {
 
 enum Msg {
     Rice(theme::Rice),
+    /// A local song as it is now (its details, cover or file changed).
+    Local(Track),
+    /// Local songs dropped in, read, for this playlist (`None`: "Local files").
+    Dropped(Option<Card>, Vec<Track>),
     Auth(Result<Arc<Auth>, String>),
     /// The copy of a page kept from last time, read from disk (see `go`).
     Kept(u64, Page),
@@ -259,6 +264,30 @@ struct Hearing {
     ms: u32,
     pos: u32,
     seen: Instant,
+}
+
+/// Where the mouse is over the window, from Windows itself: egui isn't told while a
+/// file is dragged in from another app.
+fn cursor_at(ctx: &egui::Context) -> Option<egui::Pos2> {
+    #[cfg(windows)]
+    {
+        let mut at = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at) } == 0 {
+            return None;
+        }
+        let (inner, ppp) = ctx.input(|i| (i.viewport().inner_rect, i.pixels_per_point));
+        return Some(egui::pos2(at.x as f32 / ppp, at.y as f32 / ppp) - inner?.min.to_vec2());
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// The details of a local song, being edited (see `local::edit`).
+struct LocalEdit {
+    uri: String,
+    title: String,
+    artist: String,
+    album: String,
 }
 
 struct NameDialog {
@@ -390,6 +419,7 @@ struct App {
     /// The "choose a version" window: the song, and its uploads once they are found.
     versions: Option<(Track, Option<Result<Vec<youtube::Version>, String>>)>,
     dialog: Option<NameDialog>,
+    local_edit: Option<LocalEdit>,
     /// A big download waiting to be confirmed: the page's key, its title, its songs.
     download_ask: Option<(String, String, Vec<Track>)>,
     /// The search page asking YouTube for more results, by its id.
@@ -1255,6 +1285,7 @@ impl App {
             news: (std::env::args().any(|a| a == "--news") || (cfg.seen_version != update::CURRENT && config::dir().join("history.json").exists() && !std::env::args().any(|a| a == "--offscreen" || a == "--demo"))).then(|| cfg.seen_version.clone()),
             versions: None,
             dialog: None,
+            local_edit: None,
             download_ask: None,
             searching_more: None,
             save_to: None,
@@ -3351,9 +3382,28 @@ impl App {
                 self.open(ctx, Nav::NowPlaying);
             }
         }
+        // For testing local files without Explorer: `--drop <files…> [--into <playlist>]`
+        // drops them in as if dragged onto that playlist (else "Local files"), then
+        // opens it.
+        static DROP_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        static DROPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if std::env::args().any(|a| a == "--drop") {
+            ctx.request_repaint_after(Duration::from_millis(200));
+            if DROP_AT.get_or_init(Instant::now).elapsed() > Duration::from_secs(4) && !DROPPED.swap(true, Ordering::Relaxed) {
+                let files: Vec<std::path::PathBuf> = std::env::args().skip_while(|a| a != "--drop").skip(1).take_while(|a| !a.starts_with("--")).map(Into::into).collect();
+                let into = std::env::args().skip_while(|a| a != "--into").nth(1).and_then(|name| self.playlists.iter().find(|c| c.name == name).cloned());
+                let songs = local::import(&files);
+                trace(&format!("drop: {} files read as {} songs", files.len(), songs.len()));
+                let first = songs.first().cloned();
+                self.dropped(ctx, into, songs);
+                if let Some(t) = first.filter(|_| std::env::args().any(|a| a == "--edit")) {
+                    self.local_do(ctx, t, views::LocalDo::Edit);
+                }
+            }
+        }
         // For finding memory that grows: `--soak` lives a long session in a few minutes,
         // a new place every 6 seconds (Home, the Dig, searches, Now Playing, Stats),
-        // playing the songs of every third page it opens. `--soak pages` only moves
+        // playing the songs of the page it's on every five minutes. `--soak pages` only moves
         // between pages; `--soak songs` stays put and only plays.
         if std::env::args().any(|a| a == "--soak") {
             let only = std::env::args().skip_while(|a| a != "--soak").nth(1).unwrap_or_default();
@@ -3362,7 +3412,10 @@ impl App {
             let step = BEGAN.get_or_init(Instant::now).elapsed().as_secs() / 6 + 1;
             if STEP.swap(step, Ordering::Relaxed) != step {
                 const FINDS: [&str; 8] = ["daft punk", "kendrick lamar", "aphex twin", "taylor swift", "burial", "fela kuti", "radiohead", "bad bunny"];
-                if step % 3 == 0 && !self.page.tracks.is_empty() && only != "pages" {
+                // (A new song every five minutes, or every 18 s with `--soak songs`: an
+                // hour's run asks YouTube for a dozen songs, not two hundred.)
+                let every = if only == "songs" { 3 } else { 50 };
+                if (step % every == 0 || step == 3) && !self.page.tracks.is_empty() && only != "pages" {
                     if let Some(player) = &self.player {
                         player.play_tracks(self.page.tracks.clone(), 0);
                     }
@@ -3562,6 +3615,8 @@ impl App {
                     }
                 }
                 Msg::Go(nav) => self.go(ctx, nav),
+                Msg::Local(t) => self.local_changed(ctx, t),
+                Msg::Dropped(into, songs) => self.dropped(ctx, into, songs),
                 Msg::PlayAll(tracks) => {
                     if let Some(pl) = &self.player {
                         pl.play_tracks(tracks, 0);

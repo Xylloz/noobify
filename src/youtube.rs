@@ -1431,6 +1431,20 @@ fn extras_store() -> std::path::PathBuf {
     config::dir().join("playlist-extras.json")
 }
 
+/// Changes every song added to any playlist here (kept only when one changed).
+pub fn edit_every_extra(mut change: impl FnMut(&mut Track)) {
+    let mut all = all_extras();
+    let mut changed = false;
+    for t in all.values_mut().flatten() {
+        let was = serde_json::to_string(&*t).unwrap_or_default();
+        change(t);
+        changed |= serde_json::to_string(&*t).unwrap_or_default() != was;
+    }
+    if changed && let Ok(s) = serde_json::to_string(&all) {
+        let _ = crate::config::save(extras_store(), s);
+    }
+}
+
 fn all_extras() -> std::collections::HashMap<String, Vec<Track>> {
     std::fs::read_to_string(extras_store()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
@@ -1525,6 +1539,8 @@ pub enum Source {
     /// Search words ("artist - title"), the song's length in seconds (0 if unknown),
     /// and a name to file the audio under.
     Match(String, u32, String),
+    /// A file on this computer (a local song): played where it is, never fetched.
+    File(std::path::PathBuf),
 }
 
 fn debug_output() -> Stdio {
@@ -1542,6 +1558,7 @@ fn download(source: &Source, strict: bool, quick: bool) -> Result<Child, String>
     };
     let what: Vec<String> = match source {
         Source::Video(id, _) => vec![watch_url(id)],
+        Source::File(_) => return Err("A local file isn't downloaded".into()),
         Source::Match(..) if chosen.is_some() => vec![watch_url(&chosen.unwrap_or_default())],
         // The video that fits the song best; if that one would not download, the
         // second time round takes the next best.
@@ -1797,12 +1814,18 @@ pub(crate) fn key_of(source: &Source) -> String {
     match source {
         Source::Video(id, _) => clean(id),
         Source::Match(_, _, key) => clean(key),
+        Source::File(path) => format!("file-{}", clean(&path.to_string_lossy())),
     }
 }
 
 /// Where this track's audio would come from on YouTube. A Spotify song is matched by
 /// artist and title when `match_spotify` is set, and is `None` otherwise.
 pub fn source_for(track: &Track, match_spotify: bool) -> Option<Source> {
+    if crate::local::is_local(&track.uri) {
+        // (Not found, the path it had: playing it then says it's missing.)
+        let path = crate::local::path(&track.uri).or_else(|| crate::local::entry(&track.uri).map(|e| e.path.into()))?;
+        return Some(Source::File(path));
+    }
     let found = is_record(&track.uri);
     // Everyone credited, not the first name alone: that one may be a group's sign
     // ("¥$") that no search and no upload's title can be checked against.
@@ -1829,6 +1852,10 @@ pub fn source_for(track: &Track, match_spotify: bool) -> Option<Source> {
 
 /// True when the track's audio is already saved, so it will start at once.
 pub fn is_banked(track: &Track) -> bool {
+    // A local song is on this PC already, wherever the bank is.
+    if crate::local::is_local(&track.uri) {
+        return !crate::local::missing(&track.uri);
+    }
     source_for(track, true).is_some_and(|s| banked(|set| set.contains(&key_of(&s))))
 }
 
@@ -2484,6 +2511,12 @@ static ACTIVE: Mutex<Vec<(String, Arc<Cache>)>> = Mutex::new(Vec::new());
 
 /// The banked audio for `source`, starting its download if it is not there yet.
 pub fn ensure(source: Source) -> Arc<Cache> {
+    // A local file plays where it is: never downloaded, never thrown away after.
+    if let Source::File(path) = source {
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let why = if size == 0 { "This file isn't where it was any more. Right-click the song and pick Locate file… to point noobify at it".to_owned() } else { String::new() };
+        return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Mutex::new(why), cancel: Default::default() });
+    }
     let key = key_of(&source);
     let path = bank().join(format!("{key}.audio"));
     let complete = path.with_extension("ok"); // written only once the whole file is saved

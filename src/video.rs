@@ -423,6 +423,12 @@ pub fn find_picture(track: &Track, say: &mut dyn FnMut(String)) -> Option<Pictur
             }
         }
         crate::youtube::Source::Match(query, ..) => query.split_once(" - ").map(|(artist, title)| (artist.to_owned(), title.to_owned()))?,
+        // (A music video is lined up against YouTube's copy of the audio, which a
+        // local file doesn't have.)
+        crate::youtube::Source::File(_) => {
+            say("a local file: no video".into());
+            return None;
+        }
     };
     let Some(audio) = crate::youtube::banked_within(track, 90) else {
         say(format!("the audio of {title} did not come: nothing to line a picture up with"));

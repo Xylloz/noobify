@@ -83,7 +83,7 @@ pub fn has_cover(id: &str) -> bool {
 const COVER_SIDE: u32 = 640;
 
 /// The middle square of `picture`, no larger than a cover is kept.
-fn squared(picture: &image::DynamicImage) -> Result<image::DynamicImage, String> {
+pub fn squared(picture: &image::DynamicImage) -> Result<image::DynamicImage, String> {
     let side = picture.width().min(picture.height());
     if side < 16 {
         return Err("That picture is too small for a cover".into());
