@@ -224,17 +224,9 @@ fn register_launch() {
     set(&format!(r"{key}\shell\open\command"), None, &format!("\"{}\" --discord", exe.display()));
 }
 
-/// The secret on the listener's activity that a friend's Join hands to their noobify:
-/// the listening-along room to follow them in.
-/// "3", the room's door and its token (a "2" and the room alone came from noobify
-/// before knocking, whose rooms had no token).
-fn secret() -> String {
-    let room = crate::along::room();
-    format!("3\t{}\t{}", room.door, room.token)
-}
-
-/// Listens along with the friend whose Join was clicked: in their room, or, for a
-/// noobify too old to have one, just the song they were playing, from where they are.
+/// Listens along with the friend whose Join was clicked (on a noobify from before the
+/// Listen along button, whose status carried Join): the secret is "3", the room's door
+/// and its token; a "2" and the room alone, or just the song, came from older ones.
 fn join(secret: &str) {
     if let Some((door, token)) = secret.strip_prefix("3\t").and_then(|r| r.split_once('\t')) {
         log::info!("discord: listening along");
@@ -318,23 +310,34 @@ fn activity(song: Option<(&Value, i64)>) -> Value {
         "timestamps": {"start": start},
         // noobify's logo sits on the cover, as Spotify's does on theirs.
         // Every part of the status leads to listening along (the song's page asks, and
-        // offers noobify to a friend without it), and says so where it shows: the line
-        // under the artists, and on the logo.
+        // offers noobify to a friend without it); the logo says so, and the button.
         "assets": {
-            // (Only that: the album beside it mostly said the song's name again.)
-            "large_text": "Click to listen along",
             "large_url": Some(&song).filter(|u| fits(u)),
             "small_image": LOGO,
             "small_text": "Listen along on noobify",
             "small_url": Some(&song).filter(|u| fits(u) && u.starts_with(&crate::along::site())).cloned().unwrap_or_else(|| format!("{}/get", crate::along::site())),
         },
-        // Join (seen by everyone but the listener) plays the song along in their
-        // noobify. Discord takes this or buttons, not both; the song's title links to it.
-        // Everyone listening along shows in it (a friend of a friend's Join joins the
+        // Everyone listening along shows in the party (a friend of a friend joins the
         // same room).
         "party": {"id": crate::along::party_id(&crate::along::room().door), "size": [crate::along::party_size().min(10), 10]},
-        "secrets": {"join": secret()},
+        // Two buttons under the song, seen by everyone but the listener: listen along
+        // (in noobify, or the page offering it), and the song where it lives, for a
+        // friend who just wants to hear it. Discord takes buttons or Join, not both:
+        // the button does what Join did, through the song's page.
+        "buttons": [
+            {"label": "Listen along", "url": song.clone()},
+            {"label": listen_on(t["uri"].as_str().unwrap_or_default()), "url": song_url(t["uri"].as_str().unwrap_or_default(), name, &artists)},
+        ],
     });
+    // The line under the artists: the album, as Spotify's says, when it is more than
+    // the song's own name again (a single's album, or YouTube's "YouTube").
+    if let Some(album) = t["album"].as_str().filter(|a| a.chars().count() >= 2 && *a != "YouTube" && !a.eq_ignore_ascii_case(name)) {
+        a["assets"]["large_text"] = json!(line(album));
+    }
+    // A button whose link Discord won't take would lose the whole status.
+    if let Some(b) = a["buttons"].as_array_mut() {
+        b.retain(|b| b["url"].as_str().is_some_and(|u| u.starts_with("https://") && u.len() <= 512));
+    }
     if let Some(url) = Some(search(&artists)).filter(|u| !artists.is_empty() && fits(u)) {
         a["state_url"] = json!(url);
     }
@@ -345,6 +348,18 @@ fn activity(song: Option<(&Value, i64)>) -> Value {
         a["assets"]["large_image"] = json!(art);
     }
     a
+}
+
+/// The second button's words: where the song itself plays.
+fn listen_on(uri: &str) -> &'static str {
+    match uri.split(':').next().unwrap_or_default() {
+        "youtube" => "Listen on YouTube",
+        "spotify" => "Listen on Spotify",
+        "soundcloud" => "Listen on SoundCloud",
+        "deezer" => "Listen on Deezer",
+        // A file on this PC: the nearest is a search for it.
+        _ => "Find it on YouTube",
+    }
 }
 
 /// The song itself on the web: its video on YouTube when it is one, or else the
@@ -408,7 +423,7 @@ fn send(p: &mut std::fs::File, activity: &Value) -> std::io::Result<()> {
         // bare "Playing noobify" for the whole song.
         log::info!("discord: refused ({}), showing the song plainly", answer["data"]["message"]);
         let mut plain = activity.clone();
-        for (at, field) in [("", "details_url"), ("", "state_url"), ("assets", "large_url"), ("assets", "large_image"), ("assets", "small_url")] {
+        for (at, field) in [("", "details_url"), ("", "state_url"), ("", "buttons"), ("assets", "large_url"), ("assets", "large_image"), ("assets", "small_url")] {
             let place = if at.is_empty() { &mut plain } else { &mut plain[at] };
             if let Some(o) = place.as_object_mut() {
                 o.remove(field);
@@ -492,6 +507,7 @@ mod tests {
         assert_eq!(a["state"], "A, B");
         assert_eq!(a["timestamps"]["end"], 201000);
         assert_eq!(a["assets"]["large_image"], "https://i.scdn.co/image/1");
+        assert_eq!(a["assets"]["large_text"], "LP");
         assert!(super::activity(None).is_null());
         // The song in the member list, each line a link, and the buttons.
         let yt = serde_json::json!({"uri": "youtube:abc_-1", "name": "Redbone", "artists": "Childish Gambino", "album": "YouTube", "duration_ms": 1000});
@@ -499,16 +515,20 @@ mod tests {
         assert_eq!(a["status_display_type"], 2);
         // The artists as the player gives them (one string), not the album "YouTube".
         assert_eq!(a["state"], "Childish Gambino");
-        assert_eq!(a["assets"]["large_text"], "Click to listen along");
+        // No album but "YouTube": no line for it.
+        assert!(a["assets"]["large_text"].is_null());
+        assert_eq!(a["buttons"][0]["label"], "Listen along");
+        assert_eq!(a["buttons"][0]["url"], a["details_url"]);
+        assert_eq!(a["buttons"][1]["label"], "Listen on YouTube");
+        assert_eq!(a["buttons"][1]["url"], "https://www.youtube.com/watch?v=abc_-1");
         assert_eq!(a["assets"]["small_image"], super::LOGO);
         // The logo asks to listen along too, rather than leading to the downloads.
         assert_eq!(a["assets"]["small_url"], a["details_url"]);
         assert_eq!(a["details_url"], format!("{}/play?u=youtube%3Aabc_-1&d={}&t=Redbone&a=Childish%20Gambino", crate::along::site(), crate::along::room().door));
         assert_eq!(super::song_url("youtube:abc_-1", "Redbone", "Childish Gambino"), "https://www.youtube.com/watch?v=abc_-1");
         assert_eq!(a["state_url"], "https://www.youtube.com/results?search_query=Childish%20Gambino");
-        // Join hands over the room to listen along in, and the party is the room's.
+        // The party is the room's.
         let room = crate::along::room();
-        assert_eq!(a["secrets"]["join"], format!("3\t{}\t{}", room.door, room.token));
         assert_eq!(a["party"]["id"], crate::along::party_id(&room.door));
         assert_eq!(a["party"]["size"], serde_json::json!([1, 10]));
         // Nothing over Discord's 256 characters, which would lose the whole status.
@@ -543,8 +563,8 @@ mod tests {
         println!("set: evt {} name {}\nkept: {}", answer["evt"], answer["data"]["name"], answer["data"]);
         assert_ne!(answer["evt"], "ERROR", "{answer}");
         // Discord keeps what makes it Spotify's equal: the song in the member list, the
-        // links, and Join.
-        for kept in ["status_display_type", "details_url", "state_url", "party", "secrets"] {
+        // links, and the buttons.
+        for kept in ["status_display_type", "details_url", "state_url", "party", "buttons"] {
             assert!(!answer["data"][kept].is_null(), "Discord dropped {kept}");
         }
         std::thread::sleep(std::time::Duration::from_secs(6));
