@@ -202,16 +202,26 @@ impl eframe::App for App {
         }
         // On a narrow window the queue would squeeze the page, so it waits for more room.
         // Now Playing has no library beside it, so it can spare the room sooner.
-        if self.show_queue && window_w >= if focus { 760.0 } else { 1000.0 } {
-            egui::Panel::right("queue").default_size(290.0).size_range(240.0..=(window_w * 0.3).max(240.0)).show_separator_line(false).frame(tile(false)).show(ui, |ui| {
+        let queue_on = self.show_queue && window_w >= if focus { 760.0 } else { 1000.0 };
+        if !queue_on {
+            ui.ctx().data_mut(|d| d.remove_temp::<f32>(egui::Id::unique("queue-left")));
+        }
+        if queue_on {
+            // Never narrower than the top bar's account corner needs to sit over it.
+            let fit: f32 = ui.ctx().data(|d| d.get_temp(egui::Id::unique("queue-min"))).unwrap_or(0.0);
+            let low = fit.max(240.0);
+            let shown = egui::Panel::right("queue").default_size(290.0).size_range(low..=(window_w * 0.3).max(low)).show_separator_line(false).frame(tile(false)).show(ui, |ui| {
                 // Drawn in a space of the panel's own size: a line wider than the panel
                 // is cut off or wraps, and never widens the panel (which then stayed wide).
                 let room = ui.available_rect_before_wrap();
+                // Where its words start: the account mark in the top bar lines up with it.
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("queue-left"), room.left()));
                 let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(Layout::top_down(Align::Min)));
                 inner.set_clip_rect(room.expand(2.0).intersect(ui.clip_rect()));
                 self.queue_ui(&mut inner);
                 ui.allocate_rect(room, Sense::hover());
             });
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("queue-w"), shown.response.rect.width()));
         }
         egui::CentralPanel::default().frame(tile(false)).show(ui, |ui| match self.nav {
             Some(Nav::NowPlaying) => self.now_playing_ui(ui),
@@ -790,12 +800,25 @@ impl App {
 
             let right = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 window_buttons(ui);
-                ui.add_space(8.0);
+                ui.add_space(4.0);
                 self.theme_switcher(ui);
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 // The listener's own corner: their name with a round mark, and under it
                 // their stats, Settings and the Spotify connection.
                 let name = self.profile_name();
+                // With the queue open, the mark sits right over the queue's left edge (where
+                // its words start): the space before it takes up the difference, and a queue
+                // too narrow for that is widened to fit.
+                if let Some(left) = ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("queue-left"))) {
+                    let chip_left = left - CHIP_PAD;
+                    let spare = ui.available_rect_before_wrap().right() - (chip_left + profile_chip_w(ui, &name));
+                    if spare > 0.0 {
+                        ui.add_space(spare);
+                    } else if spare < -0.5 {
+                        let w: f32 = ctx.data(|d| d.get_temp(egui::Id::unique("queue-w"))).unwrap_or(290.0);
+                        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("queue-min"), w - spare));
+                    }
+                }
                 let mut to_settings = keys::hit(ui.ctx(), Hot::Settings);
                 let mut to_stats = false;
                 let chip = profile_chip(ui, &name);
@@ -897,18 +920,19 @@ impl App {
             if hit.hovered() {
                 ui.painter().rect_filled(square, 8.0, p.hover);
             }
-            ui.painter().text(square.center(), Align2::CENTER_CENTER, icons().playlist, FontId::proportional(17.0), if hit.hovered() { p.text } else { p.dim });
+            icon_at(ui, square.center(), icons().playlist, 19.0, if hit.hovered() { p.text } else { p.dim });
             let hint = if self.lib_narrow { "Make the window wider to open your library" } else { "Open your library" };
             if hover(hit.on_hover_cursor(egui::CursorIcon::PointingHand), hint).clicked() && !self.lib_narrow {
                 self.lib_rail = false;
                 config::update(|c| c.lib_rail = false);
             }
-            ui.add_space(6.0);
+            // (The + sits just under it, the two one group.)
+            ui.add_space(2.0);
             let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
             let round = Rect::from_center_size(row.center(), vec2(36.0, 36.0));
             let hit = ui.interact(round, ui.scope_id().with("new-playlist"), Sense::click());
             ui.painter().circle_filled(round.center(), 18.0, if hit.hovered() { p.hover.lerp_to_gamma(p.text, 0.08) } else { p.hover });
-            ui.painter().text(round.center(), Align2::CENTER_CENTER, "+", FontId::proportional(19.0), if hit.hovered() { p.text } else { p.dim });
+            icon_at(ui, round.center(), "+", 17.0, if hit.hovered() { p.text } else { p.dim });
             if hover(hit.on_hover_cursor(egui::CursorIcon::PointingHand), "New playlist").clicked() {
                 self.dialog = Some(NameDialog { heading: "New playlist", text: String::new(), rename: None, with: Vec::new() });
             }
@@ -1239,14 +1263,17 @@ impl App {
                                 // results) can be kept whole as a playlist of your own.
                                 let all = &self.page.tracks;
                                 let name = self.page.title.trim_matches('"').to_owned();
-                                ui.menu_button(RichText::new("\u{f067}").color(p.dim), |ui| {
+                                // The app's own "+" (drawn to the pixel), a button the
+                                // height of the pills beside it.
+                                let (at, plus) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                                paint_ctl(ui, snap(ui, at), &plus, "+", 16.0, p.dim);
+                                let plus = hover(plus, "Save all of these to a playlist");
+                                egui::Popup::menu(&plus).show(|ui| {
                                     ui.label(RichText::new(format!("Save all {n} to a playlist")).color(p.dim));
                                     if let Some(pick) = playlist_choices(ui, &self.playlists, &name, || all.clone()) {
                                         act = Some(pick);
                                     }
-                                })
-                                .response
-                                .on_hover_text("Save all of these to a playlist");
+                                });
                             }
                             if let Some(id) = self.page.playlist_id.clone() {
                                 ui.menu_button(RichText::new("···").color(p.dim), |ui| {
@@ -3417,7 +3444,7 @@ impl App {
                     let ink = if resp.hovered() { p.text } else { p.dim };
                     let disc = Rect::from_min_size(rect.min + vec2(5.0, 5.0), vec2(40.0, 40.0));
                     ui.painter().rect_stroke(disc, 3.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
-                    ui.painter().text(disc.center(), Align2::CENTER_CENTER, "+", FontId::proportional(18.0), ink);
+                    icon_at(ui, disc.center(), "+", 16.0, ink);
                     ui.painter().text(pos2(disc.right() + 10.0, rect.center().y), Align2::LEFT_CENTER, format!("Add all {} to the queue", fresh.len()), FontId::proportional(13.0), ink);
                     add_all |= resp.clicked();
                     continue;
@@ -4201,7 +4228,7 @@ fn window_buttons(ui: &mut Ui) {
         if kind == 1 && locked {
             continue;
         }
-        let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 28.0), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 28.0), Sense::click());
         let resp = resp.on_hover_text(tip);
         let hot = resp.hovered();
         if hot {
@@ -4850,11 +4877,20 @@ fn avatar(ui: &Ui, rect: Rect, name: &str) {
 
 /// The account chip at the right of the title bar: the mark, the name and a small
 /// arrow that says it opens.
+/// How far the account chip's mark is from its left edge.
+const CHIP_PAD: f32 = 6.0;
+
+/// The account chip's width for `name`.
+fn profile_chip_w(ui: &Ui, name: &str) -> f32 {
+    let label = ui.painter().layout_no_wrap(name.to_owned(), FontId::proportional(13.5), pal().text);
+    CHIP_PAD + 22.0 + 8.0 + label.size().x.min(140.0) + 6.0 + 10.0 + 6.0
+}
+
 fn profile_chip(ui: &mut Ui, name: &str) -> egui::Response {
     let p = pal();
     let font = FontId::proportional(13.5);
     let label = ui.painter().layout_no_wrap(name.to_owned(), font.clone(), p.text);
-    let w = 6.0 + 22.0 + 8.0 + label.size().x.min(140.0) + 8.0 + 10.0 + 8.0;
+    let w = profile_chip_w(ui, name);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
     let rect = snap(ui, rect);
     let hot = resp.hovered() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
@@ -4865,7 +4901,7 @@ fn profile_chip(ui: &mut Ui, name: &str) -> egui::Response {
     avatar(ui, Rect::from_center_size(pos2(rect.left() + 6.0 + 11.0, rect.center().y), vec2(22.0, 22.0)), name);
     let text = Rect::from_min_size(pos2(rect.left() + 36.0, rect.center().y - label.size().y / 2.0), vec2(label.size().x.min(140.0), label.size().y));
     ui.painter().with_clip_rect(text).galley(text.min, label, p.text);
-    ui.painter().text(pos2(rect.right() - 13.0, rect.center().y), Align2::CENTER_CENTER, "\u{f107}", FontId::proportional(12.0), if hot { p.text } else { p.dim });
+    ui.painter().text(pos2(rect.right() - 11.0, rect.center().y), Align2::CENTER_CENTER, "\u{f107}", FontId::proportional(12.0), if hot { p.text } else { p.dim });
     resp.on_hover_text("Your stats, Settings and Spotify")
 }
 

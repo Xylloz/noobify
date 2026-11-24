@@ -498,9 +498,11 @@ fn tier_for(px: u32) -> u32 {
     TIERS.into_iter().find(|t| *t as f32 >= px as f32 * 0.9).unwrap_or(TIERS[TIERS.len() - 1])
 }
 
-/// How tall the last video was watched, in pixels (kept in `config::video_px`): each
-/// video is fetched at least that sharp, so someone who watches full screen gets it
-/// with one request per song instead of a second once the picture grows.
+/// How tall the last video was drawn as it ended, in pixels (kept in
+/// `config::video_px`): the next is fetched that sharp, so someone who watches full
+/// screen gets it with one request a song instead of a second once the picture grows.
+/// It follows the size both ways: back from full screen, the next is fetched smaller
+/// (a full-size copy costs ffmpeg memory and time to unpack, even drawn small).
 static WATCHED: AtomicU32 = AtomicU32::new(u32::MAX);
 
 fn watched() -> u32 {
@@ -533,6 +535,8 @@ struct Shared {
     /// How tall the picture is drawn, in pixels: the most it has been, since a
     /// picture fetched sharper stays sharper.
     want_px: AtomicU32,
+    /// How tall the picture was last drawn (unlike `want_px`, it can shrink).
+    drawn_px: AtomicU32,
     /// When `want_px` last grew.
     grew: Mutex<Instant>,
     /// A sharper copy was fetched for this song: one is the most a song asks for.
@@ -558,6 +562,7 @@ impl Shared {
             decoded_ms: AtomicU32::new(pos_ms),
             shown_ms: AtomicU32::new(pos_ms),
             want_px: AtomicU32::new(px as u32),
+            drawn_px: AtomicU32::new(px as u32),
             grew: Mutex::new(Instant::now()),
             upgraded: AtomicBool::new(false),
             seen: AtomicBool::new(false),
@@ -582,7 +587,7 @@ impl Drop for Video {
         // How big this one was watched is how the next is fetched; kept for next time
         // too when that changes the copy asked for.
         if s.seen.load(Ordering::Relaxed) && !s.failed.load(Ordering::Relaxed) {
-            let px = s.want_px.load(Ordering::Relaxed);
+            let px = s.drawn_px.load(Ordering::Relaxed);
             if tier_for(px) != tier_for(watched()) {
                 crate::config::update(|c| c.video_px = px);
             }
@@ -614,6 +619,7 @@ impl Video {
     /// Notes the picture is drawn `px` pixels tall (on the page or full screen): drawn
     /// larger than it was fetched for, a sharper copy is fetched and swapped in.
     pub fn want(&self, px: f32) {
+        self.shared.drawn_px.store(px as u32, Ordering::Relaxed);
         if self.shared.want_px.fetch_max(px as u32, Ordering::Relaxed) < px as u32 {
             *self.shared.grew.lock().unwrap() = Instant::now();
         }
@@ -796,6 +802,8 @@ fn work(s: &Arc<Shared>, id: &str, wake: &dyn Fn()) -> Option<()> {
         return None;
     }
     std::fs::create_dir_all(folder()).ok()?;
+    // As sharp as it's drawn, or as the last one was drawn when that's sharper (the
+    // first frames here are drawn before the page has settled on a size).
     let now = fetch(s, id, tier_for(s.want_px.load(Ordering::Relaxed).max(watched())))?;
     if now.h < now.tier as f32 * 0.9 {
         s.ceiling.store(now.h as u32, Ordering::Relaxed);
