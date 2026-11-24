@@ -1235,10 +1235,13 @@ impl App {
                             // on the left, the most used first.)
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;
-                                if n > 15 {
-                                    search_field(ui, &mut self.filter, "Filter", 200.0);
+                                // Only what fits beside the buttons: the filter narrows,
+                                // then the check and the count go, never over them.
+                                let filter_w = ui.available_width().min(200.0);
+                                if n > 15 && filter_w >= 110.0 {
+                                    search_field(ui, &mut self.filter, "Filter", filter_w);
                                 }
-                                if spotify_list && icon_button(ui, "\u{f021}", 13.0, p.dim, "Check Spotify for changes") {
+                                if spotify_list && ui.available_width() >= 30.0 && icon_button(ui, "\u{f021}", 13.0, p.dim, "Check Spotify for changes") {
                                     match &self.nav {
                                         Some(Nav::Liked) => crate::shelf::forget_liked(),
                                         Some(Nav::Playlist(c)) => crate::lists::refresh(&c.id),
@@ -1246,8 +1249,10 @@ impl App {
                                     }
                                     act = self.nav.clone().map(Act::Reload);
                                 }
-                                if artist.is_none() {
-                                    ui.label(RichText::new(format!("{n} song{}", if n == 1 { "" } else { "s" })).color(p.dim));
+                                let words = format!("{n} song{}", if n == 1 { "" } else { "s" });
+                                let fits = ui.painter().layout_no_wrap(words.clone(), egui::TextStyle::Body.resolve(ui.style()), p.dim).size().x + 4.0 <= ui.available_width();
+                                if artist.is_none() && fits {
+                                    ui.label(RichText::new(words).color(p.dim));
                                 }
                             });
                         });
