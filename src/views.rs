@@ -1891,13 +1891,6 @@ impl App {
             cover(ui, art, sharp.or(t.art_big.as_deref()).or(t.art.as_deref()), 6.0, &t.album, Kind::Album);
             ui.interact(art, ui.scope_id().with("song-cover"), Sense::click()).context_menu(|ui| song_menu(ui, &t, liked, None, &mut song_pick));
         }
-        // The heart in the cover's corner: save the song, then add it to playlists.
-        {
-            let corner = Rect::from_min_size(art.right_bottom() - vec2(40.0, 40.0), vec2(32.0, 32.0));
-            ui.painter().circle_filled(corner.center(), 15.0, p.bg.gamma_multiply(0.72));
-            let mut at = ui.new_child(egui::UiBuilder::new().max_rect(corner));
-            self.heart(&mut at, &t);
-        }
         let centred = !has_words;
         let text = if stacked { Rect::from_min_max(pos2(art.right() + 16.0, art.top()), info.max) } else { Rect::from_min_max(pos2(info.left(), art.bottom() + 12.0), info.max) };
         let layout = if centred { Layout::top_down(Align::Center) } else { Layout::top_down(Align::Min) };
