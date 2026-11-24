@@ -3024,6 +3024,11 @@ impl App {
                         if uploaded_by(by.inner, &t.uploader).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !t.artists.is_empty() {
                             open = Some(artist_nav(t));
                         }
+                        // Another upload standing in for YouTube's while it limits noobify:
+                        // said, so what's heard isn't taken for the song's own.
+                        if error.is_none() && crate::youtube::stood_in(t) {
+                            ui.add(Label::new(RichText::new(" · SoundCloud").size(12.0).color(p.accent2)).selectable(false)).on_hover_text("YouTube is limiting noobify, so this is the same song from an upload on SoundCloud. The next time you play it after YouTube answers again, it's YouTube's.");
+                        }
                         if let Some(album) = album {
                             let link = ui.add(Label::new(RichText::new(format!(" · {album}")).size(12.0).color(p.dim)).truncate().sense(Sense::click()));
                             if link.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Go to the album {album}")).clicked() {
@@ -3068,9 +3073,9 @@ impl App {
                 ui.add_space(4.0);
                 // While YouTube refuses this computer: said, and what noobify does about it.
                 if crate::youtube::refused() {
-                    let words = if wordless { "\u{f071}".to_owned() } else { format!("\u{f071}{}On this PC only", theme::gap()) };
+                    let words = if wordless { "\u{f071}".to_owned() } else { format!("\u{f071}{}YouTube limited", theme::gap()) };
                     ui.add(Label::new(RichText::new(words).size(12.0).monospace().color(p.accent2)).selectable(false)).on_hover_text(format!(
-                        "YouTube is refusing noobify for now (it does that after a lot of requests). Until it answers again, in about {} min, shuffle and Next play songs already on this PC, and SoundCloud's, and pass the rest by; they're dimmed in lists. Nothing needs doing: it goes back to normal by itself.",
+                        "YouTube is limiting noobify for now (it does that after a lot of requests). Until it answers again, in about {} min: songs already on this PC play as usual, songs YouTube would give play from the same song on SoundCloud (marked SoundCloud under the title), and videos with no other upload, like mixes, wait. Shuffle and Next pass over what can't play; it's dimmed in lists. Nothing needs doing: it goes back to normal by itself, and SoundCloud's stand-ins go back to YouTube's.",
                         crate::youtube::refused_minutes()
                     ));
                     ctx.request_repaint_after(Duration::from_secs(30));

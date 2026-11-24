@@ -67,7 +67,10 @@ pub fn said(raw: &str, service: &str) -> Said {
     let has = |words: &[&str]| words.iter().any(|w| low.contains(w));
     let code = |c: &str| raw.split(|ch: char| !ch.is_ascii_digit()).any(|n| n == c);
     let who = who(raw, service);
-    let (headline, advice) = if has(&["rate-limit", "rate limit", "too many requests"]) || code("429") {
+    let (headline, advice) = if has(&["not a bot"]) {
+        // YouTube's check on this computer, not a sign-in of the listener's (there is none).
+        ("YouTube is limiting noobify for now".to_owned(), "This clears up by itself, usually within minutes. Songs on this PC and from SoundCloud still play.".to_owned())
+    } else if has(&["rate-limit", "rate limit", "too many requests"]) || code("429") {
         (format!("{who} is asking noobify to slow down"), "This clears up by itself, usually within a few minutes. Nothing is lost: try again shortly.".to_owned())
     } else if has(&["dns", "resolve", "no such host", "connection refused", "connection reset", "network", "timed out", "timeout", "10060", "11001", "10061", "unreachable", "tls", "connect"]) {
         (format!("Couldn't reach {who}"), "Check that you're connected to the internet, then try again.".to_owned())
@@ -105,6 +108,8 @@ mod tests {
         assert_eq!(said("Service unavailable { status code 503 }", "Spotify").headline, "Spotify is having trouble right now");
         assert_eq!(said("io: Connection refused (os error 10061)", "YouTube").headline, "Couldn't reach YouTube");
         assert_eq!(said("ERROR: [youtube] x: HTTP Error 429: Too Many Requests", "Spotify").headline, "YouTube is asking noobify to slow down");
+        // YouTube's bot check names a sign-in, but there's no sign-in of the listener's to renew.
+        assert_eq!(said("ERROR: [youtube] HIr8vgRllxc: Sign in to confirm you're not a bot. Use --cookies-from-browser", "YouTube").headline, "YouTube is limiting noobify for now");
         // Already written for people: shown as it is.
         let plain = said("Your friend's listening party is full", "Spotify");
         assert_eq!(plain.headline, "Your friend's listening party is full");

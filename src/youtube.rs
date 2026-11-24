@@ -157,7 +157,13 @@ fn run(cmd: &mut Command) -> Result<Vec<u8>, String> {
 /// Metadata only: never downloads media.
 fn dump(args: &[&str]) -> Result<Value, String> {
     let account = if args.iter().any(|a| a.contains("soundcloud.com/") || a.starts_with("scsearch")) { sound_auth() } else { Vec::new() };
-    let out = run(tool("yt-dlp").args(["-J", "--flat-playlist", "--no-warnings"]).args(account).args(args))?;
+    let out = run(tool("yt-dlp").args(["-J", "--flat-playlist", "--no-warnings"]).args(account).args(args)).inspect_err(|e| {
+        // What YouTube says to a page, a search or a list counts as much as what it
+        // says to a download: a refusal of this computer starts the holding off.
+        if let Some(id) = e.split_once("[youtube] ").and_then(|(_, rest)| rest.split_once(':')).map(|(id, _)| id.trim()) {
+            saw_error(id, e);
+        }
+    })?;
     serde_json::from_slice(&out).map_err(|e| e.to_string())
 }
 
@@ -1688,6 +1694,32 @@ fn gated(source: &Source) -> bool {
 
 /// Whether asking for this again should wait: YouTube is refusing, and this is not from
 /// SoundCloud.
+/// What's said of a song that can't play while YouTube is limiting noobify. (Kept clear
+/// of the words `said` rewrites, so it's shown as written.)
+fn limited_words() -> String {
+    format!("Can't play this one while YouTube is limiting noobify. It works again in about {} min; songs on this PC and from SoundCloud still play", minutes_left().max(1))
+}
+
+/// Whether this song is playing from another upload on SoundCloud standing in for
+/// YouTube's (its `.id` says so), for the player bar to say. Asked every frame, so
+/// the answer is kept a moment per song.
+pub fn stood_in(track: &Track) -> bool {
+    if track.uri.starts_with("soundcloud:") || crate::local::is_local(&track.uri) {
+        return false;
+    }
+    static LAST: Mutex<Option<(String, bool, std::time::Instant)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    if let Some((uri, was, at)) = last.as_ref()
+        && *uri == track.uri
+        && at.elapsed() < Duration::from_secs(2)
+    {
+        return *was;
+    }
+    let now = source_for(track, true).is_some_and(|s| std::fs::read_to_string(bank().join(key_of(&s)).with_extension("id")).is_ok_and(|id| id.starts_with("soundcloud:")));
+    *last = Some((track.uri.clone(), now, std::time::Instant::now()));
+    now
+}
+
 fn held_off(source: &Source) -> bool {
     refused() && !matches!(source, Source::Video(id, _) if id.starts_with("soundcloud:"))
 }
@@ -1699,7 +1731,7 @@ fn reason(said: &str) -> String {
     if has(&["requested format is not available", "drm protected"]) {
         "This one is for SoundCloud's subscribers only".into()
     } else if has(&["too many requests", "429"]) || (has(&["not a bot"]) && refused()) {
-        format!("YouTube is refusing this computer for now; noobify tries again in {} min. Songs you played before still work", minutes_left())
+        limited_words()
     } else if has(&["not a bot"]) {
         "YouTube won't play this video without a sign-in".into()
     } else if has(&["confirm your age", "age-restricted", "inappropriate for some users"]) {
@@ -2591,6 +2623,11 @@ pub fn ensure(source: Source) -> Arc<Cache> {
         if empty() && stand_in(&job, &source) && for_now {
             let _ = crate::config::save(job.path.with_extension("temp"), b"");
         }
+        // Not asked of YouTube, and no other upload to be had (a mix, or any video
+        // with no song's name to look for elsewhere): said as what it is.
+        if empty() && held_off(&source) && job.why.lock().unwrap().is_empty() {
+            *job.why.lock().unwrap() = limited_words();
+        }
         if job.cancel.load(Ordering::Relaxed) {
             crate::trace("audio: skipped past, download stopped");
             let _ = std::fs::remove_file(&job.path);
@@ -2673,7 +2710,7 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
             return true;
         }
     }
-    *job.why.lock().unwrap() = "Neither this video nor another upload of the song would play".into();
+    *job.why.lock().unwrap() = if refused() { limited_words() } else { "Neither this video nor another upload of the song would play".into() };
     false
 }
 
