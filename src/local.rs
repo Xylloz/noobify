@@ -8,10 +8,19 @@
 //! read from its tags or as edited here) is kept in `local.json`; a cover read from
 //! the file or picked here is kept in `local/`, so it stays when the file moves.
 //!
-//! A file that isn't where it was is looked for (by name and size, then by its id)
-//! in the folder it was in and those around it, the folders other local songs are in,
-//! and Music, Downloads and the Desktop. Found, it is remembered there; not found,
-//! the song shows as missing until it is located by hand ("Locate file…").
+//! A file that isn't where it was is found again, in this order:
+//! 1. By the id Windows gives it on its drive (NTFS and ReFS keep it through every
+//!    rename and move on that drive): Windows says where it is now, wherever that is,
+//!    with nothing searched. The drive is known by its serial number, so one that
+//!    comes back under another letter (a USB drive) is still found.
+//! 2. When one song is found moved (or located by hand), the others that were in the
+//!    same folder are looked for in its new one: a moved album comes back whole, even
+//!    from another drive, where the id is new.
+//! 3. By name and size, then by content, in the folder it was in and those around it,
+//!    the folders other local songs are in, and Music (wherever Windows keeps it),
+//!    Downloads and the Desktop.
+//! Not found, the song shows as missing, and is looked for again now and then (a
+//! drive plugged back in), until it is located by hand ("Locate file…").
 
 use crate::api::Track;
 use std::collections::HashMap;
@@ -36,6 +45,11 @@ pub struct Entry {
     pub art: Option<String>,
     /// Whether a cover was looked for online already (found or not).
     pub looked: bool,
+    /// The serial number of the drive the file is on, and the file's id there (hex),
+    /// for asking Windows where it went. Empty where the drive keeps no lasting ids
+    /// (FAT and exFAT, as on many USB sticks).
+    pub volume: u64,
+    pub file_id: String,
 }
 
 pub fn is_local(uri: &str) -> bool {
@@ -92,6 +106,116 @@ fn id_of(path: &Path) -> Option<(String, u64)> {
     Some((format!("local:{hash:016x}"), size))
 }
 
+/// The drive serial and id of the file (or folder) at `path`.
+fn file_id(path: &Path) -> Option<(u64, [u8; 16])> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileIdInfo, GetFileInformationByHandleEx};
+    let f = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(7).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path).ok()?;
+    id_of_handle(&f, |h, info: &mut FILE_ID_INFO| unsafe { GetFileInformationByHandleEx(h, FileIdInfo, (info as *mut FILE_ID_INFO).cast(), size_of::<FILE_ID_INFO>() as u32) } != 0)
+}
+
+fn id_of_handle(f: &std::fs::File, ask: impl Fn(windows_sys::Win32::Foundation::HANDLE, &mut windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO) -> bool) -> Option<(u64, [u8; 16])> {
+    use std::os::windows::io::AsRawHandle;
+    let mut info = windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO::default();
+    ask(f.as_raw_handle(), &mut info).then_some((info.VolumeSerialNumber, info.FileId.Identifier)).filter(|(_, id)| id.iter().any(|b| *b != 0))
+}
+
+fn hex(id: &[u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Notes the drive and id of the song's file as it is now, at `path`.
+fn note_id(e: &mut Entry, path: &Path) {
+    if let Some((volume, id)) = file_id(path) {
+        e.volume = volume;
+        e.file_id = hex(&id);
+    }
+}
+
+/// Where Windows says the file with this id is now, on the drive with this serial
+/// (whatever letter it has today). `None` for one deleted, in the Recycle Bin, or on
+/// a drive that isn't here.
+fn by_file_id(volume: u64, id: &str) -> Option<PathBuf> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Storage::FileSystem::*;
+    if id.len() != 32 {
+        return None;
+    }
+    let mut want = [0u8; 16];
+    for (i, b) in want.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&id[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    let drives = unsafe { GetLogicalDrives() };
+    for n in 0..26u8 {
+        if drives & (1 << n) == 0 {
+            continue;
+        }
+        let root = format!("{}:\\", (b'A' + n) as char);
+        let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+        // (Fixed and removable drives only: a network drive or an empty disc drive
+        // can keep the asker waiting.)
+        let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
+        if kind != 2 && kind != 3 {
+            continue;
+        }
+        let Some(dir) = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(7).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(&root).ok() else { continue };
+        if file_id(Path::new(&root)).map(|(v, _)| v) != Some(volume) {
+            continue;
+        }
+        let desc = FILE_ID_DESCRIPTOR { dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32, Type: ExtendedFileIdType, Anonymous: FILE_ID_DESCRIPTOR_0 { ExtendedFileId: FILE_ID_128 { Identifier: want } } };
+        let h = unsafe { OpenFileById(dir.as_raw_handle(), &desc, FILE_READ_ATTRIBUTES, 7, std::ptr::null(), 0) };
+        if h.is_null() || h == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let h = unsafe { OwnedHandle::from_raw_handle(h) };
+        let mut buf = vec![0u16; 32768];
+        let n = unsafe { GetFinalPathNameByHandleW(h.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+        if n == 0 || n >= buf.len() {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..n]);
+        let path = PathBuf::from(full.strip_prefix(r"\\?\").filter(|p| !p.starts_with("UNC\\")).unwrap_or(&full));
+        if path.to_string_lossy().to_ascii_lowercase().contains("\\$recycle.bin\\") {
+            return None;
+        }
+        return Some(path);
+    }
+    None
+}
+
+/// After a song's file was found moved from `was` to `now`: the other songs that were
+/// in the same folder, looked for (same name and size) in the new one.
+fn follow_folder(was: &Path, now: &Path) {
+    let (Some(old_dir), Some(new_dir)) = (was.parent(), now.parent()) else { return };
+    if old_dir == new_dir {
+        return;
+    }
+    let moved: Vec<String> = change(|all| {
+        let mut moved = Vec::new();
+        for (uri, e) in all.iter_mut() {
+            let p = PathBuf::from(&e.path);
+            if p.parent() != Some(old_dir) || p.is_file() {
+                continue;
+            }
+            let Some(name) = p.file_name() else { continue };
+            let there = new_dir.join(name);
+            if std::fs::metadata(&there).is_ok_and(|m| m.is_file() && m.len() == e.size) {
+                e.path = there.to_string_lossy().into_owned();
+                note_id(e, &there);
+                moved.push(uri.clone());
+            }
+        }
+        moved
+    });
+    for uri in &moved {
+        forget_missing(uri);
+    }
+    if !moved.is_empty() {
+        crate::trace(&format!("local files moved: {} more found in the same new folder", moved.len()));
+    }
+}
+
 fn file_url(path: &Path) -> String {
     format!("file://{}", path.to_string_lossy().replace('\\', "/"))
 }
@@ -141,6 +265,7 @@ pub fn import(paths: &[PathBuf]) -> Vec<Track> {
             // Known already: only where it is now is new.
             Some(mut e) => {
                 e.path = f.to_string_lossy().into_owned();
+                note_id(&mut e, &f);
                 change(|all| all.insert(uri.clone(), e.clone()));
                 e
             }
@@ -167,6 +292,7 @@ fn read(path: &Path, uri: &str, size: u64) -> Entry {
         _ => (String::new(), stem.clone()),
     };
     let mut e = Entry { path: path.to_string_lossy().into_owned(), size, title: stem_title, artist: stem_artist, ..Default::default() };
+    note_id(&mut e, path);
     let Ok(tagged) = lofty::read_from_path(path) else { return e };
     e.duration_ms = tagged.properties().duration().as_millis() as u32;
     let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) else { return e };
@@ -323,14 +449,35 @@ fn walk(dir: &Path, depth: u32, f: &mut dyn FnMut(&Path) -> bool) -> bool {
 /// Where the song's file is now: where it was, or where it was found moved to.
 /// `None` when it can't be found.
 pub fn path(uri: &str) -> Option<PathBuf> {
+    find(uri, true)
+}
+
+/// `path`, searching folders only when `search` (the id and the folder its
+/// neighbours moved to are always asked: they take no time).
+fn find(uri: &str, search: bool) -> Option<PathBuf> {
     let e = entry(uri)?;
     let was = PathBuf::from(&e.path);
     if was.is_file() {
+        // (Songs added before ids were kept get theirs now.)
+        if e.file_id.is_empty() {
+            change(|all| all.get_mut(uri).map(|x| note_id(x, &was)));
+        }
         return Some(was);
     }
-    let found = look_for(uri, &e)?;
-    change(|all| all.get_mut(uri).map(|x| x.path = found.to_string_lossy().into_owned()));
-    crate::trace(&format!("local file moved: found again ({uri})"));
+    let same = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == e.size);
+    let (found, how) = if let Some(p) = Some(e.volume).filter(|v| *v != 0).and_then(|v| by_file_id(v, &e.file_id)).filter(|p| same(p)) {
+        (p, "by its id")
+    } else if search && let Some(p) = look_for(uri, &e) {
+        (p, "by searching")
+    } else {
+        return None;
+    };
+    change(|all| all.get_mut(uri).map(|x| {
+        x.path = found.to_string_lossy().into_owned();
+        note_id(x, &found);
+    }));
+    crate::trace(&format!("local file moved: found again {how} ({uri})"));
+    follow_folder(&was, &found);
     Some(found)
 }
 
@@ -354,6 +501,9 @@ fn look_for(uri: &str, e: &Entry) -> Option<PathBuf> {
         if let Some(d) = Path::new(&other).parent() {
             add(d.to_owned());
         }
+    }
+    if let Some(music) = music_folder() {
+        add(music);
     }
     if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
         for d in ["Music", "Downloads", "Desktop", "OneDrive\\Music"] {
@@ -380,6 +530,19 @@ fn look_for(uri: &str, e: &Entry) -> Option<PathBuf> {
     by_name.or(by_id)
 }
 
+/// Where Windows keeps this person's Music folder (it may have been moved to another
+/// drive, or into OneDrive).
+fn music_folder() -> Option<PathBuf> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let key: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders".encode_utf16().chain([0]).collect();
+    let name: Vec<u16> = "My Music".encode_utf16().chain([0]).collect();
+    let mut buf = vec![0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    let ok = unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) } == 0;
+    let text = String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]);
+    (ok && !text.is_empty()).then(|| PathBuf::from(text))
+}
+
 /// Points the song at a file picked by hand, when it was moved somewhere not looked
 /// in. Another file entirely is taken too (a better copy, say): the song keeps its
 /// name, cover and place in playlists.
@@ -388,12 +551,17 @@ pub fn locate(uri: &str, file: &Path) -> Result<(), String> {
         return Err("That isn't a music file noobify plays".into());
     }
     let size = std::fs::metadata(file).map_err(|e| crate::said::with_details("Couldn't open that file.", e))?.len();
-    change(|all| all.get_mut(uri).map(|x| {
+    let was = change(|all| all.get_mut(uri).map(|x| {
+        let was = PathBuf::from(&x.path);
         x.path = file.to_string_lossy().into_owned();
         x.size = size;
+        note_id(x, file);
+        was
     }))
     .ok_or_else(|| "That song isn't one of the local files any more".to_owned())?;
     forget_missing(uri);
+    // The rest of its folder most likely went the same way.
+    follow_folder(&was, file);
     Ok(())
 }
 
@@ -411,16 +579,19 @@ pub fn missing(uri: &str) -> bool {
     }
     let gone = entry(uri).is_none_or(|e| !Path::new(&e.path).is_file());
     m.insert(uri.to_owned(), (gone, std::time::Instant::now()));
-    // Gone from where it was: looked for once a session, off the UI thread, so a
-    // file that was only moved comes back by itself.
-    static SOUGHT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    // Gone from where it was: looked for off the UI thread, so a file that was only
+    // moved comes back by itself. By id every minute (a drive plugged back in), the
+    // folders searched only the first time in a session.
+    static SOUGHT: Mutex<Option<HashMap<String, std::time::Instant>>> = Mutex::new(None);
     if gone && !cfg!(test) {
         let mut sought = SOUGHT.lock().unwrap_or_else(|e| e.into_inner());
-        if !sought.iter().any(|u| u == uri) {
-            sought.push(uri.to_owned());
+        let sought = sought.get_or_insert_with(HashMap::new);
+        let first = !sought.contains_key(uri);
+        if sought.get(uri).is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60)) {
+            sought.insert(uri.to_owned(), std::time::Instant::now());
             let uri = uri.to_owned();
             std::thread::spawn(move || {
-                if path(&uri).is_some() {
+                if find(&uri, first).is_some() {
                     forget_missing(&uri);
                 }
             });
@@ -488,6 +659,34 @@ mod tests {
         locate(&t.uri, &elsewhere).unwrap();
         assert!(!missing(&t.uri));
         change(|all| all.remove(&t.uri));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Moved where no search looks: found by the id Windows keeps for it; and the rest
+    /// of its folder, moved along with it, found in the new folder by that.
+    #[test]
+    fn moved_files_are_found_by_their_id_and_their_folder_follows() {
+        let dir = std::env::temp_dir().join(format!("nb-local-id-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("album")).unwrap();
+        let (one, two) = (dir.join("album/one.mp3"), dir.join("album/two.mp3"));
+        std::fs::write(&one, format!("not really music {}", std::process::id()).repeat(50)).unwrap();
+        std::fs::write(&two, format!("not really music either {}", std::process::id()).repeat(50)).unwrap();
+        let songs = import(&[one.clone(), two.clone()]);
+        assert_eq!(songs.len(), 2);
+        let e = entry(&songs[0].uri).unwrap();
+        assert!(e.volume != 0 && e.file_id.len() == 32, "no id kept for the file");
+        // The whole folder moved deep and renamed, where no folder search reaches.
+        let far = dir.join(r"x\y\z\w\v\elsewhere");
+        std::fs::create_dir_all(far.parent().unwrap()).unwrap();
+        std::fs::rename(dir.join("album"), &far).unwrap();
+        assert_eq!(find(&songs[0].uri, false).as_deref(), Some(far.join("one.mp3").as_path()));
+        // Its neighbour was followed there without being asked for.
+        assert_eq!(entry(&songs[1].uri).unwrap().path, far.join("two.mp3").to_string_lossy());
+        // In the Recycle Bin, or gone: not found.
+        std::fs::remove_file(far.join("one.mp3")).unwrap();
+        assert_eq!(find(&songs[0].uri, false), None);
+        change(|all| songs.iter().for_each(|s| drop(all.remove(&s.uri))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
