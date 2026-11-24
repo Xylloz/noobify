@@ -445,7 +445,11 @@ fn paint(ctx: &egui::Context, palette: Palette) {
     // How solid the soft edges of letters are drawn. Thin strokes (a monospace face at
     // small sizes above all) fade into a dark background with the stock setting; this
     // gives them more weight without changing the font. Lower is heavier.
-    v.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::Gamma(if p.light() { 0.8 } else { 0.4 });
+    v.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::Gamma(if p.light() { 0.7 } else { 0.4 });
+    // Dark letters on a light background show every pixel they were snapped to: the
+    // hinted outlines read as jagged and stiff there. Unhinted, they keep their shape.
+    // (On dark backgrounds the heavier edges hide it, and hinting keeps them crisp.)
+    v.text_options.font_hinting = !p.light();
     v.panel_fill = p.bg;
     v.window_fill = p.bg;
     v.window_stroke = Stroke::new(1.0, p.border);
