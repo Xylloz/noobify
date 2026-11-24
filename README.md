@@ -59,7 +59,8 @@ people installing it. What changed in each version is in [CHANGELOG.md](CHANGELO
 **Over the Spotify app**
 
 - Your playlists, liked songs and albums come straight over, even playlists with
-  thousands of songs. Local files in them show up and play too.
+  thousands of songs. Local files in them show up too, played from YouTube's copy of
+  the same song.
 - A free account plays whatever you pick, in any order.
 - About half the memory of the Spotify desktop app. It only reads your account and never
   changes anything in it.
@@ -71,8 +72,10 @@ people installing it. What changed in each version is in [CHANGELOG.md](CHANGELO
   SoundCloud likes and playlists show up in your library.
 - Search has a SoundCloud tab, so the underground stuff is one click away.
 
-**All in one place.** A Spotify playlist, a YouTube-only remix and a SoundCloud upload can
-sit in the same playlist and play one after another. Your library, your queue and your
+**All in one place.** A Spotify playlist, a YouTube-only remix, a SoundCloud upload and an
+MP3 off your hard drive can sit in the same playlist and play one after another. Drag your
+own music files (or a whole folder) onto any playlist: they play straight from your PC,
+with their tags and covers, and noobify finds them again if you move them. Your library, your queue and your
 stats don't care where a song came from.
 
 **Fast, and no servers of ours.** noobify is a native app, not a website in a window. It

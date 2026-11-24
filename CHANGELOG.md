@@ -6,6 +6,51 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.4.0
+
+Your own music files join the library, music videos show while they load and fill the screen, the library folds to a rail of covers, and YouTube gets asked for far less.
+
+### New
+- **Local files**: Drag MP3, WAV, FLAC, M4A, OGG, Opus, WMA or AIFF files (or a whole folder) from Explorer onto a playlist in your library, or onto the open playlist. Dropped anywhere else, they go to a playlist called Local files. They play straight from where they are: nothing is copied and nothing is asked of YouTube. Each is marked Local in grey. Title, artist, album and cover come from the file's tags, or from its name ("Artist - Title.mp3"). A file with no cover gets one by its artist and title. If a drop lands in the wrong playlist, please tell us your display scaling, since that's what places the drop.
+- **Edit local songs**: Right-click a local song to edit its title, artist and album, change or remove its cover, show it in its folder, or play it from another file. Your edits and covers stay in noobify; the file itself is never changed.
+- **Moved files are found again**: A local file that was moved or renamed is found again by itself if it's near where it was, next to your other local songs, or in Music, Downloads or the Desktop. One that can't be found is dimmed until you right-click it and pick Locate file. If one you know is there stays dimmed, please report it.
+- **Theater**: Beside Video on Now Playing. The video takes about two-thirds of the width, with the title and artist under it. A handle between the video and the lyrics gives the video more or less room, and it's remembered.
+- **Full screen music videos**: A button in the video's corner.
+- **Fold the library**: The library icon folds it into a narrow rail of covers, with names on hover, and back. Dragging its edge in too far folds it too, and a window too narrow for the library shows it folded.
+- **Pin**: A pin in the top bar keeps the window over other windows and holds its place and size. Right-click it to pin only one of those.
+- **Search tabs**: All, YouTube, SoundCloud and the records, each with its count. SoundCloud is no longer just a shelf at the bottom.
+- **Downloads are kept**: Download on a playlist keeps its songs on your PC until you click it again. Big downloads (50+ songs or 300+ MB) say how much they'll take and ask first.
+- **Refresh**: Liked Songs and Spotify playlists have a refresh button that reads the whole list again from Spotify.
+- **Discord buttons**: Your status has Listen along and Listen on Spotify, YouTube or SoundCloud buttons for friends.
+
+### Improved
+- **Music videos show while they load**: The picture starts a few seconds in instead of after the whole video arrived. It's fetched as sharp as it's drawn, from 360 to 1440 lines, and decoded on the graphics card: about 75 MB where it took 180. The next video is fetched for the size the last one was showing, so after full screen they're fetched smaller again. If a video stays black or out of step with the song, turn videos off in Settings and let us know which song it was.
+- **YouTube refuses noobify less**: Far fewer requests. Saved songs aren't checked at every start, lyrics and searches are kept on disk, and SoundCloud fills in the next songs while YouTube refuses. Shuffle and Next play what's already on your PC until it answers again.
+- **Covers are as sharp as they're drawn**: Each cover is fetched at the size it's shown, so a small one is never stretched over a big tile. Covers on disk show at once when you come back to a page. The covers folder stays under a twentieth of the song bank, and lyrics go after 6 months unplayed.
+- **Artist pages**: Filled in from the open catalogue when Spotify's entry is bare, with the same line under every name.
+- **Side panel**: The song playing is one compact row. Drag to reorder the queue, undo Clear, right-click a song for its menu, and fold sections of Recent. The panel keeps its width.
+- **Top bar**: Your account sits right over the queue, whatever width the queue is. Home still shows four columns in the default window.
+- **Text**: Sits centred by its letters, so labels look level in their buttons. On light themes letters are no longer jagged.
+- **Liked Songs**: In the order you liked them, whether in noobify or on Spotify.
+- **Lyrics**: Spotify's timed lyrics stay timed for songs from a radio or a cover, and lyrics open at the top.
+- **Playlist links**: Deleted or private videos are left out and counted, not shown as empty rows. Missing Spotify songs are asked for again while the page is open. Phone share links (spotify.link) open.
+- **Errors in plain words**: Messages say what happened and what to do. The raw error is behind Details, so please copy it into any bug report.
+- **Installing**: The installer has a welcome page and lets you choose a folder and whether to add a desktop shortcut. The release page leads with the download and explains the Windows SmartScreen warning.
+
+### Changed
+- One search field style everywhere, and a playlist's header has its actions on the left and its details on the right.
+- On Now Playing, tempo and key share the album's line, and "Watch the video in your browser" is now Open on YouTube.
+- Every + in noobify is drawn the same way.
+
+### Fixed
+- Dragging songs in the queue no longer turns rows black and blank.
+- Dragging the library's edge too far no longer leaves a bright line floating over the page.
+- In a narrow window, a playlist's filter and song count no longer draw over its buttons.
+- In Stats, "See all" no longer runs into "day streak".
+- Popups no longer have the player bar's border drawn over them.
+- After a long skip back through a shuffled queue while YouTube refused, playback could stop and the shuffle lose its place.
+- A song filled in by SoundCloud while YouTube refused could be kept as that song's match for good.
+
 ## 0.3.9.8
 
 Save a song to as many playlists as you like from the heart, give your playlists covers, and Spotify playlists are kept in noobify instead of read again at every start.
