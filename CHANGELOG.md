@@ -6,6 +6,16 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.4.1
+
+A fix for memory that grew while long mixes played, and moved music files are found again wherever they went on the same drive.
+
+### Fixed
+- **Memory growing during mixes**: While a mix or a full album played (anything over 15 minutes), noobify asked for its lyrics again every second. On NVIDIA graphics cards that slowly took memory, past 3 GB after a night of mixes. It now asks once. If noobify's memory in Settings still climbs past 1 GB, please let us know what was playing and your graphics card.
+
+### Improved
+- **Moved files are found again, anywhere on the drive**: noobify now remembers each local file the way Windows itself tracks it, so a file that was moved or renamed anywhere on the same drive is found at once, with nothing searched. It also works on a USB drive that comes back under another letter. When one song is found or located by hand, the rest of its old folder is looked for in the new one, so a moved album comes back whole, even from another drive. Missing files are checked again every minute, so plugging a drive back in brings its songs back. Songs on USB sticks formatted FAT32 or exFAT don't have this, and are found by searching as before. If a song stays dimmed after you moved it, please report where it was and where it went.
+
 ## 0.4.0
 
 Your own music files join the library, music videos show while they load and fill the screen, the library folds to a rail of covers, and YouTube gets asked for far less.
