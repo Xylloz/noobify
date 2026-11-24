@@ -223,6 +223,8 @@ enum Undo {
     Hidden(String),
     /// A song liked again.
     Liked(Track),
+    /// The songs Clear took out of the queue, back after the song playing.
+    Queue(Vec<Track>),
 }
 
 enum Edit {
@@ -469,6 +471,10 @@ struct App {
     typed: Option<(String, Instant)>,
     filter: String,
     show_queue: bool,
+    /// The queue song being dragged to a new place: its place among those to come.
+    queue_drag: Option<usize>,
+    /// Recent's sections folded shut ("Yesterday", "Earlier"…), for this session.
+    recent_folded: std::collections::HashSet<&'static str>,
     /// The keyboard shortcut sheet is open (Ctrl+/).
     shortcuts: bool,
     /// noobify in Windows' media panel; None until the window exists, or if it can't be.
@@ -1286,6 +1292,9 @@ impl App {
             side_visit: 0,
             filter: String::new(),
             show_queue: true,
+            queue_drag: None,
+            // The oldest section starts shut: what was just played is what is looked for.
+            recent_folded: ["Earlier"].into_iter().collect(),
             shortcuts: std::env::args().any(|a| a == "--keys"),
             panel: None,
             panel_tried: false,
@@ -3184,6 +3193,11 @@ impl App {
             Undo::List(card, songs) => library::restore(&card, songs),
             Undo::Hidden(id) => self.unhide(ctx, Some(&id)),
             Undo::Liked(t) => self.set_liked(t, true),
+            Undo::Queue(songs) => {
+                if let Some(player) = &self.player {
+                    player.put_back(songs);
+                }
+            }
         }
         self.playlists = library::playlists(&self.spotify_lists);
         self.toast = None;

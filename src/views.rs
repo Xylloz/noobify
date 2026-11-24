@@ -2826,8 +2826,9 @@ impl App {
         if self.queue_tab == 2 {
             // What was played here, on either service, newest first and grouped by how
             // long ago: only what was played in noobify, from any of its services.
+            // Each section folds shut from its heading, which says how many it holds.
             enum Row<'a> {
-                Head(&'static str),
+                Head(&'static str, usize),
                 Song(&'a Track),
             }
             let now = crate::now_secs();
@@ -2842,21 +2843,28 @@ impl App {
                     _ => "Earlier",
                 };
                 if head != last {
-                    rows.push(Row::Head(head));
+                    rows.push(Row::Head(head, 0));
                     last = head;
                 }
-                rows.push(Row::Song(t));
+                if let Some(Row::Head(_, n)) = rows.iter_mut().rev().find(|r| matches!(r, Row::Head(..))) {
+                    *n += 1;
+                }
+                if !self.recent_folded.contains(head) {
+                    rows.push(Row::Song(t));
+                }
             }
+            let mut fold = None;
             if rows.is_empty() {
                 ui.label(RichText::new("Songs you play in noobify show up here, from Spotify, YouTube and SoundCloud alike, so you can find them again.").color(p.dim));
                 return;
             }
             let mut play = None;
+            let mut pick = None;
             // A heading is shorter than a song: the first sits right at the top, the
             // others leave a little room above. Only the rows in view are drawn.
             let heights: Vec<f32> = rows.iter().enumerate().map(|(i, r)| match r {
-                Row::Head(_) if i == 0 => 22.0,
-                Row::Head(_) => 34.0,
+                Row::Head(..) if i == 0 => 24.0,
+                Row::Head(..) => 38.0,
                 Row::Song(_) => 50.0,
             }).collect();
             let total: f32 = heights.iter().sum();
@@ -2868,11 +2876,26 @@ impl App {
                     if y + h >= view.min.y && y <= view.max.y {
                         let rect = Rect::from_min_size(origin + vec2(0.0, y), vec2(width, *h));
                         match row {
-                            Row::Head(text) => {
-                                ui.painter().text(rect.left_bottom() + vec2(2.0, -6.0), Align2::LEFT_BOTTOM, *text, FontId::proportional(12.0), p.accent2);
+                            Row::Head(text, n) => {
+                                // Big enough to catch while scrolling past; the whole
+                                // line folds the section.
+                                let line = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 24.0), rect.max);
+                                let hit = ui.interact(line, ui.scope_id().with(("recent-head", *text)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if hit.hovered() {
+                                    ui.painter().rect_filled(line, 4.0, p.hover);
+                                }
+                                let shut = self.recent_folded.contains(text);
+                                let mid = line.left_center() + vec2(10.0, 0.0);
+                                ui.painter().text(mid, Align2::CENTER_CENTER, if shut { "\u{f054}" } else { "\u{f078}" }, FontId::proportional(10.0), p.dim);
+                                let words = ui.painter().text(mid + vec2(12.0, 0.0), Align2::LEFT_CENTER, *text, FontId::new(14.0, theme::bold()), p.accent2);
+                                ui.painter().text(pos2(words.right() + 8.0, mid.y), Align2::LEFT_CENTER, n.to_string(), FontId::monospace(12.0), p.dim);
+                                if hit.clicked() {
+                                    fold = Some(*text);
+                                }
                             }
                             Row::Song(t) => {
-                                let (start, queue) = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| song_row_with(ui, t, false, &[("+", "Add to queue")])).inner;
+                                let (start, queue, row) = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| song_row_with(ui, t, false, &[("+", "Add to queue")])).inner;
+                                row.context_menu(|ui| song_menu(ui, t, self.is_liked(&t.uri), None, &mut pick));
                                 if start {
                                     play = Some((*t).clone());
                                 }
@@ -2885,6 +2908,14 @@ impl App {
                     y += h;
                 }
             });
+            if let Some(head) = fold {
+                if !self.recent_folded.remove(head) {
+                    self.recent_folded.insert(head);
+                }
+            }
+            if let Some(act) = pick {
+                self.song_act(&ui.ctx().clone(), act);
+            }
             if let Some(t) = play {
                 // That song alone, then songs like it: the queue fills up as a radio would.
                 player.play_tracks(vec![t], 0);
@@ -2904,17 +2935,22 @@ impl App {
         };
         ui.label(RichText::new("Now playing").strong().family(theme::bold()));
         ui.add_space(6.0);
-        let side = ui.available_width().min(230.0);
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), side), Sense::hover());
-        // The same full-size picture as the Now Playing view, once it has arrived.
-        let sharp = self.big_art.as_ref().filter(|(uri, _)| *uri == cur.uri).map(|(_, url)| url.as_str());
-        let art = sharp.or(cur.art_big.as_deref()).or(cur.art.as_deref());
-        cover(ui, Rect::from_center_size(rect.center(), vec2(side, side)), art, 5.0, &cur.album, Kind::Album);
-        ui.add_space(8.0);
-        ui.add(Label::new(RichText::new(&cur.name).size(16.0).strong().family(theme::bold()).color(p.accent)).truncate());
-        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
-        if let Some(nav) = credit_links(ui, line, &cur, 14.0, usize::MAX - 1) {
+        // One compact row (the big picture is in the player bar and the song's page):
+        // the queue is what this tab is for, and gets the room.
+        let (row, row_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 60.0), Sense::click());
+        // In line with the queue's covers below (their rows are inset for the hover).
+        let art = Rect::from_min_size(row.min + vec2(5.0, 2.0), vec2(56.0, 56.0));
+        cover(ui, art, cur.art.as_deref().or(cur.art_big.as_deref()), 4.0, &cur.album, Kind::Album);
+        let text = Rect::from_min_max(pos2(art.right() + 10.0, row.top() + 10.0), pos2(row.right(), row.bottom() - 10.0));
+        let (top, bottom) = text.split_top_bottom_at_fraction(0.52);
+        text_in(ui, top, &cur.name, 15.0, p.accent);
+        if let Some(nav) = credit_links(ui, bottom, &cur, 13.0, usize::MAX - 1) {
             self.open(&ui.ctx().clone(), nav);
+        }
+        let mut pick = None;
+        row_resp.context_menu(|ui| song_menu(ui, &cur, self.is_liked(&cur.uri), None, &mut pick));
+        if let Some(act) = pick.take() {
+            self.song_act(&ui.ctx().clone(), act);
         }
         ui.add_space(14.0);
 
@@ -2958,8 +2994,10 @@ impl App {
                 next.on_hover_text("Songs like the one playing, so the music keeps going. Add songs to the queue and they take these songs' place; when yours run out, more are picked.");
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(Label::new(RichText::new("Clear").size(12.0).monospace().color(p.dim)).selectable(false).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    player.clear_upcoming();
+                if text_action(ui, "Clear", "Take every song after this one out of the queue").clicked() {
+                    let gone = player.clear_upcoming();
+                    let n = gone.len();
+                    self.say(format!("Cleared {n} song{} from the queue", if n == 1 { "" } else { "s" }), Some(crate::Undo::Queue(gone)));
                 }
             });
         });
@@ -2967,14 +3005,38 @@ impl App {
         let mut remove = None;
         let mut jump = None;
         let mut pass = None;
-        egui::ScrollArea::vertical().id_salt(("queue", self.side_visit)).auto_shrink([false, false]).show_rows(ui, 50.0, upcoming, |ui, rows| {
+        let mut pick = None;
+        // Dragging a song: where it would land (a place among those to come), and
+        // whether it was let go there.
+        let mut drag = self.queue_drag;
+        let mut land: Option<(usize, bool)> = None;
+        let pointer = ui.ctx().pointer_interact_pos();
+        let area = egui::ScrollArea::vertical().id_salt(("queue", self.side_visit)).auto_shrink([false, false]).show_rows(ui, 50.0, upcoming, |ui, rows| {
             // Copy just the visible slice so the engine is not blocked while painting.
-            let visible: Vec<(usize, Track)> = {
+            let first = rows.start;
+            let visible: Vec<(usize, usize, Track)> = {
                 let s = player.state.lock().unwrap();
-                rows.filter_map(|r| coming.get(r).and_then(|&i| s.queue.get(i).map(|t| (i, t.clone())))).collect()
+                rows.filter_map(|r| coming.get(r).and_then(|&i| s.queue.get(i).map(|t| (r, i, t.clone())))).collect()
             };
-            for (i, t) in visible {
-                let (start, pressed) = song_row_with(ui, &t, false, &[("\u{f00d}", "Remove from queue"), ("\u{f05e}", "Not interested: remove it and stop suggesting it")]);
+            let mut rects = Vec::new();
+            for (r, i, t) in visible {
+                let (start, pressed, row) = song_row_with(ui, &t, false, &[("\u{f00d}", "Remove from queue"), ("\u{f05e}", "Not interested: remove it and stop suggesting it")]);
+                rects.push((r, row.rect));
+                row.context_menu(|ui| song_menu(ui, &t, self.is_liked(&t.uri), None, &mut pick));
+                // Held and moved, the row is picked up (a click still plays or opens).
+                let grip = ui.interact(row.rect, row.id.with("drag"), Sense::drag());
+                if grip.drag_started() {
+                    drag = Some(r);
+                }
+                if grip.dragged() || drag == Some(r) {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                }
+                if drag == Some(r) {
+                    ui.painter().rect_filled(row.rect, 4.0, p.hover);
+                }
+                if grip.drag_stopped() {
+                    land = Some((r, true));
+                }
                 if start {
                     jump = Some(i);
                 }
@@ -2985,7 +3047,37 @@ impl App {
                     pass = Some(t.clone());
                 }
             }
+            // Where a dragged song would land: the gap nearest the pointer, marked.
+            if let (Some(from), Some(at)) = (drag, pointer) {
+                let to = rects.iter().find(|(_, rect)| at.y < rect.bottom()).map(|(r, _)| *r).unwrap_or_else(|| rects.last().map_or(first, |(r, _)| *r));
+                if let Some((_, rect)) = rects.iter().find(|(r, _)| *r == to) {
+                    let y = if to > from { rect.bottom() } else { rect.top() };
+                    ui.painter().hline(rect.x_range(), y, Stroke::new(2.0, p.accent));
+                }
+                land = Some((to, land.is_some_and(|(_, done)| done)));
+            }
         });
+        // Near the top or bottom edge, the list scrolls to follow the dragged song.
+        if let (Some(_), Some(at)) = (drag, pointer) {
+            let view = area.inner_rect;
+            let step = if at.y < view.top() + 24.0 { 8.0 } else if at.y > view.bottom() - 24.0 { -8.0 } else { 0.0 };
+            if step != 0.0 {
+                ui.scroll_with_delta(vec2(0.0, step));
+                ui.ctx().request_repaint();
+            }
+        }
+        match (drag, land) {
+            (Some(from), Some((to, true))) => {
+                player.move_upcoming(from, to);
+                drag = None;
+            }
+            (Some(_), _) if !ui.input(|i| i.pointer.any_down()) => drag = None,
+            _ => {}
+        }
+        self.queue_drag = drag;
+        if let Some(act) = pick {
+            self.song_act(&ui.ctx().clone(), act);
+        }
         if let Some(i) = jump {
             player.jump(i);
         } else if let Some(i) = remove {
@@ -3020,23 +3112,24 @@ impl App {
             self.suggested = None;
             self.side_visit += 1;
         }
-        let words = Rect::from_min_max(row.min, pos2(again.left() - 6.0, row.max.y));
+        // Queue all of them: a text action as the queue's Clear is, beside the button.
+        let mut right = again.left() - 6.0;
+        if !fresh.is_empty() {
+            let add = ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(row.left(), row.top()), pos2(right, row.bottom()))).layout(Layout::right_to_left(Align::Center)), |ui| {
+                text_action(ui, "Add all", &format!("Add these {} songs to the queue", fresh.len()))
+            }).inner;
+            right = add.rect.left() - 8.0;
+            if add.clicked() {
+                player.enqueue_all(fresh.iter().map(|t| (*t).clone()).collect());
+                self.toast = Some((std::time::Instant::now(), format!("Added {} songs to the queue", fresh.len())));
+            }
+        }
+        let words = Rect::from_min_max(row.min, pos2(right, row.max.y));
         ui.scope_builder(egui::UiBuilder::new().max_rect(words).layout(Layout::left_to_right(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(RichText::new("More like").strong().family(theme::bold()));
             ui.add(Label::new(RichText::new(&cur.name).color(p.accent)).truncate());
         });
-        if !fresh.is_empty() {
-            ui.add_space(4.0);
-            // One button with the count in it: a count beside it made the row wider
-            // than the panel, which then grew to fit and stayed wide.
-            ui.horizontal(|ui| {
-                if pill(ui, &format!("+{}Add all {} to queue", theme::gap(), fresh.len()), false, "Adds these songs after what's queued") {
-                    player.enqueue_all(fresh.iter().map(|t| (*t).clone()).collect());
-                    self.toast = Some((std::time::Instant::now(), format!("Added {} songs to the queue", fresh.len())));
-                }
-            });
-        }
         ui.add_space(8.0);
         let Some(list) = &list else {
             ui.horizontal(|ui| {
@@ -3053,12 +3146,13 @@ impl App {
             ui.label(RichText::new("All of these are in your queue.").color(p.dim));
             return;
         }
-        let (mut play, mut add, mut pass) = (None, None, None);
+        let (mut play, mut add, mut pass, mut pick) = (None, None, None, None);
         // A new batch starts at its top too.
         let batch = self.suggested.as_ref().map(|(uri, _)| uri.clone()).unwrap_or_default();
         egui::ScrollArea::vertical().id_salt(("for-you", self.side_visit, batch)).auto_shrink([false, false]).show_rows(ui, 50.0, fresh.len(), |ui, rows| {
             for i in rows {
-                let (start, pressed) = song_row_with(ui, fresh[i], false, &[("+", "Add to queue"), ("\u{f00d}", "Not interested: stop suggesting it")]);
+                let (start, pressed, row) = song_row_with(ui, fresh[i], false, &[("+", "Add to queue"), ("\u{f00d}", "Not interested: stop suggesting it")]);
+                row.context_menu(|ui| song_menu(ui, fresh[i], self.is_liked(&fresh[i].uri), None, &mut pick));
                 if start {
                     play = Some(i);
                 }
@@ -3069,6 +3163,9 @@ impl App {
                 }
             }
         });
+        if let Some(act) = pick {
+            self.song_act(&ui.ctx().clone(), act);
+        }
         if let Some(i) = play {
             // Plays it next and moves straight to it, keeping the rest of the queue.
             player.enqueue(fresh[i].clone(), true);
@@ -3080,6 +3177,15 @@ impl App {
             self.not_interested(&[(0, t.uri.clone(), format!("{} - {}", t.artists, t.name))]);
         }
     }
+}
+
+/// A small word that does something (the queue's Clear, For you's Add all).
+fn text_action(ui: &mut Ui, word: &str, hint: &str) -> egui::Response {
+    let resp = ui.add(Label::new(RichText::new(word).size(12.0).monospace().color(pal().dim)).selectable(false).sense(Sense::click()));
+    if resp.hovered() {
+        ui.painter().text(resp.rect.left_top(), Align2::LEFT_TOP, word, FontId::monospace(12.0), pal().text);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint)
 }
 
 /// For an upload matched to its record, says on hover whose upload it plays from.
@@ -3964,7 +4070,8 @@ fn lib_row_at(ui: &mut Ui, kind: Kind, c: &Card, here: bool) -> egui::Response {
 /// A compact song row. It plays on a double-click anywhere, or one click on the cover,
 /// which shows a play button while the row is hovered. There can also be a small button at its right end while hovered (`extra` is its
 /// glyph and hint). Returns (play, button clicked).
-fn song_row_with(ui: &mut Ui, t: &Track, current: bool, extras: &[(&str, &str)]) -> (bool, Option<usize>) {
+/// Gives whether to play it, the extra button pressed, and the row (for its menu).
+fn song_row_with(ui: &mut Ui, t: &Track, current: bool, extras: &[(&str, &str)]) -> (bool, Option<usize>, egui::Response) {
     let p = pal();
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
     let rect = snap(ui, rect);
@@ -3997,7 +4104,7 @@ fn song_row_with(ui: &mut Ui, t: &Track, current: bool, extras: &[(&str, &str)])
     let (top, bottom) = text.split_top_bottom_at_fraction(0.54);
     text_in(ui, top, &t.name, 14.0, if current { p.accent } else { p.text });
     text_in(ui, bottom, &t.artists, 12.0, p.dim);
-    (resp.double_clicked() || button.clicked(), pressed)
+    (resp.double_clicked() || button.clicked(), pressed, resp)
 }
 
 /// The grid of wide shortcut tiles at the top of Home. Returns the one clicked.

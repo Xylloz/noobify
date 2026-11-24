@@ -157,6 +157,24 @@ impl State {
         start
     }
 
+    /// See `PlayerHandle::move_upcoming`. Shuffled, the play order changes; else the
+    /// queue itself (everything moved comes after the song playing either way).
+    fn move_upcoming(&mut self, from: usize, to: usize) {
+        let Some(cur) = self.index else { return };
+        let n = self.upcoming().len();
+        if from >= n || to >= n || from == to {
+            return;
+        }
+        if self.shuffle {
+            let base = self.at + 1;
+            let i = self.order.remove(base + from);
+            self.order.insert(base + to, i);
+        } else {
+            let t = self.queue.remove(cur + 1 + from);
+            self.queue.insert(cur + 1 + to, t);
+        }
+    }
+
     /// Whether everything still to come was queued by the player itself.
     pub fn auto_only(&self) -> bool {
         let coming = self.upcoming();
@@ -423,13 +441,15 @@ impl PlayerHandle {
         s.take_out(index);
     }
 
-    /// Drops everything after the current song.
-    pub fn clear_upcoming(&self) {
+    /// Drops everything after the current song. Gives what was dropped, in the order
+    /// it would have played (for Undo).
+    pub fn clear_upcoming(&self) -> Vec<Track> {
         let mut s = self.state.lock().unwrap();
-        let Some(cur) = s.index else { return };
+        let Some(cur) = s.index else { return Vec::new() };
+        let gone: Vec<Track> = s.upcoming().iter().filter_map(|&i| s.queue.get(i).cloned()).collect();
         if !s.shuffle {
             s.queue.truncate(cur + 1);
-            return;
+            return gone;
         }
         // What has played stays, in the order it played (Back still walks it).
         let heard: Vec<usize> = s.order.iter().take(s.at + 1).copied().collect();
@@ -441,6 +461,30 @@ impl PlayerHandle {
         s.order = heard.iter().map(|&i| new(i)).collect();
         s.at = s.order.len().saturating_sub(1);
         s.index = Some(new(cur));
+        gone
+    }
+
+    /// Puts cleared songs back after the song playing (Undo). Songs the player picked
+    /// by itself since give way to them as to any song queued, unless all that comes
+    /// back was picked too.
+    pub fn put_back(&self, tracks: Vec<Track>) {
+        let mut s = self.state.lock().unwrap();
+        let picked: Vec<String> = tracks.iter().filter(|t| s.auto.contains(&t.uri)).map(|t| t.uri.clone()).collect();
+        if picked.len() < tracks.len() {
+            s.drop_auto();
+            s.auto.extend(picked);
+        }
+        let tracks: Vec<Track> = tracks.into_iter().filter(|t| !s.upcoming().iter().any(|&i| s.queue[i].uri == t.uri)).collect();
+        if s.append(tracks) {
+            drop(s);
+            load_current(&self.tx, &self.loads);
+        }
+    }
+
+    /// Moves the song at place `from` among those still to come to place `to` (both
+    /// counted from the next song), as dragged in the queue.
+    pub fn move_upcoming(&self, from: usize, to: usize) {
+        self.state.lock().unwrap().move_upcoming(from, to);
     }
 
     /// Adds several songs to the end of the queue.
@@ -1488,6 +1532,22 @@ mod tests {
             at: 0,
             rng: 0x9e3779b97f4a7c15,
             auto: Default::default(),
+        }
+    }
+
+    #[test]
+    fn dragging_moves_a_song_among_those_to_come() {
+        for shuffle in [false, true] {
+            let mut s = state(6);
+            s.set_shuffle(shuffle);
+            let names = |s: &State| s.upcoming().iter().map(|&i| s.queue[i].uri.clone()).collect::<Vec<_>>();
+            let before = names(&s);
+            s.move_upcoming(0, 3);
+            let mut want = before.clone();
+            let moved = want.remove(0);
+            want.insert(3, moved);
+            assert_eq!(names(&s), want, "shuffle {shuffle}");
+            assert_eq!(s.current().unwrap().uri, "t0");
         }
     }
 
