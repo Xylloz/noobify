@@ -184,7 +184,15 @@ impl eframe::App for App {
         // On a narrow window the queue would squeeze the page, so it waits for more room.
         // Now Playing has no library beside it, so it can spare the room sooner.
         if self.show_queue && window_w >= if focus { 760.0 } else { 1000.0 } {
-            egui::Panel::right("queue").default_size(290.0).size_range(240.0..=(window_w * 0.3).max(240.0)).show_separator_line(false).frame(tile(false)).show(ui, |ui| self.queue_ui(ui));
+            egui::Panel::right("queue").default_size(290.0).size_range(240.0..=(window_w * 0.3).max(240.0)).show_separator_line(false).frame(tile(false)).show(ui, |ui| {
+                // Drawn in a space of the panel's own size: a line wider than the panel
+                // is cut off or wraps, and never widens the panel (which then stayed wide).
+                let room = ui.available_rect_before_wrap();
+                let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(Layout::top_down(Align::Min)));
+                inner.set_clip_rect(room.expand(2.0).intersect(ui.clip_rect()));
+                self.queue_ui(&mut inner);
+                ui.allocate_rect(room, Sense::hover());
+            });
         }
         egui::CentralPanel::default().frame(tile(false)).show(ui, |ui| match self.nav {
             Some(Nav::NowPlaying) => self.now_playing_ui(ui),
@@ -2783,35 +2791,38 @@ impl App {
     fn queue_ui(&mut self, ui: &mut Ui) {
         let Some(player) = self.player.clone() else { return };
         let p = pal();
-        ui.horizontal(|ui| {
+        // The tabs and the close button in one row of a fixed height, each centred on
+        // it (the button is taller than the tabs' text, and sat below it).
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+        let close = Rect::from_center_size(pos2(row.right() - 11.0, row.center().y), vec2(22.0, 22.0));
+        if ctl_at(ui, close, "side-close", "\u{f00d}", 13.0, p.dim, "Hide this panel. The Queue button in the player bar brings it back.").clicked() {
+            self.show_queue = false;
+        }
+        let tabs = Rect::from_min_max(row.min, pos2(close.left() - 4.0, row.max.y));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(tabs).layout(Layout::left_to_right(Align::Center)), |ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
             for (recent, label) in [(0, "Queue"), (1, "For you"), (2, "Recent")] {
                 let on = self.queue_tab == recent;
                 let text = RichText::new(label).size(13.0).monospace().color(if on { p.accent } else { p.dim });
                 let tab = ui.add(Label::new(text).selectable(false).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
                 if on {
-                    let y = tab.rect.bottom() + 3.0;
-                    ui.painter().hline(tab.rect.x_range(), y, Stroke::new(2.0, p.accent));
+                    ui.painter().hline(tab.rect.x_range(), row.bottom() - 1.0, Stroke::new(2.0, p.accent));
                 }
                 if tab.clicked() {
                     self.queue_tab = recent;
                     self.side_visit += 1;
                 }
-                ui.add_space(8.0);
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ctl(ui, "\u{f00d}", 13.0, p.dim, "Hide this panel. The Queue button in the player bar brings it back.").clicked() {
-                    self.show_queue = false;
-                }
-            });
         });
-        ui.add_space(12.0);
+        // Every tab's first heading starts at the same height below this.
+        ui.add_space(10.0);
 
         if self.queue_tab == 1 {
             return self.suggested_ui(ui, &player);
         }
         if self.queue_tab == 2 {
             // What was played here, on either service, newest first and grouped by how
-            // long ago. Before anything has been played here, Spotify's own list stands in.
+            // long ago: only what was played in noobify, from any of its services.
             enum Row<'a> {
                 Head(&'static str),
                 Song(&'a Track),
@@ -2834,10 +2845,7 @@ impl App {
                 rows.push(Row::Song(t));
             }
             if rows.is_empty() {
-                rows.extend(self.recent.iter().map(Row::Song));
-            }
-            if rows.is_empty() {
-                ui.label(RichText::new("Songs you play show up here, so you can find them again.").color(p.dim));
+                ui.label(RichText::new("Songs you play in noobify show up here, from Spotify, YouTube and SoundCloud alike, so you can find them again.").color(p.dim));
                 return;
             }
             let mut play = None;
@@ -2883,9 +2891,9 @@ impl App {
             return;
         }
 
-        let (coming, cur, pos) = {
+        let (coming, cur, pos, auto) = {
             let s = player.state.lock().unwrap();
-            (s.upcoming(), s.current().cloned(), s.position_ms())
+            (s.upcoming(), s.current().cloned(), s.position_ms(), s.auto_only())
         };
         let Some(cur) = cur else {
             ui.label(RichText::new("Nothing queued. Double-click a song to play it.").color(p.dim));
@@ -2941,7 +2949,11 @@ impl App {
             return;
         }
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Next up  ·  {upcoming}")).strong().family(theme::bold()));
+            // Songs noobify picked say so: queueing your own replaces them.
+            let next = ui.label(RichText::new(if auto { "Picked for you".to_owned() } else { format!("Next up  ·  {upcoming}") }).strong().family(theme::bold()));
+            if auto {
+                next.on_hover_text("Songs like the one playing, so the music keeps going. Add songs to the queue and they take these songs' place; when yours run out, more are picked.");
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add(Label::new(RichText::new("Clear").size(12.0).monospace().color(p.dim)).selectable(false).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     player.clear_upcoming();
@@ -2995,34 +3007,38 @@ impl App {
         let queued: std::collections::HashSet<String> = player.state.lock().unwrap().queue.iter().map(|t| t.uri.clone()).collect();
         let fresh: Vec<&Track> = list.iter().flatten().filter(|t| !queued.contains(&t.uri) && !crate::dig::unwanted(t)).collect();
         // What these are like, a fresh batch, and one button to queue them all.
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            ui.label(RichText::new("More like").size(12.5).color(p.dim));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if list.is_some() && icon_button(ui, "\u{f01e}", 13.0, p.dim, "Find a different batch") {
-                    self.suggested = None;
-                    self.side_visit += 1;
-                }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(Label::new(RichText::new(&cur.name).size(12.5).color(p.text)).truncate());
-                });
-            });
+        // A row of fixed size: the heading as the other tabs have theirs, the song's
+        // name cut short to fit, and the new batch button on its right, centred on it.
+        // (Laid out inside each other, the name asked for all the width there was and
+        // widened the whole panel.)
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+        let again = Rect::from_center_size(pos2(row.right() - 11.0, row.center().y), vec2(22.0, 22.0));
+        if list.is_some() && ctl_at(ui, again, "new-batch", "\u{f021}", 13.0, p.dim, "Find a different batch").clicked() {
+            self.suggested = None;
+            self.side_visit += 1;
+        }
+        let words = Rect::from_min_max(row.min, pos2(again.left() - 6.0, row.max.y));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(words).layout(Layout::left_to_right(Align::Center)), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new("More like").strong().family(theme::bold()));
+            ui.add(Label::new(RichText::new(&cur.name).color(p.accent)).truncate());
         });
         if !fresh.is_empty() {
             ui.add_space(4.0);
+            // One button with the count in it: a count beside it made the row wider
+            // than the panel, which then grew to fit and stayed wide.
             ui.horizontal(|ui| {
-                if pill(ui, &format!("+{}Add all to queue", theme::gap()), false, "Adds these songs after what's queued") {
+                if pill(ui, &format!("+{}Add all {} to queue", theme::gap(), fresh.len()), false, "Adds these songs after what's queued") {
                     player.enqueue_all(fresh.iter().map(|t| (*t).clone()).collect());
                     self.toast = Some((std::time::Instant::now(), format!("Added {} songs to the queue", fresh.len())));
                 }
-                ui.label(RichText::new(format!("{} songs", fresh.len())).size(12.0).color(p.dim));
             });
         }
         ui.add_space(8.0);
         let Some(list) = &list else {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(RichText::new("Digging for songs you have not heard…").color(p.dim));
+                ui.label(RichText::new("Finding songs like this…").color(p.dim));
             });
             return;
         };

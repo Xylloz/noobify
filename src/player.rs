@@ -42,6 +42,11 @@ pub struct State {
     order: Vec<usize>,
     at: usize,
     rng: u64,
+    /// Songs the player queued by itself when the queue ran out (songs like the one
+    /// playing), by uri. They stand in until the listener queues something: then
+    /// the ones still to come go, and the queue is the listener's own until it runs
+    /// out and is filled again.
+    auto: std::collections::HashSet<String>,
 }
 
 impl State {
@@ -150,6 +155,23 @@ impl State {
             }
         }
         start
+    }
+
+    /// Whether everything still to come was queued by the player itself.
+    pub fn auto_only(&self) -> bool {
+        let coming = self.upcoming();
+        !coming.is_empty() && coming.iter().all(|&i| self.queue.get(i).is_some_and(|t| self.auto.contains(&t.uri)))
+    }
+
+    /// The listener is queueing songs: the ones the player queued by itself, still to
+    /// come, make way.
+    fn drop_auto(&mut self) {
+        let mut gone: Vec<usize> = self.upcoming().into_iter().filter(|&i| self.queue.get(i).is_some_and(|t| self.auto.contains(&t.uri))).collect();
+        gone.sort_unstable_by(|a, b| b.cmp(a));
+        for i in gone {
+            self.take_out(i);
+        }
+        self.auto.clear();
     }
 
     /// Takes a song that isn't playing out of the queue; the rest keep their order.
@@ -321,6 +343,7 @@ impl PlayerHandle {
             order: Vec::new(),
             at: 0,
             rng: seed,
+            auto: Default::default(),
         }));
         let mixer = mixer::find(None).ok_or("No audio mixer available")?(MixerConfig { volume_ctrl: librespot_playback::config::VolumeCtrl::Linear, ..MixerConfig::default() })
             .map_err(|e| e.to_string())?;
@@ -373,6 +396,7 @@ impl PlayerHandle {
         let index = chosen.and_then(|uri| tracks.iter().position(|t| t.uri == uri)).unwrap_or(0);
         let mut s = self.state.lock().unwrap();
         s.queue = tracks;
+        s.auto.clear();
         s.index = Some(index);
         if s.shuffle {
             s.deal();
@@ -425,7 +449,13 @@ impl PlayerHandle {
         if !tracks.is_empty() && crate::along::ask(crate::along::Ask::Queue(tracks.clone(), false)) {
             return;
         }
-        if !tracks.is_empty() && self.state.lock().unwrap().append(tracks) {
+        if tracks.is_empty() {
+            return;
+        }
+        let mut s = self.state.lock().unwrap();
+        s.drop_auto();
+        if s.append(tracks) {
+            drop(s);
             load_current(&self.tx, &self.loads);
         }
     }
@@ -436,6 +466,7 @@ impl PlayerHandle {
             return;
         }
         let mut s = self.state.lock().unwrap();
+        s.drop_auto();
         let start = if next { s.insert_next(track) } else { s.append(vec![track]) };
         drop(s);
         if start {
@@ -908,6 +939,7 @@ impl Engine {
             let mut s = state.lock().unwrap();
             if s.current().is_some_and(|t| t.uri == playing) {
                 let fresh: Vec<Track> = found.into_iter().filter(|t| !s.queue.iter().any(|q| q.uri == t.uri) && !crate::dig::unwanted(t)).take(ADD).collect();
+                s.auto.extend(fresh.iter().map(|t| t.uri.clone()));
                 s.append(fresh);
             }
         };
@@ -1455,6 +1487,27 @@ mod tests {
             order: Vec::new(),
             at: 0,
             rng: 0x9e3779b97f4a7c15,
+            auto: Default::default(),
+        }
+    }
+
+    #[test]
+    fn picked_songs_make_way_for_the_listeners() {
+        for shuffle in [false, true] {
+            // One song playing, then ten the player picked by itself.
+            let mut s = state(1);
+            s.set_shuffle(shuffle);
+            let picked: Vec<Track> = (0..10).map(|i| Track { uri: format!("auto{i}"), ..Default::default() }).collect();
+            s.auto.extend(picked.iter().map(|t| t.uri.clone()));
+            s.append(picked);
+            assert!(s.auto_only());
+            // Queueing a song of one's own: the picked ones go, the song playing stays.
+            s.drop_auto();
+            s.append(vec![Track { uri: "mine".into(), ..Default::default() }]);
+            let coming: Vec<String> = s.upcoming().iter().map(|&i| s.queue[i].uri.clone()).collect();
+            assert_eq!(coming, ["mine"], "shuffle {shuffle}");
+            assert_eq!(s.current().unwrap().uri, "t0");
+            assert!(!s.auto_only());
         }
     }
 
