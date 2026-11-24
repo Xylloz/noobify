@@ -25,8 +25,24 @@ const BUDGET: usize = 48 * 1024 * 1024;
 const MOST: usize = 400;
 /// The sizes a picture is decoded at: the first at least as large as it is drawn.
 const STEPS: [u32; 8] = [96, 160, 256, 384, 512, 768, 1024, 1536];
-/// Disk space the saved covers may take.
-const DISK_LIMIT: u64 = 150 * 1024 * 1024;
+/// Disk space the saved covers may take: a twentieth of the song bank's size (half a
+/// GB for the usual 10 GB), between half a GB and 2 GB. Kept like the bank: the
+/// covers gone longest without being shown go first.
+pub fn disk_limit() -> u64 {
+    (crate::config::load().bank_gb as u64 * 50_000_000).clamp(500_000_000, 2_000_000_000)
+}
+
+/// Bytes saved since the folder was last tidied: it is tidied again past 20 MB, so
+/// it keeps to its limit while noobify runs, not only at start.
+static SAVED_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Marks a kept file as used now (its time changed), which is what keeps it: Windows
+/// mostly doesn't note when a file was last read.
+pub fn used_now(file: &std::path::Path) {
+    if let Ok(f) = std::fs::File::options().write(true).open(file) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+}
 
 enum Entry {
     Pending,
@@ -77,11 +93,16 @@ fn plain(uri: &str) -> (&str, Option<u32>) {
 fn fetch(url: &str) -> Result<Arc<[u8]>, String> {
     let file = file_for(url);
     if let Ok(bytes) = std::fs::read(&file) {
+        used_now(&file);
         return Ok(bytes.into());
     }
     let mut response = ureq::get(url).call().map_err(|e| e.to_string())?;
     let bytes = response.body_mut().read_to_vec().map_err(|e| e.to_string())?;
     let _ = crate::config::save(file, &bytes);
+    if SAVED_SINCE.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed) > 20_000_000 {
+        SAVED_SINCE.store(0, std::sync::atomic::Ordering::Relaxed);
+        std::thread::spawn(tidy_disk);
+    }
     Ok(bytes.into())
 }
 
@@ -252,7 +273,8 @@ impl load::ImageLoader for Shrink {
     }
 }
 
-/// How much disk the saved covers use, counted at most every few seconds.
+/// How much disk the saved covers use (with the kept lyrics and answers), counted at
+/// most every few seconds.
 pub fn disk_bytes() -> u64 {
     static LAST: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap();
@@ -261,7 +283,8 @@ pub fn disk_bytes() -> u64 {
             return bytes;
         }
     }
-    let bytes = std::fs::read_dir(dir()).into_iter().flatten().flatten().filter_map(|f| Some(f.metadata().ok()?.len())).sum();
+    let size = |d: PathBuf| -> u64 { std::fs::read_dir(d).into_iter().flatten().flatten().filter_map(|f| Some(f.metadata().ok()?.len())).sum() };
+    let bytes = size(dir()) + size(crate::config::dir().join("lyrics")) + size(crate::config::dir().join("pages"));
     *last = Some((std::time::Instant::now(), bytes));
     bytes
 }
@@ -282,13 +305,14 @@ fn tidy_disk() {
         .flatten()
         .filter_map(|f| {
             let meta = f.metadata().ok()?;
-            Some((meta.accessed().or(meta.modified()).ok()?, meta.len(), f.path()))
+            Some((meta.modified().ok()?, meta.len(), f.path()))
         })
         .collect();
     let mut total: u64 = files.iter().map(|f| f.1).sum();
+    let limit = disk_limit();
     files.sort();
     for (_, size, path) in files {
-        if total <= DISK_LIMIT {
+        if total <= limit {
             break;
         }
         if std::fs::remove_file(path).is_ok() {

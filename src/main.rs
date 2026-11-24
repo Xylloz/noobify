@@ -734,7 +734,16 @@ fn main() -> eframe::Result {
     wallpaper::BEAT.store(settings.wallpaper_beat, std::sync::atomic::Ordering::Relaxed);
     output::EXTRA_DELAY_MS.store(settings.sound_delay, std::sync::atomic::Ordering::Relaxed);
     youtube::keep_current();
-    std::thread::spawn(youtube::prune_kept);
+    std::thread::spawn(|| {
+        youtube::prune_kept();
+        // Lyrics of songs not played in six months (each read marks its file used).
+        let half_year = std::time::Duration::from_secs(182 * 86_400);
+        for entry in std::fs::read_dir(config::dir().join("lyrics")).into_iter().flatten().flatten() {
+            if entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > half_year) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    });
     // A video left behind by a run that was cut short.
     let _ = std::fs::remove_dir_all(config::dir().join("video"));
     let run = eframe::run_native("noobify", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));
@@ -2736,6 +2745,7 @@ impl App {
             let file = lyrics_file(&track.uri);
             if let Some((when, lines, heard)) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, Vec<lyrics::Line>, Vec<(u32, String)>)>(&b).ok()) {
                 if !lines.is_empty() || now_secs() < when + 7 * 86_400 {
+                    art::used_now(&file);
                     let _ = tx.send(Msg::Lyrics(track.uri.clone(), lines, heard, true));
                     ctx.request_repaint();
                     return;
