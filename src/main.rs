@@ -20,6 +20,7 @@ mod probe;
 mod session;
 mod youtube;
 mod library;
+mod pin;
 mod lists;
 mod saveto;
 mod shelf;
@@ -666,12 +667,22 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let options = eframe::NativeOptions {
-        viewport: if offscreen { egui::ViewportBuilder::default().with_position([-6000.0, -6000.0]).with_active(false).with_taskbar(false) } else if crate::offscreen() { egui::ViewportBuilder::default().with_active(false) } else { egui::ViewportBuilder::default() }
+        viewport: if offscreen {
+            egui::ViewportBuilder::default().with_position([-6000.0, -6000.0]).with_active(false).with_taskbar(false)
+        } else if crate::offscreen() {
+            egui::ViewportBuilder::default().with_active(false)
+        } else if let Some(at) = pin::start_at() {
+            // A pinned window opens where it was left.
+            egui::ViewportBuilder::default().with_position(at)
+        } else {
+            egui::ViewportBuilder::default()
+        }
             .with_title("noobify")
             // The app draws its own title bar: the top bar moves the window and holds its buttons.
             .with_decorations(false)
             .with_icon(theme::icon(theme::pal()))
             .with_inner_size(start_size())
+
             .with_min_inner_size([860.0, 540.0]),
         ..Default::default()
     };
@@ -2779,6 +2790,8 @@ impl App {
     /// Switches between the full window and a small player that stays on top.
     fn set_mini(&mut self, ctx: &egui::Context, on: bool) {
         use egui::ViewportCommand as Cmd;
+        // (Its own move: a pinned window is held at its new place once it settles.)
+        pin::moving();
         let (outer, inner, monitor, maximized) = ctx.input(|i| {
             let v = i.viewport();
             (v.outer_rect, v.inner_rect, v.monitor_size, v.maximized.unwrap_or(false))
@@ -2799,13 +2812,11 @@ impl App {
             if let Some([x, y]) = config::load().mini_pos {
                 ctx.send_viewport_cmd(Cmd::OuterPosition(on_screen(egui::pos2(x, y), size)));
             }
-            ctx.send_viewport_cmd(Cmd::WindowLevel(egui::WindowLevel::AlwaysOnTop));
         } else {
             if let Some(at) = outer.map(|r| r.min) {
                 config::update(|c| c.mini_pos = Some([at.x, at.y]));
             }
             let (at, size, was_maximized) = self.full_place.take().unwrap_or((None, egui::vec2(1280.0, 800.0), false));
-            ctx.send_viewport_cmd(Cmd::WindowLevel(egui::WindowLevel::Normal));
             ctx.send_viewport_cmd(Cmd::MinInnerSize(egui::vec2(860.0, 540.0)));
             ctx.send_viewport_cmd(Cmd::InnerSize(size));
             // Back where the full window was; with nowhere remembered, the middle of

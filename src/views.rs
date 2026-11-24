@@ -140,6 +140,7 @@ impl eframe::App for App {
             self.video = None; // the picture is only decoded while it can be seen
         }
         theme::tick(&ctx);
+        crate::pin::keep(&ctx, self.mini);
         if !self.mini {
             resize_edges(&ctx);
         }
@@ -436,7 +437,7 @@ impl App {
             let full = ui.available_rect_before_wrap();
             ui.allocate_rect(full, Sense::hover());
             // Dragging any empty part moves the window.
-            if ui.interact(full, ui.scope_id().with("move"), Sense::drag()).drag_started() {
+            if ui.interact(full, ui.scope_id().with("move"), Sense::drag()).drag_started() && !crate::pin::locked() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
             let side = full.height();
@@ -446,13 +447,14 @@ impl App {
             let left = art.right() + 14.0;
             let expand = Rect::from_center_size(pos2(full.right() - 11.0, full.top() + 13.0), vec2(22.0, 22.0));
             restore = ctl_at(ui, expand, "expand", "\u{f065}", 12.0, p.dim, "Back to the full window").clicked();
+            crate::pin::button(ui, expand.translate(vec2(-24.0, 0.0)), true);
             let Some(t) = cur else {
                 cover(ui, art, None, 5.0, "", Kind::Album);
-                text_in(ui, Rect::from_min_max(pos2(left, full.top() + 2.0), pos2(expand.left() - 6.0, full.top() + 24.0)), "Nothing playing", 13.0, p.dim);
+                text_in(ui, Rect::from_min_max(pos2(left, full.top() + 2.0), pos2(expand.left() - 30.0, full.top() + 24.0)), "Nothing playing", 13.0, p.dim);
                 return;
             };
             cover(ui, art, t.art.as_deref(), 5.0, &t.album, Kind::Album);
-            text_in(ui, Rect::from_min_max(pos2(left, full.top() + 2.0), pos2(expand.left() - 6.0, full.top() + 24.0)), &t.name, 14.0, p.text);
+            text_in(ui, Rect::from_min_max(pos2(left, full.top() + 2.0), pos2(expand.left() - 30.0, full.top() + 24.0)), &t.name, 14.0, p.text);
             // Volume is just a speaker under the expand button until the pointer is on
             // it; then the slider opens out to its left and stays while it is in use.
             let line = full.top() + 34.0;
@@ -3480,6 +3482,10 @@ fn update_notice(ui: &mut Ui) -> Option<bool> {
 /// Home, back and forward in one rounded group. Returns which was clicked (0, 1, 2).
 /// Makes `rect` behave like a window title bar: drag to move, double-click to maximise.
 fn title_drag(ui: &mut Ui, rect: Rect) {
+    // (A window pinned in place stays put.)
+    if crate::pin::locked() {
+        return;
+    }
     let bar = ui.interact(rect, ui.scope_id().with("title-drag"), Sense::click_and_drag());
     if bar.double_clicked() {
         let maxed = ui.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -3494,7 +3500,12 @@ fn window_buttons(ui: &mut Ui) {
     let p = pal();
     let maxed = ui.input(|i| i.viewport().maximized.unwrap_or(false));
     ui.spacing_mut().item_spacing.x = 2.0;
+    let locked = crate::pin::locked();
     for (kind, tip) in [(2, "Close"), (1, if maxed { "Restore" } else { "Maximise" }), (0, "Minimise")] {
+        // (A window pinned in place keeps its size.)
+        if kind == 1 && locked {
+            continue;
+        }
         let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 28.0), Sense::click());
         let resp = resp.on_hover_text(tip);
         let hot = resp.hovered();
@@ -3528,13 +3539,15 @@ fn window_buttons(ui: &mut Ui) {
             });
         }
     }
+    let (rect, _) = ui.allocate_exact_size(vec2(30.0, 28.0), Sense::hover());
+    crate::pin::button(ui, rect, false);
 }
 
 /// Without the system frame the window edges are ours to make resizable.
 fn resize_edges(ctx: &egui::Context) {
     use egui::{CursorIcon as C, viewport::ResizeDirection as D};
     let (maxed, pos, pressed) = ctx.input(|i| (i.viewport().maximized.unwrap_or(false), i.pointer.hover_pos(), i.pointer.primary_pressed()));
-    let (Some(pos), false) = (pos, maxed) else { return };
+    let (Some(pos), false, false) = (pos, maxed, crate::pin::locked()) else { return };
     let area = ctx.content_rect();
     const EDGE: f32 = 5.0;
     let (l, r, t, b) = (pos.x < area.left() + EDGE, pos.x > area.right() - EDGE, pos.y < area.top() + EDGE, pos.y > area.bottom() - EDGE);
