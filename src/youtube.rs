@@ -1351,6 +1351,47 @@ pub fn saved() -> Vec<Track> {
     std::fs::read_to_string(store()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
+/// When each song in `saved` (newest first) was liked here, in unix seconds, so the
+/// Liked Songs page can put them among Spotify's liked songs by date. Kept beside the
+/// list since this, in `liked-times.json`. A song liked before has no time of its own:
+/// its audio came into the song bank when it was liked, so that's when; and the times
+/// never go against the list's own order (each no later than the one liked after it).
+/// The times worked out are kept, so they don't change.
+pub fn saved_times(saved: &[Track]) -> Vec<u64> {
+    let file = config::dir().join("liked-times.json");
+    let mut known: std::collections::HashMap<String, u64> = std::fs::read_to_string(&file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let before = known.len();
+    let mut out = Vec::with_capacity(saved.len());
+    let mut newer = crate::now_secs();
+    for t in saved {
+        let at = known.get(&t.uri).copied().or_else(|| {
+            let file = banked_file(t)?;
+            file.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
+        });
+        let at = at.unwrap_or(newer).min(newer);
+        known.insert(t.uri.clone(), at);
+        out.push(at);
+        newer = at;
+    }
+    if known.len() != before {
+        known.retain(|uri, _| saved.iter().any(|t| t.uri == *uri));
+        if let Ok(s) = serde_json::to_string(&known) {
+            let _ = crate::config::save(file, s);
+        }
+    }
+    out
+}
+
+/// Notes that `uri` was liked here just now (see `saved_times`).
+pub fn liked_now(uri: &str) {
+    let file = config::dir().join("liked-times.json");
+    let mut known: std::collections::HashMap<String, u64> = std::fs::read_to_string(&file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    known.insert(uri.to_owned(), crate::now_secs());
+    if let Ok(s) = serde_json::to_string(&known) {
+        let _ = crate::config::save(file, s);
+    }
+}
+
 pub fn set_saved(tracks: &[Track]) {
     let _ = std::fs::create_dir_all(config::dir());
     if let Ok(s) = serde_json::to_string(tracks) {

@@ -303,9 +303,10 @@ pub async fn lyrics(session: &Session, id: &str) -> Option<Vec<(Option<u32>, Str
     (!lines.is_empty()).then_some(lines)
 }
 
-/// The uris of the listener's liked songs, newest first.
-pub async fn liked(session: &Session) -> Result<Vec<String>, String> {
-    Ok(kept(session, "collection").await?.into_iter().map(|(uri, _)| uri).filter(|uri| uri.starts_with("spotify:track:")).collect())
+/// The listener's liked songs, newest first: each one's uri and when it was liked
+/// (unix seconds).
+pub async fn liked_timed(session: &Session) -> Result<Vec<(String, u64)>, String> {
+    Ok(kept(session, "collection").await?.into_iter().filter(|(uri, _)| uri.starts_with("spotify:track:")).collect())
 }
 
 /// What a playlist lists, as far as it can be shown: its songs by uri in order (local
@@ -446,8 +447,23 @@ pub async fn about_playlist(session: &Session, id: &str) -> Result<(String, Stri
 
 /// The newest of the liked songs, from one page of the collection: a list of 4000
 /// takes 14 pages, and the Liked Songs page shows these while the rest are read.
-pub async fn liked_first(session: &Session) -> Result<Vec<String>, String> {
-    Ok(kept_pages(session, "collection", true).await?.into_iter().map(|(uri, _)| uri).filter(|uri| uri.starts_with("spotify:track:")).collect())
+pub async fn liked_first(session: &Session) -> Result<Vec<(String, u64)>, String> {
+    Ok(kept_pages(session, "collection", true).await?.into_iter().filter(|(uri, _)| uri.starts_with("spotify:track:")).collect())
+}
+
+type Liked = (std::time::Instant, std::sync::Arc<Vec<String>>, std::sync::Arc<Vec<(String, u64)>>);
+static LIKED: std::sync::Mutex<Option<Liked>> = std::sync::Mutex::new(None);
+
+/// Forgets the liked songs read last, so the next look reads them from Spotify again
+/// (the Liked Songs page's refresh).
+pub fn forget_liked() {
+    *LIKED.lock().unwrap() = None;
+}
+
+/// `liked_shared` with when each was liked.
+pub fn liked_timed_shared(player: &crate::player::PlayerHandle) -> Result<std::sync::Arc<Vec<(String, u64)>>, String> {
+    liked_shared(player)?;
+    LIKED.lock().unwrap().as_ref().map(|l| l.2.clone()).ok_or_else(|| "Spotify's liked songs couldn't be read".to_owned())
 }
 
 /// The liked songs, read once and shared for a few minutes: every page that opens asks
@@ -457,9 +473,8 @@ pub async fn liked_first(session: &Session) -> Result<Vec<String>, String> {
 pub fn liked_shared(player: &crate::player::PlayerHandle) -> Result<std::sync::Arc<Vec<String>>, String> {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
-    static LIKED: Mutex<Option<(Instant, Arc<Vec<String>>)>> = Mutex::new(None);
     static READING: Mutex<()> = Mutex::new(());
-    let fresh = || LIKED.lock().unwrap().as_ref().filter(|(at, _)| at.elapsed() < Duration::from_secs(300)).map(|(_, l)| l.clone());
+    let fresh = || LIKED.lock().unwrap().as_ref().filter(|(at, _, _)| at.elapsed() < Duration::from_secs(300)).map(|(_, l, _)| l.clone());
     if let Some(l) = fresh() {
         return Ok(l);
     }
@@ -467,8 +482,9 @@ pub fn liked_shared(player: &crate::player::PlayerHandle) -> Result<std::sync::A
     if let Some(l) = fresh() {
         return Ok(l);
     }
-    let l = Arc::new(player.through(|session| async move { liked(&session).await })??);
-    *LIKED.lock().unwrap() = Some((Instant::now(), l.clone()));
+    let timed = Arc::new(player.through(|session| async move { liked_timed(&session).await })??);
+    let l = Arc::new(timed.iter().map(|(uri, _)| uri.clone()).collect::<Vec<_>>());
+    *LIKED.lock().unwrap() = Some((Instant::now(), l.clone(), timed));
     Ok(l)
 }
 

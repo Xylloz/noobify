@@ -86,6 +86,22 @@ pub fn note_latest(id: &str, revision: &[u8], length: Option<usize>) {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id.to_owned(), (hex(revision), length, std::time::Instant::now()));
 }
 
+/// Playlists to read whole the next time they're listed (see `refresh`).
+static WHOLE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The playlist page's refresh: the next listing of `id` reads all of it from
+/// Spotify, whatever the copy here says, so every change anywhere in it shows (what
+/// was added, taken out or moved). Listing it otherwise asks only for what changed.
+pub fn refresh(id: &str) {
+    if let Some(l) = LATEST.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        l.remove(id);
+    }
+    let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+    if !whole.iter().any(|w| w == id) {
+        whole.push(id.to_owned());
+    }
+}
+
 fn latest(id: &str) -> Option<(String, Option<usize>)> {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(id).map(|(r, n, _)| (r.clone(), *n))
 }
@@ -132,6 +148,18 @@ pub(crate) fn keep(id: &str, revision: &[u8], items: Vec<String>) {
 /// current, else by asking Spotify what changed since the copy, else by reading it
 /// whole. Says too whether Spotify was asked.
 pub async fn listing(session: &Session, id: &str) -> Result<(Listing, bool), String> {
+    let whole = {
+        let mut w = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let asked = w.iter().any(|x| x == id);
+        w.retain(|x| x != id);
+        asked
+    };
+    if whole {
+        let (items, revision) = shelf::playlist_items(session, id).await?;
+        keep(id, &revision, items.clone());
+        save(|s| s.read_whole += 1);
+        return Ok((Listing::of(&items), true));
+    }
     if let Some(copy) = current(id).filter(|_| lately(id)) {
         return Ok((Listing::of(&copy.items), false));
     }

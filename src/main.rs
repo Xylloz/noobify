@@ -35,6 +35,7 @@ mod eq;
 mod video;
 mod details;
 mod lyrics;
+mod said;
 mod scenes;
 mod viz;
 mod theme;
@@ -1398,7 +1399,7 @@ impl App {
         let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.client_id.trim().to_owned());
         std::thread::spawn(move || {
             let result = match refresh {
-                Some(r) => Auth::resume(&id, &r).map_err(|e| format!("Saved sign-in expired, please sign in again. ({e})")),
+                Some(r) => Auth::resume(&id, &r).map_err(|e| said::with_details("Your Spotify sign-in expired. Sign in again to bring your library back.", e)),
                 None => Auth::login(&id),
             };
             let _ = tx.send(Msg::Auth(result));
@@ -1434,7 +1435,7 @@ impl App {
                 p.media_keys(move || repaint.request_repaint());
                 self.player = Some(p);
             }
-            Err(e) => self.notice = Some(format!("Audio is unavailable: {e}")),
+            Err(e) => self.notice = Some(said::with_details("noobify can't play sound: no speakers or headphones were found. Plug some in, or pick one in Windows' sound settings, then restart noobify.", e)),
         }
         self.refresh_library(ctx);
         self.api = Some(api);
@@ -1558,7 +1559,7 @@ impl App {
                 p.media_keys(move || repaint.request_repaint());
                 self.player = Some(p);
             }
-            Err(e) => self.notice = Some(format!("Audio is unavailable: {e}")),
+            Err(e) => self.notice = Some(said::with_details("noobify can't play sound: no speakers or headphones were found. Plug some in, or pick one in Windows' sound settings, then restart noobify.", e)),
         }
         self.api = Some(Api::new(Auth::none()));
         self.start_page(ctx);
@@ -2206,37 +2207,64 @@ impl App {
                     }
                     Nav::Liked => {
                         send(Msg::Page(id, Page { label: "playlist", title: "Liked Songs".into(), ..Default::default() }));
-                        // Songs liked from YouTube lead; they are already on this computer.
+                        // Songs liked here (from YouTube, SoundCloud, or Spotify songs liked
+                        // in noobify) and Spotify's liked songs, all in one list by when each
+                        // was liked, newest first.
                         let saved = youtube::saved();
-                        let from_youtube = saved.len();
-                        send(Msg::Tracks(id, saved));
+                        let times = youtube::saved_times(&saved);
+                        let mut here: std::collections::VecDeque<(u64, Track)> = times.into_iter().zip(saved).collect();
                         if !api.connected() {
+                            send(Msg::Tracks(id, here.into_iter().map(|(_, t)| t).collect()));
                             return Ok(());
                         }
-                        // Spotify's liked songs, less the ones unliked here. The newest fifty
-                        // first, from one page of the collection, so a long list shows
-                        // something within a second or two; then the rest, a hundred at a
-                        // time, once the whole list is read.
                         let player = session_player.as_ref().ok_or("Spotify is not connected")?;
                         let unliked = library::unliked();
+                        let mine: std::collections::HashSet<String> = here.iter().map(|(_, t)| t.uri.clone()).collect();
+                        let wanted = |uri: &String| !unliked.contains(uri) && !mine.contains(uri);
+                        // Sends Spotify's `some` (newest first) with every song liked here
+                        // since the oldest of them before it, in order. `last`: nothing older
+                        // follows, so the rest of those liked here go too.
+                        let send_merged = |here: &mut std::collections::VecDeque<(u64, Track)>, some: &[(String, u64)], last: bool| -> Result<(), String> {
+                            let uris: Vec<String> = some.iter().map(|(u, _)| u.clone()).collect();
+                            let songs = if uris.is_empty() { Vec::new() } else { player.through(|session| async move { shelf::songs(&session, &uris).await })? };
+                            let mut by_uri: std::collections::HashMap<String, Track> = songs.into_iter().map(|t| (t.uri.clone(), t)).collect();
+                            let mut out = Vec::new();
+                            for (uri, at) in some {
+                                while here.front().is_some_and(|(h, _)| h >= at) {
+                                    out.push(here.pop_front().unwrap().1);
+                                }
+                                if let Some(t) = by_uri.remove(uri) {
+                                    out.push(t);
+                                }
+                            }
+                            if last {
+                                out.extend(here.drain(..).map(|(_, t)| t));
+                            }
+                            send(Msg::Tracks(id, out));
+                            Ok(())
+                        };
+                        // The newest fifty first, from one page of the collection, so a long
+                        // list shows something within a second or two; then the rest, a
+                        // hundred at a time, once the whole list is read.
                         let mut shown = std::collections::HashSet::new();
                         if let Ok(Ok(first)) = player.through(|session| async move { shelf::liked_first(&session).await }) {
-                            let some: Vec<String> = first.into_iter().filter(|uri| !unliked.contains(uri)).take(50).collect();
-                            if !some.is_empty() {
-                                let songs = player.through(|session| async move { shelf::songs(&session, &some).await })?;
-                                shown.extend(songs.iter().map(|t| t.uri.clone()));
-                                send(Msg::Tracks(id, songs));
-                            }
+                            let some: Vec<(String, u64)> = first.into_iter().filter(|(uri, _)| wanted(uri)).take(50).collect();
+                            shown.extend(some.iter().map(|(u, _)| u.clone()));
+                            send_merged(&mut here, &some, false)?;
                         }
-                        let mut uris = (*shelf::liked_shared(player)?).clone();
-                        uris.retain(|uri| !unliked.contains(uri) && !shown.contains(uri));
-                        send(Msg::Expect(id, from_youtube + shown.len() + uris.len(), String::new()));
-                        for some in uris.chunks(100) {
+                        let mut rest = (*shelf::liked_timed_shared(player)?).clone();
+                        rest.retain(|(uri, _)| wanted(uri) && !shown.contains(uri));
+                        send(Msg::Expect(id, mine.len() + shown.len() + rest.len(), String::new()));
+                        if rest.is_empty() {
+                            send_merged(&mut here, &[], true)?;
+                        }
+                        let chunks = rest.chunks(100).count();
+                        for (n, some) in rest.chunks(100).enumerate() {
                             if !alive() {
                                 break;
                             }
                             shelf::busy();
-                            send(Msg::Tracks(id, player.through(|session| async move { shelf::songs(&session, some).await })?));
+                            send_merged(&mut here, some, n + 1 == chunks)?;
                         }
                         Ok(())
                     }
@@ -2553,6 +2581,7 @@ impl App {
                 youtube::preload(jobs::Pri::Soon, youtube::source_for(&track, true).into_iter().collect());
             }
             self.yt_saved.insert(0, track.clone());
+            youtube::liked_now(&track.uri);
         }
         youtube::set_saved(&self.yt_saved);
         if on_spotify {
@@ -3384,7 +3413,7 @@ impl App {
                         self.big_art = None;
                     }
                 }
-                Msg::Toast(text) => self.toast = Some((Instant::now(), text)),
+                Msg::Toast(text) => self.toast = Some((Instant::now(), said::short(&text, "the internet"))),
                 Msg::Versions(uri, found) => {
                     if let Some((track, list)) = &mut self.versions {
                         if track.uri == uri {
@@ -3484,7 +3513,7 @@ impl App {
                         // The saved copy stays up if the fresh one could not be fetched,
                         // and says so.
                         (Some(_), Err(e)) => {
-                            self.say(format!("Couldn't check for changes, so this is the copy from last time. ({e})"), None);
+                            self.say(said::short(&said::with_details("Couldn't check Spotify for changes, so this is the copy from last time. Try the refresh button in a moment.", e), "Spotify"), None);
                             continue;
                         }
                         (Some(fresh), Ok(_)) if thin(&fresh, &self.page) => continue,

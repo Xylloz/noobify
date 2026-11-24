@@ -97,7 +97,7 @@ impl State {
             State::Ready(m) => format!("noobify {} is ready. Restarting installs it.", m.version),
             State::Blocked(m) => format!("noobify {} is out, but Windows' Smart App Control won't run it. It only runs apps that are signed or that it already knows, and noobify isn't signed yet. Running the installer yourself gets blocked the same way. {} keeps working as it is, and updates come through once noobify is signed.", m.version, CURRENT),
             State::NotInstalled(m) => format!("The update to noobify {} didn't finish installing, so this is still {}, which works as before. Click Try again, or install it yourself: download Noobify-{}-setup.exe from GitHub and run it. Your settings and songs are kept.", m.version, CURRENT, m.version),
-            State::Failed(why) => format!("Update failed: {why}"),
+            State::Failed(why) => format!("The update didn't come through. {}", crate::said::short(why, "GitHub")),
         }
     }
 }
@@ -255,7 +255,7 @@ fn check() {
         // Not written down as a look, so the next hour tries again. An update that
         // was already found stays on offer.
         Err(_) if matches!(before, State::Available(_) | State::Ready(_)) => set(before),
-        Err(e) => set(State::Failed(format!("could not look for updates: {e}"))),
+        Err(e) => set(State::Failed(crate::said::with_details("Couldn't look for updates. noobify keeps working as it is: try again later.", e))),
     }
 }
 
@@ -304,7 +304,7 @@ pub fn download_now() {
 
 /// Makes the setup program of `manifest` ready to run: downloaded and verified.
 fn download(manifest: Manifest) {
-    let Some(file) = installer(&manifest.version) else { return set(State::Failed("the update's version could not be read".into())) };
+    let Some(file) = installer(&manifest.version) else { return set(State::Failed("The update's details couldn't be read. Try again later.".into())) };
     // Already here from an earlier run.
     let have = std::fs::File::open(&file).and_then(digest);
     if !have.is_ok_and(|have| have.eq_ignore_ascii_case(&manifest.sha256)) {
@@ -357,7 +357,7 @@ fn pull(manifest: &Manifest, file: &Path) -> Result<(), String> {
     let moved = match done {
         Ok(sum) if sum.eq_ignore_ascii_case(&manifest.sha256) => std::fs::rename(&part, file).map_err(|e| e.to_string()),
         Ok(_) => Err("the download was not the file the update named, so it was thrown away".into()),
-        Err(e) => Err(format!("the download did not finish: {e}")),
+        Err(e) => Err(crate::said::with_details("The download stopped partway. Check your internet connection and click Try again.", e)),
     };
     if moved.is_err() {
         let _ = std::fs::remove_file(&part);
@@ -405,7 +405,7 @@ pub fn restart() {
             }
             _ => {
                 let _ = std::fs::remove_file(&file);
-                set(State::Failed("the downloaded update was changed or lost, so it was not run. Check for updates to fetch it again.".into()));
+                set(State::Failed("The downloaded update was damaged, so it wasn't run. Click Try again to download it again.".into()));
             }
         }
     });

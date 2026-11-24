@@ -105,7 +105,8 @@ pub fn library() {
             }
             Err(e) => println!("playlists failed: {e}"),
         }
-        if let Ok(liked) = crate::shelf::liked(&session).await {
+        if let Ok(liked) = crate::shelf::liked_timed(&session).await {
+            let liked: Vec<String> = liked.into_iter().map(|(uri, _)| uri).collect();
             let songs = crate::shelf::songs(&session, &liked[..liked.len().min(100)]).await;
             println!("{:5.2}s the newest {} liked songs read, first: {:?}", started.elapsed().as_secs_f32(), songs.len(), songs.first().map(|t| format!("{} - {}", t.artists, t.name)));
         }

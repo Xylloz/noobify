@@ -251,6 +251,11 @@ impl App {
         ui.add_space(2.0);
         let used = crate::mem::private_bytes() as f64 / 1048576.0;
         let now = if used > 0.0 { format!("noobify is using {used:.0} MB of memory right now. ") } else { String::new() };
+        // Live: the page is drawn again every second while this is on screen (it
+        // only redrew when something else changed, so the number sat still).
+        if ui.is_rect_visible(ui.available_rect_before_wrap().with_max_y(ui.cursor().top() + 20.0)) {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        }
         ui.label(RichText::new(format!("{now}The defaults are already light; these give a little more back on an older PC.")).size(11.5).color(p.dim));
         ui.add_space(4.0);
 

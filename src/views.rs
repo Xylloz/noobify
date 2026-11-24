@@ -652,7 +652,7 @@ impl App {
                         ui.label(RichText::new("Search, play, save, crates and downloads from YouTube and SoundCloud. Connect Spotify any time from the account menu.").size(12.5).color(p.dim));
                         if let Some(n) = &self.notice {
                             ui.add_space(14.0);
-                            ui.colored_label(theme::danger(), n);
+                            ui.colored_label(theme::danger(), crate::said::short(n, "Spotify"));
                         }
                     });
                 });
@@ -1071,6 +1071,21 @@ impl App {
                             if self.download_button(ui) {
                                 act = Some(Act::Download);
                             }
+                            // Liked Songs and Spotify's playlists: ask Spotify now for what
+                            // changed, instead of when it's next due.
+                            let spotify_list = match &self.nav {
+                                Some(Nav::Liked) => self.api.as_ref().is_some_and(|a| a.connected()),
+                                Some(Nav::Playlist(c)) => !crate::library::is_own(&c.id),
+                                _ => false,
+                            };
+                            if spotify_list && icon_button(ui, "\u{f021}", 13.0, p.dim, "Check Spotify for changes") {
+                                match &self.nav {
+                                    Some(Nav::Liked) => crate::shelf::forget_liked(),
+                                    Some(Nav::Playlist(c)) => crate::lists::refresh(&c.id),
+                                    _ => {}
+                                }
+                                act = self.nav.clone().map(Act::Reload);
+                            }
                             let n = self.page.tracks.len();
                             if let Some(id) = &artist {
                                 // The artist as the page has them, picture and all, is what
@@ -1137,8 +1152,26 @@ impl App {
                 });
             });
             if let Some(e) = self.page_error.as_ref().or(self.notice.as_ref()) {
+                // Said for people: what happened, what to do, and the raw error behind
+                // "Details" for a bug report.
+                let service = match &self.nav {
+                    Some(Nav::YouTube(_)) => "YouTube",
+                    Some(Nav::Search(_)) => "the internet",
+                    _ => "Spotify",
+                };
+                let said = crate::said::said(e, service);
+                ui.add_space(4.0);
+                ui.label(RichText::new(&said.headline).size(14.0).strong().color(theme::danger()));
+                if !said.advice.is_empty() {
+                    ui.label(RichText::new(&said.advice).size(12.5).color(p.dim));
+                }
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(theme::danger(), e);
+                    if let Some(raw) = &said.detail {
+                        let details = ui.add(Label::new(RichText::new("Details").size(11.5).color(p.dim).underline()).sense(Sense::click()));
+                        if details.on_hover_text(format!("{raw}\n\nClick to copy, for a bug report.")).clicked() {
+                            ui.ctx().copy_text(raw.clone());
+                        }
+                    }
                     // A playlist that is gone can only be taken off the list; any other
                     // page that failed to load can be asked for again.
                     match &self.nav {
@@ -1565,7 +1598,7 @@ impl App {
                     });
                 }
                 Some(Err(e)) => {
-                    ui.colored_label(theme::danger(), e);
+                    ui.colored_label(theme::danger(), crate::said::short(e, "YouTube"));
                 }
                 Some(Ok(list)) => {
                     egui::ScrollArea::vertical().max_height((room.y - 260.0).max(120.0)).show(ui, |ui| {
@@ -2441,7 +2474,7 @@ impl App {
                 ui.set_width(left_w);
                 let Some(t) = &cur else {
                     match &error {
-                        Some(e) => ui.colored_label(theme::danger(), e),
+                        Some(e) => ui.colored_label(theme::danger(), crate::said::short(e, "YouTube")),
                         None => ui.label(RichText::new("Nothing playing").color(p.dim)),
                     };
                     return;
@@ -2469,7 +2502,7 @@ impl App {
                     to_page |= title.clicked();
                     title.context_menu(|ui| song_menu(ui, t, liked, None, &mut song_pick));
                     let text = match &error {
-                        Some(e) => RichText::new(e).size(12.0).color(theme::danger()),
+                        Some(e) => RichText::new(crate::said::short(e, "YouTube")).size(12.0).color(theme::danger()),
                         None => RichText::new(&t.artists).size(12.0).color(p.dim),
                     };
                     // The artist, then the album: each leads to its own page.
@@ -3652,7 +3685,7 @@ fn discogs_filters(ui: &mut Ui, right: f32) -> bool {
         now.rarity = i as u8;
     }
     if let Some(why) = crate::discogs::trouble() {
-        ui.colored_label(theme::danger(), why);
+        ui.colored_label(theme::danger(), crate::said::short(&why, "Discogs"));
     }
     let changed = now != was;
     if changed {

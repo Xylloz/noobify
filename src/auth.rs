@@ -138,7 +138,7 @@ impl Auth {
         let _exchanging = EXCHANGING.lock().unwrap_or_else(|e| e.into_inner());
         let t = client(&self.client_id, false)?
             .refresh_token(&tok.refresh)
-            .map_err(|e| format!("Could not refresh sign-in: {e}"))?;
+            .map_err(|e| crate::said::with_details("Couldn't renew your Spotify sign-in. Check your internet connection; if it keeps happening, sign in again from the account menu.", e))?;
         let old = tok.refresh.clone();
         *tok = Self::store(t, &old);
         Ok(tok.access.clone())

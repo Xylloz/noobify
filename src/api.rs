@@ -191,7 +191,7 @@ impl Api {
         // Requests of one kind share a rate limit ("/artists/<id>/albums" for any id).
         let family: String = what.split('/').map(|part| if part.len() == 22 { "*" } else { part }).collect::<Vec<_>>().join("/");
         static LIMITED: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
-        let limited = "Spotify is rate-limiting this app; try again in a minute".to_owned();
+        let limited = "Spotify is asking noobify to slow down. This clears up by itself, usually within a few minutes: try again shortly.".to_owned();
         if LIMITED.lock().unwrap().iter().any(|(f, until)| *f == family && Instant::now() < *until) {
             return Err(limited);
         }
@@ -221,7 +221,7 @@ impl Api {
                     list.push((family, Instant::now() + Duration::from_secs(wait.min(900))));
                     return Err(limited);
                 }
-                c => return Err(format!("Spotify returned {c} for {what}")),
+                c => return Err(format!("Spotify returned {c} (status) for {what}")),
             }
         }
         Err(limited)
