@@ -38,7 +38,12 @@ type Entries = Arc<Mutex<HashMap<String, Entry>>>;
 
 pub struct Loader {
     entries: Entries,
+    /// Pictures to download.
     jobs: Sender<(String, egui::Context)>,
+    /// Pictures already on disk: read by workers of their own, so a cover seen before
+    /// never waits behind others being downloaded (coming back to a page after
+    /// browsing elsewhere showed its covers loading for seconds).
+    saved: Sender<(String, egui::Context)>,
 }
 
 fn dir() -> PathBuf {
@@ -85,9 +90,11 @@ impl Loader {
         let _ = std::fs::create_dir_all(dir());
         let entries: Entries = Default::default();
         let (jobs, queue) = channel::<(String, egui::Context)>();
+        let (saved, saved_queue) = channel::<(String, egui::Context)>();
         let queue = Arc::new(Mutex::new(queue));
-        for _ in 0..6 {
-            let (queue, entries) = (queue.clone(), entries.clone());
+        let saved_queue = Arc::new(Mutex::new(saved_queue));
+        for n in 0..8 {
+            let (queue, entries) = (if n < 6 { queue.clone() } else { saved_queue.clone() }, entries.clone());
             std::thread::spawn(move || {
                 loop {
                     let Ok((url, ctx)) = queue.lock().unwrap().recv() else { break };
@@ -104,7 +111,7 @@ impl Loader {
             });
         }
         std::thread::spawn(tidy_disk);
-        Self { entries, jobs }
+        Self { entries, jobs, saved }
     }
 }
 
@@ -131,7 +138,8 @@ impl load::BytesLoader for Loader {
             _ => {}
         }
         entries.insert(uri.to_owned(), Entry::Pending);
-        let _ = self.jobs.send((uri.to_owned(), ctx.clone()));
+        let queue = if file_for(plain(uri).0).exists() { &self.saved } else { &self.jobs };
+        let _ = queue.send((uri.to_owned(), ctx.clone()));
         Ok(load::BytesPoll::Pending { size: None })
     }
 

@@ -497,6 +497,8 @@ struct App {
     video_on: bool,
     /// Music videos and visualisers only while the window has the focus (see `Config`).
     video_focus: bool,
+    /// The music video fills the screen (see `video_full_ui`).
+    video_full: bool,
     calm: bool,
     /// The official music video of each song (by uri), if it has one that can be shown
     /// in step with it; `None` while being asked.
@@ -1271,6 +1273,7 @@ impl App {
             lyric_second: u32::MAX,
             video_on: config::load().video,
             video_focus: config::load().video_focus,
+            video_full: false,
             calm: config::load().calm,
             viz_idle: None,
             video_kind: Default::default(),

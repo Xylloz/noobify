@@ -141,6 +141,10 @@ impl eframe::App for App {
         }
         theme::tick(&ctx);
         crate::pin::keep(&ctx, self.mini);
+        // (Full screen is the music video's, on Now Playing only.)
+        if self.video_full && (self.mini || !matches!(self.nav, Some(Nav::NowPlaying))) {
+            self.set_video_full(&ctx, false);
+        }
         if !self.mini {
             resize_edges(&ctx);
         }
@@ -404,6 +408,56 @@ impl App {
         mesh.add_triangle(0, 1, 2);
         mesh.add_triangle(0, 2, 3);
         ui.painter().add(egui::Shape::mesh(mesh));
+    }
+
+    /// Enters or leaves full screen for the music video.
+    pub(crate) fn set_video_full(&mut self, ctx: &egui::Context, on: bool) {
+        if self.video_full != on {
+            self.video_full = on;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+        }
+    }
+
+    /// The music video over everything, letterboxed on black. Moving the pointer shows
+    /// the song and a button to leave; a click pauses, a double-click or Esc leaves.
+    fn video_full_ui(&mut self, ctx: &egui::Context, player: &crate::player::PlayerHandle) {
+        let screen = ctx.content_rect();
+        let mut leave = ctx.input(|i| i.key_pressed(Key::Escape));
+        egui::Area::new(egui::Id::NULL.with("video-full")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
+            if let Some((_, _, Some(tex))) = &self.video {
+                let size = tex.size_vec2();
+                let fit = (rect.width() / size.x).min(rect.height() / size.y);
+                let pic = Rect::from_center_size(rect.center(), size * fit);
+                egui::Image::from_texture(tex).paint_at(ui, pic);
+            }
+            // The pointer moved lately: the controls show for a couple of seconds.
+            let moved = egui::Id::NULL.with("video-full-moved");
+            let time = ui.input(|i| i.time);
+            if ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+                ui.ctx().data_mut(|d| d.insert_temp(moved, time));
+            }
+            let lately = ui.ctx().data(|d| d.get_temp::<f64>(moved)).is_some_and(|at| time - at < 2.0);
+            if lately {
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+                let exit = Rect::from_min_size(rect.right_top() + vec2(-56.0, 16.0), vec2(40.0, 40.0));
+                ui.painter().circle_filled(exit.center(), 19.0, Color32::from_black_alpha(150));
+                if ctl_at(ui, exit, "video-full-exit", "\u{f066}", 15.0, Color32::WHITE, "Leave full screen (Esc)").clicked() {
+                    leave = true;
+                }
+            } else {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+            }
+            if resp.double_clicked() {
+                leave = true;
+            } else if resp.clicked() {
+                player.toggle();
+            }
+        });
+        if leave {
+            self.set_video_full(ctx, false);
+        }
     }
 
     /// The whole app as a small always-on-top strip: cover, title, controls, seek bar.
@@ -1884,11 +1938,28 @@ impl App {
                 player.toggle();
             }
             pic.context_menu(|ui| song_menu(ui, &t, liked, None, &mut song_pick));
+            // Full screen: a button in the corner, there only while the pointer is on the
+            // picture; a double-click does the same.
+            if ui.rect_contains_pointer(art) || pic.double_clicked() {
+                let corner = Rect::from_min_size(art.right_top() + vec2(-40.0, 8.0), vec2(32.0, 32.0));
+                ui.painter().circle_filled(corner.center(), 15.0, Color32::from_black_alpha(140));
+                let go = ctl_at(ui, corner, "video-full", "\u{f065}", 13.0, Color32::WHITE, "Full screen (double-click the video, Esc to leave)");
+                if go.clicked() || pic.double_clicked() {
+                    self.set_video_full(&ctx, true);
+                }
+            }
+            if self.video_full {
+                self.video_full_ui(&ctx, &player);
+            }
             if playing {
                 ctx.request_repaint_after(Duration::from_millis(16)); // pictures are due many times a second
             }
         } else {
             self.video = None;
+            // (No video now, say the next song has none: full screen ends.)
+            if std::mem::take(&mut self.video_full) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
             cover(ui, art, sharp.or(t.art_big.as_deref()).or(t.art.as_deref()), 6.0, &t.album, Kind::Album);
             ui.interact(art, ui.scope_id().with("song-cover"), Sense::click()).context_menu(|ui| song_menu(ui, &t, liked, None, &mut song_pick));
         }
@@ -3029,7 +3100,14 @@ pub(crate) fn cover(ui: &Ui, rect: Rect, art: Option<&str>, radius: f32, seed: &
         ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, p.text.gamma_multiply(0.14)), egui::StrokeKind::Inside);
     };
     match (art, kind) {
-        (Some(url), _) => art_image(ui, url, rect).corner_radius(radius).paint_at(ui, rect),
+        (Some(url), _) => {
+            // While the picture comes: the card's own colour, not a spinning ring.
+            let image = art_image(ui, url, rect).corner_radius(radius).show_loading_spinner(false);
+            if !matches!(image.load_for_size(ui.ctx(), rect.size()), Ok(egui::load::TexturePoll::Ready { .. })) {
+                ui.painter().rect_filled(rect, radius, theme::tint(seed).gamma_multiply(0.7));
+            }
+            image.paint_at(ui, rect)
+        }
         (None, Kind::Liked) => {
             ui.painter().rect_filled(rect, radius, p.accent.gamma_multiply(0.85));
             icon_at(ui, rect.center(), icons().heart, rect.height() * 0.38, p.bg);
