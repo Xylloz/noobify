@@ -1,7 +1,6 @@
 # noobify
 
-A music player for Windows. YouTube and SoundCloud in one place, plus your Spotify
-library if you want it.
+A music player for Windows with your YouTube, Spotify and Soundcloud music all in one place.
 
 We wanted a proper music player for YouTube, without the clunkiness of listening on
 YouTube or the weight of the Spotify desktop app. So we made one.
