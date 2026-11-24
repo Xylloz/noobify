@@ -171,6 +171,8 @@ enum Msg {
     /// Songs that Spotify wouldn't describe at first, got on asking again: each takes
     /// its gap's place in the list.
     Filled(u64, Vec<Track>),
+    /// A search page's next results are in (or there were none).
+    MoreDone(u64),
     Section(u64, Section),
     /// Covers found after their cards were shown, matched to them by id.
     Covers(u64, Vec<Card>),
@@ -379,6 +381,10 @@ struct App {
     /// The "choose a version" window: the song, and its uploads once they are found.
     versions: Option<(Track, Option<Result<Vec<youtube::Version>, String>>)>,
     dialog: Option<NameDialog>,
+    /// A big download waiting to be confirmed: the page's key, its title, its songs.
+    download_ask: Option<(String, String, Vec<Track>)>,
+    /// The search page asking YouTube for more results, by its id.
+    searching_more: Option<u64>,
     /// "Save to": the song whose places are being picked (see `saveto`).
     save_to: Option<saveto::SaveTo>,
     /// Lyrics for the song with this uri; `None` while they are being fetched.
@@ -944,12 +950,25 @@ fn keep_page(file: std::path::PathBuf, page: Page) {
     if page.tracks.is_empty() && page.sections.is_empty() {
         return;
     }
+    // A page downloaded on purpose: songs added to it since come in too.
+    let key = file.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned();
+    if config::load().kept_pages.contains(&key) {
+        fetch_missing(&page.tracks, jobs::Pri::Idle);
+    }
     std::thread::spawn(move || {
         if let Ok(json) = serde_json::to_string(&page) {
             let _ = std::fs::create_dir_all(config::dir().join("pages"));
             let _ = crate::config::save(file, json);
         }
     });
+}
+
+/// Downloads the songs of `tracks` not in the bank yet; how many that is.
+fn fetch_missing(tracks: &[Track], pri: jobs::Pri) -> usize {
+    let sources: Vec<_> = tracks.iter().filter(|t| !t.unloaded() && !youtube::is_banked(t)).filter_map(|t| youtube::source_for(t, true)).collect();
+    let n = sources.len();
+    youtube::preload(pri, sources);
+    n
 }
 
 /// What a page is known by, for keeping a copy of it; None for one not kept.
@@ -1167,6 +1186,16 @@ impl App {
                 bank::start();
                 youtube::set_levelling(config::load().level_volume);
                 youtube::preload(jobs::Pri::Idle, saved.iter().filter_map(|t| youtube::source_for(t, true)).collect());
+                // Downloads not finished last time (noobify closed, or the drive was
+                // full) go on, from each page's last copy.
+                std::thread::spawn(|| {
+                    for key in config::load().kept_pages {
+                        let page = snapshot_path(&key).and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| serde_json::from_str::<Page>(&s).ok());
+                        if let Some(page) = page {
+                            fetch_missing(&page.tracks, jobs::Pri::Idle);
+                        }
+                    }
+                });
                 saved
             },
             toast: None,
@@ -1176,6 +1205,8 @@ impl App {
             news: (std::env::args().any(|a| a == "--news") || (cfg.seen_version != update::CURRENT && config::dir().join("history.json").exists() && !std::env::args().any(|a| a == "--offscreen" || a == "--demo"))).then(|| cfg.seen_version.clone()),
             versions: None,
             dialog: None,
+            download_ask: None,
+            searching_more: None,
             save_to: None,
             lyrics: None,
             lyric_heard: Vec::new(),
@@ -3395,6 +3426,11 @@ impl App {
                         self.page = self.fresh.take().unwrap();
                         // What was playing came from the copy, which held these too.
                         self.playing_from = None;
+                    }
+                }
+                Msg::MoreDone(id) => {
+                    if self.searching_more == Some(id) {
+                        self.searching_more = None;
                     }
                 }
                 Msg::Filled(id, t) if id == current => {

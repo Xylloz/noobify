@@ -198,6 +198,10 @@ impl eframe::App for App {
         self.keys(&ctx);
         self.save_to_ui(&ctx);
         self.dialog_ui(&ctx);
+        self.download_ask_ui(&ctx);
+        if crate::bank::STOPPED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.toast = Some((std::time::Instant::now(), format!("Downloads stopped: noobify leaves {} free on your drive. Free up space and they go on.", gb(crate::bank::reserve()))));
+        }
         self.news_ui(&ctx);
         self.versions_ui(&ctx);
         self.shortcuts_ui(&ctx);
@@ -1064,7 +1068,7 @@ impl App {
                             if icon_button(ui, icons().shuffle, 17.0, p.dim, "Shuffle play") {
                                 act = Some(Act::Shuffle);
                             }
-                            if icon_button(ui, "\u{f019}", 14.0, p.dim, "Download these songs so they start instantly") {
+                            if self.download_button(ui) {
                                 act = Some(Act::Download);
                             }
                             let n = self.page.tracks.len();
@@ -1266,6 +1270,32 @@ impl App {
                 let is_liked = |uri: &str| app.is_liked(uri);
                 let info = RowInfo { liked: &is_liked, playlist_id: self.page.playlist_id.as_deref() };
                 track_rows(ui, &self.page.tracks, rows, playing_uri.as_deref(), is_playing, thumbs, &info, &mut act);
+                // A search goes on as far as it's scrolled: YouTube's next page comes in
+                // once the end of the list is near.
+                if let Some(Nav::Search(q)) = &self.nav {
+                    let id = self.page_id();
+                    if self.searching_more != Some(id) && !self.loading && crate::youtube::has_more(q) && self.page.tracks.len() >= 10 {
+                        let near = ui.min_rect().bottom() - ui.clip_rect().bottom() < ROW_H * 8.0;
+                        if near {
+                            self.searching_more = Some(id);
+                            let (q, tx, ctx) = (q.clone(), self.tx.clone(), ui.ctx().clone());
+                            std::thread::spawn(move || {
+                                let more = crate::youtube::search_more(&q);
+                                let _ = tx.send(crate::Msg::Tracks(id, more));
+                                let _ = tx.send(crate::Msg::MoreDone(id));
+                                ctx.request_repaint();
+                            });
+                        }
+                    }
+                    if self.searching_more == Some(id) {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(12.0);
+                            ui.spinner();
+                            ui.label(RichText::new("More from YouTube").size(12.0).color(p.dim));
+                        });
+                    }
+                }
                 if round && shown.len() > 5 {
                     ui.add_space(6.0);
                     let word = if self.popular_all { "Show less" } else { "Show more" };
@@ -1428,10 +1458,27 @@ impl App {
                 }
             }
             Some(Act::Download) => {
-                let sources: Vec<_> = self.page.tracks.iter().filter(|t| !t.unloaded() && !crate::youtube::is_banked(t)).filter_map(|t| crate::youtube::source_for(t, true)).collect();
-                let text = if sources.is_empty() { "Everything here is already downloaded".to_owned() } else { format!("Downloading {} song{} in the background", sources.len(), if sources.len() == 1 { "" } else { "s" }) };
-                self.toast = Some((std::time::Instant::now(), text));
-                crate::youtube::preload(crate::jobs::Pri::Soon, sources);
+                let key = self.nav.as_ref().and_then(crate::page_key);
+                let kept = key.as_ref().is_some_and(|k| config::load().kept_pages.contains(k));
+                if kept {
+                    // Undone: the songs stay until room is needed, like any played song.
+                    let key = key.unwrap();
+                    config::update(|c| c.kept_pages.retain(|k| *k != key));
+                    crate::bank::again();
+                    self.toast = Some((std::time::Instant::now(), "Download removed. The songs go when the space is needed.".to_owned()));
+                } else {
+                    let tracks: Vec<Track> = self.page.tracks.iter().filter(|t| !t.unloaded()).cloned().collect();
+                    match key {
+                        // A page that can be kept: asked first, with what it takes.
+                        Some(key) => self.download_ask = Some((key, self.page.title.clone(), tracks)),
+                        // (A search: downloaded now, kept like any fetched song.)
+                        None => {
+                            let n = crate::fetch_missing(&tracks, crate::jobs::Pri::Soon);
+                            let text = if n == 0 { "Everything here is already downloaded".to_owned() } else { format!("Downloading {n} song{} in the background", if n == 1 { "" } else { "s" }) };
+                            self.toast = Some((std::time::Instant::now(), text));
+                        }
+                    }
+                }
             }
             Some(Act::Pass(what)) => self.not_interested(&what),
             Some(Act::PlayCard(kind, c)) => self.play_card(&ctx, kind, c),
@@ -1756,6 +1803,104 @@ impl App {
         if close {
             self.news = None;
             config::update(|c| c.seen_version = crate::update::CURRENT.to_owned());
+        }
+    }
+
+    /// The page's Download button, a pill that says what it does: "Download" (with
+    /// the space it takes on hover), then "Downloading 120 of 409" and "Downloaded"
+    /// once kept. True when clicked.
+    fn download_button(&self, ui: &mut Ui) -> bool {
+        static COUNT: std::sync::Mutex<Option<(String, usize, std::time::Instant, usize)>> = std::sync::Mutex::new(None);
+        let p = pal();
+        let key = self.nav.as_ref().and_then(crate::page_key);
+        let kept = key.as_ref().is_some_and(|k| config::load().kept_pages.contains(k));
+        let tracks: Vec<&Track> = self.page.tracks.iter().filter(|t| !t.unloaded()).collect();
+        let total = tracks.len();
+        // How many are here, counted every couple of seconds (a list can be thousands long).
+        let done = {
+            let mut c = COUNT.lock().unwrap();
+            let name = key.clone().unwrap_or_default();
+            match &*c {
+                Some((k, n, at, done)) if *k == name && *n == total && at.elapsed() < Duration::from_secs(2) => *done,
+                _ => {
+                    let done = tracks.iter().filter(|t| crate::youtube::is_banked(t)).count();
+                    *c = Some((name, total, std::time::Instant::now(), done));
+                    done
+                }
+            }
+        };
+        if kept && done < total {
+            ui.ctx().request_repaint_after(Duration::from_secs(2));
+        }
+        let full = kept && done < total && crate::bank::free().is_some_and(|f| f < crate::bank::reserve() + 200_000_000);
+        let (text, color, hint) = if kept {
+            let text = if done >= total { "Downloaded".to_owned() } else if full { format!("Drive full: {done} of {total}") } else { format!("Downloading {done} of {total}") };
+            let hint = if full { format!("Stopped to leave {} free on your drive. Free up space and the rest come in. Click to remove the download.", gb(crate::bank::reserve())) } else { "On this PC, and kept up to date. Click to remove the download.".to_owned() };
+            (text, p.accent, hint)
+        } else {
+            let bytes: u64 = tracks.iter().filter(|t| !crate::youtube::is_banked(t)).map(|t| crate::bank::song_bytes(t.duration_ms)).sum();
+            ("Download".to_owned(), p.dim, format!("Keep these songs on this PC so they play instantly, even offline: about {}", gb(bytes)))
+        };
+        let label = RichText::new(format!("{}  {text}", "\u{f019}")).size(12.5).color(color);
+        let resp = ui.add(egui::Button::new(label).corner_radius(14).stroke(Stroke::new(1.0, color.gamma_multiply(0.45))).fill(Color32::TRANSPARENT));
+        hover(resp, &hint).clicked()
+    }
+
+    /// Asks before downloading a playlist: how many songs, the space they take and the
+    /// space there is. Small ones (under 50 songs and 300 MB) go without asking.
+    fn download_ask_ui(&mut self, ctx: &egui::Context) {
+        let Some((_, title, tracks)) = &self.download_ask else { return };
+        let missing: Vec<&Track> = tracks.iter().filter(|t| !crate::youtube::is_banked(t)).collect();
+        let bytes: u64 = missing.iter().map(|t| crate::bank::song_bytes(t.duration_ms)).sum();
+        let (free, reserve) = (crate::bank::free(), crate::bank::reserve());
+        // What the drive has left afterwards: fine, low (under twice the reserve, said
+        // in the accent colour), or too little (under the reserve: not offered).
+        let after = free.map(|f| f.saturating_sub(bytes));
+        let fits = after.is_none_or(|a| a >= reserve && free.unwrap_or(0) >= bytes);
+        let low = after.is_some_and(|a| a < 2 * reserve);
+        let small = missing.len() < 50 && bytes < 300_000_000 && !low;
+        let (mut go, mut cancel) = (fits && small, ctx.input(|i| i.key_pressed(Key::Escape)));
+        if !go {
+            let p = pal();
+            egui::Window::new("Download").title_bar(false).frame(Frame::popup(&ctx.global_style()).inner_margin(18)).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+                ui.set_max_width(360.0);
+                ui.label(RichText::new(format!("Download {}?", title)).size(17.0).strong());
+                ui.add_space(6.0);
+                let songs = if missing.len() == tracks.len() { format!("{} songs", missing.len()) } else { format!("{} songs ({} of {} are here already)", missing.len(), tracks.len() - missing.len(), tracks.len()) };
+                ui.label(RichText::new(format!("{songs}, about {}.", gb(bytes))).size(14.0));
+                ui.add_space(4.0);
+                ui.label(RichText::new("They stay on this PC and play instantly, even offline. Songs added to it later come in too. About the space Spotify's High quality takes.").size(12.5).color(p.dim));
+                if let (Some(f), Some(a)) = (free, after) {
+                    ui.add_space(4.0);
+                    let line = if !fits {
+                        format!("Not enough space. This drive has {} free, and noobify always leaves {} for Windows and your other files. Free up {} to download it all.", gb(f), gb(reserve), gb((bytes + reserve).saturating_sub(f)))
+                    } else if low {
+                        format!("Your drive is getting full: {} free now, {} left after this.", gb(f), gb(a))
+                    } else {
+                        format!("{} free on this drive now, {} after.", gb(f), gb(a))
+                    };
+                    ui.label(RichText::new(line).size(12.5).color(if fits && !low { p.dim } else { p.accent }));
+                }
+                if missing.len() > 1000 {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("Songs come one at a time, so this takes a few hours. Keep using noobify meanwhile.")).size(12.5).color(p.dim));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    go = ui.add_enabled(fits, egui::Button::new(RichText::new("Download").strong())).clicked();
+                    cancel |= ui.button("Cancel").clicked();
+                });
+            });
+        }
+        if go {
+            let (key, _, tracks) = self.download_ask.take().unwrap();
+            config::update(|c| if !c.kept_pages.contains(&key) { c.kept_pages.push(key) });
+            crate::bank::again();
+            let n = crate::fetch_missing(&tracks, crate::jobs::Pri::Soon);
+            let text = if n == 0 { "Downloaded: everything here was already on this PC".to_owned() } else { format!("Downloading {n} song{}. They stay on this PC.", if n == 1 { "" } else { "s" }) };
+            self.toast = Some((std::time::Instant::now(), text));
+        } else if cancel {
+            self.download_ask = None;
         }
     }
 
@@ -3122,6 +3267,11 @@ pub(crate) fn cover(ui: &Ui, rect: Rect, art: Option<&str>, radius: f32, seed: &
         }
     }
     edge(ui);
+}
+
+/// Bytes as people read them: "640 MB", "1.7 GB".
+fn gb(bytes: u64) -> String {
+    if bytes < 1_000_000_000 { format!("{} MB", (bytes / 1_000_000).max(1)) } else { format!("{:.1} GB", bytes as f64 / 1e9) }
 }
 
 /// A pill-shaped toggle.

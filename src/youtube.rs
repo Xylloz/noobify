@@ -569,9 +569,57 @@ fn listed(v: &Value, by: &str) -> Option<Track> {
 fn direct_search(query: &str) -> Vec<Track> {
     // `EgIQAQ==` is YouTube's "videos only" filter.
     let Some(v) = direct("search", serde_json::json!({ "query": query, "params": "EgIQAQ%3D%3D" })) else { return Vec::new() };
+    let found = search_page(&v);
+    let key = query.trim().to_lowercase();
+    let mut next = NEXT.lock().unwrap();
+    next.retain(|(k, _)| *k != key);
+    next.push((key, (next_token(&v), found.iter().map(|t| t.uri.clone()).collect())));
+    // (The last few searches are enough to go on scrolling.)
+    if next.len() > 8 {
+        next.remove(0);
+    }
+    drop(next);
+    found
+}
+
+/// Where a search is up to: the token for YouTube's next page of results (None once
+/// there are no more), and the videos listed so far, so a page that repeats one
+/// doesn't list it twice. By the search's words, lowercase.
+static NEXT: Mutex<Vec<(String, (Option<String>, std::collections::HashSet<String>))>> = Mutex::new(Vec::new());
+
+fn search_page(v: &Value) -> Vec<Track> {
     let mut found = Vec::new();
-    find(&v, "videoRenderer", &mut found);
+    find(v, "videoRenderer", &mut found);
     found.into_iter().filter_map(|v| listed(v, "ownerText")).filter(|t| t.duration_ms > 0).collect()
+}
+
+/// The token a search's listing ends with, for the page after it.
+fn next_token(v: &Value) -> Option<String> {
+    let mut more = Vec::new();
+    find(v, "continuationItemRenderer", &mut more);
+    more.last()?["continuationEndpoint"]["continuationCommand"]["token"].as_str().map(str::to_owned)
+}
+
+/// Whether YouTube has more results for `query` than are listed (see `search_more`).
+pub fn has_more(query: &str) -> bool {
+    let key = query.trim().to_lowercase();
+    NEXT.lock().unwrap().iter().any(|(k, (next, _))| *k == key && next.is_some())
+}
+
+/// The next page of YouTube's results for `query` (about 20), without any listed
+/// already. Empty when there are no more, or YouTube couldn't be reached.
+pub fn search_more(query: &str) -> Vec<Track> {
+    let key = query.trim().to_lowercase();
+    let token = NEXT.lock().unwrap().iter().find(|(k, _)| *k == key).and_then(|(_, (next, _))| next.clone());
+    let Some(token) = token else { return Vec::new() };
+    let Some(v) = direct("search", serde_json::json!({ "continuation": token })) else { return Vec::new() };
+    let found = search_page(&v);
+    let mut next = NEXT.lock().unwrap();
+    let Some((_, (later, seen))) = next.iter_mut().find(|(k, _)| *k == key) else { return Vec::new() };
+    // (A page with nothing new on it ends the search, rather than asking forever.)
+    let fresh: Vec<Track> = found.into_iter().filter(|t| seen.insert(t.uri.clone())).collect();
+    *later = if fresh.is_empty() { None } else { next_token(&v) };
+    fresh
 }
 
 fn entries(v: &Value) -> impl Iterator<Item = &Value> {
@@ -715,9 +763,9 @@ fn chapters_in(description: &str, length_ms: u32) -> Vec<(u32, String)> {
 
 /// Videos matching a search, best first.
 pub fn search(query: &str) -> Vec<Track> {
-    let mut quick = direct_search(query);
+    // YouTube's first page, about 20; more come as the list is scrolled (`search_more`).
+    let quick = direct_search(query);
     if !quick.is_empty() {
-        quick.truncate(12);
         return quick;
     }
     let found: Vec<Track> = dump(&[&format!("ytsearch12:{query}")]).map(|v| entries(&v).filter_map(track).filter(|t| t.duration_ms > 0).collect()).unwrap_or_default();
@@ -2543,7 +2591,13 @@ pub fn preload(pri: crate::jobs::Pri, sources: Vec<Source>) {
         crate::jobs::fetch(pri, move || {
             // Saved songs come in slowly, a few a minute, so a big list doesn't ask
             // YouTube for everything at once (one already here costs nothing).
-            let fetched = pri == crate::jobs::Pri::Idle && !banked(|set| set.contains(&clean(&key_of(&source))));
+            let here = banked(|set| set.contains(&clean(&key_of(&source))));
+            let fetched = pri == crate::jobs::Pri::Idle && !here;
+            // Never fills the drive: a download stops at what's left for everything else.
+            if !here && crate::bank::free().is_some_and(|f| f < crate::bank::reserve() + 200_000_000) {
+                crate::bank::STOPPED.store(true, Ordering::Relaxed);
+                return;
+            }
             let cache = ensure(source);
             while !cache.done.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(200));

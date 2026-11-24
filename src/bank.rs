@@ -138,7 +138,7 @@ pub fn limit_for(gb: u32, holds: u64) -> (u64, bool) {
     let set = gb.max(1) as u64 * GB;
     match free_space(&crate::youtube::bank_dir()) {
         Some(free) => {
-            let room = (holds + free).saturating_sub(3 * GB).max(GB);
+            let room = (holds + free).saturating_sub(reserve()).max(GB);
             if room < set { (room, true) } else { (set, false) }
         }
         None => (set, false),
@@ -158,6 +158,21 @@ fn free_space(dir: &std::path::Path) -> Option<u64> {
 
 #[cfg(not(windows))]
 fn free_space(_: &std::path::Path) -> Option<u64> {
+    None
+}
+
+/// The size of the drive `dir` is on.
+#[cfg(windows)]
+fn drive_size(dir: &std::path::Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut total = 0u64;
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), std::ptr::null_mut(), &mut total, std::ptr::null_mut()) };
+    (ok != 0 && total > 0).then_some(total)
+}
+
+#[cfg(not(windows))]
+fn drive_size(_: &std::path::Path) -> Option<u64> {
     None
 }
 
@@ -214,15 +229,44 @@ pub fn songs() -> Vec<Song> {
     songs
 }
 
-/// Saved songs, and Spotify's liked ones as last seen on the Liked Songs page.
+/// Saved songs, Spotify's liked ones as last seen on the Liked Songs page, and the
+/// songs of every page downloaded on purpose (as last seen).
 fn saved_uris() -> Vec<String> {
     let mut uris: Vec<String> = crate::youtube::saved().into_iter().map(|t| t.uri).collect();
-    let liked = std::fs::read_to_string(config::dir().join("pages").join("liked.json")).ok();
-    if let Some(page) = liked.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) {
-        uris.extend(page["tracks"].as_array().into_iter().flatten().filter_map(|t| t["uri"].as_str().map(str::to_owned)));
+    let mut pages = config::load().kept_pages;
+    pages.push("liked".to_owned());
+    pages.dedup();
+    for key in pages {
+        let page = std::fs::read_to_string(config::dir().join("pages").join(format!("{key}.json"))).ok();
+        if let Some(page) = page.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) {
+            uris.extend(page["tracks"].as_array().into_iter().flatten().filter_map(|t| t["uri"].as_str().map(str::to_owned)));
+        }
     }
     uris
 }
+
+/// Space a downloaded song takes, from its length: YouTube's audio comes at about
+/// 140 kbit/s (a real bank of 660 songs averaged 4.2 MB each), close to Spotify's
+/// "High" quality. A song of unknown length counts as that average.
+pub fn song_bytes(duration_ms: u32) -> u64 {
+    if duration_ms == 0 { 4_200_000 } else { duration_ms as u64 * 18 }
+}
+
+/// Space left on the bank's drive, if Windows says.
+pub fn free() -> Option<u64> {
+    free_space(&crate::youtube::bank_dir())
+}
+
+/// What downloads leave free on the bank's drive for everything else: 5% of the
+/// drive, at least 5 GB and at most 20 (Windows itself starts warning about a drive
+/// at around a tenth left, and updates need several GB). A 256 GB drive keeps 12.8.
+pub fn reserve() -> u64 {
+    const GB: u64 = 1_000_000_000;
+    drive_size(&crate::youtube::bank_dir()).map_or(5 * GB, |size| (size / 20).clamp(5 * GB, 20 * GB))
+}
+
+/// Whether a download stopped because the drive reached `reserve`, until shown.
+pub static STOPPED: AtomicBool = AtomicBool::new(false);
 
 /// The name a song's audio is kept under in the bank.
 fn key_for(uri: &str) -> Option<String> {
