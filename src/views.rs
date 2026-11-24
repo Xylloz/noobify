@@ -730,7 +730,10 @@ impl App {
                         egui::TextEdit::singleline(&mut self.search)
                             .hint_text(hint)
                             .desired_width(search_w)
-                            .margin(egui::Margin { left: GLASS as i8, right: 36, top: 10, bottom: 10 }),
+                            // The font's line has more room above the capitals than below the
+                            // baseline, so even margins put the words a pixel above the
+                            // middle, off the glass and the shortcut: one more above.
+                            .margin(egui::Margin { left: GLASS as i8, right: 36, top: 11, bottom: 9 }),
                     )
                 })
                 .inner;
