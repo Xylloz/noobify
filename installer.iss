@@ -25,13 +25,15 @@ VersionInfoCopyright=Copyright (c) 2026 {#Publisher}
 DefaultDirName={localappdata}\Programs\{#AppName}
 PrivilegesRequired=lowest
 DisableProgramGroupPage=yes
-; As few pages as can be, for people installing their first app from a link: the
-; shortcut choice, then installing, then the finish page that opens noobify. No licence
-; to accept (MIT asks nothing of the person using it; it's in LICENSES.txt), no folder
-; to choose (per user, where Windows keeps such apps; /DIR= still picks one), no summary
-; to confirm.
-DisableDirPage=yes
-DisableReadyPage=yes
+; The pages: a welcome, where to install it, the shortcuts and links it sets up, a
+; summary to check, then the finish page that opens noobify. Every choice starts at
+; what most people want, so Next all the way through is right, and anyone who wants
+; it elsewhere or without a shortcut can say so. No licence to accept: MIT asks
+; nothing of the person using it (it's in LICENSES.txt).
+DisableWelcomePage=no
+; The folder is asked the first time; an update goes where noobify already is.
+DisableDirPage=auto
+DisableReadyPage=no
 UninstallDisplayName={#AppName}
 UninstallDisplayIcon={app}\{#AppExe}
 SetupIconFile={#IconFile}
@@ -50,9 +52,20 @@ CloseApplications=yes
 ; Setup starts noobify itself afterwards, see [Run].
 RestartApplications=no
 
+[Messages]
+WelcomeLabel1=Welcome to noobify
+WelcomeLabel2=This installs noobify {#AppVersion}, a free music player for YouTube and SoundCloud, with your Spotify library if you want it.%n%nIt installs for your Windows user only, so it never asks for administrator rights, and it keeps itself up to date from then on.
+WizardSelectTasks=Shortcuts and links
+SelectTasksDesc=Where noobify should be, and what it should open.
+SelectTasksLabel2=Untick anything you don't want, then click Next.
+FinishedHeadingLabel=noobify is installed
+FinishedLabel=noobify is ready. Find it in the Start menu (and on your desktop, if you chose that).%n%nIt keeps itself up to date, and your settings, history and saved songs stay when it does.
+
 [Tasks]
-; (Ticked: someone new to it looks for it on the desktop.)
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+; All ticked: what most people want. (An update keeps what was chosen last time.)
+Name: "desktopicon"; Description: "Put a shortcut on the desktop"; GroupDescription: "Shortcuts:"
+Name: "startmenu"; Description: "Put noobify in the Start menu"; GroupDescription: "Shortcuts:"
+Name: "links"; Description: "Open noobify links in noobify (a friend's song on Discord, ""Ask to listen along"")"; GroupDescription: "Links:"
 
 [Files]
 ; README.txt is about the zip (unzip, then run), so it stays out.
@@ -64,16 +77,16 @@ Type: files; Name: "{app}\youtube-only"
 Type: files; Name: "{app}\client-id.txt"
 
 [Icons]
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: startmenu
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Registry]
 ; noobify:// links (the "Play on noobify" page on a friend's Discord status) open
 ; the installed noobify, which plays the song.
-Root: HKCU; Subkey: "Software\Classes\noobify"; ValueType: string; ValueData: "URL:noobify"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\noobify"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
-Root: HKCU; Subkey: "Software\Classes\noobify\DefaultIcon"; ValueType: string; ValueData: "{app}\{#AppExe}"
-Root: HKCU; Subkey: "Software\Classes\noobify\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" --open ""%1"""
+Root: HKCU; Subkey: "Software\Classes\noobify"; ValueType: string; ValueData: "URL:noobify"; Flags: uninsdeletekey; Tasks: links
+Root: HKCU; Subkey: "Software\Classes\noobify"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: links
+Root: HKCU; Subkey: "Software\Classes\noobify\DefaultIcon"; ValueType: string; ValueData: "{app}\{#AppExe}"; Tasks: links
+Root: HKCU; Subkey: "Software\Classes\noobify\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" --open ""%1"""; Tasks: links
 
 [Run]
 ; The checkbox on the wizard's last page.
