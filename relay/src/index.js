@@ -32,7 +32,29 @@ const NAME = (s) => (s || "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice
 const ASKS = new Set(["play", "pause", "seek", "next", "prev", "song", "queue"]);
 
 const LOGO = "https://raw.githubusercontent.com/Xylloz/noobify-releases/main/brand/noobify.png";
-const GET = "https://github.com/Xylloz/noobify-releases/releases/latest";
+// What noobify is and how to install it (the download page's README).
+const GET = "https://github.com/Xylloz/noobify-releases#readme";
+const RELEASES = "https://github.com/Xylloz/noobify-releases/releases/latest";
+
+// "/download": the newest setup program itself, so a link can start the download in
+// one click without anyone picking through a release's files. GitHub's answer is
+// cached for ten minutes; without it, the newest release's page.
+async function download() {
+  try {
+    const answer = await fetch("https://api.github.com/repos/Xylloz/noobify-releases/releases/latest", {
+      headers: { "user-agent": "noobify-relay", accept: "application/vnd.github+json" },
+      cf: { cacheTtl: 600, cacheEverything: true },
+    });
+    if (answer.ok) {
+      const release = await answer.json();
+      const setup = (release.assets || []).find((a) => /^Noobify-[0-9.]+-setup\.exe$/.test(a.name));
+      if (setup && setup.browser_download_url.startsWith("https://github.com/")) {
+        return Response.redirect(setup.browser_download_url, 302);
+      }
+    }
+  } catch {}
+  return Response.redirect(RELEASES, 302);
+}
 const PLAYABLE = /^(youtube:[A-Za-z0-9_-]{6,20}|soundcloud:[0-9A-Za-z:_-]{1,40}|spotify:track:[A-Za-z0-9]{22}|deezer:[0-9]{1,20})$/;
 
 const escape = (s) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -89,7 +111,7 @@ small{display:block;margin-top:18px;color:var(--dim);font-size:13px}
 ${along ? `<a class="btn play" href="${escape(along)}">Ask to listen along</a>
 <p class="note">Your friend gets a request in noobify. Once they accept, you hear what they hear, and either of you can pause, skip or pick the next song.</p>
 <a class="btn get" href="${escape(open)}">Just play this song</a>` : `<a class="btn play" href="${escape(open)}">Play on noobify</a>`}
-<a class="btn get" href="${GET}">Get noobify for Windows. It's free</a>
+<a class="btn get" href="${GET}">New to noobify? See what it is and get it free</a>
 <a class="web" href="${escape(onTheWeb(uri, title, artist))}">or listen on the web</a>
 <small>noobify plays YouTube, SoundCloud and your Spotify library in one place, with lyrics, music videos and listening along with friends on Discord.</small>
 </main>
@@ -103,6 +125,12 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === "/play") {
       return playPage(url);
+    }
+    if (url.pathname === "/download") {
+      return download();
+    }
+    if (url.pathname === "/get") {
+      return Response.redirect(GET, 302);
     }
     const match = url.pathname.match(/^\/room\/([^/]+)$/);
     if (!match) {

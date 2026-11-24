@@ -319,7 +319,16 @@ fn activity(song: Option<(&Value, i64)>) -> Value {
         "state": line(&artists),
         "timestamps": {"start": start},
         // noobify's logo sits on the cover, as Spotify's does on theirs.
-        "assets": {"large_text": line(album), "large_url": Some(&song).filter(|u| fits(u)), "small_image": LOGO, "small_text": "noobify: click the song to ask to listen along", "small_url": PAGE},
+        // Every part of the status leads to listening along (the song's page asks, and
+        // offers noobify to a friend without it), and says so where it shows: the line
+        // under the artists, and on the logo.
+        "assets": {
+            "large_text": line(&format!("Click to listen along · {album}")),
+            "large_url": Some(&song).filter(|u| fits(u)),
+            "small_image": LOGO,
+            "small_text": "Listen along on noobify",
+            "small_url": Some(&song).filter(|u| fits(u) && u.starts_with(&crate::along::site())).cloned().unwrap_or_else(|| format!("{}/get", crate::along::site())),
+        },
         // Join (seen by everyone but the listener) plays the song along in their
         // noobify. Discord takes this or buttons, not both; the song's title links to it.
         // Everyone listening along shows in it (a friend of a friend's Join joins the
@@ -341,9 +350,8 @@ fn activity(song: Option<(&Value, i64)>) -> Value {
 
 /// The song itself on the web: its video on YouTube when it is one, or else the
 /// song's page on Spotify or Deezer; or failing those, a YouTube search for it.
-/// noobify's logo, and where friends get noobify.
+/// noobify's logo.
 const LOGO: &str = "https://raw.githubusercontent.com/Xylloz/noobify-releases/main/brand/noobify.png";
-const PAGE: &str = "https://github.com/Xylloz/noobify-releases/releases/latest";
 
 /// The song's artists as one line, however the player gave them (one string, or a list).
 fn artists_of(t: &Value) -> String {
@@ -492,8 +500,10 @@ mod tests {
         assert_eq!(a["status_display_type"], 2);
         // The artists as the player gives them (one string), not the album "YouTube".
         assert_eq!(a["state"], "Childish Gambino");
-        assert_eq!(a["assets"]["large_text"], "Redbone");
+        assert_eq!(a["assets"]["large_text"], "Click to listen along · Redbone");
         assert_eq!(a["assets"]["small_image"], super::LOGO);
+        // The logo asks to listen along too, rather than leading to the downloads.
+        assert_eq!(a["assets"]["small_url"], a["details_url"]);
         assert_eq!(a["details_url"], format!("{}/play?u=youtube%3Aabc_-1&d={}&t=Redbone&a=Childish%20Gambino", crate::along::site(), crate::along::room().door));
         assert_eq!(super::song_url("youtube:abc_-1", "Redbone", "Childish Gambino"), "https://www.youtube.com/watch?v=abc_-1");
         assert_eq!(a["state_url"], "https://www.youtube.com/results?search_query=Childish%20Gambino");
