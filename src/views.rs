@@ -12,6 +12,8 @@ use std::time::Duration;
 
 const ROW_H: f32 = 46.0;
 const CARD_MIN: f32 = 150.0;
+/// The folded library's width, its frame included.
+const RAIL_W: f32 = 84.0;
 const CARD_GAP: f32 = 16.0;
 
 /// Something the user did in a page that needs `&mut App` to carry out.
@@ -177,7 +179,10 @@ impl eframe::App for App {
         let bar = egui::Panel::bottom("player").exact_size(96.0).show_separator_line(false).frame(tile(false)).show(ui, |ui| self.player_bar(ui));
         lit_edge(ui, "bar", bar.response.rect.shrink(theme::GAP as f32 / 2.0), active);
         let window_w = ui.max_rect().width();
-        if !focus {
+        if !focus && self.lib_rail {
+            // Folded: covers only, as wide as one, the room going to the page.
+            egui::Panel::left("library-rail").exact_size(RAIL_W).resizable(false).show_separator_line(false).frame(tile(false)).show(ui, |ui| self.sidebar(ui));
+        } else if !focus {
             egui::Panel::left("library").default_size(280.0).size_range(210.0..=(window_w * 0.3).max(210.0)).show_separator_line(false).frame(tile(false)).show(ui, |ui| self.sidebar(ui));
         }
         // On a narrow window the queue would squeeze the page, so it waits for more room.
@@ -846,17 +851,43 @@ impl App {
         // The heading and the tabs start where the covers below do (the rows are inset
         // for their hover); the new playlist button sits over the rows' right edge.
         const INSET: f32 = 6.0;
-        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-        text_in(ui, Rect::from_min_max(row.min + vec2(INSET, 0.0), pos2(row.right() - 30.0, row.bottom())), &format!("{}{}Your Library", icons().playlist, theme::gap()), 15.0, p.text);
-        let add = Rect::from_center_size(pos2(row.right() - 13.0, row.center().y), vec2(26.0, 26.0));
-        if ctl_at(ui, add, "new-playlist", "+", 17.0, p.dim, "New playlist").clicked() {
-            self.dialog = Some(NameDialog { heading: "New playlist", text: String::new(), rename: None, with: Vec::new() });
+        let rail = self.lib_rail;
+        // The library's icon folds it to a rail of covers and back.
+        let fold = |app: &mut Self, ui: &Ui, at: Rect| {
+            let hint = if app.lib_rail { "Open your library" } else { "Fold your library" };
+            if ctl_at(ui, at, "library-fold", icons().playlist, 15.0, if app.lib_rail { p.text } else { p.dim }, hint).clicked() {
+                app.lib_rail = !app.lib_rail;
+                let on = app.lib_rail;
+                config::update(|c| c.lib_rail = on);
+            }
+        };
+        let new_playlist = |app: &mut Self, ui: &Ui, at: Rect| {
+            if ctl_at(ui, at, "new-playlist", "+", 17.0, p.dim, "New playlist").clicked() {
+                app.dialog = Some(NameDialog { heading: "New playlist", text: String::new(), rename: None, with: Vec::new() });
+            }
+        };
+        if rail {
+            // Folded: the icon to open it again, a new playlist, then the covers.
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+            fold(self, ui, Rect::from_center_size(row.center(), vec2(30.0, 30.0)));
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+            new_playlist(self, ui, Rect::from_center_size(row.center(), vec2(30.0, 30.0)));
+            ui.add_space(6.0);
+        } else {
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+            let icon = Rect::from_min_size(pos2(row.left() + INSET - 6.0, row.top()), vec2(26.0, 26.0));
+            fold(self, ui, icon);
+            text_in(ui, Rect::from_min_max(pos2(icon.right() + 4.0, row.top()), pos2(row.right() - 30.0, row.bottom())), "Your Library", 15.0, p.text);
+            new_playlist(self, ui, Rect::from_center_size(pos2(row.right() - 13.0, row.center().y), vec2(26.0, 26.0)));
+            ui.add_space(8.0);
         }
-        ui.add_space(8.0);
         // What the library shows, as tabs like the side panel's: All is a tab of its own,
         // so showing everything is a choice that can be seen, not a chip clicked off.
-        let (tabs, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+        let (tabs, _) = ui.allocate_exact_size(vec2(ui.available_width(), if rail { 0.0 } else { 22.0 }), Sense::hover());
         ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_max(tabs.min + vec2(INSET, 0.0), tabs.max)).layout(Layout::left_to_right(Align::Center)), |ui| {
+            if rail {
+                return;
+            }
             ui.spacing_mut().item_spacing.x = 12.0;
             let counts = [None, Some(self.playlists.len() + self.sc_cards.len() + 1), Some(self.albums.len()), Some(self.artists.len())];
             for ((kind, label), n) in [(None, "All"), (Some(Kind::Playlist), "Playlists"), (Some(Kind::Album), "Albums"), (Some(Kind::Artist), "Artists")].into_iter().zip(counts) {
@@ -877,12 +908,13 @@ impl App {
                 }
             }
         });
-        ui.add_space(8.0);
+        ui.add_space(if rail { 0.0 } else { 8.0 });
         let mut open = None;
         let mut warm = None;
         let mut hide: Option<Card> = None;
         let mut again = false;
-        let wanted = |kind: Kind| self.lib_filter.is_none_or(|f| f == kind);
+        // (The rail shows everything: its tabs are folded away with it.)
+        let wanted = |kind: Kind| rail || self.lib_filter.is_none_or(|f| f == kind);
         // The library keeps its place while pages change beside it.
         egui::ScrollArea::vertical().id_salt("library").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -930,7 +962,9 @@ impl App {
                     });
                 }
             }
-            if let Some(why) = &self.reconnecting {
+            if rail {
+                // (No room for words: the rail's covers say it all.)
+            } else if let Some(why) = &self.reconnecting {
                 // Offline (or Spotify unreachable) at start: what was kept is shown,
                 // and the sign-in is renewed by itself once Spotify answers.
                 ui.add_space(8.0);
@@ -4191,6 +4225,35 @@ fn lib_row(ui: &mut Ui, kind: Kind, c: &Card, here: bool) -> bool {
 /// right-click menu.
 fn lib_row_at(ui: &mut Ui, kind: Kind, c: &Card, here: bool) -> egui::Response {
     let p = pal();
+    let caption = match kind {
+        Kind::Playlist if !c.sub.is_empty() => format!("Playlist · {}", c.sub),
+        Kind::Playlist | Kind::Liked => "Playlist".to_owned(),
+        Kind::Album => format!("Album · {}", c.sub),
+        Kind::Artist => "Artist".to_owned(),
+        _ => c.sub.clone(),
+    };
+    // In the folded rail: the cover alone, its name on hover beside it, and the one
+    // open marked by a bar at its side as well as the highlight.
+    if ui.available_width() < RAIL_W {
+        let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+        let rect = snap(ui, rect);
+        if ui.is_rect_visible(rect) {
+            if resp.hovered() || here {
+                ui.painter().rect_filled(rect, 6.0, p.hover);
+            }
+            let art = Rect::from_center_size(rect.center(), vec2(44.0, 44.0));
+            cover(ui, art, c.art.as_deref(), if kind == Kind::Artist { 22.0 } else { 4.0 }, &c.name, kind);
+            if here {
+                let bar = Rect::from_min_max(pos2(rect.left() - 4.0, art.top() + 12.0), pos2(rect.left() - 1.0, art.bottom() - 12.0));
+                ui.painter().rect_filled(bar, 1.5, p.accent);
+            }
+        }
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        return resp.on_hover_ui_at_pointer(|ui| {
+            ui.label(RichText::new(&c.name).size(13.5).strong().color(if here { p.accent } else { p.text }));
+            ui.label(RichText::new(&caption).size(12.0).color(p.dim));
+        });
+    }
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::click());
     let rect = snap(ui, rect);
     if !ui.is_rect_visible(rect) {
@@ -4203,13 +4266,6 @@ fn lib_row_at(ui: &mut Ui, kind: Kind, c: &Card, here: bool) -> egui::Response {
     cover(ui, art, c.art.as_deref(), if kind == Kind::Artist { 21.0 } else { 3.0 }, &c.name, kind);
     let text = Rect::from_min_max(pos2(art.right() + 10.0, rect.top() + 7.0), pos2(rect.right() - 6.0, rect.bottom() - 7.0));
     let (top, bottom) = text.split_top_bottom_at_fraction(0.54);
-    let caption = match kind {
-        Kind::Playlist if !c.sub.is_empty() => format!("Playlist · {}", c.sub),
-        Kind::Playlist | Kind::Liked => "Playlist".to_owned(),
-        Kind::Album => format!("Album · {}", c.sub),
-        Kind::Artist => "Artist".to_owned(),
-        _ => c.sub.clone(),
-    };
     text_in(ui, top, &c.name, 14.0, if here { p.accent } else { p.text });
     text_in(ui, bottom, &caption, 12.0, p.dim);
     resp

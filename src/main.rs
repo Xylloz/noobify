@@ -340,6 +340,8 @@ struct App {
     artists: Vec<Card>,
     /// Sidebar chip: show only this kind of library item.
     lib_filter: Option<Kind>,
+    /// The library folded into a rail of covers (see `config::lib_rail`).
+    lib_rail: bool,
     recent: Vec<Track>,
     /// Every song played in noobify, newest first, with when (seconds since 1970).
     /// Kept on disk, so songs from days ago can be found again.
@@ -1303,6 +1305,7 @@ impl App {
             albums: Vec::new(),
             artists: library::artists(&[]),
             lib_filter: None,
+            lib_rail: config::load().lib_rail,
             recent: Vec::new(),
             history: std::fs::read(history_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
             heard_uri: String::new(),
