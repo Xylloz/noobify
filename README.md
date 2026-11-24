@@ -37,8 +37,10 @@ Written in Rust with [egui](https://github.com/emilk/egui). Free and MIT license
 
 ## Get it
 
-**[Download the latest version](https://github.com/Xylloz/noobify-releases/releases/latest)**
-and run `Noobify-<version>-setup.exe`. Installed copies update themselves.
+**[Download the installer](https://relay.example.invalid/download)** (always the
+newest `Noobify-<version>-setup.exe`) and open it. If Windows says "Windows protected your
+PC", click **More info**, then **Run anyway**: noobify isn't code signed yet. Installed
+copies update themselves.
 
 The [releases page](https://github.com/Xylloz/noobify-releases) has the full tour for
 people installing it. What changed in each version is in [CHANGELOG.md](CHANGELOG.md).

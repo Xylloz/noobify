@@ -22,11 +22,16 @@ VersionInfoProductName={#AppName}
 VersionInfoCompany={#Publisher}
 VersionInfoDescription={#AppName} setup
 VersionInfoCopyright=Copyright (c) 2026 {#Publisher}
-LicenseFile=LICENSE
 DefaultDirName={localappdata}\Programs\{#AppName}
 PrivilegesRequired=lowest
 DisableProgramGroupPage=yes
-DisableDirPage=auto
+; As few pages as can be, for people installing their first app from a link: the
+; shortcut choice, then installing, then the finish page that opens noobify. No licence
+; to accept (MIT asks nothing of the person using it; it's in LICENSES.txt), no folder
+; to choose (per user, where Windows keeps such apps; /DIR= still picks one), no summary
+; to confirm.
+DisableDirPage=yes
+DisableReadyPage=yes
 UninstallDisplayName={#AppName}
 UninstallDisplayIcon={app}\{#AppExe}
 SetupIconFile={#IconFile}
@@ -46,7 +51,8 @@ CloseApplications=yes
 RestartApplications=no
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+; (Ticked: someone new to it looks for it on the desktop.)
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
 ; README.txt is about the zip (unzip, then run), so it stays out.

@@ -84,8 +84,8 @@ zip="dist/Noobify-$version.zip"
 [ -n "$check" ] && setup="dist/Noobify-$version-setup.exe"
 [ -n "$setup" ] || { echo "release.sh: no setup program was built; Inno Setup 6 is needed (winget install JRSoftware.InnoSetup)" >&2; exit 1; }
 
-# The release's notes: this version's section of CHANGELOG.md, word for word, then how
-# to install it.
+# The release's notes: how to get it first (people new to noobify land here from a
+# link), then this version's section of CHANGELOG.md, word for word.
 notes="dist/notes-$version.md"
 [ -z "$check" ] || notes="$(mktemp)"
 NOOBIFY_VERSION="$version" NOOBIFY_SETUP="$(basename "$setup")" NOOBIFY_ZIP="$(basename "$zip")" "$python" - > "$notes" <<'EOF'
@@ -95,17 +95,31 @@ text = open("CHANGELOG.md", encoding="utf-8").read()
 found = re.search(r"^## " + re.escape(env["NOOBIFY_VERSION"]) + r"\s*$(.*?)(?=^## |\Z)", text, re.M | re.S)
 if not found:
     sys.exit("release.sh: CHANGELOG.md has no section for " + env["NOOBIFY_VERSION"])
+repo = env.get("NOOBIFY_RELEASE_REPO", "Xylloz/noobify-releases")
+base = f"https://github.com/{repo}/releases/download/v{env['NOOBIFY_VERSION']}"
+setup, zip_ = env["NOOBIFY_SETUP"], env["NOOBIFY_ZIP"]
+print(f"""### New here? Download noobify
+
+**[Download the installer]({base}/{setup})** ({setup}). This is the one you want.
+
+1. Open the file you downloaded.
+2. If Windows says **"Windows protected your PC"**, click **More info**, then **Run anyway**. noobify isn't code signed yet, so Windows doesn't recognise who made it. That's all the warning means. It isn't a virus being found: every release is scanned, see the results at the bottom.
+3. Open noobify from the Start menu. It keeps itself up to date from then on.
+
+Already have noobify? It updates itself, nothing to do. Your settings, history and saved songs are kept.
+
+<details><summary>Portable version (zip), only if you know you want it</summary>
+
+[Download {zip_}]({base}/{zip_}), unzip it anywhere and run `noobify.exe`. It tells you when there's a new version, but you swap it in by hand. Most people should use the installer.
+</details>
+
+## What's new in {env['NOOBIFY_VERSION']}
+<!-- summary -->""")
 print(found.group(1).strip())
-print()
-print("### Install")
-print(f"- **Windows installer (recommended)**: download `{env['NOOBIFY_SETUP']}` and run it. Installed copies update themselves from then on.")
-print(f"- **Portable**: unzip `{env['NOOBIFY_ZIP']}` anywhere and run `noobify.exe`. A portable copy says when a new version is out, but you replace it by hand.")
-print()
-print("Your settings, history and saved songs are kept when you install over an earlier version.")
 EOF
 [ -s "$notes" ] || exit 1
 # The one line an update offer shows: the summary under this version's heading.
-: "${NOOBIFY_NOTES:=$(sed -n '1p' "$notes")}"
+: "${NOOBIFY_NOTES:=$(sed -n '/^<!-- summary -->$/{n;p;q}' "$notes")}"
 export NOOBIFY_NOTES
 if [ -n "$check" ]; then
     rm -f "$notes"

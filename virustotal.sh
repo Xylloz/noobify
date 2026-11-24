@@ -41,18 +41,22 @@ for file in dist/Noobify-"$version"-setup.exe dist/Noobify-"$version".zip; do
     flagged=$((bad + odd))
     total=$((bad + odd + clean + harmless))
     name="$(basename "$file")"
-    lines+=("- [\`$name\`](https://www.virustotal.com/gui/file/$sha): $flagged of $total scanners flagged it")
+    # Named for what it is, with the report linked apart: a file name as the link read
+    # as the download itself.
+    case "$name" in *-setup.exe) what="Installer" ;; *) what="Portable zip" ;; esac
+    lines+=("- $what: **$flagged of $total** antivirus engines flagged it ([scan report](https://www.virustotal.com/gui/file/$sha))")
     echo "virustotal.sh: $name, $flagged of $total flagged"
 done
 [ ${#lines[@]} -gt 0 ] || exit 0
 found="$(printf '%s\n' "${lines[@]}")"
+why="These are links to VirusTotal's reports, not downloads. Windows' \"Windows protected your PC\" warning isn't one of these results: it shows for new apps that aren't code signed yet. Click **More info**, then **Run anyway**."
 
 # The release's notes, with the scan added (or replaced, if this is run again).
 notes="$(mktemp)"
-gh release view "v$version" --repo "$repo" --json body --jq .body | FOUND="$found" "$python" -c '
+gh release view "v$version" --repo "$repo" --json body --jq .body | FOUND="$found" WHY="$why" "$python" -c '
 import os, re, sys
-body = re.sub(r"\n*### VirusTotal\n.*?(?=\n### |\Z)", "", sys.stdin.read(), flags=re.S).rstrip()
-print(body + "\n\n### VirusTotal\n" + os.environ["FOUND"])
+body = re.sub(r"\n*### (VirusTotal|Virus scans)\n.*?(?=\n#{2,3} |\Z)", "", sys.stdin.read(), flags=re.S).rstrip()
+print(body + "\n\n### Virus scans\nEvery release is scanned by VirusTotal before you get it.\n\n" + os.environ["FOUND"] + "\n\n" + os.environ["WHY"])
 ' > "$notes"
 gh release edit "v$version" --repo "$repo" --notes-file "$notes"
 
