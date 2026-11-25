@@ -533,6 +533,9 @@ struct App {
     queue_drag: Option<usize>,
     /// The library row being dragged to a place among the pins (see `pinned`).
     lib_drag: Option<pinned::Pin>,
+    /// A playlist's name being changed where it is, at the top of its page: the visit
+    /// to that page, what is typed, and whether the field is yet to take the keys.
+    title_edit: Option<(u64, String, bool)>,
     /// Recent's sections folded shut ("Yesterday", "Earlier"…), for this session.
     recent_folded: std::collections::HashSet<&'static str>,
     /// Which source a search's songs are shown from (0 for all), and the visit it was
@@ -1469,6 +1472,7 @@ impl App {
             side_party: false,
             queue_drag: None,
             lib_drag: None,
+            title_edit: None,
             // The oldest section starts shut: what was just played is what is looked for.
             recent_folded: ["Earlier"].into_iter().collect(),
             search_tab: (0, 0),
@@ -3492,7 +3496,13 @@ impl App {
                 return;
             }
             Edit::Rename(id, name) => {
-                self.page.title = name.clone();
+                // (Renamed from the library, it needn't be the page open.)
+                if self.page.playlist_id.as_deref() == Some(id.as_str()) {
+                    self.page.title = name.clone();
+                    if let Some(Nav::Playlist(c)) = &mut self.nav {
+                        c.name = name.clone();
+                    }
+                }
                 library::rename(&id, &name);
                 format!("Renamed to \"{name}\"")
             }
@@ -4036,7 +4046,8 @@ impl App {
                 Page { title: "Home".into(), tiles, sections, ..Default::default() }
             }
             Nav::Liked => Page { label: "playlist", title: "Liked Songs".into(), tracks, ..Default::default() },
-            Nav::Playlist(c) => Page { label: "playlist", title: c.name.clone(), sub: c.sub.clone(), tracks, ..Default::default() },
+            // (One made here, in the profile it runs in, can be changed as one is.)
+            Nav::Playlist(c) => Page { label: "playlist", title: c.name.clone(), sub: c.sub.clone(), tracks, playlist_id: library::is_own(&c.id).then(|| c.id.clone()), ..Default::default() },
             Nav::Album(id) => match show_set() {
                 Some(_) => {
                     let first = tracks[0].clone();
@@ -4124,7 +4135,16 @@ impl App {
             Some("album") => self.open(ctx, Nav::Album("demo".into())),
             Some("artist") => self.open(ctx, Nav::Artist(Self::demo_cards("Artist").remove(0))),
             Some("liked") => self.open(ctx, Nav::Liked),
+            Some("playlist") => {
+                if let Some(c) = self.playlists.first().cloned() {
+                    self.open(ctx, Nav::Playlist(c));
+                }
+            }
             _ => {}
+        }
+        // `--rename-title`: the open playlist's name being changed in place, to look at.
+        if std::env::args().any(|a| a == "--rename-title") {
+            self.title_edit = Some((self.visit, self.page.title.clone(), true));
         }
         // The downloaded page's songs that couldn't be had, as its Download button opens.
         if std::env::args().any(|a| a == "--download-fails") {

@@ -1189,6 +1189,8 @@ impl App {
         }
         let (listed, pins) = crate::pinned::ordered(&crate::pinned::all(), listed, |(_, key, _)| key.clone());
         let mut pin: Option<(Pin, bool)> = None;
+        let mut rename = None;
+        let mut recover = None;
         // The pinned rows, where they are, for one dragged among them.
         let mut pinned_rows: Vec<(Rect, Pin)> = Vec::new();
         let pointer = ctx.pointer_interact_pos();
@@ -1222,7 +1224,18 @@ impl App {
                     warm = Some(nav_for(kind, c));
                 }
                 row.context_menu(|ui| {
+                    // A playlist made here can be renamed and given a cover from here too.
                     let own = kind == Kind::Playlist && crate::library::is_own(&c.id);
+                    if own {
+                        if ui.button("Rename…").clicked() {
+                            rename = Some(c.clone());
+                            ui.close();
+                        }
+                        if ui.button("Change cover…").clicked() {
+                            recover = Some(c.id.clone());
+                            ui.close();
+                        }
+                    }
                     let hint = if is_pinned { "Takes it off the top of your library." } else { "Keeps it at the top of your library. Pinned ones can be dragged into an order." };
                     if ui.button(if is_pinned { "Unpin" } else { "Pin" }).on_hover_text(hint).clicked() {
                         pin = Some((key.clone(), !is_pinned));
@@ -1299,6 +1312,12 @@ impl App {
         }
         if let Some((key, on)) = pin {
             crate::pinned::set(&key, on);
+        }
+        if let Some(c) = rename {
+            self.dialog = Some(NameDialog { heading: "Rename playlist", text: c.name.clone(), rename: Some(c.id.clone()), with: Vec::new() });
+        }
+        if let Some(id) = recover {
+            self.edit(&ctx, Edit::Cover(id, true));
         }
         if again {
             self.refresh_library(&ctx);
@@ -1437,7 +1456,56 @@ impl App {
                         ui.add_space(if self.page.label.is_empty() { 0.0 } else if round { 30.0 } else { 14.0 });
                         ui.label(RichText::new(caption(self.page.label)).size(12.0).color(p.accent2));
                     }
-                    ui.add(Label::new(RichText::new(&self.page.title).size(if is_home { 24.0 } else if round { 44.0 } else { 32.0 }).strong().family(theme::bold())).truncate());
+                    let size = if is_home { 24.0 } else if round { 44.0 } else { 32.0 };
+                    let title = RichText::new(&self.page.title).size(size).strong().family(theme::bold());
+                    // A playlist made here is renamed where its name is: by a double-click
+                    // on it, or the pencil beside it while it's pointed at.
+                    match self.page.playlist_id.clone().filter(|id| crate::library::is_own(id)) {
+                        Some(id) if self.title_edit.as_ref().is_some_and(|(visit, ..)| *visit == self.visit) => {
+                            let Some((_, text, fresh)) = &mut self.title_edit else { unreachable!() };
+                            let field = egui::TextEdit::singleline(text).font(FontId::new(size, theme::bold())).desired_width(ui.available_width().min(560.0)).margin(vec2(0.0, 0.0)).show(ui);
+                            let edit = &field.response;
+                            if std::mem::take(fresh) {
+                                // Taken in whole, so typing replaces it.
+                                let mut state = field.state.clone();
+                                state.cursor.set_char_range(Some(egui::text_selection::CCursorRange::select_all(&field.galley)));
+                                state.store(ui.ctx(), edit.id);
+                                edit.request_focus();
+                            } else if edit.lost_focus() {
+                                // Enter keeps the new name (an empty one isn't taken: it stays
+                                // open for one); Escape or a click elsewhere leaves it as it was.
+                                let name = text.trim().to_owned();
+                                let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                                if enter && name.is_empty() {
+                                    edit.request_focus();
+                                } else {
+                                    if enter && name != self.page.title {
+                                        act = Some(Act::Edit(Edit::Rename(id, name)));
+                                    }
+                                    self.title_edit = None;
+                                }
+                            }
+                        }
+                        Some(_) => {
+                            let mut start = false;
+                            ui.horizontal(|ui| {
+                                // (Room is kept for the pencil, so a long name doesn't hide it.)
+                                let name = ui.scope(|ui| {
+                                    ui.set_max_width(ui.available_width() - 34.0);
+                                    ui.add(Label::new(title).truncate().selectable(false).sense(Sense::click()))
+                                }).inner;
+                                let pencil = Rect::from_center_size(pos2(name.rect.right() + 18.0, name.rect.center().y), vec2(26.0, 26.0));
+                                if ui.rect_contains_pointer(name.rect.union(pencil)) {
+                                    start |= ctl_at(ui, pencil, "rename-title", "\u{f040}", 14.0, p.dim, "Rename").clicked();
+                                }
+                                start |= name.double_clicked();
+                            });
+                            if start {
+                                self.title_edit = Some((self.visit, self.page.title.clone(), true));
+                            }
+                        }
+                        None => drop(ui.add(Label::new(title).truncate())),
+                    }
                     if !self.page.sub.is_empty() {
                         match album_by(&self.page) {
                             Some(by) => {
