@@ -190,8 +190,9 @@ pub(crate) fn share(on: bool) {
     }
     let track = s.current().filter(|_| on).cloned();
     let (pos, playing) = (s.position_ms(), s.playing);
+    let next = if on { s.coming(15) } else { Vec::new() };
     drop(s);
-    crate::along::share(track.as_ref().map(|t| (t, pos, playing)));
+    crate::along::share(track.as_ref().map(|t| (t, pos, playing)), &next);
 }
 
 /// Reads what Discord sent by itself since last time (a friend's Join), without

@@ -174,7 +174,26 @@ fn now_ms() -> i64 {
 /// Tells the room what this noobify plays (`None`: nothing shared): the song, where in
 /// it, and whether it plays. Called each second; only a change is sent on. The
 /// connection to the relay is only held while something is shared.
-pub fn share(now: Option<(&Track, u32, bool)>) {
+/// The host's next songs, as the room last said (`None`: not listening along). Each
+/// only as much as a row shows of it.
+static ROOM_QUEUE: Mutex<Option<Vec<Track>>> = Mutex::new(None);
+
+/// What plays next in the room this noobify listens along in, by its host's queue.
+pub fn room_queue() -> Option<Vec<Track>> {
+    ROOM_QUEUE.lock().unwrap().clone()
+}
+
+/// The songs coming up, shared with the room as small as a queue's row needs them, as
+/// many as fit the relay's 8 KB for a message beside the song playing.
+fn next_shared(next: &[Track]) -> Vec<Value> {
+    let mut out: Vec<Value> = next.iter().take(15).map(|t| json!({"uri": t.uri, "name": t.name, "artists": t.artists, "art": t.art, "duration_ms": t.duration_ms})).collect();
+    while !out.is_empty() && serde_json::to_string(&out).map_or(0, |s| s.len()) > 4500 {
+        out.pop();
+    }
+    out
+}
+
+pub fn share(now: Option<(&Track, u32, bool)>, next: &[Track]) {
     if following().is_some() {
         return; // the room is someone else's
     }
@@ -189,7 +208,8 @@ pub fn share(now: Option<(&Track, u32, bool)>) {
             }
         }
         // `ctl`: this host carries out what its listeners ask (older ones don't).
-        json!({"track": track, "start": start, "playing": playing, "ctl": true})
+        // `next`: the host's queue, which its listeners see as the room's.
+        json!({"track": track, "start": start, "playing": playing, "ctl": true, "next": next_shared(next)})
     });
     if *shared == said {
         return;
@@ -662,6 +682,7 @@ pub fn following() -> Option<Follow> {
 /// Stops listening along (the song playing carries on, as the listener's own).
 pub fn leave() {
     if let Some(f) = FOLLOWING.lock().unwrap().take() {
+        *ROOM_QUEUE.lock().unwrap() = None;
         f.stop.store(true, Ordering::Relaxed);
         note("left the room");
     }
@@ -782,6 +803,8 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
                                 }
                                 first = false;
                                 let Ok(track) = serde_json::from_value::<Track>(now["track"].clone()) else { continue };
+                                // (An older host shares no queue: none is shown rather than an empty one.)
+                                *ROOM_QUEUE.lock().unwrap() = Some(serde_json::from_value::<Vec<Track>>(now["next"].clone()).unwrap_or_default()).filter(|_| now.get("next").is_some());
                                 let same = along.as_ref().is_some_and(|a| a.track.uri == track.uri);
                                 let (start, playing) = (now["start"].as_i64().unwrap_or(0), now["playing"] == true);
                                 f.ctl.store(now["ctl"] == true && v["asks"] == true, Ordering::Relaxed);
@@ -950,22 +973,22 @@ mod tests {
     fn a_song_shared_each_second_only_changes_when_it_does() {
         let t = crate::api::Track { uri: "youtube:abc".into(), name: "One".into(), ..Default::default() };
         let start = || super::SHARED.lock().unwrap().as_ref().unwrap()["start"].as_i64().unwrap();
-        super::share(Some((&t, 10_000, true)));
+        super::share(Some((&t, 10_000, true)), &[]);
         let first = start();
         // A second on, a second further in: the same start.
         std::thread::sleep(std::time::Duration::from_millis(300));
-        super::share(Some((&t, 10_300, true)));
+        super::share(Some((&t, 10_300, true)), &[]);
         assert_eq!(start(), first);
         // Paused, it holds still however long it rests.
-        super::share(Some((&t, 10_300, false)));
+        super::share(Some((&t, 10_300, false)), &[]);
         let paused = start();
         std::thread::sleep(std::time::Duration::from_millis(300));
-        super::share(Some((&t, 10_300, false)));
+        super::share(Some((&t, 10_300, false)), &[]);
         assert_eq!(start(), paused);
         // A jump moves it.
-        super::share(Some((&t, 60_000, true)));
+        super::share(Some((&t, 60_000, true)), &[]);
         assert!((first - start() - 50_000).abs() < 1000);
-        super::share(None);
+        super::share(None, &[]);
         assert!(super::SHARED.lock().unwrap().is_none());
     }
 
@@ -986,6 +1009,13 @@ mod tests {
     #[test]
     fn a_jump_meant_for_an_earlier_song_is_not_made_in_this_one() {
         use serde_json::json;
+        // The host's queue goes with the song, kept small enough for the relay.
+        let long = super::Track { uri: "youtube:".to_owned() + &"x".repeat(11), name: "N".repeat(200), artists: "A".repeat(200), art: Some("https://".to_owned() + &"i".repeat(200)), ..Default::default() };
+        let next = super::next_shared(&vec![long; 40]);
+        assert!(!next.is_empty() && next.len() <= 15);
+        assert!(serde_json::to_string(&next).unwrap().len() <= 4500);
+        let back: Vec<super::Track> = serde_json::from_value(serde_json::Value::Array(next)).unwrap();
+        assert_eq!(back[0].name.len(), 200);
         let seek = |uri: &str| json!({"do": "seek", "ms": 1000, "uri": uri});
         assert!(super::for_this_song(&seek("youtube:a"), Some("youtube:a")));
         assert!(!super::for_this_song(&seek("youtube:a"), Some("youtube:b")));

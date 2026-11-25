@@ -3581,6 +3581,22 @@ impl App {
             }
             ui.add_space(14.0);
         }
+        // Listening along, what comes next is the host's queue, not this PC's (which
+        // the room's songs don't go through): songs added here join it.
+        if let Some(room) = crate::along::room_queue() {
+            let next = ui.label(RichText::new(format!("Up next in the party  \u{b7}  {}", room.len())).strong().family(theme::bold()));
+            next.on_hover_text("Your friend's queue, which plays for everyone listening along. Songs you add to the queue join it.");
+            ui.add_space(4.0);
+            if room.is_empty() {
+                ui.label(RichText::new("Nothing queued yet. Add a song and it plays next for everyone.").size(13.0).color(p.dim));
+            }
+            egui::ScrollArea::vertical().id_salt(("room-queue", self.side_visit)).auto_shrink([false, false]).show_rows(ui, 50.0, room.len(), |ui, rows| {
+                for t in &room[rows] {
+                    song_row_with(ui, t, false, &[]);
+                }
+            });
+            return;
+        }
         if upcoming == 0 {
             return;
         }
