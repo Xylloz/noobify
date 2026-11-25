@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex};
 /// How large a picture is kept and sent, on each side.
 pub const SIDE: u32 = 64;
 
-/// The most a picture may take, as a file. One this size, written as text (base64),
-/// still fits a relay message beside its words.
-pub const MOST_BYTES: usize = 6 * 1024;
+/// The most a picture may take, as a file. One this size, written as text (base64, a
+/// third more), still fits a relay message beside its words with room to spare (see
+/// `along::MOST_SENT`); a 64 px JPEG is two or three KB.
+pub const MOST_BYTES: usize = 4608;
 
 fn path() -> std::path::PathBuf {
     crate::config::dir().join("picture.jpg")
@@ -23,7 +24,16 @@ static PICTURE: Mutex<(bool, Option<Arc<Vec<u8>>>)> = Mutex::new((false, None));
 pub fn picture() -> Option<Arc<Vec<u8>>> {
     let mut p = PICTURE.lock().unwrap();
     if !p.0 {
-        *p = (true, std::fs::read(path()).ok().filter(|b| b.len() <= MOST_BYTES).map(Arc::new));
+        let mut kept = std::fs::read(path()).ok();
+        // One kept by an older noobify, when a picture could be larger: made small enough
+        // again, rather than lost.
+        if let Some(big) = kept.take_if(|b| b.len() > MOST_BYTES) {
+            kept = shrunk(&big, u32::MAX);
+            if let Some(small) = &kept {
+                let _ = std::fs::write(path(), small);
+            }
+        }
+        *p = (true, kept.map(Arc::new));
     }
     p.1.clone()
 }
