@@ -531,6 +531,8 @@ struct App {
     side_party: bool,
     /// The queue song being dragged to a new place: its place among those to come.
     queue_drag: Option<usize>,
+    /// The library row being dragged to a place among the pins (see `pinned`).
+    lib_drag: Option<pinned::Pin>,
     /// Recent's sections folded shut ("Yesterday", "Earlier"…), for this session.
     recent_folded: std::collections::HashSet<&'static str>,
     /// Which source a search's songs are shown from (0 for all), and the visit it was
@@ -1466,6 +1468,7 @@ impl App {
             show_queue: true,
             side_party: false,
             queue_drag: None,
+            lib_drag: None,
             // The oldest section starts shut: what was just played is what is looked for.
             recent_folded: ["Earlier"].into_iter().collect(),
             search_tab: (0, 0),

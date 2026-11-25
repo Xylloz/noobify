@@ -1,6 +1,7 @@
 //! What is pinned in Your Library: playlists (made here, Spotify's, SoundCloud's),
 //! albums and artists the listener wants at the top. Liked Songs is always first and
-//! is never one of them. The pins come first in the order they were put in, then everything else in its usual order; a tab of one kind shows that kind's
+//! is never one of them. The pins come first in the order they were put in (or dragged
+//! to), then everything else in its usual order; a tab of one kind shows that kind's
 //! pins first, in the same order among themselves.
 //!
 //! Each is kept by its kind and id, never its place in a list, so a pin holds while
@@ -31,6 +32,13 @@ impl Pin {
     }
 }
 
+/// Where a pin is dropped among the others: just before or just after this one.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Spot {
+    Before(Pin),
+    After(Pin),
+}
+
 fn file() -> std::path::PathBuf {
     config::dir().join("pinned.json")
 }
@@ -45,6 +53,11 @@ pub fn all() -> Vec<Pin> {
 /// Pins (at the end of the pins) or unpins.
 pub fn set(pin: &Pin, on: bool) {
     PINS.edit_if(|pins| ((), toggle(pins, pin, on)));
+}
+
+/// Moves a pin to `to`, pinning it if it wasn't.
+pub fn place(pin: &Pin, to: &Spot) {
+    PINS.edit_if(|pins| ((), moved(pins, pin, to)));
 }
 
 /// Lets go of the pins of playlists made here that are gone. (Not when one is
@@ -67,6 +80,24 @@ fn toggle(pins: &mut Vec<Pin>, pin: &Pin, on: bool) -> bool {
         pins.retain(|p| p != pin);
     }
     on != had
+}
+
+fn moved(pins: &mut Vec<Pin>, pin: &Pin, to: &Spot) -> bool {
+    let (next, after) = match to {
+        Spot::Before(p) => (p, false),
+        Spot::After(p) => (p, true),
+    };
+    if next == pin {
+        return false;
+    }
+    let before = pins.clone();
+    pins.retain(|p| p != pin);
+    let at = match pins.iter().position(|p| p == next) {
+        Some(i) => i + after as usize,
+        None => pins.len(),
+    };
+    pins.insert(at, pin.clone());
+    *pins != before
 }
 
 /// `items` with the pinned ones first, in the pins' order, then the rest as they
@@ -136,26 +167,39 @@ mod tests {
         // Spotify's playlist isn't loaded: the others are pinned as if it weren't there.
         let (all, n) = ordered(&pins, library(), Clone::clone);
         assert_eq!((&names(&all)[..2], n), (&["a2", "p1"][..], 2));
-        // Pinning and unpinning the others keeps it.
+        // Moving the others around keeps it.
+        assert!(moved(&mut pins, &pl("p1"), &Spot::Before(al("a2"))));
         assert!(toggle(&mut pins, &ar("r1"), true));
-        assert!(toggle(&mut pins, &al("a2"), false));
-        assert!(toggle(&mut pins, &al("a2"), true));
-        assert_eq!(pins, [pl("spotify-offline"), pl("p1"), ar("r1"), al("a2")]);
+        assert_eq!(pins, [pl("spotify-offline"), pl("p1"), al("a2"), ar("r1")]);
         // And once it's back it leads, as it was put.
         let mut back = library();
         back.push(pl("spotify-offline"));
         let (all, _) = ordered(&pins, back, Clone::clone);
-        assert_eq!(names(&all)[..4], ["spotify-offline", "p1", "r1", "a2"]);
+        assert_eq!(names(&all)[..4], ["spotify-offline", "p1", "a2", "r1"]);
     }
 
     #[test]
-    fn pinning_twice_keeps_one_and_unpinning_takes_it_out() {
-        let mut pins = vec![pl("p1"), al("a1")];
+    fn pins_are_dragged_into_place_and_an_unpinned_one_dropped_among_them_is_pinned() {
+        let mut pins = vec![pl("p1"), pl("p2"), al("a1")];
+        assert!(moved(&mut pins, &al("a1"), &Spot::Before(pl("p1"))));
+        assert_eq!(pins, [al("a1"), pl("p1"), pl("p2")]);
+        assert!(moved(&mut pins, &al("a1"), &Spot::After(pl("p2"))));
+        assert_eq!(pins, [pl("p1"), pl("p2"), al("a1")]);
+        // Dropped where it already is, or on itself, nothing changes.
+        assert!(!moved(&mut pins, &pl("p2"), &Spot::After(pl("p1"))));
+        assert!(!moved(&mut pins, &pl("p2"), &Spot::Before(pl("p2"))));
+        // One not pinned, dropped among them, is pinned there.
+        assert!(moved(&mut pins, &ar("r1"), &Spot::Before(pl("p2"))));
+        assert_eq!(pins, [pl("p1"), ar("r1"), pl("p2"), al("a1")]);
+        // In the Playlists tab only p1 and p2 are seen: dropping p1 after p2 leaves
+        // the artist and album where they were among the rest.
+        assert!(moved(&mut pins, &pl("p1"), &Spot::After(pl("p2"))));
+        assert_eq!(pins, [ar("r1"), pl("p2"), pl("p1"), al("a1")]);
+        // Pinning twice keeps one; unpinning takes it out.
         assert!(!toggle(&mut pins, &pl("p1"), true));
-        assert!(toggle(&mut pins, &ar("r1"), true));
         assert!(toggle(&mut pins, &pl("p1"), false));
         assert!(!toggle(&mut pins, &pl("p1"), false));
-        assert_eq!(pins, [al("a1"), ar("r1")]);
+        assert_eq!(pins, [ar("r1"), pl("p2"), al("a1")]);
     }
 
     #[test]
@@ -168,7 +212,7 @@ mod tests {
         let _ = std::fs::remove_file(file());
         WRITTEN.edit_if(|pins| ((), toggle(pins, &pl("spotify:37i9dQZF1DXcBWIGoYBM5M"), true)));
         WRITTEN.edit_if(|pins| ((), toggle(pins, &ar("4Z8W4fKeB5YxbusRsdQVPb"), true)));
-        WRITTEN.edit_if(|pins| ((), toggle(pins, &al("1DFixLWuPkv3KT3TnV35m3"), true)));
+        WRITTEN.edit_if(|pins| ((), moved(pins, &al("1DFixLWuPkv3KT3TnV35m3"), &Spot::Before(ar("4Z8W4fKeB5YxbusRsdQVPb")))));
         let written = WRITTEN.read(Vec::clone);
         assert_eq!(READ.read(Vec::clone), written);
         assert_eq!(written.len(), 3);

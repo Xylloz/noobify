@@ -5,7 +5,7 @@ use crate::api::{Card, Track};
 use crate::player::Repeat;
 use crate::theme::{self, icons, pal};
 use crate::keys::{self, Act as Hot};
-use crate::pinned::{Pin, Shelf};
+use crate::pinned::{Pin, Shelf, Spot};
 use crate::{App, Edit, Kind, NameDialog, Nav, config, liked_card, nav_for};
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Frame, Key, Label, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
@@ -1189,7 +1189,11 @@ impl App {
         }
         let (listed, pins) = crate::pinned::ordered(&crate::pinned::all(), listed, |(_, key, _)| key.clone());
         let mut pin: Option<(Pin, bool)> = None;
-        egui::ScrollArea::vertical().id_salt("library").auto_shrink([false, false]).scroll_bar_visibility(bar).show(ui, |ui| {
+        // The pinned rows, where they are, for one dragged among them.
+        let mut pinned_rows: Vec<(Rect, Pin)> = Vec::new();
+        let pointer = ctx.pointer_interact_pos();
+        let mut drop_at = None;
+        let area = egui::ScrollArea::vertical().id_salt("library").auto_shrink([false, false]).scroll_bar_visibility(bar).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             if wanted(Kind::Playlist) && lib_row(ui, Kind::Liked, &liked_card(), matches!(self.nav, Some(Nav::Liked))) {
                 open = Some(Nav::Liked);
@@ -1205,6 +1209,12 @@ impl App {
                 if kind == Kind::Playlist && ui.is_rect_visible(row.rect) {
                     targets.push((row.rect.intersect(ui.clip_rect()), c.clone()));
                 }
+                if is_pinned {
+                    pinned_rows.push((row.rect, key.clone()));
+                }
+                if row.drag_started() {
+                    self.lib_drag = Some(key.clone());
+                }
                 if row.clicked() {
                     open = Some(nav_for(kind, c));
                 }
@@ -1213,7 +1223,7 @@ impl App {
                 }
                 row.context_menu(|ui| {
                     let own = kind == Kind::Playlist && crate::library::is_own(&c.id);
-                    let hint = if is_pinned { "Takes it off the top of your library." } else { "Keeps it at the top of your library." };
+                    let hint = if is_pinned { "Takes it off the top of your library." } else { "Keeps it at the top of your library. Pinned ones can be dragged into an order." };
                     if ui.button(if is_pinned { "Unpin" } else { "Pin" }).on_hover_text(hint).clicked() {
                         pin = Some((key.clone(), !is_pinned));
                         ui.close();
@@ -1229,6 +1239,14 @@ impl App {
                         ui.close();
                     }
                 });
+            }
+            // A row dragged among the pins: where it would go, marked by a line.
+            if let (Some(dragged), Some(at)) = (&self.lib_drag, pointer) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                if let Some((spot, y)) = drop_spot(&pinned_rows, dragged, at.y).filter(|_| ui.clip_rect().x_range().contains(at.x)) {
+                    ui.painter().hline(pinned_rows[0].0.x_range(), y, Stroke::new(2.0, p.accent));
+                    drop_at = Some(spot);
+                }
             }
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("drop-lists"), targets));
             if rail {
@@ -1260,6 +1278,25 @@ impl App {
                 }
             }
         });
+        if let Some(dragged) = self.lib_drag.clone() {
+            // Near the top or bottom edge, the list scrolls to follow the dragged row.
+            if let Some(at) = pointer {
+                let view = area.inner_rect;
+                let step = if at.y < view.top() + 24.0 { 8.0 } else if at.y > view.bottom() - 24.0 { -8.0 } else { 0.0 };
+                if step != 0.0 && view.x_range().contains(at.x) {
+                    ui.scroll_with_delta(vec2(0.0, step));
+                    ui.ctx().request_repaint();
+                }
+            }
+            if !ui.input(|i| i.pointer.any_down()) {
+                // Let go: among the pins it goes there (pinned, if it wasn't); anywhere
+                // else, nothing changes.
+                if let Some(spot) = drop_at {
+                    crate::pinned::place(&dragged, &spot);
+                }
+                self.lib_drag = None;
+            }
+        }
         if let Some((key, on)) = pin {
             crate::pinned::set(&key, on);
         }
@@ -5197,16 +5234,31 @@ fn nav_pill(ui: &mut Ui, at: Option<usize>, can_back: bool, can_forward: bool, n
     clicked
 }
 
+/// Where a library row dragged to `y` would go among the pinned rows `pins` (top to
+/// bottom), and the height to mark it at: before the first whose middle is below the
+/// pointer, else after the last. One not pinned goes there only when let go among them
+/// (or just under the last): anywhere further down it stays as it is.
+fn drop_spot(pins: &[(Rect, Pin)], dragged: &Pin, y: f32) -> Option<(Spot, f32)> {
+    let (last, rect) = pins.last().map(|(r, p)| (p, *r))?;
+    let gap = 1.0;
+    match pins.iter().find(|(r, _)| y < r.center().y) {
+        Some((r, p)) => Some((Spot::Before(p.clone()), r.top() - gap)),
+        None if pins.iter().any(|(_, p)| p == dragged) || y < rect.bottom() + rect.height() / 2.0 => Some((Spot::After(last.clone()), rect.bottom() + gap)),
+        None => None,
+    }
+}
+
 /// One library entry in the sidebar: artwork, name and what kind of thing it is.
 fn lib_row(ui: &mut Ui, kind: Kind, c: &Card, here: bool) -> bool {
     lib_row_at(ui, kind, c, here, None).clicked()
 }
 
 /// A row of the library sidebar; the answer says whether it was clicked, and takes a
-/// right-click menu. `pinned` is whether it is pinned, for one that can be.
+/// right-click menu. `pinned` is whether it is pinned, for one that can be: that one
+/// can also be dragged (among the pins, see `sidebar`).
 fn lib_row_at(ui: &mut Ui, kind: Kind, c: &Card, here: bool, pinned: Option<bool>) -> egui::Response {
     let p = pal();
-    let sense = Sense::click();
+    let sense = if pinned.is_some() { Sense::click_and_drag() } else { Sense::click() };
     let caption = match kind {
         Kind::Playlist if !c.sub.is_empty() => format!("Playlist · {}", c.sub),
         Kind::Playlist | Kind::Liked => "Playlist".to_owned(),
