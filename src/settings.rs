@@ -138,7 +138,7 @@ pub(crate) fn field(ui: &mut Ui, id: &str, saved: &str, hint: &str, secret: bool
 }
 
 /// An on/off switch. True when it was clicked.
-fn switch(ui: &mut Ui, on: bool) -> bool {
+pub(crate) fn switch(ui: &mut Ui, on: bool) -> bool {
     let p = theme::pal();
     let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 20.0), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -219,6 +219,27 @@ pub enum Unfolded {
 }
 
 impl App {
+    /// Asks for a picture of the listener (`pick`), or takes theirs away, and says how
+    /// that went. The file dialog waits on a thread of its own.
+    pub(crate) fn pick_picture(&self, ctx: &egui::Context, pick: bool) {
+        let (tx, wake) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let path = if pick {
+                let Some(path) = rfd::FileDialog::new().set_title("Pick a picture of you").add_filter("Pictures", &["jpg", "jpeg", "png", "gif", "webp"]).pick_file() else { return };
+                Some(path)
+            } else {
+                None
+            };
+            let said = match crate::profile::set(path.as_deref()) {
+                Ok(()) => if pick { "Picture changed" } else { "Picture removed" }.to_owned(),
+                Err(why) => why,
+            };
+            crate::along::picture_changed();
+            let _ = tx.send(crate::Msg::Toast(said));
+            wake.request_repaint();
+        });
+    }
+
     pub(crate) fn settings_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let mut area = egui::ScrollArea::vertical().id_salt(("settings", self.visit)).auto_shrink([false, false]);
@@ -499,12 +520,11 @@ impl App {
         self.performance(ui);
 
         heading(ui, "CONNECTIONS");
-        if self.no_spotify {
-            let mut named = None;
-            row(ui, "Your name", "What the top-right corner calls you, and friends in a listening party with you.", |ui| named = field(ui, "profile-name", &cfg.profile_name, &self.profile_name(), false));
-            if let Some(name) = named {
-                config::update(|c| c.profile_name = name);
-            }
+        // (Empty, the name is Spotify's, or the Windows account's without it.)
+        let mut named = None;
+        row(ui, "Your name", "What the top-right corner calls you, and friends in a listening party with you.", |ui| named = field(ui, "profile-name", &cfg.profile_name, &self.profile_name(), false));
+        if let Some(name) = named {
+            config::update(|c| c.profile_name = name);
         }
         // The picture beside the name, here and in a listening party.
         let pictured = crate::profile::picture().is_some();
@@ -518,22 +538,7 @@ impl App {
             }
         });
         if let Some(pick) = pick {
-            let (tx, wake) = (self.tx.clone(), ui.ctx().clone());
-            std::thread::spawn(move || {
-                let path = if pick {
-                    let Some(path) = rfd::FileDialog::new().set_title("Pick a picture of you").add_filter("Pictures", &["jpg", "jpeg", "png", "gif", "webp"]).pick_file() else { return };
-                    Some(path)
-                } else {
-                    None
-                };
-                let said = match crate::profile::set(path.as_deref()) {
-                    Ok(()) => if pick { "Picture changed" } else { "Picture removed" }.to_owned(),
-                    Err(why) => why,
-                };
-                crate::along::picture_changed();
-                let _ = tx.send(crate::Msg::Toast(said));
-                wake.request_repaint();
-            });
+            self.pick_picture(ui.ctx(), pick);
         }
         let about = if self.no_spotify { "Adds your playlists, liked songs and Spotify's own mixes.".to_owned() } else { format!("Signed in as {}.", self.user) };
         let mut out = false;
@@ -636,6 +641,11 @@ impl App {
         row(ui, "What's new", "What changed in this version and the ones before.", |ui| show = chip(ui, "Show", false));
         if show {
             self.news = Some(String::new());
+        }
+        let mut tour = false;
+        row(ui, "Tour", "A minute's look around noobify, step by step.", |ui| tour = chip(ui, "Take the tour again", false));
+        if tour {
+            self.open_tour();
         }
 
         // For the few who want them: keys and tokens of their own.

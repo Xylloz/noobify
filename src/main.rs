@@ -46,6 +46,7 @@ mod said;
 mod scenes;
 mod viz;
 mod theme;
+mod tour;
 mod wallpaper;
 mod views;
 mod settings;
@@ -610,6 +611,8 @@ struct App {
     video: Option<(String, video::Video, Option<egui::TextureHandle>)>,
     /// Offline mode with made-up data, for working on the look.
     demo: bool,
+    /// The tour of noobify, while it is open (see `tour`).
+    tour: Option<tour::Tour>,
 }
 
 /// Records why noobify died in crash.log in the settings folder, and with `tell` says
@@ -1331,6 +1334,9 @@ fn artist_facts(since: Option<u16>, counts: [usize; 4], followers: Option<u64>) 
     facts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
 
+/// The library's songs being looked up and kept behind (see `refresh_library`).
+static FILLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The earliest year among these releases (their dates start with it).
 fn first_year(cards: &[&Card]) -> Option<u16> {
     cards.iter().filter_map(|c| c.date.get(..4)?.parse().ok()).min()
@@ -1525,6 +1531,9 @@ impl App {
             revoicing: None,
             video: None,
             demo: std::env::args().any(|a| a == "--demo"),
+            // A first run's, once its sign-in is done (until then the start screen is
+            // all that shows). `--tour 3` opens it on its third step, for looking at it.
+            tour: tour::Tour::wanted(cfg.tour_seen, std::env::args().skip_while(|a| a != "--tour").nth(1).and_then(|n| n.parse().ok()), crate::offscreen() || std::env::args().any(|a| a == "--demo")),
         };
         // A first run has nothing to be told about: this is the version it knows.
         if app.news.is_none() && !config::dir().join("history.json").exists() {
@@ -1667,6 +1676,12 @@ impl App {
         }
     }
 
+    /// Whether the library's songs are still being looked up and kept, from the wait
+    /// before it to the last song (`shelf::FILLING` says how far, once it has begun).
+    pub(crate) fn library_filling() -> bool {
+        FILLING.load(Ordering::SeqCst)
+    }
+
     /// Fetches the library sidebar (playlists, saved albums, followed artists) in the
     /// background, through the playback session (see `shelf`). When it cannot be read
     /// the sidebar says so, with a way to try again.
@@ -1699,7 +1714,6 @@ impl App {
                     // were kept are asked about (see `lists`): after the first run,
                     // usually nothing at all.
                     // Only one at a time (a retry of the library starts this again).
-                    static FILLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                     if FILLING.swap(true, Ordering::SeqCst) {
                         return;
                     }
@@ -3067,15 +3081,15 @@ impl App {
         });
     }
 
-    /// The name the listener goes by: Spotify's when signed in to it, else the one
-    /// set in Settings, else their Windows account's.
+    /// The name the listener goes by: the one they set (in the tour or Settings), else
+    /// Spotify's when signed in to it, else their Windows account's.
     pub(crate) fn profile_name(&self) -> String {
-        if !self.no_spotify && !self.user.is_empty() {
-            return self.user.clone();
-        }
         let set = config::load().profile_name;
         if !set.trim().is_empty() {
             return set.trim().to_owned();
+        }
+        if !self.no_spotify && !self.user.is_empty() {
+            return self.user.clone();
         }
         let mut name: Vec<char> = std::env::var("USERNAME").unwrap_or_default().chars().collect();
         if let Some(c) = name.first_mut() {

@@ -1,0 +1,468 @@
+//! The tour: a minute's walk round noobify for someone new to it, shown once after
+//! the first sign-in (or the choice to go without Spotify), and again whenever asked
+//! for from Settings or the account menu. It runs while the library comes in behind
+//! it, so by its end most of it is here.
+//!
+//! Each step is a small card over the real window, beside the part it talks about,
+//! which is lit while the rest is dimmed. The window can be used as usual all along:
+//! the dim takes no clicks, only the card does. Where the part isn't on screen (a
+//! window too narrow for the queue, say) the card stands in the middle instead.
+//!
+//! Views say where those parts are each frame (`mark`), so nothing here knows where
+//! anything is drawn.
+
+use crate::theme::{self, pal};
+use crate::{App, Locked, config};
+use eframe::egui::{self, Color32, Id, Key, LayerId, Order, Pos2, Rect, RichText, Stroke, Vec2, pos2, vec2};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The steps in order: each one's name, and the parts of the window it lights (by the
+/// names views `mark` them with). The card goes beside the first that is on screen.
+const STEPS: [(&str, &[&str]); 7] = [
+    ("You", &["account"]),
+    ("Your music", &["library"]),
+    ("Make it yours", &["theme", "now-playing"]),
+    ("Finding music", &["dig", "for-you"]),
+    ("Together", &["party"]),
+    ("Stats", &["account"]),
+    ("Ready", &[]),
+];
+
+/// How far the light reaches past a part, and how round its corners are.
+const HOLE: f32 = 6.0;
+const ROUND: f32 = 10.0;
+/// Kept clear between the card and the window's edge, and the card and what it lights.
+const MARGIN: f32 = 16.0;
+const GAP: f32 = 10.0;
+/// The card's width, where the window has room for it.
+const WIDTH: f32 = 360.0;
+
+/// The tour is open: views note where their parts are (otherwise they needn't).
+static OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Notes where the part `name` is drawn this frame, for the tour to light it. Only
+/// the part that can be seen counts: one scrolled or folded out of view isn't lit.
+pub fn mark(ui: &egui::Ui, name: &'static str, rect: Rect) {
+    if !OPEN.load(Ordering::Relaxed) {
+        return;
+    }
+    let ctx = ui.ctx();
+    let seen = rect.intersect(ui.clip_rect()).intersect(ctx.content_rect());
+    if seen.width() < 4.0 || seen.height() < 4.0 {
+        return;
+    }
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| d.insert_temp(Id::unique(("tour-mark", name)), (seen, pass)));
+}
+
+/// Where `name` was drawn this frame, if it was.
+fn marked(ctx: &egui::Context, name: &str) -> Option<Rect> {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<(Rect, u64)>(Id::unique(("tour-mark", name)))).filter(|(_, at)| *at == pass).map(|(r, _)| r)
+}
+
+/// Where the tour is.
+pub struct Tour {
+    at: usize,
+    /// The name typed on the first step, until it is kept (`None`: not touched).
+    name: Option<String>,
+    /// How big the card came out last frame, to place it before it is drawn.
+    card: Vec2,
+}
+
+/// What a step's buttons asked for.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Move {
+    Back,
+    Next,
+    Skip,
+}
+
+impl Tour {
+    /// The tour to open as noobify starts: on step `asked` (from 1) when asked for,
+    /// else from the start for a listener who hasn't seen it. Never by itself on a
+    /// test run, which has screenshots of other things to take.
+    pub fn wanted(seen: bool, asked: Option<usize>, test_run: bool) -> Option<Tour> {
+        let at = match asked {
+            Some(n) => n.clamp(1, STEPS.len()) - 1,
+            None if !seen && !test_run => 0,
+            None => return None,
+        };
+        Some(Tour { at, name: None, card: vec2(WIDTH, 220.0) })
+    }
+
+    /// On to the next step. False when that was the last, and the tour is done.
+    fn next(&mut self) -> bool {
+        if self.at + 1 >= STEPS.len() {
+            return false;
+        }
+        self.at += 1;
+        true
+    }
+
+    fn back(&mut self) {
+        self.at = self.at.saturating_sub(1);
+    }
+
+    /// Takes a move; false when the tour is over.
+    fn take(&mut self, m: Move) -> bool {
+        match m {
+            Move::Back => {
+                self.back();
+                true
+            }
+            Move::Next => self.next(),
+            Move::Skip => false,
+        }
+    }
+}
+
+/// Where a card of `card`'s size goes in `room`: beside `target` (below, above, then
+/// either side, whichever it fits whole), else in the middle.
+fn place(card: Vec2, room: Rect, target: Option<Rect>) -> Pos2 {
+    let room = room.shrink(MARGIN);
+    let middle = (room.center() - card / 2.0).max(room.min);
+    let Some(t) = target else { return middle };
+    let t = t.expand(GAP);
+    let x = (t.center().x - card.x / 2.0).clamp(room.left(), (room.right() - card.x).max(room.left()));
+    let y = (t.center().y - card.y / 2.0).clamp(room.top(), (room.bottom() - card.y).max(room.top()));
+    let tries = [pos2(x, t.bottom()), pos2(x, t.top() - card.y), pos2(t.right(), y), pos2(t.left() - card.x, y)];
+    tries.into_iter().find(|at| room.contains_rect(Rect::from_min_size(*at, card))).unwrap_or(middle)
+}
+
+/// How far the library is in.
+enum Coming {
+    Here,
+    /// Coming, how far not yet known.
+    Started,
+    /// Songs looked up, of how many.
+    Songs(usize, usize),
+}
+
+impl App {
+    /// Opens the tour at its start (from Settings or the account menu).
+    pub(crate) fn open_tour(&mut self) {
+        self.tour = Tour::wanted(false, Some(1), false);
+    }
+
+    /// Before the views are drawn: they note their parts while the tour is open, and
+    /// Escape ends it (unless it is closing a menu or leaving a text box).
+    pub(crate) fn tour_keys(&mut self, ctx: &egui::Context) {
+        OPEN.store(self.tour.is_some(), Ordering::Relaxed);
+        if self.tour.is_some() && !egui::Popup::is_any_open(ctx) && !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            if let Some(tour) = self.tour.take() {
+                self.end_tour(tour);
+            }
+        }
+    }
+
+    /// Finished or skipped: what was typed is kept, and it isn't shown unasked again.
+    fn end_tour(&mut self, mut tour: Tour) {
+        self.keep_name(&mut tour);
+        config::update(|c| c.tour_seen = true);
+        OPEN.store(false, Ordering::Relaxed);
+    }
+
+    /// The name typed on the first step, kept when it is not the one used already.
+    /// (Emptied, the name is Spotify's again, or the Windows account's.)
+    fn keep_name(&self, tour: &mut Tour) {
+        if let Some(name) = tour.name.take().map(|n| n.trim().to_owned())
+            && name != self.profile_name()
+        {
+            config::update(|c| c.profile_name = name);
+        }
+    }
+
+    fn coming(&self) -> Coming {
+        if self.no_spotify || self.demo || self.library_error.is_some() {
+            return Coming::Here;
+        }
+        if let Some((done, total)) = *crate::shelf::FILLING.locked() {
+            return Coming::Songs(done, total);
+        }
+        if !self.library_read || App::library_filling() { Coming::Started } else { Coming::Here }
+    }
+
+    /// The dim, the light on this step's parts, and its card. After the views, which
+    /// have marked where their parts are by now.
+    pub(crate) fn tour_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut tour) = self.tour.take() else { return };
+        let room = ctx.content_rect();
+        let holes: Vec<Rect> = STEPS[tour.at].1.iter().filter_map(|name| marked(ctx, name)).map(|r| r.expand(HOLE)).collect();
+        dim(ctx, room, &holes);
+        let width = (room.width() - 2.0 * MARGIN).min(WIDTH);
+        let at = place(vec2(width, tour.card.y), room, holes.first().copied());
+        let p = pal();
+        let mut moved = None;
+        let shown = egui::Area::new(Id::unique("tour-card")).order(Order::Foreground).fixed_pos(at).show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(p.bg.to_opaque())
+                .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.55)))
+                .corner_radius(14.0)
+                .shadow(egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(120) })
+                .inner_margin(egui::Margin::symmetric(20, 18))
+                .show(ui, |ui| {
+                    ui.set_width(width - 40.0);
+                    moved = self.tour_card(ui, &mut tour);
+                });
+        });
+        tour.card = shown.response.rect.size();
+        let step = tour.at;
+        match moved {
+            Some(m) if !tour.take(m) => return self.end_tour(tour),
+            // Leaving the first step keeps the name typed there.
+            Some(_) if step == 0 => self.keep_name(&mut tour),
+            _ => {}
+        }
+        if matches!(self.coming(), Coming::Started | Coming::Songs(..)) {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        self.tour = Some(tour);
+    }
+
+    /// One step's card: its words, anything to set right there, and the way on.
+    fn tour_card(&mut self, ui: &mut egui::Ui, tour: &mut Tour) -> Option<Move> {
+        let p = pal();
+        let title = |ui: &mut egui::Ui, words: &str| {
+            ui.label(RichText::new(words).size(19.0).family(theme::bold()).color(p.text));
+            ui.add_space(6.0);
+        };
+        let say = |ui: &mut egui::Ui, words: &str| {
+            ui.add(egui::Label::new(RichText::new(words).size(13.0).color(p.text)).wrap());
+            ui.add_space(6.0);
+        };
+        let aside = |ui: &mut egui::Ui, words: &str, color: Color32| {
+            ui.add(egui::Label::new(RichText::new(words).size(12.0).color(color)).wrap());
+            ui.add_space(6.0);
+        };
+        let spotify = !self.no_spotify;
+        let coming = self.coming();
+        ui.label(RichText::new(format!("{} OF {}", tour.at + 1, STEPS.len())).size(11.0).family(theme::bold()).color(p.accent));
+        ui.add_space(6.0);
+        // (The first and last steps say it their own way.)
+        if (1..STEPS.len() - 1).contains(&tour.at) {
+            title(ui, STEPS[tour.at].0);
+        }
+        match tour.at {
+            0 => {
+                title(ui, "Hi! What should noobify call you?");
+                let mut name = tour.name.clone().unwrap_or_else(|| self.profile_name());
+                let typed = ui.add(egui::TextEdit::singleline(&mut name).char_limit(40).hint_text("Your name").desired_width(f32::INFINITY).background_color(p.hover));
+                if typed.changed() {
+                    tour.name = Some(name);
+                }
+                if typed.lost_focus() {
+                    self.keep_name(tour);
+                }
+                ui.add_space(10.0);
+                let pictured = crate::profile::picture();
+                ui.horizontal(|ui| {
+                    let (mark, _) = ui.allocate_exact_size(vec2(40.0, 40.0), egui::Sense::hover());
+                    crate::views::face(ui, mark, &tour.name.clone().unwrap_or_else(|| self.profile_name()), pictured.as_ref());
+                    ui.add_space(6.0);
+                    if crate::views::chip(ui, if pictured.is_some() { "Change picture" } else { "Pick a picture" }, pictured.is_none()) {
+                        self.pick_picture(ui.ctx(), true);
+                    }
+                    ui.label(RichText::new("or later, in Settings").size(12.0).color(p.dim));
+                });
+                ui.add_space(10.0);
+                say(ui, "Your name and picture sit in the top-right corner, and are what friends see when you listen together.");
+                if spotify && !matches!(coming, Coming::Here) {
+                    aside(ui, "Meanwhile, your Spotify library is coming in.", p.dim);
+                }
+            }
+            1 => {
+                if spotify {
+                    say(ui, "Your liked songs and playlists come in from Spotify, in Spotify's order, and are kept on this PC so they open at once.");
+                } else {
+                    say(ui, "Without Spotify, your library is what you save and make here. Connect Spotify any time from the account menu to bring in your liked songs and playlists, in Spotify's order.");
+                }
+                say(ui, "Playlists you make here mix songs from anywhere: YouTube, SoundCloud, Spotify, and files on your PC.");
+                match coming {
+                    Coming::Songs(done, total) => aside(ui, &format!("Bringing in your library: {} of {} songs", crate::catalog::grouped(done as u64), crate::catalog::grouped(total as u64)), p.accent2),
+                    Coming::Started => aside(ui, "Bringing in your library…", p.accent2),
+                    Coming::Here if spotify => aside(ui, "Your library is in.", p.accent2),
+                    Coming::Here => {}
+                }
+            }
+            2 => {
+                say(ui, "Pick a theme up here. Desktop takes its colours from your wallpaper.");
+                say(ui, "Lyrics opens Now Playing: the cover, lyrics, music video and the visualiser. How the visualiser looks, and everything else, is in Settings, under your name.");
+            }
+            3 => {
+                say(ui, "Dig is an endless shuffle through crates of lesser-known music, for finds you won't hear anywhere else.");
+                say(ui, "For popular picks near what you play, open For You beside the queue. And when the queue runs out, songs like the last one carry on by themselves.");
+            }
+            4 => {
+                say(ui, "Listen along with friends, in time, and share one queue: the party button starts a listening party or joins a friend's. No accounts needed.");
+                if crate::discord::available() {
+                    let on = config::load().discord;
+                    ui.horizontal(|ui| {
+                        if crate::settings::switch(ui, on) {
+                            config::update(|c| c.discord = !on);
+                        }
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Show what you're playing on Discord").size(13.0).color(p.text));
+                    });
+                    ui.add_space(6.0);
+                }
+            }
+            5 => {
+                say(ui, "Your listening stats are under your name: what you play most, and when. They're worked out here and stay on this PC.");
+            }
+            _ => {
+                match coming {
+                    Coming::Here => {
+                        title(ui, "All set");
+                        say(ui, "Search for anything up top, or paste a link, and press play.");
+                    }
+                    Coming::Songs(done, total) => {
+                        title(ui, "Nearly there");
+                        say(ui, &format!("Still bringing in your library ({} of {}): first plays may take a moment.", crate::catalog::grouped(done as u64), crate::catalog::grouped(total as u64)));
+                    }
+                    Coming::Started => {
+                        title(ui, "Nearly there");
+                        say(ui, "Still bringing in your library: first plays may take a moment.");
+                    }
+                }
+                aside(ui, "Take the tour again any time from the account menu or Settings.", p.dim);
+            }
+        }
+        ui.add_space(8.0);
+        let mut moved = None;
+        let last = tour.at + 1 == STEPS.len();
+        ui.horizontal(|ui| {
+            if !last && ui.add(egui::Label::new(RichText::new("Skip tour").size(12.5).color(p.dim)).sense(egui::Sense::click()).selectable(false)).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Esc").clicked() {
+                moved = Some(Move::Skip);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let button = |words: &str, fill: Color32, ink: Color32| egui::Button::new(RichText::new(words).size(13.5).color(ink)).fill(fill).corner_radius(8.0).min_size(vec2(84.0, 30.0));
+                if ui.add(button(if last { "Start listening" } else { "Next" }, p.accent, Color32::WHITE)).clicked() {
+                    moved = Some(Move::Next);
+                }
+                if tour.at > 0 && ui.add(button("Back", p.hover, p.text)).clicked() {
+                    moved = Some(Move::Back);
+                }
+            });
+        });
+        moved
+    }
+}
+
+/// Dims the window but for `holes`, which have round corners and a soft ring of the
+/// accent. Under every window and menu (they stay as they are), over the views.
+fn dim(ctx: &egui::Context, room: Rect, holes: &[Rect]) {
+    // A layer of its own among the views' (the background), drawn after theirs.
+    let painter = ctx.layer_painter(LayerId::new(Order::Background, Id::unique("tour-dim")));
+    let shade = Color32::from_black_alpha(150);
+    let mut mesh = egui::Mesh::default();
+    // The window cut into cells along every hole's edges: each cell outside them all
+    // is shaded.
+    let cuts = |pick: fn(&Rect) -> [f32; 2], ends: [f32; 2]| {
+        let mut at: Vec<f32> = holes.iter().flat_map(|h| pick(h)).map(|v| v.clamp(ends[0], ends[1])).chain(ends).collect();
+        at.sort_by(f32::total_cmp);
+        at.dedup();
+        at
+    };
+    let xs = cuts(|h| [h.left(), h.right()], [room.left(), room.right()]);
+    let ys = cuts(|h| [h.top(), h.bottom()], [room.top(), room.bottom()]);
+    for x in xs.windows(2) {
+        for y in ys.windows(2) {
+            let cell = Rect::from_min_max(pos2(x[0], y[0]), pos2(x[1], y[1]));
+            if !holes.iter().any(|h| h.contains(cell.center())) {
+                mesh.add_colored_rect(cell, shade);
+            }
+        }
+    }
+    // Each hole's corners shaded out to its rounding, as fans from the corner.
+    use std::f32::consts::{FRAC_PI_2, PI};
+    for h in holes {
+        let r = ROUND.min(h.width() / 2.0).min(h.height() / 2.0);
+        let corners = [(h.left_top(), pos2(h.left() + r, h.top() + r), PI), (h.right_top(), pos2(h.right() - r, h.top() + r), PI + FRAC_PI_2), (h.right_bottom(), pos2(h.right() - r, h.bottom() - r), 0.0), (h.left_bottom(), pos2(h.left() + r, h.bottom() - r), FRAC_PI_2)];
+        for (corner, centre, from) in corners {
+            let first = mesh.vertices.len() as u32;
+            mesh.colored_vertex(corner, shade);
+            const STEPS: u32 = 8;
+            for i in 0..=STEPS {
+                let a = from + FRAC_PI_2 * i as f32 / STEPS as f32;
+                mesh.colored_vertex(centre + r * vec2(a.cos(), a.sin()), shade);
+            }
+            for i in 0..STEPS {
+                mesh.add_triangle(first, first + 1 + i, first + 2 + i);
+            }
+        }
+    }
+    painter.add(mesh);
+    let accent = pal().accent;
+    for h in holes {
+        for (out, alpha) in [(6.0, 0.08), (3.0, 0.18), (0.0, 0.9)] {
+            painter.rect_stroke(h.expand(out), ROUND + out, Stroke::new(if out == 0.0 { 1.5 } else { 3.0 }, accent.gamma_multiply(alpha)), egui::StrokeKind::Outside);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steps_go_on_back_and_end() {
+        let mut t = Tour::wanted(false, None, false).unwrap();
+        assert_eq!(t.at, 0);
+        // Back from the first stays on it.
+        assert!(t.take(Move::Back));
+        assert_eq!(t.at, 0);
+        for n in 1..STEPS.len() {
+            assert!(t.take(Move::Next));
+            assert_eq!(t.at, n);
+        }
+        assert!(t.take(Move::Back));
+        assert_eq!(t.at, STEPS.len() - 2);
+        assert!(t.take(Move::Next));
+        // Next on the last ends it, as skipping does anywhere.
+        assert!(!t.take(Move::Next));
+        let mut t = Tour::wanted(false, Some(3), false).unwrap();
+        assert!(!t.take(Move::Skip));
+    }
+
+    #[test]
+    fn shown_once_unless_asked() {
+        // A first run: from the start.
+        assert_eq!(Tour::wanted(false, None, false).map(|t| t.at), Some(0));
+        // Seen, or a test run: not by itself.
+        assert!(Tour::wanted(true, None, false).is_none());
+        assert!(Tour::wanted(false, None, true).is_none());
+        // Asked for: on that step (from 1), whatever was seen, kept to the steps there are.
+        assert_eq!(Tour::wanted(true, Some(5), true).map(|t| t.at), Some(4));
+        assert_eq!(Tour::wanted(true, Some(0), false).map(|t| t.at), Some(0));
+        assert_eq!(Tour::wanted(true, Some(99), false).map(|t| t.at), Some(STEPS.len() - 1));
+    }
+
+    #[test]
+    fn the_card_goes_beside_what_it_lights_or_in_the_middle() {
+        let room = Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0));
+        let card = vec2(360.0, 220.0);
+        // Nothing to light: the middle.
+        assert_eq!(place(card, room, None), pos2(520.0, 340.0));
+        // Something in the top bar: under it, never over it.
+        let theme = Rect::from_min_size(pos2(1200.0, 15.0), vec2(28.0, 28.0));
+        let at = Rect::from_min_size(place(card, room, Some(theme)), card);
+        assert!(at.top() >= theme.bottom() && !at.intersects(theme));
+        assert!(room.shrink(MARGIN).contains_rect(at));
+        // Something in the player bar: above it.
+        let party = Rect::from_min_size(pos2(1100.0, 840.0), vec2(28.0, 28.0));
+        let at = Rect::from_min_size(place(card, room, Some(party)), card);
+        assert!(at.bottom() <= party.top());
+        // The library down the left: beside it.
+        let library = Rect::from_min_max(pos2(8.0, 70.0), pos2(290.0, 790.0));
+        let at = Rect::from_min_size(place(card, room, Some(library)), card);
+        assert!(at.left() >= library.right());
+        // A window too small for it beside anything: the middle.
+        let small = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0));
+        let tall = vec2(360.0, 260.0);
+        assert_eq!(place(tall, small, Some(theme.translate(vec2(-1000.0, 0.0)))), pos2(20.0, 20.0));
+        // Smaller than the card: from its corner, the start of the words in view.
+        let tiny = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 200.0));
+        assert_eq!(place(tall, tiny, None), pos2(MARGIN, MARGIN));
+    }
+}
