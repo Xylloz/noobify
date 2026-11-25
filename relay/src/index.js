@@ -14,6 +14,12 @@
 // which the host's Discord invites carry, and which a knock that was let in is
 // handed. A host that ends the party closes the room for good.
 //
+// The host's noobify keeps the party's list of who is in it: each listener says who they
+// are once (a name and a small picture, from their own noobify) in a "hello" ask, and the
+// relay tells the host when one of them leaves, and stamps each ask with who made it, so
+// one listener can't speak as another. The host hands the pictures on to the room once
+// (see "faces"); they are never kept here.
+//
 // Nothing is kept but the host's key and the token: the song lives in the room's memory while the
 // room is open. Messages are small and few, and a room holds at most ten.
 
@@ -29,7 +35,9 @@ const MOST_ASKS_PER_10S = 15;
 // Knocks waiting on the host at once.
 const MOST_KNOCKS = 5;
 const NAME = (s) => (s || "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 64);
-const ASKS = new Set(["play", "pause", "seek", "next", "prev", "song", "queue"]);
+const ASKS = new Set(["play", "pause", "seek", "next", "prev", "song", "queue", "hello", "move", "drop"]);
+// Who a listener is, as their noobify names itself in its asks (random, its own).
+const BY = /^[A-Za-z0-9_-]{6,40}$/;
 
 const LOGO = "https://raw.githubusercontent.com/Xylloz/noobify-releases/main/brand/noobify.png";
 // What noobify is and how to install it (the download page's README).
@@ -185,6 +193,9 @@ export class Room {
       }
       this.state.acceptWebSocket(server, ["host"]);
       server.serializeAttachment({ role: "host", sent: [] });
+      // Who is listening, for a host coming back to its room: anyone who left while it
+      // was away is no longer in its list.
+      server.send(JSON.stringify({ listeners: this.listeners(), here: this.here() }));
     } else if (role === "listener") {
       // (A room without a token is an older host's, whose id was its only secret.)
       if (token && url.searchParams.get("token") !== token) {
@@ -195,7 +206,7 @@ export class Room {
       }
       this.state.acceptWebSocket(server, ["listener"]);
       server.serializeAttachment({ role: "listener" });
-      const now = this.current();
+      const now = await this.current();
       if (now) {
         server.send(JSON.stringify({ now, listeners: this.listeners(), asks: true }));
       }
@@ -244,8 +255,11 @@ export class Room {
       return; // a knock only waits
     }
     if (seen.role !== "host") {
-      ws.serializeAttachment({ ...seen, sent });
-      this.passAsk(said);
+      // A listener is who their first hello says, from then on.
+      const ask = said && said.ask;
+      const by = !seen.by && ask && ask.do === "hello" && typeof ask.by === "string" && BY.test(ask.by) ? ask.by : seen.by;
+      ws.serializeAttachment({ ...seen, sent, ...(by ? { by } : {}) });
+      this.passAsk(said, by);
       return;
     }
     if (said && (typeof said.let === "string" || typeof said.no === "string")) {
@@ -256,11 +270,23 @@ export class Room {
       this.end();
       return;
     }
+    if (said && Array.isArray(said.faces)) {
+      ws.serializeAttachment({ ...seen, sent });
+      this.passFaces(said.faces, said.to);
+      return;
+    }
     if (!said || typeof said.now !== "object") {
       return;
     }
     this.now = said.now;
-    ws.serializeAttachment({ role: "host", sent, now: said.now });
+    // The song is kept on the host's socket for after a sleep; one too big for that
+    // (a socket keeps 2 KB at most: a long queue with it) is kept in storage instead.
+    try {
+      ws.serializeAttachment({ role: "host", sent, now: said.now });
+    } catch {
+      ws.serializeAttachment({ role: "host", sent });
+      this.state.storage.put("now", said.now);
+    }
     const out = JSON.stringify({ now: said.now, listeners: this.listeners(), asks: true });
     for (const l of this.state.getWebSockets("listener")) {
       try {
@@ -301,16 +327,29 @@ export class Room {
     }
   }
 
-  // A listener's ask, on to the host if it is one a listener may make.
-  passAsk(said) {
+  // A listener's ask, on to the host if it is one a listener may make, said to be from
+  // the listener it came from (`by`, once they have said hello).
+  passAsk(said, by) {
     const ask = said && said.ask;
     if (!ask || typeof ask !== "object" || !ASKS.has(ask.do)) {
       return;
     }
-    const out = JSON.stringify({ ask });
+    const out = JSON.stringify({ ask: by ? { ...ask, by } : ask });
     for (const h of this.state.getWebSockets("host")) {
       try {
         h.send(out);
+      } catch {}
+    }
+  }
+
+  // The members' pictures, from the host, on to the listener `to` (one just in), or to
+  // everyone.
+  passFaces(faces, to) {
+    const out = JSON.stringify({ faces });
+    for (const l of this.state.getWebSockets("listener")) {
+      if (typeof to === "string" && (l.deserializeAttachment() || {}).by !== to) continue;
+      try {
+        l.send(out);
       } catch {}
     }
   }
@@ -336,6 +375,9 @@ export class Room {
       }
     } else if (seen.role === "knock") {
       this.toHost({ gone: seen.id });
+    } else if (seen.by && !this.here().includes(seen.by)) {
+      // Gone, and not back already on another connection.
+      this.toHost({ listeners: this.listeners(), left: seen.by });
     } else {
       this.tellCount();
     }
@@ -345,8 +387,9 @@ export class Room {
     this.webSocketClose(ws);
   }
 
-  // What the host is playing: in memory, or else on the host's socket (after a sleep).
-  current() {
+  // What the host is playing: in memory, or else on the host's socket or in storage
+  // (after a sleep).
+  async current() {
     if (this.now) {
       return this.now;
     }
@@ -356,7 +399,12 @@ export class Room {
         return (this.now = seen.now);
       }
     }
-    return null;
+    return (this.now = (await this.state.storage.get("now")) || null);
+  }
+
+  // Who is listening, by who they said they are.
+  here() {
+    return this.state.getWebSockets("listener").filter((s) => s.readyState === 1).map((s) => (s.deserializeAttachment() || {}).by).filter(Boolean);
   }
 
   listeners() {
