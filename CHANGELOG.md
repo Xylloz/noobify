@@ -6,6 +6,20 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0-beta.1
+
+The first experimental 0.5.0: a listening party that keeps going when its host leaves.
+
+### New
+- **Parties outlive their host**: When the host leaves, closes noobify or loses their connection for more than a moment, the member who has been in longest becomes the host. The music, the queue and the invite link carry on. End party still ends it for everyone.
+- **What each member is up to**: Under each name in the party: playing, getting the song ready, playing from SoundCloud while YouTube is limiting them, or can't play this one.
+
+### Improved
+- **Songs start on time when listening along**: Your noobify gets the party's next songs ready before they're due, from SoundCloud while YouTube is limiting this PC.
+
+### Fixed
+- **Getting songs ready while YouTube is limiting**: The next songs in any queue are readied from SoundCloud then, instead of not at all.
+
 ## 0.4.5.1
 
 A tidier player bar, a proper New playlist window, and the library's own button.
