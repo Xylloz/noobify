@@ -246,7 +246,11 @@ impl eframe::App for App {
                 ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("queue-left"), room.left()));
                 let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(Layout::top_down(Align::Min)));
                 inner.set_clip_rect(room.expand(2.0).intersect(ui.clip_rect()));
-                self.queue_ui(&mut inner);
+                if self.side_party {
+                    self.party_ui(&mut inner);
+                } else {
+                    self.queue_ui(&mut inner);
+                }
                 ui.allocate_rect(room, Sense::hover());
             });
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("queue-w"), shown.response.rect.width()));
@@ -850,6 +854,8 @@ impl App {
                 // The listener's own corner: their name with a round mark, and under it
                 // their stats, Settings and the Spotify connection.
                 let name = self.profile_name();
+                // (What a listening party calls this listener.)
+                crate::along::set_me(&name);
                 // The corner keeps its place whatever the queue's width: it belongs to the
                 // top bar, not the queue. The queue's narrowest (and first) width is the one
                 // where the mark sits right over its left edge, where its words start.
@@ -2944,7 +2950,12 @@ impl App {
 
     fn player_bar(&mut self, ui: &mut Ui) {
         let Some(player) = self.player.clone() else { return };
-        along_requests(ui.ctx(), ui.max_rect());
+        // (The party's own view lists them, with the rest of the party, when there is
+        // room for it beside the page.)
+        let panel = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::unique("queue-left"))).is_some();
+        if !(self.show_queue && self.side_party && panel) {
+            along_requests(ui.ctx(), ui.max_rect());
+        }
         if self.bar_viz < 3 && !self.spectrum.is_empty() {
             // A faint wave (or row of bars) of the music along the bottom of the bar,
             // behind everything.
@@ -3016,7 +3027,9 @@ impl App {
                     }
                 }
                 Hot::Queue => {
-                    self.show_queue = !self.show_queue;
+                    // (From the party, to the queue.)
+                    self.show_queue = !self.show_queue || self.side_party;
+                    self.side_party = false;
                     self.side_visit += 1;
                 }
                 _ => {}
@@ -3125,8 +3138,25 @@ impl App {
                 // side panel (queue, For You, recent) and Now Playing.
                 let wordless = side < 330.0;
                 let queue_words = if wordless { icons().queue.to_owned() } else { format!("{}{}Queue", icons().queue, theme::gap()) };
-                if pill(ui, &queue_words, self.show_queue, &keys::hint(if self.show_queue { "Hide the queue, For You and Recent" } else { "Show the queue, For You and Recent" }, Hot::Queue)) {
-                    self.show_queue = !self.show_queue;
+                let queue_shown = self.show_queue && !self.side_party;
+                if pill(ui, &queue_words, queue_shown, &keys::hint(if queue_shown { "Hide the queue, For You and Recent" } else { "Show the queue, For You and Recent" }, Hot::Queue)) {
+                    self.show_queue = !queue_shown;
+                    self.side_party = false;
+                    self.side_visit += 1;
+                }
+                // Beside it, the listening party, in the same panel: lit while in one,
+                // with how many are in it.
+                let in_party = crate::along::following().is_some() || crate::along::started();
+                let party_shown = self.show_queue && self.side_party;
+                let words = if in_party { format!("\u{f0c0}{}{}", theme::gap(), crate::along::party_size().min(10)) } else { "\u{f0c0}".to_owned() };
+                let hint = match (in_party, crate::along::following().is_some()) {
+                    (false, _) => "Listening party: listen together with friends, in time, and share a queue".to_owned(),
+                    (true, true) => format!("You're in a listening party ({} in it). Click to see who's here", crate::along::party_size().min(10)),
+                    (true, false) => format!("You're hosting a listening party ({} in it). Click to see who's here", crate::along::party_size().min(10)),
+                };
+                if pill(ui, &words, in_party || party_shown, &hint) {
+                    self.show_queue = !party_shown;
+                    self.side_party = true;
                     self.side_visit += 1;
                 }
                 if ctl(ui, "\u{f066}", 14.0, p.dim, "Mini player: a small window that stays on top").clicked() {
@@ -3148,9 +3178,8 @@ impl App {
                 // is too little to use.
                 // Listening along: with a friend (leaves on a click), asking a friend to
                 // be let in (stops asking), or as the host of friends (ends the party).
-                let hosting = crate::along::hosting();
-                let along = crate::along::following().is_some() || crate::along::knocking() || hosting > 0;
-                let vol_w = (side - 300.0 - if along { 76.0 } else { 0.0 }).min(84.0);
+                // (The party button beside the queue's takes about 44 more.)
+                let vol_w = (side - 344.0 - if crate::along::knocking() { 76.0 } else { 0.0 }).min(84.0);
                 if vol_w >= 36.0 {
                     let (rect, vol) = ui.allocate_exact_size(vec2(vol_w, 16.0), Sense::click_and_drag());
                     let vol = hover(vol, "Volume\t↑↓ or scroll");
@@ -3195,21 +3224,11 @@ impl App {
                 if ctl(ui, icon, 16.0, p.dim, &keys::hint("Mute", Hot::Mute)).clicked() {
                     self.toggle_mute(&player);
                 }
-                if crate::along::following().is_some() {
-                    ui.add_space(6.0);
-                    if pill(ui, "Along", true, "Listening along with a friend: you both hear the same song, and either of you can pause, skip, jump or pick another. Click to leave") {
-                        crate::along::leave();
-                    }
-                } else if crate::along::knocking() {
+                // (Leaving or ending a party is in its view, by the party button.)
+                if crate::along::knocking() {
                     ui.add_space(6.0);
                     if pill(ui, "Asking…", false, "Waiting for your friend to let you listen along. Click to stop asking") {
                         crate::along::stop_knocking();
-                    }
-                } else if hosting > 0 {
-                    ui.add_space(6.0);
-                    let who = if hosting == 1 { "A friend is".to_owned() } else { format!("{hosting} friends are") };
-                    if pill(ui, &format!("Party · {hosting}"), true, &format!("{who} listening along: they hear what you play, and can pause, skip or pick songs too. Click to end the party for everyone")) {
-                        crate::along::end_party();
                     }
                 }
                 // The way into the big view (cover, lyrics, visualiser, song details) is the
@@ -3365,6 +3384,119 @@ impl App {
         if let Some(theme) = pick {
             let ctx = ui.ctx().clone();
             self.set_theme(&ctx, theme);
+        }
+    }
+
+    /// The side panel as the listening party: who is in it (the host first, then the
+    /// others in the order they came), inviting someone, those asking to join, and
+    /// leaving or ending it. Outside a party, starting one.
+    fn party_ui(&mut self, ui: &mut Ui) {
+        let p = pal();
+        let following = crate::along::following().is_some();
+        let in_party = following || crate::along::started();
+        let party = crate::along::party();
+        // The heading and the close button in one row, as the queue's tabs are.
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+        let close = Rect::from_center_size(pos2(row.right() - 11.0, row.center().y), vec2(22.0, 22.0));
+        if ctl_at(ui, close, "side-close", "\u{f00d}", 13.0, p.dim, "Hide this panel. The party button in the player bar brings it back.").clicked() {
+            self.show_queue = false;
+        }
+        let words = ui.painter().text(pos2(row.left() + 5.0, row.center().y), Align2::LEFT_CENTER, "Listening party", FontId::new(15.0, theme::bold()), p.text);
+        if in_party {
+            let n = crate::along::party_size().min(10);
+            ui.painter().text(pos2(words.right() + 10.0, row.center().y), Align2::LEFT_CENTER, format!("{n}/10"), FontId::monospace(12.0), p.dim);
+        }
+        ui.add_space(12.0);
+        let mut said = None;
+        if !in_party {
+            if crate::along::knocking() {
+                ui.label(RichText::new("Asking your friend to let you in. You join as soon as they accept.").color(p.dim));
+                ui.add_space(10.0);
+                if pill(ui, "Stop asking", false, "Don't wait for an answer") {
+                    crate::along::stop_knocking();
+                }
+                return;
+            }
+            ui.label(RichText::new("Start a party").strong().family(theme::bold()).size(14.0));
+            ui.add_space(4.0);
+            ui.label(RichText::new("Friends you invite hear what you play, in time with you, and add songs to the queue. They need noobify; the invite offers it to them.").size(13.0).color(p.dim));
+            ui.add_space(12.0);
+            if invite_row(ui, "Invite someone") {
+                said = Some(invite(ui.ctx(), true));
+            }
+        } else {
+            // (An older host doesn't say who is in its party: only how many.)
+            let named = party.is_some();
+            let party = party.unwrap_or_else(|| crate::along::Party { host: crate::along::Member { id: crate::along::HOST.into(), name: "Your friend".into(), status: String::new() }, unnamed: crate::along::party_size().saturating_sub(1), ..Default::default() });
+            let hosting = !following;
+            egui::ScrollArea::vertical().id_salt(("party", self.side_visit)).auto_shrink([false, true]).max_height(ui.available_height() - 44.0).show(ui, |ui| {
+                member_row(ui, &party.host, true, party.me == party.host.id);
+                for m in &party.members {
+                    member_row(ui, m, false, party.me == m.id);
+                }
+                // Older noobifys in the party, which don't say who they are.
+                if party.unnamed > 0 {
+                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+                    let n = party.unnamed;
+                    let words = if named { format!("+{n} on an older noobify") } else { format!("{n} listening along, you among them") };
+                    text_in(ui, Rect::from_min_max(pos2(rect.left() + 47.0, rect.top()), rect.max), &words, 12.5, p.dim);
+                }
+                // Inviting reads as adding to the list.
+                if crate::along::party_size() < 10 && invite_row(ui, "Invite someone") {
+                    said = Some(invite(ui.ctx(), hosting));
+                }
+                // Those asking to join, for the host to let in or not.
+                let asks = if hosting { crate::along::requests() } else { Vec::new() };
+                if !asks.is_empty() {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("Asking to join").strong().family(theme::bold()));
+                    ui.add_space(4.0);
+                    for r in &asks {
+                        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+                        let mark = Rect::from_center_size(pos2(rect.left() + 21.0, rect.center().y), vec2(32.0, 32.0));
+                        avatar(ui, mark, &r.name);
+                        let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(rect.left(), rect.top() + 8.0), pos2(rect.right(), rect.bottom() - 8.0))).layout(Layout::right_to_left(Align::Center)));
+                        buttons.spacing_mut().item_spacing.x = 6.0;
+                        if pill(&mut buttons, "Decline", false, "Say no: they aren't told why") {
+                            crate::along::answer(r, false);
+                        }
+                        if pill(&mut buttons, "Accept", true, "They hear what you play, and can add songs to the queue") {
+                            crate::along::answer(r, true);
+                        }
+                        let text = Rect::from_min_max(pos2(mark.right() + 10.0, rect.top()), pos2(buttons.min_rect().left() - 6.0, rect.bottom()));
+                        text_in(ui, text, &r.name, 14.0, p.text);
+                    }
+                }
+                // The host's say over the party.
+                if hosting {
+                    ui.add_space(14.0);
+                    let open = config::load().party_control;
+                    ui.horizontal(|ui| {
+                        if switch(ui, "Let everyone control", open, "On: everyone in the party can skip, pause, jump in the song and change the queue's order. Off: only you can; everyone can still add songs.") {
+                            config::update(|c| c.party_control = !open);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let about = if open { "Everyone can skip, pause and change the queue." } else { "Everyone can add songs; only you skip, pause or change the order." };
+                    ui.label(RichText::new(about).size(12.0).color(p.dim));
+                } else if !party.open {
+                    ui.add_space(14.0);
+                    ui.label(RichText::new("Everyone can add songs; the host skips, pauses and changes the order.").size(12.0).color(p.dim));
+                }
+            });
+            // Leaving, at the foot of the panel.
+            ui.add_space((ui.available_height() - 34.0).max(8.0));
+            let (words, hint) = if hosting { ("End party", "Ends the party for everyone: they go back to their own music") } else { ("Leave party", "The song playing carries on as your own") };
+            if pill(ui, words, false, hint) {
+                if hosting {
+                    crate::along::end_party();
+                } else {
+                    crate::along::leave();
+                }
+            }
+        }
+        if let Some(text) = said {
+            self.toast = Some((std::time::Instant::now(), text));
         }
     }
 
@@ -3590,11 +3722,29 @@ impl App {
             if room.is_empty() {
                 ui.label(RichText::new("Nothing queued yet. Add a song and it plays next for everyone.").size(13.0).color(p.dim));
             }
+            // Each with who added it; and, when the host lets everyone steer, taken out
+            // or played next from here (asked of the host, as the room's songs are).
+            let party = crate::along::party();
+            let steer = party.as_ref().is_some_and(|p| p.open);
+            let extras: &[(&str, &str)] = if steer { &[("\u{f00d}", "Take it out of the party's queue"), ("\u{f062}", "Play it next")] } else { &[] };
+            let mut asked = None;
             egui::ScrollArea::vertical().id_salt(("room-queue", self.side_visit)).auto_shrink([false, false]).show_rows(ui, 50.0, room.len(), |ui, rows| {
-                for (t, _) in &room[rows] {
-                    song_row_with(ui, t, false, &[]);
+                for i in rows {
+                    let (t, by) = &room[i];
+                    let (_, pressed, row) = song_row_with(ui, t, false, extras);
+                    if let Some(party) = &party {
+                        added_mark(ui, row.rect, by, party);
+                    }
+                    match pressed {
+                        Some(0) => asked = Some(crate::along::Ask::Drop(t.uri.clone(), i)),
+                        Some(_) => asked = Some(crate::along::Ask::Move(t.uri.clone(), i, 0)),
+                        None => {}
+                    }
                 }
             });
+            if let Some(a) = asked {
+                crate::along::ask(a);
+            }
             return;
         }
         if upcoming == 0 {
@@ -3623,6 +3773,8 @@ impl App {
         // whether it was let go there.
         let mut drag = self.queue_drag;
         let mut land: Option<(usize, bool)> = None;
+        // Hosting a party, each song says who in it added it.
+        let party = crate::along::party().filter(|_| crate::along::hosting() > 0);
         let pointer = ui.ctx().pointer_interact_pos();
         let area = egui::ScrollArea::vertical().id_salt(("queue", self.side_visit)).auto_shrink([false, false]).show_rows(ui, 50.0, upcoming, |ui, rows| {
             // Copy just the visible slice so the engine is not blocked while painting.
@@ -3644,6 +3796,9 @@ impl App {
                 let grip = ui.interact(slot, ui.scope_id().with(("queue-grip", r)), Sense::click_and_drag());
                 let (start, pressed, row) = song_row_with(ui, &t, false, &[("\u{f00d}", "Remove from queue"), ("\u{f05e}", "Not interested: remove it and stop suggesting it")]);
                 rects.push((r, row.rect));
+                if let Some(party) = &party {
+                    added_mark(ui, row.rect, &crate::along::added_by(&t.uri), party);
+                }
                 row.context_menu(|ui| song_menu(ui, &t, self.is_liked(&t.uri), None, &mut pick));
                 if grip.drag_started() {
                     drag = Some(r);
@@ -5215,6 +5370,78 @@ fn avatar(ui: &Ui, rect: Rect, name: &str) {
     let letter: String = name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
     ui.painter().circle_filled(rect.center(), rect.width() / 2.0, p.accent);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, letter, FontId::new(rect.width() * 0.5, theme::bold()), Color32::from_gray(24));
+}
+
+/// Copies the link that invites a friend to the party (starting one, as its host, if
+/// need be), and says what happens next. `hosting`: the party is this noobify's own.
+fn invite(ctx: &egui::Context, hosting: bool) -> String {
+    let Some(link) = crate::discord::invite_link() else {
+        return "Play a song first: the invite opens on the song you're playing".to_owned();
+    };
+    if hosting {
+        crate::along::start_party();
+    }
+    ctx.copy_text(link);
+    if hosting { "Invite link copied. Send it to a friend: they ask to join, and you let them in".to_owned() } else { "Invite link copied. Your friend asks to join, and the host lets them in".to_owned() }
+}
+
+/// One of a listening party: their picture (or letter), their name, a crown for the
+/// host, and under it what they say of how the song plays for them.
+fn member_row(ui: &mut Ui, m: &crate::along::Member, host: bool, you: bool) {
+    let p = pal();
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+    let mark = Rect::from_center_size(pos2(rect.left() + 21.0, rect.center().y), vec2(32.0, 32.0));
+    face(ui, mark, &m.name, crate::along::face(&m.id).as_ref());
+    let left = mark.right() + 10.0;
+    let (name_y, status_y) = if m.status.is_empty() { (rect.center().y, 0.0) } else { (rect.center().y - 8.0, rect.center().y + 9.0) };
+    let font = FontId::proportional(14.0);
+    let mut name = m.name.clone();
+    if you {
+        name.push_str(" (you)");
+    }
+    // The crown after the name, which is cut short to leave it room.
+    let crown_w = if host { 20.0 } else { 0.0 };
+    let room = (rect.right() - left - crown_w - 4.0).max(20.0);
+    let text = Rect::from_min_size(pos2(left, name_y - 10.0), vec2(room, 20.0));
+    text_in(ui, text, &name, 14.0, p.text);
+    if host {
+        let w = ui.painter().layout_no_wrap(name, font, p.text).size().x.min(room);
+        ui.painter().text(pos2(left + w + 6.0, name_y), Align2::LEFT_CENTER, "\u{f01a5}", FontId::proportional(14.0), p.accent2);
+    }
+    if !m.status.is_empty() {
+        text_in(ui, Rect::from_min_size(pos2(left, status_y - 8.0), vec2(rect.right() - left, 16.0)), &m.status, 12.0, p.dim);
+    }
+    let what = if host { "the party's host: what they play, everyone hears" } else { "listening along" };
+    resp.on_hover_text(format!("{}, {what}", m.name));
+}
+
+/// The row under a party's list that invites someone, drawn as one more in the list.
+fn invite_row(ui: &mut Ui, words: &str) -> bool {
+    let p = pal();
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 4.0, p.hover);
+    }
+    let ink = if resp.hovered() { p.text } else { p.dim };
+    let c = pos2(rect.left() + 21.0, rect.center().y);
+    ui.painter().circle_stroke(c, 15.5, Stroke::new(1.0, p.border.lerp_to_gamma(p.accent, if resp.hovered() { 0.6 } else { 0.0 })));
+    icon_at(ui, c, "+", 16.0, ink);
+    ui.painter().text(pos2(c.x + 26.0, rect.center().y), Align2::LEFT_CENTER, words, FontId::proportional(14.0), ink);
+    resp.on_hover_text("Copies a link to send a friend (on Discord, or anywhere): it opens on the song playing, where they ask to join").clicked()
+}
+
+/// Who added a song to the party's queue: their mark on the song's cover in its row
+/// (`row`), and their name on hover.
+fn added_mark(ui: &Ui, row: Rect, by: &str, party: &crate::along::Party) {
+    let p = pal();
+    let who = if by == party.host.id { Some(&party.host) } else { party.members.iter().find(|m| m.id == by) };
+    let name = who.map_or("Someone", |m| m.name.as_str());
+    let words = if by == party.me { "Added by you".to_owned() } else if who.is_some() { format!("Added by {name}") } else { "Added by someone no longer here".to_owned() };
+    let mark = Rect::from_center_size(row.min + vec2(5.0 + 40.0 - 2.0, 5.0 + 40.0 - 2.0), vec2(18.0, 18.0));
+    ui.painter().circle_filled(mark.center(), 10.5, p.tile);
+    face(ui, mark, name, crate::along::face(by).as_ref());
+    ui.interact(mark, ui.scope_id().with(("added-by", row.min.y as i32)), Sense::hover()).on_hover_text(words);
 }
 
 /// Someone's mark: their picture, round, when they have one (see `profile`); else the

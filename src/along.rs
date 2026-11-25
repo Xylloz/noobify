@@ -220,8 +220,8 @@ pub fn share(now: Option<(&Track, u32, bool)>, next: &[Track]) {
     *shared = said;
     drop(shared);
     static HOSTING: AtomicBool = AtomicBool::new(false);
-    // (Tests stay off the relay.)
-    if !cfg!(test) && SHARED.lock().unwrap().is_some() && !HOSTING.swap(true, Ordering::Relaxed) {
+    // (Tests, and the demo's party, stay off the relay.)
+    if !cfg!(test) && !DEMO.load(Ordering::Relaxed) && SHARED.lock().unwrap().is_some() && !HOSTING.swap(true, Ordering::Relaxed) {
         std::thread::spawn(|| {
             host();
             HOSTING.store(false, Ordering::Relaxed);
@@ -633,6 +633,41 @@ fn gone(left: Option<&str>, here: Option<&[Value]>) {
         }
         crate::remote::repaint();
     }
+}
+
+/// Whether the party is the demo's (see `demo_party`): nothing goes to the relay.
+static DEMO: AtomicBool = AtomicBool::new(false);
+
+/// `--demo --party`: a party hosted here to look at, with friends in it who aren't
+/// really there: three who said who they are (two with pictures, one saying the song
+/// won't play for them), one on an older noobify, someone knocking, and songs in the
+/// queue (`coming`, by uri) added by them.
+pub fn demo_party(coming: Vec<String>) {
+    DEMO.store(true, Ordering::Relaxed);
+    STARTED.store(true, Ordering::Relaxed);
+    LISTENERS.store(4, Ordering::Relaxed);
+    let picture = |a: [u8; 3], b: [u8; 3]| {
+        let img = image::RgbImage::from_fn(64, 64, |x, y| {
+            let t = (x + y) as f32 / 126.0;
+            image::Rgb([0, 1, 2].map(|i| (a[i] as f32 * (1.0 - t) + b[i] as f32 * t) as u8))
+        });
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+        crate::profile::shrunk(&png, 128)
+    };
+    let friends = [("demoana000001", "Ana", "", Some(([255, 120, 90], [120, 40, 200]))), ("demobo0000002", "Bo", "Playing from SoundCloud", Some(([40, 200, 160], [20, 60, 140]))), ("democy0000003", "Cy", "Can't play this one", None)];
+    let mut roster = ROSTER.lock().unwrap();
+    roster.clear();
+    for (by, name, status, colours) in friends {
+        let id = public_id(by);
+        keep_face(&id, colours.and_then(|(a, b)| picture(a, b)));
+        roster.push((by.to_owned(), Member { id, name: name.into(), status: status.into() }));
+    }
+    for (uri, (by, ..)) in coming.iter().skip(1).step_by(2).zip(friends.iter().cycle()) {
+        added(uri, &public_id(by));
+    }
+    drop(roster);
+    asked_to_join(Request { id: "demo-knock".into(), name: "Dee".into(), discord: false });
 }
 
 /// The party is over for this host: nobody is in it, nothing was added by anyone.

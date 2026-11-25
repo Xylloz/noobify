@@ -512,6 +512,9 @@ struct App {
     typed: Option<(String, Instant)>,
     filter: String,
     show_queue: bool,
+    /// The side panel shows the listening party (who is in it, inviting) in place of the
+    /// queue: the party button in the player bar opens it, the Queue button goes back.
+    side_party: bool,
     /// The queue song being dragged to a new place: its place among those to come.
     queue_drag: Option<usize>,
     /// Recent's sections folded shut ("Yesterday", "Earlier"…), for this session.
@@ -1386,6 +1389,7 @@ impl App {
             side_visit: 0,
             filter: String::new(),
             show_queue: true,
+            side_party: false,
             queue_drag: None,
             // The oldest section starts shut: what was just played is what is looked for.
             recent_folded: ["Earlier"].into_iter().collect(),
@@ -3157,7 +3161,7 @@ impl App {
         let (tx, ctx, track, demo) = (self.tx.clone(), ctx.clone(), track.clone(), self.demo);
         let heard: Vec<Track> = self.history.iter().map(|(_, t)| t.clone()).chain(self.recent.iter().cloned()).collect();
         // Made ready while nothing else is going on; at once if For You is on screen.
-        let shown = self.show_queue && self.queue_tab == 1;
+        let shown = self.show_queue && !self.side_party && self.queue_tab == 1;
         let find = move || {
             let found = if demo {
                 player.state.lock().unwrap().queue.iter().rev().take(8).filter(|t| t.uri != track.uri).cloned().collect()
@@ -4034,6 +4038,15 @@ impl App {
         }
         if std::env::args().any(|a| a == "--no-queue") {
             self.show_queue = false;
+        }
+        // `--party`: a listening party to look at, hosted here, with friends in it who
+        // aren't really there (nothing goes to the relay). `--party queue` opens on its
+        // queue, where each song says who added it.
+        if std::env::args().any(|a| a == "--party") {
+            let coming = self.player.as_ref().map(|p| p.state.lock().unwrap().coming(6)).unwrap_or_default();
+            crate::along::demo_party(coming.iter().map(|t| t.uri.clone()).collect());
+            let queue = std::env::args().skip_while(|a| a != "--party").nth(1).as_deref() == Some("queue");
+            (self.show_queue, self.side_party) = (true, !queue);
         }
         if std::env::args().any(|a| a == "--no-lyrics") {
             self.show_lyrics = false;
