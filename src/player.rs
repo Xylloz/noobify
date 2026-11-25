@@ -179,6 +179,17 @@ impl State {
         start
     }
 
+    /// See `PlayerHandle::carry_on`: `cur`, playing, then `tracks`. The order is theirs
+    /// with shuffle on too (it is the party's, already).
+    fn carry_on(&mut self, cur: Track, tracks: Vec<Track>) {
+        self.queue = std::iter::once(cur).chain(tracks).collect();
+        self.index = Some(0);
+        self.order = (0..self.queue.len()).collect();
+        self.at = 0;
+        self.auto.clear();
+        self.mine.clear();
+    }
+
     /// See `PlayerHandle::move_upcoming`. Shuffled, the play order changes; else the
     /// queue itself (everything moved comes after the song playing either way).
     fn move_upcoming(&mut self, from: usize, to: usize) {
@@ -719,6 +730,22 @@ impl PlayerHandle {
 
     pub fn rematch(&self, track: Track, want: Option<String>) {
         let _ = self.tx.send(Cmd::Rematch(track, want));
+    }
+
+    /// Carries on a listening party this noobify now hosts: the song playing (the
+    /// party's `song`) plays on, and the party's queue comes after it, in its order, in
+    /// place of anything else.
+    pub fn carry_on(&self, song: Option<&str>, tracks: Vec<Track>) {
+        let mut s = self.state.lock().unwrap();
+        let Some(cur) = s.current().filter(|t| song.is_none_or(|uri| t.uri == uri)).cloned() else {
+            drop(s);
+            // (Not the party's song: the party's queue plays from its first.)
+            if !tracks.is_empty() {
+                self.play_tracks(tracks, 0);
+            }
+            return;
+        };
+        s.carry_on(cur, tracks);
     }
 
     pub fn seek(&self, ms: u32) {
@@ -1719,6 +1746,26 @@ mod tests {
             auto: Default::default(),
             mine: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_party_taken_over_plays_on_with_its_queue_in_its_order() {
+        let mut s = state(5);
+        s.set_shuffle(true);
+        s.index = Some(3);
+        s.mine.insert("t4".into());
+        s.playing = true;
+        let party: Vec<Track> = ["p1", "p2", "p3"].iter().map(|u| Track { uri: (*u).into(), ..Default::default() }).collect();
+        let cur = s.current().cloned().unwrap();
+        s.carry_on(cur, party);
+        // The song playing plays on (not started again), and the party's songs come next,
+        // in the party's order, shuffle or not.
+        assert_eq!(s.current().unwrap().uri, "t3");
+        assert!(s.playing && !s.loading);
+        let coming: Vec<String> = s.upcoming().iter().map(|&i| s.queue[i].uri.clone()).collect();
+        assert_eq!(coming, ["p1", "p2", "p3"]);
+        assert!(s.advance(true));
+        assert_eq!(s.current().unwrap().uri, "p1");
     }
 
     #[test]

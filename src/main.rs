@@ -805,6 +805,8 @@ fn main() -> eframe::Result {
     if let Err(e) = &run {
         report_fatal(&format!("noobify could not open its window: {e}\n\nThis is often a graphics driver without OpenGL 2.0 or newer: a virtual machine, Remote Desktop, or a missing driver."), true);
     }
+    // A listening party hosted here carries on without this noobify, at once.
+    along::closing();
     // The window is closed and everything is saved: the moment to hand over to setup.
     update::finish();
     run

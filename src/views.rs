@@ -3517,7 +3517,7 @@ impl App {
         } else {
             // (An older host doesn't say who is in its party: only how many.)
             let named = party.is_some();
-            let party = party.unwrap_or_else(|| crate::along::Party { host: crate::along::Member { id: crate::along::HOST.into(), name: "Your friend".into(), status: String::new() }, unnamed: crate::along::party_size().saturating_sub(1), ..Default::default() });
+            let party = party.unwrap_or_else(|| crate::along::Party { host: crate::along::Member { id: crate::along::HOST.into(), name: "Your friend".into(), ..Default::default() }, unnamed: crate::along::party_size().saturating_sub(1), ..Default::default() });
             let hosting = !following;
             egui::ScrollArea::vertical().id_salt(("party", self.side_visit)).auto_shrink([false, true]).max_height(ui.available_height() - 44.0).show(ui, |ui| {
                 member_row(ui, &party.host, true, party.me == party.host.id);
@@ -3574,15 +3574,24 @@ impl App {
                     ui.label(RichText::new("Everyone can add songs; the host skips, pauses and changes the order.").size(12.0).color(p.dim));
                 }
             });
-            // Leaving, at the foot of the panel.
+            // Leaving, at the foot of the panel. The host may leave too: the party carries
+            // on without them, with the one in it longest as its host (whose noobify can:
+            // an older one can't); or end it for everyone.
             ui.add_space((ui.available_height() - 34.0).max(8.0));
-            let (words, hint) = if hosting { ("End party", "Ends the party for everyone: they go back to their own music") } else { ("Leave party", "The song playing carries on as your own") };
-            if pill(ui, words, false, hint) {
-                if hosting {
-                    crate::along::end_party();
-                } else {
-                    crate::along::leave();
-                }
+            if hosting {
+                let heir = crate::along::heir();
+                ui.horizontal(|ui| {
+                    if let Some(heir) = &heir
+                        && pill(ui, "Leave party", false, &format!("The party carries on without you, with {} as its host. The song playing carries on as your own", heir.name))
+                    {
+                        crate::along::hand_over();
+                    }
+                    if pill(ui, "End party", false, "Ends the party for everyone: they go back to their own music") {
+                        crate::along::end_party();
+                    }
+                });
+            } else if pill(ui, "Leave party", false, "The song playing carries on as your own") {
+                crate::along::leave();
             }
         }
         if let Some(text) = said {
@@ -5508,7 +5517,11 @@ fn member_row(ui: &mut Ui, m: &crate::along::Member, host: bool, you: bool) {
         text_in(ui, Rect::from_min_size(pos2(left, status_y - 8.0), vec2(rect.right() - left, 16.0)), &m.status, 12.0, p.dim);
     }
     let what = if host { "the party's host: what they play, everyone hears" } else { "listening along" };
-    resp.on_hover_text(format!("{}, {what}", m.name));
+    let hover = match crate::along::status_in_full(&m.status) {
+        Some(state) => format!("{}, {what}: {state}", m.name),
+        None => format!("{}, {what}", m.name),
+    };
+    resp.on_hover_text(hover);
 }
 
 /// The row under a party's list that invites someone, drawn as one more in the list.
