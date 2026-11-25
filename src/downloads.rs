@@ -1,0 +1,469 @@
+//! Songs downloaded on purpose: saved and liked songs, the songs added to playlists
+//! from YouTube, and every page downloaded with its Download button. They come into
+//! the song bank by themselves, one at a time and gently (see `gate`), behind whatever
+//! the listener is waiting for (each goes through `jobs::fetch` at `Idle`, so the
+//! queue's next songs always go first).
+//!
+//! A song that couldn't be had is noted with why, beside where its audio would be
+//! (`<key>.fail` in the bank: the reason, how many tries, when the next is; nothing
+//! about anyone), and tried again later, less often each time (see `backoff`), so a
+//! download always comes to an end: every song is either here or said not to be.
+//! YouTube limiting noobify, the drive filling up or the internet going are no
+//! song's fault: they only hold everything back until they pass, and are said as such.
+
+use crate::api::Track;
+use crate::youtube::{self, Source};
+use std::collections::HashMap;
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
+
+/// Why a song couldn't be downloaded, and when it is tried again.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Failure {
+    /// Why, as the listener is told it.
+    pub why: String,
+    /// How many times in a row it couldn't be had.
+    pub tries: u32,
+    /// When it is next tried (unix seconds); 0 for as soon as its turn comes.
+    pub next: u64,
+}
+
+/// How long after its `tries`th failure in a row a song is tried again: soon at first,
+/// as most troubles pass (YouTube slow for a moment, a download cut short), then less
+/// and less, so a song that is gone for good costs YouTube a request every few days.
+pub fn backoff(tries: u32) -> u64 {
+    const STEPS: [u64; 5] = [10 * 60, 3600, 6 * 3600, 86_400, 3 * 86_400];
+    STEPS[(tries.max(1) as usize - 1).min(STEPS.len() - 1)]
+}
+
+impl Failure {
+    /// The note for a song that couldn't be had now, `before` being its last one.
+    pub fn after(before: Option<&Failure>, why: &str, now: u64) -> Failure {
+        let tries = before.map_or(0, |f| f.tries) + 1;
+        Failure { why: why.to_owned(), tries, next: now + backoff(tries) }
+    }
+
+    pub fn due(&self, now: u64) -> bool {
+        now >= self.next
+    }
+}
+
+/// The notes of the songs that couldn't be had, by key: read from the bank once, then
+/// kept here, as the Download button asks after every song of its page.
+static FAILED: Mutex<Option<HashMap<String, Failure>>> = Mutex::new(None);
+
+fn failed<R>(f: impl FnOnce(&mut HashMap<String, Failure>) -> R) -> R {
+    let mut guard = FAILED.lock().unwrap();
+    let all = guard.get_or_insert_with(|| {
+        let files = std::fs::read_dir(youtube::bank_dir()).into_iter().flatten().flatten();
+        files
+            .filter(|e| e.path().extension().is_some_and(|x| x == "fail"))
+            .filter_map(|e| Some((e.path().file_stem()?.to_str()?.to_owned(), serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?)))
+            .collect()
+    });
+    f(all)
+}
+
+fn note_file(key: &str) -> std::path::PathBuf {
+    youtube::bank_dir().join(format!("{key}.fail"))
+}
+
+/// The note on why this song couldn't be downloaded, if it couldn't.
+pub fn failure(key: &str) -> Option<Failure> {
+    failed(|all| all.get(key).cloned())
+}
+
+/// This song couldn't be had, for this reason.
+fn note_failure(key: &str, why: &str) {
+    let now = crate::now_secs();
+    failed(|all| {
+        let note = Failure::after(all.get(key), why, now);
+        crate::trace(&format!("downloads: {key} couldn't be had ({why}); tried again in {} min", backoff(note.tries) / 60));
+        let _ = std::fs::create_dir_all(youtube::bank_dir());
+        if let Ok(json) = serde_json::to_vec(&note) {
+            let _ = crate::config::save(note_file(key), json);
+        }
+        all.insert(key.to_owned(), note);
+    });
+}
+
+/// This song is here now (downloaded, or its version picked by hand): its note goes.
+pub(crate) fn cleared(key: &str) {
+    if failed(|all| all.remove(key)).is_some() {
+        let _ = std::fs::remove_file(note_file(key));
+    }
+}
+
+/// What holds every download back for now. None of it is a song's fault, so nothing
+/// is noted against the songs; they wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// The drive is down to what noobify leaves free for everything else.
+    Full,
+    /// No internet.
+    Offline,
+    /// YouTube is limiting noobify, for about this many minutes more.
+    Limited(u64),
+    /// noobify has asked YouTube for a fair amount lately (the listener's own songs
+    /// count too): the next download waits, so YouTube never sees a burst.
+    Pacing,
+}
+
+/// How many songs asked of YouTube in ten minutes, the listener's own included, hold
+/// downloads back. Well under where noobify's pace turns busy (30, see
+/// `youtube::pace`), so downloading never slows down the songs being played, and at
+/// most about two songs a minute come in: a 500-song playlist in a few hours.
+const GENTLE: usize = 20;
+
+/// What holds downloads back, if anything: `full` the drive, `limited` YouTube's
+/// minutes left, `online`, and `asks` YouTube's songs asked for in the last ten minutes.
+pub fn gate(full: bool, limited: Option<u64>, online: bool, asks: usize) -> Option<Hold> {
+    if full {
+        Some(Hold::Full)
+    } else if !online {
+        Some(Hold::Offline)
+    } else if let Some(minutes) = limited {
+        Some(Hold::Limited(minutes.max(1)))
+    } else if asks >= GENTLE {
+        Some(Hold::Pacing)
+    } else {
+        None
+    }
+}
+
+/// How a page's songs stand: here, couldn't be had, and all of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub done: usize,
+    pub failed: usize,
+    pub total: usize,
+}
+
+/// What a downloaded page's Download button says: how far it has come, the songs that
+/// couldn't be had, and, while it waits, why.
+pub fn counter(t: Tally, hold: Option<Hold>) -> String {
+    if t.done >= t.total {
+        return "Downloaded".to_owned();
+    }
+    let (done, total) = (t.done, t.total);
+    let couldnt = if t.failed > 0 { format!(" · {} couldn't be", t.failed) } else { String::new() };
+    // Everything that could be is here: the rest are said, not waited on.
+    if done + t.failed >= total {
+        return format!("Downloaded {done} of {total}{couldnt}");
+    }
+    let head = match hold {
+        Some(Hold::Full) => format!("Drive full: {done} of {total}"),
+        Some(Hold::Offline) => format!("Offline: {done} of {total}"),
+        Some(Hold::Limited(minutes)) => format!("Waiting for YouTube ({minutes} min): {done} of {total}"),
+        Some(Hold::Pacing) | None => format!("Downloading {done} of {total}"),
+    };
+    format!("{head}{couldnt}")
+}
+
+/// Why downloads are waiting, in a sentence, for the button's hint.
+pub fn hold_said(hold: Hold, reserve: &str) -> String {
+    match hold {
+        Hold::Full => format!("Stopped to leave {reserve} free on your drive. Free up space and the rest come in."),
+        Hold::Offline => "Waiting for the internet: the rest come in once this PC is back online.".to_owned(),
+        Hold::Limited(minutes) => format!("YouTube is limiting noobify for about {minutes} min more; the rest come in after that, nothing is lost."),
+        Hold::Pacing => "Going gently: noobify has asked YouTube for a fair few songs lately, so the next one waits a moment.".to_owned(),
+    }
+}
+
+/// How a page's songs stand, and the ones that couldn't be had with why.
+pub fn tally<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> (Tally, Vec<(Track, String)>) {
+    let mut t = Tally::default();
+    let mut out = Vec::new();
+    for track in tracks {
+        t.total += 1;
+        if youtube::is_banked(track) {
+            t.done += 1;
+            continue;
+        }
+        let why = match youtube::source_for(track, true) {
+            None => Some("noobify has no way to download this one".to_owned()),
+            Some(source) => failure(&youtube::key_of(&source)).map(|f| f.why),
+        };
+        if let Some(why) = why {
+            t.failed += 1;
+            out.push((track.clone(), why));
+        }
+    }
+    (t, out)
+}
+
+// ---- The line of songs wanted, and the one thread that brings them in.
+
+#[derive(Default)]
+struct Line {
+    /// The songs wanted, by key, in the order they come.
+    songs: Vec<(String, Source)>,
+    /// Something changed (more wanted, a song to try again): look at once.
+    kicked: bool,
+    /// What holds downloads back, as of the last look.
+    hold: Option<Hold>,
+    /// The song coming in now, in words.
+    now: Option<String>,
+}
+
+static LINE: Mutex<Option<Line>> = Mutex::new(None);
+static WAKE: Condvar = Condvar::new();
+
+fn line<R>(f: impl FnOnce(&mut Line) -> R) -> R {
+    let mut guard = LINE.lock().unwrap();
+    f(guard.get_or_insert_with(Line::default))
+}
+
+/// Wants these songs in the bank: `first` ahead of the rest (a page downloaded just
+/// now, a song just liked), else after them. One already wanted isn't wanted twice:
+/// a downloaded page is offered again every time it is opened.
+pub fn want(first: bool, sources: Vec<Source>) {
+    start();
+    line(|l| {
+        add(l, first, sources);
+        l.kicked = true;
+    });
+    WAKE.notify_all();
+}
+
+fn add(l: &mut Line, first: bool, sources: Vec<Source>) {
+    let mut fresh: Vec<(String, Source)> = Vec::new();
+    for source in sources {
+        let key = youtube::key_of(&source);
+        match l.songs.iter().position(|(k, _)| *k == key) {
+            Some(at) if first => fresh.push(l.songs.remove(at)),
+            Some(_) => {}
+            None if !fresh.iter().any(|(k, _)| *k == key) => fresh.push((key, source)),
+            None => {}
+        }
+    }
+    if first {
+        l.songs.splice(0..0, fresh);
+    } else {
+        l.songs.extend(fresh);
+    }
+}
+
+/// No longer wants these songs (a download undone, a song unliked).
+pub fn unwant(keys: &[String]) {
+    line(|l| l.songs.retain(|(k, _)| !keys.contains(k)));
+}
+
+/// Tries a song that couldn't be had again now, ahead of the rest.
+pub fn try_again(key: &str) {
+    failed(|all| {
+        if let Some(note) = all.get_mut(key) {
+            note.next = 0;
+            if let Ok(json) = serde_json::to_vec(note) {
+                let _ = crate::config::save(note_file(key), json);
+            }
+        }
+    });
+    line(|l| {
+        if let Some(at) = l.songs.iter().position(|(k, _)| k == key) {
+            let song = l.songs.remove(at);
+            l.songs.insert(0, song);
+        }
+        l.kicked = true;
+    });
+    WAKE.notify_all();
+}
+
+/// What holds downloads back now, if anything. (YouTube's minutes as they are now:
+/// the line looks only every half a minute while it waits.)
+pub fn hold() -> Option<Hold> {
+    match line(|l| l.hold) {
+        Some(Hold::Limited(_)) if youtube::refused() => Some(Hold::Limited(youtube::refused_minutes())),
+        Some(Hold::Limited(_)) => None,
+        other => other,
+    }
+}
+
+/// The song coming in now, in words.
+pub fn coming_in() -> Option<String> {
+    line(|l| l.now.clone())
+}
+
+/// Whether this PC can reach the internet: the name of YouTube's site can be looked up
+/// (asking only the PC's own name server, not YouTube), and no download has lately
+/// found the internet gone. Kept half a minute.
+pub fn online() -> bool {
+    use std::net::ToSocketAddrs;
+    static LAST: Mutex<Option<(bool, std::time::Instant)>> = Mutex::new(None);
+    if let Some((was, at)) = *LAST.lock().unwrap() {
+        if at.elapsed() < Duration::from_secs(30) {
+            return was;
+        }
+    }
+    let now = !youtube::lately_offline() && ("www.youtube.com", 443).to_socket_addrs().is_ok_and(|mut a| a.next().is_some());
+    *LAST.lock().unwrap() = Some((now, std::time::Instant::now()));
+    now
+}
+
+/// After a song has come in (or couldn't), before the next is asked for.
+#[cfg(not(test))]
+const BETWEEN: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const BETWEEN: Duration = Duration::from_millis(10);
+/// How often the line looks again while something holds it back.
+const HELD: Duration = Duration::from_secs(30);
+/// How often it looks for songs that have come due again, with nothing else to do.
+const RESTING: Duration = Duration::from_secs(300);
+
+fn start() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        std::thread::spawn(run);
+    });
+}
+
+/// Waits `long`, or less if more is wanted meanwhile.
+fn rest(long: Duration) {
+    let guard = LINE.lock().unwrap();
+    let (mut guard, _) = WAKE.wait_timeout_while(guard, long, |l| !l.as_ref().is_some_and(|l| l.kicked)).unwrap();
+    if let Some(l) = guard.as_mut() {
+        l.kicked = false;
+    }
+}
+
+/// The next song to bring in: the first wanted one that isn't here, and that couldn't
+/// be had before only if its time to try again has come. Those here are let go of.
+fn next(now: u64) -> Option<(String, Source)> {
+    let playing = youtube::playing_key();
+    // (Looked over outside the lock: the bank is asked after each song, and the
+    // Download button asks after the line every frame.)
+    let songs = line(|l| l.songs.clone());
+    let here: Vec<String> = songs.iter().filter(|(_, source)| youtube::is_here(source)).map(|(key, _)| key.clone()).collect();
+    for key in &here {
+        cleared(key);
+    }
+    if !here.is_empty() {
+        let gone: std::collections::HashSet<&String> = here.iter().collect();
+        line(|l| l.songs.retain(|(k, _)| !gone.contains(k)));
+    }
+    let here: std::collections::HashSet<String> = here.into_iter().collect();
+    // (Not the song playing: it is coming in already, or is played from as it is.)
+    songs.into_iter().find(|(key, _)| !here.contains(key) && playing.as_deref() != Some(key.as_str()) && failure(key).is_none_or(|f| f.due(now)))
+}
+
+fn run() {
+    // (Not before noobify has started up: its first page and song go first.)
+    crate::jobs::wait_turn(crate::jobs::Pri::Idle);
+    loop {
+        let full = crate::bank::free().is_some_and(|f| f < crate::bank::reserve() + 200_000_000);
+        let limited = youtube::refused().then(youtube::refused_minutes);
+        // (Only looked up when there is something to say it for.)
+        let wanted = line(|l| !l.songs.is_empty());
+        let hold = if wanted { gate(full, limited, online(), youtube::asks_of(&["page", "audio"], Duration::from_secs(600))) } else { None };
+        // (Said once as the drive fills, not at every look.)
+        if hold == Some(Hold::Full) && line(|l| l.hold) != Some(Hold::Full) {
+            crate::bank::STOPPED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        line(|l| l.hold = hold);
+        if hold.is_some() {
+            rest(HELD);
+            continue;
+        }
+        let Some((key, source)) = next(crate::now_secs()) else {
+            rest(RESTING);
+            continue;
+        };
+        line(|l| l.now = Some(youtube::words(&source)));
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::jobs::fetch(crate::jobs::Pri::Idle, move || {
+            let _ = tx.send(youtube::bring(source));
+        });
+        // (A job that panicked sends nothing: taken as stopped, and tried again.)
+        let brought = rx.recv().unwrap_or(youtube::Brought::Stopped);
+        line(|l| l.now = None);
+        match brought {
+            youtube::Brought::Here => {
+                cleared(&key);
+                continue;
+            }
+            youtube::Brought::Got => cleared(&key),
+            youtube::Brought::Failed(why) => note_failure(&key, &why),
+            // Held back (the gate says why on its next look), or let go of: as it was.
+            youtube::Brought::Waiting | youtube::Brought::Stopped => {}
+        }
+        rest(BETWEEN);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_song_that_keeps_failing_is_tried_less_and_less() {
+        let first = Failure::after(None, "This video was taken down", 1000);
+        assert_eq!((first.tries, first.next), (1, 1000 + 600));
+        assert!(!first.due(1000 + 599) && first.due(1000 + 600));
+        let second = Failure::after(Some(&first), "Could not play this video", 2000);
+        assert_eq!((second.tries, second.next, second.why.as_str()), (2, 2000 + 3600, "Could not play this video"));
+        let mut note = second;
+        for _ in 0..10 {
+            note = Failure::after(Some(&note), "gone", 0);
+        }
+        // Never more than every three days, and never given up on altogether.
+        assert_eq!(note.next, 3 * 86_400);
+        assert_eq!(backoff(0), backoff(1));
+    }
+
+    #[test]
+    fn the_note_says_nothing_but_why_and_when() {
+        let note = Failure::after(None, "This video is private", 50);
+        let json = serde_json::to_value(&note).unwrap();
+        let mut fields: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        fields.sort();
+        assert_eq!(fields, ["next", "tries", "why"]);
+        assert_eq!(serde_json::from_value::<Failure>(json).unwrap(), note);
+    }
+
+    #[test]
+    fn what_holds_downloads_back() {
+        assert_eq!(gate(false, None, true, 0), None);
+        assert_eq!(gate(false, None, true, GENTLE - 1), None);
+        // YouTube's own limit is waited out, and said with the minutes left.
+        assert_eq!(gate(false, Some(12), true, 0), Some(Hold::Limited(12)));
+        assert_eq!(gate(false, Some(0), true, 0), Some(Hold::Limited(1)));
+        // Busy asking: the next song waits, well before YouTube would mind.
+        assert_eq!(gate(false, None, true, GENTLE), Some(Hold::Pacing));
+        // A full drive matters most, then the internet: YouTube can't be asked anyway.
+        assert_eq!(gate(true, Some(5), false, 40), Some(Hold::Full));
+        assert_eq!(gate(false, Some(5), false, 40), Some(Hold::Offline));
+        assert!(GENTLE < 30, "downloads must hold back before the pace turns busy");
+    }
+
+    #[test]
+    fn the_button_says_how_far_it_has_come() {
+        let t = |done, failed, total| Tally { done, failed, total };
+        assert_eq!(counter(t(500, 0, 500), None), "Downloaded");
+        assert_eq!(counter(t(458, 0, 500), None), "Downloading 458 of 500");
+        assert_eq!(counter(t(458, 3, 500), None), "Downloading 458 of 500 · 3 couldn't be");
+        // Everything that could come has: done, with the rest said.
+        assert_eq!(counter(t(497, 3, 500), None), "Downloaded 497 of 500 · 3 couldn't be");
+        assert_eq!(counter(t(497, 3, 500), Some(Hold::Offline)), "Downloaded 497 of 500 · 3 couldn't be");
+        assert_eq!(counter(t(458, 0, 500), Some(Hold::Pacing)), "Downloading 458 of 500");
+        assert_eq!(counter(t(458, 1, 500), Some(Hold::Limited(12))), "Waiting for YouTube (12 min): 458 of 500 · 1 couldn't be");
+        assert_eq!(counter(t(458, 0, 500), Some(Hold::Full)), "Drive full: 458 of 500");
+        assert_eq!(counter(t(458, 0, 500), Some(Hold::Offline)), "Offline: 458 of 500");
+        assert_eq!(counter(t(0, 0, 0), None), "Downloaded");
+    }
+
+    #[test]
+    fn a_song_is_wanted_once_and_a_fresh_download_goes_first() {
+        let song = |id: &str| Source::Video(format!("test-{id}"), None);
+        let keys = || line(|l| l.songs.iter().map(|(k, _)| k.clone()).filter(|k| k.starts_with("test-")).collect::<Vec<_>>());
+        // (The line's own thread is not started here: nothing is fetched.)
+        let add = |first: bool, ids: &[&str]| line(|l| add(l, first, ids.iter().map(|id| song(id)).collect()));
+        add(false, &["a", "b", "c"]);
+        add(false, &["b", "c", "d", "d"]);
+        assert_eq!(keys(), ["test-a", "test-b", "test-c", "test-d"]);
+        add(true, &["c", "e"]);
+        assert_eq!(keys(), ["test-c", "test-e", "test-a", "test-b", "test-d"]);
+        unwant(&["test-a".to_owned(), "test-e".to_owned()]);
+        assert_eq!(keys(), ["test-c", "test-b", "test-d"]);
+        unwant(&keys());
+    }
+}

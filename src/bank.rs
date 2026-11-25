@@ -29,9 +29,11 @@ const RECENT_DAYS: u64 = 7;
 /// song that comes in.
 const ROOM: f64 = 0.9;
 /// The files that belong to one song besides its audio (its loudness, matched
-/// upload, the search it was matched by, its map and chapters). A version picked
-/// by hand (".pick") is the listener's choice and stays.
-const BESIDES: [&str; 8] = ["ok", "loud", "id", "q", "info", "chapters", "map", "video"];
+/// upload, the search it was matched by, its map and chapters, and a mark that it is
+/// to be matched afresh). A version picked by hand (".pick") is the listener's choice
+/// and stays, as does the note on why a song couldn't be downloaded (".fail"), which
+/// has no audio beside it by its nature.
+const BESIDES: [&str; 9] = ["ok", "loud", "id", "q", "info", "chapters", "map", "video", "stale"];
 
 /// One song in the bank, as `plan` sees it.
 #[derive(Clone, Debug, PartialEq)]
