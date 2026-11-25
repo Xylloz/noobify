@@ -203,7 +203,8 @@ impl eframe::App for App {
         self.lib_narrow = window_w < 900.0;
         // The library stays: on Now Playing it folds to its rail (unless opened there),
         // and only Theater, full screen or the listener closing it puts it away.
-        let lib_away = self.lib_hidden || (focus && (self.theater || self.video_full));
+        // (Asked for in Theater, by its icon at the top left, it stays.)
+        let lib_away = self.lib_hidden || (focus && ((self.theater_lit && !self.lib_open_playing) || self.video_full));
         let folded = self.lib_rail || self.lib_narrow || (focus && !self.lib_open_playing);
         if lib_away {
         } else if folded {
@@ -760,11 +761,14 @@ impl App {
             }
             ui.add_space(18.0);
             // The library closed: its icon here brings it back.
-            if self.lib_hidden {
+            // Or put away for Theater: the same icon shows it beside the video.
+            let theater_away = matches!(self.nav, Some(Nav::NowPlaying)) && self.theater_lit && !self.lib_open_playing;
+            if self.lib_hidden || theater_away {
                 let (at, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
                 if ctl_at(ui, at, "library-open", icons().playlist, 16.0, p.dim, "Show your library").clicked() {
                     self.lib_hidden = false;
                     config::update(|c| c.lib_hidden = false);
+                    self.lib_open_playing |= theater_away;
                 }
                 ui.add_space(8.0);
             }
@@ -2512,6 +2516,9 @@ impl App {
         // Theater: the video is what's shown. The details come down to the title and
         // artist, the visualiser steps aside, and lyrics stay only where there's room.
         let theater = wide && self.theater;
+        // (The library steps aside for it with a video showing, whether or not the
+        // window has focus: it doesn't come and go as the pointer leaves the window.)
+        self.theater_lit = has_video && self.video_on && self.theater;
         let full = ui.available_rect_before_wrap().shrink2(vec2(18.0, 6.0));
         // Without lyrics the visualiser gets more room; without a visualiser it gets none.
         let viz_h = if theater || self.viz.is_none() || self.viz_style == crate::scenes::OFF { 0.0 } else if has_words { (full.height() * 0.26).clamp(80.0, 190.0) } else { (full.height() * 0.3).clamp(90.0, 230.0) };

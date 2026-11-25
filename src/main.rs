@@ -374,8 +374,12 @@ struct App {
     lib_rail: bool,
     /// The library closed altogether (see `config::lib_hidden`).
     lib_hidden: bool,
-    /// The library opened full on Now Playing, where it shows folded at first.
+    /// The library opened full on Now Playing, where it shows folded at first (and where
+    /// it is put away while Theater is on, until asked for).
     lib_open_playing: bool,
+    /// Whether Theater is in effect on Now Playing: switched on, with a video showing.
+    /// (The switch alone, kept on with no video, hid the library for nothing.)
+    theater_lit: bool,
     /// The window is too narrow for the library open: it shows folded, whatever was chosen.
     lib_narrow: bool,
     recent: Vec<Track>,
@@ -1363,6 +1367,7 @@ impl App {
             lib_rail: config::load().lib_rail,
             lib_hidden: config::load().lib_hidden,
             lib_open_playing: false,
+            theater_lit: false,
             lib_narrow: false,
             recent: Vec::new(),
             history: std::fs::read(history_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
