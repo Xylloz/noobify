@@ -206,8 +206,28 @@ pub fn room_queue() -> Option<Vec<(Track, String)>> {
 /// The songs coming up, shared with the room as small as a queue's row needs them (as
 /// many as fit one message with the rest of it are sent: see `fit_now`).
 fn next_shared(next: &[Track]) -> Vec<Value> {
-    next.iter().take(15).map(|t| json!({"uri": t.uri, "name": t.name, "artists": t.artists, "art": t.art, "duration_ms": t.duration_ms, "by": added_by(&t.uri)})).collect()
+    next.iter().take(15).map(|t| {
+        let t = shareable(t);
+        json!({"uri": t.uri, "name": t.name, "artists": t.artists, "art": t.art, "duration_ms": t.duration_ms, "by": added_by(&t.uri)})
+    }).collect()
 }
+
+/// A song as the room may see it. One only this PC has (a file of the host's own) goes
+/// by its title, artist and length alone: its file's place (the host's user name in
+/// it) never leaves here, nor its cover, which is a file here too. The file itself is
+/// never sent anywhere; listeners are told only this host can hear it.
+fn shareable(t: &Track) -> Track {
+    if crate::link::playable(&t.uri) {
+        return t.clone();
+    }
+    let mut hash = 0xcbf29ce484222325u64;
+    t.uri.bytes().for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
+    let known = |art: &Option<String>| art.clone().filter(|a| cover_from_known_place(a));
+    Track { uri: format!("{PRIVATE}{hash:016x}"), name: t.name.clone(), artists: t.artists.clone(), album: t.album.clone(), art: known(&t.art), art_big: known(&t.art_big), duration_ms: t.duration_ms, ..Default::default() }
+}
+
+/// How a song only the host has is named to the room (see `shareable`).
+pub const PRIVATE: &str = "private:";
 
 pub fn share(now: Option<(&Track, u32, bool)>, next: &[Track]) {
     if following().is_some() {
@@ -226,7 +246,7 @@ pub fn share(now: Option<(&Track, u32, bool)>, next: &[Track]) {
         // `ctl`: this host carries out what its listeners ask (older ones don't).
         // `next`: the host's queue, which its listeners see as the room's.
         // `party`: who is in it, and whether everyone steers it (see `Party`).
-        json!({"track": track, "start": start, "playing": playing, "ctl": true, "next": next_shared(next), "party": party_shared()})
+        json!({"track": shareable(track), "start": start, "playing": playing, "ctl": true, "next": next_shared(next), "party": party_shared()})
     });
     if *shared != said {
         *shared = said;
@@ -897,6 +917,8 @@ pub const GETTING_READY: &str = "Getting the song ready";
 /// (In these words since 0.4.5, which older noobifys say too.)
 pub const STOOD_IN: &str = "Playing from SoundCloud";
 pub const CANT: &str = "Can't play this one";
+/// A listener's word for a song from the host's own files, which only the host hears.
+pub const HOST_ONLY: &str = "A song from the host's PC, which only they can hear";
 
 /// A member's state in a few more words, for when the pointer rests on them.
 pub fn status_in_full(status: &str) -> Option<&'static str> {
@@ -2016,6 +2038,9 @@ impl Listening {
 
 /// What a listener says of how the room's song plays for them, for the party's list.
 fn status_of(a: &Along) -> String {
+    if a.cant && !crate::link::playable(&a.track.uri) {
+        return HOST_ONLY.into();
+    }
     if a.cant {
         return CANT.into();
     }
@@ -2114,6 +2139,18 @@ fn carry_out(a: &mut Along, ahead: i64) -> bool {
         (s.current().map(|t| t.uri.clone()), s.playing, s.loading, s.position_ms(), s.ended, s.failed, s.error.clone())
     };
     let ours = current.as_deref() == Some(a.track.uri.as_str());
+    // A file of the host's own: nothing to play here. The listener waits, quiet, in the
+    // room for the host's next song (what was playing here is paused, not left on).
+    if !crate::link::playable(&a.track.uri) {
+        if !a.cant {
+            note(&format!("{} is a file of the host's: waiting for the next song", a.track.name));
+            if playing {
+                player.toggle();
+            }
+            a.cant = true;
+        }
+        return true;
+    }
     match a.asked {
         None => {
             note(&format!("playing {} by {}", a.track.name, a.track.artists));
@@ -2221,6 +2258,19 @@ mod tests {
         assert!(crate::link::playable("youtube:dQw4w9WgXcQ"));
         assert!(crate::link::playable("spotify:track:4uLU6hMCjMI75M1A2tKUQC"));
         assert!(!crate::link::playable("local:C:/Users/x/song.mp3"));
+    }
+
+    #[test]
+    fn a_file_of_the_hosts_never_shows_where_it_is() {
+        let file = crate::api::Track { uri: "local:C:/Users/me/Music/demo.mp3".into(), name: "Demo".into(), artists: "Me".into(), art: Some("file:///C:/Users/me/Music/cover.jpg".into()), duration_ms: 1000, ..Default::default() };
+        let said = serde_json::to_string(&(super::shareable(&file), super::next_shared(std::slice::from_ref(&file)))).unwrap();
+        assert!(!said.contains("Users") && !said.contains("kylie") && !said.contains("file:"), "{said}");
+        let shared = super::shareable(&file);
+        assert!(shared.uri.starts_with(super::PRIVATE) && shared.name == "Demo" && !crate::link::playable(&shared.uri));
+        // The same file is the same song to the room, song after song.
+        assert_eq!(super::shareable(&file).uri, shared.uri);
+        let yt = crate::api::Track { uri: "youtube:dQw4w9WgXcQ".into(), ..Default::default() };
+        assert_eq!(super::shareable(&yt).uri, yt.uri);
         assert!(!crate::link::playable("youtube:a b"));
         assert!(super::cover_from_known_place("https://i.scdn.co/image/ab67616d"));
         assert!(super::cover_from_known_place("https://i.ytimg.com/vi/x/hqdefault.jpg"));
