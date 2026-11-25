@@ -6,6 +6,15 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.4.5.1
+
+A tidier player bar, a proper New playlist window, and the library's own button.
+
+### Fixed
+- **Player bar on smaller windows**: The Lyrics button no longer sits over the song's length, and the buttons that shrink to an icon are round with the icon centred.
+- **Showing and hiding your library**: Its button beside the logo is always there and does both. The x on the library itself is gone.
+- **New playlist window**: Sits in the middle of the window, over it dimmed, with a clear name field and Create and Cancel buttons.
+
 ## 0.4.5
 
 Listening parties: one shared queue, everyone in it, and who added what. Albums turn up however you type them, and experimental updates for anyone who wants new things early.
