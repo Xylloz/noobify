@@ -2747,27 +2747,29 @@ pub fn ensure(source: Source) -> Arc<Cache> {
     // A match is kept with what was searched for. Audio that was matched to a search
     // since put differently may be another song altogether, so it is matched afresh;
     // a version chosen by hand stays.
-    if let Source::Match(query, ..) = &source {
-        let asked = path.with_extension("q");
-        let was = std::fs::read_to_string(&asked).ok();
-        // (Kept before `MATCHER` was written there too, or by an older matcher: stale
-        // only if the match now names another upload, which costs one search to
-        // know and leaves the audio alone when there is no answer, as when offline.)
-        let now = format!("{MATCHER} {query}");
-        // (Never while YouTube refuses this computer: the audio here plays as it is.)
-        let check = was.as_deref() != Some(now.as_str()) && complete.exists() && !path.with_extension("pick").exists() && !refused();
-        let best = if check { ranked(query, match &source { Source::Match(_, secs, _) => *secs, _ => 0 }, &key, false).into_iter().next() } else { None };
-        if best.as_ref().is_some_and(|best| std::fs::read_to_string(path.with_extension("id")).map(|id| id.trim() != best).unwrap_or(true)) {
-            for ext in ["ok", "audio", "id", "loud"] {
+    if let Source::Match(query, secs, _) = &source {
+        // Found to be another song since (see `recheck`): fetched afresh now.
+        if path.with_extension("stale").exists() {
+            crate::trace(&format!("audio: {key} was matched to another upload since; fetched afresh"));
+            for ext in ["ok", "audio", "id", "loud", "stale"] {
                 let _ = std::fs::remove_file(path.with_extension(ext));
             }
             banked(|set| set.remove(&key));
         }
-        // Checked, or nothing to check: noted, so it is not asked again.
-        // (Not when skipped only because YouTube refuses: checked once it answers.)
-        if was.as_deref() != Some(now.as_str()) && !refused() && (!check || best.is_some()) {
-            let _ = std::fs::create_dir_all(bank());
-            let _ = crate::config::save(&asked, &now);
+        let asked = path.with_extension("q");
+        let was = std::fs::read_to_string(&asked).ok();
+        let now = format!("{MATCHER} {query}");
+        // (Never while YouTube refuses this computer: the audio here plays as it is,
+        // and is looked at once it answers.)
+        if was.as_deref() != Some(now.as_str()) && !refused() {
+            if complete.exists() && !path.with_extension("pick").exists() {
+                // Audio is here: it plays at once, as it is, and is looked at after.
+                recheck(&key, query, *secs, &now);
+            } else {
+                // Nothing to check: noted, so it is not asked again.
+                let _ = std::fs::create_dir_all(bank());
+                let _ = crate::config::save(&asked, &now);
+            }
         }
     }
     let mut active = ACTIVE.lock().unwrap();
@@ -2837,6 +2839,39 @@ pub fn ensure(source: Source) -> Arc<Cache> {
         job.done.store(true, Ordering::Relaxed);
     });
     cache
+}
+
+/// Looks again, behind everything else, at which upload a banked song matched by an
+/// older matcher or other search words (kept before `MATCHER` was written, say) would
+/// be matched to now. Its audio is played as it is meanwhile: asking cost a search, a
+/// second or two, before a song in the bank could start. One that names another
+/// upload now is marked (`.stale`) and fetched afresh the next time it is wanted; no
+/// answer (offline, say) leaves it alone, to be looked at another time.
+fn recheck(key: &str, query: &str, secs: u32, now: &str) {
+    static LOOKING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    {
+        let mut looking = LOOKING.lock().unwrap();
+        if looking.iter().any(|k| k == key) {
+            return;
+        }
+        looking.push(key.to_owned());
+    }
+    let (key, query, now) = (key.to_owned(), query.to_owned(), now.to_owned());
+    crate::jobs::later(crate::jobs::Pri::Idle, move || {
+        let base = bank().join(&key);
+        // (Not asked while YouTube refuses, or near its limit: looked at another time.)
+        if !refused() && pace() != Pace::Hot {
+            if let Some(best) = ranked(&query, secs, &key, false).into_iter().next() {
+                let had = std::fs::read_to_string(base.with_extension("id")).ok();
+                if base.with_extension("ok").exists() && had.as_deref().map(str::trim) != Some(best.as_str()) {
+                    crate::trace(&format!("audio: {key} would be matched to {best} now; fetched afresh next time"));
+                    let _ = crate::config::save(base.with_extension("stale"), b"");
+                }
+                let _ = crate::config::save(base.with_extension("q"), &now);
+            }
+        }
+        LOOKING.lock().unwrap().retain(|k| *k != key);
+    });
 }
 
 /// The download of this song under way, if there is one. One that was let go of is
