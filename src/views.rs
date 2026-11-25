@@ -3885,7 +3885,7 @@ impl App {
         let mut pick = None;
         egui::Popup::menu(&resp).show(|ui| {
             ui.set_min_width(170.0);
-            for (i, name) in theme::THEMES.iter().enumerate() {
+            for (i, name) in theme::THEMES.iter().map(|t| t.name).enumerate() {
                 let (row, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
                 let hit = hit.on_hover_cursor(egui::CursorIcon::PointingHand);
                 let on = now as usize == i;
@@ -3893,7 +3893,7 @@ impl App {
                     ui.painter().rect_filled(row, 5.0, if on { p.accent.gamma_multiply(0.22) } else { p.hover });
                 }
                 disc(ui, pos2(row.left() + 17.0, row.center().y), 9.0, i as u8);
-                ui.painter().text(pos2(row.left() + 36.0, row.center().y), Align2::LEFT_CENTER, *name, FontId::proportional(13.0), if on { p.accent } else { p.text });
+                ui.painter().text(pos2(row.left() + 36.0, row.center().y), Align2::LEFT_CENTER, name, FontId::proportional(13.0), if on { p.accent } else { p.text });
                 if hit.clicked() {
                     pick = Some(i as u8);
                 }

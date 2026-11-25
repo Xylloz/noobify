@@ -11,17 +11,26 @@ use std::time::SystemTime;
 pub const GAP: i8 = 8;
 pub const RADIUS: u8 = 7;
 
-#[derive(Clone, Copy)]
+/// A theme's colours: the one list of tokens every theme fills in, whether written
+/// out (`DARK` and the rest) or worked out from a picture (`Palette::build`). Each is
+/// the one colour everything of its kind is drawn in; the rest is shaded from these.
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Palette {
-    /// Solid colour behind everything, visible where there is no wallpaper.
+    /// Solid colour behind everything, visible where there is no wallpaper. Popups and
+    /// text boxes are filled with it too, and the logo is drawn on it.
     pub bg: Color32,
     /// Translucent fill of each tile, letting the blurred wallpaper through.
     pub tile: Color32,
+    /// Edges of the tiles and lines between things.
     pub border: Color32,
+    /// Under a row or button that is pointed at, and the fill of buttons.
     pub hover: Color32,
     pub text: Color32,
+    /// Quieter text: second lines, times, hints.
     pub dim: Color32,
+    /// What is chosen, playing or lit.
     pub accent: Color32,
+    /// The quieter accent: links, and the logo's second colour.
     pub accent2: Color32,
 }
 
@@ -51,8 +60,8 @@ const fn rgb(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
 }
 
-fn rgba(c: [u8; 3], alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], alpha)
+const fn rgba(c: [u8; 3], alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied_const(c[0], c[1], c[2], alpha)
 }
 
 /// The logo in this palette's colours, `size` pixels square as RGBA.
@@ -105,6 +114,17 @@ impl Palette {
             accent: rgb(hsl(pop.0, pop.1.clamp(0.6, 0.92), 0.66)),
             accent2: rgb(hsl(second.0, second.1.clamp(0.4, 0.75), 0.74)),
         }
+    }
+
+    /// The colours of a picture with no colour in it to pick up (or none read at all).
+    fn neutral() -> Self {
+        Self::build((250.0, 0.3), (265.0, 0.7), (200.0, 0.6))
+    }
+
+    /// Part way from `self` to `to`, every token alike.
+    fn lerp(&self, to: &Self, k: f32) -> Self {
+        let mix = |a: Color32, b: Color32| a.lerp_to_gamma(b, k);
+        Self { bg: mix(self.bg, to.bg), tile: mix(self.tile, to.tile), border: mix(self.border, to.border), hover: mix(self.hover, to.hover), text: mix(self.text, to.text), dim: mix(self.dim, to.dim), accent: mix(self.accent, to.accent), accent2: mix(self.accent2, to.accent2) }
     }
 }
 
@@ -163,16 +183,53 @@ pub struct Rice {
     pub backdrop: Option<ColorImage>,
 }
 
-/// The themes, in the order the settings list them, most used first. Desktop takes its
-/// colours from the desktop's wallpaper; Skyline is a picture that comes with noobify
-/// (`SKYLINE`) and is where everyone starts, since it looks the same on every PC (a
-/// bright or moving wallpaper made Desktop's first screen hard to read).
-pub const THEMES: [&str; 6] = ["Desktop", "Dark", "Midnight", "Light", "Ember", "Skyline"];
+/// What shows behind a theme's tiles.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Ground {
+    /// The desktop's wallpaper (Wallpaper Engine's while it runs, else Windows'),
+    /// blurred and lined up with the desktop; the colours are picked up from it.
+    Wallpaper,
+    /// The background colour alone.
+    Colour,
+    /// The background colour with two soft pools of the accents (see `glow`).
+    Gradient,
+    /// A picture of the theme's own, blurred and laid over the window; the colours
+    /// are picked up from it.
+    Image(&'static [u8]),
+}
 
-/// Skyline's picture: a city at night by catzz.work (https://catzz.work), shipped with
-/// the artist's work credited; it is not under noobify's MIT license (see LICENSES.txt).
-const SKYLINE_THEME: u8 = 5;
-static SKYLINE: &[u8] = include_bytes!("../assets/skyline.jpg");
+/// One theme: its name, what is behind its tiles, and its colours.
+pub struct Theme {
+    pub name: &'static str,
+    pub ground: Ground,
+    /// Its colours, or None for a theme that picks them up from its picture.
+    pub palette: Option<Palette>,
+    /// Background and the two accents, standing for it in the quick switcher (for a
+    /// picture's theme, close to what it works out from the picture).
+    pub swatch: [Color32; 3],
+}
+
+/// The themes, by the number the settings save, so a new one goes at the end. The
+/// pickers list them in this order, most used first. Desktop takes its colours from
+/// the desktop's wallpaper; Skyline is a picture that comes with noobify and is where
+/// everyone starts, since it looks the same on every PC (a bright or moving wallpaper
+/// made Desktop's first screen hard to read).
+pub static THEMES: [Theme; 6] = [
+    Theme { name: "Desktop", ground: Ground::Wallpaper, palette: None, swatch: [c(52, 56, 66), c(214, 218, 226), c(128, 150, 190)] },
+    Theme { name: "Dark", ground: Ground::Colour, palette: Some(DARK), swatch: [DARK.bg, DARK.accent, DARK.accent2] },
+    Theme { name: "Midnight", ground: Ground::Colour, palette: Some(MIDNIGHT), swatch: [MIDNIGHT.bg, MIDNIGHT.accent, MIDNIGHT.accent2] },
+    Theme { name: "Light", ground: Ground::Gradient, palette: Some(LIGHT), swatch: [LIGHT.bg, LIGHT.accent, LIGHT.accent2] },
+    Theme { name: "Ember", ground: Ground::Gradient, palette: Some(EMBER), swatch: [EMBER.bg, EMBER.accent, EMBER.accent2] },
+    // A city at night by catzz.work (https://catzz.work), shipped with the artist's
+    // work credited; it is not under noobify's MIT license (see LICENSES.txt). Night
+    // blue and lamplight.
+    Theme { name: "Skyline", ground: Ground::Image(include_bytes!("../assets/skyline.jpg")), palette: None, swatch: [c(22, 26, 36), c(236, 184, 112), c(128, 160, 220)] },
+];
+
+/// The theme saved as `n`; one this noobify doesn't know is Dark.
+pub fn theme(n: u8) -> &'static Theme {
+    THEMES.get(n as usize).unwrap_or(&THEMES[1])
+}
 
 /// Where a theme saved in an earlier list now lives. List 0 was Wallpaper, Midnight,
 /// Synthwave, Paper, Frost, Ember, Black; list 1 was Wallpaper, Dark, Ember, Paper,
@@ -187,26 +244,26 @@ pub fn migrated(old: u8, list: u8) -> u8 {
     }
 }
 
-impl Palette {
-    /// The fixed themes. They have no wallpaper, but tiles stay see-through so the
-    /// playing song's cover and the visualiser glow colour them from behind.
-    fn fixed(theme: u8) -> Self {
-        let c = Color32::from_rgb;
-        match theme {
-            // Charcoal warmed by firelight: orange and amber.
-            4 => Self { bg: c(15, 10, 8), tile: rgba([36, 25, 20], 150), border: c(88, 58, 42), hover: c(62, 42, 31), text: c(248, 237, 227), dim: c(188, 164, 147), accent: c(255, 138, 64), accent2: c(255, 202, 122) },
-            // The light theme: warm off-white paper, tiles a shade brighter and nearly
-            // solid so the cover behind only tints them, near-black ink, and accents deep
-            // enough to read as text on the paper and to carry pale text as a fill.
-            3 => Self { bg: c(240, 236, 228), tile: rgba([252, 250, 246], 218), border: c(206, 198, 186), hover: c(229, 223, 212), text: c(30, 26, 22), dim: c(102, 94, 84), accent: c(194, 60, 26), accent2: c(22, 104, 138) },
-            // All black, like Discord's darkest look: solid black tiles told apart by a
-            // barely-there edge, soft white text, and one deep blue for what is chosen.
-            2 => Self { bg: c(0, 0, 0), tile: c(0, 0, 0), border: c(24, 24, 28), hover: c(15, 15, 18), text: c(221, 222, 226), dim: c(128, 131, 140), accent: c(96, 110, 245), accent2: c(122, 162, 255) },
-            // Dark: near-black and neutral with one green accent.
-            _ => Self { bg: c(9, 9, 10), tile: rgba([27, 27, 30], 140), border: c(44, 44, 48), hover: c(40, 40, 44), text: c(240, 240, 240), dim: c(158, 158, 164), accent: c(48, 215, 110), accent2: c(126, 200, 255) },
-        }
-    }
+const fn c(r: u8, g: u8, b: u8) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
 
+// The written-out themes. They have no wallpaper, but tiles stay see-through so the
+// playing song's cover and the visualiser glow colour them from behind.
+
+/// Dark: near-black and neutral with one green accent.
+const DARK: Palette = Palette { bg: c(9, 9, 10), tile: rgba([27, 27, 30], 140), border: c(44, 44, 48), hover: c(40, 40, 44), text: c(240, 240, 240), dim: c(158, 158, 164), accent: c(48, 215, 110), accent2: c(126, 200, 255) };
+/// Midnight, all black like Discord's darkest look: solid black tiles told apart by
+/// a barely-there edge, soft white text, and one deep blue for what is chosen.
+const MIDNIGHT: Palette = Palette { bg: c(0, 0, 0), tile: c(0, 0, 0), border: c(24, 24, 28), hover: c(15, 15, 18), text: c(221, 222, 226), dim: c(128, 131, 140), accent: c(96, 110, 245), accent2: c(122, 162, 255) };
+/// The light theme: warm off-white paper, tiles a shade brighter and nearly solid so
+/// the cover behind only tints them, near-black ink, and accents deep enough to read
+/// as text on the paper and to carry pale text as a fill.
+const LIGHT: Palette = Palette { bg: c(240, 236, 228), tile: rgba([252, 250, 246], 218), border: c(206, 198, 186), hover: c(229, 223, 212), text: c(30, 26, 22), dim: c(102, 94, 84), accent: c(194, 60, 26), accent2: c(22, 104, 138) };
+/// Ember: charcoal warmed by firelight, orange and amber.
+const EMBER: Palette = Palette { bg: c(15, 10, 8), tile: rgba([36, 25, 20], 150), border: c(88, 58, 42), hover: c(62, 42, 31), text: c(248, 237, 227), dim: c(188, 164, 147), accent: c(255, 138, 64), accent2: c(255, 202, 122) };
+
+impl Palette {
     /// Whether the background is pure black (Midnight), which no cover tints.
     pub fn black(&self) -> bool {
         self.bg == Color32::BLACK
@@ -219,17 +276,10 @@ impl Palette {
 }
 
 /// Three colours that stand for a theme in the quick switcher: background and the
-/// two accents. The wallpaper theme has no fixed colours, so it gets neutral ones.
-pub fn swatch(theme: u8) -> (Color32, Color32, Color32) {
-    if theme == 0 {
-        return (Color32::from_rgb(52, 56, 66), Color32::from_rgb(214, 218, 226), Color32::from_rgb(128, 150, 190));
-    }
-    if theme == SKYLINE_THEME {
-        // (Close to what it works out from the picture: night blue and lamplight.)
-        return (Color32::from_rgb(22, 26, 36), Color32::from_rgb(236, 184, 112), Color32::from_rgb(128, 160, 220));
-    }
-    let p = Palette::fixed(theme);
-    (p.bg, p.accent, p.accent2)
+/// two accents.
+pub fn swatch(n: u8) -> (Color32, Color32, Color32) {
+    let [bg, a, b] = theme(n).swatch;
+    (bg, a, b)
 }
 
 /// A song's cover as a window backdrop: shrunk, properly blurred and pulled towards
@@ -292,22 +342,20 @@ fn glow(p: Palette) -> ColorImage {
 pub fn compute() -> Rice {
     // `--theme N` picks a theme for one run without changing the saved choice.
     let theme = std::env::args().skip_while(|a| a != "--theme").nth(1).and_then(|n| n.parse().ok()).unwrap_or_else(|| crate::config::load().theme);
-    let fallback = Rice { palette: Palette::build((250.0, 0.3), (265.0, 0.7), (200.0, 0.6)), backdrop: None };
+    let fallback = Rice { palette: Palette::neutral(), backdrop: None };
     // Only Desktop has a moving wallpaper, and only for a video one.
     crate::wallpaper::set_source(None);
-    if theme == SKYLINE_THEME {
-        // Its own picture, laid over the window rather than lined up with the desktop.
-        WALLPAPER.store(false, Ordering::Relaxed);
-        return image::load_from_memory(SKYLINE).map_or(fallback, |img| from_picture(img.to_rgb8()));
+    let t = self::theme(theme);
+    // Every theme but Desktop is laid over the window rather than lined up with the desktop.
+    WALLPAPER.store(t.ground == Ground::Wallpaper, Ordering::Relaxed);
+    let palette = t.palette.unwrap_or_else(Palette::neutral);
+    match t.ground {
+        Ground::Colour => return Rice { palette, backdrop: None },
+        // Light and Ember glow softly from two corners, like paper in the sun and a fire.
+        Ground::Gradient => return Rice { palette, backdrop: Some(glow(palette)) },
+        Ground::Image(picture) => return image::load_from_memory(picture).map_or(fallback, |img| from_picture(img.to_rgb8())),
+        Ground::Wallpaper => {}
     }
-    if theme != 0 {
-        WALLPAPER.store(false, Ordering::Relaxed);
-        // Light and Ember glow softly from two corners, like paper in the sun and a fire;
-        // Dark and Midnight stay plain.
-        let p = Palette::fixed(theme);
-        return Rice { palette: p, backdrop: (theme >= 3).then(|| glow(p)) };
-    }
-    WALLPAPER.store(true, Ordering::Relaxed);
     let engine = crate::wallpaper::engine().filter(|_| std::env::var_os("NOOBIFY_WALLPAPER").is_none());
     let Some(path) = engine.as_ref().map(|e| e.still.clone()).or_else(wallpaper_path) else { return fallback };
     let reader = match image::ImageReader::open(&path).and_then(|r| r.with_guessed_format()) {
@@ -337,8 +385,6 @@ fn from_picture(img: image::RgbImage) -> Rice {
 
 /// The colours a picture gives.
 fn palette_of(img: &image::RgbImage) -> Palette {
-    let fallback = Rice { palette: Palette::build((250.0, 0.3), (265.0, 0.7), (200.0, 0.6)), backdrop: None };
-
     // Two hue votes over a thumbnail: `area` finds the colour that covers the most of
     // the picture (it tints the surfaces), `vivid` finds the one that pops (the accent).
     let small = image::imageops::thumbnail(img, 128, 72);
@@ -382,7 +428,7 @@ fn palette_of(img: &image::RgbImage) -> Palette {
             let pop_c = colour(pop);
             Palette::build(colour(base), pop_c, second.map_or((pop_c.0 + 35.0, pop_c.1), colour))
         }
-        _ => fallback.palette, // greyscale wallpaper: nothing to pick up
+        _ => Palette::neutral(), // greyscale wallpaper: nothing to pick up
     };
     palette
 }
@@ -431,10 +477,8 @@ pub fn tick(ctx: &egui::Context) {
         *fade = None;
         base
     } else {
-        let k = k * k * (3.0 - 2.0 * k); // ease in and out
-        let mix = |a: Color32, b: Color32| a.lerp_to_gamma(b, k);
         ctx.request_repaint();
-        Palette { bg: mix(from.bg, base.bg), tile: mix(from.tile, base.tile), border: mix(from.border, base.border), hover: mix(from.hover, base.hover), text: mix(from.text, base.text), dim: mix(from.dim, base.dim), accent: mix(from.accent, base.accent), accent2: mix(from.accent2, base.accent2) }
+        from.lerp(&base, k * k * (3.0 - 2.0 * k)) // eased in and out
     };
     paint(ctx, p);
 }
@@ -630,4 +674,29 @@ pub fn icons() -> &'static Icons {
         volume_low: "\u{f027}",
     };
     &NERD
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_theme_numbers_keep_their_theme() {
+        // The settings save a theme by its place in `THEMES`: one moved would change
+        // everyone's theme.
+        let names: Vec<_> = THEMES.iter().map(|t| t.name).collect();
+        assert_eq!(names[..6], ["Desktop", "Dark", "Midnight", "Light", "Ember", "Skyline"]);
+        assert_eq!(theme(200).name, "Dark");
+    }
+
+    #[test]
+    fn every_theme_has_its_colours_or_a_picture_to_take_them_from() {
+        for t in &THEMES {
+            let picture = matches!(t.ground, Ground::Wallpaper | Ground::Image(_));
+            assert_eq!(t.palette.is_none(), picture, "{}", t.name);
+            if let Some(p) = t.palette {
+                assert_eq!(t.swatch, [p.bg, p.accent, p.accent2], "{}", t.name);
+            }
+        }
+    }
 }
