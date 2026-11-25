@@ -3591,7 +3591,7 @@ impl App {
                 ui.label(RichText::new("Nothing queued yet. Add a song and it plays next for everyone.").size(13.0).color(p.dim));
             }
             egui::ScrollArea::vertical().id_salt(("room-queue", self.side_visit)).auto_shrink([false, false]).show_rows(ui, 50.0, room.len(), |ui, rows| {
-                for t in &room[rows] {
+                for (t, _) in &room[rows] {
                     song_row_with(ui, t, false, &[]);
                 }
             });
