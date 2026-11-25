@@ -6,6 +6,14 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.4.3.1
+
+Music videos and timed lyrics are back.
+
+### Fixed
+- **Music videos not showing, lyrics not keeping time**: In 0.4.3, noobify could think it was asking YouTube too much just from loading Home, and held back music videos and the captions that time the lyrics. Now only songs being started count towards YouTube's limit, so videos and timed lyrics stay on.
+- **"Skipping fast" with nothing skipped**: The note showed after a search or two. It now shows only when you start songs one after another quickly.
+
 ## 0.4.3
 
 The songs you queue play next, listening along stays in step, and noobify handles YouTube's limits gently. The fixes from 0.4.0 to 0.4.2 in one steady version.
