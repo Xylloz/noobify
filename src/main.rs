@@ -385,6 +385,9 @@ struct App {
     theater_lit: bool,
     /// The window is too narrow for the library open: it shows folded, whatever was chosen.
     lib_narrow: bool,
+    /// The library's edge is being dragged across where it folds: from its rail out to
+    /// open it, or in to fold it, the one drag going both ways until let go.
+    lib_edge_drag: bool,
     recent: Vec<Track>,
     /// Every song played in noobify, newest first, with when (seconds since 1970).
     /// Kept on disk, so songs from days ago can be found again.
@@ -1431,6 +1434,7 @@ impl App {
             lib_open_playing: false,
             theater_lit: false,
             lib_narrow: false,
+            lib_edge_drag: false,
             recent: Vec::new(),
             history: HISTORY.read(Vec::clone),
             heard_uri: String::new(),

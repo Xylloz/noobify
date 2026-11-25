@@ -243,23 +243,66 @@ impl eframe::App for App {
         // (Asked for in Theater, by its icon at the top left, it stays.)
         let lib_away = self.lib_hidden || (focus && ((self.theater_lit && !self.lib_open_playing) || self.video_full));
         let folded = self.lib_rail || self.lib_narrow || (focus && !self.lib_open_playing);
+        // Where the library's edge would fold it, dragged in, or open it, dragged out.
+        const FOLD_AT: f32 = 200.0;
+        let lib_id = ui.scope_id().with_salt(egui::IdSalt::new("library"));
+        let lib_left = ui.max_rect().left();
+        let lib_widest = (window_w * 0.3).max(240.0);
+        // A drag begun on the rail's edge: the library opens once it is past where it
+        // folds, and folds again if brought back in, until the button is let go.
+        if self.lib_edge_drag {
+            let (down, at) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
+            if !down || lib_away || self.lib_narrow {
+                self.lib_edge_drag = false;
+                let rail = self.lib_rail;
+                config::update(|c| c.lib_rail = rail);
+                // Let go folded: it opens again at its usual width, not where it was let go.
+                if folded {
+                    let usual = egui::containers::panel::PanelState { outer_rect: Rect::from_min_size(pos2(lib_left, 0.0), vec2(280.0, 1.0)) };
+                    ui.ctx().data_mut(|d| d.insert_persisted(lib_id, usual));
+                }
+            } else if let Some(at) = at {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                let wide = at.x - lib_left;
+                if folded && wide >= FOLD_AT {
+                    self.lib_rail = false;
+                    self.lib_open_playing |= focus;
+                } else if !folded && wide < FOLD_AT {
+                    if focus { self.lib_open_playing = false } else { self.lib_rail = true }
+                }
+                if !folded || wide >= FOLD_AT {
+                    // The open library's edge follows the pointer.
+                    let state = egui::containers::panel::PanelState { outer_rect: Rect::from_min_size(pos2(lib_left, 0.0), vec2(wide.clamp(150.0, lib_widest), 1.0)) };
+                    ui.ctx().data_mut(|d| d.insert_persisted(lib_id, state));
+                }
+            }
+        }
+        let folded = self.lib_rail || self.lib_narrow || (focus && !self.lib_open_playing);
         if lib_away {
         } else if folded {
-            // Folded: covers only, as wide as one, the room going to the page.
-            egui::Panel::left("library-rail").exact_size(RAIL_W).resizable(false).show_separator_line(false).frame(tile(false).inner_margin(egui::Margin::symmetric(8, 12))).show(ui, |ui| self.sidebar(ui));
+            // Folded: covers only, as wide as one, the room going to the page. Its edge
+            // can be dragged out to open it, as the open library's can be dragged in.
+            let shown = egui::Panel::left("library-rail").exact_size(RAIL_W).resizable(false).show_separator_line(false).frame(tile(false).inner_margin(egui::Margin::symmetric(8, 12))).show(ui, |ui| self.sidebar(ui));
+            if !self.lib_narrow && !self.lib_edge_drag {
+                let rect = shown.response.rect;
+                let edge = Rect::from_x_y_ranges((rect.right() - 3.0)..=(rect.right() + 4.0), rect.y_range());
+                let grab = ui.interact(edge, ui.scope_id().with("library-edge"), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                if grab.drag_started() {
+                    self.lib_edge_drag = true;
+                }
+            }
         } else {
             // Its edge can be dragged in past where the rows read (it follows, so the
             // line being dragged is never left behind it); there it folds, and opens
             // again at its usual width.
-            const FOLD_AT: f32 = 200.0;
-            let id = ui.scope_id().with_salt(egui::IdSalt::new("library"));
-            let shown = egui::Panel::left("library").default_size(280.0).size_range(150.0..=(window_w * 0.3).max(240.0)).show_separator_line(false).frame(tile(false)).show(ui, |ui| self.sidebar(ui));
+            let id = lib_id;
+            let shown = egui::Panel::left("library").default_size(280.0).size_range(150.0..=lib_widest).show_separator_line(false).frame(tile(false)).show(ui, |ui| self.sidebar(ui));
             let rect = shown.response.rect;
             // Folded by where the edge is dragged to, not by how wide the panel came
             // out: contents that would not go narrower held it open, and the edge
             // went on past a panel that stayed (the gap showing black).
             let dragged = ui.ctx().read_response(id.with("__resize")).filter(|r| r.dragged()).and_then(|r| r.interact_pointer_pos()).map(|at| at.x - rect.left());
-            if dragged.unwrap_or(rect.width()) < FOLD_AT {
+            if !self.lib_edge_drag && dragged.unwrap_or(rect.width()) < FOLD_AT {
                 self.lib_rail = true;
                 config::update(|c| c.lib_rail = true);
                 let usual = egui::containers::panel::PanelState { outer_rect: Rect::from_min_size(rect.min, vec2(280.0, rect.height())) };
@@ -1020,7 +1063,12 @@ impl App {
         // The library's icon folds it to a rail of covers and back. (On Now Playing,
         // where it shows folded, opening or folding it holds for that page alone.)
         let fold = |app: &mut Self, ui: &Ui, at: Rect| {
-            if ctl_at(ui, at, "library-fold", icons().playlist, 15.0, p.dim, "Fold your library").clicked() {
+            let hit = ui.interact(at, ui.scope_id().with("library-fold"), Sense::click());
+            if hit.hovered() {
+                ui.painter().rect_filled(at, 8.0, p.hover);
+            }
+            panel_icon(ui, at.center(), 20.0, if hit.hovered() { p.text } else { p.dim }, true);
+            if hover(hit.on_hover_cursor(egui::CursorIcon::PointingHand), "Fold your library").clicked() {
                 if playing_page {
                     app.lib_open_playing = false;
                 } else {
@@ -1043,7 +1091,7 @@ impl App {
             if hit.hovered() {
                 ui.painter().rect_filled(square, 8.0, p.hover);
             }
-            icon_at(ui, square.center(), icons().playlist, 19.0, if hit.hovered() { p.text } else { p.dim });
+            panel_icon(ui, square.center(), 22.0, if hit.hovered() { p.text } else { p.dim }, false);
             let hint = if self.lib_narrow { "Make the window wider to open your library" } else { "Open your library" };
             if hover(hit.on_hover_cursor(egui::CursorIcon::PointingHand), hint).clicked() && !self.lib_narrow {
                 if playing_page && !self.lib_rail {
@@ -1069,8 +1117,8 @@ impl App {
             ui.painter().hline(Rect::from_center_size(rule.center(), vec2(28.0, 1.0)).x_range(), rule.center().y, Stroke::new(1.0, p.border));
             ui.add_space(10.0);
         } else {
-            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
-            let icon = Rect::from_min_size(pos2(row.left() + INSET - 6.0, row.top()), vec2(26.0, 26.0));
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+            let icon = Rect::from_min_size(pos2(row.left() + INSET - 6.0, row.top()), vec2(32.0, 32.0));
             fold(self, ui, icon);
             // (Shown and put away by its icon at the top left, beside the logo.)
             text_in(ui, Rect::from_min_max(pos2(icon.right() + 4.0, row.top()), pos2(row.right() - 30.0, row.bottom())), "Your Library", 15.0, p.text);
@@ -5575,6 +5623,22 @@ fn sync_ui(ui: &mut Ui, art: Rect, t: &Track, choice: crate::video::Choice, unde
     }
     if let Some(c) = set {
         crate::video::choose(t, c);
+    }
+}
+
+/// The library's own icon: a window with its side panel marked off, drawn as lines so
+/// it stays sharp. Open, the panel is filled in; folded, only outlined.
+fn panel_icon(ui: &Ui, center: egui::Pos2, width: f32, color: Color32, open: bool) {
+    let frame = snap(ui, Rect::from_center_size(center, vec2(width, (width * 0.8).round())));
+    let painter = ui.painter();
+    let stroke = Stroke::new(1.6, color);
+    painter.rect_stroke(frame, 3.0, stroke, egui::StrokeKind::Inside);
+    let split = (frame.left() + width * 0.36).round();
+    let pane = Rect::from_min_max(frame.min, pos2(split, frame.max.y));
+    if open {
+        painter.rect_filled(pane, egui::CornerRadius { nw: 3, sw: 3, ne: 0, se: 0 }, color);
+    } else {
+        painter.vline(split, frame.y_range(), stroke);
     }
 }
 
