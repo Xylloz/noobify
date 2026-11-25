@@ -69,22 +69,15 @@ fn covers() -> PathBuf {
     home().join("local")
 }
 
-static ALL: Mutex<Option<HashMap<String, Entry>>> = Mutex::new(None);
+static ALL: crate::store::Store<HashMap<String, Entry>> = crate::store::Store::new(store, "your local songs");
 
-fn with<R>(f: impl FnOnce(&mut HashMap<String, Entry>) -> R) -> R {
-    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
-    let all = all.get_or_insert_with(|| std::fs::read_to_string(store()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default());
-    f(all)
+fn with<R>(f: impl FnOnce(&HashMap<String, Entry>) -> R) -> R {
+    ALL.read(f)
 }
 
-fn change<R>(f: impl FnOnce(&mut HashMap<String, Entry>) -> R) -> R {
-    with(|all| {
-        let r = f(all);
-        if let Ok(text) = serde_json::to_string(all) {
-            let _ = crate::config::save(store(), text);
-        }
-        r
-    })
+/// (Nothing, as if no song matched, while the file can't be read.)
+fn change<R: Default>(f: impl FnOnce(&mut HashMap<String, Entry>) -> R) -> R {
+    ALL.edit(f).unwrap_or_default()
 }
 
 pub fn entry(uri: &str) -> Option<Entry> {

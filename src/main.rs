@@ -14,6 +14,7 @@ mod bank;
 mod jobs;
 mod procs;
 mod http;
+mod store;
 mod mem;
 mod keys;
 mod panel;
@@ -847,6 +848,9 @@ fn history_file() -> std::path::PathBuf {
     config::dir().join("history.json")
 }
 
+/// What was played lately, for the Recent tab (see `note_played`).
+static HISTORY: store::Store<Vec<(u64, Track)>> = store::Store::new(history_file, "what you played lately");
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -1190,6 +1194,14 @@ fn lyrics_lately(uri: &str) -> bool {
     LYRICS_LATELY.lock().unwrap().get_or_insert_with(Default::default).get(uri).is_some_and(|at| at.elapsed() < Duration::from_secs(30))
 }
 
+/// Locks what the screen and the background share. A task that panicked while holding
+/// the lock leaves it poisoned, but what it guards is still whole enough to go on
+/// with (a list, a few fields): taken up as it is, rather than the panic spreading to
+/// whatever locks it next, the screen included.
+pub(crate) fn lock<T: ?Sized>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn trace(what: &str) {
     use std::io::Write;
     static START: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
@@ -1373,7 +1385,7 @@ impl App {
             theater_lit: false,
             lib_narrow: false,
             recent: Vec::new(),
-            history: std::fs::read(history_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
+            history: HISTORY.read(Vec::clone),
             heard_uri: String::new(),
             nav: None,
             back: Vec::new(),
@@ -2772,16 +2784,13 @@ impl App {
     /// list is never changed.
     fn set_liked(&mut self, track: Track, on: bool) {
         let on_spotify = self.liked.get(&track.uri).copied().unwrap_or(false);
-        self.yt_saved.retain(|t| t.uri != track.uri);
-        if on && !on_spotify {
-            // Liked songs from YouTube go straight into the song bank.
-            if youtube::is_track(&track.uri) {
-                youtube::preload(jobs::Pri::Soon, youtube::source_for(&track, true).into_iter().collect());
-            }
-            self.yt_saved.insert(0, track.clone());
-            youtube::liked_now(&track.uri);
+        // Liked songs from YouTube go straight into the song bank.
+        if on && !on_spotify && youtube::is_track(&track.uri) {
+            youtube::preload(jobs::Pri::Soon, youtube::source_for(&track, true).into_iter().collect());
         }
-        youtube::set_saved(&self.yt_saved);
+        // Changed in the list as kept, not written over with the copy on screen: that
+        // one is empty if the list couldn't be read when noobify started.
+        self.yt_saved = youtube::set_saved(&track, on && !on_spotify);
         if on_spotify {
             if on { self.unliked.remove(&track.uri) } else { self.unliked.insert(track.uri.clone()) };
             library::set_unliked(&track.uri, !on);
@@ -3040,32 +3049,33 @@ impl App {
             return;
         }
         self.heard_uri = track.uri.clone();
-        self.history.retain(|(_, t)| t.uri != track.uri);
-        self.history.insert(0, (now_secs(), track.clone()));
-        // A month of listening, or 600 songs, whichever is less.
-        let oldest = now_secs().saturating_sub(30 * 86_400);
-        self.history.retain(|(at, _)| *at >= oldest);
-        self.history.truncate(600);
-        self.save_history();
+        let (at, track) = (now_secs(), track.clone());
+        self.change_history(move |history| {
+            history.retain(|(_, t)| t.uri != track.uri);
+            history.insert(0, (at, track.clone()));
+            // A month of listening, or 600 songs, whichever is less.
+            let oldest = at.saturating_sub(30 * 86_400);
+            history.retain(|(at, _)| *at >= oldest);
+            history.truncate(600);
+        });
     }
 
-    /// Writes the history the Recent tab shows, off the screen's thread.
-    fn save_history(&self) {
-        if let Ok(json) = serde_json::to_vec(&self.history) {
-            std::thread::spawn(move || {
-                let _ = crate::config::save(history_file(), json);
-            });
-        }
+    /// Changes the history the Recent tab shows: on screen now, and in its file off the
+    /// screen's thread. The file is changed by the same steps, not written over with
+    /// the copy on screen, which is empty if the file couldn't be read at the start.
+    fn change_history(&mut self, change: impl Fn(&mut Vec<(u64, Track)>) + Send + 'static) {
+        change(&mut self.history);
+        std::thread::spawn(move || HISTORY.edit(change));
     }
 
     /// Takes these songs out of Recent (by uri), with Undo.
     fn forget_played(&mut self, uris: &std::collections::HashSet<String>, what: String) {
-        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.history).into_iter().partition(|(_, t)| uris.contains(&t.uri));
-        self.history = kept;
+        let gone: Vec<_> = self.history.iter().filter(|(_, t)| uris.contains(&t.uri)).cloned().collect();
         if gone.is_empty() {
             return;
         }
-        self.save_history();
+        let uris = uris.clone();
+        self.change_history(move |history| history.retain(|(_, t)| !uris.contains(&t.uri)));
         self.say(what, Some(Undo::Recent(gone)));
     }
 
@@ -3457,10 +3467,11 @@ impl App {
             Undo::Recent(songs) => {
                 // One entry a song: one played again since it was taken out keeps that
                 // newer play.
-                let here: std::collections::HashSet<String> = self.history.iter().map(|(_, t)| t.uri.clone()).collect();
-                self.history.extend(songs.into_iter().filter(|(_, t)| !here.contains(&t.uri)));
-                self.history.sort_by(|a, b| b.0.cmp(&a.0));
-                self.save_history();
+                self.change_history(move |history| {
+                    let here: std::collections::HashSet<String> = history.iter().map(|(_, t)| t.uri.clone()).collect();
+                    history.extend(songs.iter().filter(|(_, t)| !here.contains(&t.uri)).cloned());
+                    history.sort_by(|a, b| b.0.cmp(&a.0));
+                });
             }
             Undo::Queue(songs) => {
                 if let Some(player) = &self.player {
@@ -3545,6 +3556,11 @@ impl App {
                 }
             }
             ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        // A file of the listener's that couldn't be read or saved is said once, rather
+        // than its changes being lost without a word.
+        if let Some(why) = store::said() {
+            self.toast = Some((Instant::now(), why));
         }
         let current = self.page_id();
         while let Ok(msg) = self.rx.try_recv() {

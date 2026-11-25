@@ -177,36 +177,31 @@ fn path() -> PathBuf {
     dir().join("config.json")
 }
 
-pub fn load() -> Config {
-    let Ok(text) = std::fs::read_to_string(path()) else { return Config::default() };
-    let mut cfg: Config = serde_json::from_str(&text).unwrap_or_else(|e| {
-        // Kept, not overwritten: the next save would otherwise replace it with the defaults.
-        let aside = dir().join("config.damaged.json");
-        let _ = std::fs::rename(path(), &aside);
-        crate::report_fatal(&format!("the settings file could not be read ({e}); it was moved to {} and the settings start afresh", aside.display()), false);
-        Config::default()
-    });
-    // The old default (3 GB) was too small to keep a library's songs: a bank never
-    // set by hand grows to the new one.
+/// The settings, kept in memory and changed one change at a time (see `store`). A file
+/// that makes no sense is set aside as config.damaged.json before they start afresh.
+static SETTINGS: crate::store::Store<Config> = crate::store::Store::pretty(path, "the settings");
+
+/// The old default (3 GB) was too small to keep a library's songs: a bank never set
+/// by hand grows to the new one.
+fn migrated(cfg: &mut Config) {
     if !cfg.bank_set && cfg.bank_gb == 3 {
         cfg.bank_gb = Config::default().bank_gb;
     }
+}
+
+pub fn load() -> Config {
+    let mut cfg = SETTINGS.read(Config::clone);
+    migrated(&mut cfg);
     cfg
 }
 
-/// Read-modify-write, one at a time, so background threads never clobber each other's fields.
+/// Changes the settings, one change at a time, so background threads never clobber
+/// each other's fields. Settings that can't be read just now are left as they are.
 pub fn update(f: impl FnOnce(&mut Config)) {
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let mut cfg = load();
-    f(&mut cfg);
-    let p = path();
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Ok(s) = serde_json::to_string_pretty(&cfg) {
-        let _ = save(p, s);
-    }
+    SETTINGS.edit(|cfg| {
+        migrated(cfg);
+        f(cfg)
+    });
 }
 
 /// Writes a file whole or not at all: to a temporary file beside it, which then takes

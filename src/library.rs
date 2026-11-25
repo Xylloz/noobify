@@ -10,7 +10,7 @@ use crate::api::{Card, Track};
 use crate::{config, youtube};
 use std::collections::HashMap;
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Own {
     /// Playlists made here, as (id, name), newest first.
@@ -31,17 +31,14 @@ fn file() -> std::path::PathBuf {
     config::dir().join("library.json")
 }
 
+static OWN: crate::store::Store<Own> = crate::store::Store::new(file, "the library");
+
 fn load() -> Own {
-    std::fs::read_to_string(file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    OWN.read(Own::clone)
 }
 
 fn change(f: impl FnOnce(&mut Own)) {
-    let mut own = load();
-    f(&mut own);
-    let _ = std::fs::create_dir_all(config::dir());
-    if let Ok(s) = serde_json::to_string(&own) {
-        let _ = config::save(file(), s);
-    }
+    OWN.edit(f);
 }
 
 /// Whether a playlist was made here, as opposed to read from Spotify.
@@ -76,7 +73,7 @@ fn file_url(path: &str) -> String {
 
 /// Whether a cover was picked here for the playlist `id`.
 pub fn has_cover(id: &str) -> bool {
-    load().covers.contains_key(id)
+    OWN.read(|own| own.covers.contains_key(id))
 }
 
 /// The side, in pixels, a picked cover is kept at: as large as noobify draws one.
@@ -129,7 +126,7 @@ pub fn set_cover(id: &str, from: Option<&std::path::Path>) -> Result<Option<Stri
 
 /// The library's artists: those followed here, then the ones followed on Spotify.
 pub fn artists(from_spotify: &[Card]) -> Vec<Card> {
-    let mut all = load().artists;
+    let mut all = OWN.read(|own| own.artists.clone());
     all.extend(from_spotify.iter().filter(|c| !all.iter().any(|a| a.id == c.id)).cloned().collect::<Vec<_>>());
     all
 }
@@ -263,12 +260,12 @@ pub fn undrop(id: &str, uri: &str) {
 
 /// The songs taken out of one of Spotify's playlists here.
 pub fn dropped(id: &str) -> Vec<String> {
-    load().dropped.remove(id).unwrap_or_default()
+    OWN.read(|own| own.dropped.get(id).cloned().unwrap_or_default())
 }
 
 /// The songs liked on Spotify and unliked here.
 pub fn unliked() -> std::collections::HashSet<String> {
-    load().unliked.into_iter().collect()
+    OWN.read(|own| own.unliked.iter().cloned().collect())
 }
 
 pub fn set_unliked(uri: &str, on: bool) {

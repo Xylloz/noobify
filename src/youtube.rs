@@ -1387,8 +1387,16 @@ fn store() -> std::path::PathBuf {
     config::dir().join("youtube.json")
 }
 
+static SAVED: crate::store::Store<Vec<Track>> = crate::store::Store::new(store, "your liked songs");
+
+fn times_file() -> std::path::PathBuf {
+    config::dir().join("liked-times.json")
+}
+
+static TIMES: crate::store::Store<std::collections::HashMap<String, u64>> = crate::store::Store::new(times_file, "when your songs were liked");
+
 pub fn saved() -> Vec<Track> {
-    std::fs::read_to_string(store()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    SAVED.read(Vec::clone)
 }
 
 /// When each song in `saved` (newest first) was liked here, in unix seconds, so the
@@ -1398,45 +1406,43 @@ pub fn saved() -> Vec<Track> {
 /// never go against the list's own order (each no later than the one liked after it).
 /// The times worked out are kept, so they don't change.
 pub fn saved_times(saved: &[Track]) -> Vec<u64> {
-    let file = config::dir().join("liked-times.json");
-    let mut known: std::collections::HashMap<String, u64> = std::fs::read_to_string(&file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    let before = known.len();
-    let mut out = Vec::with_capacity(saved.len());
-    let mut newer = crate::now_secs();
-    for t in saved {
-        let at = known.get(&t.uri).copied().or_else(|| {
-            let file = banked_file(t)?;
-            file.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
-        });
-        let at = at.unwrap_or(newer).min(newer);
-        known.insert(t.uri.clone(), at);
-        out.push(at);
-        newer = at;
-    }
-    if known.len() != before {
-        known.retain(|uri, _| saved.iter().any(|t| t.uri == *uri));
-        if let Ok(s) = serde_json::to_string(&known) {
-            let _ = crate::config::save(file, s);
+    let worked_out = TIMES.edit_if(|known| {
+        let before = known.len();
+        let mut out = Vec::with_capacity(saved.len());
+        let mut newer = crate::now_secs();
+        for t in saved {
+            let at = known.get(&t.uri).copied().or_else(|| {
+                let file = banked_file(t)?;
+                file.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
+            });
+            let at = at.unwrap_or(newer).min(newer);
+            known.insert(t.uri.clone(), at);
+            out.push(at);
+            newer = at;
         }
-    }
-    out
+        let changed = known.len() != before;
+        if changed {
+            known.retain(|uri, _| saved.iter().any(|t| t.uri == *uri));
+        }
+        (out, changed)
+    });
+    // (The file can't be read just now: each in the list's order, as liked now.)
+    worked_out.unwrap_or_else(|| vec![crate::now_secs(); saved.len()])
 }
 
-/// Notes that `uri` was liked here just now (see `saved_times`).
-pub fn liked_now(uri: &str) {
-    let file = config::dir().join("liked-times.json");
-    let mut known: std::collections::HashMap<String, u64> = std::fs::read_to_string(&file).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    known.insert(uri.to_owned(), crate::now_secs());
-    if let Ok(s) = serde_json::to_string(&known) {
-        let _ = crate::config::save(file, s);
+/// Likes `track` here (at the top of the list, noting when: see `saved_times`), or
+/// unlikes it. Gives the list as it is now.
+pub fn set_saved(track: &Track, on: bool) -> Vec<Track> {
+    if on {
+        TIMES.edit(|known| known.insert(track.uri.clone(), crate::now_secs()));
     }
-}
-
-pub fn set_saved(tracks: &[Track]) {
-    let _ = std::fs::create_dir_all(config::dir());
-    if let Ok(s) = serde_json::to_string(tracks) {
-        let _ = crate::config::save(store(), s);
-    }
+    SAVED.edit(|saved| {
+        saved.retain(|t| t.uri != track.uri);
+        if on {
+            saved.insert(0, track.clone());
+        }
+    });
+    saved()
 }
 
 // ---- YouTube songs in playlists. Spotify's playlists can only hold Spotify songs, so
@@ -1446,56 +1452,50 @@ fn extras_store() -> std::path::PathBuf {
     config::dir().join("playlist-extras.json")
 }
 
+static EXTRAS: crate::store::Store<std::collections::HashMap<String, Vec<Track>>> = crate::store::Store::new(extras_store, "the songs added to your playlists");
+
 /// Changes every song added to any playlist here (kept only when one changed).
 pub fn edit_every_extra(mut change: impl FnMut(&mut Track)) {
-    let mut all = all_extras();
-    let mut changed = false;
-    for t in all.values_mut().flatten() {
-        let was = serde_json::to_string(&*t).unwrap_or_default();
-        change(t);
-        changed |= serde_json::to_string(&*t).unwrap_or_default() != was;
-    }
-    if changed && let Ok(s) = serde_json::to_string(&all) {
-        let _ = crate::config::save(extras_store(), s);
-    }
-}
-
-fn all_extras() -> std::collections::HashMap<String, Vec<Track>> {
-    std::fs::read_to_string(extras_store()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    EXTRAS.edit_if(|all| {
+        let mut changed = false;
+        for t in all.values_mut().flatten() {
+            let was = serde_json::to_string(&*t).unwrap_or_default();
+            change(t);
+            changed |= serde_json::to_string(&*t).unwrap_or_default() != was;
+        }
+        ((), changed)
+    });
 }
 
 /// The YouTube songs added to the playlist `id`, oldest first.
 pub fn extras(id: &str) -> Vec<Track> {
-    all_extras().remove(id).unwrap_or_default()
+    EXTRAS.read(|all| all.get(id).cloned().unwrap_or_default())
 }
 
 /// The playlists `uri` was added to here, by id.
 pub fn added_to(uri: &str) -> std::collections::HashSet<String> {
-    all_extras().into_iter().filter(|(_, list)| list.iter().any(|t| t.uri == uri)).map(|(id, _)| id).collect()
+    EXTRAS.read(|all| all.iter().filter(|(_, list)| list.iter().any(|t| t.uri == uri)).map(|(id, _)| id.clone()).collect())
 }
 
 /// How many songs were added here to each playlist, by id.
 pub fn added_counts() -> std::collections::HashMap<String, usize> {
-    all_extras().into_iter().map(|(id, list)| (id, list.len())).collect()
+    EXTRAS.read(|all| all.iter().map(|(id, list)| (id.clone(), list.len())).collect())
 }
 
 /// The cover of the first song added to each playlist that has one, by playlist id.
 pub fn first_covers() -> std::collections::HashMap<String, String> {
-    all_extras().into_iter().filter_map(|(id, list)| Some((id, list.iter().find_map(|t| t.art.clone())?))).collect()
+    EXTRAS.read(|all| all.iter().filter_map(|(id, list)| Some((id.clone(), list.iter().find_map(|t| t.art.clone())?))).collect())
 }
 
 /// Changes one playlist's YouTube songs and saves the result.
 pub fn edit_extras(id: &str, change: impl FnOnce(&mut Vec<Track>)) {
-    let mut all = all_extras();
-    let list = all.entry(id.to_owned()).or_default();
-    change(list);
-    if list.is_empty() {
-        all.remove(id);
-    }
-    let _ = std::fs::create_dir_all(config::dir());
-    if let Ok(s) = serde_json::to_string(&all) {
-        let _ = crate::config::save(extras_store(), s);
-    }
+    EXTRAS.edit(|all| {
+        let list = all.entry(id.to_owned()).or_default();
+        change(list);
+        if list.is_empty() {
+            all.remove(id);
+        }
+    });
 }
 
 // ---- Playback: yt-dlp finds the audio stream, ffmpeg decodes it, and the samples
