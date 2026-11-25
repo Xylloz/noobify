@@ -12,6 +12,7 @@ mod link;
 mod stress;
 mod bank;
 mod jobs;
+mod downloads;
 mod procs;
 mod mem;
 mod keys;
@@ -431,6 +432,9 @@ struct App {
     local_edit: Option<LocalEdit>,
     /// A big download waiting to be confirmed: the page's key, its title, its songs.
     download_ask: Option<(String, String, Vec<Track>)>,
+    /// The page's songs that couldn't be downloaded are listed, with why (its
+    /// Download button opens it).
+    download_fails: bool,
     /// The search page asking YouTube for more results, by its id.
     searching_more: Option<u64>,
     /// "Save to": the song whose places are being picked (see `saveto`).
@@ -1312,6 +1316,7 @@ impl App {
             dialog: None,
             local_edit: None,
             download_ask: None,
+            download_fails: false,
             searching_more: None,
             save_to: None,
             lyrics: None,
@@ -4034,6 +4039,10 @@ impl App {
             Some("artist") => self.open(ctx, Nav::Artist(Self::demo_cards("Artist").remove(0))),
             Some("liked") => self.open(ctx, Nav::Liked),
             _ => {}
+        }
+        // The downloaded page's songs that couldn't be had, as its Download button opens.
+        if std::env::args().any(|a| a == "--download-fails") {
+            self.download_fails = true;
         }
         if std::env::args().any(|a| a == "--versions") {
             let list = (1..=6).map(|i| youtube::Version { id: format!("demo{i}"), title: format!("Low Tide (Official Audio) take {i}"), by: "Vela - Topic".into(), secs: 160 + i * 3, current: i == 1 });

@@ -1547,6 +1547,7 @@ impl Drop for Playback {
 }
 
 /// What to play: a known video, or the best match for a song from elsewhere.
+#[derive(Clone, Debug)]
 pub enum Source {
     /// An upload's id, and the song it is ("artist - title" and its length in seconds)
     /// when that is known, so another upload of it can stand in when this one won't play.
@@ -1858,7 +1859,9 @@ fn held_off(source: &Source) -> bool {
 fn reason(said: &str) -> String {
     let s = said.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| s.contains(w));
-    if has(&["requested format is not available", "drm protected"]) {
+    if offline_error(said) {
+        "This PC is offline: the song comes once it is back on the internet".into()
+    } else if has(&["requested format is not available", "drm protected"]) {
         "This one is for SoundCloud's subscribers only".into()
     } else if has(&["too many requests", "429"]) || (has(&["not a bot"]) && refused()) {
         limited_words()
@@ -2283,7 +2286,10 @@ pub fn use_version(track: &Track, want: Option<String>) -> Result<(), String> {
     let _ = std::fs::remove_file(base.with_extension("ok"));
     let _ = std::fs::remove_file(base.with_extension("loud"));
     let _ = std::fs::remove_file(base.with_extension("id"));
+    let _ = std::fs::remove_file(base.with_extension("stale"));
     banked(|set| set.remove(&key));
+    // One that couldn't be downloaded may well come from this one: tried now.
+    crate::downloads::try_again(&key);
     // The player may need a moment to let go of the old file.
     for _ in 0..30 {
         if !base.with_extension("audio").exists() || std::fs::remove_file(base.with_extension("audio")).is_ok() {
@@ -2911,41 +2917,58 @@ pub fn let_go(cache: Arc<Cache>) {
 /// It is banked as the song's, so it starts at once next time; `.id` says which it was.
 /// Whether one stood in.
 fn stand_in(job: &Cache, source: &Source) -> bool {
-    // A song matched by search (a Spotify song's) gets SoundCloud's while YouTube
-    // refuses this computer, as an upload does.
-    let (id, query, secs) = match source {
-        Source::Video(id, Some((query, secs))) => (id.as_str(), query, secs),
-        Source::Match(query, secs, _) if refused() => ("", query, secs),
+    // What was tried already: the upload itself, or the two best fits of a song matched
+    // by search (a Spotify song's, see `download`). One chosen by hand is the
+    // listener's: nothing stands in for it unasked (Wrong version? picks another).
+    let (tried, query, secs): (Vec<String>, &String, u32) = match source {
+        Source::Video(id, Some((query, secs))) => (vec![id.clone()], query, *secs),
+        Source::Match(_, _, key) if bank().join(clean(key)).with_extension("pick").exists() => return false,
+        Source::Match(query, secs, key) => (if refused() { Vec::new() } else { ranked(query, *secs, key, true).into_iter().take(2).collect() }, query, *secs),
         _ => return false,
     };
-    if id.starts_with("soundcloud:") {
+    if tried.first().is_some_and(|id| id.starts_with("soundcloud:")) && matches!(source, Source::Video(..)) {
         return false;
     }
-    // (While YouTube refuses, not even a search is asked of it.)
-    let mut others: Vec<String> = if refused() { Vec::new() } else { searched(query, *secs).into_iter().filter(|other| other != id).take(2).collect() };
-    if others.is_empty() {
-        let (artist, title) = query.split_once(" - ").unwrap_or(("", query));
-        others = sound_fits(query, artist, title, *secs).into_iter().map(|(_, uri)| uri).take(2).collect();
-    }
-    if others.is_empty() {
-        return false;
-    }
-    for other in &others {
+    // Another YouTube upload of the song first, then SoundCloud's when those won't
+    // give it either (or YouTube refuses this computer: not even a search is asked of
+    // it then). Two of each at most, so a song that is nowhere costs little.
+    let first_why = job.why.lock().unwrap().clone();
+    let youtube: Vec<String> = if refused() { Vec::new() } else { searched(query, secs).into_iter().filter(|other| !tried.contains(other)).take(2).collect() };
+    let mut asked_sound = false;
+    let mut others = youtube.into_iter();
+    loop {
+        let other = match others.next() {
+            Some(other) => other,
+            None if !asked_sound => {
+                asked_sound = true;
+                let (artist, title) = query.split_once(" - ").unwrap_or(("", query));
+                others = sound_fits(query, artist, title, secs).into_iter().map(|(_, uri)| uri).filter(|uri| !tried.contains(uri)).take(2).collect::<Vec<_>>().into_iter();
+                continue;
+            }
+            None => break,
+        };
         if job.cancel.load(Ordering::Relaxed) {
             return false;
         }
-        crate::trace(&format!("audio: {id} gave nothing; {other} stands in for {query}"));
+        crate::trace(&format!("audio: {} gave nothing; {other} stands in for {query}", tried.first().map_or("YouTube", String::as_str)));
         let other_source = Source::Video(other.clone(), None);
         fill(job, &other_source, true);
-        if job.bytes.load(Ordering::Relaxed) == 0 && !held_off(&other_source) && !gated(&other_source) {
+        if job.bytes.load(Ordering::Relaxed) == 0 && !job.cancel.load(Ordering::Relaxed) && !held_off(&other_source) && !gated(&other_source) {
             fill(job, &other_source, false);
         }
         if job.bytes.load(Ordering::Relaxed) > 0 {
-            let _ = crate::config::save(bank().join(key_of(source)).with_extension("id"), other);
+            let _ = crate::config::save(bank().join(key_of(source)).with_extension("id"), &other);
             return true;
         }
     }
-    *job.why.lock().unwrap() = if refused() { limited_words() } else { "Neither this video nor another upload of the song would play".into() };
+    // (What the song's own upload said, where it said anything, is the most telling.)
+    *job.why.lock().unwrap() = if refused() {
+        limited_words()
+    } else if first_why.is_empty() {
+        "Neither this upload nor any other of the song, on YouTube or SoundCloud, would give it".into()
+    } else {
+        format!("{first_why}, and no other upload of the song, on YouTube or SoundCloud, would give it")
+    };
     false
 }
 
@@ -3037,37 +3060,108 @@ pub fn stand_ins_ahead(sources: Vec<Source>) {
     }
 }
 
-/// Fetches these into the bank behind what the listener is waiting for, one whole
-/// song after another (see `jobs::fetch`): `Soon` for the next songs in the queue,
-/// `Idle` for saved ones.
+/// Wants these in the bank: they come in by themselves, gently, behind what the
+/// listener is waiting for (see `downloads`). `Soon` ahead of the rest (a page
+/// downloaded just now, a song just liked), `Idle` after them.
 pub fn preload(pri: crate::jobs::Pri, sources: Vec<Source>) {
-    for source in sources {
-        crate::jobs::fetch(pri, move || {
-            // Saved songs come in slowly, a few a minute, so a big list doesn't ask
-            // YouTube for everything at once (one already here costs nothing).
-            let here = own_audio(&key_of(&source));
-            // A stand-in kept while YouTube refused: let go of, so YouTube's comes instead.
-            drop_stand_in(&source, false);
-            // One already here is left as it is: going through `ensure` would check its
-            // match against a fresh search, for every saved song at every start.
-            if here {
-                return;
-            }
-            let fetched = pri == crate::jobs::Pri::Idle;
-            // Never fills the drive: a download stops at what's left for everything else.
-            if !here && crate::bank::free().is_some_and(|f| f < crate::bank::reserve() + 200_000_000) {
-                crate::bank::STOPPED.store(true, Ordering::Relaxed);
-                return;
-            }
-            let cache = ensure(source);
-            while !cache.done.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            if fetched {
-                std::thread::sleep(Duration::from_secs(15));
-            }
-        });
+    crate::downloads::want(pri == crate::jobs::Pri::Soon, sources);
+}
+
+/// How a song wanted in the bank came out (see `bring`).
+pub enum Brought {
+    /// It was here already.
+    Here,
+    /// It came in.
+    Got,
+    /// It couldn't be had, for this reason: nothing it came from would give it.
+    Failed(String),
+    /// Not asked for, or not had, for what is no fault of the song's: YouTube limiting
+    /// noobify, the internet gone, the drive full. It waits.
+    Waiting,
+    /// Let go of partway (another version was picked, or it took far too long).
+    Stopped,
+}
+
+/// The longest a song wanted in the bank is waited for. Every way it comes is cut off
+/// long before this when it stops sending (see `fill`); this is only so that nothing,
+/// ever, keeps the songs after it waiting.
+const LONGEST: Duration = Duration::from_secs(20 * 60);
+
+/// Fetches one song wanted in the bank, from YouTube or, when YouTube's uploads won't
+/// give it, another upload or SoundCloud's (see `ensure`), and says how that went.
+pub fn bring(source: Source) -> Brought {
+    // A stand-in kept while YouTube refused: let go of, so YouTube's comes instead.
+    drop_stand_in(&source, false);
+    if is_here(&source) {
+        return Brought::Here;
     }
+    if held_off(&source) {
+        return Brought::Waiting;
+    }
+    // Never fills the drive: a download stops at what's left for everything else.
+    if crate::bank::free().is_some_and(|f| f < crate::bank::reserve() + 200_000_000) {
+        crate::bank::STOPPED.store(true, Ordering::Relaxed);
+        return Brought::Waiting;
+    }
+    let key = key_of(&source);
+    let cache = ensure(source);
+    let begun = std::time::Instant::now();
+    while !cache.done.load(Ordering::Relaxed) {
+        if begun.elapsed() > LONGEST {
+            crate::trace(&format!("audio: {key} took over {} min to come; let go of", LONGEST.as_secs() / 60));
+            // (Stopped only if nothing else, a song playing, wants it.)
+            let_go(cache);
+            return Brought::Stopped;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if own_audio(&key) {
+        return Brought::Got;
+    }
+    if cache.cancel.load(Ordering::Relaxed) {
+        return Brought::Stopped;
+    }
+    // (Decided now: YouTube may have started refusing, or the internet gone, partway.)
+    if refused() || !crate::downloads::online() {
+        return Brought::Waiting;
+    }
+    let why = cache.why.lock().unwrap().clone();
+    Brought::Failed(if why.is_empty() { "Nothing came from YouTube for this song".to_owned() } else { why })
+}
+
+/// Whether this song's own audio is in the bank, and isn't marked to be matched
+/// afresh (see `recheck`).
+pub(crate) fn is_here(source: &Source) -> bool {
+    let key = key_of(source);
+    own_audio(&key) && !bank().join(format!("{key}.stale")).exists()
+}
+
+/// The song playing, by key.
+pub(crate) fn playing_key() -> Option<String> {
+    PLAYING.lock().unwrap().clone()
+}
+
+/// A song wanted in the bank, in words: its artist and title where known.
+pub(crate) fn words(source: &Source) -> String {
+    match source {
+        Source::Video(_, Some((query, _))) | Source::Match(query, ..) => query.clone(),
+        Source::Video(id, None) => id.clone(),
+        Source::File(path) => path.to_string_lossy().into_owned(),
+    }
+}
+
+/// When a download last found the internet gone (unix seconds).
+static OFFLINE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a download found the internet gone within the last minute.
+pub(crate) fn lately_offline() -> bool {
+    crate::now_secs() < OFFLINE_AT.load(Ordering::Relaxed) + 60
+}
+
+/// Whether what yt-dlp said means this PC couldn't reach the internet at all.
+fn offline_error(said: &str) -> bool {
+    let s = said.to_lowercase();
+    ["getaddrinfo failed", "failed to resolve", "name or service not known", "temporary failure in name resolution", "network is unreachable", "no route to host", "errno 11001", "errno 11002"].iter().any(|w| s.contains(w))
 }
 
 /// How long yt-dlp has to send the first of a song before it is stopped and the next
@@ -3200,6 +3294,9 @@ fn fill(cache: &Cache, source: &Source, quick: bool) {
                     if let Some(id) = id.strip_prefix("soundcloud:") {
                         note_sound(&[(id.to_owned(), false)]);
                     }
+                }
+                if offline_error(error) {
+                    OFFLINE_AT.store(crate::now_secs(), Ordering::Relaxed);
                 }
                 *cache.why.lock().unwrap() = reason(error);
             }
@@ -3613,6 +3710,18 @@ mod tests {
         assert!(begun.elapsed() < Duration::from_millis(1400), "took {:?}", begun.elapsed());
         *FAKE_DOWNLOAD.lock().unwrap() = None;
         let _ = std::fs::remove_file(&dropped.path);
+    }
+
+    /// No internet is told from a song YouTube won't give: the first waits, and isn't
+    /// noted against the song (see `downloads`).
+    #[test]
+    fn being_offline_is_not_the_song_failing() {
+        let offline = "ERROR: [youtube] abc: Unable to download API page: <urlopen error [Errno 11001] getaddrinfo failed> (caused by TransportError)";
+        assert!(offline_error(offline));
+        assert!(reason(offline).contains("offline"));
+        let gone = "ERROR: [youtube] Zz0Zz0Zz0Zz: Video unavailable. This video is unavailable";
+        assert!(!offline_error(gone));
+        assert_eq!(reason(gone), "This video was taken down");
     }
 
     #[test]

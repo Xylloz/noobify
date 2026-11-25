@@ -311,6 +311,7 @@ impl eframe::App for App {
         self.file_drop(&ctx);
         self.local_edit_ui(&ctx);
         self.download_ask_ui(&ctx);
+        self.download_fails_ui(&ctx);
         if crate::bank::STOPPED.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.toast = Some((std::time::Instant::now(), format!("Downloads stopped: noobify leaves {} free on your drive. Free up space and they go on.", gb(crate::bank::reserve()))));
         }
@@ -1842,12 +1843,12 @@ impl App {
             Some(Act::Download) => {
                 let key = self.nav.as_ref().and_then(crate::page_key);
                 let kept = key.as_ref().is_some_and(|k| config::load().kept_pages.contains(k));
-                if kept {
-                    // Undone: the songs stay until room is needed, like any played song.
-                    let key = key.unwrap();
-                    config::update(|c| c.kept_pages.retain(|k| *k != key));
-                    crate::bank::again();
-                    self.toast = Some((std::time::Instant::now(), "Download removed. The songs go when the space is needed.".to_owned()));
+                if kept && self.page_tally().0.failed > 0 {
+                    // The songs that couldn't be had, with why and what can be done
+                    // (removing the download is there too).
+                    self.download_fails = true;
+                } else if kept {
+                    self.remove_download();
                 } else {
                     let tracks: Vec<Track> = self.page.tracks.iter().filter(|t| !t.unloaded()).cloned().collect();
                     match key {
@@ -2192,33 +2193,47 @@ impl App {
     /// The page's Download button, a pill that says what it does: "Download" (with
     /// the space it takes on hover), then "Downloading 120 of 409" and "Downloaded"
     /// once kept. True when clicked.
+    /// How the page's songs stand in the bank, and those that couldn't be downloaded
+    /// with why: counted every couple of seconds (a list can be thousands long).
+    fn page_tally(&self) -> (crate::downloads::Tally, Vec<(Track, String)>) {
+        type Counted = (String, usize, std::time::Instant, crate::downloads::Tally, Vec<(Track, String)>);
+        static COUNT: std::sync::Mutex<Option<Counted>> = std::sync::Mutex::new(None);
+        let name = self.nav.as_ref().and_then(crate::page_key).unwrap_or_default();
+        let tracks = || self.page.tracks.iter().filter(|t| !t.unloaded());
+        let total = tracks().count();
+        let mut c = COUNT.lock().unwrap();
+        match &*c {
+            Some((k, n, at, tally, failed)) if *k == name && *n == total && at.elapsed() < Duration::from_secs(2) => (*tally, failed.clone()),
+            _ => {
+                let (tally, failed) = crate::downloads::tally(tracks());
+                *c = Some((name, total, std::time::Instant::now(), tally, failed.clone()));
+                (tally, failed)
+            }
+        }
+    }
+
     fn download_button(&self, ui: &mut Ui) -> bool {
-        static COUNT: std::sync::Mutex<Option<(String, usize, std::time::Instant, usize)>> = std::sync::Mutex::new(None);
         let p = pal();
         let key = self.nav.as_ref().and_then(crate::page_key);
         let kept = key.as_ref().is_some_and(|k| config::load().kept_pages.contains(k));
         let tracks: Vec<&Track> = self.page.tracks.iter().filter(|t| !t.unloaded()).collect();
-        let total = tracks.len();
-        // How many are here, counted every couple of seconds (a list can be thousands long).
-        let done = {
-            let mut c = COUNT.lock().unwrap();
-            let name = key.clone().unwrap_or_default();
-            match &*c {
-                Some((k, n, at, done)) if *k == name && *n == total && at.elapsed() < Duration::from_secs(2) => *done,
-                _ => {
-                    let done = tracks.iter().filter(|t| crate::youtube::is_banked(t)).count();
-                    *c = Some((name, total, std::time::Instant::now(), done));
-                    done
-                }
-            }
-        };
-        if kept && done < total {
+        let (tally, _) = self.page_tally();
+        if kept && tally.done < tally.total {
             ui.ctx().request_repaint_after(Duration::from_secs(2));
         }
-        let full = kept && done < total && crate::bank::free().is_some_and(|f| f < crate::bank::reserve() + 200_000_000);
         let (text, color, hint) = if kept {
-            let text = if done >= total { "Downloaded".to_owned() } else if full { format!("Drive full: {done} of {total}") } else { format!("Downloading {done} of {total}") };
-            let hint = if full { format!("Stopped to leave {} free on your drive. Free up space and the rest come in. Click to remove the download.", gb(crate::bank::reserve())) } else { "On this PC, and kept up to date. Click to remove the download.".to_owned() };
+            let hold = crate::downloads::hold();
+            let text = crate::downloads::counter(tally, hold);
+            let settled = tally.done + tally.failed >= tally.total;
+            let mut hint = match hold.filter(|_| !settled) {
+                Some(hold) => crate::downloads::hold_said(hold, &gb(crate::bank::reserve())),
+                None if settled => "On this PC, and kept up to date.".to_owned(),
+                None => match crate::downloads::coming_in() {
+                    Some(now) => format!("Coming in now: {now}. One at a time and gently, so YouTube never minds; keep using noobify meanwhile."),
+                    None => "One at a time and gently, so YouTube never minds; keep using noobify meanwhile.".to_owned(),
+                },
+            };
+            hint.push_str(if tally.failed > 0 { " Click to see the songs that couldn't be downloaded, and why." } else { " Click to remove the download." });
             (text, p.accent, hint)
         } else {
             let bytes: u64 = tracks.iter().filter(|t| !crate::youtube::is_banked(t)).map(|t| crate::bank::song_bytes(t.duration_ms)).sum();
@@ -2283,6 +2298,106 @@ impl App {
             self.toast = Some((std::time::Instant::now(), text));
         } else if cancel {
             self.download_ask = None;
+        }
+    }
+
+    /// Undoes the page's download: the songs stay until room is needed, like any
+    /// played song, and those not here yet aren't fetched after all (saved songs still
+    /// are: they are wanted for themselves).
+    fn remove_download(&mut self) {
+        let Some(key) = self.nav.as_ref().and_then(crate::page_key) else { return };
+        config::update(|c| c.kept_pages.retain(|k| *k != key));
+        crate::bank::again();
+        let saved: std::collections::HashSet<&str> = self.yt_saved.iter().map(|t| t.uri.as_str()).collect();
+        let keys: Vec<String> = self.page.tracks.iter().filter(|t| !saved.contains(t.uri.as_str())).filter_map(|t| crate::youtube::source_for(t, true)).map(|s| crate::youtube::key_of(&s)).collect();
+        crate::downloads::unwant(&keys);
+        self.toast = Some((std::time::Instant::now(), "Download removed. The songs go when the space is needed.".to_owned()));
+    }
+
+    /// The songs of a downloaded page that couldn't be had, each with why, and what can
+    /// be done about it: try it again now, pick another version of it (an upload that
+    /// is gone, say), or take it out of the list.
+    fn download_fails_ui(&mut self, ctx: &egui::Context) {
+        if !self.download_fails {
+            return;
+        }
+        let (tally, failed) = self.page_tally();
+        if failed.is_empty() {
+            self.download_fails = false;
+            return;
+        }
+        let p = pal();
+        let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+        let (mut act, mut again, mut remove) = (None, Vec::new(), false);
+        let playlist_id = self.page.playlist_id.clone();
+        let liked_page = matches!(self.nav, Some(Nav::Liked));
+        egui::Window::new("Couldn't download").title_bar(false).frame(Frame::popup(&ctx.global_style()).inner_margin(18)).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.set_max_width(440.0);
+            let songs = if tally.failed == 1 { "1 song".to_owned() } else { format!("{} songs", tally.failed) };
+            ui.label(RichText::new(format!("{songs} of {} couldn't be downloaded", tally.total)).size(17.0).strong());
+            ui.add_space(4.0);
+            ui.label(RichText::new("Each is tried again by itself now and then, less often as time goes on. You can also try one now, pick another version of it, or take it out of the list.").size(12.5).color(p.dim));
+            ui.add_space(10.0);
+            egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
+                for (i, (t, why)) in failed.iter().enumerate() {
+                    ui.push_id(i, |ui| {
+                        let by = if t.artists.is_empty() { String::new() } else { format!(" · {}", t.artists) };
+                        ui.label(RichText::new(format!("{}{by}", t.name)).size(14.0));
+                        ui.label(RichText::new(crate::said::short(why, "YouTube")).size(12.0).color(p.dim));
+                        ui.horizontal(|ui| {
+                            let source = crate::youtube::source_for(t, true);
+                            if let Some(source) = &source {
+                                if ui.small_button("Try again").on_hover_text("Asks for it again now, ahead of the rest").clicked() {
+                                    again.push((crate::youtube::key_of(source), t.name.clone()));
+                                }
+                            }
+                            if crate::youtube::can_pick(t) && ui.small_button("Wrong version?").on_hover_text("Shows the uploads this song could come from, to pick one that works").clicked() {
+                                act = Some(Act::Rematch(t.clone()));
+                            }
+                            let out = match &playlist_id {
+                                Some(id) => Some((Act::Edit(Edit::Remove(id.clone(), t.clone())), "Remove from playlist")),
+                                None if liked_page => Some((Act::Like(t.clone(), false), "Remove from Liked Songs")),
+                                None => None,
+                            };
+                            if let Some((out, words)) = out {
+                                if ui.small_button(words).clicked() {
+                                    act = Some(out);
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                    });
+                }
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Try them all again").strong()).clicked() {
+                    again = failed.iter().filter_map(|(t, _)| Some((crate::youtube::key_of(&crate::youtube::source_for(t, true)?), t.name.clone()))).collect();
+                }
+                remove = ui.button("Remove the download").on_hover_text("Stops downloading this page; the songs here go when the space is needed").clicked();
+                close |= ui.button("Close").clicked();
+            });
+        });
+        // Last first, so the first asked for comes first.
+        for (key, _) in again.iter().rev() {
+            crate::downloads::try_again(key);
+        }
+        if let [(_, name)] = again.as_slice() {
+            self.toast = Some((std::time::Instant::now(), format!("Trying {name} again")));
+        } else if !again.is_empty() {
+            self.toast = Some((std::time::Instant::now(), format!("Trying {} songs again", again.len())));
+        }
+        if remove {
+            self.remove_download();
+            close = true;
+        }
+        if let Some(act) = act {
+            // (Another version is picked in a window of its own, over this one.)
+            close |= matches!(act, Act::Rematch(_));
+            self.song_act(ctx, act);
+        }
+        if close {
+            self.download_fails = false;
         }
     }
 
