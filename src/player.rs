@@ -31,6 +31,9 @@ pub struct State {
     shuffle: bool,
     pub repeat: Repeat,
     pub error: Option<String>,
+    /// The song now couldn't be played (`error` says why: YouTube limiting this PC,
+    /// say), as against paused. Until another song, or this one again, is started.
+    pub failed: bool,
     /// The queue ran out; pressing play starts the current track over.
     pub ended: bool,
     pos_ms: u32,
@@ -73,7 +76,7 @@ impl State {
     fn select(&mut self, i: usize) {
         self.index = Some(i);
         self.set_pos(0);
-        self.loading = true;
+        (self.loading, self.failed) = (true, false);
     }
 
     fn random(&mut self, n: usize) -> usize {
@@ -415,6 +418,7 @@ impl PlayerHandle {
             shuffle: false,
             repeat: Repeat::Off,
             error: None,
+            failed: false,
             ended: false,
             pos_ms: 0,
             pos_at: Instant::now(),
@@ -818,6 +822,7 @@ impl Engine {
         s.error = Some(msg);
         s.loading = false;
         s.playing = false;
+        s.failed = true;
     }
 
     /// Makes sure there is a live session and player, reconnecting if the old one dropped.
@@ -950,6 +955,7 @@ impl Engine {
             s.loading = true;
             s.ended = false;
             s.error = None;
+            s.failed = false;
             s.set_pos(0);
         }
         // Spotify songs also go to YouTube once Spotify has refused this app the audio.
@@ -1067,7 +1073,7 @@ impl Engine {
                 }
             }
             youtube::Event::Failed(e) => {
-                (s.playing, s.loading, s.error) = (false, false, Some(e));
+                (s.playing, s.loading, s.error, s.failed) = (false, false, Some(e), true);
                 drop(s);
                 self.yt = None;
             }
@@ -1352,7 +1358,10 @@ impl Engine {
                     s.set_pos(0);
                 }
                 if unavailable {
-                    self.state.lock().unwrap().error = Some(format!("\"{name}\" is not available to play"));
+                    let mut s = self.state.lock().unwrap();
+                    s.error = Some(format!("\"{name}\" is not available to play"));
+                    // (Nothing came on in its place: it is the song now, unplayed.)
+                    s.failed |= !more;
                 }
             }
             _ => {}
@@ -1647,6 +1656,7 @@ mod tests {
             shuffle: false,
             repeat: Repeat::Off,
             error: None,
+            failed: false,
             ended: false,
             pos_ms: 0,
             pos_at: Instant::now(),

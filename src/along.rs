@@ -695,6 +695,13 @@ struct Along {
     /// Whether this last made the song play (true) or pause, to tell the listener
     /// pausing it themselves from the room doing so.
     made: Option<bool>,
+    /// Whether it was found not to play here (the listener was told why).
+    cant: bool,
+    /// How long the audio playing here is, when not the host's song's length (another
+    /// upload standing in, from SoundCloud while YouTube limits this PC); and when that
+    /// was last looked at.
+    length: Option<u32>,
+    measured: Option<Instant>,
 }
 
 /// How far the host's clock is ahead of this PC's. Each message from the host says when
@@ -788,7 +795,7 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
                                         }
                                         (a.start, a.playing) = (start, playing);
                                     }
-                                    None => along = Some(Along { track, start, playing, asked: None, placed: false, made: None }),
+                                    None => along = Some(Along { track, start, playing, asked: None, placed: false, made: None, cant: false, length: None, measured: None }),
                                 }
                             }
                         }
@@ -838,22 +845,33 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
     });
 }
 
+/// Whether the song is over here (at `pos`, of audio `here` long), or nearly over in
+/// the room (`there`, where the host is while it plays, in a song `host` long): the
+/// host's next one is on its way, and nothing is to be done till it comes. (The copy
+/// here can run out first, being another upload of it, or a moment ahead; the player
+/// then stops at the start, which isn't the listener pausing. Nor is it jumped to
+/// past its own end.)
+fn over(pos: u32, there: Option<u32>, host: u32, here: u32) -> bool {
+    let near_end = |ms: u32, len: u32| len > 0 && ms + 3000 >= len;
+    near_end(pos, here) || there.is_some_and(|t| near_end(t, host) || near_end(t, here))
+}
+
 /// Makes the player do what the room says: the song, from where the host is in it,
 /// playing or paused. False once the listener has gone their own way (another song
 /// than the room's, that this didn't start). `ahead`: how far the host's clock is
 /// ahead of this one's (see `Clock`).
 fn carry_out(a: &mut Along, ahead: i64) -> bool {
     let Some(player) = crate::remote::player() else { return true };
-    let (current, playing, loading, pos, done) = {
+    let (current, playing, loading, pos, done, failed, error) = {
         let s = player.state.lock().unwrap();
-        (s.current().map(|t| t.uri.clone()), s.playing, s.loading, s.position_ms(), s.ended)
+        (s.current().map(|t| t.uri.clone()), s.playing, s.loading, s.position_ms(), s.ended, s.failed, s.error.clone())
     };
     let ours = current.as_deref() == Some(a.track.uri.as_str());
     match a.asked {
         None => {
             note(&format!("playing {} by {}", a.track.name, a.track.artists));
             player.play_tracks(vec![a.track.clone()], 0);
-            (a.asked, a.placed, a.made) = (Some(Instant::now()), false, None);
+            (a.asked, a.placed, a.made, a.cant, a.length, a.measured) = (Some(Instant::now()), false, None, false, None, None);
             return true;
         }
         // Asked, and still on its way (or the player hasn't moved to it yet).
@@ -870,15 +888,28 @@ fn carry_out(a: &mut Along, ahead: i64) -> bool {
     if loading {
         return true;
     }
+    // It can't play here (YouTube limiting this PC, say): the listener stays in the
+    // room, the player saying why, until the host's next song. Not a pause of theirs,
+    // and nothing to jump in or play on.
+    if failed {
+        if !a.cant {
+            note(&format!("can't play {} here ({}): waiting for the next song", a.track.name, error.unwrap_or_default()));
+            a.cant = true;
+        }
+        return true;
+    }
+    // Another upload standing in runs its own length, which places it, not the host's.
+    if a.length.is_none() && a.measured.is_none_or(|at| at.elapsed() > Duration::from_secs(5)) {
+        a.measured = Some(Instant::now());
+        if crate::youtube::stood_in(&a.track) {
+            a.length = crate::youtube::length_of(&a.track).filter(|ms| ms.abs_diff(a.track.duration_ms) > 1500);
+        }
+    }
+    let here = a.length.unwrap_or(a.track.duration_ms);
     // (The start is on the host's clock.)
     let there = (now_ms() + ahead - a.start).max(0) as u32;
-    // The song is over here, or nearly over in the room: the host's next one is on its
-    // way. (The copy here can run out first, being a different upload of it, or a
-    // moment ahead; the player then stops at the start, which isn't the listener
-    // pausing.)
-    let near_end = |ms: u32| a.track.duration_ms > 0 && ms + 3000 >= a.track.duration_ms;
     // (Over here and the host jumped since: it starts again, from where the host is.)
-    let ended = near_end(pos) || (a.playing && near_end(there)) || (done && a.placed);
+    let ended = over(pos, a.playing.then_some(there), a.track.duration_ms, here) || (done && a.placed);
     // The listener paused while the room played on: they went their own way.
     if a.made == Some(true) && a.playing && !playing && !ended && !done {
         note("the listener paused: leaving");
@@ -979,6 +1010,19 @@ mod tests {
         // Minutes later, the host's clock set right: the old reckoning goes.
         clock.heard(5_000_000, 5_000_050, t + Duration::from_secs(400));
         assert_eq!(clock.ahead(), -50);
+    }
+
+    #[test]
+    fn a_shorter_upload_standing_in_is_placed_by_its_own_length() {
+        // The host's song runs 4 min; the upload here 3.
+        let (host, here) = (240_000, 180_000);
+        assert!(!super::over(60_000, Some(60_000), host, here));
+        // The room is 3 min 30 in: past the end here, so not jumped to.
+        assert!(super::over(60_000, Some(210_000), host, here));
+        assert!(super::over(178_000, None, host, here));
+        // Paused in the room, only the copy here can be over.
+        assert!(!super::over(60_000, None, host, here));
+        assert!(!super::over(60_000, Some(60_000), 0, 0));
     }
 
     #[test]
