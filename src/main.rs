@@ -305,8 +305,8 @@ struct NameDialog {
 /// leads when it names a song none of those five records is: YouTube is nearly always
 /// right about which song is meant, and the catalogue can lack it altogether (it has
 /// no "Money Trees" by Kendrick Lamar, only covers). Also how many records lead.
-fn search_order(mut known: Vec<Track>, mut uploads: Vec<Track>) -> (Vec<Track>, usize) {
-    let rest = known.split_off(known.len().min(5));
+fn search_order(mut known: Vec<Track>, mut uploads: Vec<Track>, lead: usize) -> (Vec<Track>, usize) {
+    let rest = known.split_off(known.len().min(lead));
     let first = uploads.first().map(|t| {
         let (artist, title, sure) = lyrics::wanted(t);
         let (artist, title) = (lyrics::norm(&artist), lyrics::norm(&title));
@@ -518,6 +518,9 @@ struct App {
     /// Which source a search's songs are shown from (0 for all), and the visit it was
     /// chosen on: a new search starts on all.
     search_tab: (u64, u8),
+    /// The visit whose All tab shows every song found, not only the first (see
+    /// `SEARCH_FIRST`), and goes on loading more as it is scrolled.
+    search_all: u64,
     /// The keyboard shortcut sheet is open (Ctrl+/).
     shortcuts: bool,
     /// noobify in Windows' media panel; None until the window exists, or if it can't be.
@@ -1386,6 +1389,7 @@ impl App {
             // The oldest section starts shut: what was just played is what is looked for.
             recent_folded: ["Earlier"].into_iter().collect(),
             search_tab: (0, 0),
+            search_all: 0,
             shortcuts: std::env::args().any(|a| a == "--keys"),
             panel: None,
             panel_tried: false,
@@ -2595,7 +2599,10 @@ impl App {
                         };
                         let spotify = if api.connected() { api.search(&q) } else { Ok(Default::default()) };
                         let from_catalogue = !api.connected() || spotify.is_err();
-                        let (records, albums, artists) = if from_catalogue { records.join().unwrap_or_default() } else { Default::default() };
+                        // (The catalogue's albums are kept either way: they say which album
+                        // a search names, however it is typed.)
+                        let (records, albums, artists) = records.join().unwrap_or_default();
+                        let records = if from_catalogue { records } else { Vec::new() };
                         let mut tracks = videos.join().unwrap_or_default();
                         let found = match spotify {
                             Ok(found) => Some(found),
@@ -2603,10 +2610,35 @@ impl App {
                             Err(_) => None,
                         };
                         let from_spotify = found.as_ref().map_or(0, |f| f.tracks.len());
+                        // A search that names an album ("iceman", "drake icemans") is answered
+                        // with its songs too, the most played first, two for each other
+                        // song, and the album itself leads the page.
+                        let spotify_albums = found.as_ref().map(|f| f.albums.as_slice()).unwrap_or_default();
+                        let meant = match catalog::meant_album(&q, spotify_albums) {
+                            Some(a) => api.album(&a.id).ok().map(|al| (a.clone(), al.tracks)),
+                            None => catalog::meant_album(&q, &albums).map(|a| (a.clone(), catalog::album_songs(&a.id))),
+                        };
+                        // (A single named like the search is the song itself, not an album.)
+                        let meant = meant.filter(|(_, songs)| songs.len() >= 4);
+                        let others: Vec<Track> = found.iter().flat_map(|f| f.tracks.iter().cloned()).chain(records).collect();
+                        let mixed: Vec<Track> = match &meant {
+                            Some((_, songs)) => {
+                                let (mut a, mut b) = (songs.iter().take(10).cloned(), others.into_iter());
+                                let mut mixed = Vec::new();
+                                loop {
+                                    let before = mixed.len();
+                                    mixed.extend(a.next().into_iter().chain(a.next()).chain(b.next()));
+                                    if mixed.len() == before {
+                                        break mixed;
+                                    }
+                                }
+                            }
+                            None => others,
+                        };
                         let mut known: Vec<Track> = Vec::new();
                         // A song is often listed once per album, single and deluxe edition
                         // it is on: the first of those alike stands for them all.
-                        for t in found.iter().flat_map(|f| f.tracks.iter().cloned()).chain(records) {
+                        for t in mixed {
                             let alike = |k: &Track| lyrics::norm(&k.name) == lyrics::norm(&t.name) && lead_artist(k) == lead_artist(&t) && k.duration_ms.abs_diff(t.duration_ms) <= 2000;
                             if !known.iter().any(alike) {
                                 known.push(t);
@@ -2616,12 +2648,36 @@ impl App {
                         // picture of its own, is that song a second time.
                         tracks.retain(|t| !known.iter().any(|k| youtube::same_recording(k, t)));
                         let from_youtube = tracks.len();
-                        let (tracks, lead) = search_order(known, tracks);
-                        let sub = if !from_catalogue { format!("{from_spotify} from Spotify, {from_youtube} from YouTube") } else if lead > 0 { format!("{lead} records, then {from_youtube} from YouTube") } else { format!("{from_youtube} from YouTube") };
+                        // (Naming an album, its songs lead: up to 15 records before YouTube's.)
+                        let (tracks, lead) = search_order(known, tracks, if meant.is_some() { 15 } else { 5 });
+                        let sub = if let Some((a, _)) = &meant {
+                            format!("Songs from the album {} by {}, then {from_youtube} from YouTube", a.name, a.sub)
+                        } else if !from_catalogue { format!("{from_spotify} from Spotify, {from_youtube} from YouTube") } else if lead > 0 { format!("{lead} records, then {from_youtube} from YouTube") } else { format!("{from_youtube} from YouTube") };
                         youtube::warm(&tracks);
-                        send(Msg::Page(id, Page { label: "search", title: format!("\"{q}\""), sub, tracks, ..Default::default() }));
+                        let tiles = meant.iter().map(|(a, _)| (Kind::Album, a.clone())).collect();
+                        send(Msg::Page(id, Page { label: "search", title: format!("\"{q}\""), sub, tracks, tiles, ..Default::default() }));
                         let r = found.unwrap_or_default();
-                        let (albums, artists) = if from_catalogue { (albums, artists) } else { (r.albums, r.artists) };
+                        let (mut albums, mut artists) = if from_catalogue { (albums, artists) } else { (r.albums, r.artists) };
+                        // Naming an album, its artist leads the artists, and those only
+                        // spelled alike ("O Mandrake" for "drake") go.
+                        if let Some((m, _)) = &meant {
+                            let words: Vec<String> = q.split_whitespace().map(lyrics::norm).filter(|w| !w.is_empty()).collect();
+                            let lead = m.sub.split([',', '&']).next().unwrap_or_default().trim().to_owned();
+                            let found = artists.iter().position(|a| a.name.eq_ignore_ascii_case(&lead)).map(|i| artists.remove(i));
+                            artists.retain(|a| a.name.split_whitespace().map(lyrics::norm).filter(|w| !w.is_empty()).all(|w| words.iter().any(|q| catalog::near(q, &w))));
+                            let theirs = found.or_else(|| if from_catalogue { catalog::artist(&lead) } else { None });
+                            artists.splice(0..0, theirs);
+                        }
+                        // The album meant first, and one card for each album: the
+                        // catalogue lists the clean and explicit editions apart.
+                        if let Some((m, _)) = &meant {
+                            albums.sort_by_key(|a| !(lyrics::norm(&a.name) == lyrics::norm(&m.name) && a.sub == m.sub));
+                        }
+                        let mut seen = Vec::new();
+                        albums.retain(|a| {
+                            let key = (lyrics::norm(&a.name), a.sub.to_lowercase());
+                            !seen.contains(&key) && { seen.push(key); true }
+                        });
                         for (title, kind, cards) in [("Albums", Kind::Album, albums), ("Artists", Kind::Artist, artists), ("Playlists", Kind::Playlist, r.playlists)] {
                             if !cards.is_empty() {
                                 send(Msg::Section(id, shelf(title, kind, cards)));

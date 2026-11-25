@@ -205,7 +205,11 @@ fn answering(query: &str, found: Vec<(Track, u64)>) -> Vec<Track> {
         .into_iter()
         .map(|(t, rank)| {
             let (by, title) = (crate::lyrics::norm(&t.artists), crate::lyrics::norm(&t.name));
-            let whole = words.iter().all(|w| by.contains(w.as_str()) || title.contains(w.as_str()));
+            // (Words typed a little wrong count, and so does the album the song is on:
+            // "iceman" finds the songs of Drake's ICEMAN, not only songs named so.)
+            let album = crate::lyrics::norm(&t.album);
+            let has = |w: &String| by.contains(w.as_str()) || title.contains(w.as_str()) || album.contains(w.as_str()) || [&by, &title, &album].iter().any(|s| near(w, s));
+            let whole = words.iter().all(has);
             let bare = t.name.split(['(', '[']).next().unwrap_or_default().split(" - ").next().unwrap_or_default();
             let lead = t.artists.split([',', '&']).next().unwrap_or_default();
             // A copy of a song (a piano arrangement, a sped-up or karaoke version, a
@@ -221,6 +225,63 @@ fn answering(query: &str, found: Vec<(Track, u64)>) -> Vec<Track> {
     }
     scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     scored.into_iter().map(|(_, _, t)| t).take(12).collect()
+}
+
+/// Whether two words (already `norm`ed) are the same word typed a little wrong: a
+/// letter missing, extra, changed or two swapped ("icemans", "iceamn" for "iceman"),
+/// and two such slips in a long word. Short words must be spelled right: "ice" is not
+/// "ace".
+pub fn near(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let shorter = a.len().min(b.len());
+    let allowed = if shorter < 4 { 0 } else if shorter < 8 { 1 } else { 2 };
+    if allowed == 0 || a.len().abs_diff(b.len()) > allowed {
+        return false;
+    }
+    // Edits between them, a swap of two letters side by side counting as one.
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for i in 0..=a.len() {
+        d[i][0] = i;
+    }
+    for j in 0..=b.len() {
+        d[0][j] = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()] <= allowed
+}
+
+/// The album a search is for, when it names one: "iceman", "drake iceman", "icemans"
+/// or "ice man" all mean Drake's ICEMAN. What's left of the search once the album's
+/// artist is taken out of it must be the album's title (spaces, case and what is in
+/// brackets aside), give or take a slip of the keys. `albums` is best first, as found.
+pub fn meant_album<'a>(query: &str, albums: &'a [Card]) -> Option<&'a Card> {
+    let words: Vec<String> = query.split_whitespace().map(crate::lyrics::norm).filter(|w| !w.is_empty()).collect();
+    albums.iter().find(|a| {
+        let by: Vec<String> = a.sub.split([',', '&']).flat_map(str::split_whitespace).map(crate::lyrics::norm).filter(|w| !w.is_empty()).collect();
+        let rest: String = words.iter().filter(|w| !by.iter().any(|b| near(w, b))).map(String::as_str).collect();
+        // (Or the artist's name typed whole, "drake" in "drakeiceman".)
+        let title = crate::lyrics::norm(&a.name);
+        !rest.is_empty() && !title.is_empty() && (near(&rest, &title) || near(&words.concat(), &format!("{}{title}", by.concat())))
+    })
+}
+
+/// An album's songs, the most played first.
+pub fn album_songs(id: &str) -> Vec<Track> {
+    let v = get(&format!("album/{}", number(id)));
+    let mut songs: Vec<(u64, Track)> = list(&v["tracks"]).filter_map(|t| Some((t["rank"].as_u64().unwrap_or(0), track(t, Some(&v))?))).collect();
+    songs.sort_by(|a, b| b.0.cmp(&a.0));
+    songs.into_iter().map(|(_, t)| t).collect()
 }
 
 /// What the catalogue has for a search: songs, albums and artists.
@@ -316,6 +377,38 @@ mod tests {
         let order: Vec<String> = answering("redbone", found).into_iter().map(|t| t.name).collect();
         assert_eq!(order[0], "Redbone");
         assert_eq!(order[1], "Come and Get Your Love (Single Version)");
+    }
+
+    #[test]
+    fn a_slip_of_the_keys_is_the_same_word() {
+        for typed in ["icemans", "iceamn", "icemen", "iceman"] {
+            assert!(near(typed, "iceman"), "{typed}");
+        }
+        for other in ["ice", "icemanfreestyle", "batman"] {
+            assert!(!near(other, "iceman"), "{other}");
+        }
+        assert!(!near("ace", "ice"), "short words must be spelled right");
+    }
+
+    #[test]
+    fn a_search_for_an_album_finds_it_however_it_is_typed() {
+        let album = |name: &str, by: &str| Card { id: format!("{name}|{by}"), name: name.into(), sub: by.into(), ..Default::default() };
+        let found = [album("ICEMAN FREESTYLE", "Central Cee"), album("ICEMAN", "Drake"), album("Iceman", "Albert Collins")];
+        for q in ["iceman", "Icemans", "ice man", "drake iceman", "iceman drake", "drake icemans", "iceamn"] {
+            let meant = meant_album(q, &found).map(|a| a.id.as_str());
+            assert_eq!(meant, Some("ICEMAN|Drake"), "{q}");
+        }
+        assert_eq!(meant_album("albert collins iceman", &found).map(|a| a.sub.as_str()), Some("Albert Collins"));
+        assert!(meant_album("make them know", &found).is_none(), "a song's name is not an album");
+    }
+
+    #[test]
+    fn songs_on_the_album_searched_for_answer_it() {
+        let song = |name: &str, by: &str, album: &str| Track { name: name.into(), artists: by.into(), album: album.into(), ..Default::default() };
+        let found = vec![(song("Make Them Know", "Drake", "ICEMAN"), 900_000), (song("Iceman", "Albert Collins", "Iceman"), 400_000), (song("Something Else", "Nobody", "Other"), 999_999)];
+        let names: Vec<String> = answering("icemans", found).into_iter().map(|t| t.name).collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"Make Them Know".to_owned()));
     }
 
     #[test]

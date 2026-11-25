@@ -83,7 +83,7 @@ fn stress_search() {
         // The page as shown: the records and the uploads together.
         let mut rest = uploads.clone();
         rest.retain(|t| !records.iter().any(|k| crate::youtube::same_recording(k, t)));
-        let (page, _) = crate::search_order(records.clone(), rest);
+        let (page, _) = crate::search_order(records.clone(), rest, 5);
         let on_page = page.iter().position(|t| is(t, by, title) || (norm(&format!("{} {}", t.name, t.artists)).contains(&norm(by)) && norm(&t.name).contains(&norm(title))));
         match on_page {
             Some(0) => shown_first += 1,

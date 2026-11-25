@@ -11,6 +11,8 @@ use eframe::egui::{
 use std::time::Duration;
 
 const ROW_H: f32 = 46.0;
+/// How many songs a search's All tab shows before its albums and artists.
+const SEARCH_FIRST: usize = 20;
 const CARD_MIN: f32 = 150.0;
 /// The folded library's width, its frame included.
 const RAIL_W: f32 = 80.0;
@@ -1171,6 +1173,14 @@ impl App {
                 if tab == 0 { of != 2 } else { of == tab }
             });
         }
+        // All shows the first songs, then the albums, artists and playlists found, as
+        // Spotify does: a list that went on loading forever kept them out of reach.
+        // "Show all songs" lets it go on; YouTube's tab always does.
+        let all_songs = shown.len();
+        let capped = searching && self.search_tab.1 == 0 && self.search_all != self.visit && shown.len() > SEARCH_FIRST;
+        if capped {
+            shown.truncate(SEARCH_FIRST);
+        }
         // The records come from Spotify when it answers the search, else from the open
         // catalogue (named "Release" on each).
         let records_from = if self.page.tracks.iter().any(|t| source_of(t).0 == "Spotify") { "Spotify" } else { "Releases" };
@@ -1508,7 +1518,8 @@ impl App {
             }
             if let Some((at, text)) = &self.toast {
                 if at.elapsed().as_secs() < 8 {
-                    ui.horizontal(|ui| {
+                    // (Wrapped: a long note set on one line made the page wider than the window.)
+                    ui.horizontal_wrapped(|ui| {
                         ui.colored_label(p.accent2, text);
                         if self.undo.as_ref().is_some_and(|(of, _)| of == at) && ui.link("Undo").clicked() {
                             act = Some(Act::Undo);
@@ -1520,7 +1531,7 @@ impl App {
             ui.add_space(10.0);
 
             if !self.page.tiles.is_empty() {
-                if let Some(nav) = quick_tiles(ui, &self.page.tiles) {
+                if let Some(nav) = quick_tiles(ui, &self.page.tiles, searching) {
                     act = Some(Act::Open(nav));
                 }
                 ui.add_space(22.0);
@@ -1540,10 +1551,16 @@ impl App {
                         let on = self.search_tab.1 == n;
                         let waiting = n == 2 && count == 0 && self.loading;
                         let figure = if waiting { "\u{2026}".to_owned() } else { count.to_string() };
-                        let mut job = egui::text::LayoutJob::default();
-                        job.append(label, 0.0, egui::TextFormat { font_id: FontId::monospace(12.5), color: if on { p.accent } else { p.dim }, ..Default::default() });
-                        job.append(&figure, 6.0, egui::TextFormat { font_id: FontId::monospace(11.0), color: p.dim.gamma_multiply(0.75), ..Default::default() });
-                        let tab = ui.add(Label::new(job).selectable(false).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        // The name and its smaller count drawn on one baseline (laid out as
+                        // one text, the count sat lower than the name).
+                        let name = ui.painter().layout_no_wrap(label.to_owned(), FontId::monospace(12.5), if on { p.accent } else { p.dim });
+                        let count = ui.painter().layout_no_wrap(figure, FontId::monospace(11.0), p.dim.gamma_multiply(0.75));
+                        let baseline = |g: &egui::Galley| g.rows.first().map_or(0.0, |r| r.pos.y + r.row.glyphs.first().map_or(0.0, |gl| gl.pos.y));
+                        let (at, tab) = ui.allocate_exact_size(vec2(name.size().x + 6.0 + count.size().x, name.size().y), Sense::click());
+                        let lift = baseline(&name) - baseline(&count);
+                        ui.painter().galley(at.min, name.clone(), p.dim);
+                        ui.painter().galley(pos2(at.min.x + name.size().x + 6.0, at.min.y + lift), count, p.dim);
+                        let tab = tab.on_hover_cursor(egui::CursorIcon::PointingHand);
                         if on {
                             ui.painter().hline(tab.rect.x_range(), tabs.bottom() - 1.0, Stroke::new(2.0, p.accent));
                         } else if tab.hovered() {
@@ -1579,7 +1596,15 @@ impl App {
                 // once the end of the list is near.
                 if let Some(Nav::Search(q)) = &self.nav {
                     let id = self.page_id();
-                    if self.searching_more != Some(id) && !self.loading && crate::youtube::has_more(q) && self.page.tracks.len() >= 10 {
+                    let endless = matches!(self.search_tab.1, 1) || (self.search_tab.1 == 0 && self.search_all == self.visit);
+                    if capped {
+                        ui.add_space(6.0);
+                        let more = format!("Show all songs ({all_songs}{})", if crate::youtube::has_more(q) { "+" } else { "" });
+                        if ui.add(Label::new(RichText::new(more).size(12.0).monospace().color(p.dim)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            self.search_all = self.visit;
+                        }
+                    }
+                    if endless && self.searching_more != Some(id) && !self.loading && crate::youtube::has_more(q) && self.page.tracks.len() >= 10 {
                         let near = ui.min_rect().bottom() - ui.clip_rect().bottom() < ROW_H * 8.0;
                         if near {
                             self.searching_more = Some(id);
@@ -4743,32 +4768,47 @@ fn song_row_with(ui: &mut Ui, t: &Track, current: bool, extras: &[(&str, &str)])
 }
 
 /// The grid of wide shortcut tiles at the top of Home. Returns the one clicked.
-fn quick_tiles(ui: &mut Ui, tiles: &[(Kind, Card)]) -> Option<Nav> {
-    const H: f32 = 58.0;
+/// `told`: each says what it is and whose ("Album · Drake"), as a search's top result.
+fn quick_tiles(ui: &mut Ui, tiles: &[(Kind, Card)], told: bool) -> Option<Nav> {
+    let h: f32 = if told { 72.0 } else { 58.0 };
     const GAP: f32 = 10.0;
     let p = pal();
     let width = ui.available_width();
-    let cols = (((width + GAP) / 210.0).floor() as usize).clamp(2, 4);
+    // (A top result is wider: its name and whose it is fit.)
+    let cols = (((width + GAP) / if told { 380.0 } else { 210.0 }).floor() as usize).clamp(if told { 1 } else { 2 }, 4);
     let tile_w = (width - (cols - 1) as f32 * GAP) / cols as f32;
     let rows = tiles.len().div_ceil(cols);
-    let (area, _) = ui.allocate_exact_size(vec2(width, rows as f32 * (H + GAP) - GAP), Sense::hover());
+    let (area, _) = ui.allocate_exact_size(vec2(width, rows as f32 * (h + GAP) - GAP), Sense::hover());
     let mut picked = None;
     for (i, (kind, c)) in tiles.iter().enumerate() {
-        let min = area.min + vec2((i % cols) as f32 * (tile_w + GAP), (i / cols) as f32 * (H + GAP));
-        let rect = snap(ui, Rect::from_min_size(min, vec2(tile_w, H)));
+        let min = area.min + vec2((i % cols) as f32 * (tile_w + GAP), (i / cols) as f32 * (h + GAP));
+        let rect = snap(ui, Rect::from_min_size(min, vec2(tile_w, h)));
         let resp = ui.interact(rect, ui.scope_id().with(("quick", i)), Sense::click());
         let fill = if resp.hovered() { p.accent.gamma_multiply(0.3) } else { p.hover };
         ui.painter().rect_filled(rect, 5.0, fill);
         ui.painter().rect_stroke(rect, 5.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
-        let art = Rect::from_min_size(rect.min, vec2(H, H));
+        let art = Rect::from_min_size(rect.min, vec2(h, h));
         let corners = egui::CornerRadius { nw: 5, sw: 5, ne: 0, se: 0 };
         match &c.art {
             Some(url) => art_image(ui, url, art).corner_radius(corners).paint_at(ui, art),
             None => cover(ui, art, None, 5.0, &c.name, *kind),
         }
         let text = Rect::from_min_max(pos2(art.right() + 12.0, rect.top()), pos2(rect.right() - 10.0, rect.bottom()));
-        text_in(ui, text, &c.name, 14.0, p.text);
-        if resp.clicked() {
+        if told {
+            let what = match kind {
+                Kind::Album => "Album",
+                Kind::Artist => "Artist",
+                Kind::Playlist => "Playlist",
+                _ => "",
+            };
+            let line = if c.sub.is_empty() { what.to_owned() } else { format!("{what} \u{b7} {}", c.sub) };
+            let mid = text.center().y;
+            text_in(ui, Rect::from_min_max(text.min, pos2(text.right(), mid + 1.0)), &c.name, 15.0, p.text);
+            text_in(ui, Rect::from_min_max(pos2(text.left(), mid + 1.0), pos2(text.right(), mid + 20.0)), &line, 12.0, p.dim);
+        } else {
+            text_in(ui, text, &c.name, 14.0, p.text);
+        }
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             picked = Some(nav_for(*kind, c));
         }
     }
