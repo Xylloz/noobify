@@ -520,6 +520,9 @@ struct App {
     beat: f32,
     /// What the big visualiser's scenes remember between frames.
     scene: scenes::Scene,
+    /// The visualiser across the app (`Config::viz_wide`), and its scene.
+    viz_wide: bool,
+    scene_wide: scenes::Scene,
     /// The settings' preview of the visualiser, with a scene of its own so no other
     /// is eased twice in a frame, and whether it was drawn last frame (so the sound
     /// is read for it).
@@ -1428,6 +1431,8 @@ impl App {
             beat: 0.0,
             scene: Default::default(),
             scene_preview: Default::default(),
+            viz_wide: config::load().viz_wide,
+            scene_wide: Default::default(),
             viz_previewed: false,
             api: None,
             player: None,

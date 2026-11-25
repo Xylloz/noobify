@@ -301,6 +301,19 @@ impl App {
         }
         ui.add_space(4.0);
 
+        // The same look, faint, behind every page; with no look there is nothing to draw.
+        let look = self.viz_style != OFF;
+        let about = if look { "The same look, faint, behind every page while a song plays." } else { "Pick a look above to draw it behind every page too." };
+        let mut flip = false;
+        line(ui, false, "Visualiser across the app", Some(Cost::Medium), about, |ui| {
+            ui.add_enabled_ui(look, |ui| flip = switch(ui, look && self.viz_wide));
+        });
+        if flip {
+            self.viz_wide = !self.viz_wide;
+            let on = self.viz_wide;
+            config::update(|c| c.viz_wide = on);
+        }
+
         let mut bar = None;
         row_wide(ui, "Player bar visualiser", "The spectrum behind the player bar. Under 1% of the CPU.", |ui| {
             bar = choice(ui, &["Wave", "Bars", "Off"], self.bar_viz.clamp(1, 3) as usize - 1);
