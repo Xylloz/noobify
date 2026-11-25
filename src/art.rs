@@ -174,6 +174,23 @@ pub fn big_enough(url: &str, px: f32) -> std::borrow::Cow<'_, str> {
 }
 
 /// The picture's own address, and the size it is to be decoded at.
+/// Whether a picture's path (as after `file://`) is on one of this PC's drives: a
+/// drive letter, never a network path or a device one (`\\server`, `//server`, `\\?\`).
+fn on_own_drive(path: &str) -> bool {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let b = path.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\')
+}
+
+#[cfg(test)]
+#[test]
+fn only_pictures_on_this_pcs_drives_are_opened() {
+    assert!(on_own_drive("/C:/Users/me/Music/cover.jpg") && on_own_drive("D:\\Music\\Album...\\cover.png"));
+    for network in ["//evil/share/x.jpg", "\\\\evil\\share\\x.jpg", "/\\\\evil\\x", "\\\\?\\UNC\\evil\\x", "\\\\.\\pipe\\x", "evil/x.jpg", "/C:x", ""] {
+        assert!(!on_own_drive(network), "{network}");
+    }
+}
+
 fn plain(uri: &str) -> (&str, Option<u32>) {
     match uri.rsplit_once("#px=") {
         Some((url, px)) => (url, px.parse().ok()),
@@ -235,7 +252,13 @@ impl load::BytesLoader for Loader {
     fn load(&self, ctx: &egui::Context, uri: &str) -> load::BytesLoadResult {
         // A picture on this PC (the demo's covers, see `App::demo_art`).
         if let Some(path) = uri.strip_prefix("file://") {
-            let bytes = std::fs::read(plain(path).0).map_err(|e| load::LoadError::Loading(e.to_string()))?;
+            // Only a file on this PC's own drives: a network path (\\server\share)
+            // would have Windows sign in to that server, handing it the user's sign-in.
+            let path = plain(path).0;
+            if !on_own_drive(path) {
+                return Err(load::LoadError::NotSupported);
+            }
+            let bytes = std::fs::read(path).map_err(|e| load::LoadError::Loading(e.to_string()))?;
             return Ok(load::BytesPoll::Ready { size: None, bytes: load::Bytes::Shared(bytes.into()), mime: None });
         }
         if !uri.starts_with("http://") && !uri.starts_with("https://") {

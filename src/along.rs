@@ -1405,15 +1405,7 @@ fn obey(ask: &Value) {
     let Some(player) = crate::remote::player() else { return };
     // A song from a listener: only one any noobify can play, and its cover only from
     // the places covers come from (this noobify fetches it).
-    let song = |v: &Value| {
-        let mut t = serde_json::from_value::<Track>(v.clone()).ok().filter(|t| crate::link::playable(&t.uri))?;
-        for art in [&mut t.art, &mut t.art_big] {
-            if art.as_deref().is_some_and(|a| !cover_from_known_place(a)) {
-                *art = None;
-            }
-        }
-        Some(t)
-    };
+    let song = |v: &Value| heard_track(v).filter(|t| crate::link::playable(&t.uri));
     let (playing, ended, there, current) = {
         let s = player.state.lock().unwrap();
         (s.playing, s.ended, s.current().is_some(), s.current().map(|t| t.uri.clone()))
@@ -1536,6 +1528,21 @@ fn coalesce(asks: Vec<Value>) -> Vec<Value> {
 }
 
 /// Covers are only taken from the image servers of the places songs come from.
+/// A song as heard from the room, from a host or a listener alike: whoever sent it may
+/// mean harm. Its covers are kept only from the places covers come from, so no one in
+/// a party can make this noobify fetch an address of theirs (which tells them this
+/// PC's address) or open a file by a network path (which hands Windows' sign-in to
+/// whoever is at the other end).
+fn heard_track(v: &Value) -> Option<Track> {
+    let mut t = serde_json::from_value::<Track>(v.clone()).ok()?;
+    for art in [&mut t.art, &mut t.art_big] {
+        if art.as_deref().is_some_and(|a| !cover_from_known_place(a)) {
+            *art = None;
+        }
+    }
+    Some(t)
+}
+
 fn cover_from_known_place(url: &str) -> bool {
     let Some(host) = url.strip_prefix("https://").and_then(|r| r.split(['/', '?', '#', ':']).next()) else { return false };
     ["scdn.co", "spotifycdn.com", "ytimg.com", "ggpht.com", "googleusercontent.com", "sndcdn.com", "dzcdn.net"]
@@ -1954,7 +1961,7 @@ impl Listening {
             self.clock.heard(sent, now_ms(), Instant::now());
         }
         heard.first = false;
-        let track = serde_json::from_value::<Track>(now["track"].clone()).ok()?;
+        let track = heard_track(&now["track"])?;
         // (An older host shares no queue: none is shown rather than an empty one.)
         *ROOM_QUEUE.lock().unwrap() = Some(queue_heard(&now["next"])).filter(|_| now.get("next").is_some());
         // (Nor who is in the party: only how many.)
@@ -2114,7 +2121,7 @@ fn take_over(f: &Follow, key: &str, along: Option<&Along>) {
 
 /// The room's queue as its host shares it, each song with who added it.
 fn queue_heard(next: &Value) -> Vec<(Track, String)> {
-    next.as_array().into_iter().flatten().filter_map(|v| Some((serde_json::from_value::<Track>(v.clone()).ok()?, v["by"].as_str().unwrap_or(HOST).chars().take(16).collect()))).collect()
+    next.as_array().into_iter().flatten().filter_map(|v| Some((heard_track(v)?, v["by"].as_str().unwrap_or(HOST).chars().take(16).collect()))).collect()
 }
 
 /// Whether the song is over here (at `pos`, of audio `here` long), or nearly over in
@@ -2258,6 +2265,15 @@ mod tests {
         assert!(crate::link::playable("youtube:dQw4w9WgXcQ"));
         assert!(crate::link::playable("spotify:track:4uLU6hMCjMI75M1A2tKUQC"));
         assert!(!crate::link::playable("local:C:/Users/x/song.mp3"));
+    }
+
+    #[test]
+    fn covers_heard_from_the_room_come_only_from_known_places() {
+        for (art, kept) in [("https://i.ytimg.com/vi/x/hq.jpg", true), ("file://\\\\evil\\share\\x.jpg", false), ("file:///C:/Users/me/x.jpg", false), ("http://i.ytimg.com/x", false), ("https://evil.example/x.jpg", false), ("https://i.ytimg.com@evil.example/x", false), ("https://ytimg.com.evil.example/x", false)] {
+            let heard = super::heard_track(&serde_json::json!({"uri": "youtube:dQw4w9WgXcQ", "name": "x", "art": art, "art_big": art})).unwrap();
+            assert_eq!(heard.art.is_some(), kept, "{art}");
+            assert_eq!(heard.art_big.is_some(), kept, "{art}");
+        }
     }
 
     #[test]

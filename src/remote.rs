@@ -151,8 +151,18 @@ pub(crate) fn player() -> Option<PlayerHandle> {
 
 fn read(stream: TcpStream) {
     let mut reply = stream.try_clone().ok();
+    let mut first = true;
     for line in BufReader::new(stream).lines() {
         let Ok(line) = line else { return };
+        // A web page can reach this port too, but only by speaking HTTP: a connection
+        // that opens with an HTTP request is a browser's, never one of ours, and is
+        // closed before anything it says is done.
+        if std::mem::take(&mut first) && is_http(&line) {
+            if let Some(out) = reply.as_ref() {
+                let _ = out.shutdown(std::net::Shutdown::Both);
+            }
+            return;
+        }
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
         if msg["cmd"] == "show" {
             if msg["discord"] == true {
@@ -204,6 +214,22 @@ fn read(stream: TcpStream) {
             _ => {}
         }
     }
+}
+
+/// Whether a line is an HTTP request's first ("POST / HTTP/1.1"), or plainly a
+/// browser's in any case: anything but a JSON object.
+fn is_http(line: &str) -> bool {
+    let line = line.trim_start_matches('\u{feff}').trim_start();
+    !line.is_empty() && !line.starts_with('{')
+}
+
+#[cfg(test)]
+#[test]
+fn a_browsers_request_is_told_from_ours() {
+    for browser in ["POST / HTTP/1.1", "GET /x HTTP/1.1", "OPTIONS * HTTP/1.1", "PUT / HTTP/2"] {
+        assert!(is_http(browser), "{browser}");
+    }
+    assert!(!is_http(r#"{"cmd":"show","open":"noobify://play"}"#) && !is_http(r#"  {"cmd":"toggle"}"#) && !is_http(""));
 }
 
 pub(crate) fn state() -> Value {
