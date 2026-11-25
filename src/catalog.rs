@@ -296,18 +296,30 @@ pub fn search(query: &str) -> (Vec<Track>, Vec<Card>, Vec<Card>) {
     })
 }
 
+/// The song as the catalogue has it, when it has it, and its artist's id there.
+fn placed(cur: &Track) -> (Option<Track>, Option<String>) {
+    let (name, title, sure) = crate::lyrics::wanted(cur);
+    let known = if is_found(&cur.uri) { Some(cur.clone()) } else if sure { find(&name, &title) } else { None };
+    let who = match &known {
+        Some(t) if !t.artist_id.is_empty() => Some(t.artist_id.clone()),
+        // Uploads are titled either way round: "Artist - Song" or "Song - Artist"; and
+        // a record known only by its name (as a radio card tells it) has its artist found so.
+        _ => crate::dig::subject(cur).and_then(|name| artist(&name)).or_else(|| artist(&title)).map(|c| c.id),
+    };
+    (known, who.filter(|id| !id.is_empty()))
+}
+
+/// The catalogue's station for the artist of this song, wherever the song is from.
+pub fn station_of(cur: &Track) -> Vec<Track> {
+    placed(cur).1.map(|who| radio(&who)).unwrap_or_default()
+}
+
 /// More by the artist of `cur` (songs of the same album first, then their best known),
 /// and songs by the artists next to them: two each from the nearest, never their one
 /// big hit, moving along with `turn` so a long listen does not hear the same ones again.
 pub fn around(cur: &Track, turn: usize) -> (Vec<Track>, Vec<Track>) {
-    let (name, title, sure) = crate::lyrics::wanted(cur);
-    let known = if is_found(&cur.uri) { Some(cur.clone()) } else if sure { find(&name, &title) } else { None };
-    let who = match &known {
-        Some(t) => Some(t.artist_id.clone()),
-        // Uploads are titled either way round: "Artist - Song" or "Song - Artist".
-        None => crate::dig::subject(cur).and_then(|name| artist(&name)).or_else(|| artist(&title)).map(|c| c.id),
-    };
-    let Some(who) = who.filter(|id| !id.is_empty()) else { return (Vec::new(), Vec::new()) };
+    let (known, who) = placed(cur);
+    let Some(who) = who else { return (Vec::new(), Vec::new()) };
     let near = related(&who);
     let from = if near.is_empty() { 0 } else { (turn % 4) * 2 % near.len() };
     let chosen: Vec<&Card> = (0..near.len().min(6)).map(|k| &near[(from + k) % near.len()]).collect();

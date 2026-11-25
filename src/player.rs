@@ -1335,20 +1335,17 @@ impl Engine {
                 s.append(fresh);
             }
         };
-        if youtube::is_track(&cur.uri) {
-            // YouTube's answer takes a few seconds; the player must stay responsive.
-            let (state, notify, add) = (self.state.clone(), self.notify.clone(), add.clone());
-            std::thread::spawn(move || {
-                add(&state, crate::dig::radio(&cur, crate::dig::similar(&cur)));
-                notify();
-            });
-        } else if let Ok(found) = self.radio(&cur.uri).await {
-            let (state, notify, add) = (self.state.clone(), self.notify.clone(), add.clone());
-            std::thread::spawn(move || {
-                add(&state, crate::dig::radio(&cur, found));
-                notify();
-            });
-        }
+        // Spotify's station for its own songs; it can answer with nothing, and a song
+        // of the listener's own has none, so the catalogue's neighbours carry on either
+        // way (see `dig::radio`).
+        let spotify = if cur.uri.starts_with("spotify:track:") { self.radio(&cur.uri).await.unwrap_or_default() } else { Vec::new() };
+        // YouTube's answer takes a few seconds; the player must stay responsive.
+        let (state, notify) = (self.state.clone(), self.notify.clone());
+        std::thread::spawn(move || {
+            let similar = if youtube::is_track(&cur.uri) { crate::dig::similar(&cur) } else { spotify };
+            add(&state, crate::dig::radio(&cur, similar));
+            notify();
+        });
     }
 
     /// The session, and an artist as it describes one.
@@ -1498,6 +1495,13 @@ impl Engine {
             let hex = v.as_str()?.strip_prefix("spotify:image:")?;
             Some(format!("https://i.scdn.co/image/{}", hex.replacen("ab67616d0000b273", size, 1)))
         };
+        // An answer with no songs in it says what it held instead, for the log: Spotify
+        // has answered so with a station of nothing.
+        let listed = v["tracks"].as_array().map_or(0, Vec::len);
+        if listed == 0 {
+            let keys: Vec<&str> = v.as_object().map(|o| o.keys().map(String::as_str).collect()).unwrap_or_default();
+            return Err(format!("Spotify's station had no songs (it held: {})", keys.join(", ")));
+        }
         Ok(v["tracks"]
             .as_array()
             .into_iter()

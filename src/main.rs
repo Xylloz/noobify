@@ -27,6 +27,7 @@ mod youtube;
 mod library;
 mod local;
 mod pin;
+mod radio;
 mod scale;
 mod pinned;
 mod lists;
@@ -336,7 +337,7 @@ fn search_order(mut known: Vec<Track>, mut uploads: Vec<Track>, lead: usize) -> 
 }
 
 fn radio_card(t: &Track) -> Card {
-    Card { id: t.uri.clone(), name: format!("{} Radio", t.name), sub: t.artists.clone(), art: t.art_big.clone().or(t.art.clone()), date: String::new(), by: t.credits.clone(), added: 0 }
+    radio::card(t)
 }
 
 struct App {
@@ -1690,6 +1691,13 @@ impl App {
             _ if std::env::args().any(|a| a == "--settings") => self.go(ctx, Nav::Settings),
             // (`--find crates:dig` starts on the Dig page.)
             Some(q) if q.starts_with("crates:") => self.go(ctx, Nav::YouTube(q)),
+            // (`--find "radio:<uri>|<artist>|<title>"` starts on that song's radio.)
+            Some(q) if q.starts_with("radio:") => {
+                let mut said = q["radio:".len()..].splitn(3, '|').map(str::to_owned);
+                let (uri, artists, name) = (said.next().unwrap_or_default(), said.next().unwrap_or_default(), said.next().unwrap_or_default());
+                let t = Track { uri, name, credits: vec![(artists.clone(), String::new())], artists, ..Default::default() };
+                self.go(ctx, Nav::Radio(radio_card(&t)));
+            }
             Some(q) => self.go(ctx, pasted(&q).unwrap_or(Nav::Search(q))),
             None => self.go(ctx, Nav::Home),
         }
@@ -2200,10 +2208,39 @@ impl App {
                 match nav {
                     Nav::Shelf(_) | Nav::NowPlaying | Nav::Settings | Nav::Stats => Ok(()),
                     Nav::Radio(c) => {
+                        let seed = radio::seed_of(&c);
                         let page = Page { label: "radio", title: c.name, sub: format!("Songs like {}", c.sub), art: c.art, ..Default::default() };
                         send(Msg::Page(id, page));
-                        // An artist known only from the catalogue has a station there.
-                        send(Msg::Tracks(id, if catalog::is_found(&c.id) { catalog::radio(&c.id) } else { radio(&c.id)? }));
+                        // Spotify's own station is one more source, for its own songs and
+                        // artists while signed in; what it says when it fails is kept for
+                        // the log, as the station is made without it.
+                        let station = |uri: &str| -> Vec<Track> {
+                            if !spotify || !uri.starts_with("spotify:") {
+                                return Vec::new();
+                            }
+                            radio(uri).inspect_err(|e| trace(&format!("spotify station {uri}: {e}"))).unwrap_or_default()
+                        };
+                        let songs = match seed {
+                            radio::Seed::Song(seed) => {
+                                // The song itself at once, the rest as soon as it is found.
+                                send(Msg::Tracks(id, vec![seed.clone()]));
+                                radio::song(&seed, &|| station(&seed.uri)).into_iter().skip(1).collect()
+                            }
+                            radio::Seed::Artist(artist, name) => {
+                                // Seeded by their best known songs: Spotify's for a Spotify
+                                // artist while it answers, else the catalogue's.
+                                let theirs = session_player.as_ref().filter(|_| spotify && artist.starts_with("spotify:")).and_then(|p| p.artist(artist.trim_start_matches("spotify:artist:")).ok()).map(|a| a.top).unwrap_or_default();
+                                let top = if !theirs.is_empty() {
+                                    theirs
+                                } else if catalog::is_found(&artist) {
+                                    catalog::top(&artist, 10)
+                                } else {
+                                    catalog::artist(&name).map(|a| catalog::top(&a.id, 10)).unwrap_or_default()
+                                };
+                                radio::artist(&artist, top, &|| station(&artist))
+                            }
+                        };
+                        send(Msg::Tracks(id, songs));
                         Ok(())
                     }
                     Nav::YouTube(url) if url == "crates:dig" => {

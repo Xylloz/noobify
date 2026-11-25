@@ -1877,6 +1877,25 @@ impl App {
                     }
                 }
             }
+            // A radio is the song itself until the rest is found, which takes a few
+            // seconds; and one that found nothing says so, never just its header.
+            if self.page.label == "radio" && self.page.tracks.len() <= 1 && self.page_error.is_none() {
+                ui.add_space(14.0);
+                if self.loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Finding songs like this…").size(15.0));
+                    });
+                    ui.label(RichText::new("Similar songs and artists, from everywhere noobify finds music. They appear here in a few seconds.").color(p.dim));
+                } else {
+                    ui.label(RichText::new("No songs like this came up.").size(15.0));
+                    ui.label(RichText::new("Nowhere answered with any just now, or the song is not known there. Try again in a moment.").color(p.dim));
+                    ui.add_space(6.0);
+                    if ui.button("Try again").clicked() {
+                        act = self.nav.clone().map(Act::Reload);
+                    }
+                }
+            }
             // A dig takes a few seconds to bring its first songs up: say so, where they
             // will be, so the page is not just its filters meanwhile.
             if self.page.label == "dig" && self.page.tracks.is_empty() && self.loading && self.page_error.is_none() {
@@ -6016,6 +6035,27 @@ fn plus_bars(center: egui::Pos2, size: f32, px: f32) -> (Rect, Rect) {
 
 #[cfg(test)]
 #[test]
+fn every_song_offers_its_radio_in_the_same_place() {
+    // Every kind of song there is: Spotify's, a YouTube video, SoundCloud's, the
+    // catalogue's, Discogs', and a file of the listener's own.
+    for uri in ["spotify:track:4uLU6hMCjMI75M1A2tKUQC", "youtube:dQw4w9WgXcQ", "soundcloud:123", "deezer:487484152", "discogs:9", "local:abc"] {
+        let t = Track { uri: uri.into(), name: "Let's Groove".into(), artists: "Earth, Wind & Fire".into(), album: "Raise!".into(), ..Default::default() };
+        let choices = listening(&t);
+        assert_eq!(choices[2].0, "Go to song radio", "{uri}");
+        assert!(matches!(&choices[2].1, Act::Open(Nav::Radio(c)) if c.id == uri && c.name == "Let's Groove Radio"), "{uri}");
+        // And the menu as drawn has it third, after the two for the queue.
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| song_menu(ui, &t, false, None, &mut None));
+        // (No painter here to take the font pictures: let go of them on purpose.)
+        out.textures_delta.clear();
+        let words: Vec<String> = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(text) = &s.shape { Some(text.galley.text().to_owned()) } else { None }).collect();
+        assert_eq!(words.get(..3), Some(&["Play next".to_owned(), "Add to queue".to_owned(), "Go to song radio".to_owned()][..]), "{uri}: {words:?}");
+        assert!(!words.iter().any(|w| w == "Similar on YouTube"), "{uri}");
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn the_plus_has_four_equal_arms_on_whole_pixels() {
     for px in [1.0, 1.25, 1.5, 1.75, 2.0] {
         for size in [12.0, 14.0, 15.0, 16.0, 17.0, 20.0] {
@@ -6802,18 +6842,26 @@ fn gap_row(ui: &mut Ui, rect: Rect, row: usize, t: &Track, index: usize, cell: &
     }
 }
 
+/// The first of a song's menu, the same for every song wherever it plays from (Spotify,
+/// YouTube, SoundCloud, the catalogue, a file of the listener's own): now-ish, later,
+/// or more like it.
+fn listening(t: &Track) -> [(&'static str, Act); 3] {
+    [
+        ("Play next", Act::Enqueue(t.clone(), true)),
+        ("Add to queue", Act::Enqueue(t.clone(), false)),
+        ("Go to song radio", Act::Open(Nav::Radio(crate::radio_card(t)))),
+    ]
+}
+
 /// What can be done with a song, on a right-click: in a list, on Now Playing and in
 /// the player bar alike. `playlist_id` is the playlist it is listed in, if any.
 fn song_menu(ui: &mut Ui, t: &Track, liked: bool, playlist_id: Option<&str>, act: &mut Option<Act>) {
         // In the order they are reached for: listening, keeping, going to, fixing.
-        // Listening: now-ish, later, or more like it.
-        if ui.button("Play next").clicked() {
-            *act = Some(Act::Enqueue(t.clone(), true));
-            ui.close();
-        }
-        if ui.button("Add to queue").clicked() {
-            *act = Some(Act::Enqueue(t.clone(), false));
-            ui.close();
+        for (label, what) in listening(t) {
+            if ui.button(label).clicked() {
+                *act = Some(what);
+                ui.close();
+            }
         }
         let local = crate::local::is_local(&t.uri);
         if local {
@@ -6837,14 +6885,6 @@ fn song_menu(ui: &mut Ui, t: &Track, liked: bool, playlist_id: Option<&str>, act
                 item(ui, "Show in folder", "Opens the folder the file is in", LocalDo::Reveal);
                 item(ui, "Use another file\u{2026}", "Plays this song from another file (a better copy, say), keeping its name, cover and place in playlists", LocalDo::Locate);
             }
-        } else if crate::youtube::is_video(&t.uri) {
-            if ui.button("Similar on YouTube").clicked() {
-                *act = Some(Act::Open(Nav::YouTube(crate::youtube::link(t))));
-                ui.close();
-            }
-        } else if ui.button("Go to song radio").clicked() {
-            *act = Some(Act::Open(Nav::Radio(crate::radio_card(t))));
-            ui.close();
         }
         ui.separator();
         // Keeping: in the library, in a playlist, or out of this one.
