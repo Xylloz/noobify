@@ -1,0 +1,173 @@
+// "/play": the page a song on a noobify listener's Discord status opens. One thing to
+// do comes first: ask to listen along while they share, or play the song in noobify.
+// Anyone without noobify is shown what it is and gets it in one click; on a phone or
+// a Mac (noobify is for Windows), the song on the web is offered instead.
+//
+// Nothing about the listener or the friend is kept: the page is made from the link.
+
+export const LOGO = "https://raw.githubusercontent.com/Xylloz/noobify-releases/main/brand/noobify.png";
+// What noobify is and how to install it (the download page's README).
+export const GET = "https://github.com/Xylloz/noobify-releases#readme";
+
+const ROOM_ID = /^[A-Za-z0-9_-]{16,40}$/;
+const PLAYABLE = /^(youtube:[A-Za-z0-9_-]{6,20}|soundcloud:[0-9A-Za-z:_-]{1,40}|spotify:track:[A-Za-z0-9]{22}|deezer:[0-9]{1,20})$/;
+
+const escape = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+
+// The song on the web, for a friend without noobify, and what that place is called.
+function onTheWeb(uri, title, artist) {
+  const search = encodeURIComponent(`${artist} ${title}`.trim());
+  if (uri.startsWith("youtube:")) return [`https://www.youtube.com/watch?v=${uri.slice(8)}`, "YouTube"];
+  if (uri.startsWith("spotify:track:")) return [`https://open.spotify.com/track/${uri.slice(14)}`, "Spotify"];
+  if (uri.startsWith("deezer:")) return [`https://www.deezer.com/track/${uri.slice(7)}`, "Deezer"];
+  if (uri.startsWith("soundcloud:")) return [`https://soundcloud.com/search/sounds?q=${search}`, "SoundCloud"];
+  return [`https://www.youtube.com/results?search_query=${search}`, "YouTube"];
+}
+
+// The song's cover, from where the song is from: asked once a day at most (Cloudflare
+// keeps the answer), and never waited on long. The logo when there is none.
+async function cover(uri) {
+  if (uri.startsWith("youtube:")) {
+    return `https://i.ytimg.com/vi/${uri.slice(8)}/hqdefault.jpg`;
+  }
+  const ask = async (url, pick) => {
+    try {
+      const answer = await fetch(url, { cf: { cacheTtl: 86400, cacheEverything: true }, signal: AbortSignal.timeout(2500) });
+      if (!answer.ok) return null;
+      const art = pick(await answer.json());
+      return typeof art === "string" && art.startsWith("https://") ? art : null;
+    } catch {
+      return null;
+    }
+  };
+  if (uri.startsWith("spotify:track:")) {
+    const page = encodeURIComponent(`https://open.spotify.com/track/${uri.slice(14)}`);
+    return (await ask(`https://open.spotify.com/oembed?url=${page}`, (v) => v.thumbnail_url)) || LOGO;
+  }
+  if (uri.startsWith("deezer:")) {
+    return (await ask(`https://api.deezer.com/track/${uri.slice(7)}`, (v) => v.album && (v.album.cover_xl || v.album.cover_big))) || LOGO;
+  }
+  return LOGO;
+}
+
+export async function playPage(url) {
+  const uri = url.searchParams.get("u") || "";
+  const title = (url.searchParams.get("t") || "").slice(0, 200);
+  const artist = (url.searchParams.get("a") || "").slice(0, 200);
+  if (!PLAYABLE.test(uri) || !title) {
+    return Response.redirect(GET, 302);
+  }
+  const open = `noobify://play?u=${encodeURIComponent(uri)}&t=${encodeURIComponent(title)}&a=${encodeURIComponent(artist)}`;
+  // While the friend shares: their room's door, to ask to listen along.
+  const door = url.searchParams.get("d") || "";
+  const along = ROOM_ID.test(door) ? `noobify://along?d=${door}` : "";
+  const art = await cover(uri);
+  const [web, service] = onTheWeb(uri, title, artist);
+  const download = new URL("/download", url).href;
+  const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escape(title)}${artist ? " · " + escape(artist) : ""} · noobify</title>
+<meta name="description" content="${along ? "Listen along on noobify, the free music player for Windows." : "Play it on noobify, the free music player for Windows."}">
+<meta property="og:site_name" content="noobify">
+<meta property="og:title" content="${escape(title)}${artist ? " · " + escape(artist) : ""}">
+<meta property="og:description" content="${along ? "Listening now on noobify. Ask to listen along." : "Play it on noobify, the free music player for Windows."}">
+<meta property="og:image" content="${escape(art)}">
+<meta name="theme-color" content="#0d0c12">
+<link rel="icon" href="${LOGO}">
+<style>
+:root{--bg:#0d0c12;--card:rgba(22,20,30,.78);--line:rgba(255,255,255,.08);--text:#f4f3f8;--dim:#a19fb2;--faint:#6f6d80;--a1:#b48cff;--a2:#6fc8ff}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+.glow{position:fixed;inset:-20%;background:url("${escape(art)}") center/cover;filter:blur(70px) saturate(1.4);opacity:.38;transform:scale(1.1);z-index:0}
+.shade{position:fixed;inset:0;background:radial-gradient(120% 80% at 50% 0%,transparent,var(--bg) 70%);z-index:0}
+.wrap{position:relative;z-index:1;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 16px 24px;gap:14px}
+.card{width:100%;max-width:440px;background:var(--card);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);border:1px solid var(--line);border-radius:22px;padding:26px 24px 22px;box-shadow:0 30px 80px rgba(0,0,0,.45)}
+.brand{display:flex;align-items:center;gap:9px;font-weight:700;font-size:14px;letter-spacing:.01em;color:var(--text);text-decoration:none}
+.brand img{width:24px;height:24px;border-radius:7px}
+.song{display:flex;gap:16px;align-items:center;margin:20px 0 18px}
+.art{position:relative;flex:none;width:112px;height:112px;border-radius:14px;overflow:hidden;background:#1f1d2a;box-shadow:0 12px 30px rgba(0,0,0,.4)}
+.art img{width:100%;height:100%;object-fit:cover;display:block}
+.art img.yt{transform:scale(1.34)}
+.eyebrow{display:flex;align-items:center;gap:7px;font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--a1)}
+.bars{display:inline-flex;gap:2px;align-items:flex-end;height:11px}
+.bars i{width:3px;background:linear-gradient(var(--a1),var(--a2));border-radius:1px;animation:b 1s ease-in-out infinite}
+.bars i:nth-child(2){animation-delay:-.35s}.bars i:nth-child(3){animation-delay:-.7s}
+@keyframes b{0%,100%{height:3px}50%{height:11px}}
+@media (prefers-reduced-motion:reduce){.bars i{animation:none;height:7px}}
+h1{font-size:21px;line-height:1.25;margin:6px 0 2px;overflow-wrap:anywhere}
+.by{color:var(--dim);margin:0;overflow-wrap:anywhere}
+.btn{display:flex;align-items:center;justify-content:center;gap:9px;width:100%;padding:13px 16px;border-radius:999px;text-decoration:none;font-weight:650;font-size:15px;border:0;cursor:pointer;transition:transform .12s,filter .12s}
+.btn:hover{filter:brightness(1.08)}.btn:active{transform:scale(.98)}
+.main{background:linear-gradient(135deg,var(--a1),var(--a2));color:#14121c}
+.alt{background:rgba(255,255,255,.07);color:var(--text);margin-top:10px}
+.hint{color:var(--dim);font-size:13px;text-align:center;margin:10px 4px 0}
+.missing{display:none;margin-top:14px;padding:12px 14px;border-radius:14px;background:rgba(180,140,255,.1);border:1px solid rgba(180,140,255,.25);font-size:13.5px;color:var(--text)}
+.missing a{color:var(--a1);font-weight:600}
+.missing.shown{display:block}
+.new{width:100%;max-width:440px;background:var(--card);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);border:1px solid var(--line);border-radius:22px;padding:20px 24px}
+.new h2{font-size:16px;margin:0 0 4px}
+.new p{color:var(--dim);margin:0 0 14px;font-size:14px}
+.new ul{list-style:none;padding:0;margin:0 0 16px;display:grid;gap:7px;font-size:14px}
+.new li{display:flex;gap:9px;align-items:baseline}
+.new li::before{content:"";flex:none;width:6px;height:6px;border-radius:50%;background:linear-gradient(var(--a1),var(--a2));transform:translateY(-2px)}
+.small{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:12px;font-size:13px}
+.small a{color:var(--dim)}
+.other{display:none;color:var(--dim);font-size:13.5px;margin:0 0 12px}
+.notwin .other{display:block}
+.notwin .winonly{display:none}
+footer{display:block;color:var(--faint);font-size:12px;text-align:center;max-width:440px}
+</style></head><body>
+<div class="glow"></div><div class="shade"></div>
+<div class="wrap">
+<main class="card">
+<a class="brand" href="${GET}"><img src="${LOGO}" alt="">noobify</a>
+<div class="song">
+<div class="art"><img src="${escape(art)}"${uri.startsWith("youtube:") ? ' class="yt"' : ""} alt="" referrerpolicy="no-referrer"></div>
+<div>
+<div class="eyebrow">${along ? `<span class="bars" aria-hidden="true"><i></i><i></i><i></i></span>Listening now` : "A song on noobify"}</div>
+<h1>${escape(title)}</h1>${artist ? `<p class="by">${escape(artist)}</p>` : ""}
+</div>
+</div>
+<p class="other">noobify is a music player for Windows PCs. On this device, the song is on ${service}.</p>
+<div class="winonly">
+${along
+    ? `<a class="btn main" data-app href="${escape(along)}">Ask to listen along</a>
+<p class="hint">Your friend gets a request in noobify. Once they say yes, you hear what they hear, and either of you can pause, skip or queue the next song.</p>
+<a class="btn alt" data-app href="${escape(open)}">Just play this song</a>`
+    : `<a class="btn main" data-app href="${escape(open)}">Play in noobify</a>`}
+<div class="missing" id="missing">Nothing opened? noobify may not be on this PC yet. <a href="${escape(download)}">Download it free</a>, open it once, then come back to this page.</div>
+</div>
+<div class="small"><a href="${escape(web)}" rel="noopener">Listen on ${service}</a>${along ? "" : `<a href="${escape(download)}" class="winonly">Get noobify</a>`}</div>
+</main>
+<section class="new winonly">
+<h2>New to noobify?</h2>
+<p>A free music player for Windows. No account, no ads, nothing about you stored.</p>
+<ul>
+<li>YouTube, SoundCloud and your Spotify library in one place</li>
+<li>Listen along with friends on Discord, in sync</li>
+<li>Lyrics, music videos, and songs saved for offline</li>
+</ul>
+<a class="btn main" href="${escape(download)}">Download for Windows</a>
+<div class="small"><a href="${GET}">What it is and how to install it</a></div>
+</section>
+<footer>noobify keeps nothing about you or your friend: this page is made from the link alone.</footer>
+</div>
+<script>
+// Not Windows: the song on the web, not an app this device can't run.
+if (!/Windows/i.test(navigator.userAgent)) document.body.classList.add("notwin");
+// Opening noobify takes the browser away for a moment (Windows asks first). Still here
+// well after a click: it probably isn't installed, so the download is offered.
+const watch = () => {
+  let away = false;
+  const gone = () => (away = true);
+  window.addEventListener("blur", gone, { once: true });
+  document.addEventListener("visibilitychange", gone, { once: true });
+  setTimeout(() => { if (!away) document.getElementById("missing").classList.add("shown"); }, 1800);
+};
+for (const link of document.querySelectorAll("[data-app]")) link.addEventListener("click", watch);
+${along ? "" : `if (/Windows/i.test(navigator.userAgent)) { watch(); location.href = ${JSON.stringify(open)}; }`}
+</script>
+</body></html>`;
+  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=3600" } });
+}

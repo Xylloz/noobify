@@ -32,6 +32,8 @@
 // Nothing is kept but the host's key and the token: the song lives in the room's memory while the
 // room is open. Messages are small and few, and a room holds at most ten.
 
+import { playPage, GET } from "./page.js";
+
 const ROOM_ID = /^[A-Za-z0-9_-]{16,40}$/;
 const KEY = /^[A-Za-z0-9_-]{16,64}$/;
 // Discord's parties hold ten: the host and nine friends.
@@ -53,9 +55,6 @@ const GRACE_MS = 20_000;
 // How long a listener made host has to come in as one before the next in line is.
 const TAKE_OVER_MS = 15_000;
 
-const LOGO = "https://raw.githubusercontent.com/Xylloz/noobify-releases/main/brand/noobify.png";
-// What noobify is and how to install it (the download page's README).
-const GET = "https://github.com/Xylloz/noobify-releases#readme";
 const RELEASES = "https://github.com/Xylloz/noobify-releases/releases/latest";
 
 // "/download": the newest setup program itself, so a link can start the download in
@@ -77,76 +76,11 @@ async function download() {
   } catch {}
   return Response.redirect(RELEASES, 302);
 }
-const PLAYABLE = /^(youtube:[A-Za-z0-9_-]{6,20}|soundcloud:[0-9A-Za-z:_-]{1,40}|spotify:track:[A-Za-z0-9]{22}|deezer:[0-9]{1,20})$/;
-
-const escape = (s) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
-
-// The song on the web, for a friend without noobify.
-function onTheWeb(uri, title, artist) {
-  const search = encodeURIComponent(`${artist} ${title}`.trim());
-  if (uri.startsWith("youtube:")) return `https://www.youtube.com/watch?v=${uri.slice(8)}`;
-  if (uri.startsWith("spotify:track:")) return `https://open.spotify.com/track/${uri.slice(14)}`;
-  if (uri.startsWith("deezer:")) return `https://www.deezer.com/track/${uri.slice(7)}`;
-  if (uri.startsWith("soundcloud:")) return `https://soundcloud.com/search/sounds?q=${search}`;
-  return `https://www.youtube.com/results?search_query=${search}`;
-}
-
-// "Play on noobify": what a song's title on a listener's Discord status opens. It
-// asks the browser to open the song in noobify (Windows asks first), and offers
-// noobify to anyone without it, and the song on the web.
-function playPage(url) {
-  const uri = url.searchParams.get("u") || "";
-  const title = (url.searchParams.get("t") || "").slice(0, 200);
-  const artist = (url.searchParams.get("a") || "").slice(0, 200);
-  if (!PLAYABLE.test(uri) || !title) {
-    return Response.redirect(GET, 302);
-  }
-  const open = `noobify://play?u=${encodeURIComponent(uri)}&t=${encodeURIComponent(title)}&a=${encodeURIComponent(artist)}`;
-  // While the friend shares: their room's door, to ask to listen along.
-  const door = url.searchParams.get("d") || "";
-  const along = ROOM_ID.test(door) ? `noobify://along?d=${door}` : "";
-  const art = uri.startsWith("youtube:") ? `https://i.ytimg.com/vi/${uri.slice(8)}/hqdefault.jpg` : LOGO;
-  const html = `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${escape(title)} · Play on noobify</title>
-<meta property="og:title" content="${escape(title)}${artist ? " · " + escape(artist) : ""}">
-<meta property="og:description" content="Play it on noobify, the free music player for Windows.">
-<meta property="og:image" content="${escape(art)}">
-<link rel="icon" href="${LOGO}">
-<style>
-:root{--bg:#0b0b10;--card:#15151d;--text:#f2f2f5;--dim:#9a9aab;--accent:#6c63ff}
-*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;padding:16px}
-main{width:100%;max-width:420px;background:var(--card);border-radius:18px;padding:28px;text-align:center}
-.brand{display:flex;align-items:center;justify-content:center;gap:10px;font-weight:700;letter-spacing:.02em;margin-bottom:22px}
-.brand img{width:32px;height:32px;border-radius:8px}
-.cover{width:180px;height:180px;object-fit:cover;border-radius:12px;margin:0 auto 16px;display:block;background:#222}
-h1{font-size:22px;margin:0}p{margin:4px 0;color:var(--dim)}
-a.btn{display:block;margin-top:14px;padding:12px;border-radius:999px;text-decoration:none;font-weight:600}
-.play{background:var(--accent);color:#fff}.get{background:#262633;color:var(--text)}
-.web{display:inline-block;margin-top:16px;color:var(--dim);font-size:14px}
-small{display:block;margin-top:18px;color:var(--dim);font-size:13px}
-.note{font-size:13px;margin:8px 0 4px}
-</style></head><body><main>
-<div class="brand"><img src="${LOGO}" alt="">noobify</div>
-<img class="cover" src="${escape(art)}" alt="">
-<h1>${escape(title)}</h1>${artist ? `<p>${escape(artist)}</p>` : ""}
-${along ? `<a class="btn play" href="${escape(along)}">Ask to listen along</a>
-<p class="note">Your friend gets a request in noobify. Once they accept, you hear what they hear, and either of you can pause, skip or pick the next song.</p>
-<a class="btn get" href="${escape(open)}">Just play this song</a>` : `<a class="btn play" href="${escape(open)}">Play on noobify</a>`}
-<a class="btn get" href="${GET}">New to noobify? See what it is and get it free</a>
-<a class="web" href="${escape(onTheWeb(uri, title, artist))}">or listen on the web</a>
-<small>noobify plays YouTube, SoundCloud and your Spotify library in one place, with lyrics, music videos and listening along with friends on Discord.</small>
-</main>
-${along ? "" : `<script>location.href=${JSON.stringify(open)};</script>`}
-</body></html>`;
-  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=3600" } });
-}
-
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/play") {
-      return playPage(url);
+      return await playPage(url);
     }
     if (url.pathname === "/download") {
       return download();
