@@ -4053,6 +4053,10 @@ impl App {
             let queue = std::env::args().skip_while(|a| a != "--party").nth(1).as_deref() == Some("queue");
             (self.show_queue, self.side_party) = (true, !queue);
         }
+        // `--new-playlist`: the dialog that names one, open, to look at.
+        if std::env::args().any(|a| a == "--new-playlist") {
+            self.dialog = Some(NameDialog { heading: "New playlist", text: String::new(), rename: None, with: Vec::new() });
+        }
         if std::env::args().any(|a| a == "--no-lyrics") {
             self.show_lyrics = false;
         }

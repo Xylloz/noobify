@@ -800,18 +800,22 @@ impl App {
                 self.open(&ctx, Nav::Home);
             }
             ui.add_space(18.0);
-            // The library closed: its icon here brings it back.
-            // Or put away for Theater: the same icon shows it beside the video.
+            // The library's own place: its icon here shows it and puts it away, always
+            // in the same spot. (Put away for Theater, it shows it beside the video.)
             let theater_away = matches!(self.nav, Some(Nav::NowPlaying)) && self.theater_lit && !self.lib_open_playing;
-            if self.lib_hidden || theater_away {
-                let (at, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
-                if ctl_at(ui, at, "library-open", icons().playlist, 16.0, p.dim, "Show your library").clicked() {
+            let away = self.lib_hidden || theater_away;
+            let (at, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+            if ctl_at(ui, at, "library-open", icons().playlist, 16.0, if away { p.dim } else { p.text }, if away { "Show your library" } else { "Hide your library" }).clicked() {
+                if away {
                     self.lib_hidden = false;
                     config::update(|c| c.lib_hidden = false);
                     self.lib_open_playing |= theater_away;
+                } else {
+                    self.lib_hidden = true;
+                    config::update(|c| c.lib_hidden = true);
                 }
-                ui.add_space(8.0);
             }
+            ui.add_space(8.0);
 
             // Back and forward, then the two places to start from.
             let digging = matches!(&self.nav, Some(Nav::YouTube(u)) if u.starts_with("crate"));
@@ -1042,13 +1046,9 @@ impl App {
             let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
             let icon = Rect::from_min_size(pos2(row.left() + INSET - 6.0, row.top()), vec2(26.0, 26.0));
             fold(self, ui, icon);
-            text_in(ui, Rect::from_min_max(pos2(icon.right() + 4.0, row.top()), pos2(row.right() - 56.0, row.bottom())), "Your Library", 15.0, p.text);
-            new_playlist(self, ui, Rect::from_center_size(pos2(row.right() - 39.0, row.center().y), vec2(26.0, 26.0)));
-            // Closed altogether, as the queue is; the icon at the top left brings it back.
-            if ctl_at(ui, Rect::from_center_size(pos2(row.right() - 11.0, row.center().y), vec2(22.0, 22.0)), "library-close", "\u{f00d}", 13.0, p.dim, "Hide your library. The library icon at the top left brings it back.").clicked() {
-                self.lib_hidden = true;
-                config::update(|c| c.lib_hidden = true);
-            }
+            // (Shown and put away by its icon at the top left, beside the logo.)
+            text_in(ui, Rect::from_min_max(pos2(icon.right() + 4.0, row.top()), pos2(row.right() - 30.0, row.bottom())), "Your Library", 15.0, p.text);
+            new_playlist(self, ui, Rect::from_center_size(pos2(row.right() - 13.0, row.center().y), vec2(26.0, 26.0)));
             ui.add_space(8.0);
         }
         // What the library shows, as tabs like the side panel's: All is a tab of its own,
@@ -2493,16 +2493,52 @@ impl App {
 
     fn dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(d) = &mut self.dialog else { return };
-        let (mut done, mut cancel) = (false, ctx.input(|i| i.key_pressed(Key::Escape)));
-        egui::Window::new(d.heading).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
-            let field = ui.add(egui::TextEdit::singleline(&mut d.text).hint_text("Playlist name").desired_width(260.0));
+        let p = pal();
+        const WIDTH: f32 = 340.0;
+        let (mut done, mut cancel) = (false, false);
+        // In the middle of the window, over it dimmed: like the Save to card, a
+        // heading, the name, and the two buttons at the bottom right.
+        let frame = egui::Frame::new()
+            .fill(p.bg.to_opaque())
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(14.0)
+            .shadow(egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(110) })
+            .inner_margin(egui::Margin::same(18));
+        let shown = egui::Modal::new(egui::Id::unique("name-dialog")).frame(frame).backdrop_color(Color32::from_black_alpha(120)).show(ctx, |ui| {
+            ui.set_width(WIDTH);
+            let renaming = d.rename.is_some();
+            ui.label(RichText::new(d.heading).size(16.0).family(theme::bold()).color(p.text));
+            ui.add_space(2.0);
+            let about = match d.with.len() {
+                _ if renaming => "A new name for this playlist.".to_owned(),
+                0 => "Name it, then add songs from anywhere.".to_owned(),
+                1 => format!("With {} in it.", d.with[0].name),
+                n => format!("With {n} songs in it."),
+            };
+            ui.add(Label::new(RichText::new(about).size(12.5).color(p.dim)).truncate());
+            ui.add_space(14.0);
+            let field = ui
+                .scope(|ui| {
+                    let v = ui.visuals_mut();
+                    for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+                        w.corner_radius = egui::CornerRadius::same(10);
+                    }
+                    v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
+                    v.selection.stroke = Stroke::new(1.0, p.accent);
+                    ui.add(egui::TextEdit::singleline(&mut d.text).hint_text("Playlist name").desired_width(WIDTH).margin(egui::Margin { left: 12, right: 12, top: 9, bottom: 7 }))
+                })
+                .inner;
             field.request_focus();
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                done = ui.button("Save").clicked() || ui.input(|i| i.key_pressed(Key::Enter));
-                cancel |= ui.button("Cancel").clicked();
+            ui.add_space(18.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let ready = !d.text.trim().is_empty();
+                let save = if renaming { "Rename" } else { "Create" };
+                done = (pill(ui, save, ready, if ready { "Save it\tEnter" } else { "Type a name first" }) || ui.input(|i| i.key_pressed(Key::Enter))) && ready;
+                cancel |= pill(ui, "Cancel", false, "Close without saving\tEsc");
             });
         });
+        cancel |= shown.should_close();
         if done && !d.text.trim().is_empty() {
             let d = self.dialog.take().unwrap();
             let name = d.text.trim().to_owned();
