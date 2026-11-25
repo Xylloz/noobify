@@ -55,7 +55,7 @@ const ASKS = new Set(["play", "pause", "seek", "next", "prev", "song", "queue", 
 // Who a listener is, as their noobify names itself in its asks (random, its own).
 const BY = /^[A-Za-z0-9_-]{6,40}$/;
 // How long a host that dropped has to come back before the party is handed on: enough
-// for a reconnect (noobify tries again at once, then after 2 s, 4 s, 8 s).
+// for a reconnect (noobify tries again within a second, then after longer and longer waits).
 const GRACE_MS = 20_000;
 // How long a listener made host has to come in as one before the next in line is.
 const TAKE_OVER_MS = 15_000;
