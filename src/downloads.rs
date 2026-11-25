@@ -107,6 +107,26 @@ pub enum Hold {
     /// noobify has asked YouTube for a fair amount lately (the listener's own songs
     /// count too): the next download waits, so YouTube never sees a burst.
     Pacing,
+    /// The listener paused downloads (until they resume them, or noobify starts again).
+    Paused,
+}
+
+/// Downloads paused by the listener. For this run only: a pause forgotten about never
+/// leaves a playlist half downloaded for good.
+static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Pauses downloads, or resumes them. Pausing lets go of the song coming in at once.
+pub fn pause(on: bool) {
+    PAUSED.store(on, std::sync::atomic::Ordering::Relaxed);
+    line(|l| {
+        l.hold = on.then_some(Hold::Paused);
+        l.kicked = true;
+    });
+    WAKE.notify_all();
+}
+
+pub fn paused() -> bool {
+    PAUSED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// How many songs asked of YouTube in ten minutes, the listener's own included, hold
@@ -155,6 +175,7 @@ pub fn counter(t: Tally, hold: Option<Hold>) -> String {
         Some(Hold::Full) => format!("Drive full: {done} of {total}"),
         Some(Hold::Offline) => format!("Offline: {done} of {total}"),
         Some(Hold::Limited(minutes)) => format!("Waiting for YouTube ({minutes} min): {done} of {total}"),
+        Some(Hold::Paused) => format!("Paused: {done} of {total}"),
         Some(Hold::Pacing) | None => format!("Downloading {done} of {total}"),
     };
     format!("{head}{couldnt}")
@@ -167,6 +188,7 @@ pub fn hold_said(hold: Hold, reserve: &str) -> String {
         Hold::Offline => "Waiting for the internet: the rest come in once this PC is back online.".to_owned(),
         Hold::Limited(minutes) => format!("YouTube is limiting noobify for about {minutes} min more; the rest come in after that, nothing is lost."),
         Hold::Pacing => "Going gently: noobify has asked YouTube for a fair few songs lately, so the next one waits a moment.".to_owned(),
+        Hold::Paused => "Paused by you. The songs already here stay; the rest come in when you resume, or when noobify starts again.".to_owned(),
     }
 }
 
@@ -284,6 +306,11 @@ pub fn coming_in() -> Option<String> {
     line(|l| l.now.clone())
 }
 
+/// The songs waiting to come in, by key, in the order they will.
+pub fn waiting() -> Vec<String> {
+    line(|l| l.songs.iter().map(|(k, _)| k.clone()).collect())
+}
+
 /// Whether this PC can reach the internet: the name of YouTube's site can be looked up
 /// (asking only the PC's own name server, not YouTube), and no download has lately
 /// found the internet gone. Kept half a minute.
@@ -354,7 +381,7 @@ fn run() {
         let limited = youtube::refused().then(youtube::refused_minutes);
         // (Only looked up when there is something to say it for.)
         let wanted = line(|l| !l.songs.is_empty());
-        let hold = if wanted { gate(full, limited, online(), youtube::asks_of(&["page", "audio"], Duration::from_secs(600))) } else { None };
+        let hold = if paused() { Some(Hold::Paused) } else if wanted { gate(full, limited, online(), youtube::asks_of(&["page", "audio"], Duration::from_secs(600))) } else { None };
         // (Said once as the drive fills, not at every look.)
         if hold == Some(Hold::Full) && line(|l| l.hold) != Some(Hold::Full) {
             crate::bank::STOPPED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -445,6 +472,7 @@ mod tests {
         assert_eq!(counter(t(497, 3, 500), None), "Downloaded 497 of 500 · 3 couldn't be");
         assert_eq!(counter(t(497, 3, 500), Some(Hold::Offline)), "Downloaded 497 of 500 · 3 couldn't be");
         assert_eq!(counter(t(458, 0, 500), Some(Hold::Pacing)), "Downloading 458 of 500");
+        assert_eq!(counter(t(498, 0, 500), Some(Hold::Paused)), "Paused: 498 of 500");
         assert_eq!(counter(t(458, 1, 500), Some(Hold::Limited(12))), "Waiting for YouTube (12 min): 458 of 500 · 1 couldn't be");
         assert_eq!(counter(t(458, 0, 500), Some(Hold::Full)), "Drive full: 458 of 500");
         assert_eq!(counter(t(458, 0, 500), Some(Hold::Offline)), "Offline: 458 of 500");

@@ -3130,6 +3130,12 @@ pub fn bring(source: Source) -> Brought {
     let cache = ensure(source);
     let begun = std::time::Instant::now();
     while !cache.done.load(Ordering::Relaxed) {
+        // Paused by the listener: let go of at once (a song playing that wants it
+        // keeps it coming), and asked for again on resuming.
+        if crate::downloads::paused() {
+            let_go(cache);
+            return Brought::Stopped;
+        }
         if begun.elapsed() > LONGEST {
             crate::trace(&format!("audio: {key} took over {} min to come; let go of", LONGEST.as_secs() / 60));
             // (Stopped only if nothing else, a song playing, wants it.)

@@ -2062,12 +2062,11 @@ impl App {
             Some(Act::Download) => {
                 let key = self.nav.as_ref().and_then(crate::page_key);
                 let kept = key.as_ref().is_some_and(|k| config::load().kept_pages.contains(k));
-                if kept && self.page_tally().0.failed > 0 {
-                    // The songs that couldn't be had, with why and what can be done
-                    // (removing the download is there too).
+                if kept {
+                    // Its Downloads panel: what is coming in, pausing, the songs that
+                    // couldn't be had, and no longer keeping it (asked first there).
+                    // A click never undoes a download by itself.
                     self.download_fails = true;
-                } else if kept {
-                    self.remove_download();
                 } else {
                     let tracks: Vec<Track> = self.page.tracks.iter().filter(|t| !t.unloaded()).cloned().collect();
                     match key {
@@ -2448,11 +2447,11 @@ impl App {
                 Some(hold) => crate::downloads::hold_said(hold, &gb(crate::bank::reserve())),
                 None if settled => "On this PC, and kept up to date.".to_owned(),
                 None => match crate::downloads::coming_in() {
-                    Some(now) => format!("Coming in now: {now}. One at a time and gently, so YouTube never minds; keep using noobify meanwhile."),
-                    None => "One at a time and gently, so YouTube never minds; keep using noobify meanwhile.".to_owned(),
+                    Some(now) => format!("Coming in now: {now}. One at a time and gently, so YouTube never minds."),
+                    None => "One at a time and gently, so YouTube never minds.".to_owned(),
                 },
             };
-            hint.push_str(if tally.failed > 0 { " Click to see the songs that couldn't be downloaded, and why." } else { " Click to remove the download." });
+            hint.push_str(" Click to see what's coming in, pause it, or see any songs that couldn't be downloaded.");
             (text, p.accent, hint)
         } else {
             let bytes: u64 = tracks.iter().filter(|t| !crate::youtube::is_banked(t)).map(|t| crate::bank::song_bytes(t.duration_ms)).sum();
@@ -2530,72 +2529,138 @@ impl App {
         let saved: std::collections::HashSet<&str> = self.yt_saved.iter().map(|t| t.uri.as_str()).collect();
         let keys: Vec<String> = self.page.tracks.iter().filter(|t| !saved.contains(t.uri.as_str())).filter_map(|t| crate::youtube::source_for(t, true)).map(|s| crate::youtube::key_of(&s)).collect();
         crate::downloads::unwant(&keys);
-        self.toast = Some((std::time::Instant::now(), "Download removed. The songs go when the space is needed.".to_owned()));
+        self.toast = Some((std::time::Instant::now(), format!("{} is no longer kept offline. Songs already here stay until the space is needed.", self.page.title)));
     }
 
-    /// The songs of a downloaded page that couldn't be had, each with why, and what can
-    /// be done about it: try it again now, pick another version of it (an upload that
-    /// is gone, say), or take it out of the list.
+    /// The downloaded page's Downloads panel, which its Download button opens: how far it
+    /// has come and what holds it back, the song coming in now and those next, the songs
+    /// that couldn't be had (each with why: try it again, pick another version, take it
+    /// out), pausing, and, behind a question of its own, no longer keeping the page.
     fn download_fails_ui(&mut self, ctx: &egui::Context) {
         if !self.download_fails {
             return;
         }
-        let (tally, failed) = self.page_tally();
-        if failed.is_empty() {
+        let key = self.nav.as_ref().and_then(crate::page_key);
+        if !key.as_ref().is_some_and(|k| config::load().kept_pages.contains(k)) {
             self.download_fails = false;
             return;
         }
+        ctx.request_repaint_after(Duration::from_secs(1));
+        let (tally, failed) = self.page_tally();
         let p = pal();
+        let asking_id = egui::Id::unique("download-stop-ask");
+        let mut asking = ctx.data(|d| d.get_temp::<bool>(asking_id)).unwrap_or(false);
         let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
         let (mut act, mut again, mut remove) = (None, Vec::new(), false);
         let playlist_id = self.page.playlist_id.clone();
         let liked_page = matches!(self.nav, Some(Nav::Liked));
-        egui::Window::new("Couldn't download").title_bar(false).frame(Frame::popup(&ctx.global_style()).inner_margin(18)).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
-            ui.set_max_width(440.0);
-            let songs = if tally.failed == 1 { "1 song".to_owned() } else { format!("{} songs", tally.failed) };
-            ui.label(RichText::new(format!("{songs} of {} couldn't be downloaded", tally.total)).size(17.0).strong());
-            ui.add_space(4.0);
-            ui.label(RichText::new("Each is tried again by itself now and then, less often as time goes on. You can also try one now, pick another version of it, or take it out of the list.").size(12.5).color(p.dim));
-            ui.add_space(10.0);
-            egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
-                for (i, (t, why)) in failed.iter().enumerate() {
-                    ui.push_id(i, |ui| {
-                        let by = if t.artists.is_empty() { String::new() } else { format!(" · {}", t.artists) };
-                        ui.label(RichText::new(format!("{}{by}", t.name)).size(14.0));
-                        ui.label(RichText::new(crate::said::short(why, "YouTube")).size(12.0).color(p.dim));
-                        ui.horizontal(|ui| {
-                            let source = crate::youtube::source_for(t, true);
-                            if let Some(source) = &source {
-                                if ui.small_button("Try again").on_hover_text("Asks for it again now, ahead of the rest").clicked() {
-                                    again.push((crate::youtube::key_of(source), t.name.clone()));
-                                }
-                            }
-                            if crate::youtube::can_pick(t) && ui.small_button("Wrong version?").on_hover_text("Shows the uploads this song could come from, to pick one that works").clicked() {
-                                act = Some(Act::Rematch(t.clone()));
-                            }
-                            let out = match &playlist_id {
-                                Some(id) => Some((Act::Edit(Edit::Remove(id.clone(), t.clone())), "Remove from playlist")),
-                                None if liked_page => Some((Act::Like(t.clone(), false), "Remove from Liked Songs")),
-                                None => None,
-                            };
-                            if let Some((out, words)) = out {
-                                if ui.small_button(words).clicked() {
-                                    act = Some(out);
-                                }
-                            }
-                        });
-                        ui.add_space(8.0);
+        let title = self.page.title.clone();
+        let hold = crate::downloads::hold();
+        let paused = crate::downloads::paused();
+        let settled = tally.done + tally.failed >= tally.total;
+        // This page's songs still to come, in the order they will.
+        let mine: std::collections::HashMap<String, &Track> = self.page.tracks.iter().filter(|t| !t.unloaded() && !crate::youtube::is_banked(t)).filter_map(|t| Some((crate::youtube::key_of(&crate::youtube::source_for(t, true)?), t))).collect();
+        let next: Vec<&Track> = crate::downloads::waiting().iter().filter_map(|k| mine.get(k).copied()).filter(|t| !failed.iter().any(|(f, _)| f.uri == t.uri)).collect();
+        egui::Window::new("Downloads").title_bar(false).frame(Frame::popup(&ctx.global_style()).inner_margin(18)).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.label(RichText::new(format!("{title} on this PC")).size(17.0).strong());
+            ui.add_space(2.0);
+            ui.label(RichText::new(crate::downloads::counter(tally, hold)).size(13.5).color(p.accent));
+            let said = match hold.filter(|_| !settled) {
+                Some(hold) => crate::downloads::hold_said(hold, &gb(crate::bank::reserve())),
+                None if settled && tally.failed == 0 => "Every song is here: they play instantly, even offline, and songs added later come in too.".to_owned(),
+                None if settled => "Everything that could be is here. The rest are tried again by themselves now and then.".to_owned(),
+                None => "One song at a time and gently, so YouTube never minds. Keep using noobify meanwhile.".to_owned(),
+            };
+            ui.label(RichText::new(said).size(12.5).color(p.dim));
+            if !settled {
+                ui.add_space(10.0);
+                if let Some(now) = crate::downloads::coming_in().filter(|_| !paused) {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(format!("Coming in now: {now}")).size(13.0));
                     });
                 }
-            });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button(RichText::new("Try them all again").strong()).clicked() {
-                    again = failed.iter().filter_map(|(t, _)| Some((crate::youtube::key_of(&crate::youtube::source_for(t, true)?), t.name.clone()))).collect();
+                if !next.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Next").size(12.0).color(p.dim));
+                    for t in next.iter().take(4) {
+                        let by = if t.artists.is_empty() { String::new() } else { format!(" · {}", t.artists) };
+                        ui.add(Label::new(RichText::new(format!("{}{by}", t.name)).size(13.0)).truncate());
+                    }
+                    if next.len() > 4 {
+                        ui.label(RichText::new(format!("and {} more", next.len() - 4)).size(12.0).color(p.dim));
+                    }
                 }
-                remove = ui.button("Remove the download").on_hover_text("Stops downloading this page; the songs here go when the space is needed").clicked();
-                close |= ui.button("Close").clicked();
-            });
+            }
+            if !failed.is_empty() {
+                ui.add_space(12.0);
+                let songs = if tally.failed == 1 { "1 song".to_owned() } else { format!("{} songs", tally.failed) };
+                ui.label(RichText::new(format!("{songs} couldn't be downloaded")).size(14.5).strong());
+                ui.label(RichText::new("Each is tried again by itself now and then, less often as time goes on. You can also try one now, pick another version of it, or take it out of the list.").size(12.5).color(p.dim));
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+                    for (i, (t, why)) in failed.iter().enumerate() {
+                        ui.push_id(i, |ui| {
+                            let by = if t.artists.is_empty() { String::new() } else { format!(" · {}", t.artists) };
+                            ui.label(RichText::new(format!("{}{by}", t.name)).size(14.0));
+                            ui.label(RichText::new(crate::said::short(why, "YouTube")).size(12.0).color(p.dim));
+                            ui.horizontal(|ui| {
+                                if let Some(source) = &crate::youtube::source_for(t, true) {
+                                    if ui.small_button("Try again").on_hover_text("Asks for it again now, ahead of the rest").clicked() {
+                                        again.push((crate::youtube::key_of(source), t.name.clone()));
+                                    }
+                                }
+                                if crate::youtube::can_pick(t) && ui.small_button("Wrong version?").on_hover_text("Shows the uploads this song could come from, to pick one that works").clicked() {
+                                    act = Some(Act::Rematch(t.clone()));
+                                }
+                                let out = match &playlist_id {
+                                    Some(id) => Some((Act::Edit(Edit::Remove(id.clone(), t.clone())), "Remove from playlist")),
+                                    None if liked_page => Some((Act::Like(t.clone(), false), "Remove from Liked Songs")),
+                                    None => None,
+                                };
+                                if let Some((out, words)) = out {
+                                    if ui.small_button(words).clicked() {
+                                        act = Some(out);
+                                    }
+                                }
+                            });
+                            ui.add_space(8.0);
+                        });
+                    }
+                });
+            }
+            ui.add_space(10.0);
+            if asking {
+                // What no longer keeping it does, said before it is done: nothing is
+                // deleted and the list itself is untouched.
+                let here = if tally.done == 1 { "The 1 song already here stays".to_owned() } else { format!("The {} songs already here stay", tally.done) };
+                ui.label(RichText::new(format!("Stop keeping {title} on this PC?")).size(14.5).strong());
+                ui.label(RichText::new(format!("{here} for now, and are cleared only when the space is needed. Songs not here yet won't be fetched. {title} itself isn't changed.")).size(12.5).color(p.dim));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    remove = ui.button(RichText::new("Stop keeping it").strong()).clicked();
+                    if ui.button("Cancel").clicked() {
+                        asking = false;
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    if !settled || paused {
+                        let (words, hint) = if paused { ("Resume", "Carries on where it left off") } else { ("Pause", "Stops the song coming in now and waits until you resume (or noobify starts again). Nothing here is removed") };
+                        if ui.button(words).on_hover_text(hint).clicked() {
+                            crate::downloads::pause(!paused);
+                        }
+                    }
+                    if failed.len() > 1 && ui.button("Try them all again").clicked() {
+                        again = failed.iter().filter_map(|(t, _)| Some((crate::youtube::key_of(&crate::youtube::source_for(t, true)?), t.name.clone()))).collect();
+                    }
+                    if ui.button("Stop keeping offline\u{2026}").on_hover_text("Asks first. Nothing is deleted now").clicked() {
+                        asking = true;
+                    }
+                    close |= ui.button("Close").clicked();
+                });
+            }
         });
         // Last first, so the first asked for comes first.
         for (key, _) in again.iter().rev() {
@@ -2617,7 +2682,9 @@ impl App {
         }
         if close {
             self.download_fails = false;
+            asking = false;
         }
+        ctx.data_mut(|d| d.insert_temp(asking_id, asking));
     }
 
     pub fn local_do(&mut self, ctx: &egui::Context, t: Track, what: LocalDo) {
