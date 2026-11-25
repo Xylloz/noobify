@@ -85,12 +85,48 @@ fn time(ms: u32) -> String {
     format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)
 }
 
+/// `--offscreen --drag <x,y> <x,y> [<release s>]`: a test run presses at the first
+/// point 8 s in, moves to the second over 2 s and holds there until it lets go (at 14 s
+/// unless given), for a screenshot mid-drag. (Posted clicks don't reach a window off
+/// the screen, and a drag can't be posted at all.)
+fn test_drag(raw: &mut egui::RawInput) {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static PLAN: OnceLock<Option<(egui::Pos2, egui::Pos2, f32, Instant)>> = OnceLock::new();
+    static STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let plan = PLAN.get_or_init(|| {
+        let mut args = std::env::args().skip_while(|a| a != "--drag").skip(1);
+        let point = |s: Option<String>| s.and_then(|s| s.split_once(',').and_then(|(x, y)| Some(pos2(x.parse().ok()?, y.parse().ok()?))));
+        let (from, to) = (point(args.next())?, point(args.next())?);
+        crate::offscreen().then(|| (from, to, args.next().and_then(|s| s.parse().ok()).unwrap_or(14.0), Instant::now()))
+    });
+    let Some((from, to, release, began)) = *plan else { return };
+    let t = began.elapsed().as_secs_f32();
+    let stage = STAGE.load(std::sync::atomic::Ordering::Relaxed);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    if t >= 8.0 && stage == 0 {
+        raw.events.push(egui::Event::PointerMoved(from));
+        raw.events.push(button(from, true));
+        STAGE.store(1, std::sync::atomic::Ordering::Relaxed);
+    } else if stage == 1 && t < release {
+        raw.events.push(egui::Event::PointerMoved(from.lerp(to, ((t - 8.0) / 2.0).clamp(0.0, 1.0))));
+    } else if stage == 1 {
+        raw.events.push(button(to, false));
+        STAGE.store(2, std::sync::atomic::Ordering::Relaxed);
+    }
+    if stage < 2 {
+        // (Frames keep coming while it plays out, though nothing else moves.)
+        crate::remote::repaint();
+    }
+}
+
 impl eframe::App for App {
     /// Wheel scrolling that covers ground: a single notch moves a little further than
     /// stock, and spinning the wheel quickly builds up speed (up to four times), so a
     /// long list can be crossed in a couple of flicks. egui then eases each step in.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         crate::remote::drew();
+        test_drag(raw);
         static SPIN: std::sync::Mutex<Option<(std::time::Instant, f32)>> = std::sync::Mutex::new(None);
         let mut spin = SPIN.lock().unwrap();
         for event in &mut raw.events {
@@ -215,12 +251,16 @@ impl eframe::App for App {
             // line being dragged is never left behind it); there it folds, and opens
             // again at its usual width.
             const FOLD_AT: f32 = 200.0;
+            let id = ui.scope_id().with_salt(egui::IdSalt::new("library"));
             let shown = egui::Panel::left("library").default_size(280.0).size_range(150.0..=(window_w * 0.3).max(240.0)).show_separator_line(false).frame(tile(false)).show(ui, |ui| self.sidebar(ui));
             let rect = shown.response.rect;
-            if rect.width() < FOLD_AT {
+            // Folded by where the edge is dragged to, not by how wide the panel came
+            // out: contents that would not go narrower held it open, and the edge
+            // went on past a panel that stayed (the gap showing black).
+            let dragged = ui.ctx().read_response(id.with("__resize")).filter(|r| r.dragged()).and_then(|r| r.interact_pointer_pos()).map(|at| at.x - rect.left());
+            if dragged.unwrap_or(rect.width()) < FOLD_AT {
                 self.lib_rail = true;
                 config::update(|c| c.lib_rail = true);
-                let id = ui.scope_id().with_salt(egui::IdSalt::new("library"));
                 let usual = egui::containers::panel::PanelState { outer_rect: Rect::from_min_size(rect.min, vec2(280.0, rect.height())) };
                 ui.ctx().data_mut(|d| d.insert_persisted(id, usual));
             }
@@ -1013,11 +1053,14 @@ impl App {
         }
         // What the library shows, as tabs like the side panel's: All is a tab of its own,
         // so showing everything is a choice that can be seen, not a chip clicked off.
+        // (Kept to the panel's width: where they don't all fit, they scroll sideways
+        // rather than hold the panel wider than it is being dragged to.)
         let (tabs, _) = ui.allocate_exact_size(vec2(ui.available_width(), if rail { 0.0 } else { 22.0 }), Sense::hover());
         ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_max(tabs.min + vec2(INSET, 0.0), tabs.max)).layout(Layout::left_to_right(Align::Center)), |ui| {
             if rail {
                 return;
             }
+            egui::ScrollArea::horizontal().id_salt("library-tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
             let counts = [None, Some(self.playlists.len() + self.sc_cards.len() + 1), Some(self.albums.len()), Some(self.artists.len())];
             for ((kind, label), n) in [(None, "All"), (Some(Kind::Playlist), "Playlists"), (Some(Kind::Album), "Albums"), (Some(Kind::Artist), "Artists")].into_iter().zip(counts) {
@@ -1037,6 +1080,7 @@ impl App {
                     self.lib_filter = kind;
                 }
             }
+            });
         });
         ui.add_space(if rail { 0.0 } else { 8.0 });
         let mut open = None;
