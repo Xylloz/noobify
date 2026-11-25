@@ -281,10 +281,17 @@ export class Room {
     this.now = said.now;
     // The song is kept on the host's socket for after a sleep; one too big for that
     // (a socket keeps 2 KB at most: a long queue with it) is kept in storage instead.
+    // (It names the party's members: storage keeps it only while it must, never past
+    // the party's end.)
     try {
       ws.serializeAttachment({ role: "host", sent, now: said.now });
+      if (this.stored) {
+        this.stored = false;
+        this.state.storage.delete("now");
+      }
     } catch {
       ws.serializeAttachment({ role: "host", sent });
+      this.stored = true;
       this.state.storage.put("now", said.now);
     }
     const out = JSON.stringify({ now: said.now, listeners: this.listeners(), asks: true });
@@ -310,6 +317,7 @@ export class Room {
   // The host ended the party: everyone is told, and the room is closed for good.
   async end() {
     await this.state.storage.put("ended", true);
+    await this.state.storage.delete("now");
     for (const s of this.state.getWebSockets("listener").concat(this.state.getWebSockets("knock"))) {
       try {
         s.send(JSON.stringify({ ended: true }));
