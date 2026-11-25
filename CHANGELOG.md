@@ -6,6 +6,29 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0-beta.2
+
+Songs that never get stuck, downloads you can see and pause, music videos in time, and a safer listening party.
+
+### New
+- **Downloads panel**: The Download button shows what's coming in now, what's next and any songs that couldn't be downloaded, with Pause, Try again and Remove. It never undoes a download by itself.
+- **Pin to Your Library**: Pin playlists, albums and artists to the top of the All tab under Liked Songs, and drag them into the order you like.
+- **Rename your playlists where they are**: Double-click a playlist's name, use the pencil, or right-click it in Your Library and pick Rename.
+- **Music videos in time**: The right video for the song, lined up to the millisecond. A video that isn't the record's edit plays with its own sound, and its timing can be set per song.
+- **A new listen-along page**: A shared link shows the song's own cover and one button to listen along, and offers noobify to anyone who doesn't have it.
+
+### Improved
+- **Library panel**: Its own bigger fold button beside Your Library, and the folded rail opens by dragging its edge out. The top bar's library button is now a shelf of books.
+- **Closing the party view goes back to the queue** it was opened over, instead of hiding the whole panel.
+- **Liked songs download at once**: A song you like is fetched straight away when Liked Songs is kept offline.
+- **Listening parties hold together** through a stalled Discord, a dropped connection or a busy room.
+
+### Fixed
+- **Songs that loaded forever**: Every download and web request now gives up in time and says why, and a stuck song is tried again later.
+- **The last songs of a download that never finished**.
+- **Nothing you make is lost** to two saves at once or a busy file.
+- **Privacy in parties**: A song from the host's own files no longer reveals where it is on their PC; members see only its name. No one in a party can make your noobify fetch an address of theirs, and no web page can control noobify.
+
 ## 0.5.0-beta.1
 
 The first experimental 0.5.0: a listening party that keeps going when its host leaves.
