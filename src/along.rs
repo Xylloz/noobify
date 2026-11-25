@@ -164,8 +164,9 @@ static LISTENERS: AtomicUsize = AtomicUsize::new(0);
 /// and whether it plays. `None` when nothing is shared.
 static SHARED: Mutex<Option<Value>> = Mutex::new(None);
 
-/// Now, in ms since 1970: the clock both ends of a room go by (Windows keeps it to
-/// within a fraction of a second of the world's).
+/// Now, in ms since 1970, on this PC's clock. A host's times are on its own clock,
+/// which may be off from a friend's by seconds or more; the friend reckons by how
+/// much (see `Clock`).
 fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
@@ -225,6 +226,9 @@ fn host() {
             let mut sent: Option<Value> = None;
             // The newest ask heard from each listener (see `newer`).
             let mut seqs = std::collections::HashMap::new();
+            // Said again now and then though nothing changed, so friends keep their
+            // reckoning of this PC's clock (see `Clock`), and at once to a friend just in.
+            let (mut sent_at, mut resend) = (Instant::now(), false);
             let mut tick = tokio::time::interval(Duration::from_millis(500));
             loop {
                 tokio::select! {
@@ -232,7 +236,12 @@ fn host() {
                         Some(Ok(Message::Text(text))) => {
                             let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
                             if let Some(n) = v["listeners"].as_u64() {
-                                LISTENERS.store(n as usize, Ordering::Relaxed);
+                                // A friend just in heard the relay's copy of the last
+                                // message, sent who knows when: they hear it afresh, the
+                                // time it is sent and all (see `Clock`).
+                                if LISTENERS.swap(n as usize, Ordering::Relaxed) < n as usize {
+                                    resend = true;
+                                }
                             }
                             if let (Some(id), Some(name)) = (v["knock"]["id"].as_str(), v["knock"]["name"].as_str()) {
                                 note("a friend knocked");
@@ -285,11 +294,14 @@ fn host() {
                             REQUESTS.lock().unwrap().retain(|r| r.discord);
                             return;
                         };
-                        if sent.as_ref() != Some(&now) {
-                            if ws.send(Message::text(json!({"now": now}).to_string())).await.is_err() {
+                        if sent.as_ref() != Some(&now) || resend || sent_at.elapsed() > Duration::from_secs(10) {
+                            // `at`: when this went, on this PC's clock.
+                            let mut out = now.clone();
+                            out["at"] = json!(now_ms());
+                            if ws.send(Message::text(json!({"now": out}).to_string())).await.is_err() {
                                 break;
                             }
-                            sent = Some(now);
+                            (sent, sent_at, resend) = (Some(now), Instant::now(), false);
                         }
                     }
                 }
@@ -685,6 +697,32 @@ struct Along {
     made: Option<bool>,
 }
 
+/// How far the host's clock is ahead of this PC's. Each message from the host says when
+/// it went, on the host's clock; less when it was heard here, that is how far ahead
+/// the host's clock is, less the time the message took on the way (never under
+/// nothing). So the largest of the last few minutes' is the nearest, and keeps up
+/// with either clock being set right meanwhile.
+#[derive(Default)]
+struct Clock {
+    heard: Vec<(Instant, i64)>,
+}
+
+impl Clock {
+    const KEPT: Duration = Duration::from_secs(180);
+
+    /// A message sent at `sent` (the host's clock) heard at `here` (this one's).
+    fn heard(&mut self, sent: i64, here: i64, now: Instant) {
+        self.heard.retain(|(at, _)| now.duration_since(*at) < Self::KEPT);
+        self.heard.push((now, sent - here));
+    }
+
+    /// The host's clock less this one's; 0 before the host has said (and from an
+    /// older host, which doesn't).
+    fn ahead(&self) -> i64 {
+        self.heard.iter().map(|h| h.1).max().unwrap_or(0)
+    }
+}
+
 fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
     CARRYING.with(|c| c.set(true));
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
@@ -694,6 +732,7 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
             token => format!("{}/room/{}?as=listener&token={token}", relay(), f.room.door),
         };
         let mut along: Option<Along> = None;
+        let mut clock = Clock::default();
         // How long the room has had no host, to give up on it in the end.
         let mut alone_since: Option<Instant> = None;
         let mut failures = 0;
@@ -709,6 +748,9 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
             };
             failures = 0;
             note("listening along");
+            // The first word on coming in is the relay's copy of the host's last, sent
+            // who knows how long ago: its time says nothing of the host's clock.
+            let mut first = true;
             let mut tick = tokio::time::interval(Duration::from_millis(500));
             loop {
                 tokio::select! {
@@ -728,6 +770,10 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
                             }
                             if let Some(now) = v.get("now").filter(|n| n.is_object()) {
                                 alone_since = None;
+                                if let Some(sent) = now["at"].as_i64().filter(|_| !first) {
+                                    clock.heard(sent, now_ms(), Instant::now());
+                                }
+                                first = false;
                                 let Ok(track) = serde_json::from_value::<Track>(now["track"].clone()) else { continue };
                                 let same = along.as_ref().is_some_and(|a| a.track.uri == track.uri);
                                 let (start, playing) = (now["start"].as_i64().unwrap_or(0), now["playing"] == true);
@@ -776,7 +822,7 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
                             return;
                         }
                         if let Some(a) = along.as_mut() {
-                            if !carry_out(a) {
+                            if !carry_out(a, clock.ahead()) {
                                 // The listener played something of their own.
                                 leave();
                                 return;
@@ -794,8 +840,9 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
 
 /// Makes the player do what the room says: the song, from where the host is in it,
 /// playing or paused. False once the listener has gone their own way (another song
-/// than the room's, that this didn't start).
-fn carry_out(a: &mut Along) -> bool {
+/// than the room's, that this didn't start). `ahead`: how far the host's clock is
+/// ahead of this one's (see `Clock`).
+fn carry_out(a: &mut Along, ahead: i64) -> bool {
     let Some(player) = crate::remote::player() else { return true };
     let (current, playing, loading, pos, done) = {
         let s = player.state.lock().unwrap();
@@ -823,7 +870,8 @@ fn carry_out(a: &mut Along) -> bool {
     if loading {
         return true;
     }
-    let there = (now_ms() - a.start).max(0) as u32;
+    // (The start is on the host's clock.)
+    let there = (now_ms() + ahead - a.start).max(0) as u32;
     // The song is over here, or nearly over in the room: the host's next one is on its
     // way. (The copy here can run out first, being a different upload of it, or a
     // moment ahead; the player then stops at the start, which isn't the listener
@@ -914,6 +962,23 @@ mod tests {
         // Pausing fits any song; an older listener's asks say no song.
         assert!(super::for_this_song(&json!({"do": "pause", "uri": "youtube:a"}), Some("youtube:b")));
         assert!(super::for_this_song(&json!({"do": "seek", "ms": 1000}), Some("youtube:b")));
+    }
+
+    #[test]
+    fn a_host_s_clock_is_reckoned_by_its_quickest_message() {
+        use std::time::{Duration, Instant};
+        let mut clock = super::Clock::default();
+        assert_eq!(clock.ahead(), 0);
+        // The host's clock is 40 s behind; messages take 30 to 400 ms on the way.
+        let t = Instant::now();
+        for (n, took) in [400, 30, 120].into_iter().enumerate() {
+            let sent = 1_000_000 + n as i64 * 10_000;
+            clock.heard(sent, sent + 40_000 + took, t + Duration::from_secs(n as u64 * 10));
+        }
+        assert_eq!(clock.ahead(), -40_030);
+        // Minutes later, the host's clock set right: the old reckoning goes.
+        clock.heard(5_000_000, 5_000_050, t + Duration::from_secs(400));
+        assert_eq!(clock.ahead(), -50);
     }
 
     #[test]
