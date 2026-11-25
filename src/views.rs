@@ -866,7 +866,7 @@ impl App {
                     ui.set_width(236.0);
                     ui.horizontal(|ui| {
                         let (mark, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
-                        avatar(ui, mark, &name);
+                        face(ui, mark, &name, crate::profile::picture().as_ref());
                         ui.vertical(|ui| {
                             ui.label(RichText::new(&name).strong().color(p.text));
                             let (dot, words) = if self.no_spotify { (p.dim, "Spotify not connected") } else { (Color32::from_rgb(30, 215, 96), "Spotify connected") };
@@ -5217,6 +5217,36 @@ fn avatar(ui: &Ui, rect: Rect, name: &str) {
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, letter, FontId::new(rect.width() * 0.5, theme::bold()), Color32::from_gray(24));
 }
 
+/// Someone's mark: their picture, round, when they have one (see `profile`); else the
+/// first letter of their name (`avatar`).
+fn face(ui: &Ui, rect: Rect, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>) {
+    avatar(ui, rect, name);
+    if let Some(pic) = pic {
+        egui::Image::new(picture_uri(ui.ctx(), pic)).corner_radius((rect.width() / 2.0) as u8).paint_at(ui, rect);
+    }
+}
+
+/// Where egui finds a picture given as bytes: named by what is in it, so a new picture
+/// is a new name (and the old one isn't shown for it), and handed to egui once.
+fn picture_uri(ctx: &egui::Context, pic: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    pic.hash(&mut h);
+    let uri = format!("bytes://face-{:016x}.jpg", h.finish());
+    static GIVEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut given = GIVEN.lock().unwrap();
+    if !given.contains(&uri) {
+        // (A party's pictures come and go: the oldest are let go of.)
+        if given.len() >= 64 {
+            let old = given.remove(0);
+            ctx.forget_image(&old);
+        }
+        given.push(uri.clone());
+        ctx.include_bytes(uri.clone(), pic.to_vec());
+    }
+    uri
+}
+
 /// The account chip at the right of the title bar: the mark, the name and a small
 /// arrow that says it opens.
 /// How far the account chip's mark is from its left edge.
@@ -5240,7 +5270,7 @@ fn profile_chip(ui: &mut Ui, name: &str) -> egui::Response {
         ui.painter().rect_filled(rect, 15.0, p.hover);
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    avatar(ui, Rect::from_center_size(pos2(rect.left() + 6.0 + 11.0, rect.center().y), vec2(22.0, 22.0)), name);
+    face(ui, Rect::from_center_size(pos2(rect.left() + 6.0 + 11.0, rect.center().y), vec2(22.0, 22.0)), name, crate::profile::picture().as_ref());
     let text = Rect::from_min_size(pos2(rect.left() + 36.0, rect.center().y - label.size().y / 2.0), vec2(label.size().x.min(140.0), label.size().y));
     ui.painter().with_clip_rect(text).galley(text.min, label, p.text);
     ui.painter().text(pos2(rect.right() - 11.0, rect.center().y), Align2::CENTER_CENTER, "\u{f107}", FontId::proportional(12.0), if hot { p.text } else { p.dim });
