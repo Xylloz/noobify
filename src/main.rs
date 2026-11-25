@@ -26,6 +26,7 @@ mod youtube;
 mod library;
 mod local;
 mod pin;
+mod pinned;
 mod lists;
 mod saveto;
 mod shelf;
@@ -1420,8 +1421,11 @@ impl App {
             player: None,
             user: String::new(),
             playlists: {
-                // Covers of playlists deleted last time go (they stay a while for undo).
-                std::thread::spawn(|| library::tidy_covers(&[]));
+                // Covers and pins of playlists deleted last time go (they stay a while for undo).
+                std::thread::spawn(|| {
+                    library::tidy_covers(&[]);
+                    pinned::tidy();
+                });
                 library::playlists(&[])
             },
             spotify_lists: Vec::new(),
@@ -4067,7 +4071,10 @@ impl App {
 
     fn start_demo(&mut self, ctx: &egui::Context) {
         self.user = "demo".into();
-        self.playlists = Self::demo_cards("you");
+        // The demo's playlists stand in for Spotify's, after any made in the profile it
+        // runs in (so they stay when the library is listed again, after a change).
+        self.spotify_lists = Self::demo_cards("you");
+        self.playlists = library::playlists(&self.spotify_lists);
         self.albums = Self::demo_cards("Vela").into_iter().take(5).collect();
         self.artists = Self::demo_cards("Artist").into_iter().take(4).collect();
         self.recent = Self::demo_tracks().into_iter().rev().take(20).collect();
