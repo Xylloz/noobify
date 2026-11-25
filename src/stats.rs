@@ -93,6 +93,17 @@ pub fn load() -> Vec<Play> {
     plays
 }
 
+/// A time written out in UTC, "2023-05-01T12:34:56Z" or "2023-05-01 12:34", in unix
+/// seconds: `None` when it isn't one (it needs the minutes at least).
+pub(crate) fn unix_of(stamp: &str) -> Option<u64> {
+    let n: Vec<i64> = stamp.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
+    if n.len() < 5 {
+        return None;
+    }
+    let at = from_civil(n[0], n[1] as u32, n[2] as u32) * 86_400 + n[3] * 3600 + n[4] * 60 + n.get(5).copied().unwrap_or(0);
+    u64::try_from(at).ok()
+}
+
 /// The listens in one file of Spotify's "Download your data" export, either kind:
 /// the extended history (`Streaming_History_Audio_*.json`) or the account data's
 /// shorter one (`StreamingHistory_music_*.json`). Podcasts and listens under thirty
@@ -105,12 +116,10 @@ fn parse_export(text: &str) -> Vec<Play> {
             let (name, artist) = (word(v, "master_metadata_track_name", "trackName"), word(v, "master_metadata_album_artist_name", "artistName"));
             let ms = v["ms_played"].as_u64().or(v["msPlayed"].as_u64())?;
             // The time given is when the listen ended, in UTC: "2023-05-01T12:34:56Z" or "2023-05-01 12:34".
-            let stamp = word(v, "ts", "endTime");
-            let n: Vec<i64> = stamp.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
-            if name.is_empty() || artist.is_empty() || ms < 30_000 || n.len() < 5 {
+            if name.is_empty() || artist.is_empty() || ms < 30_000 {
                 return None;
             }
-            let ended = from_civil(n[0], n[1] as u32, n[2] as u32) * 86_400 + n[3] * 3600 + n[4] * 60 + n.get(5).copied().unwrap_or(0);
+            let ended = unix_of(&word(v, "ts", "endTime"))? as i64;
             let uri = v["spotify_track_uri"].as_str().map(str::to_owned).unwrap_or_else(|| format!("import:{}:{}", artist.to_lowercase(), name.to_lowercase()));
             Some(Play { at: (ended - (ms / 1000) as i64).max(0) as u64, ms: ms.min(u32::MAX as u64) as u32, uri, name, artist, album: word(v, "master_metadata_album_album_name", "albumName"), art: None, dur: 0, from: "spotify-export".into() })
         })
@@ -317,7 +326,7 @@ fn offset() -> i64 {
 }
 
 /// The local day a moment falls on (days since 1970).
-fn day_of(at: u64) -> i64 {
+pub(crate) fn day_of(at: u64) -> i64 {
     (at as i64 + offset()).div_euclid(86_400)
 }
 
@@ -338,7 +347,7 @@ pub fn civil(day: i64) -> (i64, u32, u32) {
 }
 
 /// The day (counted from 1970) of a date.
-fn from_civil(y: i64, m: u32, d: u32) -> i64 {
+pub(crate) fn from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
     let doy = (153 * (if m > 2 { m as i64 - 3 } else { m as i64 + 9 }) + 2) / 5 + d as i64 - 1;

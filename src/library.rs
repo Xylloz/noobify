@@ -185,10 +185,12 @@ pub fn add(id: &str, mut songs: Vec<Track>) {
     });
     let listed = crate::lists::songs(id).unwrap_or_default();
     songs.retain(|t| !back.contains(&t.uri) && !listed.contains(&t.uri));
+    // Each noted as put in now (for the playlist's Date added).
+    let now = crate::now_secs();
     youtube::edit_extras(id, |list| {
         for t in songs {
             if !list.iter().any(|x| x.uri == t.uri) {
-                list.push(t);
+                list.push(Track { added_at: now, ..t });
             }
         }
     });
@@ -294,7 +296,7 @@ mod tests {
         let theirs = "37i9dQZF1DXcBWIGoYBM5M".to_owned();
         let unread = "0000000000000000000000".to_owned();
         let ids = [mine.clone(), theirs.clone(), unread.clone()];
-        crate::lists::keep(&theirs, b"revision", vec![song.uri.clone()]);
+        crate::lists::keep(&theirs, b"revision", vec![(song.uri.clone(), 0)]);
         let held = super::holding(&song.uri, &ids);
         assert_eq!((held[&mine], held[&theirs], held[&unread]), (Some(false), Some(true), None));
         // Ticked into one made here, unticked out of Spotify's.

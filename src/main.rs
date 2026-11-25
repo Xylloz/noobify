@@ -1029,7 +1029,8 @@ fn follow_short(url: &str) -> Option<String> {
 fn fill_gaps(tracks: &mut [Track], got: Vec<Track>) {
     for t in got {
         if let Some(gap) = tracks.iter_mut().find(|g| g.unloaded() && g.uri == t.uri) {
-            *gap = t;
+            // (When it was put in the list is the list's, not the song's.)
+            *gap = Track { added_at: gap.added_at, ..t };
         }
     }
 }
@@ -2411,7 +2412,7 @@ impl App {
                         // was liked, newest first.
                         let saved = youtube::saved();
                         let times = youtube::saved_times(&saved);
-                        let mut here: std::collections::VecDeque<(u64, Track)> = times.into_iter().zip(saved).collect();
+                        let mut here: std::collections::VecDeque<(u64, Track)> = times.into_iter().zip(saved).map(|(at, t)| (at, Track { added_at: at, ..t })).collect();
                         if !api.connected() {
                             send(Msg::Tracks(id, here.into_iter().map(|(_, t)| t).collect()));
                             return Ok(());
@@ -2433,7 +2434,7 @@ impl App {
                                     out.push(here.pop_front().unwrap().1);
                                 }
                                 if let Some(t) = by_uri.remove(uri) {
-                                    out.push(t);
+                                    out.push(Track { added_at: *at, ..t });
                                 }
                             }
                             if last {
@@ -2509,6 +2510,12 @@ impl App {
                                 let total = listing.uris.iter().filter(|u| !dropped.contains(*u)).count();
                                 send(Msg::Expect(id, total, listing.note()));
                                 let uris = listing.uris;
+                                // (A song can be in a playlist twice, each time put in when
+                                // it was: the times go with the songs in order.)
+                                let mut added = uris.iter().cloned().zip(listing.added).fold(std::collections::HashMap::<String, std::collections::VecDeque<u64>>::new(), |mut all, (uri, at)| {
+                                    all.entry(uri).or_default().push_back(at);
+                                    all
+                                });
                                 let mut gaps: Vec<String> = Vec::new();
                                 let (first, rest) = uris.split_at(uris.len().min(30));
                                 for (n, some) in std::iter::once(first).chain(rest.chunks(100)).enumerate() {
@@ -2516,7 +2523,10 @@ impl App {
                                         break;
                                     }
                                     shelf::busy();
-                                    let songs = player.through(|session| async move { shelf::songs(&session, some).await })?;
+                                    let mut songs = player.through(|session| async move { shelf::songs(&session, some).await })?;
+                                    for t in &mut songs {
+                                        t.added_at = added.get_mut(&t.uri).and_then(|times| times.pop_front()).unwrap_or(0);
+                                    }
                                     // The first songs' sound starts arriving, as an album's
                                     // does, so a click on Play starts at once.
                                     if n == 0 {

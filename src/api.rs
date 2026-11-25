@@ -27,6 +27,11 @@ pub struct Track {
     /// Larger cover for cards and the now-playing panel.
     pub art_big: Option<String>,
     pub duration_ms: u32,
+    /// When the song was put in the list it is shown in (a playlist, the liked songs),
+    /// in unix seconds; 0 when that isn't known. Set as each list is read, from what
+    /// Spotify or the times kept here say, and for a song put in a playlist here, when
+    /// it was put in.
+    pub added_at: u64,
 }
 
 impl Track {
@@ -125,6 +130,7 @@ fn track(v: &Value, album: Option<&Card>) -> Option<Track> {
         art_big,
         duration_ms: v["duration_ms"].as_u64().unwrap_or(0) as u32,
         uploader: String::new(),
+        added_at: 0,
     })
 }
 
@@ -244,7 +250,11 @@ impl Api {
         // Spotify renamed `/tracks` + `track` to `/items` + `item`; accept either.
         let mut page = |p: &Value| {
             f(items(p)
-                .filter_map(|i| track(i.get("item").filter(|v| v.is_object()).unwrap_or(&i["track"]), None))
+                .filter_map(|i| {
+                    let mut t = track(i.get("item").filter(|v| v.is_object()).unwrap_or(&i["track"]), None)?;
+                    t.added_at = i["added_at"].as_str().and_then(crate::stats::unix_of).unwrap_or(0);
+                    Some(t)
+                })
                 .collect())
         };
         match self.paged(&format!("/playlists/{id}/items?limit=50"), &mut page) {
@@ -302,5 +312,23 @@ impl Api {
             artists: items(&v["artists"]).filter_map(artist_card).collect(),
             playlists: items(&v["playlists"]).filter_map(playlist_card).collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn songs_kept_before_dates_were_still_load() {
+        // A song as kept before `added_at` was: in a saved page, the liked songs, a playlist.
+        let old = r#"{"uri":"spotify:track:a","name":"Low Tide","artists":"Vela","album":"Glass Hours","duration_ms":201000}"#;
+        let t: super::Track = serde_json::from_str(old).unwrap();
+        assert_eq!((t.name.as_str(), t.added_at), ("Low Tide", 0));
+    }
+
+    #[test]
+    fn spotifys_dates_are_read() {
+        assert_eq!(crate::stats::unix_of("2018-05-11T12:00:00Z"), Some(1_526_040_000));
+        assert_eq!(crate::stats::unix_of("2018-05-11 12:00"), Some(1_526_040_000));
+        assert_eq!(crate::stats::unix_of(""), None);
     }
 }

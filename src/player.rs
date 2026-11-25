@@ -1517,6 +1517,7 @@ impl Engine {
                     art_big: image(&m["image_url"], "ab67616d00001e02"),
                     duration_ms: 0, // filled in when the track starts playing
                     uploader: String::new(),
+                    added_at: 0,
                 })
             })
             .collect())
@@ -1695,6 +1696,7 @@ fn track_from(t: &librespot_metadata::Track) -> Track {
         art_big: image("ab67616d00001e02"),
         duration_ms: t.duration.max(0) as u32,
         uploader: String::new(),
+        added_at: 0,
         credits,
     }
 }
