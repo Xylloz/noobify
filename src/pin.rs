@@ -16,8 +16,8 @@ struct State {
     pin: bool,
     top: bool,
     lock: bool,
-    /// The place being held, once known. Taken again shortly after noobify itself
-    /// moves the window (into or out of the mini player).
+    /// The place being held, once known, in screen points (see `scale`). Taken again
+    /// shortly after noobify itself moves the window (into or out of the mini player).
     at: Option<Pos2>,
     /// Frames to wait before taking the place, while the window settles.
     settle: u32,
@@ -83,7 +83,8 @@ pub fn keep(ctx: &Context, mini: bool) {
         return;
     }
     let (outer, minimized, maximized) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().minimized.unwrap_or(false), i.viewport().maximized.unwrap_or(false)));
-    let Some(now) = outer.map(|r| r.min) else { return };
+    // (In screen points: a change of interface size isn't a move.)
+    let Some(now) = outer.map(|r| crate::scale::to_screen(r.min.to_vec2()).to_pos2()) else { return };
     if minimized || maximized {
         return;
     }
@@ -100,7 +101,7 @@ pub fn keep(ctx: &Context, mini: bool) {
                 config::update(|c| c.pin_at = Some([now.x, now.y]));
             }
         }
-        Some(at) if (at - now).length() > 1.0 => ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(at)),
+        Some(at) if (at - now).length() > 1.0 => ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(crate::scale::from_screen(ctx, at))),
         _ => {}
     }
 }

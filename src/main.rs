@@ -27,6 +27,7 @@ mod youtube;
 mod library;
 mod local;
 mod pin;
+mod scale;
 mod pinned;
 mod lists;
 mod saveto;
@@ -802,7 +803,7 @@ fn main() -> eframe::Result {
             .with_transparent(theme::glass::possible())
             .with_inner_size(start_size())
 
-            .with_min_inner_size([860.0, 540.0]),
+            .with_min_inner_size(scale::FULL_MIN),
         ..Default::default()
     };
     if config::load().dig_list == 0 {
@@ -1361,7 +1362,9 @@ impl App {
         // are drawn, held once (as the texture) and bounded in memory.
         ctx.add_bytes_loader(Arc::new(art::Loader::new()));
         ctx.add_image_loader(Arc::new(art::Shrink::new()));
-        ctx.options_mut(|o| o.reduce_texture_memory = true);
+        // (Ctrl+= and Ctrl+- are noobify's own, saved: see `scale`.)
+        ctx.options_mut(|o| (o.reduce_texture_memory, o.zoom_with_keyboard) = (true, false));
+        scale::start(ctx);
         theme::install_fonts(ctx);
         theme::apply(ctx, theme::pal());
         theme::glass::attach(cc);
@@ -3353,23 +3356,25 @@ impl App {
             None => at,
         };
         if on {
-            // Remember the full window exactly as it is, to put it back later.
-            self.full_place = Some((outer.map(|r| r.min), inner.map_or(egui::vec2(1280.0, 800.0), |r| r.size()), maximized));
+            // Remember the full window exactly as it is, to put it back later. (In
+            // screen points, so a size changed meanwhile puts it back the same.)
+            self.full_place = Some((outer.map(|r| scale::to_screen(r.min.to_vec2()).to_pos2()), inner.map_or(egui::vec2(1280.0, 800.0), |r| scale::to_screen(r.size())), maximized));
             let size = egui::vec2(420.0, 128.0);
             ctx.send_viewport_cmd(Cmd::Maximized(false));
-            ctx.send_viewport_cmd(Cmd::MinInnerSize(egui::vec2(320.0, 110.0)));
+            ctx.send_viewport_cmd(Cmd::MinInnerSize(scale::MINI_MIN));
             ctx.send_viewport_cmd(Cmd::InnerSize(size));
             // The mini player returns to wherever it was last left.
             if let Some([x, y]) = config::load().mini_pos {
-                ctx.send_viewport_cmd(Cmd::OuterPosition(on_screen(egui::pos2(x, y), size)));
+                ctx.send_viewport_cmd(Cmd::OuterPosition(on_screen(scale::from_screen(ctx, egui::pos2(x, y)), size)));
             }
         } else {
-            if let Some(at) = outer.map(|r| r.min) {
+            if let Some(at) = outer.map(|r| scale::to_screen(r.min.to_vec2())) {
                 config::update(|c| c.mini_pos = Some([at.x, at.y]));
             }
             let (at, size, was_maximized) = self.full_place.take().unwrap_or((None, egui::vec2(1280.0, 800.0), false));
-            ctx.send_viewport_cmd(Cmd::MinInnerSize(egui::vec2(860.0, 540.0)));
-            ctx.send_viewport_cmd(Cmd::InnerSize(size));
+            let (at, size) = (at.map(|at| scale::from_screen(ctx, at)), size / ctx.zoom_factor());
+            ctx.send_viewport_cmd(Cmd::MinInnerSize(scale::FULL_MIN));
+            ctx.send_viewport_cmd(Cmd::InnerSize(size.max(scale::FULL_MIN)));
             // Back where the full window was; with nowhere remembered, the middle of
             // the screen rather than wherever the mini player happened to be.
             let at = at.or(monitor.map(|m| egui::pos2((m.x - size.x) / 2.0, (m.y - size.y) / 2.0)));
