@@ -6,6 +6,25 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.4.3
+
+The songs you queue play next, listening along stays in step, and noobify handles YouTube's limits gently. The fixes from 0.4.0 to 0.4.2 in one steady version.
+
+### Fixed
+- **Your queue plays next**: A song you add now plays right after the one playing, in the order you added it, from any button anywhere. Before, with a playlist or a page's songs going, it waited until the end of all of them. The playlist carries on after your songs, and the player's own picks make way and come back once everything has played.
+- **Listening along stays in step**: A friend's new song no longer jumps to its end or keeps restarting there. Jumps land in the song they were made in, quick jumps in a row no longer pile up, and the two PCs keep time even when their clocks differ.
+- **Listening along when a song can't play**: If a song can't play on your PC, you stay with your friend, see why, and pick up at their next song instead of being dropped.
+- **Jumping in a song**: Dragging the seek bar as the song changes no longer jumps in the next song.
+- **Queue panel stuck at half the window**: On some monitors the queue couldn't be made narrower. It can always be resized now.
+- **"Sign-in needs renewing" when YouTube was only limiting noobify**: It now says YouTube is limiting noobify for now.
+
+### Improved
+- **Rate-limit mode**: When YouTube limits noobify, the player bar says when a song is playing from SoundCloud instead, a song that can't play says when it will work again, and the limit is remembered across restarts. Once YouTube answers again, songs go back to YouTube's own uploads.
+- **Gentler on YouTube**: noobify keeps count of what it asks YouTube. Skipping fast waits a moment before asking for each song, extras like videos and lyrics wait when it's asking a lot, and a note tells you when you're near YouTube's limit.
+
+### Changed
+- **Your Library stays**: On Now Playing it folds to its row of covers instead of going away; only Theater and full screen put it away. Its new x closes it altogether, as the queue's does, and the library icon at the top left brings it back.
+
 ## 0.4.2
 
 Songs that YouTube won't play no longer get stuck loading, and the queue's songs can be clicked again.
