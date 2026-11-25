@@ -3183,7 +3183,10 @@ impl App {
                     }
                 }
             });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // On the transport controls' line, in every layout: centred on the whole
+            // bar, the wide one's put them just over the seek bar's time.
+            let line = Rect::from_min_max(pos2(full.left() + left_w + 8.0, full.top()), pos2(full.right(), full.top() + 38.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(line).layout(Layout::right_to_left(Align::Center)), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 // The two labelled buttons open the two views beside the page: the
                 // side panel (queue, For You, recent) and Now Playing.
@@ -5274,8 +5277,10 @@ fn outline_pill(ui: &mut Ui, icon: &str, words: &str, color: Color32, hint: &str
 fn pill(ui: &mut Ui, words: &str, on: bool, hint: &str) -> bool {
     let p = pal();
     let family = egui::TextStyle::Button.resolve(ui.style()).family;
+    // An icon alone is a round button, the icon's ink on its centre.
+    let icon_only = words.chars().count() == 1;
     let width = ui.painter().layout_no_wrap(words.to_owned(), FontId::new(12.0, family.clone()), p.text).size().x;
-    let (rect, resp) = ui.allocate_exact_size(vec2(width + ui.spacing().button_padding.x * 2.0 + 1.0, 28.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(if icon_only { 28.0 } else { width + ui.spacing().button_padding.x * 2.0 + 1.0 }, 28.0), Sense::click());
     let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), 0.12);
     let down = pressed(ui, &resp);
     let rect = snap(ui, rect).shrink2(vec2(3.0, 2.0) * down);
@@ -5285,6 +5290,10 @@ fn pill(ui: &mut Ui, words: &str, on: bool, hint: &str) -> bool {
         (p.hover.lerp_to_gamma(p.accent, 0.18 * lit), p.border.lerp_to_gamma(p.accent, lit), p.text)
     };
     ui.painter().rect(rect, rect.height() / 2.0, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    if icon_only {
+        icon_at(ui, rect.center(), words, 12.5 - 0.6 * down, ink);
+        return hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), hint).clicked();
+    }
     let text = ui.painter().layout_no_wrap(words.to_owned(), FontId::new(12.0 - 0.6 * down, family), ink);
     let at = rect.center() - text.size() / 2.0;
     let px = ui.pixels_per_point();
