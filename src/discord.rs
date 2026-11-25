@@ -182,6 +182,12 @@ pub fn start() {
 pub(crate) fn share(on: bool) {
     let Some(player) = crate::remote::player() else { return };
     let s = player.state.lock().unwrap();
+    // A song on its way isn't shared until it plays: where it is isn't known yet, and
+    // the room keeps the last song meanwhile. (Its place is read with it, under one
+    // lock, so it is always this song's.)
+    if on && s.loading {
+        return;
+    }
     let track = s.current().filter(|_| on).cloned();
     let (pos, playing) = (s.position_ms(), s.playing);
     drop(s);

@@ -66,6 +66,16 @@ impl State {
         self.pos_at = Instant::now();
     }
 
+    /// Queue entry `i` is the song now, to be started: it is at 0 and loading from this
+    /// moment, not once the engine gets to it (seconds later at times), so nothing reads
+    /// the last song's place as this one's meanwhile (a listening-along room would be
+    /// told it began that long ago).
+    fn select(&mut self, i: usize) {
+        self.index = Some(i);
+        self.set_pos(0);
+        self.loading = true;
+    }
+
     fn random(&mut self, n: usize) -> usize {
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 7;
@@ -122,18 +132,19 @@ impl State {
                 }
             }
         }
-        self.index = Some(index);
+        self.select(index);
     }
 
     /// Back one song: the one heard before this, in the order they played.
     fn back(&mut self) {
         let Some(cur) = self.index else { return };
-        self.index = Some(if self.shuffle {
+        let i = if self.shuffle {
             self.at = self.at.saturating_sub(1);
             self.order.get(self.at).copied().unwrap_or(cur)
         } else {
             cur.saturating_sub(1)
-        });
+        };
+        self.select(i);
     }
 
     /// Songs added at the end of the queue. With shuffle on they are dealt in among
@@ -144,7 +155,7 @@ impl State {
             self.queue.push(t);
             let new = self.queue.len() - 1;
             if self.index.is_none() {
-                self.index = Some(new);
+                self.select(new);
                 if self.shuffle {
                     self.deal();
                 }
@@ -249,6 +260,7 @@ impl State {
     fn advance(&mut self, auto: bool) -> bool {
         let Some(cur) = self.index else { return false };
         if auto && self.repeat == Repeat::Track {
+            self.select(cur);
             return true;
         }
         // Skipping a song soon after it starts says something about it; so does
@@ -288,7 +300,7 @@ impl State {
         let next = next.or_else(|| self.step());
         match next {
             Some(i) => {
-                self.index = Some(i);
+                self.select(i);
                 true
             }
             None => false,
@@ -477,7 +489,7 @@ impl PlayerHandle {
         let mut s = self.state.lock().unwrap();
         s.queue = tracks;
         s.auto.clear();
-        s.index = Some(index);
+        s.select(index);
         if s.shuffle {
             s.deal();
         }
@@ -1603,6 +1615,25 @@ mod tests {
             rng: 0x9e3779b97f4a7c15,
             auto: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_new_song_starts_at_nought_and_loading_before_the_engine_gets_to_it() {
+        let mut s = state(3);
+        s.queue.iter_mut().for_each(|t| t.duration_ms = 200_000);
+        (s.playing, s.pos_ms) = (true, 150_000);
+        assert!(s.advance(false));
+        assert_eq!(s.current().unwrap().uri, "t1");
+        assert!(s.loading);
+        assert_eq!(s.position_ms(), 0);
+        s.loading = false;
+        s.set_pos(120_000);
+        s.back();
+        assert_eq!((s.current().unwrap().uri.as_str(), s.loading, s.position_ms()), ("t0", true, 0));
+        s.loading = false;
+        s.set_pos(90_000);
+        s.go_to(2);
+        assert_eq!((s.current().unwrap().uri.as_str(), s.loading, s.position_ms()), ("t2", true, 0));
     }
 
     #[test]
