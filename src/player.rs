@@ -179,6 +179,17 @@ impl State {
         start
     }
 
+    /// See `PlayerHandle::carry_on`: `cur`, playing, then `tracks`. The order is theirs
+    /// with shuffle on too (it is the party's, already).
+    fn carry_on(&mut self, cur: Track, tracks: Vec<Track>) {
+        self.queue = std::iter::once(cur).chain(tracks).collect();
+        self.index = Some(0);
+        self.order = (0..self.queue.len()).collect();
+        self.at = 0;
+        self.auto.clear();
+        self.mine.clear();
+    }
+
     /// See `PlayerHandle::move_upcoming`. Shuffled, the play order changes; else the
     /// queue itself (everything moved comes after the song playing either way).
     fn move_upcoming(&mut self, from: usize, to: usize) {
@@ -405,6 +416,8 @@ enum Cmd {
     Session(std::sync::mpsc::Sender<Result<(Session, tokio::runtime::Handle), String>>),
     /// Swap this song's YouTube match for another version.
     Rematch(Track, Option<String>),
+    /// Fetch the songs to come ahead again: they changed while the song plays.
+    Ahead,
 }
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -721,6 +734,28 @@ impl PlayerHandle {
         let _ = self.tx.send(Cmd::Rematch(track, want));
     }
 
+    /// Gets the songs to come ready again, as when a song starts (see `Engine::ahead`):
+    /// listening along, the party's queue changed while the song plays.
+    pub fn fetch_ahead(&self) {
+        let _ = self.tx.send(Cmd::Ahead);
+    }
+
+    /// Carries on a listening party this noobify now hosts: the song playing (the
+    /// party's `song`) plays on, and the party's queue comes after it, in its order, in
+    /// place of anything else.
+    pub fn carry_on(&self, song: Option<&str>, tracks: Vec<Track>) {
+        let mut s = self.state.lock().unwrap();
+        let Some(cur) = s.current().filter(|t| song.is_none_or(|uri| t.uri == uri)).cloned() else {
+            drop(s);
+            // (Not the party's song: the party's queue plays from its first.)
+            if !tracks.is_empty() {
+                self.play_tracks(tracks, 0);
+            }
+            return;
+        };
+        s.carry_on(cur, tracks);
+    }
+
     pub fn seek(&self, ms: u32) {
         self.seek_in(self.load_number(), ms);
     }
@@ -937,6 +972,12 @@ impl Engine {
                 self.load().await;
                 self.top_up().await;
             }
+            Cmd::Ahead => {
+                let track = self.state.lock().unwrap().current().cloned();
+                if let Some(track) = track.filter(|_| self.yt.is_some()) {
+                    self.ahead(&track);
+                }
+            }
             Cmd::Rematch(track, want) => {
                 let current = self.state.lock().unwrap().current().is_some_and(|t| t.uri == track.uri);
                 if current {
@@ -1024,18 +1065,7 @@ impl Engine {
                 notify();
             });
             self.yt = Some((number, playback));
-            // Fetch the next few songs into the bank, so they start without a wait.
-            // Two: enough to start each next song at once, without asking YouTube for
-            // songs that may well be skipped.
-            let next = self.state.lock().unwrap().coming(2);
-            youtube::ahead(self.youtube_source(&track).as_ref(), next.iter().filter_map(|t| self.youtube_source(t)).collect());
-            // While YouTube refuses this computer, the next ten songs not here yet are
-            // looked for on SoundCloud, slowly, behind everything else: each one found
-            // plays (and stops being passed over) until YouTube answers again.
-            if youtube::refused() {
-                let later: Vec<youtube::Source> = self.state.lock().unwrap().coming(12).iter().skip(2).filter(|t| !playable_now(t)).take(10).filter_map(|t| self.youtube_source(t)).collect();
-                youtube::stand_ins_ahead(later);
-            }
+            self.ahead(&track);
             return;
         }
         match (self.connect().await, SpotifyUri::from_uri(&track.uri)) {
@@ -1045,6 +1075,31 @@ impl Engine {
             }
             (Err(e), _) => self.fail(e),
             (_, Err(e)) => self.fail(format!("Cannot play this track: {e}")),
+        }
+    }
+
+    /// Fetches the next few songs into the bank as `track` plays, so they start without
+    /// a wait. Two: enough to start each next song at once, without asking YouTube for
+    /// songs that may well be skipped.
+    fn ahead(&self, track: &Track) {
+        let next = self.coming(2);
+        youtube::ahead(self.youtube_source(track).as_ref(), next.iter().filter_map(|t| self.youtube_source(t)).collect());
+        // While YouTube refuses this computer, the next ten songs not here yet are
+        // looked for on SoundCloud, slowly, behind everything else: each one found
+        // plays (and stops being passed over) until YouTube answers again.
+        if youtube::refused() {
+            let later: Vec<youtube::Source> = self.coming(12).iter().skip(2).filter(|t| !playable_now(t)).take(10).filter_map(|t| self.youtube_source(t)).collect();
+            youtube::stand_ins_ahead(later);
+        }
+    }
+
+    /// The next `count` songs to play here: the queue's; or, listening along, the
+    /// party's, which the room's host plays next (this player's queue holds only the
+    /// song playing, the room saying each next one as it comes).
+    fn coming(&self, count: usize) -> Vec<Track> {
+        match crate::along::room_queue() {
+            Some(party) if crate::along::following().is_some() => party.into_iter().take(count).map(|(t, _)| t).collect(),
+            _ => self.state.lock().unwrap().coming(count),
         }
     }
 
@@ -1719,6 +1774,26 @@ mod tests {
             auto: Default::default(),
             mine: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_party_taken_over_plays_on_with_its_queue_in_its_order() {
+        let mut s = state(5);
+        s.set_shuffle(true);
+        s.index = Some(3);
+        s.mine.insert("t4".into());
+        s.playing = true;
+        let party: Vec<Track> = ["p1", "p2", "p3"].iter().map(|u| Track { uri: (*u).into(), ..Default::default() }).collect();
+        let cur = s.current().cloned().unwrap();
+        s.carry_on(cur, party);
+        // The song playing plays on (not started again), and the party's songs come next,
+        // in the party's order, shuffle or not.
+        assert_eq!(s.current().unwrap().uri, "t3");
+        assert!(s.playing && !s.loading);
+        let coming: Vec<String> = s.upcoming().iter().map(|&i| s.queue[i].uri.clone()).collect();
+        assert_eq!(coming, ["p1", "p2", "p3"]);
+        assert!(s.advance(true));
+        assert_eq!(s.current().unwrap().uri, "p1");
     }
 
     #[test]
