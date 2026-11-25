@@ -38,6 +38,8 @@ enum Cost {
     Medium,
     /// A choice that gives back only a little.
     Small,
+    /// On, it costs next to nothing: measured within the noise.
+    Low,
 }
 
 /// A row of choices whose setting costs the computer something, with a tag saying how much.
@@ -53,6 +55,7 @@ fn cost_tag(ui: &mut Ui, cost: Cost) {
         Cost::High => ("High use", egui::Color32::from_rgb(240, 84, 84)),
         Cost::Medium => ("Medium use", egui::Color32::from_rgb(232, 160, 48)),
         Cost::Small => ("Small saving", p.dim),
+        Cost::Low => ("Low use", p.dim),
     };
     let galley = ui.painter().layout_no_wrap(words.to_owned(), egui::FontId::proportional(11.0), p.text);
     let (tag, _) = ui.allocate_exact_size(vec2(9.0 + 6.0 + 5.0 + galley.size().x + 9.0, 18.0), Sense::hover());
@@ -326,7 +329,7 @@ impl App {
         let look = self.viz_style != OFF;
         let about = if look { "The same look, faint, behind every page while a song plays." } else { "Pick a look above to draw it behind every page too." };
         let mut flip = false;
-        line(ui, false, "Visualiser across the app", Some(Cost::Medium), about, |ui| {
+        line(ui, false, "Visualiser across the app", Some(Cost::Low), about, |ui| {
             ui.add_enabled_ui(look, |ui| flip = switch(ui, look && self.viz_wide));
         });
         if flip {
