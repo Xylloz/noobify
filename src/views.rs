@@ -400,7 +400,7 @@ fn tile(active: bool) -> Frame {
     // one while playing pushed everything inside it in by half a point (and the bar's
     // buttons onto other pixels, stretching some of them). See `lit_edge`.
     let edge = if active { p.accent } else { p.border };
-    Frame::new().fill(p.tile).corner_radius(theme::RADIUS).stroke(Stroke::new(1.0, edge)).inner_margin(12).outer_margin(theme::GAP / 2)
+    Frame::new().fill(theme::tile_fill(&p)).corner_radius(theme::RADIUS).stroke(Stroke::new(1.0, edge)).inner_margin(12).outer_margin(theme::GAP / 2)
 }
 
 /// The accent border of a tile that is playing, fading in and out over its own,
@@ -609,11 +609,14 @@ impl App {
         let playing = self.demo || self.player.as_ref().is_some_and(|p| p.state.locked().playing);
         let want = self.viz_wide && self.viz_style != crate::scenes::OFF && playing && crate::in_view(ui.ctx());
         let shown = ui.ctx().animate_bool_with_time(egui::Id::unique("viz-across-the-app"), want, 0.35);
-        if shown <= 0.0 || matches!(self.nav, Some(Nav::NowPlaying)) {
+        let here = if matches!(self.nav, Some(Nav::NowPlaying)) { 0.0 } else { shown };
+        // The tiles let it through as it comes in (only Midnight's change for it).
+        theme::lit_tiles(here);
+        if here <= 0.0 {
             return;
         }
         let mut soft = ui.new_child(egui::UiBuilder::new().max_rect(area));
-        soft.multiply_opacity(shown * wide_strength(pal()));
+        soft.multiply_opacity(here * wide_strength(pal()));
         let strip = area.with_min_y(area.top() + area.height() * 0.35);
         // In the theme's own two accents rather than the song's vibe: it is part of the
         // app around the page, not of the song's page.
@@ -769,6 +772,8 @@ impl App {
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect().shrink(theme::GAP as f32 / 2.0)));
         let mut restore = false;
         let lit = ui.max_rect();
+        // No visualiser behind the mini player: its tile is the theme's own.
+        theme::lit_tiles(0.0);
         tile(false).show(&mut ui, |ui| {
             let full = ui.available_rect_before_wrap();
             ui.allocate_rect(full, Sense::hover());
@@ -5107,10 +5112,12 @@ fn draw_look(scene: &mut crate::scenes::Scene, ui: &Ui, area: Rect, style: u8, b
 /// them read as well as ever) and stronger only where the tiles are near solid.
 /// The light theme's tiles are nearly solid, so it is drawn stronger there, and still
 /// fainter through them: dark ink on paper needs the contrast more than light on dark.
-/// Midnight's tiles are solid black, so there it shows only between them.
+/// On Midnight nothing else is behind the tiles (no cover, no picture, just black),
+/// so between them it is drawn nearly as brightly as on Now Playing, and its tiles
+/// (`lit_tile`) are just solid enough to keep it as faint through them as elsewhere.
 fn wide_strength(p: theme::Palette) -> f32 {
-    let through = 1.0 - p.tile.a() as f32 / 255.0;
-    let (aim, most) = if p.light() { (0.09, 0.65) } else { (0.16, 0.5) };
+    let through = 1.0 - p.lit_tile.a() as f32 / 255.0;
+    let (aim, most) = if p.light() { (0.09, 0.65) } else if p.black() { (0.16, 0.85) } else { (0.16, 0.5) };
     (aim / through.max(0.01)).clamp(0.25, most)
 }
 
