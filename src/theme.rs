@@ -803,6 +803,10 @@ pub struct Icons {
     pub queue: &'static str,
     pub volume: &'static str,
     pub back: &'static str,
+    /// Folds and opens Your Library, beside its title.
+    pub playlist: &'static str,
+    /// Shows and hides Your Library altogether, in the top bar.
+    pub library: &'static str,
     pub forward: &'static str,
     pub user: &'static str,
     pub volume_off: &'static str,
@@ -822,6 +826,8 @@ pub fn icons() -> &'static Icons {
         queue: "\u{f03a}",
         volume: "\u{f028}",
         back: "\u{f053}",
+        playlist: "\u{f0ca}",
+        library: "\u{f02d}",
         forward: "\u{f054}",
         user: "\u{f007}",
         volume_off: "\u{f026}",
