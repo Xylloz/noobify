@@ -10,9 +10,12 @@
 //
 // Listening along is opt-in on both sides. The room's door (its id here) is public:
 // it is in the link on the host's Discord status, and anyone may knock there, by
-// name, for the host to let in or not. Getting in takes the room's token besides,
-// which the host's Discord invites carry, and which a knock that was let in is
-// handed. A host that ends the party closes the room for good.
+// name, for the host to let in or not. The name is only what the knock says: nothing
+// here can vouch for it, and noobify shows it as said. A knock let in is handed a
+// token of its own, which lets that one listener in and no one else, and which the
+// host can take back (`remove`): that listener is put out and can't come back on it.
+// A room an older host opened has a token of the room's besides, which its Discord
+// invites carried: it still lets in whoever holds it.
 //
 // The host's noobify keeps the party's list of who is in it: each listener says who they
 // are once (a name and a small picture, from their own noobify) in a "hello" ask, and the
@@ -23,16 +26,28 @@
 // A party outlives its host leaving. A host that goes (Leave, closing noobify, or its
 // connection gone for longer than a reconnect takes) hands the room to the member who
 // has been in it longest, as the host's noobify ranks them ("heirs"): the relay gives
-// that listener a new key, which makes them the room's host and no one else, and the
-// old key stops working. The room's door, token and everyone in it stay as they were.
-// Only the relay (when the host is gone) or the host itself (Leave) decides; a listener
-// can only say its noobify could carry a party on. Older noobifys take no part: an
-// older host is never replaced, and an older listener is never made host.
+// that listener a new key, which makes them the room's host. The room's door, tokens
+// and everyone in it stay as they were. A host that only dropped (asleep, its Wi-Fi
+// gone) keeps its room all the same: its own key takes the room back whenever it
+// returns, and the one standing in for it is told so (`back`) and listens along again.
+// Only a host that leaves on purpose (Leave) gives its room away for good, to the one
+// it is handed to. Older noobifys take no part: an older host is never replaced, and
+// an older listener is never made host.
 //
-// Nothing is kept but the host's key and the token: the song lives in the room's memory while the
-// room is open. Messages are small and few, and a room holds at most ten.
+// What a room keeps (its host's key, its tokens) is kept only while the party lasts:
+// a party ended, or with no host for `IDLE_MS`, is wiped, and only that it ended is
+// kept, for `ENDED_MS`, so old invites say so. The song (which names who is in the
+// party) is kept in storage only while it must: never once the host has been gone
+// past `GRACE_MS`. Nothing is kept of anyone's address: what limits how often one
+// address may open rooms or knock is Cloudflare's own counting (see wrangler.toml).
+//
+// What says who someone is (the host's key, a token, a knock's name) comes in the
+// connection's headers, never its address, which logs and proxies keep. Older noobifys
+// send it in the address, which is still taken from them.
 
 import { playPage, GET } from "./page.js";
+import { clean } from "./clean.js";
+
 
 const ROOM_ID = /^[A-Za-z0-9_-]{16,40}$/;
 const KEY = /^[A-Za-z0-9_-]{16,64}$/;
@@ -50,9 +65,13 @@ const MOST_BYTES = 12 * 1024;
 const MOST_PER_10S = 30;
 // A listener asks for something now and then; a burst of skips at most.
 const MOST_ASKS_PER_10S = 15;
-// Knocks waiting on the host at once.
+// Knocks waiting on the host at once, and how long one waits for an answer before it
+// is turned away (noobify gives up after three minutes).
 const MOST_KNOCKS = 5;
-const NAME = (s) => (s || "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 64);
+const KNOCK_MS = 190_000;
+// Tokens handed to knocks let in, at most, over a party's life.
+const MOST_MEMBERS = 64;
+const NAME = (s) => clean(s, 64);
 const ASKS = new Set(["play", "pause", "seek", "next", "prev", "song", "queue", "hello", "move", "drop"]);
 // Who a listener is, as their noobify names itself in its asks (random, its own).
 const BY = /^[A-Za-z0-9_-]{6,40}$/;
@@ -61,6 +80,10 @@ const BY = /^[A-Za-z0-9_-]{6,40}$/;
 const GRACE_MS = 20_000;
 // How long a listener made host has to come in as one before the next in line is.
 const TAKE_OVER_MS = 15_000;
+// A room with no host this long is over: everyone in it is told, and it is wiped.
+const IDLE_MS = 10 * 60_000;
+// How long an ended room says it ended, before even that is forgotten.
+const ENDED_MS = 7 * 24 * 3600_000;
 
 const RELEASES = "https://github.com/Xylloz/noobify-releases/releases/latest";
 
@@ -109,12 +132,48 @@ export default {
   },
 };
 
+// What a connection says of who it is: in its header (noobify now), or in its address
+// (older ones).
+function said(request, url, header, query) {
+  const h = request.headers.get(header);
+  if (h !== null) {
+    try {
+      return decodeURIComponent(h);
+    } catch {
+      return "";
+    }
+  }
+  return url.searchParams.get(query) || "";
+}
+
+// A random token or key, as a URL takes it.
+function randomKey(len) {
+  return [...crypto.getRandomValues(new Uint8Array(len))].map((b) => "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"[b & 63]).join("");
+}
+
 export class Room {
-  constructor(state) {
+  constructor(state, env) {
     this.state = state;
+    this.env = env || {};
     // Survives the room sleeping between messages (hibernation): the host's key is in
     // storage, the song in each socket's attachment.
     this.now = null;
+  }
+
+  // Whether the address this came from may do `what` again now (Cloudflare's rate
+  // limits, by address, which it counts and forgets on its own: nothing of it is kept
+  // here). Without them set up (a test, `wrangler dev` without them), it may.
+  async allowed(what, request) {
+    const limit = this.env[what];
+    const from = request.headers.get("CF-Connecting-IP");
+    if (!limit || !from) {
+      return true;
+    }
+    try {
+      return (await limit.limit({ key: from })).success;
+    } catch {
+      return true;
+    }
   }
 
   async fetch(request) {
@@ -122,74 +181,120 @@ export class Room {
     const role = url.searchParams.get("as");
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
-    if (await this.state.storage.get("ended")) {
+    let ended = await this.state.storage.get("ended");
+    if (ended === true) {
+      // (A room an older relay ended, which it kept for good: wiped now, the end kept
+      // only as long as any other's.)
+      await this.wipe();
+      ended = await this.state.storage.get("ended");
+    }
+    if (ended) {
       return new Response("this party has ended\n", { status: 410 });
     }
-    const token = await this.state.storage.get("token");
     if (role === "host") {
-      const key = url.searchParams.get("key") || "";
+      const key = said(request, url, "X-Noobify-Key", "key");
       if (!KEY.test(key)) {
         return new Response("bad key\n", { status: 400 });
       }
       const kept = await this.state.storage.get("key");
-      if (kept && kept !== key) {
+      const owner = await this.state.storage.get("owner");
+      // The room's own host, back after it was handed on in its absence: its again.
+      const back = kept && kept !== key && owner === key;
+      if (kept && kept !== key && !back) {
         return new Response("not this room's host\n", { status: 403 });
       }
       if (!kept) {
+        if (!(await this.allowed("OPENS", request))) {
+          return new Response("too many rooms\n", { status: 429 });
+        }
         await this.state.storage.put("key", key);
+        await this.state.storage.put("owner", key);
+      } else if (back) {
+        await this.state.storage.put("key", key);
+      } else if (await this.state.storage.get("handing")) {
+        // The one a host left the party to, in: the room is theirs now.
+        await this.state.storage.put("owner", key);
+        await this.state.storage.delete("handing");
       }
-      const asked = url.searchParams.get("token") || "";
-      if (!token && ROOM_ID.test(asked)) {
+      // A room's own token, which an older host's invites carry. noobify now asks for
+      // none (`X-Noobify-Members`): its room lets in only those it let in.
+      const members = request.headers.get("X-Noobify-Members") === "1";
+      const asked = members ? "" : said(request, url, "X-Noobify-Token", "token");
+      if (!kept && ROOM_ID.test(asked)) {
         await this.state.storage.put("token", asked);
       }
-      // A host that comes back replaces its old connection.
+      // A host that comes back replaces its old connection; the one standing in for a
+      // host that is back is told so.
       for (const old of this.state.getWebSockets("host")) {
         old.serializeAttachment({ role: "host", replaced: true });
-        old.close(4000, "replaced");
+        try {
+          if (back) old.send(JSON.stringify({ back: true }));
+        } catch {}
+        old.close(back ? 4005 : 4000, back ? "the host is back" : "replaced");
       }
       // Back in time (or the one handed the room, in): nothing to hand on.
-      await this.state.storage.deleteAlarm();
+      await this.state.storage.delete(["gone", "promoteAt"]);
+      // (Whoever was made host before may be again, another time.)
+      for (const l of this.state.getWebSockets("listener")) {
+        const seen = l.deserializeAttachment() || {};
+        if (seen.tried) l.serializeAttachment({ ...seen, tried: undefined });
+      }
       this.state.acceptWebSocket(server, ["host"]);
       server.serializeAttachment({ role: "host", sent: [] });
+      await this.schedule();
       // Who is listening, for a host coming back to its room: anyone who left while it
       // was away is no longer in its list.
       server.send(JSON.stringify({ listeners: this.listeners(), here: this.here() }));
     } else if (role === "listener") {
-      // (A room without a token is an older host's, whose id was its only secret.)
-      if (token && url.searchParams.get("token") !== token) {
+      // A token handed to a knock let in, or the room's own (an older host's). A room
+      // with neither lets nobody in: there is no room yet (or no more), and the oldest
+      // noobifys' rooms, whose id was their only secret, are no longer taken.
+      const token = said(request, url, "X-Noobify-Token", "token");
+      const shared = await this.state.storage.get("token");
+      const mine = ROOM_ID.test(token) && (await this.state.storage.get("m:" + token));
+      if (!mine && !(shared && token === shared)) {
         return new Response("not let in\n", { status: 403 });
       }
       // A listener coming back says who they are (`by`, as their hello will): the
       // connection they left behind, which may not have been seen to close yet, gives
       // way to this one, so they aren't turned away from a room they are counted in.
-      const by = url.searchParams.get("by") || "";
+      const by = said(request, url, "X-Noobify-By", "by");
+      if (BY.test(by) && (await this.state.storage.get("x:" + by))) {
+        return new Response("not let in\n", { status: 403 });
+      }
       const was = BY.test(by) ? this.replace(by) : null;
       if (this.listeners() >= MOST_LISTENERS) {
         return new Response("room is full\n", { status: 429 });
       }
       this.state.acceptWebSocket(server, ["listener"]);
       // (When they came, for who is next in line once the host's own ranking is gone: one
-      // back on a new connection keeps their place, and their place in the host's line.)
-      server.serializeAttachment({ role: "listener", since: (was && was.since) || Date.now(), ...(BY.test(by) ? { by } : {}), ...(was && typeof was.rank === "number" ? { rank: was.rank } : {}) });
+      // back on a new connection keeps their place, and their place in the host's line.
+      // `tok`: what let them in, to take back should the host put them out.)
+      server.serializeAttachment({ role: "listener", tok: token, since: (was && was.since) || Date.now(), ...(BY.test(by) ? { by } : {}), ...(was && typeof was.rank === "number" ? { rank: was.rank } : {}) });
       const now = await this.current();
       if (now) {
         server.send(JSON.stringify({ now, listeners: this.listeners(), asks: true }));
       }
     } else if (role === "knock") {
-      const name = NAME(url.searchParams.get("name"));
+      const name = NAME(said(request, url, "X-Noobify-Name", "name"));
       if (!name) {
         return new Response("a knock says who\n", { status: 400 });
       }
-      if (!token || this.state.getWebSockets("host").length === 0) {
+      if (!(await this.state.storage.get("key")) || this.state.getWebSockets("host").length === 0) {
         return new Response("not sharing\n", { status: 404 });
       }
+      this.expireKnocks(Date.now());
       if (this.state.getWebSockets("knock").length >= MOST_KNOCKS || this.state.getWebSockets("listener").length >= MOST_LISTENERS) {
         return new Response("room is full\n", { status: 429 });
       }
+      if (!(await this.allowed("KNOCKS", request))) {
+        return new Response("too many knocks\n", { status: 429 });
+      }
       const id = crypto.randomUUID().slice(0, 12);
       this.state.acceptWebSocket(server, ["knock"]);
-      server.serializeAttachment({ role: "knock", id, name });
+      server.serializeAttachment({ role: "knock", id, name, at: Date.now() });
       this.toHost({ knock: { id, name } });
+      await this.schedule();
       return new Response(null, { status: 101, webSocket: client });
     } else {
       return new Response("as=host, as=listener or as=knock\n", { status: 400 });
@@ -198,7 +303,7 @@ export class Room {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  webSocketMessage(ws, message) {
+  async webSocketMessage(ws, message) {
     const seen = ws.deserializeAttachment() || {};
     if (typeof message !== "string" || message.length > MOST_BYTES) {
       ws.close(1009, "too big");
@@ -215,7 +320,7 @@ export class Room {
     }
     const at = Date.now();
     const sent = (seen.sent || []).filter((t) => at - t < 10_000);
-    const counts = !(seen.role === "host" && said && (typeof said.let === "string" || typeof said.no === "string" || said.end === true || said.hand === true));
+    const counts = !(seen.role === "host" && said && (typeof said.let === "string" || typeof said.no === "string" || said.end === true || said.hand === true || typeof said.remove === "string"));
     if (counts && sent.length >= (seen.role === "host" ? MOST_PER_10S : MOST_ASKS_PER_10S)) {
       // (Older noobifys pay this no mind.)
       try {
@@ -231,6 +336,10 @@ export class Room {
       // whether their noobify could take the party over (`lead`).
       const ask = said && said.ask;
       const by = !seen.by && ask && ask.do === "hello" && typeof ask.by === "string" && BY.test(ask.by) ? ask.by : seen.by;
+      if (by && !seen.by && (await this.state.storage.get("x:" + by))) {
+        ws.close(4003, "removed");
+        return;
+      }
       const lead = ask && ask.do === "hello" ? ask.lead === true : seen.lead;
       // Their first hello on a new connection: any other they left behind is done with
       // (an older noobify doesn't say who it is as it comes in), and they keep their place.
@@ -241,11 +350,15 @@ export class Room {
       return;
     }
     if (said && (typeof said.let === "string" || typeof said.no === "string")) {
-      this.answerKnock(said.let || said.no, typeof said.let === "string");
+      await this.answerKnock(said.let || said.no, typeof said.let === "string");
+      return;
+    }
+    if (said && typeof said.remove === "string") {
+      await this.remove(said.remove, said.block === true);
       return;
     }
     if (said && said.end === true) {
-      this.end();
+      await this.end();
       return;
     }
     // Who is next in line, in the order the host's noobify keeps its party: each listener
@@ -257,14 +370,20 @@ export class Room {
       return;
     }
     // The host leaves: the party carries on without them, with the next in line as its
-    // host (or ends, when nobody in it can carry it on).
+    // host (or ends, when nobody in it can carry it on). On purpose: the room is the
+    // next host's from then on, and this one's key no longer takes it back.
     if (said && said.hand === true) {
       ws.serializeAttachment({ role: "host", handed: true });
       try {
         ws.close(4002, "handed over");
       } catch {}
       this.hostGone();
-      this.promote().then((made) => made || this.end());
+      await this.state.storage.delete("owner");
+      await this.state.storage.put("handing", true);
+      await this.state.storage.put("gone", { at, hands: true });
+      if (!(await this.promote())) {
+        await this.end();
+      }
       return;
     }
     if (said && Array.isArray(said.faces)) {
@@ -278,8 +397,8 @@ export class Room {
     this.now = said.now;
     // The song is kept on the host's socket for after a sleep; one too big for that
     // (a socket keeps 2 KB at most: a long queue with it) is kept in storage instead.
-    // (It names the party's members: storage keeps it only while it must, never past
-    // the party's end.)
+    // (It names the party's members: storage keeps it only while it must, never once the
+    // host has been gone a while, nor past the party's end.)
     const { now: _, ...kept } = seen;
     try {
       ws.serializeAttachment({ ...kept, role: "host", sent, now: said.now });
@@ -300,29 +419,75 @@ export class Room {
     }
   }
 
-  // The host's answer to a knock: the token to come in with, or no.
+  // The host's answer to a knock: a token of its own to come in with, or no.
   async answerKnock(id, yes) {
-    const token = await this.state.storage.get("token");
     for (const k of this.state.getWebSockets("knock")) {
       if ((k.deserializeAttachment() || {}).id !== id) continue;
+      let token = null;
+      if (yes && (await this.state.storage.list({ prefix: "m:" })).size < MOST_MEMBERS) {
+        token = randomKey(32);
+        await this.state.storage.put("m:" + token, Date.now());
+      }
       try {
-        k.send(JSON.stringify(yes && token ? { token } : { no: true }));
-        k.close(1000, yes ? "let in" : "not let in");
+        k.send(JSON.stringify(token ? { token } : { no: true }));
+        k.close(1000, token ? "let in" : "not let in");
       } catch {}
     }
   }
 
-  // The host ended the party: everyone is told, and the room is closed for good.
-  async end() {
-    await this.state.storage.put("ended", true);
-    await this.state.storage.delete("now");
-    await this.state.storage.deleteAlarm();
-    for (const s of this.state.getWebSockets("listener").concat(this.state.getWebSockets("knock"))) {
+  // The host puts the listener `by` out of the party: the token they came in with no
+  // longer lets anyone in, and they are told and let go. `block`: nor are they let
+  // back by the id they ask by, even holding an older host's room token, which can't
+  // be taken back from them alone. (Ids are random, their noobify's own: nothing of
+  // who they are.)
+  async remove(by, block) {
+    if (!BY.test(by)) {
+      return;
+    }
+    const shared = await this.state.storage.get("token");
+    let found = false;
+    for (const l of this.state.getWebSockets("listener")) {
+      const seen = l.deserializeAttachment() || {};
+      if (seen.by !== by) continue;
+      found = true;
+      if (seen.tok && seen.tok !== shared) {
+        await this.state.storage.delete("m:" + seen.tok);
+      }
       try {
+        l.serializeAttachment({ ...seen, removed: true });
+        l.send(JSON.stringify({ removed: true }));
+        l.close(4003, "removed");
+      } catch {}
+    }
+    // (One holding the room's own token can come back on it: kept out by their id.)
+    if (block || (found && shared)) {
+      await this.state.storage.put("x:" + by, true);
+    }
+    this.toHost({ listeners: this.listeners(), left: by });
+  }
+
+  // The party is over (its host ended it, or left it with nobody to carry it on, or it
+  // had no host for too long): everyone is told, and the room is wiped, but for that it
+  // ended, for a while.
+  async end() {
+    for (const s of this.state.getWebSockets("listener").concat(this.state.getWebSockets("knock"), this.state.getWebSockets("host"))) {
+      try {
+        s.serializeAttachment({ role: "ended" });
         s.send(JSON.stringify({ ended: true }));
         s.close(4001, "ended");
       } catch {}
     }
+    await this.wipe();
+  }
+
+  // Forgets all the room kept, but that it ended (until when that, too, goes).
+  async wipe() {
+    this.now = null;
+    this.stored = false;
+    await this.state.storage.deleteAll();
+    const until = Date.now() + ENDED_MS;
+    await this.state.storage.put("ended", { until });
+    await this.state.storage.setAlarm(until);
   }
 
   toHost(msg) {
@@ -341,12 +506,11 @@ export class Room {
     if (!ask || typeof ask !== "object" || !ASKS.has(ask.do)) {
       return;
     }
-    const out = JSON.stringify({ ask: by ? { ...ask, by } : ask });
-    for (const h of this.state.getWebSockets("host")) {
-      try {
-        h.send(out);
-      } catch {}
+    const out = { ...ask, ...(by ? { by } : {}) };
+    if (ask.do === "hello" && typeof ask.name === "string") {
+      out.name = NAME(ask.name);
     }
+    this.toHost({ ask: out });
   }
 
   // The members' pictures, from the host, on to the listener `to` (one just in), or to
@@ -366,21 +530,26 @@ export class Room {
       ws.close();
     } catch {}
     const seen = ws.deserializeAttachment() || {};
+    if (seen.role === "ended") {
+      return;
+    }
     if (seen.role === "host") {
       // (One replaced by its own reconnection, or that handed the room on, was seen to.)
       if (seen.replaced || seen.handed) {
         return;
       }
       this.hostGone();
-      // A host that hands its party on, gone: if it isn't back in a moment, the next in
-      // line takes the room.
-      if (seen.hands && !(await this.state.storage.getAlarm())) {
-        await this.state.storage.setAlarm(Date.now() + GRACE_MS);
-      }
+      // Gone: if it isn't back in a moment, the song (and who is in it) is forgotten,
+      // and a host that hands its party on has the next in line take the room; and if
+      // nobody is its host for a long while, the party is over.
+      await this.state.storage.put("gone", { at: Date.now(), hands: seen.hands === true });
+      await this.state.storage.delete("promoteAt");
+      await this.schedule();
     } else if (seen.role === "knock") {
       this.toHost({ gone: seen.id });
-    } else if (seen.replaced) {
-      // (A listener back on a new connection: still in, as far as the host knows.)
+    } else if (seen.replaced || seen.removed) {
+      // (A listener back on a new connection: still in, as far as the host knows. One
+      // put out was said to have left as they were.)
       this.tellCount();
     } else if (seen.by && !this.here().includes(seen.by)) {
       // Gone, and not back already on another connection.
@@ -411,6 +580,19 @@ export class Room {
     }
   }
 
+  // Knocks the host hasn't answered in a while are turned away.
+  expireKnocks(at) {
+    for (const k of this.state.getWebSockets("knock")) {
+      const seen = k.deserializeAttachment() || {};
+      if (at - (seen.at || 0) < KNOCK_MS) continue;
+      try {
+        k.send(JSON.stringify({ gone: true }));
+        k.close(1000, "not answered");
+      } catch {}
+      this.toHost({ gone: seen.id });
+    }
+  }
+
   // Each listener's place in line, from the host's word (`heirs`, the ids they ask by).
   rank(heirs) {
     for (const l of this.state.getWebSockets("listener")) {
@@ -422,18 +604,75 @@ export class Room {
     }
   }
 
-  // The room's host has been gone too long (or a listener made host didn't come in as
-  // one): the next in line is.
-  async alarm() {
-    if (this.state.getWebSockets("host").length === 0 && !(await this.state.storage.get("ended"))) {
-      await this.promote();
+  // The one alarm a room has, at the soonest of what it waits for: a knock's answer, a
+  // host back in time, the next in line coming in as host, a room with no host for too
+  // long, the end of an ended room.
+  async schedule() {
+    const due = [];
+    for (const k of this.state.getWebSockets("knock")) {
+      due.push(((k.deserializeAttachment() || {}).at || 0) + KNOCK_MS);
     }
+    const ended = await this.state.storage.get("ended");
+    if (ended && ended.until) {
+      due.push(ended.until);
+    }
+    const gone = await this.state.storage.get("gone");
+    if (gone && this.state.getWebSockets("host").length === 0) {
+      const at = Date.now();
+      if (gone.at + GRACE_MS > at) {
+        due.push(gone.at + GRACE_MS);
+      } else if (gone.hands) {
+        due.push((await this.state.storage.get("promoteAt")) || at);
+      }
+      due.push(gone.at + IDLE_MS);
+    }
+    if (due.length) {
+      await this.state.storage.setAlarm(Math.min(...due));
+    } else {
+      await this.state.storage.deleteAlarm();
+    }
+  }
+
+  async alarm() {
+    const at = Date.now();
+    this.expireKnocks(at);
+    const ended = await this.state.storage.get("ended");
+    if (ended) {
+      if (at >= (ended.until || 0)) {
+        await this.state.storage.deleteAll();
+        await this.state.storage.deleteAlarm();
+      } else {
+        await this.state.storage.setAlarm(ended.until);
+      }
+      return;
+    }
+    const gone = await this.state.storage.get("gone");
+    if (gone && this.state.getWebSockets("host").length === 0) {
+      if (at >= gone.at + IDLE_MS) {
+        await this.end();
+        return;
+      }
+      if (at >= gone.at + GRACE_MS) {
+        // Not back in time: who was in the party, and what played, is forgotten here.
+        this.now = null;
+        this.stored = false;
+        await this.state.storage.delete("now");
+        // A host that hands its party on: the next in line takes the room (or, one made
+        // host not having come in, the next after them).
+        const next = await this.state.storage.get("promoteAt");
+        if (gone.hands && (!next || at >= next) && !(await this.promote())) {
+          await this.state.storage.put("promoteAt", gone.at + IDLE_MS);
+        }
+      }
+    }
+    await this.schedule();
   }
 
   // Makes the next in line the room's host: the listener ranked first by the host (or,
   // past those, the one in longest) whose noobify can carry a party on, and that hasn't
   // been made host already and not come in. They alone are handed the new key; the
-  // old one stops working. False when nobody can.
+  // last one stops working (but for the room's own host's, see `fetch`). False when
+  // nobody can.
   async promote() {
     const can = this.state
       .getWebSockets("listener")
@@ -446,14 +685,15 @@ export class Room {
     const place = (seen) => (typeof seen.rank === "number" ? seen.rank : MOST_LISTENERS);
     can.sort(([, a], [, b]) => place(a) - place(b) || (a.since || 0) - (b.since || 0));
     const [heir, seen] = can[0];
-    const key = [...crypto.getRandomValues(new Uint8Array(32))].map((b) => "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"[b & 63]).join("");
+    const key = randomKey(32);
     await this.state.storage.put("key", key);
     heir.serializeAttachment({ ...seen, tried: true });
     try {
       heir.send(JSON.stringify({ lead: { key } }));
     } catch {}
     // If they don't come in as the host, the next one is made it.
-    await this.state.storage.setAlarm(Date.now() + TAKE_OVER_MS);
+    await this.state.storage.put("promoteAt", Date.now() + TAKE_OVER_MS);
+    await this.schedule();
     return true;
   }
 

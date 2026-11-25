@@ -5,6 +5,8 @@
 //
 // Nothing about the listener or the friend is kept: the page is made from the link.
 
+import { clean } from "./clean.js";
+
 export const LOGO = "https://raw.githubusercontent.com/Xylloz/noobify-releases/main/brand/noobify.png";
 // What noobify is and how to install it (the download page's README).
 export const GET = "https://github.com/Xylloz/noobify-releases#readme";
@@ -52,18 +54,22 @@ async function cover(uri) {
 
 export async function playPage(url) {
   const uri = url.searchParams.get("u") || "";
-  const title = (url.searchParams.get("t") || "").slice(0, 200);
-  const artist = (url.searchParams.get("a") || "").slice(0, 200);
+  const title = clean(url.searchParams.get("t") || "", 200);
+  const artist = clean(url.searchParams.get("a") || "", 200);
   if (!PLAYABLE.test(uri) || !title) {
     return Response.redirect(GET, 302);
   }
-  const open = `noobify://play?u=${encodeURIComponent(uri)}&t=${encodeURIComponent(title)}&a=${encodeURIComponent(artist)}`;
-  // While the friend shares: their room's door, to ask to listen along.
+  const song = `t=${encodeURIComponent(title)}&a=${encodeURIComponent(artist)}`;
+  const open = `noobify://play?u=${encodeURIComponent(uri)}&${song}`;
+  // While the friend shares: their room's door, to ask to listen along (noobify asks
+  // first whether to, naming the song; an older one reads only the door).
   const door = url.searchParams.get("d") || "";
-  const along = ROOM_ID.test(door) ? `noobify://along?d=${door}` : "";
+  const along = ROOM_ID.test(door) ? `noobify://along?d=${door}&${song}` : "";
   const art = await cover(uri);
   const [web, service] = onTheWeb(uri, title, artist);
   const download = new URL("/download", url).href;
+  // The page's one script runs by this, and nothing else does (see the headers below).
+  const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${escape(title)}${artist ? " · " + escape(artist) : ""} · noobify</title>
@@ -153,7 +159,7 @@ ${along
 </section>
 <footer>noobify keeps nothing about you or your friend: this page is made from the link alone.</footer>
 </div>
-<script>
+<script nonce="${nonce}">
 // Not Windows: the song on the web, not an app this device can't run.
 if (!/Windows/i.test(navigator.userAgent)) document.body.classList.add("notwin");
 // Opening noobify takes the browser away for a moment (Windows asks first). Still here
@@ -169,5 +175,19 @@ for (const link of document.querySelectorAll("[data-app]")) link.addEventListene
 ${along ? "" : `if (/Windows/i.test(navigator.userAgent)) { watch(); location.href = ${JSON.stringify(open)}; }`}
 </script>
 </body></html>`;
-  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=3600" } });
+  // The page shows pictures from anywhere on https (the song's cover), its own styles
+  // and its one script, and nothing more: nothing put into it can run, load or send
+  // anything, it is never shown inside another page, and where it leads is never told
+  // where it came from (its address names the friend's room).
+  const csp = `default-src 'none'; img-src https:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
+  return new Response(html, {
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "public, max-age=3600",
+      "content-security-policy": csp,
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY",
+      "referrer-policy": "no-referrer",
+    },
+  });
 }
