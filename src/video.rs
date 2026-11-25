@@ -722,6 +722,10 @@ impl Fetch {
     }
 }
 
+/// How long yt-dlp may take to say what it is sending before the video is given up
+/// on: it usually says within two or three seconds, and a slow line takes ten.
+const FIRST_WORD: Duration = Duration::from_secs(45);
+
 /// Starts fetching the picture of `id` at up to `tier` lines, H.264 when there is one
 /// (every PC decodes it cheaply; above 1080 lines YouTube has VP9). Back once YouTube
 /// has said what it is sending, while it arrives.
@@ -743,11 +747,35 @@ fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Option<Fetch> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let mut first = String::new();
-    let read = child.stdout.take().map(|out| std::io::BufReader::new(out).read_line(&mut first));
+    // What yt-dlp sends first is read on a thread of its own: a yt-dlp that never
+    // answers (a stalled connection, a question YouTube never replies to) would
+    // otherwise hold this here for ever, deaf to the song being left. It is given up
+    // on after `FIRST_WORD`, or as soon as the video is stopped.
+    let (said, heard) = std::sync::mpsc::channel();
+    if let Some(out) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut first = String::new();
+            let read = std::io::BufReader::new(out).read_line(&mut first);
+            let _ = said.send(read.ok().filter(|n| *n > 0).map(|_| first));
+        });
+    }
+    let begun = Instant::now();
+    let first = loop {
+        if s.stop.load(Ordering::Relaxed) || begun.elapsed() > FIRST_WORD {
+            break None;
+        }
+        match heard.recv_timeout(Duration::from_millis(50)) {
+            Ok(first) => break first,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+        }
+    };
+    let first = first.unwrap_or_default();
     let mut facts = first.split_whitespace().map(|n| n.parse::<f32>().unwrap_or(0.0));
     let (w, h, fps) = (facts.next().unwrap_or(0.0), facts.next().unwrap_or(0.0), facts.next().unwrap_or(0.0));
-    if !matches!(read, Some(Ok(_))) || w < 16.0 || h < 16.0 || s.stop.load(Ordering::Relaxed) {
+    if w < 16.0 || h < 16.0 || s.stop.load(Ordering::Relaxed) {
+        // (Killed with what it started: yt-dlp is a launcher whose real process
+        // stays behind a plain kill, and so would the reader thread's pipe.)
         crate::procs::kill(&mut child);
         let _ = child.wait();
         let _ = std::fs::remove_file(&path);
