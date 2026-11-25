@@ -5269,13 +5269,15 @@ fn clickable_things_show_the_pointing_hand() {
         let mut cursor = egui::CursorIcon::Default;
         for _ in 0..3 {
             let input = egui::RawInput { events: vec![egui::Event::PointerMoved(at)], screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 100.0))), ..Default::default() };
-            let out = ctx.run_ui(input, |ui| {
+            let mut out = ctx.run_ui(input, |ui| {
                 ui.interact(Rect::from_min_size(pos2(0.0, 0.0), vec2(50.0, 50.0)), egui::Id::NULL.with("click"), Sense::click());
                 ui.interact(Rect::from_min_size(pos2(100.0, 0.0), vec2(50.0, 50.0)), egui::Id::NULL.with("plain"), Sense::hover());
                 ui.interact(Rect::from_min_size(pos2(200.0, 0.0), vec2(50.0, 50.0)), egui::Id::NULL.with("drag"), Sense::click_and_drag());
                 point_at_clickable(ui.ctx());
             });
             cursor = out.platform_output.cursor_icon;
+            // (No painter here to take the font pictures: let go of them on purpose.)
+            out.textures_delta.clear();
         }
         cursor
     };

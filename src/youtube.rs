@@ -1593,7 +1593,7 @@ fn download(source: &Source, strict: bool, quick: bool) -> Result<Child, String>
     };
     #[cfg(test)]
     if let Some(fake) = FAKE_DOWNLOAD.lock().unwrap().clone() {
-        return Command::new("cmd").args(["/C", &fake]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string());
+        return crate::procs::quiet_cmd(&fake).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string());
     }
     let mut cmd = tool("yt-dlp");
     if quick {

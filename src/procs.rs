@@ -145,6 +145,16 @@ pub fn output_within(cmd: &mut Command, limit: std::time::Duration) -> std::io::
     }
 }
 
+/// A `cmd /C` line with no console window, standing in for a helper in tests. Without
+/// this, Windows gives each one a window of its own when the tests have no console.
+#[cfg(all(test, windows))]
+pub fn quiet_cmd(line: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new("cmd");
+    cmd.args(["/C", line]).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -153,9 +163,7 @@ mod tests {
 
     // `cmd` starts `ping`, which holds the pipe as yt-dlp's real process does.
     fn holding() -> Command {
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", "ping -n 30 127.0.0.1"]);
-        cmd
+        quiet_cmd("ping -n 30 127.0.0.1")
     }
 
     #[test]
@@ -176,7 +184,7 @@ mod tests {
         let out = output_within(&mut holding(), Duration::from_secs(1));
         assert_eq!(out.map_err(|e| e.kind()).err(), Some(std::io::ErrorKind::TimedOut));
         assert!(begun.elapsed() < Duration::from_secs(4), "took {:?}", begun.elapsed());
-        let said = output_within(Command::new("cmd").args(["/C", "echo hi"]), Duration::from_secs(10)).unwrap();
+        let said = output_within(&mut quiet_cmd("echo hi"), Duration::from_secs(10)).unwrap();
         assert!(said.status.success() && String::from_utf8_lossy(&said.stdout).contains("hi"));
     }
 }
