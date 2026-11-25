@@ -1,5 +1,6 @@
 //! Everything that paints: the tiles, the pages inside them and the small widgets.
 
+use crate::Locked;
 use crate::api::{Card, Track};
 use crate::player::Repeat;
 use crate::theme::{self, icons, pal};
@@ -151,14 +152,14 @@ impl eframe::App for App {
         self.poll(&ctx);
         // Once a song is on, its cover is the backdrop everywhere; the wallpaper is for
         // a fresh start with nothing played yet.
-        let playing_now = self.player.as_ref().and_then(|p| p.state.lock().unwrap().current().cloned());
+        let playing_now = self.player.as_ref().and_then(|p| p.state.locked().current().cloned());
         if let Some(t) = &playing_now {
             self.want_art(&ctx, t);
             self.want_record(&ctx, t);
             self.note_played(t);
         }
         self.lyrics_ahead(&ctx);
-        let at = self.player.as_ref().map_or(0, |p| p.state.lock().unwrap().position_ms());
+        let at = self.player.as_ref().map_or(0, |p| p.state.locked().position_ms());
         // (For You is looked for when the tab is open, not for every song played: it
         // costs a dozen requests to YouTube, and asking that much of it for a tab
         // that may never be opened got this computer refused. Found once, a song's
@@ -173,7 +174,7 @@ impl eframe::App for App {
             self.panel = crate::panel::Panel::new(frame);
         }
         if let Some(panel) = &mut self.panel {
-            let playing = self.player.as_ref().is_some_and(|p| p.state.lock().unwrap().playing);
+            let playing = self.player.as_ref().is_some_and(|p| p.state.locked().playing);
             panel.sync(playing_now.as_ref(), playing, at);
         }
         self.follow_wallpaper(&ctx);
@@ -227,7 +228,7 @@ impl eframe::App for App {
             // washes over their contents.
             self.paint_ambient(ui);
         }
-        let active = self.player.as_ref().is_some_and(|p| p.state.lock().unwrap().playing);
+        let active = self.player.as_ref().is_some_and(|p| p.state.locked().playing);
         // The bar's controls stand 34 points tall; with the usual margins they would
         // overflow its 62 and the panel would cut off the tile's bottom edge.
         egui::Panel::top("top").exact_size(62.0).show_separator_line(false).frame(tile(false).inner_margin(egui::Margin::symmetric(12, 7))).show(ui, |ui| self.top_bar(ui));
@@ -454,7 +455,7 @@ impl App {
     /// while one is on screen, the window is in use and there is something to show.
     fn update_spectrum(&mut self, ctx: &egui::Context) {
         const BANDS: usize = 96;
-        let playing = self.demo || self.player.as_ref().is_some_and(|p| p.state.lock().unwrap().playing);
+        let playing = self.demo || self.player.as_ref().is_some_and(|p| p.state.locked().playing);
         let beat_wall = theme::wallpapered() && self.backdrop.is_some() && crate::wallpaper::BEAT.load(std::sync::atomic::Ordering::Relaxed);
         let shown = !self.mini && ((matches!(self.nav, Some(Nav::NowPlaying)) && self.viz_style != crate::scenes::OFF) || self.bar_viz < 3 || beat_wall);
         let settling = self.spectrum.iter().any(|b| *b > 0.01) || self.scene.settling() || crate::vibe::fading();
@@ -496,7 +497,7 @@ impl App {
         if playing {
             crate::vibe::hear(&bars);
             if let Some(pl) = &self.player {
-                let s = pl.state.lock().unwrap();
+                let s = pl.state.locked();
                 crate::vibe::clock(s.current().map_or(0, |t| t.duration_ms), s.position_ms());
             }
         }
@@ -586,7 +587,7 @@ impl App {
         let Some(player) = self.player.clone() else { return };
         let (p, ctx) = (pal(), ui.ctx().clone());
         let (cur, playing, loading, pos) = {
-            let s = player.state.lock().unwrap();
+            let s = player.state.locked();
             (s.current().cloned(), s.playing, s.loading, s.position_ms())
         };
         // A song switched to another version: the player stops and loads it, and once
@@ -1240,7 +1241,7 @@ impl App {
         let records_from = if self.page.tracks.iter().any(|t| source_of(t).0 == "Spotify") { "Spotify" } else { "Releases" };
         let (playing_uri, is_playing) = match &self.player {
             Some(pl) => {
-                let s = pl.state.lock().unwrap();
+                let s = pl.state.locked();
                 (s.current().map(|t| t.uri.clone()), s.playing || self.demo)
             }
             None => (None, false),
@@ -1988,7 +1989,7 @@ impl App {
                 // audio plays, when it is lined up afresh (see where `rematched` is read).
                 self.video_kind.insert(track.uri.clone(), Some(None));
                 self.video = None;
-                let playing = pl.state.lock().unwrap().current().is_some_and(|t| t.uri == track.uri);
+                let playing = pl.state.locked().current().is_some_and(|t| t.uri == track.uri);
                 self.rematched = Some((track.uri.clone(), !playing));
                 pl.rematch(track, want);
             }
@@ -2483,7 +2484,7 @@ impl App {
             *x = t.clone();
         }
         if let Some(player) = &self.player {
-            let mut s = player.state.lock().unwrap();
+            let mut s = player.state.locked();
             for x in s.queue.iter_mut().filter(|x| x.uri == t.uri) {
                 *x = t.clone();
             }
@@ -2558,7 +2559,7 @@ impl App {
         let Some(player) = self.player.clone() else { return };
         let (p, ctx) = (pal(), ui.ctx().clone());
         let (cur, playing, pos) = {
-            let s = player.state.lock().unwrap();
+            let s = player.state.locked();
             (s.current().cloned(), s.playing || self.demo, s.position_ms())
         };
         let Some(t) = cur else {
@@ -3057,7 +3058,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let p = pal();
         let (cur, playing, loading, pos, shuffle, repeat, error, slow) = {
-            let s = player.state.lock().unwrap();
+            let s = player.state.locked();
             (s.current().cloned(), s.playing, s.loading, s.position_ms(), s.shuffle(), s.repeat, s.error.clone().filter(|_| !self.demo), s.slow.clone().filter(|_| s.loading))
         };
         if playing {
@@ -3095,12 +3096,12 @@ impl App {
                 }
                 Hot::Mute => self.toggle_mute(&player),
                 Hot::Shuffle => {
-                    let mut s = player.state.lock().unwrap();
+                    let mut s = player.state.locked();
                     let on = !s.shuffle();
                     s.set_shuffle(on);
                 }
                 Hot::Repeat => {
-                    let mut s = player.state.lock().unwrap();
+                    let mut s = player.state.locked();
                     s.repeat = match s.repeat {
                         Repeat::Off => Repeat::All,
                         Repeat::All => Repeat::Track,
@@ -3344,7 +3345,7 @@ impl App {
             ui.painter().circle_filled(pos2(cx + dx, y + 14.0), 1.6, color);
         };
         if ctl_at(ui, at(-92.0, 30.0), "shuffle", icons().shuffle, 14.0, if shuffle { p.accent } else { p.dim }, &keys::hint("Shuffle", Hot::Shuffle)).clicked() {
-            player.state.lock().unwrap().set_shuffle(!shuffle);
+            player.state.locked().set_shuffle(!shuffle);
         }
         if shuffle {
             dot(ui, -92.0, p.accent);
@@ -3368,7 +3369,7 @@ impl App {
             Repeat::Track => (p.accent, "Repeat: this song only", Repeat::Off),
         };
         if ctl_at(ui, at(92.0, 30.0), "repeat", icons().repeat, 14.0, color, &keys::hint(hint, Hot::Repeat)).clicked() {
-            player.state.lock().unwrap().repeat = then;
+            player.state.locked().repeat = then;
         }
         if repeat != Repeat::Off {
             dot(ui, 92.0, p.accent);
@@ -3757,7 +3758,7 @@ impl App {
         }
 
         let (coming, cur, pos, auto) = {
-            let s = player.state.lock().unwrap();
+            let s = player.state.locked();
             (s.upcoming(), s.current().cloned(), s.position_ms(), s.auto_only())
         };
         let Some(cur) = cur else {
@@ -3882,7 +3883,7 @@ impl App {
             // Copy just the visible slice so the engine is not blocked while painting.
             let first = rows.start;
             let visible: Vec<(usize, usize, Track)> = {
-                let s = player.state.lock().unwrap();
+                let s = player.state.locked();
                 rows.filter_map(|r| coming.get(r).and_then(|&i| s.queue.get(i).map(|t| (r, i, t.clone())))).collect()
             };
             let mut rects = Vec::new();
@@ -3968,7 +3969,7 @@ impl App {
     /// Side panel tab: songs like the one playing, each one click away from the queue.
     fn suggested_ui(&mut self, ui: &mut Ui, player: &crate::player::PlayerHandle) {
         let p = pal();
-        let cur = player.state.lock().unwrap().current().cloned();
+        let cur = player.state.locked().current().cloned();
         let Some(cur) = cur else {
             ui.label(RichText::new("Play a song and suggestions based on it show up here.").color(p.dim));
             return;
@@ -3976,7 +3977,7 @@ impl App {
         self.want_suggestions(&ui.ctx().clone(), &cur);
         let list = self.suggested.as_ref().filter(|(uri, _)| *uri == cur.uri).and_then(|(_, list)| list.clone());
         // Songs already waiting in the queue are not offered again.
-        let queued: std::collections::HashSet<String> = player.state.lock().unwrap().queue.iter().map(|t| t.uri.clone()).collect();
+        let queued: std::collections::HashSet<String> = player.state.locked().queue.iter().map(|t| t.uri.clone()).collect();
         let fresh: Vec<&Track> = list.iter().flatten().filter(|t| !queued.contains(&t.uri) && !crate::dig::unwanted(t)).collect();
         // What these are like, a fresh batch, and one button to queue them all.
         // A row of fixed size: the heading as the other tabs have theirs, the song's

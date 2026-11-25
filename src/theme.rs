@@ -1,6 +1,7 @@
 //! The "rice": colours pulled from the desktop wallpaper, a blurred copy of it as
 //! the window backdrop, and the system's Nerd Font for text and icons.
 
+use crate::Locked;
 use eframe::egui::{self, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke};
 use std::path::PathBuf;
 use std::sync::RwLock;
@@ -413,7 +414,7 @@ static BASE: RwLock<Palette> = RwLock::new(Palette::FIRST_FRAME);
 static FADE: std::sync::Mutex<Option<(Palette, std::time::Instant)>> = std::sync::Mutex::new(None);
 /// Switches to `palette`, fading from the colours on screen now.
 pub fn apply(ctx: &egui::Context, palette: Palette) {
-    *FADE.lock().unwrap() = Some((pal(), std::time::Instant::now()));
+    *FADE.locked() = Some((pal(), std::time::Instant::now()));
     *BASE.write().unwrap() = palette;
     ctx.request_repaint();
 }
@@ -422,7 +423,7 @@ pub fn apply(ctx: &egui::Context, palette: Palette) {
 /// theme's own and stay so: the song's colours are the visualiser's, see `vibe`.)
 pub fn tick(ctx: &egui::Context) {
     const FADE_SECS: f32 = 0.4;
-    let mut fade = FADE.lock().unwrap();
+    let mut fade = FADE.locked();
     let Some((from, began)) = *fade else { return };
     let base = *BASE.read().unwrap();
     let k = began.elapsed().as_secs_f32() / FADE_SECS;

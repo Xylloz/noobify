@@ -1,6 +1,7 @@
 //! Spectrum visualiser, in the spirit of `cava`: listens to whatever this PC is
 //! playing (so it works for Spotify and YouTube alike) and turns it into bars.
 
+use crate::Locked;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -35,7 +36,7 @@ pub static TAP: Mutex<(VecDeque<f32>, f32, Option<std::time::Instant>)> = Mutex:
 
 /// Called by the sound output with each block it plays.
 pub fn tap(block: &[f32], rate: f32) {
-    let mut tap = TAP.lock().unwrap();
+    let mut tap = TAP.locked();
     tap.0.extend(block.iter().copied());
     let extra = tap.0.len().saturating_sub(WINDOW);
     tap.0.drain(..extra);
@@ -58,7 +59,7 @@ impl Viz {
             .build_input_stream(
                 &config.into(),
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    let mut buf = sink.lock().unwrap();
+                    let mut buf = sink.locked();
                     for frame in data.chunks(channels.max(1)) {
                         buf.push_back(frame.iter().sum::<f32>() / frame.len() as f32);
                     }
@@ -85,12 +86,12 @@ impl Viz {
         self.peaks.resize(count, (0.0, 0.0));
         // Our own output when it is the one playing; otherwise whatever the speakers carry.
         let own = {
-            let tap = TAP.lock().unwrap();
+            let tap = TAP.locked();
             tap.2.is_some_and(|at| at.elapsed().as_millis() < 250).then(|| (tap.0.iter().copied().collect::<Vec<f32>>(), tap.1))
         };
         let (mut re, rate) = match own {
             Some(own) => own,
-            None => (self.samples.lock().unwrap().iter().copied().collect(), self.rate),
+            None => (self.samples.locked().iter().copied().collect(), self.rate),
         };
         self.fall.resize(count, 0.0);
         self.last.resize(count, 0.0);

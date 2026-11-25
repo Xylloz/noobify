@@ -12,6 +12,7 @@
 //! The visualiser, its glow and the Orca plugin (through the local feed) all take
 //! their colours from here, so they agree. The app's own accents stay the theme's.
 
+use crate::Locked;
 use eframe::egui::Color32;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -434,7 +435,7 @@ pub fn kept() -> Option<&'static Vibe> {
 
 /// The vibe the song playing has now, if any.
 pub fn current() -> Option<&'static Vibe> {
-    SONG.lock().unwrap().as_ref().map(|s| &VIBES[s.now])
+    SONG.locked().as_ref().map(|s| &VIBES[s.now])
 }
 
 static SONG: Mutex<Option<Song>> = Mutex::new(None);
@@ -568,18 +569,18 @@ pub fn song(track: &crate::api::Track) {
     let family =
         crate::dig::families_in(&format!("{} {} {}", track.name, track.album, track.artists));
     let mut s = fresh(&track.uri, family);
-    let previous = SONG.lock().unwrap().as_ref().map(|old| old.now);
-    let lately = LATELY.lock().unwrap().clone();
+    let previous = SONG.locked().as_ref().map(|old| old.now);
+    let lately = LATELY.locked().clone();
     s.now = choose(&s, &lately);
     pair(&mut s, &lately);
     s.was = previous.unwrap_or(s.now);
-    LATELY.lock().unwrap().push(s.now);
+    LATELY.locked().push(s.now);
     {
-        let mut lately = LATELY.lock().unwrap();
+        let mut lately = LATELY.locked();
         let extra = lately.len().saturating_sub(6);
         lately.drain(..extra);
     }
-    *SONG.lock().unwrap() = Some(s);
+    *SONG.locked() = Some(s);
     // The artist's kind of music, looked up once per artist and remembered.
     let artist = track
         .credits
@@ -610,13 +611,13 @@ pub fn song(track: &crate::api::Track) {
 /// Changes what is known about the song `uri` (if it is still the one playing), then
 /// looks at its vibe again, while it is new enough that a change will not jar.
 fn update(uri: &str, f: impl FnOnce(&mut Song)) {
-    let mut song = SONG.lock().unwrap();
+    let mut song = SONG.locked();
     let Some(s) = song.as_mut().filter(|s| s.uri == uri) else {
         return;
     };
     f(s);
     if s.began.elapsed().as_secs_f32() < 12.0 {
-        let lately = LATELY.lock().unwrap().clone();
+        let lately = LATELY.locked().clone();
         let others: Vec<usize> = lately
             .iter()
             .take(lately.len().saturating_sub(1))
@@ -626,7 +627,7 @@ fn update(uri: &str, f: impl FnOnce(&mut Song)) {
         if best != s.now {
             (s.was, s.now, s.turned) = (s.now, best, Instant::now());
             pair(s, &others);
-            let mut lately = LATELY.lock().unwrap();
+            let mut lately = LATELY.locked();
             if let Some(last) = lately.last_mut() {
                 *last = best;
             }
@@ -642,7 +643,7 @@ pub fn map(uri: &str, map: crate::details::SongMap) {
 
 /// What the Orca plugin is told of the map, once per song.
 pub fn map_message() -> Option<serde_json::Value> {
-    let song = SONG.lock().unwrap();
+    let song = SONG.locked();
     let s = song.as_ref()?;
     let m = s.map.as_ref()?;
     Some(serde_json::json!({
@@ -669,14 +670,14 @@ pub fn tempo(uri: &str, bpm: f32, key: &str) {
 
 /// The song's length and where it is, for its intro and outro.
 pub fn clock(length_ms: u32, pos_ms: u32) {
-    *CLOCK.lock().unwrap() = (length_ms, pos_ms);
+    *CLOCK.locked() = (length_ms, pos_ms);
 }
 
 /// Each frame of sound while playing: `bars` from bass to treble, 0 to 1. Both the
 /// window (while it draws a visualiser) and the feed (while the plugin listens) call
 /// this; calls closer together than a frame are left out, so it keeps one pace.
 pub fn hear(bars: &[f32]) {
-    let mut song = SONG.lock().unwrap();
+    let mut song = SONG.locked();
     let Some(s) = song.as_mut() else { return };
     let dt = s.last.elapsed().as_secs_f32();
     if bars.is_empty() || dt < 0.025 {
@@ -699,7 +700,7 @@ pub fn hear(bars: &[f32]) {
     // Lift: how far above (or below) its own usual the song is playing now.
     let rel = (s.slow - s.mean) / (s.mean + 0.05);
     let mut want = (0.45 + rel * 1.6).clamp(0.0, 1.0);
-    let (length, pos) = *CLOCK.lock().unwrap();
+    let (length, pos) = *CLOCK.locked();
     // With the map, the bars a second and a half ahead lead, so the colours are on
     // their way up as a drop lands rather than after it.
     let ahead = s
@@ -770,7 +771,7 @@ pub fn hear(bars: &[f32]) {
     // Once the song's real energy has been heard, its vibe may change, once.
     if !s.rethought && s.heard > 20.0 {
         s.rethought = true;
-        let lately = LATELY.lock().unwrap().clone();
+        let lately = LATELY.locked().clone();
         let others: Vec<usize> = lately
             .iter()
             .take(lately.len().saturating_sub(1))
@@ -784,7 +785,7 @@ pub fn hear(bars: &[f32]) {
             (s.was, s.now, s.turned) = (s.now, best, Instant::now());
             pair(s, &others);
             drop(lately);
-            if let Some(last) = LATELY.lock().unwrap().last_mut() {
+            if let Some(last) = LATELY.locked().last_mut() {
                 *last = best;
             }
         }
@@ -799,7 +800,7 @@ pub fn now() -> Option<([Color32; 4], f32, f32)> {
     if let Some(v) = kept() {
         return Some((v.colors, 0.5, 0.5));
     }
-    let song = SONG.lock().unwrap();
+    let song = SONG.locked();
     let s = song.as_ref()?;
     let k = (s.turned.elapsed().as_secs_f32() / 3.0).min(1.0);
     let k = k * k * (3.0 - 2.0 * k);
@@ -821,7 +822,7 @@ pub fn fading() -> bool {
 /// them now (the one in front first), energy, mood, tempo, the section and the lift.
 pub fn message(pos_secs: f32) -> Option<serde_json::Value> {
     let (colors, lift, _) = now()?;
-    let song = SONG.lock().unwrap();
+    let song = SONG.locked();
     let s = song.as_ref()?;
     let v = kept().unwrap_or(&VIBES[s.now]);
     let front = colors[1].lerp_to_gamma(colors[2], lift * 0.8);

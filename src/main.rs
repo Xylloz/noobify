@@ -1219,7 +1219,7 @@ static LYRICS_LATELY: std::sync::Mutex<Option<std::collections::HashMap<String, 
 
 /// Whether this song's words came back unkept in the last half minute.
 fn lyrics_lately(uri: &str) -> bool {
-    LYRICS_LATELY.lock().unwrap().get_or_insert_with(Default::default).get(uri).is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+    LYRICS_LATELY.locked().get_or_insert_with(Default::default).get(uri).is_some_and(|at| at.elapsed() < Duration::from_secs(30))
 }
 
 /// Locks what the screen and the background share. A task that panicked while holding
@@ -1228,6 +1228,17 @@ fn lyrics_lately(uri: &str) -> bool {
 /// whatever locks it next, the screen included.
 pub(crate) fn lock<T: ?Sized>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `lock`, as a method: `player.state.locked()`, through an `Arc` as well.
+pub(crate) trait Locked<T: ?Sized> {
+    fn locked(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T: ?Sized> Locked<T> for std::sync::Mutex<T> {
+    fn locked(&self) -> std::sync::MutexGuard<'_, T> {
+        lock(self)
+    }
 }
 
 fn trace(what: &str) {
@@ -1860,7 +1871,7 @@ impl App {
             let (key, page) = self.ahead.remove(&ahead).unwrap();
             if let Some(hurry) = self.hurry.remove(&ahead) {
                 if page.tracks.is_empty() && page.sections.is_empty() {
-                    *hurry.waited.lock().unwrap() = Some(jobs::waited());
+                    *hurry.waited.locked() = Some(jobs::waited());
                 }
                 hurry.ticket.now();
             }
@@ -2889,7 +2900,7 @@ impl App {
         if self.demo {
             return;
         }
-        let s = player.state.lock().unwrap();
+        let s = player.state.locked();
         let Some(cur) = s.current().cloned() else { return };
         if !s.playing || s.loading {
             return;
@@ -3217,7 +3228,7 @@ impl App {
         let shown = self.show_queue && !self.side_party && self.queue_tab == 1;
         let find = move || {
             let found = if demo {
-                player.state.lock().unwrap().queue.iter().rev().take(8).filter(|t| t.uri != track.uri).cloned().collect()
+                player.state.locked().queue.iter().rev().take(8).filter(|t| t.uri != track.uri).cloned().collect()
             } else if youtube::refused() {
                 // Not while YouTube refuses this computer: asking keeps the refusal going.
                 Vec::new()
@@ -3707,7 +3718,7 @@ impl App {
                     // wanted now, and fetched again when the song plays (not before half
                     // a minute: an answer that's never kept was asked every second).
                     if !keep {
-                        LYRICS_LATELY.lock().unwrap().get_or_insert_with(Default::default).insert(uri, Instant::now());
+                        LYRICS_LATELY.locked().get_or_insert_with(Default::default).insert(uri, Instant::now());
                         continue;
                     }
                     self.lyric_kept.retain(|(u, ..)| *u != uri);
@@ -3718,7 +3729,7 @@ impl App {
                     // Kept on the song in the queue itself, so everything showing it
                     // (the bar, Now playing, the Discord status) has it.
                     if let Some(player) = &self.player {
-                        let mut s = player.state.lock().unwrap();
+                        let mut s = player.state.locked();
                         for t in s.queue.iter_mut().filter(|t| t.uri == uri && t.album_id.is_empty()) {
                             (t.album, t.album_id) = (record.album.clone(), record.album_id.clone());
                             if t.artist_id.is_empty() {
@@ -3833,7 +3844,7 @@ impl App {
                     if id == current && self.page.label == "dig" {
                         // Listening from this page, the dig goes on in the queue too.
                         if let Some(player) = &self.player {
-                            let playing = player.state.lock().unwrap().current().map(|t| t.uri.clone());
+                            let playing = player.state.locked().current().map(|t| t.uri.clone());
                             if playing.is_some_and(|uri| self.page.tracks.iter().any(|t| t.uri == uri)) {
                                 player.enqueue_all(more.clone());
                             }
@@ -4102,7 +4113,7 @@ impl App {
         // aren't really there (nothing goes to the relay). `--party queue` opens on its
         // queue, where each song says who added it.
         if std::env::args().any(|a| a == "--party") {
-            let coming = self.player.as_ref().map(|p| p.state.lock().unwrap().coming(6)).unwrap_or_default();
+            let coming = self.player.as_ref().map(|p| p.state.locked().coming(6)).unwrap_or_default();
             crate::along::demo_party(coming.iter().map(|t| t.uri.clone()).collect());
             let queue = std::env::args().skip_while(|a| a != "--party").nth(1).as_deref() == Some("queue");
             (self.show_queue, self.side_party) = (true, !queue);

@@ -12,6 +12,7 @@
 //! all of its 640, three times over; and scaled down here it is sharper than the
 //! GPU's plain shrinking made it.
 
+use crate::Locked;
 use eframe::egui::{self, load};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -54,7 +55,7 @@ fn tracing() -> bool {
 
 fn waiting(uri: &str) {
     if tracing() {
-        let mut w = WAITS.lock().unwrap();
+        let mut w = WAITS.locked();
         let w = w.get_or_insert_with(Default::default);
         let again = w.let_go.contains(uri);
         w.since.entry(uri.to_owned()).or_insert((Instant::now(), again));
@@ -63,7 +64,7 @@ fn waiting(uri: &str) {
 
 fn shown(uri: &str) {
     if tracing() {
-        let mut w = WAITS.lock().unwrap();
+        let mut w = WAITS.locked();
         let w = w.get_or_insert_with(Default::default);
         if let Some((at, again)) = w.since.remove(uri) {
             let ms = at.elapsed().as_millis() as u64;
@@ -75,7 +76,7 @@ fn shown(uri: &str) {
 
 /// The waits so far, for the memory line of `--trace`.
 pub fn waits() -> String {
-    let w = WAITS.lock().unwrap();
+    let w = WAITS.locked();
     let Some(w) = w.as_ref() else { return String::new() };
     let part = |(n, total, most, slow): (u32, u64, u64, u32)| format!("{n} (avg {} ms, max {most}, >100ms {slow})", total / n.max(1) as u64);
     format!("covers: first {}, again {}, let go {}", part(w.seen[0]), part(w.seen[1]), w.let_go.len())
@@ -208,13 +209,13 @@ impl Loader {
             let (queue, entries) = (if n < 6 { queue.clone() } else { saved_queue.clone() }, entries.clone());
             std::thread::spawn(move || {
                 loop {
-                    let Ok((url, ctx)) = queue.lock().unwrap().recv() else { break };
+                    let Ok((url, ctx)) = queue.locked().recv() else { break };
                     let entry = match fetch(plain(&url).0) {
                         Ok(bytes) => Entry::Ready(bytes),
                         Err(e) => Entry::Failed(e, Instant::now()),
                     };
                     // Dropped from memory while it was on its way: leave it dropped.
-                    if let Some(slot) = entries.lock().unwrap().get_mut(&url) {
+                    if let Some(slot) = entries.locked().get_mut(&url) {
                         *slot = entry;
                     }
                     ctx.request_repaint();
@@ -240,7 +241,7 @@ impl load::BytesLoader for Loader {
         if !uri.starts_with("http://") && !uri.starts_with("https://") {
             return Err(load::LoadError::NotSupported);
         }
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries.locked();
         match entries.get(uri) {
             Some(Entry::Ready(bytes)) => return Ok(load::BytesPoll::Ready { size: None, bytes: load::Bytes::Shared(bytes.clone()), mime: None }),
             Some(Entry::Pending) => return Ok(load::BytesPoll::Pending { size: None }),
@@ -255,15 +256,15 @@ impl load::BytesLoader for Loader {
     }
 
     fn forget(&self, uri: &str) {
-        self.entries.lock().unwrap().remove(uri);
+        self.entries.locked().remove(uri);
     }
 
     fn forget_all(&self) {
-        self.entries.lock().unwrap().clear();
+        self.entries.locked().clear();
     }
 
     fn byte_size(&self) -> usize {
-        self.entries.lock().unwrap().values().map(|e| if let Entry::Ready(b) = e { b.len() } else { 0 }).sum()
+        self.entries.locked().values().map(|e| if let Entry::Ready(b) = e { b.len() } else { 0 }).sum()
     }
 }
 
@@ -289,12 +290,12 @@ impl Shrink {
             let (queue, pictures) = (queue.clone(), pictures.clone());
             std::thread::spawn(move || {
                 loop {
-                    let Ok((uri, bytes, px, ctx)) = queue.lock().unwrap().recv() else { break };
+                    let Ok((uri, bytes, px, ctx)) = queue.locked().recv() else { break };
                     let done = match image::load_from_memory(&bytes) {
                         Ok(picture) => Picture::Ready(Arc::new(shrunk(picture, px))),
                         Err(e) => Picture::Failed(e.to_string()),
                     };
-                    if let Some(slot) = pictures.lock().unwrap().get_mut(&uri) {
+                    if let Some(slot) = pictures.locked().get_mut(&uri) {
                         *slot = done;
                     }
                     ctx.request_repaint();
@@ -328,7 +329,7 @@ impl load::ImageLoader for Shrink {
     fn load(&self, ctx: &egui::Context, uri: &str, _: load::SizeHint) -> load::ImageLoadResult {
         let Some(px) = plain(uri).1 else { return Err(load::LoadError::NotSupported) };
         {
-            let pictures = self.pictures.lock().unwrap();
+            let pictures = self.pictures.locked();
             match pictures.get(uri) {
                 Some(Picture::Ready(image)) => {
                     shown(uri);
@@ -347,7 +348,7 @@ impl load::ImageLoader for Shrink {
                     load::Bytes::Shared(shared) => shared,
                     load::Bytes::Static(once) => once.into(),
                 };
-                self.pictures.lock().unwrap().insert(uri.to_owned(), Picture::Pending);
+                self.pictures.locked().insert(uri.to_owned(), Picture::Pending);
                 let _ = self.jobs.send((uri.to_owned(), bytes, px, ctx.clone()));
                 Ok(load::ImagePoll::Pending { size: None })
             }
@@ -355,15 +356,15 @@ impl load::ImageLoader for Shrink {
     }
 
     fn forget(&self, uri: &str) {
-        self.pictures.lock().unwrap().remove(uri);
+        self.pictures.locked().remove(uri);
     }
 
     fn forget_all(&self) {
-        self.pictures.lock().unwrap().clear();
+        self.pictures.locked().clear();
     }
 
     fn byte_size(&self) -> usize {
-        self.pictures.lock().unwrap().values().map(|p| if let Picture::Ready(i) = p { i.pixels.len() * 4 } else { 0 }).sum()
+        self.pictures.locked().values().map(|p| if let Picture::Ready(i) = p { i.pixels.len() * 4 } else { 0 }).sum()
     }
 }
 
@@ -464,7 +465,7 @@ pub fn trim(ctx: &egui::Context) {
         stale
     };
     if tracing() {
-        WAITS.lock().unwrap().get_or_insert_with(Default::default).let_go.extend(stale.iter().cloned());
+        WAITS.locked().get_or_insert_with(Default::default).let_go.extend(stale.iter().cloned());
     }
     for url in stale {
         ctx.forget_image(&url);

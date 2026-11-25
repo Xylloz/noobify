@@ -6,6 +6,7 @@
 //! signs in the same way: it can be shut for hours. The session is what the Spotify
 //! player itself reads its library through, and is not counted that way.
 
+use crate::Locked;
 use librespot_core::Session;
 
 /// One field of a protobuf message: its number and what it holds.
@@ -425,8 +426,8 @@ pub fn fill(player: &crate::player::PlayerHandle, uris: Vec<String>) {
     }
     let total = uris.len();
     for (n, some) in uris.chunks(50).enumerate() {
-        *FILLING.lock().unwrap() = Some((n * 50, total));
-        while crate::now_secs().saturating_sub(BUSY.load(std::sync::atomic::Ordering::Relaxed)) < 4 || player.state.lock().unwrap().loading {
+        *FILLING.locked() = Some((n * 50, total));
+        while crate::now_secs().saturating_sub(BUSY.load(std::sync::atomic::Ordering::Relaxed)) < 4 || player.state.locked().loading {
             std::thread::sleep(Duration::from_millis(500));
         }
         if player.through(|session| async move { songs(&session, some).await }).is_err() {
@@ -434,7 +435,7 @@ pub fn fill(player: &crate::player::PlayerHandle, uris: Vec<String>) {
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    *FILLING.lock().unwrap() = None;
+    *FILLING.locked() = None;
 }
 
 /// A playlist's name, description and picture, for one opened from a link.
@@ -475,13 +476,13 @@ static LIKED: std::sync::Mutex<Option<Liked>> = std::sync::Mutex::new(None);
 /// Forgets the liked songs read last, so the next look reads them from Spotify again
 /// (the Liked Songs page's refresh).
 pub fn forget_liked() {
-    *LIKED.lock().unwrap() = None;
+    *LIKED.locked() = None;
 }
 
 /// `liked_shared` with when each was liked.
 pub fn liked_timed_shared(player: &crate::player::PlayerHandle) -> Result<std::sync::Arc<Vec<(String, u64)>>, String> {
     liked_shared(player)?;
-    LIKED.lock().unwrap().as_ref().map(|l| l.2.clone()).ok_or_else(|| "Spotify's liked songs couldn't be read".to_owned())
+    LIKED.locked().as_ref().map(|l| l.2.clone()).ok_or_else(|| "Spotify's liked songs couldn't be read".to_owned())
 }
 
 /// The liked songs, read once and shared for a few minutes: every page that opens asks
@@ -492,7 +493,7 @@ pub fn liked_shared(player: &crate::player::PlayerHandle) -> Result<std::sync::A
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     static READING: Mutex<()> = Mutex::new(());
-    let fresh = || LIKED.lock().unwrap().as_ref().filter(|(at, _, _)| at.elapsed() < Duration::from_secs(300)).map(|(_, l, _)| l.clone());
+    let fresh = || LIKED.locked().as_ref().filter(|(at, _, _)| at.elapsed() < Duration::from_secs(300)).map(|(_, l, _)| l.clone());
     if let Some(l) = fresh() {
         return Ok(l);
     }
@@ -502,7 +503,7 @@ pub fn liked_shared(player: &crate::player::PlayerHandle) -> Result<std::sync::A
     }
     let timed = Arc::new(player.through(|session| async move { liked_timed(&session).await })??);
     let l = Arc::new(timed.iter().map(|(uri, _)| uri.clone()).collect::<Vec<_>>());
-    *LIKED.lock().unwrap() = Some((Instant::now(), l.clone(), timed));
+    *LIKED.locked() = Some((Instant::now(), l.clone(), timed));
     Ok(l)
 }
 

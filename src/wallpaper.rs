@@ -9,6 +9,7 @@
 //! often right where the desktop is. Where a loop starts again, its last half second
 //! fades into its first, so it never jumps.
 
+use crate::Locked;
 use eframe::egui;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -262,14 +263,14 @@ const SEAM: f64 = 0.5;
 
 /// Sets the video for the Desktop theme now (None: there isn't one).
 pub fn set_source(source: Option<(PathBuf, SystemTime)>) {
-    *SOURCE.lock().unwrap() = source;
+    *SOURCE.locked() = source;
 }
 
 /// Called every frame: whether the moving wallpaper could be seen now. Starts it the
 /// first time.
 pub fn want(ctx: &egui::Context, now: bool) {
     WANTED.store(now, Ordering::Relaxed);
-    if now && MOVING.load(Ordering::Relaxed) && SOURCE.lock().unwrap().is_some() {
+    if now && MOVING.load(Ordering::Relaxed) && SOURCE.locked().is_some() {
         static STARTED: OnceLock<()> = OnceLock::new();
         STARTED.get_or_init(|| {
             let ctx = ctx.clone();
@@ -280,12 +281,12 @@ pub fn want(ctx: &egui::Context, now: bool) {
 
 /// The newest picture of the moving wallpaper, if newer than `seen`.
 pub fn frame(seen: u64) -> Option<(u64, egui::ColorImage)> {
-    FRAME.lock().unwrap().as_ref().filter(|(n, _)| *n != seen).map(|(n, img)| (*n, img.clone()))
+    FRAME.locked().as_ref().filter(|(n, _)| *n != seen).map(|(n, img)| (*n, img.clone()))
 }
 
 /// Whether the moving wallpaper is playing.
 pub fn playing() -> bool {
-    FRAME.lock().unwrap().is_some()
+    FRAME.locked().is_some()
 }
 
 /// What to play, while it should play.
@@ -302,7 +303,7 @@ fn wanted() -> Option<(PathBuf, SystemTime)> {
             }
         }
     };
-    (WANTED.load(Ordering::Relaxed) && MOVING.load(Ordering::Relaxed) && !battery).then(|| SOURCE.lock().unwrap().clone()).flatten()
+    (WANTED.load(Ordering::Relaxed) && MOVING.load(Ordering::Relaxed) && !battery).then(|| SOURCE.locked().clone()).flatten()
 }
 
 /// A video's length in seconds and picture size, from what ffmpeg says on opening it.
@@ -387,7 +388,7 @@ fn run(ctx: &egui::Context) {
                 }
             }
             _ => {
-                if FRAME.lock().unwrap().take().is_some() {
+                if FRAME.locked().take().is_some() {
                     ctx.request_repaint();
                 }
                 std::thread::sleep(Duration::from_millis(250));
@@ -423,7 +424,7 @@ fn play(ctx: &egui::Context, video: &Path, since: SystemTime) -> bool {
     // Where the clock is now, in the video's own time.
     let now_at = || seam + SystemTime::now().duration_since(since).unwrap_or_default().as_secs_f64().rem_euclid(lap);
 
-    let mut serial = FRAME.lock().unwrap().as_ref().map_or(0, |(n, _)| *n);
+    let mut serial = FRAME.locked().as_ref().map_or(0, |(n, _)| *n);
     let mut at = now_at();
     crate::trace(&format!("wallpaper: playing {} from {at:.1} s of {length:.1}", video.display()));
     let mut due = Instant::now();
@@ -469,7 +470,7 @@ fn play(ctx: &egui::Context, video: &Path, since: SystemTime) -> bool {
         let wait = due.saturating_duration_since(Instant::now());
         std::thread::sleep(wait);
         serial += 1;
-        *FRAME.lock().unwrap() = Some((serial, egui::ColorImage::from_rgb([WIDE, high], &px)));
+        *FRAME.locked() = Some((serial, egui::ColorImage::from_rgb([WIDE, high], &px)));
         shown = true;
         ctx.request_repaint();
         at += 1.0 / FPS;

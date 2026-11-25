@@ -15,6 +15,7 @@
 //!        {"cmd":"volume","v":0.7}   between 0 and 1
 //!        {"cmd":"show"}             bring the window forward (a second noobify sends this)
 
+use crate::Locked;
 use crate::player::PlayerHandle;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -111,7 +112,7 @@ pub fn show_running() -> bool {
 
 /// Starts the feed (once) and points it at `player`. While the port is taken it keeps trying.
 pub fn serve(player: PlayerHandle) {
-    let first = PLAYER.lock().unwrap().replace(player).is_none();
+    let first = PLAYER.locked().replace(player).is_none();
     if first {
         crate::along::from_args();
     }
@@ -144,7 +145,7 @@ pub fn serve(player: PlayerHandle) {
 }
 
 pub(crate) fn player() -> Option<PlayerHandle> {
-    PLAYER.lock().unwrap().clone()
+    PLAYER.locked().clone()
 }
 
 fn read(stream: TcpStream) {
@@ -206,7 +207,7 @@ fn read(stream: TcpStream) {
 
 pub(crate) fn state() -> Value {
     let Some(player) = player() else { return json!({"t": "s", "track": null, "playing": false}) };
-    let s = player.state.lock().unwrap();
+    let s = player.state.locked();
     let track = s.current().map(|t| {
         json!({
             "uri": t.uri,
@@ -306,7 +307,7 @@ impl Spectrum {
 
     fn frame(&mut self, dt: f32, playing: bool) -> (Vec<u8>, u8) {
         let own = {
-            let tap = crate::viz::TAP.lock().unwrap();
+            let tap = crate::viz::TAP.locked();
             tap.2.is_some_and(|at| at.elapsed().as_millis() < 250).then(|| (tap.0.iter().copied().collect::<Vec<f32>>(), tap.1))
         };
         let mut target = [0.0f32; BARS];
