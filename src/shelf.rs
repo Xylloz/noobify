@@ -91,6 +91,8 @@ pub struct Listed {
     /// Their user name, not what they are called.
     pub owner: String,
     pub art: Option<String>,
+    /// When it was put in the list, in unix seconds (0 when not known).
+    pub added: u64,
 }
 
 /// The listener's playlists, their own and the ones they follow, in their order.
@@ -131,7 +133,8 @@ pub async fn playlists(session: &Session) -> Result<Vec<Listed>, String> {
             if let Some(revision) = inner(about, 1).first() {
                 crate::lists::note_latest(id, revision, number(about, 3).map(|n| n as usize));
             }
-            found.push(Some(Listed { id: id.to_owned(), name, owner: text(about, 5), art: sized.map(|(_, url)| url).or(own) }));
+            let added = inner(item, 2).first().and_then(|attributes| number(attributes, 2)).unwrap_or(0) / 1000;
+            found.push(Some(Listed { id: id.to_owned(), name, owner: text(about, 5), art: sized.map(|(_, url)| url).or(own), added }));
         }
         if total.is_none_or(|total| found.len() >= total) || found.len() == before {
             break;
@@ -256,12 +259,13 @@ pub async fn library(session: &Session) -> Result<(Vec<Card>, Vec<Card>, Vec<Car
                 Some(art) => Some(art),
                 None => first_cover(&session, &list.id).await,
             };
-            Some(Card { id: list.id, name: list.name, sub: owner, art, date: String::new(), by: Vec::new() })
+            Some(Card { id: list.id, name: list.name, sub: owner, art, date: String::new(), by: Vec::new(), added: list.added })
         }
     })
     .await;
-    let uris = |found: Result<Vec<(String, u64)>, String>, kind: &str| -> Vec<SpotifyUri> { found.unwrap_or_default().iter().filter(|(uri, _)| uri.starts_with(kind)).filter_map(|(uri, _)| SpotifyUri::from_uri(uri).ok()).collect() };
-    let albums = each(uris(kept_here, "spotify:album:"), |uri| {
+    // (Each with when it was saved or followed.)
+    let uris = |found: &Result<Vec<(String, u64)>, String>, kind: &str| -> Vec<(SpotifyUri, u64)> { found.as_ref().map(Vec::as_slice).unwrap_or_default().iter().filter(|(uri, _)| uri.starts_with(kind)).filter_map(|(uri, at)| Some((SpotifyUri::from_uri(uri).ok()?, *at))).collect() };
+    let albums = each(uris(&kept_here, "spotify:album:"), |(uri, added)| {
         let session = session.clone();
         async move {
             let album = librespot_metadata::Album::get(&session, &uri).await.ok()?;
@@ -272,15 +276,16 @@ pub async fn library(session: &Session) -> Result<(Vec<Card>, Vec<Card>, Vec<Car
                 art: picture(album.covers.0.iter().chain(album.cover_group.0.iter()), 320),
                 date: format!("{:04}-{:02}-{:02}", album.date.year(), album.date.month() as u8, album.date.day()),
                 by: album.artists.0.iter().map(|a| (a.name.clone(), a.id.to_id().unwrap_or_default())).collect(),
+                added,
             })
         }
     })
     .await;
-    let artists = each(uris(followed, "spotify:artist:"), |uri| {
+    let artists = each(uris(&followed, "spotify:artist:"), |(uri, added)| {
         let session = session.clone();
         async move {
             let artist = librespot_metadata::Artist::get(&session, &uri).await.ok()?;
-            Some(Card { id: uri.to_id().ok()?, name: artist.name.clone(), sub: "Artist".into(), art: picture(artist.portraits.0.iter().chain(artist.portrait_group.0.iter()), 320), date: String::new(), by: Vec::new() })
+            Some(Card { id: uri.to_id().ok()?, name: artist.name.clone(), sub: "Artist".into(), art: picture(artist.portraits.0.iter().chain(artist.portrait_group.0.iter()), 320), date: String::new(), by: Vec::new(), added })
         }
     })
     .await;

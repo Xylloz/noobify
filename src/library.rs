@@ -58,7 +58,8 @@ pub fn playlists(from_spotify: &[Card]) -> Vec<Card> {
     let own = load();
     let firsts = youtube::first_covers();
     let picked = |id: &str| own.covers.get(id).filter(|f| std::path::Path::new(f.as_str()).exists()).map(|f| file_url(f));
-    let made = own.lists.iter().map(|(id, name)| Card { id: id.clone(), name: name.clone(), art: picked(id).or_else(|| firsts.get(id).cloned()), ..Default::default() });
+    // (Made when its id says: "own:" and the time in ms.)
+    let made = own.lists.iter().map(|(id, name)| Card { id: id.clone(), name: name.clone(), art: picked(id).or_else(|| firsts.get(id).cloned()), added: id.strip_prefix("own:").and_then(|ms| ms.parse::<u64>().ok()).map_or(0, |ms| ms / 1000), ..Default::default() });
     let read = from_spotify.iter().map(|c| Card {
         name: own.names.get(&c.id).unwrap_or(&c.name).clone(),
         art: picked(&c.id).or_else(|| c.art.clone()).or_else(|| firsts.get(&c.id).cloned()),
@@ -141,7 +142,7 @@ pub fn follow(artist: &Card, on: bool) {
     change(|own| {
         own.artists.retain(|a| a.id != artist.id);
         if on {
-            own.artists.insert(0, artist.clone());
+            own.artists.insert(0, Card { added: crate::now_secs(), ..artist.clone() });
         }
     });
 }

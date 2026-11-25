@@ -321,9 +321,113 @@ pub fn added_words(at: u64, now: u64) -> String {
     }
 }
 
+/// How Your Library lists what isn't pinned (the pins keep their own order on top,
+/// and Liked Songs stays first). Kept in the config.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LibSort {
+    /// Last opened or played from first; what was never opened keeps its usual order
+    /// after them.
+    #[default]
+    Played,
+    /// Last put in the library first: saved, followed or made.
+    Added,
+    Name,
+    /// By who made it: a playlist's owner, an album's artists.
+    Creator,
+}
+
+impl LibSort {
+    pub const ALL: [LibSort; 4] = [LibSort::Played, LibSort::Added, LibSort::Name, LibSort::Creator];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            LibSort::Played => "Recently played",
+            LibSort::Added => "Recently added",
+            LibSort::Name => "A–Z",
+            LibSort::Creator => "Creator",
+        }
+    }
+}
+
+fn opened_file() -> std::path::PathBuf {
+    crate::config::dir().join("library-opened.json")
+}
+
+/// When each thing in the library (by its id) was last opened or played from, in
+/// unix seconds, for its Recently played.
+static OPENED: crate::store::Store<HashMap<String, u64>> = crate::store::Store::new(opened_file, "when your library was last played");
+
+/// Notes that the library's `id` was opened or played from just now.
+pub fn opened(id: &str) {
+    let now = crate::now_secs();
+    OPENED.edit_if(|all| {
+        let was = all.insert(id.to_owned(), now);
+        ((), was != Some(now))
+    });
+}
+
+/// `items` put in `sort`'s order, `card` saying what each one is. Stable: alike, and
+/// with nothing to sort by (never opened, no date, no creator), they keep the order
+/// they came in, after the rest.
+pub fn library_order<T>(items: &mut [T], sort: LibSort, card: impl Fn(&T) -> &crate::api::Card) {
+    let opened = OPENED.read(|all| all.clone());
+    library_order_with(items, sort, card, &opened);
+}
+
+fn library_order_with<T>(items: &mut [T], sort: LibSort, card: impl Fn(&T) -> &crate::api::Card, opened: &HashMap<String, u64>) {
+    let by = |c: &crate::api::Card| -> Option<By> {
+        let words = |s: &str| Some(By::Words(s.trim().to_lowercase())).filter(|w| *w != By::Words(String::new()));
+        match sort {
+            // (Newest first: counted down from the top.)
+            LibSort::Played => opened.get(&c.id).map(|at| By::Number(u64::MAX - at)),
+            LibSort::Added => Some(By::Number(u64::MAX - c.added)).filter(|_| c.added > 0),
+            LibSort::Name => words(&c.name),
+            // (An artist is no one's creation; their own name sorts them.)
+            LibSort::Creator => words(if c.sub == "Artist" { &c.name } else { &c.sub }),
+        }
+    };
+    items.sort_by_cached_key(|t| {
+        let key = by(card(t));
+        (key.is_none(), key)
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn card(id: &str, name: &str, sub: &str, added: u64) -> crate::api::Card {
+        crate::api::Card { id: id.into(), name: name.into(), sub: sub.into(), added, ..Default::default() }
+    }
+
+    #[test]
+    fn the_library_sorts_each_way_and_keeps_its_order_where_it_knows_nothing() {
+        let items = vec![card("a", "beta", "Zed", 0), card("b", "Alpha", "", 300), card("c", "gamma", "amy", 100), card("d", "Delta", "Artist", 200)];
+        let ids = |sort, opened: &HashMap<String, u64>| {
+            let mut got = items.clone();
+            library_order_with(&mut got, sort, |c| c, opened);
+            got.iter().map(|c| c.id.as_str()).collect::<String>()
+        };
+        let opened: HashMap<String, u64> = [("c".to_owned(), 50), ("a".to_owned(), 90)].into();
+        assert_eq!(ids(LibSort::Played, &opened), "acbd");
+        assert_eq!(ids(LibSort::Played, &HashMap::new()), "abcd");
+        assert_eq!(ids(LibSort::Added, &opened), "bdca");
+        assert_eq!(ids(LibSort::Name, &opened), "badc");
+        // (amy, Delta the artist, Zed; the playlist with no creator last.)
+        assert_eq!(ids(LibSort::Creator, &opened), "cdab");
+    }
+
+    #[test]
+    fn the_librarys_sort_is_kept_in_the_config() {
+        let mut c = crate::config::Config::default();
+        assert_eq!(c.lib_sort, LibSort::Played);
+        c.lib_sort = LibSort::Creator;
+        let back: crate::config::Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.lib_sort, LibSort::Creator);
+        let old: crate::config::Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.lib_sort, LibSort::Played);
+    }
 
     struct Told {
         downloaded: Vec<&'static str>,

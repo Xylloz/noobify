@@ -1128,7 +1128,12 @@ impl App {
             let icon = Rect::from_min_size(pos2(row.left() + INSET - 6.0, row.top()), vec2(32.0, 32.0));
             fold(self, ui, icon);
             // (Shown and put away by its icon at the top left, beside the logo.)
-            text_in(ui, Rect::from_min_max(pos2(icon.right() + 4.0, row.top()), pos2(row.right() - 30.0, row.bottom())), "Your Library", 15.0, p.text);
+            text_in(ui, Rect::from_min_max(pos2(icon.right() + 4.0, row.top()), pos2(row.right() - 56.0, row.bottom())), "Your Library", 15.0, p.text);
+            // (How it's sorted, an icon just before the new playlist button.)
+            if let Some(sort) = library_sort_control(ui, Rect::from_center_size(pos2(row.right() - 40.0, row.center().y), vec2(24.0, 26.0)), self.lib_sort) {
+                self.lib_sort = sort;
+                config::update(|c| c.lib_sort = sort);
+            }
             new_playlist(self, ui, Rect::from_center_size(pos2(row.right() - 13.0, row.center().y), vec2(26.0, 26.0)));
             ui.add_space(8.0);
         }
@@ -1193,6 +1198,7 @@ impl App {
                 listed.extend(list.iter().map(|c| (kind, Pin::new(shelf, &c.id), c)));
             }
         }
+        crate::arrange::library_order(&mut listed, self.lib_sort, |(_, _, c)| c);
         let (listed, pins) = crate::pinned::ordered(&crate::pinned::all(), listed, |(_, key, _)| key.clone());
         let mut pin: Option<(Pin, bool)> = None;
         let mut rename = None;
@@ -1594,7 +1600,7 @@ impl App {
                             if let Some(id) = &artist {
                                 // The artist as the page has them, picture and all, is what
                                 // the library keeps and what the station is named for.
-                                let me = Card { id: id.clone(), name: self.page.title.clone(), sub: "Artist".into(), art: self.page.art.clone(), date: String::new(), by: Vec::new() };
+                                let me = Card { id: id.clone(), name: self.page.title.clone(), sub: "Artist".into(), art: self.page.art.clone(), date: String::new(), by: Vec::new(), added: 0 };
                                 let following = self.artists.iter().any(|a| a.id == *id);
                                 if chip(ui, if following { "Following" } else { "Follow" }, following) {
                                     act = Some(Act::Follow(me.clone(), !following));
@@ -5211,6 +5217,26 @@ fn list_chips(ui: &mut Ui, tracks: &[Track], only: &crate::arrange::Only) -> Opt
         }
     });
     (out != *only).then_some(out)
+}
+
+/// The library's sort, an icon at `at` with the menu it opens. Gives the one picked.
+fn library_sort_control(ui: &mut Ui, at: Rect, sort: crate::arrange::LibSort) -> Option<crate::arrange::LibSort> {
+    use crate::arrange::LibSort;
+    let p = pal();
+    let resp = ui.interact(at, ui.scope_id().with("library-sort"), Sense::click());
+    icon_at(ui, at.center(), "\u{f0dc}", 13.0, if resp.hovered() { p.text } else { p.dim });
+    let resp = hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), &format!("Sort your library: {}", sort.name().to_lowercase()));
+    let mut picked = None;
+    egui::Popup::menu(&resp).show(|ui| {
+        ui.set_min_width(150.0);
+        ui.label(RichText::new("Sort by").size(11.5).color(p.dim));
+        for way in LibSort::ALL {
+            if ui.add(egui::Button::selectable(way == sort, way.name())).clicked() {
+                picked = Some(way);
+            }
+        }
+    });
+    picked.filter(|&way| way != sort)
 }
 
 /// How wide `sort_control` is drawn, with its words or as an icon.

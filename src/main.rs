@@ -334,7 +334,7 @@ fn search_order(mut known: Vec<Track>, mut uploads: Vec<Track>, lead: usize) -> 
 }
 
 fn radio_card(t: &Track) -> Card {
-    Card { id: t.uri.clone(), name: format!("{} Radio", t.name), sub: t.artists.clone(), art: t.art_big.clone().or(t.art.clone()), date: String::new(), by: t.credits.clone() }
+    Card { id: t.uri.clone(), name: format!("{} Radio", t.name), sub: t.artists.clone(), art: t.art_big.clone().or(t.art.clone()), date: String::new(), by: t.credits.clone(), added: 0 }
 }
 
 struct App {
@@ -383,6 +383,8 @@ struct App {
     lib_filter: Option<Kind>,
     /// The library folded into a rail of covers (see `config::lib_rail`).
     lib_rail: bool,
+    /// How the library lists what isn't pinned (see `config::lib_sort`).
+    lib_sort: arrange::LibSort,
     /// The library closed altogether (see `config::lib_hidden`).
     lib_hidden: bool,
     /// The library opened full on Now Playing, where it shows folded at first (and where
@@ -1290,6 +1292,7 @@ fn distinct_albums(tracks: &[Track]) -> Vec<Card> {
                 art: t.art_big.clone(),
                 date: String::new(),
                 by: t.credits.clone(),
+                added: 0,
             });
         }
     }
@@ -1303,7 +1306,7 @@ fn shelf(title: &str, kind: Kind, cards: Vec<Card>) -> Section {
 /// The station that plays songs like an artist's.
 fn artist_radio(id: &str, name: &str, art: Option<String>) -> Card {
     let uri = if catalog::is_found(id) { id.to_owned() } else { format!("spotify:artist:{id}") };
-    Card { id: uri, name: format!("{name} Radio"), sub: name.to_owned(), art, date: String::new(), by: vec![(name.to_owned(), id.to_owned())] }
+    Card { id: uri, name: format!("{name} Radio"), sub: name.to_owned(), art, date: String::new(), by: vec![(name.to_owned(), id.to_owned())], added: 0 }
 }
 
 /// The line under an artist's name: only what Spotify's session really says, which
@@ -1450,6 +1453,7 @@ impl App {
             artists: library::artists(&[]),
             lib_filter: None,
             lib_rail: config::load().lib_rail,
+            lib_sort: config::load().lib_sort,
             lib_hidden: config::load().lib_hidden,
             lib_open_playing: false,
             theater_lit: false,
@@ -1869,6 +1873,10 @@ impl App {
         self.popular_all = false;
         self.releases_loading = false;
         self.playing_from = None;
+        // (For the library's Recently played.)
+        if let Nav::Playlist(Card { id, .. }) | Nav::Album(id) | Nav::Artist(Card { id, .. }) | Nav::YouTube(id) = &nav {
+            arrange::opened(id);
+        }
 
         // Pages that need no network.
         match &nav {
@@ -3348,6 +3356,9 @@ impl App {
     /// The play button on a cover. A video plays alone (songs like it follow, as a
     /// radio would pick them); anything else is fetched and played from its first song.
     fn play_card(&mut self, ctx: &egui::Context, kind: Kind, c: Card) {
+        if matches!(kind, Kind::Playlist | Kind::Album | Kind::Artist | Kind::YtList) {
+            arrange::opened(&c.id);
+        }
         if kind == Kind::YtVideo && youtube::is_record(&c.id) {
             let (tx, ctx) = (self.tx.clone(), ctx.clone());
             std::thread::spawn(move || {
@@ -4173,6 +4184,10 @@ impl App {
             if let Some(sort) = arrange::Sort::ALL.into_iter().find(|s| format!("{s:?}").eq_ignore_ascii_case(name) || s.name().eq_ignore_ascii_case(name)) {
                 self.view = (self.visit, arrange::View { sort, desc, ..self.view.1 });
             }
+        }
+        // `--lib-sort played|added|name|creator`: the library listed that way.
+        if let Some(sort) = std::env::args().skip_while(|a| a != "--lib-sort").nth(1) {
+            self.lib_sort = serde_json::from_value(serde_json::Value::String(sort)).unwrap_or_default();
         }
         // `--chips`: the filter's chips open under the page's header. `--only youtube,
         // downloaded,video,unplayed`: the list kept to those, as its chips do.

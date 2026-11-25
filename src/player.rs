@@ -1442,7 +1442,7 @@ impl Engine {
                 };
                 let date = format!("{:04}-{:02}-{:02}", album.date.year(), album.date.month() as u8, album.date.day());
                 let by = album.artists.0.iter().map(|a| (a.name.clone(), a.id.to_id().unwrap_or_default())).collect();
-                Some((i, Card { id, name: album.name.clone(), sub, art: Some(format!("https://i.scdn.co/image/{}", cover.id.to_base16().ok()?)), date, by }))
+                Some((i, Card { id, name: album.name.clone(), sub, art: Some(format!("https://i.scdn.co/image/{}", cover.id.to_base16().ok()?)), date, by, added: 0 }))
             });
         }
         let mut cards: Vec<(usize, Card)> = jobs.join_all().await.into_iter().flatten().collect();
@@ -1477,6 +1477,7 @@ impl Engine {
             art: tracks.first().and_then(|t| t.art_big.clone()),
             date: format!("{:04}", album.date.year()),
             by: album.artists.0.iter().map(|a| (a.name.clone(), a.id.to_id().unwrap_or_default())).collect(),
+            added: 0,
         };
         Ok(Album { card, tracks })
     }

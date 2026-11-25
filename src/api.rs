@@ -56,6 +56,9 @@ pub struct Card {
     /// The artists `sub` names, as (name, id), when it names them: each one is a link
     /// to their page.
     pub by: Vec<(String, String)>,
+    /// When it was put in the library, in unix seconds (0 when not known), for the
+    /// library's Recently added.
+    pub added: u64,
 }
 
 #[derive(Default)]
@@ -142,6 +145,7 @@ fn album_card(v: &Value) -> Option<Card> {
         art: image(&v["images"], 200),
         date: s(&v["release_date"]),
         by: v["artists"].as_array().into_iter().flatten().map(|a| (s(&a["name"]), s(&a["id"]))).collect(),
+        added: 0,
     })
 }
 
@@ -153,6 +157,7 @@ fn artist_card(v: &Value) -> Option<Card> {
         art: image(&v["images"], 200),
         date: String::new(),
         by: Vec::new(),
+        added: 0,
     })
 }
 
@@ -164,6 +169,7 @@ fn playlist_card(v: &Value) -> Option<Card> {
         art: image(&v["images"], 200),
         date: String::new(),
         by: Vec::new(),
+        added: 0,
     })
 }
 
