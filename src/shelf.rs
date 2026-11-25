@@ -142,12 +142,18 @@ pub async fn playlists(session: &Session) -> Result<Vec<Listed>, String> {
 /// What the listener keeps of one kind, newest first, as (uri, when added in seconds):
 /// `"collection"` is their liked songs and saved albums, `"artist"` who they follow.
 pub async fn kept(session: &Session, set: &str) -> Result<Vec<(String, u64)>, String> {
-    kept_pages(session, set, false).await
+    let mut found = kept_unsorted(session, set, false).await?;
+    found.sort_by(|a, b| b.1.cmp(&a.1));
+    Ok(found)
 }
 
-/// `kept`, or only its first page (300) when `first`: enough to show something while
-/// a big collection is read in full.
-async fn kept_pages(session: &Session, set: &str, first: bool) -> Result<Vec<(String, u64)>, String> {
+/// The collection's first page in the order Spotify sent it.
+async fn kept_page_as_sent(session: &Session, set: &str) -> Result<Vec<(String, u64)>, String> {
+    kept_unsorted(session, set, true).await
+}
+
+/// A collection as Spotify sends it, or only its first page (300) when `first`.
+async fn kept_unsorted(session: &Session, set: &str, first: bool) -> Result<Vec<(String, u64)>, String> {
     let mut headers = http::HeaderMap::new();
     headers.insert(http::header::CONTENT_TYPE, http::HeaderValue::from_static("application/vnd.collection-v2.spotify.proto"));
     let (mut found, mut page) = (Vec::new(), String::new());
@@ -178,8 +184,13 @@ async fn kept_pages(session: &Session, set: &str, first: bool) -> Result<Vec<(St
             break;
         }
     }
-    found.sort_by(|a, b| b.1.cmp(&a.1));
     Ok(found)
+}
+
+/// Whether a page of the collection, as it came, runs newest first: only then is the
+/// first page the newest songs of all (and not, say, the oldest, or no order at all).
+fn newest_first(page: &[(String, u64)]) -> bool {
+    page.windows(2).all(|w| w[0].1 >= w[1].1)
 }
 
 use crate::api::{Card, Track};
@@ -447,8 +458,15 @@ pub async fn about_playlist(session: &Session, id: &str) -> Result<(String, Stri
 
 /// The newest of the liked songs, from one page of the collection: a list of 4000
 /// takes 14 pages, and the Liked Songs page shows these while the rest are read.
+/// Empty when that page doesn't come newest first, so is not sure to be the newest:
+/// shown first, older songs would sit above the whole list once it is read.
 pub async fn liked_first(session: &Session) -> Result<Vec<(String, u64)>, String> {
-    Ok(kept_pages(session, "collection", true).await?.into_iter().filter(|(uri, _)| uri.starts_with("spotify:track:")).collect())
+    let page = kept_page_as_sent(session, "collection").await?;
+    if !newest_first(&page) {
+        crate::trace("liked: the collection's first page isn't newest first; reading it all before showing any");
+        return Ok(Vec::new());
+    }
+    Ok(page.into_iter().filter(|(uri, _)| uri.starts_with("spotify:track:")).collect())
 }
 
 type Liked = (std::time::Instant, std::sync::Arc<Vec<String>>, std::sync::Arc<Vec<(String, u64)>>);
@@ -532,5 +550,17 @@ mod listing_tests {
         assert!(gap.unloaded());
         assert!(crate::youtube::source_for(&gap, true).is_none());
         assert!(!local_song("spotify:local::::1").unwrap().unloaded());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_a_page_that_comes_newest_first_is_shown_first() {
+        let page = |times: &[u64]| times.iter().map(|t| (format!("spotify:track:{t}"), *t)).collect::<Vec<_>>();
+        assert!(super::newest_first(&page(&[30, 20, 20, 10])));
+        assert!(!super::newest_first(&page(&[10, 20, 30])));
+        assert!(!super::newest_first(&page(&[30, 10, 20])));
+        assert!(super::newest_first(&page(&[])));
     }
 }
