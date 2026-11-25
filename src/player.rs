@@ -50,6 +50,11 @@ pub struct State {
     /// the ones still to come go, and the queue is the listener's own until it runs
     /// out and is filled again.
     auto: std::collections::HashSet<String>,
+    /// Songs the listener queued themselves, still to come, by uri: their own queue,
+    /// played right after the song playing and before the rest of what was started (a
+    /// playlist, an album, a page's songs), each new one after the last. A song leaves
+    /// it as it starts.
+    mine: std::collections::HashSet<String>,
 }
 
 impl State {
@@ -74,6 +79,9 @@ impl State {
     /// the last song's place as this one's meanwhile (a listening-along room would be
     /// told it began that long ago).
     fn select(&mut self, i: usize) {
+        if let Some(t) = self.queue.get(i) {
+            self.mine.remove(&t.uri);
+        }
         self.index = Some(i);
         self.set_pos(0);
         (self.loading, self.failed) = (true, false);
@@ -208,7 +216,8 @@ impl State {
 
     /// Takes a song that isn't playing out of the queue; the rest keep their order.
     fn take_out(&mut self, index: usize) {
-        self.queue.remove(index);
+        let t = self.queue.remove(index);
+        self.mine.remove(&t.uri);
         if let Some(cur) = self.index.filter(|cur| *cur > index) {
             self.index = Some(cur - 1);
         }
@@ -222,6 +231,34 @@ impl State {
     }
 
     /// One song right after the one playing.
+    /// How many of the songs to come, from the next one on, are the listener's own queue.
+    pub fn mine_ahead(&self) -> usize {
+        self.upcoming().iter().take_while(|&&j| self.queue.get(j).is_some_and(|t| self.mine.contains(&t.uri))).count()
+    }
+
+    /// Adds a song to the listener's own queue: after the song playing and the songs
+    /// they queued before it, ahead of the rest of what was started. Whether it starts
+    /// at once (nothing was playing).
+    fn queue_mine(&mut self, track: Track) -> bool {
+        let Some(i) = self.index else {
+            self.mine.insert(track.uri.clone());
+            return self.append(vec![track]);
+        };
+        let ahead = self.mine_ahead();
+        // Shuffled, the play order says where it goes; in order, the queue itself.
+        let pos = if self.shuffle { i + 1 } else { (i + 1 + ahead).min(self.queue.len()) };
+        self.mine.insert(track.uri.clone());
+        self.queue.insert(pos, track);
+        for h in self.order.iter_mut().filter(|h| **h >= pos) {
+            *h += 1;
+        }
+        if self.shuffle {
+            let at = (self.at + 1 + ahead).min(self.order.len());
+            self.order.insert(at, pos);
+        }
+        false
+    }
+
     fn insert_next(&mut self, track: Track) -> bool {
         let Some(i) = self.index else { return self.append(vec![track]) };
         self.queue.insert(i + 1, track);
@@ -426,6 +463,7 @@ impl PlayerHandle {
             at: 0,
             rng: seed,
             auto: Default::default(),
+            mine: Default::default(),
         }));
         let mixer = mixer::find(None).ok_or("No audio mixer available")?(MixerConfig { volume_ctrl: librespot_playback::config::VolumeCtrl::Linear, ..MixerConfig::default() })
             .map_err(|e| e.to_string())?;
@@ -496,6 +534,7 @@ impl PlayerHandle {
         let mut s = self.state.lock().unwrap();
         s.queue = tracks;
         s.auto.clear();
+        s.mine.clear();
         s.select(index);
         if s.shuffle {
             s.deal();
@@ -579,7 +618,11 @@ impl PlayerHandle {
         }
         let mut s = self.state.lock().unwrap();
         s.drop_auto();
-        if s.append(tracks) {
+        let mut start = false;
+        for t in tracks {
+            start |= s.queue_mine(t);
+        }
+        if start {
             drop(s);
             load_current(&self.tx, &self.loads);
         }
@@ -592,7 +635,17 @@ impl PlayerHandle {
         }
         let mut s = self.state.lock().unwrap();
         s.drop_auto();
-        let start = if next { s.insert_next(track) } else { s.append(vec![track]) };
+        // Play next goes before the listener's own queue; Add to queue after it, and
+        // either way ahead of the rest of the playlist or page that was started.
+        let start = if next {
+            // (Their own too: what's added after it goes after it.)
+            let uri = track.uri.clone();
+            let start = s.insert_next(track);
+            s.mine.insert(uri);
+            start
+        } else {
+            s.queue_mine(track)
+        };
         drop(s);
         if start {
             load_current(&self.tx, &self.loads);
@@ -1664,6 +1717,7 @@ mod tests {
             at: 0,
             rng: 0x9e3779b97f4a7c15,
             auto: Default::default(),
+            mine: Default::default(),
         }
     }
 
@@ -1699,6 +1753,34 @@ mod tests {
             want.insert(3, moved);
             assert_eq!(names(&s), want, "shuffle {shuffle}");
             assert_eq!(s.current().unwrap().uri, "t0");
+        }
+    }
+
+    /// The listener's own queue plays right after the song playing, in the order it was
+    /// added, ahead of the rest of the playlist; the playlist carries on after it.
+    #[test]
+    fn own_queue_goes_before_the_rest_of_the_playlist() {
+        let song = |uri: &str| Track { uri: uri.into(), ..Default::default() };
+        for shuffle in [false, true] {
+            let mut s = state(6);
+            s.set_shuffle(shuffle);
+            let rest: Vec<String> = s.coming(5).into_iter().map(|t| t.uri).collect();
+            s.queue_mine(song("a"));
+            s.queue_mine(song("b"));
+            // Play next goes first, and counts as their own: c still goes after b.
+            s.insert_next(song("x"));
+            s.mine.insert("x".into());
+            s.queue_mine(song("c"));
+            let order: Vec<String> = s.coming(9).into_iter().map(|t| t.uri).collect();
+            assert_eq!(order[..4], ["x", "a", "b", "c"], "shuffle {shuffle}");
+            assert_eq!(order[4..], rest[..], "the playlist carries on after, shuffle {shuffle}");
+            assert_eq!(s.mine_ahead(), 4);
+            // Each leaves the listener's queue as it plays; one added then goes after the rest.
+            s.advance(false);
+            assert_eq!(s.current().unwrap().uri, "x");
+            s.queue_mine(song("d"));
+            let order: Vec<String> = s.coming(4).into_iter().map(|t| t.uri).collect();
+            assert_eq!(order, ["a", "b", "c", "d"], "shuffle {shuffle}");
         }
     }
 
