@@ -115,6 +115,7 @@ pub fn serve(player: PlayerHandle) {
     let first = PLAYER.locked().replace(player).is_none();
     if first {
         crate::along::from_args();
+        crate::along::start();
     }
     if !first || crate::offscreen() {
         return;

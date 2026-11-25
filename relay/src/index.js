@@ -38,8 +38,15 @@ const ROOM_ID = /^[A-Za-z0-9_-]{16,40}$/;
 const KEY = /^[A-Za-z0-9_-]{16,64}$/;
 // Discord's parties hold ten: the host and nine friends.
 const MOST_LISTENERS = 9;
-const MOST_BYTES = 8 * 1024;
+// (noobify keeps what it sends within 8 KB. Older ones could send a little more: a
+// 0.4.5 listener's hello with its largest picture, or its host handing that picture on,
+// which went a few hundred bytes over and was closed for it, again on every reconnect.)
+const MOST_BYTES = 12 * 1024;
 // A host says something when the song changes, pauses or jumps: a few a second at most.
+// What only says how things are now (the song, who is next in line, the pictures) is
+// dropped past this, and the host told so (`slow`), to say the latest again in a moment.
+// Its answers to knocks and its leaving or ending the party are never dropped: there
+// are only ever a few of them, and each counts.
 const MOST_PER_10S = 30;
 // A listener asks for something now and then; a burst of skips at most.
 const MOST_ASKS_PER_10S = 15;
@@ -50,7 +57,7 @@ const ASKS = new Set(["play", "pause", "seek", "next", "prev", "song", "queue", 
 // Who a listener is, as their noobify names itself in its asks (random, its own).
 const BY = /^[A-Za-z0-9_-]{6,40}$/;
 // How long a host that dropped has to come back before the party is handed on: enough
-// for a reconnect (noobify tries again at once, then after 2 s, 4 s, 8 s).
+// for a reconnect (noobify tries again within a second, then after longer and longer waits).
 const GRACE_MS = 20_000;
 // How long a listener made host has to come in as one before the next in line is.
 const TAKE_OVER_MS = 15_000;
@@ -152,12 +159,18 @@ export class Room {
       if (token && url.searchParams.get("token") !== token) {
         return new Response("not let in\n", { status: 403 });
       }
-      if (this.state.getWebSockets("listener").length >= MOST_LISTENERS) {
+      // A listener coming back says who they are (`by`, as their hello will): the
+      // connection they left behind, which may not have been seen to close yet, gives
+      // way to this one, so they aren't turned away from a room they are counted in.
+      const by = url.searchParams.get("by") || "";
+      const was = BY.test(by) ? this.replace(by) : null;
+      if (this.listeners() >= MOST_LISTENERS) {
         return new Response("room is full\n", { status: 429 });
       }
       this.state.acceptWebSocket(server, ["listener"]);
-      // (When they came, for who is next in line once the host's own ranking is gone.)
-      server.serializeAttachment({ role: "listener", since: Date.now() });
+      // (When they came, for who is next in line once the host's own ranking is gone: one
+      // back on a new connection keeps their place, and their place in the host's line.)
+      server.serializeAttachment({ role: "listener", since: (was && was.since) || Date.now(), ...(BY.test(by) ? { by } : {}), ...(was && typeof was.rank === "number" ? { rank: was.rank } : {}) });
       const now = await this.current();
       if (now) {
         server.send(JSON.stringify({ now, listeners: this.listeners(), asks: true }));
@@ -191,12 +204,6 @@ export class Room {
       ws.close(1009, "too big");
       return;
     }
-    const at = Date.now();
-    const sent = (seen.sent || []).filter((t) => at - t < 10_000);
-    if (sent.length >= (seen.role === "host" ? MOST_PER_10S : MOST_ASKS_PER_10S)) {
-      return;
-    }
-    sent.push(at);
     let said;
     try {
       said = JSON.parse(message);
@@ -206,13 +213,30 @@ export class Room {
     if (seen.role === "knock") {
       return; // a knock only waits
     }
+    const at = Date.now();
+    const sent = (seen.sent || []).filter((t) => at - t < 10_000);
+    const counts = !(seen.role === "host" && said && (typeof said.let === "string" || typeof said.no === "string" || said.end === true || said.hand === true));
+    if (counts && sent.length >= (seen.role === "host" ? MOST_PER_10S : MOST_ASKS_PER_10S)) {
+      // (Older noobifys pay this no mind.)
+      try {
+        ws.send(JSON.stringify({ slow: true }));
+      } catch {}
+      return;
+    }
+    if (counts) {
+      sent.push(at);
+    }
     if (seen.role !== "host") {
       // A listener is who their first hello says, from then on; and their hello says
       // whether their noobify could take the party over (`lead`).
       const ask = said && said.ask;
       const by = !seen.by && ask && ask.do === "hello" && typeof ask.by === "string" && BY.test(ask.by) ? ask.by : seen.by;
       const lead = ask && ask.do === "hello" ? ask.lead === true : seen.lead;
-      ws.serializeAttachment({ ...seen, sent, ...(by ? { by } : {}), ...(lead ? { lead } : { lead: undefined }) });
+      // Their first hello on a new connection: any other they left behind is done with
+      // (an older noobify doesn't say who it is as it comes in), and they keep their place.
+      const was = by && !seen.by ? this.replace(by, ws) : null;
+      const back = was ? { since: Math.min(was.since || Infinity, seen.since || Date.now()), ...(typeof was.rank === "number" ? { rank: was.rank } : {}) } : {};
+      ws.serializeAttachment({ ...seen, sent, ...(by ? { by } : {}), ...(lead ? { lead } : { lead: undefined }), ...back });
       this.passAsk(said, by);
       return;
     }
@@ -355,6 +379,9 @@ export class Room {
       }
     } else if (seen.role === "knock") {
       this.toHost({ gone: seen.id });
+    } else if (seen.replaced) {
+      // (A listener back on a new connection: still in, as far as the host knows.)
+      this.tellCount();
     } else if (seen.by && !this.here().includes(seen.by)) {
       // Gone, and not back already on another connection.
       this.toHost({ listeners: this.listeners(), left: seen.by });
@@ -443,6 +470,22 @@ export class Room {
       }
     }
     return (this.now = (await this.state.storage.get("now")) || null);
+  }
+
+  // Closes the listener `by`'s connections (all but `keep`), which they have left for a
+  // new one: what the room knew of them on one of those, or null.
+  replace(by, keep) {
+    let was = null;
+    for (const l of this.state.getWebSockets("listener")) {
+      const seen = l.deserializeAttachment() || {};
+      if (l === keep || seen.by !== by) continue;
+      was = was || seen;
+      try {
+        l.serializeAttachment({ ...seen, replaced: true });
+        l.close(4000, "replaced");
+      } catch {}
+    }
+    return was;
   }
 
   // Who is listening, by who they said they are.

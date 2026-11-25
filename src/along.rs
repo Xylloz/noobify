@@ -90,6 +90,9 @@ pub fn from_args() {
             };
             let r = own_room().0;
             note(&format!("room {} {}", r.door, r.token));
+            // (Held as a party started here is: the test run's settings don't show
+            // anything on Discord.)
+            start_party();
             player.play_tracks(vec![Track { uri: format!("youtube:{id}"), name: "Shared".into(), ..Default::default() }], 0);
             let mut n = 0;
             loop {
@@ -101,7 +104,6 @@ pub fn from_args() {
                     20 => player.seek(90_000),
                     _ => {}
                 }
-                crate::discord::share(true);
             }
         });
         return;
@@ -123,6 +125,16 @@ pub fn from_args() {
 fn say(msg: &str) {
     if let Some(player) = crate::remote::player() {
         player.state.lock().unwrap().error = Some(msg.to_owned());
+    }
+}
+
+/// Takes back what `say` said, if the player still says it.
+fn unsay(msg: &str) {
+    if let Some(player) = crate::remote::player() {
+        let mut s = player.state.lock().unwrap();
+        if s.error.as_deref() == Some(msg) {
+            s.error = None;
+        }
     }
 }
 
@@ -191,14 +203,10 @@ pub fn room_queue() -> Option<Vec<(Track, String)>> {
     ROOM_QUEUE.lock().unwrap().clone()
 }
 
-/// The songs coming up, shared with the room as small as a queue's row needs them, as
-/// many as fit the relay's 8 KB for a message beside the song playing.
+/// The songs coming up, shared with the room as small as a queue's row needs them (as
+/// many as fit one message with the rest of it are sent: see `fit_now`).
 fn next_shared(next: &[Track]) -> Vec<Value> {
-    let mut out: Vec<Value> = next.iter().take(15).map(|t| json!({"uri": t.uri, "name": t.name, "artists": t.artists, "art": t.art, "duration_ms": t.duration_ms, "by": added_by(&t.uri)})).collect();
-    while !out.is_empty() && serde_json::to_string(&out).map_or(0, |s| s.len()) > 4000 {
-        out.pop();
-    }
-    out
+    next.iter().take(15).map(|t| json!({"uri": t.uri, "name": t.name, "artists": t.artists, "art": t.art, "duration_ms": t.duration_ms, "by": added_by(&t.uri)})).collect()
 }
 
 pub fn share(now: Option<(&Track, u32, bool)>, next: &[Track]) {
@@ -220,18 +228,285 @@ pub fn share(now: Option<(&Track, u32, bool)>, next: &[Track]) {
         // `party`: who is in it, and whether everyone steers it (see `Party`).
         json!({"track": track, "start": start, "playing": playing, "ctl": true, "next": next_shared(next), "party": party_shared()})
     });
-    if *shared == said {
+    if *shared != said {
+        *shared = said;
+    }
+    let sharing = shared.is_some();
+    drop(shared);
+    // (Tests, and the demo's party, stay off the relay.)
+    if sharing && !cfg!(test) && !DEMO.load(Ordering::Relaxed) {
+        keep_hosting();
+    }
+}
+
+/// Hands the song playing here to the room (see `share`), with every detail of it: its
+/// cover as well, which a friend's noobify would otherwise have to look up. While
+/// Discord shows it (paused songs too, so friends pause with them), and in a party
+/// started here, whether Discord shows the song or not. Read from the player itself,
+/// each second (see `start`) and by the room's own thread (see `host`), never by way of
+/// Discord: one that stops answering held up every change the party heard.
+pub fn share_playing() {
+    let Some(player) = crate::remote::player() else { return };
+    let on = started() || crate::config::load().discord;
+    let s = player.state.lock().unwrap();
+    // A song on its way isn't shared until it plays: where it is isn't known yet, and
+    // the room keeps the last song meanwhile. (Its place is read with it, under one
+    // lock, so it is always this song's.)
+    if on && s.loading {
         return;
     }
-    *shared = said;
-    drop(shared);
-    static HOSTING: AtomicBool = AtomicBool::new(false);
-    // (Tests, and the demo's party, stay off the relay.)
-    if !cfg!(test) && !DEMO.load(Ordering::Relaxed) && SHARED.lock().unwrap().is_some() && !HOSTING.swap(true, Ordering::Relaxed) {
-        std::thread::spawn(|| {
-            host();
-            HOSTING.store(false, Ordering::Relaxed);
+    let track = s.current().filter(|_| on).cloned();
+    let (pos, playing) = (s.position_ms(), s.playing);
+    let next = if on { s.coming(15) } else { Vec::new() };
+    drop(s);
+    share(track.as_ref().map(|t| (t, pos, playing)), &next);
+}
+
+/// Starts (once) what shares the song playing here each second (see `share_playing`),
+/// which begins holding the room when there is something to share.
+pub fn start() {
+    static STARTED_SHARING: std::sync::Once = std::sync::Once::new();
+    STARTED_SHARING.call_once(|| {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(Duration::from_secs(1));
+            share_playing();
         });
+    });
+}
+
+/// Whether a thread holds this noobify's room as its host (see `host`).
+static HOSTING: AtomicBool = AtomicBool::new(false);
+
+/// Starts the thread that holds the room, unless one does. As it ends, having found
+/// nothing shared, it looks once more: a song shared just then found it still running,
+/// and started none, so nobody would hold the room.
+fn keep_hosting() {
+    if HOSTING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    std::thread::spawn(|| {
+        loop {
+            host();
+            HOSTING.store(false, Ordering::Release);
+            if SHARED.lock().unwrap().is_none() || HOSTING.swap(true, Ordering::AcqRel) {
+                break;
+            }
+        }
+    });
+}
+
+/// A connection to the relay.
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Connects to the relay at `url`, giving up after a while (a network that only
+/// seems to be there, after a sleep, would otherwise be waited on for good): the
+/// relay's answer when it said no (its HTTP status), or `None` when it couldn't be
+/// reached.
+async fn connect(url: &str) -> Result<Ws, Option<u16>> {
+    match tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(url)).await {
+        Ok(Ok((ws, _))) => Ok(ws),
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(r))) => Err(Some(r.status().as_u16())),
+        _ => Err(None),
+    }
+}
+
+/// Sends `msg` to the relay: false when the connection is gone, or stuck.
+async fn put(ws: &mut Ws, msg: Message) -> bool {
+    matches!(tokio::time::timeout(Duration::from_secs(5), ws.send(msg)).await, Ok(Ok(())))
+}
+
+/// The most noobify says to the relay in one message: within its 8 KB (all an older
+/// relay takes), with room to spare.
+const MOST_SENT: usize = 7680;
+
+/// Whether a connection to the relay is still there. Nothing says so when it goes
+/// with a PC's sleep or a change of Wi-Fi; it just falls silent, and the music with it.
+/// So the relay is pinged when it has said nothing for a while (it answers at once),
+/// and a connection silent for longer than that and the host's own word every 10 s is
+/// taken for gone.
+struct Live {
+    heard: Instant,
+    pinged: Instant,
+}
+
+#[derive(Debug, PartialEq)]
+enum Pulse {
+    Fine,
+    Ping,
+    Gone,
+}
+
+impl Live {
+    const PING: Duration = Duration::from_secs(10);
+    const SILENCE: Duration = Duration::from_secs(25);
+
+    fn new(now: Instant) -> Live {
+        Live { heard: now, pinged: now }
+    }
+
+    fn heard(&mut self, now: Instant) {
+        self.heard = now;
+    }
+
+    fn check(&mut self, now: Instant) -> Pulse {
+        let quiet = now.saturating_duration_since(self.heard);
+        if quiet > Self::SILENCE {
+            Pulse::Gone
+        } else if quiet >= Self::PING && now.saturating_duration_since(self.pinged) >= Self::PING {
+            self.pinged = now;
+            Pulse::Ping
+        } else {
+            Pulse::Fine
+        }
+    }
+
+    /// Pings the relay when it is time to; false when the connection is gone.
+    async fn keep(&mut self, ws: &mut Ws) -> bool {
+        match self.check(Instant::now()) {
+            Pulse::Fine => true,
+            Pulse::Ping => put(ws, Message::Ping(Default::default())).await,
+            Pulse::Gone => {
+                note("the relay went quiet: connecting again");
+                false
+            }
+        }
+    }
+}
+
+/// When to try a connection to the relay again, after one dropped or never came.
+#[derive(Default)]
+struct Retry {
+    tries: u32,
+    since: Option<Instant>,
+}
+
+impl Retry {
+    /// A connection that lasted this long held: the next drop counts afresh.
+    const HELD: Duration = Duration::from_secs(30);
+    /// Trying this long without one that held, a listener gives up.
+    const GIVE_UP: Duration = Duration::from_secs(120);
+
+    /// The connection ended (or never came) after `lasted`: how long to wait before the
+    /// next try, longer each time (one the relay closes as soon as it opens, say for a
+    /// message too big, isn't tried again and again at once); `None` once it is time to
+    /// give up. Within the relay's 20 s wait for a host that dropped, a few tries.
+    fn after(&mut self, lasted: Duration, now: Instant) -> Option<Duration> {
+        if lasted >= Self::HELD {
+            *self = Retry::default();
+        }
+        let since = *self.since.get_or_insert(now);
+        if now.saturating_duration_since(since) > Self::GIVE_UP {
+            return None;
+        }
+        self.tries += 1;
+        Some(Duration::from_millis(500 << (self.tries - 1).min(5)))
+    }
+}
+
+/// What the host says that only tells how things are now (the song, who is next in
+/// line, the pictures), kept within what the relay lets through (30 messages in 10 s),
+/// since past that it drops them: a song change in a full party has every member say
+/// hello and the song said again. A few are left over for answers to knocks and the
+/// party's end, which always go at once (the relay never drops them now; an older one
+/// counts them).
+#[derive(Default)]
+struct Pace {
+    sent: std::collections::VecDeque<Instant>,
+    /// The relay said it dropped something: quiet until then.
+    until: Option<Instant>,
+}
+
+impl Pace {
+    const MOST: usize = 24;
+    const WINDOW: Duration = Duration::from_secs(10);
+
+    fn may(&mut self, now: Instant) -> bool {
+        while self.sent.front().is_some_and(|t| now.saturating_duration_since(*t) >= Self::WINDOW) {
+            self.sent.pop_front();
+        }
+        self.until.is_none_or(|t| now >= t) && self.sent.len() < Self::MOST
+    }
+
+    fn sent(&mut self, now: Instant) {
+        self.sent.push_back(now);
+    }
+
+    /// The relay dropped something: what it was is said again, after a moment.
+    fn slowed(&mut self, now: Instant) {
+        self.until = Some(now + Duration::from_secs(3));
+    }
+}
+
+/// Whether a message to the relay is one it always lets through (see `Pace`).
+fn always_goes(msg: &Value) -> bool {
+    msg["end"] == true || msg["hand"] == true || msg["let"].is_string() || msg["no"].is_string()
+}
+
+/// Sends what waits in `outbox`, oldest first, each taken out only once it went: one
+/// that couldn't go is the first to on the next connection, and the party is ended or
+/// left only once the relay has been told. Whether it was ended or left (nothing after
+/// that is for this room); `None` when the connection failed.
+async fn drain(outbox: &Mutex<Vec<Value>>, pace: &mut Pace, mut send: impl AsyncFnMut(String) -> bool) -> Option<(bool, bool)> {
+    loop {
+        let Some(msg) = outbox.lock().unwrap().first().cloned() else { return Some((false, false)) };
+        let now = Instant::now();
+        if !always_goes(&msg) && !pace.may(now) {
+            return Some((false, false));
+        }
+        if !send(msg.to_string()).await {
+            return None;
+        }
+        pace.sent(now);
+        let mut out = outbox.lock().unwrap();
+        if out.first() == Some(&msg) {
+            out.remove(0);
+        }
+        if msg["end"] == true || msg["hand"] == true {
+            out.clear();
+            return Some((msg["end"] == true, msg["hand"] == true));
+        }
+    }
+}
+
+/// Whether the song is to be said to the room (`sent` what was last, `since` ago): at
+/// once when it changed (another song, a pause, a jump, the queue), when a friend just
+/// in or the relay slowing this host calls for it (`again`), and every 10 s so friends
+/// keep their reckoning of this PC's clock (see `Clock`). But a change only to the
+/// party (someone's state under their name) waits 2 s from the last: a song change has
+/// everyone in a full party say theirs at once, twice.
+fn now_due(sent: Option<&Value>, now: &Value, since: Duration, again: bool) -> bool {
+    let Some(sent) = sent else { return true };
+    fn song(v: &Value) -> Option<Vec<(&String, &Value)>> {
+        v.as_object().map(|o| o.iter().filter(|(k, _)| *k != "party").collect())
+    }
+    again || since >= Duration::from_secs(10) || song(sent) != song(now) || (sent != now && since >= Duration::from_secs(2))
+}
+
+/// The song as one message to the room, its time (`at`) with it, within `MOST_SENT`:
+/// songs to come are left off the end of the queue until it fits (long titles, a full
+/// party), and failing that the song is said in fewer words, then without the party's
+/// list. `None` when not even that fits: the song isn't said, rather than the relay
+/// closing the room's connection for it, again on every reconnect.
+fn fit_now(now: &Value, at: i64) -> Option<String> {
+    let mut out = now.clone();
+    out["at"] = json!(at);
+    let short = |v: &Value| v.as_str().map(|s| s.chars().take(200).collect::<String>());
+    loop {
+        let text = json!({"now": out}).to_string();
+        if text.len() <= MOST_SENT {
+            return Some(text);
+        }
+        if let Some(next) = out["next"].as_array_mut().filter(|n| !n.is_empty()) {
+            next.pop();
+        } else if out["track"].get("credits").is_some() {
+            let t = &out["track"];
+            let art = t["art"].as_str().filter(|a| a.len() <= 300);
+            out["track"] = json!({"uri": t["uri"], "name": short(&t["name"]), "artists": short(&t["artists"]), "album": short(&t["album"]), "art": art, "duration_ms": t["duration_ms"]});
+        } else if out["party"]["members"].as_array().is_some_and(|m| !m.is_empty()) {
+            out["party"]["members"] = json!([]);
+        } else {
+            return None;
+        }
     }
 }
 
@@ -240,152 +515,209 @@ pub fn share(now: Option<(&Track, u32, bool)>, next: &[Track]) {
 fn host() {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
     rt.block_on(async {
-        let mut wait = Duration::from_secs(2);
+        let mut retry = Retry::default();
         while SHARED.lock().unwrap().is_some() {
             // (Asked each time: a party ended moves this noobify to a new room.)
             let (room, key) = own_room();
             let url = format!("{}/room/{}?as=host&key={key}&token={}", relay(), room.door, room.token);
-            let mut ws = match tokio_tungstenite::connect_async(&url).await {
-                Ok((ws, _)) => ws,
+            let began = Instant::now();
+            match connect(&url).await {
+                Ok(ws) => {
+                    note("sharing in the room");
+                    let done = Hosting::new().run(ws).await;
+                    LISTENERS.store(0, Ordering::Relaxed);
+                    // Knocks at a room the host isn't in can't be answered.
+                    REQUESTS.lock().unwrap().retain(|r| r.discord);
+                    crate::remote::repaint();
+                    match done {
+                        Hosted::Stopped => return,
+                        // On to a new room at once.
+                        Hosted::Over => continue,
+                        Hosted::Lost => {}
+                    }
+                }
                 // Away too long: the party carried on with another host, whose key this
                 // one no longer is (403), or it has ended since (410).
-                Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status() == 403 || r.status() == 410 => {
-                    moved_on(room, r.status() == 403);
+                Err(Some(status @ (403 | 410))) => {
+                    moved_on(room, status == 403);
                     continue;
                 }
-                Err(_) => {
-                    tokio::time::sleep(wait).await;
-                    wait = (wait * 2).min(Duration::from_secs(60));
-                    continue;
-                }
-            };
-            wait = Duration::from_secs(2);
-            note("sharing in the room");
-            let mut sent: Option<Value> = None;
-            // The newest ask heard from each listener (see `newer`).
-            let mut seqs = std::collections::HashMap::new();
-            // Said again now and then though nothing changed, so friends keep their
-            // reckoning of this PC's clock (see `Clock`), and at once to a friend just in.
-            let (mut sent_at, mut resend) = (Instant::now(), false);
-            // Who is next in line, as last told the relay on this connection (see `heirs`).
-            let mut heirs_told: Option<Vec<String>> = None;
-            let mut tick = tokio::time::interval(Duration::from_millis(500));
-            loop {
-                tokio::select! {
-                    got = ws.next() => match got {
-                        Some(Ok(Message::Text(text))) => {
-                            let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
-                            if let Some(n) = v["listeners"].as_u64() {
-                                // A friend just in heard the relay's copy of the last
-                                // message, sent who knows when: they hear it afresh, the
-                                // time it is sent and all (see `Clock`).
-                                if LISTENERS.swap(n as usize, Ordering::Relaxed) < n as usize {
-                                    resend = true;
-                                }
-                                // (Someone came or went: each listener's place in line
-                                // is said again, on whatever connection they are now.)
-                                heirs_told = None;
-                            }
-                            if let (Some(id), Some(name)) = (v["knock"]["id"].as_str(), v["knock"]["name"].as_str()) {
-                                note("a friend knocked");
-                                asked_to_join(Request { id: id.to_owned(), name: name.to_owned(), discord: false });
-                            }
-                            if let Some(id) = v["gone"].as_str() {
-                                REQUESTS.lock().unwrap().retain(|r| r.discord || r.id != id);
-                                crate::remote::repaint();
-                            }
-                            if v["left"].is_string() || v["here"].is_array() {
-                                gone(v["left"].as_str(), v["here"].as_array().map(|h| h.as_slice()));
-                            }
-                            if v["ask"]["do"] == "hello" && newer(&mut seqs, &v["ask"]) {
-                                heirs_told = None;
-                                let by = v["ask"]["by"].as_str().unwrap_or_default();
-                                let (new, pictured) = hello(&v["ask"]);
-                                let mut out = OUTBOX.lock().unwrap();
-                                if new {
-                                    note("a friend said who they are");
-                                    // Everyone's pictures to them.
-                                    out.extend(faces_for(Some(by), None));
-                                }
-                                if pictured {
-                                    // And theirs to everyone.
-                                    out.extend(faces_for(None, Some(&public_id(by))));
-                                }
-                                drop(out);
-                                crate::discord::share(true);
-                            } else if v["ask"].is_object() && newer(&mut seqs, &v["ask"]) {
-                                obey(&v["ask"]);
-                                // Told to the room at once, not at the next second: a
-                                // jump is in the player's place already; what the engine
-                                // does (play, pause) a moment later. (Not waited for here,
-                                // which held up the asks behind this one.)
-                                crate::discord::share(true);
-                                tokio::spawn(async {
-                                    tokio::time::sleep(Duration::from_millis(300)).await;
-                                    crate::discord::share(true);
-                                });
-                            }
-                        }
+                Err(_) => {}
+            }
+            // (A host never gives up: its listeners wait for it.)
+            tokio::time::sleep(retry.after(began.elapsed(), Instant::now()).unwrap_or(Duration::from_secs(30))).await;
+        }
+    });
+}
+
+/// How a host's connection to its room ended.
+enum Hosted {
+    /// Dropped: connected again.
+    Lost,
+    /// The party was ended, or left to its next host: a new room for this noobify.
+    Over,
+    /// Nothing is shared any more.
+    Stopped,
+}
+
+/// The host's side of one connection to its room.
+struct Hosting {
+    /// The song as last said to the room, and when.
+    sent: Option<Value>,
+    sent_at: Instant,
+    /// To be said again though nothing changed: a friend just in heard the relay's copy
+    /// of the last message, sent who knows when, and hears it afresh, the time it is
+    /// sent and all (see `Clock`); or the relay dropped something.
+    again: bool,
+    /// The newest ask heard from each listener (see `newer`).
+    seqs: std::collections::HashMap<String, u64>,
+    /// Who is next in line, as last told the relay on this connection (see `heirs`).
+    heirs_told: Option<Vec<String>>,
+    pace: Pace,
+    live: Live,
+}
+
+impl Hosting {
+    fn new() -> Hosting {
+        let now = Instant::now();
+        Hosting { sent: None, sent_at: now, again: false, seqs: Default::default(), heirs_told: None, pace: Pace::default(), live: Live::new(now) }
+    }
+
+    async fn run(mut self, mut ws: Ws) -> Hosted {
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            tokio::select! {
+                got = ws.next() => {
+                    self.live.heard(Instant::now());
+                    match got {
+                        Some(Ok(Message::Text(text))) => self.heard(&text),
                         Some(Ok(_)) => {}
-                        _ => break,
-                    },
-                    _ = tick.tick() => {
-                        // The host's answers to knocks, and the end of a party.
-                        let out = std::mem::take(&mut *OUTBOX.lock().unwrap());
-                        let (mut ended, mut handed) = (false, false);
-                        for msg in out {
-                            ended |= msg["end"] == true;
-                            handed |= msg["hand"] == true;
-                            if ws.send(Message::text(msg.to_string())).await.is_err() {
-                                break;
-                            }
-                        }
-                        if ended || handed {
-                            // A new room: the old one's door, token and invites are done
-                            // with here (handed on, they are the new host's).
-                            note(if ended { "ended the party" } else { "left the party to its next host" });
-                            *OWN.lock().unwrap() = None;
-                            LISTENERS.store(0, Ordering::Relaxed);
-                            REQUESTS.lock().unwrap().retain(|r| r.discord);
-                            party_over();
-                            let _ = ws.close(None).await;
-                            HANDED.store(true, Ordering::Relaxed);
-                            crate::discord::wake();
-                            break;
-                        }
-                        // Who would carry the party on, should this noobify go.
-                        let line = heirs();
-                        if heirs_told.as_ref() != Some(&line) {
-                            if ws.send(Message::text(json!({"heirs": line}).to_string())).await.is_err() {
-                                break;
-                            }
-                            heirs_told = Some(line);
-                        }
-                        let now = SHARED.lock().unwrap().clone();
-                        let Some(now) = now else {
-                            let _ = ws.close(None).await;
-                            LISTENERS.store(0, Ordering::Relaxed);
-                            REQUESTS.lock().unwrap().retain(|r| r.discord);
-                            return;
-                        };
-                        if sent.as_ref() != Some(&now) || resend || sent_at.elapsed() > Duration::from_secs(10) {
-                            // `at`: when this went, on this PC's clock.
-                            let mut out = now.clone();
-                            out["at"] = json!(now_ms());
-                            if ws.send(Message::text(json!({"now": out}).to_string())).await.is_err() {
-                                break;
-                            }
-                            (sent, sent_at, resend) = (Some(now), Instant::now(), false);
-                        }
+                        _ => return Hosted::Lost,
+                    }
+                }
+                _ = tick.tick() => {
+                    if let Some(done) = self.tick(&mut ws).await {
+                        return done;
                     }
                 }
             }
-            LISTENERS.store(0, Ordering::Relaxed);
-            // Knocks at a room the host isn't in can't be answered.
-            REQUESTS.lock().unwrap().retain(|r| r.discord);
+        }
+    }
+
+    /// What the relay said: who came and went, knocks, and the listeners' asks.
+    fn heard(&mut self, text: &str) {
+        let Ok(v) = serde_json::from_str::<Value>(text) else { return };
+        if let Some(n) = v["listeners"].as_u64()
+            && LISTENERS.swap(n as usize, Ordering::Relaxed) < n as usize
+        {
+            self.again = true;
+        }
+        if v["slow"] == true {
+            note("the relay is slowing this host down: saying it all again in a moment");
+            self.again = true;
+            self.heirs_told = None;
+            self.pace.slowed(Instant::now());
+        }
+        if let (Some(id), Some(name)) = (v["knock"]["id"].as_str(), v["knock"]["name"].as_str()) {
+            note("a friend knocked");
+            asked_to_join(Request { id: id.to_owned(), name: name.to_owned(), discord: false });
+        }
+        if let Some(id) = v["gone"].as_str() {
+            REQUESTS.lock().unwrap().retain(|r| r.discord || r.id != id);
             crate::remote::repaint();
         }
-    });
+        if v["left"].is_string() || v["here"].is_array() {
+            gone(v["left"].as_str(), v["here"].as_array().map(|h| h.as_slice()));
+        }
+        if v["ask"]["do"] == "hello" && newer(&mut self.seqs, &v["ask"]) {
+            let by = v["ask"]["by"].as_str().unwrap_or_default();
+            // A listener's first hello on a connection carries their picture (or none):
+            // the relay knows that connection by it, and their place in line is said
+            // again for it. (Their hellos that only say how the song plays for them
+            // change nothing of the line.)
+            if v["ask"].get("pic").is_some() {
+                self.heirs_told = None;
+            }
+            let (new, pictured) = hello(&v["ask"]);
+            let mut out = OUTBOX.lock().unwrap();
+            if new {
+                note("a friend said who they are");
+                // Everyone's pictures to them.
+                out.extend(faces_for(Some(by), None));
+            }
+            if pictured {
+                // And theirs to everyone.
+                out.extend(faces_for(None, Some(&public_id(by))));
+            }
+            drop(out);
+            share_playing();
+        } else if v["ask"].is_object() && newer(&mut self.seqs, &v["ask"]) {
+            obey(&v["ask"]);
+            // Told to the room at once, not at the next tick: a jump is in the player's
+            // place already; what the engine does (play, pause) a moment later. (Not
+            // waited for here, which held up the asks behind this one.)
+            share_playing();
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                share_playing();
+            });
+        }
+    }
+
+    /// Says what is to be said: answers to knocks and the end of a party first, who is
+    /// next in line, and the song. `Some` when the connection is done with.
+    async fn tick(&mut self, ws: &mut Ws) -> Option<Hosted> {
+        if !self.live.keep(ws).await {
+            return Some(Hosted::Lost);
+        }
+        match drain(&OUTBOX, &mut self.pace, async |text| put(ws, Message::text(text)).await).await {
+            None => return Some(Hosted::Lost),
+            Some((ended, handed)) if ended || handed => {
+                // A new room: the old one's door, token and invites are done with here
+                // (handed on, they are the new host's).
+                note(if ended { "ended the party" } else { "left the party to its next host" });
+                *OWN.lock().unwrap() = None;
+                LISTENERS.store(0, Ordering::Relaxed);
+                REQUESTS.lock().unwrap().retain(|r| r.discord);
+                party_over();
+                let _ = ws.close(None).await;
+                HANDED.store(true, Ordering::Relaxed);
+                crate::discord::wake();
+                return Some(Hosted::Over);
+            }
+            Some(_) => {}
+        }
+        let now = Instant::now();
+        // Who would carry the party on, should this noobify go: said when that changes.
+        let line = heirs();
+        if self.heirs_told.as_ref() != Some(&line) && self.pace.may(now) {
+            if !put(ws, Message::text(json!({"heirs": line}).to_string())).await {
+                return Some(Hosted::Lost);
+            }
+            self.pace.sent(now);
+            self.heirs_told = Some(line);
+        }
+        share_playing();
+        let shared = SHARED.lock().unwrap().clone();
+        let Some(shared) = shared else {
+            let _ = ws.close(None).await;
+            return Some(Hosted::Stopped);
+        };
+        if now_due(self.sent.as_ref(), &shared, self.sent_at.elapsed(), self.again) && self.pace.may(now) {
+            // `at`: when this went, on this PC's clock.
+            match fit_now(&shared, now_ms()) {
+                Some(text) => {
+                    if !put(ws, Message::text(text)).await {
+                        return Some(Hosted::Lost);
+                    }
+                    self.pace.sent(now);
+                }
+                None => note("the song is too much to tell the room"),
+            }
+            (self.sent, self.sent_at, self.again) = (Some(shared), now, false);
+        }
+        None
+    }
 }
 
 /// Someone asking to listen along, for the host to let in or not: a knock at the
@@ -995,15 +1327,16 @@ fn knock_at(door: &str, stop: &AtomicBool) -> Result<String, &'static str> {
     let url = format!("{}/room/{door}?as=knock&name={}", relay(), crate::api::encode(&name));
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| "Couldn't ask to listen along")?;
     rt.block_on(async {
-        let (mut ws, _) = match tokio_tungstenite::connect_async(&url).await {
+        let mut ws = match connect(&url).await {
             Ok(ws) => ws,
-            Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status() == 429 => return Err("Your friend's listening party is full"),
-            Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status() == 410 => return Err("That listening party has ended"),
-            Err(tokio_tungstenite::tungstenite::Error::Http(_)) => return Err("Your friend isn't sharing what they play right now"),
-            Err(_) => return Err("Couldn't reach the listening-along service"),
+            Err(Some(429)) => return Err("Your friend's listening party is full"),
+            Err(Some(410)) => return Err("That listening party has ended"),
+            Err(Some(_)) => return Err("Your friend isn't sharing what they play right now"),
+            Err(None) => return Err("Couldn't reach the listening-along service"),
         };
         note("knocked; waiting to be let in");
         let began = Instant::now();
+        let mut live = Live::new(began);
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         loop {
             tokio::select! {
@@ -1019,8 +1352,9 @@ fn knock_at(door: &str, stop: &AtomicBool) -> Result<String, &'static str> {
                         if v["gone"] == true || v["ended"] == true {
                             return Err("Your friend stopped sharing before answering");
                         }
+                        live.heard(Instant::now());
                     }
-                    Some(Ok(_)) => {}
+                    Some(Ok(_)) => live.heard(Instant::now()),
                     _ => return Err("Your friend stopped sharing before answering"),
                 },
                 _ = tick.tick() => {
@@ -1031,6 +1365,9 @@ fn knock_at(door: &str, stop: &AtomicBool) -> Result<String, &'static str> {
                     if began.elapsed() > Duration::from_secs(180) {
                         let _ = ws.close(None).await;
                         return Err("Your friend didn't answer");
+                    }
+                    if !live.keep(&mut ws).await {
+                        return Err("Lost the connection while waiting for your friend to answer");
                     }
                 }
             }
@@ -1382,182 +1719,299 @@ impl Clock {
     }
 }
 
+/// What the listener is told while its connection to the room is made again.
+const RECONNECTING: &str = "Reconnecting to the party…";
+
 fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
     CARRYING.with(|c| c.set(true));
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
     rt.block_on(async {
+        // (`by`: who this listener is, so a connection it left behind, which the relay
+        // may not have seen go, gives way to this one in a full room.)
         let url = match f.room.token.as_str() {
-            "" => format!("{}/room/{}?as=listener", relay(), f.room.door),
-            token => format!("{}/room/{}?as=listener&token={token}", relay(), f.room.door),
+            "" => format!("{}/room/{}?as=listener&by={}", relay(), f.room.door, f.by),
+            token => format!("{}/room/{}?as=listener&token={token}&by={}", relay(), f.room.door, f.by),
         };
-        let mut along: Option<Along> = None;
-        let mut clock = Clock::default();
-        // How long the room has had no host, to give up on it in the end.
-        let mut alone_since: Option<Instant> = None;
-        // The host's name before it went, to say who carries the party on.
-        let mut host_was: Option<String> = None;
-        // The party's next songs, as last fetched ahead for (see `PlayerHandle::fetch_ahead`).
-        let mut readied: Vec<String> = Vec::new();
-        let mut failures = 0;
+        let mut room = Listening::new(f.clone());
+        let mut retry = Retry::default();
+        // Whether this noobify has been in the room yet.
+        let mut been_in = false;
         while !f.stop.load(Ordering::Relaxed) {
-            let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&url).await else {
-                failures += 1;
-                if failures >= 5 {
-                    say("Couldn't reach your friend's listening-along room");
+            let began = Instant::now();
+            // Whether the room turned this noobify away as full.
+            let mut full = false;
+            match connect(&url).await {
+                Ok(ws) => {
+                    if been_in {
+                        unsay(RECONNECTING);
+                    }
+                    note(if been_in { "back in the room" } else { "listening along" });
+                    been_in = true;
+                    if room.run(ws, &mut asked).await == Listened::Done || f.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    note("lost the room: connecting again");
+                    say(RECONNECTING);
+                }
+                Err(_) if f.stop.load(Ordering::Relaxed) => break,
+                Err(Some(410)) => {
+                    say("Your friend ended the listening party");
                     break;
                 }
-                tokio::time::sleep(Duration::from_secs(2 * failures)).await;
-                continue;
-            };
-            failures = 0;
-            note("listening along");
-            // The first word on coming in is the relay's copy of the host's last, sent
-            // who knows how long ago: its time says nothing of the host's clock.
-            let mut first = true;
-            // Who this listener is, said to the host on each connection (the relay
-            // knows a connection by its hello): with the picture the first time, and
-            // again when it changes; what it says of its playing, whenever that changes.
-            let mut told: Option<String> = None;
-            let mut pictured = false;
-            let mut tick = tokio::time::interval(Duration::from_millis(500));
-            loop {
-                tokio::select! {
-                    got = ws.next() => match got {
-                        Some(Ok(Message::Text(text))) => {
-                            let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
-                            if let Some(n) = v["listeners"].as_u64() {
-                                f.listeners.store(n as usize, Ordering::Relaxed);
-                            }
-                            if v["host"] == false {
-                                alone_since.get_or_insert_with(Instant::now);
-                                clock.another = true;
-                                if host_was.is_none() {
-                                    host_was = ROOM_PARTY.lock().unwrap().as_ref().map(|p| p.host.name.clone());
-                                }
-                            }
-                            // The host went, and the relay makes this noobify the room's
-                            // host in its place: it carries the party on from here.
-                            if let Some(key) = v["lead"]["key"].as_str().filter(|k| (16..=64).contains(&k.len()) && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
-                                let _ = ws.close(None).await;
-                                take_over(&f, key, along.as_ref());
-                                return;
-                            }
-                            if v["ended"] == true {
-                                say("Your friend ended the listening party");
-                                leave();
-                                return;
-                            }
-                            if let Some(faces) = v["faces"].as_array() {
-                                faces_heard(faces);
-                            }
-                            if let Some(now) = v.get("now").filter(|n| n.is_object()) {
-                                alone_since = None;
-                                if let Some(sent) = now["at"].as_i64().filter(|_| !first) {
-                                    clock.heard(sent, now_ms(), Instant::now());
-                                }
-                                first = false;
-                                let Ok(track) = serde_json::from_value::<Track>(now["track"].clone()) else { continue };
-                                // (An older host shares no queue: none is shown rather than an empty one.)
-                                *ROOM_QUEUE.lock().unwrap() = Some(queue_heard(&now["next"])).filter(|_| now.get("next").is_some());
-                                // (Nor who is in the party: only how many.)
-                                let party = party_heard(&now["party"], f.listeners.load(Ordering::Relaxed), &public_id(&f.by));
-                                // Another host now: who.
-                                if let (Some(was), Some(p)) = (host_was.take(), party.as_ref())
-                                    && p.host.name != was
-                                {
-                                    say(&format!("{} is the party's host now", p.host.name));
-                                }
-                                *ROOM_PARTY.lock().unwrap() = party;
-                                let same = along.as_ref().is_some_and(|a| a.track.uri == track.uri);
-                                // The party's next songs, got ready here before they are due (as
-                                // the player does for its own queue when a song starts; this is
-                                // for a change to them while one plays).
-                                let next: Vec<String> = room_queue().unwrap_or_default().iter().take(2).map(|(t, _)| t.uri.clone()).collect();
-                                if same && next != readied
-                                    && let Some(player) = crate::remote::player()
-                                {
-                                    player.fetch_ahead();
-                                }
-                                readied = next;
-                                let (start, playing) = (now["start"].as_i64().unwrap_or(0), now["playing"] == true);
-                                f.ctl.store(now["ctl"] == true && v["asks"] == true, Ordering::Relaxed);
-                                f.playing.store(playing, Ordering::Relaxed);
-                                *f.song.lock().unwrap() = track.uri.clone();
-                                match along.as_mut().filter(|_| same) {
-                                    Some(a) => {
-                                        // The host jumped: to be placed again.
-                                        if (a.start - start).abs() > 1500 {
-                                            a.placed = false;
-                                        }
-                                        (a.start, a.playing) = (start, playing);
-                                    }
-                                    None => along = Some(Along { track, start, playing, asked: None, placed: false, made: None, cant: false, length: None, measured: None }),
-                                }
-                            }
-                        }
-                        Some(Ok(_)) => {}
-                        _ => break,
-                    },
-                    Some(ask) = asked.recv() => {
-                        let mut waiting = vec![ask];
-                        while let Ok(more) = asked.try_recv() {
-                            waiting.push(more);
-                        }
-                        let mut lost = false;
-                        for ask in coalesce(waiting) {
-                            if ws.send(Message::text(ask.to_string())).await.is_err() {
-                                lost = true;
-                                break;
-                            }
-                        }
-                        if lost {
-                            break;
-                        }
-                    }
-                    _ = tick.tick() => {
-                        if f.stop.load(Ordering::Relaxed) {
-                            let _ = ws.close(None).await;
-                            return;
-                        }
-                        if alone_since.is_some_and(|at| at.elapsed() > Duration::from_secs(120)) {
-                            say("Your friend stopped sharing; listening along ended");
-                            leave();
-                            return;
-                        }
-                        if let Some(a) = along.as_mut() {
-                            if !carry_out(a, clock.ahead()) {
-                                // The listener played something of their own.
-                                leave();
-                                return;
-                            }
-                        }
-                        // Said once the host is known to take asks (an older one has
-                        // nothing to do with a hello). `lead`: this noobify could carry
-                        // the party on as its host.
-                        let status = along.as_ref().map(status_of).unwrap_or_default();
-                        MY_STATUS.lock().unwrap().clone_from(&status);
-                        let again = SAY_HELLO.swap(false, Ordering::Relaxed);
-                        if f.ctl.load(Ordering::Relaxed) && (told.as_ref() != Some(&status) || again) {
-                            let mut msg = json!({"do": "hello", "by": f.by, "name": my_name(), "lead": true, "seq": ASKED.fetch_add(1, Ordering::Relaxed)});
-                            if !status.is_empty() {
-                                msg["st"] = json!(status);
-                            }
-                            if !pictured || again {
-                                msg["pic"] = json!(crate::profile::picture().map(|p| base64(&p)));
-                            }
-                            if ws.send(Message::text(json!({"ask": msg}).to_string())).await.is_err() {
-                                break;
-                            }
-                            (told, pictured) = (Some(status), true);
-                        }
-                    }
+                Err(Some(403)) => {
+                    say("Couldn't get into your friend's listening party");
+                    break;
                 }
+                Err(status) => full = status == Some(429),
+            }
+            let Some(wait) = retry.after(began.elapsed(), Instant::now()) else {
+                say(if full {
+                    "Your friend's listening party is full"
+                } else if been_in {
+                    "Lost the connection to your friend's listening party"
+                } else {
+                    "Couldn't reach your friend's listening-along room"
+                });
+                break;
+            };
+            // (Waited in steps, to stop at once when the listener leaves.)
+            let until = Instant::now() + wait;
+            while Instant::now() < until && !f.stop.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
         if FOLLOWING.lock().unwrap().as_ref().is_some_and(|now| now.room == f.room) {
             leave();
         }
     });
+}
+
+/// How a listener's connection to the room ended.
+#[derive(PartialEq)]
+enum Listened {
+    /// Dropped: connected again.
+    Lost,
+    /// Done with the room: left, ended, or this noobify its host now.
+    Done,
+}
+
+/// What a listener keeps of the room it follows, from one connection to the next.
+struct Listening {
+    f: Follow,
+    along: Option<Along>,
+    clock: Clock,
+    /// How long the room has had no host, to give up on it in the end.
+    alone_since: Option<Instant>,
+    /// The host's name before it went, to say who carries the party on.
+    host_was: Option<String>,
+    /// The party's next songs, as last fetched ahead for (see `PlayerHandle::fetch_ahead`).
+    readied: Vec<String>,
+}
+
+/// What a listener keeps of one connection to the room.
+struct Heard {
+    /// The first word on coming in is the relay's copy of the host's last, sent who
+    /// knows how long ago: its time says nothing of the host's clock.
+    first: bool,
+    /// What this listener last said of its playing on this connection, and when it last
+    /// said hello (see `hello_due`).
+    told: Option<String>,
+    hello_at: Option<Instant>,
+    live: Live,
+}
+
+/// How often a listener says hello at most, but for its first on a connection: a song
+/// change has a whole party say how it plays for them at once, some twice, all through
+/// the host.
+const HELLO_EVERY: Duration = Duration::from_secs(2);
+
+/// Whether a listener is to say hello to the host (see `hello_msg`): on each new
+/// connection (`since`, how long since it last did on this one, is `None`), since the
+/// relay knows a connection by it; and when what it says of its playing has changed
+/// from `told`, or its picture has (`again`), but not sooner than `HELLO_EVERY` after the
+/// last, which then says the latest.
+fn hello_due(told: Option<&str>, status: &str, again: bool, since: Option<Duration>) -> bool {
+    since.is_none_or(|since| (again || told != Some(status)) && since >= HELLO_EVERY)
+}
+
+/// A listener's hello: who it is, its name, what it says of its playing (`status`),
+/// and its picture when `pic` is `Some` (`Some(None)`: it has none any more). Always
+/// within `MOST_SENT`, the largest picture and longest name included.
+fn hello_msg(by: &str, name: &str, status: &str, pic: Option<Option<Arc<Vec<u8>>>>, seq: u64) -> Value {
+    // `lead`: this noobify could carry the party on as its host.
+    let mut msg = json!({"do": "hello", "by": by, "name": clean_name(name), "lead": true, "seq": seq});
+    if !status.is_empty() {
+        msg["st"] = json!(status.chars().take(60).collect::<String>());
+    }
+    if let Some(pic) = pic {
+        msg["pic"] = json!(pic.filter(|p| p.len() <= crate::profile::MOST_BYTES).map(|p| base64(&p)));
+    }
+    json!({"ask": msg})
+}
+
+impl Listening {
+    fn new(f: Follow) -> Listening {
+        Listening { f, along: None, clock: Clock::default(), alone_since: None, host_was: None, readied: Vec::new() }
+    }
+
+    async fn run(&mut self, mut ws: Ws, asked: &mut tokio::sync::mpsc::UnboundedReceiver<Value>) -> Listened {
+        let mut heard = Heard { first: true, told: None, hello_at: None, live: Live::new(Instant::now()) };
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            tokio::select! {
+                got = ws.next() => {
+                    heard.live.heard(Instant::now());
+                    match got {
+                        Some(Ok(Message::Text(text))) => {
+                            if let Some(done) = self.heard(&text, &mut heard, &mut ws).await {
+                                return done;
+                            }
+                        }
+                        Some(Ok(_)) => {}
+                        _ => return Listened::Lost,
+                    }
+                }
+                Some(ask) = asked.recv() => {
+                    let mut waiting = vec![ask];
+                    while let Ok(more) = asked.try_recv() {
+                        waiting.push(more);
+                    }
+                    for ask in coalesce(waiting) {
+                        if !put(&mut ws, Message::text(ask.to_string())).await {
+                            return Listened::Lost;
+                        }
+                    }
+                }
+                _ = tick.tick() => {
+                    if let Some(done) = self.tick(&mut ws, &mut heard).await {
+                        return done;
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the room said: the song, who is in the party, a host gone or this noobify
+    /// made host, the end. `Some` when the room is done with.
+    async fn heard(&mut self, text: &str, heard: &mut Heard, ws: &mut Ws) -> Option<Listened> {
+        let f = &self.f;
+        let Ok(v) = serde_json::from_str::<Value>(text) else { return None };
+        if let Some(n) = v["listeners"].as_u64() {
+            f.listeners.store(n as usize, Ordering::Relaxed);
+        }
+        if v["host"] == false {
+            self.alone_since.get_or_insert_with(Instant::now);
+            self.clock.another = true;
+            if self.host_was.is_none() {
+                self.host_was = ROOM_PARTY.lock().unwrap().as_ref().map(|p| p.host.name.clone());
+            }
+        }
+        // The relay dropped a hello of this listener's (too many asks at once): said
+        // again in a moment.
+        if v["slow"] == true {
+            (heard.told, heard.hello_at) = (None, Some(Instant::now()));
+        }
+        // The host went, and the relay makes this noobify the room's host in its place:
+        // it carries the party on from here.
+        if let Some(key) = v["lead"]["key"].as_str().filter(|k| (16..=64).contains(&k.len()) && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
+            let _ = ws.close(None).await;
+            take_over(f, key, self.along.as_ref());
+            return Some(Listened::Done);
+        }
+        if v["ended"] == true {
+            say("Your friend ended the listening party");
+            leave();
+            return Some(Listened::Done);
+        }
+        if let Some(faces) = v["faces"].as_array() {
+            faces_heard(faces);
+        }
+        let now = v.get("now").filter(|n| n.is_object())?;
+        self.alone_since = None;
+        if let Some(sent) = now["at"].as_i64().filter(|_| !heard.first) {
+            self.clock.heard(sent, now_ms(), Instant::now());
+        }
+        heard.first = false;
+        let track = serde_json::from_value::<Track>(now["track"].clone()).ok()?;
+        // (An older host shares no queue: none is shown rather than an empty one.)
+        *ROOM_QUEUE.lock().unwrap() = Some(queue_heard(&now["next"])).filter(|_| now.get("next").is_some());
+        // (Nor who is in the party: only how many.)
+        let party = party_heard(&now["party"], f.listeners.load(Ordering::Relaxed), &public_id(&f.by));
+        // Another host now: who.
+        if let (Some(was), Some(p)) = (self.host_was.take(), party.as_ref())
+            && p.host.name != was
+        {
+            say(&format!("{} is the party's host now", p.host.name));
+        }
+        *ROOM_PARTY.lock().unwrap() = party;
+        let same = self.along.as_ref().is_some_and(|a| a.track.uri == track.uri);
+        // The party's next songs, got ready here before they are due (as the player does
+        // for its own queue when a song starts; this is for a change to them while one
+        // plays).
+        let next: Vec<String> = room_queue().unwrap_or_default().iter().take(2).map(|(t, _)| t.uri.clone()).collect();
+        if same
+            && next != self.readied
+            && let Some(player) = crate::remote::player()
+        {
+            player.fetch_ahead();
+        }
+        self.readied = next;
+        let (start, playing) = (now["start"].as_i64().unwrap_or(0), now["playing"] == true);
+        f.ctl.store(now["ctl"] == true && v["asks"] == true, Ordering::Relaxed);
+        f.playing.store(playing, Ordering::Relaxed);
+        *f.song.lock().unwrap() = track.uri.clone();
+        match self.along.as_mut().filter(|_| same) {
+            Some(a) => {
+                // The host jumped: to be placed again.
+                if (a.start - start).abs() > 1500 {
+                    a.placed = false;
+                }
+                (a.start, a.playing) = (start, playing);
+            }
+            None => self.along = Some(Along { track, start, playing, asked: None, placed: false, made: None, cant: false, length: None, measured: None }),
+        }
+        None
+    }
+
+    /// Keeps the player with the room, and says hello. `Some` when the room is done with.
+    async fn tick(&mut self, ws: &mut Ws, heard: &mut Heard) -> Option<Listened> {
+        let f = &self.f;
+        if f.stop.load(Ordering::Relaxed) {
+            let _ = ws.close(None).await;
+            return Some(Listened::Done);
+        }
+        if !heard.live.keep(ws).await {
+            return Some(Listened::Lost);
+        }
+        if self.alone_since.is_some_and(|at| at.elapsed() > Duration::from_secs(120)) {
+            say("Your friend stopped sharing; listening along ended");
+            leave();
+            return Some(Listened::Done);
+        }
+        if let Some(a) = self.along.as_mut()
+            && !carry_out(a, self.clock.ahead())
+        {
+            // The listener played something of their own.
+            leave();
+            return Some(Listened::Done);
+        }
+        // Said once the host is known to take asks (an older one has nothing to do with
+        // a hello).
+        let status = self.along.as_ref().map(status_of).unwrap_or_default();
+        MY_STATUS.lock().unwrap().clone_from(&status);
+        let since = heard.hello_at.map(|at| at.elapsed());
+        if f.ctl.load(Ordering::Relaxed) && hello_due(heard.told.as_deref(), &status, SAY_HELLO.load(Ordering::Relaxed), since) {
+            // With the picture the first time on each connection, and again when it changes.
+            let again = SAY_HELLO.swap(false, Ordering::Relaxed);
+            let pic = (since.is_none() || again).then(crate::profile::picture);
+            let msg = hello_msg(&f.by, &my_name(), &status, pic, ASKED.fetch_add(1, Ordering::Relaxed));
+            if !put(ws, Message::text(msg.to_string())).await {
+                return Some(Listened::Lost);
+            }
+            (heard.told, heard.hello_at) = (Some(status), Some(Instant::now()));
+        }
+        None
+    }
 }
 
 /// What a listener says of how the room's song plays for them, for the party's list.
@@ -1629,16 +2083,7 @@ fn take_over(f: &Follow, key: &str, along: Option<&Along>) {
     say("The host left, so you're the party's host now: what you play, everyone hears");
     // Shared from now on, as a host's song is (and at once, to keep the room waiting
     // as little as can be).
-    crate::discord::share(true);
-    // (A test run has no Discord thread to share each second, as `--share` does itself.)
-    if TESTING.load(Ordering::Relaxed) && crate::offscreen() {
-        std::thread::spawn(|| {
-            while started() {
-                std::thread::sleep(Duration::from_secs(1));
-                crate::discord::share(true);
-            }
-        });
-    }
+    share_playing();
     crate::remote::repaint();
 }
 
@@ -1788,11 +2233,11 @@ mod tests {
     #[test]
     fn a_jump_meant_for_an_earlier_song_is_not_made_in_this_one() {
         use serde_json::json;
-        // The host's queue goes with the song, kept small enough for the relay.
+        // The host's queue goes with the song (made small enough for the relay as it
+        // goes: see `fit_now`).
         let long = super::Track { uri: "youtube:".to_owned() + &"x".repeat(11), name: "N".repeat(200), artists: "A".repeat(200), art: Some("https://".to_owned() + &"i".repeat(200)), ..Default::default() };
         let next = super::next_shared(&vec![long; 40]);
         assert!(!next.is_empty() && next.len() <= 15);
-        assert!(serde_json::to_string(&next).unwrap().len() <= 4000);
         let back: Vec<super::Track> = serde_json::from_value(serde_json::Value::Array(next)).unwrap();
         assert_eq!(back[0].name.len(), 200);
         let seek = |uri: &str| json!({"do": "seek", "ms": 1000, "uri": uri});
@@ -1897,7 +2342,7 @@ mod tests {
         let out = super::faces_for(Some("someone"), None);
         assert!(out.len() >= 2);
         for m in &out {
-            assert!(m.to_string().len() < 8 * 1024);
+            assert!(m.to_string().len() <= super::MOST_SENT);
             assert_eq!(m["to"], "someone");
         }
         let one = super::faces_for(None, Some("p2"));
@@ -1938,7 +2383,25 @@ mod tests {
         assert_eq!(super::hello(&json!({"by": a, "name": "Ana", "lead": true})), (true, false));
         let names: Vec<String> = super::ROSTER.lock().unwrap().iter().map(|(_, m)| m.name.clone()).collect();
         assert_eq!(names, ["Old", "Cy", "Ana"]);
+
+        // The host says who is next in line when that changes, and for a listener's new
+        // connection (their first hello on it carries their picture), not for each hello
+        // that only says how the song plays for them.
+        let mut hosting = super::Hosting::new();
+        hosting.heirs_told = Some(super::heirs());
+        hosting.heard(&json!({"ask": {"do": "hello", "by": c, "name": "Cy", "lead": true, "st": super::GETTING_READY}}).to_string());
+        assert_eq!(hosting.heirs_told, Some(super::heirs()));
+        hosting.heard(&json!({"ask": {"do": "hello", "by": c, "name": "Cy", "lead": true, "pic": null}}).to_string());
+        assert!(hosting.heirs_told.is_none());
+        hosting.heirs_told = Some(super::heirs());
+        super::gone(Some(c), None);
+        assert_ne!(hosting.heirs_told, Some(super::heirs()));
+        // The relay slowed the host: all of it is said again, in a moment.
+        hosting.heirs_told = Some(super::heirs());
+        hosting.heard(r#"{"slow": true}"#);
+        assert!(hosting.again && hosting.heirs_told.is_none() && !hosting.pace.may(std::time::Instant::now()));
         super::ROSTER.lock().unwrap().clear();
+        super::OUTBOX.lock().unwrap().clear();
     }
 
     #[test]
@@ -2000,5 +2463,177 @@ mod tests {
         assert_eq!(super::party_id(room), super::party_id(room));
         assert_ne!(super::party_id(room), super::party_id("Rm0123456789abcdefghiX"));
         assert!(!super::party_id(room).contains(room));
+    }
+
+    #[test]
+    fn the_song_always_fits_one_message_to_the_relay() {
+        use serde_json::json;
+        let long = |n: usize| super::Track { uri: format!("youtube:{n:011}"), name: "N".repeat(200), artists: "A".repeat(200), album: "L".repeat(200), art: Some("https://".to_owned() + &"i".repeat(200)), ..Default::default() };
+        let next: Vec<super::Track> = (0..15).map(long).collect();
+        let members: Vec<super::Member> = (0..9).map(|i| super::Member { id: format!("{i:012}"), name: "M".repeat(32), status: "S".repeat(60), lead: true }).collect();
+        let party = json!({"host": {"id": "host", "name": "H".repeat(32), "status": "S".repeat(60)}, "members": members, "open": true});
+        let now = json!({"track": long(99), "start": 1, "playing": true, "ctl": true, "next": super::next_shared(&next), "party": party});
+        let text = super::fit_now(&now, 1_700_000_000_000).unwrap();
+        assert!(text.len() <= super::MOST_SENT);
+        let back: serde_json::Value = serde_json::from_str(&text).unwrap();
+        // Songs to come left off the end, and no more than that.
+        let kept = back["now"]["next"].as_array().unwrap().len();
+        assert!(kept > 0 && kept < 15);
+        assert_eq!(back["now"]["party"]["members"].as_array().unwrap().len(), 9);
+        assert_eq!(back["now"]["at"], 1_700_000_000_000i64);
+        // A song with a great deal to say of itself is said in fewer words.
+        let mut huge = long(1);
+        huge.credits = (0..300).map(|i| (format!("Artist {i}"), format!("id{i}"))).collect();
+        huge.name = "N".repeat(9000);
+        let text = super::fit_now(&json!({"track": huge, "start": 1, "playing": true, "next": [], "party": party}), 1).unwrap();
+        let back: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(text.len() <= super::MOST_SENT);
+        assert_eq!(back["now"]["track"]["uri"], "youtube:00000000001");
+        assert_eq!(back["now"]["track"]["name"].as_str().unwrap().len(), 200);
+        // One that can't fit at all isn't sent.
+        let bad = super::Track { uri: "youtube:".to_owned() + &"x".repeat(9000), ..Default::default() };
+        assert!(super::fit_now(&json!({"track": bad, "next": []}), 1).is_none());
+    }
+
+    #[test]
+    fn a_hello_and_a_picture_always_fit_one_message_to_the_relay() {
+        let pic = std::sync::Arc::new(vec![0xffu8; crate::profile::MOST_BYTES]);
+        let name = "😀".repeat(100);
+        let msg = super::hello_msg("abcdefghijkl", &name, &"S".repeat(200), Some(Some(pic.clone())), u64::MAX);
+        assert!(msg.to_string().len() <= super::MOST_SENT, "{}", msg.to_string().len());
+        assert_eq!(msg["ask"]["name"].as_str().unwrap().chars().count(), 32);
+        assert_eq!(super::unbase64(msg["ask"]["pic"].as_str().unwrap()).unwrap(), *pic);
+        // Without one, or with none any more.
+        assert!(super::hello_msg("abcdefghijkl", "Ana", "", None, 1)["ask"].get("pic").is_none());
+        assert!(super::hello_msg("abcdefghijkl", "Ana", "", Some(None), 1)["ask"]["pic"].is_null());
+        // The host hands the largest picture on whole.
+        let text = super::base64(&pic);
+        let faces = serde_json::json!({"faces": [{"id": "0123456789ab", "pic": text}], "to": "abcdefghijkl"});
+        assert!(faces.to_string().len() <= super::MOST_SENT);
+    }
+
+    #[test]
+    fn a_listener_says_hello_on_each_connection_and_then_only_now_and_then() {
+        use std::time::Duration;
+        // The first on a connection, at once.
+        assert!(super::hello_due(None, "", false, None));
+        assert!(super::hello_due(Some("Playing"), "Playing", false, None));
+        // Nothing new to say: nothing said.
+        assert!(!super::hello_due(Some("Playing"), "Playing", false, Some(Duration::from_secs(60))));
+        // Something new, but just after the last: the latest, in a moment.
+        assert!(!super::hello_due(Some("Getting the song ready"), "Playing", false, Some(Duration::from_millis(500))));
+        assert!(super::hello_due(Some("Getting the song ready"), "Playing", false, Some(Duration::from_secs(2))));
+        assert!(super::hello_due(Some("Playing"), "Playing", true, Some(Duration::from_secs(3))));
+    }
+
+    #[test]
+    fn the_song_is_said_at_once_when_it_changes_and_the_party_now_and_then() {
+        use serde_json::json;
+        use std::time::Duration;
+        let at = |start: i64, status: &str| json!({"track": {"uri": "youtube:a"}, "start": start, "playing": true, "party": {"members": [{"id": "m", "status": status}]}});
+        let sent = at(1, "Getting the song ready");
+        let (soon, later) = (Duration::from_millis(500), Duration::from_secs(2));
+        assert!(super::now_due(None, &sent, soon, false));
+        assert!(!super::now_due(Some(&sent), &sent, soon, false));
+        // A jump: at once.
+        assert!(super::now_due(Some(&sent), &at(90_000, "Getting the song ready"), soon, false));
+        // Only someone's state: not before 2 s from the last.
+        assert!(!super::now_due(Some(&sent), &at(1, "Playing"), soon, false));
+        assert!(super::now_due(Some(&sent), &at(1, "Playing"), later, false));
+        // A friend just in, or the relay slowed this host; and every 10 s regardless.
+        assert!(super::now_due(Some(&sent), &sent, soon, true));
+        assert!(super::now_due(Some(&sent), &sent, Duration::from_secs(10), false));
+    }
+
+    #[test]
+    fn the_host_s_messages_leave_its_outbox_only_once_sent() {
+        use serde_json::json;
+        use std::sync::Mutex;
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let outbox = Mutex::new(vec![json!({"faces": []}), json!({"let": "k1"}), json!({"end": true}), json!({"faces": [1]})]);
+        let mut pace = super::Pace::default();
+        // The connection fails on the second: it and all after it wait for the next.
+        let mut said = Vec::new();
+        let got = rt.block_on(super::drain(&outbox, &mut pace, async |text| {
+            said.push(text);
+            said.len() < 2
+        }));
+        assert_eq!(got, None);
+        assert_eq!(outbox.lock().unwrap().len(), 3);
+        assert_eq!(outbox.lock().unwrap()[0], json!({"let": "k1"}));
+        // The relay's rate taken up: what only says how things are waits; the answer
+        // and the end go, and nothing after the end (it was for that room).
+        let now = std::time::Instant::now();
+        for _ in 0..super::Pace::MOST {
+            pace.sent(now);
+        }
+        outbox.lock().unwrap().insert(0, json!({"faces": [2]}));
+        let got = rt.block_on(super::drain(&outbox, &mut pace, async |_| true));
+        assert_eq!(got, Some((false, false)));
+        assert_eq!(outbox.lock().unwrap().len(), 4);
+        outbox.lock().unwrap().remove(0);
+        let mut said = Vec::new();
+        let got = rt.block_on(super::drain(&outbox, &mut pace, async |text| {
+            said.push(text);
+            true
+        }));
+        assert_eq!(got, Some((true, false)));
+        assert_eq!(said, [json!({"let": "k1"}).to_string(), json!({"end": true}).to_string()]);
+        assert!(outbox.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_host_keeps_within_the_relay_s_rate() {
+        use std::time::{Duration, Instant};
+        let mut pace = super::Pace::default();
+        let t = Instant::now();
+        for _ in 0..super::Pace::MOST {
+            assert!(pace.may(t));
+            pace.sent(t);
+        }
+        assert!(!pace.may(t + Duration::from_secs(9)));
+        assert!(pace.may(t + Duration::from_secs(10)));
+        // Slowed by the relay: quiet a moment, whatever was sent.
+        let mut pace = super::Pace::default();
+        pace.slowed(t);
+        assert!(!pace.may(t + Duration::from_secs(1)));
+        assert!(pace.may(t + Duration::from_secs(3)));
+        assert!(super::always_goes(&serde_json::json!({"end": true})) && super::always_goes(&serde_json::json!({"no": "k"})));
+        assert!(!super::always_goes(&serde_json::json!({"faces": []})) && !super::always_goes(&serde_json::json!({"heirs": []})));
+    }
+
+    #[test]
+    fn a_connection_gone_quiet_is_pinged_then_given_up_on() {
+        use super::Pulse;
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        let s = Duration::from_secs;
+        let mut live = super::Live::new(t);
+        assert_eq!(live.check(t + s(5)), Pulse::Fine);
+        assert_eq!(live.check(t + s(10)), Pulse::Ping);
+        // Pinged once, not each tick.
+        assert_eq!(live.check(t + s(11)), Pulse::Fine);
+        // The relay answered.
+        live.heard(t + s(11));
+        assert_eq!(live.check(t + s(20)), Pulse::Fine);
+        assert_eq!(live.check(t + s(21)), Pulse::Ping);
+        assert_eq!(live.check(t + s(31)), Pulse::Ping);
+        // Nothing for longer than the host's word every 10 s and a ping's answer take.
+        assert_eq!(live.check(t + s(37)), Pulse::Gone);
+    }
+
+    #[test]
+    fn a_connection_closed_at_once_is_tried_again_more_and_more_slowly() {
+        use std::time::{Duration, Instant};
+        let t = Instant::now();
+        let mut retry = super::Retry::default();
+        let waits: Vec<Duration> = (0..7).map(|n| retry.after(Duration::ZERO, t + Duration::from_secs(n)).unwrap()).collect();
+        assert_eq!(waits[0], Duration::from_millis(500));
+        assert!(waits.windows(2).all(|w| w[1] >= w[0]));
+        assert_eq!(waits[6], Duration::from_secs(16));
+        // One that held: afresh.
+        assert_eq!(retry.after(Duration::from_secs(60), t + Duration::from_secs(100)), Some(Duration::from_millis(500)));
+        // Trying for minutes with none that held: given up.
+        assert_eq!(retry.after(Duration::ZERO, t + Duration::from_secs(300)), None);
     }
 }

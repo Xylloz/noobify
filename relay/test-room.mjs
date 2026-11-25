@@ -1,6 +1,7 @@
 // Plays a room with no network at all: the relay's Room in this process, with the few
 // parts of Cloudflare it uses stood in for. Checks who is in a party (hellos, leaving,
-// pictures handed on), a party handed on when its host goes, and that older hosts and
+// pictures handed on), a party handed on when its host goes, a listener coming back to a
+// full room, the rate a host may speak at, messages too big, and that older hosts and
 // listeners carry on as before:
 //   node test-room.mjs
 class Socket {
@@ -13,8 +14,9 @@ class Socket {
     if (this.readyState !== 1) throw new Error("closed");
     this.got.push(JSON.parse(s));
   }
-  close() {
+  close(code) {
     this.readyState = 3;
+    this.code = code;
   }
   // Cloudflare keeps 2 KB at most on a socket.
   serializeAttachment(v) {
@@ -52,7 +54,8 @@ const state = {
     deleteAlarm: async () => void (alarm = null),
   },
   acceptWebSocket: (ws, tags) => sockets.push({ ws, tags }),
-  getWebSockets: (tag) => sockets.filter((s) => s.tags.includes(tag) && s.ws.readyState === 1).map((s) => s.ws),
+  // (As Cloudflare does: those closing, not yet closed, too.)
+  getWebSockets: (tag) => sockets.filter((s) => s.tags.includes(tag) && s.ws.readyState !== 3).map((s) => s.ws),
 };
 let room = new Room(state);
 const check = (ok, what) => { if (!ok) { console.error("FAIL", what); process.exit(1); } console.log("ok  ", what); };
@@ -176,4 +179,66 @@ say(l4, { ask: { do: "hello", by: "first0000001", name: "First", lead: true } })
 const h4 = await open("as=host&key=hostkey0123456789abcd&token=" + TOKEN);
 await leave(h4);
 check(alarm === null && !l4.got.some((m) => m.lead), "an older host gone is waited for as before, never replaced");
+// A full room. A listener whose connection went (sleep, another Wi-Fi) without the relay
+// seeing it close comes back: their old connection gives way to the new one.
+await fresh();
+const h5 = await open("as=host&key=hostkey0123456789abcd&token=" + TOKEN);
+const nine = [];
+for (let i = 0; i < 9; i++) {
+  const by = `member${i}00000`;
+  const l = await open(`as=listener&token=${TOKEN}&by=${by}`);
+  say(l, { ask: { do: "hello", by, name: `M${i}`, lead: true } });
+  nine.push(l);
+}
+check(!(await open("as=listener&token=" + TOKEN)), "a full room turns someone new away");
+const back = await open(`as=listener&token=${TOKEN}&by=member300000`);
+check(back && nine[3].readyState === 3 && nine[3].code === 4000, "but one coming back is let in, in place of the connection they left");
+check(!h5.got.some((m) => m.left), "and isn't said to have left");
+check(back.deserializeAttachment().since === nine[3].deserializeAttachment().since, "and keeps their place in line");
+// One closing (not yet closed) isn't counted.
+nine[5].readyState = 2;
+const sixth = await open("as=listener&token=" + TOKEN);
+check(sixth, "a connection on its way out leaves room for someone");
+// An older noobify says who it is only in its hello: its old connection goes then.
+const olderBack = await open("as=listener&token=" + TOKEN);
+check(!olderBack, "(the room is full again)");
+nine[6].readyState = 2;
+const o6 = await open("as=listener&token=" + TOKEN);
+const stale = nine[7];
+say(o6, { ask: { do: "hello", by: "member700000", name: "M7" } });
+check(stale.readyState === 3 && !h5.got.some((m) => m.left), "a listener's hello on a new connection closes the one they left");
+
+// Over the rate: what says how things are now is dropped, and the host told; its
+// answers and its ending the party never are.
+await fresh();
+const h6 = await open("as=host&key=hostkey0123456789abcd&token=" + TOKEN);
+const l6 = await open("as=listener&token=" + TOKEN);
+for (let i = 0; i < 35; i++) say(h6, { now: { track: { uri: "youtube:abc", name: "One" }, start: i, playing: true } });
+check(l6.got.filter((m) => m.now).length === 30 && last(h6, "slow")?.slow === true, "a host over the rate is told it was slowed");
+const k6 = await open("as=knock&name=Dee");
+const knock = last(h6, "knock").knock;
+say(h6, { let: knock.id });
+await settle();
+check(last(k6, "token")?.token === TOKEN, "an answer to a knock goes through all the same");
+say(h6, { end: true });
+await settle();
+await settle();
+check(last(l6, "ended")?.ended === true && kept.get("ended"), "and so does ending the party");
+await fresh();
+const h7 = await open("as=host&key=hostkey0123456789abcd&token=" + TOKEN);
+const l7 = await open("as=listener&token=" + TOKEN);
+say(l7, { ask: { do: "hello", by: "first0000001", name: "First", lead: true } });
+for (let i = 0; i < 35; i++) say(h7, { heirs: ["first0000001"] });
+say(h7, { hand: true });
+await settle();
+check(last(l7, "lead")?.lead?.key, "and so does leaving it to the next host");
+
+// Too big: closed. A 0.4.5 listener's hello with its largest picture isn't.
+await fresh();
+const h8 = await open("as=host&key=hostkey0123456789abcd&token=" + TOKEN);
+const l8 = await open("as=listener&token=" + TOKEN);
+say(l8, { ask: { do: "hello", by: "oldone000001", name: "Old", pic: "x".repeat(8192) } });
+check(l8.readyState === 1 && last(h8, "ask")?.ask?.pic?.length === 8192, "an older listener's largest picture gets through");
+say(l8, { ask: { do: "hello", by: "oldone000001", name: "Old", pic: "x".repeat(13000) } });
+check(l8.readyState === 3 && l8.code === 1009, "a message too big closes the connection");
 console.log("all good");
