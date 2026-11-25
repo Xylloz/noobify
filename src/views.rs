@@ -4109,7 +4109,7 @@ impl App {
         if ctl_at(ui, close, "side-close", "\u{f00d}", 13.0, p.dim, hint).clicked() {
             self.close_party_view();
         }
-        let words = ui.painter().text(pos2(row.left() + 5.0, row.center().y), Align2::LEFT_CENTER, "Listening party", FontId::new(15.0, theme::bold()), p.text);
+        let words = ui.painter().text(pos2(row.left(), row.center().y), Align2::LEFT_CENTER, "Listening party", FontId::new(15.0, theme::bold()), p.text);
         if in_party {
             let n = crate::along::party_size().min(10);
             ui.painter().text(pos2(words.right() + 10.0, row.center().y), Align2::LEFT_CENTER, format!("{n}/10"), FontId::monospace(12.0), p.dim);
