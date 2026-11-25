@@ -14,6 +14,8 @@ mod bank;
 mod jobs;
 mod downloads;
 mod procs;
+mod http;
+mod store;
 mod mem;
 mod keys;
 mod panel;
@@ -850,6 +852,37 @@ fn history_file() -> std::path::PathBuf {
     config::dir().join("history.json")
 }
 
+/// What was played lately, for the Recent tab (see `note_played`).
+static HISTORY: store::Store<Vec<(u64, Track)>> = store::Store::new(history_file, "what you played lately");
+
+/// Goes with a page's loader, and says the page is done (as failed) if the loader goes
+/// without saying so itself: a page queued and then let go of without being loaded, or
+/// one whose loader died. Otherwise the page waits on it, spinning, for good.
+struct PageDone(Option<(std::sync::mpsc::Sender<Msg>, egui::Context, u64)>);
+
+impl PageDone {
+    /// The loader said it was done itself.
+    fn said(&mut self) {
+        self.0 = None;
+    }
+
+    /// What a panic said, as the reason a page couldn't be loaded.
+    fn why(panic: &(dyn std::any::Any + Send)) -> String {
+        let said = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
+        trace(&format!("page loader panicked: {said}"));
+        format!("Something went wrong loading this page ({said}). Try again.")
+    }
+}
+
+impl Drop for PageDone {
+    fn drop(&mut self) {
+        if let Some((tx, ctx, id)) = self.0.take() {
+            let _ = tx.send(Msg::Done(id, Err("This page stopped loading before it was done. Try again.".into())));
+            ctx.request_repaint();
+        }
+    }
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -1190,7 +1223,26 @@ static LYRICS_LATELY: std::sync::Mutex<Option<std::collections::HashMap<String, 
 
 /// Whether this song's words came back unkept in the last half minute.
 fn lyrics_lately(uri: &str) -> bool {
-    LYRICS_LATELY.lock().unwrap().get_or_insert_with(Default::default).get(uri).is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+    LYRICS_LATELY.locked().get_or_insert_with(Default::default).get(uri).is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+}
+
+/// Locks what the screen and the background share. A task that panicked while holding
+/// the lock leaves it poisoned, but what it guards is still whole enough to go on
+/// with (a list, a few fields): taken up as it is, rather than the panic spreading to
+/// whatever locks it next, the screen included.
+pub(crate) fn lock<T: ?Sized>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `lock`, as a method: `player.state.locked()`, through an `Arc` as well.
+pub(crate) trait Locked<T: ?Sized> {
+    fn locked(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T: ?Sized> Locked<T> for std::sync::Mutex<T> {
+    fn locked(&self) -> std::sync::MutexGuard<'_, T> {
+        lock(self)
+    }
 }
 
 fn trace(what: &str) {
@@ -1377,7 +1429,7 @@ impl App {
             theater_lit: false,
             lib_narrow: false,
             recent: Vec::new(),
-            history: std::fs::read(history_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
+            history: HISTORY.read(Vec::clone),
             heard_uri: String::new(),
             nav: None,
             back: Vec::new(),
@@ -1733,7 +1785,9 @@ impl App {
         self.releases_loading = true;
         let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.page_id());
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Releases(id, player.albums(&ids)));
+            // (A panic says so too: the row would otherwise wait on it for good.)
+            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| player.albums(&ids))).unwrap_or_else(|panic| Err(PageDone::why(panic.as_ref())));
+            let _ = tx.send(Msg::Releases(id, found));
             ctx.request_repaint();
         });
     }
@@ -1822,7 +1876,7 @@ impl App {
             let (key, page) = self.ahead.remove(&ahead).unwrap();
             if let Some(hurry) = self.hurry.remove(&ahead) {
                 if page.tracks.is_empty() && page.sections.is_empty() {
-                    *hurry.waited.lock().unwrap() = Some(jobs::waited());
+                    *hurry.waited.locked() = Some(jobs::waited());
                 }
                 hurry.ticket.now();
             }
@@ -2040,11 +2094,12 @@ impl App {
         let session_player = player.clone();
         let spotify = !self.no_spotify;
         let radio = move |uri: &str| player.as_ref().ok_or("Audio is unavailable".to_owned()).and_then(|p| p.radio(uri));
+        let mut finished = PageDone(Some((tx.clone(), ctx.clone(), id)));
         let run = move || {
             let send = |m: Msg| {
                 // Something to show: queued work need hold back no longer.
                 if matches!(m, Msg::Tracks(..) | Msg::Section(..) | Msg::Tiles(..) | Msg::Done(..)) {
-                    waited.lock().unwrap().take();
+                    lock(&waited).take();
                 }
                 match &m {
                     Msg::Page(_, p) => trace(&format!("page {}", p.title)),
@@ -2057,7 +2112,9 @@ impl App {
                 ctx.request_repaint();
             };
             let alive = || live.load(Ordering::Relaxed) == id;
-            let result = (|| -> Result<(), String> {
+            // A page that panics on the way says so, as one that failed does, rather
+            // than leaving its spinner on with nothing coming.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
                 // A song from an upload knows its artist only by name: their page is
                 // found by it, on Spotify when signed in, else in the open catalogue.
                 let nav = match nav {
@@ -2716,8 +2773,10 @@ impl App {
                         Ok(())
                     }
                 }
-            })();
+            }))
+            .unwrap_or_else(|panic| Err(PageDone::why(panic.as_ref())));
             send(Msg::Done(id, result));
+            finished.said();
         };
         match pri {
             None => {
@@ -2776,19 +2835,18 @@ impl App {
     /// list is never changed.
     fn set_liked(&mut self, track: Track, on: bool) {
         let on_spotify = self.liked.get(&track.uri).copied().unwrap_or(false);
-        self.yt_saved.retain(|t| t.uri != track.uri);
         if on && !on_spotify {
             // Liked songs come into the song bank by themselves, ahead of other
             // downloads: every saved song is wanted there from each start anyway (see
             // `yt_saved`), so one liked now needn't wait for the next.
             youtube::preload(jobs::Pri::Soon, youtube::source_for(&track, true).into_iter().collect());
-            self.yt_saved.insert(0, track.clone());
-            youtube::liked_now(&track.uri);
         } else if !on {
             // (Still kept if it is on a downloaded page: that page wants it again.)
             downloads::unwant(&youtube::source_for(&track, true).map(|s| youtube::key_of(&s)).into_iter().collect::<Vec<_>>());
         }
-        youtube::set_saved(&self.yt_saved);
+        // Changed in the list as kept, not written over with the copy on screen: that
+        // one is empty if the list couldn't be read when noobify started.
+        self.yt_saved = youtube::set_saved(&track, on && !on_spotify);
         if on_spotify {
             if on { self.unliked.remove(&track.uri) } else { self.unliked.insert(track.uri.clone()) };
             library::set_unliked(&track.uri, !on);
@@ -2852,7 +2910,7 @@ impl App {
         if self.demo {
             return;
         }
-        let s = player.state.lock().unwrap();
+        let s = player.state.locked();
         let Some(cur) = s.current().cloned() else { return };
         if !s.playing || s.loading {
             return;
@@ -3047,32 +3105,33 @@ impl App {
             return;
         }
         self.heard_uri = track.uri.clone();
-        self.history.retain(|(_, t)| t.uri != track.uri);
-        self.history.insert(0, (now_secs(), track.clone()));
-        // A month of listening, or 600 songs, whichever is less.
-        let oldest = now_secs().saturating_sub(30 * 86_400);
-        self.history.retain(|(at, _)| *at >= oldest);
-        self.history.truncate(600);
-        self.save_history();
+        let (at, track) = (now_secs(), track.clone());
+        self.change_history(move |history| {
+            history.retain(|(_, t)| t.uri != track.uri);
+            history.insert(0, (at, track.clone()));
+            // A month of listening, or 600 songs, whichever is less.
+            let oldest = at.saturating_sub(30 * 86_400);
+            history.retain(|(at, _)| *at >= oldest);
+            history.truncate(600);
+        });
     }
 
-    /// Writes the history the Recent tab shows, off the screen's thread.
-    fn save_history(&self) {
-        if let Ok(json) = serde_json::to_vec(&self.history) {
-            std::thread::spawn(move || {
-                let _ = crate::config::save(history_file(), json);
-            });
-        }
+    /// Changes the history the Recent tab shows: on screen now, and in its file off the
+    /// screen's thread. The file is changed by the same steps, not written over with
+    /// the copy on screen, which is empty if the file couldn't be read at the start.
+    fn change_history(&mut self, change: impl Fn(&mut Vec<(u64, Track)>) + Send + 'static) {
+        change(&mut self.history);
+        std::thread::spawn(move || HISTORY.edit(change));
     }
 
     /// Takes these songs out of Recent (by uri), with Undo.
     fn forget_played(&mut self, uris: &std::collections::HashSet<String>, what: String) {
-        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.history).into_iter().partition(|(_, t)| uris.contains(&t.uri));
-        self.history = kept;
+        let gone: Vec<_> = self.history.iter().filter(|(_, t)| uris.contains(&t.uri)).cloned().collect();
         if gone.is_empty() {
             return;
         }
-        self.save_history();
+        let uris = uris.clone();
+        self.change_history(move |history| history.retain(|(_, t)| !uris.contains(&t.uri)));
         self.say(what, Some(Undo::Recent(gone)));
     }
 
@@ -3113,7 +3172,7 @@ impl App {
                 }
             }
             for url in urls {
-                let bytes = ureq::get(&url).call().ok().and_then(|mut r| r.body_mut().read_to_vec().ok());
+                let bytes = crate::http::get(&url).call().ok().and_then(|mut r| r.body_mut().read_to_vec().ok());
                 // YouTube answers a missing size with a tiny grey placeholder.
                 let Some(bytes) = bytes.filter(|b| b.len() > 3000) else { continue };
                 if let Some((image, cover)) = theme::art_backdrop(&bytes, wide) {
@@ -3179,7 +3238,7 @@ impl App {
         let shown = self.show_queue && !self.side_party && self.queue_tab == 1;
         let find = move || {
             let found = if demo {
-                player.state.lock().unwrap().queue.iter().rev().take(8).filter(|t| t.uri != track.uri).cloned().collect()
+                player.state.locked().queue.iter().rev().take(8).filter(|t| t.uri != track.uri).cloned().collect()
             } else if youtube::refused() {
                 // Not while YouTube refuses this computer: asking keeps the refusal going.
                 Vec::new()
@@ -3464,10 +3523,11 @@ impl App {
             Undo::Recent(songs) => {
                 // One entry a song: one played again since it was taken out keeps that
                 // newer play.
-                let here: std::collections::HashSet<String> = self.history.iter().map(|(_, t)| t.uri.clone()).collect();
-                self.history.extend(songs.into_iter().filter(|(_, t)| !here.contains(&t.uri)));
-                self.history.sort_by(|a, b| b.0.cmp(&a.0));
-                self.save_history();
+                self.change_history(move |history| {
+                    let here: std::collections::HashSet<String> = history.iter().map(|(_, t)| t.uri.clone()).collect();
+                    history.extend(songs.iter().filter(|(_, t)| !here.contains(&t.uri)).cloned());
+                    history.sort_by(|a, b| b.0.cmp(&a.0));
+                });
             }
             Undo::Queue(songs) => {
                 if let Some(player) = &self.player {
@@ -3552,6 +3612,11 @@ impl App {
                 }
             }
             ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        // A file of the listener's that couldn't be read or saved is said once, rather
+        // than its changes being lost without a word.
+        if let Some(why) = store::said() {
+            self.toast = Some((Instant::now(), why));
         }
         let current = self.page_id();
         while let Ok(msg) = self.rx.try_recv() {
@@ -3663,7 +3728,7 @@ impl App {
                     // wanted now, and fetched again when the song plays (not before half
                     // a minute: an answer that's never kept was asked every second).
                     if !keep {
-                        LYRICS_LATELY.lock().unwrap().get_or_insert_with(Default::default).insert(uri, Instant::now());
+                        LYRICS_LATELY.locked().get_or_insert_with(Default::default).insert(uri, Instant::now());
                         continue;
                     }
                     self.lyric_kept.retain(|(u, ..)| *u != uri);
@@ -3674,7 +3739,7 @@ impl App {
                     // Kept on the song in the queue itself, so everything showing it
                     // (the bar, Now playing, the Discord status) has it.
                     if let Some(player) = &self.player {
-                        let mut s = player.state.lock().unwrap();
+                        let mut s = player.state.locked();
                         for t in s.queue.iter_mut().filter(|t| t.uri == uri && t.album_id.is_empty()) {
                             (t.album, t.album_id) = (record.album.clone(), record.album_id.clone());
                             if t.artist_id.is_empty() {
@@ -3789,7 +3854,7 @@ impl App {
                     if id == current && self.page.label == "dig" {
                         // Listening from this page, the dig goes on in the queue too.
                         if let Some(player) = &self.player {
-                            let playing = player.state.lock().unwrap().current().map(|t| t.uri.clone());
+                            let playing = player.state.locked().current().map(|t| t.uri.clone());
                             if playing.is_some_and(|uri| self.page.tracks.iter().any(|t| t.uri == uri)) {
                                 player.enqueue_all(more.clone());
                             }
@@ -4062,7 +4127,7 @@ impl App {
         // aren't really there (nothing goes to the relay). `--party queue` opens on its
         // queue, where each song says who added it.
         if std::env::args().any(|a| a == "--party") {
-            let coming = self.player.as_ref().map(|p| p.state.lock().unwrap().coming(6)).unwrap_or_default();
+            let coming = self.player.as_ref().map(|p| p.state.locked().coming(6)).unwrap_or_default();
             crate::along::demo_party(coming.iter().map(|t| t.uri.clone()).collect());
             let queue = std::env::args().skip_while(|a| a != "--party").nth(1).as_deref() == Some("queue");
             (self.show_queue, self.side_party) = (true, !queue);

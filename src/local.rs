@@ -69,22 +69,15 @@ fn covers() -> PathBuf {
     home().join("local")
 }
 
-static ALL: Mutex<Option<HashMap<String, Entry>>> = Mutex::new(None);
+static ALL: crate::store::Store<HashMap<String, Entry>> = crate::store::Store::new(store, "your local songs");
 
-fn with<R>(f: impl FnOnce(&mut HashMap<String, Entry>) -> R) -> R {
-    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
-    let all = all.get_or_insert_with(|| std::fs::read_to_string(store()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default());
-    f(all)
+fn with<R>(f: impl FnOnce(&HashMap<String, Entry>) -> R) -> R {
+    ALL.read(f)
 }
 
-fn change<R>(f: impl FnOnce(&mut HashMap<String, Entry>) -> R) -> R {
-    with(|all| {
-        let r = f(all);
-        if let Ok(text) = serde_json::to_string(all) {
-            let _ = crate::config::save(store(), text);
-        }
-        r
-    })
+/// (Nothing, as if no song matched, while the file can't be read.)
+fn change<R: Default>(f: impl FnOnce(&mut HashMap<String, Entry>) -> R) -> R {
+    ALL.edit(f).unwrap_or_default()
 }
 
 pub fn entry(uri: &str) -> Option<Entry> {
@@ -413,7 +406,7 @@ pub fn find_covers(uris: &[String]) -> Vec<Track> {
 /// has no Burial, say). Only one whose title and artist match: never a near guess.
 fn itunes_cover(artist: &str, title: &str) -> Option<String> {
     let term: String = format!("{artist} {title}").bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
-    let found: serde_json::Value = ureq::get(&format!("https://itunes.apple.com/search?term={term}&entity=song&limit=10")).header("User-Agent", "noobify (desktop music player)").call().ok()?.body_mut().read_json().ok()?;
+    let found: serde_json::Value = crate::http::get(&format!("https://itunes.apple.com/search?term={term}&entity=song&limit=10")).header("User-Agent", "noobify (desktop music player)").call().ok()?.body_mut().read_json().ok()?;
     let (want_artist, want_title) = (crate::lyrics::norm(artist), crate::lyrics::norm(title));
     found["results"].as_array()?.iter().find(|r| crate::lyrics::norm(r["trackName"].as_str().unwrap_or_default()) == want_title && crate::lyrics::norm(r["artistName"].as_str().unwrap_or_default()) == want_artist).and_then(|r| r["artworkUrl100"].as_str()).map(|u| u.replace("100x100bb", "600x600bb"))
 }

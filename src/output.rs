@@ -2,6 +2,7 @@
 //! (48 kHz on most PCs) so audio is decoded straight to it, instead of being squeezed
 //! through 44.1 kHz and resampled a second time by Windows.
 
+use crate::Locked;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -66,7 +67,7 @@ impl Output {
                     // (A test run plays everything, but silently.)
                     let target = if shared.paused.load(Ordering::Relaxed) || crate::offscreen() { 0.0 } else { crate::player::loudness(v) };
                     eq.sync(rate);
-                    let mut queue = shared.queue.lock().unwrap();
+                    let mut queue = shared.queue.locked();
                     for frame in out.chunks_mut(channels) {
                         gain += (target - gain) * 0.002;
                         let (l, r) = if shared.paused.load(Ordering::Relaxed) && gain < 0.0005 {
@@ -117,7 +118,7 @@ impl Output {
                 return false;
             }
             {
-                let mut queue = self.shared.queue.lock().unwrap();
+                let mut queue = self.shared.queue.locked();
                 if queue.len() < self.room {
                     queue.extend(samples.iter().copied());
                     return true;
@@ -132,12 +133,12 @@ impl Output {
 
     /// Frames queued but not yet heard.
     pub fn waiting(&self) -> u64 {
-        (self.shared.queue.lock().unwrap().len() / 2) as u64
+        (self.shared.queue.locked().len() / 2) as u64
     }
 
     /// Drops what is queued, so a seek or skip is heard at once.
     pub fn clear(&self) {
-        self.shared.queue.lock().unwrap().clear();
+        self.shared.queue.locked().clear();
     }
 
     pub fn pause(&self, on: bool) {

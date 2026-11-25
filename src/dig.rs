@@ -826,7 +826,7 @@ fn day() -> u64 {
 
 /// Songs played in noobify, newest first.
 pub fn history() -> Vec<Track> {
-    std::fs::read(crate::history_file()).ok().and_then(|b| serde_json::from_slice::<Vec<(u64, Track)>>(&b).ok()).unwrap_or_default().into_iter().map(|(_, t)| t).collect()
+    crate::HISTORY.read(|history| history.iter().map(|(_, t)| t.clone()).collect())
 }
 
 /// Today's crates, the same all day and others tomorrow: each from another part of

@@ -1,6 +1,7 @@
 //! Playback engine: a librespot session + player on a background runtime, with the
 //! queue kept here so tracks keep advancing even when the window is not repainting.
 
+use crate::Locked;
 use crate::api::{Album, Api, Card, Track};
 use crate::youtube;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -536,7 +537,7 @@ impl PlayerHandle {
         if tracks.is_empty() {
             return;
         }
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.locked();
         s.set_shuffle(true);
         let pick = s.random(tracks.len());
         let refused = youtube::refused();
@@ -559,7 +560,7 @@ impl PlayerHandle {
             return;
         }
         let index = chosen.and_then(|uri| tracks.iter().position(|t| t.uri == uri)).unwrap_or(0);
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.locked();
         s.queue = tracks;
         s.auto.clear();
         s.mine.clear();
@@ -572,7 +573,7 @@ impl PlayerHandle {
     }
 
     pub fn jump(&self, index: usize) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.locked();
         if index < s.queue.len() {
             s.go_to(index);
             drop(s);
@@ -582,7 +583,7 @@ impl PlayerHandle {
 
     /// Takes one upcoming song out of the queue.
     pub fn remove(&self, index: usize) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.locked();
         if index >= s.queue.len() || s.index == Some(index) {
             return;
         }
@@ -592,7 +593,7 @@ impl PlayerHandle {
     /// Drops everything after the current song. Gives what was dropped, in the order
     /// it would have played (for Undo).
     pub fn clear_upcoming(&self) -> Vec<Track> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.locked();
         let Some(cur) = s.index else { return Vec::new() };
         let gone: Vec<Track> = s.upcoming().iter().filter_map(|&i| s.queue.get(i).cloned()).collect();
         if !s.shuffle {
@@ -616,7 +617,7 @@ impl PlayerHandle {
     /// by itself since give way to them as to any song queued, unless all that comes
     /// back was picked too.
     pub fn put_back(&self, tracks: Vec<Track>) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.locked();
         let picked: Vec<String> = tracks.iter().filter(|t| s.auto.contains(&t.uri)).map(|t| t.uri.clone()).collect();
         if picked.len() < tracks.len() {
             s.drop_auto();
@@ -632,7 +633,7 @@ impl PlayerHandle {
     /// Moves the song at place `from` among those still to come to place `to` (both
     /// counted from the next song), as dragged in the queue.
     pub fn move_upcoming(&self, from: usize, to: usize) {
-        self.state.lock().unwrap().move_upcoming(from, to);
+        self.state.locked().move_upcoming(from, to);
     }
 
     /// Adds several songs to the end of the queue.
@@ -644,7 +645,7 @@ impl PlayerHandle {
         if tracks.is_empty() {
             return;
         }
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.locked();
         s.drop_auto();
         let mut start = false;
         for t in tracks {
@@ -661,7 +662,7 @@ impl PlayerHandle {
         if crate::along::ask(crate::along::Ask::Queue(vec![track.clone()], next)) {
             return;
         }
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.locked();
         s.drop_auto();
         // Play next goes before the listener's own queue; Add to queue after it, and
         // either way ahead of the rest of the playlist or page that was started.
@@ -684,7 +685,7 @@ impl PlayerHandle {
         if crate::along::ask(crate::along::Ask::Toggle) {
             return;
         }
-        let s = self.state.lock().unwrap();
+        let s = self.state.locked();
         if s.index.is_none() {
             return;
         }
@@ -699,7 +700,7 @@ impl PlayerHandle {
         if crate::along::ask(crate::along::Ask::Next) {
             return;
         }
-        if self.state.lock().unwrap().advance(false) {
+        if self.state.locked().advance(false) {
             load_current(&self.tx, &self.loads);
         }
     }
@@ -709,7 +710,7 @@ impl PlayerHandle {
         if crate::along::ask(crate::along::Ask::Prev) {
             return;
         }
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.locked();
         if s.index.is_none() {
             return;
         }
@@ -732,7 +733,7 @@ impl PlayerHandle {
     pub fn media_keys(&self, woke: impl Fn() + Send + 'static) {
         // The media panel drives this player too, so it is kept even in a test run,
         // which only must not take the keys from the desktop.
-        *HOTKEY_PLAYER.lock().unwrap() = Some((self.clone(), Box::new(woke)));
+        *HOTKEY_PLAYER.locked() = Some((self.clone(), Box::new(woke)));
         if crate::offscreen() {
             return;
         }
@@ -759,7 +760,7 @@ impl PlayerHandle {
     /// party's `song`) plays on, and the party's queue comes after it, in its order, in
     /// place of anything else.
     pub fn carry_on(&self, song: Option<&str>, tracks: Vec<Track>) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.locked();
         let Some(cur) = s.current().filter(|t| song.is_none_or(|uri| t.uri == uri)).cloned() else {
             drop(s);
             // (Not the party's song: the party's queue plays from its first.)
@@ -788,7 +789,7 @@ impl PlayerHandle {
         if n != self.load_number() || crate::along::ask(crate::along::Ask::Seek(ms)) {
             return;
         }
-        self.state.lock().unwrap().set_pos(ms);
+        self.state.locked().set_pos(ms);
         let _ = self.tx.send(Cmd::Seek(n, ms));
     }
 
@@ -923,7 +924,7 @@ impl Engine {
     }
 
     fn fail(&self, msg: String) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.locked();
         s.error = Some(msg);
         s.slow = None;
         s.loading = false;
@@ -991,22 +992,22 @@ impl Engine {
                 self.top_up().await;
             }
             Cmd::Ahead => {
-                let track = self.state.lock().unwrap().current().cloned();
+                let track = self.state.locked().current().cloned();
                 if let Some(track) = track.filter(|_| self.yt.is_some()) {
                     self.ahead(&track);
                 }
             }
             Cmd::Rematch(track, want) => {
-                let current = self.state.lock().unwrap().current().is_some_and(|t| t.uri == track.uri);
+                let current = self.state.locked().current().is_some_and(|t| t.uri == track.uri);
                 if current {
                     // Stop first: the old audio file cannot be replaced while it plays.
                     self.yt = None;
-                    self.state.lock().unwrap().loading = true;
+                    self.state.locked().loading = true;
                 }
                 let (tx, loads, state, notify) = (self.tx.clone(), self.loads.clone(), self.state.clone(), self.notify.clone());
                 std::thread::spawn(move || {
                     if let Err(e) = youtube::use_version(&track, want) {
-                        state.lock().unwrap().error = Some(e);
+                        state.locked().error = Some(e);
                     }
                     if current {
                         load_current(&tx, &loads);
@@ -1041,7 +1042,7 @@ impl Engine {
             Cmd::Overdue(_, last) => {
                 // (A song that failed meanwhile has said why already.)
                 let track = {
-                    let s = self.state.lock().unwrap();
+                    let s = self.state.locked();
                     s.current().filter(|_| s.loading && !s.failed).cloned()
                 };
                 let Some(track) = track else { return };
@@ -1050,7 +1051,7 @@ impl Engine {
                     None => "Spotify is slow to start this song".to_owned(),
                 };
                 if !last {
-                    self.state.lock().unwrap().slow = Some(why);
+                    self.state.locked().slow = Some(why);
                 } else {
                     // Stopped for good (a download still trying is let go of), so the
                     // song can be played again afresh, or another version picked.
@@ -1088,9 +1089,9 @@ impl Engine {
     /// Starts the current queue entry, from Spotify or YouTube.
     async fn load(&mut self) {
         self.yt = None;
-        let Some(track) = self.state.lock().unwrap().current().cloned() else { return };
+        let Some(track) = self.state.locked().current().cloned() else { return };
         {
-            let mut s = self.state.lock().unwrap();
+            let mut s = self.state.locked();
             s.loading = true;
             s.ended = false;
             s.error = None;
@@ -1157,7 +1158,7 @@ impl Engine {
     fn coming(&self, count: usize) -> Vec<Track> {
         match crate::along::room_queue() {
             Some(party) if crate::along::following().is_some() => party.into_iter().take(count).map(|(t, _)| t).collect(),
-            _ => self.state.lock().unwrap().coming(count),
+            _ => self.state.locked().coming(count),
         }
     }
 
@@ -1180,7 +1181,7 @@ impl Engine {
             return; // from a video that was already replaced
         }
         let state = self.state.clone();
-        let mut s = state.lock().unwrap();
+        let mut s = state.locked();
         match ev {
             youtube::Event::Playing(ms) => {
                 (s.playing, s.loading, s.slow) = (true, false, None);
@@ -1193,7 +1194,7 @@ impl Engine {
                     std::thread::spawn(move || {
                         for _ in 0..8 {
                             if let Some(ms) = youtube::length_of(&track) {
-                                let mut s = state.lock().unwrap();
+                                let mut s = state.locked();
                                 s.queue.iter_mut().filter(|t| t.uri == track.uri && t.duration_ms == 0).for_each(|t| t.duration_ms = ms);
                                 drop(s);
                                 notify();
@@ -1212,7 +1213,7 @@ impl Engine {
                         let (artist, title, sure) = crate::lyrics::wanted(&track);
                         // Uploads are titled either way round.
                         let Some(found) = Some(()).filter(|_| sure).and_then(|_| crate::catalog::find(&artist, &title).or_else(|| crate::catalog::find(&title, &artist))) else { return };
-                        let mut s = state.lock().unwrap();
+                        let mut s = state.locked();
                         for t in s.queue.iter_mut().filter(|t| t.uri == track.uri && t.album_id.is_empty()) {
                             (t.album, t.album_id) = (found.album.clone(), found.album_id.clone());
                             if t.credits.is_empty() && !found.credits.is_empty() {
@@ -1253,7 +1254,7 @@ impl Engine {
     async fn top_up(&mut self) {
         const ADD: usize = 10;
         let cur = {
-            let s = self.state.lock().unwrap();
+            let s = self.state.locked();
             if s.repeat != Repeat::Off || !s.coming(1).is_empty() {
                 return;
             }
@@ -1264,7 +1265,7 @@ impl Engine {
         // Only if that song is still the one playing when the answer arrives.
         let playing = cur.uri.clone();
         let add = move |state: &Mutex<State>, found: Vec<Track>| {
-            let mut s = state.lock().unwrap();
+            let mut s = state.locked();
             if s.current().is_some_and(|t| t.uri == playing) {
                 let fresh: Vec<Track> = found.into_iter().filter(|t| !s.queue.iter().any(|q| q.uri == t.uri) && !crate::dig::unwanted(t)).take(ADD).collect();
                 s.auto.extend(fresh.iter().map(|t| t.uri.clone()));
@@ -1475,7 +1476,7 @@ impl Engine {
         if request.is_some() && (self.spotify_heard.0 != self.spotify_loads || request != self.spotify_heard.1) {
             return; // from a song since replaced, or before the newest was taken up
         }
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.locked();
         match ev {
             PlayerEvent::Loading { .. } => s.loading = true,
             PlayerEvent::Playing { position_ms, .. } => {
@@ -1519,14 +1520,14 @@ impl Engine {
                 if more {
                     load_current(&self.tx, &self.loads);
                 } else {
-                    let mut s = self.state.lock().unwrap();
+                    let mut s = self.state.locked();
                     s.playing = false;
                     s.loading = false;
                     s.ended = true;
                     s.set_pos(0);
                 }
                 if unavailable {
-                    let mut s = self.state.lock().unwrap();
+                    let mut s = self.state.locked();
                     s.error = Some(format!("\"{name}\" is not available to play"));
                     // (Nothing came on in its place: it is the song now, unplayed.)
                     s.failed |= !more;
@@ -1708,7 +1709,7 @@ pub fn set_panel(on: bool) {
 /// Carries out a button from the media panel on the current player.
 #[cfg(windows)]
 pub fn drive(act: impl FnOnce(&PlayerHandle)) {
-    if let Some((player, woke)) = HOTKEY_PLAYER.lock().unwrap().as_ref() {
+    if let Some((player, woke)) = HOTKEY_PLAYER.locked().as_ref() {
         act(player);
         woke();
     }
@@ -1782,7 +1783,7 @@ fn hotkeys() {
             if msg.message != WM_HOTKEY {
                 continue;
             }
-            let held = HOTKEY_PLAYER.lock().unwrap();
+            let held = HOTKEY_PLAYER.locked();
             let Some((player, woke)) = held.as_ref() else { continue };
             let volume = |step: f32| {
                 player.set_volume(player.volume() + step);
@@ -1793,7 +1794,7 @@ fn hotkeys() {
                 2 => player.next(),
                 3 => player.prev(),
                 4 => {
-                    if player.state.lock().unwrap().playing {
+                    if player.state.locked().playing {
                         player.toggle();
                     }
                 }

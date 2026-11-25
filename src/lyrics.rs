@@ -11,7 +11,7 @@ fn encode(q: &str) -> String {
 }
 
 fn get(path: &str) -> Option<Value> {
-    let mut r = ureq::get(&format!("https://lrclib.net/api/{path}")).header("User-Agent", "noobify (desktop music player)").call().ok()?;
+    let mut r = crate::http::get(&format!("https://lrclib.net/api/{path}")).header("User-Agent", "noobify (desktop music player)").call().ok()?;
     r.body_mut().read_json().ok()
 }
 
