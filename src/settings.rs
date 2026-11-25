@@ -501,10 +501,39 @@ impl App {
         heading(ui, "CONNECTIONS");
         if self.no_spotify {
             let mut named = None;
-            row(ui, "Your name", "What the top-right corner calls you. Stays on this PC.", |ui| named = field(ui, "profile-name", &cfg.profile_name, &self.profile_name(), false));
+            row(ui, "Your name", "What the top-right corner calls you, and friends in a listening party with you.", |ui| named = field(ui, "profile-name", &cfg.profile_name, &self.profile_name(), false));
             if let Some(name) = named {
                 config::update(|c| c.profile_name = name);
             }
+        }
+        // The picture beside the name, here and in a listening party.
+        let pictured = crate::profile::picture().is_some();
+        let mut pick = None;
+        row(ui, "Your picture", "Your mark in the top-right corner, and what friends in a listening party see beside your name. Kept small: a 64 px square.", |ui| {
+            if chip(ui, if pictured { "Change" } else { "Pick a picture" }, !pictured) {
+                pick = Some(true);
+            }
+            if pictured && chip(ui, "Remove", false) {
+                pick = Some(false);
+            }
+        });
+        if let Some(pick) = pick {
+            let (tx, wake) = (self.tx.clone(), ui.ctx().clone());
+            std::thread::spawn(move || {
+                let path = if pick {
+                    let Some(path) = rfd::FileDialog::new().set_title("Pick a picture of you").add_filter("Pictures", &["jpg", "jpeg", "png", "gif", "webp"]).pick_file() else { return };
+                    Some(path)
+                } else {
+                    None
+                };
+                let said = match crate::profile::set(path.as_deref()) {
+                    Ok(()) => if pick { "Picture changed" } else { "Picture removed" }.to_owned(),
+                    Err(why) => why,
+                };
+                crate::along::picture_changed();
+                let _ = tx.send(crate::Msg::Toast(said));
+                wake.request_repaint();
+            });
         }
         let about = if self.no_spotify { "Adds your playlists, liked songs and Spotify's own mixes.".to_owned() } else { format!("Signed in as {}.", self.user) };
         let mut out = false;

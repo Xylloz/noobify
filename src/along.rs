@@ -7,7 +7,7 @@
 //! Listening along is opt-in on both sides: a friend comes in by the host's Discord
 //! invite (or by Join, which Discord has the host accept), or by knocking: the song's
 //! title on the host's Discord status leads to a page that asks the host's noobify,
-//! by the friend's Discord name, and the host lets them in or not (see `knock`).
+//! by the name their noobify goes by, and the host lets them in or not (see `knock`).
 //! A room has a public door (its name on the relay, in that link) and a token that
 //! lets a listener in, which travels only in Discord's Join secret (see
 //! `discord::secret`) and to a knock that was let in. Its host holds a key besides,
@@ -15,8 +15,9 @@
 //! pause, next or back, jumps in the song or picks another asks the host's noobify,
 //! which does it and tells the whole room (see `ask`). The relay tells everyone
 //! how many are in the room, which both sides show on Discord as the party's size,
-//! with every member's picture. Nothing passes through it but songs: no names, no
-//! accounts; and nothing is kept.
+//! with every member's picture. Nothing passes through it but songs and who is in
+//! the party (each member's name and small picture, as their own noobify has them):
+//! no accounts; and nothing is kept.
 
 use crate::api::Track;
 use futures_util::{SinkExt, StreamExt};
@@ -176,18 +177,19 @@ fn now_ms() -> i64 {
 /// connection to the relay is only held while something is shared.
 /// The host's next songs, as the room last said (`None`: not listening along). Each
 /// only as much as a row shows of it.
-static ROOM_QUEUE: Mutex<Option<Vec<Track>>> = Mutex::new(None);
+static ROOM_QUEUE: Mutex<Option<Vec<(Track, String)>>> = Mutex::new(None);
 
-/// What plays next in the room this noobify listens along in, by its host's queue.
-pub fn room_queue() -> Option<Vec<Track>> {
+/// What plays next in the room this noobify listens along in, by its host's queue:
+/// each song with who in the party added it (see `added_by`).
+pub fn room_queue() -> Option<Vec<(Track, String)>> {
     ROOM_QUEUE.lock().unwrap().clone()
 }
 
 /// The songs coming up, shared with the room as small as a queue's row needs them, as
 /// many as fit the relay's 8 KB for a message beside the song playing.
 fn next_shared(next: &[Track]) -> Vec<Value> {
-    let mut out: Vec<Value> = next.iter().take(15).map(|t| json!({"uri": t.uri, "name": t.name, "artists": t.artists, "art": t.art, "duration_ms": t.duration_ms})).collect();
-    while !out.is_empty() && serde_json::to_string(&out).map_or(0, |s| s.len()) > 4500 {
+    let mut out: Vec<Value> = next.iter().take(15).map(|t| json!({"uri": t.uri, "name": t.name, "artists": t.artists, "art": t.art, "duration_ms": t.duration_ms, "by": added_by(&t.uri)})).collect();
+    while !out.is_empty() && serde_json::to_string(&out).map_or(0, |s| s.len()) > 4000 {
         out.pop();
     }
     out
@@ -209,7 +211,8 @@ pub fn share(now: Option<(&Track, u32, bool)>, next: &[Track]) {
         }
         // `ctl`: this host carries out what its listeners ask (older ones don't).
         // `next`: the host's queue, which its listeners see as the room's.
-        json!({"track": track, "start": start, "playing": playing, "ctl": true, "next": next_shared(next)})
+        // `party`: who is in it, and whether everyone steers it (see `Party`).
+        json!({"track": track, "start": start, "playing": playing, "ctl": true, "next": next_shared(next), "party": party_shared()})
     });
     if *shared == said {
         return;
@@ -217,8 +220,8 @@ pub fn share(now: Option<(&Track, u32, bool)>, next: &[Track]) {
     *shared = said;
     drop(shared);
     static HOSTING: AtomicBool = AtomicBool::new(false);
-    // (Tests stay off the relay.)
-    if !cfg!(test) && SHARED.lock().unwrap().is_some() && !HOSTING.swap(true, Ordering::Relaxed) {
+    // (Tests, and the demo's party, stay off the relay.)
+    if !cfg!(test) && !DEMO.load(Ordering::Relaxed) && SHARED.lock().unwrap().is_some() && !HOSTING.swap(true, Ordering::Relaxed) {
         std::thread::spawn(|| {
             host();
             HOSTING.store(false, Ordering::Relaxed);
@@ -271,7 +274,25 @@ fn host() {
                                 REQUESTS.lock().unwrap().retain(|r| r.discord || r.id != id);
                                 crate::remote::repaint();
                             }
-                            if v["ask"].is_object() && newer(&mut seqs, &v["ask"]) {
+                            if v["left"].is_string() || v["here"].is_array() {
+                                gone(v["left"].as_str(), v["here"].as_array().map(|h| h.as_slice()));
+                            }
+                            if v["ask"]["do"] == "hello" && newer(&mut seqs, &v["ask"]) {
+                                let by = v["ask"]["by"].as_str().unwrap_or_default();
+                                let (new, pictured) = hello(&v["ask"]);
+                                let mut out = OUTBOX.lock().unwrap();
+                                if new {
+                                    note("a friend said who they are");
+                                    // Everyone's pictures to them.
+                                    out.extend(faces_for(Some(by), None));
+                                }
+                                if pictured {
+                                    // And theirs to everyone.
+                                    out.extend(faces_for(None, Some(&public_id(by))));
+                                }
+                                drop(out);
+                                crate::discord::share(true);
+                            } else if v["ask"].is_object() && newer(&mut seqs, &v["ask"]) {
                                 obey(&v["ask"]);
                                 // Told to the room at once, not at the next second: a
                                 // jump is in the player's place already; what the engine
@@ -303,6 +324,7 @@ fn host() {
                             *OWN.lock().unwrap() = None;
                             LISTENERS.store(0, Ordering::Relaxed);
                             REQUESTS.lock().unwrap().retain(|r| r.discord);
+                            party_over();
                             let _ = ws.close(None).await;
                             crate::discord::wake();
                             break;
@@ -384,14 +406,375 @@ pub fn answer(r: &Request, yes: bool) {
 /// to their own music, and the room is closed for good (a new one takes its place,
 /// so old invites lead nowhere).
 pub fn end_party() {
-    if following().is_none() && LISTENERS.load(Ordering::Relaxed) > 0 {
+    if following().is_some() {
+        return;
+    }
+    if LISTENERS.load(Ordering::Relaxed) > 0 {
         OUTBOX.lock().unwrap().push(json!({"end": true}));
+    } else {
+        // Started, and nobody came: there is no one to tell.
+        party_over();
+    }
+    crate::remote::repaint();
+}
+
+/// The listener's picture changed: the party sees the new one.
+pub fn picture_changed() {
+    if following().is_some() {
+        SAY_HELLO.store(true, Ordering::Relaxed);
+    } else if LISTENERS.load(Ordering::Relaxed) > 0 {
+        OUTBOX.lock().unwrap().extend(faces_for(None, Some(HOST)));
     }
 }
+
+/// Whether a listener is to say hello to its host again (its picture changed).
+static SAY_HELLO: AtomicBool = AtomicBool::new(false);
 
 /// How many friends listen along with this noobify, as their host.
 pub fn hosting() -> usize {
     if following().is_some() { 0 } else { LISTENERS.load(Ordering::Relaxed) }
+}
+
+// ---- Who is in the party ----
+//
+// No accounts: each member is who their own noobify says, its name and picture as set
+// there. A listener says hello to the host once on coming in (and again when what they
+// say of their playing changes); the host keeps the list, in the order they came, and
+// tells the room it with each song (`now`'s "party"). The relay says who left. The
+// pictures go once, apart from the songs (see `faces_for`). An older noobify on either
+// side says nothing of this: the party is then only counted, as before.
+
+/// Someone in a listening party.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Member {
+    /// Who they are to the room: "host" for the host, else a hash of the id their
+    /// noobify asks by (see `public_id`), which can't be used to speak as them.
+    pub id: String,
+    pub name: String,
+    /// What they say of how the song plays for them ("Playing from SoundCloud"), or nothing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
+}
+
+/// The party as this noobify knows it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Party {
+    pub host: Member,
+    /// Everyone else, in the order they came.
+    pub members: Vec<Member>,
+    /// How many more are in it than are named (older noobifys, which say no hello).
+    pub unnamed: usize,
+    /// Whether everyone may skip, pause, jump and change the queue, or only the host.
+    pub open: bool,
+    /// This noobify's own id in it.
+    pub me: String,
+}
+
+/// The host's own id in its party.
+pub const HOST: &str = "host";
+
+/// Who a listener is to the room, from the id it asks by (which only it and the relay
+/// see): the same for everyone, and no use for asking as them.
+fn public_id(by: &str) -> String {
+    use sha2::Digest;
+    let hash = sha2::Sha256::digest(format!("noobify member {by}").as_bytes());
+    hash[..6].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The listener's name and picture, as their noobify has them (see `set_me`).
+static ME: Mutex<String> = Mutex::new(String::new());
+
+/// The name this noobify goes by in a party (the one its top-right corner shows). Its
+/// picture is the profile's (see `profile::picture`).
+pub fn set_me(name: &str) {
+    let mut me = ME.lock().unwrap();
+    if *me != name {
+        *me = name.to_owned();
+    }
+}
+
+fn my_name() -> String {
+    let me = ME.lock().unwrap().clone();
+    if me.trim().is_empty() { "A friend".to_owned() } else { me }
+}
+
+/// A name as a party shows it: one line, not too long.
+fn clean_name(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(32).collect()
+}
+
+/// The host's list of who listens along, in the order they came, by the id each asks by.
+static ROSTER: Mutex<Vec<(String, Member)>> = Mutex::new(Vec::new());
+
+/// The party in the room this noobify follows, as its host last said (`None`: an older
+/// host, which doesn't say).
+static ROOM_PARTY: Mutex<Option<Party>> = Mutex::new(None);
+
+/// The members' pictures (small JPEGs), by their id in the party.
+static FACES: Mutex<Option<std::collections::HashMap<String, Arc<Vec<u8>>>>> = Mutex::new(None);
+
+/// A member's picture, if they have one: this noobify's own for its own id.
+pub fn face(id: &str) -> Option<Arc<Vec<u8>>> {
+    let me = party().map(|p| p.me);
+    if me.as_deref() == Some(id) {
+        return crate::profile::picture();
+    }
+    FACES.lock().unwrap().as_ref()?.get(id).cloned()
+}
+
+fn keep_face(id: &str, pic: Option<Vec<u8>>) {
+    let mut faces = FACES.lock().unwrap();
+    let faces = faces.get_or_insert_with(Default::default);
+    match pic {
+        Some(p) => faces.insert(id.to_owned(), Arc::new(p)),
+        None => faces.remove(id),
+    };
+}
+
+/// Whether a party was started here though nobody is in it yet (see `start_party`).
+static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Starts a party: this noobify holds its room (while something plays) for friends to
+/// join, though it isn't sharing on Discord.
+pub fn start_party() {
+    STARTED.store(true, Ordering::Relaxed);
+    crate::remote::repaint();
+}
+
+/// Whether this noobify holds a room for a party it started, or one friends are in.
+pub fn started() -> bool {
+    following().is_none() && (STARTED.load(Ordering::Relaxed) || LISTENERS.load(Ordering::Relaxed) > 0)
+}
+
+/// The party this noobify is in: its own (hosting, or started), or the one it follows,
+/// when that room's host says who is in it. `None` outside a party, and listening
+/// along with an older host.
+pub fn party() -> Option<Party> {
+    if following().is_some() {
+        return ROOM_PARTY.lock().unwrap().clone();
+    }
+    if !started() {
+        return None;
+    }
+    Some(own_party())
+}
+
+/// This noobify's party as its host.
+fn own_party() -> Party {
+    let members: Vec<Member> = ROSTER.lock().unwrap().iter().map(|(_, m)| m.clone()).collect();
+    let unnamed = LISTENERS.load(Ordering::Relaxed).saturating_sub(members.len());
+    Party { host: Member { id: HOST.into(), name: my_name(), status: String::new() }, members, unnamed, open: crate::config::load().party_control, me: HOST.into() }
+}
+
+/// The party as the room is told it with each song.
+fn party_shared() -> Value {
+    let p = own_party();
+    json!({"host": p.host, "members": p.members, "open": p.open})
+}
+
+/// The party as a listener reads it from its host's word (`None`: an older host).
+fn party_heard(v: &Value, listeners: usize, me: &str) -> Option<Party> {
+    let host = serde_json::from_value::<Member>(v["host"].clone()).ok()?;
+    let mut members: Vec<Member> = v["members"].as_array()?.iter().filter_map(|m| serde_json::from_value(m.clone()).ok()).take(MOST_IN_A_PARTY).collect();
+    for m in &mut members {
+        (m.name, m.status) = (clean_name(&m.name), m.status.chars().take(60).collect());
+    }
+    let host = Member { id: HOST.into(), name: clean_name(&host.name), status: String::new() };
+    let unnamed = listeners.saturating_sub(members.len());
+    Some(Party { host, members, unnamed, open: v["open"] == true, me: me.to_owned() })
+}
+
+/// Discord's parties, and the relay's rooms, hold ten: the host and nine.
+pub const MOST_IN_A_PARTY: usize = 9;
+
+/// A listener's hello, heard by the host: they are in the party (or say something new
+/// of their playing). Whether they are new to it, and so to be handed the pictures; and
+/// whether they sent a picture, for the room to see.
+fn hello(ask: &Value) -> (bool, bool) {
+    let Some(by) = ask["by"].as_str() else { return (false, false) };
+    let name = clean_name(ask["name"].as_str().unwrap_or_default());
+    let status: String = ask["st"].as_str().unwrap_or_default().chars().filter(|c| !c.is_control()).take(60).collect();
+    let id = public_id(by);
+    // (A picture of null: they took theirs away.)
+    let pictured = ask.get("pic").is_some();
+    if pictured {
+        keep_face(&id, ask["pic"].as_str().and_then(unbase64).and_then(|b| crate::profile::shrunk(&b, 128)));
+    }
+    let mut roster = ROSTER.lock().unwrap();
+    let member = Member { id, name: if name.is_empty() { "A friend".into() } else { name }, status };
+    let full = roster.len() >= MOST_IN_A_PARTY;
+    let new = match roster.iter_mut().find(|(b, _)| b == by) {
+        Some((_, m)) => {
+            *m = member;
+            false
+        }
+        None if !full => {
+            roster.push((by.to_owned(), member));
+            true
+        }
+        None => false,
+    };
+    drop(roster);
+    crate::remote::repaint();
+    (new, pictured)
+}
+
+/// Someone left the room (`by`, the id they asked by), or the relay says who is still
+/// in it (`here`): the list keeps only them.
+fn gone(left: Option<&str>, here: Option<&[Value]>) {
+    let mut roster = ROSTER.lock().unwrap();
+    let before = roster.len();
+    roster.retain(|(by, _)| Some(by.as_str()) != left && here.is_none_or(|h| h.iter().any(|v| v.as_str() == Some(by))));
+    if roster.len() != before {
+        let ids: Vec<String> = roster.iter().map(|(_, m)| m.id.clone()).collect();
+        drop(roster);
+        if let Some(faces) = FACES.lock().unwrap().as_mut() {
+            faces.retain(|id, _| ids.contains(id));
+        }
+        crate::remote::repaint();
+    }
+}
+
+/// Whether the party is the demo's (see `demo_party`): nothing goes to the relay.
+static DEMO: AtomicBool = AtomicBool::new(false);
+
+/// `--demo --party`: a party hosted here to look at, with friends in it who aren't
+/// really there: three who said who they are (two with pictures, one saying the song
+/// won't play for them), one on an older noobify, someone knocking, and songs in the
+/// queue (`coming`, by uri) added by them.
+pub fn demo_party(coming: Vec<String>) {
+    DEMO.store(true, Ordering::Relaxed);
+    STARTED.store(true, Ordering::Relaxed);
+    LISTENERS.store(4, Ordering::Relaxed);
+    let picture = |a: [u8; 3], b: [u8; 3]| {
+        let img = image::RgbImage::from_fn(64, 64, |x, y| {
+            let t = (x + y) as f32 / 126.0;
+            image::Rgb([0, 1, 2].map(|i| (a[i] as f32 * (1.0 - t) + b[i] as f32 * t) as u8))
+        });
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+        crate::profile::shrunk(&png, 128)
+    };
+    let friends = [("demoana000001", "Ana", "", Some(([255, 120, 90], [120, 40, 200]))), ("demobo0000002", "Bo", "Playing from SoundCloud", Some(([40, 200, 160], [20, 60, 140]))), ("democy0000003", "Cy", "Can't play this one", None)];
+    let mut roster = ROSTER.lock().unwrap();
+    roster.clear();
+    for (by, name, status, colours) in friends {
+        let id = public_id(by);
+        keep_face(&id, colours.and_then(|(a, b)| picture(a, b)));
+        roster.push((by.to_owned(), Member { id, name: name.into(), status: status.into() }));
+    }
+    for (uri, (by, ..)) in coming.iter().skip(1).step_by(2).zip(friends.iter().cycle()) {
+        added(uri, &public_id(by));
+    }
+    drop(roster);
+    asked_to_join(Request { id: "demo-knock".into(), name: "Dee".into(), discord: false });
+}
+
+/// The party is over for this host: nobody is in it, nothing was added by anyone.
+fn party_over() {
+    ROSTER.lock().unwrap().clear();
+    ADDED.lock().unwrap().clear();
+    *FACES.lock().unwrap() = None;
+    STARTED.store(false, Ordering::Relaxed);
+}
+
+/// The pictures for the room, as messages to the relay, each within its 8 KB: every
+/// member's (the host's own among them) to `to`, one just in; or else only the member
+/// `only`'s, to everyone.
+fn faces_for(to: Option<&str>, only: Option<&str>) -> Vec<Value> {
+    let mut all: Vec<(String, Arc<Vec<u8>>)> = FACES.lock().unwrap().iter().flatten().map(|(id, p)| (id.clone(), p.clone())).collect();
+    if let Some(mine) = crate::profile::picture() {
+        all.push((HOST.into(), mine));
+    }
+    all.retain(|(id, _)| only.is_none_or(|o| o == id));
+    if let Some(only) = only.filter(|_| all.is_empty()) {
+        // No picture (any more): the first letter of their name again.
+        return vec![json!({"faces": [{"id": only, "pic": null}]})];
+    }
+    let mut out = Vec::new();
+    let mut batch: Vec<Value> = Vec::new();
+    let mut size = 0;
+    for (id, pic) in all {
+        let text = base64(&pic);
+        if size + text.len() > 6500 && !batch.is_empty() {
+            out.push(std::mem::take(&mut batch));
+            size = 0;
+        }
+        size += text.len() + 40;
+        batch.push(json!({"id": id, "pic": text}));
+    }
+    if !batch.is_empty() {
+        out.push(batch);
+    }
+    out.into_iter().map(|faces| if let Some(to) = to { json!({"faces": faces, "to": to}) } else { json!({"faces": faces}) }).collect()
+}
+
+/// Pictures from the host, kept for the party's list (only small ones that are pictures).
+fn faces_heard(faces: &[Value]) {
+    for f in faces.iter().take(MOST_IN_A_PARTY + 1) {
+        let Some(id) = f["id"].as_str().filter(|id| id.len() <= 16) else { continue };
+        let pic = f["pic"].as_str().and_then(unbase64).and_then(|b| crate::profile::shrunk(&b, 128));
+        keep_face(id, pic);
+    }
+    crate::remote::repaint();
+}
+
+/// Who added each song to the host's queue that a member of the party added (a song
+/// not here is the host's own), newest last: the songs' uris, as the queue knows its
+/// songs by. A few hundred at most.
+static ADDED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+fn added(uri: &str, by: &str) {
+    let mut all = ADDED.lock().unwrap();
+    all.retain(|(u, _)| u != uri);
+    all.push((uri.to_owned(), by.to_owned()));
+    let extra = all.len().saturating_sub(300);
+    all.drain(..extra);
+}
+
+/// Who in the party added the song `uri` to its queue: a member's id, or the host's.
+/// For the host's own queue; a listener's comes with the room's (`room_queue`).
+pub fn added_by(uri: &str) -> String {
+    ADDED.lock().unwrap().iter().rev().find(|(u, _)| u == uri).map_or_else(|| HOST.to_owned(), |(_, by)| by.clone())
+}
+
+/// Whether an ask is one that steers the party (rather than adding to it): only the
+/// host's to make unless they let everyone.
+fn steers(what: &str) -> bool {
+    matches!(what, "play" | "pause" | "seek" | "next" | "prev" | "song" | "move" | "drop")
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Bytes written as text, for a picture in a message (standard base64).
+fn base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { B64[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// The bytes `base64` wrote; `None` for anything else.
+fn unbase64(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim_end_matches('=');
+    if text.len() > crate::profile::MOST_BYTES * 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut n, mut bits) = (0u32, 0);
+    for c in text.bytes() {
+        n = n << 6 | B64.iter().position(|b| *b == c)? as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((n >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 // ---- Knocking: asking a friend to let this noobify listen along ----
@@ -412,7 +795,7 @@ pub fn stop_knocking() {
 }
 
 /// Asks the host of the room at `door` (from the "Ask to listen along" page) to let
-/// this noobify listen along, by the listener's Discord name, and follows the room
+/// this noobify listen along, by the name it goes by, and follows the room
 /// once let in.
 pub fn knock(door: &str) {
     if !fits_relay(door) || door == own_room().0.door || following().is_some_and(|f| f.room.door == door) {
@@ -442,7 +825,8 @@ pub fn knock(door: &str) {
 
 /// Knocks and waits for the host's answer: the room's token, or why not.
 fn knock_at(door: &str, stop: &AtomicBool) -> Result<String, &'static str> {
-    let name = crate::discord::my_name().unwrap_or_else(|| "A friend (not signed in to Discord)".into());
+    // By the name their noobify goes by, as the party will show them.
+    let name = my_name();
     let url = format!("{}/room/{door}?as=knock&name={}", relay(), crate::api::encode(&name));
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| "Couldn't ask to listen along")?;
     rt.block_on(async {
@@ -514,7 +898,31 @@ fn obey(ask: &Value) {
         note(&format!("a listener's {} was for a song before this one", ask["do"]));
         return;
     }
-    match ask["do"].as_str().unwrap_or("") {
+    // Who asked, as the party knows them: what they add is said to be theirs.
+    let by = ask["by"].as_str().map(public_id);
+    let what = ask["do"].as_str().unwrap_or("");
+    // Unless the host lets everyone, only they steer the party: a listener's song to
+    // play now joins the queue instead, as anyone's may; the rest isn't done.
+    let open = crate::config::load().party_control;
+    if steers(what) && !open {
+        if what == "song"
+            && let Some(t) = song(&ask["track"])
+        {
+            note("a listener's song joins the queue (only the host skips)");
+            if let Some(by) = &by {
+                added(&t.uri, by);
+            }
+            player.enqueue(t, false);
+        } else {
+            note(&format!("a listener's {what} isn't done: only the host steers this party"));
+        }
+        return;
+    }
+    let upcoming = |uri: &str, at: u64| {
+        let s = player.state.lock().unwrap();
+        s.upcoming().get(at as usize).copied().filter(|&i| s.queue.get(i).is_some_and(|t| t.uri == uri))
+    };
+    match what {
         "play" if !playing || ended => player.toggle(),
         "pause" if playing && !ended => player.toggle(),
         "seek" => {
@@ -527,6 +935,9 @@ fn obey(ask: &Value) {
         "song" => {
             let Some(t) = song(&ask["track"]) else { return };
             note(&format!("a listener played {} by {}", t.name, t.artists));
+            if let Some(by) = &by {
+                added(&t.uri, by);
+            }
             if there {
                 // Played now, ahead of the host's own queue, which carries on after it.
                 player.enqueue(t, true);
@@ -537,12 +948,32 @@ fn obey(ask: &Value) {
         }
         "queue" => {
             let tracks: Vec<Track> = ask["tracks"].as_array().into_iter().flatten().take(MOST_ASKED).filter_map(song).collect();
-            if ask["next"] == true {
+            if let Some(by) = &by {
+                for t in &tracks {
+                    added(&t.uri, by);
+                }
+            }
+            // Play next puts a song ahead of what others added: that steers the party.
+            if ask["next"] == true && open {
                 for t in tracks.into_iter().rev() {
                     player.enqueue(t, true);
                 }
             } else {
                 player.enqueue_all(tracks);
+            }
+        }
+        // A song in the queue taken out, or moved, as the listener saw it there: the
+        // song at its place (`at`, among those to come) only if it is still that one.
+        "drop" => {
+            if let Some(i) = ask["uri"].as_str().zip(ask["at"].as_u64()).and_then(|(uri, at)| upcoming(uri, at)) {
+                player.remove(i);
+            }
+        }
+        "move" => {
+            if let (Some(uri), Some(at), Some(to)) = (ask["uri"].as_str(), ask["at"].as_u64(), ask["to"].as_u64())
+                && upcoming(uri, at).is_some()
+            {
+                player.move_upcoming(at as usize, to as usize);
             }
         }
         _ => {}
@@ -624,6 +1055,16 @@ pub enum Ask {
     Prev,
     Song(Track),
     Queue(Vec<Track>, bool),
+    /// The song `uri` at place `at` among the room's songs to come: taken out, or moved to `to`.
+    Drop(String, usize),
+    Move(String, usize, usize),
+}
+
+/// Whether this listener may steer the party it is in: skip, pause, jump, change the
+/// queue's order. Only its host may, unless they let everyone (an older host lets
+/// everyone).
+pub fn may_steer() -> bool {
+    following().is_none() || ROOM_PARTY.lock().unwrap().as_ref().is_none_or(|p| p.open)
 }
 
 /// While listening along in a room whose host takes asks, sends what the listener did
@@ -636,6 +1077,20 @@ pub fn ask(what: Ask) -> bool {
     }
     let Some(f) = following().filter(|f| f.ctl.load(Ordering::Relaxed)) else { return false };
     let fits = |t: &Track| serde_json::to_string(t).map_or(0, |s| s.len()) < 2000;
+    // Only the host steers (unless they let everyone): a song to play now joins the
+    // queue, as anyone's may; skipping, pausing and jumping are the host's.
+    let what = match what {
+        Ask::Song(t) if !may_steer() => {
+            say("Added to the party's queue: only the host skips songs in this party");
+            Ask::Queue(vec![t], false)
+        }
+        Ask::Queue(tracks, true) if !may_steer() => Ask::Queue(tracks, false),
+        Ask::Toggle | Ask::Seek(_) | Ask::Next | Ask::Prev | Ask::Drop(..) | Ask::Move(..) if !may_steer() => {
+            say("Only the host can skip, pause or change the queue in this party");
+            return true;
+        }
+        what => what,
+    };
     let mut msg = match what {
         Ask::Toggle => json!({"do": if f.playing.load(Ordering::Relaxed) { "pause" } else { "play" }}),
         Ask::Seek(ms) => json!({"do": "seek", "ms": ms}),
@@ -659,6 +1114,8 @@ pub fn ask(what: Ask) -> bool {
             }
             json!({"do": "queue", "tracks": tracks, "next": next})
         }
+        Ask::Drop(uri, at) => json!({"do": "drop", "uri": uri, "at": at}),
+        Ask::Move(uri, at, to) => json!({"do": "move", "uri": uri, "at": at, "to": to}),
         // A song that can't be sent: played here, which leaves the room.
         Ask::Song(_) => return false,
     };
@@ -683,6 +1140,8 @@ pub fn following() -> Option<Follow> {
 pub fn leave() {
     if let Some(f) = FOLLOWING.lock().unwrap().take() {
         *ROOM_QUEUE.lock().unwrap() = None;
+        *ROOM_PARTY.lock().unwrap() = None;
+        *FACES.lock().unwrap() = None;
         f.stop.store(true, Ordering::Relaxed);
         note("left the room");
     }
@@ -779,6 +1238,11 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
             // The first word on coming in is the relay's copy of the host's last, sent
             // who knows how long ago: its time says nothing of the host's clock.
             let mut first = true;
+            // Who this listener is, said to the host on each connection (the relay
+            // knows a connection by its hello): with the picture the first time, and
+            // again when it changes; what it says of its playing, whenever that changes.
+            let mut told: Option<String> = None;
+            let mut pictured = false;
             let mut tick = tokio::time::interval(Duration::from_millis(500));
             loop {
                 tokio::select! {
@@ -796,6 +1260,9 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
                                 leave();
                                 return;
                             }
+                            if let Some(faces) = v["faces"].as_array() {
+                                faces_heard(faces);
+                            }
                             if let Some(now) = v.get("now").filter(|n| n.is_object()) {
                                 alone_since = None;
                                 if let Some(sent) = now["at"].as_i64().filter(|_| !first) {
@@ -804,7 +1271,10 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
                                 first = false;
                                 let Ok(track) = serde_json::from_value::<Track>(now["track"].clone()) else { continue };
                                 // (An older host shares no queue: none is shown rather than an empty one.)
-                                *ROOM_QUEUE.lock().unwrap() = Some(serde_json::from_value::<Vec<Track>>(now["next"].clone()).unwrap_or_default()).filter(|_| now.get("next").is_some());
+                                *ROOM_QUEUE.lock().unwrap() = Some(queue_heard(&now["next"])).filter(|_| now.get("next").is_some());
+                                // (Nor who is in the party: only how many.)
+                                let party = party_heard(&now["party"], f.listeners.load(Ordering::Relaxed), &public_id(&f.by));
+                                *ROOM_PARTY.lock().unwrap() = party;
                                 let same = along.as_ref().is_some_and(|a| a.track.uri == track.uri);
                                 let (start, playing) = (now["start"].as_i64().unwrap_or(0), now["playing"] == true);
                                 f.ctl.store(now["ctl"] == true && v["asks"] == true, Ordering::Relaxed);
@@ -858,6 +1328,23 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
                                 return;
                             }
                         }
+                        // Said once the host is known to take asks (an older one has
+                        // nothing to do with a hello).
+                        let status = along.as_ref().map(status_of).unwrap_or_default();
+                        let again = SAY_HELLO.swap(false, Ordering::Relaxed);
+                        if f.ctl.load(Ordering::Relaxed) && (told.as_ref() != Some(&status) || again) {
+                            let mut msg = json!({"do": "hello", "by": f.by, "name": my_name(), "seq": ASKED.fetch_add(1, Ordering::Relaxed)});
+                            if !status.is_empty() {
+                                msg["st"] = json!(status);
+                            }
+                            if !pictured || again {
+                                msg["pic"] = json!(crate::profile::picture().map(|p| base64(&p)));
+                            }
+                            if ws.send(Message::text(json!({"ask": msg}).to_string())).await.is_err() {
+                                break;
+                            }
+                            (told, pictured) = (Some(status), true);
+                        }
                     }
                 }
             }
@@ -866,6 +1353,22 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
             leave();
         }
     });
+}
+
+/// What a listener says of how the room's song plays for them, for the party's list.
+fn status_of(a: &Along) -> String {
+    if a.cant {
+        "Can't play this one".into()
+    } else if a.asked.is_some() && crate::youtube::stood_in(&a.track) {
+        "Playing from SoundCloud".into()
+    } else {
+        String::new()
+    }
+}
+
+/// The room's queue as its host shares it, each song with who added it.
+fn queue_heard(next: &Value) -> Vec<(Track, String)> {
+    next.as_array().into_iter().flatten().filter_map(|v| Some((serde_json::from_value::<Track>(v.clone()).ok()?, v["by"].as_str().unwrap_or(HOST).chars().take(16).collect()))).collect()
 }
 
 /// Whether the song is over here (at `pos`, of audio `here` long), or nearly over in
@@ -1013,7 +1516,7 @@ mod tests {
         let long = super::Track { uri: "youtube:".to_owned() + &"x".repeat(11), name: "N".repeat(200), artists: "A".repeat(200), art: Some("https://".to_owned() + &"i".repeat(200)), ..Default::default() };
         let next = super::next_shared(&vec![long; 40]);
         assert!(!next.is_empty() && next.len() <= 15);
-        assert!(serde_json::to_string(&next).unwrap().len() <= 4500);
+        assert!(serde_json::to_string(&next).unwrap().len() <= 4000);
         let back: Vec<super::Track> = serde_json::from_value(serde_json::Value::Array(next)).unwrap();
         assert_eq!(back[0].name.len(), 200);
         let seek = |uri: &str| json!({"do": "seek", "ms": 1000, "uri": uri});
@@ -1074,6 +1577,82 @@ mod tests {
         assert!(super::newer(&mut seqs, &ask("a", 3)));
         assert!(!super::newer(&mut seqs, &ask("a", 2)));
         assert!(super::newer(&mut seqs, &json!({"do": "next"})));
+    }
+
+    #[test]
+    fn a_picture_goes_as_text_and_comes_back_the_same() {
+        for bytes in [&b""[..], b"a", b"ab", b"abc", b"abcd", &[0, 255, 128, 7, 9]] {
+            let text = super::base64(bytes);
+            assert_eq!(text.len() % 4, 0);
+            assert_eq!(super::unbase64(&text).as_deref(), Some(bytes));
+        }
+        assert_eq!(super::base64(b"Man"), "TWFu");
+        assert_eq!(super::base64(b"Ma"), "TWE=");
+        assert!(super::unbase64("not base64!").is_none());
+    }
+
+    #[test]
+    fn the_party_s_list_keeps_who_came_in_order_until_they_leave() {
+        use serde_json::json;
+        super::ROSTER.lock().unwrap().clear();
+        let (a, b) = ("aaaaaa111111", "bbbbbb222222");
+        assert_eq!(super::hello(&json!({"by": a, "name": "  Ana\n"})), (true, false));
+        assert_eq!(super::hello(&json!({"by": b, "name": "Bo".repeat(40), "pic": "bm90IGEgcGljdHVyZQ=="})), (true, true));
+        // Saying hello again changes what they say, not their place.
+        assert_eq!(super::hello(&json!({"by": a, "name": "Ana", "st": "Can't play this one"})), (false, false));
+        let list: Vec<super::Member> = super::ROSTER.lock().unwrap().iter().map(|(_, m)| m.clone()).collect();
+        assert_eq!(list[0].name, "Ana");
+        assert_eq!(list[0].status, "Can't play this one");
+        assert_eq!(list[1].name.chars().count(), 32);
+        // The room knows them by an id that isn't the one they ask by.
+        assert_eq!(list[0].id, super::public_id(a));
+        assert!(!list[0].id.contains(a));
+        // What isn't a picture isn't kept as one.
+        assert!(super::FACES.lock().unwrap().as_ref().is_none_or(|f| !f.contains_key(&list[1].id)));
+        // (The pictures here, where nothing else changes them meanwhile.)
+        let pic = std::sync::Arc::new(vec![7u8; 4000]);
+        {
+            let mut faces = super::FACES.lock().unwrap();
+            let faces = faces.get_or_insert_with(Default::default);
+            for id in ["p1", "p2", "p3"] {
+                faces.insert(id.into(), pic.clone());
+            }
+        }
+        let out = super::faces_for(Some("someone"), None);
+        assert!(out.len() >= 2);
+        for m in &out {
+            assert!(m.to_string().len() < 8 * 1024);
+            assert_eq!(m["to"], "someone");
+        }
+        let one = super::faces_for(None, Some("p2"));
+        assert_eq!(one.len(), 1);
+        assert!(one[0].get("to").is_none());
+        assert_eq!(one[0]["faces"][0]["id"], "p2");
+        // Someone without a picture: said so, for the room to forget the old one.
+        assert!(super::faces_for(None, Some("nobody"))[0]["faces"][0]["pic"].is_null());
+        // Only steering waits on the host's word; adding never does.
+        assert!(super::steers("next") && super::steers("drop") && !super::steers("queue") && !super::steers("hello"));
+        super::gone(Some(a), None);
+        assert_eq!(super::ROSTER.lock().unwrap().len(), 1);
+        super::gone(None, Some(&[]));
+        assert!(super::ROSTER.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_listener_reads_the_party_from_its_host_or_only_counts_it() {
+        use serde_json::json;
+        // An older host says nothing of who is in its party.
+        assert!(super::party_heard(&serde_json::Value::Null, 3, "me").is_none());
+        let said = json!({"host": {"id": "host", "name": "Kim"}, "members": [{"id": "abc", "name": "Ana", "status": "Playing from SoundCloud"}], "open": false});
+        let p = super::party_heard(&said, 3, "abc").unwrap();
+        assert_eq!(p.host.name, "Kim");
+        assert_eq!(p.members.len(), 1);
+        // Two older listeners, who say no hello, are counted.
+        assert_eq!(p.unnamed, 2);
+        assert!(!p.open);
+        // Each song in the room's queue says who added it; an older host's, nobody (the host).
+        let q = super::queue_heard(&json!([{"uri": "youtube:a", "name": "A", "by": "abc"}, {"uri": "youtube:b", "name": "B"}]));
+        assert_eq!((q[0].1.as_str(), q[1].1.as_str()), ("abc", super::HOST));
     }
 
     #[test]

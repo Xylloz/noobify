@@ -23,19 +23,6 @@ static JOINS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// whether they are let in.
 static ANSWERS: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
 
-/// The name Discord shows for the person signed in to it here, once known.
-static MY_NAME: Mutex<Option<String>> = Mutex::new(None);
-
-/// The name Discord shows for whoever is signed in to it on this PC (asked of Discord
-/// the first time), for a friend to see who asks to listen along with them.
-pub fn my_name() -> Option<String> {
-    if let Some(name) = MY_NAME.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        return Some(name);
-    }
-    drop(connect());
-    MY_NAME.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
 /// Answers a friend's Ask to Join on Discord: lets them in to listen along, or not.
 pub fn answer(user: &str, yes: bool) {
     ANSWERS.lock().unwrap_or_else(|e| e.into_inner()).push((user.to_owned(), yes));
@@ -98,7 +85,8 @@ pub fn start() {
             if now["loading"] == true && told.is_some() {
                 continue;
             }
-            share(on);
+            // (A party started in noobify is held whether Discord shows the song or not.)
+            share(on || crate::along::started());
             let playing = on && now["playing"] == true && now["track"].is_object();
             let woken = {
                 let mut wake = WAKE.lock().unwrap_or_else(|e| e.into_inner());
@@ -174,6 +162,22 @@ pub fn start() {
             }
         }
     });
+}
+
+/// The link that invites a friend to the listener's party: the song playing's "Play on
+/// noobify" page with the room's door, where "Ask to listen along" knocks for them (the
+/// host lets them in). `None` while nothing plays that a friend's noobify could, as the
+/// page is the song's.
+///
+/// (Discord's own invite, the Join an early listen-along sent with the room's token in
+/// its secret, would go out from here too: `SEND_ACTIVITY_JOIN_INVITE` to a friend
+/// picked in Discord. Discord takes buttons or Join on a status, not both, and the
+/// buttons won; its Ask to Join still reaches the host, see `along::asked_on_discord`.)
+pub fn invite_link() -> Option<String> {
+    let player = crate::remote::player()?;
+    let t = player.state.lock().unwrap().current().cloned()?;
+    let door = crate::along::room().door;
+    Some(play_url(&t.uri, &t.name, &t.artists, Some(&door))).filter(|u| u.starts_with(&crate::along::site()) && u.contains(&door))
 }
 
 /// Hands the listener's song to their listening-along room while Discord shows it
@@ -280,10 +284,6 @@ fn connect() -> Option<std::fs::File> {
         let (_, ready) = read_frame(&mut p).ok()?;
         if ready["evt"] != "READY" {
             return None;
-        }
-        let user = &ready["data"]["user"];
-        if let Some(name) = user["global_name"].as_str().or(user["username"].as_str()).filter(|n| !n.is_empty()) {
-            *MY_NAME.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.to_owned());
         }
         Some(p)
     })
