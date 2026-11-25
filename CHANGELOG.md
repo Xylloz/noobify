@@ -6,6 +6,35 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.4.5
+
+Listening parties: one shared queue, everyone in it, and who added what. Albums turn up however you type them, and experimental updates for anyone who wants new things early.
+
+### New
+- **Listening party**: The party button beside Queue opens the party panel. Start a party, invite friends with a link, and see who's in it: the host first with a crown, then everyone in the order they joined, up to 10. The host accepts who joins and can end the party.
+- **One queue for the party**: Everyone can add songs to the party's queue, and each song shows who added it. The host reorders, removes and skips, or turns on "Let everyone control" to share that.
+- **Your picture**: Settings > Your picture sets the mark in the top-right corner, which friends in a party also see beside your name. It stays on your PC except to show your party.
+- **Experimental updates**: Settings > Experimental updates gets early versions with new features before everyone else, marked "experimental". Turn it off any time to go back to the newest stable version, keeping your library and settings.
+
+### Improved
+- **Finding albums**: Searching an album's name finds it even with a typo or the artist's name mixed in ("iceamn", "drake iceman"), with its songs first and the album and its artist at the top of their shelves.
+- **Search's All tab**: Shows the first 20 songs, with a link to show them all, so the albums and artists below are in reach.
+
+### Fixed
+- **The queue when listening along**: A friend listening along saw an empty queue. They now see what's coming up in the party.
+- **Library gone in Theater**: Opening your library on Now Playing with Theater on made it vanish. Theater now only puts it away while a video is showing, and the library icon at the top left shows it beside the video.
+- **Dragging the library's edge**: Dragging it narrower left a black bar and the library wouldn't fold. It now follows the edge all the way and folds to its covers.
+- **Tab counts in search**: The numbers sit level with their names.
+- **For You**: Capitalized as the name it is.
+
+## 0.4.3.1
+
+Music videos and timed lyrics are back.
+
+### Fixed
+- **Music videos not showing, lyrics not keeping time**: In 0.4.3, noobify could think it was asking YouTube too much just from loading Home, and held back music videos and the captions that time the lyrics. Now only songs being started count towards YouTube's limit, so videos and timed lyrics stay on.
+- **"Skipping fast" with nothing skipped**: The note showed after a search or two. It now shows only when you start songs one after another quickly.
+
 ## 0.4.3
 
 The songs you queue play next, listening along stays in step, and noobify handles YouTube's limits gently. The fixes from 0.4.0 to 0.4.2 in one steady version.
