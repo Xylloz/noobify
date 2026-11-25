@@ -13,6 +13,8 @@ use eframe::egui::{
 use std::time::Duration;
 
 const ROW_H: f32 = 46.0;
+/// A song list's rows when it's shown compact.
+const COMPACT_ROW_H: f32 = 30.0;
 /// How many songs a search's All tab shows before its albums and artists.
 const SEARCH_FIRST: usize = 20;
 const CARD_MIN: f32 = 150.0;
@@ -5290,6 +5292,14 @@ fn sort_control(ui: &mut Ui, view: &crate::arrange::View, words: bool) -> Option
                 ui.close();
             }
         }
+        ui.separator();
+        ui.label(RichText::new("View as").size(11.5).color(p.dim));
+        for (compact, name, hint) in [(false, "List", "Each song with its cover, the artists under the title"), (true, "Compact", "Each song on one line, so more fit")] {
+            if ui.add(egui::Button::selectable(view.compact == compact, name).min_size(vec2(ui.available_width() - 18.0, 0.0))).on_hover_text(hint).clicked() {
+                changed = Some(crate::arrange::View { compact, ..*view });
+                ui.close();
+            }
+        }
     });
     changed
 }
@@ -6294,11 +6304,14 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
     const HEADER: f32 = 26.0;
     let p = pal();
     let width = ui.available_width();
-    let (area, _) = ui.allocate_exact_size(vec2(width, HEADER + shown.len() as f32 * ROW_H), Sense::hover());
+    // (Compact: each song on one line, a small cover beside it.)
+    let compact = info.view.compact;
+    let row_h = if compact { COMPACT_ROW_H } else { ROW_H };
+    let (area, _) = ui.allocate_exact_size(vec2(width, HEADER + shown.len() as f32 * row_h), Sense::hover());
     let clip = ui.clip_rect();
     let top = area.top() + HEADER;
-    let first = ((clip.top() - top) / ROW_H).floor().max(0.0) as usize;
-    let last = (((clip.bottom() - top) / ROW_H).ceil().max(0.0) as usize).min(shown.len());
+    let first = ((clip.top() - top) / row_h).floor().max(0.0) as usize;
+    let last = (((clip.bottom() - top) / row_h).ceil().max(0.0) as usize).min(shown.len());
 
     // Column edges: number, title (with artist beneath), album, date added, the heart,
     // duration.
@@ -6348,7 +6361,7 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
     for row in first..last {
         let index = shown[row];
         let t = &tracks[index];
-        let rect = snap(ui, Rect::from_min_size(pos2(area.left(), top + row as f32 * ROW_H), vec2(width, ROW_H)));
+        let rect = snap(ui, Rect::from_min_size(pos2(area.left(), top + row as f32 * row_h), vec2(width, row_h)));
         if t.unloaded() {
             gap_row(ui, rect, row, t, index, &cell, info, act);
             continue;
@@ -6402,16 +6415,29 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
         }
         let mut title = cell(rect, 1);
         if thumbs {
-            let art = Rect::from_min_size(pos2(title.left(), rect.center().y - 17.0), vec2(34.0, 34.0));
+            let side = if compact { 20.0 } else { 34.0 };
+            let art = Rect::from_center_size(pos2(title.left() + side / 2.0, rect.center().y), vec2(side, side));
             cover(ui, art, t.art.as_deref(), 2.0, &t.album, Kind::Album);
             if waits {
                 ui.painter().rect_filled(art, 2.0, p.bg.gamma_multiply(0.6));
             }
-            title.set_left(art.right() + 10.0);
+            title.set_left(art.right() + if compact { 8.0 } else { 10.0 });
         }
-        let (upper, lower) = title.shrink2(vec2(0.0, 5.0)).split_top_bottom_at_fraction(0.54);
-        text_in(ui, upper, &t.name, 14.0, if current { p.accent } else if waits { p.dim.gamma_multiply(0.7) } else { p.text });
-        if let Some(nav) = credit_links(ui, lower, t, 12.0, index) {
+        let ink = if current { p.accent } else if waits { p.dim.gamma_multiply(0.7) } else { p.text };
+        let credits = if compact {
+            // The title, then its artists after a dot, the title given at most two
+            // thirds of the room so the artists always show.
+            let said = ui.painter().layout_no_wrap(t.name.clone(), FontId::proportional(13.5), ink).size().x;
+            let name = title.with_max_x((title.left() + said + 1.0).min(title.left() + title.width() * 0.66));
+            text_in(ui, name, &t.name, 13.5, ink);
+            text_in(ui, Rect::from_min_max(pos2(name.right() + 6.0, title.top()), title.max), "\u{b7}", 12.0, p.dim);
+            Rect::from_min_max(pos2(name.right() + 16.0, title.top()), title.max)
+        } else {
+            let (upper, lower) = title.shrink2(vec2(0.0, 5.0)).split_top_bottom_at_fraction(0.54);
+            text_in(ui, upper, &t.name, 14.0, ink);
+            lower
+        };
+        if let Some(nav) = credit_links(ui, credits, t, 12.0, index) {
             *act = Some(Act::Open(nav));
         }
         if with_album {
@@ -6488,9 +6514,13 @@ fn gap_row(ui: &mut Ui, rect: Rect, row: usize, t: &Track, index: usize, cell: &
     let faint = p.dim.gamma_multiply(0.6);
     let hot = ui.rect_contains_pointer(rect);
     text_in(ui, cell(rect, 0), &(row + 1).to_string(), 13.0, faint);
-    let (upper, lower) = cell(rect, 1).shrink2(vec2(0.0, 5.0)).split_top_bottom_at_fraction(0.54);
-    text_in(ui, upper, "Couldn't get this song from Spotify", 14.0, faint);
-    text_in(ui, lower, "It's asked for again next time", 12.0, faint);
+    if info.view.compact {
+        text_in(ui, cell(rect, 1), "Couldn't get this song from Spotify; it's asked for again next time", 13.0, faint);
+    } else {
+        let (upper, lower) = cell(rect, 1).shrink2(vec2(0.0, 5.0)).split_top_bottom_at_fraction(0.54);
+        text_in(ui, upper, "Couldn't get this song from Spotify", 14.0, faint);
+        text_in(ui, lower, "It's asked for again next time", 12.0, faint);
+    }
     let out = Rect::from_center_size(pos2(cell(rect, 4).right() - 18.0, rect.center().y), vec2(26.0, 26.0));
     let take_out = match info.playlist_id {
         Some(id) => Some(Act::Edit(Edit::Remove(id.to_owned(), t.clone()))),

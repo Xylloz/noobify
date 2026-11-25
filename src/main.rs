@@ -4189,6 +4189,10 @@ impl App {
         if let Some(sort) = std::env::args().skip_while(|a| a != "--lib-sort").nth(1) {
             self.lib_sort = serde_json::from_value(serde_json::Value::String(sort)).unwrap_or_default();
         }
+        // `--compact`: the page's list shown compact.
+        if std::env::args().any(|a| a == "--compact") {
+            self.view = (self.visit, arrange::View { compact: true, ..self.view.1 });
+        }
         // `--chips`: the filter's chips open under the page's header. `--only youtube,
         // downloaded,video,unplayed`: the list kept to those, as its chips do.
         self.chips_open |= std::env::args().any(|a| a == "--chips");
