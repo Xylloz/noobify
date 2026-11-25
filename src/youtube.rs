@@ -2512,15 +2512,21 @@ fn ask_songs(query: &str) -> Vec<Track> {
     found
 }
 
-/// The official music videos there are for the song `title` by `artist`, the most
-/// watched first (of a song's official uploads, its music video is the one people
-/// watch; a vertical cut or a "making of" trails far behind): each one's id and
-/// length in seconds. Only what YouTube itself marks as an official music video
-/// counts, it has to name the artist and the title as `fit_of` asks of any upload (its
-/// length is left out of that: a video is often cut longer than the record), and one
-/// titled as the audio or the lyrics is no picture worth showing. `None` when YouTube
+/// The official music videos there are for the song `title` by `artist` (`secs`
+/// long, 0 if not known), the likeliest first: each one's id and length in seconds.
+/// Only what YouTube itself marks as an official music video counts, and it has to
+/// name the artist and the title as `fit_of` asks of any upload (its length is left
+/// out of that: a video is often cut longer than the record). `None` when YouTube
 /// could not be asked, which is not the same as there being none.
-pub(crate) fn official_videos(artist: &str, title: &str) -> Option<Vec<(String, u32)>> {
+///
+/// The likeliest is the most watched (of a song's official uploads, its music video
+/// is the one people watch; a vertical cut or a "making of" trails far behind), on
+/// the artist's own channel or their label's VEVO, and near the record's length: a
+/// minute longer weighs as much as a tenth of the plays, so a short film, a live take
+/// or an extended cut goes behind the video proper. One titled as the audio, the
+/// lyrics or a visualiser is the record with a still or words over it: those come
+/// after every real video, for a song that has nothing else.
+pub(crate) fn official_videos(artist: &str, title: &str, secs: u32) -> Option<Vec<(String, u32)>> {
     let query = format!("{artist} - {title}");
     // YouTube's own search knows each upload's full title ("... (Official Video)");
     // YouTube Music's knows what each one is. Asked at once.
@@ -2535,16 +2541,29 @@ pub(crate) fn official_videos(artist: &str, title: &str) -> Option<Vec<(String, 
     // the featured artist is on.)
     let plain = Some(crate::lyrics::unbracketed(title)).filter(|plain| !plain.is_empty()).unwrap_or(title.to_owned());
     let fitting = |t: &Track, plays: u64| fit_of(artist, &plain, 0, &t.name, &t.artists, t.duration_ms as f64 / 1000.0, plays as f64).is_some();
-    // (plays, id, seconds)
-    let mut found: Vec<(u64, String, u32)> = uploads.iter().filter(|(t, plays)| (!still_titled(&t.name) || still_titled(title)) && fitting(t, *plays)).map(|(t, plays)| (*plays, video_id(t), t.duration_ms / 1000)).collect();
+    let squash = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    let own_channel = |channel: &str| {
+        let (channel, artist) = (squash(channel), squash(artist.split(',').next().unwrap_or(artist)));
+        !artist.is_empty() && (channel.contains(&artist) || channel.ends_with("vevo"))
+    };
+    let likely = |t: &Track, plays: u64| {
+        let off_by = if secs == 0 { 0.0 } else { (t.duration_ms as f64 / 1000.0 - secs as f64).abs() };
+        let mut score = (plays as f64 + 1.0).ln() - off_by / 60.0 * 10f64.ln() + if own_channel(&t.artists) { 1.0 } else { 0.0 };
+        if still_titled(&t.name) && !still_titled(title) {
+            score -= 1000.0;
+        }
+        score
+    };
+    // (score, id, seconds)
+    let mut found: Vec<(f64, String, u32)> = uploads.iter().filter(|(t, plays)| fitting(t, *plays)).map(|(t, plays)| (likely(t, *plays), video_id(t), t.duration_ms / 1000)).collect();
     // What only YouTube Music listed has the record's title for a name, which cannot
     // tell a video from a still; it is its plays that put it before or behind.
     for (t, plays, kind) in listed.iter().flatten() {
         if *kind == crate::video::Kind::Video && !uploads.iter().any(|u| u.0.uri == t.uri) && fitting(t, *plays) {
-            found.push((*plays, video_id(t), t.duration_ms / 1000));
+            found.push((likely(t, *plays), video_id(t), t.duration_ms / 1000));
         }
     }
-    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
     // Most are known from the listing; the first few of the rest are asked about.
     let asked: Vec<&String> = found.iter().map(|f| &f.1).filter(|id| crate::video::known_kind(id).is_none()).take(6).collect();
     std::thread::scope(|s| asked.iter().for_each(|id| drop(s.spawn(|| crate::video::kind(id)))));

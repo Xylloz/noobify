@@ -297,6 +297,9 @@ impl eframe::App for App {
             });
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("queue-w"), shown.response.rect.width()));
         }
+        // A song started while the video is being shown plays the sound that goes with
+        // it (see `video::voice`); one started elsewhere plays the record.
+        crate::video::set_showing(matches!(self.nav, Some(Nav::NowPlaying)) && self.video_on);
         egui::CentralPanel::default().frame(tile(false)).show(ui, |ui| match self.nav {
             Some(Nav::NowPlaying) => self.now_playing_ui(ui),
             Some(Nav::Settings) => self.settings_ui(ui),
@@ -499,7 +502,7 @@ impl App {
             crate::vibe::hear(&bars);
             if let Some(pl) = &self.player {
                 let s = pl.state.locked();
-                crate::vibe::clock(s.current().map_or(0, |t| t.duration_ms), s.position_ms());
+                crate::vibe::clock(s.length_ms(), s.position_ms());
             }
         }
         (self.spectrum, self.spectrum_peaks) = (bars.to_vec(), peaks);
@@ -537,6 +540,26 @@ impl App {
             self.video_full = on;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
         }
+    }
+
+    /// Switches the song playing to the sound that goes with its video, when that has
+    /// changed: the video's own once it is known to be what goes with the picture (or
+    /// the listener chose it), the record's again when the Video switch goes off or
+    /// the listener chose that. It carries on from the same place in the song, on the
+    /// other sound's clock. Asked once for each change, while the song plays.
+    fn revoice(&mut self, player: &crate::player::PlayerHandle, t: &Track, picture: &crate::video::Picture, choice: crate::video::Choice, voiced: bool, pos: u32, playing: bool) {
+        let want = self.video_on && !crate::youtube::refused() && crate::video::plays_own_sound(t, picture, choice);
+        if want == voiced {
+            self.revoicing = None;
+            return;
+        }
+        let asking = (t.uri.clone(), want);
+        if !playing || self.revoicing.as_ref() == Some(&asking) {
+            return;
+        }
+        let at = if want { picture.at(pos) } else { picture.song_at(pos) };
+        self.revoicing = Some(asking);
+        player.revoice(&t.uri, at);
     }
 
     /// The music video over everything, letterboxed on black. Moving the pointer shows
@@ -587,9 +610,9 @@ impl App {
     fn mini_ui(&mut self, ui: &mut Ui) {
         let Some(player) = self.player.clone() else { return };
         let (p, ctx) = (pal(), ui.ctx().clone());
-        let (cur, playing, loading, pos) = {
+        let (cur, playing, loading, pos, length) = {
             let s = player.state.locked();
-            (s.current().cloned(), s.playing, s.loading, s.position_ms())
+            (s.current().cloned(), s.playing, s.loading, s.position_ms(), s.length_ms())
         };
         // A song switched to another version: the player stops and loads it, and once
         // it plays its video is asked about again, to be lined up with the new audio.
@@ -599,6 +622,7 @@ impl App {
                     *begun = true;
                 } else if *begun && playing && pos > 500 {
                     self.video_kind.remove(uri.as_str());
+                    crate::video::forget_choice(uri);
                     self.rematched = None;
                 }
             }
@@ -681,10 +705,10 @@ impl App {
             }
             // Time left of the song, right-aligned under the expand button.
             let clock = Rect::from_min_max(pos2(full.right() - 38.0, row - 9.0), pos2(full.right(), row + 9.0));
-            ui.painter().text(clock.right_center(), Align2::RIGHT_CENTER, time(pos.min(t.duration_ms)), FontId::monospace(12.0), p.dim);
+            ui.painter().text(clock.right_center(), Align2::RIGHT_CENTER, time(pos.min(length)), FontId::monospace(12.0), p.dim);
             let bar = Rect::from_min_max(pos2(left + 106.0, row - 7.0), pos2(clock.left() - 4.0, row + 7.0));
             let seek = ui.interact(bar, ui.scope_id().with("seek"), Sense::click_and_drag());
-            let dur = t.duration_ms;
+            let dur = length;
             let frac = self.seeking.unwrap_or(if dur == 0 { 0.0 } else { pos as f32 / dur as f32 });
             let picked = paint_bar(ui, bar, &seek, frac, p.accent);
             if picked.is_some() && dur > 0 {
@@ -2706,6 +2730,24 @@ impl App {
         // wide picture instead of a square.
         let picture = self.has_video(&ctx, &t);
         let has_video = picture.is_some();
+        // The sound that goes with the video: the record's, or the video's own (see
+        // `video::plays_own_sound`). Playing the video's own, the player's clock is the
+        // video's (`clock`), and the song's place, which the lyrics follow, is found
+        // back from it.
+        let choice = crate::video::choice(&t);
+        let (voiced, loading) = {
+            let s = player.state.locked();
+            (s.voiced().map(str::to_owned), s.loading)
+        };
+        let voiced = voiced.filter(|id| picture.as_ref().is_some_and(|p| p.id == *id));
+        if let Some(pic) = &picture {
+            self.revoice(&player, &t, pic, choice, voiced.is_some(), pos, playing && !loading);
+        }
+        let clock = pos;
+        let pos = match (&picture, &voiced) {
+            (Some(p), Some(_)) => p.song_at(clock),
+            _ => clock,
+        };
         // Set to play only while focused (or minimized), the cover shows instead and the
         // video is let go; it picks up where the song is when the window is back.
         let wide = has_video && self.video_on && crate::lively(&ctx, self.video_focus);
@@ -2807,8 +2849,12 @@ impl App {
         let sharp = self.big_art.as_ref().filter(|(uri, _)| *uri == t.uri).map(|(_, url)| url.as_str());
         if let Some(picture) = picture.filter(|_| wide) {
             let art = snap(ui, art);
-            // The picture's place in the video: a record begins some way into its video.
-            let (id, pos_heard, pos) = (picture.id.clone(), pos, picture.at(pos));
+            // The picture's place in the video: a record begins some way into its video,
+            // and shows as much later as the listener nudged it. Under the video's own
+            // sound it is where that sound is.
+            let (id, pos_heard) = (picture.id.clone(), pos);
+            let under_record = voiced.is_none() && !picture.own;
+            let pos = if under_record { (picture.at(pos) as i64 - choice.nudge_ms as i64).max(0) as u32 } else { clock };
             // How tall it is drawn, in pixels (a 16:9 picture's height in a square, or
             // the square's): what decides how sharp a copy is fetched.
             let px = art.height().max(art.width() * 9.0 / 16.0) * ui.pixels_per_point();
@@ -2832,7 +2878,7 @@ impl App {
                 let behind = video.behind(pos);
                 match shown {
                     // (Where the video doesn't have the song, the cover stands in.)
-                    Some(_) if !picture.shows(pos_heard) => cover(ui, art, sharp.or(t.art_big.as_deref()).or(t.art.as_deref()), 6.0, &t.album, Kind::Album),
+                    Some(_) if under_record && !picture.shows(pos_heard) => cover(ui, art, sharp.or(t.art_big.as_deref()).or(t.art.as_deref()), 6.0, &t.album, Kind::Album),
                     Some(tex) if !behind => egui::Image::from_texture(&*tex).corner_radius(6.0).paint_at(ui, art),
                     _ => {
                         // Until the first picture arrives: the video's own still, uncropped.
@@ -2856,12 +2902,16 @@ impl App {
             pic.context_menu(|ui| song_menu(ui, &t, liked, None, &mut song_pick));
             // Full screen: a button in the corner, there only while the pointer is on the
             // picture; a double-click does the same.
-            if ui.rect_contains_pointer(art) || pic.double_clicked() {
+            // (`--video-strip` shows them without the pointer, for a look at them.)
+            if ui.rect_contains_pointer(art) || pic.double_clicked() || std::env::args().any(|a| a == "--video-strip") {
                 let corner = Rect::from_min_size(art.right_top() + vec2(-40.0, 8.0), vec2(32.0, 32.0));
                 ui.painter().circle_filled(corner.center(), 15.0, Color32::from_black_alpha(140));
                 let go = ctl_at(ui, corner, "video-full", "\u{f065}", 13.0, Color32::WHITE, "Full screen (double-click the video, Esc to leave)");
                 if go.clicked() || pic.double_clicked() {
                     self.set_video_full(&ctx, true);
+                }
+                if !picture.own {
+                    sync_ui(ui, art, &t, choice, under_record);
                 }
             }
             if self.video_full {
@@ -3172,16 +3222,17 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let p = pal();
-        let (cur, playing, loading, pos, shuffle, repeat, error, slow) = {
+        let (cur, playing, loading, pos, shuffle, repeat, error, slow, length) = {
             let s = player.state.locked();
-            (s.current().cloned(), s.playing, s.loading, s.position_ms(), s.shuffle(), s.repeat, s.error.clone().filter(|_| !self.demo), s.slow.clone().filter(|_| s.loading))
+            (s.current().cloned(), s.playing, s.loading, s.position_ms(), s.shuffle(), s.repeat, s.error.clone().filter(|_| !self.demo), s.slow.clone().filter(|_| s.loading), s.length_ms())
         };
         if playing {
             // Animate smoothly while the window can be seen; tick once a second otherwise.
             let lively = crate::lively(&ctx, self.calm);
             ctx.request_repaint_after(Duration::from_millis(if lively { 120 } else { 1000 }));
         }
-        let dur = cur.as_ref().map_or(0, |t| t.duration_ms);
+        // (A song playing its music video's sound runs to the video's length.)
+        let dur = if cur.is_some() { length } else { 0 };
         let chapters = cur.as_ref().map(|t| self.chapters_for(&ctx, t)).unwrap_or_default();
         // Previous and Next step through a video's chapters before leaving the video.
         let skip = |forward: bool| {
@@ -5481,6 +5532,52 @@ fn ctl(ui: &mut Ui, icon: &str, size: f32, color: Color32, hint: &str) -> egui::
 }
 
 /// A round icon control at an exact position.
+/// The music video's timing, there only while the pointer is on the picture: a small
+/// strip in its lower left. Under the record's sound (`under_record`), where the
+/// picture's place is worked out and can be a little off, it nudges the picture 50 ms
+/// earlier or later, says by how much, and goes back to as lined up; and it switches
+/// to the video's own sound, in step by nature. Under the video's own sound it
+/// switches back to the record's. What is set is kept for the song (`video::choose`).
+fn sync_ui(ui: &mut Ui, art: Rect, t: &Track, choice: crate::video::Choice, under_record: bool) {
+    use crate::video::{Choice, Sound};
+    let h = 26.0;
+    let label = (choice.nudge_ms != 0).then(|| format!("{:+} ms", choice.nudge_ms));
+    let text_w = if under_record { 58.0 } else { 0.0 };
+    let buttons = if under_record { 3.0 } else { 1.0 } + (choice != Choice::default()) as u8 as f32;
+    let strip = Rect::from_min_size(art.left_bottom() + vec2(8.0, -8.0 - h), vec2(buttons * h + text_w + 8.0, h));
+    ui.painter().rect_filled(strip, h / 2.0, Color32::from_black_alpha(140));
+    let mut at = strip.left() + 4.0;
+    let button = |ui: &mut Ui, at: &mut f32, id: &str, icon: &str, hint: &str| {
+        let r = Rect::from_min_size(pos2(*at, strip.top()), vec2(h, h));
+        *at += h;
+        ctl_at(ui, r, id, icon, 11.0, Color32::WHITE, hint).clicked()
+    };
+    let mut set = None;
+    if under_record {
+        if button(ui, &mut at, "video-earlier", "\u{f068}", "Show the picture 50 ms earlier") {
+            set = Some(Choice { nudge_ms: choice.nudge_ms - 50, ..choice });
+        }
+        let r = Rect::from_min_size(pos2(at, strip.top()), vec2(text_w, h));
+        at += text_w;
+        let said = label.unwrap_or_else(|| "in step".into());
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, said, FontId::proportional(11.5), Color32::from_white_alpha(200));
+        if button(ui, &mut at, "video-later", "\u{f067}", "Show the picture 50 ms later") {
+            set = Some(Choice { nudge_ms: choice.nudge_ms + 50, ..choice });
+        }
+        if button(ui, &mut at, "video-own-sound", "\u{f008}", "Use the video's own audio for this song (in step by nature, with its intro and scenes)") {
+            set = Some(Choice { sound: Sound::Video, ..choice });
+        }
+    } else if button(ui, &mut at, "video-record-sound", "\u{f001}", "Use the song's own audio under the video (the picture is lined up with it)") {
+        set = Some(Choice { sound: Sound::Song, ..choice });
+    }
+    if choice != Choice::default() && button(ui, &mut at, "video-sync-reset", "\u{f0e2}", "Back to as noobify lined it up") {
+        set = Some(Choice::default());
+    }
+    if let Some(c) = set {
+        crate::video::choose(t, c);
+    }
+}
+
 pub(crate) fn ctl_at(ui: &Ui, rect: Rect, id: &str, icon: &str, size: f32, color: Color32, hint: &str) -> egui::Response {
     let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click());
     paint_ctl(ui, rect, &resp, icon, size, color);

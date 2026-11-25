@@ -7,6 +7,7 @@
 //! itself. So this only speaks when the song changes, pauses or jumps, and holds no
 //! more than one small connection.
 
+use crate::Locked;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::sync::Mutex;
@@ -175,7 +176,7 @@ pub fn start() {
 /// buttons won; its Ask to Join still reaches the host, see `along::asked_on_discord`.)
 pub fn invite_link() -> Option<String> {
     let player = crate::remote::player()?;
-    let t = player.state.lock().unwrap().current().cloned()?;
+    let t = player.state.locked().current().cloned()?;
     let door = crate::along::room().door;
     Some(play_url(&t.uri, &t.name, &t.artists, Some(&door))).filter(|u| u.starts_with(&crate::along::site()) && u.contains(&door))
 }
@@ -329,7 +330,7 @@ fn join(secret: &str) {
         let began = Instant::now();
         while began.elapsed() < Duration::from_secs(30) {
             std::thread::sleep(Duration::from_millis(250));
-            let s = player.state.lock().unwrap();
+            let s = player.state.locked();
             let ready = s.current().is_some_and(|t| t.uri == uri) && !s.loading;
             drop(s);
             if ready {

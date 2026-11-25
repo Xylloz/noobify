@@ -2,6 +2,7 @@
 //! minutes and need the network, so they only run when asked for:
 //! `cargo test --release stress -- --ignored --nocapture`.
 
+use crate::Locked;
 use crate::api::Track;
 
 /// What a listener would call slop or a stray in a suggestion list, with the reason.
@@ -265,7 +266,7 @@ fn skip_burst() {
     let wait_playing = |want: usize, secs: u64| {
         let start = Instant::now();
         loop {
-            let s = player.state.lock().unwrap();
+            let s = player.state.locked();
             if s.index == Some(want) && s.playing && !s.loading {
                 return start.elapsed();
             }
