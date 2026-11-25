@@ -23,6 +23,63 @@ use std::time::{Duration, Instant};
 /// are dropped (and no more than `MOST` of them).
 const BUDGET: usize = 48 * 1024 * 1024;
 const MOST: usize = 400;
+
+/// The limits in force: `BUDGET` and `MOST`, unless a test run sets others
+/// (`NB_COVER_MB`, `NB_COVER_MOST`) to measure what a smaller cache costs.
+fn limits() -> (usize, usize) {
+    static AT: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| {
+        let var = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<usize>().ok());
+        (var("NB_COVER_MB").map_or(BUDGET, |mb| mb * 1024 * 1024), var("NB_COVER_MOST").unwrap_or(MOST))
+    })
+}
+
+/// For `--trace`: how often a cover was drawn as its placeholder, and for how long,
+/// split into pictures shown for the first time this session and ones shown before
+/// but let go to keep within the limits (what a smaller cache costs).
+#[derive(Default)]
+struct Waits {
+    since: HashMap<String, (Instant, bool)>,
+    let_go: std::collections::HashSet<String>,
+    /// [first time, again]: (count, total ms, longest ms, over a tenth of a second)
+    seen: [(u32, u64, u64, u32); 2],
+}
+
+static WAITS: Mutex<Option<Waits>> = Mutex::new(None);
+
+fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::args().any(|a| a == "--trace"))
+}
+
+fn waiting(uri: &str) {
+    if tracing() {
+        let mut w = WAITS.lock().unwrap();
+        let w = w.get_or_insert_with(Default::default);
+        let again = w.let_go.contains(uri);
+        w.since.entry(uri.to_owned()).or_insert((Instant::now(), again));
+    }
+}
+
+fn shown(uri: &str) {
+    if tracing() {
+        let mut w = WAITS.lock().unwrap();
+        let w = w.get_or_insert_with(Default::default);
+        if let Some((at, again)) = w.since.remove(uri) {
+            let ms = at.elapsed().as_millis() as u64;
+            let s = &mut w.seen[again as usize];
+            *s = (s.0 + 1, s.1 + ms, s.2.max(ms), s.3 + (ms > 100) as u32);
+        }
+    }
+}
+
+/// The waits so far, for the memory line of `--trace`.
+pub fn waits() -> String {
+    let w = WAITS.lock().unwrap();
+    let Some(w) = w.as_ref() else { return String::new() };
+    let part = |(n, total, most, slow): (u32, u64, u64, u32)| format!("{n} (avg {} ms, max {most}, >100ms {slow})", total / n.max(1) as u64);
+    format!("covers: first {}, again {}, let go {}", part(w.seen[0]), part(w.seen[1]), w.let_go.len())
+}
 /// The sizes a picture is decoded at: the first at least as large as it is drawn.
 const STEPS: [u32; 8] = [96, 160, 256, 384, 512, 768, 1024, 1536];
 /// Disk space the saved covers may take: a twentieth of the song bank's size (half a
@@ -273,12 +330,16 @@ impl load::ImageLoader for Shrink {
         {
             let pictures = self.pictures.lock().unwrap();
             match pictures.get(uri) {
-                Some(Picture::Ready(image)) => return Ok(load::ImagePoll::Ready { image: image.clone() }),
+                Some(Picture::Ready(image)) => {
+                    shown(uri);
+                    return Ok(load::ImagePoll::Ready { image: image.clone() });
+                }
                 Some(Picture::Pending) => return Ok(load::ImagePoll::Pending { size: None }),
                 Some(Picture::Failed(why)) => return Err(load::LoadError::Loading(why.clone())),
                 None => {}
             }
         }
+        waiting(uri);
         match ctx.try_load_bytes(uri)? {
             load::BytesPoll::Pending { size } => Ok(load::ImagePoll::Pending { size }),
             load::BytesPoll::Ready { bytes, .. } => {
@@ -385,14 +446,15 @@ pub fn trim(ctx: &egui::Context) {
         // What each picture takes, as the texture it is now.
         let sizes: HashMap<String, usize> = ctx.tex_manager().read().allocated().filter(|(_, m)| map.contains_key(&m.name)).map(|(_, m)| (m.name.clone(), m.bytes_used())).collect();
         let mut held: usize = sizes.values().sum();
-        if held <= BUDGET && map.len() <= MOST {
+        let (budget, most) = limits();
+        if held <= budget && map.len() <= most {
             return;
         }
         let mut idle: Vec<(u64, String)> = map.iter().filter(|(_, at)| frame - **at > 90).map(|(url, at)| (*at, url.clone())).collect();
         idle.sort();
         let mut stale = Vec::new();
         for (_, url) in idle {
-            if held <= BUDGET && map.len() <= MOST {
+            if held <= budget && map.len() <= most {
                 break;
             }
             held -= sizes.get(&url).copied().unwrap_or(0);
@@ -401,6 +463,9 @@ pub fn trim(ctx: &egui::Context) {
         }
         stale
     };
+    if tracing() {
+        WAITS.lock().unwrap().get_or_insert_with(Default::default).let_go.extend(stale.iter().cloned());
+    }
     for url in stale {
         ctx.forget_image(&url);
     }
