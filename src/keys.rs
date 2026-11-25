@@ -36,6 +36,9 @@ pub enum Act {
     PageBack,
     PageForward,
     Shortcuts,
+    Bigger,
+    Smaller,
+    NormalSize,
 }
 
 /// The modifier held with the key.
@@ -67,9 +70,10 @@ const fn s(act: Act, key: Key, held: Held, keys: &'static str, what: &'static st
 
 pub const PLAYBACK: &str = "Playback";
 pub const GOING: &str = "Getting around";
+pub const SIZE: &str = "Interface size";
 
 /// Every shortcut, in the order the sheet lists them.
-pub const ALL: [Shortcut; 23] = [
+pub const ALL: [Shortcut; 27] = [
     s(Act::PlayPause, Key::Space, Held::Nothing, "Space", "Play or pause", PLAYBACK, false),
     s(Act::Next, Key::ArrowRight, Held::Ctrl, "Ctrl+→", "Next song (or chapter)", PLAYBACK, false),
     s(Act::Prev, Key::ArrowLeft, Held::Ctrl, "Ctrl+←", "Previous song (or chapter)", PLAYBACK, false),
@@ -94,6 +98,12 @@ pub const ALL: [Shortcut; 23] = [
     s(Act::Shortcuts, Key::Slash, Held::Ctrl, "Ctrl+/", "These shortcuts", GOING, true),
     // The same as Ctrl+/, for whoever reaches for "?" as in many apps.
     s(Act::Shortcuts, Key::Questionmark, Held::Shift, "?", "These shortcuts", GOING, false),
+    // As in a browser: Ctrl with = (where + is, unshifted), -, and 0. The number pad's
+    // + and - too. (Interface size in Settings; see `scale`.)
+    s(Act::Bigger, Key::Equals, Held::Ctrl, "Ctrl+=", "Everything larger", SIZE, true),
+    s(Act::Bigger, Key::Plus, Held::Ctrl, "Ctrl++", "Everything larger", SIZE, true),
+    s(Act::Smaller, Key::Minus, Held::Ctrl, "Ctrl+-", "Everything smaller", SIZE, true),
+    s(Act::NormalSize, Key::Num0, Held::Ctrl, "Ctrl+0", "The usual size", SIZE, true),
 ];
 
 pub const ANYWHERE: &str = "Anywhere on your PC";
@@ -179,10 +189,31 @@ mod tests {
         }
     }
 
+    /// What `pressed` makes of one key pressed with `modifiers`.
+    fn press(key: Key, modifiers: egui::Modifiers) -> Vec<Act> {
+        let ctx = egui::Context::default();
+        let mut acts = Vec::new();
+        let input = egui::RawInput { events: vec![egui::Event::ModifiersChanged(modifiers), egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }], ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| acts = pressed(ui.ctx()));
+        // (No painter here to take the font pictures: let go of them on purpose.)
+        out.textures_delta.clear();
+        acts
+    }
+
+    #[test]
+    fn ctrl_with_equals_minus_and_nought_set_the_size() {
+        assert_eq!(press(Key::Equals, egui::Modifiers::COMMAND), [Act::Bigger]);
+        assert_eq!(press(Key::Plus, egui::Modifiers::COMMAND), [Act::Bigger]);
+        assert_eq!(press(Key::Minus, egui::Modifiers::COMMAND), [Act::Smaller]);
+        assert_eq!(press(Key::Num0, egui::Modifiers::COMMAND), [Act::NormalSize]);
+        // Without Ctrl they are only keys.
+        assert!(press(Key::Minus, egui::Modifiers::NONE).is_empty());
+    }
+
     #[test]
     fn every_act_has_a_shortcut() {
         use Act::*;
-        for act in [PlayPause, Next, Prev, Back5, Ahead5, Louder, Quieter, Mute, Shuffle, Repeat, Like, Search, Home, Dig, NowPlaying, Queue, Settings, Theme, PageBack, PageForward, Shortcuts] {
+        for act in [PlayPause, Next, Prev, Back5, Ahead5, Louder, Quieter, Mute, Shuffle, Repeat, Like, Search, Home, Dig, NowPlaying, Queue, Settings, Theme, PageBack, PageForward, Shortcuts, Bigger, Smaller, NormalSize] {
             assert!(!keys(act).is_empty(), "{act:?}");
         }
     }

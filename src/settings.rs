@@ -517,6 +517,12 @@ impl App {
                 theme::install_fonts(ctx);
             }
         });
+        // Applied at once: this page is its own preview.
+        row_wide(ui, "Interface size", "Everything larger together: text, buttons, covers. Ctrl+= and Ctrl+- too.", |ui| {
+            if let Some(size) = choice(ui, &crate::scale::NAMES, crate::scale::size() as usize) {
+                crate::scale::set(ctx, size as u8);
+            }
+        });
         // The visualisers' colours: each song's vibe, one vibe kept for all, or the theme's.
         let kept = cfg.drift && crate::vibe::kept().is_some();
         let now = if !cfg.drift { 2 } else if kept { 1 } else { 0 };

@@ -69,6 +69,8 @@ pub struct Config {
     /// 1 once the font list has Bahnschrift where Consolas was: a Consolas setting
     /// from before is moved to JetBrains Mono once, a monospace font like it.
     pub font_list: u8,
+    /// Interface size: 0 the usual, 1 Large, 2 Larger (see `scale`).
+    pub ui_size: u8,
     /// The equaliser: whether it is on, and each band's gain in dB (31 Hz to 16 kHz).
     pub eq_on: bool,
     pub eq: [f32; 10],
@@ -167,7 +169,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, party_control: false, refresh_token: String::new(), volume: 0.7, lyrics: true, level_volume: true, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_full: 0, media_keys: true, global_keys: true, viz_style: 0, viz_in_bar: true, bar_viz: 0, theme: 5, autoplay: true, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, dig_list: 1, video: true, video_focus: false, video_rev: 0, calm: false, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: false, update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), discogs_token: String::new(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: false, theater: false, video_share: 0.5, video_px: 0 }
+        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, party_control: false, refresh_token: String::new(), volume: 0.7, lyrics: true, level_volume: true, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_full: 0, media_keys: true, global_keys: true, viz_style: 0, viz_in_bar: true, bar_viz: 0, theme: 5, autoplay: true, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, dig_list: 1, video: true, video_focus: false, video_rev: 0, calm: false, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: false, update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), discogs_token: String::new(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: false, theater: false, video_share: 0.5, video_px: 0 }
     }
 }
 
@@ -244,5 +246,16 @@ mod tests {
         // Once kept, as kept.
         let kept: super::Config = serde_json::from_str(&serde_json::to_string(&super::Config::default()).unwrap()).unwrap();
         assert!(!kept.tour_seen);
+    }
+
+    #[test]
+    fn the_interface_size_is_kept_and_starts_usual() {
+        assert_eq!(super::Config::default().ui_size, 0);
+        // Settings from before there was one: the usual size.
+        let old: super::Config = serde_json::from_str(r#"{"discord": false, "discord_rev": 1}"#).unwrap();
+        assert_eq!(old.ui_size, 0);
+        let larger = super::Config { ui_size: 2, ..Default::default() };
+        let kept: super::Config = serde_json::from_str(&serde_json::to_string(&larger).unwrap()).unwrap();
+        assert_eq!(kept.ui_size, 2);
     }
 }

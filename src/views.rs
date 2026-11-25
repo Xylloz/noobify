@@ -193,6 +193,8 @@ impl eframe::App for App {
             let playing = self.player.as_ref().is_some_and(|p| p.state.locked().playing);
             panel.sync(playing_now.as_ref(), playing, at);
         }
+        // (Before the sign-in page too: it is drawn at the size picked.)
+        crate::scale::keep(&ctx, self.mini);
         self.follow_wallpaper(&ctx);
         self.paint_backdrop(ui);
         if self.api.is_none() && !self.demo {
@@ -226,7 +228,7 @@ impl eframe::App for App {
         }
         // Closing from the mini player still remembers where it was.
         if self.mini && ctx.input(|i| i.viewport().close_requested()) {
-            if let Some(at) = ctx.input(|i| i.viewport().outer_rect).map(|r| r.min) {
+            if let Some(at) = ctx.input(|i| i.viewport().outer_rect).map(|r| crate::scale::to_screen(r.min.to_vec2()).to_pos2()) {
                 crate::config::update(|c| c.mini_pos = Some([at.x, at.y]));
             }
         }
@@ -2466,7 +2468,7 @@ impl App {
                         right -= keycaps(ui.painter(), pos2(right, row.center().y), way, alpha) + 10.0;
                     }
                 };
-                for group in [keys::PLAYBACK, keys::GOING] {
+                for group in [keys::PLAYBACK, keys::GOING, keys::SIZE] {
                     group_head(ui, group);
                     let mut seen = Vec::new();
                     for s in keys::ALL.iter().filter(|s| s.group == group) {
@@ -5392,11 +5394,13 @@ fn chip_response(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
     let p = pal();
     let text = RichText::new(label).size(12.0).monospace().color(if on { p.bg } else { p.text });
     let fill = if on { p.accent } else { p.hover };
-    ui.scope(|ui| {
-        ui.spacing_mut().button_padding = vec2(9.0, 4.0);
-        ui.add(egui::Button::new(text).fill(fill).corner_radius(6).wrap_mode(egui::TextWrapMode::Extend))
-    })
-    .inner
+    // Its own padding, set and put back rather than in a scope: a scope takes all the
+    // room left in the row, so a row of chips that wraps never wrapped (the last one
+    // ran off the page instead, widening it for the list below).
+    let padding = std::mem::replace(&mut ui.spacing_mut().button_padding, vec2(9.0, 4.0));
+    let resp = ui.add(egui::Button::new(text).fill(fill).corner_radius(6).wrap_mode(egui::TextWrapMode::Extend));
+    ui.spacing_mut().button_padding = padding;
+    resp
 }
 
 /// The row of chips that keeps a list to some of its songs: where they're from (the
@@ -6077,7 +6081,8 @@ fn along_requests(ctx: &egui::Context, bar: Rect) {
                         ui.horizontal(|ui| {
                             let song: String = c.song.chars().take(40).collect();
                             let words = if song.is_empty() { "Ask to listen along with this party?".to_owned() } else { format!("Ask to listen along with this party? ({song})") };
-                            ui.label(RichText::new(words).size(13.0).color(p.text)).on_hover_text("A link asked noobify to ask this party's host to let you listen along. They see your name. Nothing is asked unless you say so");
+                            // The buttons first, from the right; the words wrap in what is
+                            // left, never under them.
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if pill(ui, "Not now", false, "Don't ask") {
                                     crate::along::confirmed(false);
@@ -6085,6 +6090,9 @@ fn along_requests(ctx: &egui::Context, bar: Rect) {
                                 if pill(ui, "Ask", true, "Asks the host, by your name, to let you listen along") {
                                     crate::along::confirmed(true);
                                 }
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(Label::new(RichText::new(words).size(13.0).color(p.text)).wrap()).on_hover_text("A link asked noobify to ask this party's host to let you listen along. They see your name. Nothing is asked unless you say so");
+                                });
                             });
                         });
                     });
@@ -6102,7 +6110,6 @@ fn along_requests(ctx: &egui::Context, bar: Rect) {
                         ui.set_width(472.0);
                         ui.horizontal(|ui| {
                             let who: String = r.who().chars().take(44).collect();
-                            ui.label(RichText::new(format!("{who} wants to listen along")).size(13.0).color(p.text));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if pill(ui, "Decline", false, "Say no: they aren't told why") {
                                     crate::along::answer(r, false);
@@ -6110,6 +6117,10 @@ fn along_requests(ctx: &egui::Context, bar: Rect) {
                                 if pill(ui, "Accept", true, "They hear what you play, and can pause, skip or pick songs too") {
                                     crate::along::answer(r, true);
                                 }
+                                // (Wrapping beside the buttons, as above.)
+                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.add(Label::new(RichText::new(format!("{who} wants to listen along")).size(13.0).color(p.text)).wrap());
+                                });
                             });
                         });
                     });
