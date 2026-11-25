@@ -68,7 +68,7 @@ pub fn start() {
         wake();
     }
     std::thread::spawn(|| {
-        let mut pipe: Option<std::fs::File> = None;
+        let mut pipe: Option<Pipe> = None;
         let mut next_try = Instant::now();
         // What Discord was last told: the song, when it started and the party's size
         // and room, or nothing.
@@ -82,11 +82,11 @@ pub fn start() {
             let on = crate::config::load().discord || crate::along::following().is_some();
             let now = crate::remote::state();
             // A song on its way changes nothing yet: the last stays up until it plays.
+            // (The listening party isn't told from here: it hears from the player itself, so
+            // a Discord that stops answering can't hold it up. See `along::share_playing`.)
             if now["loading"] == true && told.is_some() {
                 continue;
             }
-            // (A party started in noobify is held whether Discord shows the song or not.)
-            share(on || crate::along::started());
             let playing = on && now["playing"] == true && now["track"].is_object();
             let woken = {
                 let mut wake = WAKE.lock().unwrap_or_else(|e| e.into_inner());
@@ -180,32 +180,100 @@ pub fn invite_link() -> Option<String> {
     Some(play_url(&t.uri, &t.name, &t.artists, Some(&door))).filter(|u| u.starts_with(&crate::along::site()) && u.contains(&door))
 }
 
-/// Hands the listener's song to their listening-along room while Discord shows it
-/// (paused songs too, so friends pause with them), with every detail of it: its cover
-/// as well, which a friend's noobify would otherwise have to look up.
-pub(crate) fn share(on: bool) {
-    let Some(player) = crate::remote::player() else { return };
-    let s = player.state.lock().unwrap();
-    // A song on its way isn't shared until it plays: where it is isn't known yet, and
-    // the room keeps the last song meanwhile. (Its place is read with it, under one
-    // lock, so it is always this song's.)
-    if on && s.loading {
-        return;
+/// Discord's pipe, each read and write on it waited for a few seconds at most: a Discord
+/// that stops answering (busy, updating, hung) is let go and looked for again later,
+/// rather than holding this thread, and with it the status, for good. (Overlapped I/O:
+/// a plain read on a pipe can't be given up on, and holds up any write on it as well.)
+struct Pipe {
+    file: std::fs::File,
+    /// Set when what was asked of the pipe is done.
+    event: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl Pipe {
+    /// How long Discord has to take or give each part of a message, in ms.
+    const WAIT: u32 = 5000;
+
+    fn open(name: &str) -> std::io::Result<Pipe> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new().read(true).write(true).custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED).open(name)?;
+        let event = unsafe { windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Pipe { file, event })
     }
-    let track = s.current().filter(|_| on).cloned();
-    let (pos, playing) = (s.position_ms(), s.playing);
-    let next = if on { s.coming(15) } else { Vec::new() };
-    drop(s);
-    crate::along::share(track.as_ref().map(|t| (t, pos, playing)), &next);
+
+    fn handle(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        use std::os::windows::io::AsRawHandle;
+        self.file.as_raw_handle() as _
+    }
+
+    fn overlapped(&self) -> windows_sys::Win32::System::IO::OVERLAPPED {
+        let mut ov: windows_sys::Win32::System::IO::OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = self.event;
+        ov
+    }
+
+    /// Waits for the read or write `ov` began (`began`, what starting it returned): how
+    /// much it moved, or why not. One that takes too long is called off, and waited for
+    /// until it is (its buffer and `ov` are in use until then).
+    fn finish(&self, ov: &mut windows_sys::Win32::System::IO::OVERLAPPED, began: windows_sys::core::BOOL) -> std::io::Result<usize> {
+        use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, ERROR_MORE_DATA, GetLastError, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, GetOverlappedResultEx};
+        if began == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut moved = 0u32;
+        if unsafe { GetOverlappedResultEx(self.handle(), ov, &mut moved, Self::WAIT, 0) } != 0 {
+            return Ok(moved as usize);
+        }
+        match unsafe { GetLastError() } {
+            ERROR_MORE_DATA => Ok(moved as usize),
+            WAIT_TIMEOUT => {
+                unsafe {
+                    CancelIoEx(self.handle(), ov);
+                    GetOverlappedResult(self.handle(), ov, &mut moved, 1);
+                }
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Discord stopped answering"))
+            }
+            _ => Err(std::io::Error::last_os_error()),
+        }
+    }
+}
+
+impl Read for Pipe {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut ov = self.overlapped();
+        let began = unsafe { windows_sys::Win32::Storage::FileSystem::ReadFile(self.handle(), buf.as_mut_ptr(), buf.len().min(u32::MAX as usize) as u32, std::ptr::null_mut(), &mut ov) };
+        self.finish(&mut ov, began)
+    }
+}
+
+impl Write for Pipe {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut ov = self.overlapped();
+        let began = unsafe { windows_sys::Win32::Storage::FileSystem::WriteFile(self.handle(), buf.as_ptr(), buf.len().min(u32::MAX as usize) as u32, std::ptr::null_mut(), &mut ov) };
+        self.finish(&mut ov, began)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.event) };
+    }
 }
 
 /// Reads what Discord sent by itself since last time (a friend's Join), without
 /// waiting when it sent nothing.
-fn waiting(p: &mut std::fs::File) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
+fn waiting(p: &mut Pipe) -> std::io::Result<()> {
     loop {
         let mut ready = 0u32;
-        let ok = unsafe { windows_sys::Win32::System::Pipes::PeekNamedPipe(p.as_raw_handle() as _, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut ready, std::ptr::null_mut()) };
+        let ok = unsafe { windows_sys::Win32::System::Pipes::PeekNamedPipe(p.handle(), std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut ready, std::ptr::null_mut()) };
         if ok == 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -276,9 +344,9 @@ fn join(secret: &str) {
 }
 
 /// Discord's pipe, after the handshake, if Discord is running.
-fn connect() -> Option<std::fs::File> {
+fn connect() -> Option<Pipe> {
     (0..10).find_map(|i| {
-        let mut p = std::fs::OpenOptions::new().read(true).write(true).open(format!(r"\\.\pipe\discord-ipc-{i}")).ok()?;
+        let mut p = Pipe::open(&format!(r"\\.\pipe\discord-ipc-{i}")).ok()?;
         frame(&mut p, 0, &json!({"v": 1, "client_id": APP_ID})).ok()?;
         // (READY comes as an event, which `reply` would pass over.)
         let (_, ready) = read_frame(&mut p).ok()?;
@@ -421,7 +489,7 @@ fn song_url(uri: &str, name: &str, artist: &str) -> String {
     format!("https://www.youtube.com/results?search_query={}", crate::api::encode(&format!("{artist} {name}")))
 }
 
-fn send(p: &mut std::fs::File, activity: &Value) -> std::io::Result<()> {
+fn send(p: &mut Pipe, activity: &Value) -> std::io::Result<()> {
     let nonce = format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
     frame(p, 1, &json!({"cmd": "SET_ACTIVITY", "args": {"pid": std::process::id(), "activity": activity}, "nonce": nonce}))?;
     let answer = reply(p)?;
@@ -447,7 +515,7 @@ fn send(p: &mut std::fs::File, activity: &Value) -> std::io::Result<()> {
 }
 
 /// One message: its kind, its length and its JSON.
-fn frame(p: &mut std::fs::File, op: u32, body: &Value) -> std::io::Result<()> {
+fn frame(p: &mut Pipe, op: u32, body: &Value) -> std::io::Result<()> {
     let body = body.to_string();
     let mut out = Vec::with_capacity(8 + body.len());
     out.extend(op.to_le_bytes());
@@ -458,7 +526,7 @@ fn frame(p: &mut std::fs::File, op: u32, body: &Value) -> std::io::Result<()> {
 
 /// The answer to what was just sent. Anything Discord sends by itself on the way
 /// (a Join, a ping) is dealt with and passed over.
-fn reply(p: &mut std::fs::File) -> std::io::Result<Value> {
+fn reply(p: &mut Pipe) -> std::io::Result<Value> {
     loop {
         let (op, body) = read_frame(p)?;
         if !heard(p, op, &body)? {
@@ -468,7 +536,7 @@ fn reply(p: &mut std::fs::File) -> std::io::Result<Value> {
 }
 
 /// One message from Discord: its kind and its JSON.
-fn read_frame(p: &mut std::fs::File) -> std::io::Result<(u32, Value)> {
+fn read_frame(p: &mut Pipe) -> std::io::Result<(u32, Value)> {
     let mut head = [0u8; 8];
     p.read_exact(&mut head)?;
     let op = u32::from_le_bytes(head[0..4].try_into().unwrap());
@@ -480,7 +548,7 @@ fn read_frame(p: &mut std::fs::File) -> std::io::Result<(u32, Value)> {
 
 /// Deals with a message Discord sent by itself: true when it was one (a friend's
 /// Join is kept for the thread; a ping is answered; a goodbye ends the connection).
-fn heard(p: &mut std::fs::File, op: u32, body: &Value) -> std::io::Result<bool> {
+fn heard(p: &mut Pipe, op: u32, body: &Value) -> std::io::Result<bool> {
     match op {
         2 => Err(std::io::Error::other(format!("Discord closed it: {}", body["message"]))),
         3 => frame(p, 4, body).map(|()| true),
