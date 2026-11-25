@@ -26,6 +26,7 @@ mod youtube;
 mod library;
 mod local;
 mod pin;
+mod pinned;
 mod lists;
 mod saveto;
 mod shelf;
@@ -530,6 +531,11 @@ struct App {
     side_party: bool,
     /// The queue song being dragged to a new place: its place among those to come.
     queue_drag: Option<usize>,
+    /// The library row being dragged to a place among the pins (see `pinned`).
+    lib_drag: Option<pinned::Pin>,
+    /// A playlist's name being changed where it is, at the top of its page: the visit
+    /// to that page, what is typed, and whether the field is yet to take the keys.
+    title_edit: Option<(u64, String, bool)>,
     /// Recent's sections folded shut ("Yesterday", "Earlier"…), for this session.
     recent_folded: std::collections::HashSet<&'static str>,
     /// Which source a search's songs are shown from (0 for all), and the visit it was
@@ -1420,8 +1426,11 @@ impl App {
             player: None,
             user: String::new(),
             playlists: {
-                // Covers of playlists deleted last time go (they stay a while for undo).
-                std::thread::spawn(|| library::tidy_covers(&[]));
+                // Covers and pins of playlists deleted last time go (they stay a while for undo).
+                std::thread::spawn(|| {
+                    library::tidy_covers(&[]);
+                    pinned::tidy();
+                });
                 library::playlists(&[])
             },
             spotify_lists: Vec::new(),
@@ -1462,6 +1471,8 @@ impl App {
             show_queue: true,
             side_party: false,
             queue_drag: None,
+            lib_drag: None,
+            title_edit: None,
             // The oldest section starts shut: what was just played is what is looked for.
             recent_folded: ["Earlier"].into_iter().collect(),
             search_tab: (0, 0),
@@ -3485,7 +3496,13 @@ impl App {
                 return;
             }
             Edit::Rename(id, name) => {
-                self.page.title = name.clone();
+                // (Renamed from the library, it needn't be the page open.)
+                if self.page.playlist_id.as_deref() == Some(id.as_str()) {
+                    self.page.title = name.clone();
+                    if let Some(Nav::Playlist(c)) = &mut self.nav {
+                        c.name = name.clone();
+                    }
+                }
                 library::rename(&id, &name);
                 format!("Renamed to \"{name}\"")
             }
@@ -4029,7 +4046,8 @@ impl App {
                 Page { title: "Home".into(), tiles, sections, ..Default::default() }
             }
             Nav::Liked => Page { label: "playlist", title: "Liked Songs".into(), tracks, ..Default::default() },
-            Nav::Playlist(c) => Page { label: "playlist", title: c.name.clone(), sub: c.sub.clone(), tracks, ..Default::default() },
+            // (One made here, in the profile it runs in, can be changed as one is.)
+            Nav::Playlist(c) => Page { label: "playlist", title: c.name.clone(), sub: c.sub.clone(), tracks, playlist_id: library::is_own(&c.id).then(|| c.id.clone()), ..Default::default() },
             Nav::Album(id) => match show_set() {
                 Some(_) => {
                     let first = tracks[0].clone();
@@ -4067,7 +4085,10 @@ impl App {
 
     fn start_demo(&mut self, ctx: &egui::Context) {
         self.user = "demo".into();
-        self.playlists = Self::demo_cards("you");
+        // The demo's playlists stand in for Spotify's, after any made in the profile it
+        // runs in (so they stay when the library is listed again, after a change).
+        self.spotify_lists = Self::demo_cards("you");
+        self.playlists = library::playlists(&self.spotify_lists);
         self.albums = Self::demo_cards("Vela").into_iter().take(5).collect();
         self.artists = Self::demo_cards("Artist").into_iter().take(4).collect();
         self.recent = Self::demo_tracks().into_iter().rev().take(20).collect();
@@ -4114,7 +4135,16 @@ impl App {
             Some("album") => self.open(ctx, Nav::Album("demo".into())),
             Some("artist") => self.open(ctx, Nav::Artist(Self::demo_cards("Artist").remove(0))),
             Some("liked") => self.open(ctx, Nav::Liked),
+            Some("playlist") => {
+                if let Some(c) = self.playlists.first().cloned() {
+                    self.open(ctx, Nav::Playlist(c));
+                }
+            }
             _ => {}
+        }
+        // `--rename-title`: the open playlist's name being changed in place, to look at.
+        if std::env::args().any(|a| a == "--rename-title") {
+            self.title_edit = Some((self.visit, self.page.title.clone(), true));
         }
         // The downloaded page's songs that couldn't be had, as its Download button opens.
         if std::env::args().any(|a| a == "--download-fails") {

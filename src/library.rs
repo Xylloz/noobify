@@ -46,6 +46,11 @@ pub fn is_own(id: &str) -> bool {
     id.starts_with("own:")
 }
 
+/// The ids of the playlists made here.
+pub fn own_ids() -> Vec<String> {
+    OWN.read(|own| own.lists.iter().map(|l| l.0.clone()).collect())
+}
+
 /// The library's playlists: those made here, then Spotify's under the names they
 /// were given here. Each has the cover picked for it here, else Spotify's, else its
 /// first song's.
