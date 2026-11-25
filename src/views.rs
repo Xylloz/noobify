@@ -4126,9 +4126,9 @@ impl App {
             let party = party.unwrap_or_else(|| crate::along::Party { host: crate::along::Member { id: crate::along::HOST.into(), name: "Your friend".into(), ..Default::default() }, unnamed: crate::along::party_size().saturating_sub(1), ..Default::default() });
             let hosting = !following;
             egui::ScrollArea::vertical().id_salt(("party", self.side_visit)).auto_shrink([false, true]).max_height(ui.available_height() - 44.0).show(ui, |ui| {
-                member_row(ui, &party.host, true, party.me == party.host.id);
+                member_row(ui, &party.host, true, party.me == party.host.id, false);
                 for m in &party.members {
-                    member_row(ui, m, false, party.me == m.id);
+                    member_row(ui, m, false, party.me == m.id, hosting);
                 }
                 // Older noobifys in the party, which don't say who they are.
                 if party.unnamed > 0 {
@@ -4160,7 +4160,7 @@ impl App {
                             crate::along::answer(r, true);
                         }
                         let text = Rect::from_min_max(pos2(mark.right() + 10.0, rect.top()), pos2(buttons.min_rect().left() - 6.0, rect.bottom()));
-                        text_in(ui, text, &r.name, 14.0, p.text);
+                        text_in(ui, text, &r.who(), 14.0, p.text);
                     }
                 }
                 // The host's say over the party.
@@ -6038,17 +6038,46 @@ fn caption(label: &str) -> String {
 }
 
 /// Friends asking to listen along, each with Accept and Decline, over the top of the
-/// player bar (`bar`), where the host sees them whatever page is open.
+/// player bar (`bar`), where the host sees them whatever page is open. And above them,
+/// a link's ask to listen along in someone's party, which only goes once the listener
+/// says so here (a web page can open a link without them meaning it).
 fn along_requests(ctx: &egui::Context, bar: Rect) {
     let asks = crate::along::requests();
-    if asks.is_empty() {
+    let confirm = crate::along::to_confirm();
+    if asks.is_empty() && confirm.is_none() {
         return;
     }
     let p = pal();
+    let rows = asks.len() + confirm.is_some() as usize;
     egui::Area::new(egui::Id::unique("along-requests"))
         .order(egui::Order::Foreground)
-        .fixed_pos(pos2(bar.center().x - 250.0, bar.top() - 12.0 - 52.0 * asks.len() as f32))
+        .fixed_pos(pos2(bar.center().x - 250.0, bar.top() - 12.0 - 52.0 * rows as f32))
         .show(ctx, |ui| {
+            if let Some(c) = &confirm {
+                egui::Frame::new()
+                    .fill(p.bg.to_opaque())
+                    .stroke(egui::Stroke::new(1.0, p.accent.gamma_multiply(0.6)))
+                    .shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(90) })
+                    .corner_radius(12.0)
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(472.0);
+                        ui.horizontal(|ui| {
+                            let song: String = c.song.chars().take(40).collect();
+                            let words = if song.is_empty() { "Ask to listen along with this party?".to_owned() } else { format!("Ask to listen along with this party? ({song})") };
+                            ui.label(RichText::new(words).size(13.0).color(p.text)).on_hover_text("A link asked noobify to ask this party's host to let you listen along. They see your name. Nothing is asked unless you say so");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if pill(ui, "Not now", false, "Don't ask") {
+                                    crate::along::confirmed(false);
+                                }
+                                if pill(ui, "Ask", true, "Asks the host, by your name, to let you listen along") {
+                                    crate::along::confirmed(true);
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(6.0);
+            }
             for r in &asks {
                 egui::Frame::new()
                     // Solid, over whatever page is behind it.
@@ -6060,8 +6089,8 @@ fn along_requests(ctx: &egui::Context, bar: Rect) {
                     .show(ui, |ui| {
                         ui.set_width(472.0);
                         ui.horizontal(|ui| {
-                            let name: String = r.name.chars().take(28).collect();
-                            ui.label(RichText::new(format!("{name} wants to listen along")).size(13.0).color(p.text));
+                            let who: String = r.who().chars().take(44).collect();
+                            ui.label(RichText::new(format!("{who} wants to listen along")).size(13.0).color(p.text));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if pill(ui, "Decline", false, "Say no: they aren't told why") {
                                     crate::along::answer(r, false);
@@ -6381,10 +6410,27 @@ fn invite(ctx: &egui::Context, hosting: bool) -> String {
 }
 
 /// One of a listening party: their picture (or letter), their name, a crown for the
-/// host, and under it what they say of how the song plays for them.
-fn member_row(ui: &mut Ui, m: &crate::along::Member, host: bool, you: bool) {
+/// host, and under it what they say of how the song plays for them. `removable`: the
+/// host's own list, where a right click or the row's ⋯ puts someone out.
+fn member_row(ui: &mut Ui, m: &crate::along::Member, host: bool, you: bool, removable: bool) {
     let p = pal();
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), if removable { Sense::click() } else { Sense::hover() });
+    if removable {
+        let menu = |ui: &mut Ui| {
+            if ui.button("Remove from party").on_hover_text("They stop hearing your music. They can ask to join again").clicked() {
+                crate::along::remove(&m.id, false);
+                ui.close();
+            }
+            if ui.button("Block for this party").on_hover_text("They stop hearing your music, and asks to join by this name are turned down until the party ends").clicked() {
+                crate::along::remove(&m.id, true);
+                ui.close();
+            }
+        };
+        let more = Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(22.0, 22.0));
+        let button = ctl_at(ui, more, &format!("member-more-{}", m.id), "\u{f141}", 13.0, p.dim, "Remove from the party, or block");
+        egui::Popup::menu(&button).show(menu);
+        resp.context_menu(menu);
+    }
     let mark = Rect::from_center_size(pos2(rect.left() + 21.0, rect.center().y), vec2(32.0, 32.0));
     face(ui, mark, &m.name, crate::along::face(&m.id).as_ref());
     let left = mark.right() + 10.0;
@@ -6396,7 +6442,7 @@ fn member_row(ui: &mut Ui, m: &crate::along::Member, host: bool, you: bool) {
     }
     // The crown after the name, which is cut short to leave it room.
     let crown_w = if host { 20.0 } else { 0.0 };
-    let room = (rect.right() - left - crown_w - 4.0).max(20.0);
+    let room = (rect.right() - left - crown_w - 4.0 - if removable { 24.0 } else { 0.0 }).max(20.0);
     let text = Rect::from_min_size(pos2(left, name_y - 10.0), vec2(room, 20.0));
     text_in(ui, text, &name, 14.0, p.text);
     if host {

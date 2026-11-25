@@ -306,16 +306,17 @@ fn register_launch() {
 
 /// Listens along with the friend whose Join was clicked (on a noobify from before the
 /// Listen along button, whose status carried Join): the secret is "3", the room's door
-/// and its token; a "2" and the room alone, or just the song, came from older ones.
+/// and its token; just the song came from the oldest. (A "2" and the room alone, from
+/// those between, whose room let in anyone who knew of it, is no longer followed: the
+/// relay no longer opens such a room.)
 fn join(secret: &str) {
     if let Some((door, token)) = secret.strip_prefix("3\t").and_then(|r| r.split_once('\t')) {
         log::info!("discord: listening along");
         crate::along::follow(crate::along::Room { door: door.trim().to_owned(), token: token.trim().to_owned() });
         return;
     }
-    if let Some(room) = secret.strip_prefix("2\t") {
-        log::info!("discord: listening along (an older noobify's room)");
-        crate::along::follow(crate::along::Room { door: room.trim().to_owned(), token: String::new() });
+    if secret.starts_with("2\t") {
+        log::info!("discord: a Join from a noobify too old to listen along with");
         return;
     }
     let parts: Vec<&str> = secret.split('\t').collect();

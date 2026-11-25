@@ -57,12 +57,17 @@ pub fn set(from: Option<&std::path::Path>) -> Result<(), String> {
 /// `bytes` as a picture of `SIDE` px a side (the middle of it, cut square), as a JPEG
 /// small enough to send; `None` when it isn't a picture, or one more than `most` px on
 /// a side. A friend's picture goes through this too before it is shown or handed on,
-/// so only a small, plain JPEG ever leaves this noobify, whatever it was sent.
+/// so only a small, plain JPEG ever leaves this noobify, whatever it was sent; and one
+/// from a friend (`most` within `FRIENDS_MOST`) is only read at all when it is a JPEG
+/// or PNG its header says is that small (see `read`).
 pub fn shrunk(bytes: &[u8], most: u32) -> Option<Vec<u8>> {
-    let pic = image::load_from_memory(bytes).ok()?;
-    if pic.width() == 0 || pic.height() == 0 || pic.width().max(pic.height()) > most {
-        return None;
-    }
+    use image::ImageFormat::{Gif, Jpeg, Png, WebP};
+    let pic = if most <= FRIENDS_MOST {
+        read(bytes, &[Jpeg, Png], most, 4 << 20)?
+    } else {
+        // (The listener's own, from their files: a photo, as large as cameras make them.)
+        read(bytes, &[Jpeg, Png, Gif, WebP], 20_000, 512 << 20)?
+    };
     let square = pic.resize_to_fill(SIDE, SIDE, image::imageops::FilterType::Triangle).to_rgb8();
     // The best quality that still fits.
     for quality in [85, 70, 50, 30] {
@@ -73,6 +78,31 @@ pub fn shrunk(bytes: &[u8], most: u32) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+/// The most a picture from a friend may be on a side, as sent: noobify sends 64 px.
+pub const FRIENDS_MOST: u32 = 512;
+
+/// `bytes` read as a picture, if it is one of `formats` (by what it starts with, not
+/// what it says it is) at most `most` px a side, as its header says before anything
+/// else of it is read, and its reading takes at most `alloc` bytes: a small file that
+/// says it is huge, or makes a reader ask for more and more, is let go at once.
+pub fn read(bytes: &[u8], formats: &[image::ImageFormat], most: u32, alloc: u64) -> Option<image::DynamicImage> {
+    let format = image::guess_format(bytes).ok().filter(|f| formats.contains(f))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(most);
+    limits.max_image_height = Some(most);
+    limits.max_alloc = Some(alloc);
+    let reader = |limits: image::Limits| {
+        let mut r = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+        r.limits(limits);
+        r
+    };
+    let (w, h) = reader(limits.clone()).into_dimensions().ok()?;
+    if w == 0 || h == 0 || w.max(h) > most {
+        return None;
+    }
+    reader(limits).decode().ok()
 }
 
 #[cfg(test)]
@@ -90,5 +120,30 @@ mod tests {
         assert!(super::shrunk(&png, 128).is_none());
         assert!(super::shrunk(&small, 128).is_some());
         assert!(super::shrunk(b"not a picture", 128).is_none());
+    }
+
+    #[test]
+    fn a_friend_s_picture_is_only_read_when_small_and_plain() {
+        // A PNG whose header says it is 60000 px a side, in a few dozen bytes: let go
+        // before anything is read, not decoded into gigabytes.
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend(60000u32.to_be_bytes());
+        png.extend(60000u32.to_be_bytes());
+        png.extend([8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(super::shrunk(&png, 128).is_none());
+        assert!(super::read(&png, &[image::ImageFormat::Png], 20_000, 512 << 20).is_none());
+        // A GIF or WebP from a friend isn't read at all, though it would be from the
+        // listener's own files.
+        let small = image::RgbImage::from_fn(32, 32, |x, _| image::Rgb([x as u8 * 8, 0, 0]));
+        let mut gif = Vec::new();
+        image::DynamicImage::ImageRgb8(small).write_to(&mut std::io::Cursor::new(&mut gif), image::ImageFormat::Gif).unwrap();
+        assert!(super::shrunk(&gif, 128).is_none());
+        assert!(super::shrunk(&gif, u32::MAX).is_some());
+        // Nor one that takes more to read than a picture that size should.
+        let big = image::RgbImage::from_fn(500, 500, |x, y| image::Rgb([x as u8, y as u8, 0]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(big).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        assert!(super::read(&png, &[image::ImageFormat::Png], 512, 64 << 10).is_none());
+        assert!(super::read(&png, &[image::ImageFormat::Png], 512, 4 << 20).is_some());
     }
 }

@@ -1,4 +1,5 @@
-// Plays a host and two listeners against a relay (wrangler dev, or the deployed one):
+// Plays a host and two listeners against a relay (wrangler dev, or the deployed one), in
+// the address, as older noobifys do (test-v2.mjs plays newer ones):
 //   node test.mjs http://127.0.0.1:8787
 const base = (process.argv[2] || "http://127.0.0.1:8787").replace(/^http/, "ws");
 const room = "test" + Math.random().toString(36).slice(2, 14) + "abcdef";
@@ -12,14 +13,15 @@ const open = (q) => new Promise((ok, no) => {
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const check = (ok, what) => { if (!ok) { console.error("FAIL", what); process.exit(1); } console.log("ok  ", what); };
 
-const host = await open("as=host&key=hostkey0123456789abcd");
+const TOK = "tok" + Math.random().toString(36).slice(2, 14) + "abcdefgh";
+const host = await open(`as=host&key=hostkey0123456789abcd&token=${TOK}`);
 await host.send(JSON.stringify({ now: { track: { uri: "youtube:abc", name: "One" }, start: 1, playing: true } }));
 await wait(300);
-const a = await open("as=listener");
+const a = await open(`as=listener&token=${TOK}`);
 await wait(300);
 check(a.got[0]?.now?.track?.name === "One", "a listener is told the song on joining");
 check(host.got.at(-1)?.listeners === 1, "the host is told one is listening");
-const b = await open("as=listener");
+const b = await open(`as=listener&token=${TOK}`);
 await wait(300);
 check(host.got.at(-1)?.listeners === 2, "and then two");
 host.send(JSON.stringify({ now: { track: { uri: "youtube:def", name: "Two" }, start: 2, playing: true } }));
@@ -70,15 +72,19 @@ check(knock?.knock?.name === "Friend One", "the host hears a knock, by name");
 check(!JSON.stringify(k1.got).includes(token), "a knock isn't handed the token by knocking");
 h2.send(JSON.stringify({ let: knock.knock.id }));
 await wait(300);
-check(k1.got.at(-1)?.token === token, "a knock let in is handed the token");
+const own = k1.got.at(-1)?.token;
+check(own && own !== token, "a knock let in is handed a token of its own");
 const k2 = await at("as=knock&name=Stranger");
 await wait(300);
 h2.send(JSON.stringify({ no: h2.got.filter((m) => m.knock).at(-1).knock.id }));
 await wait(300);
 check(k2.got.at(-1)?.no === true && !JSON.stringify(k2.got).includes(token), "a knock turned down is told no");
-const l2 = await at(`as=listener&token=${token}`);
+const l2 = await at(`as=listener&token=${own}`);
 await wait(300);
-check(l2.got[0]?.now?.track?.name === "One", "the token lets a listener in");
+check(l2.got[0]?.now?.track?.name === "One", "which lets them in");
+const l3 = await at(`as=listener&token=${token}`);
+await wait(300);
+check(l3.got[0]?.now?.track?.name === "One", "and so does the room's own (an older host's invites)");
 h2.send(JSON.stringify({ end: true }));
 await wait(400);
 check(l2.got.at(-1)?.ended === true, "ending the party tells everyone");

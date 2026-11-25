@@ -314,9 +314,13 @@ impl Shrink {
             std::thread::spawn(move || {
                 loop {
                     let Ok((uri, bytes, px, ctx)) = queue.locked().recv() else { break };
-                    let done = match image::load_from_memory(&bytes) {
-                        Ok(picture) => Picture::Ready(Arc::new(shrunk(picture, px))),
-                        Err(e) => Picture::Failed(e.to_string()),
+                    // (A cover is read only once its header says it is a picture of a size
+                    // covers come in, and it takes no more than such a one to read: see
+                    // `profile::read`.)
+                    use image::ImageFormat::{Gif, Jpeg, Png, WebP};
+                    let done = match crate::profile::read(&bytes, &[Jpeg, Png, WebP, Gif], 6000, 256 << 20) {
+                        Some(picture) => Picture::Ready(Arc::new(shrunk(picture, px))),
+                        None => Picture::Failed("not a picture noobify reads".into()),
                     };
                     if let Some(slot) = pictures.locked().get_mut(&uri) {
                         *slot = done;

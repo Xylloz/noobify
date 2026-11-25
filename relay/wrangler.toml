@@ -11,3 +11,20 @@ class_name = "Room"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Room"]
+
+# How often one address may open a room (a host's first connection to it) and knock,
+# counted by Cloudflare by the address and forgotten by it: the relay keeps nothing of
+# it (see `Room.allowed`). A period is 10 or 60 seconds; a namespace_id is any number
+# of the account's own, the same for every deploy. Each Cloudflare location counts on
+# its own, so one address reaching several gets a little more; and a flood from many
+# addresses is for rules in the dashboard (Security, WAF, Rate limiting rules: the
+# path /room/, by IP), which nothing here can stop.
+[[ratelimits]]
+name = "OPENS"
+namespace_id = "4301"
+simple = { limit = 10, period = 60 }
+
+[[ratelimits]]
+name = "KNOCKS"
+namespace_id = "4302"
+simple = { limit = 12, period = 60 }
