@@ -2778,12 +2778,15 @@ impl App {
         let on_spotify = self.liked.get(&track.uri).copied().unwrap_or(false);
         self.yt_saved.retain(|t| t.uri != track.uri);
         if on && !on_spotify {
-            // Liked songs from YouTube go straight into the song bank.
-            if youtube::is_track(&track.uri) {
-                youtube::preload(jobs::Pri::Soon, youtube::source_for(&track, true).into_iter().collect());
-            }
+            // Liked songs come into the song bank by themselves, ahead of other
+            // downloads: every saved song is wanted there from each start anyway (see
+            // `yt_saved`), so one liked now needn't wait for the next.
+            youtube::preload(jobs::Pri::Soon, youtube::source_for(&track, true).into_iter().collect());
             self.yt_saved.insert(0, track.clone());
             youtube::liked_now(&track.uri);
+        } else if !on {
+            // (Still kept if it is on a downloaded page: that page wants it again.)
+            downloads::unwant(&youtube::source_for(&track, true).map(|s| youtube::key_of(&s)).into_iter().collect::<Vec<_>>());
         }
         youtube::set_saved(&self.yt_saved);
         if on_spotify {
