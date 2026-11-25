@@ -34,6 +34,9 @@ pub struct State {
     /// The song now couldn't be played (`error` says why: YouTube limiting this PC,
     /// say), as against paused. Until another song, or this one again, is started.
     pub failed: bool,
+    /// Why the song now is taking long to start, once it has been a while (see
+    /// `Cmd::Overdue`); the player bar says so in place of the artist.
+    pub slow: Option<String>,
     /// The queue ran out; pressing play starts the current track over.
     pub ended: bool,
     pos_ms: u32,
@@ -84,7 +87,7 @@ impl State {
         }
         self.index = Some(i);
         self.set_pos(0);
-        (self.loading, self.failed) = (true, false);
+        (self.loading, self.failed, self.slow) = (true, false, None);
     }
 
     fn random(&mut self, n: usize) -> usize {
@@ -418,7 +421,17 @@ enum Cmd {
     Rematch(Track, Option<String>),
     /// Fetch the songs to come ahead again: they changed while the song plays.
     Ahead,
+    /// The song of this load has not started in a while: said why (false), or, at the
+    /// limit, given up on (true) rather than left loading for good.
+    Overdue(u64, bool),
 }
+
+/// When a song not started yet is said to be taking long, and why.
+const SLOW: std::time::Duration = std::time::Duration::from_secs(8);
+/// When a song not started yet is given up on, with why, so nothing loads for ever.
+/// Long enough for every honest way a song comes (YouTube's slow way, another upload,
+/// SoundCloud's), each of which is cut off well within it (see `youtube::fill`).
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
@@ -469,6 +482,7 @@ impl PlayerHandle {
             repeat: Repeat::Off,
             error: None,
             failed: false,
+            slow: None,
             ended: false,
             pos_ms: 0,
             pos_at: Instant::now(),
@@ -505,6 +519,7 @@ impl PlayerHandle {
             events: None,
             spotify_loads: 0,
             spotify_heard: (0, None),
+            waiting: None,
         };
         std::thread::spawn(move || rt.block_on(engine.run(rx)));
         let handle = Self { state, tx, loads, mixer, volume: volume_bits };
@@ -876,6 +891,8 @@ struct Engine {
     /// one still coming from a song since replaced (its place, its end) isn't this one's.
     spotify_loads: u64,
     spotify_heard: (u64, Option<u64>),
+    /// The load whose song hasn't started yet (see `Cmd::Overdue`).
+    waiting: Option<u64>,
 }
 
 async fn next_event(events: &mut Option<PlayerEventChannel>) -> Option<PlayerEvent> {
@@ -908,6 +925,7 @@ impl Engine {
     fn fail(&self, msg: String) {
         let mut s = self.state.lock().unwrap();
         s.error = Some(msg);
+        s.slow = None;
         s.loading = false;
         s.playing = false;
         s.failed = true;
@@ -1019,6 +1037,33 @@ impl Engine {
                 let _ = reply.send(self.radio(&uri).await);
             }
             Cmd::Yt(number, ev) => self.youtube_event(number, ev),
+            Cmd::Overdue(n, _) if self.waiting != Some(n) || n != self.loads.load(Ordering::SeqCst) => {}
+            Cmd::Overdue(_, last) => {
+                // (A song that failed meanwhile has said why already.)
+                let track = {
+                    let s = self.state.lock().unwrap();
+                    s.current().filter(|_| s.loading && !s.failed).cloned()
+                };
+                let Some(track) = track else { return };
+                let why = match self.youtube_source(&track) {
+                    Some(_) => youtube::why_slow(),
+                    None => "Spotify is slow to start this song".to_owned(),
+                };
+                if !last {
+                    self.state.lock().unwrap().slow = Some(why);
+                } else {
+                    // Stopped for good (a download still trying is let go of), so the
+                    // song can be played again afresh, or another version picked.
+                    crate::trace(&format!("player: gave up on {} after {} s: {why}", track.uri, LIMIT.as_secs()));
+                    self.waiting = None;
+                    self.yt = None;
+                    if let Some(p) = &self.player {
+                        p.stop();
+                    }
+                    self.fail(format!("{why}, so noobify stopped waiting. Play it again, or right-click it for Wrong version?"));
+                }
+                (self.notify)();
+            }
             // Meant for a song since replaced (or started over).
             Cmd::Seek(n, _) if n != self.loads.load(Ordering::SeqCst) => {}
             Cmd::Play | Cmd::Pause | Cmd::Seek(..) => {
@@ -1050,8 +1095,21 @@ impl Engine {
             s.ended = false;
             s.error = None;
             s.failed = false;
+            s.slow = None;
             s.set_pos(0);
         }
+        // However the song comes, it either starts, fails with why, or is given up on
+        // at the limit, saying why: a song never just loads for ever.
+        let n = self.loads.load(Ordering::SeqCst);
+        self.waiting = Some(n);
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(SLOW).await;
+            if tx.send(Cmd::Overdue(n, false)).is_ok() {
+                tokio::time::sleep(LIMIT - SLOW).await;
+                let _ = tx.send(Cmd::Overdue(n, true));
+            }
+        });
         // Spotify songs also go to YouTube once Spotify has refused this app the audio.
         let source = self.youtube_source(&track);
         if let Some(source) = source {
@@ -1125,7 +1183,8 @@ impl Engine {
         let mut s = state.lock().unwrap();
         match ev {
             youtube::Event::Playing(ms) => {
-                (s.playing, s.loading) = (true, false);
+                (s.playing, s.loading, s.slow) = (true, false, None);
+                self.waiting = None;
                 s.set_pos(ms);
                 // A song started from a cover comes without its length: the audio
                 // itself says how long it is, as soon as enough of it is here.
@@ -1181,7 +1240,8 @@ impl Engine {
                 }
             }
             youtube::Event::Failed(e) => {
-                (s.playing, s.loading, s.error, s.failed) = (false, false, Some(e), true);
+                (s.playing, s.loading, s.error, s.failed, s.slow) = (false, false, Some(e), true, None);
+                self.waiting = None;
                 drop(s);
                 self.yt = None;
             }
@@ -1420,12 +1480,12 @@ impl Engine {
             PlayerEvent::Loading { .. } => s.loading = true,
             PlayerEvent::Playing { position_ms, .. } => {
                 s.playing = true;
-                s.loading = false;
+                (s.loading, s.slow, self.waiting) = (false, None, None);
                 s.set_pos(position_ms);
             }
             PlayerEvent::Paused { position_ms, .. } => {
                 s.playing = false;
-                s.loading = false;
+                (s.loading, s.slow, self.waiting) = (false, None, None);
                 s.set_pos(position_ms);
             }
             PlayerEvent::Seeked { position_ms, .. }
@@ -1765,6 +1825,7 @@ mod tests {
             repeat: Repeat::Off,
             error: None,
             failed: false,
+            slow: None,
             ended: false,
             pos_ms: 0,
             pos_at: Instant::now(),

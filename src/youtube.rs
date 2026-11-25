@@ -146,7 +146,8 @@ pub fn link(track: &Track) -> String {
 }
 
 fn run(cmd: &mut Command) -> Result<Vec<u8>, String> {
-    let out = cmd.stderr(Stdio::piped()).output().map_err(|_| missing())?;
+    // (Never waited on for good: YouTube now and then holds a request open unanswered.)
+    let out = crate::procs::output_within(cmd, Duration::from_secs(30)).map_err(|e| if e.kind() == std::io::ErrorKind::TimedOut { "YouTube took too long to answer".to_owned() } else { missing() })?;
     if out.status.success() {
         return Ok(out.stdout);
     }
@@ -425,7 +426,7 @@ fn sound_details(pages: &[String]) -> Vec<Track> {
             .chunks(share)
             .map(|some| {
                 s.spawn(move || {
-                    let out = tool("yt-dlp").args(["--dump-json", "--ignore-errors", "--no-warnings", "--no-playlist"]).args(sound_auth()).args(some).stderr(Stdio::null()).output();
+                    let out = crate::procs::output_within(tool("yt-dlp").args(["--dump-json", "--ignore-errors", "--no-warnings", "--no-playlist"]).args(sound_auth()).args(some), Duration::from_secs(60));
                     let out = out.map(|o| o.stdout).unwrap_or_default();
                     String::from_utf8_lossy(&out).lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter_map(|v| sound(&v)).collect::<Vec<_>>()
                 })
@@ -468,7 +469,7 @@ pub fn sound_playable(tracks: Vec<Track>) -> Vec<Track> {
                 .map(|some| {
                     s.spawn(move || {
                         let pages: Vec<String> = some.iter().map(|id| watch_url(&format!("soundcloud:{id}"))).collect();
-                        let out = tool("yt-dlp").args(["--simulate", "--print", "%(id)s", "-f", "bestaudio[format_id!*=preview]", "--ignore-errors", "--no-warnings", "--no-playlist"]).args(&pages).stderr(Stdio::null()).output();
+                        let out = crate::procs::output_within(tool("yt-dlp").args(["--simulate", "--print", "%(id)s", "-f", "bestaudio[format_id!*=preview]", "--ignore-errors", "--no-warnings", "--no-playlist"]).args(&pages), Duration::from_secs(60));
                         String::from_utf8_lossy(&out.map(|o| o.stdout).unwrap_or_default()).lines().map(|l| l.trim().to_owned()).collect::<Vec<_>>()
                     })
                 })
@@ -816,7 +817,7 @@ fn fill_lengths(tracks: &mut [Track]) {
             asked("lengths");
             let urls: Vec<String> = chunk.iter().map(|id| watch_url(id)).collect();
             std::thread::spawn(move || {
-                let out = tool("yt-dlp").args(["--no-warnings", "--ignore-errors", "--skip-download", "--print", "%(id)s %(duration)s"]).args(urls).stderr(Stdio::null()).output();
+                let out = crate::procs::output_within(tool("yt-dlp").args(["--no-warnings", "--ignore-errors", "--skip-download", "--print", "%(id)s %(duration)s"]).args(urls), Duration::from_secs(60));
                 String::from_utf8_lossy(&out.map(|o| o.stdout).unwrap_or_default()).into_owned()
             })
         })
@@ -1574,6 +1575,8 @@ fn download(source: &Source, strict: bool, quick: bool) -> Result<Child, String>
         args
     };
     let what: Vec<String> = match source {
+        // (An upload the listener has swapped for another of the same song plays that.)
+        Source::Video(_, Some(_)) if chosen.is_some() => vec![watch_url(&chosen.unwrap_or_default())],
         Source::Video(id, _) => vec![watch_url(id)],
         Source::File(_) => return Err("A local file isn't downloaded".into()),
         Source::Match(..) if chosen.is_some() => vec![watch_url(&chosen.unwrap_or_default())],
@@ -1587,6 +1590,10 @@ fn download(source: &Source, strict: bool, quick: bool) -> Result<Child, String>
             None => note(vec![format!("ytsearch1:{query}")]),
         },
     };
+    #[cfg(test)]
+    if let Some(fake) = FAKE_DOWNLOAD.lock().unwrap().clone() {
+        return Command::new("cmd").args(["/C", &fake]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string());
+    }
     let mut cmd = tool("yt-dlp");
     if quick {
         // Without its JavaScript step yt-dlp gets the same best audio for nearly every
@@ -1613,6 +1620,12 @@ pub struct Cache {
     /// Nobody wants this song any more (skipped past before it had all come): the
     /// download stops, and what came is thrown away (see `let_go`).
     cancel: AtomicBool,
+    /// The yt-dlp sending it, so that letting go of it, or it stalling, stops it at
+    /// once: it may sit silent for minutes, and a read of it would wait all that while.
+    proc: Mutex<Option<Child>>,
+    /// The audio came to its end, as against stopping partway (the download stalled
+    /// or failed): only a whole song is kept in the bank.
+    whole: AtomicBool,
 }
 
 impl Cache {
@@ -1801,6 +1814,18 @@ fn gated(source: &Source) -> bool {
 /// SoundCloud.
 /// What's said of a song that can't play while YouTube is limiting noobify. (Kept clear
 /// of the words `said` rewrites, so it's shown as written.)
+/// Why a song from YouTube is taking long to start, for the player bar to say while
+/// it waits (and, at the player's limit, as why it stopped waiting).
+pub fn why_slow() -> String {
+    if refused() {
+        format!("YouTube is limiting noobify for about {} min, so this song is looked for on SoundCloud", minutes_left().max(1))
+    } else if pace() != Pace::Calm {
+        "noobify has asked YouTube for a lot lately, so it is going slower to keep from being limited".into()
+    } else {
+        "YouTube is slow to send this song".into()
+    }
+}
+
 fn limited_words() -> String {
     format!("Can't play this one while YouTube is limiting noobify. It works again in about {} min; songs on this PC and from SoundCloud still play", minutes_left().max(1))
 }
@@ -2148,14 +2173,31 @@ pub struct Version {
     pub current: bool,
 }
 
-/// The uploads a Spotify song could play from, the best fit first.
+/// What picking a song's version goes by: its search words, length, key in the bank,
+/// and, for an upload, the upload's own id. A matched song (Spotify's, the catalogue's)
+/// and an upload whose song is known both have other versions: another upload of the
+/// same song can be picked when this one is the wrong one or won't play.
+fn pickable(track: &Track) -> Option<(String, u32, String, Option<String>)> {
+    match source_for(track, true)? {
+        Source::Match(query, secs, key) => Some((query, secs, clean(&key), None)),
+        Source::Video(id, Some((query, secs))) if !id.starts_with("soundcloud:") => Some((query, secs, clean(&id), Some(id))),
+        _ => None,
+    }
+}
+
+/// Whether this song has other versions to pick from (see `versions`).
+pub fn can_pick(track: &Track) -> bool {
+    pickable(track).is_some()
+}
+
+/// The uploads a song could play from, the best fit first.
 pub fn versions(track: &Track) -> Result<Vec<Version>, String> {
-    let Some(Source::Match(query, secs, key)) = source_for(track, true) else {
-        return Err("Only songs matched from Spotify have other versions".into());
+    let Some((query, secs, key, own)) = pickable(track) else {
+        return Err("This song has no other versions to pick from".into());
     };
-    let base = bank().join(clean(&key));
+    let base = bank().join(&key);
     let last = |ext: &str| std::fs::read_to_string(base.with_extension(ext)).ok().and_then(|s| s.lines().last().map(|l| l.trim().to_owned())).filter(|l| !l.is_empty());
-    let now = last("pick").or_else(|| last("id"));
+    let now = last("pick").or_else(|| last("id")).or_else(|| own.clone());
     let (artist, title) = query.split_once(" - ").unwrap_or(("", query.as_str()));
     let mut found: Vec<(f32, Version)> = candidates(&query)
         .into_iter()
@@ -2170,6 +2212,11 @@ pub fn versions(track: &Track) -> Result<Vec<Version>, String> {
     if let Some(named) = key.strip_prefix("dg-").and_then(crate::discogs::video).filter(|named| !found.iter().any(|(_, v)| v.id == *named)) {
         found.push((f32::MAX, Version { current: now.as_deref() == Some(named.as_str()), id: named, title: track.name.clone(), by: "The video its release names on Discogs".into(), secs: track.duration_ms / 1000 }));
     }
+    // An upload is one of its own versions, whether or not the search turned it up.
+    if let Some(own) = own.filter(|own| !found.iter().any(|(_, v)| v.id == *own)) {
+        let by = if track.uploader.is_empty() { track.artists.clone() } else { track.uploader.clone() };
+        found.push((f32::MIN, Version { current: now.as_deref() == Some(own.as_str()), id: own, title: track.name.clone(), by, secs: track.duration_ms / 1000 }));
+    }
     if found.is_empty() {
         return Err("No versions were found".into());
     }
@@ -2180,12 +2227,25 @@ pub fn versions(track: &Track) -> Result<Vec<Version>, String> {
 /// Makes `want` the upload a Spotify song plays from, or with `None` the next one
 /// not tried yet. The choice sticks.
 pub fn use_version(track: &Track, want: Option<String>) -> Result<(), String> {
-    let Some(Source::Match(query, secs, key)) = source_for(track, true) else {
-        return Err("Only songs matched from Spotify have other versions".into());
+    let Some((query, secs, key, own)) = pickable(track) else {
+        return Err("This song has no other versions to pick from".into());
     };
-    let key = clean(&key);
+    // A download of the old version still under way (fetched ahead, or the one that
+    // wouldn't start) is stopped: the listener has said it's the wrong one.
+    if let Some(cache) = ACTIVE.lock().unwrap().iter().find(|(k, _)| *k == key).map(|(_, c)| c.clone()) {
+        cache.cancel.store(true, Ordering::Relaxed);
+        if let Some(child) = cache.proc.lock().unwrap().as_mut() {
+            crate::procs::kill(child);
+        }
+    }
+    for _ in 0..50 {
+        if !ACTIVE.lock().unwrap().iter().any(|(k, _)| *k == key) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     if ACTIVE.lock().unwrap().iter().any(|(k, _)| *k == key) {
-        return Err("This song is still downloading. Try again in a moment.".into());
+        return Err("The old version is still being let go of. Try again in a moment.".into());
     }
     let base = bank().join(&key);
     let lines = |ext: &str| -> Vec<String> {
@@ -2194,6 +2254,7 @@ pub fn use_version(track: &Track, want: Option<String>) -> Result<(), String> {
     // Everything already tried: earlier choices, and what the automatic match picked.
     let mut tried = lines("pick");
     tried.extend(lines("id"));
+    tried.extend(own);
     // The fitting videos in order, then whatever else the search has.
     // Only searched for when stepping to the next one: a version chosen by hand is known.
     let mut ids = Vec::new();
@@ -2675,7 +2736,7 @@ pub fn ensure(source: Source) -> Arc<Cache> {
     if let Source::File(path) = source {
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let why = if size == 0 { "This file isn't where it was any more. Right-click the song and pick Locate file… to point noobify at it".to_owned() } else { String::new() };
-        return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Mutex::new(why), cancel: Default::default() });
+        return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Mutex::new(why), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(true) });
     }
     let key = key_of(&source);
     let path = bank().join(format!("{key}.audio"));
@@ -2721,11 +2782,11 @@ pub fn ensure(source: Source) -> Arc<Cache> {
     if complete.exists() {
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if size > 0 {
-            return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Default::default(), cancel: Default::default() });
+            return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(true) });
         }
     }
     let _ = std::fs::create_dir_all(bank());
-    let cache = Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default() });
+    let cache = Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false) });
     active.push((key.clone(), cache.clone()));
     let job = cache.clone();
     std::thread::spawn(move || {
@@ -2760,6 +2821,10 @@ pub fn ensure(source: Source) -> Arc<Cache> {
         if job.cancel.load(Ordering::Relaxed) {
             crate::trace("audio: skipped past, download stopped");
             let _ = std::fs::remove_file(&job.path);
+        } else if job.bytes.load(Ordering::Relaxed) > 0 && !job.whole.load(Ordering::Relaxed) {
+            // Cut off partway: what came still plays, but isn't kept as the song, so
+            // the next time it is played it comes afresh, whole.
+            crate::trace("audio: the download stopped partway; not kept");
         } else if job.bytes.load(Ordering::Relaxed) > 0 {
             let _ = crate::config::save(&complete, b"");
             banked(|set| set.insert(key.clone()));
@@ -2796,6 +2861,12 @@ pub fn let_go(cache: Arc<Cache>) {
     // (It stays listed until it has cleared out: see `running`.)
     if !cache.done.load(Ordering::Relaxed) && Arc::strong_count(&cache) <= 3 && active.iter().any(|(_, c)| Arc::ptr_eq(c, &cache)) {
         cache.cancel.store(true, Ordering::Relaxed);
+        // Stopped now, not at its next word: a yt-dlp still working out the video says
+        // nothing for a while, and until it has gone, the song can't be asked for
+        // again (see `running`); coming back to it would wait all that while.
+        if let Some(child) = cache.proc.lock().unwrap().as_mut() {
+            crate::procs::kill(child);
+        }
     }
 }
 
@@ -2964,6 +3035,22 @@ pub fn preload(pri: crate::jobs::Pri, sources: Vec<Source>) {
     }
 }
 
+/// How long yt-dlp has to send the first of a song before it is stopped and the next
+/// way tried: the quick way answers in about 2.5 s, the thorough one in about 8.5 s.
+#[cfg(not(test))]
+const FIRST_BYTES: [Duration; 2] = [Duration::from_secs(15), Duration::from_secs(25)];
+#[cfg(test)]
+const FIRST_BYTES: [Duration; 2] = [Duration::from_millis(1500), Duration::from_millis(1500)];
+/// How long a download under way may send nothing more before it is taken as stalled.
+#[cfg(not(test))]
+const STALLED: Duration = Duration::from_secs(20);
+#[cfg(test)]
+const STALLED: Duration = Duration::from_millis(1500);
+
+/// In tests, a command line run in place of yt-dlp's download (see `fill`'s tests).
+#[cfg(test)]
+pub(crate) static FAKE_DOWNLOAD: Mutex<Option<String>> = Mutex::new(None);
+
 fn fill(cache: &Cache, source: &Source, quick: bool) {
     use std::io::Write;
     if cache.cancel.load(Ordering::Relaxed) {
@@ -2980,29 +3067,85 @@ fn fill(cache: &Cache, source: &Source, quick: bool) {
         let Ok(mut child) = download(source, strict, quick) else { break };
         let Some(mut out) = child.stdout.take() else { break };
         // What it has to say for itself, read alongside so it never blocks on a full pipe.
+        // (Waited for only a moment once it's done: anything it started may keep the
+        // pipe open after it has gone.)
         let said = child.stderr.take().map(|mut err| {
+            let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 // (Not always UTF-8: Windows consoles have their own encodings.)
                 let mut text = Vec::new();
                 let _ = err.read_to_end(&mut text);
-                String::from_utf8_lossy(&text).into_owned()
-            })
+                let _ = tx.send(String::from_utf8_lossy(&text).into_owned());
+            });
+            rx
         });
-        let mut chunk = [0u8; 32 * 1024];
-        loop {
-            match out.read(&mut chunk) {
-                Ok(n) if n > 0 && !cache.cancel.load(Ordering::Relaxed) && file.write_all(&chunk[..n]).is_ok() => {
-                    let _ = file.flush();
-                    if cache.bytes.fetch_add(n as u64, Ordering::Relaxed) == 0 {
-                        crate::trace("audio: first bytes arrived");
+        *cache.proc.lock().unwrap() = Some(child);
+        let stop = || {
+            if let Some(child) = cache.proc.lock().unwrap().as_mut() {
+                crate::procs::kill(child);
+            }
+        };
+        let (over, cut) = (AtomicBool::new(false), AtomicBool::new(false));
+        let ended = std::thread::scope(|scope| {
+            // Stands guard: a yt-dlp that sends nothing in time, or stops sending partway,
+            // is stopped, rather than waited on for good (YouTube now and then holds a
+            // download open without sending anything).
+            scope.spawn(|| {
+                let first = FIRST_BYTES[usize::from(!quick)];
+                let (mut seen, mut since) = (cache.bytes.load(Ordering::Relaxed), std::time::Instant::now());
+                while !over.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(200));
+                    let now = cache.bytes.load(Ordering::Relaxed);
+                    if now != seen {
+                        (seen, since) = (now, std::time::Instant::now());
+                    }
+                    if since.elapsed() > if now == 0 { first } else { STALLED } {
+                        crate::trace(&format!("audio: yt-dlp sent nothing for {} s; stopped", since.elapsed().as_secs()));
+                        cut.store(true, Ordering::Relaxed);
+                        stop();
+                        return;
                     }
                 }
-                _ => break,
+            });
+            let mut chunk = [0u8; 32 * 1024];
+            loop {
+                match out.read(&mut chunk) {
+                    Ok(n) if n > 0 && !cache.cancel.load(Ordering::Relaxed) && file.write_all(&chunk[..n]).is_ok() => {
+                        let _ = file.flush();
+                        if cache.bytes.fetch_add(n as u64, Ordering::Relaxed) == 0 {
+                            crate::trace("audio: first bytes arrived");
+                        }
+                    }
+                    _ => break,
+                }
             }
+            if cache.cancel.load(Ordering::Relaxed) {
+                stop();
+            }
+            // Its end: whether it finished its work (the song came whole) or stopped
+            // short. (Waited for under the same guard, should it hang on its way out.)
+            let ended = loop {
+                match cache.proc.lock().unwrap().as_mut().map(|c| c.try_wait()) {
+                    Some(Ok(None)) => {}
+                    Some(Ok(Some(status))) => break status.success(),
+                    _ => break false,
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            };
+            over.store(true, Ordering::Relaxed);
+            ended
+        });
+        if let Some(mut child) = cache.proc.lock().unwrap().take() {
+            crate::procs::kill(&mut child);
+            let _ = child.wait();
         }
-        let _ = child.kill();
-        let _ = child.wait();
-        let said = said.and_then(|s| s.join().ok()).unwrap_or_default();
+        if ended && !cut.load(Ordering::Relaxed) && !cache.cancel.load(Ordering::Relaxed) && cache.bytes.load(Ordering::Relaxed) > 0 {
+            cache.whole.store(true, Ordering::Relaxed);
+        }
+        let said = said.and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok()).unwrap_or_default();
+        if cut.load(Ordering::Relaxed) && cache.bytes.load(Ordering::Relaxed) == 0 && cache.why.lock().unwrap().is_empty() {
+            *cache.why.lock().unwrap() = "YouTube didn't send this song in time".into();
+        }
         if cache.bytes.load(Ordering::Relaxed) == 0 {
             if let Some(error) = said.lines().rev().find(|l| l.contains("ERROR")) {
                 crate::trace(&format!("audio: {error}"));
@@ -3338,6 +3481,11 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event),
                 if let Some(ms) = ctl.seek.lock().unwrap().take() {
                     break Some(ms);
                 }
+                // The end of what came, not of the song: said, rather than moving on as
+                // if it had played through. (It isn't kept: played again, it comes whole.)
+                if !cache.whole.load(Ordering::Relaxed) {
+                    return Err("The download of this song broke off partway. Play it again to get all of it".into());
+                }
                 on(Event::Ended);
                 break None;
             }
@@ -3378,6 +3526,60 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event),
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// A download as `fill` is given it, into a file of its own.
+    fn job(name: &str) -> Cache {
+        let path = std::env::temp_dir().join(format!("noobify-test-{name}-{}.audio", std::process::id()));
+        Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false) }
+    }
+
+    /// Runs `fill` with `fake` for yt-dlp; how long it took.
+    fn fill_with(cache: &Cache, fake: &str) -> Duration {
+        *FAKE_DOWNLOAD.lock().unwrap() = Some(fake.to_owned());
+        let begun = std::time::Instant::now();
+        fill(cache, &Source::Video("test".into(), None), true);
+        let _ = std::fs::remove_file(&cache.path);
+        begun.elapsed()
+    }
+
+    // (One test, as the fake download is shared by all of them.)
+    #[cfg(windows)]
+    #[test]
+    fn a_download_that_hangs_is_stopped_and_only_a_whole_one_is_kept() {
+        // Sends nothing, and holds the pipe from a process of its own (as yt-dlp's
+        // launcher does): stopped in time, saying why, rather than waited on for good.
+        let silent = job("silent");
+        let took = fill_with(&silent, "ping -n 60 127.0.0.1 >nul");
+        assert!(took < Duration::from_secs(6), "took {took:?}");
+        assert_eq!((silent.bytes.load(Ordering::Relaxed), silent.whole.load(Ordering::Relaxed)), (0, false));
+        assert_eq!(*silent.why.lock().unwrap(), "YouTube didn't send this song in time");
+        // Sends a little, then stalls: stopped, and what came is not the whole song.
+        let stalled = job("stalled");
+        let took = fill_with(&stalled, "echo some audio & ping -n 60 127.0.0.1 >nul");
+        assert!(took < Duration::from_secs(6), "took {took:?}");
+        assert!(stalled.bytes.load(Ordering::Relaxed) > 0 && !stalled.whole.load(Ordering::Relaxed));
+        // Sends it all and finishes: whole.
+        let whole = job("whole");
+        fill_with(&whole, "echo all of the audio");
+        assert!(whole.bytes.load(Ordering::Relaxed) > 0 && whole.whole.load(Ordering::Relaxed));
+        // Let go of while it says nothing: stopped at once, not at its next word.
+        let dropped = Arc::new(job("dropped"));
+        *FAKE_DOWNLOAD.lock().unwrap() = Some("ping -n 60 127.0.0.1 >nul".into());
+        let running = dropped.clone();
+        let begun = std::time::Instant::now();
+        let filling = std::thread::spawn(move || fill(&running, &Source::Video("test".into(), None), true));
+        std::thread::sleep(Duration::from_millis(400));
+        dropped.cancel.store(true, Ordering::Relaxed);
+        if let Some(child) = dropped.proc.lock().unwrap().as_mut() {
+            crate::procs::kill(child);
+        }
+        filling.join().unwrap();
+        assert!(begun.elapsed() < Duration::from_millis(1400), "took {:?}", begun.elapsed());
+        *FAKE_DOWNLOAD.lock().unwrap() = None;
+        let _ = std::fs::remove_file(&dropped.path);
+    }
+
     #[test]
     fn chapters_in_descriptions() {
         let mix = "Thanks for listening!\n\nTracklist:\n00:00 Burial - Archangel\n03:58 Four Tet - Lush\n[1:02:03] Floating Points - Silhouettes\nFollow me on IG @someone";

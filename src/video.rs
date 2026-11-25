@@ -338,13 +338,12 @@ fn sound_of(id: &str) -> Option<Vec<f32>> {
     let folder = crate::config::dir().join("lineup");
     std::fs::create_dir_all(&folder).ok()?;
     let file = Temp(folder.join(format!("{id}.sound")));
-    let fetched = crate::youtube::tool("yt-dlp")
+    let fetched = crate::procs::output_within(crate::youtube::tool("yt-dlp")
         .args(["--no-js-runtimes", "--no-warnings", "--quiet", "--no-playlist", "--no-part", "--force-overwrites", "--no-simulate"])
         .args(["--print", "%(formats.:.{height,vcodec,vbr})j", "-f", "worstaudio/bestaudio/worst", "-o"])
         .arg(&file.0)
         .arg(format!("https://www.youtube.com/watch?v={id}"))
-        .stderr(Stdio::piped())
-        .output()
+        .stderr(Stdio::piped()), std::time::Duration::from_secs(90))
         .ok()?;
     if !fetched.status.success() {
         // A refusal of the whole computer holds everything from YouTube off.
@@ -749,7 +748,7 @@ fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Option<Fetch> {
     let mut facts = first.split_whitespace().map(|n| n.parse::<f32>().unwrap_or(0.0));
     let (w, h, fps) = (facts.next().unwrap_or(0.0), facts.next().unwrap_or(0.0), facts.next().unwrap_or(0.0));
     if !matches!(read, Some(Ok(_))) || w < 16.0 || h < 16.0 || s.stop.load(Ordering::Relaxed) {
-        let _ = child.kill();
+        crate::procs::kill(&mut child);
         let _ = child.wait();
         let _ = std::fs::remove_file(&path);
         return None;
@@ -759,7 +758,7 @@ fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Option<Fetch> {
     std::thread::spawn(move || {
         let good = loop {
             if c.load(Ordering::Relaxed) || job.stop.load(Ordering::Relaxed) {
-                let _ = child.kill();
+                crate::procs::kill(&mut child);
                 let _ = child.wait();
                 let _ = std::fs::remove_file(&file);
                 break false;

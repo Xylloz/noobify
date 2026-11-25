@@ -47,3 +47,136 @@ pub fn outside(cmd: &mut Command) -> std::io::Result<Child> {
     #[cfg(not(windows))]
     cmd.spawn()
 }
+
+/// Ends a helper and everything it started. yt-dlp's program is a launcher that runs
+/// the real yt-dlp as a second process: ending the launcher alone leaves that one
+/// working, and holding open the pipe its output comes through, so whatever reads it
+/// waits on, as if nothing had been ended.
+pub fn kill(child: &mut Child) {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+        // (The ones it started first, while it is still there to be their parent.)
+        for pid in descendants(child.id()) {
+            let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !process.is_null() {
+                TerminateProcess(process, 1);
+                CloseHandle(process);
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
+/// Every process started by `root`, and by those, and so on.
+#[cfg(windows)]
+fn descendants(root: u32) -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+    let mut all = Vec::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Vec::new();
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                all.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+    }
+    let (mut found, mut parents) = (Vec::new(), vec![root]);
+    while let Some(parent) = parents.pop() {
+        for &(pid, of) in &all {
+            if of == parent && pid != root && !found.contains(&pid) {
+                found.push(pid);
+                parents.push(pid);
+            }
+        }
+    }
+    found
+}
+
+/// Runs a helper to its end and gives what it said, as `Command::output` does, but
+/// within `limit`: one that hangs (YouTube holding a request open without answering)
+/// is ended, with everything it started, rather than waited on for good.
+pub fn output_within(cmd: &mut Command, limit: std::time::Duration) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            let _ = tx.send(bytes);
+        });
+        rx
+    };
+    let out = read(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = read(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let begun = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        if begun.elapsed() > limit {
+            kill(&mut child);
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    // (Anything it started that is still about may hold its pipes: not waited on long.)
+    let gather = |rx: std::sync::mpsc::Receiver<Vec<u8>>| rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap_or_default();
+    let (stdout, stderr) = (gather(out), gather(err));
+    match status {
+        Some(status) => Ok(std::process::Output { status, stdout, stderr }),
+        None => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "took too long to answer")),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    // `cmd` starts `ping`, which holds the pipe as yt-dlp's real process does.
+    fn holding() -> Command {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "ping -n 30 127.0.0.1"]);
+        cmd
+    }
+
+    #[test]
+    fn ending_a_helper_ends_what_it_started() {
+        use std::io::Read;
+        let mut child = holding().stdout(Stdio::piped()).spawn().unwrap();
+        let mut pipe = child.stdout.take().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        kill(&mut child);
+        let begun = Instant::now();
+        let _ = pipe.read_to_end(&mut Vec::new());
+        assert!(begun.elapsed() < Duration::from_secs(3), "the pipe stayed open {:?}", begun.elapsed());
+    }
+
+    #[test]
+    fn a_helper_that_hangs_is_given_up_on() {
+        let begun = Instant::now();
+        let out = output_within(&mut holding(), Duration::from_secs(1));
+        assert_eq!(out.map_err(|e| e.kind()).err(), Some(std::io::ErrorKind::TimedOut));
+        assert!(begun.elapsed() < Duration::from_secs(4), "took {:?}", begun.elapsed());
+        let said = output_within(Command::new("cmd").args(["/C", "echo hi"]), Duration::from_secs(10)).unwrap();
+        assert!(said.status.success() && String::from_utf8_lossy(&said.stdout).contains("hi"));
+    }
+}

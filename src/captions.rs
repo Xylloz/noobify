@@ -3,7 +3,6 @@
 
 use crate::lyrics::Line;
 use serde_json::Value;
-use std::process::Stdio;
 use std::time::Duration;
 
 pub struct Captions {
@@ -34,11 +33,9 @@ pub fn fetch(id: &str) -> Option<Captions> {
         return None;
     }
     crate::youtube::asked("captions");
-    let out = crate::youtube::tool("yt-dlp")
+    let out = crate::procs::output_within(crate::youtube::tool("yt-dlp")
         .args(["--no-js-runtimes", "--no-warnings", "--no-playlist", "--skip-download", "-J"])
-        .arg(format!("https://www.youtube.com/watch?v={id}"))
-        .stderr(Stdio::null())
-        .output()
+        .arg(format!("https://www.youtube.com/watch?v={id}")), std::time::Duration::from_secs(30))
         .ok()?;
     let info: Value = serde_json::from_slice(&out.stdout).ok()?;
     let pick = |tracks: &Value, want: &dyn Fn(&str) -> bool| -> Option<String> {

@@ -3056,9 +3056,9 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let p = pal();
-        let (cur, playing, loading, pos, shuffle, repeat, error) = {
+        let (cur, playing, loading, pos, shuffle, repeat, error, slow) = {
             let s = player.state.lock().unwrap();
-            (s.current().cloned(), s.playing, s.loading, s.position_ms(), s.shuffle(), s.repeat, s.error.clone().filter(|_| !self.demo))
+            (s.current().cloned(), s.playing, s.loading, s.position_ms(), s.shuffle(), s.repeat, s.error.clone().filter(|_| !self.demo), s.slow.clone().filter(|_| s.loading))
         };
         if playing {
             // Animate smoothly while the window can be seen; tick once a second otherwise.
@@ -3169,9 +3169,12 @@ impl App {
                     let title = title.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(page_hint);
                     to_page |= title.clicked();
                     title.context_menu(|ui| song_menu(ui, t, liked, None, &mut song_pick));
-                    let text = match &error {
-                        Some(e) => RichText::new(crate::said::short(e, "YouTube")).size(12.0).color(theme::danger()),
-                        None => RichText::new(&t.artists).size(12.0).color(p.dim),
+                    // A song taking long to start says so, and why, until it starts or is
+                    // given up on (see `player::Cmd::Overdue`).
+                    let text = match (&error, &slow) {
+                        (Some(e), _) => RichText::new(crate::said::short(e, "YouTube")).size(12.0).color(theme::danger()),
+                        (None, Some(why)) => RichText::new(format!("Still loading: {why}")).size(12.0).color(p.accent2),
+                        (None, None) => RichText::new(&t.artists).size(12.0).color(p.dim),
                     };
                     // The artist, then the album: each leads to its own page.
                     let album = Some(&t.album).filter(|_| error.is_none() && !t.album_id.is_empty());
@@ -5918,7 +5921,7 @@ fn song_menu(ui: &mut Ui, t: &Track, liked: bool, playlist_id: Option<&str>, act
         if local {
             return;
         }
-        if !crate::youtube::is_video(&t.uri) && ui.button("Wrong version? Choose another").on_hover_text("Shows the uploads this song could play from. The one you pick is remembered for good").clicked() {
+        if crate::youtube::can_pick(t) && ui.button("Wrong version? Choose another").on_hover_text("Shows the uploads this song could play from. The one you pick is remembered for good").clicked() {
             *act = Some(Act::Rematch(t.clone()));
             ui.close();
         }
