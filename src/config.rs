@@ -52,7 +52,7 @@ pub struct Config {
     /// The player bar's visualiser: 1 a wave, 2 bars, 3 none; 0 until it was moved
     /// over from `viz_in_bar`.
     pub bar_viz: u8,
-    /// Colour theme, in `theme::THEMES`: 0 desktop (follows the wallpaper), 1 dark, 2 midnight, 3 light, 4 ember.
+    /// Colour theme, its place in `theme::THEMES`: 0 desktop (follows the wallpaper), 1 dark, 2 midnight, 3 light, 4 ember, 5 skyline, 6 clear.
     pub theme: u8,
     /// When the queue is on its last song, add similar songs so the music carries on.
     pub autoplay: bool,

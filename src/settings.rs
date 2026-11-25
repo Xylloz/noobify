@@ -485,11 +485,19 @@ impl App {
 
         heading(ui, "APPEARANCE");
         let mut theme_picked = None;
-        row_wide(ui, "Theme", "Desktop follows your wallpaper. Skyline's city is by catzz.work. Ctrl+T for the next.", |ui| theme_picked = choice(ui, &theme::THEMES, cfg.theme as usize));
-        if let Some(t) = theme_picked {
-            self.set_theme(ctx, t as u8);
+        // Clear's glass needs Windows 11; elsewhere the hint says what it shows instead.
+        let hint = match theme::LISTED.into_iter().find_map(theme::unavailable) {
+            Some(why) => format!("Desktop follows your wallpaper. {why} Skyline's city is by catzz.work. Ctrl+T for the next."),
+            None => "Desktop follows your wallpaper; Clear shows what's behind noobify through frosted glass. Skyline's city is by catzz.work. Ctrl+T for the next.".to_owned(),
+        };
+        let names = theme::LISTED.map(|t| theme::theme(t).name);
+        let now = theme::LISTED.iter().position(|t| *t == cfg.theme).unwrap_or(0);
+        row_wide(ui, "Theme", &hint, |ui| theme_picked = choice(ui, &names, now));
+        if let Some(at) = theme_picked {
+            self.set_theme(ctx, theme::LISTED[at]);
         }
-        if cfg.theme == 0 {
+        // (Clear without its glass is Desktop too.)
+        if theme::wallpapered() {
             row(ui, "Moving video wallpapers", "With a Wallpaper Engine video wallpaper, the video plays behind noobify too. Off: its still picture.", |ui| {
                 if switch(ui, cfg.moving_wallpaper) {
                     config::update(|c| c.moving_wallpaper = !cfg.moving_wallpaper);
