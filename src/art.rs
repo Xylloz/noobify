@@ -186,7 +186,7 @@ fn fetch(url: &str) -> Result<Arc<[u8]>, String> {
         used_now(&file);
         return Ok(bytes.into());
     }
-    let mut response = ureq::get(url).call().map_err(|e| e.to_string())?;
+    let mut response = crate::http::get(url).call().map_err(|e| e.to_string())?;
     let bytes = response.body_mut().read_to_vec().map_err(|e| e.to_string())?;
     let _ = crate::config::save(file, &bytes);
     if SAVED_SINCE.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed) > 20_000_000 {

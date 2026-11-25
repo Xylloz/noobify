@@ -76,9 +76,9 @@ fn call(method: &str, params: &[(&str, &str)], signed: bool, post: bool) -> Resu
     all.push(("format".into(), "json".into()));
     let agent = "noobify (desktop music player)";
     let sent = if post {
-        ureq::post(ROOT).header("User-Agent", agent).send_form(all.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        crate::http::post(ROOT).header("User-Agent", agent).send_form(all.iter().map(|(k, v)| (k.as_str(), v.as_str())))
     } else {
-        let mut get = ureq::get(ROOT).header("User-Agent", agent);
+        let mut get = crate::http::get(ROOT).header("User-Agent", agent);
         for (k, v) in &all {
             get = get.query(k, v);
         }

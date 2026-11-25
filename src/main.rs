@@ -13,6 +13,7 @@ mod stress;
 mod bank;
 mod jobs;
 mod procs;
+mod http;
 mod mem;
 mod keys;
 mod panel;
@@ -3105,7 +3106,7 @@ impl App {
                 }
             }
             for url in urls {
-                let bytes = ureq::get(&url).call().ok().and_then(|mut r| r.body_mut().read_to_vec().ok());
+                let bytes = crate::http::get(&url).call().ok().and_then(|mut r| r.body_mut().read_to_vec().ok());
                 // YouTube answers a missing size with a tiny grey placeholder.
                 let Some(bytes) = bytes.filter(|b| b.len() > 3000) else { continue };
                 if let Some((image, cover)) = theme::art_backdrop(&bytes, wide) {

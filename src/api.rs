@@ -197,7 +197,7 @@ impl Api {
         }
         for _ in 0..2 {
             crate::trace(&format!("get {what}"));
-            let mut r = ureq::get(&url)
+            let mut r = crate::http::get(&url)
                 .config()
                 .http_status_as_error(false)
                 .timeout_global(Some(Duration::from_secs(15)))

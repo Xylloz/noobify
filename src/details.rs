@@ -126,7 +126,7 @@ fn encode(q: &str) -> String {
 }
 
 fn musicbrainz(path: &str) -> Option<Value> {
-    let mut r = ureq::get(&format!("https://musicbrainz.org/ws/2/{path}")).header("User-Agent", "noobify/0.1 (desktop music player)").call().ok()?;
+    let mut r = crate::http::get(&format!("https://musicbrainz.org/ws/2/{path}")).header("User-Agent", "noobify/0.1 (desktop music player)").call().ok()?;
     r.body_mut().read_json().ok()
 }
 

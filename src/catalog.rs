@@ -19,7 +19,7 @@ fn encode(q: &str) -> String {
 /// One answer from the catalogue, kept for a week: records do not change.
 fn get(path: &str) -> Value {
     crate::youtube::kept(&format!("deezer {path}"), 168, |v: &Value| v.is_null() || v.get("error").is_some(), || {
-        let asked = ureq::get(&format!("https://api.deezer.com/{path}")).header("User-Agent", "noobify (desktop music player)").call();
+        let asked = crate::http::get(&format!("https://api.deezer.com/{path}")).header("User-Agent", "noobify (desktop music player)").call();
         asked.ok().and_then(|mut r| r.body_mut().read_json().ok()).unwrap_or(Value::Null)
     })
 }

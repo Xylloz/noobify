@@ -413,7 +413,7 @@ pub fn find_covers(uris: &[String]) -> Vec<Track> {
 /// has no Burial, say). Only one whose title and artist match: never a near guess.
 fn itunes_cover(artist: &str, title: &str) -> Option<String> {
     let term: String = format!("{artist} {title}").bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
-    let found: serde_json::Value = ureq::get(&format!("https://itunes.apple.com/search?term={term}&entity=song&limit=10")).header("User-Agent", "noobify (desktop music player)").call().ok()?.body_mut().read_json().ok()?;
+    let found: serde_json::Value = crate::http::get(&format!("https://itunes.apple.com/search?term={term}&entity=song&limit=10")).header("User-Agent", "noobify (desktop music player)").call().ok()?.body_mut().read_json().ok()?;
     let (want_artist, want_title) = (crate::lyrics::norm(artist), crate::lyrics::norm(title));
     found["results"].as_array()?.iter().find(|r| crate::lyrics::norm(r["trackName"].as_str().unwrap_or_default()) == want_title && crate::lyrics::norm(r["artistName"].as_str().unwrap_or_default()) == want_artist).and_then(|r| r["artworkUrl100"].as_str()).map(|u| u.replace("100x100bb", "600x600bb"))
 }
