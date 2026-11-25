@@ -218,6 +218,7 @@ impl eframe::App for App {
         if self.mini {
             return self.mini_ui(ui);
         }
+        self.tour_keys(&ctx);
         // Hyprland-style layout: every panel is a floating tile with a gap around it.
         let half = theme::GAP as f32 / 2.0;
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect().shrink(half)));
@@ -284,6 +285,7 @@ impl eframe::App for App {
             // Folded: covers only, as wide as one, the room going to the page. Its edge
             // can be dragged out to open it, as the open library's can be dragged in.
             let shown = egui::Panel::left("library-rail").exact_size(RAIL_W).resizable(false).show_separator_line(false).frame(tile(false).inner_margin(egui::Margin::symmetric(8, 12))).show(ui, |ui| self.sidebar(ui));
+            crate::tour::mark(ui, "library", shown.response.rect.shrink(half));
             if !self.lib_narrow && !self.lib_edge_drag {
                 let rect = shown.response.rect;
                 let edge = Rect::from_x_y_ranges((rect.right() - 3.0)..=(rect.right() + 4.0), rect.y_range());
@@ -299,6 +301,7 @@ impl eframe::App for App {
             let id = lib_id;
             let shown = egui::Panel::left("library").default_size(280.0).size_range(150.0..=lib_widest).show_separator_line(false).frame(tile(false)).show(ui, |ui| self.sidebar(ui));
             let rect = shown.response.rect;
+            crate::tour::mark(ui, "library", rect.shrink(half));
             // Folded by where the edge is dragged to, not by how wide the panel came
             // out: contents that would not go narrower held it open, and the edge
             // went on past a panel that stayed (the gap showing black).
@@ -353,6 +356,7 @@ impl eframe::App for App {
         // Over every view, not only pages: the keys first, so the Escape that closes a
         // window does not also leave the view under it.
         let ctx = ui.ctx().clone();
+        self.tour_ui(&ctx);
         self.keys(&ctx);
         self.save_to_ui(&ctx);
         self.dialog_ui(&ctx);
@@ -967,7 +971,8 @@ impl App {
             let right = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 window_buttons(ui);
                 ui.add_space(4.0);
-                self.theme_switcher(ui);
+                let switcher = ui.scope(|ui| self.theme_switcher(ui)).response.rect;
+                crate::tour::mark(ui, "theme", switcher);
                 ui.add_space(4.0);
                 // The listener's own corner: their name with a round mark, and under it
                 // their stats, Settings and the Spotify connection.
@@ -985,6 +990,7 @@ impl App {
                 let mut to_settings = keys::hit(ui.ctx(), Hot::Settings);
                 let mut to_stats = false;
                 let chip = profile_chip(ui, &name);
+                crate::tour::mark(ui, "account", chip.rect);
                 let mut sign = false;
                 egui::Popup::menu(&chip).show(|ui| {
                     ui.set_width(236.0);
@@ -1018,6 +1024,10 @@ impl App {
                     }
                     if item(ui, "\u{f11c}", "Shortcuts", keys::keys(Hot::Shortcuts)) {
                         self.shortcuts = true;
+                        ui.close();
+                    }
+                    if item(ui, "\u{f05a}", "Take the tour", "") {
+                        self.open_tour();
                         ui.close();
                     }
                     ui.separator();
@@ -3675,7 +3685,9 @@ impl App {
                     (true, true) => format!("You're in a listening party ({} in it). Click to see who's here", crate::along::party_size().min(10)),
                     (true, false) => format!("You're hosting a listening party ({} in it). Click to see who's here", crate::along::party_size().min(10)),
                 };
-                if pill(ui, &words, in_party || party_shown, &hint) {
+                let party = ui.scope(|ui| pill(ui, &words, in_party || party_shown, &hint));
+                crate::tour::mark(ui, "party", party.response.rect);
+                if party.inner {
                     self.show_queue = !party_shown;
                     self.side_party = true;
                     self.side_visit += 1;
@@ -3757,7 +3769,9 @@ impl App {
                 ui.add_space(6.0);
                 let big = matches!(self.nav, Some(Nav::NowPlaying));
                 let words = if wordless { "\u{f001}".to_owned() } else { format!("\u{f001}{}Lyrics", theme::gap()) };
-                if pill(ui, &words, big, &keys::hint("Now playing: cover, lyrics, visualiser and song details", Hot::NowPlaying)) {
+                let now_playing = ui.scope(|ui| pill(ui, &words, big, &keys::hint("Now playing: cover, lyrics, visualiser and song details", Hot::NowPlaying)));
+                crate::tour::mark(ui, "now-playing", now_playing.response.rect);
+                if now_playing.inner {
                     if big { self.go_back(&ctx) } else { self.open(&ctx, Nav::NowPlaying) }
                 }
             });
@@ -4047,6 +4061,9 @@ impl App {
                 let on = self.queue_tab == recent;
                 let text = RichText::new(label).size(13.0).monospace().color(if on { p.accent } else { p.dim });
                 let tab = ui.add(Label::new(text).selectable(false).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+                if recent == 1 {
+                    crate::tour::mark(ui, "for-you", tab.rect);
+                }
                 if on {
                     ui.painter().hline(tab.rect.x_range(), row.bottom() - 1.0, Stroke::new(2.0, p.accent));
                 }
@@ -5335,6 +5352,9 @@ fn nav_pill(ui: &mut Ui, at: Option<usize>, can_back: bool, can_forward: bool, n
         let tab = Rect::from_min_size(pos2(left, rect.top() + 3.0), vec2(width, H - 6.0));
         left += width;
         let resp = ui.interact(tab, ui.scope_id().with(("nav-tab", which)), Sense::click());
+        if which == 3 {
+            crate::tour::mark(ui, "dig", tab);
+        }
         let here = at == Some(which);
         if here {
             ui.painter().rect_filled(tab, tab.height() / 2.0, p.accent);
@@ -6071,7 +6091,7 @@ fn added_mark(ui: &Ui, row: Rect, by: &str, party: &crate::along::Party) {
 
 /// Someone's mark: their picture, round, when they have one (see `profile`); else the
 /// first letter of their name (`avatar`).
-fn face(ui: &Ui, rect: Rect, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>) {
+pub(crate) fn face(ui: &Ui, rect: Rect, name: &str, pic: Option<&std::sync::Arc<Vec<u8>>>) {
     avatar(ui, rect, name);
     if let Some(pic) = pic {
         egui::Image::new(picture_uri(ui.ctx(), pic)).corner_radius((rect.width() / 2.0) as u8).paint_at(ui, rect);

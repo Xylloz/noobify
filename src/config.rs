@@ -10,8 +10,12 @@ pub struct Config {
     /// The Client ID of the listener's own Spotify developer app, for signing in
     /// through it; empty for nearly everyone, who sign in directly.
     pub own_app_id: String,
-    /// The name the listener goes by here, when Spotify is not there to say it.
+    /// The name the listener goes by here: set, it is used over Spotify's.
     pub profile_name: String,
+    /// The first-run tour was seen (finished or skipped). Settings from before it was
+    /// there say yes: a listener who knows noobify is not shown it unasked.
+    #[serde(default = "yes")]
+    pub tour_seen: bool,
     /// Hosting a listening party, everyone in it may skip, pause, jump and change the
     /// queue's order, not only the host (anyone may add songs either way).
     pub party_control: bool,
@@ -159,8 +163,12 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), party_control: false, refresh_token: String::new(), volume: 0.7, lyrics: true, level_volume: true, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_full: 0, media_keys: true, global_keys: true, viz_style: 0, viz_in_bar: true, bar_viz: 0, theme: 5, autoplay: true, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, dig_list: 1, video: true, video_focus: false, video_rev: 0, calm: false, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: false, update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), discogs_token: String::new(), discogs: Default::default(), lib_rail: false, lib_hidden: false, theater: false, video_share: 0.5, video_px: 0 }
+        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, party_control: false, refresh_token: String::new(), volume: 0.7, lyrics: true, level_volume: true, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_full: 0, media_keys: true, global_keys: true, viz_style: 0, viz_in_bar: true, bar_viz: 0, theme: 5, autoplay: true, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, dig_list: 1, video: true, video_focus: false, video_rev: 0, calm: false, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: false, update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), discogs_token: String::new(), discogs: Default::default(), lib_rail: false, lib_hidden: false, theater: false, video_share: 0.5, video_px: 0 }
     }
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Folder holding everything Noobify remembers.
@@ -218,4 +226,19 @@ pub fn save(file: impl AsRef<std::path::Path>, contents: impl AsRef<[u8]>) -> st
         let _ = std::fs::remove_file(&temp);
     }
     done
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_tour_is_for_new_listeners_only() {
+        // No settings yet: a first run, which is shown it.
+        assert!(!super::Config::default().tour_seen);
+        // Settings from before the tour: seen.
+        let old: super::Config = serde_json::from_str(r#"{"discord": false, "discord_rev": 1}"#).unwrap();
+        assert!(old.tour_seen);
+        // Once kept, as kept.
+        let kept: super::Config = serde_json::from_str(&serde_json::to_string(&super::Config::default()).unwrap()).unwrap();
+        assert!(!kept.tour_seen);
+    }
 }
