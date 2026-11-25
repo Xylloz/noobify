@@ -851,6 +851,34 @@ fn history_file() -> std::path::PathBuf {
 /// What was played lately, for the Recent tab (see `note_played`).
 static HISTORY: store::Store<Vec<(u64, Track)>> = store::Store::new(history_file, "what you played lately");
 
+/// Goes with a page's loader, and says the page is done (as failed) if the loader goes
+/// without saying so itself: a page queued and then let go of without being loaded, or
+/// one whose loader died. Otherwise the page waits on it, spinning, for good.
+struct PageDone(Option<(std::sync::mpsc::Sender<Msg>, egui::Context, u64)>);
+
+impl PageDone {
+    /// The loader said it was done itself.
+    fn said(&mut self) {
+        self.0 = None;
+    }
+
+    /// What a panic said, as the reason a page couldn't be loaded.
+    fn why(panic: &(dyn std::any::Any + Send)) -> String {
+        let said = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
+        trace(&format!("page loader panicked: {said}"));
+        format!("Something went wrong loading this page ({said}). Try again.")
+    }
+}
+
+impl Drop for PageDone {
+    fn drop(&mut self) {
+        if let Some((tx, ctx, id)) = self.0.take() {
+            let _ = tx.send(Msg::Done(id, Err("This page stopped loading before it was done. Try again.".into())));
+            ctx.request_repaint();
+        }
+    }
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -1741,7 +1769,9 @@ impl App {
         self.releases_loading = true;
         let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.page_id());
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Releases(id, player.albums(&ids)));
+            // (A panic says so too: the row would otherwise wait on it for good.)
+            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| player.albums(&ids))).unwrap_or_else(|panic| Err(PageDone::why(panic.as_ref())));
+            let _ = tx.send(Msg::Releases(id, found));
             ctx.request_repaint();
         });
     }
@@ -2048,11 +2078,12 @@ impl App {
         let session_player = player.clone();
         let spotify = !self.no_spotify;
         let radio = move |uri: &str| player.as_ref().ok_or("Audio is unavailable".to_owned()).and_then(|p| p.radio(uri));
+        let mut finished = PageDone(Some((tx.clone(), ctx.clone(), id)));
         let run = move || {
             let send = |m: Msg| {
                 // Something to show: queued work need hold back no longer.
                 if matches!(m, Msg::Tracks(..) | Msg::Section(..) | Msg::Tiles(..) | Msg::Done(..)) {
-                    waited.lock().unwrap().take();
+                    lock(&waited).take();
                 }
                 match &m {
                     Msg::Page(_, p) => trace(&format!("page {}", p.title)),
@@ -2065,7 +2096,9 @@ impl App {
                 ctx.request_repaint();
             };
             let alive = || live.load(Ordering::Relaxed) == id;
-            let result = (|| -> Result<(), String> {
+            // A page that panics on the way says so, as one that failed does, rather
+            // than leaving its spinner on with nothing coming.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
                 // A song from an upload knows its artist only by name: their page is
                 // found by it, on Spotify when signed in, else in the open catalogue.
                 let nav = match nav {
@@ -2724,8 +2757,10 @@ impl App {
                         Ok(())
                     }
                 }
-            })();
+            }))
+            .unwrap_or_else(|panic| Err(PageDone::why(panic.as_ref())));
             send(Msg::Done(id, result));
+            finished.said();
         };
         match pri {
             None => {
