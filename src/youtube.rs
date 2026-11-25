@@ -46,7 +46,10 @@ pub fn keep_current() {
     }
     std::thread::spawn(move || {
         let mut cmd = tool("yt-dlp");
-        let done = cmd.args(["-U", "--no-warnings"]).stdout(Stdio::piped()).stderr(Stdio::piped()).output();
+        // Within a limit, generous for a slow connection: an update that hangs (a
+        // download that stopped sending) is ended rather than left holding yt-dlp for
+        // the session. yt-dlp swaps itself for the new copy only once that is whole.
+        let done = crate::procs::output_within(cmd.args(["-U", "--no-warnings"]), Duration::from_secs(300));
         match done {
             Ok(out) if out.status.success() => {
                 let _ = crate::config::save(&stamp, b"");
@@ -54,6 +57,7 @@ pub fn keep_current() {
             }
             // Left for the next start: no connection, or the file was in use.
             Ok(out) => crate::trace(&format!("tools: yt-dlp could not update itself: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or_default())),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => crate::trace(&format!("tools: yt-dlp's update was stopped: it {e}")),
             Err(e) => crate::trace(&format!("tools: {} did not start: {e}", own.display())),
         }
     });
