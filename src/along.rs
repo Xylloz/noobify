@@ -1396,6 +1396,8 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
         let mut alone_since: Option<Instant> = None;
         // The host's name before it went, to say who carries the party on.
         let mut host_was: Option<String> = None;
+        // The party's next songs, as last fetched ahead for (see `PlayerHandle::fetch_ahead`).
+        let mut readied: Vec<String> = Vec::new();
         let mut failures = 0;
         while !f.stop.load(Ordering::Relaxed) {
             let Ok((mut ws, _)) = tokio_tungstenite::connect_async(&url).await else {
@@ -1467,6 +1469,16 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
                                 }
                                 *ROOM_PARTY.lock().unwrap() = party;
                                 let same = along.as_ref().is_some_and(|a| a.track.uri == track.uri);
+                                // The party's next songs, got ready here before they are due (as
+                                // the player does for its own queue when a song starts; this is
+                                // for a change to them while one plays).
+                                let next: Vec<String> = room_queue().unwrap_or_default().iter().take(2).map(|(t, _)| t.uri.clone()).collect();
+                                if same && next != readied
+                                    && let Some(player) = crate::remote::player()
+                                {
+                                    player.fetch_ahead();
+                                }
+                                readied = next;
                                 let (start, playing) = (now["start"].as_i64().unwrap_or(0), now["playing"] == true);
                                 f.ctl.store(now["ctl"] == true && v["asks"] == true, Ordering::Relaxed);
                                 f.playing.store(playing, Ordering::Relaxed);

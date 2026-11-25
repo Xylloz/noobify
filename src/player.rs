@@ -416,6 +416,8 @@ enum Cmd {
     Session(std::sync::mpsc::Sender<Result<(Session, tokio::runtime::Handle), String>>),
     /// Swap this song's YouTube match for another version.
     Rematch(Track, Option<String>),
+    /// Fetch the songs to come ahead again: they changed while the song plays.
+    Ahead,
 }
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
@@ -732,6 +734,12 @@ impl PlayerHandle {
         let _ = self.tx.send(Cmd::Rematch(track, want));
     }
 
+    /// Gets the songs to come ready again, as when a song starts (see `Engine::ahead`):
+    /// listening along, the party's queue changed while the song plays.
+    pub fn fetch_ahead(&self) {
+        let _ = self.tx.send(Cmd::Ahead);
+    }
+
     /// Carries on a listening party this noobify now hosts: the song playing (the
     /// party's `song`) plays on, and the party's queue comes after it, in its order, in
     /// place of anything else.
@@ -964,6 +972,12 @@ impl Engine {
                 self.load().await;
                 self.top_up().await;
             }
+            Cmd::Ahead => {
+                let track = self.state.lock().unwrap().current().cloned();
+                if let Some(track) = track.filter(|_| self.yt.is_some()) {
+                    self.ahead(&track);
+                }
+            }
             Cmd::Rematch(track, want) => {
                 let current = self.state.lock().unwrap().current().is_some_and(|t| t.uri == track.uri);
                 if current {
@@ -1051,18 +1065,7 @@ impl Engine {
                 notify();
             });
             self.yt = Some((number, playback));
-            // Fetch the next few songs into the bank, so they start without a wait.
-            // Two: enough to start each next song at once, without asking YouTube for
-            // songs that may well be skipped.
-            let next = self.state.lock().unwrap().coming(2);
-            youtube::ahead(self.youtube_source(&track).as_ref(), next.iter().filter_map(|t| self.youtube_source(t)).collect());
-            // While YouTube refuses this computer, the next ten songs not here yet are
-            // looked for on SoundCloud, slowly, behind everything else: each one found
-            // plays (and stops being passed over) until YouTube answers again.
-            if youtube::refused() {
-                let later: Vec<youtube::Source> = self.state.lock().unwrap().coming(12).iter().skip(2).filter(|t| !playable_now(t)).take(10).filter_map(|t| self.youtube_source(t)).collect();
-                youtube::stand_ins_ahead(later);
-            }
+            self.ahead(&track);
             return;
         }
         match (self.connect().await, SpotifyUri::from_uri(&track.uri)) {
@@ -1072,6 +1075,31 @@ impl Engine {
             }
             (Err(e), _) => self.fail(e),
             (_, Err(e)) => self.fail(format!("Cannot play this track: {e}")),
+        }
+    }
+
+    /// Fetches the next few songs into the bank as `track` plays, so they start without
+    /// a wait. Two: enough to start each next song at once, without asking YouTube for
+    /// songs that may well be skipped.
+    fn ahead(&self, track: &Track) {
+        let next = self.coming(2);
+        youtube::ahead(self.youtube_source(track).as_ref(), next.iter().filter_map(|t| self.youtube_source(t)).collect());
+        // While YouTube refuses this computer, the next ten songs not here yet are
+        // looked for on SoundCloud, slowly, behind everything else: each one found
+        // plays (and stops being passed over) until YouTube answers again.
+        if youtube::refused() {
+            let later: Vec<youtube::Source> = self.coming(12).iter().skip(2).filter(|t| !playable_now(t)).take(10).filter_map(|t| self.youtube_source(t)).collect();
+            youtube::stand_ins_ahead(later);
+        }
+    }
+
+    /// The next `count` songs to play here: the queue's; or, listening along, the
+    /// party's, which the room's host plays next (this player's queue holds only the
+    /// song playing, the room saying each next one as it comes).
+    fn coming(&self, count: usize) -> Vec<Track> {
+        match crate::along::room_queue() {
+            Some(party) if crate::along::following().is_some() => party.into_iter().take(count).map(|(t, _)| t).collect(),
+            _ => self.state.lock().unwrap().coming(count),
         }
     }
 

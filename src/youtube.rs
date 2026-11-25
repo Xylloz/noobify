@@ -2870,13 +2870,17 @@ pub fn ahead(now: Option<&Source>, sources: Vec<Source>) {
             }
             // Skipping through fast, the songs to come wait until the listener settles
             // (the list changes on each skip, and those no longer coming aren't asked).
+            // While YouTube refuses this computer nothing is asked of it: SoundCloud's
+            // stand-in is got ready instead (see `ensure`), which the pace, YouTube's,
+            // has no say in. (Held back on it, the next song had none ready, and started
+            // late or not at all.)
             for _ in 0..40 {
-                if pace() == Pace::Calm || !wanted() {
+                if pace() == Pace::Calm || held_off(&source) || !wanted() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
-            if !wanted() || pace() == Pace::Hot {
+            if !wanted() || (pace() == Pace::Hot && !held_off(&source)) {
                 return;
             }
             // A stand-in kept while YouTube refused: YouTube's is fetched in its place.
