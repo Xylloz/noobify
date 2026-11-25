@@ -199,10 +199,15 @@ impl eframe::App for App {
         // Too narrow a window for the library open beside a page: it shows folded (the
         // choice itself kept for when there's room again).
         self.lib_narrow = window_w < 900.0;
-        if !focus && (self.lib_rail || self.lib_narrow) {
+        // The library stays: on Now Playing it folds to its rail (unless opened there),
+        // and only Theater, full screen or the listener closing it puts it away.
+        let lib_away = self.lib_hidden || (focus && (self.theater || self.video_full));
+        let folded = self.lib_rail || self.lib_narrow || (focus && !self.lib_open_playing);
+        if lib_away {
+        } else if folded {
             // Folded: covers only, as wide as one, the room going to the page.
             egui::Panel::left("library-rail").exact_size(RAIL_W).resizable(false).show_separator_line(false).frame(tile(false).inner_margin(egui::Margin::symmetric(8, 12))).show(ui, |ui| self.sidebar(ui));
-        } else if !focus {
+        } else {
             // Its edge can be dragged in past where the rows read (it follows, so the
             // line being dragged is never left behind it); there it folds, and opens
             // again at its usual width.
@@ -226,8 +231,12 @@ impl eframe::App for App {
         if queue_on {
             // At its narrowest, and at first, the top bar's account corner sits over it.
             let fit: f32 = ui.ctx().data(|d| d.get_temp(egui::Id::unique("queue-min"))).unwrap_or(0.0);
-            let low = fit.max(240.0);
-            let shown = egui::Panel::right("queue").default_size(low).size_range(low..=(window_w * 0.3).max(low)).show_separator_line(false).frame(tile(false)).show(ui, |ui| {
+            // Never past the widest it may be: a narrowest above that left no room to
+            // drag in, and one frame's odd reading (the window just resized) held the
+            // queue at half the window for good.
+            let most = (window_w * 0.3).max(240.0);
+            let low = fit.clamp(240.0, most);
+            let shown = egui::Panel::right("queue").default_size(low).size_range(low..=most).show_separator_line(false).frame(tile(false)).show(ui, |ui| {
                 // Drawn in a space of the panel's own size: a line wider than the panel
                 // is cut off or wraps, and never widens the panel (which then stayed wide).
                 let room = ui.available_rect_before_wrap();
@@ -739,6 +748,15 @@ impl App {
                 self.open(&ctx, Nav::Home);
             }
             ui.add_space(18.0);
+            // The library closed: its icon here brings it back.
+            if self.lib_hidden {
+                let (at, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+                if ctl_at(ui, at, "library-open", icons().playlist, 16.0, p.dim, "Show your library").clicked() {
+                    self.lib_hidden = false;
+                    config::update(|c| c.lib_hidden = false);
+                }
+                ui.add_space(8.0);
+            }
 
             // Back and forward, then the two places to start from.
             let digging = matches!(&self.nav, Some(Nav::YouTube(u)) if u.starts_with("crate"));
@@ -910,14 +928,18 @@ impl App {
         // The heading and the tabs start where the covers below do (the rows are inset
         // for their hover); the new playlist button sits over the rows' right edge.
         const INSET: f32 = 6.0;
-        let rail = self.lib_rail || self.lib_narrow;
-        // The library's icon folds it to a rail of covers and back.
+        let playing_page = matches!(self.nav, Some(Nav::NowPlaying));
+        let rail = self.lib_rail || self.lib_narrow || (playing_page && !self.lib_open_playing);
+        // The library's icon folds it to a rail of covers and back. (On Now Playing,
+        // where it shows folded, opening or folding it holds for that page alone.)
         let fold = |app: &mut Self, ui: &Ui, at: Rect| {
-            let hint = if app.lib_rail { "Open your library" } else { "Fold your library" };
-            if ctl_at(ui, at, "library-fold", icons().playlist, 15.0, if app.lib_rail { p.text } else { p.dim }, hint).clicked() {
-                app.lib_rail = !app.lib_rail;
-                let on = app.lib_rail;
-                config::update(|c| c.lib_rail = on);
+            if ctl_at(ui, at, "library-fold", icons().playlist, 15.0, p.dim, "Fold your library").clicked() {
+                if playing_page {
+                    app.lib_open_playing = false;
+                } else {
+                    app.lib_rail = true;
+                    config::update(|c| c.lib_rail = true);
+                }
             }
         };
         let new_playlist = |app: &mut Self, ui: &Ui, at: Rect| {
@@ -937,8 +959,13 @@ impl App {
             icon_at(ui, square.center(), icons().playlist, 19.0, if hit.hovered() { p.text } else { p.dim });
             let hint = if self.lib_narrow { "Make the window wider to open your library" } else { "Open your library" };
             if hover(hit.on_hover_cursor(egui::CursorIcon::PointingHand), hint).clicked() && !self.lib_narrow {
-                self.lib_rail = false;
-                config::update(|c| c.lib_rail = false);
+                if playing_page && !self.lib_rail {
+                    self.lib_open_playing = true;
+                } else {
+                    self.lib_rail = false;
+                    config::update(|c| c.lib_rail = false);
+                    self.lib_open_playing |= playing_page;
+                }
             }
             // (The + sits just under it, the two one group.)
             ui.add_space(2.0);
@@ -958,8 +985,13 @@ impl App {
             let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
             let icon = Rect::from_min_size(pos2(row.left() + INSET - 6.0, row.top()), vec2(26.0, 26.0));
             fold(self, ui, icon);
-            text_in(ui, Rect::from_min_max(pos2(icon.right() + 4.0, row.top()), pos2(row.right() - 30.0, row.bottom())), "Your Library", 15.0, p.text);
-            new_playlist(self, ui, Rect::from_center_size(pos2(row.right() - 13.0, row.center().y), vec2(26.0, 26.0)));
+            text_in(ui, Rect::from_min_max(pos2(icon.right() + 4.0, row.top()), pos2(row.right() - 56.0, row.bottom())), "Your Library", 15.0, p.text);
+            new_playlist(self, ui, Rect::from_center_size(pos2(row.right() - 39.0, row.center().y), vec2(26.0, 26.0)));
+            // Closed altogether, as the queue is; the icon at the top left brings it back.
+            if ctl_at(ui, Rect::from_center_size(pos2(row.right() - 11.0, row.center().y), vec2(22.0, 22.0)), "library-close", "\u{f00d}", 13.0, p.dim, "Hide your library. The library icon at the top left brings it back.").clicked() {
+                self.lib_hidden = true;
+                config::update(|c| c.lib_hidden = true);
+            }
             ui.add_space(8.0);
         }
         // What the library shows, as tabs like the side panel's: All is a tab of its own,

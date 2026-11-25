@@ -371,6 +371,10 @@ struct App {
     lib_filter: Option<Kind>,
     /// The library folded into a rail of covers (see `config::lib_rail`).
     lib_rail: bool,
+    /// The library closed altogether (see `config::lib_hidden`).
+    lib_hidden: bool,
+    /// The library opened full on Now Playing, where it shows folded at first.
+    lib_open_playing: bool,
     /// The window is too narrow for the library open: it shows folded, whatever was chosen.
     lib_narrow: bool,
     recent: Vec<Track>,
@@ -1350,6 +1354,8 @@ impl App {
             artists: library::artists(&[]),
             lib_filter: None,
             lib_rail: config::load().lib_rail,
+            lib_hidden: config::load().lib_hidden,
+            lib_open_playing: false,
             lib_narrow: false,
             recent: Vec::new(),
             history: std::fs::read(history_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
