@@ -875,7 +875,13 @@ impl App {
             let theater_away = matches!(self.nav, Some(Nav::NowPlaying)) && self.theater_lit && !self.lib_open_playing;
             let away = self.lib_hidden || theater_away;
             let (at, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
-            if ctl_at(ui, at, "library-open", icons().playlist, 16.0, if away { p.dim } else { p.text }, if away { "Show your library" } else { "Hide your library" }).clicked() {
+            // A shelf of books: the library itself, shown or put away, set apart from
+            // the panel icon in its heading that folds it.
+            let hit = ui.interact(at, ui.scope_id().with("library-open"), Sense::click());
+            paint_ctl(ui, at, &hit, "", 16.0, p.dim);
+            let lit = ui.ctx().animate_bool_with_time(hit.id.with("lit"), hit.hovered(), 0.12);
+            shelf_icon(ui, at.center(), 16.0 * (1.0 - 0.1 * pressed(ui, &hit)), if away { p.dim.lerp_to_gamma(p.text, lit) } else { p.text });
+            if hover(hit.on_hover_cursor(egui::CursorIcon::PointingHand), if away { "Show your library" } else { "Hide your library" }).clicked() {
                 if away {
                     self.lib_hidden = false;
                     config::update(|c| c.lib_hidden = false);
@@ -5858,6 +5864,27 @@ fn sync_ui(ui: &mut Ui, art: Rect, t: &Track, choice: crate::video::Choice, unde
     if let Some(c) = set {
         crate::video::choose(t, c);
     }
+}
+
+/// Your library, as books on a shelf: two upright spines and one leaning on them,
+/// drawn as lines so it stays sharp. `size` is its height.
+fn shelf_icon(ui: &Ui, center: egui::Pos2, size: f32, color: Color32) {
+    let px = ui.pixels_per_point();
+    let snap = |v: f32| (v * px).round() / px;
+    let (top, bottom) = (snap(center.y - size * 0.5), snap(center.y + size * 0.5));
+    let spine = (size * 0.24).round().max(3.0);
+    let gap = (size * 0.1).round().max(1.0);
+    let left = snap(center.x - size * 0.5);
+    let painter = ui.painter();
+    // Two upright books, the second a little shorter.
+    painter.rect_filled(Rect::from_min_max(pos2(left, top), pos2(left + spine, bottom)), 1.0, color);
+    let second = left + spine + gap;
+    painter.rect_filled(Rect::from_min_max(pos2(second, top + size * 0.14), pos2(second + spine, bottom)), 1.0, color);
+    // The leaning one: its foot beside the others, tipped away from them.
+    let foot = second + spine + gap;
+    let lean = size * 0.32;
+    let pts = vec![pos2(foot, bottom), pos2(foot + spine, bottom), pos2(foot + spine + lean, top + size * 0.08), pos2(foot + lean, top + size * 0.08 - spine * 0.3)];
+    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
 /// The library's own icon: a window with its side panel marked off, drawn as lines so
