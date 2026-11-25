@@ -288,9 +288,7 @@ pub fn set_unliked(uri: &str, on: bool) {
 mod tests {
     #[test]
     fn save_to_knows_which_playlists_hold_a_song() {
-        // A profile of its own, never the real one.
-        let home = std::env::temp_dir().join(format!("noobify-test-saveto-{}", std::process::id()));
-        unsafe { std::env::set_var("APPDATA", &home) };
+        crate::store::test_profile();
         let song = crate::api::Track { uri: "spotify:track:aaaaaaaaaaaaaaaaaaaaaa".into(), name: "Song".into(), ..Default::default() };
         let mine = super::create("Mine").id;
         let theirs = "37i9dQZF1DXcBWIGoYBM5M".to_owned();
@@ -314,7 +312,6 @@ mod tests {
         assert!(crate::youtube::extras(&theirs).is_empty());
         // A song not from Spotify is never in Spotify's own listing.
         assert_eq!(super::holding("youtube:abcdefghijk", &ids)[&unread], Some(false));
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

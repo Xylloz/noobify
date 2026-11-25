@@ -73,11 +73,16 @@ fn file() -> std::path::PathBuf {
     config::dir().join("plays.jsonl")
 }
 
+/// The artist a listen is logged under: the first credited.
+fn first_artist(t: &Track) -> String {
+    t.credits.first().map(|c| c.0.clone()).unwrap_or_else(|| t.artists.split([',', '&']).next().unwrap_or_default().trim().to_owned())
+}
+
 /// Adds one listen to the log: a line of its own, so nothing already there is rewritten.
 pub fn note(t: &Track, began: u64, ms: u32) {
     // A video's "album" is a guess unless the song was found in a catalogue.
     let known = !crate::youtube::is_track(&t.uri) || crate::youtube::is_record(&t.uri);
-    let artist = t.credits.first().map(|c| c.0.clone()).unwrap_or_else(|| t.artists.split([',', '&']).next().unwrap_or_default().trim().to_owned());
+    let artist = first_artist(t);
     let play = Play { at: began, ms, uri: t.uri.clone(), name: t.name.clone(), artist, album: if known { t.album.clone() } else { String::new() }, art: t.art.clone(), dur: t.duration_ms, from: String::new() };
     let Ok(line) = serde_json::to_string(&play) else { return };
     let _ = std::fs::create_dir_all(config::dir());
@@ -91,6 +96,36 @@ pub fn load() -> Vec<Play> {
     plays.sort_by_key(|p| p.at);
     plays.iter_mut().for_each(tidy);
     plays
+}
+
+/// When each song was last played, by uri and by its name and artist (so a song played
+/// from YouTube counts for the same song on Spotify): read from the log once, and again
+/// only once the log has grown.
+pub fn last_played() -> std::sync::Arc<std::collections::HashMap<String, u64>> {
+    use std::sync::{Arc, Mutex};
+    static READ: Mutex<Option<(u64, Arc<std::collections::HashMap<String, u64>>)>> = Mutex::new(None);
+    let size = std::fs::metadata(file()).map(|m| m.len()).unwrap_or(0);
+    let mut read = crate::lock(&READ);
+    if let Some((_, last)) = read.as_ref().filter(|(was, _)| *was == size) {
+        return last.clone();
+    }
+    let mut last = std::collections::HashMap::new();
+    for play in load() {
+        let at = play.at;
+        for key in [play.uri.clone(), play.song()] {
+            let known = last.entry(key).or_insert(at);
+            *known = (*known).max(at);
+        }
+    }
+    let last = Arc::new(last);
+    *read = Some((size, last.clone()));
+    last
+}
+
+/// When `t` was last played, from `last_played`.
+pub fn played_at(last: &std::collections::HashMap<String, u64>, t: &Track) -> Option<u64> {
+    let song = Play { name: t.name.clone(), artist: first_artist(t), ..Default::default() }.song();
+    last.get(&t.uri).or_else(|| last.get(&song)).copied()
 }
 
 /// A time written out in UTC, "2023-05-01T12:34:56Z" or "2023-05-01 12:34", in unix

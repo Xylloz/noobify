@@ -1,0 +1,489 @@
+//! How a list of songs is shown: in which order (its own, or by a column), which of
+//! its songs (by where they're from, downloaded, never played...), and how tightly.
+//! Chosen on the list's page and kept for each page (in `list-views.json`), so a list
+//! opens as it was left. Playing from a list plays what it shows, in the order shown.
+
+use crate::api::Track;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// What a list is put in order by.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Sort {
+    /// The list's own order: the playlist's, the album's, newest liked first.
+    #[default]
+    Own,
+    Title,
+    Artist,
+    Album,
+    Added,
+    Duration,
+    Platform,
+    Played,
+}
+
+impl Sort {
+    /// As the sort menu lists them.
+    pub const ALL: [Sort; 8] = [Sort::Own, Sort::Title, Sort::Artist, Sort::Album, Sort::Added, Sort::Duration, Sort::Platform, Sort::Played];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Sort::Own => "Custom order",
+            Sort::Title => "Title",
+            Sort::Artist => "Artist",
+            Sort::Album => "Album",
+            Sort::Added => "Date added",
+            Sort::Duration => "Duration",
+            Sort::Platform => "Platform",
+            Sort::Played => "Recently played",
+        }
+    }
+
+    /// Which way round the sort's own direction is, said as a hint.
+    pub fn way(self, desc: bool) -> &'static str {
+        match (self, desc) {
+            (Sort::Own, _) => "",
+            (Sort::Title | Sort::Artist | Sort::Album | Sort::Platform, false) => "A to Z",
+            (Sort::Title | Sort::Artist | Sort::Album | Sort::Platform, true) => "Z to A",
+            (Sort::Added, false) => "oldest first",
+            (Sort::Added, true) => "newest first",
+            (Sort::Duration, false) => "shortest first",
+            (Sort::Duration, true) => "longest first",
+            (Sort::Played, false) => "last played first",
+            (Sort::Played, true) => "longest ago first",
+        }
+    }
+}
+
+/// Where a song plays from, as the list's chips sort them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    YouTube,
+    Spotify,
+    SoundCloud,
+    Local,
+    /// A record from the open catalogue or from Discogs, played from the label's own audio.
+    Release,
+}
+
+impl Place {
+    pub const ALL: [Place; 5] = [Place::YouTube, Place::Spotify, Place::SoundCloud, Place::Local, Place::Release];
+
+    /// From the song's uri.
+    pub fn of(uri: &str) -> Place {
+        if crate::local::is_local(uri) {
+            Place::Local
+        } else if crate::youtube::is_sound(uri) {
+            Place::SoundCloud
+        } else if crate::youtube::is_record(uri) {
+            Place::Release
+        } else if crate::youtube::is_track(uri) {
+            Place::YouTube
+        } else {
+            Place::Spotify
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Place::YouTube => "YouTube",
+            Place::Spotify => "Spotify",
+            Place::SoundCloud => "SoundCloud",
+            Place::Local => "Local",
+            Place::Release => "Release",
+        }
+    }
+
+    pub fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+/// Which of a list's songs are shown. Each group is either not asked (all its songs
+/// shown) or kept to what is on: the places any one of them (a song from YouTube or
+/// from SoundCloud), and each of the others besides.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Only {
+    /// The places kept to, as `Place::bit`s; none for every place.
+    pub places: u8,
+    pub downloaded: bool,
+    /// Songs whose music video has been looked up and found.
+    pub video: bool,
+    /// Songs never played here (nor in an imported Spotify history).
+    pub unplayed: bool,
+}
+
+impl Only {
+    pub fn any(&self) -> bool {
+        *self != Only::default()
+    }
+}
+
+/// How one list is shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct View {
+    pub sort: Sort,
+    /// The other way round from the sort's first way (see `Sort::way`).
+    pub desc: bool,
+    /// A song to a line, small covers or none.
+    pub compact: bool,
+    pub only: Only,
+}
+
+impl View {
+    /// A column's header clicked: sorted by it, then the other way, then the list's
+    /// own order again.
+    pub fn clicked(&mut self, sort: Sort) {
+        if self.sort != sort {
+            (self.sort, self.desc) = (sort, false);
+        } else if !self.desc {
+            self.desc = true;
+        } else {
+            (self.sort, self.desc) = (Sort::Own, false);
+        }
+    }
+
+    /// A sort picked from the menu: the one already on turns the other way.
+    pub fn picked(&mut self, sort: Sort) {
+        if self.sort == sort && sort != Sort::Own {
+            self.desc = !self.desc;
+        } else {
+            (self.sort, self.desc) = (sort, false);
+        }
+    }
+}
+
+/// What is known of a song beyond its own details, as the chips and sorts need it.
+pub trait Facts {
+    fn downloaded(&self, t: &Track) -> bool;
+    /// Whether it has a music video: `None` while that hasn't been looked up.
+    fn video(&self, t: &Track) -> Option<bool>;
+    /// When it was last played (unix seconds), if ever.
+    fn played(&self, t: &Track) -> Option<u64>;
+}
+
+/// What is known here: the song bank, the videos looked up, the listening log (read
+/// only when a sort or a chip asks about plays).
+#[derive(Default)]
+pub struct Known {
+    played: std::cell::OnceCell<std::sync::Arc<HashMap<String, u64>>>,
+}
+
+impl Facts for Known {
+    fn downloaded(&self, t: &Track) -> bool {
+        crate::youtube::is_banked(t)
+    }
+
+    fn video(&self, t: &Track) -> Option<bool> {
+        crate::video::known_video(t)
+    }
+
+    fn played(&self, t: &Track) -> Option<u64> {
+        crate::stats::played_at(self.played.get_or_init(crate::stats::last_played), t)
+    }
+}
+
+/// Whether the song is one `only` keeps.
+pub fn keeps(only: &Only, t: &Track, facts: &dyn Facts) -> bool {
+    (only.places == 0 || only.places & Place::of(&t.uri).bit() != 0)
+        && (!only.downloaded || facts.downloaded(t))
+        && (!only.video || facts.video(t) == Some(true))
+        && (!only.unplayed || facts.played(t).is_none())
+}
+
+/// What a sort compares a song by.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum By {
+    Words(String),
+    Number(u64),
+}
+
+/// The songs `shown` (indices into `tracks`, in the list's own order) kept to what
+/// `view` shows, and put in its order. Songs with nothing to sort by (no date, never
+/// played) go last either way; songs alike keep the list's order between them.
+pub fn arrange(tracks: &[Track], shown: &mut Vec<usize>, view: &View, facts: &dyn Facts) {
+    if view.only.any() {
+        shown.retain(|&i| keeps(&view.only, &tracks[i], facts));
+    }
+    if view.sort == Sort::Own {
+        return;
+    }
+    let by = |t: &Track| -> Option<By> {
+        let words = |s: &str| Some(By::Words(s.trim().to_lowercase())).filter(|w| *w != By::Words(String::new()));
+        match view.sort {
+            Sort::Own => None,
+            Sort::Title => words(&t.name),
+            Sort::Artist => words(&t.artists),
+            Sort::Album => words(&t.album),
+            Sort::Platform => Some(By::Words(Place::of(&t.uri).name().to_owned())),
+            Sort::Added => Some(By::Number(t.added_at)).filter(|_| t.added_at > 0),
+            Sort::Duration => Some(By::Number(t.duration_ms as u64)).filter(|_| t.duration_ms > 0),
+            // (Its first way is the last played first.)
+            Sort::Played => facts.played(t).map(|at| By::Number(u64::MAX - at)),
+        }
+    };
+    let mut keyed: Vec<(Option<By>, usize)> = shown.iter().map(|&i| (by(&tracks[i]), i)).collect();
+    // (Stable: songs alike stay in the list's order, whichever way it goes.)
+    keyed.sort_by(|(a, _), (b, _)| match (a, b) {
+        (Some(a), Some(b)) => if view.desc { b.cmp(a) } else { a.cmp(b) },
+        (a, b) => b.is_some().cmp(&a.is_some()),
+    });
+    *shown = keyed.into_iter().map(|(_, i)| i).collect();
+}
+
+/// What playing from a list plays: what it shows, in the order shown, from the row
+/// `from` (an index into `tracks`) on. Gives the songs and where in them `from` is.
+pub fn queue(tracks: &[Track], shown: &[usize], from: usize) -> (Vec<Track>, usize) {
+    (shown.iter().map(|&i| tracks[i].clone()).collect(), shown.iter().position(|&i| i == from).unwrap_or(0))
+}
+
+/// A list as last arranged (see `arrange`): sorting thousands of songs and asking the
+/// song bank and the video notes about each is done again only when the list, what it
+/// is kept to or how it is sorted changed, not every frame.
+#[derive(Default)]
+pub struct Arranged {
+    /// What it was made from: the songs shown before arranging, which list (its place
+    /// in memory and length), how, and the latest play then.
+    from: (Vec<usize>, (usize, usize), Sort, bool, Only, Option<u64>),
+    order: Vec<usize>,
+}
+
+impl Arranged {
+    /// `shown` arranged as `view` shows it. `latest` is when the latest play began:
+    /// a sort by plays is made again once it changes.
+    pub fn of(&mut self, tracks: &[Track], shown: Vec<usize>, view: &View, latest: Option<u64>) -> Vec<usize> {
+        if view.sort == Sort::Own && !view.only.any() {
+            return shown;
+        }
+        let from = (shown, (tracks.as_ptr() as usize, tracks.len()), view.sort, view.desc, view.only, latest);
+        if from != self.from {
+            let mut order = from.0.clone();
+            arrange(tracks, &mut order, view, &Known::default());
+            (self.from, self.order) = (from, order);
+        }
+        self.order.clone()
+    }
+}
+
+/// The key a page's view is kept under, for the pages that keep one: the library's
+/// lists, albums and artists, and YouTube's playlists. (A search, a radio or a dig is
+/// different every time.)
+pub fn key_for(page_key: Option<String>, youtube: Option<&str>) -> Option<String> {
+    match (page_key, youtube) {
+        (Some(key), _) if key != "home" && !key.starts_with("dig-") => Some(key),
+        (_, Some(url)) if !url.starts_with("crate") => Some(format!("youtube-{url}")),
+        _ => None,
+    }
+}
+
+fn file() -> std::path::PathBuf {
+    crate::config::dir().join("list-views.json")
+}
+
+static VIEWS: crate::store::Store<HashMap<String, View>> = crate::store::Store::new(file, "how your lists are shown");
+
+/// How the page kept under `key` was left.
+pub fn view(key: &str) -> View {
+    VIEWS.read(|all| all.get(key).copied().unwrap_or_default())
+}
+
+/// Keeps how the page under `key` is shown (as it always was: nothing kept).
+pub fn keep(key: &str, view: View) {
+    VIEWS.edit_if(|all| {
+        let was = all.get(key).copied().unwrap_or_default();
+        if view == View::default() {
+            all.remove(key);
+        } else {
+            all.insert(key.to_owned(), view);
+        }
+        ((), was != view)
+    });
+}
+
+/// When a song was put in its list, in words: "3 days ago" within the week, else the
+/// date ("May 11, 2018"). Nothing when it isn't known.
+pub fn added_words(at: u64, now: u64) -> String {
+    if at == 0 {
+        return String::new();
+    }
+    let days = crate::stats::day_of(now) - crate::stats::day_of(at);
+    match days {
+        ..=0 => "Today".to_owned(),
+        1 => "Yesterday".to_owned(),
+        2..=6 => format!("{days} days ago"),
+        _ => {
+            const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            let (y, m, d) = crate::stats::civil(crate::stats::day_of(at));
+            format!("{} {d}, {y}", MONTHS[m as usize - 1])
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Told {
+        downloaded: Vec<&'static str>,
+        videos: Vec<(&'static str, bool)>,
+        played: Vec<(&'static str, u64)>,
+    }
+
+    impl Facts for Told {
+        fn downloaded(&self, t: &Track) -> bool {
+            self.downloaded.contains(&t.name.as_str())
+        }
+        fn video(&self, t: &Track) -> Option<bool> {
+            self.videos.iter().find(|v| v.0 == t.name).map(|v| v.1)
+        }
+        fn played(&self, t: &Track) -> Option<u64> {
+            self.played.iter().find(|p| p.0 == t.name).map(|p| p.1)
+        }
+    }
+
+    fn none() -> Told {
+        Told { downloaded: Vec::new(), videos: Vec::new(), played: Vec::new() }
+    }
+
+    fn song(name: &str, uri: &str, added_at: u64, secs: u32) -> Track {
+        Track { uri: uri.into(), name: name.into(), artists: format!("{name} band"), album: String::new(), added_at, duration_ms: secs * 1000, ..Default::default() }
+    }
+
+    fn list() -> Vec<Track> {
+        vec![
+            song("b", "spotify:track:1", 300, 200),
+            song("C", "youtube:abcdefghijk", 0, 100),
+            song("a", "soundcloud:x/y", 100, 0),
+            song("b", "spotify:track:2", 200, 300),
+        ]
+    }
+
+    fn order(view: View, facts: &dyn Facts) -> Vec<usize> {
+        let tracks = list();
+        let mut shown: Vec<usize> = (0..tracks.len()).collect();
+        arrange(&tracks, &mut shown, &view, facts);
+        shown
+    }
+
+    fn by(sort: Sort, desc: bool) -> View {
+        View { sort, desc, ..Default::default() }
+    }
+
+    #[test]
+    fn each_sort_goes_both_ways_and_keeps_alike_songs_in_the_lists_order() {
+        let f = none();
+        assert_eq!(order(by(Sort::Own, false), &f), [0, 1, 2, 3]);
+        // (Case doesn't count; the two b's stay in the list's order both ways.)
+        assert_eq!(order(by(Sort::Title, false), &f), [2, 0, 3, 1]);
+        assert_eq!(order(by(Sort::Title, true), &f), [1, 0, 3, 2]);
+        assert_eq!(order(by(Sort::Artist, false), &f), [2, 0, 3, 1]);
+        assert_eq!(order(by(Sort::Platform, false), &f), [2, 0, 3, 1]);
+        assert_eq!(order(by(Sort::Platform, true), &f), [1, 0, 3, 2]);
+    }
+
+    #[test]
+    fn songs_without_a_date_or_a_length_go_last_either_way() {
+        let f = none();
+        assert_eq!(order(by(Sort::Added, false), &f), [2, 3, 0, 1]);
+        assert_eq!(order(by(Sort::Added, true), &f), [0, 3, 2, 1]);
+        assert_eq!(order(by(Sort::Duration, false), &f), [1, 0, 3, 2]);
+        assert_eq!(order(by(Sort::Duration, true), &f), [3, 0, 1, 2]);
+        // No album anywhere: the list's own order.
+        assert_eq!(order(by(Sort::Album, true), &f), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn recently_played_puts_the_last_played_first_and_the_never_played_last() {
+        let f = Told { played: vec![("C", 50), ("a", 90)], ..none() };
+        assert_eq!(order(by(Sort::Played, false), &f), [2, 1, 0, 3]);
+        assert_eq!(order(by(Sort::Played, true), &f), [1, 2, 0, 3]);
+    }
+
+    #[test]
+    fn a_header_cycles_up_down_and_back_to_the_lists_order() {
+        let mut v = View::default();
+        v.clicked(Sort::Title);
+        assert_eq!((v.sort, v.desc), (Sort::Title, false));
+        v.clicked(Sort::Title);
+        assert_eq!((v.sort, v.desc), (Sort::Title, true));
+        v.clicked(Sort::Title);
+        assert_eq!((v.sort, v.desc), (Sort::Own, false));
+        // Another column starts on its first way.
+        v.clicked(Sort::Title);
+        v.clicked(Sort::Added);
+        assert_eq!((v.sort, v.desc), (Sort::Added, false));
+        // The menu: the one on turns round; Custom order stays.
+        v.picked(Sort::Added);
+        assert_eq!((v.sort, v.desc), (Sort::Added, true));
+        v.picked(Sort::Own);
+        v.picked(Sort::Own);
+        assert_eq!((v.sort, v.desc), (Sort::Own, false));
+    }
+
+    #[test]
+    fn chips_keep_any_of_a_group_and_every_group_on() {
+        let f = Told { downloaded: vec!["b", "a"], videos: vec![("b", true), ("C", false)], played: vec![("C", 5)] };
+        let only = |only: Only| order(View { only, ..Default::default() }, &f);
+        let places = |p: &[Place]| p.iter().fold(0, |bits, p| bits | p.bit());
+        assert_eq!(only(Only { places: places(&[Place::Spotify]), ..Default::default() }), [0, 3]);
+        assert_eq!(only(Only { places: places(&[Place::YouTube, Place::SoundCloud]), ..Default::default() }), [1, 2]);
+        assert_eq!(only(Only { downloaded: true, ..Default::default() }), [0, 2, 3]);
+        assert_eq!(only(Only { places: places(&[Place::SoundCloud, Place::YouTube]), downloaded: true, ..Default::default() }), [2]);
+        // Only songs whose video is known to be there (C's is known not to be; a's isn't known).
+        assert_eq!(only(Only { video: true, ..Default::default() }), [0, 3]);
+        assert_eq!(only(Only { unplayed: true, ..Default::default() }), [0, 2, 3]);
+        assert_eq!(only(Only { video: true, unplayed: true, downloaded: true, places: places(&[Place::Local]) }), Vec::<usize>::new());
+        assert!(!Only::default().any());
+    }
+
+    #[test]
+    fn playing_from_a_sorted_list_plays_what_is_shown_in_its_order() {
+        let tracks = list();
+        let mut shown: Vec<usize> = (0..tracks.len()).collect();
+        arrange(&tracks, &mut shown, &View { sort: Sort::Title, only: Only { places: Place::Spotify.bit() | Place::SoundCloud.bit(), ..Default::default() }, ..Default::default() }, &none());
+        // The second b clicked: a, b, b are what's shown, and it's the third.
+        let (songs, at) = queue(&tracks, &shown, 3);
+        assert_eq!(songs.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>(), ["soundcloud:x/y", "spotify:track:1", "spotify:track:2"]);
+        assert_eq!(at, 2);
+    }
+
+    #[test]
+    fn a_pages_view_is_kept_and_read_back() {
+        crate::store::test_profile();
+        let v = View { sort: Sort::Added, desc: true, compact: true, only: Only { places: Place::YouTube.bit(), unplayed: true, ..Default::default() } };
+        keep("playlist-x", v);
+        assert_eq!(view("playlist-x"), v);
+        assert_eq!(view("liked"), View::default());
+        // Read from the file, as at the next start.
+        let saved: HashMap<String, View> = serde_json::from_str(&std::fs::read_to_string(file()).unwrap()).unwrap();
+        assert_eq!(saved["playlist-x"], v);
+        // As it always was: nothing kept for it.
+        keep("playlist-x", View::default());
+        assert!(!std::fs::read_to_string(file()).unwrap().contains("playlist-x"));
+    }
+
+    #[test]
+    fn a_pages_key() {
+        assert_eq!(key_for(Some("liked".into()), None).as_deref(), Some("liked"));
+        assert_eq!(key_for(Some("home".into()), None), None);
+        assert_eq!(key_for(Some("dig-00ff".into()), None), None);
+        assert_eq!(key_for(None, Some("https://www.youtube.com/playlist?list=PL1")).as_deref(), Some("youtube-https://www.youtube.com/playlist?list=PL1"));
+        assert_eq!(key_for(None, Some("crates:now")), None);
+        assert_eq!(key_for(None, None), None);
+    }
+
+    #[test]
+    fn dates_are_said_as_people_say_them() {
+        let may_11_2018 = 1_526_040_000;
+        assert_eq!(added_words(0, may_11_2018), "");
+        let day = 86_400;
+        let now = may_11_2018 + 400 * day;
+        assert_eq!(added_words(may_11_2018, now), "May 11, 2018");
+        assert_eq!(added_words(now - 3 * day, now), "3 days ago");
+        assert_eq!(added_words(now - day, now), "Yesterday");
+        assert_eq!(added_words(now, now), "Today");
+        assert!(added_words(now - 7 * day, now).contains(", 2019"));
+    }
+}

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
+mod arrange;
 mod auth;
 mod config;
 mod vibe;
@@ -360,6 +361,12 @@ struct App {
     /// The page's songs in lower case (name, artists, album), for the filter: made
     /// once per list, not every frame. (How many songs, which visit, the text.)
     lowered: (usize, u64, Vec<String>),
+    /// How the page's list is shown (see `arrange`), and the visit it was read for.
+    view: (u64, arrange::View),
+    /// The row of chips under the page's header is open (shown anyway while one is on).
+    chips_open: bool,
+    /// The page's list as last arranged, made again only when it changes.
+    arranged: arrange::Arranged,
     /// Renewing the saved sign-in is waiting for a network: why it failed last.
     reconnecting: Option<String>,
     api: Option<Api>,
@@ -1354,6 +1361,9 @@ impl App {
             reconnecting: None,
             playing_from: None,
             lowered: Default::default(),
+            view: Default::default(),
+            chips_open: false,
+            arranged: Default::default(),
             liked: Default::default(),
             yt_saved: {
                 let saved = youtube::saved();
@@ -1853,6 +1863,7 @@ impl App {
         self.fresh = None;
         self.page_error = None;
         self.filter.clear();
+        self.chips_open = false;
         self.loading = false;
         self.dig_dry = false;
         self.popular_all = false;
@@ -4014,6 +4025,9 @@ impl App {
                 duration_ms: 150_000 + (i as u32 * 7919) % 120_000,
                 art: Self::demo_art(i % names.len()),
                 art_big: Self::demo_art(i % names.len()),
+                // Put in further back down the list, from hours ago to years; every
+                // seventh before dates were kept.
+                added_at: if i % 7 == 6 { 0 } else { now_secs().saturating_sub(i as u64 * i as u64 * 9_000) },
                 ..Default::default()
             })
             .collect()
@@ -4151,6 +4165,14 @@ impl App {
                 }
             }
             _ => {}
+        }
+        // `--sort added-desc`: the open page's list sorted, as its headers and its sort
+        // menu do (`title`, `artist`, `album`, `added`, `duration`, `platform`, `played`).
+        if let Some(how) = std::env::args().skip_while(|a| a != "--sort").nth(1) {
+            let (name, desc) = how.strip_suffix("-desc").map_or((how.as_str(), false), |n| (n, true));
+            if let Some(sort) = arrange::Sort::ALL.into_iter().find(|s| format!("{s:?}").eq_ignore_ascii_case(name) || s.name().eq_ignore_ascii_case(name)) {
+                self.view = (self.visit, arrange::View { sort, desc, ..self.view.1 });
+            }
         }
         // `--rename-title`: the open playlist's name being changed in place, to look at.
         if std::env::args().any(|a| a == "--rename-title") {
