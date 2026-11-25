@@ -286,7 +286,7 @@ impl App {
 
         let mut look = None;
         let names: Vec<&str> = LOOKS.iter().map(|(_, name)| *name).collect();
-        row_cost(ui, "Now Playing visualiser", Cost::Medium, "A percent or two of the CPU, and only while Now Playing is open.", |ui| {
+        row_cost(ui, "Visualiser", Cost::Medium, "The animation behind the cover on the Now Playing page: a percent or two of the CPU while it's open.", |ui| {
             look = choice(ui, &names, place(self.viz_style));
         });
         if let Some(at) = look {
@@ -294,6 +294,12 @@ impl App {
             let style = self.viz_style;
             config::update(|c| c.viz_style = style);
         }
+        // The look chosen, drawn right here: it is otherwise only seen on Now Playing.
+        ui.add_space(2.0);
+        if self.viz_preview(ui) {
+            self.open(ui.ctx(), crate::Nav::NowPlaying);
+        }
+        ui.add_space(4.0);
 
         let mut bar = None;
         row_wide(ui, "Player bar visualiser", "The spectrum behind the player bar. Under 1% of the CPU.", |ui| {

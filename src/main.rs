@@ -520,6 +520,11 @@ struct App {
     beat: f32,
     /// What the big visualiser's scenes remember between frames.
     scene: scenes::Scene,
+    /// The settings' preview of the visualiser, with a scene of its own so no other
+    /// is eased twice in a frame, and whether it was drawn last frame (so the sound
+    /// is read for it).
+    scene_preview: scenes::Scene,
+    viz_previewed: bool,
     search: String,
     /// The search box's words as last changed, and when: after a pause in typing they
     /// are searched for in the background (`search_ahead`).
@@ -1422,6 +1427,8 @@ impl App {
             pulse: 0.0,
             beat: 0.0,
             scene: Default::default(),
+            scene_preview: Default::default(),
+            viz_previewed: false,
             api: None,
             player: None,
             user: String::new(),
