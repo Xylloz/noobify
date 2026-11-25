@@ -308,7 +308,9 @@ fn wanted() -> Option<(PathBuf, SystemTime)> {
 
 /// A video's length in seconds and picture size, from what ffmpeg says on opening it.
 fn probe(video: &Path) -> Option<(f64, usize, usize)> {
-    let out = crate::youtube::tool("ffmpeg").args(["-hide_banner", "-i"]).arg(video).stdout(Stdio::null()).stderr(Stdio::piped()).output().ok()?;
+    // (Within a limit: a file ffmpeg can't get through, on a drive that stopped
+    // answering, would hold the wallpaper's thread for good.)
+    let out = crate::procs::output_within(crate::youtube::tool("ffmpeg").args(["-hide_banner", "-i"]).arg(video), Duration::from_secs(20)).ok()?;
     let text = String::from_utf8_lossy(&out.stderr);
     let length = text.split("Duration: ").nth(1)?.split(',').next()?.split(':').map(|p| p.trim().parse::<f64>().ok()).try_fold(0.0, |t, p| p.map(|p| t * 60.0 + p))?;
     // "Stream #0:0...: Video: h264 ..., 1920x1080 [SAR ...": the first WxH of digits.

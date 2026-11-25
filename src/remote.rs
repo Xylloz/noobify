@@ -230,6 +230,9 @@ pub(crate) fn state() -> Value {
 
 fn write(mut stream: TcpStream) {
     let _ = stream.set_nodelay(true);
+    // A reader that stops reading (one hung, or asleep with its window open) would
+    // otherwise hold this thread in a write for good once the socket's buffer fills.
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let mut spectrum = Spectrum::new();
     // The state without its position, to notice changes, and when it was last sent.
     let (mut sent, mut sent_at) = (String::new(), Instant::now());
