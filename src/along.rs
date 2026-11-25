@@ -223,6 +223,8 @@ fn host() {
             wait = Duration::from_secs(2);
             note("sharing in the room");
             let mut sent: Option<Value> = None;
+            // The newest ask heard from each listener (see `newer`).
+            let mut seqs = std::collections::HashMap::new();
             let mut tick = tokio::time::interval(Duration::from_millis(500));
             loop {
                 tokio::select! {
@@ -240,11 +242,17 @@ fn host() {
                                 REQUESTS.lock().unwrap().retain(|r| r.discord || r.id != id);
                                 crate::remote::repaint();
                             }
-                            if v["ask"].is_object() {
+                            if v["ask"].is_object() && newer(&mut seqs, &v["ask"]) {
                                 obey(&v["ask"]);
-                                // Told to the room at once, not at the next second.
-                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                // Told to the room at once, not at the next second: a
+                                // jump is in the player's place already; what the engine
+                                // does (play, pause) a moment later. (Not waited for here,
+                                // which held up the asks behind this one.)
                                 crate::discord::share(true);
+                                tokio::spawn(async {
+                                    tokio::time::sleep(Duration::from_millis(300)).await;
+                                    crate::discord::share(true);
+                                });
                             }
                         }
                         Some(Ok(_)) => {}
@@ -466,10 +474,14 @@ fn obey(ask: &Value) {
         }
         Some(t)
     };
-    let (playing, ended, there) = {
+    let (playing, ended, there, current) = {
         let s = player.state.lock().unwrap();
-        (s.playing, s.ended, s.current().is_some())
+        (s.playing, s.ended, s.current().is_some(), s.current().map(|t| t.uri.clone()))
     };
+    if !for_this_song(ask, current.as_deref()) {
+        note(&format!("a listener's {} was for a song before this one", ask["do"]));
+        return;
+    }
     match ask["do"].as_str().unwrap_or("") {
         "play" if !playing || ended => player.toggle(),
         "pause" if playing && !ended => player.toggle(),
@@ -505,6 +517,37 @@ fn obey(ask: &Value) {
     }
 }
 
+/// Whether an ask still fits the song playing: a jump, next or back says which song it
+/// was made in (`uri`), and one for a song the room has since left (a skip crossing it
+/// on the way) is not carried out in this one. Play and pause fit any song, and so
+/// does an ask from an older noobify, which doesn't say.
+fn for_this_song(ask: &Value, current: Option<&str>) -> bool {
+    let song_s_own = matches!(ask["do"].as_str(), Some("seek" | "next" | "prev"));
+    !song_s_own || ask["uri"].as_str().is_none_or(|uri| Some(uri) == current)
+}
+
+/// Whether this ask is newer than the last one heard from its listener (`by`, with
+/// `seq` counting up from each): one heard again or out of turn isn't done twice.
+fn newer(seqs: &mut std::collections::HashMap<String, u64>, ask: &Value) -> bool {
+    let (Some(by), Some(seq)) = (ask["by"].as_str(), ask["seq"].as_u64()) else { return true };
+    if seqs.get(by).is_some_and(|last| *last >= seq) {
+        return false;
+    }
+    // Ten at most: the room holds nine listeners.
+    if seqs.len() >= 10 && !seqs.contains_key(by) {
+        seqs.clear();
+    }
+    seqs.insert(by.to_owned(), seq);
+    true
+}
+
+/// Of the asks waiting to go to the host, only the last jump: a drag across the bar,
+/// or several jumps while the connection was busy, go as one, the place let go at.
+fn coalesce(asks: Vec<Value>) -> Vec<Value> {
+    let last = asks.iter().rposition(|a| a["ask"]["do"] == "seek");
+    asks.into_iter().enumerate().filter(|(i, a)| a["ask"]["do"] != "seek" || Some(*i) == last).map(|(_, a)| a).collect()
+}
+
 /// Covers are only taken from the image servers of the places songs come from.
 fn cover_from_known_place(url: &str) -> bool {
     let Some(host) = url.strip_prefix("https://").and_then(|r| r.split(['/', '?', '#', ':']).next()) else { return false };
@@ -525,8 +568,15 @@ pub struct Follow {
     /// Whether the room's host (and relay) take asks, and whether the room plays.
     ctl: Arc<AtomicBool>,
     playing: Arc<AtomicBool>,
+    /// The song the room last said it plays, which each ask names (see `for_this_song`).
+    song: Arc<Mutex<String>>,
+    /// Who this listener is to the host, for the order of its asks (see `newer`).
+    by: String,
     asks: tokio::sync::mpsc::UnboundedSender<Value>,
 }
+
+/// The number of the next ask this noobify makes of a host.
+static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 thread_local! {
     /// Set on the thread that follows a room: what it does to the player is the room's
@@ -554,7 +604,7 @@ pub fn ask(what: Ask) -> bool {
     }
     let Some(f) = following().filter(|f| f.ctl.load(Ordering::Relaxed)) else { return false };
     let fits = |t: &Track| serde_json::to_string(t).map_or(0, |s| s.len()) < 2000;
-    let msg = match what {
+    let mut msg = match what {
         Ask::Toggle => json!({"do": if f.playing.load(Ordering::Relaxed) { "pause" } else { "play" }}),
         Ask::Seek(ms) => json!({"do": "seek", "ms": ms}),
         Ask::Next => json!({"do": "next"}),
@@ -580,6 +630,12 @@ pub fn ask(what: Ask) -> bool {
         // A song that can't be sent: played here, which leaves the room.
         Ask::Song(_) => return false,
     };
+    let song = f.song.lock().unwrap().clone();
+    if !song.is_empty() {
+        msg["uri"] = json!(song);
+    }
+    msg["by"] = json!(f.by);
+    msg["seq"] = json!(ASKED.fetch_add(1, Ordering::Relaxed));
     note(&format!("asking the host: {}", msg["do"]));
     f.asks.send(json!({"ask": msg})).is_ok()
 }
@@ -608,7 +664,7 @@ pub fn follow(room: Room) {
     stop_knocking();
     leave();
     let (asks, asked) = tokio::sync::mpsc::unbounded_channel();
-    let f = Follow { room, listeners: Default::default(), stop: Default::default(), ctl: Default::default(), playing: Default::default(), asks };
+    let f = Follow { room, listeners: Default::default(), stop: Default::default(), ctl: Default::default(), playing: Default::default(), song: Default::default(), by: random_id(12), asks };
     *FOLLOWING.lock().unwrap() = Some(f.clone());
     // Nothing of its own is shared while it follows.
     *SHARED.lock().unwrap() = None;
@@ -677,6 +733,7 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
                                 let (start, playing) = (now["start"].as_i64().unwrap_or(0), now["playing"] == true);
                                 f.ctl.store(now["ctl"] == true && v["asks"] == true, Ordering::Relaxed);
                                 f.playing.store(playing, Ordering::Relaxed);
+                                *f.song.lock().unwrap() = track.uri.clone();
                                 match along.as_mut().filter(|_| same) {
                                     Some(a) => {
                                         // The host jumped: to be placed again.
@@ -693,7 +750,18 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
                         _ => break,
                     },
                     Some(ask) = asked.recv() => {
-                        if ws.send(Message::text(ask.to_string())).await.is_err() {
+                        let mut waiting = vec![ask];
+                        while let Ok(more) = asked.try_recv() {
+                            waiting.push(more);
+                        }
+                        let mut lost = false;
+                        for ask in coalesce(waiting) {
+                            if ws.send(Message::text(ask.to_string())).await.is_err() {
+                                lost = true;
+                                break;
+                            }
+                        }
+                        if lost {
                             break;
                         }
                     }
@@ -834,6 +902,39 @@ mod tests {
         assert!(!super::cover_from_known_place("https://evil.example/i.scdn.co/x"));
         assert!(!super::cover_from_known_place("https://notscdn.co/x"));
         assert!(!super::cover_from_known_place("https://i.scdn.co.evil.example/x"));
+    }
+
+    #[test]
+    fn a_jump_meant_for_an_earlier_song_is_not_made_in_this_one() {
+        use serde_json::json;
+        let seek = |uri: &str| json!({"do": "seek", "ms": 1000, "uri": uri});
+        assert!(super::for_this_song(&seek("youtube:a"), Some("youtube:a")));
+        assert!(!super::for_this_song(&seek("youtube:a"), Some("youtube:b")));
+        assert!(!super::for_this_song(&json!({"do": "next", "uri": "youtube:a"}), Some("youtube:b")));
+        // Pausing fits any song; an older listener's asks say no song.
+        assert!(super::for_this_song(&json!({"do": "pause", "uri": "youtube:a"}), Some("youtube:b")));
+        assert!(super::for_this_song(&json!({"do": "seek", "ms": 1000}), Some("youtube:b")));
+    }
+
+    #[test]
+    fn asks_waiting_to_go_keep_only_the_last_jump() {
+        use serde_json::json;
+        let ask = |what: &str, ms: u64| json!({"ask": {"do": what, "ms": ms}});
+        let out = super::coalesce(vec![ask("seek", 1), ask("seek", 2), ask("next", 0), ask("seek", 3), ask("pause", 0)]);
+        assert_eq!(out, vec![ask("next", 0), ask("seek", 3), ask("pause", 0)]);
+    }
+
+    #[test]
+    fn an_ask_heard_again_or_out_of_turn_is_not_done_twice() {
+        use serde_json::json;
+        let mut seqs = std::collections::HashMap::new();
+        let ask = |by: &str, seq: u64| json!({"do": "next", "by": by, "seq": seq});
+        assert!(super::newer(&mut seqs, &ask("a", 1)));
+        assert!(!super::newer(&mut seqs, &ask("a", 1)));
+        assert!(super::newer(&mut seqs, &ask("b", 1)));
+        assert!(super::newer(&mut seqs, &ask("a", 3)));
+        assert!(!super::newer(&mut seqs, &ask("a", 2)));
+        assert!(super::newer(&mut seqs, &json!({"do": "next"})));
     }
 
     #[test]
