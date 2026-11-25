@@ -392,6 +392,11 @@ impl State {
 /// Whether Spotify streams to this account (Premium, and not refused this app).
 static SPOTIFY_STREAMS: AtomicBool = AtomicBool::new(false);
 
+/// Whether this song's sound is Spotify's own stream, not YouTube's copy in the bank.
+pub fn spotify_streams(t: &Track) -> bool {
+    t.uri.starts_with("spotify:track:") && SPOTIFY_STREAMS.load(Ordering::Relaxed)
+}
+
 /// Whether a song plays without asking YouTube (see `State::ready`).
 pub fn playable_now(t: &Track) -> bool {
     t.uri.starts_with("soundcloud:") || (crate::local::is_local(&t.uri) && !crate::local::missing(&t.uri)) || (t.uri.starts_with("spotify:track:") && SPOTIFY_STREAMS.load(Ordering::Relaxed)) || youtube::is_banked(t)
