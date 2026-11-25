@@ -784,9 +784,9 @@ fn updates(ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
     let state = update::state();
     let installed = update::installed();
     let about = state.words();
-    row(ui, &format!("noobify {}", update::CURRENT), &about, |ui| {
+    row(ui, &format!("noobify {}", update::label(update::CURRENT)), &about, |ui| {
         match &state {
-            State::Ready(_) if chip(ui, "Restart to update", true) => update::restart(),
+            State::Ready(m) if chip(ui, if update::going_back(&m.version) { "Restart to go back" } else { "Restart to update" }, true) => update::restart(),
             State::Available(_) if installed && chip(ui, "Download", true) => update::download_now(),
             State::Available(m) if !installed && m.page.starts_with("https://") && chip(ui, "Download page", true) => ctx.open_url(egui::OpenUrl::new_tab(&m.page)),
             State::Blocked(_) if chip(ui, "Why?", false) => ctx.open_url(egui::OpenUrl::new_tab(update::BLOCKED_HELP)),
@@ -808,6 +808,18 @@ fn updates(ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
             if switch(ui, cfg.update_auto) {
                 let on = !cfg.update_auto;
                 config::update(|c| c.update_auto = on);
+            }
+        });
+    }
+    if state != State::Off && update::has_experimental() {
+        let about = if update::experimental(update::CURRENT) {
+            "Early versions with new features, before everyone gets them: they can have bugs. Off: goes back to the newest stable version, keeping your library and settings."
+        } else {
+            "Early versions with new features, before everyone gets them: they can have bugs. You can go back to the stable version any time by turning this off."
+        };
+        row(ui, "Experimental updates", about, |ui| {
+            if switch(ui, cfg.update_experimental) {
+                update::set_experimental(!cfg.update_experimental);
             }
         });
     }

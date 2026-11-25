@@ -21,7 +21,8 @@ fn main() {
         return;
     }
     // Windows' own version number, with the hotfix as its fourth part.
-    let n: Vec<u64> = version.split('.').map(|p| p.parse().unwrap_or(0)).chain(std::iter::repeat(0)).take(4).collect();
+    // (An experimental version, 0.5.0-beta.1, is its version's numbers: 0.5.0.0.)
+    let n: Vec<u64> = version.split('-').next().unwrap().split('.').map(|p| p.parse().unwrap_or(0)).chain(std::iter::repeat(0)).take(4).collect();
     let packed = n[0] << 48 | n[1] << 32 | n[2] << 16 | n[3];
     let path = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("noobify.ico");
     std::fs::write(&path, ico()).unwrap();

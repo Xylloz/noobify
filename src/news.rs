@@ -44,14 +44,14 @@ fn parse(text: &'static str) -> Vec<Version> {
 }
 
 /// The numbers of a version, to compare two of them.
-fn parts(version: &str) -> Vec<u32> {
-    version.split('.').map(|n| n.parse().unwrap_or(0)).collect()
+fn parts(version: &str) -> ([u64; 4], u64) {
+    crate::update::order(version).unwrap_or_default()
 }
 
 /// Whether this is a hotfix (a fourth number, 0.3.6.1): its changelog entry is one line
 /// for the record and never shown, so a hotfix arrives without a What's new.
 pub fn hotfix(version: &str) -> bool {
-    version.split('.').count() > 3
+    version.split('-').next().unwrap_or(version).split('.').count() > 3
 }
 
 /// What came after the version `seen`, newest first; everything when it is unknown.

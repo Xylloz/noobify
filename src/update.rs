@@ -5,6 +5,12 @@
 //!     "sha256": "<hex>", "notes": "what is new", "page": "https://.../releases" }
 //! (`notes` and `page` may be left out). A build made without it never looks anywhere.
 //!
+//! Experimental versions (0.5.0-beta.1, published as pre-releases) have their own
+//! manifest, which only copies with experimental updates on look at (see
+//! `experimental_source`). They take whichever of the two is newer, so a tester ends
+//! up on the stable 0.5.0 once it's out; turning it off on an experimental version
+//! goes back to the newest stable one.
+//!
 //! An installed copy downloads the setup program the manifest names, and offers it
 //! only once its SHA-256 is the manifest's; restarting then runs it silently and it
 //! starts noobify again (see `[Run]` in installer.iss). A portable copy, unzipped
@@ -91,10 +97,13 @@ impl State {
             State::Unchecked => "Has not looked for updates yet.".to_owned(),
             State::Checking => "Looking for updates...".to_owned(),
             State::Current => "Up to date.".to_owned(),
-            State::Available(m) if installed() => format!("noobify {} is out.", m.version),
-            State::Available(m) => format!("noobify {} is out. This copy was unzipped, not installed, so it is replaced by hand.", m.version),
-            State::Downloading(m, percent) => format!("Downloading noobify {}: {percent}%", m.version),
-            State::Ready(m) => format!("noobify {} is ready. Restarting installs it.", m.version),
+            State::Available(m) if going_back(&m.version) && installed() => format!("Stable noobify {} is out, to go back to from this experimental version.", m.version),
+            State::Available(m) if going_back(&m.version) => format!("Stable noobify {} is out, to go back to. This copy was unzipped, not installed, so it is replaced by hand.", m.version),
+            State::Available(m) if installed() => format!("noobify {} is out.", label(&m.version)),
+            State::Available(m) => format!("noobify {} is out. This copy was unzipped, not installed, so it is replaced by hand.", label(&m.version)),
+            State::Downloading(m, percent) => format!("Downloading noobify {}: {percent}%", label(&m.version)),
+            State::Ready(m) if going_back(&m.version) => format!("Stable noobify {} is ready. Restarting goes back to it; your library and settings are kept.", m.version),
+            State::Ready(m) => format!("noobify {} is ready. Restarting installs it.", label(&m.version)),
             State::Blocked(m) => format!("noobify {} is out, but Windows' Smart App Control won't run it. It only runs apps that are signed or that it already knows, and noobify isn't signed yet. Running the installer yourself gets blocked the same way. {} keeps working as it is, and updates come through once noobify is signed.", m.version, CURRENT),
             State::NotInstalled(m) => format!("The update to noobify {} didn't finish installing, so this is still {}, which works as before. Click Try again, or install it yourself: download Noobify-{}-setup.exe from GitHub and run it. Your settings and songs are kept.", m.version, CURRENT, m.version),
             State::Failed(why) => format!("The update didn't come through. {}", crate::said::short(why, "GitHub")),
@@ -112,10 +121,44 @@ static APPLY: AtomicBool = AtomicBool::new(false);
 /// The verified setup program, held open from the moment it is checked until noobify
 /// is gone, so nothing can swap the file between the check and the run.
 static HELD: Mutex<Option<(PathBuf, std::fs::File)>> = Mutex::new(None);
+/// Whether experimental updates are on (`Config::update_experimental`), read once.
+static EXPERIMENTAL: OnceLock<AtomicBool> = OnceLock::new();
+
+fn experimental_on() -> bool {
+    EXPERIMENTAL.get_or_init(|| AtomicBool::new(config::load().update_experimental)).load(Ordering::Relaxed)
+}
+
+/// The "Experimental updates" switch: kept, and looked for at once (an experimental
+/// version, or the stable one to go back to).
+pub fn set_experimental(on: bool) {
+    config::update(|c| c.update_experimental = on);
+    EXPERIMENTAL.get_or_init(|| AtomicBool::new(on)).store(on, Ordering::Relaxed);
+    check_now();
+}
 
 /// Where this build looks for the manifest.
 fn source() -> Option<&'static str> {
     option_env!("NOOBIFY_UPDATE_URL").map(str::trim).filter(|url| !url.is_empty())
+}
+
+/// Where experimental versions' manifest is: `NOOBIFY_EXPERIMENTAL_URL`, or beside a
+/// GitHub release site's (on its standing "experimental" release, as the newest
+/// release is only ever a stable one).
+fn experimental_source() -> Option<String> {
+    if let Some(url) = option_env!("NOOBIFY_EXPERIMENTAL_URL").map(str::trim).filter(|url| !url.is_empty()) {
+        return Some(url.to_owned());
+    }
+    source()?.strip_suffix("/releases/latest/download/latest.json").map(|site| format!("{site}/releases/download/experimental/latest-experimental.json"))
+}
+
+/// Whether this copy can take experimental updates at all.
+pub fn has_experimental() -> bool {
+    experimental_source().is_some()
+}
+
+/// A version as people see it: an experimental one says so.
+pub fn label(version: &str) -> String {
+    if experimental(version) { format!("{version} (experimental)") } else { version.to_owned() }
 }
 
 pub fn state() -> State {
@@ -148,20 +191,45 @@ pub fn setup_log() -> PathBuf {
     folder().join("setup.log")
 }
 
-/// A version as numbers: "0.10.2" is [0, 10, 2]. None for anything else.
-fn parse(version: &str) -> Option<Vec<u64>> {
-    let parts: Option<Vec<u64>> = version.trim().split('.').map(|part| part.parse().ok()).collect();
-    parts.filter(|parts| parts.len() <= 4)
+/// A version in order: its numbers ("0.10.2" is [0, 10, 2, 0]; a hotfix is the
+/// fourth), then its place among that version's experimental ones: 0.5.0-beta.2 is
+/// [0, 5, 0, 0] and 2, and 0.5.0 itself comes after every one of them. None for
+/// anything else.
+pub fn order(version: &str) -> Option<([u64; 4], u64)> {
+    let (base, beta) = match version.split_once("-beta.") {
+        Some((base, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => (base, n.parse().ok()?),
+        Some(_) => return None,
+        None => (version, u64::MAX),
+    };
+    let parts: Vec<u64> = base.split('.').map(|part| if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) { part.parse().ok() } else { None }).collect::<Option<_>>()?;
+    if parts.len() > 4 {
+        return None;
+    }
+    let mut numbers = [0; 4];
+    numbers[..parts.len()].copy_from_slice(&parts);
+    Some((numbers, beta))
+}
+
+/// Whether a version is an experimental one (0.5.0-beta.1).
+pub fn experimental(version: &str) -> bool {
+    order(version).is_some_and(|(_, beta)| beta != u64::MAX)
 }
 
 /// Whether `version` is a later one than `than`. Compared as numbers, so 0.10.0 is
 /// after 0.9.9; a version that cannot be read is never newer.
 fn newer(version: &str, than: &str) -> bool {
-    let (Some(mut a), Some(mut b)) = (parse(version), parse(than)) else { return false };
-    let len = a.len().max(b.len());
-    a.resize(len, 0);
-    b.resize(len, 0);
-    a > b
+    matches!((order(version), order(than)), (Some(a), Some(b)) if a > b)
+}
+
+/// Whether `version` is the stable one this experimental copy goes back to, now that
+/// experimental updates are off: whatever the newest stable one is, though older.
+pub fn going_back(version: &str) -> bool {
+    experimental(CURRENT) && !experimental(version) && order(version).is_some() && version != CURRENT && !experimental_on()
+}
+
+/// Whether this copy should move to `version`: a newer one, or the way back.
+fn wanted(version: &str) -> bool {
+    newer(version, CURRENT) || going_back(version)
 }
 
 /// Whether an address may be fetched: https, so nobody on the way can change what
@@ -179,10 +247,11 @@ fn agent(url: &str, patience: Duration) -> ureq::Agent {
 }
 
 /// The file a version's setup program is saved as. None for a version that is not
-/// numbers and dots, which keeps a manifest from naming a file anywhere else.
+/// numbers and dots (and an experimental one's "-beta.N"), which keeps a manifest from
+/// naming a file anywhere else.
 fn installer(version: &str) -> Option<PathBuf> {
-    let name: Vec<String> = parse(version)?.iter().map(u64::to_string).collect();
-    Some(folder().join(format!("noobify-{}-setup.exe", name.join("."))))
+    order(version)?;
+    Some(folder().join(format!("noobify-{version}-setup.exe")))
 }
 
 /// Starts looking for updates: a few seconds after the window opens, then once a day.
@@ -217,18 +286,18 @@ pub fn start(window: &egui::Context) {
 /// newer than this. After an update that leaves none.
 fn tidy() {
     let cfg = config::load();
-    if !cfg.update_tried.is_empty() && !newer(&cfg.update_tried, CURRENT) {
+    if !cfg.update_tried.is_empty() && !wanted(&cfg.update_tried) {
         config::update(|c| c.update_tried.clear());
     }
-    if !cfg.update_blocked.is_empty() && !newer(&cfg.update_blocked, CURRENT) {
+    if !cfg.update_blocked.is_empty() && !wanted(&cfg.update_blocked) {
         config::update(|c| c.update_blocked.clear());
     }
     let Ok(files) = std::fs::read_dir(folder()) else { return };
     for file in files.flatten().map(|f| f.path()) {
         let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let version = name.strip_prefix("noobify-").and_then(|n| n.strip_suffix("-setup.exe"));
-        let wanted = version.is_some_and(|v| newer(v, CURRENT)) || file == setup_log();
-        if !wanted {
+        let keep = version.is_some_and(wanted) || file == setup_log();
+        if !keep {
             let _ = std::fs::remove_file(&file);
         }
     }
@@ -247,7 +316,20 @@ fn check() {
     let Ok(_turn) = ONE_AT_A_TIME.try_lock() else { return };
     let before = state();
     set(State::Checking);
-    match fetch(url) {
+    // With experimental updates on, whichever is newer; one of the two missing is no
+    // reason to miss the other.
+    let found = match experimental_source().filter(|_| experimental_on()) {
+        None => fetch(url),
+        Some(early) => match (fetch(url), fetch(&early)) {
+            (Ok(stable), Ok(early)) => Ok(if newer(&early.version, &stable.version) { early } else { stable }),
+            (Ok(one), Err(e)) | (Err(e), Ok(one)) => {
+                log::warn!("update: one of the two manifests couldn't be read: {e}");
+                Ok(one)
+            }
+            (Err(e), Err(_)) => Err(e),
+        },
+    };
+    match found {
         Ok(manifest) => {
             config::update(|c| (c.update_checked, c.update_seen) = (crate::now_secs(), Some(manifest.clone())));
             consider(manifest);
@@ -269,7 +351,7 @@ fn fetch(url: &str) -> Result<Manifest, String> {
 
 /// Decides what a manifest means for this copy, and acts on it.
 fn consider(manifest: Manifest) {
-    if !newer(&manifest.version, CURRENT) {
+    if !wanted(&manifest.version) {
         return set(State::Current);
     }
     let cfg = config::load();
@@ -493,8 +575,23 @@ mod tests {
     }
 
     #[test]
+    fn an_experimental_version_comes_before_its_stable_one() {
+        assert!(newer("0.5.0-beta.1", "0.4.5"));
+        assert!(newer("0.5.0-beta.2", "0.5.0-beta.1"));
+        assert!(newer("0.5.0-beta.10", "0.5.0-beta.9"));
+        assert!(newer("0.5.0", "0.5.0-beta.9"));
+        assert!(newer("0.5.0.1", "0.5.0"));
+        assert!(!newer("0.4.5", "0.5.0-beta.1"));
+        assert!(experimental("0.5.0-beta.1") && !experimental("0.5.0") && !experimental("0.4.3.1"));
+        assert_eq!(installer("0.5.0-beta.3").unwrap().file_name().unwrap(), "noobify-0.5.0-beta.3-setup.exe");
+        assert_eq!(label("0.5.0-beta.3"), "0.5.0-beta.3 (experimental)");
+        // The way back is only ever from an experimental version.
+        assert!(!going_back("0.4.5") || experimental(CURRENT));
+    }
+
+    #[test]
     fn garbage_is_not_newer() {
-        for version in ["", "latest", "v9.9.9", "9.9.9-beta", "9..9", "-1.0.0", "9.9.9.9.9", "..\\..\\evil"] {
+        for version in ["", "latest", "v9.9.9", "9.9.9-beta", "9..9", "-1.0.0", "9.9.9.9.9", "..\\..\\evil", "9.9.9-beta.", "9.9.9-beta.1\\..\\x", "9.9.9-beta.-1", "9.9.9-alpha.1"] {
             assert!(!newer(version, "0.1.1"), "{version:?}");
             assert!(installer(version).is_none(), "{version:?}");
         }
