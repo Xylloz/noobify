@@ -256,7 +256,8 @@ fn installer(version: &str) -> Option<PathBuf> {
 
 /// Starts looking for updates: a few seconds after the window opens, then once a day.
 pub fn start(window: &egui::Context) {
-    if crate::offscreen() {
+    // (A test run looks only when told to, at a build pointed at this computer.)
+    if crate::offscreen() && !(std::env::args().any(|a| a == "--updates") && source().is_some_and(local)) {
         return;
     }
     let _ = WINDOW.set(window.clone());
@@ -266,7 +267,7 @@ pub fn start(window: &egui::Context) {
     set(State::Unchecked);
     std::thread::spawn(|| {
         tidy();
-        std::thread::sleep(Duration::from_secs(5));
+        std::thread::sleep(Duration::from_secs(if crate::offscreen() { 1 } else { 5 }));
         // What the last look found still holds until the next one: a download that
         // was ready is offered again, one that was cut short is fetched again.
         if let Some(seen) = config::load().update_seen {

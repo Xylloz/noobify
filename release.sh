@@ -32,6 +32,12 @@
 # the update offer say; the app shows no What's new for it. Say what was fixed in the
 # commits.
 #
+# An experimental version is the next version's numbers and "-beta.N": 0.5.0-beta.1,
+# written so in Cargo.toml and tagged v0.5.0-beta.1, with its own CHANGELOG.md section.
+# It is published as a pre-release (so the newest release, which stable copies look
+# at, stays the stable one) and its manifest is latest-experimental.json, kept on the
+# standing "experimental" release, where copies with experimental updates on look.
+#
 # Copies already out there learn of the release when latest.json is replaced where
 # THEIR build looks, so upload it last, after the setup program it names.
 set -euo pipefail
@@ -58,7 +64,18 @@ export NOOBIFY_RELEASE_REPO="${NOOBIFY_RELEASE_REPO:-Xylloz/noobify-releases}"
 site="https://github.com/$NOOBIFY_RELEASE_REPO/releases"
 export NOOBIFY_UPDATE_URL="${NOOBIFY_UPDATE_URL-$site/latest/download/latest.json}"
 export NOOBIFY_DOWNLOAD_BASE="${NOOBIFY_DOWNLOAD_BASE:-$site/download/v$version}"
-export NOOBIFY_DOWNLOAD_PAGE="${NOOBIFY_DOWNLOAD_PAGE-$site/latest}"
+# An experimental version (0.5.0-beta.1): a pre-release with a manifest of its own.
+experimental=""
+manifest=dist/latest.json
+case "$version" in
+    *-beta.*) experimental=1; manifest=dist/latest-experimental.json ;;
+    *-*) echo "release.sh: $version: an experimental version is <numbers>-beta.<n>" >&2; exit 2 ;;
+esac
+if [ -n "$experimental" ]; then
+    export NOOBIFY_DOWNLOAD_PAGE="${NOOBIFY_DOWNLOAD_PAGE-$site/tag/v$version}"
+else
+    export NOOBIFY_DOWNLOAD_PAGE="${NOOBIFY_DOWNLOAD_PAGE-$site/latest}"
+fi
 case "$NOOBIFY_DOWNLOAD_BASE" in
     https://*) ;;
     *) echo "release.sh: NOOBIFY_DOWNLOAD_BASE must start with https://, or noobify refuses the download" >&2; exit 2 ;;
@@ -128,7 +145,7 @@ if [ -n "$check" ]; then
 fi
 
 sum="$(sha256sum "$setup" | cut -d' ' -f1)"
-NOOBIFY_VERSION="$version" NOOBIFY_SETUP="$(basename "$setup")" NOOBIFY_SUM="$sum" "$python" - > dist/latest.json <<'EOF'
+NOOBIFY_VERSION="$version" NOOBIFY_SETUP="$(basename "$setup")" NOOBIFY_SUM="$sum" "$python" - > "$manifest" <<'EOF'
 import json, os
 env = os.environ
 manifest = {
@@ -146,21 +163,35 @@ print(json.dumps(manifest, indent=2))
 EOF
 
 echo
-echo "noobify $version is built. Upload these three, latest.json last:"
+echo "noobify $version is built. Upload these three, $(basename "$manifest") last:"
 echo "  $setup"
 echo "  $zip"
-echo "  dist/latest.json"
+echo "  $manifest"
 echo "so that they are served as:"
 echo "  ${NOOBIFY_DOWNLOAD_BASE%/}/$(basename "$setup")"
-echo "  ${NOOBIFY_UPDATE_URL:-<the NOOBIFY_UPDATE_URL of the copies to be updated>}"
+if [ -n "$experimental" ]; then
+    echo "  $site/download/experimental/latest-experimental.json"
+else
+    echo "  ${NOOBIFY_UPDATE_URL:-<the NOOBIFY_UPDATE_URL of the copies to be updated>}"
+fi
 echo
-cat dist/latest.json
+cat "$manifest"
 echo
 echo "Release notes ($notes):"
 cat "$notes"
 
 if [ -n "$publish" ]; then
-    gh release create "v$version" "$setup" "$zip" dist/latest.json --repo "$NOOBIFY_RELEASE_REPO" --title "noobify $version" --notes-file "$notes"
+    if [ -n "$experimental" ]; then
+        gh release create "v$version" "$setup" "$zip" "$manifest" --repo "$NOOBIFY_RELEASE_REPO" --title "noobify $version (experimental)" --notes-file "$notes" --prerelease --latest=false
+        # Where copies with experimental updates on look: one standing release, whose
+        # manifest each experimental version replaces.
+        gh release view experimental --repo "$NOOBIFY_RELEASE_REPO" >/dev/null 2>&1 ||
+            gh release create experimental --repo "$NOOBIFY_RELEASE_REPO" --prerelease --latest=false --title "Experimental updates" \
+                --notes "Where noobify copies with Settings > Experimental updates on look for the newest experimental version. The versions themselves are the releases marked experimental."
+        gh release upload experimental "$manifest" --repo "$NOOBIFY_RELEASE_REPO" --clobber
+    else
+        gh release create "v$version" "$setup" "$zip" "$manifest" --repo "$NOOBIFY_RELEASE_REPO" --title "noobify $version" --notes-file "$notes"
+    fi
     # The source is marked at what was published.
     git tag "v$version" 2>/dev/null || echo "(the tag v$version already exists)"
 fi

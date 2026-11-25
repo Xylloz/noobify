@@ -135,5 +135,5 @@ icon="$(find target/dist -name noobify.ico -printf '%T@ %p\n' 2>/dev/null | sort
 rm -f "dist/$setup.exe"
 # Git Bash (the release runner's shell) would rewrite /Q and /D… as if they were
 # paths; this keeps them as Inno Setup's switches. Elsewhere it changes nothing.
-MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 "$iscc" /Q "/DAppVersion=$version" "/DSourceDir=$(winpath "$out")" "/DIconFile=$(winpath "$icon")" "/DOutputName=$setup" installer.iss
+MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 "$iscc" /Q "/DAppVersion=$version" "/DAppNumber=${version%%-*}" "/DSourceDir=$(winpath "$out")" "/DIconFile=$(winpath "$icon")" "/DOutputName=$setup" installer.iss
 du -sh "dist/$setup.exe"

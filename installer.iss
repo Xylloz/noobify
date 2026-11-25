@@ -1,11 +1,16 @@
 ; The installer for noobify, built by package.sh with Inno Setup 6:
-;   ISCC /DAppVersion=0.1.1 /DSourceDir=<the packaged folder> /DIconFile=<noobify.ico> /DOutputName=<file name> installer.iss
+;   ISCC /DAppVersion=0.1.1 [/DAppNumber=0.1.1] /DSourceDir=<the packaged folder> /DIconFile=<noobify.ico> /DOutputName=<file name> installer.iss
 ; It installs for the current user only, so it never asks for administrator rights, and
 ; noobify can keep the yt-dlp in its own tools folder up to date.
 
 #define AppName "noobify"
 #define AppExe "noobify.exe"
 #define Publisher "xylloz"
+; Windows' version numbers are numbers only: an experimental version (0.5.0-beta.1)
+; passes its numbers (0.5.0) as AppNumber.
+#ifndef AppNumber
+  #define AppNumber AppVersion
+#endif
 
 [Setup]
 ; Identifies noobify to Windows across versions: a newer installer upgrades in place.
@@ -16,8 +21,9 @@ AppVerName={#AppName} {#AppVersion}
 AppPublisher={#Publisher}
 AppCopyright=Copyright (c) 2026 {#Publisher}
 ; What Explorer shows for the setup program itself.
-VersionInfoVersion={#AppVersion}
-VersionInfoProductVersion={#AppVersion}
+VersionInfoVersion={#AppNumber}
+VersionInfoProductVersion={#AppNumber}
+VersionInfoProductTextVersion={#AppVersion}
 VersionInfoProductName={#AppName}
 VersionInfoCompany={#Publisher}
 VersionInfoDescription={#AppName} setup
