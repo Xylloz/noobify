@@ -529,6 +529,9 @@ struct App {
     /// The side panel shows the listening party (who is in it, inviting) in place of the
     /// queue: the party button in the player bar opens it, the Queue button goes back.
     side_party: bool,
+    /// The queue was showing when the party was opened over it: closing the party goes
+    /// back to it, not away with the whole panel.
+    queue_under_party: bool,
     /// The queue song being dragged to a new place: its place among those to come.
     queue_drag: Option<usize>,
     /// The library row being dragged to a place among the pins (see `pinned`).
@@ -1470,6 +1473,7 @@ impl App {
             filter: String::new(),
             show_queue: true,
             side_party: false,
+            queue_under_party: false,
             queue_drag: None,
             lib_drag: None,
             title_edit: None,

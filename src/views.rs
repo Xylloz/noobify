@@ -3682,8 +3682,13 @@ impl App {
                     (true, false) => format!("You're hosting a listening party ({} in it). Click to see who's here", crate::along::party_size().min(10)),
                 };
                 if pill(ui, &words, in_party || party_shown, &hint) {
-                    self.show_queue = !party_shown;
-                    self.side_party = true;
+                    if party_shown {
+                        self.close_party_view();
+                    } else {
+                        // Opened over the queue, it goes back to it when closed.
+                        self.queue_under_party = queue_shown;
+                        (self.show_queue, self.side_party) = (true, true);
+                    }
                     self.side_visit += 1;
                 }
                 if ctl(ui, "\u{f066}", 14.0, p.dim, "Mini player: a small window that stays on top").clicked() {
@@ -3914,6 +3919,17 @@ impl App {
         }
     }
 
+    /// Closes the party's view of the side panel: back to the queue if it was open under
+    /// the party, else the panel goes.
+    fn close_party_view(&mut self) {
+        if self.queue_under_party {
+            self.side_party = false;
+        } else {
+            self.show_queue = false;
+        }
+        self.queue_under_party = false;
+    }
+
     /// The side panel as the listening party: who is in it (the host first, then the
     /// others in the order they came), inviting someone, those asking to join, and
     /// leaving or ending it. Outside a party, starting one.
@@ -3925,8 +3941,9 @@ impl App {
         // The heading and the close button in one row, as the queue's tabs are.
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
         let close = Rect::from_center_size(pos2(row.right() - 11.0, row.center().y), vec2(22.0, 22.0));
-        if ctl_at(ui, close, "side-close", "\u{f00d}", 13.0, p.dim, "Hide this panel. The party button in the player bar brings it back.").clicked() {
-            self.show_queue = false;
+        let hint = if self.queue_under_party { "Close the party view and go back to the queue. The party button in the player bar brings it back." } else { "Hide this panel. The party button in the player bar brings it back." };
+        if ctl_at(ui, close, "side-close", "\u{f00d}", 13.0, p.dim, hint).clicked() {
+            self.close_party_view();
         }
         let words = ui.painter().text(pos2(row.left() + 5.0, row.center().y), Align2::LEFT_CENTER, "Listening party", FontId::new(15.0, theme::bold()), p.text);
         if in_party {
