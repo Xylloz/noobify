@@ -866,7 +866,7 @@ fn music_file() -> std::path::PathBuf {
 /// Whether YouTube itself files this video under Music (lectures, gameplay, vlogs and
 /// the like are filed elsewhere).
 fn filed_as_music(id: &str) -> Option<bool> {
-    asked("api");
+    asked("music");
     let body = serde_json::json!({ "videoId": id, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en" } } });
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build().into();
     let v: Value = agent.post("https://music.youtube.com/youtubei/v1/player?prettyPrint=false").send_json(&body).ok()?.body_mut().read_json().ok()?;
@@ -1678,11 +1678,6 @@ pub fn asks_of(kinds: &[&str], window: Duration) -> usize {
     ASKS.lock().unwrap().iter().rev().take_while(|(at, _)| at.elapsed() <= window).filter(|(_, k)| kinds.contains(k)).count()
 }
 
-/// How many requests of YouTube in the last `window`.
-pub fn asks_in(window: Duration) -> usize {
-    ASKS.lock().unwrap().iter().rev().take_while(|(at, _)| at.elapsed() <= window).count()
-}
-
 /// How fast noobify has been asking YouTube lately.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Pace {
@@ -1698,8 +1693,12 @@ pub enum Pace {
 /// The pace of the last ten minutes, against what YouTube lets a guest have: about 300
 /// videos an hour (yt-dlp's finding), 50 in ten minutes. Busy from 30, hot from 45.
 /// (Listening as usual comes to well under 20.)
+/// Only songs being started count (a song's page and its audio): that is what YouTube
+/// limits, and what skipping fast does. Searches, Home's checks of which videos are
+/// music (up to 200 at once) and the like are counted for the trace but not here: they
+/// made noobify "hot" with nothing played, and music videos and captions stopped.
 pub fn pace() -> Pace {
-    match asks_in(Duration::from_secs(600)) {
+    match asks_of(&["page", "audio"], Duration::from_secs(600)) {
         n if n >= 45 => Pace::Hot,
         n if n >= 30 => Pace::Busy,
         _ => Pace::Calm,
@@ -3042,6 +3041,28 @@ fn fragmented(path: &std::path::Path) -> bool {
     let mut head = Vec::with_capacity(64 * 1024);
     let read = std::fs::File::open(path).and_then(|f| f.take(64 * 1024).read_to_end(&mut head));
     read.is_ok() && head.get(4..8) == Some(b"ftyp") && head.windows(4).any(|w| w == b"mvex" || w == b"moof")
+}
+
+#[cfg(test)]
+mod pace_tests {
+    /// Home checking 200 videos, and searches, leave the pace calm: only songs being
+    /// started make it busy, and stop music videos and captions when hot.
+    #[test]
+    fn only_songs_started_set_the_pace() {
+        for _ in 0..200 {
+            super::asked("music");
+        }
+        for _ in 0..30 {
+            super::asked("api");
+            super::asked("kind");
+        }
+        assert_eq!(super::pace(), super::Pace::Calm);
+        for _ in 0..23 {
+            super::asked("page");
+            super::asked("audio");
+        }
+        assert_eq!(super::pace(), super::Pace::Hot);
+    }
 }
 
 #[cfg(test)]

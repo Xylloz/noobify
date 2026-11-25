@@ -97,7 +97,7 @@ pub fn kind(id: &str) -> Option<Kind> {
     if let Some(known) = known_kind(id) {
         return Some(known);
     }
-    crate::youtube::asked("api");
+    crate::youtube::asked("kind");
     let body = serde_json::json!({ "videoId": id, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en" } } });
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build().into();
     let v: serde_json::Value = agent.post("https://music.youtube.com/youtubei/v1/player?prettyPrint=false").send_json(&body).ok()?.body_mut().read_json().ok()?;
