@@ -73,11 +73,16 @@ fn file() -> std::path::PathBuf {
     config::dir().join("plays.jsonl")
 }
 
+/// The artist a listen is logged under: the first credited.
+fn first_artist(t: &Track) -> String {
+    t.credits.first().map(|c| c.0.clone()).unwrap_or_else(|| t.artists.split([',', '&']).next().unwrap_or_default().trim().to_owned())
+}
+
 /// Adds one listen to the log: a line of its own, so nothing already there is rewritten.
 pub fn note(t: &Track, began: u64, ms: u32) {
     // A video's "album" is a guess unless the song was found in a catalogue.
     let known = !crate::youtube::is_track(&t.uri) || crate::youtube::is_record(&t.uri);
-    let artist = t.credits.first().map(|c| c.0.clone()).unwrap_or_else(|| t.artists.split([',', '&']).next().unwrap_or_default().trim().to_owned());
+    let artist = first_artist(t);
     let play = Play { at: began, ms, uri: t.uri.clone(), name: t.name.clone(), artist, album: if known { t.album.clone() } else { String::new() }, art: t.art.clone(), dur: t.duration_ms, from: String::new() };
     let Ok(line) = serde_json::to_string(&play) else { return };
     let _ = std::fs::create_dir_all(config::dir());
@@ -93,6 +98,47 @@ pub fn load() -> Vec<Play> {
     plays
 }
 
+/// When each song was last played, by uri and by its name and artist (so a song played
+/// from YouTube counts for the same song on Spotify): read from the log once, and again
+/// only once the log has grown.
+pub fn last_played() -> std::sync::Arc<std::collections::HashMap<String, u64>> {
+    use std::sync::{Arc, Mutex};
+    static READ: Mutex<Option<(u64, Arc<std::collections::HashMap<String, u64>>)>> = Mutex::new(None);
+    let size = std::fs::metadata(file()).map(|m| m.len()).unwrap_or(0);
+    let mut read = crate::lock(&READ);
+    if let Some((_, last)) = read.as_ref().filter(|(was, _)| *was == size) {
+        return last.clone();
+    }
+    let mut last = std::collections::HashMap::new();
+    for play in load() {
+        let at = play.at;
+        for key in [play.uri.clone(), play.song()] {
+            let known = last.entry(key).or_insert(at);
+            *known = (*known).max(at);
+        }
+    }
+    let last = Arc::new(last);
+    *read = Some((size, last.clone()));
+    last
+}
+
+/// When `t` was last played, from `last_played`.
+pub fn played_at(last: &std::collections::HashMap<String, u64>, t: &Track) -> Option<u64> {
+    let song = Play { name: t.name.clone(), artist: first_artist(t), ..Default::default() }.song();
+    last.get(&t.uri).or_else(|| last.get(&song)).copied()
+}
+
+/// A time written out in UTC, "2023-05-01T12:34:56Z" or "2023-05-01 12:34", in unix
+/// seconds: `None` when it isn't one (it needs the minutes at least).
+pub(crate) fn unix_of(stamp: &str) -> Option<u64> {
+    let n: Vec<i64> = stamp.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
+    if n.len() < 5 {
+        return None;
+    }
+    let at = from_civil(n[0], n[1] as u32, n[2] as u32) * 86_400 + n[3] * 3600 + n[4] * 60 + n.get(5).copied().unwrap_or(0);
+    u64::try_from(at).ok()
+}
+
 /// The listens in one file of Spotify's "Download your data" export, either kind:
 /// the extended history (`Streaming_History_Audio_*.json`) or the account data's
 /// shorter one (`StreamingHistory_music_*.json`). Podcasts and listens under thirty
@@ -105,12 +151,10 @@ fn parse_export(text: &str) -> Vec<Play> {
             let (name, artist) = (word(v, "master_metadata_track_name", "trackName"), word(v, "master_metadata_album_artist_name", "artistName"));
             let ms = v["ms_played"].as_u64().or(v["msPlayed"].as_u64())?;
             // The time given is when the listen ended, in UTC: "2023-05-01T12:34:56Z" or "2023-05-01 12:34".
-            let stamp = word(v, "ts", "endTime");
-            let n: Vec<i64> = stamp.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).filter_map(|s| s.parse().ok()).collect();
-            if name.is_empty() || artist.is_empty() || ms < 30_000 || n.len() < 5 {
+            if name.is_empty() || artist.is_empty() || ms < 30_000 {
                 return None;
             }
-            let ended = from_civil(n[0], n[1] as u32, n[2] as u32) * 86_400 + n[3] * 3600 + n[4] * 60 + n.get(5).copied().unwrap_or(0);
+            let ended = unix_of(&word(v, "ts", "endTime"))? as i64;
             let uri = v["spotify_track_uri"].as_str().map(str::to_owned).unwrap_or_else(|| format!("import:{}:{}", artist.to_lowercase(), name.to_lowercase()));
             Some(Play { at: (ended - (ms / 1000) as i64).max(0) as u64, ms: ms.min(u32::MAX as u64) as u32, uri, name, artist, album: word(v, "master_metadata_album_album_name", "albumName"), art: None, dur: 0, from: "spotify-export".into() })
         })
@@ -317,7 +361,7 @@ fn offset() -> i64 {
 }
 
 /// The local day a moment falls on (days since 1970).
-fn day_of(at: u64) -> i64 {
+pub(crate) fn day_of(at: u64) -> i64 {
     (at as i64 + offset()).div_euclid(86_400)
 }
 
@@ -338,7 +382,7 @@ pub fn civil(day: i64) -> (i64, u32, u32) {
 }
 
 /// The day (counted from 1970) of a date.
-fn from_civil(y: i64, m: u32, d: u32) -> i64 {
+pub(crate) fn from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
     let doy = (153 * (if m > 2 { m as i64 - 3 } else { m as i64 + 9 }) + 2) / 5 + d as i64 - 1;

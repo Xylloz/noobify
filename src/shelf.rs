@@ -91,6 +91,8 @@ pub struct Listed {
     /// Their user name, not what they are called.
     pub owner: String,
     pub art: Option<String>,
+    /// When it was put in the list, in unix seconds (0 when not known).
+    pub added: u64,
 }
 
 /// The listener's playlists, their own and the ones they follow, in their order.
@@ -131,7 +133,8 @@ pub async fn playlists(session: &Session) -> Result<Vec<Listed>, String> {
             if let Some(revision) = inner(about, 1).first() {
                 crate::lists::note_latest(id, revision, number(about, 3).map(|n| n as usize));
             }
-            found.push(Some(Listed { id: id.to_owned(), name, owner: text(about, 5), art: sized.map(|(_, url)| url).or(own) }));
+            let added = inner(item, 2).first().and_then(|attributes| number(attributes, 2)).unwrap_or(0) / 1000;
+            found.push(Some(Listed { id: id.to_owned(), name, owner: text(about, 5), art: sized.map(|(_, url)| url).or(own), added }));
         }
         if total.is_none_or(|total| found.len() >= total) || found.len() == before {
             break;
@@ -256,12 +259,13 @@ pub async fn library(session: &Session) -> Result<(Vec<Card>, Vec<Card>, Vec<Car
                 Some(art) => Some(art),
                 None => first_cover(&session, &list.id).await,
             };
-            Some(Card { id: list.id, name: list.name, sub: owner, art, date: String::new(), by: Vec::new() })
+            Some(Card { id: list.id, name: list.name, sub: owner, art, date: String::new(), by: Vec::new(), added: list.added })
         }
     })
     .await;
-    let uris = |found: Result<Vec<(String, u64)>, String>, kind: &str| -> Vec<SpotifyUri> { found.unwrap_or_default().iter().filter(|(uri, _)| uri.starts_with(kind)).filter_map(|(uri, _)| SpotifyUri::from_uri(uri).ok()).collect() };
-    let albums = each(uris(kept_here, "spotify:album:"), |uri| {
+    // (Each with when it was saved or followed.)
+    let uris = |found: &Result<Vec<(String, u64)>, String>, kind: &str| -> Vec<(SpotifyUri, u64)> { found.as_ref().map(Vec::as_slice).unwrap_or_default().iter().filter(|(uri, _)| uri.starts_with(kind)).filter_map(|(uri, at)| Some((SpotifyUri::from_uri(uri).ok()?, *at))).collect() };
+    let albums = each(uris(&kept_here, "spotify:album:"), |(uri, added)| {
         let session = session.clone();
         async move {
             let album = librespot_metadata::Album::get(&session, &uri).await.ok()?;
@@ -272,15 +276,16 @@ pub async fn library(session: &Session) -> Result<(Vec<Card>, Vec<Card>, Vec<Car
                 art: picture(album.covers.0.iter().chain(album.cover_group.0.iter()), 320),
                 date: format!("{:04}-{:02}-{:02}", album.date.year(), album.date.month() as u8, album.date.day()),
                 by: album.artists.0.iter().map(|a| (a.name.clone(), a.id.to_id().unwrap_or_default())).collect(),
+                added,
             })
         }
     })
     .await;
-    let artists = each(uris(followed, "spotify:artist:"), |uri| {
+    let artists = each(uris(&followed, "spotify:artist:"), |(uri, added)| {
         let session = session.clone();
         async move {
             let artist = librespot_metadata::Artist::get(&session, &uri).await.ok()?;
-            Some(Card { id: uri.to_id().ok()?, name: artist.name.clone(), sub: "Artist".into(), art: picture(artist.portraits.0.iter().chain(artist.portrait_group.0.iter()), 320), date: String::new(), by: Vec::new() })
+            Some(Card { id: uri.to_id().ok()?, name: artist.name.clone(), sub: "Artist".into(), art: picture(artist.portraits.0.iter().chain(artist.portrait_group.0.iter()), 320), date: String::new(), by: Vec::new(), added })
         }
     })
     .await;
@@ -322,9 +327,11 @@ pub async fn liked_timed(session: &Session) -> Result<Vec<(String, u64)>, String
 }
 
 /// What a playlist lists, as far as it can be shown: its songs by uri in order (local
-/// files among them, see `local_song`), and how many podcast episodes it also has.
+/// files among them, see `local_song`), when each was put in (unix seconds, 0 when not
+/// known: beside `uris`), and how many podcast episodes it also has.
 pub struct Listing {
     pub uris: Vec<String>,
+    pub added: Vec<u64>,
     pub episodes: usize,
 }
 
@@ -345,18 +352,19 @@ impl Listing {
 }
 
 impl Listing {
-    /// What a playlist lists, from all its items (songs, local files and episodes).
-    pub fn of(items: &[String]) -> Self {
-        let episodes = items.iter().filter(|u| u.starts_with("spotify:episode:")).count();
-        let uris = items.iter().filter(|u| u.starts_with("spotify:track:") || u.starts_with("spotify:local:")).cloned().collect();
-        Listing { uris, episodes }
+    /// What a playlist lists, from all its items (songs, local files and episodes,
+    /// each with when it was put in).
+    pub fn of(items: &[(String, u64)]) -> Self {
+        let episodes = items.iter().filter(|(u, _)| u.starts_with("spotify:episode:")).count();
+        let (uris, added) = items.iter().filter(|(u, _)| u.starts_with("spotify:track:") || u.starts_with("spotify:local:")).cloned().unzip();
+        Listing { uris, added, episodes }
     }
 }
 
-/// All of a playlist's items by uri, in its order, however long it is, and its
-/// revision: one request. (Kept and brought up to date by `lists`, which is what
-/// asks for this.)
-pub async fn playlist_items(session: &Session, id: &str) -> Result<(Vec<String>, Vec<u8>), String> {
+/// All of a playlist's items by uri, in its order, however long it is, each with when
+/// it was put in (unix seconds), and its revision: one request. (Kept and brought up
+/// to date by `lists`, which is what asks for this.)
+pub async fn playlist_items(session: &Session, id: &str) -> Result<(Vec<(String, u64)>, Vec<u8>), String> {
     use librespot_metadata::{Metadata, Playlist};
     let uri = SpotifyUri::from_uri(&format!("spotify:playlist:{id}")).map_err(|e| e.to_string())?;
     // Spotify refuses a playlist its owner deleted or made private, though it
@@ -365,7 +373,8 @@ pub async fn playlist_items(session: &Session, id: &str) -> Result<(Vec<String>,
         let said = e.to_string();
         if said.contains("403") || said.contains("404") || said.contains("Permission denied") || said.contains("not found") { crate::PLAYLIST_GONE.to_owned() } else { said }
     })?;
-    Ok((list.tracks().filter_map(|u| u.to_uri().ok()).collect(), list.revision.clone()))
+    let items = list.contents.items.iter().filter_map(|item| Some((item.id.to_uri().ok()?, item.attributes.timestamp.as_timestamp_ms().max(0) as u64 / 1000)));
+    Ok((items.collect(), list.revision.clone()))
 }
 
 /// A local file in a playlist (`spotify:local:artist:album:title:seconds`, each part
@@ -539,7 +548,7 @@ mod listing_tests {
 
     #[test]
     fn the_note_says_what_is_shown_differently() {
-        let l = |uris: &[&str], episodes| Listing { uris: uris.iter().map(|u| u.to_string()).collect(), episodes };
+        let l = |uris: &[&str], episodes| Listing { uris: uris.iter().map(|u| u.to_string()).collect(), added: vec![0; uris.len()], episodes };
         assert_eq!(l(&["spotify:track:a"], 0).note(), "");
         assert_eq!(l(&["spotify:local:a:b:c:1"], 0).note(), "1 local file from your computer is played from YouTube.");
         assert_eq!(l(&["spotify:local:a:b:c:1", "spotify:local:a:b:d:1"], 3).note(), "2 local files from your computer are played from YouTube · 3 podcast episodes are not shown.");

@@ -8,8 +8,8 @@
 //! again only when the changes can't be laid over the copy with certainty: songs
 //! moved about, or a diff that doesn't come out at the length Spotify gives.
 //!
-//! Only the shape is kept (which songs, in which order); what each song is called is
-//! looked up and kept apart (see `player::tracks_of`).
+//! Only the shape is kept (which songs, in which order, and when each was put in);
+//! what each song is called is looked up and kept apart (see `player::tracks_of`).
 
 use crate::shelf::{self, Listing};
 use librespot_core::Session;
@@ -23,6 +23,19 @@ struct Kept {
     revision: String,
     /// Every item, in order: songs, local files, podcast episodes.
     items: Vec<String>,
+    /// When each item was put in the playlist, in unix seconds (0 when not known),
+    /// beside `items`. Copies kept before these were have none.
+    #[serde(default)]
+    added: Vec<u64>,
+}
+
+/// An item of a playlist, and when it was put in (unix seconds; 0 when not known).
+type Item = (String, u64);
+
+impl Kept {
+    fn entries(&self) -> Vec<Item> {
+        self.items.iter().enumerate().map(|(i, uri)| (uri.clone(), self.added.get(i).copied().unwrap_or(0))).collect()
+    }
 }
 
 /// What is kept on disk.
@@ -137,10 +150,11 @@ pub fn holds(id: &str, uri: &str) -> Option<bool> {
     current(id).map(|k| k.items.iter().any(|i| i == uri))
 }
 
-pub(crate) fn keep(id: &str, revision: &[u8], items: Vec<String>) {
+pub(crate) fn keep(id: &str, revision: &[u8], entries: Vec<Item>) {
     // (Just read: current, as of now.)
-    note_latest(id, revision, Some(items.len()));
-    let copy = Kept { revision: hex(revision), items };
+    note_latest(id, revision, Some(entries.len()));
+    let (items, added) = entries.into_iter().unzip();
+    let copy = Kept { revision: hex(revision), items, added };
     save(|s| drop(s.lists.insert(id.to_owned(), copy)));
 }
 
@@ -154,6 +168,9 @@ pub async fn listing(session: &Session, id: &str) -> Result<(Listing, bool), Str
         w.retain(|x| x != id);
         asked
     };
+    // A copy kept before the items' dates were is read whole once, for them: changes
+    // laid over it would leave its songs undated for good.
+    let whole = whole || kept(|all| all.get(id).is_some_and(|k| k.added.len() != k.items.len()));
     if whole {
         let (items, revision) = shelf::playlist_items(session, id).await?;
         keep(id, &revision, items.clone());
@@ -161,12 +178,12 @@ pub async fn listing(session: &Session, id: &str) -> Result<(Listing, bool), Str
         return Ok((Listing::of(&items), true));
     }
     if let Some(copy) = current(id).filter(|_| lately(id)) {
-        return Ok((Listing::of(&copy.items), false));
+        return Ok((Listing::of(&copy.entries()), false));
     }
     let want = latest(id).and_then(|l| l.1);
     if let Some(copy) = kept(|all| all.get(id).cloned()) {
         match changes(session, id, &unhex(&copy.revision)).await {
-            Some(Changes::Ops(ops, to)) => match apply(copy.items.clone(), &ops) {
+            Some(Changes::Ops(ops, to)) => match apply(copy.entries(), &ops) {
                 Some(items) if want.is_none_or(|n| n == items.len()) => {
                     log::info!("lists: brought a playlist up to date from {} changes", ops.len());
                     keep(id, &to, items.clone());
@@ -185,7 +202,7 @@ pub async fn listing(session: &Session, id: &str) -> Result<(Listing, bool), Str
         // which catches songs added and recent ones changed.
         let from = copy.items.len().saturating_sub(TAIL);
         if let Some((fetched, total, to)) = read_from(session, id, from).await {
-            if let Some(items) = with_tail(copy.items, from, fetched, total).filter(|items| want.is_none_or(|n| n == items.len())) {
+            if let Some(items) = with_tail(copy.entries(), from, fetched, total).filter(|items| want.is_none_or(|n| n == items.len())) {
                 log::info!("lists: brought a playlist up to date from its last songs");
                 keep(id, &to, items.clone());
                 save(|s| s.by_tail += 1);
@@ -227,7 +244,7 @@ pub async fn probe(session: &Session) {
             Some((fetched, total, _)) => println!(
                 "playlist {n}, last songs: OK, {} read of {total}; {}",
                 fetched.len(),
-                if with_tail(copy.items.clone(), from, fetched, total).is_some() { "lays over the copy" } else { "changed further up" }
+                if with_tail(copy.entries(), from, fetched, total).is_some() { "lays over the copy" } else { "changed further up" }
             ),
             None => println!("playlist {n}, last songs: not given"),
         }
@@ -239,7 +256,7 @@ const TAIL: usize = 20;
 
 /// Reads the playlist `id` from the index `from` to its end, a page at a time: those
 /// items, how many it has in all, and its revision. `None` when it couldn't be read.
-async fn read_from(session: &Session, id: &str, from: usize) -> Option<(Vec<String>, usize, Vec<u8>)> {
+async fn read_from(session: &Session, id: &str, from: usize) -> Option<(Vec<Item>, usize, Vec<u8>)> {
     const PAGE: usize = 100;
     let mut items = Vec::new();
     let mut revision = None;
@@ -259,7 +276,7 @@ async fn read_from(session: &Session, id: &str, from: usize) -> Option<(Vec<Stri
             return None;
         }
         revision = Some(at);
-        let page = shelf::inner(&body, 5).first().map(|c| uris(c)).unwrap_or_default();
+        let page = shelf::inner(&body, 5).first().map(|c| entries(c)).unwrap_or_default();
         let got = page.len();
         items.extend(page);
         if from + items.len() >= total || got == 0 {
@@ -268,9 +285,16 @@ async fn read_from(session: &Session, id: &str, from: usize) -> Option<(Vec<Stri
     }
 }
 
-/// The uris of a list of items (`ListItems`).
-fn uris(contents: &[u8]) -> Vec<String> {
-    shelf::inner(contents, 3).into_iter().map(|item| String::from_utf8_lossy(shelf::inner(item, 1).first().copied().unwrap_or_default()).into_owned()).collect()
+/// The items of a list of items (`ListItems`).
+fn entries(contents: &[u8]) -> Vec<Item> {
+    shelf::inner(contents, 3).into_iter().map(entry).collect()
+}
+
+/// One `Item`: its uri, and when it was put in (its attributes' timestamp, in ms).
+fn entry(item: &[u8]) -> Item {
+    let uri = String::from_utf8_lossy(shelf::inner(item, 1).first().copied().unwrap_or_default()).into_owned();
+    let at = shelf::inner(item, 2).first().and_then(|attributes| shelf::number(attributes, 2)).unwrap_or(0) / 1000;
+    (uri, at)
 }
 
 /// A copy with everything from the index `from` on swapped for what Spotify lists
@@ -278,12 +302,12 @@ fn uris(contents: &[u8]) -> Vec<String> {
 /// `from` can't be taken as unchanged. That is when the first song read again isn't
 /// the one the copy has there: songs were added or taken out further up, moving
 /// everything along.
-fn with_tail(mut copy: Vec<String>, from: usize, fetched: Vec<String>, total: usize) -> Option<Vec<String>> {
-    if from > copy.len() || from + fetched.len() != total || fetched.iter().any(|u| u.is_empty()) {
+fn with_tail(mut copy: Vec<Item>, from: usize, fetched: Vec<Item>, total: usize) -> Option<Vec<Item>> {
+    if from > copy.len() || from + fetched.len() != total || fetched.iter().any(|(u, _)| u.is_empty()) {
         return None;
     }
-    if let Some(anchor) = copy.get(from) {
-        if fetched.first() != Some(anchor) {
+    if let Some((anchor, _)) = copy.get(from) {
+        if fetched.first().map(|(u, _)| u) != Some(anchor) {
             return None;
         }
     }
@@ -298,13 +322,13 @@ enum Changes {
     Ops(Vec<Op>, Vec<u8>),
     /// The playlist whole, as it is now (Spotify sends this when the revision asked
     /// about is too old to tell the changes from).
-    Whole(Vec<String>, Vec<u8>),
+    Whole(Vec<Item>, Vec<u8>),
 }
 
 #[derive(Debug, PartialEq)]
 enum Op {
     /// Items put in at an index (`None`: at the end).
-    Add(Option<usize>, Vec<String>),
+    Add(Option<usize>, Vec<Item>),
     /// Items taken out: from an index, how many.
     Rem(usize, usize),
     /// A change that doesn't touch which items there are or their order.
@@ -392,7 +416,7 @@ fn read_changes(body: &[u8]) -> Option<Changes> {
     if shelf::number(contents, 2).unwrap_or(0) != 0 {
         return None;
     }
-    Some(Changes::Whole(uris(contents), revision?))
+    Some(Changes::Whole(entries(contents), revision?))
 }
 
 fn read_op(op: &[u8]) -> Op {
@@ -400,9 +424,9 @@ fn read_op(op: &[u8]) -> Op {
     match shelf::number(op, 1) {
         Some(2) => {
             let Some(add) = shelf::inner(op, 2).first().copied() else { return Op::Unsure };
-            let items: Vec<String> = shelf::inner(add, 2).into_iter().map(|item| String::from_utf8_lossy(shelf::inner(item, 1).first().copied().unwrap_or_default()).into_owned()).collect();
+            let items: Vec<Item> = shelf::inner(add, 2).into_iter().map(entry).collect();
             // Put in next to a given item rather than at an index: read whole instead.
-            if !shelf::inner(add, 6).is_empty() || !shelf::inner(add, 7).is_empty() || items.iter().any(|i| i.is_empty()) {
+            if !shelf::inner(add, 6).is_empty() || !shelf::inner(add, 7).is_empty() || items.iter().any(|(u, _)| u.is_empty()) {
                 return Op::Unsure;
             }
             if flag(add, 5) {
@@ -426,7 +450,7 @@ fn read_op(op: &[u8]) -> Op {
 }
 
 /// Lays changes over a copy: `None` when one can't be, with certainty.
-fn apply(mut items: Vec<String>, ops: &[Op]) -> Option<Vec<String>> {
+fn apply(mut items: Vec<Item>, ops: &[Op]) -> Option<Vec<Item>> {
     for op in ops {
         match op {
             Op::Add(at, new) => {
@@ -455,7 +479,7 @@ mod tests {
 
     #[test]
     fn a_playlists_changes_are_laid_over_the_copy_kept() {
-        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let s = |v: &[&str]| v.iter().map(|x| (x.to_string(), 0)).collect::<Vec<_>>();
         let copy = s(&["a", "b", "c"]);
         assert_eq!(apply(copy.clone(), &[Op::Add(None, s(&["d"]))]), Some(s(&["a", "b", "c", "d"])));
         assert_eq!(apply(copy.clone(), &[Op::Add(Some(0), s(&["z"])), Op::Rem(2, 1)]), Some(s(&["z", "a", "c"])));
@@ -469,7 +493,7 @@ mod tests {
     #[test]
     fn a_copys_last_songs_are_swapped_for_spotifys() {
         use super::with_tail;
-        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let s = |v: &[&str]| v.iter().map(|x| (x.to_string(), 0)).collect::<Vec<_>>();
         let copy = s(&["a", "b", "c", "d"]);
         // Two added at the end, and a recent one swapped.
         assert_eq!(with_tail(copy.clone(), 2, s(&["c", "x", "e", "f"]), 6), Some(s(&["a", "b", "c", "x", "e", "f"])));
@@ -494,7 +518,15 @@ mod tests {
         fn num(n: u64, v: u8) -> Vec<u8> {
             vec![(n << 3) as u8, v]
         }
-        let item = field(1, b"spotify:track:new");
+        // (Put in on May 11, 2018: its timestamp is in ms, a varint.)
+        let mut stamp = vec![2 << 3];
+        let mut ms = 1_526_040_000_000u64;
+        while ms >= 0x80 {
+            stamp.push(ms as u8 | 0x80);
+            ms >>= 7;
+        }
+        stamp.push(ms as u8);
+        let item = [field(1, b"spotify:track:new"), field(2, &stamp)].concat();
         let add = [field(2, &item), num(4, 1)].concat();
         let op_add = [num(1, 2), field(2, &add)].concat();
         let rem = [num(1, 0), num(2, 1)].concat();
@@ -503,7 +535,7 @@ mod tests {
         let body = [field(1, b"new-revision"), field(6, &diff)].concat();
         match super::read_changes(&body) {
             Some(super::Changes::Ops(ops, to)) => {
-                assert_eq!(ops, vec![Op::Add(None, vec!["spotify:track:new".into()]), Op::Rem(0, 1)]);
+                assert_eq!(ops, vec![Op::Add(None, vec![("spotify:track:new".into(), 1_526_040_000)]), Op::Rem(0, 1)]);
                 assert_eq!(to, b"new-revision");
             }
             _ => panic!("the diff is read"),

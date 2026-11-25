@@ -975,7 +975,7 @@ fn music_lists(lists: Vec<Card>) -> Vec<Card> {
 fn long_card(t: &Track) -> Card {
     let (id, secs) = (video_id(t), t.duration_ms / 1000);
     let length = if secs >= 3600 { format!("{} h {} min", secs / 3600, secs % 3600 / 60) } else { format!("{} min", secs / 60) };
-    Card { id: watch_url(&id), name: t.name.clone(), sub: format!("{length} · {}", t.artists), art: thumb(&id), date: String::new(), by: Vec::new() }
+    Card { id: watch_url(&id), name: t.name.clone(), sub: format!("{length} · {}", t.artists), art: thumb(&id), date: String::new(), by: Vec::new(), added: 0 }
 }
 
 /// What is being played a lot right now, around what the listener plays.
@@ -1173,9 +1173,9 @@ pub fn video_card(t: &Track) -> Card {
     let id = t.uri.trim_start_matches("youtube:");
     if is_sound(&t.uri) {
         // Marked, so it is plain where a cover leads.
-        return Card { id: watch_url(id), name: t.name.clone(), sub: format!("SoundCloud · {}", t.artists), art: t.art_big.clone().or(t.art.clone()), date: String::new(), by: Vec::new() };
+        return Card { id: watch_url(id), name: t.name.clone(), sub: format!("SoundCloud · {}", t.artists), art: t.art_big.clone().or(t.art.clone()), date: String::new(), by: Vec::new(), added: 0 };
     }
-    Card { id: watch_url(id), name: t.name.clone(), sub: t.artists.clone(), art: thumb(id), date: String::new(), by: Vec::new() }
+    Card { id: watch_url(id), name: t.name.clone(), sub: t.artists.clone(), art: thumb(id), date: String::new(), by: Vec::new(), added: 0 }
 }
 
 /// What YouTube adds to Home.
@@ -1331,7 +1331,7 @@ fn direct_playlists(topic: &str) -> Vec<Card> {
             let name = l["metadata"]["lockupMetadataViewModel"]["title"]["content"].as_str()?;
             let art = l["contentImage"]["collectionThumbnailViewModel"]["primaryThumbnail"]["thumbnailViewModel"]["image"]["sources"][0]["url"].as_str().map(str::to_owned);
             let by = lockup_text(l, 0, 0);
-            Some(Card { id: format!("https://www.youtube.com/playlist?list={id}"), name: name.to_owned(), sub: if by.is_empty() { "Playlist".into() } else { by.to_owned() }, art, date: String::new(), by: Vec::new() })
+            Some(Card { id: format!("https://www.youtube.com/playlist?list={id}"), name: name.to_owned(), sub: if by.is_empty() { "Playlist".into() } else { by.to_owned() }, art, date: String::new(), by: Vec::new(), added: 0 })
         })
         .take(14)
         .collect()
@@ -1380,7 +1380,7 @@ pub fn playlists(topic: &str) -> Vec<Card> {
             let url = e["url"].as_str().filter(|u| u.contains("list="))?;
             let art = e["thumbnails"].as_array().and_then(|t| t.last()).and_then(|t| t["url"].as_str()).map(str::to_owned);
             let by = channel(e);
-            Some(Card { id: url.to_owned(), name: text(&e["title"]), sub: if by.is_empty() { "Playlist".into() } else { by }, art, date: String::new(), by: Vec::new() })
+            Some(Card { id: url.to_owned(), name: text(&e["title"]), sub: if by.is_empty() { "Playlist".into() } else { by }, art, date: String::new(), by: Vec::new(), added: 0 })
         })
         .collect()
 }

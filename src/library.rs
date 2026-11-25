@@ -58,7 +58,8 @@ pub fn playlists(from_spotify: &[Card]) -> Vec<Card> {
     let own = load();
     let firsts = youtube::first_covers();
     let picked = |id: &str| own.covers.get(id).filter(|f| std::path::Path::new(f.as_str()).exists()).map(|f| file_url(f));
-    let made = own.lists.iter().map(|(id, name)| Card { id: id.clone(), name: name.clone(), art: picked(id).or_else(|| firsts.get(id).cloned()), ..Default::default() });
+    // (Made when its id says: "own:" and the time in ms.)
+    let made = own.lists.iter().map(|(id, name)| Card { id: id.clone(), name: name.clone(), art: picked(id).or_else(|| firsts.get(id).cloned()), added: id.strip_prefix("own:").and_then(|ms| ms.parse::<u64>().ok()).map_or(0, |ms| ms / 1000), ..Default::default() });
     let read = from_spotify.iter().map(|c| Card {
         name: own.names.get(&c.id).unwrap_or(&c.name).clone(),
         art: picked(&c.id).or_else(|| c.art.clone()).or_else(|| firsts.get(&c.id).cloned()),
@@ -141,7 +142,7 @@ pub fn follow(artist: &Card, on: bool) {
     change(|own| {
         own.artists.retain(|a| a.id != artist.id);
         if on {
-            own.artists.insert(0, artist.clone());
+            own.artists.insert(0, Card { added: crate::now_secs(), ..artist.clone() });
         }
     });
 }
@@ -185,10 +186,12 @@ pub fn add(id: &str, mut songs: Vec<Track>) {
     });
     let listed = crate::lists::songs(id).unwrap_or_default();
     songs.retain(|t| !back.contains(&t.uri) && !listed.contains(&t.uri));
+    // Each noted as put in now (for the playlist's Date added).
+    let now = crate::now_secs();
     youtube::edit_extras(id, |list| {
         for t in songs {
             if !list.iter().any(|x| x.uri == t.uri) {
-                list.push(t);
+                list.push(Track { added_at: now, ..t });
             }
         }
     });
@@ -286,15 +289,13 @@ pub fn set_unliked(uri: &str, on: bool) {
 mod tests {
     #[test]
     fn save_to_knows_which_playlists_hold_a_song() {
-        // A profile of its own, never the real one.
-        let home = std::env::temp_dir().join(format!("noobify-test-saveto-{}", std::process::id()));
-        unsafe { std::env::set_var("APPDATA", &home) };
+        crate::store::test_profile();
         let song = crate::api::Track { uri: "spotify:track:aaaaaaaaaaaaaaaaaaaaaa".into(), name: "Song".into(), ..Default::default() };
         let mine = super::create("Mine").id;
         let theirs = "37i9dQZF1DXcBWIGoYBM5M".to_owned();
         let unread = "0000000000000000000000".to_owned();
         let ids = [mine.clone(), theirs.clone(), unread.clone()];
-        crate::lists::keep(&theirs, b"revision", vec![song.uri.clone()]);
+        crate::lists::keep(&theirs, b"revision", vec![(song.uri.clone(), 0)]);
         let held = super::holding(&song.uri, &ids);
         assert_eq!((held[&mine], held[&theirs], held[&unread]), (Some(false), Some(true), None));
         // Ticked into one made here, unticked out of Spotify's.
@@ -312,7 +313,6 @@ mod tests {
         assert!(crate::youtube::extras(&theirs).is_empty());
         // A song not from Spotify is never in Spotify's own listing.
         assert_eq!(super::holding("youtube:abcdefghijk", &ids)[&unread], Some(false));
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

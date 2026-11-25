@@ -13,6 +13,8 @@ use eframe::egui::{
 use std::time::Duration;
 
 const ROW_H: f32 = 46.0;
+/// A song list's rows when it's shown compact.
+const COMPACT_ROW_H: f32 = 30.0;
 /// How many songs a search's All tab shows before its albums and artists.
 const SEARCH_FIRST: usize = 20;
 const CARD_MIN: f32 = 150.0;
@@ -59,6 +61,8 @@ enum Act {
     MoreReleases,
     /// Something done to a song from a file on this computer (see `local`).
     Local(Track, LocalDo),
+    /// Show the page's list this way (sorted, kept to, tight: see `arrange`).
+    Arrange(crate::arrange::View),
 }
 
 /// What can be done to a local song, from its right-click menu.
@@ -81,6 +85,10 @@ struct RowInfo<'a> {
     liked: &'a dyn Fn(&str) -> bool,
     /// The playlist being shown, when songs can be removed from it.
     playlist_id: Option<&'a str>,
+    /// How the list is shown: its headers say what it is sorted by.
+    view: crate::arrange::View,
+    /// A list songs are put in (a playlist, the liked songs): it has a Date added column.
+    dated: bool,
 }
 
 fn time(ms: u32) -> String {
@@ -1128,7 +1136,12 @@ impl App {
             let icon = Rect::from_min_size(pos2(row.left() + INSET - 6.0, row.top()), vec2(32.0, 32.0));
             fold(self, ui, icon);
             // (Shown and put away by its icon at the top left, beside the logo.)
-            text_in(ui, Rect::from_min_max(pos2(icon.right() + 4.0, row.top()), pos2(row.right() - 30.0, row.bottom())), "Your Library", 15.0, p.text);
+            text_in(ui, Rect::from_min_max(pos2(icon.right() + 4.0, row.top()), pos2(row.right() - 56.0, row.bottom())), "Your Library", 15.0, p.text);
+            // (How it's sorted, an icon just before the new playlist button.)
+            if let Some(sort) = library_sort_control(ui, Rect::from_center_size(pos2(row.right() - 40.0, row.center().y), vec2(24.0, 26.0)), self.lib_sort) {
+                self.lib_sort = sort;
+                config::update(|c| c.lib_sort = sort);
+            }
             new_playlist(self, ui, Rect::from_center_size(pos2(row.right() - 13.0, row.center().y), vec2(26.0, 26.0)));
             ui.add_space(8.0);
         }
@@ -1193,6 +1206,7 @@ impl App {
                 listed.extend(list.iter().map(|c| (kind, Pin::new(shelf, &c.id), c)));
             }
         }
+        crate::arrange::library_order(&mut listed, self.lib_sort, |(_, _, c)| c);
         let (listed, pins) = crate::pinned::ordered(&crate::pinned::all(), listed, |(_, key, _)| key.clone());
         let mut pin: Option<(Pin, bool)> = None;
         let mut rename = None;
@@ -1344,6 +1358,20 @@ impl App {
         }
     }
 
+    /// What the page's view is kept under, when it keeps one (see `arrange::key_for`).
+    fn view_key(&self) -> Option<String> {
+        let nav = self.nav.as_ref()?;
+        crate::arrange::key_for(crate::page_key(nav), if let Nav::YouTube(url) = nav { Some(url) } else { None })
+    }
+
+    /// Shows the page's list as `view` says, and keeps that for the page.
+    fn set_view(&mut self, view: crate::arrange::View) {
+        self.view.1 = view;
+        if let Some(key) = self.view_key() {
+            crate::arrange::keep(&key, view);
+        }
+    }
+
     /// What the page is, as a pin, when it is in the library (Liked Songs never is).
     fn page_pin(&self) -> Option<Pin> {
         let has = |list: &[Card], id: &str| list.iter().any(|c| c.id == id);
@@ -1367,7 +1395,14 @@ impl App {
             self.lowered = (self.page.tracks.len(), self.visit, text);
         }
         // Songs Spotify hasn't described (yet: they're asked for again) aren't shown.
-        let mut shown: Vec<usize> = (0..self.page.tracks.len()).filter(|&i| !self.page.tracks[i].unloaded() && (needle.is_empty() || self.lowered.2[i].contains(&needle))).collect();
+        let shown: Vec<usize> = (0..self.page.tracks.len()).filter(|&i| !self.page.tracks[i].unloaded() && (needle.is_empty() || self.lowered.2[i].contains(&needle))).collect();
+        // Sorted and kept to what the page was left showing (see `arrange`).
+        if self.view.0 != self.visit {
+            self.view = (self.visit, self.view_key().map(|key| crate::arrange::view(&key)).unwrap_or_default());
+        }
+        let view = self.view.1;
+        let latest = self.history.first().map(|(at, _)| *at);
+        let mut shown = self.arranged.of(&self.page.tracks, shown, &view, latest);
         // A search's songs by where they're from: All (as it always was, SoundCloud's in
         // their shelf below), or only YouTube's, SoundCloud's, or the records'.
         let searching = matches!(self.nav, Some(Nav::Search(_)));
@@ -1573,7 +1608,7 @@ impl App {
                             if let Some(id) = &artist {
                                 // The artist as the page has them, picture and all, is what
                                 // the library keeps and what the station is named for.
-                                let me = Card { id: id.clone(), name: self.page.title.clone(), sub: "Artist".into(), art: self.page.art.clone(), date: String::new(), by: Vec::new() };
+                                let me = Card { id: id.clone(), name: self.page.title.clone(), sub: "Artist".into(), art: self.page.art.clone(), date: String::new(), by: Vec::new(), added: 0 };
                                 let following = self.artists.iter().any(|a| a.id == *id);
                                 if chip(ui, if following { "Following" } else { "Follow" }, following) {
                                     act = Some(Act::Follow(me.clone(), !following));
@@ -1649,10 +1684,32 @@ impl App {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;
                                 // Only what fits beside the buttons: the filter narrows,
-                                // then the check and the count go, never over them.
-                                let filter_w = ui.available_width().min(200.0);
-                                if n > 15 && filter_w >= 110.0 {
+                                // then the sort and the filter's chips, the check and the
+                                // count go, never over them.
+                                // (The sort's words, then the filter's icon. Short of room
+                                // for the words beside the filter box, the sort is an icon.)
+                                let room = ui.available_width();
+                                let words = room >= sort_control_w(ui, &view, true) + 10.0 + 24.0 + 10.0 + if n > 15 { 150.0 } else { 0.0 };
+                                let sort_w = sort_control_w(ui, &view, words) + 10.0 + 24.0;
+                                let sorts = n > 1 && room >= sort_w;
+                                // (The filter box is no use narrower than its word.)
+                                let filter_w = (room - if sorts { sort_w + 10.0 } else { 0.0 }).min(200.0);
+                                if n > 15 && filter_w >= 150.0 {
                                     search_field(ui, &mut self.filter, "Filter", filter_w);
+                                }
+                                if sorts {
+                                    if let Some(v) = sort_control(ui, &view, words) {
+                                        act = Some(Act::Arrange(v));
+                                    }
+                                    let on = self.chips_open || view.only.any();
+                                    let hint = if on { "Hide the filters" } else { "Filter by where songs are from, downloaded, music video, not played yet" };
+                                    if icon_button(ui, "\u{f0b0}", 13.0, if view.only.any() { p.accent } else { p.dim }, hint) {
+                                        self.chips_open = !on;
+                                        if view.only.any() {
+                                            // (Hidden, they no longer keep the list to anything.)
+                                            act = Some(Act::Arrange(crate::arrange::View { only: Default::default(), ..view }));
+                                        }
+                                    }
                                 }
                                 if spotify_list && ui.available_width() >= 30.0 && icon_button(ui, "\u{f021}", 13.0, p.dim, "Check Spotify for changes") {
                                     match &self.nav {
@@ -1662,7 +1719,7 @@ impl App {
                                     }
                                     act = self.nav.clone().map(Act::Reload);
                                 }
-                                let words = format!("{n} song{}", if n == 1 { "" } else { "s" });
+                                let words = if view.only.any() { format!("{} of {n} songs", shown.len()) } else { format!("{n} song{}", if n == 1 { "" } else { "s" }) };
                                 let fits = ui.painter().layout_no_wrap(words.clone(), egui::TextStyle::Body.resolve(ui.style()), p.dim).size().x + 4.0 <= ui.available_width();
                                 if artist.is_none() && fits {
                                     ui.label(RichText::new(words).color(p.dim));
@@ -1863,6 +1920,17 @@ impl App {
                     ui.label(RichText::new(if self.search_tab.1 == 2 { "SoundCloud has nothing for this search that plays without a subscription." } else { "Nothing from here for this search." }).size(13.0).color(p.dim));
                 }
             }
+            // The filter's chips, under the header while asked for (and while one is on).
+            if (self.chips_open || view.only.any()) && !self.page.tracks.is_empty() {
+                if let Some(only) = list_chips(ui, &self.page.tracks, &view.only) {
+                    act = Some(Act::Arrange(crate::arrange::View { only, ..view }));
+                }
+                ui.add_space(10.0);
+                if shown.is_empty() && view.only.any() {
+                    ui.label(RichText::new("No songs here match these filters.").color(p.dim));
+                    ui.add_space(12.0);
+                }
+            }
             if !shown.is_empty() {
                 if round {
                     ui.label(RichText::new("Popular").size(19.0).strong().family(theme::bold()));
@@ -1870,7 +1938,8 @@ impl App {
                 }
                 let app = &*self;
                 let is_liked = |uri: &str| app.is_liked(uri);
-                let info = RowInfo { liked: &is_liked, playlist_id: self.page.playlist_id.as_deref() };
+                let dated = matches!(self.nav, Some(Nav::Liked | Nav::Playlist(_)));
+                let info = RowInfo { liked: &is_liked, playlist_id: self.page.playlist_id.as_deref(), view, dated };
                 track_rows(ui, &self.page.tracks, rows, playing_uri.as_deref(), is_playing, thumbs, &info, &mut act);
                 // A search goes on as far as it's scrolled: YouTube's next page comes in
                 // once the end of the list is near.
@@ -2031,10 +2100,11 @@ impl App {
             self.hover_card(&ctx, nav);
         }
         let list = || -> Vec<Track> { shown.iter().map(|&j| self.page.tracks[j].clone()).collect() };
-        // Played while the list is still arriving (whole, not filtered): the rest
+        // Played while the list is still arriving (whole, in its own order): the rest
         // join the queue as they come (see `Msg::Tracks`).
         if matches!(act, Some(Act::Play(_) | Act::Shuffle)) && !matches!(self.nav, Some(Nav::Search(_))) {
-            let follows = self.loading && self.fresh.is_none() && self.filter.trim().is_empty() && self.page.label == "playlist";
+            let whole = self.filter.trim().is_empty() && view.sort == crate::arrange::Sort::Own && !view.only.any();
+            let follows = self.loading && self.fresh.is_none() && whole && self.page.label == "playlist";
             self.playing_from = follows.then(|| self.page_id());
         }
         match act {
@@ -2050,8 +2120,9 @@ impl App {
                         // what comes next is songs like it, as a radio would pick them.
                         pl.play_tracks(vec![self.page.tracks[i].clone()], 0);
                     } else {
-                        // Play what is listed (respecting the filter), starting at the chosen row.
-                        pl.play_tracks(list(), shown.iter().position(|&j| j == i).unwrap_or(0));
+                        // Play what is listed, as it is sorted and kept to, from the chosen row.
+                        let (songs, at) = crate::arrange::queue(&self.page.tracks, &shown, i);
+                        pl.play_tracks(songs, at);
                     }
                 }
             }
@@ -2087,6 +2158,7 @@ impl App {
                     }
                 }
             }
+            Some(Act::Arrange(view)) => self.set_view(view),
             Some(Act::Pass(what)) => self.not_interested(&what),
             Some(Act::PlayCard(kind, c)) => self.play_card(&ctx, kind, c),
             Some(Act::Undo) => self.undo(&ctx),
@@ -5179,14 +5251,147 @@ fn discogs_filters(ui: &mut Ui, right: f32) -> bool {
 }
 
 pub(crate) fn chip(ui: &mut Ui, label: &str, on: bool) -> bool {
+    chip_response(ui, label, on).clicked()
+}
+
+fn chip_response(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
     let p = pal();
     let text = RichText::new(label).size(12.0).monospace().color(if on { p.bg } else { p.text });
     let fill = if on { p.accent } else { p.hover };
     ui.scope(|ui| {
         ui.spacing_mut().button_padding = vec2(9.0, 4.0);
-        ui.add(egui::Button::new(text).fill(fill).corner_radius(6).wrap_mode(egui::TextWrapMode::Extend)).clicked()
+        ui.add(egui::Button::new(text).fill(fill).corner_radius(6).wrap_mode(egui::TextWrapMode::Extend))
     })
     .inner
+}
+
+/// The row of chips that keeps a list to some of its songs: where they're from (the
+/// places it has, when it has more than one), downloaded, with a music video, not
+/// played yet, and Clear while any is on. Gives what it's kept to, once changed.
+fn list_chips(ui: &mut Ui, tracks: &[Track], only: &crate::arrange::Only) -> Option<crate::arrange::Only> {
+    use crate::arrange::Place;
+    let mut has = tracks.iter().fold(0u8, |bits, t| bits | Place::of(&t.uri).bit());
+    if has.count_ones() < 2 {
+        has = 0;
+    }
+    let mut out = *only;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        let places: Vec<Place> = Place::ALL.into_iter().filter(|p| (has | only.places) & p.bit() != 0).collect();
+        for place in &places {
+            if chip_response(ui, place.name(), only.places & place.bit() != 0).on_hover_text(format!("Only songs from {}; with other places on, songs from any of them", place.name())).clicked() {
+                out.places ^= place.bit();
+            }
+        }
+        if !places.is_empty() {
+            // (A gap between where songs are from and the rest.)
+            ui.add_space(8.0);
+        }
+        let others: [(&str, bool, &str); 3] = [
+            ("Downloaded", only.downloaded, "Only songs downloaded to this PC: they start at once, and play offline"),
+            ("Has music video", only.video, "Only songs with a music video. Known for songs whose video has been looked up"),
+            ("Not played yet", only.unplayed, "Only songs you haven't played in noobify (nor in a Spotify history you brought in)"),
+        ];
+        for (n, (label, on, hint)) in others.into_iter().enumerate() {
+            if chip_response(ui, label, on).on_hover_text(hint).clicked() {
+                match n {
+                    0 => out.downloaded = !on,
+                    1 => out.video = !on,
+                    _ => out.unplayed = !on,
+                }
+            }
+        }
+        if only.any() {
+            ui.add_space(8.0);
+            if chip_response(ui, "Clear", false).on_hover_text("Show every song again").clicked() {
+                out = Default::default();
+            }
+        }
+    });
+    (out != *only).then_some(out)
+}
+
+/// The library's sort, an icon at `at` with the menu it opens. Gives the one picked.
+fn library_sort_control(ui: &mut Ui, at: Rect, sort: crate::arrange::LibSort) -> Option<crate::arrange::LibSort> {
+    use crate::arrange::LibSort;
+    let p = pal();
+    let resp = ui.interact(at, ui.scope_id().with("library-sort"), Sense::click());
+    icon_at(ui, at.center(), "\u{f0dc}", 13.0, if resp.hovered() { p.text } else { p.dim });
+    let resp = hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), &format!("Sort your library: {}", sort.name().to_lowercase()));
+    let mut picked = None;
+    egui::Popup::menu(&resp).show(|ui| {
+        ui.set_min_width(150.0);
+        ui.label(RichText::new("Sort by").size(11.5).color(p.dim));
+        for way in LibSort::ALL {
+            if ui.add(egui::Button::selectable(way == sort, way.name())).clicked() {
+                picked = Some(way);
+            }
+        }
+    });
+    picked.filter(|&way| way != sort)
+}
+
+/// How wide `sort_control` is drawn, with its words or as an icon.
+fn sort_control_w(ui: &Ui, view: &crate::arrange::View, words: bool) -> f32 {
+    if !words {
+        return 24.0;
+    }
+    ui.painter().layout_no_wrap(view.sort.name().to_owned(), FontId::proportional(12.5), pal().dim).size().x + 16.0
+}
+
+/// What the list is sorted by, in words with a caret ("Custom order"), or where
+/// there's no room for them an icon (lit while the list is sorted), and the menu it
+/// opens: each way to sort, the one on turned the other way by picking it again.
+/// Gives the view as changed.
+fn sort_control(ui: &mut Ui, view: &crate::arrange::View, words: bool) -> Option<crate::arrange::View> {
+    use crate::arrange::Sort;
+    let p = pal();
+    let (rect, resp) = ui.allocate_exact_size(vec2(sort_control_w(ui, view, words), 28.0), Sense::click());
+    let ink = if resp.hovered() { p.text } else { p.dim };
+    let hint = if words {
+        let said = ui.painter().layout_no_wrap(view.sort.name().to_owned(), FontId::proportional(12.5), ink);
+        let px = ui.pixels_per_point();
+        let y = ((rect.center().y - said.size().y / 2.0) * px).round() / px;
+        ui.painter().galley(pos2(rect.left(), y), said, ink);
+        icon_at(ui, pos2(rect.right() - 5.0, rect.center().y), "\u{f0d7}", 10.0, ink);
+        "Sort".to_owned()
+    } else {
+        icon_at(ui, rect.center(), "\u{f0dc}", 13.0, if view.sort != Sort::Own { p.accent } else { ink });
+        if view.sort == Sort::Own { "Sort".to_owned() } else { format!("Sorted by {}, {}", view.sort.name().to_lowercase(), view.sort.way(view.desc)) }
+    };
+    let resp = hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), &hint);
+    let mut changed = None;
+    egui::Popup::menu(&resp).show(|ui| {
+        ui.set_min_width(170.0);
+        ui.label(RichText::new("Sort by").size(11.5).color(p.dim));
+        for sort in Sort::ALL {
+            let on = view.sort == sort;
+            let mut next = *view;
+            next.picked(sort);
+            let row = ui.horizontal(|ui| {
+                let pick = ui.add(egui::Button::selectable(on, sort.name()).min_size(vec2(ui.available_width() - 18.0, 0.0)));
+                if on && sort != Sort::Own {
+                    // The way it goes: up for its first way (A to Z, oldest first).
+                    icon_at(ui, pos2(pick.rect.right() + 9.0, pick.rect.center().y), if view.desc { "\u{f0d7}" } else { "\u{f0d8}" }, 11.0, p.accent);
+                }
+                pick
+            });
+            let hint = if sort == Sort::Own { "As the list itself has them".to_owned() } else { format!("{}, {}", sort.name(), next.sort.way(next.desc)) };
+            if row.inner.on_hover_text(hint).clicked() {
+                changed = Some(next);
+                ui.close();
+            }
+        }
+        ui.separator();
+        ui.label(RichText::new("View as").size(11.5).color(p.dim));
+        for (compact, name, hint) in [(false, "List", "Each song with its cover, the artists under the title"), (true, "Compact", "Each song on one line, so more fit")] {
+            if ui.add(egui::Button::selectable(view.compact == compact, name).min_size(vec2(ui.available_width() - 18.0, 0.0))).on_hover_text(hint).clicked() {
+                changed = Some(crate::arrange::View { compact, ..*view });
+                ui.close();
+            }
+        }
+    });
+    changed
 }
 
 /// A switch over Now Playing: a small pill, filled softly with the accent and ringed
@@ -6193,47 +6398,73 @@ fn export_choices(ui: &mut Ui) -> Option<u8> {
 /// Where a song is from, for a list that holds songs from more than one place: the
 /// name, and the colour that place goes by.
 fn source_of(t: &Track) -> (&'static str, Color32) {
-    if crate::local::is_local(&t.uri) {
+    use crate::arrange::Place;
+    let place = Place::of(&t.uri);
+    let colour = match place {
         // A file on this computer: grey, being no service's.
-        ("Local", Color32::from_gray(150))
-    } else if crate::youtube::is_sound(&t.uri) {
-        ("SoundCloud", Color32::from_rgb(255, 119, 51))
-    } else if crate::youtube::is_record(&t.uri) {
-        // A record from the open catalogue or from Discogs: played from the label's own audio.
-        ("Release", pal().accent)
-    } else if crate::youtube::is_track(&t.uri) {
-        ("YouTube", Color32::from_rgb(240, 84, 84))
-    } else {
-        ("Spotify", Color32::from_rgb(30, 215, 96))
-    }
+        Place::Local => Color32::from_gray(150),
+        Place::SoundCloud => Color32::from_rgb(255, 119, 51),
+        Place::Release => pal().accent,
+        Place::YouTube => Color32::from_rgb(240, 84, 84),
+        Place::Spotify => Color32::from_rgb(30, 215, 96),
+    };
+    (place.name(), colour)
 }
 
 fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&str>, animate: bool, thumbs: bool, info: &RowInfo, act: &mut Option<Act>) {
     const HEADER: f32 = 26.0;
     let p = pal();
     let width = ui.available_width();
-    let (area, _) = ui.allocate_exact_size(vec2(width, HEADER + shown.len() as f32 * ROW_H), Sense::hover());
+    // (Compact: each song on one line, a small cover beside it.)
+    let compact = info.view.compact;
+    let row_h = if compact { COMPACT_ROW_H } else { ROW_H };
+    let (area, _) = ui.allocate_exact_size(vec2(width, HEADER + shown.len() as f32 * row_h), Sense::hover());
     let clip = ui.clip_rect();
     let top = area.top() + HEADER;
-    let first = ((clip.top() - top) / ROW_H).floor().max(0.0) as usize;
-    let last = (((clip.bottom() - top) / ROW_H).ceil().max(0.0) as usize).min(shown.len());
+    let first = ((clip.top() - top) / row_h).floor().max(0.0) as usize;
+    let last = (((clip.bottom() - top) / row_h).ceil().max(0.0) as usize).min(shown.len());
 
-    // Column edges: number, title (with artist beneath), album, duration.
-    let flex = (width - 44.0 - 96.0).max(100.0);
-    // A narrow table gives the album column's room to the titles.
+    // Column edges: number, title (with artist beneath), album, date added, the heart,
+    // duration.
+    // A narrow table gives the album column's room to the titles, and before that
+    // the date's (a playlist's) to both.
     let with_album = width >= 540.0;
+    let date_w = if info.dated && width >= 760.0 { 128.0 } else { 0.0 };
+    let flex = (width - 44.0 - 96.0 - date_w).max(100.0);
     // Songs from more than one place each say where they are from.
     let mixed = tracks.first().is_some_and(|first| tracks.iter().any(|t| source_of(t).0 != source_of(first).0));
-    let cols = [0.0, 44.0, if with_album { 44.0 + flex * 0.6 } else { width - 124.0 }, width - 124.0, width - 60.0, width];
+    let date_at = width - 124.0 - date_w;
+    let cols = [0.0, 44.0, if with_album { 44.0 + flex * 0.6 } else { date_at }, date_at, width - 124.0, width - 60.0, width];
     let cell = |row: Rect, c: usize| Rect::from_min_max(pos2(row.left() + cols[c] + 10.0, row.top()), pos2(row.left() + cols[c + 1] - 8.0, row.bottom()));
 
+    // The headers sort the list by their column: one way, the other, then back to the
+    // list's own order. The one sorted by is lit, with which way it goes.
+    use crate::arrange::Sort;
     let header = Rect::from_min_size(area.min, vec2(width, HEADER - 6.0));
-    for (c, label) in ["#", "Title", "Album", "", "Time"].into_iter().enumerate() {
-        if c != 2 || with_album {
-            text_in(ui, cell(header, c), label, 12.0, p.dim);
+    text_in(ui, cell(header, 0), "#", 12.0, p.dim);
+    for (c, label, sort) in [(1, "Title", Sort::Title), (2, "Album", Sort::Album), (3, "Date added", Sort::Added), (5, "Time", Sort::Duration)] {
+        if c == 2 && !with_album || c == 3 && date_w == 0.0 {
+            continue;
+        }
+        let at = cell(header, c);
+        let words = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(12.0), p.dim);
+        let hit = Rect::from_min_size(pos2(at.left() - 4.0, at.top()), vec2((words.size().x + 22.0).min(at.width() + 8.0), at.height()));
+        let resp = ui.interact(hit, ui.scope_id().with(("sort", c)), Sense::click());
+        let on = info.view.sort == sort;
+        text_in(ui, at, label, 12.0, if on || resp.hovered() { p.text } else { p.dim });
+        if on {
+            let x = (at.left() + words.size().x + 9.0).min(at.right() - 4.0);
+            icon_at(ui, pos2(x, at.center().y), if info.view.desc { "\u{f0d7}" } else { "\u{f0d8}" }, 10.0, p.accent);
+        }
+        let mut next = info.view;
+        next.clicked(sort);
+        let hint = if next.sort == Sort::Own { "Back to the list's own order".to_owned() } else { format!("Sort by {}, {}", label.to_lowercase(), next.sort.way(next.desc)) };
+        if hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), &hint).clicked() {
+            *act = Some(Act::Arrange(next));
         }
     }
     ui.painter().hline(area.x_range(), header.bottom(), Stroke::new(1.0, p.border));
+    let now = crate::now_secs();
 
     // While YouTube refuses this computer, songs that would have to come from it are
     // dimmed: shuffle and Next pass them by until it answers again.
@@ -6241,7 +6472,7 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
     for row in first..last {
         let index = shown[row];
         let t = &tracks[index];
-        let rect = snap(ui, Rect::from_min_size(pos2(area.left(), top + row as f32 * ROW_H), vec2(width, ROW_H)));
+        let rect = snap(ui, Rect::from_min_size(pos2(area.left(), top + row as f32 * row_h), vec2(width, row_h)));
         if t.unloaded() {
             gap_row(ui, rect, row, t, index, &cell, info, act);
             continue;
@@ -6295,16 +6526,29 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
         }
         let mut title = cell(rect, 1);
         if thumbs {
-            let art = Rect::from_min_size(pos2(title.left(), rect.center().y - 17.0), vec2(34.0, 34.0));
+            let side = if compact { 20.0 } else { 34.0 };
+            let art = Rect::from_center_size(pos2(title.left() + side / 2.0, rect.center().y), vec2(side, side));
             cover(ui, art, t.art.as_deref(), 2.0, &t.album, Kind::Album);
             if waits {
                 ui.painter().rect_filled(art, 2.0, p.bg.gamma_multiply(0.6));
             }
-            title.set_left(art.right() + 10.0);
+            title.set_left(art.right() + if compact { 8.0 } else { 10.0 });
         }
-        let (upper, lower) = title.shrink2(vec2(0.0, 5.0)).split_top_bottom_at_fraction(0.54);
-        text_in(ui, upper, &t.name, 14.0, if current { p.accent } else if waits { p.dim.gamma_multiply(0.7) } else { p.text });
-        if let Some(nav) = credit_links(ui, lower, t, 12.0, index) {
+        let ink = if current { p.accent } else if waits { p.dim.gamma_multiply(0.7) } else { p.text };
+        let credits = if compact {
+            // The title, then its artists after a dot, the title given at most two
+            // thirds of the room so the artists always show.
+            let said = ui.painter().layout_no_wrap(t.name.clone(), FontId::proportional(13.5), ink).size().x;
+            let name = title.with_max_x((title.left() + said + 1.0).min(title.left() + title.width() * 0.66));
+            text_in(ui, name, &t.name, 13.5, ink);
+            text_in(ui, Rect::from_min_max(pos2(name.right() + 6.0, title.top()), title.max), "\u{b7}", 12.0, p.dim);
+            Rect::from_min_max(pos2(name.right() + 16.0, title.top()), title.max)
+        } else {
+            let (upper, lower) = title.shrink2(vec2(0.0, 5.0)).split_top_bottom_at_fraction(0.54);
+            text_in(ui, upper, &t.name, 14.0, ink);
+            lower
+        };
+        if let Some(nav) = credit_links(ui, credits, t, 12.0, index) {
             *act = Some(Act::Open(nav));
         }
         if with_album {
@@ -6335,7 +6579,10 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
         let liked = (info.liked)(&t.uri);
         // One mark per row: the heart on saved songs, otherwise a "+" to queue the
         // song while the row is hovered. Saving is in the right-click menu too.
-        let heart = Rect::from_center_size(pos2(cell(rect, 3).right() - 18.0, rect.center().y), vec2(26.0, 26.0));
+        if date_w > 0.0 {
+            text_in(ui, cell(rect, 3), &crate::arrange::added_words(t.added_at, now), 13.0, p.dim);
+        }
+        let heart = Rect::from_center_size(pos2(cell(rect, 4).right() - 18.0, rect.center().y), vec2(26.0, 26.0));
         if liked {
             let heart_resp = ui.interact(heart, ui.scope_id().with(("heart", index)), Sense::click());
             icon_at(ui, heart.center(), icons().heart, 13.0, p.accent);
@@ -6347,10 +6594,10 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
         }
         // A small dot marks songs already in the bank: these start and seek instantly.
         if crate::youtube::is_banked(t) {
-            ui.painter().circle_filled(pos2(cell(rect, 4).left() - 5.0, rect.center().y), 2.5, p.accent2.gamma_multiply(0.9));
+            ui.painter().circle_filled(pos2(cell(rect, 5).left() - 5.0, rect.center().y), 2.5, p.accent2.gamma_multiply(0.9));
         }
         let length = if t.duration_ms == 0 { "–".to_owned() } else { time(t.duration_ms) };
-        mono_in(ui, cell(rect, 4), &length, 12.0, p.dim);
+        mono_in(ui, cell(rect, 5), &length, 12.0, p.dim);
         if resp.double_clicked() {
             *act = Some(Act::Play(index));
         }
@@ -6378,10 +6625,14 @@ fn gap_row(ui: &mut Ui, rect: Rect, row: usize, t: &Track, index: usize, cell: &
     let faint = p.dim.gamma_multiply(0.6);
     let hot = ui.rect_contains_pointer(rect);
     text_in(ui, cell(rect, 0), &(row + 1).to_string(), 13.0, faint);
-    let (upper, lower) = cell(rect, 1).shrink2(vec2(0.0, 5.0)).split_top_bottom_at_fraction(0.54);
-    text_in(ui, upper, "Couldn't get this song from Spotify", 14.0, faint);
-    text_in(ui, lower, "It's asked for again next time", 12.0, faint);
-    let out = Rect::from_center_size(pos2(cell(rect, 3).right() - 18.0, rect.center().y), vec2(26.0, 26.0));
+    if info.view.compact {
+        text_in(ui, cell(rect, 1), "Couldn't get this song from Spotify; it's asked for again next time", 13.0, faint);
+    } else {
+        let (upper, lower) = cell(rect, 1).shrink2(vec2(0.0, 5.0)).split_top_bottom_at_fraction(0.54);
+        text_in(ui, upper, "Couldn't get this song from Spotify", 14.0, faint);
+        text_in(ui, lower, "It's asked for again next time", 12.0, faint);
+    }
+    let out = Rect::from_center_size(pos2(cell(rect, 4).right() - 18.0, rect.center().y), vec2(26.0, 26.0));
     let take_out = match info.playlist_id {
         Some(id) => Some(Act::Edit(Edit::Remove(id.to_owned(), t.clone()))),
         None if (info.liked)(&t.uri) => Some(Act::Like(t.clone(), false)),

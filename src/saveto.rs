@@ -197,7 +197,7 @@ impl App {
         if on {
             self.edit(ctx, Edit::Add(list, vec![track.clone()]));
             if self.page.playlist_id.as_deref() == Some(id) && !self.page.tracks.iter().any(|t| t.uri == track.uri) {
-                self.page.tracks.push(track.clone());
+                self.page.tracks.push(Track { added_at: crate::now_secs(), ..track.clone() });
             }
         } else {
             library::remove(id, &track.uri);

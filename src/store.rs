@@ -142,6 +142,20 @@ pub fn said() -> Option<String> {
     (!trouble.0.is_empty()).then(|| trouble.0.remove(0))
 }
 
+/// The profile tests run in: one folder for the whole run, never the real one. Every
+/// test that reads or writes the profile's files shares it (one moving the profile to
+/// a folder of its own while another was at work would move the other's files away).
+#[cfg(test)]
+pub fn test_profile() -> PathBuf {
+    static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let home = std::env::temp_dir().join(format!("noobify-test-profile-{}", std::process::id()));
+        unsafe { std::env::set_var("APPDATA", &home) };
+        home
+    })
+    .clone()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

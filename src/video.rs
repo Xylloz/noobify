@@ -113,6 +113,19 @@ pub fn kind(id: &str) -> Option<Kind> {
     Some(kind)
 }
 
+/// Whether a song has a music video, as far as it has been looked up (see
+/// `find_picture`): `None` for one never looked up. Never asks YouTube.
+pub fn known_video(track: &Track) -> Option<bool> {
+    if let Some(id) = track.uri.strip_prefix("youtube:").filter(|_| crate::youtube::is_track(&track.uri) && !crate::youtube::is_record(&track.uri)) {
+        if known_kind(id) == Some(Kind::Video) {
+            return Some(true);
+        }
+    }
+    let from = crate::youtube::matched_id(track)?;
+    let note = std::fs::read_to_string(crate::youtube::video_note(track)?).ok()?;
+    noted(&note, &from).map(|picture| picture.is_some())
+}
+
 /// Whether YouTube lists this video as an official music video, as opposed to a
 /// still cover ("art track") or someone's upload. `None` when it could not be asked.
 pub fn is_music_video(id: &str) -> Option<bool> {
