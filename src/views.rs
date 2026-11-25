@@ -1672,16 +1672,19 @@ impl App {
                                 // Only what fits beside the buttons: the filter narrows,
                                 // then the sort and the filter's chips, the check and the
                                 // count go, never over them.
-                                let sorts = n > 1;
-                                let sort_w = if sorts { sort_control_w(ui, &view) + 10.0 + 24.0 + 10.0 } else { 0.0 };
-                                // (The filter box is no use narrower than its word.)
+                                // (The sort's words, then the filter's icon. Short of room
+                                // for the words beside the filter box, the sort is an icon.)
                                 let room = ui.available_width();
-                                let filter_w = if room - sort_w >= 150.0 { (room - sort_w).min(200.0) } else { room.min(200.0) };
+                                let words = room >= sort_control_w(ui, &view, true) + 10.0 + 24.0 + 10.0 + if n > 15 { 150.0 } else { 0.0 };
+                                let sort_w = sort_control_w(ui, &view, words) + 10.0 + 24.0;
+                                let sorts = n > 1 && room >= sort_w;
+                                // (The filter box is no use narrower than its word.)
+                                let filter_w = (room - if sorts { sort_w + 10.0 } else { 0.0 }).min(200.0);
                                 if n > 15 && filter_w >= 150.0 {
                                     search_field(ui, &mut self.filter, "Filter", filter_w);
                                 }
-                                if sorts && ui.available_width() >= sort_w {
-                                    if let Some(v) = sort_control(ui, &view) {
+                                if sorts {
+                                    if let Some(v) = sort_control(ui, &view, words) {
                                         act = Some(Act::Arrange(v));
                                     }
                                     let on = self.chips_open || view.only.any();
@@ -1901,6 +1904,17 @@ impl App {
                 ui.add_space(8.0);
                 if shown.is_empty() && !(self.loading && self.search_tab.1 == 2) {
                     ui.label(RichText::new(if self.search_tab.1 == 2 { "SoundCloud has nothing for this search that plays without a subscription." } else { "Nothing from here for this search." }).size(13.0).color(p.dim));
+                }
+            }
+            // The filter's chips, under the header while asked for (and while one is on).
+            if (self.chips_open || view.only.any()) && !self.page.tracks.is_empty() {
+                if let Some(only) = list_chips(ui, &self.page.tracks, &view.only) {
+                    act = Some(Act::Arrange(crate::arrange::View { only, ..view }));
+                }
+                ui.add_space(10.0);
+                if shown.is_empty() && view.only.any() {
+                    ui.label(RichText::new("No songs here match these filters.").color(p.dim));
+                    ui.add_space(12.0);
                 }
             }
             if !shown.is_empty() {
@@ -5139,35 +5153,95 @@ fn discogs_filters(ui: &mut Ui, right: f32) -> bool {
 }
 
 pub(crate) fn chip(ui: &mut Ui, label: &str, on: bool) -> bool {
+    chip_response(ui, label, on).clicked()
+}
+
+fn chip_response(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
     let p = pal();
     let text = RichText::new(label).size(12.0).monospace().color(if on { p.bg } else { p.text });
     let fill = if on { p.accent } else { p.hover };
     ui.scope(|ui| {
         ui.spacing_mut().button_padding = vec2(9.0, 4.0);
-        ui.add(egui::Button::new(text).fill(fill).corner_radius(6).wrap_mode(egui::TextWrapMode::Extend)).clicked()
+        ui.add(egui::Button::new(text).fill(fill).corner_radius(6).wrap_mode(egui::TextWrapMode::Extend))
     })
     .inner
 }
 
-/// How wide `sort_control` is drawn.
-fn sort_control_w(ui: &Ui, view: &crate::arrange::View) -> f32 {
+/// The row of chips that keeps a list to some of its songs: where they're from (the
+/// places it has, when it has more than one), downloaded, with a music video, not
+/// played yet, and Clear while any is on. Gives what it's kept to, once changed.
+fn list_chips(ui: &mut Ui, tracks: &[Track], only: &crate::arrange::Only) -> Option<crate::arrange::Only> {
+    use crate::arrange::Place;
+    let mut has = tracks.iter().fold(0u8, |bits, t| bits | Place::of(&t.uri).bit());
+    if has.count_ones() < 2 {
+        has = 0;
+    }
+    let mut out = *only;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        let places: Vec<Place> = Place::ALL.into_iter().filter(|p| (has | only.places) & p.bit() != 0).collect();
+        for place in &places {
+            if chip_response(ui, place.name(), only.places & place.bit() != 0).on_hover_text(format!("Only songs from {}; with other places on, songs from any of them", place.name())).clicked() {
+                out.places ^= place.bit();
+            }
+        }
+        if !places.is_empty() {
+            // (A gap between where songs are from and the rest.)
+            ui.add_space(8.0);
+        }
+        let others: [(&str, bool, &str); 3] = [
+            ("Downloaded", only.downloaded, "Only songs downloaded to this PC: they start at once, and play offline"),
+            ("Has music video", only.video, "Only songs with a music video. Known for songs whose video has been looked up"),
+            ("Not played yet", only.unplayed, "Only songs you haven't played in noobify (nor in a Spotify history you brought in)"),
+        ];
+        for (n, (label, on, hint)) in others.into_iter().enumerate() {
+            if chip_response(ui, label, on).on_hover_text(hint).clicked() {
+                match n {
+                    0 => out.downloaded = !on,
+                    1 => out.video = !on,
+                    _ => out.unplayed = !on,
+                }
+            }
+        }
+        if only.any() {
+            ui.add_space(8.0);
+            if chip_response(ui, "Clear", false).on_hover_text("Show every song again").clicked() {
+                out = Default::default();
+            }
+        }
+    });
+    (out != *only).then_some(out)
+}
+
+/// How wide `sort_control` is drawn, with its words or as an icon.
+fn sort_control_w(ui: &Ui, view: &crate::arrange::View, words: bool) -> f32 {
+    if !words {
+        return 24.0;
+    }
     ui.painter().layout_no_wrap(view.sort.name().to_owned(), FontId::proportional(12.5), pal().dim).size().x + 16.0
 }
 
-/// What the list is sorted by, in words with a caret ("Custom order"), and the menu
-/// it opens: each way to sort, the one on turned the other way by picking it again.
+/// What the list is sorted by, in words with a caret ("Custom order"), or where
+/// there's no room for them an icon (lit while the list is sorted), and the menu it
+/// opens: each way to sort, the one on turned the other way by picking it again.
 /// Gives the view as changed.
-fn sort_control(ui: &mut Ui, view: &crate::arrange::View) -> Option<crate::arrange::View> {
+fn sort_control(ui: &mut Ui, view: &crate::arrange::View, words: bool) -> Option<crate::arrange::View> {
     use crate::arrange::Sort;
     let p = pal();
-    let (rect, resp) = ui.allocate_exact_size(vec2(sort_control_w(ui, view), 28.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(sort_control_w(ui, view, words), 28.0), Sense::click());
     let ink = if resp.hovered() { p.text } else { p.dim };
-    let words = ui.painter().layout_no_wrap(view.sort.name().to_owned(), FontId::proportional(12.5), ink);
-    let px = ui.pixels_per_point();
-    let y = ((rect.center().y - words.size().y / 2.0) * px).round() / px;
-    ui.painter().galley(pos2(rect.left(), y), words, ink);
-    icon_at(ui, pos2(rect.right() - 5.0, rect.center().y), "\u{f0d7}", 10.0, ink);
-    let resp = hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), "Sort");
+    let hint = if words {
+        let said = ui.painter().layout_no_wrap(view.sort.name().to_owned(), FontId::proportional(12.5), ink);
+        let px = ui.pixels_per_point();
+        let y = ((rect.center().y - said.size().y / 2.0) * px).round() / px;
+        ui.painter().galley(pos2(rect.left(), y), said, ink);
+        icon_at(ui, pos2(rect.right() - 5.0, rect.center().y), "\u{f0d7}", 10.0, ink);
+        "Sort".to_owned()
+    } else {
+        icon_at(ui, rect.center(), "\u{f0dc}", 13.0, if view.sort != Sort::Own { p.accent } else { ink });
+        if view.sort == Sort::Own { "Sort".to_owned() } else { format!("Sorted by {}, {}", view.sort.name().to_lowercase(), view.sort.way(view.desc)) }
+    };
+    let resp = hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), &hint);
     let mut changed = None;
     egui::Popup::menu(&resp).show(|ui| {
         ui.set_min_width(170.0);

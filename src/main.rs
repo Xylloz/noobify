@@ -4174,6 +4174,21 @@ impl App {
                 self.view = (self.visit, arrange::View { sort, desc, ..self.view.1 });
             }
         }
+        // `--chips`: the filter's chips open under the page's header. `--only youtube,
+        // downloaded,video,unplayed`: the list kept to those, as its chips do.
+        self.chips_open |= std::env::args().any(|a| a == "--chips");
+        if let Some(only) = std::env::args().skip_while(|a| a != "--only").nth(1) {
+            let mut kept = arrange::Only::default();
+            for word in only.split(',') {
+                match word {
+                    "downloaded" => kept.downloaded = true,
+                    "video" => kept.video = true,
+                    "unplayed" => kept.unplayed = true,
+                    place => kept.places |= arrange::Place::ALL.into_iter().find(|p| p.name().eq_ignore_ascii_case(place)).map_or(0, arrange::Place::bit),
+                }
+            }
+            self.view = (self.visit, arrange::View { only: kept, ..self.view.1 });
+        }
         // `--rename-title`: the open playlist's name being changed in place, to look at.
         if std::env::args().any(|a| a == "--rename-title") {
             self.title_edit = Some((self.visit, self.page.title.clone(), true));
