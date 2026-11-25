@@ -2808,9 +2808,13 @@ impl App {
         }
         let was = said.map_or(youtube::Pace::Calm, |(p, _)| p);
         let now = if youtube::refused() { youtube::Pace::Calm } else { youtube::pace() };
+        // "Skipping fast" only when songs are being started quickly (a song's page and
+        // its audio are asked as it starts), not after a search's own lookups.
+        let skipping = youtube::asks_of(&["page", "audio"], Duration::from_secs(180)) >= 6;
+        let speak = now > was && (now == youtube::Pace::Hot || skipping);
         // The highest said so far is kept until calm again, so it isn't said twice.
-        *said = Some((if now == youtube::Pace::Calm { now } else { now.max(was) }, Instant::now()));
-        if now > was {
+        *said = Some((if now == youtube::Pace::Calm { now } else if speak { now.max(was) } else { was }, Instant::now()));
+        if speak {
             drop(said);
             let words = match now {
                 youtube::Pace::Busy => "Skipping fast: songs not on this PC start a moment after you land on them, so YouTube doesn't limit noobify.",

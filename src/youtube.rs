@@ -1673,6 +1673,11 @@ pub fn asked(kind: &'static str) {
     }
 }
 
+/// How many requests of these kinds in the last `window`.
+pub fn asks_of(kinds: &[&str], window: Duration) -> usize {
+    ASKS.lock().unwrap().iter().rev().take_while(|(at, _)| at.elapsed() <= window).filter(|(_, k)| kinds.contains(k)).count()
+}
+
 /// How many requests of YouTube in the last `window`.
 pub fn asks_in(window: Duration) -> usize {
     ASKS.lock().unwrap().iter().rev().take_while(|(at, _)| at.elapsed() <= window).count()
@@ -2424,8 +2429,10 @@ fn ask_songs(query: &str) -> Vec<Track> {
             search(query)
         })
     });
-    let unknown: Vec<String> = found.iter().map(video_id).filter(|id| id.len() == 11 && crate::video::known_kind(id).is_none()).collect();
-    if !unknown.is_empty() && !refused() {
+    // What kind each upload is (a music video, a still) is asked for the first few, and
+    // only while noobify isn't asking YouTube much: one search was 20 more requests.
+    let unknown: Vec<String> = found.iter().take(8).map(video_id).filter(|id| id.len() == 11 && crate::video::known_kind(id).is_none()).collect();
+    if !unknown.is_empty() && !refused() && pace() == Pace::Calm {
         crate::jobs::later(crate::jobs::Pri::Idle, move || {
             for some in unknown.chunks(4) {
                 std::thread::scope(|s| some.iter().for_each(|id| drop(s.spawn(move || crate::video::kind(id)))));
