@@ -16,9 +16,12 @@ pub const RADIUS: u8 = 7;
 /// the one colour everything of its kind is drawn in; the rest is shaded from these.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Palette {
-    /// Solid colour behind everything, visible where there is no wallpaper. Popups and
-    /// text boxes are filled with it too, and the logo is drawn on it.
+    /// The theme's background: solid, it fills popups and text boxes, and the logo
+    /// is drawn on it.
     pub bg: Color32,
+    /// Laid over the whole window first, under any backdrop picture: `bg` itself,
+    /// except where the theme lets what is behind the window show through it.
+    pub base: Color32,
     /// Translucent fill of each tile, letting the blurred wallpaper through.
     pub tile: Color32,
     /// Edges of the tiles and lines between things.
@@ -91,6 +94,7 @@ impl Palette {
     /// Placeholder shown for the first frame, before the wallpaper has been read.
     const FIRST_FRAME: Self = Self {
         bg: rgb(crate::logo::INK),
+        base: rgb(crate::logo::INK),
         tile: Color32::from_rgb(22, 22, 28),
         border: Color32::from_rgb(60, 60, 75),
         hover: Color32::from_rgb(42, 42, 52),
@@ -106,6 +110,7 @@ impl Palette {
         let (hue, tint) = (base.0, base.1.min(0.45));
         Self {
             bg: rgb(hsl(hue, tint * 0.6, 0.06)),
+            base: rgb(hsl(hue, tint * 0.6, 0.06)),
             tile: rgba(hsl(hue, tint * 0.6, 0.07), 128),
             border: rgba(hsl(hue, tint, 0.72), 96),
             hover: rgba(hsl(hue, tint * 0.8, 0.7), 44),
@@ -124,7 +129,7 @@ impl Palette {
     /// Part way from `self` to `to`, every token alike.
     fn lerp(&self, to: &Self, k: f32) -> Self {
         let mix = |a: Color32, b: Color32| a.lerp_to_gamma(b, k);
-        Self { bg: mix(self.bg, to.bg), tile: mix(self.tile, to.tile), border: mix(self.border, to.border), hover: mix(self.hover, to.hover), text: mix(self.text, to.text), dim: mix(self.dim, to.dim), accent: mix(self.accent, to.accent), accent2: mix(self.accent2, to.accent2) }
+        Self { bg: mix(self.bg, to.bg), base: mix(self.base, to.base), tile: mix(self.tile, to.tile), border: mix(self.border, to.border), hover: mix(self.hover, to.hover), text: mix(self.text, to.text), dim: mix(self.dim, to.dim), accent: mix(self.accent, to.accent), accent2: mix(self.accent2, to.accent2) }
     }
 }
 
@@ -196,6 +201,8 @@ pub enum Ground {
     /// A picture of the theme's own, blurred and laid over the window; the colours
     /// are picked up from it.
     Image(&'static [u8]),
+    /// Whatever is behind the window, blurred by Windows (see `glass`).
+    Glass,
 }
 
 /// One theme: its name, what is behind its tiles, and its colours.
@@ -209,12 +216,12 @@ pub struct Theme {
     pub swatch: [Color32; 3],
 }
 
-/// The themes, by the number the settings save, so a new one goes at the end. The
-/// pickers list them in this order, most used first. Desktop takes its colours from
-/// the desktop's wallpaper; Skyline is a picture that comes with noobify and is where
-/// everyone starts, since it looks the same on every PC (a bright or moving wallpaper
-/// made Desktop's first screen hard to read).
-pub static THEMES: [Theme; 6] = [
+/// The themes, by the number the settings save, so a new one goes at the end (the
+/// pickers' order is `LISTED`). Desktop takes its colours from the desktop's
+/// wallpaper; Skyline is a picture that comes with noobify and is where everyone
+/// starts, since it looks the same on every PC (a bright or moving wallpaper made
+/// Desktop's first screen hard to read).
+pub static THEMES: [Theme; 7] = [
     Theme { name: "Desktop", ground: Ground::Wallpaper, palette: None, swatch: [c(52, 56, 66), c(214, 218, 226), c(128, 150, 190)] },
     Theme { name: "Dark", ground: Ground::Colour, palette: Some(DARK), swatch: [DARK.bg, DARK.accent, DARK.accent2] },
     Theme { name: "Midnight", ground: Ground::Colour, palette: Some(MIDNIGHT), swatch: [MIDNIGHT.bg, MIDNIGHT.accent, MIDNIGHT.accent2] },
@@ -224,7 +231,24 @@ pub static THEMES: [Theme; 6] = [
     // work credited; it is not under noobify's MIT license (see LICENSES.txt). Night
     // blue and lamplight.
     Theme { name: "Skyline", ground: Ground::Image(include_bytes!("../assets/skyline.jpg")), palette: None, swatch: [c(22, 26, 36), c(236, 184, 112), c(128, 160, 220)] },
+    // Frost ringing ice blue and lilac.
+    Theme { name: "Clear", ground: Ground::Glass, palette: Some(CLEAR), swatch: [c(206, 220, 234), CLEAR.accent, CLEAR.accent2] },
 ];
+
+/// The themes in the order the pickers list them, most used first, Clear beside the
+/// other that shows the desktop.
+pub const LISTED: [u8; 7] = [0, 6, 1, 2, 3, 4, 5];
+
+/// The theme after `n` in the pickers (Ctrl+T), round to the first again.
+pub fn next(n: u8) -> u8 {
+    let at = LISTED.iter().position(|t| *t == n).unwrap_or(0);
+    LISTED[(at + 1) % LISTED.len()]
+}
+
+/// Why theme `n` can't look as it should on this PC, if so.
+pub fn unavailable(n: u8) -> Option<&'static str> {
+    (theme(n).ground == Ground::Glass && !glass::possible()).then_some("Clear needs Windows 11: here it looks like Desktop.")
+}
 
 /// The theme saved as `n`; one this noobify doesn't know is Dark.
 pub fn theme(n: u8) -> &'static Theme {
@@ -252,16 +276,37 @@ const fn c(r: u8, g: u8, b: u8) -> Color32 {
 // playing song's cover and the visualiser glow colour them from behind.
 
 /// Dark: near-black and neutral with one green accent.
-const DARK: Palette = Palette { bg: c(9, 9, 10), tile: rgba([27, 27, 30], 140), border: c(44, 44, 48), hover: c(40, 40, 44), text: c(240, 240, 240), dim: c(158, 158, 164), accent: c(48, 215, 110), accent2: c(126, 200, 255) };
+const DARK: Palette = Palette { bg: c(9, 9, 10), base: c(9, 9, 10), tile: rgba([27, 27, 30], 140), border: c(44, 44, 48), hover: c(40, 40, 44), text: c(240, 240, 240), dim: c(158, 158, 164), accent: c(48, 215, 110), accent2: c(126, 200, 255) };
 /// Midnight, all black like Discord's darkest look: solid black tiles told apart by
 /// a barely-there edge, soft white text, and one deep blue for what is chosen.
-const MIDNIGHT: Palette = Palette { bg: c(0, 0, 0), tile: c(0, 0, 0), border: c(24, 24, 28), hover: c(15, 15, 18), text: c(221, 222, 226), dim: c(128, 131, 140), accent: c(96, 110, 245), accent2: c(122, 162, 255) };
+const MIDNIGHT: Palette = Palette { bg: c(0, 0, 0), base: c(0, 0, 0), tile: c(0, 0, 0), border: c(24, 24, 28), hover: c(15, 15, 18), text: c(221, 222, 226), dim: c(128, 131, 140), accent: c(96, 110, 245), accent2: c(122, 162, 255) };
 /// The light theme: warm off-white paper, tiles a shade brighter and nearly solid so
 /// the cover behind only tints them, near-black ink, and accents deep enough to read
 /// as text on the paper and to carry pale text as a fill.
-const LIGHT: Palette = Palette { bg: c(240, 236, 228), tile: rgba([252, 250, 246], 218), border: c(206, 198, 186), hover: c(229, 223, 212), text: c(30, 26, 22), dim: c(102, 94, 84), accent: c(194, 60, 26), accent2: c(22, 104, 138) };
+const LIGHT: Palette = Palette { bg: c(240, 236, 228), base: c(240, 236, 228), tile: rgba([252, 250, 246], 218), border: c(206, 198, 186), hover: c(229, 223, 212), text: c(30, 26, 22), dim: c(102, 94, 84), accent: c(194, 60, 26), accent2: c(22, 104, 138) };
 /// Ember: charcoal warmed by firelight, orange and amber.
-const EMBER: Palette = Palette { bg: c(15, 10, 8), tile: rgba([36, 25, 20], 150), border: c(88, 58, 42), hover: c(62, 42, 31), text: c(248, 237, 227), dim: c(188, 164, 147), accent: c(255, 138, 64), accent2: c(255, 202, 122) };
+const EMBER: Palette = Palette { bg: c(15, 10, 8), base: c(15, 10, 8), tile: rgba([36, 25, 20], 150), border: c(88, 58, 42), hover: c(62, 42, 31), text: c(248, 237, 227), dim: c(188, 164, 147), accent: c(255, 138, 64), accent2: c(255, 202, 122) };
+
+/// How frosted Clear's glass is, over the blur Windows gives it: how much dark tint
+/// (out of 255) lies over the whole window, and then over each tile on top of that.
+/// More reads more easily over a bright window behind; less is clearer.
+const CLEAR_WINDOW_TINT: u8 = 64;
+const CLEAR_TILE_TINT: u8 = 120;
+/// Clear: Windows' frosted glass under a light dark tint, so what is behind noobify
+/// shows through. Its text is brighter than the other dark themes' to stay readable
+/// over whatever that is; its edges and pointed-at rows are light laid on the glass.
+/// Popups and text boxes are solid, in `bg`.
+const CLEAR: Palette = Palette {
+    bg: c(18, 20, 26),
+    base: rgba([10, 12, 18], CLEAR_WINDOW_TINT),
+    tile: rgba([12, 14, 20], CLEAR_TILE_TINT),
+    border: rgba([255, 255, 255], 44),
+    hover: rgba([255, 255, 255], 28),
+    text: c(246, 247, 250),
+    dim: c(200, 204, 214),
+    accent: c(110, 196, 255),
+    accent2: c(196, 172, 255),
+};
 
 impl Palette {
     /// Whether the background is pure black (Midnight), which no cover tints.
@@ -345,12 +390,15 @@ pub fn compute() -> Rice {
     let fallback = Rice { palette: Palette::neutral(), backdrop: None };
     // Only Desktop has a moving wallpaper, and only for a video one.
     crate::wallpaper::set_source(None);
-    let t = self::theme(theme);
+    // Without the glass (before Windows 11), Clear is Desktop: the
+    // nearest look to seeing the desktop through the window.
+    let t = if unavailable(theme).is_some() { &THEMES[0] } else { self::theme(theme) };
     // Every theme but Desktop is laid over the window rather than lined up with the desktop.
     WALLPAPER.store(t.ground == Ground::Wallpaper, Ordering::Relaxed);
     let palette = t.palette.unwrap_or_else(Palette::neutral);
     match t.ground {
-        Ground::Colour => return Rice { palette, backdrop: None },
+        // (The glass is Windows' own, put up by `apply` once these colours are on.)
+        Ground::Colour | Ground::Glass => return Rice { palette, backdrop: None },
         // Light and Ember glow softly from two corners, like paper in the sun and a fire.
         Ground::Gradient => return Rice { palette, backdrop: Some(glow(palette)) },
         Ground::Image(picture) => return image::load_from_memory(picture).map_or(fallback, |img| from_picture(img.to_rgb8())),
@@ -462,6 +510,11 @@ static FADE: std::sync::Mutex<Option<(Palette, std::time::Instant)>> = std::sync
 pub fn apply(ctx: &egui::Context, palette: Palette) {
     *FADE.locked() = Some((pal(), std::time::Instant::now()));
     *BASE.write().unwrap() = palette;
+    // A theme to be seen through needs the glass up before it fades in (and keeps it
+    // until it has faded out, see `tick`).
+    if palette.base.a() < 255 {
+        glass::show(true);
+    }
     ctx.request_repaint();
 }
 
@@ -475,6 +528,7 @@ pub fn tick(ctx: &egui::Context) {
     let k = began.elapsed().as_secs_f32() / FADE_SECS;
     let p = if k >= 1.0 {
         *fade = None;
+        glass::show(base.base.a() < 255);
         base
     } else {
         ctx.request_repaint();
@@ -531,6 +585,108 @@ fn paint(ctx: &egui::Context, palette: Palette) {
         // for their ends to fade into; a fade would show as a band.
         s.spacing.scroll.fade.strength = 0.0;
     });
+}
+
+/// Clear's frosted glass: Windows blurs what is behind the window and shows it
+/// wherever the window is see-through. A window can only be see-through if it was
+/// made so when it opened, so on Windows 11 it always is (`main` asks `possible`);
+/// every other theme covers it all in solid colour, and the blur is only put up while
+/// Clear is on, so it can be switched to and from at once.
+///
+/// The blur is the one Windows 10 brought in for its own see-through panels (asked
+/// for with SetWindowCompositionAttribute, which Microsoft never wrote up but which
+/// has stayed put since), not Windows 11's acrylic or mica "backdrops": those go flat
+/// grey whenever the window is not the one in use, which for a music player is most
+/// of the time, need the window's frame spread over all of it (which drew Windows'
+/// own close and minimise buttons over noobify's), and frost more heavily than Clear
+/// is meant to. This blur is a plain one, the same in use or not; how frosted Clear
+/// looks over it is the tint in its colours (`CLEAR_WINDOW_TINT`).
+pub mod glass {
+    use std::sync::Mutex;
+
+    /// Whether the glass is offered here: on Windows 11 (build 22000 on). Windows 10
+    /// has the same blur, but noobify has not been tried with it there, so it gets
+    /// Desktop's look instead. `NOOBIFY_NO_GLASS` says no, to see that.
+    pub fn possible() -> bool {
+        static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CAN.get_or_init(|| std::env::var_os("NOOBIFY_NO_GLASS").is_none() && build().is_some_and(|b| b >= 22000))
+    }
+
+    #[cfg(windows)]
+    fn build() -> Option<u32> {
+        use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let (key, name) = (wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"), wide("CurrentBuildNumber"));
+        let mut buf = [0u16; 16];
+        let mut size = std::mem::size_of_val(&buf) as u32;
+        // SAFETY: the buffer and its size in bytes go together; the strings end in 0.
+        let ok = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) } == 0;
+        let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        ok.then(|| String::from_utf16_lossy(&buf[..len]).trim().parse().ok()).flatten()
+    }
+
+    #[cfg(not(windows))]
+    fn build() -> Option<u32> {
+        None
+    }
+
+    /// noobify's window, and whether the glass is up on it.
+    static WINDOW: Mutex<Option<(isize, bool)>> = Mutex::new(None);
+
+    /// The window the glass goes on, once it is open.
+    pub fn attach(window: &impl raw_window_handle::HasWindowHandle) {
+        if !possible() {
+            return;
+        }
+        if let Ok(raw_window_handle::RawWindowHandle::Win32(h)) = window.window_handle().map(|h| h.as_raw()) {
+            *WINDOW.lock().unwrap() = Some((h.hwnd.get(), false));
+        }
+    }
+
+    /// Puts the glass up behind the window, or takes it down again.
+    pub fn show(on: bool) {
+        let mut window = WINDOW.lock().unwrap();
+        let Some((hwnd, up)) = window.as_mut() else { return };
+        if *up != on {
+            *up = on;
+            set(*hwnd, on);
+        }
+    }
+
+    #[cfg(windows)]
+    fn set(hwnd: isize, on: bool) {
+        /// What SetWindowCompositionAttribute is given for the window's "accent": how
+        /// its see-through parts are drawn.
+        #[repr(C)]
+        struct Accent {
+            state: u32,
+            flags: u32,
+            tint: u32,
+            animation: u32,
+        }
+        #[repr(C)]
+        struct Attribute {
+            which: u32,
+            data: *mut Accent,
+            size: usize,
+        }
+        // Not in Windows' import libraries, so linked by name from user32.dll itself.
+        #[link(name = "user32", kind = "raw-dylib")]
+        unsafe extern "system" {
+            fn SetWindowCompositionAttribute(hwnd: isize, data: *mut Attribute) -> i32;
+        }
+        const ACCENT_POLICY: u32 = 19;
+        const DISABLED: u32 = 0;
+        const BLUR_BEHIND: u32 = 3;
+        let mut accent = Accent { state: if on { BLUR_BEHIND } else { DISABLED }, flags: 0, tint: 0, animation: 0 };
+        let mut attribute = Attribute { which: ACCENT_POLICY, data: &mut accent, size: std::mem::size_of::<Accent>() };
+        // SAFETY: the window is noobify's own, open for as long as noobify runs, and
+        // the accent is passed with its size and outlives the call.
+        unsafe { SetWindowCompositionAttribute(hwnd, &mut attribute) };
+    }
+
+    #[cfg(not(windows))]
+    fn set(_hwnd: isize, _on: bool) {}
 }
 
 /// The heavier cut of the text font, for titles and the line being sung.
@@ -685,8 +841,35 @@ mod tests {
         // The settings save a theme by its place in `THEMES`: one moved would change
         // everyone's theme.
         let names: Vec<_> = THEMES.iter().map(|t| t.name).collect();
-        assert_eq!(names[..6], ["Desktop", "Dark", "Midnight", "Light", "Ember", "Skyline"]);
+        assert_eq!(names, ["Desktop", "Dark", "Midnight", "Light", "Ember", "Skyline", "Clear"]);
         assert_eq!(theme(200).name, "Dark");
+    }
+
+    #[test]
+    fn the_pickers_list_every_theme_once_and_ctrl_t_visits_them_all() {
+        let mut listed = LISTED.to_vec();
+        listed.sort();
+        assert_eq!(listed, (0..THEMES.len() as u8).collect::<Vec<_>>());
+        assert_eq!(THEMES[LISTED[1] as usize].name, "Clear");
+        let mut seen = vec![LISTED[0]];
+        while seen.len() <= THEMES.len() {
+            seen.push(next(*seen.last().unwrap()));
+        }
+        assert_eq!(seen[..LISTED.len()], LISTED);
+        assert_eq!(*seen.last().unwrap(), LISTED[0]);
+    }
+
+    #[test]
+    fn only_a_theme_to_be_seen_through_has_a_see_through_base() {
+        for t in &THEMES {
+            let Some(p) = t.palette else { continue };
+            assert_eq!(p.base.a() < 255, t.ground == Ground::Glass, "{}", t.name);
+            if t.ground != Ground::Glass {
+                assert_eq!(p.base, p.bg, "{}", t.name);
+            }
+            assert_eq!(p.bg.a(), 255, "{}: popups are filled with it", t.name);
+        }
+        assert_eq!(Palette::neutral().base, Palette::neutral().bg);
     }
 
     #[test]
@@ -694,7 +877,8 @@ mod tests {
         for t in &THEMES {
             let picture = matches!(t.ground, Ground::Wallpaper | Ground::Image(_));
             assert_eq!(t.palette.is_none(), picture, "{}", t.name);
-            if let Some(p) = t.palette {
+            // (Clear's ring is the frost, not the solid colour of its popups.)
+            if let Some(p) = t.palette.filter(|_| t.ground != Ground::Glass) {
                 assert_eq!(t.swatch, [p.bg, p.accent, p.accent2], "{}", t.name);
             }
         }

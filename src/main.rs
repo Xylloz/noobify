@@ -774,6 +774,9 @@ fn main() -> eframe::Result {
             // The app draws its own title bar: the top bar moves the window and holds its buttons.
             .with_decorations(false)
             .with_icon(theme::icon(theme::pal()))
+            // See-through where it is drawn so, for the Clear theme's glass: only a
+            // window opened so can be, and every other theme draws it solid.
+            .with_transparent(theme::glass::possible())
             .with_inner_size(start_size())
 
             .with_min_inner_size([860.0, 540.0]),
@@ -1333,6 +1336,7 @@ impl App {
         ctx.options_mut(|o| o.reduce_texture_memory = true);
         theme::install_fonts(ctx);
         theme::apply(ctx, theme::pal());
+        theme::glass::attach(cc);
         remote::window(ctx);
         update::start(ctx);
 

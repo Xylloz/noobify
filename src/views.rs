@@ -123,6 +123,13 @@ fn test_drag(raw: &mut egui::RawInput) {
 }
 
 impl eframe::App for App {
+    /// Nothing under the frame: the theme's own `base` colour is the first thing drawn
+    /// (see `paint_theme_backdrop`), solid for every theme but Clear, whose glass shows
+    /// through it.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
     /// Wheel scrolling that covers ground: a single notch moves a little further than
     /// stock, and spinning the wheel quickly builds up speed (up to four times), so a
     /// long list can be crossed in a couple of flicks. egui then eases each step in.
@@ -448,8 +455,9 @@ impl App {
     /// moving wallpaper fades in over its still picture.
     fn paint_theme_backdrop(&self, ui: &mut Ui, area: Rect) {
         const FADE: f32 = 0.6;
-        // Themes without a wallpaper get their plain background colour.
-        ui.painter().rect_filled(area, 0.0, pal().bg);
+        // Themes without a wallpaper get their plain background colour (Clear, its
+        // tint over the glass).
+        ui.painter().rect_filled(area, 0.0, pal().base);
         let fading = |since: std::time::Instant| (since.elapsed().as_secs_f32() / FADE).min(1.0);
         if let Some((tex, since)) = &self.backdrop_was
             && fading(*since) < 1.0
@@ -3885,22 +3893,26 @@ impl App {
         let mut pick = None;
         egui::Popup::menu(&resp).show(|ui| {
             ui.set_min_width(170.0);
-            for (i, name) in theme::THEMES.iter().map(|t| t.name).enumerate() {
+            for i in theme::LISTED {
+                let t = theme::theme(i);
                 let (row, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
-                let hit = hit.on_hover_cursor(egui::CursorIcon::PointingHand);
-                let on = now as usize == i;
+                let mut hit = hit.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if let Some(why) = theme::unavailable(i) {
+                    hit = hit.on_hover_text(why);
+                }
+                let on = now == i;
                 if hit.hovered() || on {
                     ui.painter().rect_filled(row, 5.0, if on { p.accent.gamma_multiply(0.22) } else { p.hover });
                 }
-                disc(ui, pos2(row.left() + 17.0, row.center().y), 9.0, i as u8);
-                ui.painter().text(pos2(row.left() + 36.0, row.center().y), Align2::LEFT_CENTER, name, FontId::proportional(13.0), if on { p.accent } else { p.text });
+                disc(ui, pos2(row.left() + 17.0, row.center().y), 9.0, i);
+                ui.painter().text(pos2(row.left() + 36.0, row.center().y), Align2::LEFT_CENTER, t.name, FontId::proportional(13.0), if on { p.accent } else { p.text });
                 if hit.clicked() {
-                    pick = Some(i as u8);
+                    pick = Some(i);
                 }
             }
         });
         if keys::hit(ui.ctx(), Hot::Theme) {
-            pick = Some((now + 1) % theme::THEMES.len() as u8);
+            pick = Some(theme::next(now));
         }
         if let Some(theme) = pick {
             let ctx = ui.ctx().clone();
