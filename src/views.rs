@@ -233,11 +233,13 @@ impl eframe::App for App {
         let ui = &mut ui;
         // The Now Playing view takes the whole window: library and queue step aside.
         let focus = matches!(self.nav, Some(Nav::NowPlaying));
+        // Painted before every tile, so it lights the backdrop behind them and never
+        // washes over their contents.
         if focus {
-            // Painted before every tile, so it lights the backdrop behind them and never
-            // washes over their contents.
             self.paint_ambient(ui);
         }
+        let window = ui.max_rect().expand(half);
+        self.paint_wide_viz(ui, window);
         let active = self.player.as_ref().is_some_and(|p| p.state.locked().playing);
         // The bar's controls stand 34 points tall; with the usual margins they would
         // overflow its 62 and the panel would cut off the tile's bottom edge.
@@ -517,7 +519,11 @@ impl App {
         const BANDS: usize = 96;
         let playing = self.demo || self.player.as_ref().is_some_and(|p| p.state.locked().playing);
         let beat_wall = theme::wallpapered() && self.backdrop.is_some() && crate::wallpaper::BEAT.load(std::sync::atomic::Ordering::Relaxed);
-        let shown = !self.mini && ((matches!(self.nav, Some(Nav::NowPlaying)) && self.viz_style != crate::scenes::OFF) || self.bar_viz < 3 || beat_wall);
+        // (The settings' preview counts when it was drawn last frame.)
+        let preview = std::mem::take(&mut self.viz_previewed);
+        let look = self.viz_style != crate::scenes::OFF;
+        let now_playing = matches!(self.nav, Some(Nav::NowPlaying));
+        let shown = !self.mini && ((now_playing && look) || (self.viz_wide && look) || self.bar_viz < 3 || beat_wall || preview);
         let settling = self.spectrum.iter().any(|b| *b > 0.01) || self.scene.settling() || crate::vibe::fading();
         if !shown || !(playing || settling) || (self.api.is_none() && !self.demo) {
             self.spectrum.clear();
@@ -542,14 +548,9 @@ impl App {
         let mut bars = bars.to_vec();
         let mut kick = None;
         if self.demo && crate::showcase() {
-            // Screenshots are silent: music made up, a kick twice a second on a bass-heavy slope.
-            let t = ctx.input(|i| i.time) as f32;
-            let k = (-((t * 2.0).fract()) * 6.0).exp();
-            for (i, b) in bars.iter_mut().enumerate() {
-                let f = i as f32 / BANDS as f32;
-                let wobble = 0.5 + 0.5 * (t * 3.1 + f * 17.0).sin() * (t * 1.7 + f * 9.0).cos();
-                *b = ((1.0 - f).powf(1.3) * (0.35 + 0.4 * wobble) + k * (1.0 - f * 4.0).max(0.0) * 0.45).clamp(0.0, 1.0);
-            }
+            // Screenshots are silent: music made up.
+            let k;
+            (bars, k) = made_up_music(ctx.input(|i| i.time) as f32, BANDS, 1.0);
             kick = Some(k);
         }
         let bass = bars.iter().take(8).sum::<f32>() / 8.0;
@@ -588,6 +589,75 @@ impl App {
         mesh.add_triangle(0, 1, 2);
         mesh.add_triangle(0, 2, 3);
         ui.painter().add(egui::Shape::mesh(mesh));
+    }
+
+    /// The visualiser across the app (`Config::viz_wide`): the chosen look, faint, over
+    /// the lower part of `area` (the window), behind every tile, while a song plays
+    /// and the window can be seen. Not on Now Playing, which has its own. It fades in
+    /// and out, and costs nothing while it is not shown.
+    fn paint_wide_viz(&mut self, ui: &mut Ui, area: Rect) {
+        let playing = self.demo || self.player.as_ref().is_some_and(|p| p.state.locked().playing);
+        let want = self.viz_wide && self.viz_style != crate::scenes::OFF && playing && crate::in_view(ui.ctx());
+        let shown = ui.ctx().animate_bool_with_time(egui::Id::unique("viz-across-the-app"), want, 0.35);
+        if shown <= 0.0 || matches!(self.nav, Some(Nav::NowPlaying)) {
+            return;
+        }
+        let mut soft = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        soft.multiply_opacity(shown * wide_strength(pal()));
+        let strip = area.with_min_y(area.top() + area.height() * 0.35);
+        // In the theme's own two accents rather than the song's vibe: it is part of the
+        // app around the page, not of the song's page.
+        let accents = |k: f32| mix(pal().accent, pal().accent2, k.clamp(0.0, 1.0));
+        draw_look(&mut self.scene_wide, &soft, strip, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, accents);
+    }
+
+    /// The settings' preview of the visualiser's look: a strip as wide as the row,
+    /// moving with the song playing or, with none, with made-up music that only stirs
+    /// it. Off shows as a dim strip that says so. True when its "Open Now Playing" was
+    /// clicked.
+    pub(crate) fn viz_preview(&mut self, ui: &mut Ui) -> bool {
+        const RADIUS: f32 = 8.0;
+        let p = pal();
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
+        let rect = snap(ui, rect);
+        if !ui.is_rect_visible(rect) {
+            return false;
+        }
+        let off = self.viz_style == crate::scenes::OFF;
+        // On the theme's own background, as on Now Playing; Off is only a dim outline.
+        if !off {
+            ui.painter().rect_filled(rect, RADIUS, p.bg);
+        }
+        ui.painter().rect_stroke(rect, RADIUS, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+        if off {
+            let words = "Off: Now Playing shows the cover on its own";
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, words, FontId::proportional(12.0), p.dim.gamma_multiply(0.8));
+        } else {
+            self.viz_previewed = true;
+            let (made, kick);
+            let (bars, peaks, beat) = if self.spectrum.is_empty() {
+                // Nothing heard: made-up music, slower and a little quieter than a song.
+                (made, kick) = made_up_music(ui.input(|i| i.time) as f32 * 0.75, 96, 0.8);
+                if crate::lively(ui.ctx(), self.calm) {
+                    ui.ctx().request_repaint_after(Duration::from_millis(33));
+                }
+                (&made[..], &made[..], kick)
+            } else {
+                (&self.spectrum[..], &self.spectrum_peaks[..], self.beat)
+            };
+            // The look's square corners kept clear of the strip's rounded ones.
+            let area = rect.shrink2(vec2(RADIUS, 1.0));
+            draw_look(&mut self.scene_preview, ui, area, self.viz_style, bars, peaks, beat, spectrum_color);
+        }
+        // In the corner, on a little of the background so the look never runs through
+        // it. (A child of its own: a scope would move the page's cursor back up to it.)
+        let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(10.0, 6.0))).layout(Layout::right_to_left(Align::Min)));
+        let back = corner.painter().add(egui::Shape::Noop);
+        let link = corner.link(RichText::new("Open Now Playing").size(11.5));
+        if !off {
+            corner.painter().set(back, egui::Shape::rect_filled(link.rect.expand2(vec2(6.0, 2.0)), 4.0, p.bg.gamma_multiply(0.85)));
+        }
+        link.clicked()
     }
 
     /// Enters or leaves full screen for the music video.
@@ -3499,11 +3569,7 @@ impl App {
 
         if viz_h > 0.0 {
             let area = snap(ui, Rect::from_min_max(pos2(full.left(), full.bottom() - viz_h), full.max));
-            if self.viz_style == crate::scenes::CLASSIC {
-                draw_spectrum(ui, area, &self.spectrum, &self.spectrum_peaks);
-            } else {
-                self.scene.draw(ui, area, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, glint());
-            }
+            draw_look(&mut self.scene, ui, area, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color);
         }
     }
 
@@ -4992,10 +5058,49 @@ fn draw_bar_bars(ui: &Ui, area: Rect, values: &[f32]) {
     }
 }
 
+/// Visualiser look `style` (see `scenes::LOOKS`) in `area`, `scene` remembering it
+/// between frames, coloured by `color` (as `spectrum_color`); Off draws nothing.
+fn draw_look(scene: &mut crate::scenes::Scene, ui: &Ui, area: Rect, style: u8, bars: &[f32], peaks: &[f32], beat: f32, color: impl Fn(f32) -> Color32) {
+    match style {
+        crate::scenes::OFF => {}
+        crate::scenes::CLASSIC => draw_spectrum(ui, area, bars, peaks, color),
+        _ => scene.draw(ui, area, style, bars, peaks, beat, color, glint()),
+    }
+}
+
+/// How strongly the visualiser across the app is drawn on this theme. It is seen
+/// fully only in the gaps between the tiles and through each tile's fill as much as
+/// that lets through, so it is made about as faint through every tile (so words on
+/// them read as well as ever) and stronger only where the tiles are near solid.
+/// The light theme's tiles are nearly solid, so it is drawn stronger there, and still
+/// fainter through them: dark ink on paper needs the contrast more than light on dark.
+/// Midnight's tiles are solid black, so there it shows only between them.
+fn wide_strength(p: theme::Palette) -> f32 {
+    let through = 1.0 - p.tile.a() as f32 / 255.0;
+    let (aim, most) = if p.light() { (0.09, 0.65) } else { (0.16, 0.5) };
+    (aim / through.max(0.01)).clamp(0.25, most)
+}
+
+/// Music made up for when none is heard: `count` bands on a bass-heavy slope, a kick
+/// twice a second, and the kick itself (1 as it lands, down to 0). `lift` scales it,
+/// 1 for screenshots, less for something that should only stir.
+fn made_up_music(t: f32, count: usize, lift: f32) -> (Vec<f32>, f32) {
+    let k = (-((t * 2.0).fract()) * 6.0).exp();
+    let bars = (0..count)
+        .map(|i| {
+            let f = i as f32 / count as f32;
+            let wobble = 0.5 + 0.5 * (t * 3.1 + f * 17.0).sin() * (t * 1.7 + f * 9.0).cos();
+            (((1.0 - f).powf(1.3) * (0.35 + 0.4 * wobble) + k * (1.0 - f * 4.0).max(0.0) * 0.45) * lift).clamp(0.0, 1.0)
+        })
+        .collect();
+    (bars, k * lift)
+}
+
 /// The Classic visualiser: rounded bars from bass to treble, left to right, each with a
 /// falling peak marker and a faint reflection. `bars` and `peaks` run from bass to
-/// treble. (The other looks are the scenes in `scenes`.)
-fn draw_spectrum(ui: &Ui, area: Rect, bars: &[f32], peaks: &[f32]) {
+/// treble, coloured by `spectrum_color` (or as it). (The other looks are the scenes
+/// in `scenes`.)
+fn draw_spectrum(ui: &Ui, area: Rect, bars: &[f32], peaks: &[f32], spectrum_color: impl Fn(f32) -> Color32) {
     let p = pal();
     let floor = (area.top() + area.height() * 0.74).round(); // marks above, reflection below
     let (up, down) = (floor - area.top(), area.bottom() - floor);

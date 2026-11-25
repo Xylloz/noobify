@@ -307,13 +307,32 @@ impl App {
 
         let mut look = None;
         let names: Vec<&str> = LOOKS.iter().map(|(_, name)| *name).collect();
-        row_cost(ui, "Now Playing visualiser", Cost::Medium, "A percent or two of the CPU, and only while Now Playing is open.", |ui| {
+        row_cost(ui, "Visualiser", Cost::Medium, "The animation behind the cover on the Now Playing page: a percent or two of the CPU while it's open.", |ui| {
             look = choice(ui, &names, place(self.viz_style));
         });
         if let Some(at) = look {
             self.viz_style = LOOKS[at].0;
             let style = self.viz_style;
             config::update(|c| c.viz_style = style);
+        }
+        // The look chosen, drawn right here: it is otherwise only seen on Now Playing.
+        ui.add_space(2.0);
+        if self.viz_preview(ui) {
+            self.open(ui.ctx(), crate::Nav::NowPlaying);
+        }
+        ui.add_space(4.0);
+
+        // The same look, faint, behind every page; with no look there is nothing to draw.
+        let look = self.viz_style != OFF;
+        let about = if look { "The same look, faint, behind every page while a song plays." } else { "Pick a look above to draw it behind every page too." };
+        let mut flip = false;
+        line(ui, false, "Visualiser across the app", Some(Cost::Medium), about, |ui| {
+            ui.add_enabled_ui(look, |ui| flip = switch(ui, look && self.viz_wide));
+        });
+        if flip {
+            self.viz_wide = !self.viz_wide;
+            let on = self.viz_wide;
+            config::update(|c| c.viz_wide = on);
         }
 
         let mut bar = None;
