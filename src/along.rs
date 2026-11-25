@@ -4,14 +4,15 @@
 //! Discord follows it there, song after song, through pauses and jumps, until they
 //! play something themselves or leave.
 //!
-//! Listening along is opt-in on both sides: a friend comes in by the host's Discord
-//! invite (or by Join, which Discord has the host accept), or by knocking: the song's
-//! title on the host's Discord status leads to a page that asks the host's noobify,
-//! by the name their noobify goes by, and the host lets them in or not (see `knock`).
-//! A room has a public door (its name on the relay, in that link) and a token that
-//! lets a listener in, which travels only in Discord's Join secret (see
-//! `discord::secret`) and to a knock that was let in. Its host holds a key besides,
-//! so only they say what plays; a friend who presses play,
+//! Listening along is opt-in on both sides: a friend comes in by knocking (the song's
+//! title on the host's Discord status, or an invite link, leads to a page whose "Ask to
+//! listen along" asks their noobify, which asks them first, see `ask_first`), by the
+//! name their noobify goes by, and the host lets them in or not (see `knock`). A name
+//! is only what a knock says, and the host is shown it as that. A room has a public
+//! door (its name on the relay, in that link); a knock let in is handed a token of its
+//! own, which the host can take back, putting them out (see `remove`). (An older host's
+//! room has a token of the room's too, which its Discord Join secrets carried.) Its host
+//! holds a key besides, so only they say what plays; a friend who presses play,
 //! pause, next or back, jumps in the song or picks another asks the host's noobify,
 //! which does it and tells the whole room (see `ask`). The relay tells everyone
 //! how many are in the room, which both sides show on Discord as the party's size,
@@ -23,7 +24,9 @@
 //! connection gone longer than a reconnect takes) hands it to whoever has been in it
 //! longest: the relay gives their noobify the room's new key (see `take_over`), and it
 //! carries on from where the music is, with the party's queue and everyone in it, in
-//! the same room, so invites still work. Only "End party" ends it for everyone.
+//! the same room, so invites still work. A host that only dropped takes its room back
+//! when it returns, and the one standing in listens along again (`Moved::Back`); only
+//! Leave gives it away. Only "End party" ends it for everyone.
 
 use crate::api::Track;
 use futures_util::{SinkExt, StreamExt};
@@ -220,14 +223,44 @@ fn shareable(t: &Track) -> Track {
     if crate::link::playable(&t.uri) {
         return t.clone();
     }
-    let mut hash = 0xcbf29ce484222325u64;
-    t.uri.bytes().for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
     let known = |art: &Option<String>| art.clone().filter(|a| cover_from_known_place(a));
-    Track { uri: format!("{PRIVATE}{hash:016x}"), name: t.name.clone(), artists: t.artists.clone(), album: t.album.clone(), art: known(&t.art), art_big: known(&t.art_big), duration_ms: t.duration_ms, ..Default::default() }
+    Track { uri: format!("{PRIVATE}{}", private_id(&t.uri)), name: t.name.clone(), artists: t.artists.clone(), album: t.album.clone(), art: known(&t.art), art_big: known(&t.art_big), duration_ms: t.duration_ms, ..Default::default() }
 }
 
 /// How a song only the host has is named to the room (see `shareable`).
 pub const PRIVATE: &str = "private:";
+
+/// The name the room knows a file of this PC's by: the same for the same file, and
+/// nothing anyone could work back to its place. A hash of the place alone could be:
+/// whoever guesses a place (a user name, a usual folder, a file name the song's title
+/// gives away) hashes it and compares. So it is keyed with this install's own secret,
+/// random, kept beside its settings and never sent anywhere.
+fn private_id(uri: &str) -> String {
+    use sha2::Digest;
+    let hash = sha2::Sha256::new().chain_update(salt()).chain_update(b"noobify private file ").chain_update(uri.as_bytes()).finalize();
+    hash[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// This install's secret for `private_id`: made once, from the system's own random
+/// numbers. (A test run's is its own, and kept nowhere.)
+fn salt() -> &'static [u8; 32] {
+    static SALT: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    SALT.get_or_init(|| {
+        let path = crate::config::dir().join("party-salt");
+        if !cfg!(test)
+            && let Some(kept) = std::fs::read(&path).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        {
+            return kept;
+        }
+        let mut made = [0u8; 32];
+        getrandom::getrandom(&mut made).expect("the system's random numbers");
+        if !cfg!(test) {
+            let _ = std::fs::create_dir_all(crate::config::dir());
+            let _ = crate::config::save(path, &made);
+        }
+        made
+    })
+}
 
 pub fn share(now: Option<(&Track, u32, bool)>, next: &[Track]) {
     if following().is_some() {
@@ -318,12 +351,19 @@ fn keep_hosting() {
 /// A connection to the relay.
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// Connects to the relay at `url`, giving up after a while (a network that only
-/// seems to be there, after a sleep, would otherwise be waited on for good): the
-/// relay's answer when it said no (its HTTP status), or `None` when it couldn't be
-/// reached.
-async fn connect(url: &str) -> Result<Ws, Option<u16>> {
-    match tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(url)).await {
+/// Connects to the relay at `url`, saying who this noobify is there in `said` (headers:
+/// the host's key, a listener's token, a knock's name), never in the address, which
+/// logs and proxies keep. Gives up after a while (a network that only seems to be
+/// there, after a sleep, would otherwise be waited on for good): the relay's answer
+/// when it said no (its HTTP status), or `None` when it couldn't be reached.
+async fn connect(url: &str, said: &[(&'static str, String)]) -> Result<Ws, Option<u16>> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let Ok(mut request) = url.into_client_request() else { return Err(None) };
+    for (name, value) in said {
+        let Ok(value) = value.parse() else { return Err(None) };
+        request.headers_mut().insert(*name, value);
+    }
+    match tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(request)).await {
         Ok(Ok((ws, _))) => Ok(ws),
         Ok(Err(tokio_tungstenite::tungstenite::Error::Http(r))) => Err(Some(r.status().as_u16())),
         _ => Err(None),
@@ -459,7 +499,7 @@ impl Pace {
 
 /// Whether a message to the relay is one it always lets through (see `Pace`).
 fn always_goes(msg: &Value) -> bool {
-    msg["end"] == true || msg["hand"] == true || msg["let"].is_string() || msg["no"].is_string()
+    msg["end"] == true || msg["hand"] == true || msg["let"].is_string() || msg["no"].is_string() || msg["remove"].is_string()
 }
 
 /// Sends what waits in `outbox`, oldest first, each taken out only once it went: one
@@ -539,9 +579,11 @@ fn host() {
         while SHARED.lock().unwrap().is_some() {
             // (Asked each time: a party ended moves this noobify to a new room.)
             let (room, key) = own_room();
-            let url = format!("{}/room/{}?as=host&key={key}&token={}", relay(), room.door, room.token);
+            // (No token of the room's: those this host lets in are each handed their own,
+            // which it can take back. See relay/src/index.js.)
+            let url = format!("{}/room/{}?as=host", relay(), room.door);
             let began = Instant::now();
-            match connect(&url).await {
+            match connect(&url, &[("x-noobify-key", key), ("x-noobify-members", "1".into())]).await {
                 Ok(ws) => {
                     note("sharing in the room");
                     let done = Hosting::new().run(ws).await;
@@ -553,13 +595,18 @@ fn host() {
                         Hosted::Stopped => return,
                         // On to a new room at once.
                         Hosted::Over => continue,
+                        Hosted::Back => {
+                            moved_on(room, Moved::Back);
+                            continue;
+                        }
                         Hosted::Lost => {}
                     }
                 }
                 // Away too long: the party carried on with another host, whose key this
-                // one no longer is (403), or it has ended since (410).
+                // one no longer is (403: one this noobify stood in for, back meanwhile,
+                // or one it left the party to), or it has ended since (410).
                 Err(Some(status @ (403 | 410))) => {
-                    moved_on(room, status == 403);
+                    moved_on(room, if status == 403 { Moved::Elsewhere } else { Moved::Ended });
                     continue;
                 }
                 Err(_) => {}
@@ -578,6 +625,9 @@ enum Hosted {
     Over,
     /// Nothing is shared any more.
     Stopped,
+    /// This noobify was made host when the room's own went, and that one is back: the
+    /// room is theirs again.
+    Back,
 }
 
 /// The host's side of one connection to its room.
@@ -595,12 +645,14 @@ struct Hosting {
     heirs_told: Option<Vec<String>>,
     pace: Pace,
     live: Live,
+    /// The relay said the room's own host is back (see `Hosted::Back`).
+    back: bool,
 }
 
 impl Hosting {
     fn new() -> Hosting {
         let now = Instant::now();
-        Hosting { sent: None, sent_at: now, again: false, seqs: Default::default(), heirs_told: None, pace: Pace::default(), live: Live::new(now) }
+        Hosting { sent: None, sent_at: now, again: false, seqs: Default::default(), heirs_told: None, pace: Pace::default(), live: Live::new(now), back: false }
     }
 
     async fn run(mut self, mut ws: Ws) -> Hosted {
@@ -610,7 +662,12 @@ impl Hosting {
                 got = ws.next() => {
                     self.live.heard(Instant::now());
                     match got {
-                        Some(Ok(Message::Text(text))) => self.heard(&text),
+                        Some(Ok(Message::Text(text))) => {
+                            self.heard(&text);
+                            if self.back {
+                                return Hosted::Back;
+                            }
+                        }
                         Some(Ok(_)) => {}
                         _ => return Hosted::Lost,
                     }
@@ -639,8 +696,24 @@ impl Hosting {
             self.pace.slowed(Instant::now());
         }
         if let (Some(id), Some(name)) = (v["knock"]["id"].as_str(), v["knock"]["name"].as_str()) {
-            note("a friend knocked");
-            asked_to_join(Request { id: id.to_owned(), name: name.to_owned(), discord: false });
+            let r = Request { id: id.to_owned(), name: clean_name(name), discord: false };
+            // (One by a name the host blocked in this party, or any while a test run
+            // shares: answered at once.)
+            if BLOCKED.lock().unwrap().contains(&r.name.to_lowercase()) {
+                note("a knock by a name blocked in this party: turned down");
+                answer(&r, false);
+            } else if TESTING.load(Ordering::Relaxed) {
+                note("a friend knocked: let in (a test run)");
+                answer(&r, true);
+            } else {
+                note("a friend knocked");
+                asked_to_join(r);
+            }
+        }
+        // The room's own host is back, and this noobify only stood in for it: it listens
+        // along again (see `host`).
+        if v["back"] == true {
+            self.back = true;
         }
         if let Some(id) = v["gone"].as_str() {
             REQUESTS.lock().unwrap().retain(|r| r.discord || r.id != id);
@@ -658,17 +731,14 @@ impl Hosting {
             if v["ask"].get("pic").is_some() {
                 self.heirs_told = None;
             }
-            let (new, pictured) = hello(&v["ask"]);
+            let (new, _) = hello(&v["ask"]);
             let mut out = OUTBOX.lock().unwrap();
             if new {
                 note("a friend said who they are");
                 // Everyone's pictures to them.
                 out.extend(faces_for(Some(by), None));
             }
-            if pictured {
-                // And theirs to everyone.
-                out.extend(faces_for(None, Some(&public_id(by))));
-            }
+            // (And theirs to everyone, once it is read: see `face_later`.)
             drop(out);
             share_playing();
         } else if v["ask"].is_object() && newer(&mut self.seqs, &v["ask"]) {
@@ -749,6 +819,14 @@ pub struct Request {
     discord: bool,
 }
 
+impl Request {
+    /// Who is asking, as the host is shown it: Discord's ask is by the name Discord
+    /// knows them by; a knock's name is only what their noobify says, which anyone can.
+    pub fn who(&self) -> String {
+        if self.discord { self.name.clone() } else { format!("Someone who says they are {}", self.name) }
+    }
+}
+
 static REQUESTS: Mutex<Vec<Request>> = Mutex::new(Vec::new());
 
 /// What the host's noobify tells the relay next: answers to knocks, an ended party.
@@ -785,6 +863,41 @@ pub fn answer(r: &Request, yes: bool) {
         OUTBOX.lock().unwrap().push(json!({ if yes { "let" } else { "no" }: r.id }));
     }
 }
+
+/// Names the host blocked in this party (as `clean_name` has them, in lower case): a
+/// knock by one is turned down without asking. A name is only what a knock says, so
+/// this keeps out only someone who knocks by it again; their token, taken back, is what
+/// keeps them out (see `remove`).
+static BLOCKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The host puts the member `id` (their id in the party) out of it: the relay takes back
+/// the token they came in with and lets them go, and they are told. `block`: knocks by
+/// their name are turned down for the rest of the party too.
+pub fn remove(id: &str, block: bool) {
+    if following().is_some() {
+        return;
+    }
+    let mut roster = ROSTER.lock().unwrap();
+    let Some(i) = roster.iter().position(|(_, m)| m.id == id) else { return };
+    let (by, m) = roster.remove(i);
+    drop(roster);
+    if block {
+        BLOCKED.lock().unwrap().push(m.name.to_lowercase());
+    }
+    // (One in a party taken over, not yet known by the id they ask by, is put out once
+    // the relay names them: see `gone`.)
+    if by.is_empty() {
+        REMOVING.lock().unwrap().push((id.to_owned(), block));
+    } else {
+        OUTBOX.lock().unwrap().push(json!({"remove": by, "block": block}));
+    }
+    keep_face(id, None);
+    note(if block { "blocked someone in the party" } else { "put someone out of the party" });
+    crate::remote::repaint();
+}
+
+/// Members put out before the relay named them (see `remove`), by their id in the party.
+static REMOVING: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
 
 /// Ends this noobify's listening party for everyone in it: they are told and go back
 /// to their own music, and the room is closed for good (a new one takes its place,
@@ -850,11 +963,27 @@ fn heirs() -> Vec<String> {
     ROSTER.lock().unwrap().iter().filter(|(by, m)| m.lead && !by.is_empty()).map(|(by, _)| by.clone()).collect()
 }
 
-/// This noobify, away from the room it hosted for longer than the relay waits, finds
-/// it carried on with another host (`handed`), or ended since. Its own music plays on;
-/// a party handed on is joined again, as a listener.
-fn moved_on(room: Room, handed: bool) {
-    note(if handed { "the party carried on with another host while this one was away" } else { "the party ended while this one was away" });
+/// How a room this noobify hosted isn't its any more.
+#[derive(PartialEq)]
+enum Moved {
+    /// It stood in for the room's own host, who is back.
+    Back,
+    /// Its key no longer opens the room.
+    Elsewhere,
+    /// The party ended while it was away.
+    Ended,
+}
+
+/// This noobify no longer hosts the room it did (see `Moved`). Its own music plays on.
+/// Only one that stood in for the room's host, which the relay says is back, listens
+/// along again, on the token it came in with: a room this noobify's key no longer
+/// opens is not one to follow on its own say (whoever holds it now may be anyone).
+fn moved_on(room: Room, how: Moved) {
+    note(match how {
+        Moved::Back => "the party's own host is back: listening along again",
+        Moved::Elsewhere => "the party has another host now",
+        Moved::Ended => "the party ended while this one was away",
+    });
     let mut own = OWN.lock().unwrap();
     if own.as_ref().is_some_and(|(r, _)| *r == room) {
         *own = None;
@@ -863,9 +992,13 @@ fn moved_on(room: Room, handed: bool) {
     LISTENERS.store(0, Ordering::Relaxed);
     REQUESTS.lock().unwrap().retain(|r| r.discord);
     party_over();
-    if handed {
-        say("You were away a while, so the party carried on with another host. You're listening along now");
-        follow(room);
+    match how {
+        Moved::Back if fits_relay(&room.token) => {
+            say("The party's host is back, so you're listening along again");
+            follow(room);
+        }
+        Moved::Back | Moved::Elsewhere => say("Your party carried on with another host while you were away"),
+        Moved::Ended => {}
     }
     crate::remote::repaint();
 }
@@ -1004,7 +1137,57 @@ fn my_name() -> String {
 
 /// A name as a party shows it: one line, not too long.
 fn clean_name(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(32).collect()
+    clean(s, 32)
+}
+
+/// Text from the room (a name, a song's title, what someone says of their playing), as
+/// one line a person can read, `most` characters at most: nothing invisible that would
+/// hide or turn around what is around it (right-to-left overrides and isolates,
+/// zero-width spaces and joiners, word joiners: Unicode's format characters), nothing
+/// drawn as nothing at all, and none of the private characters, which noobify's own
+/// font draws as its icons (the host's crown among them). A joiner between two emoji,
+/// which makes them one, stays. The relay cleans names the same way (relay/src/clean.js).
+pub fn clean(s: &str, most: usize) -> String {
+    let chars: Vec<char> = s.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
+    let mut out = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '\u{200d}' {
+            // Kept only between emoji (and what is drawn on them, as a colour).
+            let before = chars[..i].iter().rev().find(|c| !is_mark(**c));
+            if before.is_some_and(|c| pictograph(*c)) && chars.get(i + 1).is_some_and(|c| pictograph(*c)) {
+                out.push(c);
+            }
+            continue;
+        }
+        if invisible(c) || c == ' ' && (out.is_empty() || out.ends_with(' ')) {
+            continue;
+        }
+        out.push(c);
+    }
+    out.trim_end().chars().take(most).collect::<String>().trim_end().to_owned()
+}
+
+/// Whether `c` is one `clean` takes out: a control or format character, a private one,
+/// or one drawn as nothing.
+fn invisible(c: char) -> bool {
+    let n = c as u32;
+    c.is_control()
+        // Unicode's format characters (Cf), all of them.
+        || matches!(n, 0xad | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x890..=0x891 | 0x8e2 | 0x180e | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x2064 | 0x2066..=0x206f | 0xfeff | 0xfff9..=0xfffb | 0x110bd | 0x110cd | 0x13430..=0x1343f | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a | 0xe0001 | 0xe0020..=0xe007f)
+        // Lines and paragraphs apart, and what draws as nothing.
+        || matches!(n, 0x2028 | 0x2029 | 0x34f | 0x115f | 0x1160 | 0x17b4 | 0x17b5 | 0x3164 | 0xffa0)
+        // Private use.
+        || matches!(n, 0xe000..=0xf8ff | 0xf0000..=0xffffd | 0x100000..=0x10fffd)
+}
+
+/// Whether `c` is drawn on the one before it (an accent, an emoji's colour or style).
+fn is_mark(c: char) -> bool {
+    matches!(c as u32, 0x300..=0x36f | 0xfe00..=0xfe0f | 0x1f3fb..=0x1f3ff | 0x20d0..=0x20ff)
+}
+
+/// Whether `c` is an emoji's picture, roughly as Unicode's pictographs are.
+fn pictograph(c: char) -> bool {
+    matches!(c as u32, 0x2600..=0x27bf | 0x2b00..=0x2bff | 0x1f000..=0x1faff | 0x2190..=0x21ff | 0x2300..=0x23ff | 0xa9 | 0xae | 0x203c | 0x2049 | 0x2122 | 0x2139)
 }
 
 /// The host's list of who listens along, in the order they came, by the id each asks by.
@@ -1086,9 +1269,9 @@ fn party_heard(v: &Value, listeners: usize, me: &str) -> Option<Party> {
     let host = serde_json::from_value::<Member>(v["host"].clone()).ok()?;
     let mut members: Vec<Member> = v["members"].as_array()?.iter().filter_map(|m| serde_json::from_value(m.clone()).ok()).take(MOST_IN_A_PARTY).collect();
     for m in &mut members {
-        (m.name, m.status) = (clean_name(&m.name), m.status.chars().take(60).collect());
+        (m.name, m.status) = (clean_name(&m.name), clean(&m.status, 60));
     }
-    let host = Member { id: HOST.into(), name: clean_name(&host.name), status: host.status.chars().take(60).collect(), lead: false };
+    let host = Member { id: HOST.into(), name: clean_name(&host.name), status: clean(&host.status, 60), lead: false };
     let unnamed = listeners.saturating_sub(members.len());
     Some(Party { host, members, unnamed, open: v["open"] == true, me: me.to_owned() })
 }
@@ -1102,12 +1285,12 @@ pub const MOST_IN_A_PARTY: usize = 9;
 fn hello(ask: &Value) -> (bool, bool) {
     let Some(by) = ask["by"].as_str() else { return (false, false) };
     let name = clean_name(ask["name"].as_str().unwrap_or_default());
-    let status: String = ask["st"].as_str().unwrap_or_default().chars().filter(|c| !c.is_control()).take(60).collect();
+    let status = clean(ask["st"].as_str().unwrap_or_default(), 60);
     let id = public_id(by);
     // (A picture of null: they took theirs away.)
     let pictured = ask.get("pic").is_some();
     if pictured {
-        keep_face(&id, ask["pic"].as_str().and_then(unbase64).and_then(|b| crate::profile::shrunk(&b, 128)));
+        face_later(&id, ask["pic"].as_str(), true);
     }
     let mut roster = ROSTER.lock().unwrap();
     let member = Member { id: id.clone(), name: if name.is_empty() { "A friend".into() } else { name }, status, lead: ask["lead"] == true };
@@ -1140,6 +1323,12 @@ fn gone(left: Option<&str>, here: Option<&[Value]>) {
         let id = public_id(by);
         if let Some((b, _)) = roster.iter_mut().find(|(b, m)| b.is_empty() && m.id == id) {
             *b = by.to_owned();
+        }
+        // One put out before they were named: now they can be.
+        let mut removing = REMOVING.lock().unwrap();
+        if let Some(i) = removing.iter().position(|(r, _)| *r == id) {
+            let (_, block) = removing.remove(i);
+            OUTBOX.lock().unwrap().push(json!({"remove": by, "block": block}));
         }
     }
     let before = roster.len();
@@ -1193,6 +1382,10 @@ pub fn demo_party(coming: Vec<String>) {
 fn party_over() {
     ROSTER.lock().unwrap().clear();
     ADDED.lock().unwrap().clear();
+    BLOCKED.lock().unwrap().clear();
+    REMOVING.lock().unwrap().clear();
+    ADDS.lock().unwrap().clear();
+    FACES_FOR.fetch_add(1, Ordering::Relaxed);
     *FACES.lock().unwrap() = None;
     STARTED.store(false, Ordering::Relaxed);
 }
@@ -1232,10 +1425,44 @@ fn faces_for(to: Option<&str>, only: Option<&str>) -> Vec<Value> {
 fn faces_heard(faces: &[Value]) {
     for f in faces.iter().take(MOST_IN_A_PARTY + 1) {
         let Some(id) = f["id"].as_str().filter(|id| id.len() <= 16) else { continue };
-        let pic = f["pic"].as_str().and_then(unbase64).and_then(|b| crate::profile::shrunk(&b, 128));
-        keep_face(id, pic);
+        face_later(id, f["pic"].as_str(), false);
     }
-    crate::remote::repaint();
+}
+
+/// Which party the pictures being read are for: a new one once the party is over, so
+/// a picture read after it isn't kept for the next.
+static FACES_FOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A picture from the room (`pic`, as text; `None`: they have none), read and kept for
+/// the member `id` on a thread of its own, never on the room's: whatever was sent, the
+/// connection isn't held up reading it (see `profile::shrunk`, which reads only small
+/// JPEGs and PNGs, and only once their size is known). `hand_on`: the host then hands
+/// it on to the room. Pictures sent faster than they are read are let go.
+fn face_later(id: &str, pic: Option<&str>, hand_on: bool) {
+    type Job = (String, Option<String>, bool, u64);
+    static JOBS: std::sync::OnceLock<std::sync::mpsc::SyncSender<Job>> = std::sync::OnceLock::new();
+    let jobs = JOBS.get_or_init(|| {
+        let (jobs, todo) = std::sync::mpsc::sync_channel::<Job>(2 * (MOST_IN_A_PARTY + 1));
+        std::thread::spawn(move || {
+            for (id, pic, hand_on, party) in todo {
+                let pic = pic.as_deref().and_then(unbase64).and_then(|b| crate::profile::shrunk(&b, 128));
+                if FACES_FOR.load(Ordering::Relaxed) != party {
+                    continue;
+                }
+                keep_face(&id, pic);
+                if hand_on {
+                    OUTBOX.lock().unwrap().extend(faces_for(None, Some(&id)));
+                }
+                crate::remote::repaint();
+            }
+        });
+        jobs
+    });
+    // (Only what could be a picture is passed on at all.)
+    let pic = pic.filter(|p| p.len() <= crate::profile::MOST_BYTES * 2).map(str::to_owned);
+    if jobs.try_send((id.to_owned(), pic, hand_on, FACES_FOR.load(Ordering::Relaxed))).is_err() {
+        note("pictures came faster than they could be read: one let go");
+    }
 }
 
 /// Who added each song to the host's queue that a member of the party added (a song
@@ -1313,10 +1540,45 @@ pub fn stop_knocking() {
     }
 }
 
-/// Asks the host of the room at `door` (from the "Ask to listen along" page) to let
-/// this noobify listen along, by the name it goes by, and follows the room
-/// once let in.
-pub fn knock(door: &str) {
+/// A link's ask to listen along (from the "Ask to listen along" page), waiting for the
+/// listener to say so in noobify: its door, and what the link says the host is playing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Confirm {
+    pub door: String,
+    pub song: String,
+}
+
+static TO_CONFIRM: Mutex<Option<Confirm>> = Mutex::new(None);
+
+/// A `noobify://along` link opened: noobify asks the listener first whether to knock
+/// (any web page can open such a link, and a knock tells a stranger's room this
+/// noobify's name). `song`: what the link says plays there, to say which party it is.
+pub fn ask_first(door: &str, song: &str) {
+    if !fits_relay(door) || door == own_room().0.door || following().is_some_and(|f| f.room.door == door) {
+        return;
+    }
+    *TO_CONFIRM.lock().unwrap() = Some(Confirm { door: door.to_owned(), song: clean(song, 80) });
+    crate::remote::repaint();
+}
+
+/// The link's ask waiting for the listener to say yes or no to, if any.
+pub fn to_confirm() -> Option<Confirm> {
+    TO_CONFIRM.lock().unwrap().clone()
+}
+
+/// The listener's answer to the link's ask: only yes knocks.
+pub fn confirmed(yes: bool) {
+    let Some(c) = TO_CONFIRM.lock().unwrap().take() else { return };
+    if yes {
+        knock(&c.door);
+    }
+    crate::remote::repaint();
+}
+
+/// Asks the host of the room at `door` to let this noobify listen along, by the name
+/// it goes by, and follows the room once let in. Only ever from the listener's own
+/// say (see `confirmed`).
+fn knock(door: &str) {
     if !fits_relay(door) || door == own_room().0.door || following().is_some_and(|f| f.room.door == door) {
         return;
     }
@@ -1346,10 +1608,10 @@ pub fn knock(door: &str) {
 fn knock_at(door: &str, stop: &AtomicBool) -> Result<String, &'static str> {
     // By the name their noobify goes by, as the party will show them.
     let name = my_name();
-    let url = format!("{}/room/{door}?as=knock&name={}", relay(), crate::api::encode(&name));
+    let url = format!("{}/room/{door}?as=knock", relay());
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| "Couldn't ask to listen along")?;
     rt.block_on(async {
-        let mut ws = match connect(&url).await {
+        let mut ws = match connect(&url, &[("x-noobify-name", crate::api::encode(&name))]).await {
             Ok(ws) => ws,
             Err(Some(429)) => return Err("Your friend's listening party is full"),
             Err(Some(410)) => return Err("That listening party has ended"),
@@ -1420,10 +1682,33 @@ fn obey(ask: &Value) {
     // Unless the host lets everyone, only they steer the party: a listener's song to
     // play now joins the queue instead, as anyone's may; the rest isn't done.
     let open = crate::config::load().party_control;
+    // How many more songs they may add now: while only the host steers, so many a
+    // minute and so many waiting at once, each (one can't bury the queue in theirs).
+    let room = || {
+        if open {
+            return MOST_ASKED;
+        }
+        let who = by.clone().unwrap_or_default();
+        let s = player.state.lock().unwrap();
+        let waiting = s.upcoming().iter().filter(|&&i| s.queue.get(i).is_some_and(|t| added_by(&t.uri) == who)).count();
+        drop(s);
+        may_add(adds_lately(&who, Instant::now()), waiting)
+    };
+    let adding = |n: usize| {
+        if !open {
+            let mut adds = ADDS.lock().unwrap();
+            adds.extend(std::iter::repeat_n((by.clone().unwrap_or_default(), Instant::now()), n));
+        }
+    };
     if steers(what) && !open {
         if what == "song"
             && let Some(t) = song(&ask["track"])
         {
+            if room() == 0 {
+                note("a listener's song isn't added: they have added as many as they may for now");
+                return;
+            }
+            adding(1);
             note("a listener's song joins the queue (only the host skips)");
             if let Some(by) = &by {
                 added(&t.uri, by);
@@ -1463,7 +1748,12 @@ fn obey(ask: &Value) {
             }
         }
         "queue" => {
-            let tracks: Vec<Track> = ask["tracks"].as_array().into_iter().flatten().take(MOST_ASKED).filter_map(song).collect();
+            let tracks: Vec<Track> = ask["tracks"].as_array().into_iter().flatten().take(MOST_ASKED).filter_map(song).take(room()).collect();
+            if tracks.is_empty() {
+                note("a listener's songs aren't added: they have added as many as they may for now");
+                return;
+            }
+            adding(tracks.len());
             if let Some(by) = &by {
                 for t in &tracks {
                     added(&t.uri, by);
@@ -1535,6 +1825,10 @@ fn coalesce(asks: Vec<Value>) -> Vec<Value> {
 /// whoever is at the other end).
 fn heard_track(v: &Value) -> Option<Track> {
     let mut t = serde_json::from_value::<Track>(v.clone()).ok()?;
+    // Its words as anyone's in a party are: nothing hidden in them (see `clean`).
+    for words in [&mut t.name, &mut t.artists, &mut t.album] {
+        *words = clean(words, 200);
+    }
     for art in [&mut t.art, &mut t.art_big] {
         if art.as_deref().is_some_and(|a| !cover_from_known_place(a)) {
             *art = None;
@@ -1552,6 +1846,28 @@ fn cover_from_known_place(url: &str) -> bool {
 
 /// The most songs one ask adds to the host's queue.
 const MOST_ASKED: usize = 25;
+
+/// While only the host steers, the most songs one member adds in a minute, and has
+/// waiting in the queue at once.
+const MOST_ADDED_A_MINUTE: usize = 10;
+const MOST_WAITING: usize = 25;
+
+/// When each song added by a member (by their id in the party) went in, over the last
+/// minute.
+static ADDS: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+
+/// How many songs the member `by` added in the last minute.
+fn adds_lately(by: &str, now: Instant) -> usize {
+    let mut adds = ADDS.lock().unwrap();
+    adds.retain(|(_, at)| now.duration_since(*at) < Duration::from_secs(60));
+    adds.iter().filter(|(b, _)| b == by).count()
+}
+
+/// How many more songs a member may add, with `lately` added in the last minute and
+/// `waiting` of theirs in the queue.
+fn may_add(lately: usize, waiting: usize) -> usize {
+    MOST_ADDED_A_MINUTE.saturating_sub(lately).min(MOST_WAITING.saturating_sub(waiting))
+}
 
 /// The room being followed, while listening along.
 #[derive(Clone)]
@@ -1672,6 +1988,7 @@ pub fn leave() {
     if let Some(f) = FOLLOWING.lock().unwrap().take() {
         *ROOM_QUEUE.lock().unwrap() = None;
         *ROOM_PARTY.lock().unwrap() = None;
+        FACES_FOR.fetch_add(1, Ordering::Relaxed);
         *FACES.lock().unwrap() = None;
         f.stop.store(true, Ordering::Relaxed);
         note("left the room");
@@ -1681,7 +1998,9 @@ pub fn leave() {
 /// Starts listening along in `room` (a friend's Join or invite on Discord, or a knock
 /// let in), leaving any other.
 pub fn follow(room: Room) {
-    if room.door == own_room().0.door || !fits_relay(&room.door) || !(room.token.is_empty() || fits_relay(&room.token)) {
+    // (A room with no token, the oldest noobifys', which let in anyone who knew of it,
+    // isn't followed: the relay no longer opens one.)
+    if room.door == own_room().0.door || !fits_relay(&room.door) || !fits_relay(&room.token) {
         return;
     }
     stop_knocking();
@@ -1757,10 +2076,8 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
     rt.block_on(async {
         // (`by`: who this listener is, so a connection it left behind, which the relay
         // may not have seen go, gives way to this one in a full room.)
-        let url = match f.room.token.as_str() {
-            "" => format!("{}/room/{}?as=listener&by={}", relay(), f.room.door, f.by),
-            token => format!("{}/room/{}?as=listener&token={token}&by={}", relay(), f.room.door, f.by),
-        };
+        let url = format!("{}/room/{}?as=listener", relay(), f.room.door);
+        let said = [("x-noobify-token", f.room.token.clone()), ("x-noobify-by", f.by.clone())];
         let mut room = Listening::new(f.clone());
         let mut retry = Retry::default();
         // Whether this noobify has been in the room yet.
@@ -1769,7 +2086,7 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
             let began = Instant::now();
             // Whether the room turned this noobify away as full.
             let mut full = false;
-            match connect(&url).await {
+            match connect(&url, &said).await {
                 Ok(ws) => {
                     if been_in {
                         unsay(RECONNECTING);
@@ -1949,6 +2266,11 @@ impl Listening {
         }
         if v["ended"] == true {
             say("Your friend ended the listening party");
+            leave();
+            return Some(Listened::Done);
+        }
+        if v["removed"] == true {
+            say("The host took you out of their listening party");
             leave();
             return Some(Listened::Done);
         }
@@ -2466,8 +2788,103 @@ mod tests {
         hosting.heirs_told = Some(super::heirs());
         hosting.heard(r#"{"slow": true}"#);
         assert!(hosting.again && hosting.heirs_told.is_none() && !hosting.pace.may(std::time::Instant::now()));
+
+        // The host puts someone out: the relay is told who (by the id they ask by), to
+        // take back the token they came in with, at once whatever the pace.
+        super::remove(&super::public_id(old), true);
+        assert!(super::OUTBOX.lock().unwrap().iter().any(|m| m["remove"] == old && m["block"] == true));
+        assert!(super::always_goes(&json!({"remove": old})));
+        assert!(!super::ROSTER.lock().unwrap().iter().any(|(b, _)| b == old));
+        // Blocked: a knock by their name (whatever is hidden in it) is turned down unasked.
+        hosting.heard(&json!({"knock": {"id": "k1", "name": "OLD\u{202e}"}}).to_string());
+        assert!(super::OUTBOX.lock().unwrap().iter().any(|m| m["no"] == "k1"));
+        assert!(!super::requests().iter().any(|r| r.id == "k1"));
+        // Anyone else's is the host's to answer, by the name it says, as said, never vouched for.
+        hosting.heard(&json!({"knock": {"id": "k2", "name": "Dee\u{200b}\u{2066}"}}).to_string());
+        let r = super::requests().into_iter().find(|r| r.id == "k2").unwrap();
+        assert_eq!(r.who(), "Someone who says they are Dee");
+        // One put out before the relay named them (a party taken over) is put out once it does.
+        super::hello(&json!({"by": "late00000001", "name": "Late"}));
+        let late = super::public_id("late00000001");
+        super::ROSTER.lock().unwrap().iter_mut().filter(|(_, m)| m.id == late).for_each(|(b, _)| b.clear());
+        super::remove(&late, false);
+        assert!(!super::OUTBOX.lock().unwrap().iter().any(|m| m["remove"] == "late00000001"));
+        super::gone(None, Some(&[json!("late00000001")]));
+        assert!(super::OUTBOX.lock().unwrap().iter().any(|m| m["remove"] == "late00000001" && m["block"] == false));
+        super::REQUESTS.lock().unwrap().clear();
+        super::BLOCKED.lock().unwrap().clear();
         super::ROSTER.lock().unwrap().clear();
         super::OUTBOX.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn what_the_room_says_comes_clean_of_anything_hidden() {
+        use super::clean;
+        // Turned around, hidden, joined, or drawn as an icon (the host's crown): gone.
+        assert_eq!(clean("Ana\u{202e}gnp.exe", 64), "Anagnp.exe");
+        assert_eq!(clean("A\u{200b}n\u{200c}a\u{2066}\u{2069}\u{feff}\u{ad}", 64), "Ana");
+        assert_eq!(clean("Host \u{f01a5}\u{e000}", 64), "Host");
+        assert_eq!(clean("\u{3164}\u{115f}", 64), "");
+        assert_eq!(clean("tab\there\nnow\u{2028}too", 64), "tab here now too");
+        assert_eq!(clean("  lots   of   room  ", 64), "lots of room");
+        // A joiner between emoji makes one of them, and stays; any other goes.
+        assert_eq!(clean("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} a\u{200d}b", 64), "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} ab");
+        assert_eq!(clean("\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}", 64), "\u{1f3f3}\u{fe0f}\u{200d}\u{1f308}");
+        // Accents and other scripts are words like any.
+        assert_eq!(clean("Zo\u{eb} \u{5e9}\u{5dc}\u{5d5}\u{5dd} Bj\u{f6}rk", 64), "Zo\u{eb} \u{5e9}\u{5dc}\u{5d5}\u{5dd} Bj\u{f6}rk");
+        assert_eq!(clean("abcdef", 3), "abc");
+        // A song heard from the room too.
+        let t = super::heard_track(&serde_json::json!({"uri": "youtube:abc", "name": "One\u{202e}", "artists": "\u{200b}A", "album": "B\u{2067}"})).unwrap();
+        assert_eq!((t.name.as_str(), t.artists.as_str(), t.album.as_str()), ("One", "A", "B"));
+    }
+
+    #[test]
+    fn a_link_never_knocks_until_the_listener_says_so() {
+        let door = "linkdoor0123456789abcd";
+        crate::link::open(&format!("noobify://along?d={door}&t=Mellow%20My%20Man&a=The%20Roots%E2%80%AE"));
+        assert_eq!(super::to_confirm(), Some(super::Confirm { door: door.into(), song: "Mellow My Man by The Roots".into() }));
+        assert!(!super::knocking());
+        // An older page's link, the door alone: asked all the same.
+        super::confirmed(false);
+        assert!(super::to_confirm().is_none() && !super::knocking());
+        crate::link::open(&format!("noobify://along?d={door}"));
+        assert_eq!(super::to_confirm().map(|c| c.song), Some(String::new()));
+        super::confirmed(false);
+        assert!(!super::knocking());
+        // Nor is a room without a token followed (the oldest noobifys'): nothing lets
+        // anyone in there but knowing of it.
+        super::follow(super::Room { door: door.into(), token: String::new() });
+        assert!(super::following().is_none());
+    }
+
+    #[test]
+    fn a_file_s_name_in_the_room_is_keyed_to_this_install() {
+        let path = "file:C:/Users/me/Music/song.mp3";
+        let id = super::private_id(path);
+        assert_eq!(id, super::private_id(path));
+        assert_ne!(id, super::private_id("file:C:/Users/me/Music/other.mp3"));
+        // Not what anyone guessing the place could make of it: the old unkeyed hash, or
+        // a plain one.
+        let mut fnv = 0xcbf29ce484222325u64;
+        path.bytes().for_each(|b| fnv = (fnv ^ b as u64).wrapping_mul(0x100000001b3));
+        assert_ne!(id, format!("{fnv:016x}"));
+        use sha2::Digest;
+        let plain: String = sha2::Sha256::digest(format!("noobify private file {path}").as_bytes())[..8].iter().map(|b| format!("{b:02x}")).collect();
+        assert_ne!(id, plain);
+    }
+
+    #[test]
+    fn a_member_adds_only_so_many_songs_while_the_host_steers() {
+        use super::*;
+        assert_eq!(may_add(0, 0), MOST_ADDED_A_MINUTE);
+        assert_eq!(may_add(MOST_ADDED_A_MINUTE, 0), 0);
+        assert_eq!(may_add(3, MOST_WAITING - 2), 2);
+        assert_eq!(may_add(0, MOST_WAITING + 5), 0);
+        let now = std::time::Instant::now();
+        ADDS.lock().unwrap().extend(std::iter::repeat_n(("flooder0001".to_owned(), now), 12));
+        assert_eq!(adds_lately("flooder0001", now), 12);
+        assert_eq!(may_add(adds_lately("flooder0001", now), 0), 0);
+        assert_eq!(adds_lately("flooder0001", now + std::time::Duration::from_secs(61)), 0);
     }
 
     #[test]

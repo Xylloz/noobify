@@ -52,7 +52,7 @@ fn decode(s: &str) -> String {
         }
         i += 1;
     }
-    String::from_utf8_lossy(&out).chars().filter(|c| !c.is_control()).take(200).collect()
+    crate::along::clean(&String::from_utf8_lossy(&out), 200)
 }
 
 /// Whether any noobify can find this song: a YouTube upload, a SoundCloud track, or a
@@ -61,12 +61,19 @@ pub fn playable(uri: &str) -> bool {
     ["youtube:", "soundcloud:", "spotify:track:", "deezer:"].iter().any(|p| uri.starts_with(p)) && uri.len() < 80 && !uri.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-/// Carries out a `noobify://` link: `along?d=<door>` asks a friend to listen along
-/// with them (see `along::knock`); a song plays.
+/// Carries out a `noobify://` link: `along?d=<door>&t=<title>&a=<artists>` asks
+/// whether to ask a friend to listen along with them, naming the song they play (see
+/// `along::ask_first`: any web page can open the link, so nothing goes before the
+/// listener says so); a song plays.
 pub fn open(link: &str) {
     if let Some(query) = link.strip_prefix("noobify://along").map(|r| r.trim_start_matches('/')).and_then(|r| r.strip_prefix('?')) {
-        if let Some(door) = query.split('&').find_map(|p| p.strip_prefix("d=")) {
-            crate::along::knock(&decode(door));
+        let part = |key: &str| query.split('&').find_map(|p| p.strip_prefix(key)).map(decode);
+        if let Some(door) = part("d=") {
+            let song = match (part("t=").unwrap_or_default(), part("a=").unwrap_or_default()) {
+                (t, a) if a.is_empty() || t.is_empty() => t,
+                (t, a) => format!("{t} by {a}"),
+            };
+            crate::along::ask_first(&door, &song);
         }
         return;
     }
