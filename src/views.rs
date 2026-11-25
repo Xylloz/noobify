@@ -639,11 +639,16 @@ impl App {
             let frac = self.seeking.unwrap_or(if dur == 0 { 0.0 } else { pos as f32 / dur as f32 });
             let picked = paint_bar(ui, bar, &seek, frac, p.accent);
             if picked.is_some() && dur > 0 {
+                // (In the song the drag began on: see `seek_in`.)
+                if self.seeking.is_none() {
+                    ui.data_mut(|d| d.insert_temp(seek.id, player.load_number()));
+                }
                 self.seeking = picked;
             }
             if seek.drag_stopped() || seek.clicked() {
                 if let Some(f) = self.seeking.take() {
-                    player.seek((f * dur as f32) as u32);
+                    let load = ui.data(|d| d.get_temp(seek.id)).unwrap_or_else(|| player.load_number());
+                    player.seek_in(load, (f * dur as f32) as u32);
                 }
             }
         });
@@ -3243,11 +3248,16 @@ impl App {
         let frac = self.seeking.unwrap_or(if dur == 0 { 0.0 } else { pos as f32 / dur as f32 });
         let picked = paint_bar(ui, track, &seek, frac, p.accent);
         if picked.is_some() && dur > 0 {
+            // The jump is in the song the drag began on, not one that came on since.
+            if self.seeking.is_none() {
+                ui.data_mut(|d| d.insert_temp(seek.id, player.load_number()));
+            }
             self.seeking = picked;
         }
         if seek.drag_stopped() || seek.clicked() {
             if let Some(f) = self.seeking.take() {
-                player.seek((f * dur as f32) as u32);
+                let load = ui.data(|d| d.get_temp(seek.id)).unwrap_or_else(|| player.load_number());
+                player.seek_in(load, (f * dur as f32) as u32);
             }
         }
         // Chapter marks: a notch at each start, and the chapter's name under the pointer.

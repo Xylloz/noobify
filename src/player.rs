@@ -350,7 +350,8 @@ enum Cmd {
     LoadCurrent(u64),
     Play,
     Pause,
-    Seek(u32),
+    /// A jump in the song of this load (see `PlayerHandle::seek_in`).
+    Seek(u64, u32),
     /// Ask Spotify for songs similar to this track, artist or album uri.
     Radio(String, std::sync::mpsc::Sender<Result<Vec<Track>, String>>),
     Artist(String, std::sync::mpsc::Sender<Result<Artist, String>>),
@@ -447,6 +448,8 @@ impl PlayerHandle {
             session: None,
             player: None,
             events: None,
+            spotify_loads: 0,
+            spotify_heard: (0, None),
         };
         std::thread::spawn(move || rt.block_on(engine.run(rx)));
         let handle = Self { state, tx, loads, mixer, volume: volume_bits };
@@ -662,11 +665,24 @@ impl PlayerHandle {
     }
 
     pub fn seek(&self, ms: u32) {
-        if crate::along::ask(crate::along::Ask::Seek(ms)) {
+        self.seek_in(self.load_number(), ms);
+    }
+
+    /// Which start of a song this is (see `Cmd::LoadCurrent`). A jump is made in the
+    /// song it was meant for: one dragged to on the seek bar while the song changed
+    /// would otherwise land at that point of the next song.
+    pub fn load_number(&self) -> u64 {
+        self.loads.load(Ordering::SeqCst)
+    }
+
+    /// A jump to `ms` in the song started by load `n` (`load_number` when it was
+    /// picked); none once another song has been asked for since.
+    pub fn seek_in(&self, n: u64, ms: u32) {
+        if n != self.load_number() || crate::along::ask(crate::along::Ask::Seek(ms)) {
             return;
         }
         self.state.lock().unwrap().set_pos(ms);
-        let _ = self.tx.send(Cmd::Seek(ms));
+        let _ = self.tx.send(Cmd::Seek(n, ms));
     }
 
     pub fn volume(&self) -> f32 {
@@ -763,6 +779,11 @@ struct Engine {
     session: Option<Session>,
     player: Option<Arc<Player>>,
     events: Option<PlayerEventChannel>,
+    /// Songs asked of Spotify's player, and its answers so far (each load names its
+    /// play request): how many, and the newest's id. Only the newest's events count:
+    /// one still coming from a song since replaced (its place, its end) isn't this one's.
+    spotify_loads: u64,
+    spotify_heard: (u64, Option<u64>),
 }
 
 async fn next_event(events: &mut Option<PlayerEventChannel>) -> Option<PlayerEvent> {
@@ -829,6 +850,8 @@ impl Engine {
                     move || backend(None, AudioFormat::default()),
                 );
                 self.events = Some(p.get_player_event_channel());
+                // (A new player numbers its play requests afresh.)
+                (self.spotify_loads, self.spotify_heard) = (0, (0, None));
                 p
             }
         };
@@ -897,10 +920,12 @@ impl Engine {
                 let _ = reply.send(self.radio(&uri).await);
             }
             Cmd::Yt(number, ev) => self.youtube_event(number, ev),
-            Cmd::Play | Cmd::Pause | Cmd::Seek(_) => {
+            // Meant for a song since replaced (or started over).
+            Cmd::Seek(n, _) if n != self.loads.load(Ordering::SeqCst) => {}
+            Cmd::Play | Cmd::Pause | Cmd::Seek(..) => {
                 if let Some((_, yt)) = &self.yt {
                     match cmd {
-                        Cmd::Seek(ms) => yt.seek(ms),
+                        Cmd::Seek(_, ms) => yt.seek(ms),
                         other => yt.pause(matches!(other, Cmd::Pause)),
                     }
                     return;
@@ -909,7 +934,7 @@ impl Engine {
                     (Err(e), _) => self.fail(e),
                     (Ok(p), Cmd::Play) => p.play(),
                     (Ok(p), Cmd::Pause) => p.pause(),
-                    (Ok(p), Cmd::Seek(ms)) => p.seek(ms),
+                    (Ok(p), Cmd::Seek(_, ms)) => p.seek(ms),
                     _ => {}
                 }
             }
@@ -955,7 +980,10 @@ impl Engine {
             return;
         }
         match (self.connect().await, SpotifyUri::from_uri(&track.uri)) {
-            (Ok(player), Ok(uri)) => player.load(uri, true, 0),
+            (Ok(player), Ok(uri)) => {
+                self.spotify_loads += 1;
+                player.load(uri, true, 0);
+            }
             (Err(e), _) => self.fail(e),
             (_, Err(e)) => self.fail(format!("Cannot play this track: {e}")),
         }
@@ -1258,8 +1286,20 @@ impl Engine {
 
     fn event(&mut self, ev: PlayerEvent) {
         let Some(player) = self.player.clone() else { return };
+        // (Heard even while a video plays, so the count stays true.)
+        if let PlayerEvent::PlayRequestIdChanged { play_request_id } = ev {
+            self.spotify_heard = (self.spotify_heard.0 + 1, Some(play_request_id));
+            return;
+        }
         if self.yt.is_some() {
             return; // Spotify is idle while a YouTube video plays
+        }
+        let request = match &ev {
+            PlayerEvent::PositionChanged { play_request_id, .. } => Some(*play_request_id),
+            ev => ev.get_play_request_id(),
+        };
+        if request.is_some() && (self.spotify_heard.0 != self.spotify_loads || request != self.spotify_heard.1) {
+            return; // from a song since replaced, or before the newest was taken up
         }
         let mut s = self.state.lock().unwrap();
         match ev {
