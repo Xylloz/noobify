@@ -5,7 +5,7 @@
 //! - `Pri::Soon`: what they are likely to want next (a page under the pointer, a
 //!   search being typed, the next songs in the queue). Two at a time, each starting
 //!   only once nothing is being waited for.
-//! - `Pri::Idle`: what has no hurry (Home made again, For you, the next Dig, saved
+//! - `Pri::Idle`: what has no hurry (Home made again, For You, the next Dig, saved
 //!   songs fetched into the bank). One at a time, and only once things have been
 //!   quiet for a moment, so it never takes the network or the disk from something
 //!   on screen, nor makes the window hitch.

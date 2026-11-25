@@ -1145,7 +1145,7 @@ pub struct Filter {
     pub depth: u8,
 }
 
-/// A dig starts as "For you": near what the listener plays.
+/// A dig starts as "For You": near what the listener plays.
 impl Default for Filter {
     fn default() -> Self {
         Self { mode: 1, sounds: 0, places: 0, eras: 0, depth: 0 }
@@ -1157,7 +1157,7 @@ pub const ERAS: [&str; 7] = ["Before 1970", "1970s", "1980s", "1990s", "2000s", 
 /// How far down to dig, each with the most plays a song may have.
 pub const DEPTHS: [(&str, u64); 3] = [("Anything", u64::MAX), ("Under 250K plays", 250_000), ("Under 25K plays", 25_000)];
 /// The last is another source altogether: records from Discogs (see `discogs`).
-pub const MODES: [&str; 5] = ["Shuffle", "For you", "Trending", "Favourites", "Discogs"];
+pub const MODES: [&str; 5] = ["Shuffle", "For You", "Trending", "Favourites", "Discogs"];
 
 /// Which of `ERAS` a crate is from, read from its place ("Nigeria, 1970s"; a span
 /// like "1960s–70s" counts from its first year).
@@ -1247,7 +1247,7 @@ pub fn stream_each(filter: &Filter, have: &[String], each: &mut dyn FnMut(Vec<Tr
 }
 
 /// A few songs from each of a handful of crates drawn by lot from those the filter
-/// takes, each named for its crate, and none of `have`. "For you" keeps to the
+/// takes, each named for its crate, and none of `have`. "For You" keeps to the
 /// listener's own kinds of music and those next door to them, their own three times
 /// as often; a crate whose songs keep being skipped is left out (see `skipped_crate`).
 fn from_crates(filter: &Filter, have: &[String], each: &mut dyn FnMut(Vec<Track>)) {
@@ -1337,7 +1337,7 @@ mod tests {
     }
 
     /// What the Dig brings up for one filter, live: `NOOB_DIG=16 cargo test dig_live -- --ignored`
-    /// (the number is `Filter::sounds`; mode is For you).
+    /// (the number is `Filter::sounds`; mode is For You).
     #[test]
     #[ignore]
     fn dig_live() {

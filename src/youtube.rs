@@ -836,7 +836,7 @@ pub fn mix(id: &str) -> Vec<Track> {
     if id.starts_with("soundcloud:") || refused() {
         return Vec::new(); // YouTube has no mix for a SoundCloud track; none asked while refused
     }
-    // Kept a day: For you and the queue's own picks both ask for the same song's.
+    // Kept a day: For You and the queue's own picks both ask for the same song's.
     kept(&format!("mix {id}"), 24, Vec::is_empty, || mix_now(id))
 }
 

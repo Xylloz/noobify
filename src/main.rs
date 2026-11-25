@@ -1634,7 +1634,7 @@ impl App {
         self.say(format!("{} is removed from noobify, not from Spotify", c.name), Some(Undo::Hidden(c.id.clone())));
     }
 
-    /// Notes what the listener is not interested in. It goes from Home, the For you list
+    /// Notes what the listener is not interested in. It goes from Home, the For You list
     /// and Up next at once, and counts against its kind of music from then on.
     fn not_interested(&mut self, what: &[(u8, String, String)]) {
         for (kind, key, label) in what {
@@ -3155,7 +3155,7 @@ impl App {
         let Some(player) = self.player.clone() else { return };
         let (tx, ctx, track, demo) = (self.tx.clone(), ctx.clone(), track.clone(), self.demo);
         let heard: Vec<Track> = self.history.iter().map(|(_, t)| t.clone()).chain(self.recent.iter().cloned()).collect();
-        // Made ready while nothing else is going on; at once if For you is on screen.
+        // Made ready while nothing else is going on; at once if For You is on screen.
         let shown = self.show_queue && self.queue_tab == 1;
         let find = move || {
             let found = if demo {
@@ -4037,7 +4037,7 @@ impl App {
         if std::env::args().any(|a| a == "--no-lyrics") {
             self.show_lyrics = false;
         }
-        // `--side 1` or `--side 2` opens the side panel on For you or Recent.
+        // `--side 1` or `--side 2` opens the side panel on For You or Recent.
         if let Some(tab) = std::env::args().skip_while(|a| a != "--side").nth(1).and_then(|t| t.parse().ok()) {
             self.queue_tab = tab;
             self.side_visit += 1;

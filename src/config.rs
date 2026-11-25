@@ -115,8 +115,8 @@ pub struct Config {
     /// earlier list is moved over once.
     #[serde(default)]
     pub theme_list: u8,
-    /// 0 for settings from before the dig started as "For you": a dig left on the
-    /// plain shuffle then is moved to "For you" once.
+    /// 0 for settings from before the dig started as "For You": a dig left on the
+    /// plain shuffle then is moved to "For You" once.
     pub dig_list: u8,
     /// Show the playing song on the listener's Discord profile (see `discord`).
     pub discord: bool,

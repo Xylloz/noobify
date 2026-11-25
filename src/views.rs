@@ -123,7 +123,7 @@ impl eframe::App for App {
         }
         self.lyrics_ahead(&ctx);
         let at = self.player.as_ref().map_or(0, |p| p.state.lock().unwrap().position_ms());
-        // (For you is looked for when the tab is open, not for every song played: it
+        // (For You is looked for when the tab is open, not for every song played: it
         // costs a dozen requests to YouTube, and asking that much of it for a tab
         // that may never be opened got this computer refused. Found once, a song's
         // suggestions are kept for days, so it opens at once the next time.)
@@ -3122,10 +3122,10 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 // The two labelled buttons open the two views beside the page: the
-                // side panel (queue, For you, recent) and Now Playing.
+                // side panel (queue, For You, recent) and Now Playing.
                 let wordless = side < 330.0;
                 let queue_words = if wordless { icons().queue.to_owned() } else { format!("{}{}Queue", icons().queue, theme::gap()) };
-                if pill(ui, &queue_words, self.show_queue, &keys::hint(if self.show_queue { "Hide the queue, For you and Recent" } else { "Show the queue, For you and Recent" }, Hot::Queue)) {
+                if pill(ui, &queue_words, self.show_queue, &keys::hint(if self.show_queue { "Hide the queue, For You and Recent" } else { "Show the queue, For You and Recent" }, Hot::Queue)) {
                     self.show_queue = !self.show_queue;
                     self.side_visit += 1;
                 }
@@ -3381,7 +3381,7 @@ impl App {
         let tabs = Rect::from_min_max(row.min, pos2(close.left() - 4.0, row.max.y));
         ui.scope_builder(egui::UiBuilder::new().max_rect(tabs).layout(Layout::left_to_right(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
-            for (recent, label) in [(0, "Queue"), (1, "For you"), (2, "Recent")] {
+            for (recent, label) in [(0, "Queue"), (1, "For You"), (2, "Recent")] {
                 let on = self.queue_tab == recent;
                 let text = RichText::new(label).size(13.0).monospace().color(if on { p.accent } else { p.dim });
                 let tab = ui.add(Label::new(text).selectable(false).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -3803,7 +3803,7 @@ fn recent_group(now: u64, at: u64) -> &'static str {
     }
 }
 
-/// A small word that does something (the queue's Clear, For you's Add all).
+/// A small word that does something (the queue's Clear, For You's Add all).
 fn text_action(ui: &mut Ui, word: &str, hint: &str) -> egui::Response {
     let resp = ui.add(Label::new(RichText::new(word).size(12.0).monospace().color(pal().dim)).selectable(false).sense(Sense::click()));
     if resp.hovered() {
