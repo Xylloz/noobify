@@ -58,6 +58,10 @@ pub struct State {
     /// playlist, an album, a page's songs), each new one after the last. A song leaves
     /// it as it starts.
     mine: std::collections::HashSet<String>,
+    /// The song (by uri) playing its music video's own sound in place of the record's,
+    /// which video that is, and how long it is (ms, 0 if not known): see
+    /// `video::voice`. The song then runs by the video's clock and to its length.
+    voice: Option<(String, String, u32)>,
 }
 
 impl State {
@@ -68,8 +72,23 @@ impl State {
     pub fn position_ms(&self) -> u32 {
         let extra = if self.playing && !self.loading { self.pos_at.elapsed().as_millis() as u32 } else { 0 };
         // (A length of 0 means it is not known yet, not that the song is over.)
-        let dur = self.current().map(|t| t.duration_ms).filter(|ms| *ms > 0).unwrap_or(u32::MAX);
+        let dur = Some(self.length_ms()).filter(|ms| *ms > 0).unwrap_or(u32::MAX);
         (self.pos_ms + extra).min(dur)
+    }
+
+    /// The music video whose own sound the song playing plays, if it does (see
+    /// `video::voice`): its clock is then the video's.
+    pub fn voiced(&self) -> Option<&str> {
+        self.voice.as_ref().filter(|(uri, ..)| self.current().is_some_and(|t| t.uri == *uri)).map(|(_, id, _)| id.as_str())
+    }
+
+    /// How long the song playing is, in ms (0 if not known): its video's length while
+    /// it plays the video's own sound.
+    pub fn length_ms(&self) -> u32 {
+        match &self.voice {
+            Some((uri, _, ms)) if *ms > 0 && self.current().is_some_and(|t| t.uri == *uri) => *ms,
+            _ => self.current().map_or(0, |t| t.duration_ms),
+        }
     }
 
     fn set_pos(&mut self, ms: u32) {
@@ -424,6 +443,9 @@ enum Cmd {
     Session(std::sync::mpsc::Sender<Result<(Session, tokio::runtime::Handle), String>>),
     /// Swap this song's YouTube match for another version.
     Rematch(Track, Option<String>),
+    /// Start the song (by uri) again from this point, if it is still the one playing,
+    /// with the sound that now goes with its music video (see `video::voice`).
+    Revoice(String, u32),
     /// Fetch the songs to come ahead again: they changed while the song plays.
     Ahead,
     /// The song of this load has not started in a while: said why (false), or, at the
@@ -496,6 +518,7 @@ impl PlayerHandle {
             rng: seed,
             auto: Default::default(),
             mine: Default::default(),
+            voice: None,
         }));
         let mixer = mixer::find(None).ok_or("No audio mixer available")?(MixerConfig { volume_ctrl: librespot_playback::config::VolumeCtrl::Linear, ..MixerConfig::default() })
             .map_err(|e| e.to_string())?;
@@ -752,6 +775,13 @@ impl PlayerHandle {
 
     pub fn rematch(&self, track: Track, want: Option<String>) {
         let _ = self.tx.send(Cmd::Rematch(track, want));
+    }
+
+    /// Carries the song `uri` on from `at_ms` with the sound that now goes with its
+    /// music video: its own, or the record's again (see `video::voice`). `at_ms` is on
+    /// the clock of the sound it switches to.
+    pub fn revoice(&self, uri: &str, at_ms: u32) {
+        let _ = self.tx.send(Cmd::Revoice(uri.to_owned(), at_ms));
     }
 
     /// Gets the songs to come ready again, as when a song starts (see `Engine::ahead`):
@@ -1019,6 +1049,16 @@ impl Engine {
                     notify();
                 });
             }
+            Cmd::Revoice(uri, at) => {
+                if self.state.lock().unwrap().current().is_none_or(|t| t.uri != uri) {
+                    return;
+                }
+                self.load().await;
+                if let Some((_, yt)) = &self.yt {
+                    yt.seek(at);
+                    self.state.lock().unwrap().set_pos(at);
+                }
+            }
             Cmd::Session(reply) => {
                 let session = self.connect().await.and_then(|_| self.session.clone().ok_or("Not connected to Spotify".to_owned()));
                 let _ = reply.send(session.map(|s| (s, tokio::runtime::Handle::current())));
@@ -1116,7 +1156,16 @@ impl Engine {
             }
         });
         // Spotify songs also go to YouTube once Spotify has refused this app the audio.
-        let source = self.youtube_source(&track);
+        // A song whose music video is shown with its own sound plays that.
+        let voice = crate::video::voice(&track);
+        self.state.lock().unwrap().voice = voice.as_ref().map(|(id, ms)| (track.uri.clone(), id.clone(), *ms));
+        let source = match voice {
+            Some((id, ms)) => {
+                crate::trace(&format!("audio: the music video's own sound, {id} ({ms} ms)"));
+                Some(youtube::Source::Video(id, None))
+            }
+            None => self.youtube_source(&track),
+        };
         if let Some(source) = source {
             if let Some(p) = &self.player {
                 p.stop();
@@ -1146,7 +1195,7 @@ impl Engine {
     /// songs that may well be skipped.
     fn ahead(&self, track: &Track) {
         let next = self.coming(2);
-        youtube::ahead(self.youtube_source(track).as_ref(), next.iter().filter_map(|t| self.youtube_source(t)).collect());
+        youtube::ahead(self.source_now(track).as_ref(), next.iter().filter_map(|t| self.source_now(t)).collect());
         // While YouTube refuses this computer, the next ten songs not here yet are
         // looked for on SoundCloud, slowly, behind everything else: each one found
         // plays (and stops being passed over) until YouTube answers again.
@@ -1163,6 +1212,15 @@ impl Engine {
         match crate::along::room_queue() {
             Some(party) if crate::along::following().is_some() => party.into_iter().take(count).map(|(t, _)| t).collect(),
             _ => self.state.lock().unwrap().coming(count),
+        }
+    }
+
+    /// What this track plays now: its music video's own sound while that is what goes
+    /// with the video shown (see `video::voice`), or else its own (`youtube_source`).
+    fn source_now(&self, track: &Track) -> Option<youtube::Source> {
+        match crate::video::voice(track) {
+            Some((id, _)) => Some(youtube::Source::Video(id, None)),
+            None => self.youtube_source(track),
         }
     }
 
@@ -1839,6 +1897,7 @@ mod tests {
             rng: 0x9e3779b97f4a7c15,
             auto: Default::default(),
             mine: Default::default(),
+            voice: None,
         }
     }
 

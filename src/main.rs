@@ -576,6 +576,9 @@ struct App {
     /// The song switched to another version, whose video is asked about afresh once
     /// the new audio plays; and whether the switch was seen to begin.
     rematched: Option<(String, bool)>,
+    /// The song (by uri) asked to switch to its video's own sound (true) or back to
+    /// the record's, until it has: asked once (see `revoice`).
+    revoicing: Option<(String, bool)>,
     /// The video on screen: its id, the decoder, and the picture last shown.
     video: Option<(String, video::Video, Option<egui::TextureHandle>)>,
     /// Offline mode with made-up data, for working on the look.
@@ -1428,6 +1431,7 @@ impl App {
             viz_idle: None,
             video_kind: Default::default(),
             rematched: None,
+            revoicing: None,
             video: None,
             demo: std::env::args().any(|a| a == "--demo"),
         };
