@@ -141,4 +141,6 @@ fn line(ctx: &eframe::egui::Context) {
         mb(bytes),
         mb(images)
     ));
+    crate::trace(&crate::art::waits());
+    crate::trace(&crate::youtube::asks_said());
 }

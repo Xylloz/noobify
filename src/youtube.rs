@@ -156,7 +156,11 @@ fn run(cmd: &mut Command) -> Result<Vec<u8>, String> {
 
 /// Metadata only: never downloads media.
 fn dump(args: &[&str]) -> Result<Value, String> {
-    let account = if args.iter().any(|a| a.contains("soundcloud.com/") || a.starts_with("scsearch")) { sound_auth() } else { Vec::new() };
+    let sound = args.iter().any(|a| a.contains("soundcloud.com/") || a.starts_with("scsearch"));
+    let account = if sound { sound_auth() } else { Vec::new() };
+    if !sound {
+        asked("page");
+    }
     let out = run(tool("yt-dlp").args(["-J", "--flat-playlist", "--no-warnings"]).args(account).args(args)).inspect_err(|e| {
         // What YouTube says to a page, a search or a list counts as much as what it
         // says to a download: a refusal of this computer starts the holding off.
@@ -542,6 +546,7 @@ fn track(v: &Value) -> Option<Track> {
 /// yt-dlp for it (about half a second for a search instead of two); every caller
 /// falls back to yt-dlp when this comes back empty.
 fn direct(endpoint: &str, mut body: Value) -> Option<Value> {
+    asked("api");
     body["context"] = serde_json::json!({ "client": { "clientName": "WEB", "clientVersion": "2.20250101.00.00", "hl": "en", "gl": "US" } });
     let url = format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build().into();
@@ -808,6 +813,7 @@ fn fill_lengths(tracks: &mut [Track]) {
     let jobs: Vec<_> = ids
         .chunks(2)
         .map(|chunk| {
+            asked("lengths");
             let urls: Vec<String> = chunk.iter().map(|id| watch_url(id)).collect();
             std::thread::spawn(move || {
                 let out = tool("yt-dlp").args(["--no-warnings", "--ignore-errors", "--skip-download", "--print", "%(id)s %(duration)s"]).args(urls).stderr(Stdio::null()).output();
@@ -860,6 +866,7 @@ fn music_file() -> std::path::PathBuf {
 /// Whether YouTube itself files this video under Music (lectures, gameplay, vlogs and
 /// the like are filed elsewhere).
 fn filed_as_music(id: &str) -> Option<bool> {
+    asked("api");
     let body = serde_json::json!({ "videoId": id, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en" } } });
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build().into();
     let v: Value = agent.post("https://music.youtube.com/youtubei/v1/player?prettyPrint=false").send_json(&body).ok()?.body_mut().read_json().ok()?;
@@ -1359,6 +1366,7 @@ pub fn playlists(topic: &str) -> Vec<Card> {
     if !found.is_empty() {
         return music_lists(found);
     }
+    asked("page");
     // `sp=EgIQAw==` is YouTube's "playlists only" search filter.
     let url = format!("https://www.youtube.com/results?search_query={}&sp=EgIQAw%253D%253D", encode(topic));
     let Ok(v) = dump(&["--playlist-end", "12", &url]) else { return Vec::new() };
@@ -1555,6 +1563,9 @@ fn debug_output() -> Stdio {
 
 /// Runs yt-dlp (it knows how to talk to YouTube) and returns its audio output.
 fn download(source: &Source, strict: bool, quick: bool) -> Result<Child, String> {
+    if !matches!(source, Source::Video(id, _) if id.starts_with("soundcloud:")) {
+        asked("audio");
+    }
     let base = bank().join(key_of(source));
     let chosen = std::fs::read_to_string(base.with_extension("pick")).ok().and_then(|s| s.lines().last().map(|l| l.trim().to_owned())).filter(|id| !id.is_empty());
     // Note which video an automatic match settled on, so "try another" can skip it.
@@ -1623,7 +1634,95 @@ static REFUSED_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 static REFUSALS: Mutex<(u64, usize)> = Mutex::new((0, 0));
 
 pub fn refused() -> bool {
+    remembered();
     crate::now_secs() < REFUSED_UNTIL.load(Ordering::Relaxed)
+}
+
+/// Where a refusal is kept across restarts: closing and opening noobify while YouTube
+/// refuses it asked again at once, which keeps a refusal going (and starts the next
+/// one's longer wait from scratch).
+fn refusal_file() -> std::path::PathBuf {
+    crate::config::dir().join("youtube-limited.json")
+}
+
+/// Takes up a refusal from before this start, once.
+fn remembered() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Ok(v) = std::fs::read_to_string(refusal_file()).map(|s| serde_json::from_str::<Value>(&s).unwrap_or_default()) else { return };
+        let (until, last, in_a_row) = (v["until"].as_u64().unwrap_or(0), v["last"].as_u64().unwrap_or(0), v["in_a_row"].as_u64().unwrap_or(0) as usize);
+        REFUSED_UNTIL.fetch_max(until, Ordering::Relaxed);
+        let mut r = REFUSALS.lock().unwrap();
+        if last > r.0 {
+            *r = (last, in_a_row);
+        }
+    });
+}
+
+/// Every request made of YouTube in the last hour, with what it was for. Said in the
+/// trace (with the counts when a refusal starts), and the pace sets how readily songs
+/// skipped through are fetched (see `pace`).
+static ASKS: Mutex<std::collections::VecDeque<(std::time::Instant, &'static str)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// Notes one request of YouTube.
+pub fn asked(kind: &'static str) {
+    let mut asks = ASKS.lock().unwrap();
+    asks.push_back((std::time::Instant::now(), kind));
+    while asks.front().is_some_and(|(at, _)| at.elapsed() > Duration::from_secs(3600)) {
+        asks.pop_front();
+    }
+}
+
+/// How many requests of YouTube in the last `window`.
+pub fn asks_in(window: Duration) -> usize {
+    ASKS.lock().unwrap().iter().rev().take_while(|(at, _)| at.elapsed() <= window).count()
+}
+
+/// How fast noobify has been asking YouTube lately.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Pace {
+    Calm,
+    /// Songs skipped through fast: one not on this PC is asked for only once the
+    /// listener has stayed on it a moment.
+    Busy,
+    /// Near YouTube's limit: that wait is longer, and nothing but the songs themselves
+    /// is asked (no music videos, captions or songs fetched ahead).
+    Hot,
+}
+
+/// The pace of the last ten minutes, against what YouTube lets a guest have: about 300
+/// videos an hour (yt-dlp's finding), 50 in ten minutes. Busy from 30, hot from 45.
+/// (Listening as usual comes to well under 20.)
+pub fn pace() -> Pace {
+    match asks_in(Duration::from_secs(600)) {
+        n if n >= 45 => Pace::Hot,
+        n if n >= 30 => Pace::Busy,
+        _ => Pace::Calm,
+    }
+}
+
+/// Whether what can wait (music videos, captions, songs fetched ahead) isn't asked of
+/// YouTube now: it refuses this computer, or noobify is near its limit.
+pub fn holding_extras() -> bool {
+    refused() || pace() == Pace::Hot
+}
+
+/// The requests of YouTube in words: the last hour by kind, and the last ten minutes.
+pub fn asks_said() -> String {
+    let asks = ASKS.lock().unwrap();
+    let mut kinds: Vec<(&str, usize)> = Vec::new();
+    for (at, kind) in asks.iter() {
+        if at.elapsed() <= Duration::from_secs(3600) {
+            match kinds.iter_mut().find(|(k, _)| k == kind) {
+                Some((_, n)) => *n += 1,
+                None => kinds.push((kind, 1)),
+            }
+        }
+    }
+    kinds.sort_by(|a, b| b.1.cmp(&a.1));
+    let total: usize = kinds.iter().map(|(_, n)| n).sum();
+    let recent = asks.iter().rev().take_while(|(at, _)| at.elapsed() <= Duration::from_secs(600)).count();
+    format!("youtube asks: {total} last hour ({}), {recent} last 10 min", kinds.iter().map(|(k, n)| format!("{k} {n}")).collect::<Vec<_>>().join(", "))
 }
 
 /// How many minutes until YouTube is asked again, while it refuses.
@@ -1640,12 +1739,14 @@ fn hold_for(in_a_row: usize) -> u64 {
 
 /// Holds everything from YouTube off for a while: it refused this computer.
 fn hold_off(now: u64) {
+    remembered();
     let mut r = REFUSALS.lock().unwrap();
     let in_a_row = if r.0 > 0 && now.saturating_sub(r.0) < 1800 { r.1 + 1 } else { 0 };
     *r = (now, in_a_row);
     let secs = hold_for(in_a_row);
-    crate::trace(&format!("audio: YouTube is refusing this computer; holding off for {} min", secs / 60));
+    crate::trace(&format!("audio: YouTube is refusing this computer; holding off for {} min ({})", secs / 60, asks_said()));
     REFUSED_UNTIL.store(now + secs, Ordering::Relaxed);
+    let _ = crate::config::save(refusal_file(), serde_json::json!({ "until": now + secs, "last": now, "in_a_row": in_a_row }).to_string());
 }
 
 /// Notes what YouTube said when asked for video `id` outside the song bank (the music
@@ -1838,6 +1939,26 @@ fn banked<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
     f(set)
 }
 
+/// The songs whose audio here is SoundCloud's standing in while YouTube refused this
+/// computer (a `.temp` beside it), by key. Kept in memory: asked of every list row.
+static TEMPS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+fn temps<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
+    let mut guard = TEMPS.lock().unwrap();
+    let set = guard.get_or_insert_with(|| {
+        let files = std::fs::read_dir(bank()).into_iter().flatten().flatten();
+        files.filter(|e| e.path().extension().is_some_and(|x| x == "temp")).filter_map(|e| Some(e.path().file_stem()?.to_str()?.to_owned())).collect()
+    });
+    f(set)
+}
+
+/// Whether the audio here for `key` is the song's own, as far as fetching goes: a
+/// stand-in from SoundCloud counts only while YouTube still refuses, so once it
+/// answers, saved songs, downloads and the songs to come are fetched from it again.
+fn own_audio(key: &str) -> bool {
+    banked(|set| set.contains(key)) && (refused() || !temps(|t| t.contains(key)))
+}
+
 fn clean(key: &str) -> String {
     key.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect()
 }
@@ -1888,7 +2009,7 @@ pub fn is_banked(track: &Track) -> bool {
     if crate::local::is_local(&track.uri) {
         return !crate::local::missing(&track.uri);
     }
-    source_for(track, true).is_some_and(|s| banked(|set| set.contains(&key_of(&s))))
+    source_for(track, true).is_some_and(|s| own_audio(&key_of(&s)))
 }
 
 /// The saved audio file for a track, once it is completely in the bank.
@@ -2208,6 +2329,7 @@ fn still_titled(name: &str) -> bool {
 /// What YouTube Music lists for a search through one of its filters (`params`, as its
 /// own pages send them). `None` when it could not be asked.
 fn music_search(query: &str, params: &str) -> Option<Value> {
+    asked("search");
     let body = serde_json::json!({ "query": query, "params": params, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en", "gl": "US" } } });
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(6))).build().into();
     agent.post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false").send_json(&body).ok()?.body_mut().read_json::<Value>().ok()
@@ -2622,6 +2744,7 @@ pub fn ensure(source: Source) -> Arc<Cache> {
         let for_now = refused();
         if empty() && stand_in(&job, &source) && for_now {
             let _ = crate::config::save(job.path.with_extension("temp"), b"");
+            temps(|t| t.insert(key.clone()));
         }
         // Not asked of YouTube, and no other upload to be had (a mix, or any video
         // with no song's name to look for elsewhere): said as what it is.
@@ -2716,7 +2839,7 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
 
 /// Whether this song's audio is all in the bank already.
 fn in_bank(source: &Source) -> bool {
-    bank().join(key_of(source)).with_extension("ok").exists()
+    bank().join(key_of(source)).with_extension("ok").exists() && own_audio(&key_of(source))
 }
 
 /// Every song asked of YouTube, for the tests.
@@ -2739,6 +2862,19 @@ pub fn ahead(now: Option<&Source>, sources: Vec<Source>) {
             if !wanted() {
                 return;
             }
+            // Skipping through fast, the songs to come wait until the listener settles
+            // (the list changes on each skip, and those no longer coming aren't asked).
+            for _ in 0..40 {
+                if pace() == Pace::Calm || !wanted() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if !wanted() || pace() == Pace::Hot {
+                return;
+            }
+            // A stand-in kept while YouTube refused: YouTube's is fetched in its place.
+            drop_stand_in(&source, false);
             let cache = ensure(source);
             while !cache.done.load(Ordering::Relaxed) && wanted() {
                 std::thread::sleep(Duration::from_millis(200));
@@ -2793,7 +2929,9 @@ pub fn preload(pri: crate::jobs::Pri, sources: Vec<Source>) {
         crate::jobs::fetch(pri, move || {
             // Saved songs come in slowly, a few a minute, so a big list doesn't ask
             // YouTube for everything at once (one already here costs nothing).
-            let here = banked(|set| set.contains(&clean(&key_of(&source))));
+            let here = own_audio(&key_of(&source));
+            // A stand-in kept while YouTube refused: let go of, so YouTube's comes instead.
+            drop_stand_in(&source, false);
             // One already here is left as it is: going through `ensure` would check its
             // match against a fresh search, for every saved song at every start.
             if here {
@@ -2973,22 +3111,30 @@ fn decoder(path: &std::path::Path, from_ms: u32, following: bool, rate: u32) -> 
 
 /// `volume` holds the bits of an `f32` between 0 and 1.
 /// Lets go of SoundCloud's audio standing in for a song while YouTube refused this
-/// computer, once it answers again, so the song is matched as it should be. Only as
-/// the song starts (in `play`): elsewhere it may be playing from that very file.
-fn drop_stand_in(source: &Source) {
+/// computer, once it answers again, so the song is matched as it should be. As the
+/// song starts (`starting`, in `play`), or ahead of it; never the song playing, which
+/// may be playing from that very file.
+fn drop_stand_in(source: &Source, starting: bool) {
     let key = key_of(source);
     let path = bank().join(format!("{key}.audio"));
-    if refused() || !path.with_extension("temp").exists() || ACTIVE.lock().unwrap().iter().any(|(k, _)| *k == key) {
+    let playing = !starting && PLAYING.lock().unwrap().as_deref() == Some(key.as_str());
+    if refused() || playing || !temps(|t| t.contains(&key)) || ACTIVE.lock().unwrap().iter().any(|(k, _)| *k == key) {
         return;
     }
     for ext in ["ok", "audio", "id", "loud", "temp"] {
         let _ = std::fs::remove_file(path.with_extension(ext));
     }
     banked(|set| set.remove(&key));
+    temps(|t| t.remove(&key));
+    crate::trace(&format!("audio: SoundCloud's stand-in for {key} let go of; YouTube's comes instead"));
 }
 
+/// The song playing, by key (see `drop_stand_in`).
+static PLAYING: Mutex<Option<String>> = Mutex::new(None);
+
 pub fn play(source: Source, volume: Arc<AtomicU32>, on: impl Fn(Event) + Send + 'static) -> Playback {
-    drop_stand_in(&source);
+    *PLAYING.lock().unwrap() = Some(key_of(&source));
+    drop_stand_in(&source, true);
     let ctl = Arc::new(Ctl::default());
     let shared = ctl.clone();
     // When the last song started only a moment ago, the listener is skipping through:
@@ -2998,8 +3144,17 @@ pub fn play(source: Source, volume: Arc<AtomicU32>, on: impl Fn(Event) + Send + 
     std::thread::spawn(move || {
         // Everything queued waits until this song has started.
         let mut waited = crate::jobs::waited();
-        if skipping && !in_bank(&source) {
-            for _ in 0..8 {
+        // A song not on this PC is asked of YouTube once the listener stays on it: at
+        // once as usual, a moment after a quick skip, and longer the faster noobify has
+        // been asking lately, so songs skipped through cost nothing.
+        let settle = match pace() {
+            Pace::Calm if skipping => 8,
+            Pace::Calm => 0,
+            Pace::Busy => 30,
+            Pace::Hot => 60,
+        };
+        if settle > 0 && !in_bank(&source) {
+            for _ in 0..settle {
                 std::thread::sleep(Duration::from_millis(50));
                 if shared.stop.load(Ordering::Relaxed) {
                     return;

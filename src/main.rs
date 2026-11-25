@@ -1164,6 +1164,14 @@ pub(crate) fn bench() -> bool {
     *ON.get_or_init(|| std::env::args().any(|a| a == "--bench") && !std::env::args().any(|a| a == "--blur"))
 }
 
+/// Songs whose words came back not to be kept (not timed to the upload yet), with when.
+static LYRICS_LATELY: std::sync::Mutex<Option<std::collections::HashMap<String, Instant>>> = std::sync::Mutex::new(None);
+
+/// Whether this song's words came back unkept in the last half minute.
+fn lyrics_lately(uri: &str) -> bool {
+    LYRICS_LATELY.lock().unwrap().get_or_insert_with(Default::default).get(uri).is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+}
+
 fn trace(what: &str) {
     use std::io::Write;
     static START: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
@@ -2757,6 +2765,7 @@ impl App {
     /// in its last half minute, so they are there before they are opened. (One small
     /// request to LRCLIB a song, and the captions of its upload.)
     pub(crate) fn lyrics_ahead(&mut self, ctx: &egui::Context) {
+        self.say_pace();
         let Some(player) = self.player.clone() else { return };
         if self.demo {
             return;
@@ -2775,14 +2784,38 @@ impl App {
         if second == std::mem::replace(&mut self.lyric_second, second) {
             return;
         }
-        let wanted = |t: &Track| !self.lyric_kept.iter().any(|(u, ..)| *u == t.uri) && !self.lyric_asked.contains(&t.uri) && lyrics::upload_known(t);
+        let wanted = |t: &Track| !self.lyric_kept.iter().any(|(u, ..)| *u == t.uri) && !self.lyric_asked.contains(&t.uri) && lyrics::upload_known(t) && !lyrics_lately(&t.uri);
         let ask: Vec<Track> = [(pos > 3000).then_some(cur), next].into_iter().flatten().filter(|t| wanted(t)).collect();
         for t in ask {
             self.ask_lyrics(ctx, &t);
         }
     }
 
+    /// Says so, once each time, when noobify starts asking YouTube fast enough to near
+    /// its limit (songs skipped through quickly), and what it does about it. Said
+    /// again only after the pace has been back to calm.
+    fn say_pace(&mut self) {
+        static SAID: std::sync::Mutex<Option<(youtube::Pace, Instant)>> = std::sync::Mutex::new(None);
+        let mut said = SAID.lock().unwrap();
+        if said.as_ref().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(2)) {
+            return;
+        }
+        let was = said.map_or(youtube::Pace::Calm, |(p, _)| p);
+        let now = if youtube::refused() { youtube::Pace::Calm } else { youtube::pace() };
+        // The highest said so far is kept until calm again, so it isn't said twice.
+        *said = Some((if now == youtube::Pace::Calm { now } else { now.max(was) }, Instant::now()));
+        if now > was {
+            drop(said);
+            let words = match now {
+                youtube::Pace::Busy => "Skipping fast: songs not on this PC start a moment after you land on them, so YouTube doesn't limit noobify.",
+                _ => "That's close to YouTube's limit: songs not on this PC wait a few seconds, and music videos pause for a few minutes. Songs on this PC still play at once.",
+            };
+            self.say(words.to_owned(), None);
+        }
+    }
+
     /// Fetches lyrics for `track` unless they are already here or on their way.
+    /// (`lyrics_lately` keeps an answer that wasn't kept from being asked again at once.)
     fn ask_lyrics(&mut self, ctx: &egui::Context, track: &Track) {
         if self.lyric_kept.iter().any(|(uri, ..)| *uri == track.uri) || !self.lyric_asked.insert(track.uri.clone()) {
             return;
@@ -2827,7 +2860,7 @@ impl App {
             // Kept once timed to the upload that plays (fetched before it was known, they
             // are fetched again). Not kept while YouTube refuses: its captions, which time
             // the words one by one, were not asked.
-            if found.timed_to_upload && !youtube::refused() {
+            if found.timed_to_upload && !youtube::holding_extras() {
                 if let Ok(json) = serde_json::to_vec(&(now_secs(), &found.lines, &found.heard)) {
                     let _ = std::fs::create_dir_all(config::dir().join("lyrics"));
                     let _ = config::save(&file, json);
@@ -2908,7 +2941,7 @@ impl App {
             Some(known) => known.clone().flatten(),
             // Not while YouTube refuses this computer: asking keeps the refusal going.
             // It is asked once that is over.
-            None if youtube::refused() => None,
+            None if youtube::holding_extras() => None,
             None => {
                 self.video_kind.insert(track.uri.clone(), None);
                 let (tx, ctx, track) = (self.tx.clone(), ctx.clone(), track.clone());
@@ -3541,8 +3574,10 @@ impl App {
                         self.lyric_at = usize::MAX;
                     }
                     // Fetched before the upload was known, they lack its timing: shown if
-                    // wanted now, and fetched again when the song plays.
+                    // wanted now, and fetched again when the song plays (not before half
+                    // a minute: an answer that's never kept was asked every second).
                     if !keep {
+                        LYRICS_LATELY.lock().unwrap().get_or_insert_with(Default::default).insert(uri, Instant::now());
                         continue;
                     }
                     self.lyric_kept.retain(|(u, ..)| *u != uri);
@@ -3570,7 +3605,7 @@ impl App {
                 Msg::VideoKind(uri, picture) => {
                     // No video because YouTube began refusing meanwhile isn't an answer:
                     // it is asked again later.
-                    if picture.is_none() && youtube::refused() {
+                    if picture.is_none() && youtube::holding_extras() {
                         self.video_kind.remove(&uri);
                     } else {
                         self.video_kind.insert(uri, Some(picture));

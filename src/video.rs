@@ -97,6 +97,7 @@ pub fn kind(id: &str) -> Option<Kind> {
     if let Some(known) = known_kind(id) {
         return Some(known);
     }
+    crate::youtube::asked("api");
     let body = serde_json::json!({ "videoId": id, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en" } } });
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build().into();
     let v: serde_json::Value = agent.post("https://music.youtube.com/youtubei/v1/player?prettyPrint=false").send_json(&body).ok()?.body_mut().read_json().ok()?;
@@ -333,6 +334,7 @@ fn moving(streams: &serde_json::Value) -> bool {
 /// to a file that is deleted again. Empty for a video whose picture is a still: there
 /// is nothing to show. `None` when it could not be fetched.
 fn sound_of(id: &str) -> Option<Vec<f32>> {
+    crate::youtube::asked("video");
     let folder = crate::config::dir().join("lineup");
     std::fs::create_dir_all(&folder).ok()?;
     let file = Temp(folder.join(format!("{id}.sound")));
@@ -403,8 +405,8 @@ pub fn picture_for(track: &Track) -> Option<Picture> {
 pub fn find_picture(track: &Track, say: &mut dyn FnMut(String)) -> Option<Picture> {
     // Every step below asks YouTube something; while it refuses this computer, asking
     // only keeps that going.
-    if crate::youtube::refused() {
-        say("YouTube is refusing this computer for now: not looked for".into());
+    if crate::youtube::holding_extras() {
+        say("YouTube is refusing this computer, or noobify is near its limit: not looked for".into());
         return None;
     }
     let source = crate::youtube::source_for(track, true)?;
@@ -725,6 +727,7 @@ impl Fetch {
 /// (every PC decodes it cheaply; above 1080 lines YouTube has VP9). Back once YouTube
 /// has said what it is sending, while it arrives.
 fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Option<Fetch> {
+    crate::youtube::asked("video");
     use std::io::BufRead;
     let path = folder().join(format!("{id}-{tier}.video"));
     let vp9 = if tier > 1080 { format!("bv*[height<={tier}][height>1080][vcodec^=vp9]/") } else { String::new() };

@@ -30,9 +30,10 @@ pub(crate) fn plain(word: &str) -> String {
 /// first), otherwise YouTube's automatic ones in the language of the video.
 pub fn fetch(id: &str) -> Option<Captions> {
     // Not while YouTube refuses this computer: asking keeps the refusal going.
-    if crate::youtube::refused() {
+    if crate::youtube::holding_extras() {
         return None;
     }
+    crate::youtube::asked("captions");
     let out = crate::youtube::tool("yt-dlp")
         .args(["--no-js-runtimes", "--no-warnings", "--no-playlist", "--skip-download", "-J"])
         .arg(format!("https://www.youtube.com/watch?v={id}"))
