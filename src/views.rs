@@ -53,6 +53,8 @@ enum Act {
     SaveTo(Track, Rect),
     /// Look up which album an upload is from, and go there.
     FindAlbum(Track),
+    /// Copy the link that shares this song (see `share`).
+    Share(Track),
     Edit(Edit),
     Ask(NameDialog),
     /// Follow this artist, or stop.
@@ -2306,6 +2308,12 @@ impl App {
             Act::Like(t, on) => self.set_liked(t, on),
             Act::SaveTo(t, from) => self.open_save_to(ctx, t, from),
             Act::FindAlbum(t) => self.find_album(ctx, t),
+            Act::Share(t) => {
+                if let Some(link) = crate::share::song_link(&t) {
+                    ctx.copy_text(link);
+                    self.toast = Some((std::time::Instant::now(), format!("Link to {} copied. It plays in a friend's noobify, or opens on Spotify, YouTube and the like", t.name)));
+                }
+            }
             Act::Edit(edit) => self.edit(ctx, edit),
             Act::Ask(dialog) => self.dialog = Some(dialog),
             Act::Local(t, what) => self.local_do(ctx, t, what),
@@ -6056,6 +6064,19 @@ fn every_song_offers_its_radio_in_the_same_place() {
 
 #[cfg(test)]
 #[test]
+fn a_song_is_shared_from_its_menu_but_never_a_file_of_ones_own() {
+    for (uri, shared) in [("spotify:track:4uLU6hMCjMI75M1A2tKUQC", true), ("youtube:dQw4w9WgXcQ", true), ("discogs:9", true), ("local:abc", false)] {
+        let t = Track { uri: uri.into(), name: "Let's Groove".into(), artists: "Earth, Wind & Fire".into(), ..Default::default() };
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| song_menu(ui, &t, false, None, &mut None));
+        out.textures_delta.clear();
+        let offered = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text) if text.galley.text() == "Share"));
+        assert_eq!(offered, shared, "{uri}");
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn the_plus_has_four_equal_arms_on_whole_pixels() {
     for px in [1.0, 1.25, 1.5, 1.75, 2.0] {
         for size in [12.0, 14.0, 15.0, 16.0, 17.0, 20.0] {
@@ -6920,6 +6941,11 @@ fn song_menu(ui: &mut Ui, t: &Track, liked: bool, playlist_id: Option<&str>, act
                 crate::open_link(&page);
                 ui.close();
             }
+        }
+        // (Never a file of the listener's own: its link would say where it is.)
+        if crate::share::song_link(t).is_some() && ui.button("Share").on_hover_text("Copies a link to this song: it plays in a friend's noobify, or opens on Spotify, YouTube and the like").clicked() {
+            *act = Some(Act::Share(t.clone()));
+            ui.close();
         }
         ui.separator();
         // Fixing and taking away: the version it plays, and a copy as a file.

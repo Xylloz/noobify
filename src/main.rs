@@ -9,6 +9,7 @@ mod discord;
 mod along;
 mod profile;
 mod link;
+mod share;
 #[cfg(test)]
 mod stress;
 mod bank;
