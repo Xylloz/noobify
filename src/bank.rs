@@ -33,7 +33,7 @@ const ROOM: f64 = 0.9;
 /// to be matched afresh). A version picked by hand (".pick") is the listener's choice
 /// and stays, as does the note on why a song couldn't be downloaded (".fail"), which
 /// has no audio beside it by its nature.
-const BESIDES: [&str; 9] = ["ok", "loud", "id", "q", "info", "chapters", "map", "video", "stale"];
+const BESIDES: [&str; 10] = ["ok", "loud", "id", "q", "info", "chapters", "map", "video", "stale", "temp"];
 
 /// One song in the bank, as `plan` sees it.
 #[derive(Clone, Debug, PartialEq)]
@@ -48,11 +48,15 @@ pub struct Song {
     pub plays: u32,
     /// Saved or liked.
     pub saved: bool,
+    /// SoundCloud's audio standing in while YouTube limits noobify (a ".temp" beside
+    /// it): it counts against the bank's size and is the first to go when it is full,
+    /// even a saved song's, and is never kept for good (YouTube's comes once it's back).
+    pub stand_in: bool,
 }
 
 /// Why a song is always kept, if it is.
 fn kept(s: &Song, now: u64) -> bool {
-    s.saved || s.plays >= FAVOURITE_PLAYS || s.last.is_some_and(|at| at + RECENT_DAYS * DAY > now)
+    !s.stand_in && (s.saved || s.plays >= FAVOURITE_PLAYS || s.last.is_some_and(|at| at + RECENT_DAYS * DAY > now))
 }
 
 /// What to remove from the bank (keys), and what it then holds. `only_saved`: when it
@@ -65,7 +69,8 @@ pub fn plan(songs: &[Song], limit: u64, only_saved: bool, now: u64) -> (Vec<Stri
             None => s.got + UNPLAYED_DAYS * DAY < now,
             Some(at) => at + FORGOTTEN_DAYS * DAY < now,
         };
-        if stale && !kept(s, now) {
+        // (A stand-in goes when YouTube is back, not by age: see `youtube::tidy_stand_ins`.)
+        if stale && !kept(s, now) && !s.stand_in {
             out.push(s.key.clone());
         } else {
             left.push(s);
@@ -74,7 +79,7 @@ pub fn plan(songs: &[Song], limit: u64, only_saved: bool, now: u64) -> (Vec<Stri
     let mut total: u64 = left.iter().map(|s| s.bytes).sum();
     if total > limit {
         if only_saved {
-            for s in left.iter().filter(|s| !s.saved) {
+            for s in left.iter().filter(|s| !s.saved || s.stand_in) {
                 out.push(s.key.clone());
                 total -= s.bytes;
             }
@@ -82,6 +87,9 @@ pub fn plan(songs: &[Song], limit: u64, only_saved: bool, now: u64) -> (Vec<Stri
             // Least wanted first: long unplayed, played less, and the largest (a two
             // hour mix weighs as much as forty songs) a little sooner.
             let worth = |s: &Song| {
+                if s.stand_in {
+                    return i64::MIN;
+                }
                 let used = s.last.unwrap_or(0).max(s.got) as i64;
                 used + s.plays.min(10) as i64 * 7 * DAY as i64 - if s.bytes > 80_000_000 { 14 * DAY as i64 } else { 0 }
             };
@@ -226,7 +234,8 @@ pub fn songs() -> Vec<Song> {
         let (Some(key), Ok(meta)) = (path.file_stem().and_then(|s| s.to_str()).map(str::to_owned), e.metadata()) else { continue };
         let got = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(now, |d| d.as_secs());
         let (last, plays) = plays.get(&key).map_or((None, 0), |(at, n)| (Some(*at), *n));
-        songs.push(Song { saved: saved.contains(&key), key, bytes: meta.len(), got, last, plays });
+        let stand_in = path.with_extension("temp").exists();
+        songs.push(Song { saved: saved.contains(&key), key, bytes: meta.len(), got, last, plays, stand_in });
     }
     songs
 }
@@ -279,6 +288,8 @@ fn key_for(uri: &str) -> Option<String> {
 /// Looks the bank over and lets go of what `plan` says, a download cut short, and the
 /// leftovers of songs no longer there.
 pub fn tidy() {
+    // (Stand-ins left from a time YouTube limited noobify, once it no longer does.)
+    crate::youtube::tidy_stand_ins();
     let cfg = config::load();
     let now = crate::now_secs();
     let songs = songs();
@@ -352,7 +363,25 @@ mod tests {
     const MB: u64 = 1_000_000;
 
     fn song(key: &str, mb: u64, got_days: u64, last_days: Option<u64>, plays: u32, saved: bool) -> Song {
-        Song { key: key.into(), bytes: mb * MB, got: NOW - got_days * DAY, last: last_days.map(|d| NOW - d * DAY), plays, saved }
+        Song { key: key.into(), bytes: mb * MB, got: NOW - got_days * DAY, last: last_days.map(|d| NOW - d * DAY), plays, saved, stand_in: false }
+    }
+
+    #[test]
+    fn stand_ins_count_and_go_first_but_not_by_age() {
+        let stand = |key: &str, saved: bool| Song { stand_in: true, ..song(key, 40, 400, None, 0, saved) };
+        let songs = [song("yesterday", 40, 60, Some(1), 1, false), song("month-ago", 40, 60, Some(30), 1, false), stand("liked-stand-in", true), stand("stand-in", false)];
+        // Old and unplayed, they still stay while YouTube limits noobify.
+        assert!(plan(&songs, 1_000 * MB, false, NOW).0.is_empty());
+        // Full: they go before any other, a liked song's too (its own comes once YouTube is back).
+        let (out, total) = plan(&songs, 120 * MB, false, NOW);
+        assert_eq!(out, ["liked-stand-in", "stand-in"]);
+        assert_eq!(total, 80 * MB);
+        let (out, _) = plan(&songs, 60 * MB, false, NOW);
+        assert_eq!(out, ["liked-stand-in", "stand-in", "month-ago"]);
+        // Full with only saved songs kept: a liked song's stand-in goes too.
+        let (out, total) = plan(&songs, 150 * MB, true, NOW);
+        assert_eq!(out, ["yesterday", "month-ago", "liked-stand-in", "stand-in"]);
+        assert_eq!(total, 0);
     }
 
     #[test]
