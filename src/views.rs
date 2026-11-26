@@ -3888,12 +3888,11 @@ impl App {
 
     fn player_bar(&mut self, ui: &mut Ui) {
         let Some(player) = self.player.clone() else { return };
-        // (The party's own view lists them, with the rest of the party, when there is
-        // room for it beside the page.)
+        // (Friends' asks are listed in the party's own view, with the rest of the party,
+        // when there is room for it beside the page. A link's ask is always shown here:
+        // that view has no place for it, and it was once kept from showing at all.)
         let panel = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::unique("queue-left"))).is_some();
-        if !(self.show_queue && self.side_party && panel) {
-            along_requests(ui.ctx(), ui.max_rect());
-        }
+        along_requests(ui.ctx(), ui.max_rect(), !(self.show_queue && self.side_party && panel));
         if self.bar_viz < 3 && !self.spectrum.is_empty() {
             // A faint wave (or row of bars) of the music along the bottom of the bar,
             // behind everything.
@@ -6411,9 +6410,10 @@ fn caption(label: &str) -> String {
 /// Friends asking to listen along, each with Accept and Decline, over the top of the
 /// player bar (`bar`), where the host sees them whatever page is open. And above them,
 /// a link's ask to listen along in someone's party, which only goes once the listener
-/// says so here (a web page can open a link without them meaning it).
-fn along_requests(ctx: &egui::Context, bar: Rect) {
-    let asks = crate::along::requests();
+/// says so here (a web page can open a link without them meaning it). `asks`: whether
+/// friends' asks are shown here too (not while the party's view lists them).
+fn along_requests(ctx: &egui::Context, bar: Rect, asks: bool) {
+    let asks = if asks { crate::along::requests() } else { Vec::new() };
     let confirm = crate::along::to_confirm();
     if asks.is_empty() && confirm.is_none() {
         return;
