@@ -2157,6 +2157,11 @@ pub fn is_banked(track: &Track) -> bool {
     if crate::local::is_local(&track.uri) {
         return !crate::local::missing(&track.uri);
     }
+    // (So is an e2e run's song: it plays while YouTube refuses this PC, as the bank's do.)
+    #[cfg(feature = "e2e")]
+    if crate::e2e::song(&track.uri).is_some() {
+        return true;
+    }
     source_for(track, true).is_some_and(|s| own_audio(&key_of(&s)))
 }
 
