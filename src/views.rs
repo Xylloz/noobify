@@ -480,11 +480,17 @@ impl App {
                 ui.painter().image(tex.id(), area, uv, tint);
             }
         };
-        let faint = matches!(self.nav, Some(Nav::NowPlaying)) && !pal().black();
         self.paint_theme_backdrop(ui, area);
-        if faint {
-            cover(ui, Color32::WHITE.gamma_multiply(0.42));
+        let faint = self.cover_shown();
+        if faint > 0.0 {
+            cover(ui, Color32::WHITE.gamma_multiply(faint));
         }
+    }
+
+    /// How strongly the song's cover is laid over the backdrop: faintly on Now
+    /// Playing (not on Midnight, which stays black), not at all elsewhere.
+    fn cover_shown(&self) -> f32 {
+        if matches!(self.nav, Some(Nav::NowPlaying)) && !pal().black() { 0.42 } else { 0.0 }
     }
 
     /// Keeps the moving wallpaper (see `wallpaper`) told where the window is and
@@ -639,7 +645,8 @@ impl App {
     fn paint_ambient(&self, ui: &Ui) {
         let area = ui.max_rect();
         let top = area.bottom() - area.height() * (0.3 + 0.25 * self.pulse);
-        let glow = spectrum_color(0.0).gamma_multiply(0.1 + 0.3 * self.pulse);
+        let ink = theme::VizInk::on(theme::viz_ground(self.cover_shown(), false));
+        let glow = ink.color(spectrum_color(0.0)).gamma_multiply(0.1 + 0.3 * self.pulse);
         let mut mesh = egui::Mesh::default();
         for (at, color) in [(pos2(area.left(), area.bottom()), glow), (pos2(area.right(), area.bottom()), glow), (pos2(area.right(), top), Color32::TRANSPARENT), (pos2(area.left(), top), Color32::TRANSPARENT)] {
             mesh.colored_vertex(at, color);
@@ -666,10 +673,18 @@ impl App {
         let mut soft = ui.new_child(egui::UiBuilder::new().max_rect(area));
         soft.multiply_opacity(here * pal().lit_strength());
         let strip = area.with_min_y(area.top() + area.height() * 0.35);
+        // Drawn behind the tiles, straight on the theme's own backdrop.
+        let p = pal();
+        let ink = theme::VizInk::on(theme::viz_ground(0.0, false)).at_most(p.lit_ceiling());
         // In the theme's own two accents rather than the song's vibe: it is part of the
-        // app around the page, not of the song's page.
-        let accents = |k: f32| mix(pal().accent, pal().accent2, k.clamp(0.0, 1.0));
-        draw_look(&mut self.scene_wide, &soft, strip, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, accents);
+        // app around the page, not of the song's page. Except on Midnight, whose black
+        // has no colour of its own to set it in: there it is the song's.
+        let accents = |k: f32| mix(p.accent, p.accent2, k.clamp(0.0, 1.0));
+        if p.black() {
+            draw_look(&mut self.scene_wide, &soft, strip, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
+        } else {
+            draw_look(&mut self.scene_wide, &soft, strip, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, accents, &ink);
+        }
     }
 
     /// The settings' preview of the visualiser's look: a strip as wide as the row,
@@ -708,7 +723,7 @@ impl App {
             };
             // The look's square corners kept clear of the strip's rounded ones.
             let area = rect.shrink2(vec2(RADIUS, 1.0));
-            draw_look(&mut self.scene_preview, ui, area, self.viz_style, bars, peaks, beat, spectrum_color);
+            draw_look(&mut self.scene_preview, ui, area, self.viz_style, bars, peaks, beat, spectrum_color, &theme::VizInk::on(p.bg));
         }
         // In the corner, on a little of the background so the look never runs through
         // it. (A child of its own: a scope would move the page's cursor back up to it.)
@@ -3738,7 +3753,9 @@ impl App {
 
         if viz_h > 0.0 {
             let area = snap(ui, Rect::from_min_max(pos2(full.left(), full.bottom() - viz_h), full.max));
-            draw_look(&mut self.scene, ui, area, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color);
+            // On the page's tile, over the backdrop and the cover.
+            let ink = theme::VizInk::on(theme::viz_ground(self.cover_shown(), true));
+            draw_look(&mut self.scene, ui, area, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
         }
     }
 
@@ -3798,10 +3815,11 @@ impl App {
             // behind everything.
             let area = ui.max_rect().expand2(vec2(8.0, 6.0));
             let area = Rect::from_min_max(pos2(area.left(), area.top() + area.height() * 0.35), area.max);
+            let ink = theme::VizInk::on(theme::viz_ground(self.cover_shown(), true));
             if self.bar_viz == 2 {
-                draw_bar_bars(ui, area, &mirrored(&self.spectrum, (area.width() / 9.0) as usize));
+                draw_bar_bars(ui, area, &mirrored(&self.spectrum, (area.width() / 9.0) as usize), &ink);
             } else {
-                draw_wave(ui, area, area.bottom(), &mirrored(&self.spectrum, (area.width() / 7.0) as usize), 0.5, false);
+                draw_wave(ui, area, area.bottom(), &mirrored(&self.spectrum, (area.width() / 7.0) as usize), 0.5, false, &ink);
             }
         }
         let ctx = ui.ctx().clone();
@@ -5164,13 +5182,6 @@ fn mirrored(src: &[f32], count: usize) -> Vec<f32> {
     half.iter().rev().chain(half.iter()).copied().collect()
 }
 
-/// What the visualiser's highlights lean towards: white on the dark themes, ink on the
-/// light one, where a paler bar would vanish into the paper.
-fn glint() -> Color32 {
-    let p = pal();
-    if p.light() { mix(p.text, p.dim, 0.75) } else { Color32::WHITE }
-}
-
 fn mix(a: Color32, b: Color32, k: f32) -> Color32 {
     let f = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * k.clamp(0.0, 1.0)) as u8;
     Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
@@ -5193,16 +5204,17 @@ fn spectrum_color(k: f32) -> Color32 {
     let low_edge = main.lerp_to_gamma(deep, 0.25);
     let edge = if lift < 0.5 { low_edge.lerp_to_gamma(main, lift * 2.0) } else { main.lerp_to_gamma(flare, (lift - 0.5) * 1.6) };
     let color = mix(centre, edge, k);
-    // Quiet passages are a little muted; pale themes need deeper colours to stand out.
+    // Quiet passages are a little muted. (How it stands out on what it is drawn on,
+    // pale or dark, is the ink's to see to: `theme::VizInk`.)
     let energy = (loud * 2.0).min(1.0);
-    let shine = if p.light() { 0.72 + 0.12 * energy } else { 0.86 + 0.14 * energy };
+    let shine = 0.86 + 0.14 * energy;
     let [r, g, b, _] = color.to_array();
     Color32::from_rgb((r as f32 * shine) as u8, (g as f32 * shine) as u8, (b as f32 * shine) as u8)
 }
 
-/// A smooth filled curve through `values`, rising from `floor`. `strength` scales how
-/// solid it is; `outline` adds a bright line along the top.
-fn draw_wave(ui: &Ui, area: Rect, floor: f32, values: &[f32], strength: f32, outline: bool) {
+/// A smooth filled curve through `values`, rising from `floor`, as `ink` draws it.
+/// `strength` scales how solid it is; `outline` adds a bright line along the top.
+fn draw_wave(ui: &Ui, area: Rect, floor: f32, values: &[f32], strength: f32, outline: bool, ink: &theme::VizInk) {
     if values.len() < 2 {
         return;
     }
@@ -5216,12 +5228,14 @@ fn draw_wave(ui: &Ui, area: Rect, floor: f32, values: &[f32], strength: f32, out
     }
     let height = floor - area.top();
     let (mut mesh, mut line) = (egui::Mesh::default(), Vec::with_capacity(v.len()));
+    let mut edge = None;
     for (i, h) in v.iter().enumerate() {
         let k = i as f32 / (v.len() - 1) as f32;
-        let color = spectrum_color((k - 0.5).abs() * 2.0);
+        let color = ink.color(spectrum_color((k - 0.5).abs() * 2.0));
+        edge = edge.or(ink.edge(color));
         let top = pos2(area.left() + area.width() * k, floor - (h * height).max(1.0));
-        mesh.colored_vertex(pos2(top.x, floor), color.gamma_multiply(0.05 * strength));
-        mesh.colored_vertex(top, color.gamma_multiply((0.25 + 0.5 * h) * strength));
+        mesh.colored_vertex(pos2(top.x, floor), color.gamma_multiply(ink.alpha(0.05 * strength)));
+        mesh.colored_vertex(top, color.gamma_multiply(ink.alpha((0.25 + 0.5 * h) * strength)));
         if i > 0 {
             let n = (i * 2) as u32;
             mesh.add_triangle(n - 2, n - 1, n);
@@ -5231,15 +5245,18 @@ fn draw_wave(ui: &Ui, area: Rect, floor: f32, values: &[f32], strength: f32, out
     }
     ui.painter().add(egui::Shape::mesh(mesh));
     if outline {
-        let p = pal();
-        ui.painter().add(egui::Shape::line(line.clone(), Stroke::new(5.0, p.accent.gamma_multiply(0.12))));
-        ui.painter().add(egui::Shape::line(line, Stroke::new(1.5, mix(p.accent, glint(), 0.35).gamma_multiply(0.9))));
+        let accent = ink.color(pal().accent);
+        ui.painter().add(egui::Shape::line(line.clone(), Stroke::new(5.0, accent.gamma_multiply(ink.alpha(0.12)))));
+        ui.painter().add(egui::Shape::line(line, Stroke::new(1.5, ink.toward_glint(accent, 0.35).gamma_multiply(0.9))));
+    } else if let Some(edge) = edge {
+        // Too close to what is under it to read on its own: a fine line along its top.
+        ui.painter().add(egui::Shape::line(line, Stroke::new(1.0, edge.gamma_multiply(ink.alpha(0.6 * strength)))));
     }
 }
 
 /// Faint rounded bars along the bottom of the player bar, one per value, coloured
 /// like the rest of the visualisers.
-fn draw_bar_bars(ui: &Ui, area: Rect, values: &[f32]) {
+fn draw_bar_bars(ui: &Ui, area: Rect, values: &[f32], ink: &theme::VizInk) {
     if values.is_empty() {
         return;
     }
@@ -5247,21 +5264,28 @@ fn draw_bar_bars(ui: &Ui, area: Rect, values: &[f32]) {
     let w = (step * 0.6).max(2.0);
     for (i, h) in values.iter().enumerate() {
         let k = i as f32 / (values.len().max(2) - 1) as f32;
-        let color = spectrum_color((k - 0.5).abs() * 2.0);
+        let color = ink.color(spectrum_color((k - 0.5).abs() * 2.0));
         let x = area.left() + step * (i as f32 + 0.5);
         let top = area.bottom() - (h * area.height()).max(2.0);
         let rect = snap(ui, Rect::from_min_max(pos2(x - w / 2.0, top), pos2(x + w / 2.0, area.bottom())));
-        ui.painter().rect_filled(rect, egui::CornerRadius { nw: (w / 2.0) as u8, ne: (w / 2.0) as u8, sw: 0, se: 0 }, color.gamma_multiply(0.18 + 0.3 * h));
+        let round = egui::CornerRadius { nw: (w / 2.0) as u8, ne: (w / 2.0) as u8, sw: 0, se: 0 };
+        let a = ink.alpha(0.18 + 0.3 * h);
+        ui.painter().rect_filled(rect, round, color.gamma_multiply(a));
+        if let Some(edge) = ink.edge(color) {
+            ui.painter().rect_stroke(rect, round, Stroke::new(1.0, edge.gamma_multiply(a.max(0.4))), egui::StrokeKind::Inside);
+        }
     }
 }
 
 /// Visualiser look `style` (see `scenes::LOOKS`) in `area`, `scene` remembering it
-/// between frames, coloured by `color` (as `spectrum_color`); Off draws nothing.
-fn draw_look(scene: &mut crate::scenes::Scene, ui: &Ui, area: Rect, style: u8, bars: &[f32], peaks: &[f32], beat: f32, color: impl Fn(f32) -> Color32) {
+/// between frames, coloured by `color` (as `spectrum_color`) as `ink` draws it on what
+/// is under it; Off draws nothing.
+fn draw_look(scene: &mut crate::scenes::Scene, ui: &Ui, area: Rect, style: u8, bars: &[f32], peaks: &[f32], beat: f32, color: impl Fn(f32) -> Color32, ink: &theme::VizInk) {
+    let color = |k: f32| ink.color(color(k));
     match style {
         crate::scenes::OFF => {}
-        crate::scenes::CLASSIC => draw_spectrum(ui, area, bars, peaks, color),
-        _ => scene.draw(ui, area, style, bars, peaks, beat, color, glint()),
+        crate::scenes::CLASSIC => draw_spectrum(ui, area, bars, peaks, color, ink),
+        _ => scene.draw(ui, area, style, bars, peaks, beat, color, ink),
     }
 }
 
@@ -5282,10 +5306,11 @@ fn made_up_music(t: f32, count: usize, lift: f32) -> (Vec<f32>, f32) {
 
 /// The Classic visualiser: rounded bars from bass to treble, left to right, each with a
 /// falling peak marker and a faint reflection. `bars` and `peaks` run from bass to
-/// treble, coloured by `spectrum_color` (or as it). (The other looks are the scenes
-/// in `scenes`.)
-fn draw_spectrum(ui: &Ui, area: Rect, bars: &[f32], peaks: &[f32], spectrum_color: impl Fn(f32) -> Color32) {
+/// treble, coloured by `spectrum_color` (or as it, already through `ink`). (The other
+/// looks are the scenes in `scenes`.)
+fn draw_spectrum(ui: &Ui, area: Rect, bars: &[f32], peaks: &[f32], spectrum_color: impl Fn(f32) -> Color32, ink: &theme::VizInk) {
     let p = pal();
+    let a = |a: f32| ink.alpha(a);
     let floor = (area.top() + area.height() * 0.74).round(); // marks above, reflection below
     let (up, down) = (floor - area.top(), area.bottom() - floor);
     let painter = ui.painter();
@@ -5307,25 +5332,28 @@ fn draw_spectrum(ui: &Ui, area: Rect, bars: &[f32], peaks: &[f32], spectrum_colo
         mesh.add_triangle(i, i + 1, i + 2);
         mesh.add_triangle(i, i + 2, i + 3);
     };
-    let mut caps = Vec::new();
+    let (mut caps, mut edges) = (Vec::new(), Vec::new());
     for (i, (h, peak)) in heights.iter().zip(&tops).enumerate() {
         let k = i as f32 / (count - 1) as f32;
         let color = spectrum_color(k);
         let x = (left + i as f32 * (bar + gap)).round();
         let rect = Rect::from_min_max(pos2(x, (floor - (h * up).max(2.0)).round()), pos2(x + bar, floor));
         // A wide, faint halo behind each bar reads as glow.
-        quad(rect.expand2(vec2(3.0, 0.0)).with_min_y(rect.top() - 6.0), Color32::TRANSPARENT, color.gamma_multiply(0.10 + 0.12 * h));
+        quad(rect.expand2(vec2(3.0, 0.0)).with_min_y(rect.top() - 6.0), Color32::TRANSPARENT, color.gamma_multiply(a(0.10 + 0.12 * h)));
         // Rounded tips: the body stops short and a rounded cap of its top colour finishes it.
-        let tip = mix(color, glint(), 0.15 + 0.35 * h);
+        let tip = ink.toward_glint(color, 0.15 + 0.35 * h);
         let round = (bar / 2.0).min(rect.height() / 2.0);
-        quad(rect.with_min_y(rect.top() + round), tip, color.gamma_multiply(0.42));
+        quad(rect.with_min_y(rect.top() + round), tip, color.gamma_multiply(a(0.42)));
         tips.push((Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + round + 0.5)), round, tip));
-        quad(Rect::from_min_max(pos2(x, floor + 2.0), pos2(x + bar, floor + 2.0 + (h * down).max(1.0))), color.gamma_multiply(0.26), Color32::TRANSPARENT);
+        quad(Rect::from_min_max(pos2(x, floor + 2.0), pos2(x + bar, floor + 2.0 + (h * down).max(1.0))), color.gamma_multiply(a(0.26)), Color32::TRANSPARENT);
+        if let Some(edge) = ink.edge(color) {
+            edges.push((rect, round, edge));
+        }
         // The peak marker shows only once it has come away from its bar.
         let lift = peak * up - rect.height();
         if lift > 3.0 {
             let y = (floor - peak * up - 2.0).round();
-            caps.push((Rect::from_min_max(pos2(x, y), pos2(x + bar, y + 2.0)), mix(color, glint(), 0.45).gamma_multiply((lift / 14.0).clamp(0.25, 0.9))));
+            caps.push((Rect::from_min_max(pos2(x, y), pos2(x + bar, y + 2.0)), ink.toward_glint(color, 0.45).gamma_multiply(a((lift / 14.0).clamp(0.25, 0.9)))));
         }
     }
     painter.add(egui::Shape::mesh(mesh));
@@ -5333,10 +5361,15 @@ fn draw_spectrum(ui: &Ui, area: Rect, bars: &[f32], peaks: &[f32], spectrum_colo
         let r = round as u8;
         painter.rect_filled(tip, egui::CornerRadius { nw: r, ne: r, sw: 0, se: 0 }, color);
     }
+    // Bars too close to what is under them to read on their own get a fine edge.
+    for (rect, round, edge) in edges {
+        let r = round as u8;
+        painter.rect_stroke(rect, egui::CornerRadius { nw: r, ne: r, sw: 0, se: 0 }, Stroke::new(1.0, edge.gamma_multiply(0.8)), egui::StrokeKind::Inside);
+    }
     for (cap, color) in caps {
         painter.rect_filled(cap, 1.0, color);
     }
-    painter.hline(area.x_range(), floor + 1.0, Stroke::new(1.0, p.accent.gamma_multiply(0.22)));
+    painter.hline(area.x_range(), floor + 1.0, Stroke::new(1.0, ink.color(p.accent).gamma_multiply(a(0.22))));
 }
 
 /// One clickable chapter: start time and name, with the playing one marked by a
