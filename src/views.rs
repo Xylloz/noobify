@@ -1868,6 +1868,13 @@ impl App {
                                 let kept = self.playlists.iter().any(|c| c.name == name);
                                 if chip(ui, if kept { "In your library" } else { "Save to library" }, kept) && !kept {
                                     act = Some(Act::Edit(Edit::Create(name, self.page.tracks.clone())));
+                                    // A party's mix: its recap says it's saved, as it did
+                                    // when saved from there.
+                                    if let Some(Nav::YouTube(link)) = &self.nav
+                                        && let Some(id) = crate::recap::mix_id(link)
+                                    {
+                                        crate::party_log::saved(id);
+                                    }
                                 }
                             }
                             if self.page.playlist_id.is_none() {

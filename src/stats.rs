@@ -74,7 +74,7 @@ fn file() -> std::path::PathBuf {
 }
 
 /// The artist a listen is logged under: the first credited.
-fn first_artist(t: &Track) -> String {
+pub(crate) fn first_artist(t: &Track) -> String {
     t.credits.first().map(|c| c.0.clone()).unwrap_or_else(|| t.artists.split([',', '&']).next().unwrap_or_default().trim().to_owned())
 }
 
@@ -254,7 +254,7 @@ type Known = (HashMap<String, Option<(String, Option<String>)>>, HashMap<String,
 static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
 
 /// An artist's portrait, when `look_up` found one already.
-fn known_face(artist: &str) -> Option<String> {
+pub(crate) fn known_face(artist: &str) -> Option<String> {
     KNOWN.lock().unwrap().as_ref()?.0.get(&artist.to_lowercase())?.as_ref()?.1.clone()
 }
 
