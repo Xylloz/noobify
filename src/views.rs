@@ -197,7 +197,7 @@ impl eframe::App for App {
     /// Wheel scrolling that covers ground: a single notch moves a little further than
     /// stock, and spinning the wheel quickly builds up speed (up to four times), so a
     /// long list can be crossed in a couple of flicks. egui then eases each step in.
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         crate::remote::drew();
         test_drag(raw);
         test_point(raw);
@@ -206,6 +206,9 @@ impl eframe::App for App {
             crate::discord::touched();
         }
         crate::record::keys(raw);
+        // A click outside the popup on top closes it, and only that (after the test
+        // clicks above, so theirs are taken alike).
+        crate::closing::swallow(ctx, raw);
         static SPIN: std::sync::Mutex<Option<(std::time::Instant, f32)>> = std::sync::Mutex::new(None);
         let mut spin = SPIN.lock().unwrap();
         for event in &mut raw.events {
