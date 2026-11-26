@@ -35,6 +35,7 @@ import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 
 const began = Date.now();
@@ -129,7 +130,16 @@ async function startRelay() {
     console.error(said.slice(-2000));
     throw new Error("wrangler dev didn't start");
   }
-  return `http://localhost:${p}`;
+  return `http://${reachableHost()}:${p}`;
+}
+
+// Where the Windows noobifys reach this WSL relay. localhost only gets there while
+// WSL forwards it, which it sometimes stops doing; WSL's own address always does
+// (the relay listens on every address).
+function reachableHost() {
+  if (!process.env.WSL_DISTRO_NAME) return "localhost";
+  const eth = os.networkInterfaces().eth0?.find((a) => a.family === "IPv4" && !a.internal);
+  return eth ? eth.address : "localhost";
 }
 
 // The relay's answer to a connection to the room at `door` (101: let in), let go of at
@@ -274,9 +284,18 @@ class Noobify {
     throw new Error(`${this.name} never said ${what}`);
   }
 
-  async status() {
+  // Its status, read without moving on past anything else it says meanwhile (what a
+  // step waits for next can come before the answer).
+  async status(ms = 20_000) {
+    const from = this.lines().length;
     this.say("status");
-    return JSON.parse((await this.saw(/status (\{.*\})$/))[1]);
+    const until = Date.now() + ms;
+    while (Date.now() < until) {
+      const m = this.lines().slice(from).map((l) => l.match(/status (\{.*\})$/)).find(Boolean);
+      if (m) return JSON.parse(m[1]);
+      await sleep(150);
+    }
+    throw new Error(`${this.name} never said its status`);
   }
 
   // Whether the process has ended.

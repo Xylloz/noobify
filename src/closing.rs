@@ -162,12 +162,15 @@ impl Watch {
             let over = m.layer_ids().skip_while(|l| *l != layer).skip(1).any(|l: LayerId| l.order == Order::Middle && visible.contains(&l) && areas.parent_layer(l) != Some(layer));
             (rects, over || !m.is_above_modal_layer(layer))
         });
-        // The top one takes the next click outside it (see `swallow`).
-        if !covered {
-            let target = Target { id: self.id, frame: self.frame, rects: rects.clone(), child_open: egui::Popup::is_any_open(ctx) };
+        let target = Target { id: self.id, frame: self.frame, rects: rects.clone(), child_open: egui::Popup::is_any_open(ctx) };
+        let closing = closes(&Seen { frame: self.frame, opened: self.opened, click: self.click, escape: self.escape, rects, child_open: self.child_open, covered, dragging, edited });
+        // The top one takes the next click outside it (see `swallow`); not one closing
+        // now, or the first click after Escape (the pointer not moved, so no frame
+        // between) would be taken for a popup no longer there.
+        if !covered && !closing {
             ctx.data_mut(|d| d.insert_temp(target_id(), target));
         }
-        closes(&Seen { frame: self.frame, opened: self.opened, click: self.click, escape: self.escape, rects, child_open: self.child_open, covered, dragging, edited })
+        closing
     }
 }
 
