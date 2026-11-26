@@ -323,11 +323,8 @@ impl eframe::App for App {
         let top = egui::Panel::top("top").exact_size(62.0).show_separator_line(false).frame(tile(false).inner_margin(egui::Margin::symmetric(12, 7))).show(ui, |ui| self.top_bar(ui));
         let bar = egui::Panel::bottom("player").exact_size(96.0).show_separator_line(false).frame(tile(false)).show(ui, |ui| self.player_bar(ui));
         lit_edge(ui, "bar", bar.response.rect.shrink(theme::GAP as f32 / 2.0), active);
-        // (Reactions in a party float up over the page, between the two bars, left of
-        // the side panel when it is open: its tile's left edge, from where its words
-        // start.)
-        let panel_left = ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("queue-left"))).map(|left| left - 12.0);
-        crate::reactions::paint(&ctx, Rect::from_x_y_ranges(window.x_range().shrink(theme::GAP as f32 / 2.0), top.response.rect.bottom()..=bar.response.rect.top()), panel_left);
+        // (Reactions in a party float up over the page, between the two bars.)
+        crate::reactions::paint(&ctx, Rect::from_x_y_ranges(window.x_range().shrink(theme::GAP as f32 / 2.0), top.response.rect.bottom()..=bar.response.rect.top()));
         let window_w = ui.max_rect().width();
         // Too narrow a window for the library open beside a page: it shows folded (the
         // choice itself kept for when there's room again).
@@ -4905,6 +4902,7 @@ impl App {
     /// party, starting one.
     fn party_ui(&mut self, ui: &mut Ui) {
         let p = pal();
+        crate::reactions::panel(ui.ctx(), ui.max_rect().intersect(ui.clip_rect()));
         let following = crate::along::following().is_some();
         let in_party = following || crate::along::started();
         let hosting = in_party && !following;
