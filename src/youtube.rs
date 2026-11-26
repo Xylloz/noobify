@@ -162,11 +162,11 @@ fn run(cmd: &mut Command) -> Result<Vec<u8>, String> {
 /// Metadata only: never downloads media.
 fn dump(args: &[&str]) -> Result<Value, String> {
     let sound = args.iter().any(|a| a.contains("soundcloud.com/") || a.starts_with("scsearch"));
-    let account = if sound { sound_auth() } else { Vec::new() };
+    let account = if sound { sound_auth() } else { SoundAuth(None) };
     if !sound {
         asked("page");
     }
-    let out = run(tool("yt-dlp").args(["-J", "--flat-playlist", "--no-warnings"]).args(account).args(args)).inspect_err(|e| {
+    let out = run(tool("yt-dlp").args(["-J", "--flat-playlist", "--no-warnings"]).args(account.args()).args(args)).inspect_err(|e| {
         // What YouTube says to a page, a search or a list counts as much as what it
         // says to a download: a refusal of this computer starts the holding off.
         if let Some(id) = e.split_once("[youtube] ").and_then(|(_, rest)| rest.split_once(':')).map(|(id, _)| id.trim()) {
@@ -275,18 +275,35 @@ pub(crate) fn kept<T: serde::Serialize + serde::de::DeserializeOwned>(name: &str
 
 /// What yt-dlp is told so it reads SoundCloud as the listener's own account, when
 /// its token is saved: private likes and playlists then show too. The token goes in a
-/// file of its own, named to yt-dlp, and never on a command line.
-fn sound_auth() -> Vec<String> {
+/// file of its own, named to yt-dlp, and never on a command line; the file is there
+/// only while yt-dlp runs (it goes with this), the token being kept sealed otherwise
+/// (see `secrets`).
+struct SoundAuth(Option<std::path::PathBuf>);
+
+impl SoundAuth {
+    fn args(&self) -> Vec<String> {
+        self.0.as_ref().map_or(Vec::new(), |file| vec!["--netrc".into(), "--netrc-location".into(), file.display().to_string()])
+    }
+}
+
+impl Drop for SoundAuth {
+    fn drop(&mut self) {
+        if let Some(file) = &self.0 {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+fn sound_auth() -> SoundAuth {
     let token = config::load().soundcloud_token.trim().to_owned();
     if token.is_empty() {
-        return Vec::new();
+        return SoundAuth(None);
     }
-    let file = config::dir().join("soundcloud.netrc");
+    // One for each run, as several run at once.
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let file = config::dir().join(format!("soundcloud-{}-{}.netrc", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
     let wanted = format!("machine soundcloud login oauth password {token}\n");
-    if std::fs::read_to_string(&file).ok().as_deref() != Some(wanted.as_str()) && crate::config::save(&file, wanted).is_err() {
-        return Vec::new();
-    }
-    vec!["--netrc".into(), "--netrc-location".into(), file.display().to_string()]
+    SoundAuth(crate::config::save(&file, wanted).is_ok().then_some(file))
 }
 
 /// The name of a SoundCloud profile as its links have it, from that name or a link.
@@ -430,7 +447,8 @@ fn sound_details(pages: &[String]) -> Vec<Track> {
             .chunks(share)
             .map(|some| {
                 s.spawn(move || {
-                    let out = crate::procs::output_within(tool("yt-dlp").args(["--dump-json", "--ignore-errors", "--no-warnings", "--no-playlist"]).args(sound_auth()).args(some), Duration::from_secs(60));
+                    let account = sound_auth();
+                    let out = crate::procs::output_within(tool("yt-dlp").args(["--dump-json", "--ignore-errors", "--no-warnings", "--no-playlist"]).args(account.args()).args(some), Duration::from_secs(60));
                     let out = out.map(|o| o.stdout).unwrap_or_default();
                     String::from_utf8_lossy(&out).lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter_map(|v| sound(&v)).collect::<Vec<_>>()
                 })

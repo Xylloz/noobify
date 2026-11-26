@@ -58,7 +58,7 @@ pub fn said(raw: &str, service: &str) -> Said {
     if let Some((words, detail)) = raw.split_once(DETAILS.trim_start_matches('\n')) {
         let words = words.trim();
         let (headline, advice) = words.split_once(". ").map_or((words.to_owned(), String::new()), |(h, a)| (h.to_owned(), a.to_owned()));
-        return Said { headline, advice, detail: Some(detail.trim().to_owned()) };
+        return Said { headline, advice, detail: Some(crate::secrets::redacted(detail.trim())) };
     }
     if !technical(raw) {
         return Said { headline: raw.to_owned(), advice: String::new(), detail: None };
@@ -87,7 +87,8 @@ pub fn said(raw: &str, service: &str) -> Said {
     } else {
         ("Something went wrong".to_owned(), "Try again in a moment.".to_owned())
     };
-    Said { headline, advice, detail: Some(raw.to_owned()) }
+    // (Details are copied into bug reports: no tokens in them.)
+    Said { headline, advice, detail: Some(crate::secrets::redacted(raw)) }
 }
 
 /// `said` in one line, for small spaces (the player bar, a passing message).

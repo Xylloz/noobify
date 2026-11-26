@@ -3,6 +3,10 @@
 // Anyone without noobify is shown what it is and gets it in one click; on a phone or
 // a Mac (noobify is for Windows), the song on the web is offered instead.
 //
+// "/song": the same page for a song someone shared from noobify's song menu. noobify
+// plays it if it is on this PC; otherwise the song is on every service it may be on,
+// itself where the link says where it is from, or else a search there by its name.
+//
 // Nothing about the listener or the friend is kept: the page is made from the link.
 
 import { clean } from "./clean.js";
@@ -24,6 +28,20 @@ function onTheWeb(uri, title, artist) {
   if (uri.startsWith("deezer:")) return [`https://www.deezer.com/track/${uri.slice(7)}`, "Deezer"];
   if (uri.startsWith("soundcloud:")) return [`https://soundcloud.com/search/sounds?q=${search}`, "SoundCloud"];
   return [`https://www.youtube.com/results?search_query=${search}`, "YouTube"];
+}
+
+// The song on each service a shared song may be on, as [name, link, whether the link
+// is the song itself (or a search there by its name)].
+export function services(uri, title, artist) {
+  const q = encodeURIComponent(`${artist} ${title}`.trim());
+  const [web] = onTheWeb(uri, title, artist);
+  return [
+    uri.startsWith("spotify:track:") ? ["Spotify", web, true] : ["Spotify", `https://open.spotify.com/search/${q}`, false],
+    uri.startsWith("youtube:") ? ["YouTube", web, true] : ["YouTube", `https://www.youtube.com/results?search_query=${q}`, false],
+    ["SoundCloud", `https://soundcloud.com/search/sounds?q=${q}`, false],
+    uri.startsWith("deezer:") ? ["Deezer", web, true] : ["Deezer", `https://www.deezer.com/search/${q}`, false],
+    ["Apple Music", `https://music.apple.com/search?term=${q}`, false],
+  ];
 }
 
 // The song's cover, from where the song is from: asked once a day at most (Cloudflare
@@ -52,31 +70,49 @@ async function cover(uri) {
   return LOGO;
 }
 
-export async function playPage(url) {
-  const uri = url.searchParams.get("u") || "";
+export const playPage = (url) => songPage(url, false);
+export const sharedPage = (url) => songPage(url, true);
+
+// `shared`: "/song", a song shared from noobify. Its uri may be missing (a song known
+// only by its name, as the catalogue's) or one this page doesn't know: the song is
+// then shown by its name, with searches for it, and noobify isn't opened.
+async function songPage(url, shared) {
+  const given = url.searchParams.get("u") || "";
   const title = clean(url.searchParams.get("t") || "", 200);
   const artist = clean(url.searchParams.get("a") || "", 200);
-  if (!PLAYABLE.test(uri) || !title) {
+  const uri = PLAYABLE.test(given) ? given : "";
+  if ((!uri && !shared) || !title) {
     return Response.redirect(GET, 302);
   }
   const song = `t=${encodeURIComponent(title)}&a=${encodeURIComponent(artist)}`;
-  const open = `noobify://play?u=${encodeURIComponent(uri)}&${song}`;
+  const open = uri ? `noobify://play?u=${encodeURIComponent(uri)}&${song}` : "";
   // While the friend shares: their room's door, to ask to listen along (noobify asks
   // first whether to, naming the song; an older one reads only the door).
-  const door = url.searchParams.get("d") || "";
+  const door = shared ? "" : url.searchParams.get("d") || "";
   const along = ROOM_ID.test(door) ? `noobify://along?d=${door}&${song}` : "";
-  const art = await cover(uri);
+  const art = uri ? await cover(uri) : LOGO;
   const [web, service] = onTheWeb(uri, title, artist);
+  const where = shared
+    ? `<p class="label">Listen on</p>
+<div class="where">${services(uri, title, artist)
+        .map(([name, link, itself]) => `<a class="svc${itself ? " itself" : ""}" href="${escape(link)}" rel="noopener" title="${itself ? `This song on ${name}` : `Search ${name} for it`}">${name}${itself ? "" : '<span class="find">search</span>'}</a>`)
+        .join("")}</div>`
+    : "";
   const download = new URL("/download", url).href;
+  const blurb = along
+    ? "Listen along on noobify, the free music player for Windows."
+    : shared
+      ? "Listen on Spotify, YouTube, SoundCloud, Deezer or Apple Music, or play it on noobify."
+      : "Play it on noobify, the free music player for Windows.";
   // The page's one script runs by this, and nothing else does (see the headers below).
   const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>${escape(title)}${artist ? " · " + escape(artist) : ""} · noobify</title>
-<meta name="description" content="${along ? "Listen along on noobify, the free music player for Windows." : "Play it on noobify, the free music player for Windows."}">
+<meta name="description" content="${blurb}">
 <meta property="og:site_name" content="noobify">
 <meta property="og:title" content="${escape(title)}${artist ? " · " + escape(artist) : ""}">
-<meta property="og:description" content="${along ? "Listening now on noobify. Ask to listen along." : "Play it on noobify, the free music player for Windows."}">
+<meta property="og:description" content="${along ? "Listening now on noobify. Ask to listen along." : blurb}">
 <meta property="og:image" content="${escape(art)}">
 <meta name="theme-color" content="#0d0c12">
 <link rel="icon" href="${LOGO}">
@@ -111,6 +147,12 @@ h1{font-size:21px;line-height:1.25;margin:6px 0 2px;overflow-wrap:anywhere}
 .missing{display:none;margin-top:14px;padding:12px 14px;border-radius:14px;background:rgba(180,140,255,.1);border:1px solid rgba(180,140,255,.25);font-size:13.5px;color:var(--text)}
 .missing a{color:var(--a1);font-weight:600}
 .missing.shown{display:block}
+.label{color:var(--dim);font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;margin:16px 0 8px}
+.where{display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:8px}
+.svc{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;min-height:52px;padding:8px 10px;white-space:nowrap;border-radius:12px;background:rgba(255,255,255,.07);border:1px solid var(--line);color:var(--text);text-decoration:none;font-weight:600;font-size:14px;transition:filter .12s}
+.svc:hover{filter:brightness(1.25)}
+.svc.itself{border-color:rgba(180,140,255,.55);background:rgba(180,140,255,.14)}
+.find{color:var(--faint);font-weight:500;font-size:11.5px;line-height:1.2}
 .new{width:100%;max-width:440px;background:var(--card);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);border:1px solid var(--line);border-radius:22px;padding:20px 24px}
 .new h2{font-size:16px;margin:0 0 4px}
 .new p{color:var(--dim);margin:0 0 14px;font-size:14px}
@@ -131,20 +173,21 @@ footer{display:block;color:var(--faint);font-size:12px;text-align:center;max-wid
 <div class="song">
 <div class="art"><img src="${escape(art)}"${uri.startsWith("youtube:") ? ' class="yt"' : ""} alt="" referrerpolicy="no-referrer"></div>
 <div>
-<div class="eyebrow">${along ? `<span class="bars" aria-hidden="true"><i></i><i></i><i></i></span>Listening now` : "A song on noobify"}</div>
+<div class="eyebrow">${along ? `<span class="bars" aria-hidden="true"><i></i><i></i><i></i></span>Listening now` : shared ? "Shared from noobify" : "A song on noobify"}</div>
 <h1>${escape(title)}</h1>${artist ? `<p class="by">${escape(artist)}</p>` : ""}
 </div>
 </div>
-<p class="other">noobify is a music player for Windows PCs. On this device, the song is on ${service}.</p>
-<div class="winonly">
+${shared ? "" : `<p class="other">noobify is a music player for Windows PCs. On this device, the song is on ${service}.</p>`}
+${open ? `<div class="winonly">
 ${along
     ? `<a class="btn main" data-app href="${escape(along)}">Ask to listen along</a>
 <p class="hint">Your friend gets a request in noobify. Once they say yes, you hear what they hear, and either of you can pause, skip or queue the next song.</p>
 <a class="btn alt" data-app href="${escape(open)}">Just play this song</a>`
     : `<a class="btn main" data-app href="${escape(open)}">Play in noobify</a>`}
 <div class="missing" id="missing">Nothing opened? noobify may not be on this PC yet. <a href="${escape(download)}">Download it free</a>, open it once, then come back to this page.</div>
-</div>
-<div class="small"><a href="${escape(web)}" rel="noopener">Listen on ${service}</a>${along ? "" : `<a href="${escape(download)}" class="winonly">Get noobify</a>`}</div>
+</div>` : ""}
+${where}
+<div class="small">${shared ? "" : `<a href="${escape(web)}" rel="noopener">Listen on ${service}</a>`}${along ? "" : `<a href="${escape(download)}"${shared ? "" : ' class="winonly"'}>Get noobify</a>`}</div>
 </main>
 <section class="new winonly">
 <h2>New to noobify?</h2>
@@ -172,7 +215,7 @@ const watch = () => {
   setTimeout(() => { if (!away) document.getElementById("missing").classList.add("shown"); }, 1800);
 };
 for (const link of document.querySelectorAll("[data-app]")) link.addEventListener("click", watch);
-${along ? "" : `if (/Windows/i.test(navigator.userAgent)) { watch(); location.href = ${JSON.stringify(open)}; }`}
+${along || !open ? "" : `if (/Windows/i.test(navigator.userAgent)) { watch(); location.href = ${JSON.stringify(open)}; }`}
 </script>
 </body></html>`;
   // The page shows pictures from anywhere on https (the song's cover), its own styles

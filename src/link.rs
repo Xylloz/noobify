@@ -19,11 +19,14 @@ pub fn song(link: &str) -> Option<Track> {
             _ => {}
         }
     }
-    // Only songs any noobify can find: a YouTube upload, a SoundCloud track, or a
-    // record on Spotify or Deezer (looked up on YouTube without a Spotify account).
-    let ok = playable(&t.uri);
-    let clean = t.uri.chars().all(|c| c.is_ascii_alphanumeric() || ":-_".contains(c));
-    (ok && clean && t.uri.len() <= 64 && !t.name.is_empty()).then_some(t)
+    (linkable(&t.uri) && !t.name.is_empty()).then_some(t)
+}
+
+/// Whether a link may carry this song for any noobify to play: one it can find (a
+/// YouTube upload, a SoundCloud track, or a record on Spotify or Deezer, looked up on
+/// YouTube without a Spotify account), named in letters, digits, `:`, `-` and `_` alone.
+pub fn linkable(uri: &str) -> bool {
+    playable(uri) && uri.len() <= 64 && uri.chars().all(|c| c.is_ascii_alphanumeric() || ":-_".contains(c))
 }
 
 /// The link this noobify was opened with (`--open <link>`), if any.

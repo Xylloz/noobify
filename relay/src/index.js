@@ -45,7 +45,7 @@
 // connection's headers, never its address, which logs and proxies keep. Older noobifys
 // send it in the address, which is still taken from them.
 
-import { playPage, GET } from "./page.js";
+import { playPage, sharedPage, GET } from "./page.js";
 import { clean } from "./clean.js";
 
 
@@ -111,6 +111,9 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === "/play") {
       return await playPage(url);
+    }
+    if (url.pathname === "/song") {
+      return await sharedPage(url);
     }
     if (url.pathname === "/download") {
       return download();

@@ -87,7 +87,7 @@ impl SongAction {
             GoToArtist => "Go to artist",
             GoToAlbum => "Go to album",
             NotInterested => "Not interested",
-            Share => "Copy song link",
+            Share => "Share",
             OpenOnSoundCloud => "Open on SoundCloud",
             WrongVersion => "Wrong version? Choose another",
             Download => "Download",
@@ -109,7 +109,7 @@ impl SongAction {
             PlayNext => "Right after the song playing",
             Radio => "Songs like this one, it first",
             NotInterested => "Takes it away and stops suggesting it, or songs much like it",
-            Share => "Copies a link to the song, to paste anywhere",
+            Share => "Copies a link to this song: it plays in a friend's noobify, or opens on Spotify, YouTube and the like",
             WrongVersion => "Shows the uploads this song could play from. The one you pick is remembered for good",
             EditDetails => "Its title, artist and album as shown in noobify. The file itself isn't changed",
             ChangeCover => "Pick a picture. It's kept by noobify, so it stays if the file moves",
@@ -136,6 +136,8 @@ pub struct Song {
     pub soundcloud: bool,
     /// Whether it has other uploads to play from.
     pub versions: bool,
+    /// Whether it has a link to share (`share::song_link`): never a file of one's own.
+    pub link: bool,
 }
 
 impl Song {
@@ -151,6 +153,7 @@ impl Song {
             album: !(local && t.album.is_empty()),
             soundcloud: crate::youtube::sound_link(&t.uri).is_some(),
             versions: !local && crate::youtube::can_pick(t),
+            link: crate::share::song_link(t).is_some(),
         }
     }
 }
@@ -187,7 +190,7 @@ pub fn menu(song: &Song, place: &Place) -> Vec<Entry> {
         vec![Some(AddToQueue), Some(PlayNext), Some(Radio)],
         vec![Some(AddToPlaylist), Some(if song.liked { Unlike } else { Like })],
         vec![when(song.artists, GoToArtist), when(song.album, GoToAlbum)],
-        vec![when(place.picked, NotInterested), when(!song.local, Share)],
+        vec![when(place.picked, NotInterested), when(song.link, Share)],
         vec![when(song.soundcloud, OpenOnSoundCloud), when(song.versions, WrongVersion), when(!song.local, Download)],
         vec![when(place.playlist.is_some(), RemoveFromPlaylist), when(place.queued.is_some(), RemoveFromQueue), when(place.recent, RemoveFromRecent)],
         vec![
@@ -307,7 +310,7 @@ mod tests {
         }).collect()
     }
 
-    const STREAMED: Song = Song { liked: false, local: false, missing: false, own_cover: false, artists: true, album: true, soundcloud: false, versions: true };
+    const STREAMED: Song = Song { liked: false, local: false, missing: false, own_cover: false, artists: true, album: true, soundcloud: false, versions: true, link: true };
 
     #[test]
     fn a_songs_menu_is_in_the_same_order_wherever_it_is() {
@@ -342,7 +345,7 @@ mod tests {
         assert_eq!(actions(&sc, &Place { recent: true, ..Default::default() })[12..], [Some(OpenOnSoundCloud), Some(WrongVersion), Some(Download), n, Some(RemoveFromRecent)]);
         // A file of the listener's own, in a playlist: nothing to share or download,
         // and the file's own after the playlist's.
-        let file = Song { local: true, own_cover: true, album: false, versions: false, ..STREAMED };
+        let file = Song { local: true, own_cover: true, album: false, versions: false, link: false, ..STREAMED };
         assert_eq!(actions(&file, &place), [
             Some(AddToQueue), Some(PlayNext), Some(Radio), n,
             Some(AddToPlaylist), Some(Like), n,

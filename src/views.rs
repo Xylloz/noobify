@@ -54,6 +54,8 @@ enum Act {
     SaveTo(Track, Rect),
     /// Look up which album an upload is from, and go there.
     FindAlbum(Track),
+    /// Copy the link that shares this song (see `share`).
+    Share(Track),
     Edit(Edit),
     Ask(NameDialog),
     /// Follow this artist, or stop.
@@ -64,8 +66,6 @@ enum Act {
     Local(Track, LocalDo),
     /// Show the page's list this way (sorted, kept to, tight: see `arrange`).
     Arrange(crate::arrange::View),
-    /// Copy a link to the song.
-    Share(Track),
     /// Take queue entry `n` out of the queue.
     Unqueue(usize),
     /// Take a song out of Recent.
@@ -427,7 +427,7 @@ fn tile(active: bool) -> Frame {
     // one while playing pushed everything inside it in by half a point (and the bar's
     // buttons onto other pixels, stretching some of them). See `lit_edge`.
     let edge = if active { p.accent } else { p.border };
-    Frame::new().fill(p.tile).corner_radius(theme::RADIUS).stroke(Stroke::new(1.0, edge)).inner_margin(12).outer_margin(theme::GAP / 2)
+    Frame::new().fill(theme::tile_fill(&p)).corner_radius(theme::RADIUS).stroke(Stroke::new(1.0, edge)).inner_margin(12).outer_margin(theme::GAP / 2)
 }
 
 /// The accent border of a tile that is playing, fading in and out over its own,
@@ -636,11 +636,14 @@ impl App {
         let playing = self.demo || self.player.as_ref().is_some_and(|p| p.state.locked().playing);
         let want = self.viz_wide && self.viz_style != crate::scenes::OFF && playing && crate::in_view(ui.ctx());
         let shown = ui.ctx().animate_bool_with_time(egui::Id::unique("viz-across-the-app"), want, 0.35);
-        if shown <= 0.0 || matches!(self.nav, Some(Nav::NowPlaying)) {
+        let here = if matches!(self.nav, Some(Nav::NowPlaying)) { 0.0 } else { shown };
+        // The tiles let it through as it comes in (only Midnight's change for it).
+        theme::lit_tiles(here);
+        if here <= 0.0 {
             return;
         }
         let mut soft = ui.new_child(egui::UiBuilder::new().max_rect(area));
-        soft.multiply_opacity(shown * wide_strength(pal()));
+        soft.multiply_opacity(here * pal().lit_strength());
         let strip = area.with_min_y(area.top() + area.height() * 0.35);
         // In the theme's own two accents rather than the song's vibe: it is part of the
         // app around the page, not of the song's page.
@@ -796,6 +799,8 @@ impl App {
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect().shrink(theme::GAP as f32 / 2.0)));
         let mut restore = false;
         let lit = ui.max_rect();
+        // No visualiser behind the mini player: its tile is the theme's own.
+        theme::lit_tiles(0.0);
         tile(false).show(&mut ui, |ui| {
             let full = ui.available_rect_before_wrap();
             ui.allocate_rect(full, Sense::hover());
@@ -2352,13 +2357,6 @@ impl App {
             Act::Like(t, on) => self.like(t, on),
             Act::SaveTo(t, from) => self.open_save_to(ctx, t, from),
             Act::Pass(what) => self.not_interested(&what),
-            Act::Share(t) => match crate::discord::song_link(&t) {
-                Some(link) => {
-                    ctx.copy_text(link);
-                    self.toast = Some((std::time::Instant::now(), format!("Link copied · {}", t.name)));
-                }
-                None => self.toast = Some((std::time::Instant::now(), "A file on this PC has no link to share".to_owned())),
-            },
             Act::Unqueue(i) => {
                 if let Some(pl) = &self.player {
                     pl.remove(i);
@@ -2378,6 +2376,12 @@ impl App {
                 self.song_drag = Some((t, opened));
             }
             Act::FindAlbum(t) => self.find_album(ctx, t),
+            Act::Share(t) => {
+                if let Some(link) = crate::share::song_link(&t) {
+                    ctx.copy_text(link);
+                    self.toast = Some((std::time::Instant::now(), format!("Link to {} copied. It plays in a friend's noobify, or opens on Spotify, YouTube and the like", t.name)));
+                }
+            }
             Act::Edit(edit) => self.edit(ctx, edit),
             Act::Ask(dialog) => self.dialog = Some(dialog),
             Act::Local(t, what) => self.local_do(ctx, t, what),
@@ -5242,19 +5246,6 @@ fn draw_look(scene: &mut crate::scenes::Scene, ui: &Ui, area: Rect, style: u8, b
     }
 }
 
-/// How strongly the visualiser across the app is drawn on this theme. It is seen
-/// fully only in the gaps between the tiles and through each tile's fill as much as
-/// that lets through, so it is made about as faint through every tile (so words on
-/// them read as well as ever) and stronger only where the tiles are near solid.
-/// The light theme's tiles are nearly solid, so it is drawn stronger there, and still
-/// fainter through them: dark ink on paper needs the contrast more than light on dark.
-/// Midnight's tiles are solid black, so there it shows only between them.
-fn wide_strength(p: theme::Palette) -> f32 {
-    let through = 1.0 - p.tile.a() as f32 / 255.0;
-    let (aim, most) = if p.light() { (0.09, 0.65) } else { (0.16, 0.5) };
-    (aim / through.max(0.01)).clamp(0.25, most)
-}
-
 /// Music made up for when none is heard: `count` bands on a bass-heavy slope, a kick
 /// twice a second, and the kick itself (1 as it lands, down to 0). `lift` scales it,
 /// 1 for screenshots, less for something that should only stir.
@@ -6230,6 +6221,19 @@ fn every_song_offers_its_radio_in_the_same_place() {
         // Each with its icon before it.
         let icons: Vec<&String> = words.iter().filter(|w| w.chars().count() == 1).collect();
         assert_eq!(icons.len(), want.len(), "{uri}: {words:?}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_song_is_shared_from_its_menu_but_never_a_file_of_ones_own() {
+    for (uri, shared) in [("spotify:track:4uLU6hMCjMI75M1A2tKUQC", true), ("youtube:dQw4w9WgXcQ", true), ("discogs:9", true), ("local:abc", false)] {
+        let t = Track { uri: uri.into(), name: "Let's Groove".into(), artists: "Earth, Wind & Fire".into(), ..Default::default() };
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| song_menu(ui, &t, false, &Place::default(), &[], &mut None));
+        out.textures_delta.clear();
+        let offered = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text) if text.galley.text() == "Share"));
+        assert_eq!(offered, shared, "{uri}");
     }
 }
 
