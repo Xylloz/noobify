@@ -104,25 +104,21 @@ addEventListener("DOMContentLoaded", () => {
     reveals.forEach((el) => io.observe(el));
   }
 
-  // While in view: the party's friends come in one by one, and the visualiser plays.
+  // While in view, the visualiser plays.
   const lively = new IntersectionObserver(
     (seen) => {
       for (const e of seen) {
         const el = e.target;
-        if (el.matches(".party-panel")) {
-          el.classList.toggle("playing", e.isIntersecting && !still.matches);
-        } else if (el.matches("video")) {
-          if (e.isIntersecting && !still.matches) {
-            el.play().catch(() => (el.controls = true));
-          } else {
-            el.pause();
-          }
+        if (e.isIntersecting && !still.matches) {
+          el.play().catch(() => (el.controls = true));
+        } else {
+          el.pause();
         }
       }
     },
     { threshold: 0.25 },
   );
-  document.querySelectorAll(".party-panel, video[data-autoplay]").forEach((el) => lively.observe(el));
+  document.querySelectorAll("video[data-autoplay]").forEach((el) => lively.observe(el));
   // The video plays itself without controls in the way, unless motion is unwelcome
   // or the browser won't let it: then it keeps the controls it has without script,
   // and waits to be played by hand.

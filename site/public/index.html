@@ -28,8 +28,9 @@
 <meta name="twitter:image" content="https://noobify.xyz/img/og.jpg">
 <link rel="preload" href="/fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/css/site.css">
+<link rel="stylesheet" href="/css/clips.css">
 <script src="/js/site.js"></script>
-<script type="module" src="/demos/demos.js"></script>
+<script src="/js/clips.js" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -145,9 +146,17 @@
       <div class="copy">
         <h3>One search for all of it.</h3>
         <p>Type a song and noobify asks Spotify, YouTube and SoundCloud at once: the records first, then the uploads, each marked with where it plays from, with a tab for each. SoundCloud's arrive a moment after the rest.</p>
-        <p class="small">Try it here. The results are made up from what you type; nothing is searched for.</p>
+        <p class="small">Filmed in noobify, typing into its search.</p>
       </div>
-      <div data-demo="search"><p class="demo-fallback">Search shows the records first, then YouTube's and SoundCloud's uploads, each marked with where it plays from.</p></div>
+      <div class="clip clip-search" data-clip="search">
+        <picture>
+          <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/search-light.avif">
+          <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/search-light.webp">
+          <source type="image/avif" srcset="/img/clips/search-dark.avif">
+          <img src="/img/clips/search-dark.webp" width="918" height="912" loading="lazy" decoding="async" alt="Typing travis into noobify's search: Travis Scott's songs, each marked with where it plays from, with tabs for YouTube, SoundCloud and Spotify, and his albums under them.">
+        </picture>
+        <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+      </div>
     </div>
   </div>
 </section>
@@ -166,23 +175,15 @@
       </ul>
       <p class="small">Friends see your name and the picture you pick in Settings. That's all a party knows about you.</p>
     </div>
-    <div class="party-stage reveal" data-party>
-      <div class="party-shot">
-        <figure class="shot">
-          <picture>
-            <source type="image/avif" srcset="/img/party-640.avif 640w, /img/party-1024.avif 1024w, /img/party-1600.avif 1600w" sizes="(min-width: 980px) 600px, calc(100vw - 32px)">
-            <source type="image/webp" srcset="/img/party-640.webp 640w, /img/party-1024.webp 1024w, /img/party-1600.webp 1600w" sizes="(min-width: 980px) 600px, calc(100vw - 32px)">
-            <img src="/img/party-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="noobify's Home page in the Skyline theme with the listening party panel open on the right: five people in the party and one asking to join.">
-          </picture>
-        </figure>
-      </div>
-      <div class="party-panel" role="img" aria-label="The party panel: maya hosting with a crown, then juno, rafa.wav, kenji and lou joining one by one, each with how the song is playing for them. Made-up friends.">
-        <picture class="row row0"><source type="image/avif" srcset="/img/party-row0-290.avif"><source type="image/webp" srcset="/img/party-row0-290.webp"><img src="/img/party-row0-290.png" width="290" height="103" alt="" loading="lazy" decoding="async"></picture>
-        <picture class="row row1"><source type="image/avif" srcset="/img/party-row1-290.avif"><source type="image/webp" srcset="/img/party-row1-290.webp"><img src="/img/party-row1-290.png" width="290" height="47" alt="" loading="lazy" decoding="async"></picture>
-        <picture class="row row2"><source type="image/avif" srcset="/img/party-row2-290.avif"><source type="image/webp" srcset="/img/party-row2-290.webp"><img src="/img/party-row2-290.png" width="290" height="47" alt="" loading="lazy" decoding="async"></picture>
-        <picture class="row row3"><source type="image/avif" srcset="/img/party-row3-290.avif"><source type="image/webp" srcset="/img/party-row3-290.webp"><img src="/img/party-row3-290.png" width="290" height="47" alt="" loading="lazy" decoding="async"></picture>
-        <picture class="row row4"><source type="image/avif" srcset="/img/party-row4-290.avif"><source type="image/webp" srcset="/img/party-row4-290.webp"><img src="/img/party-row4-290.png" width="290" height="47" alt="" loading="lazy" decoding="async"></picture>
-        <picture class="row row5"><source type="image/avif" srcset="/img/party-row5-290.avif"><source type="image/webp" srcset="/img/party-row5-290.webp"><img src="/img/party-row5-290.png" width="290" height="239" alt="" loading="lazy" decoding="async"></picture>
+    <div class="party-stage reveal">
+      <div class="clip clip-party" data-clip="party">
+        <picture>
+          <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/party-light.avif">
+          <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/party-light.webp">
+          <source type="image/avif" srcset="/img/clips/party-dark.avif">
+          <img src="/img/clips/party-dark.webp" width="1400" height="864" loading="lazy" decoding="async" alt="noobify's Home page with the listening party panel open: maya hosting, then juno, rafa.wav, kenji and lou coming in one by one, each with how the song is playing for them, and sol asking to join.">
+        </picture>
+        <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
       </div>
     </div>
   </div>
@@ -238,10 +239,18 @@
     <div class="demo-row demo-row-flip reveal">
       <div class="copy">
         <h3>Shuffle the crates.</h3>
-        <p>These are the Dig's own crates, every one of them. Narrow them by sound, part of the world and time, as the app's filters do, and shuffle. In noobify each crate opens onto its songs.</p>
-        <p class="small">The sleeves are drawn for this page; they aren't records.</p>
+        <p>The Dig's crates, more than 150 of them. Narrow them by sound, part of the world, time and how far off the beaten path, then shuffle. Each crate opens onto its songs.</p>
+        <p class="small">Filmed in noobify, picking a sound, a part of the world, a decade and how far off the beaten path.</p>
       </div>
-      <div data-demo="dig"><p class="demo-fallback">Afrobeat from 1970s Nigeria, City pop from 1980s Japan, Tropicália from late-1960s Brazil, Memphis rap tapes, Ethio-jazz, and more than 150 others.</p></div>
+      <div class="clip clip-dig" data-clip="dig">
+        <picture>
+          <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/dig-light.avif">
+          <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/dig-light.webp">
+          <source type="image/avif" srcset="/img/clips/dig-dark.avif">
+          <img src="/img/clips/dig-dark.webp" width="888" height="798" loading="lazy" decoding="async" alt="The Dig and its filters: Jazz, then Latin America, the 1970s and under 25 thousand plays picked one after another.">
+        </picture>
+        <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+      </div>
     </div>
   </div>
 </section>
@@ -271,9 +280,17 @@
       <div class="copy">
         <h3>Lyrics, word by word.</h3>
         <p>When a song's lyrics are timed word by word, each word lights as it's sung, and the line being sung stays in the middle. Press any line and the song jumps there.</p>
-        <p class="small">A made-up song, and a silent one: only the clock runs.</p>
+        <p class="small">Filmed in noobify, with a made-up song.</p>
       </div>
-      <div data-demo="lyrics"><ol class="demo-fallback"><li>Low sun on the window</li><li>and the radio half asleep</li><li>I kept the songs you gave me</li><li>in a folder, safe and deep</li></ol></div>
+      <div class="clip clip-lyrics" data-clip="lyrics">
+        <picture>
+          <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/lyrics-light.avif">
+          <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/lyrics-light.webp">
+          <source type="image/avif" srcset="/img/clips/lyrics-dark.avif">
+          <img src="/img/clips/lyrics-dark.webp" width="1192" height="808" loading="lazy" decoding="async" alt="noobify's Now Playing page: a song's synced lyrics moving up line by line, the line being sung lit, over the Stage visualiser.">
+        </picture>
+        <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+      </div>
     </div>
   </div>
   <div class="wrap">
@@ -317,10 +334,18 @@
     <div class="demo-row demo-row-flip reveal">
       <div class="copy">
         <h3>The visualisers, in any theme.</h3>
-        <p>Stage, Aurora and the classic bars take their colours from the theme, as they do in the app. Pick a theme above and watch them change.</p>
-        <p class="small">Moved by a made-up beat here, with no sound. In noobify they move to the song.</p>
+        <p>Stage, Aurora and the classic bars move to the song and take their colours from the theme.</p>
+        <p class="small">Filmed in noobify, stepping through them with the button over the cover.</p>
       </div>
-      <div data-demo="viz"><p class="demo-fallback">Stage, a club's wall of light; Aurora, soft light with sparks thrown up by the kicks; or the classic bars.</p></div>
+      <div class="clip clip-viz" data-clip="viz">
+        <picture>
+          <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/viz-light.avif">
+          <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/viz-light.webp">
+          <source type="image/avif" srcset="/img/clips/viz-dark.avif">
+          <img src="/img/clips/viz-dark.webp" width="1600" height="730" loading="lazy" decoding="async" alt="Now Playing with the visualiser under the cover: Stage, a wall of light in rows, then Aurora, then the classic bars, as its button steps through them.">
+        </picture>
+        <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+      </div>
     </div>
     <div class="looks-more">
       <div class="mini-card reveal">
