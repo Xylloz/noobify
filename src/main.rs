@@ -37,6 +37,8 @@ mod local;
 mod pin;
 mod radio;
 mod scale;
+mod search;
+mod versions;
 mod pinned;
 mod lists;
 mod saveto;
@@ -227,8 +229,8 @@ enum Msg {
     Covered(String, Result<String, String>),
     /// The saved SoundCloud profile's rows for the library.
     SoundCloud(Vec<Card>),
-    /// The uploads a song could play from, for the song with this uri.
-    Versions(String, Result<Vec<youtube::Version>, String>),
+    /// The versions found for the song with this uri, by the lookup with this number.
+    Versions(String, u64, Result<versions::Found, String>),
     Chapters(String, Vec<(u32, String)>),
     /// The record an upload plays (by its uri), when the catalogue has it.
     Record(String, Track),
@@ -333,33 +335,6 @@ struct NameDialog {
 }
 
 /// The seed card for a song's radio.
-/// A search's songs in the order shown: the records lead (five of them), then the
-/// uploads, then the rest of the records. Except that YouTube's own first answer
-/// leads when it names a song none of those five records is: YouTube is nearly always
-/// right about which song is meant, and the catalogue can lack it altogether (it has
-/// no "Money Trees" by Kendrick Lamar, only covers). Also how many records lead.
-fn search_order(mut known: Vec<Track>, mut uploads: Vec<Track>, lead: usize) -> (Vec<Track>, usize) {
-    let rest = known.split_off(known.len().min(lead));
-    let first = uploads.first().map(|t| {
-        let (artist, title, sure) = lyrics::wanted(t);
-        let (artist, title) = (lyrics::norm(&artist), lyrics::norm(&title));
-        let missing = !known.iter().any(|k| {
-            let (by, name) = (lyrics::norm(&k.artists), lyrics::norm(&k.name));
-            (by.contains(&artist) || artist.contains(&by)) && (name.contains(&title) || title.contains(&name))
-        });
-        sure && !artist.is_empty() && missing
-    });
-    let lead = known.len();
-    let mut out: Vec<Track> = Vec::new();
-    if first == Some(true) {
-        out.push(uploads.remove(0));
-    }
-    out.extend(known);
-    out.extend(uploads);
-    out.extend(rest);
-    (out, lead)
-}
-
 fn radio_card(t: &Track) -> Card {
     radio::card(t)
 }
@@ -468,8 +443,8 @@ struct App {
     undo: Option<(Instant, Undo)>,
     /// The "what's new" window is open, on what came after this version.
     news: Option<String>,
-    /// The "choose a version" window: the song, and its uploads once they are found.
-    versions: Option<(Track, Option<Result<Vec<youtube::Version>, String>>)>,
+    /// The "choose a version" window: the song, the search for its versions, and what it found.
+    versions: Option<versions::Dialog>,
     dialog: Option<NameDialog>,
     local_edit: Option<LocalEdit>,
     /// A big download waiting to be confirmed: the page's key, its title, its songs.
@@ -2986,77 +2961,9 @@ impl App {
                         Ok(())
                     }
                     Nav::Search(q) => {
-                        // Everything is asked at the same time. The records themselves lead
-                        // (they know their album and artist), then YouTube's uploads.
-                        let videos = {
-                            let q = q.clone();
-                            std::thread::spawn(move || youtube::search_songs(&q))
-                        };
-                        let sounds = {
-                            let q = q.clone();
-                            std::thread::spawn(move || youtube::sound_search(&q, 20))
-                        };
-                        // The open catalogue says which records there are: without Spotify,
-                        // and when Spotify will not answer (it limits how often its search
-                        // may be asked), so the records still lead and not whatever
-                        // upload YouTube puts first.
-                        let records = {
-                            let q = q.clone();
-                            std::thread::spawn(move || catalog::search(&q))
-                        };
-                        let spotify = if api.connected() { api.search(&q) } else { Ok(Default::default()) };
-                        let from_catalogue = !api.connected() || spotify.is_err();
-                        // (The catalogue's albums are kept either way: they say which album
-                        // a search names, however it is typed.)
-                        let (records, albums, artists) = records.join().unwrap_or_default();
-                        let records = if from_catalogue { records } else { Vec::new() };
-                        let mut tracks = videos.join().unwrap_or_default();
-                        let found = match spotify {
-                            Ok(found) => Some(found),
-                            Err(e) if tracks.is_empty() && records.is_empty() => return Err(e),
-                            Err(_) => None,
-                        };
-                        let from_spotify = found.as_ref().map_or(0, |f| f.tracks.len());
-                        // A search that names an album ("iceman", "drake icemans") is answered
-                        // with its songs too, the most played first, two for each other
-                        // song, and the album itself leads the page.
-                        let spotify_albums = found.as_ref().map(|f| f.albums.as_slice()).unwrap_or_default();
-                        let meant = match catalog::meant_album(&q, spotify_albums) {
-                            Some(a) => api.album(&a.id).ok().map(|al| (a.clone(), al.tracks)),
-                            None => catalog::meant_album(&q, &albums).map(|a| (a.clone(), catalog::album_songs(&a.id))),
-                        };
-                        // (A single named like the search is the song itself, not an album.)
-                        let meant = meant.filter(|(_, songs)| songs.len() >= 4);
-                        let others: Vec<Track> = found.iter().flat_map(|f| f.tracks.iter().cloned()).chain(records).collect();
-                        let mixed: Vec<Track> = match &meant {
-                            Some((_, songs)) => {
-                                let (mut a, mut b) = (songs.iter().take(10).cloned(), others.into_iter());
-                                let mut mixed = Vec::new();
-                                loop {
-                                    let before = mixed.len();
-                                    mixed.extend(a.next().into_iter().chain(a.next()).chain(b.next()));
-                                    if mixed.len() == before {
-                                        break mixed;
-                                    }
-                                }
-                            }
-                            None => others,
-                        };
-                        let mut known: Vec<Track> = Vec::new();
-                        // A song is often listed once per album, single and deluxe edition
-                        // it is on: the first of those alike stands for them all.
-                        for t in mixed {
-                            let alike = |k: &Track| lyrics::norm(&k.name) == lyrics::norm(&t.name) && lead_artist(k) == lead_artist(&t) && k.duration_ms.abs_diff(t.duration_ms) <= 2000;
-                            if !known.iter().any(alike) {
-                                known.push(t);
-                            }
-                        }
-                        // And an upload that is one of those very recordings, with no
-                        // picture of its own, is that song a second time.
-                        tracks.retain(|t| !known.iter().any(|k| youtube::same_recording(k, t)));
-                        let from_youtube = tracks.len();
-                        // (Naming an album, its songs lead: up to 15 records before YouTube's.)
-                        let (tracks, lead) = search_order(known, tracks, if meant.is_some() { 15 } else { 5 });
+                        // Everything is asked at the same time (see `search`).
+                        let (found, sounds) = search::songs(Arc::new(search::Web(Some(api.clone()))), &q, true)?;
+                        let search::Songs { tracks, lead, from_spotify, from_youtube, from_catalogue, meant, spotify: found, albums, artists } = found;
                         let sub = if let Some((a, _)) = &meant {
                             format!("Songs from the album {} by {}, then {from_youtube} from YouTube", a.name, a.sub)
                         } else if !from_catalogue { format!("{from_spotify} from Spotify, {from_youtube} from YouTube") } else if lead > 0 { format!("{lead} records, then {from_youtube} from YouTube") } else { format!("{from_youtube} from YouTube") };
@@ -3097,7 +3004,7 @@ impl App {
                         // at the end, so nothing on the page moves when it arrives.
                         // Its songs also join the list for its own tab (All leaves them out, so
                         // nothing there moves).
-                        let sound_tracks = youtube::sound_playable(sounds.join().unwrap_or_default().into_iter().map(|(t, _)| t).collect());
+                        let sound_tracks = sounds.join().unwrap_or_default();
                         let sounds: Vec<Card> = sound_tracks.iter().map(youtube::video_card).collect();
                         if !sounds.is_empty() {
                             send(Msg::Section(id, shelf("On SoundCloud", Kind::YtVideo, sounds)));
@@ -4219,11 +4126,9 @@ impl App {
                     }
                 }
                 Msg::Toast(text) => self.toast = Some((Instant::now(), said::short(&text, "the internet"))),
-                Msg::Versions(uri, found) => {
-                    if let Some((track, list)) = &mut self.versions {
-                        if track.uri == uri {
-                            *list = Some(found);
-                        }
+                Msg::Versions(uri, turn, found) => {
+                    if let Some(d) = self.versions.as_mut().filter(|d| d.track.uri == uri) {
+                        d.answered(turn, found);
                     }
                 }
                 Msg::Go(nav) => self.go(ctx, nav),
@@ -4598,9 +4503,32 @@ impl App {
         if std::env::args().any(|a| a == "--download-fails") {
             self.download_fails = true;
         }
-        if std::env::args().any(|a| a == "--versions") {
-            let list = (1..=6).map(|i| youtube::Version { id: format!("demo{i}"), title: format!("Low Tide (Official Audio) take {i}"), by: "Vela - Topic".into(), secs: 160 + i * 3, current: i == 1 });
-            self.versions = Some((Self::demo_tracks().remove(2), Some(Ok(list.collect()))));
+        // "Choose a version" for the demo's song, with versions from everywhere (YouTube's
+        // left out while it limits noobify); `--versions live` looks them up for real.
+        match std::env::args().skip_while(|a| a != "--versions").nth(1).as_deref() {
+            Some("live") => {
+                let song = Track { uri: "spotify:track:feelthelovedemo".into(), name: "Feel The Love".into(), artists: "KIDS SEE GHOSTS, Pusha T".into(), credits: vec![("KIDS SEE GHOSTS".into(), String::new()), ("Pusha T".into(), String::new())], duration_ms: 165_000, ..Default::default() };
+                self.choose_version(ctx, song);
+            }
+            _ if std::env::args().any(|a| a == "--versions") => {
+                let own = Self::demo_tracks().remove(2);
+                let take = |uri: &str, name: &str, by: &str, secs: u32| Track { uri: uri.into(), name: name.into(), artists: by.into(), duration_ms: secs * 1000, ..own.clone() };
+                let songs = vec![
+                    take("deezer:demo1", "Low Tide", "Vela", own.duration_ms / 1000 + 1),
+                    take("youtube:demoaaaaaa1", "Vela - Low Tide (Official Audio)", "Vela - Topic", own.duration_ms / 1000 + 2),
+                    take("youtube:demoaaaaaa2", "Vela - Low Tide (Live at the Harbour)", "Harbour Sessions", own.duration_ms / 1000 + 48),
+                    take("spotify:track:demolow2", "Low Tide - 2024 Remaster", "Vela", own.duration_ms / 1000 - 1),
+                    take("youtube:demoaaaaaa3", "Low Tide [Lyrics]", "7clouds", own.duration_ms / 1000 + 9),
+                ];
+                let sounds = vec![take("soundcloud:demo7", "Low Tide (Slowed + Reverb)", "velamusic", own.duration_ms / 1000 + 61), take("soundcloud:demo8", "Vela - Low Tide", "velamusic", own.duration_ms / 1000)];
+                let files = vec![take("local:demo9", "Low Tide", "Vela", own.duration_ms / 1000 + 3)];
+                let youtube = !youtube::refused();
+                let found = versions::Found { query: versions::release_of(&own).query(), versions: versions::merge(&own, None, songs, sounds, files, youtube), youtube_left_out: !youtube };
+                let mut d = versions::Dialog::new(own);
+                d.answered(0, Ok(found));
+                self.versions = Some(d);
+            }
+            _ => {}
         }
         if std::env::args().any(|a| a == "--save-to") {
             // "Save to" for the demo's song, as from the player bar's heart.
