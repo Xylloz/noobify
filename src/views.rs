@@ -4372,12 +4372,41 @@ impl App {
         // The transport controls own the middle (107 either side of centre); each side
         // block gets what is left of its half and sizes itself to that.
         let side = (full.width() / 2.0 - 107.0 - 10.0).max(120.0);
-        // On a wide bar the seek bar sits between the side blocks. When that would leave
-        // it short, it takes the bar's whole width on a line of its own, and the side
-        // blocks move up into a shorter row above it.
-        let compact = full.width() < 1160.0;
-        let (row, art) = if compact { (full.with_max_y(full.top() + 40.0), 40.0) } else { (full, 58.0) };
         let left_w = side.min(326.0);
+        // The right-hand group has only what the transport controls leave of the
+        // bar's right half (they reach 107 past its centre, repeat's "1" a little
+        // more), and gives up its lesser parts, as measured in the font in use,
+        // until it fits: the YouTube note's words first, then the volume slider's
+        // length, then the two labelled buttons' words, then the slider itself.
+        let room = full.right() - (full.center().x + 107.0 + 14.0);
+        let family = egui::TextStyle::Button.resolve(ui.style()).family;
+        let pill_w = |words: &str| if words.chars().count() == 1 { 28.0 } else { ui.painter().layout_no_wrap(words.to_owned(), FontId::new(12.0, family.clone()), p.text).size().x + ui.spacing().button_padding.x * 2.0 + 1.0 };
+        let note_w = |words: &str| ui.painter().layout_no_wrap(words.to_owned(), FontId::monospace(12.0), p.text).size().x;
+        let in_party = crate::along::following().is_some() || crate::along::started();
+        let party_words = if in_party { format!("\u{f0c0}{}{}", theme::gap(), crate::along::party_size().min(10)) } else { "\u{f0c0}".to_owned() };
+        let queue_words = |words: bool| if words { format!("{}{}Queue", icons().queue, theme::gap()) } else { icons().queue.to_owned() };
+        let lyrics_words = |words: bool| if words { format!("\u{f001}{}Lyrics", theme::gap()) } else { "\u{f001}".to_owned() };
+        let youtube_words = |words: bool| crate::youtube::refused().then(|| if words { format!("\u{f071}{}YouTube limited", theme::gap()) } else { "\u{f071}".to_owned() });
+        // Each item, the gaps between them (6) and the spaces added (4, 4 and 6).
+        let need = |words: bool, note: bool, vol: f32| {
+            let note = youtube_words(note).map_or(0.0, |w| note_w(&w) + 4.0 + 6.0);
+            let vol = if vol > 0.0 { vol + 6.0 } else { 0.0 };
+            pill_w(&queue_words(words)) + 6.0 + pill_w(&party_words) + 6.0 + if in_party { 28.0 + 6.0 } else { 0.0 } + 32.0 + 4.0 + 6.0 + note + vol + 32.0 + 6.0 + 6.0 + pill_w(&lyrics_words(words)) + 4.0
+        };
+        let note_words = need(true, true, 84.0) <= room;
+        let words = need(true, note_words, 36.0) <= room;
+        let vol_w = (room - need(words, note_words, 0.0) - 6.0).min(84.0);
+        // On a wide bar the seek bar sits between the side blocks, both centred on the
+        // bar's height, with its times clear of them. When that would leave it short, it
+        // takes the bar's whole width on a line of its own, and the side blocks move up
+        // into a shorter row above it.
+        let cx = full.center().x;
+        let times_w = ui.painter().layout_no_wrap(time(dur), FontId::monospace(12.0), p.text).size().x + 12.0 + 10.0;
+        let seek_room = |right_left: f32| 2.0 * ((cx - (full.left() + left_w + 8.0)).min(right_left - 8.0 - cx) - times_w);
+        let right_need = need(words, note_words, if vol_w >= 36.0 { vol_w } else { 0.0 });
+        let compact = full.width() < 1160.0 || seek_room(full.right() - right_need) < 240.0;
+        let (row, art) = if compact { (full.with_max_y(full.top() + 40.0), 40.0) } else { (full, 58.0) };
+        let mut right_left = full.right() - right_need;
         // Save and download follow the title; download goes when room is very short.
         let actions = if left_w >= 250.0 { 2.0 } else { 1.0 };
         let name_w = (left_w - art - 18.0 - actions * 32.0).max(40.0);
@@ -4481,33 +4510,10 @@ impl App {
                     }
                 }
             });
-            // On the transport controls' line, in every layout: centred on the whole
-            // bar, the wide one's put them just over the seek bar's time.
-            let line = Rect::from_min_max(pos2(full.left() + left_w + 8.0, full.top()), pos2(full.right(), full.top() + 38.0));
-            // The right-hand group has only what the transport controls leave of the
-            // bar's right half (they reach 107 past its centre, repeat's "1" a little
-            // more), and gives up its lesser parts, as measured in the font in use,
-            // until it fits: the YouTube note's words first, then the volume slider's
-            // length, then the two labelled buttons' words, then the slider itself.
-            let room = full.right() - (full.center().x + 107.0 + 14.0);
-            let family = egui::TextStyle::Button.resolve(ui.style()).family;
-            let pill_w = |words: &str| if words.chars().count() == 1 { 28.0 } else { ui.painter().layout_no_wrap(words.to_owned(), FontId::new(12.0, family.clone()), p.text).size().x + ui.spacing().button_padding.x * 2.0 + 1.0 };
-            let note_w = |words: &str| ui.painter().layout_no_wrap(words.to_owned(), FontId::monospace(12.0), p.text).size().x;
-            let in_party = crate::along::following().is_some() || crate::along::started();
-            let party_words = if in_party { format!("\u{f0c0}{}{}", theme::gap(), crate::along::party_size().min(10)) } else { "\u{f0c0}".to_owned() };
-            let queue_words = |words: bool| if words { format!("{}{}Queue", icons().queue, theme::gap()) } else { icons().queue.to_owned() };
-            let lyrics_words = |words: bool| if words { format!("\u{f001}{}Lyrics", theme::gap()) } else { "\u{f001}".to_owned() };
-            let youtube_words = |words: bool| crate::youtube::refused().then(|| if words { format!("\u{f071}{}YouTube limited", theme::gap()) } else { "\u{f071}".to_owned() });
-            // Each item, the gaps between them (6) and the spaces added (4, 4 and 6).
-            let need = |words: bool, note: bool, vol: f32| {
-                let note = youtube_words(note).map_or(0.0, |w| note_w(&w) + 4.0 + 6.0);
-                let vol = if vol > 0.0 { vol + 6.0 } else { 0.0 };
-                pill_w(&queue_words(words)) + 6.0 + pill_w(&party_words) + 6.0 + if in_party { 28.0 + 6.0 } else { 0.0 } + 32.0 + 4.0 + 6.0 + note + vol + 32.0 + 6.0 + 6.0 + pill_w(&lyrics_words(words)) + 4.0
-            };
-            let note_words = need(true, true, 84.0) <= room;
-            let words = need(true, note_words, 36.0) <= room;
-            let vol_w = (room - need(words, note_words, 0.0) - 6.0).min(84.0);
-            ui.scope_builder(egui::UiBuilder::new().max_rect(line).layout(Layout::right_to_left(Align::Center)), |ui| {
+            // Wide: centred on the bar's height, as the song on the left is. Compact: on
+            // the row above the whole-width seek bar.
+            let line = Rect::from_min_max(pos2(full.left() + left_w + 8.0, row.top()), pos2(full.right(), row.bottom()));
+            right_left = ui.scope_builder(egui::UiBuilder::new().max_rect(line).layout(Layout::right_to_left(Align::Center)), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 // The two labelled buttons open the two views beside the page: the
                 // side panel (queue, For You, recent) and Now Playing.
@@ -4627,13 +4633,13 @@ impl App {
                 if now_playing.inner {
                     if big { self.go_back(&ctx) } else { self.open(&ctx, Nav::NowPlaying) }
                 }
-            });
+            }).response.rect.left();
         }));
 
         // Transport controls, placed on the bar's true centre so they never drift
         // with the width of the blocks either side.
         // A row of controls with clear air between it and the seek bar below.
-        let (cx, y) = (full.center().x, full.top() + 19.0);
+        let y = full.top() + 19.0;
         let at = |dx: f32, size: f32| snap(ui, Rect::from_center_size(pos2(cx + dx, y), vec2(size, size)));
         let dot = |ui: &Ui, dx: f32, color: Color32| {
             ui.painter().circle_filled(pos2(cx + dx, y + 14.0), 1.6, color);
@@ -4673,8 +4679,9 @@ impl App {
         }
 
         // Seek bar with the elapsed and total time either side.
-        // Wide: clear of both side blocks and of the times at its ends. Compact: the whole line.
-        let width = if compact { full.width() - 2.0 * 52.0 } else { (full.width() - 2.0 * 400.0).clamp(160.0, 640.0) };
+        // Wide: between the side blocks as drawn, its times clear of both. Compact: the
+        // whole line.
+        let width = if compact { full.width() - 2.0 * 52.0 } else { seek_room(right_left).clamp(160.0, 640.0) };
         let track = Rect::from_center_size(pos2(cx, full.bottom() - 9.0), vec2(width, 16.0));
         let seek = ui.interact(track, ui.scope_id().with("seek"), Sense::click_and_drag());
         let frac = self.seeking.unwrap_or(if dur == 0 { 0.0 } else { pos as f32 / dur as f32 });
