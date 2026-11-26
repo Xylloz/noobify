@@ -1,10 +1,62 @@
 // noobify.xyz: what moves on the page. Nothing here talks to any server; without it
-// the page is whole, only still.
-document.documentElement.classList.add("js");
+// the page is whole, only still. It runs in the head, before the page is drawn, so
+// the look and a theme picked last time are there from the first frame.
+const root = document.documentElement;
+root.classList.add("js");
 
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 
+// What this browser remembers for the page, if it lets us (a private window may not).
+const kept = {
+  get(key) {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  },
+  set(key, value) {
+    try {
+      if (value) localStorage.setItem(key, value);
+      else localStorage.removeItem(key);
+    } catch {}
+  },
+};
+
+// The look on trial (see site.css): ?look=a|b|c, kept for the other pages; a by default.
+const LOOKS = { a: "ember", b: "skyline", c: "clear" };
+const asked = new URLSearchParams(location.search).get("look");
+if (asked in LOOKS) kept.set("noobify-look", asked === "a" ? "" : asked);
+const look = LOOKS[kept.get("noobify-look")] ? kept.get("noobify-look") : "a";
+root.dataset.look = look;
+
+// The app's themes the page can be painted in; none is the look's own colours.
+const THEMES = ["dark", "midnight", "light", "ember", "skyline", "clear"];
+function paint(theme) {
+  if (THEMES.includes(theme)) root.dataset.theme = theme;
+  else delete root.dataset.theme;
+  // The browser's own bar follows the page's ground.
+  const bg = getComputedStyle(root).getPropertyValue("--bg").trim();
+  document.querySelectorAll('meta[name="theme-color"]').forEach((m) => {
+    if (!m.dataset.was) m.dataset.was = m.content;
+    m.content = root.dataset.theme || look !== "a" ? bg : m.dataset.was;
+  });
+}
+let chosen = kept.get("noobify-theme");
+paint(chosen);
+
 addEventListener("DOMContentLoaded", () => {
+  paint(chosen);
+  // The first screen shows the app in the theme the look comes from.
+  if (look !== "a") {
+    document.querySelectorAll("[data-hero]").forEach((el) => {
+      for (const attr of ["src", "srcset"]) {
+        if (el.hasAttribute(attr)) el.setAttribute(attr, el.getAttribute(attr).replaceAll("hero-ember", "hero-" + LOOKS[look]));
+      }
+      if (el.alt) el.alt = el.alt.replace("Ember theme", LOOKS[look] === "skyline" ? "Skyline theme" : "Clear theme");
+    });
+  }
+
   // The top bar gets its line once the page has moved under it.
   const top = document.querySelector(".top");
   const edge = () => top.classList.toggle("scrolled", scrollY > 8);
@@ -54,26 +106,55 @@ addEventListener("DOMContentLoaded", () => {
     if (still.matches) v.controls = true;
   });
 
-  // Themes: the buttons scroll to their window, and say which one is showing.
+  // Themes: the buttons scroll to their window, say which one is showing, and paint
+  // the page in it (Desktop gives the page back its own colours). Pointing at one
+  // tries it on; the one picked, by button or by scrolling to it, is remembered.
   const themes = document.querySelector("[data-themes]");
   if (themes) {
     const track = themes.querySelector(".theme-track");
     const buttons = [...themes.querySelectorAll("[data-to]")];
     const slides = [...track.children];
     const mark = (i) => buttons.forEach((b, k) => b.setAttribute("aria-pressed", String(k === i)));
-    buttons.forEach((b) =>
+    const choose = (i) => {
+      chosen = buttons[i].dataset.theme;
+      paint(chosen);
+      kept.set("noobify-theme", THEMES.includes(chosen) ? chosen : "");
+    };
+    const show = (i, smooth) => track.scrollTo({ left: slides[i].offsetLeft - track.offsetLeft, behavior: smooth && !still.matches ? "smooth" : "auto" });
+    // Clicking scrolls past the windows between; only where it stops counts.
+    let going = -1;
+    buttons.forEach((b, i) => {
       b.addEventListener("click", () => {
-        const i = Number(b.dataset.to);
-        track.scrollTo({ left: slides[i].offsetLeft - track.offsetLeft, behavior: still.matches ? "auto" : "smooth" });
+        going = i;
+        show(i, true);
         mark(i);
-      }),
-    );
+        choose(i);
+      });
+      b.addEventListener("pointerenter", (e) => {
+        if (e.pointerType === "mouse") paint(b.dataset.theme);
+      });
+    });
+    themes.querySelector(".theme-tabs").addEventListener("pointerleave", () => paint(chosen));
+    const start = buttons.findIndex((b) => b.dataset.theme === chosen);
+    if (start > 0) {
+      show(start, false);
+      mark(start);
+    }
     let pending = 0;
+    let settle = 0;
     track.addEventListener(
       "scroll",
       () => {
         cancelAnimationFrame(pending);
-        pending = requestAnimationFrame(() => mark(Math.round(track.scrollLeft / track.clientWidth)));
+        pending = requestAnimationFrame(() => {
+          const now = Math.round(track.scrollLeft / track.clientWidth);
+          if (going < 0) mark(now);
+          clearTimeout(settle);
+          settle = setTimeout(() => {
+            if (going < 0 && buttons[now].dataset.theme !== chosen) choose(now);
+            going = -1;
+          }, 160);
+        });
       },
       { passive: true },
     );

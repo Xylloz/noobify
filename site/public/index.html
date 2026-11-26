@@ -7,8 +7,8 @@
 <meta name="description" content="A free, local-first music player for Windows. Your own music files, plus Spotify, YouTube and SoundCloud, in one library that lives on your disk and plays offline. No account, no cloud, no tracking.">
 <link rel="canonical" href="https://noobify.xyz/">
 <meta name="color-scheme" content="dark light">
-<meta name="theme-color" content="#0f0a08" media="(prefers-color-scheme: dark)">
-<meta name="theme-color" content="#f0ece4" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f5f3" media="(prefers-color-scheme: light)">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -28,14 +28,14 @@
 <meta name="twitter:image" content="https://noobify.xyz/img/og.jpg">
 <link rel="preload" href="/fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/css/site.css">
-<script src="/js/site.js" defer></script>
+<script src="/js/site.js"></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 
 <header class="top" id="top">
   <div class="wrap top-in">
-    <a class="brand" href="/" aria-label="noobify home"><img src="/favicon.svg" alt="" width="30" height="30"><span>noobify</span></a>
+    <a class="brand" href="/" aria-label="noobify home"><svg class="logo" viewBox="0 0 100 100" width="30" height="30" aria-hidden="true"><defs><linearGradient id="lg-top" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-top" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-top"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-top)"/><rect width="100" height="100" rx="27" fill="url(#ll-top)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-top)"/><path d="M32 32.5V70M68 50v20"/></g></svg><span>noob<span class="ify">ify</span></span></a>
     <nav class="nav" aria-label="Sections">
       <a href="#local">Local</a>
       <a href="#one-place">Library</a>
@@ -76,9 +76,9 @@
       <picture>
         <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/hero-light-640.avif 640w, /img/hero-light-1024.avif 1024w, /img/hero-light-1600.avif 1600w" sizes="(min-width: 1180px) 1120px, calc(100vw - 32px)">
         <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/hero-light-640.webp 640w, /img/hero-light-1024.webp 1024w, /img/hero-light-1600.webp 1600w" sizes="(min-width: 1180px) 1120px, calc(100vw - 32px)">
-        <source type="image/avif" srcset="/img/hero-dark-640.avif 640w, /img/hero-dark-1024.avif 1024w, /img/hero-dark-1600.avif 1600w" sizes="(min-width: 1180px) 1120px, calc(100vw - 32px)">
-        <source type="image/webp" srcset="/img/hero-dark-640.webp 640w, /img/hero-dark-1024.webp 1024w, /img/hero-dark-1600.webp 1600w" sizes="(min-width: 1180px) 1120px, calc(100vw - 32px)">
-        <img src="/img/hero-dark-1024.png" width="1600" height="1000" alt="noobify's Now Playing page: the music video of See You Again by Tyler, The Creator beside its lyrics, the line being sung lit, with the queue on the right." fetchpriority="high">
+        <source type="image/avif" srcset="/img/hero-ember-640.avif 640w, /img/hero-ember-1024.avif 1024w, /img/hero-ember-1600.avif 1600w" sizes="(min-width: 1180px) 1120px, calc(100vw - 32px)" data-hero>
+        <source type="image/webp" srcset="/img/hero-ember-640.webp 640w, /img/hero-ember-1024.webp 1024w, /img/hero-ember-1600.webp 1600w" sizes="(min-width: 1180px) 1120px, calc(100vw - 32px)" data-hero>
+        <img src="/img/hero-ember-1024.png" width="1600" height="1000" alt="noobify's Now Playing page in the Ember theme: the music video of See You Again by Tyler, The Creator beside its lyrics, the line being sung lit, with the queue on the right." fetchpriority="high" data-hero>
       </picture>
     </figure>
   </div>
@@ -266,14 +266,15 @@
       <p>Desktop takes its colours and backdrop from your wallpaper, Wallpaper Engine and video wallpapers included. Clear shows what's behind noobify through frosted glass. Ctrl+T steps through them all.</p>
     </div>
     <div class="themes reveal" data-themes>
-      <div class="theme-tabs" role="group" aria-label="Themes">
-        <button type="button" aria-pressed="true" data-to="0">Desktop</button>
-        <button type="button" aria-pressed="false" data-to="1">Dark</button>
-        <button type="button" aria-pressed="false" data-to="2">Midnight</button>
-        <button type="button" aria-pressed="false" data-to="3">Light</button>
-        <button type="button" aria-pressed="false" data-to="4">Ember</button>
-        <button type="button" aria-pressed="false" data-to="5">Skyline</button>
+      <div class="theme-tabs" role="group" aria-label="Themes" aria-describedby="theme-note">
+        <button type="button" aria-pressed="true" data-to="0" data-theme="desktop"><span class="swatch sw-desktop" aria-hidden="true"><i></i><i></i><i></i></span>Desktop</button>
+        <button type="button" aria-pressed="false" data-to="1" data-theme="dark"><span class="swatch sw-dark" aria-hidden="true"><i></i><i></i><i></i></span>Dark</button>
+        <button type="button" aria-pressed="false" data-to="2" data-theme="midnight"><span class="swatch sw-midnight" aria-hidden="true"><i></i><i></i><i></i></span>Midnight</button>
+        <button type="button" aria-pressed="false" data-to="3" data-theme="light"><span class="swatch sw-light" aria-hidden="true"><i></i><i></i><i></i></span>Light</button>
+        <button type="button" aria-pressed="false" data-to="4" data-theme="ember"><span class="swatch sw-ember" aria-hidden="true"><i></i><i></i><i></i></span>Ember</button>
+        <button type="button" aria-pressed="false" data-to="5" data-theme="skyline"><span class="swatch sw-skyline" aria-hidden="true"><i></i><i></i><i></i></span>Skyline</button>
       </div>
+      <p class="theme-note" id="theme-note">Picking one paints this page in it too. Desktop gives it back its own colours.</p>
       <div class="theme-track" tabindex="0" aria-label="Theme screenshots, scroll sideways">
         <figure class="theme-slide"><picture><source type="image/avif" srcset="/img/theme-desktop-640.avif 640w, /img/theme-desktop-1024.avif 1024w" sizes="(min-width: 1180px) 1024px, calc(100vw - 32px)"><source type="image/webp" srcset="/img/theme-desktop-640.webp 640w, /img/theme-desktop-1024.webp 1024w" sizes="(min-width: 1180px) 1024px, calc(100vw - 32px)"><img src="/img/theme-desktop-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="Home in the Desktop theme, tinted teal and violet from a blurred wallpaper behind it."></picture><figcaption>Desktop, following a wallpaper</figcaption></figure>
         <figure class="theme-slide"><picture><source type="image/avif" srcset="/img/theme-dark-640.avif 640w, /img/theme-dark-1024.avif 1024w" sizes="(min-width: 1180px) 1024px, calc(100vw - 32px)"><source type="image/webp" srcset="/img/theme-dark-640.webp 640w, /img/theme-dark-1024.webp 1024w" sizes="(min-width: 1180px) 1024px, calc(100vw - 32px)"><img src="/img/theme-dark-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="Home in the Dark theme: near black with green highlights."></picture><figcaption>Dark</figcaption></figure>
@@ -384,7 +385,7 @@
 
 <section class="final" aria-labelledby="final-h">
   <div class="wrap final-in reveal">
-    <img src="/img/logo-96.png" width="96" height="96" alt="" loading="lazy">
+    <svg class="logo logo-big" viewBox="0 0 100 100" width="96" height="96" aria-hidden="true"><defs><linearGradient id="lg-final" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-final" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-final"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-final)"/><rect width="100" height="100" rx="27" fill="url(#ll-final)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-final)"/><path d="M32 32.5V70M68 50v20"/></g></svg>
     <h2 id="final-h">Get noobify.</h2>
     <p>Free for Windows. Open the installer, press play, and it keeps itself up to date from then on.</p>
     <a class="btn btn-big" href="/download">
@@ -400,7 +401,7 @@
 <footer class="foot">
   <div class="wrap foot-in">
     <div class="foot-brand">
-      <a class="brand" href="/"><img src="/favicon.svg" alt="" width="26" height="26"><span>noobify</span></a>
+      <a class="brand" href="/"><svg class="logo" viewBox="0 0 100 100" width="26" height="26" aria-hidden="true"><defs><linearGradient id="lg-foot" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-foot" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-foot"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-foot)"/><rect width="100" height="100" rx="27" fill="url(#ll-foot)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-foot)"/><path d="M32 32.5V70M68 50v20"/></g></svg><span>noob<span class="ify">ify</span></span></a>
       <p>A free, local-first music player for Windows.</p>
     </div>
     <nav class="foot-links" aria-label="More">
