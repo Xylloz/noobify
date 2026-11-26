@@ -6,6 +6,45 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0-beta.3
+
+Parties that change songs together, radio from anything, endless radio, a gentler way with YouTube, and noobify made more your own.
+
+### New
+- **Radio from anything**: Start a radio from any song, album, playlist, Liked Songs or crate, from its ⋯ menu or a right-click. It plays songs like the list's, never the list's own songs.
+- **Endless radio**: A radio page keeps going as you scroll, with the next batch fed to the queue too.
+- **Song links**: Share in the song menu copies a link that opens the song for anyone, with a button to listen along.
+- **Go back to an older version** from Settings. Updates wait there until you choose.
+- **Interface size**: Default, Large or Larger, with everything drawn bigger together.
+- **A Clear theme**: Whatever is behind noobify, through lightly frosted glass.
+- **A first-run tour**: Seven quick steps over the real window, each one skippable.
+- **Sort and filter song lists** by their column headers, a small sort menu or a row of chips. Each page remembers its sort. Your Library sorts by recently played, recently added, A–Z or creator.
+- **Compact song lists**: Each song on one line with a small cover.
+- **The visualiser behind every page**, faint, in the look you chose. It keeps its colours readable on every theme.
+
+### Improved
+- **Party song changes start everyone together**: Whoever picks a song sees it at once, and everyone starts within about two seconds of each other. Party controls are now on for everyone by default.
+- **Party rooms close** as soon as the last person leaves or the host ends the party, and never open again. The host can put someone out of the party.
+- **Jump back in shows what you set out to play**: an album, playlist, radio or artist you played from is one card, and songs played on their own show as themselves.
+- **Music videos start with the song**, loading during its first buffer and in step from the first picture, so there's no hitch a few seconds in.
+- **YouTube is asked for less**: noobify paces itself across the whole app, so normal listening is never slowed. Endless scrolling and many For You refreshes in a row go a little slower, with a note that says so once.
+- **One song menu everywhere**: The same menu, heart and icons on every song.
+- **Text sits in the middle of its line** in every font, and icons are centred by their shape.
+- **A cut-off title in the player bar** shows in full almost at once.
+- **Sign-ins are kept safe by Windows** in their own file, never in settings or logs.
+
+### Changed
+- **Songs are no longer dragged onto the queue.**
+- **New library icon** in the top bar.
+
+### Fixed
+- **YouTube limits that kept getting longer**: While YouTube is limiting noobify, nothing at all is asked of it until one quiet check says it's over. Songs it holds back play from Spotify, SoundCloud or your own files in the meantime.
+- **Artists with names inside other names**: Earth no longer brings up Earth, Wind & Fire.
+- **The "changing songs quickly" note** appeared after only opening pages. It now comes only when songs really are changed quickly, and says plainly what happens.
+- **For You's "Find a different batch"** sometimes brought back the same batch.
+- **The visualiser on Light** looked like a faint pink smudge. It's now a clear terracotta.
+- **A playlist's cover** taken from a song stays when the song is removed.
+
 ## 0.5.0-beta.2
 
 Songs that never get stuck, downloads you can see and pause, music videos in time, and a safer listening party.
