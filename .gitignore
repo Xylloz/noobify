@@ -7,3 +7,6 @@
 # Working notes and drafts: kept on this PC, not published.
 /notes/
 /docs/
+
+# The local preview's own state (wrangler dev)
+.wrangler/
