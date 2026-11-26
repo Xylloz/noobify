@@ -247,14 +247,14 @@ export async function partyPage(url, door, live) {
 <link rel="icon" href="${LOGO}">
 <style>
 ${style(art)}
-.who{color:var(--dim);font-size:13px;margin:6px 0 0;overflow-wrap:anywhere}
-.said{color:var(--dim);font-size:14px;margin:0 0 4px}
+.who{color:var(--dim);font-size:14px;margin:6px 0 0;overflow-wrap:anywhere}
+.said{color:var(--dim);font-size:15px;margin:0 0 4px}
 @media (prefers-color-scheme: light){
 :root{--bg:#f4f2f9;--card:rgba(255,255,255,.8);--line:rgba(24,18,44,.1);--text:#16131f;--dim:#5b5870;--faint:#85829a;--a1:#7a4fe0;--a2:#1f8fd6}
 .glow{opacity:.22}
 .card,.new{box-shadow:0 24px 60px rgba(40,30,80,.14)}
 .art{background:#e4e0ef;box-shadow:0 10px 24px rgba(40,30,80,.18)}
-.main{color:#fff}
+.main{color:#fff;background:linear-gradient(135deg,#7a4fe0,#1670aa)}
 .alt{background:rgba(24,18,44,.06)}
 .missing{background:rgba(122,79,224,.08);border-color:rgba(122,79,224,.25)}
 }
@@ -314,18 +314,18 @@ if (${on ? "true" : "false"} && windows && location.hash !== "#opened" && /^noob
 const style = (art) => `:root{--bg:#0d0c12;--card:rgba(22,20,30,.78);--line:rgba(255,255,255,.08);--text:#f4f3f8;--dim:#a19fb2;--faint:#6f6d80;--a1:#b48cff;--a2:#6fc8ff}
 *{box-sizing:border-box}
 html,body{margin:0;min-height:100%}
-body{background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+body{background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden}
 .glow{position:fixed;inset:-20%;background:url("${escape(art)}") center/cover;filter:blur(70px) saturate(1.4);opacity:.38;transform:scale(1.1);z-index:0}
 .shade{position:fixed;inset:0;background:radial-gradient(120% 80% at 50% 0%,transparent,var(--bg) 70%);z-index:0}
 .wrap{position:relative;z-index:1;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 16px 24px;gap:14px}
 .card{width:100%;max-width:440px;background:var(--card);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);border:1px solid var(--line);border-radius:22px;padding:26px 24px 22px;box-shadow:0 30px 80px rgba(0,0,0,.45)}
-.brand{display:flex;align-items:center;gap:9px;font-weight:700;font-size:14px;letter-spacing:.01em;color:var(--text);text-decoration:none}
+.brand{display:flex;align-items:center;gap:9px;min-height:44px;margin:-10px 0;font-weight:700;font-size:15px;letter-spacing:.01em;color:var(--text);text-decoration:none}
 .brand img{width:24px;height:24px;border-radius:7px}
 .song{display:flex;gap:16px;align-items:center;margin:20px 0 18px}
 .art{position:relative;flex:none;width:112px;height:112px;border-radius:14px;overflow:hidden;background:#1f1d2a;box-shadow:0 12px 30px rgba(0,0,0,.4)}
 .art img{width:100%;height:100%;object-fit:cover;display:block}
 .art img.yt{transform:scale(1.34)}
-.eyebrow{display:flex;align-items:center;gap:7px;font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--a1)}
+.eyebrow{display:flex;align-items:center;gap:7px;font-size:13px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--a1)}
 .bars{display:inline-flex;gap:2px;align-items:flex-end;height:11px}
 .bars i{width:3px;background:linear-gradient(var(--a1),var(--a2));border-radius:1px;animation:b 1s ease-in-out infinite}
 .bars i:nth-child(2){animation-delay:-.35s}.bars i:nth-child(3){animation-delay:-.7s}
@@ -333,32 +333,33 @@ body{background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-syste
 @media (prefers-reduced-motion:reduce){.bars i{animation:none;height:7px}}
 h1{font-size:21px;line-height:1.25;margin:6px 0 2px;overflow-wrap:anywhere}
 .by{color:var(--dim);margin:0;overflow-wrap:anywhere}
-.btn{display:flex;align-items:center;justify-content:center;gap:9px;width:100%;padding:13px 16px;border-radius:999px;text-decoration:none;font-weight:650;font-size:15px;border:0;cursor:pointer;transition:transform .12s,filter .12s}
+.btn{display:flex;align-items:center;justify-content:center;gap:9px;width:100%;padding:13px 16px;border-radius:999px;text-decoration:none;font-weight:650;font-size:16px;border:0;cursor:pointer;transition:transform .12s,filter .12s}
 .btn:hover{filter:brightness(1.08)}.btn:active{transform:scale(.98)}
 .main{background:linear-gradient(135deg,var(--a1),var(--a2));color:#14121c}
 .alt{background:rgba(255,255,255,.07);color:var(--text);margin-top:10px}
-.hint{color:var(--dim);font-size:13px;text-align:center;margin:10px 4px 0}
-.missing{display:none;margin-top:14px;padding:12px 14px;border-radius:14px;background:rgba(180,140,255,.1);border:1px solid rgba(180,140,255,.25);font-size:13.5px;color:var(--text)}
+.hint{color:var(--dim);font-size:14px;text-align:center;margin:10px 4px 0}
+.missing{display:none;margin-top:14px;padding:12px 14px;border-radius:14px;background:rgba(180,140,255,.1);border:1px solid rgba(180,140,255,.25);font-size:14px;color:var(--text)}
 .missing a{color:var(--a1);font-weight:600}
 .missing.shown{display:block}
-.label{color:var(--dim);font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;margin:16px 0 8px}
+.label{color:var(--dim);font-size:13px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;margin:16px 0 8px}
 .where{display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:8px}
 .svc{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;min-height:52px;padding:8px 10px;white-space:nowrap;border-radius:12px;background:rgba(255,255,255,.07);border:1px solid var(--line);color:var(--text);text-decoration:none;font-weight:600;font-size:14px;transition:filter .12s}
 .svc:hover{filter:brightness(1.25)}
 .svc.itself{border-color:rgba(180,140,255,.55);background:rgba(180,140,255,.14)}
-.find{color:var(--faint);font-weight:500;font-size:11.5px;line-height:1.2}
+.find{color:var(--dim);font-weight:500;font-size:13px;line-height:1.3}
 .new{width:100%;max-width:440px;background:var(--card);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);border:1px solid var(--line);border-radius:22px;padding:20px 24px}
 .new h2{font-size:16px;margin:0 0 4px}
-.new p{color:var(--dim);margin:0 0 14px;font-size:14px}
-.new ul{list-style:none;padding:0;margin:0 0 16px;display:grid;gap:7px;font-size:14px}
+.new p{color:var(--dim);margin:0 0 14px;font-size:15px}
+.new ul{list-style:none;padding:0;margin:0 0 16px;display:grid;gap:7px;font-size:15px}
 .new li{display:flex;gap:9px;align-items:baseline}
 .new li::before{content:"";flex:none;width:6px;height:6px;border-radius:50%;background:linear-gradient(var(--a1),var(--a2));transform:translateY(-2px)}
-.small{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:12px;font-size:13px}
-.small a{color:var(--dim)}
-.other{display:none;color:var(--dim);font-size:13.5px;margin:0 0 12px}
+.small{display:flex;justify-content:space-between;gap:0 12px;flex-wrap:wrap;margin-top:2px;font-size:14px}
+.small a{display:inline-flex;align-items:center;min-height:44px;color:var(--dim)}
+.other{display:none;color:var(--dim);font-size:14px;margin:0 0 12px}
 .notwin .other{display:block}
 .notwin .winonly{display:none}
-footer{display:block;color:var(--faint);font-size:12px;text-align:center;max-width:440px}`;
+footer{display:block;color:var(--dim);font-size:13px;text-align:center;max-width:440px}
+@media (max-width:440px){.song{flex-direction:column;align-items:flex-start;gap:14px}.where{grid-template-columns:1fr 1fr}.svc:last-child:nth-child(odd){grid-column:1/-1}}`;
 
 // What noobify is, for someone who hasn't got it, and its download.
 const newcomer = (download) => `<section class="new winonly">
