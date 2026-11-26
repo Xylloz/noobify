@@ -150,6 +150,41 @@ pub fn download_wait(begun: &VecDeque<u64>, now: u64) -> (u64, bool) {
     (gap, false)
 }
 
+/// How long `songs` background downloads take at the pace above, in seconds: when the
+/// last of them begins, each let go as soon as `download_wait` allows (what it takes to
+/// come, seconds, is left out). Worked out by that very rule, so it can't drift from it.
+pub fn download_time(songs: usize) -> u64 {
+    let (mut begun, mut now) = (VecDeque::new(), 0);
+    for i in 0..songs {
+        if i > 0 {
+            now += download_wait(&begun, now).0;
+        }
+        begun.push_back(now);
+        while begun.front().is_some_and(|&t| t + HOUR <= now) {
+            begun.pop_front();
+        }
+    }
+    now
+}
+
+/// `download_time` in words, rounded as anyone would say it: "about 10 hours for 389
+/// songs".
+pub fn download_estimate(songs: usize) -> String {
+    let secs = download_time(songs);
+    let minutes = secs.div_ceil(60);
+    let hours = (secs + HOUR / 2) / HOUR;
+    let long = match minutes {
+        0..=1 => "a minute".to_owned(),
+        2..=10 => format!("{minutes} min"),
+        // (To the nearest five minutes, up to an hour and a half.)
+        11..=89 => format!("{} min", (minutes + 2) / 5 * 5),
+        _ if hours < 48 => format!("{hours} hours"),
+        _ => format!("{} days", (secs + 12 * HOUR) / (24 * HOUR)),
+    };
+    let what = if songs == 1 { "song" } else { "songs" };
+    format!("about {long} for {songs} {what}")
+}
+
 static BEGUN: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
 
 /// How long until the next background download may begin, and whether the hour's cap
@@ -202,6 +237,24 @@ mod tests {
         assert_eq!(download_wait(&VecDeque::from([60_000]), 60_030), (DOWNLOAD_GAP - 30, false));
         // A quiet hour later, the next goes at once.
         assert_eq!(download_wait(&full, 50_000 + 2 * HOUR), (0, false));
+    }
+
+    /// What a download is said to take comes from the pace itself: 40 an hour, 90 s
+    /// apart, a 389-song library in about 10 hours (not "a few hours").
+    #[test]
+    fn a_downloads_time_is_told_from_the_pace() {
+        assert_eq!(download_time(0), 0);
+        assert_eq!(download_time(1), 0);
+        assert_eq!(download_time(2), DOWNLOAD_GAP);
+        let per_hour = DOWNLOADS_PER_HOUR.min((HOUR / DOWNLOAD_GAP) as usize) as u64;
+        // Never faster than the hour's number allows.
+        assert!(download_time(389) >= 388 * HOUR / per_hour, "{}", download_time(389));
+        assert_eq!(download_estimate(389), "about 10 hours for 389 songs");
+        assert_eq!(download_estimate(1), "about a minute for 1 song");
+        assert_eq!(download_estimate(5), "about 6 min for 5 songs");
+        assert_eq!(download_estimate(50), "about 75 min for 50 songs");
+        assert_eq!(download_estimate(500), "about 12 hours for 500 songs");
+        assert_eq!(download_estimate(5000), "about 5 days for 5000 songs");
     }
 
     #[test]

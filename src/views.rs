@@ -3064,9 +3064,10 @@ impl App {
                     };
                     ui.label(RichText::new(line).size(12.5).color(if fits && !low { p.dim } else { p.accent }));
                 }
-                if missing.len() > 1000 {
+                // (From the downloads' own pace: see `steady::download_time`.)
+                if !missing.is_empty() {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(format!("Songs come one at a time, so this takes a few hours. Keep using noobify meanwhile.")).size(12.5).color(p.dim));
+                    ui.label(RichText::new(format!("Songs come one at a time, so this takes {}. Keep using noobify meanwhile.", crate::steady::download_estimate(missing.len()))).size(12.5).color(p.dim));
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
