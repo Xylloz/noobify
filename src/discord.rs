@@ -361,6 +361,11 @@ fn connect() -> Option<Pipe> {
 
 /// The song as Discord's activity, or `None` to clear it.
 fn activity(song: Option<(&Value, i64)>) -> Value {
+    activity_with(song, crate::along::party_size())
+}
+
+/// `activity`, with this many in the party (1: alone).
+fn activity_with(song: Option<(&Value, i64)>, size: usize) -> Value {
     let Some((t, start)) = song else {
         return json!(null);
     };
@@ -374,6 +379,11 @@ fn activity(song: Option<(&Value, i64)>) -> Value {
     // The song's page asks to listen along too, at the room's door.
     let song = play_url(t["uri"].as_str().unwrap_or_default(), name, &artists, Some(&crate::along::room().door));
     let search = |q: &str| format!("https://www.youtube.com/results?search_query={}", crate::api::encode(q));
+    // In a listening party (anyone else in the room), every part of the status that
+    // takes words says so, with how full it is: the listening card shows no party size
+    // of its own, and the party is what brings a friend in.
+    let size = size.min(10);
+    let party = (size > 1).then(|| format!("{size}/10"));
     // Discord refuses a whole status for one link or picture over 256 characters.
     let fits = |u: &String| u.len() <= 256;
     let mut a = json!({
@@ -391,18 +401,18 @@ fn activity(song: Option<(&Value, i64)>) -> Value {
         "assets": {
             "large_url": Some(&song).filter(|u| fits(u)),
             "small_image": LOGO,
-            "small_text": "Listen along on noobify",
+            "small_text": party.as_ref().map_or("Listen along on noobify".into(), |p| format!("Join the listening party ({p})")),
             "small_url": Some(&song).filter(|u| fits(u) && u.starts_with(&crate::along::site())).cloned().unwrap_or_else(|| format!("{}/get", crate::along::site())),
         },
         // Everyone listening along shows in the party (a friend of a friend joins the
         // same room).
-        "party": {"id": crate::along::party_id(&crate::along::room().door), "size": [crate::along::party_size().min(10), 10]},
+        "party": {"id": crate::along::party_id(&crate::along::room().door), "size": [size, 10]},
         // Two buttons under the song, seen by everyone but the listener: listen along
         // (in noobify, or the page offering it), and the song where it lives, for a
         // friend who just wants to hear it. Discord takes buttons or Join, not both:
         // the button does what Join did, through the song's page.
         "buttons": [
-            {"label": "Listen along", "url": song.clone()},
+            {"label": party.as_ref().map_or("Listen along".into(), |p| format!("Join party ({p})")), "url": song.clone()},
             {"label": listen_on(t["uri"].as_str().unwrap_or_default()), "url": song_url(t["uri"].as_str().unwrap_or_default(), name, &artists)},
         ],
     });
@@ -410,6 +420,10 @@ fn activity(song: Option<(&Value, i64)>) -> Value {
     // the song's own name again (a single's album, or YouTube's "YouTube").
     if let Some(album) = t["album"].as_str().filter(|a| a.chars().count() >= 2 && *a != "YouTube" && !a.eq_ignore_ascii_case(name)) {
         a["assets"]["large_text"] = json!(line(album));
+    }
+    if let Some(p) = &party {
+        let album = a["assets"]["large_text"].as_str().map(|al| format!(" \u{b7} {al}")).unwrap_or_default();
+        a["assets"]["large_text"] = json!(line(&format!("In a listening party ({p}){album}")));
     }
     // A button whose link Discord won't take would lose the whole status.
     if let Some(b) = a["buttons"].as_array_mut() {
@@ -575,6 +589,19 @@ fn heard(p: &mut Pipe, op: u32, body: &Value) -> std::io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_party_says_so_and_how_full_it_is() {
+        let t = serde_json::json!({"uri": "youtube:abc_-1", "name": "Redbone", "artists": "Childish Gambino", "album": "Awaken, My Love!", "duration_ms": 1000});
+        let a = super::activity_with(Some((&t, 0)), 3);
+        assert_eq!(a["assets"]["large_text"], "In a listening party (3/10) \u{b7} Awaken, My Love!");
+        assert_eq!(a["assets"]["small_text"], "Join the listening party (3/10)");
+        assert_eq!(a["buttons"][0]["label"], "Join party (3/10)");
+        assert_eq!(a["party"]["size"], serde_json::json!([3, 10]));
+        let alone = super::activity_with(Some((&t, 0)), 1);
+        assert_eq!(alone["assets"]["large_text"], "Awaken, My Love!");
+        assert_eq!(alone["buttons"][0]["label"], "Listen along");
+    }
+
     #[test]
     fn a_song_becomes_a_listening_activity() {
         let t = serde_json::json!({"name": "X", "artists": ["A", "B"], "album": "LP", "art": "https://i.scdn.co/image/1", "duration_ms": 200000});
