@@ -4607,6 +4607,10 @@ impl App {
             }
             _ => {}
         }
+        // `--page-len 6`: the open page's list cut to its first songs (a short playlist).
+        if let Some(n) = crate::args::all().skip_while(|a| a != "--page-len").nth(1).and_then(|n| n.parse().ok()) {
+            self.page.tracks.truncate(n);
+        }
         // `--sort added-desc`: the open page's list sorted, as its headers and its sort
         // menu do (`title`, `artist`, `album`, `added`, `duration`, `platform`, `played`).
         if let Some(how) = crate::args::all().skip_while(|a| a != "--sort").nth(1) {
