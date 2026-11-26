@@ -7644,7 +7644,6 @@ fn member_row(ui: &mut Ui, m: &crate::along::Member, host: bool, you: bool, remo
     let p = pal();
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
     // Their listening stats, by a right click or their picture (see `member_stats`).
-    crate::reactions::row(ui.ctx(), &m.id, rect);
     crate::member_stats::row_drawn(ui.ctx(), &m.id, rect);
     let menu = |ui: &mut Ui| {
         crate::member_stats::menu_item(ui, m, you);

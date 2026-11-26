@@ -226,24 +226,78 @@ pub fn set_shown(on: bool) {
 struct Flight {
     kind: usize,
     from: String,
-    /// When it sets off (a burst goes one after another), on egui's clock.
+    /// When it sets off, on this noobify's own clock (egui's), from when it got here: a
+    /// burst goes one after another. Nothing from the room carries a time.
     born: f64,
-    /// Where it sets off from, once it has: its sender's row in the party's view, or
-    /// over the player bar's right end.
-    origin: Option<Pos2>,
-    /// Where it may go: the party's view, from a row there, else the page between the
-    /// top bar and the player bar. It fades out before it reaches the top.
-    bounds: Rect,
+    /// Where across the lane it sets off, from 0 (left) to 1 (see `slot`).
+    slot: f32,
     /// Its own sway and drift, from 0 to 1.
     seed: f32,
+    /// When it was let go early, to make room for newer ones: it fades out from then.
+    retired: Option<f64>,
 }
 
-static FLYING: Mutex<Vec<Flight>> = Mutex::new(Vec::new());
+/// The reactions on their way and waiting to set off, in the order they came.
+#[derive(Default)]
+struct Sky {
+    flights: Vec<Flight>,
+    /// How many have been let into it, for `slot`.
+    launched: u64,
+}
 
-/// The party's rows as last drawn: each member's id, where, and in which frame.
-static ROWS: Mutex<Vec<(String, Rect, u64)>> = Mutex::new(Vec::new());
+impl Sky {
+    /// Seen at once at most: past it, the oldest fades out early to make room.
+    const MOST_SHOWN: usize = 12;
+    /// Waiting to set off at most: past it, more are let go (one sender is held to eight
+    /// a second anyway, see `Limit`).
+    const MOST_WAITING: usize = 20;
+    /// How long after the one before each sets off, from whoever: one lane, one stream.
+    const STAGGER: f64 = 0.15;
+    /// How long one let go early takes to fade out.
+    const RETIRING: f64 = 0.3;
 
-/// The party's view as last drawn (and in which frame): reactions from its rows stay in it.
+    /// One more, which got here at `now`. False when it is let go: too many waiting.
+    fn add(&mut self, from: String, kind: usize, now: f64, seed: f32) -> bool {
+        if self.flights.iter().filter(|f| f.born > now).count() >= Self::MOST_WAITING {
+            return false;
+        }
+        let born = self.flights.iter().map(|f| f.born + Self::STAGGER).fold(now, f64::max);
+        let slot = slot(self.launched);
+        self.launched += 1;
+        self.flights.push(Flight { kind, from, born, slot, seed, retired: None });
+        true
+    }
+
+    /// Lets go of those whose flight (`life` long) is over, and has the oldest of those
+    /// in the air fade out early while more than `MOST_SHOWN` are.
+    fn step(&mut self, now: f64, life: f64) {
+        self.flights.retain(|f| now - f.born < life && f.retired.is_none_or(|r| now - r < Self::RETIRING));
+        let mut over = self.flights.iter().filter(|f| f.born <= now && f.retired.is_none()).count().saturating_sub(Self::MOST_SHOWN);
+        for f in self.flights.iter_mut().filter(|f| f.born <= now && f.retired.is_none()) {
+            if over == 0 {
+                break;
+            }
+            f.retired = Some(now);
+            over -= 1;
+        }
+    }
+
+    /// How much of one still shows, of being let go early (1 when it isn't).
+    fn kept(f: &Flight, now: f64) -> f32 {
+        f.retired.map_or(1.0, |r| (1.0 - (now - r) / Self::RETIRING).clamp(0.0, 1.0) as f32)
+    }
+}
+
+/// Where across the lane the `n`th reaction sets off, from 0 to 1: each in the widest gap
+/// the ones just before it left (the golden ratio's steps), so a burst fans out over
+/// the lane rather than piling up on one spot.
+fn slot(n: u64) -> f32 {
+    (0.5 + n as f64 * 0.618_033_988_749_895).fract() as f32
+}
+
+static SKY: Mutex<Sky> = Mutex::new(Sky { flights: Vec::new(), launched: 0 });
+
+/// The party's view as last drawn (and in which frame): reactions rise in it then.
 static PANEL: Mutex<Option<(Rect, u64)>> = Mutex::new(None);
 
 /// The party's view, drawn now (`rect`, what of it can be seen).
@@ -251,12 +305,22 @@ pub fn panel(ctx: &egui::Context, rect: Rect) {
     *PANEL.lock().unwrap() = Some((rect, ctx.cumulative_frame_nr()));
 }
 
-/// A member's row in the party's view, drawn now: their reactions set off from it.
-pub fn row(ctx: &egui::Context, id: &str, rect: Rect) {
-    let frame = ctx.cumulative_frame_nr();
-    let mut rows = ROWS.lock().unwrap();
-    rows.retain(|(i, _, f)| i != id && frame.saturating_sub(*f) <= 2);
-    rows.push((id.to_owned(), rect, frame));
+/// How wide the lane reactions rise in is, how far it reaches up at most, and how far in
+/// from the right edge of where it is.
+const LANE_WIDE: f32 = 120.0;
+const LANE_HIGH: f32 = 340.0;
+const LANE_IN: f32 = 10.0;
+/// A reaction's size, at the height of its flight.
+const SIZE: f32 = 30.0;
+
+/// The lane reactions rise in: up the right side of the party's view when it is open,
+/// else up the right side of the page from just above the player bar (whose reactions
+/// button is at its right end). The same size either way; never over the player bar.
+fn lane(page: Rect, panel: Option<Rect>) -> Rect {
+    let area = panel.map_or(page, |p| p.intersect(page));
+    let wide = LANE_WIDE.min(area.width() - 2.0 * LANE_IN).max(SIZE);
+    let right = area.right() - LANE_IN;
+    Rect::from_min_max(pos2(right - wide, (area.bottom() - LANE_HIGH).max(area.top())), pos2(right, area.bottom()))
 }
 
 fn seed() -> f32 {
@@ -282,16 +346,19 @@ fn still() -> bool {
     false
 }
 
+/// The pictures, with smaller copies of each for the GPU to draw from (mipmaps): drawn
+/// at less than half their 72 pixels, they would otherwise come out jagged.
 fn pictures(ctx: &egui::Context) -> &'static [egui::TextureHandle] {
     static LOADED: OnceLock<Vec<egui::TextureHandle>> = OnceLock::new();
     LOADED.get_or_init(|| {
+        let options = egui::TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..egui::TextureOptions::LINEAR };
         PICTURES
             .iter()
             .enumerate()
             .map(|(i, png)| {
                 let img = image::load_from_memory(png).map(|i| i.to_rgba8()).unwrap_or_else(|_| image::RgbaImage::new(1, 1));
                 let size = [img.width() as usize, img.height() as usize];
-                ctx.load_texture(format!("reaction-{i}"), egui::ColorImage::from_rgba_unmultiplied(size, &img), egui::TextureOptions::LINEAR)
+                ctx.load_texture(format!("reaction-{i}"), egui::ColorImage::from_rgba_unmultiplied(size, &img), options)
             })
             .collect()
     })
@@ -314,92 +381,89 @@ fn flight_at(p: f32, seed: f32, still: bool) -> (egui::Vec2, f32, f32) {
         return (egui::Vec2::ZERO, 1.0, fade.clamp(0.0, 1.0));
     }
     let rise = (230.0 + 70.0 * seed) * (1.0 - (1.0 - p).powf(1.4));
-    let sway = (10.0 + 8.0 * seed) * (p * std::f32::consts::TAU * (0.8 + 0.6 * seed) + seed * 6.0).sin() * (p / 0.25).min(1.0);
-    let drift = (-36.0 + 40.0 * seed) * p;
+    let sway = (8.0 + 6.0 * seed) * (p * std::f32::consts::TAU * (0.8 + 0.6 * seed) + seed * 6.0).sin() * (p / 0.25).min(1.0);
+    let drift = (-12.0 + 24.0 * seed) * p;
     (vec2(sway + drift, -rise), pop, fade.clamp(0.0, 1.0))
 }
 
 /// `--fake-react` (a test run in a party): its friends react now and then, for a
-/// screenshot.
+/// screenshot. `--fake-react spam`: one of them sends twenty skulls at once, every
+/// five seconds.
 fn fake(ctx: &egui::Context) {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| crate::offscreen() && crate::args::all().any(|a| a == "--fake-react")) {
+    static HOW: OnceLock<Option<bool>> = OnceLock::new();
+    let Some(spam) = *HOW.get_or_init(|| {
+        let on = crate::offscreen() && crate::args::all().any(|a| a == "--fake-react");
+        on.then(|| crate::args::all().skip_while(|a| a != "--fake-react").nth(1).as_deref() == Some("spam"))
+    }) else {
         return;
-    }
-    static LAST: Mutex<f64> = Mutex::new(0.0);
+    };
+    static LAST: Mutex<f64> = Mutex::new(f64::MIN);
     let now = ctx.input(|i| i.time);
+    let every = if spam { 5.0 } else { 0.22 };
     let mut last = LAST.lock().unwrap();
-    if now - *last < 0.22 {
+    if now - *last < every {
         ctx.request_repaint_after(Duration::from_millis(50));
         return;
     }
     *last = now;
     let Some(party) = crate::along::party() else { return };
     let ids: Vec<String> = party.members.iter().map(|m| m.id.clone()).chain([party.host.id.clone()]).collect();
+    if spam {
+        for _ in 0..20 {
+            arrived(ids[0].clone(), 6);
+        }
+        return;
+    }
     let n = (now / 0.22) as usize;
     arrived(ids[n % ids.len()].clone(), [0, 0, 1, 2, 0, 5, 3, 7, 4, 6][n % 10]);
 }
 
-/// Draws the reactions on their way, over the page (`page`: between the top bar and the
-/// player bar, from whose right end they rise) or the party's view. Asks for the next
-/// frame only while one is.
+/// Draws the reactions on their way, in their lane (see `lane`): `page` is between the
+/// top bar and the player bar. They are drawn just over the page, under every window,
+/// menu and popup. Asks for the next frame only while one is.
 pub fn paint(ctx: &egui::Context, page: Rect) {
     fake(ctx);
     let now = ctx.input(|i| i.time);
     let new: Vec<(String, usize)> = INBOX.lock().unwrap().as_mut().map(|i| std::mem::take(&mut i.waiting)).unwrap_or_default();
-    let mut flying = FLYING.lock().unwrap();
+    let mut sky = SKY.lock().unwrap();
     if !shown() || !crate::in_view(ctx) {
-        flying.clear();
+        sky.flights.clear();
         return;
     }
     let still = still();
     let life = if still { 0.9 } else { 2.6 };
-    flying.retain(|f| now - f.born < life);
-    // A burst from one sender goes one after another, as a stream.
-    let mut next_of: HashMap<String, f64> = HashMap::new();
-    for f in flying.iter() {
-        let at = next_of.entry(f.from.clone()).or_insert(f64::MIN);
-        *at = at.max(f.born + 0.09);
-    }
     for (from, kind) in new {
-        if flying.len() >= MOST_FLYING {
-            break;
-        }
-        let at = next_of.entry(from.clone()).or_insert(now);
-        let born = at.max(now);
-        *at = born + 0.09;
-        flying.push(Flight { kind, from, born, origin: None, bounds: page, seed: seed() });
+        sky.add(from, kind, now, seed());
     }
-    if flying.is_empty() {
+    sky.step(now, life);
+    if sky.flights.is_empty() {
         return;
     }
     let pics = pictures(ctx);
     let p = crate::theme::pal();
     let party = crate::along::party();
-    let rows = ROWS.lock().unwrap().clone();
     let frame = ctx.cumulative_frame_nr();
     let shown_panel = PANEL.lock().unwrap().filter(|(_, at)| frame.saturating_sub(*at) <= 2).map(|(r, _)| r);
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("party-reactions")));
-    for f in flying.iter_mut().filter(|f| f.born <= now) {
-        if f.origin.is_none() {
-            let jitter = vec2(-24.0 * f.seed, 6.0 * f.seed);
-            let row = rows.iter().find(|(id, _, at)| *id == f.from && !f.from.is_empty() && frame.saturating_sub(*at) <= 2);
-            let (origin, bounds) = match (row, shown_panel) {
-                (Some((_, r, _)), Some(panel)) if panel.contains(r.center()) => (pos2(r.right() - 36.0, r.center().y) + jitter, panel),
-                _ if still => (pos2(page.right() - 64.0 - 90.0 * f.seed, page.bottom() - 24.0 - 40.0 * ((f.seed * 7.0).fract())), page),
-                _ => (pos2(page.right() - 64.0, page.bottom() - 20.0) + jitter, page),
-            };
-            (f.origin, f.bounds) = (Some(origin), bounds);
-        }
-        let (origin, bounds) = (f.origin.unwrap_or_default(), f.bounds);
+    let lane = lane(page, shown_panel);
+    // (Just over the page's own layer: under the windows, menus and popups over it.)
+    let layer = egui::LayerId::new(egui::Order::Background, egui::Id::unique("party-reactions"));
+    ctx.set_sublayer(egui::LayerId::background(), layer);
+    // (A little either side of the lane, for the sender's letter at a reaction's foot.)
+    let painter = ctx.layer_painter(layer).with_clip_rect(lane.expand2(vec2(8.0, 0.0)).intersect(page));
+    for f in sky.flights.iter().filter(|f| f.born <= now) {
         let t = ((now - f.born) / life) as f32;
         let (moved, scale, alpha) = flight_at(t, f.seed, still);
-        let size = 30.0 * scale;
-        let at = within(origin, moved, size, bounds);
+        let size = SIZE * scale;
+        let origin = if still {
+            // (Not rising, they are spread up the lane's lower part instead.)
+            pos2(lane.left() + SIZE / 2.0 + f.slot * (lane.width() - SIZE).max(0.0), lane.bottom() - SIZE / 2.0 - 8.0 - 90.0 * (f.seed * 7.0).fract())
+        } else {
+            pos2(lane.left() + SIZE / 2.0 + f.slot * (lane.width() - SIZE).max(0.0), lane.bottom() - SIZE / 2.0 - 4.0)
+        };
+        let at = within(origin, moved, size, lane);
         let rect = Rect::from_center_size(at, vec2(size, size));
-        // Faded out as it nears the top of where it may go, and never drawn past it.
-        let alpha = alpha * ((rect.top() - bounds.top()) / 36.0).clamp(0.0, 1.0);
-        let painter = painter.with_clip_rect(bounds);
+        // Faded out as it nears the top of the lane, and never drawn past it.
+        let alpha = alpha * Sky::kept(f, now) * ((rect.top() - lane.top()) / 36.0).clamp(0.0, 1.0);
         painter.image(pics[f.kind].id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(alpha));
         // Who sent it, at the start of its way: their initial, small, at its foot.
         let sender = party.as_ref().filter(|p| f.from != p.me && !f.from.is_empty()).and_then(|p| std::iter::once(&p.host).chain(&p.members).find(|m| m.id == f.from));
@@ -413,7 +477,7 @@ pub fn paint(ctx: &egui::Context, page: Rect) {
             painter.text(c, egui::Align2::CENTER_CENTER, letter.to_uppercase().to_string(), egui::FontId::new(9.5, crate::theme::bold()), p.bg.to_opaque().gamma_multiply(a));
         }
     }
-    let soonest = flying.iter().map(|f| f.born).fold(f64::MAX, f64::min);
+    let soonest = sky.flights.iter().map(|f| f.born).fold(f64::MAX, f64::min);
     if soonest <= now {
         ctx.request_repaint();
     } else {
@@ -430,6 +494,7 @@ fn within(origin: Pos2, moved: egui::Vec2, size: f32, bounds: Rect) -> Pos2 {
     let x = (origin.x + moved.x).clamp(bounds.left() + size / 2.0, (bounds.right() - size / 2.0).max(bounds.left() + size / 2.0));
     pos2(x, origin.y + moved.y * rise)
 }
+
 
 /// The reaction picker, opened by `button`: one click sends one, and holding one down
 /// (or clicking it again and again) sends a stream. It stays open until clicked away
@@ -574,5 +639,91 @@ mod tests {
         // Swaying off a side: kept in.
         let off = within(pos2(395.0, 300.0), vec2(40.0, -50.0), 30.0, bounds);
         assert_eq!(off.x, 385.0);
+    }
+
+    #[test]
+    fn a_burst_of_one_fans_out_and_goes_one_after_another() {
+        let mut sky = Sky::default();
+        for _ in 0..20 {
+            sky.add("spammer".into(), 6, 10.0, 0.5);
+        }
+        // No two set off together, and each a little after the one before.
+        let borns: Vec<f64> = sky.flights.iter().map(|f| f.born).collect();
+        assert_eq!(borns[0], 10.0);
+        assert!(borns.windows(2).all(|w| (w[1] - w[0] - Sky::STAGGER).abs() < 1e-9));
+        // Across the lane: any few in a row are well apart, and the burst covers it.
+        let slots: Vec<f32> = sky.flights.iter().map(|f| f.slot).collect();
+        for w in slots.windows(3) {
+            assert!((w[0] - w[1]).abs() > 0.2 && (w[1] - w[2]).abs() > 0.2 && (w[0] - w[2]).abs() > 0.1, "{w:?}");
+        }
+        assert!(slots.iter().cloned().fold(1.0, f32::min) < 0.1 && slots.iter().cloned().fold(0.0, f32::max) > 0.9);
+        // Who sent the next doesn't matter: the lane is one stream.
+        sky.add("other".into(), 0, 10.0, 0.5);
+        assert!(sky.flights.last().unwrap().born > borns[19]);
+    }
+
+    #[test]
+    fn too_many_at_once_and_the_oldest_fade_out_early() {
+        let mut sky = Sky::default();
+        let (life, mut now) = (2.6, 0.0);
+        for _ in 0..Sky::MOST_WAITING + 5 {
+            sky.add("spammer".into(), 6, now, 0.5);
+        }
+        // Past those waiting at most, more are let go.
+        assert_eq!(sky.flights.len(), 1 + Sky::MOST_WAITING, "one off now, the rest waiting");
+        // As they set off, never more than `MOST_SHOWN` are seen whole; the oldest go.
+        let mut first_gone = None;
+        while now < 8.0 {
+            sky.step(now, life);
+            let whole = sky.flights.iter().filter(|f| f.born <= now && f.retired.is_none()).count();
+            assert!(whole <= Sky::MOST_SHOWN);
+            if first_gone.is_none() && sky.flights[0].retired.is_some() {
+                first_gone = Some(now);
+                // It was the oldest, and fades rather than vanishes.
+                assert!(sky.flights.iter().skip(1).all(|f| f.retired.is_none()));
+                assert_eq!(Sky::kept(&sky.flights[0], now), 1.0);
+                assert!(Sky::kept(&sky.flights[0], now + Sky::RETIRING / 2.0) > 0.4);
+            }
+            now += 1.0 / 60.0;
+        }
+        assert!(first_gone.is_some_and(|t| t < life), "the oldest made room before its flight was over");
+        assert!(sky.flights.is_empty(), "and all are gone once their flights are over");
+    }
+
+    #[test]
+    fn a_reaction_rises_from_when_it_got_here_whatever_the_senders_clock() {
+        // The room's message has no time in it: one carrying one (a sender's clock
+        // minutes ahead or behind) reads the same.
+        let plain = parse(&json!({"react": {"from": "host", "e": {"heart": 2}}})).unwrap();
+        for skew_ms in [-300_000i64, 300_000] {
+            let at = 1_800_000_000_000i64 + skew_ms;
+            assert_eq!(parse(&json!({"react": {"from": "host", "at": at, "t": at, "e": {"heart": 2}}})).unwrap(), plain);
+        }
+        // It sets off when it got here, on this noobify's clock, and is on its way up a
+        // moment later.
+        let mut sky = Sky::default();
+        sky.add("host".into(), 0, 42.0, 0.5);
+        assert_eq!(sky.flights[0].born, 42.0);
+        let lane = lane(Rect::from_min_max(pos2(0.0, 70.0), pos2(1280.0, 700.0)), None);
+        let (moved, _, shows) = flight_at(((43.0 - sky.flights[0].born) / 2.6) as f32, 0.5, false);
+        let origin = pos2(lane.center().x, lane.bottom() - 20.0);
+        assert!(within(origin, moved, SIZE, lane).y < origin.y - 100.0 && shows == 1.0);
+    }
+
+    #[test]
+    fn the_lane_is_over_the_page_never_the_player_bar() {
+        let page = Rect::from_min_max(pos2(8.0, 70.0), pos2(1272.0, 700.0));
+        // Party's view closed: up the page's right side, from just above the player bar.
+        let l = lane(page, None);
+        assert_eq!((l.bottom(), l.right(), l.width(), l.height()), (700.0, 1262.0, LANE_WIDE, LANE_HIGH));
+        // Open: up its right side, the same size, whichever row a sender is on (the
+        // host's, at its top, too).
+        let panel = Rect::from_min_max(pos2(990.0, 70.0), pos2(1272.0, 696.0));
+        let l = lane(page, Some(panel));
+        assert_eq!((l.bottom(), l.right(), l.width(), l.height()), (696.0, 1262.0, LANE_WIDE, LANE_HIGH));
+        // A short window: no higher than the page, nor below it.
+        let short = Rect::from_min_max(pos2(8.0, 70.0), pos2(600.0, 300.0));
+        let l = lane(short, None);
+        assert!(l.top() >= short.top() && l.bottom() <= short.bottom());
     }
 }
