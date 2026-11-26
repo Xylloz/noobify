@@ -139,7 +139,32 @@ impl std::fmt::Display for Limited {
 
 /// Limit mode in words, the same everywhere it is said.
 pub fn words(service: &str, minutes: u64) -> String {
-    format!("{service} is limiting noobify for now. noobify checks again in about {minutes} min")
+    format!("{service} is limiting noobify for now. noobify checks again in about {}", wait(minutes))
+}
+
+/// A wait in words: minutes up to an hour and a half, then hours ("1440 min" read as
+/// nothing anyone would say).
+pub fn wait(minutes: u64) -> String {
+    match minutes {
+        0..=1 => "a minute".to_owned(),
+        2..=90 => format!("{minutes} min"),
+        _ => match (minutes + 30) / 60 {
+            1 => "an hour".to_owned(),
+            h => format!("{h} hours"),
+        },
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    #[test]
+    fn long_waits_are_told_in_hours() {
+        assert_eq!(super::wait(1), "a minute");
+        assert_eq!(super::wait(38), "38 min");
+        assert_eq!(super::wait(90), "90 min");
+        assert_eq!(super::wait(100), "2 hours");
+        assert_eq!(super::wait(1440), "24 hours");
+    }
 }
 
 /// Limit mode's end in words.
