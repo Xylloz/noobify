@@ -11,11 +11,16 @@
 //!
 //! `--type <second> <words>` types `words` into the search box at that second of the
 //! recording (from its start, or of the run without `--record`), a key at a time as a
-//! person would, and presses Enter.
+//! person would, and presses Enter. Given again, it types again at its own second, in
+//! place of what the box held.
 //!
 //! `--clicks 2@823,103;5@410,290` clicks at those seconds of the recording, at those
 //! places in the window (in points, as the layout is measured), the pointer moving
-//! there a moment before.
+//! there a moment before. `r5@410,290` is a right-click, for a menu.
+//!
+//! `--wheel 3@640,400,-900,1.5` scrolls the mouse wheel there from that second, 900
+//! points down over a second and a half, evenly (`;` between several), as a hand
+//! turning it steadily would.
 //!
 //! Developer switches: heard only in a build with the `dev` feature (see `args`).
 
@@ -150,33 +155,83 @@ fn write_png(path: &std::path::Path, image: &egui::ColorImage) -> image::ImageRe
     PngEncoder::new_with_quality(file, CompressionType::Fast, FilterType::Sub).write_image(&rgb, w as u32, h as u32, image::ExtendedColorType::Rgb8)
 }
 
-/// What `--type` says: the second, and the words.
-fn typing() -> Option<&'static (f32, Vec<char>)> {
-    static TYPE: std::sync::OnceLock<Option<(f32, Vec<char>)>> = std::sync::OnceLock::new();
-    TYPE.get_or_init(|| {
-        let mut args = crate::args::all().skip_while(|a| a != "--type").skip(1);
-        let at = args.next()?.parse().ok()?;
-        let words = args.next()?;
-        crate::offscreen().then(|| (at, words.chars().collect()))
-    })
-    .as_ref()
+/// What each `--type` says: the second, and the words, the soonest first.
+fn typing() -> &'static [(f32, Vec<char>)] {
+    static TYPE: std::sync::OnceLock<Vec<(f32, Vec<char>)>> = std::sync::OnceLock::new();
+    TYPE.get_or_init(|| if crate::offscreen() { parse_typing(&crate::args::all().collect::<Vec<_>>()) } else { Vec::new() })
 }
 
-/// `--clicks`, read: each click's second and place.
-fn parse_clicks(text: &str) -> Vec<(f32, egui::Pos2)> {
+/// Every `--type <second> <words>` among the switches, the soonest first.
+fn parse_typing(args: &[String]) -> Vec<(f32, Vec<char>)> {
+    let mut all: Vec<(f32, Vec<char>)> = args
+        .windows(3)
+        .filter(|w| w[0] == "--type")
+        .filter_map(|w| Some((w[1].parse().ok()?, w[2].chars().collect())))
+        .collect();
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    all
+}
+
+/// `--clicks`, read: each click's second, place and button (a right-click's second
+/// starts with `r`).
+fn parse_clicks(text: &str) -> Vec<(f32, egui::Pos2, egui::PointerButton)> {
     text.split(';')
         .filter_map(|one| {
             let (at, place) = one.trim().split_once('@')?;
+            let (button, at) = at.strip_prefix('r').map_or((egui::PointerButton::Primary, at), |at| (egui::PointerButton::Secondary, at));
             let (x, y) = place.split_once(',')?;
-            Some((at.parse().ok()?, egui::pos2(x.parse().ok()?, y.parse().ok()?)))
+            Some((at.parse().ok()?, egui::pos2(x.parse().ok()?, y.parse().ok()?), button))
         })
         .collect()
+}
+
+/// `--wheel`, read: each turn's second, place, how far (points, down as negative) and
+/// over how many seconds.
+fn parse_wheel(text: &str) -> Vec<(f32, egui::Pos2, f32, f32)> {
+    text.split(';')
+        .filter_map(|one| {
+            let (at, rest) = one.trim().split_once('@')?;
+            let n: Vec<f32> = rest.split(',').map(|v| v.trim().parse().ok()).collect::<Option<_>>()?;
+            let [x, y, by, over] = n[..] else { return None };
+            Some((at.parse().ok()?, egui::pos2(x, y), by, over.max(0.05)))
+        })
+        .collect()
+}
+
+/// The wheel turns `--wheel` asks for, as they come due: each frame scrolls its share
+/// of the distance for the time since the last, the pointer over the place.
+fn wheel(raw: &mut egui::RawInput) {
+    static TURNS: std::sync::OnceLock<Vec<(f32, egui::Pos2, f32, f32)>> = std::sync::OnceLock::new();
+    static LAST: Mutex<Option<f32>> = Mutex::new(None);
+    let all = TURNS.get_or_init(|| {
+        let text = crate::args::all().skip_while(|a| a != "--wheel").nth(1).filter(|_| crate::offscreen());
+        text.map(|t| parse_wheel(&t)).unwrap_or_default()
+    });
+    if all.is_empty() {
+        return;
+    }
+    let t = now();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let since = last.replace(t).unwrap_or(t);
+    for &(at, pos, by, over) in all {
+        // The part of this turn between the last frame and this one.
+        let done = |s: f32| ((s - at) / over).clamp(0.0, 1.0);
+        let share = done(t) - done(since);
+        if share > 0.0 {
+            crate::remote::repaint();
+            raw.events.push(egui::Event::PointerMoved(pos));
+            let modifiers = Default::default();
+            raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, by * share), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers });
+        } else if t >= at - 0.25 && t < at + over {
+            crate::remote::repaint();
+        }
+    }
 }
 
 /// The clicks `--clicks` asks for, as they come due: the pointer goes there a quarter
 /// of a second before, presses, and lets go a frame later.
 fn clicks(raw: &mut egui::RawInput) {
-    static CLICKS: std::sync::OnceLock<Vec<(f32, egui::Pos2)>> = std::sync::OnceLock::new();
+    static CLICKS: std::sync::OnceLock<Vec<(f32, egui::Pos2, egui::PointerButton)>> = std::sync::OnceLock::new();
     static DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static HELD: AtomicBool = AtomicBool::new(false);
     let all = CLICKS.get_or_init(|| {
@@ -184,9 +239,9 @@ fn clicks(raw: &mut egui::RawInput) {
         text.map(|t| parse_clicks(&t)).unwrap_or_default()
     });
     let done = DONE.load(Ordering::Relaxed);
-    let Some(&(at, pos)) = all.get(done) else { return };
+    let Some(&(at, pos, which)) = all.get(done) else { return };
     crate::remote::repaint();
-    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let button = |pressed| egui::Event::PointerButton { pos, button: which, pressed, modifiers: Default::default() };
     let t = now();
     if HELD.swap(false, Ordering::Relaxed) {
         raw.events.push(button(false));
@@ -200,20 +255,27 @@ fn clicks(raw: &mut egui::RawInput) {
     }
 }
 
-/// The keys and clicks asked for (`--type`, `--clicks`), as they come due.
+/// The keys, clicks and wheel turns asked for (`--type`, `--clicks`, `--wheel`), as
+/// they come due.
 pub fn keys(raw: &mut egui::RawInput) {
     clicks(raw);
+    wheel(raw);
     typed(raw);
 }
 
-/// The keys `--type` presses, as they come due: `/` to reach the search box, then the
-/// words a letter every 110 ms, then Enter.
+/// The keys each `--type` presses, as they come due: `/` to reach the search box and
+/// Ctrl+A over what it held, then the words a letter every 110 ms, then Enter.
 fn typed(raw: &mut egui::RawInput) {
-    let Some((at, words)) = typing() else { return };
+    // Which typing is under way, and how many of its keys are pressed.
+    static ON: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static PRESSED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some((at, words)) = typing().get(ON.load(Ordering::Relaxed)) else { return };
     let done = PRESSED.load(Ordering::Relaxed);
-    // Step 0 is the `/`, then one per letter, then Enter.
-    if done > words.len() + 1 {
+    // Step 0 is the `/`, step 1 Ctrl+A (once the box has the keys: the frame after),
+    // then one per letter, then Enter.
+    if done > words.len() + 2 {
+        ON.fetch_add(1, Ordering::Relaxed);
+        PRESSED.store(0, Ordering::Relaxed);
         return;
     }
     crate::remote::repaint();
@@ -221,21 +283,34 @@ fn typed(raw: &mut egui::RawInput) {
     if due < done as f32 {
         return;
     }
-    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
+    let key = |key, pressed, modifiers| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
     if done == 0 {
-        raw.events.push(key(egui::Key::Slash, true));
-        raw.events.push(key(egui::Key::Slash, false));
-    } else if done <= words.len() {
-        raw.events.push(egui::Event::Text(words[done - 1].to_string()));
+        raw.events.push(key(egui::Key::Slash, true, Default::default()));
+        raw.events.push(key(egui::Key::Slash, false, Default::default()));
+    } else if done == 1 {
+        raw.events.push(key(egui::Key::A, true, ctrl));
+        raw.events.push(key(egui::Key::A, false, ctrl));
+    } else if done <= words.len() + 1 {
+        raw.events.push(egui::Event::Text(words[done - 2].to_string()));
     } else {
-        raw.events.push(key(egui::Key::Enter, true));
-        raw.events.push(key(egui::Key::Enter, false));
+        raw.events.push(key(egui::Key::Enter, true, Default::default()));
+        raw.events.push(key(egui::Key::Enter, false, Default::default()));
     }
     PRESSED.store(done + 1, Ordering::Relaxed);
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_typing_is_read_the_soonest_first() {
+        let args: Vec<String> = ["noobify", "--type", "6", "city pop", "--offscreen", "--type", "1.5", "lagos", "--type", "x", "no"].map(String::from).to_vec();
+        let got = super::parse_typing(&args);
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].0, got[0].1.iter().collect::<String>()), (1.5, "lagos".to_owned()));
+        assert_eq!((got[1].0, got[1].1.iter().collect::<String>()), (6.0, "city pop".to_owned()));
+    }
+
     #[test]
     fn a_run_not_filmed_draws_at_the_usual_pixels() {
         assert!(super::plan().is_none());
@@ -245,7 +320,14 @@ mod tests {
 
     #[test]
     fn clicks_are_read_as_seconds_and_places() {
-        let read = super::parse_clicks("2@823,103; 5.5@410,290;bad;7@1,x");
-        assert_eq!(read, vec![(2.0, eframe::egui::pos2(823.0, 103.0)), (5.5, eframe::egui::pos2(410.0, 290.0))]);
+        use eframe::egui::{PointerButton, pos2};
+        let read = super::parse_clicks("2@823,103; r5.5@410,290;bad;7@1,x");
+        assert_eq!(read, vec![(2.0, pos2(823.0, 103.0), PointerButton::Primary), (5.5, pos2(410.0, 290.0), PointerButton::Secondary)]);
+    }
+
+    #[test]
+    fn wheel_turns_are_read_as_seconds_places_and_distances() {
+        let read = super::parse_wheel("3@640,400,-900,1.5; 6@10,20,300,0;bad;7@1,2,3");
+        assert_eq!(read, vec![(3.0, eframe::egui::pos2(640.0, 400.0), -900.0, 1.5), (6.0, eframe::egui::pos2(10.0, 20.0), 300.0, 0.05)]);
     }
 }
