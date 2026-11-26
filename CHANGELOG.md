@@ -6,6 +6,34 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0-beta.7
+
+Invite links that let friends straight in, reactions, party recaps and stats, and noobify's own website.
+
+### New
+- **Invite links let friends straight in**: A friend with your party's invite link joins with one click, without you accepting. In the party panel, turn off "Link joins straight in" to be asked first, or use "Reset link" so older links have to ask.
+- **Join on Discord**: While you host a party, Discord shows its own Join button on your status, and you can invite friends to your party from Discord.
+- **Party page**: An invite link opens a page on noobify.xyz showing what the party is playing right now, and opens noobify for anyone who has it.
+- **Paste to join**: Pasting a party link into search joins that party.
+- **Reactions**: Hearts and emoji that float up for everyone in the party. Turn them off with "Show reactions" in the party panel.
+- **Party recap**: When you leave a party, a recap shows how long it ran, who picked the most and each person's picks, with the party's mix to save as a playlist. Your last few are kept under "Past parties".
+- **Listening stats**: Right-click someone in your party to see their listening stats, asked from their own noobify. Yours are shared unless you turn off "Share my stats in parties" in Settings.
+- **noobify.xyz**: noobify has its own website, and new users download it there. Your Discord status links to it.
+
+### Improved
+- **Joining a party**: When a friend can't join, they're told why: the party ended, the link is from an older party, your noobify can't be reached, or the party is full.
+- **Background downloads**: Songs for your PC download at a steady pace, one about every minute and a half, so YouTube is far less likely to limit noobify. The download window says how long the rest will take.
+- **YouTube limits**: "Try now" wherever a limit is shown, with what YouTube said and when. Songs from SoundCloud keep downloading meanwhile, and someone listening along always gets a try.
+- **Choose a version**: The song you have keeps playing, and stays on your PC, until the version you chose has fully downloaded.
+- **Downloads at a glance**: A ring and "495 of 506 on this PC" show where your downloads stand.
+
+### Fixed
+- **Parties**: Picking a song never removes anyone from the party, files play from each person's own copy, and adding several songs at once to the queue keeps them yours.
+- **Invites made early**: An invite link or Discord status shared before your party's first song plays works straight away.
+- **New playlists**: Each playlist you make gets its own id, so two can never be mixed up.
+- **Undoing a deleted playlist**: Brings back which playlist takes songs dropped from others.
+- **"Still limited"**: Shown once instead of twice on Liked Songs.
+
 ## 0.5.0-beta.6
 
 An urgent fix: downloaded Spotify songs are kept again.
