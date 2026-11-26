@@ -7,7 +7,7 @@
 # The screenshots are noobify's own, taken off-screen with --demo and a showcase set
 # (see showcase_party.py), at 1600x1000; their names are the keys of SHOTS below.
 import os, sys
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 shots, public = sys.argv[1], sys.argv[2]
 img_dir = os.path.join(public, "img")
@@ -17,7 +17,11 @@ FONT = os.path.join(here, "..", "..", "assets", "JetBrainsMonoNerdFont-Regular.t
 
 # shot file: (name on the site, crop box or None, widths)
 SHOTS = {
-    "now-skyline-video.png": ("hero-dark", None, [640, 1024, 1600]),
+    # The first screen, one per look of the page (see site.css): Now Playing with the
+    # video, in the theme each look comes from.
+    "now-ember.png": ("hero-ember", None, [640, 1024, 1600]),
+    "now-skyline.png": ("hero-skyline", None, [640, 1024, 1600]),
+    "now-clear.png": ("hero-clear", None, [640, 1024, 1600]),
     "now-light.png": ("hero-light", None, [640, 1024, 1600]),
     "liked-ember.png": ("library", None, [640, 1024, 1600]),
     "party-skyline.png": ("party", None, [640, 1024, 1600]),
@@ -87,8 +91,8 @@ if os.path.exists(poster):
         subprocess.run(common + ["-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", "-b:v", "0", "-crf", "38", "-row-mt", "1", os.path.join(img_dir, "stage.webm")], check=True)
 
 
-def logo(size, a=(255, 138, 64), b=(255, 202, 122), ink=(20, 13, 9)):
-    """src/logo.rs's drawing, in Ember's orange."""
+def logo(size, a=(155, 125, 255), b=(120, 200, 255), ink=(14, 14, 18)):
+    """src/logo.rs's drawing, in its own colours (logo::ACCENT, ACCENT2 and INK)."""
     sub, radius = 4, 0.27
     out = Image.new("RGBA", (size, size))
     px = out.load()
@@ -126,19 +130,23 @@ logo(180).save(os.path.join(public, "apple-touch-icon.png"), optimize=True)
 logo(192).save(os.path.join(public, "icon-192.png"), optimize=True)
 logo(512).save(os.path.join(public, "icon-512.png"), optimize=True)
 logo(64).save(os.path.join(public, "favicon.ico"), sizes=[(16, 16), (32, 32), (48, 48), (64, 64)])
-logo(96).save(os.path.join(img_dir, "logo-96.png"), optimize=True)
 
-# The social preview, 1200x630: the logo, the name and the line, over the app.
-hero = os.path.join(shots, "now-skyline-video.png")
+# The social preview, 1200x630: the logo, the name and the line, over the app in
+# Skyline, everyone's first theme, under a violet and sky glow with a lamplit point.
+hero = os.path.join(shots, "now-skyline.png")
 if os.path.exists(hero):
     W, H = 1200, 630
-    og = Image.new("RGB", (W, H), (14, 10, 8))
+    og = Image.new("RGB", (W, H), (11, 12, 18))
     shot = Image.open(hero).convert("RGB")
     shot = shot.resize((900, round(shot.height * 900 / shot.width)), Image.LANCZOS)
-    glow = Image.new("RGB", (W, H), (14, 10, 8))
+    glow = Image.new("RGB", (W, H), (11, 12, 18))
     d = ImageDraw.Draw(glow)
-    for r, c in [(520, (60, 30, 14)), (380, (90, 44, 18)), (240, (120, 58, 22))]:
-        d.ellipse([W - 300 - r, H - r // 2, W - 300 + r, H + r], fill=c)
+    for r, c in [(560, (30, 26, 64)), (420, (46, 36, 104)), (280, (60, 52, 140))]:
+        d.ellipse([W - 360 - r, H - r // 2, W - 360 + r, H + r], fill=c)
+    for r, c in [(320, (20, 44, 70)), (180, (30, 70, 104))]:
+        d.ellipse([W - 40 - r, 120 - r // 2, W - 40 + r, 120 + r], fill=c)
+    d.ellipse([W - 170, 210, W - 90, 290], fill=(120, 92, 60))
+    glow = glow.filter(ImageFilter.GaussianBlur(60))
     og = Image.blend(og, glow, 0.9)
     mask = Image.new("L", shot.size, 0)
     ImageDraw.Draw(mask).rounded_rectangle([0, 0, shot.width - 1, shot.height - 1], 18, fill=255)
@@ -148,9 +156,11 @@ if os.path.exists(hero):
     big = ImageFont.truetype(FONT, 64)
     mid = ImageFont.truetype(FONT, 30)
     d = ImageDraw.Draw(og)
-    d.text((168, 70), "noobify", font=big, fill=(248, 237, 227))
-    d.text((66, 172), "Your music on your disk, plus Spotify,", font=mid, fill=(220, 200, 186))
-    d.text((66, 212), "YouTube and SoundCloud. No account.", font=mid, fill=(220, 200, 186))
+    # The name as the app's top bar writes it: "ify" in lamplight.
+    d.text((168, 70), "noob", font=big, fill=(236, 238, 246))
+    d.text((168 + d.textlength("noob", font=big), 70), "ify", font=big, fill=(236, 184, 112))
+    d.text((66, 172), "Your music on your disk, plus Spotify,", font=mid, fill=(184, 192, 214))
+    d.text((66, 212), "YouTube and SoundCloud. No account.", font=mid, fill=(184, 192, 214))
     og.save(os.path.join(img_dir, "og.png"), optimize=True)
     og.save(os.path.join(img_dir, "og.jpg"), quality=86)
 print("done")
