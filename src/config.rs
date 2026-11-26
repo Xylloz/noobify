@@ -146,6 +146,9 @@ pub struct Config {
     pub discord: bool,
     /// 1 once the Discord status was switched on for everyone (from 0.3.5 it starts on).
     pub discord_rev: u8,
+    /// With the Discord status on, "Browsing music" while nothing plays and the listener
+    /// is looking around noobify (see `discord::browsing`).
+    pub discord_browsing: bool,
     /// The SoundCloud profile whose likes and playlists show in the library (its name
     /// as in its links), and optionally that account's token, for private ones.
     pub soundcloud_user: String,
@@ -188,7 +191,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.7, lyrics: true, level_volume: true, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_full: 0, media_keys: true, global_keys: true, viz_style: 0, viz_in_bar: true, bar_viz: 0, theme: 5, autoplay: true, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, dig_list: 1, video: true, video_focus: false, video_rev: 0, calm: false, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: false, update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: false, theater: false, video_share: 0.5, video_px: 0 }
+        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.7, lyrics: true, level_volume: true, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_full: 0, media_keys: true, global_keys: true, viz_style: 0, viz_in_bar: true, bar_viz: 0, theme: 5, autoplay: true, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_focus: false, video_rev: 0, calm: false, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: false, update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: false, theater: false, video_share: 0.5, video_px: 0 }
     }
 }
 

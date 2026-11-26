@@ -201,6 +201,10 @@ impl eframe::App for App {
         crate::remote::drew();
         test_drag(raw);
         test_point(raw);
+        // The listener's hand on the window: browsing it, for the Discord status.
+        if raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::MouseWheel { .. } | egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Touch { .. })) {
+            crate::discord::touched();
+        }
         static SPIN: std::sync::Mutex<Option<(std::time::Instant, f32)>> = std::sync::Mutex::new(None);
         let mut spin = SPIN.lock().unwrap();
         for event in &mut raw.events {
@@ -252,6 +256,10 @@ impl eframe::App for App {
         }
         // (Before the sign-in page too: it is drawn at the size picked.)
         crate::scale::keep(&ctx, self.mini);
+        // What the Discord status may say of browsing: only whether this is Dig or a
+        // crate, never which page.
+        let signed_in = self.api.is_some() || self.demo;
+        crate::discord::on_page((signed_in && !self.mini).then(|| matches!(&self.nav, Some(Nav::YouTube(u)) if u.starts_with("crates:"))));
         self.follow_wallpaper(&ctx);
         self.paint_backdrop(ui);
         if self.api.is_none() && !self.demo {

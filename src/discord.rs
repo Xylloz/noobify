@@ -1,16 +1,22 @@
-//! "Listening to" on the listener's Discord profile, when they switch it on in
-//! Settings, as Spotify's is: the song in the member list, its cover, its progress,
-//! links to the song and the artist, and Join, which plays the same song from the same
-//! moment in a friend's noobify (listening along). Discord's desktop app takes it over a
-//! local pipe (its RPC): a handshake naming noobify's Discord application, then the
-//! song as an activity, which Discord counts down from its start and end times by
-//! itself. So this only speaks when the song changes, pauses or jumps, and holds no
-//! more than one small connection.
+//! noobify on the listener's Discord profile, when they switch it on in Settings. While a
+//! song plays, "Listening to" it, as Spotify's is: the song in the member list, its
+//! cover, its progress, links to the song and the artist, and a button to listen along
+//! in a friend's noobify. With nothing playing, "Playing noobify", one of these at most:
+//! in a listening party (paused, or picking the next song), or hosting one alone, with a
+//! button to join it; or else browsing music (or digging) while the listener is looking
+//! around noobify, never saying what at. Nothing at all otherwise.
+//!
+//! Discord's desktop app takes it over a local pipe (its RPC): a handshake naming
+//! noobify's Discord application, then the status as an activity, which Discord counts
+//! up (and a song's down) from its times by itself. So this only speaks when what it
+//! shows changes, and holds no more than one small connection, only while something
+//! shows.
 
 use crate::Locked;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 /// noobify's application on Discord: its name is what the profile says it is playing,
@@ -58,8 +64,8 @@ pub fn available() -> bool {
 }
 
 /// Starts the thread (once, from `remote::serve`). It only holds a connection while
-/// a song shows, as Spotify does: Discord shows an app that is connected with nothing
-/// to say as "Playing noobify", so a pause, the setting off, or nothing playing closes
+/// something shows (see `Showing`): Discord shows an app that is connected with nothing
+/// to say as "Playing noobify" anyway, so nothing to show, or the setting off, closes
 /// it. A friend's Join still arrives: Discord opens noobify for it (`wake`).
 pub fn start() {
     if !available() {
@@ -71,16 +77,17 @@ pub fn start() {
     std::thread::spawn(|| {
         let mut pipe: Option<Pipe> = None;
         let mut next_try = Instant::now();
-        // What Discord was last told: the song, when it started and the party's size
-        // and room, or nothing.
-        let mut told: Option<(String, i64, usize, crate::along::Room)> = None;
-        // Whether Discord shows anything of ours that would have to be cleared.
-        let mut shown = false;
+        // What Discord was last told, or nothing yet on this connection.
+        let mut told: Option<Told> = None;
+        // What shows now, and since when (ms since 1970): Discord counts up from it.
+        let mut since: Option<(std::mem::Discriminant<Showing>, i64)> = None;
         loop {
             std::thread::sleep(Duration::from_secs(1));
+            let cfg = crate::config::load();
             // Listening along shows the listener in their friend's party, setting or no:
             // joining asked for it.
-            let on = crate::config::load().discord || crate::along::following().is_some();
+            let following = crate::along::following().is_some();
+            let on = cfg.discord || following;
             let now = crate::remote::state();
             // A song on its way changes nothing yet: the last stays up until it plays.
             // (The listening party isn't told from here: it hears from the player itself, so
@@ -88,7 +95,14 @@ pub fn start() {
             if now["loading"] == true && told.is_some() {
                 continue;
             }
-            let playing = on && now["playing"] == true && now["track"].is_object();
+            let song_on = now["track"].is_object();
+            let looking = browsing(cfg.discord && cfg.discord_browsing, crate::attention::in_sight(), page(), idle());
+            let seen = Seen { playing: now["playing"] == true && song_on, paused: now["playing"] != true && now["ended"] != true && song_on, size: crate::along::party_size(), following, started: crate::along::started(), browsing: looking };
+            let showing = if on { showing(&seen) } else { Showing::Nothing };
+            let kind = std::mem::discriminant(&showing);
+            if since.is_none_or(|(k, _)| k != kind) {
+                since = Some((kind, crate::now_secs() as i64 * 1000));
+            }
             let woken = {
                 let mut wake = WAKE.lock().unwrap_or_else(|e| e.into_inner());
                 if wake.is_some_and(|until| Instant::now() > until) {
@@ -96,21 +110,21 @@ pub fn start() {
                 }
                 wake.is_some()
             };
-            if !playing && !woken {
+            if showing == Showing::Nothing && !woken {
                 if let Some(mut p) = pipe.take() {
                     let _ = send(&mut p, &json!(null));
-                    (told, shown) = (None, false);
+                    told = None;
                 }
-                LINKED.store(discord_running(), std::sync::atomic::Ordering::Relaxed);
+                LINKED.store(discord_running(), Ordering::Relaxed);
                 continue;
             }
-            LINKED.store(pipe.is_some(), std::sync::atomic::Ordering::Relaxed);
+            LINKED.store(pipe.is_some(), Ordering::Relaxed);
             if pipe.is_none() {
                 if Instant::now() < next_try {
                     continue;
                 }
                 pipe = connect();
-                (told, shown) = (None, false);
+                told = None;
                 let Some(p) = pipe.as_mut() else {
                     // Discord isn't running; look again in a while.
                     next_try = Instant::now() + Duration::from_secs(15);
@@ -142,20 +156,24 @@ pub fn start() {
                 let said = frame(p, 1, &json!({"cmd": cmd, "args": {"user_id": user}, "nonce": format!("answer-{user}")})).and_then(|()| reply(p));
                 log::info!("discord: {cmd}: {}", said.map(|v| v["evt"].to_string()).unwrap_or_else(|e| e.to_string()));
             }
-            let start = crate::now_secs() as i64 * 1000 - now["position_ms"].as_i64().unwrap_or(0);
-            let song = now["track"]["uri"].as_str().unwrap_or_default().to_owned();
-            let (size, room) = (crate::along::party_size(), crate::along::room());
-            // A song carries on as told while its start stays put; a seek moves it.
-            let same = match (&told, playing) {
-                (Some((uri, at, n, r)), true) => *uri == song && (at - start).abs() < 3000 && *n == size && *r == room,
-                (None, false) => !shown,
-                _ => false,
+            let room = crate::along::room();
+            let tell = match showing {
+                Showing::Song => {
+                    let start = crate::now_secs() as i64 * 1000 - now["position_ms"].as_i64().unwrap_or(0);
+                    Told::Song(now["track"]["uri"].as_str().unwrap_or_default().to_owned(), start, seen.size, room)
+                }
+                other => Told::Idle(idle_activity(other, since.map_or(0, |(_, at)| at), &room.door, crate::along::room_name().as_deref())),
             };
-            if same {
+            // (A fresh connection shows nothing of ours: nothing to clear.)
+            if told.as_ref().map_or(tell == Told::Idle(Value::Null), |t| t.same(&tell)) {
                 continue;
             }
-            match send(p, &activity(playing.then_some((&now["track"], start)))) {
-                Ok(()) => (told, shown) = (playing.then_some((song, start, size, room)), playing),
+            let activity = match &tell {
+                Told::Song(_, start, ..) => activity(Some((&now["track"], *start))),
+                Told::Idle(a) => a.clone(),
+            };
+            match send(p, &activity) {
+                Ok(()) => told = Some(tell),
                 Err(e) => {
                     log::info!("discord: lost the connection ({e})");
                     pipe = None;
@@ -163,6 +181,162 @@ pub fn start() {
             }
         }
     });
+}
+
+/// What Discord was told: a song (its uri, when it started, and the party's size and
+/// room), or the status with nothing playing as it was sent (`Null`: cleared).
+#[derive(PartialEq, Debug)]
+enum Told {
+    Song(String, i64, usize, crate::along::Room),
+    Idle(Value),
+}
+
+impl Told {
+    /// Whether telling `other` would change nothing. A song carries on as told while its
+    /// start stays put; a seek moves it.
+    fn same(&self, other: &Told) -> bool {
+        match (self, other) {
+            (Told::Song(uri, at, n, r), Told::Song(uri2, start, n2, r2)) => uri == uri2 && (at - start).abs() < 3000 && n == n2 && r == r2,
+            _ => self == other,
+        }
+    }
+}
+
+/// What the status shows: one at a time, the first that holds.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Showing {
+    /// A song plays: "Listening to" it (`activity`).
+    Song,
+    /// In a listening party with someone else in it (as its host or not), nothing
+    /// playing just now: paused, or between songs.
+    Party { size: usize, paused: bool },
+    /// Alone in a party this noobify opened, nothing playing.
+    Hosting,
+    /// Looking around noobify: digging (the Dig page or a crate), or anywhere else.
+    Browsing { digging: bool },
+    Nothing,
+}
+
+/// What `showing` goes by.
+struct Seen {
+    /// A song plays.
+    playing: bool,
+    /// A song is on, paused.
+    paused: bool,
+    /// How many are in the room (`along::party_size`).
+    size: usize,
+    /// Listening along in a friend's room.
+    following: bool,
+    /// This noobify holds a party it started, or one friends are in (`along::started`).
+    started: bool,
+    /// `browsing`'s answer.
+    browsing: Option<bool>,
+}
+
+fn showing(s: &Seen) -> Showing {
+    if s.playing {
+        Showing::Song
+    } else if s.size > 1 {
+        Showing::Party { size: s.size.min(10), paused: s.paused }
+    } else if s.started && !s.following {
+        Showing::Hosting
+    } else if let Some(digging) = s.browsing.filter(|_| !s.following && !s.started) {
+        Showing::Browsing { digging }
+    } else {
+        Showing::Nothing
+    }
+}
+
+/// How long the listener may leave noobify untouched and still be browsing it.
+const IDLE: Duration = Duration::from_secs(5 * 60);
+
+/// Whether the listener is browsing noobify, and if so whether digging (`Some(true)`):
+/// the setting on, the window out where it is seen, a page in it (not the mini player),
+/// and touched within `IDLE`. (Nothing playing and no party are `showing`'s to say.)
+fn browsing(on: bool, in_sight: bool, page: Option<bool>, idle: Option<Duration>) -> Option<bool> {
+    (on && in_sight && idle.is_some_and(|i| i < IDLE)).then_some(page).flatten()
+}
+
+/// The page the window shows, as it last drew: 0 none to browse (the mini player, or
+/// signing in), 1 a page, 2 Dig or a crate.
+static PAGE: AtomicU8 = AtomicU8::new(0);
+
+/// When the listener last touched noobify's window (moved over it, clicked, typed).
+static TOUCHED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The window says what it shows, with each frame: `None` nothing to browse, else
+/// whether it is Dig or a crate.
+pub fn on_page(digging: Option<bool>) {
+    PAGE.store(digging.map_or(0, |d| 1 + d as u8), Ordering::Relaxed);
+}
+
+/// The listener touched noobify's window.
+pub fn touched() {
+    *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
+fn page() -> Option<bool> {
+    match PAGE.load(Ordering::Relaxed) {
+        0 => None,
+        n => Some(n == 2),
+    }
+}
+
+/// How long since the listener last touched the window (`None`: not since it opened).
+fn idle() -> Option<Duration> {
+    TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).map(|at| at.elapsed())
+}
+
+/// The party's name in a line: "a listening party" (`article` "a" or "the"), or its
+/// own name once rooms have one (`along::room_name`).
+fn party_called(article: &str, name: Option<&str>) -> String {
+    name.map_or_else(|| format!("{article} listening party"), str::to_owned)
+}
+
+/// The page that asks to join the party at `door`, with no song: "Play on noobify"'s
+/// for the room alone.
+fn party_url(door: &str) -> String {
+    format!("{}/play?d={door}", crate::along::site())
+}
+
+/// "Playing noobify", with nothing playing: what `showing` says, counting up from
+/// `since`. A party's says how full it is and has a button to join it; browsing says
+/// nothing of what is browsed. (`Null` for a song or nothing, which aren't this.)
+fn idle_activity(showing: Showing, since: i64, door: &str, name: Option<&str>) -> Value {
+    let get = format!("{}/get", crate::along::site());
+    let party = |size: usize, details: String, state: Option<&str>| {
+        let link = party_url(door);
+        let mut a = json!({
+            "type": 0,
+            "details": line(&details),
+            "timestamps": {"start": since},
+            "assets": {"large_image": LOGO, "large_text": "noobify", "large_url": link},
+            "party": {"id": crate::along::party_id(door), "size": [size, 10]},
+            "buttons": [{"label": format!("Join party ({size}/10)"), "url": link}],
+        });
+        if let Some(state) = state {
+            a["state"] = json!(state);
+        }
+        a
+    };
+    match showing {
+        Showing::Party { size, paused } => party(size, format!("In {} ({size}/10)", party_called("a", name)), Some(if paused { "Paused" } else { "Picking the next song" })),
+        Showing::Hosting => party(1, format!("Hosting {} (1/10)", party_called("a", name)), None),
+        Showing::Browsing { digging } => json!({
+            "type": 0,
+            "details": if digging { "Digging for new music" } else { "Browsing music" },
+            "timestamps": {"start": since},
+            "assets": {"large_image": LOGO, "large_text": "noobify", "large_url": get},
+            "buttons": [{"label": "Get noobify", "url": get}],
+        }),
+        Showing::Song | Showing::Nothing => Value::Null,
+    }
+}
+
+/// A line as Discord takes it: 2 to 128 characters.
+fn line(s: &str) -> String {
+    let s: String = s.chars().take(128).collect();
+    if s.chars().count() < 2 { format!("{s:<2}") } else { s }
 }
 
 /// The link that invites a friend to the listener's party: the song playing's "Play on
@@ -369,11 +543,6 @@ fn activity_with(song: Option<(&Value, i64)>, size: usize) -> Value {
     let Some((t, start)) = song else {
         return json!(null);
     };
-    // Discord wants 2 to 128 characters in each line.
-    let line = |s: &str| {
-        let s: String = s.chars().take(128).collect();
-        if s.chars().count() < 2 { format!("{s:<2}") } else { s }
-    };
     let artists = artists_of(t);
     let name = t["name"].as_str().unwrap_or("Unknown");
     // The song's page asks to listen along too, at the room's door.
@@ -401,7 +570,7 @@ fn activity_with(song: Option<(&Value, i64)>, size: usize) -> Value {
         "assets": {
             "large_url": Some(&song).filter(|u| fits(u)),
             "small_image": LOGO,
-            "small_text": party.as_ref().map_or("Listen along on noobify".into(), |p| format!("Join the listening party ({p})")),
+            "small_text": party.as_ref().map_or("Listen along on noobify".into(), |p| format!("Join {} ({p})", party_called("the", crate::along::room_name().as_deref()))),
             "small_url": Some(&song).filter(|u| fits(u) && u.starts_with(&crate::along::site())).cloned().unwrap_or_else(|| format!("{}/get", crate::along::site())),
         },
         // Everyone listening along shows in the party (a friend of a friend joins the
@@ -423,7 +592,7 @@ fn activity_with(song: Option<(&Value, i64)>, size: usize) -> Value {
     }
     if let Some(p) = &party {
         let album = a["assets"]["large_text"].as_str().map(|al| format!(" \u{b7} {al}")).unwrap_or_default();
-        a["assets"]["large_text"] = json!(line(&format!("In a listening party ({p}){album}")));
+        a["assets"]["large_text"] = json!(line(&format!("In {} ({p}){album}", party_called("a", crate::along::room_name().as_deref()))));
     }
     // A button whose link Discord won't take would lose the whole status.
     if let Some(b) = a["buttons"].as_array_mut() {
@@ -589,6 +758,102 @@ fn heard(p: &mut Pipe, op: u32, body: &Value) -> std::io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    use super::{Seen, Showing, browsing, idle_activity, showing};
+    use std::time::Duration;
+
+    const DOOR: &str = "abcdefghij0123456789";
+
+    fn seen() -> Seen {
+        Seen { playing: false, paused: false, size: 1, following: false, started: false, browsing: None }
+    }
+
+    #[test]
+    fn one_status_at_a_time_the_first_that_holds() {
+        // A song plays: listening, party or not, browsing or not.
+        assert_eq!(showing(&Seen { playing: true, size: 4, started: true, browsing: Some(true), ..seen() }), Showing::Song);
+        // A party with friends in it, nothing playing: as host or listening along.
+        assert_eq!(showing(&Seen { size: 3, started: true, paused: true, browsing: Some(false), ..seen() }), Showing::Party { size: 3, paused: true });
+        assert_eq!(showing(&Seen { size: 2, following: true, ..seen() }), Showing::Party { size: 2, paused: false });
+        assert_eq!(showing(&Seen { size: 14, ..seen() }), Showing::Party { size: 10, paused: false });
+        // A party opened, no one in it yet.
+        assert_eq!(showing(&Seen { started: true, browsing: Some(true), ..seen() }), Showing::Hosting);
+        // Browsing only outside any party.
+        assert_eq!(showing(&Seen { browsing: Some(true), ..seen() }), Showing::Browsing { digging: true });
+        assert_eq!(showing(&Seen { browsing: Some(false), paused: true, ..seen() }), Showing::Browsing { digging: false });
+        assert_eq!(showing(&Seen { browsing: Some(false), following: true, ..seen() }), Showing::Nothing);
+        assert_eq!(showing(&seen()), Showing::Nothing);
+    }
+
+    #[test]
+    fn browsing_only_while_looking_around_noobify() {
+        let now = Some(Duration::from_secs(20));
+        assert_eq!(browsing(true, true, Some(false), now), Some(false));
+        assert_eq!(browsing(true, true, Some(true), now), Some(true));
+        // The setting off, the window minimized or hidden, or the mini player (no page).
+        assert_eq!(browsing(false, true, Some(false), now), None);
+        assert_eq!(browsing(true, false, Some(false), now), None);
+        assert_eq!(browsing(true, true, None, now), None);
+        // Untouched for five minutes, or never.
+        assert_eq!(browsing(true, true, Some(false), Some(Duration::from_secs(4 * 60 + 59))), Some(false));
+        assert_eq!(browsing(true, true, Some(false), Some(Duration::from_secs(5 * 60))), None);
+        assert_eq!(browsing(true, true, Some(false), None), None);
+    }
+
+    #[test]
+    fn a_party_between_songs_is_playing_noobify_with_a_way_in() {
+        let link = format!("{}/play?d={DOOR}", crate::along::site());
+        let a = idle_activity(Showing::Party { size: 3, paused: false }, 5000, DOOR, None);
+        assert_eq!(a["type"], 0);
+        assert_eq!(a["details"], "In a listening party (3/10)");
+        assert_eq!(a["state"], "Picking the next song");
+        assert_eq!(a["timestamps"]["start"], 5000);
+        assert!(a["timestamps"]["end"].is_null());
+        assert_eq!(a["assets"]["large_image"], super::LOGO);
+        assert_eq!(a["party"]["id"], crate::along::party_id(DOOR));
+        assert_eq!(a["party"]["size"], serde_json::json!([3, 10]));
+        assert_eq!(a["buttons"], serde_json::json!([{"label": "Join party (3/10)", "url": link}]));
+        assert_eq!(idle_activity(Showing::Party { size: 3, paused: true }, 5000, DOOR, None)["state"], "Paused");
+        // A named room says its name.
+        assert_eq!(idle_activity(Showing::Party { size: 2, paused: false }, 0, DOOR, Some("Friday mix"))["details"], "In Friday mix (2/10)");
+        // Alone in one's own.
+        let h = idle_activity(Showing::Hosting, 7000, DOOR, None);
+        assert_eq!(h["type"], 0);
+        assert_eq!(h["details"], "Hosting a listening party (1/10)");
+        assert!(h["state"].is_null());
+        assert_eq!(h["party"]["size"], serde_json::json!([1, 10]));
+        assert_eq!(h["buttons"], serde_json::json!([{"label": "Join party (1/10)", "url": link}]));
+        assert_eq!(h["timestamps"]["start"], 7000);
+    }
+
+    #[test]
+    fn browsing_never_says_what() {
+        let get = format!("{}/get", crate::along::site());
+        let b = idle_activity(Showing::Browsing { digging: false }, 9000, DOOR, Some("Friday mix"));
+        assert_eq!(b["type"], 0);
+        assert_eq!(b["details"], "Browsing music");
+        assert_eq!(b["timestamps"]["start"], 9000);
+        assert_eq!(b["buttons"], serde_json::json!([{"label": "Get noobify", "url": get}]));
+        // No party, no room, no state line: nothing of who or what.
+        assert!(b["party"].is_null() && b["state"].is_null());
+        assert!(!b.to_string().contains(DOOR) && !b.to_string().contains("Friday"));
+        assert_eq!(idle_activity(Showing::Browsing { digging: true }, 0, DOOR, None)["details"], "Digging for new music");
+        assert!(idle_activity(Showing::Nothing, 0, DOOR, None).is_null());
+    }
+
+    #[test]
+    fn told_again_only_when_it_changes() {
+        use super::Told;
+        let room = crate::along::room();
+        let song = Told::Song("youtube:a".into(), 10_000, 1, room.clone());
+        assert!(song.same(&Told::Song("youtube:a".into(), 11_500, 1, room.clone())));
+        assert!(!song.same(&Told::Song("youtube:a".into(), 20_000, 1, room.clone())));
+        assert!(!song.same(&Told::Song("youtube:a".into(), 10_000, 2, room)));
+        let party = |paused| Told::Idle(idle_activity(Showing::Party { size: 2, paused }, 0, DOOR, None));
+        assert!(party(false).same(&party(false)));
+        assert!(!party(false).same(&party(true)));
+        assert!(!song.same(&party(false)));
+    }
+
     #[test]
     fn a_party_says_so_and_how_full_it_is() {
         let t = serde_json::json!({"uri": "youtube:abc_-1", "name": "Redbone", "artists": "Childish Gambino", "album": "Awaken, My Love!", "duration_ms": 1000});

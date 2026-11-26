@@ -71,6 +71,12 @@ pub fn party_id(room: &str) -> String {
     format!("noobify-{}", hash[..9].iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
 
+/// The party's own name, where the Discord status would say it in place of "listening
+/// party" ("In Friday mix (3/10)"). Rooms have no names yet: always `None`.
+pub fn room_name() -> Option<String> {
+    None
+}
+
 /// What listening along does, for the log; and on the console of a test run that
 /// follows a room from the command line (`from_args`).
 fn note(what: &str) {

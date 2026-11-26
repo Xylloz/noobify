@@ -260,6 +260,8 @@ pub(crate) fn state() -> Value {
         "track": track,
         "playing": s.playing && !s.loading,
         "loading": s.loading,
+        // The queue ran out (as against paused).
+        "ended": s.ended,
         "position_ms": s.position_ms(),
         "volume": player.volume(),
     })

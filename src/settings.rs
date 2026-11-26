@@ -594,6 +594,13 @@ impl App {
                     config::update(|c| c.discord = !cfg.discord);
                 }
             });
+            if cfg.discord {
+                row(ui, "Show when I'm browsing noobify", "\"Browsing music\" while nothing plays. Never what you look at.", |ui| {
+                    if switch(ui, cfg.discord_browsing) {
+                        config::update(|c| c.discord_browsing = !cfg.discord_browsing);
+                    }
+                });
+            }
         }
         let mut sound = None;
         row(ui, "SoundCloud", "Your SoundCloud likes and playlists in your library. Type your profile name or paste its link.", |ui| sound = field(ui, "sc-user", &cfg.soundcloud_user, "profile name or link", false));

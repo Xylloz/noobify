@@ -24,6 +24,26 @@ pub fn flash() {
     flash_window(hwnd);
 }
 
+/// Whether noobify's window is out where it can be seen: open, and neither minimized
+/// nor hidden. (Read from any thread: Windows is asked, not the window's last frame,
+/// which a minimized window may not draw.)
+pub fn in_sight() -> bool {
+    WINDOW.lock().unwrap().is_some_and(shown)
+}
+
+#[cfg(windows)]
+fn shown(hwnd: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
+    let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
+    // SAFETY: questions about noobify's own window; a window gone answers false.
+    unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
+}
+
+#[cfg(not(windows))]
+fn shown(_hwnd: isize) -> bool {
+    false
+}
+
 #[cfg(windows)]
 fn flash_window(hwnd: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GetForegroundWindow};
