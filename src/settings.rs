@@ -603,7 +603,7 @@ impl App {
             }
         }
         // Stats on the Discord profile, only for those who connect it (see `discord_link`).
-        if crate::discord::available() {
+        if crate::discord::available() && crate::discord_link::READY {
             let (about, connected) = crate::discord_link::about();
             let mut pressed = false;
             row(ui, "Discord profile widget", &about, |ui| pressed = chip(ui, if connected { "Disconnect" } else { "Connect" }, !connected));

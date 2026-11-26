@@ -528,8 +528,16 @@ fn forget(refresh: &str) {
     });
 }
 
+/// Whether the widget is offered. Only in a developer build until Discord's side is set
+/// up (the game claimed, its widget made, the relay's secrets put): before that,
+/// Connect could only fail. Make it `true` then.
+pub const READY: bool = cfg!(feature = "dev");
+
 /// Keeps the widget up to date while noobify runs (once at start).
 pub fn start() {
+    if !READY {
+        return;
+    }
     std::thread::spawn(|| {
         // The name and the rest settle first.
         std::thread::sleep(Duration::from_secs(60));
