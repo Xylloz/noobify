@@ -52,14 +52,26 @@
 // What says who someone is (the host's key, a token, a knock's name) comes in the
 // connection's headers, never its address, which logs and proxies keep. Older noobifys
 // send it in the address, which is still taken from them.
+//
+// A party's invite link ("/p/<door>?k=<pass>", see page.js) carries a pass its host's
+// noobify made, which friends' noobifys knock with (`X-Noobify-Pass`, a header only).
+// The relay can't tell a good one from a bad one: it keeps nothing of it, and only hands
+// it on to the host with the knock, whose noobify lets the knock in at once if it is
+// its party's (and the party lets its link in straight), or asks as for any other.
+//
+// The party's page shows what it plays now, read from its room (`look`), which says
+// nothing of who is in it but its host's name and how many, and nothing that lets
+// anyone in.
 
-import { playPage, sharedPage, GET } from "./page.js";
+import { playPage, sharedPage, partyPage, GET } from "./page.js";
 import { clean } from "./clean.js";
 import { discord } from "./discord.js";
 
 
 const ROOM_ID = /^[A-Za-z0-9_-]{16,40}$/;
 const KEY = /^[A-Za-z0-9_-]{16,64}$/;
+// An invite link's pass (noobify makes one of 24).
+const PASS = /^[A-Za-z0-9_-]{16,64}$/;
 // Discord's parties hold ten: the host and nine friends.
 const MOST_LISTENERS = 9;
 // (noobify keeps what it sends within 8 KB. Older ones could send a little more: a
@@ -144,7 +156,13 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === "/play") {
-      return await playPage(url);
+      // (At a party's door, what it plays now.)
+      const door = url.searchParams.get("d") || "";
+      return await playPage(url, ROOM_ID.test(door) ? await look(env, door) : null);
+    }
+    const party = url.pathname.match(/^\/p\/([^/]+)\/?$/);
+    if (party) {
+      return await partyPage(url, party[1], ROOM_ID.test(party[1]) ? await look(env, party[1]) : null);
     }
     if (url.pathname === "/song") {
       return await sharedPage(url);
@@ -171,6 +189,17 @@ export default {
     return env.ROOMS.get(env.ROOMS.idFromName(match[1])).fetch(request);
   },
 };
+
+// What the party at `door` plays now, as its page shows it (see `Room.look`); null when
+// the room can't be asked.
+async function look(env, door) {
+  try {
+    const answer = await env.ROOMS.get(env.ROOMS.idFromName(door)).fetch("https://room/look");
+    return answer.ok ? await answer.json() : null;
+  } catch {
+    return null;
+  }
+}
 
 // What a connection says of who it is: in its header (noobify now), or in its address
 // (older ones).
@@ -233,6 +262,10 @@ export class Room {
 
   async fetch(request) {
     const url = new URL(request.url);
+    // (Only from this worker's own `look`: a connection from outside is to /room/<door>.)
+    if (url.pathname === "/look") {
+      return Response.json(await this.look());
+    }
     const role = url.searchParams.get("as");
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
@@ -360,9 +393,13 @@ export class Room {
       const id = crypto.randomUUID().slice(0, 12);
       // (A host that hears knocks says so of each: see `HEARD_MS`.)
       const acks = this.state.getWebSockets("host").some((h) => (h.deserializeAttachment() || {}).acks === true);
+      // The invite link's pass, if the knock brings one: handed on to the host, which
+      // alone knows whether it is its party's, and kept nowhere here (not on the knock's
+      // connection either). Only in a header: an address is what logs keep.
+      const pass = request.headers.get("X-Noobify-Pass") || "";
       this.state.acceptWebSocket(server, ["knock"]);
       server.serializeAttachment({ role: "knock", id, name, at: Date.now(), unheard: acks || undefined });
-      this.toHost({ knock: acks ? { id, name, ack: true } : { id, name } });
+      this.toHost({ knock: { id, name, ...(acks ? { ack: true } : {}), ...(PASS.test(pass) ? { pass } : {}) } });
       await this.schedule();
       return new Response(null, { status: 101, webSocket: client });
     } else {
@@ -934,6 +971,39 @@ export class Room {
     await this.state.storage.put("taking", Date.now() + TAKE_OVER_MS);
     await this.schedule();
     return true;
+  }
+
+  // The party as its page shows it, changing nothing: whether there is one (ended, or
+  // none opened here, or its host away just now), and while its host is in it, the song
+  // it plays (its name, artists and cover: what its listeners are sent), whether it
+  // plays, its host's name and how many are in it. Nothing of anyone else in it, and
+  // nothing that lets anyone in.
+  async look() {
+    if (await this.state.storage.get("ended")) {
+      return { party: false, ended: true };
+    }
+    if (!(await this.state.storage.get("key"))) {
+      return { party: false };
+    }
+    if (this.state.getWebSockets("host").length === 0) {
+      return { party: true, here: false };
+    }
+    const now = await this.current();
+    const track = now && isObject(now.track) ? now.track : null;
+    const host = now && isObject(now.party) && isObject(now.party.host) && typeof now.party.host.name === "string" ? NAME(now.party.host.name) : "";
+    const text = (v, most) => (typeof v === "string" ? clean(v, most) : "");
+    const artists = track && Array.isArray(track.artists) ? track.artists.filter((a) => typeof a === "string").join(", ") : track && track.artists;
+    const art = track && typeof track.art === "string" && /^https:\/\/[^\s"'<>]{1,500}$/.test(track.art) ? track.art : "";
+    return {
+      party: true,
+      here: true,
+      size: 1 + this.listeners(),
+      ...(host ? { host } : {}),
+      playing: !!now && now.playing === true,
+      ...(track && text(track.name, 200)
+        ? { song: { uri: typeof track.uri === "string" && /^[a-z]+:[A-Za-z0-9:_-]{1,80}$/.test(track.uri) ? track.uri : "", name: text(track.name, 200), artists: text(artists, 200), ...(art ? { art } : {}) } }
+        : {}),
+    };
   }
 
   // What the host is playing: in memory, or else on the host's socket or in storage

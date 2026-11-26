@@ -9,8 +9,18 @@
 //
 // "/play?d=<door>" alone: a listening party between songs (a friend's Discord status
 // says they are in one, with nothing playing just now). Asking to join is all there is.
+// At a door whose party is on, the page shows the song it plays now, not the one in the
+// link (which may be long over), as the party's own page does.
 //
-// Nothing about the listener or the friend is kept: the page is made from the link.
+// "/p/<door>?k=<pass>": a party's own page, its invite link. It shows what the party
+// plays now, read from its room as the page is made (and so do links to it unfurled in
+// a chat), and opens noobify there at once (`noobify://along?d=<door>&k=<pass>`, once:
+// a reload doesn't open it again), with a button to open it by hand, and noobify itself
+// for anyone without it. The pass, the host's noobify's own, lets the knock straight in
+// while the party lets its link in straight; without it, the host is asked.
+//
+// Nothing about the listener or the friend is kept: the page is made from the link,
+// and the party as it is now.
 
 import { clean } from "./clean.js";
 
@@ -19,6 +29,7 @@ export const LOGO = "https://raw.githubusercontent.com/Xylloz/noobify-releases/m
 export const GET = "https://noobify.xyz/";
 
 const ROOM_ID = /^[A-Za-z0-9_-]{16,40}$/;
+const PASS = /^[A-Za-z0-9_-]{16,64}$/;
 const PLAYABLE = /^(youtube:[A-Za-z0-9_-]{6,20}|soundcloud:[0-9A-Za-z:_-]{1,40}|spotify:track:[A-Za-z0-9]{22}|deezer:[0-9]{1,20})$/;
 
 const escape = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -73,30 +84,35 @@ async function cover(uri) {
   return LOGO;
 }
 
-export const playPage = (url) => songPage(url, false);
-export const sharedPage = (url) => songPage(url, true);
+// `live`: the party at the link's door as its room says it is now (see `look` in
+// index.js), or null.
+export const playPage = (url, live = null) => songPage(url, false, live);
+export const sharedPage = (url) => songPage(url, true, null);
 
 // `shared`: "/song", a song shared from noobify. Its uri may be missing (a song known
 // only by its name, as the catalogue's) or one this page doesn't know: the song is
 // then shown by its name, with searches for it, and noobify isn't opened.
-async function songPage(url, shared) {
-  const given = url.searchParams.get("u") || "";
-  const uri = PLAYABLE.test(given) ? given : "";
+async function songPage(url, shared, live) {
   // While the friend shares: their room's door, to ask to listen along (the button is
   // the listener's say: noobify knocks at once, naming the song while it waits; an
   // older one reads only the door).
   const door = shared ? "" : url.searchParams.get("d") || "";
+  // The song the party at that door plays now, when it is on.
+  const now = !shared && ROOM_ID.test(door) && live && live.here && live.song && live.song.name ? live.song : null;
+  const given = now ? now.uri : url.searchParams.get("u") || "";
+  const uri = PLAYABLE.test(given) ? given : "";
   // The room's door and no song: the party alone.
-  const party = !shared && !given && ROOM_ID.test(door);
-  const title = party ? "A listening party" : clean(url.searchParams.get("t") || "", 200);
-  const artist = party ? "" : clean(url.searchParams.get("a") || "", 200);
-  if ((!uri && !shared && !party) || !title) {
+  const party = !shared && !given && !now && ROOM_ID.test(door);
+  const title = party ? "A listening party" : now ? clean(now.name, 200) : clean(url.searchParams.get("t") || "", 200);
+  const artist = party ? "" : now ? clean(now.artists || "", 200) : clean(url.searchParams.get("a") || "", 200);
+  if ((!uri && !shared && !party && !now) || !title) {
     return Response.redirect(GET, 302);
   }
   const song = party ? "" : `&t=${encodeURIComponent(title)}&a=${encodeURIComponent(artist)}`;
   const open = uri ? `noobify://play?u=${encodeURIComponent(uri)}${song}` : "";
   const along = ROOM_ID.test(door) ? `noobify://along?d=${door}${song}` : "";
-  const art = uri ? await cover(uri) : LOGO;
+  // (The party's song's own cover, as its room has it, but for a YouTube upload's.)
+  const art = now && now.art && !uri.startsWith("youtube:") ? now.art : uri ? await cover(uri) : LOGO;
   const [web, service] = onTheWeb(uri, title, artist);
   const where = shared
     ? `<p class="label">Listen on</p>
@@ -125,7 +141,177 @@ async function songPage(url, shared) {
 <meta name="theme-color" content="#0d0c12">
 <link rel="icon" href="${LOGO}">
 <style>
-:root{--bg:#0d0c12;--card:rgba(22,20,30,.78);--line:rgba(255,255,255,.08);--text:#f4f3f8;--dim:#a19fb2;--faint:#6f6d80;--a1:#b48cff;--a2:#6fc8ff}
+${style(art)}
+</style></head><body>
+<div class="glow"></div><div class="shade"></div>
+<div class="wrap">
+<main class="card">
+<a class="brand" href="${GET}"><img src="${LOGO}" alt="">noobify</a>
+<div class="song">
+<div class="art"><img src="${escape(art)}"${uri.startsWith("youtube:") ? ' class="yt"' : ""} alt="" referrerpolicy="no-referrer"></div>
+<div>
+<div class="eyebrow">${party ? "On noobify" : along ? `<span class="bars" aria-hidden="true"><i></i><i></i><i></i></span>Listening now` : shared ? "Shared from noobify" : "A song on noobify"}</div>
+<h1>${escape(title)}</h1>${artist ? `<p class="by">${escape(artist)}</p>` : ""}
+</div>
+</div>
+${shared ? "" : `<p class="other">noobify is a music player for Windows PCs. ${party ? "Open this link on one to join the party." : `On this device, the song is on ${service}.`}</p>`}
+${open || along ? `<div class="winonly">
+${party
+    ? `<a class="btn main" data-app href="${escape(along)}">Ask to join the party</a>
+<p class="hint">Your friend gets a request in noobify. Once they say yes, you hear what the party plays next, and can queue songs too.</p>`
+    : along
+    ? `<a class="btn main" data-app href="${escape(along)}">Ask to listen along</a>
+<p class="hint">Your friend gets a request in noobify. Once they say yes, you hear what they hear, and either of you can pause, skip or queue the next song.</p>
+${open ? `<a class="btn alt" data-app href="${escape(open)}">Just play this song</a>` : ""}`
+    : `<a class="btn main" data-app href="${escape(open)}">Play in noobify</a>`}
+<div class="missing" id="missing">Nothing opened? noobify may not be on this PC yet. <a href="${escape(download)}">Download it free</a>, open it once, then come back to this page.</div>
+</div>` : ""}
+${where}
+<div class="small">${shared || party ? "" : `<a href="${escape(web)}" rel="noopener">Listen on ${service}</a>`}${along ? "" : `<a href="${escape(download)}"${shared ? "" : ' class="winonly"'}>Get noobify</a>`}</div>
+</main>
+${newcomer(download)}
+<footer>noobify keeps nothing about you or your friend: this page is made from the link alone.</footer>
+</div>
+<script nonce="${nonce}">
+// Not Windows: the song on the web, not an app this device can't run.
+if (!/Windows/i.test(navigator.userAgent)) document.body.classList.add("notwin");
+// Opening noobify takes the browser away for a moment (Windows asks first). Still here
+// well after a click: it probably isn't installed, so the download is offered.
+const watch = () => {
+  let away = false;
+  const gone = () => (away = true);
+  window.addEventListener("blur", gone, { once: true });
+  document.addEventListener("visibilitychange", gone, { once: true });
+  setTimeout(() => { if (!away) document.getElementById("missing").classList.add("shown"); }, 1800);
+};
+for (const link of document.querySelectorAll("[data-app]")) link.addEventListener("click", watch);
+${along || !open ? "" : `if (/Windows/i.test(navigator.userAgent)) { watch(); location.href = ${JSON.stringify(open)}; }`}
+</script>
+</body></html>`;
+  // (A party's door: the page says what it plays now, which is never kept.)
+  return respond(html, nonce, ROOM_ID.test(door) ? "no-store" : "public, max-age=3600");
+}
+
+// "/p/<door>": a party's own page (see the top), its invite link. `live`: the party as
+// its room says it is now (see `look` in index.js), or null when it couldn't be asked.
+export async function partyPage(url, door, live) {
+  if (!ROOM_ID.test(door)) {
+    return Response.redirect(GET, 302);
+  }
+  const k = url.searchParams.get("k") || "";
+  const pass = PASS.test(k) ? k : "";
+  // noobify's own link to this party, made only of the door and the pass, each checked.
+  const along = `noobify://along?d=${door}${pass ? `&k=${pass}` : ""}`;
+  const ended = !!(live && live.ended);
+  const none = !!(live && !live.party && !live.ended);
+  const away = !!(live && live.party && !live.here);
+  // On, or not known not to be: noobify is opened at once.
+  const on = !live || (live.party && live.here);
+  const song = on && live && live.song && live.song.name ? live.song : null;
+  const uri = song && PLAYABLE.test(song.uri || "") ? song.uri : "";
+  const host = live && typeof live.host === "string" ? clean(live.host, 32) : "";
+  const size = live && live.here && Number.isInteger(live.size) && live.size > 0 ? Math.min(live.size, 10) : 0;
+  const whose = host ? `${host}'s listening party` : "A listening party";
+  const title = song ? clean(song.name, 200) : ended ? "This listening party has ended" : none ? "No listening party here right now" : away ? "Its host is away for a moment" : live ? "Picking the next song" : "A listening party";
+  const artist = song ? clean(song.artists || "", 200) : "";
+  const art = song && song.art && !uri.startsWith("youtube:") && /^https:\/\//.test(song.art) ? song.art : uri ? await cover(uri) : LOGO;
+  const eyebrow = song
+    ? live.playing
+      ? `<span class="bars" aria-hidden="true"><i></i><i></i><i></i></span>Playing now`
+      : "Paused"
+    : ended
+      ? "Party over"
+      : "Listening party";
+  const about = `${whose}${size ? ` \u00b7 ${size} of 10 in it` : ""}`;
+  const download = new URL("/download", url).href;
+  const unfurl = ended
+    ? "This listening party on noobify has ended."
+    : `${whose} on noobify${size ? ` (${size}/10)` : ""}. Open the link to join${song ? " and hear it now" : ""}.`;
+  const hint = ended || none
+    ? ""
+    : pass
+      ? "noobify opens and joins the party. If the host asks people first, they get your request."
+      : "noobify opens and asks the host to let you in.";
+  const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16))));
+  const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${escape(song ? title : whose)}${artist ? " · " + escape(artist) : ""} · noobify</title>
+<meta name="description" content="${escape(unfurl)}">
+<meta property="og:site_name" content="noobify">
+<meta property="og:title" content="${escape(title)}${artist ? " · " + escape(artist) : ""}">
+<meta property="og:description" content="${escape(unfurl)}">
+<meta property="og:image" content="${escape(art)}">
+<meta name="theme-color" content="#0d0c12" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f4f2f9" media="(prefers-color-scheme: light)">
+<meta name="color-scheme" content="dark light">
+<link rel="icon" href="${LOGO}">
+<style>
+${style(art)}
+.who{color:var(--dim);font-size:13px;margin:6px 0 0;overflow-wrap:anywhere}
+.said{color:var(--dim);font-size:14px;margin:0 0 4px}
+@media (prefers-color-scheme: light){
+:root{--bg:#f4f2f9;--card:rgba(255,255,255,.8);--line:rgba(24,18,44,.1);--text:#16131f;--dim:#5b5870;--faint:#85829a;--a1:#7a4fe0;--a2:#1f8fd6}
+.glow{opacity:.22}
+.card,.new{box-shadow:0 24px 60px rgba(40,30,80,.14)}
+.art{background:#e4e0ef;box-shadow:0 10px 24px rgba(40,30,80,.18)}
+.main{color:#fff}
+.alt{background:rgba(24,18,44,.06)}
+.missing{background:rgba(122,79,224,.08);border-color:rgba(122,79,224,.25)}
+}
+</style></head><body>
+<div class="glow"></div><div class="shade"></div>
+<div class="wrap">
+<main class="card">
+<a class="brand" href="${GET}"><img src="${LOGO}" alt="">noobify</a>
+<div class="song">
+<div class="art"><img src="${escape(art)}"${uri.startsWith("youtube:") ? ' class="yt"' : ""} alt="" referrerpolicy="no-referrer"></div>
+<div>
+<div class="eyebrow">${eyebrow}</div>
+<h1>${escape(title)}</h1>${artist ? `<p class="by">${escape(artist)}</p>` : ""}
+${ended || none ? "" : `<p class="who">${escape(about)}</p>`}
+</div>
+</div>
+${ended ? `<p class="said">Ask your friend for a new invite to their next one.</p>` : none ? `<p class="said">It may not have started yet, or its host's noobify is closed. Ask your friend for a new invite.</p>` : `<p class="other">noobify is a music player for Windows PCs. Open this link on one to join the party.</p>
+<div class="winonly">
+<a class="btn main" id="go" data-app href="${escape(along)}">Open noobify</a>
+<p class="hint">${hint}</p>
+<div class="missing" id="missing">Nothing opened? noobify may not be on this PC yet. <a href="${escape(download)}">Download it free</a>, open it once, then come back to this page.</div>
+</div>`}
+</main>
+${newcomer(download)}
+<footer>noobify keeps nothing about you: this page shows the party as it is now, and nothing of your visit is kept.</footer>
+</div>
+<script nonce="${nonce}">
+// Not Windows: noobify, a Windows app, can't be opened here.
+const windows = /Windows/i.test(navigator.userAgent);
+if (!windows) document.body.classList.add("notwin");
+// Opening noobify takes the browser away for a moment (Windows asks first). Still here
+// well after: it probably isn't installed, so the download is offered.
+const watch = () => {
+  let away = false;
+  const gone = () => (away = true);
+  window.addEventListener("blur", gone, { once: true });
+  document.addEventListener("visibilitychange", gone, { once: true });
+  setTimeout(() => { const m = document.getElementById("missing"); if (!away && m) m.classList.add("shown"); }, 1800);
+};
+for (const link of document.querySelectorAll("[data-app]")) link.addEventListener("click", watch);
+// noobify opened at once, to join: only its own link to this party, and only once (the
+// address says so from then on, so a reload or coming Back doesn't open it again).
+const go = document.getElementById("go");
+const href = go ? go.getAttribute("href") : "";
+if (${on ? "true" : "false"} && windows && location.hash !== "#opened" && /^noobify:\\/\\/along\\?d=[A-Za-z0-9_-]{16,40}(&k=[A-Za-z0-9_-]{16,64})?$/.test(href)) {
+  history.replaceState(null, "", "#opened");
+  watch();
+  location.href = href;
+}
+</script>
+</body></html>`;
+  // (What the party plays now: never kept.)
+  return respond(html, nonce, "no-store");
+}
+
+// The pages' looks: dark, with the song's cover glowing behind (`art`).
+const style = (art) => `:root{--bg:#0d0c12;--card:rgba(22,20,30,.78);--line:rgba(255,255,255,.08);--text:#f4f3f8;--dim:#a19fb2;--faint:#6f6d80;--a1:#b48cff;--a2:#6fc8ff}
 *{box-sizing:border-box}
 html,body{margin:0;min-height:100%}
 body{background:var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden}
@@ -172,35 +358,10 @@ h1{font-size:21px;line-height:1.25;margin:6px 0 2px;overflow-wrap:anywhere}
 .other{display:none;color:var(--dim);font-size:13.5px;margin:0 0 12px}
 .notwin .other{display:block}
 .notwin .winonly{display:none}
-footer{display:block;color:var(--faint);font-size:12px;text-align:center;max-width:440px}
-</style></head><body>
-<div class="glow"></div><div class="shade"></div>
-<div class="wrap">
-<main class="card">
-<a class="brand" href="${GET}"><img src="${LOGO}" alt="">noobify</a>
-<div class="song">
-<div class="art"><img src="${escape(art)}"${uri.startsWith("youtube:") ? ' class="yt"' : ""} alt="" referrerpolicy="no-referrer"></div>
-<div>
-<div class="eyebrow">${party ? "On noobify" : along ? `<span class="bars" aria-hidden="true"><i></i><i></i><i></i></span>Listening now` : shared ? "Shared from noobify" : "A song on noobify"}</div>
-<h1>${escape(title)}</h1>${artist ? `<p class="by">${escape(artist)}</p>` : ""}
-</div>
-</div>
-${shared ? "" : `<p class="other">noobify is a music player for Windows PCs. ${party ? "Open this link on one to join the party." : `On this device, the song is on ${service}.`}</p>`}
-${open || party ? `<div class="winonly">
-${party
-    ? `<a class="btn main" data-app href="${escape(along)}">Ask to join the party</a>
-<p class="hint">Your friend gets a request in noobify. Once they say yes, you hear what the party plays next, and can queue songs too.</p>`
-    : along
-    ? `<a class="btn main" data-app href="${escape(along)}">Ask to listen along</a>
-<p class="hint">Your friend gets a request in noobify. Once they say yes, you hear what they hear, and either of you can pause, skip or queue the next song.</p>
-<a class="btn alt" data-app href="${escape(open)}">Just play this song</a>`
-    : `<a class="btn main" data-app href="${escape(open)}">Play in noobify</a>`}
-<div class="missing" id="missing">Nothing opened? noobify may not be on this PC yet. <a href="${escape(download)}">Download it free</a>, open it once, then come back to this page.</div>
-</div>` : ""}
-${where}
-<div class="small">${shared || party ? "" : `<a href="${escape(web)}" rel="noopener">Listen on ${service}</a>`}${along ? "" : `<a href="${escape(download)}"${shared ? "" : ' class="winonly"'}>Get noobify</a>`}</div>
-</main>
-<section class="new winonly">
+footer{display:block;color:var(--faint);font-size:12px;text-align:center;max-width:440px}`;
+
+// What noobify is, for someone who hasn't got it, and its download.
+const newcomer = (download) => `<section class="new winonly">
 <h2>New to noobify?</h2>
 <p>A free music player for Windows. No account, no ads, nothing about you stored.</p>
 <ul>
@@ -210,34 +371,19 @@ ${where}
 </ul>
 <a class="btn main" href="${escape(download)}">Download for Windows</a>
 <div class="small"><a href="${GET}">What it is and how to install it</a></div>
-</section>
-<footer>noobify keeps nothing about you or your friend: this page is made from the link alone.</footer>
-</div>
-<script nonce="${nonce}">
-// Not Windows: the song on the web, not an app this device can't run.
-if (!/Windows/i.test(navigator.userAgent)) document.body.classList.add("notwin");
-// Opening noobify takes the browser away for a moment (Windows asks first). Still here
-// well after a click: it probably isn't installed, so the download is offered.
-const watch = () => {
-  let away = false;
-  const gone = () => (away = true);
-  window.addEventListener("blur", gone, { once: true });
-  document.addEventListener("visibilitychange", gone, { once: true });
-  setTimeout(() => { if (!away) document.getElementById("missing").classList.add("shown"); }, 1800);
-};
-for (const link of document.querySelectorAll("[data-app]")) link.addEventListener("click", watch);
-${along || !open ? "" : `if (/Windows/i.test(navigator.userAgent)) { watch(); location.href = ${JSON.stringify(open)}; }`}
-</script>
-</body></html>`;
-  // The page shows pictures from anywhere on https (the song's cover), its own styles
-  // and its one script, and nothing more: nothing put into it can run, load or send
-  // anything, it is never shown inside another page, and where it leads is never told
-  // where it came from (its address names the friend's room).
+</section>`;
+
+// A page as the browser is given it, `cache` saying how long it may be kept.
+// The page shows pictures from anywhere on https (the song's cover), its own styles and
+// its one script (by its `nonce`), and nothing more: nothing put into it can run, load
+// or send anything, it is never shown inside another page, and where it leads is never
+// told where it came from (its address names the friend's room).
+function respond(html, nonce, cache) {
   const csp = `default-src 'none'; img-src https:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
   return new Response(html, {
     headers: {
       "content-type": "text/html; charset=utf-8",
-      "cache-control": "public, max-age=3600",
+      "cache-control": cache,
       "content-security-policy": csp,
       "x-content-type-options": "nosniff",
       "x-frame-options": "DENY",

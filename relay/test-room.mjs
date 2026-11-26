@@ -595,4 +595,61 @@ await room.webSocketError(lh);
 check(!kept.get("ended") && alarm <= Date.now() + 5000, "lifetime: an error is taken for a drop, waited for as set");
 await later(6000);
 check(kept.get("ended"), "lifetime: and then over");
+
+// ---- A party's invite link: the pass, and the party's page ----
+// The pass a knock brings in its header is handed on to the host, and kept nowhere.
+await fresh();
+check(JSON.stringify(await room.look()) === JSON.stringify({ party: false }), "look: no party opened here is said to be none");
+const PASS = "pass0123456789abcdefghij";
+const ph = await open("as=host", { "X-Noobify-Key": KEY, "X-Noobify-Members": "1" });
+const pk = await open("as=knock", { "X-Noobify-Name": "Pia", "X-Noobify-Pass": PASS });
+const pknock = last(ph, "knock").knock;
+check(pknock.pass === PASS && pknock.name === "Pia", "link: a knock's pass reaches the host with it");
+check(!pk.kept.includes(PASS) && ![...kept.values()].some((v) => JSON.stringify(v ?? "").includes(PASS)), "link: and is kept nowhere, the knock's connection nor the room's storage");
+await open(`as=knock&name=Q&pass=${PASS}&k=${PASS}`);
+check(!("pass" in last(ph, "knock").knock), "link: a pass in the address is never taken (logs keep addresses)");
+for (const bad of ["short", "a b".repeat(8), "x".repeat(65), `${PASS}"`, ""]) {
+  await open("as=knock", { "X-Noobify-Name": "R", "X-Noobify-Pass": bad });
+  check(!("pass" in last(ph, "knock").knock), `link: nor one that couldn't be a pass (${JSON.stringify(bad.slice(0, 12))})`);
+}
+await open("as=knock", { "X-Noobify-Name": "Old" });
+check(!("pass" in last(ph, "knock").knock), "link: a knock with none (an older noobify's) goes as before");
+// The host says yes (its noobify, seeing its own pass): in, as any knock let in.
+await say(ph, { let: pknock.id });
+const ptoken = last(pk, "token")?.token;
+check(ptoken && /^[A-Za-z0-9_-]{16,64}$/.test(ptoken), "link: a knock the host lets in gets its token");
+// The party's page: what it plays, its host's name and how many, and nothing else.
+await say(ph, { now: { track: { uri: "youtube:abc_-1", name: "Redbone", artists: ["Childish Gambino"], art: "https://i.ytimg.com/vi/abc_-1/hq.jpg" }, start: 1, playing: true, party: { host: { name: "Kay", by: "hostby000001", pic: "x" }, members: [{ name: "Pia", by: "pia000000001" }] }, next: [] } });
+const pl = await open("as=listener", { "X-Noobify-Token": ptoken });
+await say(pl, { ask: { do: "hello", by: "pia000000001", name: "Pia" } });
+let seen = await room.look();
+check(seen.party && seen.here && seen.size === 2 && seen.host === "Kay" && seen.playing === true, "look: a party on, its host's name and how many are in it");
+check(seen.song?.uri === "youtube:abc_-1" && seen.song.name === "Redbone" && seen.song.artists === "Childish Gambino" && seen.song.art === "https://i.ytimg.com/vi/abc_-1/hq.jpg", "look: and the song it plays");
+const looked = JSON.stringify(seen);
+check(![KEY, ptoken, PASS, "Pia", "pia000000001", "hostby000001", "members"].some((s) => looked.includes(s)), "look: nothing of who else is in it, nor anything that lets anyone in");
+await say(ph, { now: { track: { uri: "x:<script>", name: "A\u202eB", artists: 5, art: "javascript:alert(1)" }, playing: false, party: { host: { name: 7 } } } });
+seen = await room.look();
+check(seen.song?.name === "AB" && seen.song.uri === "" && seen.song.artists === "" && !("art" in seen.song) && !("host" in seen) && seen.playing === false, "look: what isn't fit to show is left out");
+await say(ph, { now: { track: null, playing: false } });
+check(!("song" in (await room.look())), "look: between songs, no song");
+const kb = kept.size;
+await room.look();
+check(kept.size === kb && kept.get("owner") === KEY, "look: changes nothing");
+await drop(ph);
+check(JSON.stringify(await room.look()) === JSON.stringify({ party: true, here: false }), "look: its host away for a moment");
+// A full room is full, pass or not: the host's yes gives a token, which can't get in.
+await fresh();
+const fh = await open("as=host", { "X-Noobify-Key": KEY, "X-Noobify-Members": "1" });
+for (let i = 0; i < 9; i++) {
+  const k = await open("as=knock", { "X-Noobify-Name": "F" + i, "X-Noobify-Pass": PASS });
+  await say(fh, { let: last(fh, "knock").knock.id });
+  const l = await open("as=listener", { "X-Noobify-Token": last(k, "token").token });
+  await say(l, { ask: { do: "hello", by: `full${i}0000000`.slice(0, 12), name: "F" + i } });
+}
+check((await room.look()).size === 10, "look: ten in a full party");
+const tenth = await open("as=knock", { "X-Noobify-Name": "Late", "X-Noobify-Pass": PASS });
+check(!tenth && status === 429 && why === "full", "link: a full party is full, with the link or not");
+// Ended: said so.
+await say(fh, { end: true });
+check(JSON.stringify(await room.look()) === JSON.stringify({ party: false, ended: true }), "look: a party over is said to be");
 console.log("all good");

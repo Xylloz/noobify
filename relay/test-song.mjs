@@ -2,9 +2,12 @@
 // Deezer are asked for are answered here): "/song", a song shared from noobify's song
 // menu, and "/play" beside it. Checks a song shown and played, a link missing what it
 // needs, a link made to run something or lead somewhere else, a very long one, and a
-// song from somewhere the page doesn't know:
+// song from somewhere the page doesn't know; and a party's own page ("/p/<door>"), its
+// invite link, showing what the party plays now, and "/play" at a party's door doing so
+// too:
 //   node test-song.mjs
-import { playPage, sharedPage, GET, LOGO } from "./src/page.js";
+import { playPage, sharedPage, partyPage, GET, LOGO } from "./src/page.js";
+import worker from "./src/index.js";
 
 globalThis.fetch = async (url) => new Response(JSON.stringify({ thumbnail_url: "https://i.scdn.co/image/abc", album: { cover_xl: "https://cdn.deezer.com/x.jpg" } }), { status: String(url).includes("nothing") ? 404 : 200 });
 
@@ -107,6 +110,86 @@ for (const u of ["", "discogs:9", "local:abc", "file:C:/Users/me/x.mp3", "javasc
   check(bad.status === 302 && bad.headers.get("location") === GET, "but not a door that isn't one");
   const shared2 = await song(`d=${door}`);
   check(shared2.status === 302, "and \"/song\" never is one");
+}
+
+// ---- A party's own page: its invite link ----
+{
+  const door = "partydoor0123456789ab";
+  const pass = "pass0123456789abcdefghij";
+  const on = { party: true, here: true, size: 3, host: "Kay", playing: true, song: { uri: "youtube:abc_-1", name: "Redbone", artists: "Childish Gambino", art: "https://i.ytimg.com/vi/abc_-1/hq.jpg" } };
+  const page = async (path, live) => {
+    const url = new URL(`${site}${path}`);
+    const answer = await partyPage(url, url.pathname.split("/")[2], live);
+    return { answer, html: answer.status === 200 ? await answer.text() : "" };
+  };
+  const { answer, html } = await page(`/p/${door}?k=${pass}`, on);
+  check(answer.status === 200 && html.includes("<h1>Redbone</h1>") && html.includes("Childish Gambino") && html.includes("Playing now"), "party: its page shows the song it plays now");
+  check(html.includes("Kay&#39;s listening party · 3 of 10 in it"), "party: its host's name and how many are in it");
+  check(html.includes('property="og:title" content="Redbone · Childish Gambino"') && html.includes('property="og:description" content="Kay&#39;s listening party on noobify (3/10). Open the link to join and hear it now."'), "party: and so does the link unfurled in a chat");
+  const all = links(html);
+  check(all.includes(`noobify://along?d=${door}&k=${pass}`) && html.includes(">Open noobify</a>"), "party: a button opens noobify there, with the pass");
+  check(html.includes('location.href = href') && html.includes('history.replaceState(null, "", "#opened")') && html.includes('location.hash !== "#opened"'), "party: which is opened at once, once (a reload or Back doesn't again)");
+  const script = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
+  let parses = true;
+  try { new Function(script); } catch { parses = false; }
+  check(parses, "party: its script is one the browser can run");
+  check(html.includes("/^noobify:\\/\\/along\\?d=[A-Za-z0-9_-]{16,40}(&k=[A-Za-z0-9_-]{16,64})?$/.test(href)"), "party: only ever noobify's own link to a party");
+  check(all.includes(`${site}/download`) && html.includes("New to noobify?") && all.includes(GET), "party: and noobify for anyone without it");
+  const csp = answer.headers.get("content-security-policy");
+  const nonce = csp.match(/'nonce-([^']+)'/)?.[1];
+  check(nonce && html.includes(`<script nonce="${nonce}">`) && (html.match(/<script/g) || []).length === 1 && !/\son[a-z]+=/i.test(html), "party: one script, by its nonce, and no handlers in the page");
+  check(csp.includes("default-src 'none'") && csp.includes("frame-ancestors 'none'") && !csp.includes("unsafe-eval") && answer.headers.get("referrer-policy") === "no-referrer", "party: kept to itself, and never tells where it leads where it came from");
+  check(answer.headers.get("cache-control") === "no-store", "party: never kept (what it plays is now)");
+  check(html.includes("prefers-color-scheme: light") && html.includes('name="viewport"'), "party: light and dark, and fits a phone");
+  // A pass that isn't one is left off; a door that isn't one is no page.
+  const odd = await page(`/p/${door}?k=${encodeURIComponent('x"><script>alert(1)</script>')}`, on);
+  check(links(odd.html).includes(`noobify://along?d=${door}`) && !odd.html.includes("alert(1)"), "party: a pass that isn't one is left off");
+  const long = await page(`/p/${door}?k=${"p".repeat(65)}`, on);
+  check(links(long.html).includes(`noobify://along?d=${door}`), "party: nor one too long");
+  for (const bad of ["short", "has%20space0123456789", "x".repeat(41), "javascript:alert(1)"]) {
+    const { answer } = await page(`/p/${bad}`, on);
+    check(answer.status === 302 && answer.headers.get("location") === GET, `party: no page for a door that isn't one (${bad.slice(0, 12)})`);
+  }
+  // What the room says can't make the page run anything.
+  const evil = await page(`/p/${door}`, { ...on, host: "<img src=x onerror=alert(1)>", song: { uri: "javascript:alert(1)", name: "<script>alert(2)</script>", artists: '"><b>', art: "javascript:alert(3)" } });
+  check(!evil.html.includes("<script>alert") && !evil.html.includes("<img src=x") && !evil.html.includes("javascript:") && !evil.html.includes('"><b>'), "party: nothing the room says runs on the page");
+  // Without a pass (a listener's invite): noobify asks the host.
+  const ask = await page(`/p/${door}`, on);
+  check(links(ask.html).includes(`noobify://along?d=${door}`) && ask.html.includes("asks the host to let you in"), "party: without a pass, the host is asked");
+  // Paused, between songs, away, ended, none; and the room not answering.
+  check((await page(`/p/${door}?k=${pass}`, { ...on, playing: false })).html.includes(">Paused<"), "party: paused, says so");
+  const between = await page(`/p/${door}?k=${pass}`, { party: true, here: true, size: 1, host: "Kay", playing: false });
+  check(between.html.includes("<h1>Picking the next song</h1>") && between.html.includes(`src="${LOGO}"`) && links(between.html).includes(`noobify://along?d=${door}&k=${pass}`) && between.html.includes("const on = true") === false && between.html.includes("if (true &&"), "party: between songs, still opens noobify to join");
+  const away = await page(`/p/${door}?k=${pass}`, { party: true, here: false });
+  check(away.html.includes("Its host is away for a moment") && away.html.includes("if (false &&") && links(away.html).includes(`noobify://along?d=${door}&k=${pass}`), "party: its host away: noobify not opened at once, but can be");
+  const ended = await page(`/p/${door}?k=${pass}`, { party: false, ended: true });
+  check(ended.html.includes("This listening party has ended") && !ended.html.includes("noobify://along") && ended.html.includes("og:description\" content=\"This listening party on noobify has ended."), "party: ended, says so and opens nothing");
+  const none = await page(`/p/${door}?k=${pass}`, { party: false });
+  check(none.html.includes("No listening party here right now") && !none.html.includes("noobify://along"), "party: none here, says so and opens nothing");
+  const unknown = await page(`/p/${door}?k=${pass}`, null);
+  check(unknown.answer.status === 200 && unknown.html.includes("if (true &&") && links(unknown.html).includes(`noobify://along?d=${door}&k=${pass}`), "party: the room not answering, noobify is opened all the same");
+
+  // "/play" at a party's door: the song it plays now, not the one in the link.
+  const played = await playPage(new URL(`${site}/play?u=youtube:old00000000&t=Old&a=Gone&d=${door}`), on);
+  const ph = await played.text();
+  check(ph.includes("<h1>Redbone</h1>") && !ph.includes("<h1>Old</h1>") && links(ph).some((l) => l.startsWith(`noobify://along?d=${door}&t=Redbone`)) && played.headers.get("cache-control") === "no-store", "/play: at a party's door, the song it plays now");
+  const door2 = await playPage(new URL(`${site}/play?d=${door}`), on);
+  check((await door2.text()).includes("<h1>Redbone</h1>"), "/play: and so for its door alone");
+  const offline = await playPage(new URL(`${site}/play?u=youtube:old00000000&t=Old&a=Gone&d=${door}`), { party: true, here: false });
+  check((await offline.text()).includes("<h1>Old</h1>"), "/play: the link's own song while the party's host is away");
+
+  // The worker: "/p/<door>" is the party's page, read from its room; "/play?d=" too.
+  const asked = [];
+  const env = { ROOMS: { idFromName: (n) => n, get: (id) => ({ fetch: async (u) => (asked.push([id, String(u)]), Response.json(on)) }) } };
+  const viaWorker = await worker.fetch(new Request(`${site}/p/${door}?k=${pass}`), env);
+  check(viaWorker.status === 200 && (await viaWorker.text()).includes("<h1>Redbone</h1>") && asked.at(-1)[0] === door && asked.at(-1)[1] === "https://room/look", "worker: /p/<door> asks its room what it plays");
+  await worker.fetch(new Request(`${site}/play?d=${door}`), env);
+  check(asked.length === 2 && asked.at(-1)[0] === door, "worker: and /play at a door");
+  const n = asked.length;
+  check((await worker.fetch(new Request(`${site}/p/short`), env)).status === 302 && asked.length === n, "worker: a door that isn't one asks no room");
+  check((await worker.fetch(new Request(`${site}/look`), env)).status === 404 && (await worker.fetch(new Request(`${site}/room/${door}/look`), env)).status === 404 && asked.length === n, "worker: a room's look is never reached from outside");
+  const broken = { ROOMS: { idFromName: (n) => n, get: () => ({ fetch: async () => { throw new Error("down"); } }) } };
+  check((await worker.fetch(new Request(`${site}/p/${door}?k=${pass}`), broken)).status === 200, "worker: a room that can't be asked still gives the page");
 }
 
 if (failed) {
