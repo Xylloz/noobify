@@ -564,6 +564,9 @@ struct App {
     /// The side panel shows the listening party (who is in it, inviting) in place of the
     /// queue: the party button in the player bar opens it, the Queue button goes back.
     side_party: bool,
+    /// The party view shows its host's settings (who controls, who the link lets in)
+    /// in place of who is in it: opened from its menu, closed by its back arrow.
+    party_settings: bool,
     /// The queue was showing when the party was opened over it: closing the party goes
     /// back to it, not away with the whole panel.
     queue_under_party: bool,
@@ -1664,6 +1667,7 @@ impl App {
             filter: String::new(),
             show_queue: true,
             side_party: false,
+            party_settings: false,
             queue_under_party: false,
             queue_drag: None,
             lib_drag: None,
@@ -4616,7 +4620,8 @@ impl App {
         }
         // `--party`: a listening party to look at, hosted here, with friends in it who
         // aren't really there (nothing goes to the relay). `--party queue` opens on its
-        // queue, where each song says who added it.
+        // queue, where each song says who added it; `--party calm` has nobody knocking;
+        // `--party member` is a friend's party, listened along in (see `demo_party`).
         if crate::args::all().any(|a| a == "--party") {
             let coming = self.player.as_ref().map(|p| p.state.locked().coming(6)).unwrap_or_default();
             crate::along::demo_party(coming.iter().map(|t| t.uri.clone()).collect());

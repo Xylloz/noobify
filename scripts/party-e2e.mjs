@@ -20,7 +20,7 @@
 // their yes; one who comes back mid-song comes in where it is; and the host leaving
 // while a file of theirs plays hands the party on without the song starting over.
 // And a party's invite link (its page, "/p/<door>?k=<pass>"): a friend with it joins
-// straight in, unless the host has the link ask first; Reset link has an old one ask;
+// straight in, unless the host has the link ask first; "Make a new link" has an old one ask;
 // someone blocked is turned down even with it; an older link (/play?d=) and a knock
 // with no pass (an older noobify's) ask as before; and on Discord (a stand-in for it,
 // scripts/fake-discord.mjs, never the real one), a host's status has Discord's Join,
@@ -784,7 +784,7 @@ try {
     lou.say(`open ${opens}`);
     await ivy.saw(/along: a friend knocked$/);
     await asks(ivy, "Lou");
-    check((await following(lou)) === null, "after Reset link, the old link asks");
+    check((await following(lou)) === null, "after Make a new link, the old link asks");
     ivy.say("accept");
     await lou.saw(/along: listening along/);
     await leaves(lou);

@@ -4498,7 +4498,11 @@ impl App {
                 }
                 // In a party, reacting to the song (see `reactions`).
                 if in_party {
-                    crate::reactions::picker(&react_button(ui));
+                    let button = react_button(ui);
+                    if party_shows("react") {
+                        egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&button));
+                    }
+                    crate::reactions::picker(&button);
                 }
                 if ctl(ui, "\u{f066}", 14.0, p.dim, "Mini player: a small window that stays on top").clicked() {
                     self.set_mini(&ctx, true);
@@ -4736,25 +4740,66 @@ impl App {
     }
 
     /// The side panel as the listening party: who is in it (the host first, then the
-    /// others in the order they came), inviting someone, those asking to join, and
-    /// leaving or ending it. Outside a party, starting one.
+    /// others in the order they came), inviting someone and those asking to join; its
+    /// menu (⋯) has its settings, for its host, and leaving or ending it. Outside a
+    /// party, starting one.
     fn party_ui(&mut self, ui: &mut Ui) {
         let p = pal();
         crate::reactions::panel(ui.ctx(), ui.max_rect().intersect(ui.clip_rect()));
         let following = crate::along::following().is_some();
         let in_party = following || crate::along::started();
+        let hosting = in_party && !following;
         let party = crate::along::party();
-        // The heading and the close button in one row, as the queue's tabs are.
+        // The settings are the host's, and only while there is a party.
+        if party_shows("settings") && hosting {
+            self.party_settings = true;
+        }
+        self.party_settings &= hosting;
+        // The heading, the menu and the close button in one row, as the queue's tabs are.
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
         let close = Rect::from_center_size(pos2(row.right() - 11.0, row.center().y), vec2(22.0, 22.0));
         let hint = if self.queue_under_party { "Close the party view and go back to the queue. The party button in the player bar brings it back." } else { "Hide this panel. The party button in the player bar brings it back." };
         if ctl_at(ui, close, "side-close", "\u{f00d}", 13.0, p.dim, hint).clicked() {
             self.close_party_view();
         }
+        if self.party_settings {
+            let back = Rect::from_center_size(pos2(row.left() + 11.0, row.center().y), vec2(22.0, 22.0));
+            if ctl_at(ui, back, "party-back", theme::icons().back, 13.0, p.dim, "Back to the party").clicked() {
+                self.party_settings = false;
+            }
+            ui.painter().text(pos2(back.right() + 6.0, row.center().y), Align2::LEFT_CENTER, "Party settings", FontId::new(15.0, theme::bold()), p.text);
+            ui.add_space(8.0);
+            if let Some(text) = party_settings_ui(ui) {
+                self.toast = Some((std::time::Instant::now(), text));
+            }
+            return;
+        }
         let words = ui.painter().text(pos2(row.left(), row.center().y), Align2::LEFT_CENTER, "Listening party", FontId::new(15.0, theme::bold()), p.text);
         if in_party {
             let n = crate::along::party_size().min(10);
             ui.painter().text(pos2(words.right() + 10.0, row.center().y), Align2::LEFT_CENTER, format!("{n}/10"), FontId::monospace(12.0), p.dim);
+            let more = Rect::from_center_size(pos2(close.left() - 15.0, row.center().y), vec2(22.0, 22.0));
+            let menu = ctl_at(ui, more, "party-menu", crate::songs::MORE, 14.0, p.dim, "Party settings, leaving the party");
+            if party_shows("menu") {
+                egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&menu));
+            }
+            let mut picked = None;
+            egui::Popup::menu(&menu).align(egui::RectAlign::BOTTOM_END).show(|ui| {
+                ui.set_width(180.0);
+                for item in party_menu(hosting, crate::along::heir().map(|h| h.name).as_deref()) {
+                    if party_menu_item(ui, &item) {
+                        picked = Some(item.does);
+                        ui.close();
+                    }
+                }
+            });
+            match picked {
+                Some(PartyDoes::Settings) => self.party_settings = true,
+                Some(PartyDoes::HandOver) => crate::along::hand_over(),
+                Some(PartyDoes::Leave) => crate::along::leave(),
+                Some(PartyDoes::End) => crate::along::end_party(),
+                None => {}
+            }
         }
         ui.add_space(12.0);
         let mut said = None;
@@ -4779,8 +4824,7 @@ impl App {
             // (An older host doesn't say who is in its party: only how many.)
             let named = party.is_some();
             let party = party.unwrap_or_else(|| crate::along::Party { host: crate::along::Member { id: crate::along::HOST.into(), name: "Your friend".into(), ..Default::default() }, unnamed: crate::along::party_size().saturating_sub(1), ..Default::default() });
-            let hosting = !following;
-            egui::ScrollArea::vertical().id_salt(("party", self.side_visit)).auto_shrink([false, true]).max_height(ui.available_height() - 44.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(("party", self.side_visit)).auto_shrink([false, true]).show(ui, |ui| {
                 member_row(ui, &party.host, true, party.me == party.host.id, false);
                 for m in &party.members {
                     member_row(ui, m, false, party.me == m.id, hosting);
@@ -4828,79 +4872,16 @@ impl App {
                         text_in(ui, Rect::from_min_max(pos2(text.left(), mid + 1.0), pos2(text.right(), mid + 17.0)), if r.by_discord() { "asks on Discord" } else { "wants to join" }, 12.0, p.dim);
                     }
                 }
-                // The host's say over the party.
-                if hosting {
-                    ui.add_space(14.0);
-                    let open = crate::along::party_open();
-                    ui.horizontal(|ui| {
-                        if switch(ui, "Let everyone control", open, "On: everyone in the party can skip, pause, jump in the song and change the queue's order. Off: only you can; everyone can still add songs.") {
-                            crate::along::set_party_open(!open);
-                        }
-                    });
-                    ui.add_space(4.0);
-                    let about = if open { "Everyone can skip, pause and change the queue." } else { "Everyone can add songs; only you skip, pause or change the order." };
-                    ui.label(RichText::new(about).size(12.0).color(p.dim));
-                    // Who the invite link lets in: straight in, or asking first; and a new
-                    // link, which the old ones ask with from then on.
-                    // (One pill a row: the panel is too narrow for two side by side.)
-                    ui.add_space(12.0);
-                    let straight = crate::along::link_joins_straight();
-                    ui.horizontal(|ui| {
-                        if switch(ui, "Link joins straight in", straight, "On: anyone you send your invite link to (or who clicks Join on your Discord status) joins at once. Off: they ask to join, and you let them in or not.") {
-                            crate::along::set_link_joins_straight(!straight);
-                        }
-                    });
-                    ui.add_space(4.0);
-                    let about = if straight { "Your invite link lets people straight in; anyone else asks to join." } else { "Everyone asks to join, your invite link too." };
-                    ui.label(RichText::new(about).size(12.0).color(p.dim));
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if switch(ui, "Reset link", false, "Makes a new invite link: anyone with an old one asks to join from now on") {
-                            crate::along::reset_link();
-                            said = Some("New invite link made: old links ask to join from now on".to_owned());
-                        }
-                    });
-                } else if !party.open {
+                // Who steers it, for those it isn't theirs to change (its host has it in
+                // the party's settings).
+                if !hosting && !party.open {
                     ui.add_space(14.0);
                     ui.label(RichText::new("Everyone can add songs; the host skips, pauses and changes the order.").size(12.0).color(p.dim));
                 }
-                // Everyone's reactions, drawn here or not (they can still send theirs).
-                ui.add_space(10.0);
-                let shown = crate::reactions::shown();
-                ui.horizontal(|ui| {
-                    if switch(ui, "Show reactions", shown, "On: the hearts and emoji anyone in the party sends float up on your screen. Off: none are shown; you can still send yours.") {
-                        crate::reactions::set_shown(!shown);
-                    }
-                });
             });
             // A member's stats card, if one is open, beside their row.
             if let Some(nav) = crate::member_stats::show(ui.ctx(), &party) {
                 self.go(ui.ctx(), nav);
-            }
-            // Leaving, at the foot of the panel. The host may leave too: the party carries
-            // on without them, with the one in it longest as its host (whose noobify can:
-            // an older one can't); or end it for everyone.
-            ui.add_space((ui.available_height() - 34.0).max(8.0));
-            if hosting {
-                let heir = crate::along::heir();
-                ui.horizontal(|ui| {
-                    if let Some(heir) = &heir
-                        && pill(ui, "Leave party", false, &format!("The party carries on without you, with {} as its host. The song playing carries on as your own", heir.name))
-                    {
-                        crate::along::hand_over();
-                    }
-                    if pill(ui, "End party", false, "Ends the party for everyone: they go back to their own music") {
-                        crate::along::end_party();
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| crate::reactions::picker(&react_button(ui)));
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    if pill(ui, "Leave party", false, "The song playing carries on as your own") {
-                        crate::along::leave();
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| crate::reactions::picker(&react_button(ui)));
-                });
             }
         }
         if let Some(text) = said {
@@ -6834,6 +6815,40 @@ fn every_song_offers_its_radio_in_the_same_place() {
 
 #[cfg(test)]
 #[test]
+fn the_party_menu_has_the_hosts_settings_and_ending_last_and_a_listener_only_leaving() {
+    let does = |items: Vec<PartyItem>| items.into_iter().map(|i| i.does).collect::<Vec<_>>();
+    assert_eq!(does(party_menu(true, Some("Ana"))), [PartyDoes::Settings, PartyDoes::HandOver, PartyDoes::End]);
+    // With nobody to carry it on, the host can only end it (as before, when the footer had it).
+    assert_eq!(does(party_menu(true, None)), [PartyDoes::Settings, PartyDoes::End]);
+    assert_eq!(does(party_menu(false, None)), [PartyDoes::Leave]);
+    assert_eq!(does(party_menu(false, Some("Ana"))), [PartyDoes::Leave], "a listener has no heir to hand to, nor settings");
+    let host = party_menu(true, Some("Ana"));
+    assert!(host[1].hint.contains("Ana as its host"), "{}", host[1].hint);
+    assert_eq!(host.iter().map(|i| i.words).collect::<Vec<_>>(), ["Party settings", "Leave party", "End party"]);
+}
+
+#[cfg(test)]
+#[test]
+fn the_party_settings_are_rows_with_the_link_choice_and_a_new_link() {
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        party_settings_ui(ui);
+    });
+    out.textures_delta.clear();
+    let texts: Vec<String> = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_owned()) } else { None }).collect();
+    for words in ["Everyone can control", "Who your invite link lets in", "Anyone with the link", "Ask me first", "Make a new link", "Links you've already shared will ask first."] {
+        assert!(texts.iter().any(|t| t == words), "{words} missing from {texts:?}");
+    }
+    for old in ["Let everyone control", "Link joins straight in", "Reset link", "Show reactions"] {
+        assert!(!texts.iter().any(|t| t == old), "{old} is still there");
+    }
+    // The choice is read off the link's setting: straight in (a new party's) is the first.
+    assert_eq!(LINK_LETS_IN[usize::from(!true)], "Anyone with the link");
+    assert_eq!(LINK_LETS_IN[usize::from(!false)], "Ask me first");
+}
+
+#[cfg(test)]
+#[test]
 fn a_song_is_shared_from_its_menu_but_never_a_file_of_ones_own() {
     for (uri, shared) in [("spotify:track:4uLU6hMCjMI75M1A2tKUQC", true), ("youtube:dQw4w9WgXcQ", true), ("discogs:9", true), ("local:abc", false)] {
         let t = Track { uri: uri.into(), name: "Let's Groove".into(), artists: "Earth, Wind & Fire".into(), ..Default::default() };
@@ -7324,6 +7339,98 @@ pub(crate) fn pill(ui: &mut Ui, words: &str, on: bool, hint: &str) -> bool {
 /// as a press and release rather than a flicker.
 fn pressed(ui: &Ui, resp: &egui::Response) -> f32 {
     ui.ctx().animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), 0.08)
+}
+
+/// What a line of the party view's menu does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PartyDoes {
+    /// Opens the party's settings, in the same panel.
+    Settings,
+    /// The host leaves: the party carries on with its heir as host.
+    HandOver,
+    /// A listener leaves.
+    Leave,
+    /// The host ends it for everyone.
+    End,
+}
+
+/// A line of the party view's menu.
+#[derive(Debug, PartialEq)]
+struct PartyItem {
+    icon: &'static str,
+    words: &'static str,
+    hint: String,
+    does: PartyDoes,
+}
+
+/// The party view's menu: for its host, its settings, leaving it (only with someone
+/// in it to carry it on: `heir`, by name; see `along::heir`) and ending it, last; for
+/// a listener, leaving it.
+fn party_menu(hosting: bool, heir: Option<&str>) -> Vec<PartyItem> {
+    let item = |icon, words, hint: &str, does| PartyItem { icon, words, hint: hint.to_owned(), does };
+    if !hosting {
+        return vec![item("\u{f08b}", "Leave party", "The song playing carries on as your own", PartyDoes::Leave)];
+    }
+    let mut items = vec![item("\u{f013}", "Party settings", "Who can control the party, and who your invite link lets in", PartyDoes::Settings)];
+    if let Some(heir) = heir {
+        items.push(item("\u{f08b}", "Leave party", &format!("The party carries on without you, with {heir} as its host. The song playing carries on as your own"), PartyDoes::HandOver));
+    }
+    items.push(item("\u{f011}", "End party", "Ends the party for everyone: they go back to their own music", PartyDoes::End));
+    items
+}
+
+/// One line of the party view's menu, its icon in a column as a song's menu has them;
+/// ending the party in the colour of things that can't be undone. True when clicked.
+fn party_menu_item(ui: &mut Ui, item: &PartyItem) -> bool {
+    let colour = if item.does == PartyDoes::End { theme::danger() } else { pal().text };
+    let ink = if item.does == PartyDoes::End { colour } else { pal().dim };
+    let icon = egui::AtomExt::atom_size(RichText::new(item.icon).size(13.0).color(ink), vec2(18.0, 14.0));
+    ui.add(egui::Button::new((icon, RichText::new(item.words).color(colour))).min_size(vec2(ui.available_width(), 26.0))).on_hover_text(&item.hint).clicked()
+}
+
+/// The party's settings, its host's to change, in the rows the Settings page has: who
+/// may steer it, and who its invite link lets in (with a new link, for the old ones to
+/// ask first). What to say once done, if anything.
+fn party_settings_ui(ui: &mut Ui) -> Option<String> {
+    let p = pal();
+    let mut said = None;
+    egui::ScrollArea::vertical().id_salt("party-settings").auto_shrink([false, true]).show(ui, |ui| {
+        let open = crate::along::party_open();
+        crate::settings::row(ui, "Everyone can control", "Anyone in the party can skip, pause and change the queue.", |ui| {
+            if crate::settings::switch(ui, open) {
+                crate::along::set_party_open(!open);
+            }
+        });
+        ui.add_space(10.0);
+        let straight = crate::along::link_joins_straight();
+        crate::settings::row_wide(ui, "Who your invite link lets in", "", |ui| {
+            if let Some(i) = crate::settings::choice(ui, &LINK_LETS_IN, usize::from(!straight)) {
+                crate::along::set_link_joins_straight(i == 0);
+            }
+        });
+        // A quiet button under the choice, as it is to do with the same link.
+        ui.add_space(6.0);
+        let icon = egui::AtomExt::atom_size(RichText::new("\u{f021}").size(12.0).color(p.dim), vec2(16.0, 12.0));
+        let new_link = ui.add(egui::Button::new((icon, RichText::new("Make a new link").size(12.5).color(p.text))).frame_when_inactive(false)).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if new_link.on_hover_text("A new invite link to send: the ones you've shared already ask to join from now on").clicked() {
+            crate::along::reset_link();
+            said = Some("New invite link made. Links you've already shared will ask first.".to_owned());
+        }
+        ui.add_space(1.0);
+        ui.label(RichText::new("Links you've already shared will ask first.").size(11.5).color(p.dim));
+    });
+    said
+}
+
+/// Who the party's invite link lets in, as its settings word it: straight in (the
+/// default), or asking first.
+const LINK_LETS_IN: [&str; 2] = ["Anyone with the link", "Ask me first"];
+
+/// `--party-show <what>`, a developer switch for pictures: the party's `what` (`react`:
+/// the reaction picker; `menu`: the party view's menu; `settings`: its settings) open
+/// as if clicked.
+fn party_shows(what: &str) -> bool {
+    crate::args::all().skip_while(|a| a != "--party-show").nth(1).as_deref() == Some(what)
 }
 
 /// The round button that opens the reaction picker (see `reactions::picker`), lit

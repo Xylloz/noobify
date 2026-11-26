@@ -1760,17 +1760,17 @@ pub fn set_party_open(open: bool) {
 // pass besides the room's door: random, made here, and kept only in memory and only for
 // the party's life (a new room has a new one). A knock that brings it (the link opened,
 // or Discord's Join, whose secret carries it: see `join_secret`) is let in at once while
-// the party's "People with the link" says so (`STRAIGHT_IN`, the default), with nobody
+// the party's settings say so ("Who your invite link lets in") (`STRAIGHT_IN`, the default), with nobody
 // asked; set to ask first, it is asked about as any other. A knock without it (a door
 // read off someone's public status, an older noobify's) is always asked about. The relay
 // only hands the pass on to the host with the knock, and keeps nothing of it: this
-// noobify alone says whether it is the party's. "Reset link" makes a new one, and links
+// noobify alone says whether it is the party's. "Make a new link" makes a new one, and links
 // with the old one are asked about from then on.
 
 /// This noobify's party's pass, with the door of the room it is for.
 static PASS: Mutex<Option<(String, String)>> = Mutex::new(None);
 
-/// Whether a knock with the pass comes straight in ("Join straight in"), or is asked
+/// Whether a knock with the pass comes straight in ("Anyone with the link"), or is asked
 /// about ("Ask me first"). Straight in in each new party.
 static STRAIGHT_IN: AtomicBool = AtomicBool::new(true);
 
@@ -1801,7 +1801,7 @@ pub fn invite_pass() -> Option<String> {
     })
 }
 
-/// "Reset link": a new pass for this noobify's party, so links with the old one are
+/// "Make a new link": a new pass for this noobify's party, so links with the old one are
 /// asked about from now on (and its Discord Join carries the new one).
 pub fn reset_link() {
     if following().is_some() {
@@ -1818,7 +1818,7 @@ pub fn link_joins_straight() -> bool {
     STRAIGHT_IN.load(Ordering::Relaxed)
 }
 
-/// "People with the link": join straight in, or ask first.
+/// "Who your invite link lets in": anyone with the link, or ask first.
 pub fn set_link_joins_straight(on: bool) {
     STRAIGHT_IN.store(on, Ordering::Relaxed);
     if on {
@@ -2064,8 +2064,15 @@ pub fn demo_party(coming: Vec<String>) {
         Some(set) => set.party.iter().enumerate().map(|(i, f)| (format!("demofriend{i:04}"), f.name.clone(), show_status(&f.status), crate::show_bytes(&f.picture).and_then(|b| crate::profile::shrunk(&b, u32::MAX)))).collect(),
         None => demo_friends(),
     };
-    // (`--party arrive`: they come in one by one instead, see `demo_tick`.)
-    let arrive = crate::args::all().skip_while(|a| a != "--party").nth(1).as_deref() == Some("arrive");
+    // (`--party arrive`: they come in one by one instead, see `demo_tick`. `--party
+    // member`: the party is the first friend's, listened along in here. `--party calm`:
+    // nobody knocks.)
+    let how = crate::args::all().skip_while(|a| a != "--party").nth(1).unwrap_or_default();
+    let arrive = how == "arrive";
+    if how == "member" {
+        demo_member(friends);
+        return;
+    }
     // The demo's own party has one more, on an older noobify, who says no name.
     LISTENERS.store(if arrive { 0 } else { friends.len() + usize::from(set.is_none()) }, Ordering::Relaxed);
     let mut members = Vec::new();
@@ -2086,7 +2093,33 @@ pub fn demo_party(coming: Vec<String>) {
     }
     roster.extend(members);
     drop(roster);
-    asked_to_join(Request::new("demo-knock", &knock, false));
+    if how != "calm" {
+        asked_to_join(Request::new("demo-knock", &knock, false));
+    }
+}
+
+/// `--demo --party member`: listening along in the first of `friends`' party, the
+/// others in it too and only its host steering it. Nobody is really there: the room is
+/// followed by no connection, and what is asked of its host goes nowhere.
+fn demo_member(friends: Vec<(String, String, &'static str, Option<Vec<u8>>)>) {
+    STARTED.store(false, Ordering::Relaxed);
+    let mut named = Vec::new();
+    for (by, name, status, picture) in &friends {
+        let id = public_id(by);
+        keep_face(&id, picture.clone());
+        named.push(Member { id, name: name.clone(), status: (*status).into(), lead: true });
+    }
+    let by = "demome000000".to_owned();
+    let me = Member { id: public_id(&by), name: my_name(), status: PLAYING.into(), lead: true };
+    *MY_STATUS.lock().unwrap() = PLAYING.into();
+    let mut members = named.split_off(1.min(named.len()));
+    let host = named.pop().unwrap_or_default();
+    members.insert(0, me.clone());
+    let listeners = Arc::new(AtomicUsize::new(members.len()));
+    *ROOM_PARTY.lock().unwrap() = Some(Party { host, members, unnamed: 0, open: false, me: me.id });
+    let room = Room { door: "demodoor0000000000".into(), token: "demotoken000000000".into() };
+    let follow = Follow { room, listeners, stop: Default::default(), ctl: Arc::new(AtomicBool::new(true)), playing: Default::default(), song: Default::default(), by, asks: tokio::sync::mpsc::unbounded_channel().0 };
+    *FOLLOWING.lock().unwrap() = Some(follow);
 }
 
 /// `--party arrive`'s friends still to come in, and who knocks once they're all in.

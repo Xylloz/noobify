@@ -11,7 +11,7 @@
 //! `accept`; `next`; `ask <uri> <title>` (a song asked of the host); `unqueue <uri>`;
 //! `remove <name>`, `block <name>`; `open <link>` (a `noobify://` link opened); `paste
 //! <link>` (a party's invite link pasted in the search box); `linkjoins straight|ask`
-//! and `resetlink` (the party panel's "People with the link"); `react <kind>` (a reaction sent, `heart`…); `rejoin` (the last
+//! and `resetlink` (the party settings' "Who your invite link lets in" and "Make a new link"); `react <kind>` (a reaction sent, `heart`…); `rejoin` (the last
 //! room followed, on the token it had); `leave`; `end`; `status`; `quit` (the window
 //! closed, as its close button does); `stats <name>` and `statsagain <name>` (a member's
 //! stats card, see `member_stats`), `sharestats on|off`.
@@ -276,7 +276,7 @@ pub fn start() {
                     "paste" => {
                         if crate::along::join_link(rest) { Ok(()) } else { Err("not a party's link".to_owned()) }
                     }
-                    // The party panel's "People with the link", and its "Reset link".
+                    // The party settings' "Who your invite link lets in", and "Make a new link".
                     "linkjoins" => {
                         crate::along::set_link_joins_straight(rest == "straight");
                         Ok(())

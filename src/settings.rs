@@ -19,12 +19,12 @@ fn heading(ui: &mut Ui, title: &str) {
 
 /// One setting: its name and a few words about it on the left, its control on the
 /// right. Controls are laid out from the right edge, so the last one added is leftmost.
-fn row(ui: &mut Ui, name: &str, about: &str, control: impl FnOnce(&mut Ui)) {
+pub(crate) fn row(ui: &mut Ui, name: &str, about: &str, control: impl FnOnce(&mut Ui)) {
     line(ui, false, name, None, about, control);
 }
 
 /// The same for a control that needs more room: a row of choices.
-fn row_wide(ui: &mut Ui, name: &str, about: &str, control: impl FnOnce(&mut Ui)) {
+pub(crate) fn row_wide(ui: &mut Ui, name: &str, about: &str, control: impl FnOnce(&mut Ui)) {
     line(ui, true, name, None, about, control);
 }
 
@@ -153,7 +153,7 @@ pub(crate) fn switch(ui: &mut Ui, on: bool) -> bool {
 }
 
 /// One of several: a chip per choice, in reading order. The one clicked, if any.
-fn choice(ui: &mut Ui, names: &[&str], now: usize) -> Option<usize> {
+pub(crate) fn choice(ui: &mut Ui, names: &[&str], now: usize) -> Option<usize> {
     let mut picked = None;
     // Laid out from the right edge, the last added is leftmost: then they go in backwards.
     let order: Vec<usize> = if ui.layout().prefer_right_to_left() { (0..names.len()).rev().collect() } else { (0..names.len()).collect() };
