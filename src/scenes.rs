@@ -149,8 +149,9 @@ impl Scene {
     pub fn draw(&mut self, ui: &Ui, area: Rect, which: u8, bars: &[f32], peaks: &[f32], beat: f32, color: impl Fn(f32) -> Color32, viz: &VizInk) {
         let now = ui.input(|i| i.time);
         // The easing was worked out at 60 frames a second: `per` is how many of those
-        // this frame stands for.
-        let per = (((now - self.drawn) * 60.0) as f32).clamp(1.0, 4.0);
+        // this frame stands for. Drawn a second time in one frame (Now Playing's and
+        // the one across the app, as one hands over to the other) it eases no further.
+        let per = if now == self.drawn { 0.0 } else { (((now - self.drawn) * 60.0) as f32).clamp(1.0, 4.0) };
         self.drawn = now;
         let eased = |share: f32| 1.0 - (1.0 - share).powf(per);
         self.beat += (beat - self.beat) * eased(0.35);

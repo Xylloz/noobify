@@ -226,6 +226,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let _timed = crate::record::FrameTimer::start();
         let ctx = ui.ctx().clone();
         crate::record::frame(&ctx);
         self.poll(&ctx);
@@ -322,8 +323,11 @@ impl eframe::App for App {
         let top = egui::Panel::top("top").exact_size(62.0).show_separator_line(false).frame(tile(false).inner_margin(egui::Margin::symmetric(12, 7))).show(ui, |ui| self.top_bar(ui));
         let bar = egui::Panel::bottom("player").exact_size(96.0).show_separator_line(false).frame(tile(false)).show(ui, |ui| self.player_bar(ui));
         lit_edge(ui, "bar", bar.response.rect.shrink(theme::GAP as f32 / 2.0), active);
-        // (Reactions in a party float up over the page, between the two bars.)
-        crate::reactions::paint(&ctx, Rect::from_x_y_ranges(window.x_range().shrink(theme::GAP as f32 / 2.0), top.response.rect.bottom()..=bar.response.rect.top()));
+        // (Reactions in a party float up over the page, between the two bars, left of
+        // the side panel when it is open: its tile's left edge, from where its words
+        // start.)
+        let panel_left = ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("queue-left"))).map(|left| left - 12.0);
+        crate::reactions::paint(&ctx, Rect::from_x_y_ranges(window.x_range().shrink(theme::GAP as f32 / 2.0), top.response.rect.bottom()..=bar.response.rect.top()), panel_left);
         let window_w = ui.max_rect().width();
         // Too narrow a window for the library open beside a page: it shows folded (the
         // choice itself kept for when there's room again).
@@ -438,11 +442,15 @@ impl eframe::App for App {
         // And while it is on screen as songs start, each song's video is part of its
         // start, and the next song's is fetched near the end of this one.
         crate::video::set_watching(matches!(self.nav, Some(Nav::NowPlaying)) && self.video_on && crate::lively(ui.ctx(), self.video_focus));
-        let page = egui::CentralPanel::default().frame(tile(false)).show(ui, |ui| match self.nav {
-            Some(Nav::NowPlaying) => self.now_playing_ui(ui),
-            Some(Nav::Settings) => self.settings_ui(ui),
-            Some(Nav::Stats) => self.stats_ui(ui),
-            _ => self.page_ui(ui),
+        let page = egui::CentralPanel::default().frame(tile(false)).show(ui, |ui| {
+            self.page_room = Some(ui.available_rect_before_wrap());
+            match self.nav {
+                Some(Nav::NowPlaying) => self.now_playing_ui(ui),
+                Some(Nav::Settings) => self.settings_ui(ui),
+                Some(Nav::Stats) => self.stats_ui(ui),
+                _ => self.page_ui(ui),
+            }
+            self.paint_viz_handover(ui);
         });
         // Files dropped on the page of a list go into that list (see `file_drop`).
         if let Some(list) = self.open_list() {
@@ -455,6 +463,7 @@ impl eframe::App for App {
         self.keys(&ctx);
         self.save_to_ui(&ctx);
         self.dialog_ui(&ctx);
+        self.end_party_ui(&ctx);
         self.recap_ui(&ctx);
         self.file_drop(&ctx);
         self.local_edit_ui(&ctx);
@@ -519,7 +528,7 @@ impl App {
     /// How strongly the song's cover is laid over the backdrop: faintly on Now
     /// Playing (not on Midnight, which stays black), not at all elsewhere.
     fn cover_shown(&self) -> f32 {
-        if matches!(self.nav, Some(Nav::NowPlaying)) && !pal().black() { 0.42 } else { 0.0 }
+        if matches!(self.nav, Some(Nav::NowPlaying)) { now_cover() } else { 0.0 }
     }
 
     /// Keeps the moving wallpaper (see `wallpaper`) told where the window is and
@@ -639,12 +648,23 @@ impl App {
         let Some(viz) = &mut self.viz else { return };
         let (bars, peaks) = viz.bars(BANDS, ctx.input(|i| i.stable_dt).min(0.1), playing);
         let mut bars = bars.to_vec();
+        let mut peaks = peaks;
         let mut kick = None;
-        if self.demo && crate::showcase() {
+        let still = crate::record::viz_still();
+        if self.demo && (crate::showcase() || still.is_some()) {
             // Screenshots are silent: music made up.
             let k;
-            (bars, k) = made_up_music(ctx.input(|i| i.time) as f32, BANDS, 1.0);
+            (bars, k) = made_up_music(still.unwrap_or(ctx.input(|i| i.time) as f32), BANDS, 1.0);
             kick = Some(k);
+            // Held still (`--viz-still`), with peaks from the moments just before it.
+            if let Some(t) = still {
+                peaks = bars.clone();
+                for back in 1..12 {
+                    for (peak, was) in peaks.iter_mut().zip(made_up_music(t - back as f32 * 0.05, BANDS, 1.0).0) {
+                        *peak = peak.max(was - back as f32 * 0.01);
+                    }
+                }
+            }
         }
         let bass = bars.iter().take(8).sum::<f32>() / 8.0;
         // The song's vibe hears it too, to breathe with it.
@@ -685,36 +705,80 @@ impl App {
         ui.painter().add(egui::Shape::mesh(mesh));
     }
 
-    /// The visualiser across the app (`Config::viz_wide`): the chosen look, faint, over
-    /// the lower part of `area` (the window), behind every tile, while a song plays
-    /// and the window can be seen. Not on Now Playing, which has its own. It fades in
-    /// and out, and costs nothing while it is not shown.
+    /// How far the visualiser across the app has receded from Now Playing's: 0 on Now
+    /// Playing, rising to 1 over a moment once another page is open (and back again
+    /// going to Now Playing).
+    fn viz_receding(&self, ctx: &egui::Context) -> f32 {
+        ctx.animate_bool_with_time(egui::Id::unique("viz-receding"), !matches!(self.nav, Some(Nav::NowPlaying)), 0.4)
+    }
+
+    /// The visualiser across the app (`Config::viz_wide`): Now Playing's own, receded
+    /// into the background of the other pages while a song plays and the window can be
+    /// seen. It is the same look, drawn by the same code from the same sound, in the
+    /// song's colours, and where Now Playing has it: along the bottom of the page's
+    /// tile, as wide and as tall, in Now Playing's own colours. Only it is behind the
+    /// tiles, faded: as strong as leaves the quiet words on them 4.5:1 over its
+    /// strongest colour (see `Palette::lit_opacity`), dimmed and never recoloured.
+    ///
+    /// Leaving Now Playing, Now Playing's own is drawn on over the new page and fades
+    /// as this one shows through behind it (`paint_viz_handover`); coming back, this
+    /// one fades out as Now Playing's own comes in over it. The same scene draws all
+    /// of them, so the look does not jump either way. It costs nothing while it is not
+    /// shown.
     fn paint_wide_viz(&mut self, ui: &mut Ui, area: Rect) {
         let playing = self.demo || self.player.as_ref().is_some_and(|p| p.state.locked().playing);
         let want = self.viz_wide && self.viz_style != crate::scenes::OFF && playing && crate::in_view(ui.ctx());
         let shown = ui.ctx().animate_bool_with_time(egui::Id::unique("viz-across-the-app"), want, 0.35);
-        let here = if matches!(self.nav, Some(Nav::NowPlaying)) { 0.0 } else { shown };
+        let receding = self.viz_receding(ui.ctx());
+        let now_playing = matches!(self.nav, Some(Nav::NowPlaying));
+        // On Now Playing only while its own comes in.
+        let here = if now_playing { shown * receding } else { shown };
         // The tiles let it through as it comes in (only Midnight's change for it).
         theme::lit_tiles(here);
-        if here <= 0.0 {
-            return;
-        }
+        self.viz_shown = shown;
+        let Some(room) = self.page_room.filter(|_| here > 0.0) else { return };
         // Drawn behind the tiles, straight on the theme's own backdrop.
         let p = pal();
         let ground = theme::viz_ground(0.0, false);
+        let ink = now_ink();
+        // The strongest it draws now: the song's colours across the look, and the
+        // highlights they lean to (no look leans further than half way).
+        let drawn: Vec<Color32> = (0..=8).map(|i| ink.color(spectrum_color(i as f32 / 8.0))).flat_map(|c| [c, ink.toward_glint(c, 0.55)]).collect();
         let mut soft = ui.new_child(egui::UiBuilder::new().max_rect(area));
-        soft.multiply_opacity(here * p.lit_strength(ground));
-        let strip = area.with_min_y(area.top() + area.height() * 0.35);
-        let ink = theme::VizInk::on(ground).at_most(p.lit_ceiling());
-        // In the theme's own two accents rather than the song's vibe: it is part of the
-        // app around the page, not of the song's page. Except on Midnight, whose black
-        // has no colour of its own to set it in: there it is the song's.
-        let accents = |k: f32| mix(p.accent, p.accent2, k.clamp(0.0, 1.0));
-        if p.black() {
-            draw_look(&mut self.scene_wide, &soft, strip, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
-        } else {
-            draw_look(&mut self.scene_wide, &soft, strip, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, accents, &ink);
+        soft.multiply_opacity(here * p.lit_opacity(ground, &drawn));
+        let strip = snap(ui, self.wide_viz_strip(room, receding));
+        draw_look(&mut self.scene, &soft, strip, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
+    }
+
+    /// Where the visualiser across the app is drawn in `room` (the room inside the
+    /// page's tile) as it has receded `receding` from Now Playing: as Now Playing lays
+    /// its own out there, moved there from where Now Playing last drew it (the page's
+    /// tile is wider on Now Playing, its library a rail), so it settles into place
+    /// rather than jumping to it, and on the way back moves into Now Playing's.
+    fn wide_viz_strip(&self, room: Rect, receding: f32) -> Rect {
+        let full = now_full(room);
+        let tall = if self.now_viz_h > 0.0 { self.now_viz_h } else { now_viz_height(full.height(), true) };
+        let target = now_viz_area(full, tall);
+        let Some(from) = self.now_viz_at else { return target };
+        let k = egui::emath::easing::cubic_in_out(receding.clamp(0.0, 1.0));
+        Rect::from_min_max(from.min.lerp(target.min, k), from.max.lerp(target.max, k))
+    }
+
+    /// Leaving Now Playing for another page, its visualiser as it was there, over the
+    /// new page, fading out as the one across the app shows through behind it: one
+    /// visualiser settling back behind the page, never gone for a frame.
+    fn paint_viz_handover(&mut self, ui: &mut Ui) {
+        if !self.viz_wide || matches!(self.nav, Some(Nav::NowPlaying)) {
+            return;
         }
+        let receding = self.viz_receding(ui.ctx());
+        let k = self.viz_shown * (1.0 - receding);
+        let Some(room) = self.page_room.filter(|_| k > 0.0) else { return };
+        let area = snap(ui, self.wide_viz_strip(room, receding));
+        let ink = now_ink();
+        let mut lit = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+        lit.multiply_opacity(k);
+        draw_look(&mut self.scene, &lit, area, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
     }
 
     /// The settings' preview of the visualiser's look: a strip as wide as the row,
@@ -2827,7 +2891,7 @@ impl App {
     /// Going about by keys and the mouse's side buttons: back and forward, and Escape
     /// to leave a page that was opened over the music (Settings, Stats, the big player).
     fn keys(&mut self, ctx: &egui::Context) {
-        let over = self.dialog.is_some() || self.local_edit.is_some() || self.versions.is_some() || self.news.is_some() || self.save_to.is_some() || crate::party_log::showing().is_some();
+        let over = self.dialog.is_some() || self.end_party_ask || self.local_edit.is_some() || self.versions.is_some() || self.news.is_some() || self.save_to.is_some() || crate::party_log::showing().is_some();
         let typing = ctx.egui_wants_keyboard_input();
         let acts = keys::pressed(ctx);
         let (back, forward, escape) = ctx.input(|i| {
@@ -3698,13 +3762,7 @@ impl App {
         let (mut done, mut cancel) = (false, false);
         // In the middle of the window, over it dimmed: like the Save to card, a
         // heading, the name, and the two buttons at the bottom right.
-        let frame = egui::Frame::new()
-            .fill(p.bg.to_opaque())
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(14.0)
-            .shadow(egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(110) })
-            .inner_margin(egui::Margin::same(18));
-        let shown = egui::Modal::new(egui::Id::unique("name-dialog")).frame(frame).backdrop_color(Color32::from_black_alpha(120)).show(ctx, |ui| {
+        let shown = egui::Modal::new(egui::Id::unique("name-dialog")).frame(dialog_frame()).backdrop_color(Color32::from_black_alpha(120)).show(ctx, |ui| {
             ui.set_width(WIDTH);
             let renaming = d.rename.is_some();
             ui.label(RichText::new(d.heading).size(16.0).family(theme::bold()).color(p.text));
@@ -3748,6 +3806,40 @@ impl App {
             });
         } else if cancel {
             self.dialog = None;
+        }
+    }
+
+    /// "End the party for everyone?", asked as the playlist name window asks: End ends
+    /// it, Cancel (or Escape, or a click outside) leaves it going.
+    fn end_party_ui(&mut self, ctx: &egui::Context) {
+        if !self.end_party_ask {
+            return;
+        }
+        // (Ended some other way meanwhile: nothing left to ask.)
+        if !crate::along::started() || crate::along::following().is_some() {
+            self.end_party_ask = false;
+            return;
+        }
+        let p = pal();
+        let (mut end, mut cancel) = (false, false);
+        let shown = egui::Modal::new(egui::Id::unique("end-party")).frame(dialog_frame()).backdrop_color(Color32::from_black_alpha(120)).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.label(RichText::new("End the party for everyone?").size(16.0).family(theme::bold()).color(p.text));
+            ui.add_space(2.0);
+            ui.label(RichText::new("Everyone in it goes back to their own music.").size(12.5).color(p.dim));
+            ui.add_space(18.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                end = pill(ui, "End", true, "End the party for everyone\tEnter") || ui.input(|i| i.key_pressed(Key::Enter));
+                cancel |= pill(ui, "Cancel", false, "Keep the party going\tEsc");
+            });
+        });
+        cancel |= shown.should_close();
+        if end {
+            self.end_party_ask = false;
+            crate::along::end_party();
+        } else if cancel {
+            self.end_party_ask = false;
         }
     }
 
@@ -3825,9 +3917,9 @@ impl App {
         // (The library steps aside for it with a video showing, whether or not the
         // window has focus: it doesn't come and go as the pointer leaves the window.)
         self.theater_lit = has_video && self.video_on && self.theater;
-        let full = ui.available_rect_before_wrap().shrink2(vec2(18.0, 6.0));
+        let full = now_full(ui.available_rect_before_wrap());
         // Without lyrics the visualiser gets more room; without a visualiser it gets none.
-        let viz_h = if theater || self.viz.is_none() || self.viz_style == crate::scenes::OFF { 0.0 } else if has_words { (full.height() * 0.26).clamp(80.0, 190.0) } else { (full.height() * 0.3).clamp(90.0, 230.0) };
+        let viz_h = if theater || self.viz.is_none() || self.viz_style == crate::scenes::OFF { 0.0 } else { now_viz_height(full.height(), has_words) };
         let top = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - viz_h - if viz_h > 0.0 { 18.0 } else { 0.0 }));
         // Room above the cover and lyrics for their switches (Lyrics, Video, the look).
         const SWITCHES: f32 = 36.0;
@@ -4229,10 +4321,15 @@ impl App {
         }
 
         if viz_h > 0.0 {
-            let area = snap(ui, Rect::from_min_max(pos2(full.left(), full.bottom() - viz_h), full.max));
-            // On the page's tile, over the backdrop and the cover.
-            let ink = theme::VizInk::on(theme::viz_ground(self.cover_shown(), true));
-            draw_look(&mut self.scene, ui, area, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
+            self.now_viz_h = viz_h;
+            let area = snap(ui, now_viz_area(full, viz_h));
+            self.now_viz_at = Some(area);
+            // On the page's tile, over the backdrop and the cover. Coming in, it rises
+            // out of the one across the app as that sinks back (see `paint_wide_viz`).
+            let ink = now_ink();
+            let mut lit = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+            lit.multiply_opacity(if self.viz_wide { 1.0 - self.viz_receding(&ctx) } else { 1.0 });
+            draw_look(&mut self.scene, &lit, area, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
         }
     }
 
@@ -4291,10 +4388,17 @@ impl App {
             let area = ui.max_rect().expand2(vec2(8.0, 6.0));
             let area = Rect::from_min_max(pos2(area.left(), area.top() + area.height() * 0.35), area.max);
             let ink = theme::VizInk::on(theme::viz_ground(self.cover_shown(), true));
+            // (A livelier one to try, `--bar-viz-lively`: see `livelier`.)
+            let lively = bar_viz_lively();
+            let values = |count: usize| {
+                let v = mirrored(&self.spectrum, count);
+                if lively { livelier(&v, self.beat) } else { v }
+            };
             if self.bar_viz == 2 {
-                draw_bar_bars(ui, area, &mirrored(&self.spectrum, (area.width() / 9.0) as usize), &ink);
+                draw_bar_bars(ui, area, &values((area.width() / 9.0) as usize), &ink);
             } else {
-                draw_wave(ui, area, area.bottom(), &mirrored(&self.spectrum, (area.width() / 7.0) as usize), 0.5, false, &ink);
+                let strength = if lively { 0.5 + 0.1 * self.beat } else { 0.5 };
+                draw_wave(ui, area, area.bottom(), &values((area.width() / 7.0) as usize), strength, false, &ink);
             }
         }
         let ctx = ui.ctx().clone();
@@ -4801,7 +4905,6 @@ impl App {
     /// party, starting one.
     fn party_ui(&mut self, ui: &mut Ui) {
         let p = pal();
-        crate::reactions::panel(ui.ctx(), ui.max_rect().intersect(ui.clip_rect()));
         let following = crate::along::following().is_some();
         let in_party = following || crate::along::started();
         let hosting = in_party && !following;
@@ -4853,6 +4956,9 @@ impl App {
                 Some(PartyDoes::Settings) => self.party_settings = true,
                 Some(PartyDoes::HandOver) => crate::along::hand_over(),
                 Some(PartyDoes::Leave) => crate::along::leave(),
+                // With others in it, asked first: it ends their listening too. Alone,
+                // at once.
+                Some(PartyDoes::End) if crate::along::party_size() > 1 => self.end_party_ask = true,
                 Some(PartyDoes::End) => crate::along::end_party(),
                 None => {}
             }
@@ -5797,6 +5903,30 @@ fn draw_wave(ui: &Ui, area: Rect, floor: f32, values: &[f32], strength: f32, out
     }
 }
 
+/// `--bar-viz-lively`, a developer switch to try out: the player bar's wave (or bars)
+/// livelier, as `livelier` makes it.
+fn bar_viz_lively() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::args::all().any(|a| a == "--bar-viz-lively"))
+}
+
+/// The player bar's `values` (as `mirrored` lays them out, the bass in the middle)
+/// livelier: spread further from their mean, so the shape moves more, and lifted in
+/// the middle as a kick lands (`beat`, 1 as it lands down to 0).
+fn livelier(values: &[f32], beat: f32) -> Vec<f32> {
+    let n = values.len().max(1) as f32;
+    let mean = values.iter().sum::<f32>() / n;
+    let beat = beat.clamp(0.0, 1.0);
+    values
+        .iter()
+        .enumerate()
+        .map(|(i, &h)| {
+            let from_middle = ((i as f32 + 0.5) / n - 0.5).abs() * 2.0;
+            (mean + (h - mean) * 1.7 + beat * 0.35 * (1.0 - from_middle).powi(2)).clamp(0.0, 1.0)
+        })
+        .collect()
+}
+
 /// Faint rounded bars along the bottom of the player bar, one per value, coloured
 /// like the rest of the visualisers.
 fn draw_bar_bars(ui: &Ui, area: Rect, values: &[f32], ink: &theme::VizInk) {
@@ -5818,6 +5948,46 @@ fn draw_bar_bars(ui: &Ui, area: Rect, values: &[f32], ink: &theme::VizInk) {
             ui.painter().rect_stroke(rect, round, Stroke::new(1.0, edge.gamma_multiply(a.max(0.4))), egui::StrokeKind::Inside);
         }
     }
+}
+
+/// The frame of a window asked over the app (a playlist's name, ending a party): in
+/// the middle of it, solid, with a soft shadow.
+fn dialog_frame() -> egui::Frame {
+    let p = pal();
+    egui::Frame::new()
+        .fill(p.bg.to_opaque())
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(14.0)
+        .shadow(egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(110) })
+        .inner_margin(egui::Margin::same(18))
+}
+
+/// How strongly Now Playing shows the song's cover behind itself: not on Midnight,
+/// whose black no cover tints.
+fn now_cover() -> f32 {
+    if pal().black() { 0.0 } else { 0.42 }
+}
+
+/// How Now Playing's visualiser draws, on Now Playing's ground: the one across the
+/// app draws the same, so its colours are Now Playing's wherever it is.
+fn now_ink() -> theme::VizInk {
+    theme::VizInk::on(theme::viz_ground(now_cover(), true))
+}
+
+/// Where Now Playing lays itself out in `room`, the room inside the page's tile.
+fn now_full(room: Rect) -> Rect {
+    room.shrink2(vec2(18.0, 6.0))
+}
+
+/// How tall Now Playing's visualiser is in `full_h` of room: shorter beside lyrics,
+/// more room without them.
+fn now_viz_height(full_h: f32, has_words: bool) -> f32 {
+    if has_words { (full_h * 0.26).clamp(80.0, 190.0) } else { (full_h * 0.3).clamp(90.0, 230.0) }
+}
+
+/// Now Playing's visualiser, `tall`, along the bottom of `full` (see `now_full`).
+fn now_viz_area(full: Rect, tall: f32) -> Rect {
+    Rect::from_min_max(pos2(full.left(), full.bottom() - tall), full.max)
 }
 
 /// Visualiser look `style` (see `scenes::LOOKS`) in `area`, `scene` remembering it

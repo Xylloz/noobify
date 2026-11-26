@@ -22,6 +22,13 @@
 //! points down over a second and a half, evenly (`;` between several), as a hand
 //! turning it steadily would.
 //!
+//! `--viz-still <second>` holds the demo's made-up music (see `views::made_up_music`)
+//! at that second, its peaks with it, so pictures of the visualisers taken in
+//! different runs show the same moment.
+//!
+//! `--frame-times <file>` writes how long the app's own work on each frame takes (its
+//! `ui`, not the drawing that follows), averaged, to `file` every 120 frames.
+//!
 //! Developer switches: heard only in a build with the `dev` feature (see `args`).
 
 use eframe::egui;
@@ -57,6 +64,42 @@ pub fn pixels() -> f32 {
         let asked = crate::args::all().skip_while(|a| a != "--pixels").nth(1).and_then(|p| p.parse().ok());
         asked.filter(|p: &f32| crate::offscreen() && (1.0..=4.0).contains(p)).unwrap_or(1.0)
     })
+}
+
+/// The second `--viz-still` holds the made-up music at, in a test run.
+pub fn viz_still() -> Option<f32> {
+    static STILL: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *STILL.get_or_init(|| crate::args::all().skip_while(|a| a != "--viz-still").nth(1).and_then(|s| s.parse().ok()).filter(|_| crate::offscreen()))
+}
+
+/// Times one frame's `ui` for `--frame-times`, from when it is made to when it is
+/// dropped. Does nothing without the switch.
+pub struct FrameTimer(Option<Instant>);
+
+impl FrameTimer {
+    pub fn start() -> Self {
+        static FILE: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        let on = FILE.get_or_init(|| crate::args::all().skip_while(|a| a != "--frame-times").nth(1).filter(|_| crate::offscreen()).map(Into::into)).is_some();
+        Self(on.then(Instant::now))
+    }
+}
+
+impl Drop for FrameTimer {
+    fn drop(&mut self) {
+        let Some(at) = self.0 else { return };
+        static TIMES: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+        let mut times = TIMES.lock().unwrap_or_else(|e| e.into_inner());
+        times.push(at.elapsed().as_secs_f32() * 1000.0);
+        if times.len() % 120 == 0 {
+            let Some(file) = crate::args::all().skip_while(|a| a != "--frame-times").nth(1) else { return };
+            // The first frames (loading, the first layout) left out.
+            let mut kept: Vec<f32> = times.iter().skip(60).copied().collect();
+            kept.sort_by(f32::total_cmp);
+            let mean = kept.iter().sum::<f32>() / kept.len().max(1) as f32;
+            let at = |q: f32| kept.get(((kept.len() as f32 - 1.0) * q) as usize).copied().unwrap_or(0.0);
+            let _ = std::fs::write(file, format!("frames {} mean {mean:.3} ms median {:.3} ms p95 {:.3} ms\n", kept.len(), at(0.5), at(0.95)));
+        }
+    }
 }
 
 /// The run's first frame, which the recording's seconds count from.

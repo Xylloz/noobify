@@ -306,14 +306,6 @@ fn slot(n: u64) -> f32 {
 
 static SKY: Mutex<Sky> = Mutex::new(Sky { flights: Vec::new(), launched: 0 });
 
-/// The party's view as last drawn (and in which frame): reactions rise in it then.
-static PANEL: Mutex<Option<(Rect, u64)>> = Mutex::new(None);
-
-/// The party's view, drawn now (`rect`, what of it can be seen).
-pub fn panel(ctx: &egui::Context, rect: Rect) {
-    *PANEL.lock().unwrap() = Some((rect, ctx.cumulative_frame_nr()));
-}
-
 /// How wide the lane reactions rise in is, how far it reaches up at most, and how far in
 /// from the right edge of where it is.
 const LANE_WIDE: f32 = 120.0;
@@ -322,11 +314,15 @@ const LANE_IN: f32 = 10.0;
 /// A reaction's size, at the height of its flight.
 const SIZE: f32 = 30.0;
 
-/// The lane reactions rise in: up the right side of the party's view when it is open,
-/// else up the right side of the page from just above the player bar (whose reactions
-/// button is at its right end). The same size either way; never over the player bar.
-fn lane(page: Rect, panel: Option<Rect>) -> Rect {
-    let area = panel.map_or(page, |p| p.intersect(page));
+/// The lane reactions rise in: up the right side of the page from just above the
+/// player bar (whose reactions button is at its right end), left of the side panel
+/// (the queue, the party, For You) when it is open, `panel_left` its tile's left edge: over
+/// the page, never over the panel nor the player bar. The same size either way.
+fn lane(page: Rect, panel_left: Option<f32>) -> Rect {
+    let mut area = page;
+    if let Some(left) = panel_left {
+        area.max.x = area.max.x.min(left - crate::theme::GAP as f32);
+    }
     let wide = LANE_WIDE.min(area.width() - 2.0 * LANE_IN).max(SIZE);
     let right = area.right() - LANE_IN;
     Rect::from_min_max(pos2(right - wide, (area.bottom() - LANE_HIGH).max(area.top())), pos2(right, area.bottom()))
@@ -441,9 +437,10 @@ fn fake(ctx: &egui::Context) {
 }
 
 /// Draws the reactions on their way, in their lane (see `lane`): `page` is between the
-/// top bar and the player bar. They are drawn just over the page, under every window,
-/// menu and popup. Asks for the next frame only while one is.
-pub fn paint(ctx: &egui::Context, page: Rect) {
+/// top bar and the player bar, `panel_left` the side panel's left edge while it is
+/// open. They are drawn just over the page, under every window, menu and popup. Asks
+/// for the next frame only while one is.
+pub fn paint(ctx: &egui::Context, page: Rect, panel_left: Option<f32>) {
     fake(ctx);
     let now = ctx.input(|i| i.time);
     let new: Vec<(String, usize)> = INBOX.lock().unwrap().as_mut().map(|i| std::mem::take(&mut i.waiting)).unwrap_or_default();
@@ -464,9 +461,7 @@ pub fn paint(ctx: &egui::Context, page: Rect) {
     let pics = pictures(ctx);
     let p = crate::theme::pal();
     let party = crate::along::party();
-    let frame = ctx.cumulative_frame_nr();
-    let shown_panel = PANEL.lock().unwrap().filter(|(_, at)| frame.saturating_sub(*at) <= 2).map(|(r, _)| r);
-    let lane = lane(page, shown_panel);
+    let lane = lane(page, panel_left);
     // (Just over the page's own layer: under the windows, menus and popups over it.)
     let layer = egui::LayerId::new(egui::Order::Background, egui::Id::unique("party-reactions"));
     ctx.set_sublayer(egui::LayerId::background(), layer);
@@ -738,11 +733,9 @@ mod tests {
         // Party's view closed: up the page's right side, from just above the player bar.
         let l = lane(page, None);
         assert_eq!((l.bottom(), l.right(), l.width(), l.height()), (700.0, 1262.0, LANE_WIDE, LANE_HIGH));
-        // Open: up its right side, the same size, whichever row a sender is on (the
-        // host's, at its top, too).
-        let panel = Rect::from_min_max(pos2(990.0, 70.0), pos2(1272.0, 696.0));
-        let l = lane(page, Some(panel));
-        assert_eq!((l.bottom(), l.right(), l.width(), l.height()), (696.0, 1262.0, LANE_WIDE, LANE_HIGH));
+        // The side panel open: left of it, over the page, the same size.
+        let l = lane(page, Some(990.0));
+        assert_eq!((l.bottom(), l.right(), l.width(), l.height()), (700.0, 972.0, LANE_WIDE, LANE_HIGH));
         // A short window: no higher than the page, nor below it.
         let short = Rect::from_min_max(pos2(8.0, 70.0), pos2(600.0, 300.0));
         let l = lane(short, None);
