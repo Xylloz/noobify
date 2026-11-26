@@ -90,8 +90,11 @@ fn line(ui: &mut Ui, wide: bool, name: &str, cost: Option<Cost>, about: &str, co
     let p = theme::pal();
     ui.add_space(3.0);
     // A row of choices with too little room beside its words goes under them, so
-    // neither is cut off in a narrow window.
-    if wide && ui.available_width() < 640.0 {
+    // neither is cut off: in a narrow window, or when its choices (as wide as they
+    // were last drawn) would leave the words less than `WORDS_AT_LEAST`.
+    let measured = egui::Id::NULL.with(("setting control width", name));
+    let control_was: f32 = ui.ctx().data(|d| d.get_temp(measured)).unwrap_or(0.0);
+    if wide && stacks(ui.available_width(), control_was) {
         ui.spacing_mut().item_spacing.y = 1.0;
         name_line(ui, name, cost);
         if !about.is_empty() {
@@ -102,12 +105,21 @@ fn line(ui: &mut Ui, wide: bool, name: &str, cost: Option<Cost>, about: &str, co
         ui.add_space(4.0);
         return;
     }
+    let started = ui.available_width();
     // The control first, from the right edge; the words take all the room it leaves
     // (up to a comfortable line length), so they wrap no more than they must.
     let height = if about.is_empty() { 28.0 } else { 38.0 };
     ui.allocate_ui_with_layout(vec2(ui.available_width(), height), Layout::right_to_left(Align::Center), |ui| {
         ui.set_min_height(height);
         control(ui);
+        if wide {
+            // How wide its choices came out, for the next frame to place them by.
+            let width = started - ui.available_width();
+            ui.ctx().data_mut(|d| d.insert_temp(measured, width));
+            if stacks(started, width) {
+                ui.ctx().request_repaint();
+            }
+        }
         ui.add_space(16.0);
         let room = ui.available_width();
         ui.allocate_ui_with_layout(vec2(room, height), Layout::left_to_right(Align::Center), |ui| {
@@ -121,6 +133,16 @@ fn line(ui: &mut Ui, wide: bool, name: &str, cost: Option<Cost>, about: &str, co
             });
         });
     });
+}
+
+/// The least room a row's name and words keep beside its choices; with less, the
+/// choices go under them.
+const WORDS_AT_LEAST: f32 = 260.0;
+
+/// Whether a row of choices goes under its words: a narrow window, or choices
+/// (`control` wide) that would leave the words less than `WORDS_AT_LEAST`.
+fn stacks(available: f32, control: f32) -> bool {
+    available < 640.0 || available - control - 16.0 < WORDS_AT_LEAST
 }
 
 /// A one-line text box for a saved setting. What is typed is held until Enter or
@@ -1125,4 +1147,21 @@ fn taken_back(ui: &mut Ui, id: &str, items: &[(String, String)], word: &str) -> 
         }
     });
     back
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn choices_that_leave_the_words_no_room_go_under_them() {
+        use super::stacks;
+        // A narrow window: always under.
+        assert!(stacks(600.0, 0.0));
+        // Wide, with a small control (a switch): beside.
+        assert!(!stacks(900.0, 44.0));
+        // Wide, but seven chips taking nearly all of it (the stats row): under, so its
+        // words aren't squeezed to a letter a line.
+        assert!(stacks(900.0, 780.0));
+        // Not yet drawn: beside, measured as it is drawn.
+        assert!(!stacks(900.0, 0.0));
+    }
 }
