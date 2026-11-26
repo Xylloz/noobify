@@ -79,17 +79,36 @@ export function mount(el) {
     draw();
   }
 
-  function row(r) {
-    const n = hash(r.title);
-    return h(
-      "li.nd-se-row",
-      null,
-      h("span.nd-se-art", { "aria-hidden": "true", vars: { "--a": `${n % 360}deg` } }),
-      h("span.nd-se-what", null, h("b", null, r.title), h("span", null, r.artist)),
-      h("span.nd-se-from", { vars: { "--from": SOURCES[r.from] } }, r.from),
-      r.length ? h("span.nd-se-len", null, r.length) : null,
-    );
+  // The rows are kept, one for each place in the list, and their words filled in again
+  // as the search changes, so typing changes words in place; only a place that wasn't
+  // shown before comes in with a flourish.
+  const made = [];
+  let before = 0;
+  function row(r, i) {
+    let it = made[i];
+    if (!it) {
+      it = made[i] = { art: h("span.nd-se-art", { "aria-hidden": "true" }), title: h("b"), artist: h("span"), from: h("span.nd-se-from"), len: h("span.nd-se-len") };
+      it.li = h("li.nd-se-row", { on: { animationend: () => it.li.classList.remove("nd-se-new") } }, it.art, h("span.nd-se-what", null, it.title, it.artist), it.from, it.len);
+    }
+    it.art.style.setProperty("--a", `${hash(r.title) % 360}deg`);
+    it.title.textContent = r.title;
+    it.artist.textContent = r.artist;
+    it.from.textContent = r.from;
+    it.from.style.setProperty("--from", SOURCES[r.from]);
+    it.len.textContent = r.length || "";
+    it.len.hidden = !r.length;
+    if (i >= before && !still.matches) it.li.classList.add("nd-se-new");
+    return it.li;
   }
+  function fill(shown) {
+    list.replaceChildren(...shown.map(row));
+    before = shown.length;
+    more();
+  }
+  // A list with more below than shows fades out at its foot.
+  const more = () => list.classList.toggle("nd-se-more", list.scrollTop + list.clientHeight < list.scrollHeight - 2);
+  list.addEventListener("scroll", more, { passive: true });
+  new ResizeObserver(more).observe(list);
 
   function draw() {
     const q = input.value.trim();
@@ -106,12 +125,12 @@ export function mount(el) {
     list.setAttribute("aria-labelledby", `${id}-t${tab}`);
     if (link) {
       const where = /spotify/i.test(q) ? "Spotify" : /soundcloud/i.test(q) ? "SoundCloud" : "YouTube";
-      list.replaceChildren(row({ title: "Open this playlist", artist: "Its songs come into noobify, ready to play", from: where }));
+      fill([{ title: "Open this playlist", artist: "Its songs come into noobify, ready to play", from: where }]);
       status.textContent = `A ${where} link: noobify opens the playlist.`;
       return;
     }
     const shown = ready.filter((r) => tab === 0 || r.from === TABS[tab]);
-    list.replaceChildren(...shown.map(row));
+    fill(shown);
     status.textContent = !q ? "Type a song, an artist, anything." : `Made-up results for "${q}". In noobify, one search asks Spotify, YouTube and SoundCloud at once.`;
   }
 

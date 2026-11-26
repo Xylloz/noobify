@@ -52,8 +52,8 @@
   background: none;
   border: 1px dashed var(--nd-border);
   border-radius: 999px;
-  padding: 5px 10px;
-  min-height: 30px;
+  padding: 0 12px;
+  min-height: var(--demo-control, 30px);
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -61,7 +61,7 @@
   cursor: pointer;
 }
 .nd-se-chip:hover { color: var(--nd-text); border-color: var(--nd-accent); }
-.nd-se-tabs { display: flex; gap: 16px; border-bottom: 1px solid var(--nd-border); overflow-x: auto; scrollbar-width: none; min-height: 33px; }
+.nd-se-tabs { display: flex; gap: 16px; border-bottom: 1px solid var(--nd-border); overflow-x: auto; scrollbar-width: none; min-height: var(--demo-control, 33px); }
 .nd-se-tab {
   font: inherit;
   font-size: 13px;
@@ -70,14 +70,18 @@
   border: 0;
   border-bottom: 2px solid transparent;
   margin-bottom: -1px;
-  padding: 6px 0 8px;
+  padding: 2px 0 0;
   white-space: nowrap;
   cursor: pointer;
 }
 .nd-se-tab small { margin-left: 6px; font-size: 11px; opacity: 0.75; font-variant-numeric: tabular-nums; }
 .nd-se-tab[aria-selected="true"] { color: var(--nd-accent); border-bottom-color: var(--nd-accent); }
 .nd-se-tab[hidden] { display: none; }
-.nd-search .nd-se-list { list-style: none; margin: 6px 0 0; padding: 0; height: 282px; overflow-y: auto; overscroll-behavior: contain; }
+/* Five whole rows, or, given more room (a stretched panel), as many as fit; with more
+   below than shows, the list fades out at its foot. */
+.nd-search { display: flex; flex-direction: column; }
+.nd-search .nd-se-list { list-style: none; flex: 1 0 auto; margin: 6px 0 0; padding: 0; height: 250px; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.nd-search .nd-se-list.nd-se-more { -webkit-mask-image: linear-gradient(#000 calc(100% - 36px), transparent); mask-image: linear-gradient(#000 calc(100% - 36px), transparent); }
 .nd-se-row {
   display: grid;
   grid-template-columns: 38px minmax(0, 1fr) auto auto;
@@ -85,8 +89,8 @@
   gap: 10px;
   padding: 6px 4px;
   border-radius: 8px;
-  animation: nd-se-in 0.25s ease-out both;
 }
+.nd-se-row.nd-se-new { animation: nd-se-in 0.25s ease-out both; }
 .nd-se-row:hover { background: color-mix(in srgb, var(--nd-text) 5%, transparent); }
 @keyframes nd-se-in { from { opacity: 0; transform: translateY(4px); } }
 .nd-se-art { width: 38px; height: 38px; border-radius: 6px; background: linear-gradient(var(--a), var(--nd-accent), color-mix(in srgb, var(--nd-accent-2) 60%, #000)); }
@@ -104,4 +108,4 @@
   .nd-se-art { width: 34px; height: 34px; }
   .nd-se-len { display: none; }
 }
-@media (prefers-reduced-motion: reduce) { .nd-se-row { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .nd-se-row.nd-se-new { animation: none; } }

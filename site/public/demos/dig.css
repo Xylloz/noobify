@@ -18,6 +18,10 @@
   min-width: 0;
   /* its parts size themselves to it, not to the window */
   container-type: inline-size;
+  /* Given more room than it needs (a stretched panel), the crate sits in the middle
+     of it, the filters at the top and the button at the foot. */
+  display: flex;
+  flex-direction: column;
 }
 .nd-dig-filters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .nd-dig-pick { display: grid; gap: 4px; font-size: 11px; color: var(--nd-dim); letter-spacing: 0.04em; text-transform: uppercase; min-width: 0; }
@@ -31,14 +35,16 @@
   background: var(--nd-surface);
   border: 1px solid var(--nd-border);
   border-radius: 8px;
-  padding: 7px 8px;
-  min-height: 36px;
+  padding: 0 8px;
+  min-height: var(--demo-control, 36px);
   width: 100%;
   min-width: 0;
   cursor: pointer;
 }
 .nd-dig-select option { color: initial; background: initial; }
-.nd-dig-deck { position: relative; margin: 16px 0 14px; padding-top: 10px; }
+.nd-dig-deck { position: relative; margin: auto 0; padding: 26px 0 14px; }
+.nd-dig-deck .nd-dig-edge { top: 16px; }
+.nd-dig-deck .nd-dig-edge + .nd-dig-edge { top: 21px; }
 /* The crates behind, only their top edges showing, so a see-through page colour
    never shows them through the one in front. */
 .nd-dig-edge {
@@ -101,14 +107,15 @@
 .nd-dig-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .nd-dig-shuffle {
   font: inherit;
+  font-family: var(--demo-button-font, inherit);
   font-size: 14px;
   font-weight: 700;
   color: var(--nd-on-accent);
   background: linear-gradient(135deg, var(--nd-accent), color-mix(in srgb, var(--nd-accent) 70%, var(--nd-accent-2)));
   border: 0;
   border-radius: 999px;
-  padding: 10px 20px;
-  min-height: 40px;
+  padding: 0 20px;
+  min-height: var(--demo-control, 40px);
   cursor: pointer;
 }
 .nd-dig-shuffle:hover { filter: brightness(1.07); }

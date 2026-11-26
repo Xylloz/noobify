@@ -216,7 +216,7 @@ export function mount(el) {
       for (let a = 0; a < across; a++) {
         let v = values[a < BANDS ? a : across - 1 - a];
         v = Math.max(0.04, v * (1 + 0.18 * Math.sin(t / 0.9 + a * 0.55)) + 0.025 * Math.sin(t / 1.4 + a * 0.9));
-        pts.push([(a / (across - 1)) * w, ht - v * room]);
+        pts.push([(a / (across - 1)) * w, Math.max(8, ht - v * room)]);
       }
       return pts;
     };
@@ -230,8 +230,10 @@ export function mount(el) {
     };
     let edge;
     for (const [values, room, middle, top] of [
-      [slowly, ht * 0.62, 0.14, 0.22],
-      [fine, ht * 0.5, 0.24, 0.5],
+      // Rooms past the stage's height: the music's level rarely nears its top, and
+      // a loud kick reaching the ceiling is held there.
+      [slowly, ht * 1.3, 0.14, 0.22],
+      [fine, ht * 1.08, 0.24, 0.5],
     ]) {
       const pts = wave(values, room);
       const fill = new Path2D();

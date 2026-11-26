@@ -114,6 +114,10 @@ export function mount(el) {
         w.el.style.setProperty("--p", p.toFixed(3));
       }
     }
+    // Playing round, the words fade out at the song's end and in at its start, so the
+    // jump back to the top is never seen.
+    const fade = loop.running ? Math.max(0, Math.min(1, (LENGTH - t) / 0.8, t / 0.5)) : 1;
+    list.style.opacity = fade.toFixed(3);
     seek.value = t.toFixed(1);
     seek.setAttribute("aria-valuetext", clock(t));
     now.textContent = clock(t);
@@ -123,7 +127,11 @@ export function mount(el) {
 
   const loop = frames((dt) => {
     t += dt;
-    if (t >= LENGTH) t = 0;
+    if (t >= LENGTH) {
+      // Round again, the box put back at its top at once (it's faded out by now).
+      t = 0;
+      current = -2;
+    }
     show();
   });
   still.addEventListener("change", () => {
