@@ -551,20 +551,17 @@ kbd {
   .swatches button[aria-pressed="true"] { background: var(--hover); border-color: transparent; box-shadow: inset 3px 0 0 var(--accent); }
 }
 
-/* Privacy: a short tally, as rows. */
-.privacy { display: grid; }
-.tally { display: grid; border-top: 1px solid var(--border); }
-.tally li {
-  display: grid; grid-template-columns: 1.75rem 1fr; gap: 12px; align-items: baseline; padding: 16px 0;
-  border-bottom: 1px solid var(--border); color: var(--dim);
+/* Privacy: three tiles, each a Settings section: what's on your PC, what never
+   happens, and what goes over the network, a line to each. */
+.trio { display: grid; gap: calc(var(--gap) * 2); }
+.p-tile { grid-template-rows: auto 1fr auto; }
+.p-tile .rows { padding-bottom: 8px; }
+.p-foot {
+  display: grid; gap: 4px; padding: 14px var(--pad) 18px; border-top: 1px solid var(--border);
+  font-size: 0.875rem; color: var(--dim);
 }
-.tally b { font: 600 1.75rem/1 var(--font-display); color: var(--text); font-variant-numeric: tabular-nums; }
-.tally strong { color: var(--text); font-weight: 600; }
-.tally .one b { color: var(--accent); }
-@media (min-width: 1000px) {
-  .privacy { grid-template-columns: 5fr 7fr; gap: 56px; align-items: start; }
-  .privacy .sec-head { position: sticky; top: 100px; margin-bottom: 0; }
-}
+.p-foot code { justify-self: start; padding: 3px 8px; border-radius: var(--r-ctl); background: var(--hover); color: var(--text); font-size: 0.8125rem; }
+@media (min-width: 900px) { .trio { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 
 /* FAQ. */
 .faq-grid { display: grid; }

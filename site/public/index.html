@@ -449,18 +449,46 @@
 </section>
 
 <section class="sec sec-alt" id="privacy" aria-labelledby="privacy-h">
-  <div class="wrap privacy">
+  <div class="wrap">
     <header class="sec-head reveal">
       <h2 id="privacy-h">Nothing about you is kept</h2>
-      <p>noobify talks to YouTube, Spotify and SoundCloud straight from your PC. Nothing passes through us on the way. <a class="link" href="/privacy">What the relay does</a>.</p>
+      <p>Everything noobify knows stays on your PC. The one thing we run is a small relay for listening parties.</p>
     </header>
-    <ul class="tally reveal" aria-label="Privacy in short">
-      <li><b>0</b><div><strong>accounts.</strong> There's no noobify account, and there never will be.</div></li>
-      <li><b>0</b><div><strong>bytes of your library on our side.</strong> Your library, songs, stats and settings are plain files on your disk, and nowhere else.</div></li>
-      <li><b>0</b><div><strong>ads, trackers or analytics,</strong> in the app or on this page. Nothing reports back what you play.</div></li>
-      <li><b>0</b><div><strong>changes to your Spotify account.</strong> noobify reads your playlists and likes, and never writes.</div></li>
-      <li class="one"><b>1</b><div><strong>small relay, for parties only.</strong> It passes the song and who's in the party between friends, closes the room when the last person leaves, and keeps no addresses.</div></li>
-    </ul>
+    <div class="trio">
+      <article class="tile p-tile reveal">
+        <div class="tile-copy">
+          <p class="tag">On your PC</p>
+          <h3>Plain files, in one folder</h3>
+        </div>
+        <dl class="rows">
+          <div><dt>Your library</dt><dd>Playlists, likes, listening stats, settings, your name and picture.</dd></div>
+          <div><dt>Songs, covers and lyrics</dt><dd>Kept so replays start at once.</dd></div>
+        </dl>
+        <p class="p-foot"><code>%APPDATA%\noobify</code><span>Uninstall and delete that folder, and it's all gone.</span></p>
+      </article>
+      <article class="tile p-tile reveal">
+        <div class="tile-copy">
+          <p class="tag">Never</p>
+          <h3>Nothing to sign up for</h3>
+        </div>
+        <dl class="rows">
+          <div><dt>A noobify account</dt><dd>There isn't one, and there never will be.</dd></div>
+          <div><dt>Ads, trackers or analytics</dt><dd>None in the app or on this page. Nothing reports what you play.</dd></div>
+          <div><dt>Changes to your Spotify</dt><dd>noobify reads your playlists, likes and albums, and never writes.</dd></div>
+        </dl>
+      </article>
+      <article class="tile p-tile reveal">
+        <div class="tile-copy">
+          <p class="tag">Over the network</p>
+          <h3>Straight from your PC</h3>
+        </div>
+        <dl class="rows">
+          <div><dt>Songs, lyrics and covers</dt><dd>Fetched from YouTube, Spotify, SoundCloud and the rest directly. Nothing passes through us.</dd></div>
+          <div><dt>Listening parties</dt><dd>The relay passes the song and who's in the party. The room is wiped when it ends, and no addresses are kept.</dd></div>
+        </dl>
+        <p class="p-foot"><a class="link" href="/privacy">Everything it talks to, and what the relay keeps</a></p>
+      </article>
+    </div>
   </div>
 </section>
 
