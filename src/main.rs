@@ -469,6 +469,8 @@ struct App {
     /// The "choose a version" window: the song, the search for its versions, and what it found.
     versions: Option<versions::Dialog>,
     dialog: Option<NameDialog>,
+    /// "End the party for everyone?" asked, from the party's menu with others in it.
+    end_party_ask: bool,
     local_edit: Option<LocalEdit>,
     /// A big download waiting to be confirmed: the page's key, its title, its songs.
     download_ask: Option<(String, String, Vec<Track>)>,
@@ -1610,6 +1612,7 @@ impl App {
             news: (crate::args::all().any(|a| a == "--news") || (cfg.seen_version != update::CURRENT && config::dir().join("history.json").exists() && !crate::args::all().any(|a| a == "--offscreen" || a == "--demo"))).then(|| cfg.seen_version.clone()),
             versions: None,
             dialog: None,
+            end_party_ask: false,
             local_edit: None,
             download_ask: None,
             download_fails: false,

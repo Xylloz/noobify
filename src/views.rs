@@ -460,6 +460,7 @@ impl eframe::App for App {
         self.keys(&ctx);
         self.save_to_ui(&ctx);
         self.dialog_ui(&ctx);
+        self.end_party_ui(&ctx);
         self.recap_ui(&ctx);
         self.file_drop(&ctx);
         self.local_edit_ui(&ctx);
@@ -2887,7 +2888,7 @@ impl App {
     /// Going about by keys and the mouse's side buttons: back and forward, and Escape
     /// to leave a page that was opened over the music (Settings, Stats, the big player).
     fn keys(&mut self, ctx: &egui::Context) {
-        let over = self.dialog.is_some() || self.local_edit.is_some() || self.versions.is_some() || self.news.is_some() || self.save_to.is_some() || crate::party_log::showing().is_some();
+        let over = self.dialog.is_some() || self.end_party_ask || self.local_edit.is_some() || self.versions.is_some() || self.news.is_some() || self.save_to.is_some() || crate::party_log::showing().is_some();
         let typing = ctx.egui_wants_keyboard_input();
         let acts = keys::pressed(ctx);
         let (back, forward, escape) = ctx.input(|i| {
@@ -3758,13 +3759,7 @@ impl App {
         let (mut done, mut cancel) = (false, false);
         // In the middle of the window, over it dimmed: like the Save to card, a
         // heading, the name, and the two buttons at the bottom right.
-        let frame = egui::Frame::new()
-            .fill(p.bg.to_opaque())
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(14.0)
-            .shadow(egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(110) })
-            .inner_margin(egui::Margin::same(18));
-        let shown = egui::Modal::new(egui::Id::unique("name-dialog")).frame(frame).backdrop_color(Color32::from_black_alpha(120)).show(ctx, |ui| {
+        let shown = egui::Modal::new(egui::Id::unique("name-dialog")).frame(dialog_frame()).backdrop_color(Color32::from_black_alpha(120)).show(ctx, |ui| {
             ui.set_width(WIDTH);
             let renaming = d.rename.is_some();
             ui.label(RichText::new(d.heading).size(16.0).family(theme::bold()).color(p.text));
@@ -3808,6 +3803,40 @@ impl App {
             });
         } else if cancel {
             self.dialog = None;
+        }
+    }
+
+    /// "End the party for everyone?", asked as the playlist name window asks: End ends
+    /// it, Cancel (or Escape, or a click outside) leaves it going.
+    fn end_party_ui(&mut self, ctx: &egui::Context) {
+        if !self.end_party_ask {
+            return;
+        }
+        // (Ended some other way meanwhile: nothing left to ask.)
+        if !crate::along::started() || crate::along::following().is_some() {
+            self.end_party_ask = false;
+            return;
+        }
+        let p = pal();
+        let (mut end, mut cancel) = (false, false);
+        let shown = egui::Modal::new(egui::Id::unique("end-party")).frame(dialog_frame()).backdrop_color(Color32::from_black_alpha(120)).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.label(RichText::new("End the party for everyone?").size(16.0).family(theme::bold()).color(p.text));
+            ui.add_space(2.0);
+            ui.label(RichText::new("Everyone in it goes back to their own music.").size(12.5).color(p.dim));
+            ui.add_space(18.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                end = pill(ui, "End", true, "End the party for everyone\tEnter") || ui.input(|i| i.key_pressed(Key::Enter));
+                cancel |= pill(ui, "Cancel", false, "Keep the party going\tEsc");
+            });
+        });
+        cancel |= shown.should_close();
+        if end {
+            self.end_party_ask = false;
+            crate::along::end_party();
+        } else if cancel {
+            self.end_party_ask = false;
         }
     }
 
@@ -4918,6 +4947,9 @@ impl App {
                 Some(PartyDoes::Settings) => self.party_settings = true,
                 Some(PartyDoes::HandOver) => crate::along::hand_over(),
                 Some(PartyDoes::Leave) => crate::along::leave(),
+                // With others in it, asked first: it ends their listening too. Alone,
+                // at once.
+                Some(PartyDoes::End) if crate::along::party_size() > 1 => self.end_party_ask = true,
                 Some(PartyDoes::End) => crate::along::end_party(),
                 None => {}
             }
@@ -5883,6 +5915,18 @@ fn draw_bar_bars(ui: &Ui, area: Rect, values: &[f32], ink: &theme::VizInk) {
             ui.painter().rect_stroke(rect, round, Stroke::new(1.0, edge.gamma_multiply(a.max(0.4))), egui::StrokeKind::Inside);
         }
     }
+}
+
+/// The frame of a window asked over the app (a playlist's name, ending a party): in
+/// the middle of it, solid, with a soft shadow.
+fn dialog_frame() -> egui::Frame {
+    let p = pal();
+    egui::Frame::new()
+        .fill(p.bg.to_opaque())
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(14.0)
+        .shadow(egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(110) })
+        .inner_margin(egui::Margin::same(18))
 }
 
 /// How strongly Now Playing shows the song's cover behind itself: not on Midnight,
