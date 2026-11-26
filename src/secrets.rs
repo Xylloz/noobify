@@ -17,7 +17,10 @@
 //! and are tried again with the next change: a sign-in is never dropped for want of a
 //! safe place. Away from Windows there is no such place, and they stay as they were.
 //!
-//! An older noobify reads config.json without them, and asks to sign in again.
+//! An older noobify reads config.json without them, and asks to sign in again. It
+//! writes config.json without `secrets_sealed` too (it doesn't know it): back on this
+//! one, whatever is in neither config.json nor librespot's file was signed out of
+//! there, and is forgotten here as well, one service at a time.
 //!
 //! Chosen over Windows' Credential Manager: that is one store for the whole Windows
 //! account, outside the settings folder, so a test or a second profile (APPDATA set
@@ -116,25 +119,34 @@ pub fn settle(cfg: &mut Config, file: &Path) -> bool {
     };
     let mut now = Secrets::of(cfg);
     let mut moved = now.any();
-    // librespot kept the playback session's sign-in in a file of its own.
+    // Plain text in config.json is newer than what was sealed: an older noobify wrote
+    // it, or it was kept there while sealing failed. Without the mark that this noobify
+    // wrote config.json last (an older one drops it), one missing there was signed out
+    // of in an older noobify, and is not to come back from secrets.bin.
+    let ours = cfg.secrets_sealed;
+    for (mine, theirs) in now.all_mut().into_iter().zip(saved.all()) {
+        if mine.is_empty() && ours {
+            mine.clone_from(theirs);
+        }
+    }
+    // librespot kept the playback session's sign-in in a file of its own (as an older
+    // noobify still does).
     let old_session = file.with_file_name("session").join("credentials.json");
     if now.spotify_session.is_empty()
-        && saved.spotify_session.is_empty()
         && let Ok(json) = std::fs::read_to_string(&old_session)
     {
         now.spotify_session = json.trim().to_owned();
         moved |= !now.spotify_session.is_empty();
     }
-    // Plain text in config.json is newer than what was sealed: an older noobify wrote
-    // it, or it was kept there while sealing failed.
-    for (mine, theirs) in now.all_mut().into_iter().zip(saved.all()) {
-        if mine.is_empty() {
-            mine.clone_from(theirs);
-        }
-    }
     now.clone().put(cfg);
     kept.push((file.to_owned(), saved));
     let sealed = keep_in(&mut kept, cfg, file);
+    // Marked only once secrets.bin holds what config.json now goes by: marked before,
+    // what an older noobify signed out of would come back next time.
+    if sealed && !ours {
+        cfg.secrets_sealed = true;
+        moved = true;
+    }
     if sealed && old_session.exists() {
         // librespot's plain copy, now sealed with the rest.
         let _ = std::fs::remove_file(&old_session);
@@ -383,6 +395,7 @@ mod tests {
         assert!(!dir.join("soundcloud.netrc").exists());
         let json = serde_json::to_string(&cfg).unwrap();
         assert!(!json.contains("fake-") && !json.contains("refresh_token") && !json.contains("discogs_token"), "{json}");
+        assert!(json.contains("\"secrets_sealed\":true"), "{json}");
 
         // Read afresh (the next start), they come back from secrets.bin alone.
         forget(&secrets);
@@ -390,22 +403,32 @@ mod tests {
         assert!(!settle(&mut next, &secrets));
         assert_eq!((next.refresh_token.as_str(), next.discogs_token.as_str(), next.lastfm_session.as_str()), ("fake-refresh-token", "fake-discogs-token", "fake-lastfm-session"));
 
-        // An older noobify signed in again meanwhile: its newer token wins.
+        // Signing out of one here forgets it, and it stays forgotten.
+        next.refresh_token.clear();
+        keep(&next, &secrets);
         forget(&secrets);
-        let mut older: Config = serde_json::from_str(r#"{"refresh_token": "fake-newer-token"}"#).unwrap();
-        assert!(settle(&mut older, &secrets));
-        assert_eq!((older.refresh_token.as_str(), older.discogs_token.as_str()), ("fake-newer-token", "fake-discogs-token"));
-
-        // Signing out of one forgets it; of everything, secrets.bin goes.
-        older.refresh_token.clear();
-        keep(&older, &secrets);
-        forget(&secrets);
-        let mut after = Config::default();
+        let mut after: Config = serde_json::from_str(&serde_json::to_string(&next).unwrap()).unwrap();
         settle(&mut after, &secrets);
-        assert!(after.refresh_token.is_empty());
-        assert_eq!(after.discogs_token, "fake-discogs-token");
-        Secrets::default().put(&mut after);
-        keep(&after, &secrets);
+        assert_eq!((after.refresh_token.as_str(), after.discogs_token.as_str()), ("", "fake-discogs-token"));
+
+        // An older noobify (which writes no mark) signed in to Spotify again: its newer
+        // token wins; what it had no token for was signed out of there, and goes here.
+        forget(&secrets);
+        let mut older: Config = serde_json::from_str(r#"{"refresh_token": "fake-newer-token", "lastfm_secret": "fake-lastfm-secret"}"#).unwrap();
+        assert!(settle(&mut older, &secrets));
+        assert_eq!((older.refresh_token.as_str(), older.lastfm_secret.as_str()), ("fake-newer-token", "fake-lastfm-secret"));
+        assert_eq!((older.discogs_token.as_str(), older.lastfm_session.as_str(), older.spotify_session.as_str()), ("", "", ""));
+        assert!(older.secrets_sealed && serde_json::to_string(&older).unwrap().contains("\"secrets_sealed\":true"));
+        forget(&secrets);
+        let mut again: Config = serde_json::from_str(&serde_json::to_string(&older).unwrap()).unwrap();
+        settle(&mut again, &secrets);
+        assert_eq!((again.refresh_token.as_str(), again.discogs_token.as_str()), ("fake-newer-token", ""), "as sealed");
+
+        // An older noobify signed out of everything: all of it goes.
+        forget(&secrets);
+        let mut out: Config = serde_json::from_str(r#"{"volume": 0.0}"#).unwrap();
+        assert!(settle(&mut out, &secrets));
+        assert!(!Secrets::of(&out).any());
         assert!(!secrets.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -418,7 +441,7 @@ mod tests {
         let secrets = dir.join("secrets.bin");
         std::fs::write(&secrets, b"not sealed by this account").unwrap();
         let mut cfg = Config::default();
-        assert!(!settle(&mut cfg, &secrets));
+        settle(&mut cfg, &secrets);
         assert!(cfg.refresh_token.is_empty());
         assert_eq!(std::fs::read(dir.join("secrets.damaged.bin")).unwrap(), b"not sealed by this account");
         let _ = std::fs::remove_dir_all(&dir);
