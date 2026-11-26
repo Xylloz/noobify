@@ -24,6 +24,7 @@
 <meta property="og:image" content="https://noobify.xyz/img/og.jpg">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="preload" href="/v/d/fonts/instrument-serif.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/v/d/fonts/instrument-serif-italic.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/v/d/fonts/instrument-sans.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" as="image" type="image/avif" imagesrcset="/img/vb-skyline-960.avif 960w, /img/vb-skyline-1440.avif 1440w, /img/vb-skyline-1920.avif 1920w" imagesizes="(max-aspect-ratio: 16/9) 178vh, 100vw">
 <link rel="stylesheet" href="/v/d/d.css">
@@ -181,10 +182,11 @@
         </div>
         <div class="mount" data-demo="visualiser">
           <div class="media demo-fallback">
-            <video muted loop playsinline preload="none" poster="/img/stage-poster-640.webp" width="1280" height="800" aria-label="The Stage visualiser moving to a song." data-autoplay>
-              <source src="/img/stage.webm" type="video/webm">
-              <source src="/img/stage.mp4" type="video/mp4">
-            </video>
+            <picture>
+              <source type="image/avif" srcset="/img/stage-poster-640.avif 640w, /img/stage-poster-1024.avif 1024w" sizes="(min-width: 1240px) 840px, calc(100vw - 80px)">
+              <source type="image/webp" srcset="/img/stage-poster-640.webp 640w, /img/stage-poster-1024.webp 1024w" sizes="(min-width: 1240px) 840px, calc(100vw - 80px)">
+              <img src="/img/stage-poster-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="The Stage visualiser: a wall of light in rows, tallest in the middle, over a floor that shines it back.">
+            </picture>
           </div>
         </div>
       </article>
@@ -193,7 +195,7 @@
         <div class="tile-copy">
           <p class="tag">Listening parties</p>
           <h3>Press play together.</h3>
-          <p>Send the invite link and friends hear what you play, in time, through pauses and skips. Up to 10 people, one shared queue, and each song shows who added it. No Premium, no accounts.</p>
+          <p>Send the invite link and up to ten friends listen with you, in time. The controls are shared from the start, so anyone can play, pause or skip, and a new song starts for everyone together. One shared queue, each song wearing who added it, and the room closes when the last person leaves. No Premium, no accounts.</p>
           <p class="aside">The people are made up. <em>The music is real.</em></p>
         </div>
           <div class="mount" data-demo="party">
@@ -253,10 +255,10 @@
         <div class="tile-copy">
           <p class="onair"><span class="onair-lamp" aria-hidden="true"></span>On air</p>
           <h3>Song radio, <em>all night.</em></h3>
-          <p>Start a radio from any song or artist, wherever it plays from. Fifty songs like it to begin with, and twenty-five more each time you reach the end, for as long as you're listening.</p>
+          <p>Start a radio from any song, artist, album or playlist, your Liked Songs or a crate, wherever it plays from. It never runs out: more songs like it keep coming as you listen and scroll.</p>
           <ul class="radio-specs">
             <li><b>8</b><span>songs before an artist comes back</span></li>
-            <li><b>1 in 7</b><span>at most, by the song's own artist</span></li>
+            <li><b>∞</b><span>it keeps going for as long as you do</span></li>
           </ul>
         </div>
         <div class="dial" aria-hidden="true">
@@ -265,9 +267,9 @@
             <div class="dial-ticks"></div>
             <ul class="dial-stations">
               <li>See You Again Radio</li>
-              <li>Nights Radio</li>
-              <li>Let's Groove Radio</li>
-              <li>Kill Bill Radio</li>
+              <li>SZA Radio</li>
+              <li>Liked Songs Radio</li>
+              <li>Blonde Radio</li>
             </ul>
             <span class="needle"></span>
           </div>
@@ -290,6 +292,16 @@
         </div>
       </article>
 
+      <article class="tile t-foryou reveal">
+        <p class="tag">Discovery</p>
+        <h3>More ways in.</h3>
+        <dl class="mini-list">
+          <div><dt>For You</dt><dd>Songs picked from what you actually play, beside your queue.</dd></div>
+          <div><dt>Discogs digging</dt><dd>Records sorted by how few people own them.</dd></div>
+          <div><dt>Not interested</dt><dd>Hide a crate or an artist, and less of its kind comes up.</dd></div>
+        </dl>
+      </article>
+
       <article class="tile t-mini reveal">
         <div class="tile-copy">
           <p class="tag">Mini player</p>
@@ -301,16 +313,6 @@
           <source type="image/webp" srcset="/img/mini-420.webp">
           <img src="/img/mini-420.png" width="420" height="128" loading="lazy" decoding="async" alt="The mini player: cover, title, artist and controls in a small window.">
         </picture>
-      </article>
-
-      <article class="tile t-foryou reveal">
-        <p class="tag">Discovery</p>
-        <h3>More ways in.</h3>
-        <dl class="mini-list">
-          <div><dt>For You</dt><dd>Songs picked from what you actually play, beside your queue.</dd></div>
-          <div><dt>Discogs digging</dt><dd>Records sorted by how few people own them.</dd></div>
-          <div><dt>Not interested</dt><dd>Hide a crate or an artist, and less of its kind comes up.</dd></div>
-        </dl>
       </article>
 
       <article class="tile t-keys reveal">
@@ -448,7 +450,7 @@
       <span class="numeral" aria-hidden="true">03</span>
       <div>
         <p class="kicker">Themes</p>
-        <h2 id="themes-h">Seven themes. <em>One follows your desktop.</em></h2>
+        <h2 id="themes-h">Seven themes.<br> <em>One follows your desktop.</em></h2>
         <p>Desktop takes its colours from your wallpaper, Wallpaper Engine included. Clear shows what's behind noobify through frosted glass. Ctrl+T steps through them.</p>
       </div>
     </header>
@@ -491,7 +493,7 @@
       <li><b>0</b><div><strong>bytes of your library on our side.</strong> Your library, songs, stats and settings are plain files on your disk, and nowhere else.</div></li>
       <li><b>0</b><div><strong>ads, trackers or analytics,</strong> in the app or on this page. Nothing reports back what you play.</div></li>
       <li><b>0</b><div><strong>changes to your Spotify account.</strong> noobify reads your playlists and likes, and never writes.</div></li>
-      <li class="one"><b>1</b><div><strong>small relay, for parties only.</strong> It passes the song and who's in the party between friends, wipes the room when the party ends, and keeps no addresses.</div></li>
+      <li class="one"><b>1</b><div><strong>small relay, for parties only.</strong> It passes the song and who's in the party between friends, closes the room when the last person leaves, and keeps no addresses.</div></li>
     </ul>
   </div>
 </section>
@@ -534,7 +536,7 @@
       </details>
       <details>
         <summary>What data do you keep?</summary>
-        <p>Nothing about you. Everything noobify knows, from your playlists to every play behind your stats, is in plain files in your own folder (<code>%APPDATA%\noobify</code>). During a listening party the relay passes on the song and each member's name and picture, and wipes the room when the party ends. <a class="link" href="/privacy">The privacy page</a> has the details.</p>
+        <p>Nothing about you. Everything noobify knows, from your playlists to every play behind your stats, is in plain files in your own folder (<code>%APPDATA%\noobify</code>). During a listening party the relay passes on the song and each member's name and picture, and the room is gone once the last person leaves. <a class="link" href="/privacy">The privacy page</a> has the details.</p>
       </details>
       <details>
         <summary>Do my friends need anything to join a party?</summary>
