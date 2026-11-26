@@ -73,6 +73,61 @@ pub struct Stretch {
     pub start: u64,
     pub last: u64,
     pub plays: Vec<Play>,
+    /// The reactions seen in it (sent by anyone, this noobify too), counted by who sent
+    /// them, which, and the song they landed on: one entry for each, not one for each
+    /// sent, and `MOST_REACTED` entries at most.
+    pub reactions: Vec<Reacted>,
+    /// Whether its reactions were kept: a recap from before they were has none, which
+    /// isn't the same as nobody reacting.
+    pub reacts_kept: bool,
+    /// The others' pictures as last seen in it (small JPEGs, as text: see
+    /// `along::base64`), by their id in it, for its recap once the party is gone.
+    pub faces: Vec<(String, String)>,
+}
+
+/// Reactions of one kind one person sent while one song played.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Reacted {
+    /// Which of `Stretch::plays` it landed on.
+    pub play: usize,
+    /// Who sent them, by their id in the party (empty: someone the relay couldn't name).
+    pub from: String,
+    /// Which, by the word the room knows it by (see `reactions::KINDS`).
+    pub emoji: String,
+    pub n: u32,
+}
+
+/// The most reaction entries a stretch keeps (each a song, a sender and an emoji, with
+/// a count): past it, only the counts of those already there go up.
+pub const MOST_REACTED: usize = 3000;
+
+/// Someone in a party, as its recap shows them: their id, and their name ("You" for
+/// this noobify).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Person {
+    pub id: String,
+    pub name: String,
+}
+
+/// A count of someone's (picks, reactions), the most first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tally {
+    pub who: Person,
+    pub n: usize,
+}
+
+/// The song of the party: the one most reacted to, or, with no reactions, the one
+/// heard longest.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Anthem {
+    /// Which of `Stretch::plays` (its first play, when it played more than once).
+    pub play: usize,
+    /// The reactions it got in all, and its most sent emoji.
+    pub reactions: u32,
+    pub emoji: Option<String>,
+    /// How long it was heard in all (ms).
+    pub heard: u64,
 }
 
 /// A stretch that ended: what the recap card shows.
@@ -95,6 +150,8 @@ pub struct Seen {
     pub host: String,
     pub people: Vec<(String, String)>,
     pub unnamed: usize,
+    /// The others' pictures, by their id in it, as this noobify has them now.
+    pub faces: Vec<(String, std::sync::Arc<Vec<u8>>)>,
     /// How many others are in it now.
     pub others: usize,
     pub song: Option<Song>,
@@ -150,7 +207,7 @@ impl Log {
                     step = Step::Resumed;
                 }
                 None => {
-                    self.now = Some(Stretch { room: s.room.clone(), me: s.me.clone(), hosted: s.hosting, start: at, last: at, ..Default::default() });
+                    self.now = Some(Stretch { room: s.room.clone(), me: s.me.clone(), hosted: s.hosting, start: at, last: at, reacts_kept: true, ..Default::default() });
                     if step == Step::Nothing {
                         step = Step::Changed;
                     }
@@ -174,6 +231,15 @@ impl Log {
                 }
             }
         }
+        // (Their pictures are kept for the recap: the party's go with it.)
+        for (id, pic) in &s.faces {
+            let text = crate::along::base64(pic);
+            match now.faces.iter_mut().find(|(i, _)| i == id) {
+                Some(f) if f.1 == text => {}
+                Some(f) => f.1 = text,
+                None => now.faces.push((id.clone(), text)),
+            }
+        }
         if let Some(song) = &s.song {
             match now.plays.last_mut().filter(|p| p.key == song.key) {
                 Some(p) => {
@@ -194,6 +260,19 @@ impl Log {
             }
         }
         step
+    }
+
+    /// `n` reactions `emoji` from `from` (their id in the party), seen now: on the song
+    /// playing. True when kept (there is a stretch, with a song in it).
+    pub fn react(&mut self, from: &str, emoji: &str, n: u32) -> bool {
+        let Some(now) = self.now.as_mut() else { return false };
+        let Some(play) = now.plays.len().checked_sub(1) else { return false };
+        match now.reactions.iter().position(|r| r.play == play && r.from == from && r.emoji == emoji) {
+            Some(i) => now.reactions[i].n = now.reactions[i].n.saturating_add(n),
+            None if now.reactions.len() < MOST_REACTED => now.reactions.push(Reacted { play, from: from.to_owned(), emoji: emoji.to_owned(), n }),
+            None => return false,
+        }
+        true
     }
 
     /// The stretch going on ends, its recap the newest.
@@ -240,19 +319,126 @@ impl Stretch {
         self.last.saturating_sub(self.start)
     }
 
-    /// How many songs each one picked, by name, the most first (then in the order they
-    /// first picked).
-    pub fn picks(&self) -> Vec<(String, usize)> {
-        let mut picks: Vec<(String, usize)> = Vec::new();
-        for p in &self.plays {
-            let name = self.name_of(&p.by);
-            match picks.iter_mut().find(|(n, _)| *n == name) {
-                Some(n) => n.1 += 1,
-                None => picks.push((name, 1)),
+
+    /// Everyone in it, each once: the host first, then in the order they were first
+    /// seen, this noobify ("You") among them.
+    pub fn everyone(&self) -> Vec<Person> {
+        let host = self.people.iter().filter(|(i, _)| i == crate::along::HOST);
+        let rest = self.people.iter().filter(|(i, _)| i != crate::along::HOST);
+        let mut all: Vec<Person> = Vec::new();
+        for (id, _) in host.chain(rest) {
+            let name = self.name_of(id);
+            if !all.iter().any(|p| p.name == name) {
+                all.push(Person { id: id.clone(), name });
             }
         }
-        picks.sort_by(|a, b| b.1.cmp(&a.1));
-        picks
+        if !all.iter().any(|p| p.name == "You") {
+            all.push(Person { id: self.me.clone(), name: "You".to_owned() });
+        }
+        all
+    }
+
+    /// Counts by person (`(their id, how many)`, as often as each comes), told apart by
+    /// name (one id can change hands): the most first, then in the order they first came.
+    fn tally<'a>(&self, items: impl Iterator<Item = (&'a str, usize)>) -> Vec<Tally> {
+        let mut all: Vec<Tally> = Vec::new();
+        for (id, n) in items {
+            let name = self.name_of(id);
+            match all.iter_mut().find(|t| t.who.name == name) {
+                Some(t) => t.n += n,
+                None => all.push(Tally { who: Person { id: id.to_owned(), name }, n }),
+            }
+        }
+        all.sort_by(|a, b| b.n.cmp(&a.n));
+        all
+    }
+
+    /// How many songs each one picked (see `tally`).
+    pub fn pickers(&self) -> Vec<Tally> {
+        self.tally(self.plays.iter().map(|p| (p.by.as_str(), 1)))
+    }
+
+    /// How many reactions each one sent (see `tally`).
+    pub fn reactors(&self) -> Vec<Tally> {
+        self.tally(self.reactions.iter().map(|r| (r.from.as_str(), r.n as usize)))
+    }
+
+    /// The party's DJ: who picked the most, with how many. Tied, they share it.
+    pub fn dj(&self) -> Option<(Vec<Person>, usize)> {
+        first_place(self.pickers())
+    }
+
+    /// Who reacted the most, with how many. Tied, they share it.
+    pub fn top_reactors(&self) -> Option<(Vec<Person>, usize)> {
+        first_place(self.reactors())
+    }
+
+    /// How many reactions there were in all.
+    pub fn reactions_total(&self) -> u64 {
+        self.reactions.iter().map(|r| r.n as u64).sum()
+    }
+
+    /// Reactions as (emoji, how many), the most first, then the first sent: of the
+    /// whole party, or of the plays `only` says.
+    fn emoji_counts(&self, only: impl Fn(usize) -> bool) -> Vec<(String, u64)> {
+        let mut all: Vec<(String, u64)> = Vec::new();
+        for r in self.reactions.iter().filter(|r| only(r.play)) {
+            match all.iter_mut().find(|(e, _)| *e == r.emoji) {
+                Some(e) => e.1 += r.n as u64,
+                None => all.push((r.emoji.clone(), r.n as u64)),
+            }
+        }
+        all.retain(|(_, n)| *n > 0);
+        all.sort_by(|a, b| b.1.cmp(&a.1));
+        all
+    }
+
+    /// The emoji of the night: the one sent most, with how many; on a tie, the one sent
+    /// first.
+    pub fn emoji_of_the_night(&self) -> Option<(String, u64)> {
+        self.emoji_counts(|_| true).into_iter().next()
+    }
+
+    /// The reactions a play got, by emoji, the most first.
+    pub fn reactions_on(&self, play: usize) -> Vec<(String, u64)> {
+        self.emoji_counts(|p| p == play)
+    }
+
+    /// The party's anthem: the song most reacted to; with no reactions at all, the one
+    /// heard longest. A song played twice counts as one; on a tie, the one played first.
+    pub fn anthem(&self) -> Option<Anthem> {
+        let mut songs: Vec<Anthem> = Vec::new();
+        let mut of_play: Vec<usize> = Vec::with_capacity(self.plays.len());
+        for (i, p) in self.plays.iter().enumerate() {
+            let at = match songs.iter().position(|a| self.plays[a.play].key == p.key) {
+                Some(at) => at,
+                None => {
+                    songs.push(Anthem { play: i, reactions: 0, emoji: None, heard: 0 });
+                    songs.len() - 1
+                }
+            };
+            songs[at].heard += p.heard;
+            of_play.push(at);
+        }
+        for r in &self.reactions {
+            if let Some(&at) = of_play.get(r.play) {
+                songs[at].reactions = songs[at].reactions.saturating_add(r.n);
+            }
+        }
+        let reacted = songs.iter().any(|a| a.reactions > 0);
+        let score = |a: &Anthem| if reacted { a.reactions as u64 } else { a.heard };
+        let best = songs.iter().map(score).max()?;
+        let mut anthem = songs.iter().find(|a| score(a) == best)?.clone();
+        if reacted {
+            let key = &self.plays[anthem.play].key;
+            anthem.emoji = self.emoji_counts(|p| self.plays.get(p).is_some_and(|p| p.key == *key)).into_iter().next().map(|(e, _)| e);
+        }
+        Some(anthem)
+    }
+
+    /// Someone's picture as it was last seen in the party, if they had one.
+    pub fn face(&self, id: &str) -> Option<Vec<u8>> {
+        self.faces.iter().find(|(i, _)| i == id).and_then(|(_, text)| crate::along::unbase64(text))
     }
 
     /// The artist most played in it, by its songs' lead artists, with how many of
@@ -260,7 +446,8 @@ impl Stretch {
     pub fn top_artist(&self) -> Option<(String, usize)> {
         let mut count: Vec<(String, usize)> = Vec::new();
         for p in &self.plays {
-            let lead = p.track.artists.split([',', '&']).next().unwrap_or_default().trim();
+            let lead = crate::stats::first_artist(&p.track);
+            let lead = lead.as_str();
             if lead.is_empty() {
                 continue;
             }
@@ -327,6 +514,13 @@ pub fn with_names(names: &[String]) -> Option<String> {
         [a, b, c] => format!("{a}, {b} and {c}"),
         [a, b, rest @ ..] => format!("{a}, {b} and {} others", rest.len()),
     })
+}
+
+/// Who is first in `tally` (the most first) and with how many: everyone tied for it,
+/// as people share a first place; nobody when none has any.
+fn first_place(tally: Vec<Tally>) -> Option<(Vec<Person>, usize)> {
+    let most = tally.first().map(|t| t.n).filter(|n| *n > 0)?;
+    Some((tally.into_iter().take_while(|t| t.n == most).map(|t| t.who).collect(), most))
 }
 
 fn now_ms() -> u64 {
@@ -398,6 +592,8 @@ struct Kept {
     others: bool,
     /// Kept only in memory (a test run's made-up recap).
     memory_only: bool,
+    /// The stretch changed between looks (a reaction): written down at the next.
+    dirty: bool,
 }
 
 static KEPT_LOG: Mutex<Option<Kept>> = Mutex::new(None);
@@ -411,7 +607,7 @@ fn with_log<R>(f: impl FnOnce(&mut Kept) -> R) -> R {
     let kept = kept.get_or_insert_with(|| {
         let (log, ended) = if cfg!(test) { (Log::default(), false) } else { Log::read(&crate::config::dir()) };
         let showing = ended.then(|| log.past.first().map(Recap::id)).flatten();
-        Kept { log, written: 0, showing, link: None, last_link: None, others: false, memory_only: cfg!(test) }
+        Kept { log, written: 0, showing, link: None, last_link: None, others: false, memory_only: cfg!(test), dirty: false }
     });
     f(kept)
 }
@@ -475,7 +671,7 @@ pub fn tick() {
         if k.log.now.is_none() && step != Step::Ended {
             ENDED.store(false, Ordering::Relaxed);
         }
-        let due = step != Step::Nothing || (k.log.now.is_some() && at.saturating_sub(k.written) >= SAVE_EVERY);
+        let due = step != Step::Nothing || std::mem::take(&mut k.dirty) || (k.log.now.is_some() && at.saturating_sub(k.written) >= SAVE_EVERY);
         if write && due {
             k.log.write_now(&dir);
             k.written = at;
@@ -485,6 +681,20 @@ pub fn tick() {
     if shown {
         crate::remote::repaint();
     }
+}
+
+/// `n` reactions of kind `kind` (see `reactions::KINDS`) from `from` (their id in the
+/// party), seen here now: kept with the song playing, and written down at the next look.
+pub fn reacted(from: &str, kind: usize, n: usize) {
+    let Some((emoji, _)) = crate::reactions::KINDS.get(kind) else { return };
+    if n == 0 || crate::along::is_demo() {
+        return;
+    }
+    with_log(|k| {
+        if k.log.react(from, emoji, n.min(u32::MAX as usize) as u32) {
+            k.dirty = true;
+        }
+    });
 }
 
 /// What this noobify sees of its party now (`None`: not in one).
@@ -502,6 +712,7 @@ fn seen() -> Option<Seen> {
             s.me = p.me.clone();
             s.host = p.host.name.clone();
             s.people = std::iter::once(&p.host).chain(&p.members).filter(|m| !m.name.is_empty()).map(|m| (m.id.clone(), m.name.clone())).collect();
+            s.faces = std::iter::once(&p.host).chain(&p.members).filter(|m| m.id != p.me).filter_map(|m| Some((m.id.clone(), along::face(&m.id)?))).collect();
             s.unnamed = p.unnamed;
         }
         // (An older host says nothing of who is in its party.)
@@ -559,18 +770,13 @@ pub fn saved(id: u64) {
     });
 }
 
-/// `--party-recap`: a recap to look at, of a made-up party, shown (and kept only in
-/// memory). `--party-recap past` keeps it among the past ones without showing it.
-pub fn demo_recap(songs: &[Track], show: bool) {
-    let start = now_ms() - 83 * 60_000;
-    let people = vec![("host".to_owned(), "Mara".to_owned()), ("a1".to_owned(), "You".to_owned()), ("b2".to_owned(), "Jules".to_owned()), ("c3".to_owned(), "Theo".to_owned())];
-    let by = ["host", "b2", "a1", "host", "c3", "host", "b2", "host"];
-    let plays = songs.iter().cycle().take(by.len()).zip(by).enumerate().map(|(i, (t, by))| {
-        let mix = (i != 4).then(|| t.clone());
-        Play { key: format!("{}#{i}", t.uri), track: t.clone(), mix, by: by.to_owned(), at: start + i as u64 * 240_000, heard: 200_000 }
-    }).collect();
-    let stretch = Stretch { room: "noobify-demo".into(), me: "a1".into(), hosted: false, host: "Mara".into(), people, unnamed: 0, start, last: now_ms(), plays };
-    let recap = Recap { stretch, name: None, saved: false };
+/// `--party-recap [rich|small|old|crowd] [past|mix]`: a recap to look at, of a made-up
+/// party, shown (and kept only in memory). `rich`: six people, 24 songs and reactions;
+/// `small`: two minutes, one song, nobody reacting; `old`: one kept before reactions
+/// were (and pictures); `crowd`: ten people with long names, songs without covers, you
+/// alone at the end. `past` keeps it among the past ones without showing it.
+pub fn demo_recap(songs: &[Track], how: &str, show: bool) {
+    let recap = demo(songs, how, now_ms());
     let id = recap.id();
     with_log(|k| {
         k.memory_only = true;
@@ -581,6 +787,64 @@ pub fn demo_recap(songs: &[Track], show: bool) {
             k.link = Some((id, format!("{}/demo", crate::along::site())));
         }
     });
+}
+
+/// The made-up recap `demo_recap` shows, ending at `end`.
+fn demo(songs: &[Track], how: &str, end: u64) -> Recap {
+    // (The showcase's friends and pictures, when a test run has them: see `show_set`.)
+    let shown: Vec<(String, Option<Vec<u8>>)> = crate::show_set().map(|s| s.party.iter().map(|f| (f.name.clone(), crate::show_bytes(&f.picture).and_then(|b| crate::profile::shrunk(&b, u32::MAX)))).collect()).unwrap_or_default();
+    let names: Vec<String> = match how {
+        "crowd" => ["Maximilian Alexander-Featherstone", "Anastasia Wolkonsky-Bergström", "Jules", "Bartholomew \"Bart\" Okonkwo-Lindqvist", "Theo", "Priyanka Ramaswamy-Delacroix", "Sam", "Christopher-Jean Montgomery III", "Ines"].map(str::to_owned).to_vec(),
+        _ if shown.len() >= 5 => shown.iter().map(|(n, _)| n.clone()).collect(),
+        _ => ["Mara", "Jules", "Theo", "Priya", "Sam"].map(str::to_owned).to_vec(),
+    };
+    let ids: Vec<String> = std::iter::once("host".to_owned()).chain((1..names.len()).map(|i| format!("f{i}"))).collect();
+    let mut people: Vec<(String, String)> = ids.iter().cloned().zip(names.iter().cloned()).collect();
+    people.insert(1, ("me".to_owned(), "You".to_owned()));
+    let faces = if how == "old" { Vec::new() } else { ids.iter().zip(&shown).filter_map(|(id, (_, pic))| Some((id.clone(), crate::along::base64(pic.as_ref()?)))).collect() };
+    // Who picked each song, and how long it was heard (s).
+    let (by, heard): (Vec<&str>, Vec<u64>) = match how {
+        "small" => (vec!["host"], vec![110]),
+        "old" => (vec!["host", "f1", "me", "host", "f2", "host", "f1", "host"], vec![200; 8]),
+        "crowd" => ((0..14).map(|i| ["host", "f1", "f2", "me", "f3", "f4", "f5", "f6", "f7", "f8"][i % 10]).collect(), (0..14).map(|i| if i == 5 { 20 } else { 180 }).collect()),
+        _ => {
+            let by = ["host", "f1", "me", "host", "f2", "f3", "host", "f1", "f4", "me", "host", "f2", "f1", "host", "f3", "me", "f4", "host", "f1", "f2", "host", "me", "f3", "host"];
+            (by.to_vec(), (0..24).map(|i| if i == 6 || i == 15 { 24 } else { 150 + (i as u64 * 37) % 90 }).collect())
+        }
+    };
+    let length: u64 = if how == "small" { 120_000 } else { heard.iter().sum::<u64>() * 1000 + 60_000 };
+    let start = end - length;
+    let mut at = start + 5_000;
+    let count = songs.len().max(1);
+    let plays = by.iter().zip(&heard).enumerate().map(|(i, (by, secs))| {
+        let mut t = songs.get(i % count).cloned().unwrap_or_else(|| Track { uri: format!("youtube:demo{i}"), name: format!("Song {i}"), artists: "Someone".into(), ..Default::default() });
+        if how == "crowd" {
+            t.art = None;
+        }
+        let mix = (i != 4).then(|| t.clone());
+        let p = Play { key: format!("{}#{}", t.uri, i % count), track: t, mix, by: (*by).to_owned(), at, heard: secs * 1000 };
+        at += secs * 1000 + 2000;
+        p
+    }).collect();
+    let mut reactions = Vec::new();
+    if how == "rich" || how.is_empty() {
+        // A night of reactions: fire for the ninth song most of all.
+        let words = ["fire", "heart", "laugh", "hands", "skull", "wow", "notes", "cry"];
+        for play in 0..by.len() {
+            for (k, from) in ["host", "me", "f1", "f2", "f3", "f4"].iter().enumerate() {
+                let roll = (play * 7 + k * 13) % 11;
+                if roll < 4 {
+                    let emoji = words[(play + k * 3 + roll) % if play % 3 == 0 { 3 } else { 8 }];
+                    let n = 1 + ((play + k) % 3) as u32 + if *from == "f1" { 2 } else { 0 };
+                    reactions.push(Reacted { play, from: (*from).to_owned(), emoji: emoji.to_owned(), n });
+                }
+            }
+        }
+        reactions.push(Reacted { play: 8, from: "f2".into(), emoji: "fire".into(), n: 14 });
+        reactions.push(Reacted { play: 8, from: "me".into(), emoji: "fire".into(), n: 6 });
+    }
+    let stretch = Stretch { room: "noobify-demo".into(), me: "me".into(), hosted: false, host: names[0].clone(), people, unnamed: 0, start, last: end, plays, reactions, reacts_kept: how != "old", faces };
+    Recap { stretch, name: None, saved: false }
 }
 
 #[cfg(test)]
@@ -594,7 +858,7 @@ mod tests {
 
     fn seen(room: &str, others: usize, song: Option<Song>) -> Seen {
         let people = vec![("host".to_owned(), "Ana".to_owned()), ("me1".to_owned(), "Me".to_owned()), ("bo1".to_owned(), "Bo".to_owned())];
-        Seen { room: room.into(), me: "me1".into(), hosting: false, host: "Ana".into(), people, unnamed: 0, others, song, playing: true }
+        Seen { room: room.into(), me: "me1".into(), hosting: false, host: "Ana".into(), people, unnamed: 0, faces: Vec::new(), others, song, playing: true }
     }
 
     /// Plays `songs` one after another for `secs` each, a look every second from `at`.
@@ -621,7 +885,7 @@ mod tests {
         assert_eq!(r.start, 1_001_000);
         assert_eq!(r.plays.iter().map(|p| p.key.as_str()).collect::<Vec<_>>(), ["youtube:b1", "youtube:c2"]);
         assert_eq!(r.plays[0].heard, 39_000);
-        assert_eq!(r.picks(), [("Ana".to_owned(), 1), ("Bo".to_owned(), 1)]);
+        assert_eq!(picks(r), [("Ana".to_owned(), 1), ("Bo".to_owned(), 1)]);
         assert_eq!(r.others(), ["Ana", "Bo"]);
         assert_eq!(r.people_count(), 3);
     }
@@ -679,7 +943,7 @@ mod tests {
         // b2 and d4 skipped; a1 once; e5 last, so kept however short.
         assert_eq!(songs.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>(), ["youtube:a1", "youtube:c3", "youtube:e5"]);
         assert_eq!(left, 1);
-        assert_eq!(log.past[0].stretch.picks(), [("Ana".to_owned(), 4), ("Bo".to_owned(), 3), ("You".to_owned(), 1)]);
+        assert_eq!(picks(&log.past[0].stretch), [("Ana".to_owned(), 4), ("Bo".to_owned(), 3), ("You".to_owned(), 1)]);
     }
 
     #[test]
@@ -742,5 +1006,165 @@ mod tests {
         assert_eq!(n(&[]), None);
         assert_eq!(n(&["Ana", "Bo", "Cy"]).unwrap(), "Ana, Bo and Cy");
         assert_eq!(n(&["Ana", "Bo", "Cy", "Di", "Ed"]).unwrap(), "Ana, Bo and 3 others");
+    }
+
+    fn picks(s: &Stretch) -> Vec<(String, usize)> {
+        s.pickers().into_iter().map(|t| (t.who.name, t.n)).collect()
+    }
+
+    fn names(people: &[Person]) -> Vec<&str> {
+        people.iter().map(|p| p.name.as_str()).collect()
+    }
+
+    /// A stretch with these songs (key, who picked it, seconds heard) played in it.
+    fn stretch(plays: &[(&str, &str, u64)]) -> Stretch {
+        let people = vec![("host".to_owned(), "Ana".to_owned()), ("me1".to_owned(), "Me".to_owned()), ("bo1".to_owned(), "Bo".to_owned()), ("cy1".to_owned(), "Cy".to_owned())];
+        let plays = plays.iter().enumerate().map(|(i, (key, by, secs))| Play { key: (*key).into(), track: Track { uri: (*key).into(), name: (*key).into(), ..Default::default() }, mix: None, by: (*by).into(), at: i as u64, heard: secs * 1000 }).collect();
+        Stretch { room: "r".into(), me: "me1".into(), host: "Ana".into(), people, plays, reacts_kept: true, ..Default::default() }
+    }
+
+    fn react(s: &mut Stretch, play: usize, from: &str, emoji: &str, n: u32) {
+        s.reactions.push(Reacted { play, from: from.into(), emoji: emoji.into(), n });
+    }
+
+    #[test]
+    fn the_dj_picked_the_most_and_a_tie_is_shared() {
+        let s = stretch(&[("a", "host", 60), ("b", "bo1", 60), ("c", "host", 60), ("d", "me1", 60), ("e", "bo1", 60)]);
+        let (djs, n) = s.dj().unwrap();
+        assert_eq!((names(&djs), n), (vec!["Ana", "Bo"], 2));
+        assert_eq!(picks(&s), [("Ana".to_owned(), 2), ("Bo".to_owned(), 2), ("You".to_owned(), 1)]);
+        let s = stretch(&[("a", "me1", 60), ("b", "me1", 60), ("c", "host", 60)]);
+        let (djs, n) = s.dj().unwrap();
+        assert_eq!((names(&djs), n), (vec!["You"], 2));
+        assert_eq!(stretch(&[]).dj(), None);
+        // Everyone, the host first and you among them, picks or not.
+        assert_eq!(names(&s.everyone()), ["Ana", "You", "Bo", "Cy"]);
+    }
+
+    #[test]
+    fn the_anthem_is_the_song_most_reacted_to_else_the_one_heard_longest() {
+        let mut s = stretch(&[("a", "host", 200), ("b", "bo1", 100), ("a", "me1", 50), ("c", "cy1", 300)]);
+        // Nobody reacted: the one heard longest, a song played twice as one.
+        assert_eq!(s.anthem(), Some(Anthem { play: 3, reactions: 0, emoji: None, heard: 300_000 }));
+        let mut again = s.clone();
+        again.plays[2].heard = 120_000;
+        assert_eq!(again.anthem().map(|a| (a.play, a.heard)), Some((0, 320_000)));
+        // Reactions: the song with the most, wherever they landed on it, and its emoji.
+        react(&mut s, 0, "bo1", "heart", 2);
+        react(&mut s, 2, "cy1", "fire", 3);
+        react(&mut s, 2, "bo1", "fire", 1);
+        react(&mut s, 1, "host", "laugh", 5);
+        assert_eq!(s.anthem(), Some(Anthem { play: 0, reactions: 6, emoji: Some("fire".into()), heard: 250_000 }));
+        // A tie goes to the song played first.
+        react(&mut s, 1, "host", "wow", 1);
+        assert_eq!(s.anthem().map(|a| (a.play, a.emoji)), Some((0, Some("fire".into()))));
+        assert_eq!(stretch(&[]).anthem(), None);
+    }
+
+    #[test]
+    fn the_emoji_of_the_night_and_who_reacted_most() {
+        let mut s = stretch(&[("a", "host", 60), ("b", "bo1", 60)]);
+        assert_eq!((s.emoji_of_the_night(), s.top_reactors(), s.reactions_total()), (None, None, 0));
+        react(&mut s, 0, "bo1", "skull", 3);
+        react(&mut s, 0, "me1", "heart", 2);
+        react(&mut s, 1, "me1", "heart", 1);
+        react(&mut s, 1, "cy1", "fire", 1);
+        // Skulls and hearts tie at three: the one sent first.
+        assert_eq!(s.emoji_of_the_night(), Some(("skull".to_owned(), 3)));
+        // You and Bo tie at three: you share it.
+        let (who, n) = s.top_reactors().unwrap();
+        assert_eq!((names(&who), n), (vec!["Bo", "You"], 3));
+        react(&mut s, 1, "me1", "fire", 1);
+        let (who, n) = s.top_reactors().unwrap();
+        assert_eq!((names(&who), n), (vec!["You"], 4));
+        assert_eq!(s.reactions_total(), 8);
+        assert_eq!(s.reactions_on(1), [("fire".to_owned(), 2), ("heart".to_owned(), 1)]);
+        // Someone the relay couldn't name counts, as someone.
+        react(&mut s, 1, "", "notes", 9);
+        assert_eq!(names(&s.top_reactors().unwrap().0), ["Someone"]);
+    }
+
+    #[test]
+    fn reactions_are_kept_by_song_sender_and_emoji_within_a_cap() {
+        let mut log = Log::default();
+        let mut at = 0;
+        // No stretch (or no song in it) yet: nothing to land on.
+        assert!(!log.react("bo1", "heart", 1));
+        play(&mut log, &mut at, "r", &[(song("a1", "host"), 3)]);
+        assert!(log.react("bo1", "heart", 2) && log.react("bo1", "heart", 3) && log.react("me1", "heart", 1));
+        play(&mut log, &mut at, "r", &[(song("b2", "bo1"), 3)]);
+        assert!(log.react("bo1", "heart", 1));
+        let now = log.now.as_ref().unwrap();
+        assert!(now.reacts_kept);
+        assert_eq!(now.reactions, [Reacted { play: 0, from: "bo1".into(), emoji: "heart".into(), n: 5 }, Reacted { play: 0, from: "me1".into(), emoji: "heart".into(), n: 1 }, Reacted { play: 1, from: "bo1".into(), emoji: "heart".into(), n: 1 }]);
+        // Past the cap, only what is there counts up.
+        let now = log.now.as_mut().unwrap();
+        now.reactions.extend((0..MOST_REACTED).map(|i| Reacted { play: 1, from: format!("x{i}"), emoji: "fire".into(), n: 1 }));
+        now.reactions.truncate(MOST_REACTED);
+        assert!(!log.react("cy1", "wow", 1));
+        assert!(log.react("bo1", "heart", 1));
+        // And they go with the stretch to its recap, written down and read back.
+        log.step(None, at);
+        let back: Vec<Recap> = serde_json::from_slice(&serde_json::to_vec(&log.past).unwrap()).unwrap();
+        assert_eq!(back[0].stretch.reactions.len(), MOST_REACTED);
+        assert_eq!(back[0].stretch.reactions_total(), log.past[0].stretch.reactions_total());
+    }
+
+    #[test]
+    fn pictures_seen_in_the_party_are_kept_for_its_recap() {
+        let mut log = Log::default();
+        let mut s = seen("r", 2, Some(song("a1", "host")));
+        s.faces = vec![("bo1".into(), std::sync::Arc::new(vec![1, 2, 3, 250]))];
+        log.step(Some(&s), 0);
+        s.faces = vec![("bo1".into(), std::sync::Arc::new(vec![9, 9]))];
+        log.step(Some(&s), 1000);
+        s.faces.clear();
+        log.step(Some(&s), 2000);
+        log.step(None, 3000);
+        let r = &log.past[0].stretch;
+        assert_eq!(r.face("bo1"), Some(vec![9, 9]));
+        assert_eq!(r.face("host"), None);
+    }
+
+    #[test]
+    fn recaps_kept_before_reactions_still_read() {
+        // As 0.5.0-beta.8 wrote them: no reactions, pictures or `reacts_kept`.
+        let old = r#"[{"stretch":{"room":"r","me":"me1","hosted":false,"host":"Ana","people":[["host","Ana"],["me1","Me"]],"unnamed":0,"start":1000,"last":400000,
+            "plays":[{"key":"youtube:a","track":{"uri":"youtube:a","name":"A","artists":"X"},"mix":null,"by":"host","at":1000,"heard":200000},
+                     {"key":"youtube:b","track":{"uri":"youtube:b","name":"B","artists":"Y"},"mix":null,"by":"me1","at":201000,"heard":90000}]},
+            "name":null,"saved":true}]"#;
+        let now = r#"{"room":"r2","me":"me1","hosted":true,"host":"Me","people":[],"unnamed":0,"start":500000,"last":560000,"plays":[]}"#;
+        let dir = std::env::temp_dir().join(format!("noobify-party-log-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("parties.json"), old).unwrap();
+        std::fs::write(dir.join("party-now.json"), now).unwrap();
+        let (log, ended) = Log::read(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ended);
+        assert_eq!(log.past.len(), 2);
+        let r = &log.past[1];
+        assert!(r.saved && !r.stretch.reacts_kept && r.stretch.reactions.is_empty() && r.stretch.faces.is_empty());
+        // Its anthem is the song heard longest; nothing of reactions.
+        assert_eq!(r.stretch.anthem().map(|a| (a.play, a.reactions)), Some((0, 0)));
+        assert_eq!((r.stretch.emoji_of_the_night(), r.stretch.top_reactors()), (None, None));
+        assert_eq!(names(&r.stretch.dj().unwrap().0), ["Ana", "You"]);
+        // The one left in the middle of a party: an empty recap, not a broken one.
+        let r = &log.past[0].stretch;
+        assert!(r.plays.is_empty() && r.anthem().is_none() && r.dj().is_none());
+        assert_eq!(names(&r.everyone()), ["You"]);
+    }
+
+    #[test]
+    fn the_made_up_recaps_hold_together() {
+        let songs: Vec<Track> = (0..30).map(|i| Track { uri: format!("youtube:s{i}"), name: format!("Song {i}"), artists: format!("Artist {}", i % 3), ..Default::default() }).collect();
+        let rich = demo(&songs, "rich", 10_000_000);
+        assert_eq!((rich.stretch.plays.len(), rich.stretch.people_count()), (24, 6));
+        assert_eq!(rich.stretch.emoji_of_the_night().map(|e| e.0), Some("fire".to_owned()));
+        assert_eq!(rich.stretch.anthem().map(|a| a.play), Some(8));
+        let small = demo(&songs, "small", 10_000_000);
+        assert_eq!((small.stretch.plays.len(), small.stretch.length(), small.stretch.reactions_total()), (1, 120_000, 0));
+        assert!(!demo(&songs, "old", 10_000_000).stretch.reacts_kept);
+        assert_eq!(demo(&songs, "crowd", 10_000_000).stretch.people_count(), 10);
     }
 }
