@@ -68,7 +68,7 @@ addEventListener("DOMContentLoaded", () => {
       img.classList.add("swapping");
       sources.forEach((s) => (s.srcset = sized(name, s.type === "image/avif" ? "avif" : "webp")));
       img.src = `/img/${name}-1024.png`;
-      img.alt = `noobify in the ${b.textContent.trim()} theme.`;
+      img.alt = `noobify in the ${b.querySelector(".sw-n").textContent} theme.`;
       caption.textContent = b.dataset.cap;
     };
     img.addEventListener("load", () => img.classList.remove("swapping"));
