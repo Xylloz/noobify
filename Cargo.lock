@@ -2512,6 +2512,7 @@ dependencies = [
  "librespot-metadata",
  "librespot-oauth",
  "librespot-playback",
+ "librespot-protocol",
  "lofty",
  "log",
  "memmap2",

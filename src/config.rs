@@ -19,7 +19,13 @@ pub struct Config {
     /// Hosting a listening party, everyone in it may skip, pause, jump and change the
     /// queue's order, not only the host (anyone may add songs either way).
     pub party_control: bool,
+    /// The Spotify sign-in, and the playback session's own (librespot's credentials).
+    /// These and the other tokens below are kept in secrets.bin, sealed, and never
+    /// written here (see `secrets`); only read from here, from before that.
+    #[serde(skip_serializing_if = "crate::secrets::kept_apart")]
     pub refresh_token: String,
+    #[serde(skip_serializing_if = "crate::secrets::kept_apart")]
+    pub spotify_session: String,
     pub volume: f32,
     /// Show lyrics in the Now Playing view.
     pub lyrics: bool,
@@ -138,16 +144,20 @@ pub struct Config {
     /// The SoundCloud profile whose likes and playlists show in the library (its name
     /// as in its links), and optionally that account's token, for private ones.
     pub soundcloud_user: String,
+    #[serde(skip_serializing_if = "crate::secrets::kept_apart")]
     pub soundcloud_token: String,
     /// Last.fm: the API key and shared secret of an API account, then the listener's
     /// own account once connected, and whether plays are sent to it.
     pub lastfm_key: String,
+    #[serde(skip_serializing_if = "crate::secrets::kept_apart")]
     pub lastfm_secret: String,
     pub lastfm_user: String,
+    #[serde(skip_serializing_if = "crate::secrets::kept_apart")]
     pub lastfm_session: String,
     pub scrobble: bool,
     /// Discogs: the listener's personal access token, which unlocks digging through
     /// its catalogue, and what that dig is kept to (see `discogs::Wanted`).
+    #[serde(skip_serializing_if = "crate::secrets::kept_apart")]
     pub discogs_token: String,
     pub discogs: crate::discogs::Wanted,
     /// Updates: download a newer version when one is found (true), or only say so.
@@ -169,7 +179,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, party_control: false, refresh_token: String::new(), volume: 0.7, lyrics: true, level_volume: true, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_full: 0, media_keys: true, global_keys: true, viz_style: 0, viz_in_bar: true, bar_viz: 0, theme: 5, autoplay: true, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, dig_list: 1, video: true, video_focus: false, video_rev: 0, calm: false, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: false, update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), discogs_token: String::new(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: false, theater: false, video_share: 0.5, video_px: 0 }
+        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, party_control: false, refresh_token: String::new(), spotify_session: String::new(), volume: 0.7, lyrics: true, level_volume: true, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_full: 0, media_keys: true, global_keys: true, viz_style: 0, viz_in_bar: true, bar_viz: 0, theme: 5, autoplay: true, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, dig_list: 1, video: true, video_focus: false, video_rev: 0, calm: false, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: false, update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), discogs_token: String::new(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: false, theater: false, video_share: 0.5, video_px: 0 }
     }
 }
 
@@ -204,7 +214,18 @@ fn migrated(cfg: &mut Config) {
 }
 
 pub fn load() -> Config {
-    let mut cfg = SETTINGS.read(Config::clone);
+    loaded(&SETTINGS, &crate::secrets::file())
+}
+
+/// The settings with the tokens filled in from `secrets`; any still in plain text in
+/// config.json are sealed, and it is written again without them.
+fn loaded(settings: &crate::store::Store<Config>, secrets: &std::path::Path) -> Config {
+    let mut cfg = settings
+        .edit_if(|cfg| {
+            let moved = crate::secrets::settle(cfg, secrets);
+            (cfg.clone(), moved)
+        })
+        .unwrap_or_default();
     migrated(&mut cfg);
     cfg
 }
@@ -212,9 +233,16 @@ pub fn load() -> Config {
 /// Changes the settings, one change at a time, so background threads never clobber
 /// each other's fields. Settings that can't be read just now are left as they are.
 pub fn update(f: impl FnOnce(&mut Config)) {
-    SETTINGS.edit(|cfg| {
+    changed(&SETTINGS, &crate::secrets::file(), f);
+}
+
+fn changed(settings: &crate::store::Store<Config>, secrets: &std::path::Path, f: impl FnOnce(&mut Config)) {
+    settings.edit(|cfg| {
+        crate::secrets::settle(cfg, secrets);
         migrated(cfg);
-        f(cfg)
+        f(cfg);
+        // (Before config.json is written without them.)
+        crate::secrets::keep(cfg, secrets);
     });
 }
 
@@ -246,6 +274,55 @@ mod tests {
         // Once kept, as kept.
         let kept: super::Config = serde_json::from_str(&serde_json::to_string(&super::Config::default()).unwrap()).unwrap();
         assert!(!kept.tour_seen);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tokens_move_out_of_config_json_and_never_go_back() {
+        use std::path::PathBuf;
+        fn folder() -> PathBuf {
+            std::env::temp_dir().join(format!("noobify-test-config-secrets-{}", std::process::id()))
+        }
+        fn file() -> PathBuf {
+            folder().join("config.json")
+        }
+        static SETTINGS: crate::store::Store<super::Config> = crate::store::Store::pretty(file, "the test settings");
+        let _ = std::fs::remove_dir_all(folder());
+        std::fs::create_dir_all(folder()).unwrap();
+        std::fs::write(file(), r#"{"discord": false, "discord_rev": 1, "tour_seen": true, "volume": 0.0, "refresh_token": "fake-refresh-token", "client_id": "fake-client", "discogs_token": "fake-discogs-token", "lastfm_key": "fake-key", "lastfm_secret": "fake-lastfm-secret", "lastfm_session": "fake-lastfm-session", "soundcloud_token": "fake-soundcloud-token"}"#).unwrap();
+        let secrets = folder().join("secrets.bin");
+        let cfg = super::loaded(&SETTINGS, &secrets);
+        assert_eq!((cfg.refresh_token.as_str(), cfg.lastfm_session.as_str()), ("fake-refresh-token", "fake-lastfm-session"), "the sign-in is kept");
+        let written = std::fs::read_to_string(file()).unwrap();
+        for gone in ["fake-refresh-token", "refresh_token", "fake-discogs-token", "fake-lastfm-secret", "fake-lastfm-session", "fake-soundcloud-token"] {
+            assert!(!written.contains(gone), "{gone} in {written}");
+        }
+        // Not secrets: the app's id and Last.fm's API key, which goes in every link.
+        assert!(written.contains("fake-client") && written.contains("fake-key") && written.contains("\"tour_seen\": true"));
+        assert!(!String::from_utf8_lossy(&std::fs::read(&secrets).unwrap()).contains("fake-"));
+
+        // Signing in and out again changes secrets.bin only.
+        super::changed(&SETTINGS, &secrets, |c| c.refresh_token = "fake-other-token".into());
+        assert!(!std::fs::read_to_string(file()).unwrap().contains("fake-other-token"));
+        assert_eq!(super::loaded(&SETTINGS, &secrets).refresh_token, "fake-other-token");
+        super::changed(&SETTINGS, &secrets, |c| {
+            for s in [&mut c.refresh_token, &mut c.discogs_token, &mut c.lastfm_secret, &mut c.lastfm_session, &mut c.soundcloud_token] {
+                s.clear();
+            }
+        });
+        assert!(!secrets.exists(), "signed out of everything, secrets.bin goes");
+        let _ = std::fs::remove_dir_all(folder());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_settings_written_hold_no_secrets() {
+        let cfg = super::Config { refresh_token: "fake-refresh-token".into(), spotify_session: "fake-session".into(), soundcloud_token: "fake-sc".into(), lastfm_secret: "fake-secret".into(), lastfm_session: "fake-sk".into(), discogs_token: "fake-discogs".into(), ..Default::default() };
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains("fake-"), "{json}");
+        for field in ["refresh_token", "spotify_session", "soundcloud_token", "lastfm_secret", "lastfm_session", "discogs_token"] {
+            assert!(!json.contains(field), "{field} in {json}");
+        }
     }
 
     #[test]

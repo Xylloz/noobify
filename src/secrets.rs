@@ -1,0 +1,439 @@
+//! The sign-ins and tokens noobify keeps (Spotify's refresh token and its playback
+//! session, the SoundCloud and Discogs tokens, Last.fm's shared secret and session),
+//! kept apart from the settings in secrets.bin, sealed by Windows for this Windows
+//! account (DPAPI): copied off the computer, sent along with a bug report or read by
+//! another account, it is noise. config.json, which people do send and copy, holds
+//! none of them.
+//!
+//! In memory they are fields of `Config` as before, so nothing that uses them changes:
+//! `settle` fills them in from secrets.bin as the settings are read, and `keep` writes
+//! them there whenever a change to the settings changes them, before config.json is
+//! written without them.
+//!
+//! Settings from before this (or written since by an older noobify) hold them in plain
+//! text: they are newer than what secrets.bin holds, so they are taken, sealed, and
+//! config.json is written again without them. Whenever they can't be sealed (Windows
+//! refuses, or secrets.bin can't be read just now), they stay in config.json as before
+//! and are tried again with the next change: a sign-in is never dropped for want of a
+//! safe place. Away from Windows there is no such place, and they stay as they were.
+//!
+//! An older noobify reads config.json without them, and asks to sign in again.
+//!
+//! Chosen over Windows' Credential Manager: that is one store for the whole Windows
+//! account, outside the settings folder, so a test or a second profile (APPDATA set
+//! elsewhere) would share, and could overwrite, the real sign-ins; it limits what each
+//! entry may hold; and it can't be written whole or not at all along with the rest.
+
+use crate::config::Config;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// What secrets.bin holds, sealed.
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Secrets {
+    pub refresh_token: String,
+    pub spotify_session: String,
+    pub soundcloud_token: String,
+    pub lastfm_secret: String,
+    pub lastfm_session: String,
+    pub discogs_token: String,
+}
+
+impl Secrets {
+    fn of(c: &Config) -> Self {
+        Self {
+            refresh_token: c.refresh_token.clone(),
+            spotify_session: c.spotify_session.clone(),
+            soundcloud_token: c.soundcloud_token.clone(),
+            lastfm_secret: c.lastfm_secret.clone(),
+            lastfm_session: c.lastfm_session.clone(),
+            discogs_token: c.discogs_token.clone(),
+        }
+    }
+
+    fn put(self, c: &mut Config) {
+        (c.refresh_token, c.spotify_session, c.soundcloud_token) = (self.refresh_token, self.spotify_session, self.soundcloud_token);
+        (c.lastfm_secret, c.lastfm_session, c.discogs_token) = (self.lastfm_secret, self.lastfm_session, self.discogs_token);
+    }
+
+    fn all(&self) -> [&String; 6] {
+        [&self.refresh_token, &self.spotify_session, &self.soundcloud_token, &self.lastfm_secret, &self.lastfm_session, &self.discogs_token]
+    }
+
+    fn all_mut(&mut self) -> [&mut String; 6] {
+        [&mut self.refresh_token, &mut self.spotify_session, &mut self.soundcloud_token, &mut self.lastfm_secret, &mut self.lastfm_session, &mut self.discogs_token]
+    }
+
+    fn any(&self) -> bool {
+        self.all().iter().any(|s| !s.is_empty())
+    }
+}
+
+/// Where they are kept, beside config.json.
+pub fn file() -> PathBuf {
+    crate::config::dir().join("secrets.bin")
+}
+
+/// Set while they can't be kept apart (Windows refused to seal them, secrets.bin
+/// couldn't be read, or this isn't Windows): config.json then keeps them, as it did.
+static PLAIN: AtomicBool = AtomicBool::new(false);
+
+/// For `#[serde(skip_serializing_if)]` on each of them in `Config`.
+pub fn kept_apart(value: &str) -> bool {
+    value.is_empty() || !PLAIN.load(Ordering::Relaxed)
+}
+
+/// What each secrets.bin holds, by where it is (one, but the tests each have their own).
+static KEPT: Mutex<Vec<(PathBuf, Secrets)>> = Mutex::new(Vec::new());
+
+/// Fills in what secrets.bin holds, the first time the settings are read from it;
+/// whatever config.json still held in plain text is sealed. Whether config.json is to
+/// be written again, now without them.
+pub fn settle(cfg: &mut Config, file: &Path) -> bool {
+    let mut kept = crate::lock(&KEPT);
+    if kept.iter().any(|(at, _)| at == file) {
+        return false;
+    }
+    // (The settings are read many times a second: one that failed waits a little.)
+    static FAILED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if crate::lock(&FAILED).is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(10)) {
+        return false;
+    }
+    let saved = match read(file) {
+        Ok(saved) => saved,
+        Err(why) => {
+            // Tried again in a while; meanwhile what config.json has stays there.
+            *crate::lock(&FAILED) = Some(std::time::Instant::now());
+            PLAIN.store(true, Ordering::Relaxed);
+            known(&Secrets::of(cfg));
+            drop(kept);
+            crate::trace(&format!("secrets: {why}"));
+            return false;
+        }
+    };
+    let mut now = Secrets::of(cfg);
+    let mut moved = now.any();
+    // librespot kept the playback session's sign-in in a file of its own.
+    let old_session = file.with_file_name("session").join("credentials.json");
+    if now.spotify_session.is_empty()
+        && saved.spotify_session.is_empty()
+        && let Ok(json) = std::fs::read_to_string(&old_session)
+    {
+        now.spotify_session = json.trim().to_owned();
+        moved |= !now.spotify_session.is_empty();
+    }
+    // Plain text in config.json is newer than what was sealed: an older noobify wrote
+    // it, or it was kept there while sealing failed.
+    for (mine, theirs) in now.all_mut().into_iter().zip(saved.all()) {
+        if mine.is_empty() {
+            mine.clone_from(theirs);
+        }
+    }
+    now.clone().put(cfg);
+    kept.push((file.to_owned(), saved));
+    let sealed = keep_in(&mut kept, cfg, file);
+    if sealed && old_session.exists() {
+        // librespot's plain copy, now sealed with the rest.
+        let _ = std::fs::remove_file(&old_session);
+        let _ = std::fs::remove_dir(file.with_file_name("session"));
+    }
+    // SoundCloud's token as yt-dlp reads it, from before it was there only while
+    // yt-dlp runs (or left by a crash); the token itself is in the settings.
+    for left in file.parent().and_then(|dir| std::fs::read_dir(dir).ok()).into_iter().flatten().flatten() {
+        let name = left.file_name().to_string_lossy().into_owned();
+        if name.starts_with("soundcloud") && name.ends_with(".netrc") {
+            let _ = std::fs::remove_file(left.path());
+        }
+    }
+    moved && sealed
+}
+
+/// Seals them again when a change to the settings changed them; all gone (signed out
+/// of everything), secrets.bin goes too. Called before config.json is written.
+pub fn keep(cfg: &Config, file: &Path) {
+    let mut kept = crate::lock(&KEPT);
+    keep_in(&mut kept, cfg, file);
+}
+
+/// Whether they are sealed in secrets.bin as `cfg` has them.
+fn keep_in(kept: &mut [(PathBuf, Secrets)], cfg: &Config, file: &Path) -> bool {
+    let now = Secrets::of(cfg);
+    known(&now);
+    let Some((_, saved)) = kept.iter_mut().find(|(at, _)| at == file) else {
+        // secrets.bin wasn't read: written now, it could lose what it holds.
+        PLAIN.store(true, Ordering::Relaxed);
+        return false;
+    };
+    if *saved == now && !PLAIN.load(Ordering::Relaxed) {
+        return true;
+    }
+    let written = if now.any() {
+        serde_json::to_vec(&now).map_err(std::io::Error::other).and_then(|json| seal(&json)).and_then(|sealed| {
+            if let Some(dir) = file.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            crate::config::save(file, sealed)
+        })
+    } else {
+        std::fs::remove_file(file).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+    };
+    match written {
+        Ok(()) => {
+            *saved = now;
+            PLAIN.store(false, Ordering::Relaxed);
+            true
+        }
+        Err(e) => {
+            PLAIN.store(true, Ordering::Relaxed);
+            // (Said once: a line for each change would fill the trace.)
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                crate::trace(&format!("secrets: couldn't keep them apart ({e}); config.json keeps them until they can be"));
+            }
+            false
+        }
+    }
+}
+
+/// What secrets.bin holds: nothing when there is none, or when it can't be unsealed
+/// (made by another Windows account or computer), in which case it is set aside as
+/// secrets.damaged.bin. An error only when it can't be read just now.
+fn read(file: &Path) -> Result<Secrets, String> {
+    let mut tries = 0;
+    let bytes = loop {
+        match std::fs::read(file) {
+            Ok(bytes) => break bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Secrets::default()),
+            Err(_) if tries < 2 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("couldn't read {} ({e})", file.display())),
+        }
+    };
+    match unseal(&bytes).map_err(|e| e.to_string()).and_then(|json| serde_json::from_slice(&json).map_err(|e| e.to_string())) {
+        Ok(secrets) => Ok(secrets),
+        Err(why) => {
+            let aside = file.with_extension("damaged.bin");
+            std::fs::rename(file, &aside).map_err(|e| format!("couldn't unseal {} ({why}), nor set it aside ({e})", file.display()))?;
+            crate::trace(&format!("secrets: couldn't unseal {} ({why}); set aside, signing in again is asked", file.display()));
+            Ok(Secrets::default())
+        }
+    }
+}
+
+/// Told apart from other programs' sealed data: what they unseal is not this.
+#[cfg(windows)]
+const ENTROPY: &[u8] = b"noobify secrets";
+
+/// Sealed by Windows for this Windows account (DPAPI, never a prompt).
+#[cfg(windows)]
+pub fn seal(plain: &[u8]) -> std::io::Result<Vec<u8>> {
+    use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData};
+    let input = CRYPT_INTEGER_BLOB { cbData: plain.len() as u32, pbData: plain.as_ptr() as *mut u8 };
+    let entropy = CRYPT_INTEGER_BLOB { cbData: ENTROPY.len() as u32, pbData: ENTROPY.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    let done = unsafe { CryptProtectData(&input, std::ptr::null(), &entropy, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out) };
+    taken(done, out)
+}
+
+#[cfg(windows)]
+pub fn unseal(sealed: &[u8]) -> std::io::Result<Vec<u8>> {
+    use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData};
+    let input = CRYPT_INTEGER_BLOB { cbData: sealed.len() as u32, pbData: sealed.as_ptr() as *mut u8 };
+    let entropy = CRYPT_INTEGER_BLOB { cbData: ENTROPY.len() as u32, pbData: ENTROPY.as_ptr() as *mut u8 };
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    let done = unsafe { CryptUnprotectData(&input, std::ptr::null_mut(), &entropy, std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out) };
+    taken(done, out)
+}
+
+/// What DPAPI gave back, copied out of the memory it gave it in, which is freed.
+#[cfg(windows)]
+fn taken(done: windows_sys::core::BOOL, out: windows_sys::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB) -> std::io::Result<Vec<u8>> {
+    if done == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec();
+    unsafe { windows_sys::Win32::Foundation::LocalFree(out.pbData.cast()) };
+    Ok(bytes)
+}
+
+#[cfg(not(windows))]
+pub fn seal(_: &[u8]) -> std::io::Result<Vec<u8>> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "nothing seals them here"))
+}
+
+#[cfg(not(windows))]
+pub fn unseal(_: &[u8]) -> std::io::Result<Vec<u8>> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "nothing unseals them here"))
+}
+
+/// The secrets as they are now, to be taken out of anything written to a log. Locked
+/// on its own, never while anything else is: whatever holds another lock may trace.
+static KNOWN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn known(now: &Secrets) {
+    // (Too short to be a token, and too likely to be in other words.)
+    let values = now.all().into_iter().filter(|s| s.trim().len() >= 8).map(|s| s.trim().to_owned()).collect();
+    *crate::lock(&KNOWN) = values;
+}
+
+/// `text` with every token, code and key taken out: the saved ones wherever they
+/// are, and whatever follows a word that gives one away ("Bearer", "token=", "code=",
+/// "refresh_token"…). For whatever goes to trace.log, crash.log, the console or an
+/// error's details.
+pub fn redacted(text: &str) -> String {
+    without(text, &crate::lock(&KNOWN))
+}
+
+fn without(text: &str, known: &[String]) -> String {
+    let mut out = text.to_owned();
+    for value in known {
+        if out.contains(value.as_str()) {
+            out = out.replace(value.as_str(), "[hidden]");
+        }
+    }
+    const MARKS: [&str; 14] = ["bearer ", "authorization:", "token=", "code=", "sk=", "api_sig=", "api_key=", "password ", "access_token", "refresh_token", "auth_data", "oauth_token", "session_key", "secret="];
+    let low = out.to_ascii_lowercase();
+    let mut hide = Vec::new();
+    for mark in MARKS {
+        let mut from = 0;
+        while let Some(at) = low[from..].find(mark) {
+            let start = from + at + mark.len();
+            let gap = low[start..].bytes().take_while(|b| matches!(b, b' ' | b'"' | b'\'' | b':' | b'=')).count();
+            let start = start + gap;
+            let len = low[start..].bytes().take_while(|b| b.is_ascii_alphanumeric() || b"-._~+/%".contains(b)).count();
+            // A word that follows ("code=" then nothing, "refresh_token expired") is
+            // left: tokens are long.
+            if len >= 8 || (len > 0 && gap == 0 && mark.ends_with('=')) {
+                hide.push((start, start + len));
+            }
+            from = start + len.max(1);
+            if from >= low.len() {
+                break;
+            }
+        }
+    }
+    hide.sort();
+    let mut said = String::with_capacity(out.len());
+    let mut at = 0;
+    for (start, end) in hide {
+        if start < at {
+            continue;
+        }
+        said.push_str(&out[at..start]);
+        said.push_str("[hidden]");
+        at = end;
+    }
+    // (Every cut is beside ASCII, so on a char boundary.)
+    said.push_str(&out[at..]);
+    said
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One at a time: both use `PLAIN`, and look at what was traced.
+    static ONE: Mutex<()> = Mutex::new(());
+
+    fn forget(file: &Path) {
+        crate::lock(&KEPT).retain(|(at, _)| at != file);
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("noobify-test-secrets-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn what_is_sealed_unseals_and_reads_as_nothing_else() {
+        let plain = br#"{"refresh_token":"fake-refresh-token"}"#;
+        let sealed = seal(plain).unwrap();
+        assert!(!sealed.windows(plain.len()).any(|w| w == plain));
+        assert!(!String::from_utf8_lossy(&sealed).contains("fake-refresh-token"));
+        assert_eq!(unseal(&sealed).unwrap(), plain);
+        let mut broken = sealed.clone();
+        *broken.last_mut().unwrap() ^= 1;
+        assert!(unseal(&broken).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plain_tokens_in_the_settings_are_sealed_and_signing_out_removes_them() {
+        let _one = crate::lock(&ONE);
+        let dir = folder("moved");
+        let secrets = dir.join("secrets.bin");
+        std::fs::create_dir_all(dir.join("session")).unwrap();
+        std::fs::write(dir.join("session").join("credentials.json"), r#"{"username":"someone","auth_type":1,"auth_data":"ZmFrZS1zZXNzaW9u"}"#).unwrap();
+        std::fs::write(dir.join("soundcloud.netrc"), "machine soundcloud login oauth password fake-soundcloud-token\n").unwrap();
+        let mut cfg: Config = serde_json::from_str(r#"{"refresh_token": "fake-refresh-token", "soundcloud_token": "fake-soundcloud-token", "lastfm_secret": "fake-lastfm-secret", "lastfm_session": "fake-lastfm-session", "discogs_token": "fake-discogs-token", "volume": 0.0}"#).unwrap();
+        assert!(settle(&mut cfg, &secrets), "config.json is to be written again without them");
+        assert_eq!(cfg.refresh_token, "fake-refresh-token", "still signed in");
+        assert!(cfg.spotify_session.contains("ZmFrZS1zZXNzaW9u"));
+        let sealed = std::fs::read(&secrets).unwrap();
+        assert!(!String::from_utf8_lossy(&sealed).contains("fake-"));
+        assert!(!dir.join("session").join("credentials.json").exists());
+        assert!(!dir.join("soundcloud.netrc").exists());
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains("fake-") && !json.contains("refresh_token") && !json.contains("discogs_token"), "{json}");
+
+        // Read afresh (the next start), they come back from secrets.bin alone.
+        forget(&secrets);
+        let mut next: Config = serde_json::from_str(&json).unwrap();
+        assert!(!settle(&mut next, &secrets));
+        assert_eq!((next.refresh_token.as_str(), next.discogs_token.as_str(), next.lastfm_session.as_str()), ("fake-refresh-token", "fake-discogs-token", "fake-lastfm-session"));
+
+        // An older noobify signed in again meanwhile: its newer token wins.
+        forget(&secrets);
+        let mut older: Config = serde_json::from_str(r#"{"refresh_token": "fake-newer-token"}"#).unwrap();
+        assert!(settle(&mut older, &secrets));
+        assert_eq!((older.refresh_token.as_str(), older.discogs_token.as_str()), ("fake-newer-token", "fake-discogs-token"));
+
+        // Signing out of one forgets it; of everything, secrets.bin goes.
+        older.refresh_token.clear();
+        keep(&older, &secrets);
+        forget(&secrets);
+        let mut after = Config::default();
+        settle(&mut after, &secrets);
+        assert!(after.refresh_token.is_empty());
+        assert_eq!(after.discogs_token, "fake-discogs-token");
+        Secrets::default().put(&mut after);
+        keep(&after, &secrets);
+        assert!(!secrets.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_secrets_file_that_does_not_unseal_is_set_aside() {
+        let _one = crate::lock(&ONE);
+        let dir = folder("damaged");
+        let secrets = dir.join("secrets.bin");
+        std::fs::write(&secrets, b"not sealed by this account").unwrap();
+        let mut cfg = Config::default();
+        assert!(!settle(&mut cfg, &secrets));
+        assert!(cfg.refresh_token.is_empty());
+        assert_eq!(std::fs::read(dir.join("secrets.damaged.bin")).unwrap(), b"not sealed by this account");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tokens_are_taken_out_of_what_is_logged() {
+        let said = redacted("GET /me Authorization: Bearer BQDfake0123456789abc failed");
+        assert!(!said.contains("BQDfake0123456789abc"), "{said}");
+        let said = redacted("Unable to parse redirect URI http://127.0.0.1:8989/login?code=AQBfakecode123&state=x");
+        assert!(!said.contains("AQBfakecode123") && said.contains("state=x"), "{said}");
+        let said = redacted(r#"Obtained new access token: OAuthToken { access_token: "fake-access-0123", refresh_token: "fake-refresh-4567" }"#);
+        assert!(!said.contains("fake-access-0123") && !said.contains("fake-refresh-4567"), "{said}");
+        assert_eq!(redacted("lastfm: track.scrobble failed: http status: 500"), "lastfm: track.scrobble failed: http status: 500");
+        assert_eq!(redacted("Spotify refresh_token expired"), "Spotify refresh_token expired");
+        assert_eq!(without("asked with fake-discogs-token-9 in it", &["fake-discogs-token-9".into()]), "asked with [hidden] in it");
+    }
+}
