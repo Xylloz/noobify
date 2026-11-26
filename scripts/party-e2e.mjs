@@ -201,8 +201,8 @@ function silence(file, secs, tags) {
 let lastLaunch = 0;
 class Noobify {
   // `fresh`: a noobify as someone just onboarded has it, with no name of its own;
-  // `args`: more for its command line.
-  constructor(name, { fresh = false, args = [] } = {}) {
+  // `args`: more for its command line; `extra`: settings of its own.
+  constructor(name, { fresh = false, args = [], extra = {} } = {}) {
     this.name = name;
     this.fresh = fresh;
     this.args = args;
@@ -210,7 +210,7 @@ class Noobify {
     this.wsl = `${base.wsl}/${name}`;
     fs.mkdirSync(`${this.wsl}/noobify`, { recursive: true });
     // Silent, nothing on Discord, no tour, no updates, no radio once the queue is done.
-    const config = { discord: false, discord_rev: 1, tour_seen: true, volume: 0.0, youtube_only: true, profile_name: fresh ? undefined : name, update_auto: false, autoplay: false };
+    const config = { discord: false, discord_rev: 1, tour_seen: true, volume: 0.0, youtube_only: true, profile_name: fresh ? undefined : name, update_auto: false, autoplay: false, ...extra };
     fs.writeFileSync(`${this.wsl}/noobify/config.json`, JSON.stringify(config));
     this.in = `${this.wsl}/noobify/e2e-in.txt`;
     this.out = `${this.wsl}/noobify/e2e-out.txt`;
@@ -648,8 +648,11 @@ try {
     check([...asked, ...after].every((x) => x.cpu < 50) && after.every((x, i) => x.mb < asked[i].mb + 64), "nobody spins a core or keeps growing over a knock and its answer");
   });
 
-  // A host YouTube holds back (its song waiting on the limit) invites all the same.
-  const yuki = new Noobify("Yuki", { args: ["--pretend-limit", "youtube=30"] });
+  // A host YouTube holds back (its song waiting on the limit), its Discord status on (in
+  // a test run, Discord itself is never reached): the door its status offers is held
+  // while the song still loads (beta.5's wasn't, until the song played: a friend's
+  // Listen along there was turned away), and its invite lets a friend in all the same.
+  const yuki = new Noobify("Yuki", { args: ["--pretend-limit", "youtube=30"], extra: { discord: true } });
   const nova = new Noobify("Nova", { fresh: true });
   all.push(yuki, nova);
   await step("held", async () => {
@@ -658,6 +661,11 @@ try {
     yuki.say(`songs ${base.win}\\songs`);
     yuki.say("fetch 20000");
     yuki.say("pick youtube:e2eSix Six");
+    await sleep(5000);
+    const offered = (await yuki.status()).door;
+    check((await knockAt(offered)) === 101, "a host on Discord holds the room its status offers while its song still loads");
+    // (That knock, gone at once, gone from the host's asks too.)
+    await yuki.saw(/along: a friend knocked/);
     await sleep(1000);
     yuki.say("invite");
     const invited = new URL((await yuki.saw(/invite (\S+)$/))[1]).searchParams.get("d");
