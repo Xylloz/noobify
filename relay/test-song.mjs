@@ -98,6 +98,15 @@ for (const u of ["", "discogs:9", "local:abc", "file:C:/Users/me/x.mp3", "javasc
   check(along.includes(`noobify://along?d=${door}`) && along.includes("Listening now") && !along.includes('class="where"'), "and still asks to listen along");
   const shared = await (await song(`u=youtube:dQw4w9WgXcQ&t=One&a=A&d=${door}`)).text();
   check(!shared.includes("noobify://along"), "a shared song never opens anyone's party");
+  // The door alone: a party between songs, to ask to join.
+  const party = await playPage(new URL(`${site}/play?d=${door}`));
+  const html = await party.text();
+  check(party.status === 200 && html.includes(`href="noobify://along?d=${door}"`) && html.includes("Ask to join the party"), "a party with no song asks to join it");
+  check(!html.includes("noobify://play") && !html.includes("Listen on") && html.includes(`src="${LOGO}"`), "with nothing to play and the logo for a cover");
+  const bad = await playPage(new URL(`${site}/play?d=short`));
+  check(bad.status === 302 && bad.headers.get("location") === GET, "but not a door that isn't one");
+  const shared2 = await song(`d=${door}`);
+  check(shared2.status === 302, "and \"/song\" never is one");
 }
 
 if (failed) {

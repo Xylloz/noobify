@@ -7,6 +7,9 @@
 // plays it if it is on this PC; otherwise the song is on every service it may be on,
 // itself where the link says where it is from, or else a search there by its name.
 //
+// "/play?d=<door>" alone: a listening party between songs (a friend's Discord status
+// says they are in one, with nothing playing just now). Asking to join is all there is.
+//
 // Nothing about the listener or the friend is kept: the page is made from the link.
 
 import { clean } from "./clean.js";
@@ -78,19 +81,21 @@ export const sharedPage = (url) => songPage(url, true);
 // then shown by its name, with searches for it, and noobify isn't opened.
 async function songPage(url, shared) {
   const given = url.searchParams.get("u") || "";
-  const title = clean(url.searchParams.get("t") || "", 200);
-  const artist = clean(url.searchParams.get("a") || "", 200);
   const uri = PLAYABLE.test(given) ? given : "";
-  if ((!uri && !shared) || !title) {
-    return Response.redirect(GET, 302);
-  }
-  const song = `t=${encodeURIComponent(title)}&a=${encodeURIComponent(artist)}`;
-  const open = uri ? `noobify://play?u=${encodeURIComponent(uri)}&${song}` : "";
   // While the friend shares: their room's door, to ask to listen along (the button is
   // the listener's say: noobify knocks at once, naming the song while it waits; an
   // older one reads only the door).
   const door = shared ? "" : url.searchParams.get("d") || "";
-  const along = ROOM_ID.test(door) ? `noobify://along?d=${door}&${song}` : "";
+  // The room's door and no song: the party alone.
+  const party = !shared && !given && ROOM_ID.test(door);
+  const title = party ? "A listening party" : clean(url.searchParams.get("t") || "", 200);
+  const artist = party ? "" : clean(url.searchParams.get("a") || "", 200);
+  if ((!uri && !shared && !party) || !title) {
+    return Response.redirect(GET, 302);
+  }
+  const song = party ? "" : `&t=${encodeURIComponent(title)}&a=${encodeURIComponent(artist)}`;
+  const open = uri ? `noobify://play?u=${encodeURIComponent(uri)}${song}` : "";
+  const along = ROOM_ID.test(door) ? `noobify://along?d=${door}${song}` : "";
   const art = uri ? await cover(uri) : LOGO;
   const [web, service] = onTheWeb(uri, title, artist);
   const where = shared
@@ -100,7 +105,9 @@ async function songPage(url, shared) {
         .join("")}</div>`
     : "";
   const download = new URL("/download", url).href;
-  const blurb = along
+  const blurb = party
+    ? "Join a listening party on noobify, the free music player for Windows."
+    : along
     ? "Listen along on noobify, the free music player for Windows."
     : shared
       ? "Listen on Spotify, YouTube, SoundCloud, Deezer or Apple Music, or play it on noobify."
@@ -113,7 +120,7 @@ async function songPage(url, shared) {
 <meta name="description" content="${blurb}">
 <meta property="og:site_name" content="noobify">
 <meta property="og:title" content="${escape(title)}${artist ? " · " + escape(artist) : ""}">
-<meta property="og:description" content="${along ? "Listening now on noobify. Ask to listen along." : blurb}">
+<meta property="og:description" content="${party ? "In a listening party on noobify. Ask to join." : along ? "Listening now on noobify. Ask to listen along." : blurb}">
 <meta property="og:image" content="${escape(art)}">
 <meta name="theme-color" content="#0d0c12">
 <link rel="icon" href="${LOGO}">
@@ -174,13 +181,16 @@ footer{display:block;color:var(--faint);font-size:12px;text-align:center;max-wid
 <div class="song">
 <div class="art"><img src="${escape(art)}"${uri.startsWith("youtube:") ? ' class="yt"' : ""} alt="" referrerpolicy="no-referrer"></div>
 <div>
-<div class="eyebrow">${along ? `<span class="bars" aria-hidden="true"><i></i><i></i><i></i></span>Listening now` : shared ? "Shared from noobify" : "A song on noobify"}</div>
+<div class="eyebrow">${party ? "On noobify" : along ? `<span class="bars" aria-hidden="true"><i></i><i></i><i></i></span>Listening now` : shared ? "Shared from noobify" : "A song on noobify"}</div>
 <h1>${escape(title)}</h1>${artist ? `<p class="by">${escape(artist)}</p>` : ""}
 </div>
 </div>
-${shared ? "" : `<p class="other">noobify is a music player for Windows PCs. On this device, the song is on ${service}.</p>`}
-${open ? `<div class="winonly">
-${along
+${shared ? "" : `<p class="other">noobify is a music player for Windows PCs. ${party ? "Open this link on one to join the party." : `On this device, the song is on ${service}.`}</p>`}
+${open || party ? `<div class="winonly">
+${party
+    ? `<a class="btn main" data-app href="${escape(along)}">Ask to join the party</a>
+<p class="hint">Your friend gets a request in noobify. Once they say yes, you hear what the party plays next, and can queue songs too.</p>`
+    : along
     ? `<a class="btn main" data-app href="${escape(along)}">Ask to listen along</a>
 <p class="hint">Your friend gets a request in noobify. Once they say yes, you hear what they hear, and either of you can pause, skip or queue the next song.</p>
 <a class="btn alt" data-app href="${escape(open)}">Just play this song</a>`
@@ -188,7 +198,7 @@ ${along
 <div class="missing" id="missing">Nothing opened? noobify may not be on this PC yet. <a href="${escape(download)}">Download it free</a>, open it once, then come back to this page.</div>
 </div>` : ""}
 ${where}
-<div class="small">${shared ? "" : `<a href="${escape(web)}" rel="noopener">Listen on ${service}</a>`}${along ? "" : `<a href="${escape(download)}"${shared ? "" : ' class="winonly"'}>Get noobify</a>`}</div>
+<div class="small">${shared || party ? "" : `<a href="${escape(web)}" rel="noopener">Listen on ${service}</a>`}${along ? "" : `<a href="${escape(download)}"${shared ? "" : ' class="winonly"'}>Get noobify</a>`}</div>
 </main>
 <section class="new winonly">
 <h2>New to noobify?</h2>
