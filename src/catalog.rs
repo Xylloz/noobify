@@ -88,15 +88,85 @@ fn album_card(v: &Value, by: &str) -> Option<Card> {
 
 /// The artist of this name, when the catalogue has one that is spelled the same.
 pub fn artist(name: &str) -> Option<Card> {
+    named(name, &artists_called(name)).into_iter().next()
+}
+
+/// What the catalogue answers asked for an artist by this name.
+fn artists_called(name: &str) -> Vec<Card> {
+    if crate::lyrics::norm(name).len() < 2 {
+        return Vec::new();
+    }
+    list(&get(&format!("search/artist?q={}&limit=5", encode(name)))).filter_map(artist_card).collect()
+}
+
+/// Those of `found` that are `name` (case, spaces and marks aside), spelled the same
+/// letter for letter first: "Ye" is not "Y.E", and "Earth" is not "Earth, Wind & Fire".
+fn named(name: &str, found: &[Card]) -> Vec<Card> {
     let want = crate::lyrics::norm(name);
     if want.len() < 2 {
-        return None;
+        return Vec::new();
     }
-    let found = get(&format!("search/artist?q={}&limit=5", encode(name)));
-    // Spelled the same letter for letter comes first: "Ye" is not "Y.E".
-    let named = |a: &&Value| a["name"].as_str().unwrap_or_default().to_lowercase();
-    let same: Vec<&Value> = list(&found).filter(|a| crate::lyrics::norm(&named(a)) == want).collect();
-    same.iter().filter(|a| named(a) == name.trim().to_lowercase()).chain(same.iter()).find_map(|a| artist_card(a))
+    let spelled = name.trim().to_lowercase();
+    let (mut same, alike): (Vec<Card>, Vec<Card>) = found.iter().filter(|a| crate::lyrics::norm(&a.name) == want).cloned().partition(|a| a.name.trim().to_lowercase() == spelled);
+    same.extend(alike);
+    same
+}
+
+/// The names a credit may mean, the whole of it first: "Earth, Wind & Fire", "Simon &
+/// Garfunkel" and "Tyler, The Creator" are each one artist, while "Kid Francescoli,
+/// Julia Minkin" is two. So the credit is tried whole, then cut short at each comma or
+/// "&" (and the like) from the end back: the lead artist's own name is never broken up
+/// while a longer reading of it is left to try. Who it features is not the artist.
+pub fn credited(credit: &str) -> Vec<String> {
+    let lower = credit.to_lowercase();
+    let end = [" feat.", " feat ", " ft.", " ft ", " featuring ", " (feat", " (ft", " [feat"].iter().filter_map(|w| lower.find(w)).min().filter(|at| credit.is_char_boundary(*at)).unwrap_or(credit.len());
+    let credit = credit[..end].trim();
+    let lower = credit.to_lowercase();
+    let mut cuts: Vec<usize> = [",", ";", " & ", " and ", " x ", " + ", " / ", " vs "].iter().flat_map(|sep| lower.match_indices(sep).map(|(at, _)| at)).filter(|at| credit.is_char_boundary(*at)).collect();
+    cuts.sort_unstable();
+    let mut names = vec![credit.to_owned()];
+    for at in cuts.into_iter().rev() {
+        let name = credit[..at].trim().to_owned();
+        if crate::lyrics::norm(&name).len() > 1 && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// The catalogue's artist for whoever a song is credited to, its lead artist when the
+/// credit names more than one (see `credited`): an artist named as the credit is, or
+/// as the front of it, never one whose name merely starts so. Between artists named
+/// the same, the one whose best known songs include `song` (when it is known).
+pub fn lead(credit: &str, song: &str) -> Option<Card> {
+    leading(credit, song, artists_called, |id| top(id, 25).into_iter().map(|t| t.name).collect())
+}
+
+/// `lead`, asking `search` for the artists by a name and `songs` for an artist's best known.
+fn leading(credit: &str, song: &str, search: impl Fn(&str) -> Vec<Card>, songs: impl Fn(&str) -> Vec<String>) -> Option<Card> {
+    let song = crate::lyrics::norm(song);
+    for name in credited(credit) {
+        let same = named(&name, &search(&name));
+        if same.len() > 1 && !song.is_empty() {
+            if let Some(a) = same.iter().take(3).find(|a| songs(&a.id).iter().any(|s| near(&crate::lyrics::norm(s), &song))) {
+                return Some(a.clone());
+            }
+        }
+        if let Some(a) = same.into_iter().next() {
+            return Some(a);
+        }
+    }
+    None
+}
+
+/// Whether two artist names (already `norm`ed) are the same artist: spelled alike give
+/// or take a slip, or with a "the" in front. A name inside a longer one is not it:
+/// "earth" is not "earthwindfire".
+fn same_artist(a: &str, b: &str) -> bool {
+    fn bare(s: &str) -> &str {
+        s.strip_prefix("the").filter(|r| r.len() > 1).unwrap_or(s)
+    }
+    near(a, b) || near(bare(a), bare(b))
 }
 
 /// An artist's best known songs.
@@ -178,8 +248,17 @@ pub fn find(artist: &str, title: &str) -> Option<Track> {
         return None;
     }
     let found = get(&format!("search?q={}&limit=8", encode(&format!("{artist} {title}"))));
-    let near = |a: &str, b: &str| a == b || (a.len() > 3 && b.len() > 3 && (a.contains(b) || b.contains(a)));
-    list(&found).filter_map(|v| track(v, None)).find(|t| near(&crate::lyrics::norm(&t.name), &want_title) && t.credits.iter().any(|c| near(&crate::lyrics::norm(&c.0), &want_artist)))
+    let fits = |a: &str, b: &str| a == b || (a.len() > 3 && b.len() > 3 && (a.contains(b) || b.contains(a)));
+    let songs: Vec<Track> = list(&found).filter_map(|v| track(v, None)).filter(|t| fits(&crate::lyrics::norm(&t.name), &want_title)).collect();
+    by_credit(artist, songs)
+}
+
+/// The first of `songs` credited to `credit` read whole, else to the lead artist of
+/// it (see `credited`): "Earth" is not "Earth, Wind & Fire", but "Kid Francescoli,
+/// Julia Minkin" is sung by Kid Francescoli.
+fn by_credit(credit: &str, songs: Vec<Track>) -> Option<Track> {
+    let by = |t: &Track| -> Vec<String> { t.credits.iter().map(|c| crate::lyrics::norm(&c.0)).chain([crate::lyrics::norm(&t.artists)]).collect() };
+    credited(credit).iter().map(|n| crate::lyrics::norm(n)).find_map(|name| songs.iter().find(|t| by(t).iter().any(|c| same_artist(c, &name))).cloned())
 }
 
 /// The songs that answer a search, best first. The catalogue's own order puts a parody
@@ -304,7 +383,7 @@ fn placed(cur: &Track) -> (Option<Track>, Option<String>) {
         Some(t) if !t.artist_id.is_empty() => Some(t.artist_id.clone()),
         // Uploads are titled either way round: "Artist - Song" or "Song - Artist"; and
         // a record known only by its name (as a radio card tells it) has its artist found so.
-        _ => crate::dig::subject(cur).and_then(|name| artist(&name)).or_else(|| artist(&title)).map(|c| c.id),
+        _ => crate::dig::subject(cur).and_then(|credit| lead(&credit, &title)).or_else(|| lead(&title, &name)).map(|c| c.id),
     };
     (known, who.filter(|id| !id.is_empty()))
 }
@@ -422,6 +501,57 @@ mod tests {
         let names: Vec<String> = answering("icemans", found).into_iter().map(|t| t.name).collect();
         assert_eq!(names.len(), 2);
         assert!(names.contains(&"Make Them Know".to_owned()));
+    }
+
+    /// A catalogue that answers any search with these artists, as Deezer answers
+    /// "Earth, Wind & Fire" with Earth among them; `songs` are each one's best known.
+    fn leads(credit: &str, song: &str, artists: &[(&str, &str)], songs: &[(&str, &[&str])]) -> Option<String> {
+        let cards: Vec<Card> = artists.iter().map(|(id, name)| Card { id: (*id).into(), name: (*name).into(), ..Default::default() }).collect();
+        let found = leading(credit, song, |_| cards.clone(), |id| songs.iter().find(|s| s.0 == id).map(|s| s.1.iter().map(|n| (*n).to_owned()).collect()).unwrap_or_default());
+        found.map(|c| c.id)
+    }
+
+    #[test]
+    fn a_name_with_a_comma_in_it_is_one_artist() {
+        let all = [("earth", "Earth"), ("ewf", "Earth, Wind & Fire"), ("sg", "Simon & Garfunkel"), ("simon", "Paul Simon"), ("csny", "Crosby, Stills, Nash & Young"), ("crosby", "David Crosby"), ("tyler", "Tyler, The Creator"), ("kid", "Kid Francescoli"), ("julia", "Julia Minkin")];
+        assert_eq!(leads("Earth, Wind & Fire", "September", &all, &[]).as_deref(), Some("ewf"));
+        assert_eq!(leads("Earth", "Even Hell Has Its Heroes", &all, &[]).as_deref(), Some("earth"));
+        assert_eq!(leads("Simon & Garfunkel", "The Boxer", &all, &[]).as_deref(), Some("sg"));
+        assert_eq!(leads("Crosby, Stills, Nash & Young", "Ohio", &all, &[]).as_deref(), Some("csny"));
+        assert_eq!(leads("Tyler, The Creator feat. Kali Uchis", "See You Again", &all, &[]).as_deref(), Some("tyler"));
+        // Two artists credited: the first of them.
+        assert_eq!(leads("Kid Francescoli, Julia Minkin", "Moon", &all, &[]).as_deref(), Some("kid"));
+        // A name only starting like the credit is not it.
+        assert_eq!(leads("Earth, Wind & Fire", "September", &[("ewfb", "Earth Wind and Fire Tribute Band")], &[]), None);
+    }
+
+    #[test]
+    fn the_names_a_credit_may_mean_are_longest_first() {
+        assert_eq!(credited("Earth, Wind & Fire"), ["Earth, Wind & Fire", "Earth, Wind", "Earth"]);
+        assert_eq!(credited("Kid Francescoli, Julia Minkin"), ["Kid Francescoli, Julia Minkin", "Kid Francescoli"]);
+        assert_eq!(credited("Aaliyah feat. DMX"), ["Aaliyah"]);
+        assert_eq!(credited("Simon & Garfunkel"), ["Simon & Garfunkel", "Simon"]);
+    }
+
+    #[test]
+    fn between_artists_of_one_name_the_one_who_made_the_song() {
+        let two = [("a", "Nirvana"), ("b", "Nirvana")];
+        let songs: [(&str, &[&str]); 2] = [("a", &["Rainbow Chaser"]), ("b", &["Smells Like Teen Spirit", "Come As You Are (Remastered)"])];
+        assert_eq!(leads("Nirvana", "Come As You Are", &two, &songs).as_deref(), Some("b"));
+        assert_eq!(leads("Nirvana", "Rainbow Chaser", &two, &songs).as_deref(), Some("a"));
+        assert_eq!(leads("Nirvana", "", &two, &songs).as_deref(), Some("a"), "nothing to tell them by: the first");
+    }
+
+    #[test]
+    fn a_song_is_matched_to_its_whole_credit() {
+        let song = |id: &str, by: &str| Track { uri: id.into(), name: "September".into(), artists: by.into(), credits: vec![(by.into(), String::new())], ..Default::default() };
+        let found = vec![song("drone", "Earth"), song("funk", "Earth, Wind & Fire")];
+        assert_eq!(by_credit("Earth, Wind & Fire", found.clone()).map(|t| t.uri).as_deref(), Some("funk"));
+        assert_eq!(by_credit("Earth", found).map(|t| t.uri).as_deref(), Some("drone"));
+        let duet = vec![Track { uri: "moon".into(), artists: "Kid Francescoli".into(), credits: vec![("Kid Francescoli".into(), String::new())], ..Default::default() }];
+        assert_eq!(by_credit("Kid Francescoli, Julia Minkin", duet).map(|t| t.uri).as_deref(), Some("moon"));
+        assert!(!same_artist("earth", "earthwindfire"));
+        assert!(same_artist("beatles", "thebeatles"));
     }
 
     #[test]
