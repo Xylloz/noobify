@@ -4623,6 +4623,10 @@ impl App {
         for name in args.windows(2).filter(|w| w[0] == "--fake-ask").map(|w| &w[1]) {
             crate::along::fake_ask(name);
         }
+        // `--fake-knock <song>`: waiting to be let into a friend's party.
+        if let Some(song) = args.windows(2).find(|w| w[0] == "--fake-knock").map(|w| &w[1]) {
+            crate::along::fake_knock(song);
+        }
         // `--new-playlist`: the dialog that names one, open, to look at.
         if std::env::args().any(|a| a == "--new-playlist") {
             self.dialog = Some(NameDialog { heading: "New playlist", text: String::new(), rename: None, with: Vec::new() });

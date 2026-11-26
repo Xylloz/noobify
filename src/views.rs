@@ -4088,12 +4088,34 @@ impl App {
             // On the transport controls' line, in every layout: centred on the whole
             // bar, the wide one's put them just over the seek bar's time.
             let line = Rect::from_min_max(pos2(full.left() + left_w + 8.0, full.top()), pos2(full.right(), full.top() + 38.0));
+            // The right-hand group has only what the transport controls leave of the
+            // bar's right half (they reach 107 past its centre, repeat's "1" a little
+            // more), and gives up its lesser parts, as measured in the font in use,
+            // until it fits: the YouTube note's words first, then the volume slider's
+            // length, then the two labelled buttons' words, then the slider itself.
+            let room = full.right() - (full.center().x + 107.0 + 14.0);
+            let family = egui::TextStyle::Button.resolve(ui.style()).family;
+            let pill_w = |words: &str| if words.chars().count() == 1 { 28.0 } else { ui.painter().layout_no_wrap(words.to_owned(), FontId::new(12.0, family.clone()), p.text).size().x + ui.spacing().button_padding.x * 2.0 + 1.0 };
+            let note_w = |words: &str| ui.painter().layout_no_wrap(words.to_owned(), FontId::monospace(12.0), p.text).size().x;
+            let in_party = crate::along::following().is_some() || crate::along::started();
+            let party_words = if in_party { format!("\u{f0c0}{}{}", theme::gap(), crate::along::party_size().min(10)) } else { "\u{f0c0}".to_owned() };
+            let queue_words = |words: bool| if words { format!("{}{}Queue", icons().queue, theme::gap()) } else { icons().queue.to_owned() };
+            let lyrics_words = |words: bool| if words { format!("\u{f001}{}Lyrics", theme::gap()) } else { "\u{f001}".to_owned() };
+            let youtube_words = |words: bool| crate::youtube::refused().then(|| if words { format!("\u{f071}{}YouTube limited", theme::gap()) } else { "\u{f071}".to_owned() });
+            // Each item, the gaps between them (6) and the spaces added (4, 4 and 6).
+            let need = |words: bool, note: bool, vol: f32| {
+                let note = youtube_words(note).map_or(0.0, |w| note_w(&w) + 4.0 + 6.0);
+                let vol = if vol > 0.0 { vol + 6.0 } else { 0.0 };
+                pill_w(&queue_words(words)) + 6.0 + pill_w(&party_words) + 6.0 + 32.0 + 4.0 + 6.0 + note + vol + 32.0 + 6.0 + 6.0 + pill_w(&lyrics_words(words)) + 4.0
+            };
+            let note_words = need(true, true, 84.0) <= room;
+            let words = need(true, note_words, 36.0) <= room;
+            let vol_w = (room - need(words, note_words, 0.0) - 6.0).min(84.0);
             ui.scope_builder(egui::UiBuilder::new().max_rect(line).layout(Layout::right_to_left(Align::Center)), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 // The two labelled buttons open the two views beside the page: the
                 // side panel (queue, For You, recent) and Now Playing.
-                let wordless = side < 330.0;
-                let queue_words = if wordless { icons().queue.to_owned() } else { format!("{}{}Queue", icons().queue, theme::gap()) };
+                let queue_words = queue_words(words);
                 let queue_shown = self.show_queue && !self.side_party;
                 if pill(ui, &queue_words, queue_shown, &keys::hint(if queue_shown { "Hide the queue, For You and Recent" } else { "Show the queue, For You and Recent" }, Hot::Queue)) {
                     self.show_queue = !queue_shown;
@@ -4102,15 +4124,13 @@ impl App {
                 }
                 // Beside it, the listening party, in the same panel: lit while in one,
                 // with how many are in it.
-                let in_party = crate::along::following().is_some() || crate::along::started();
                 let party_shown = self.show_queue && self.side_party;
-                let words = if in_party { format!("\u{f0c0}{}{}", theme::gap(), crate::along::party_size().min(10)) } else { "\u{f0c0}".to_owned() };
                 let hint = match (in_party, crate::along::following().is_some()) {
                     (false, _) => "Listening party: listen together with friends, in time, and share a queue".to_owned(),
                     (true, true) => format!("You're in a listening party ({} in it). Click to see who's here", crate::along::party_size().min(10)),
                     (true, false) => format!("You're hosting a listening party ({} in it). Click to see who's here", crate::along::party_size().min(10)),
                 };
-                let party = ui.scope(|ui| pill(ui, &words, in_party || party_shown, &hint));
+                let party = ui.scope(|ui| pill(ui, &party_words, in_party || party_shown, &hint));
                 crate::tour::mark(ui, "party", party.response.rect);
                 // Friends asking to join, while the party's view is shut: counted on it.
                 let asking = crate::along::requests().len();
@@ -4134,8 +4154,7 @@ impl App {
                 }
                 ui.add_space(4.0);
                 // While YouTube refuses this computer: said, and what noobify does about it.
-                if crate::youtube::refused() {
-                    let words = if wordless { "\u{f071}".to_owned() } else { format!("\u{f071}{}YouTube limited", theme::gap()) };
+                if let Some(words) = youtube_words(note_words) {
                     ui.add(Label::new(RichText::new(words).size(12.0).monospace().color(p.accent2)).selectable(false)).on_hover_text(format!(
                         "{}. Nothing is asked of YouTube until then, not even when a song is clicked, so the wait doesn't grow. Songs already on this PC play as usual; others play from the very same song on Spotify, SoundCloud or this PC where there is one (marked under the title), and the rest are dimmed and passed over. Nothing needs doing: it goes back to normal by itself.",
                         crate::limits::words("YouTube", crate::youtube::refused_minutes())
@@ -4144,11 +4163,8 @@ impl App {
                     ctx.request_repaint_after(Duration::from_secs(3));
                     ui.add_space(4.0);
                 }
-                // Two round controls, the two labelled buttons and the gaps come to
-                // about 300; the volume slider takes what is left, and goes when that
-                // is too little to use.
-                // (The party button beside the queue's takes about 44 more.)
-                let vol_w = (side - 344.0).min(84.0);
+                // The volume slider takes what is left (see `need` above), and goes
+                // when that is too little to use.
                 if vol_w >= 36.0 {
                     let (rect, vol) = ui.allocate_exact_size(vec2(vol_w, 16.0), Sense::click_and_drag());
                     let vol = hover(vol, "Volume\t↑↓ or scroll");
@@ -4199,8 +4215,7 @@ impl App {
                 // one labelled button here, nearest the transport controls.
                 ui.add_space(6.0);
                 let big = matches!(self.nav, Some(Nav::NowPlaying));
-                let words = if wordless { "\u{f001}".to_owned() } else { format!("\u{f001}{}Lyrics", theme::gap()) };
-                let now_playing = ui.scope(|ui| pill(ui, &words, big, &keys::hint("Now playing: cover, lyrics, visualiser and song details", Hot::NowPlaying)));
+                let now_playing = ui.scope(|ui| pill(ui, &lyrics_words(words), big, &keys::hint("Now playing: cover, lyrics, visualiser and song details", Hot::NowPlaying)));
                 crate::tour::mark(ui, "now-playing", now_playing.response.rect);
                 if now_playing.inner {
                     if big { self.go_back(&ctx) } else { self.open(&ctx, Nav::NowPlaying) }
@@ -4432,7 +4447,9 @@ impl App {
                     ui.label(RichText::new("Asking to join").strong().family(theme::bold()));
                     ui.add_space(4.0);
                     for r in &asks {
-                        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+                        let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+                        // (A knock's name is only what their noobify says: said so on hover.)
+                        row.on_hover_text(r.who());
                         // A new one glows a moment, as its card over the player bar does.
                         let lit = ask_lit(ui.ctx(), r.seq);
                         if lit > 0.0 {
@@ -4442,14 +4459,17 @@ impl App {
                         avatar(ui, mark, &r.name);
                         let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(rect.left(), rect.top() + 8.0), pos2(rect.right(), rect.bottom() - 8.0))).layout(Layout::right_to_left(Align::Center)));
                         buttons.spacing_mut().item_spacing.x = 6.0;
-                        if pill(&mut buttons, "Decline", false, "Say no: they aren't told why") {
+                        // Round buttons, so the name has the row's width.
+                        if pill(&mut buttons, "\u{f00d}", false, "Decline: they aren't told why") {
                             crate::along::answer(r, false);
                         }
-                        if pill(&mut buttons, "Accept", true, "They hear what you play, and can add songs to the queue") {
+                        if pill(&mut buttons, "\u{f00c}", true, "Accept: they hear what you play, and can add songs to the queue") {
                             crate::along::answer(r, true);
                         }
                         let text = Rect::from_min_max(pos2(mark.right() + 10.0, rect.top()), pos2(buttons.min_rect().left() - 6.0, rect.bottom()));
-                        text_in(ui, text, &r.who(), 14.0, p.text);
+                        let mid = rect.center().y;
+                        font_in(ui, Rect::from_min_max(pos2(text.left(), mid - 17.0), pos2(text.right(), mid - 1.0)), &r.name, FontId::new(14.0, theme::bold()), p.text);
+                        text_in(ui, Rect::from_min_max(pos2(text.left(), mid + 1.0), pos2(text.right(), mid + 17.0)), if r.by_discord() { "asks on Discord" } else { "wants to join" }, 12.0, p.dim);
                     }
                 }
                 // The host's say over the party.
@@ -6473,14 +6493,14 @@ fn along_requests(ctx: &egui::Context, bar: Rect, page_right: f32) {
     let mut moving = false;
     // This noobify's own ask first, nearest the bar.
     if let Some(song) = &knock {
-        let sub = if song.is_empty() { "You join as soon as they say yes".to_owned() } else { format!("{song} · you join as soon as they say yes") };
+        let sub = if song.is_empty() { "You join once they say yes".to_owned() } else { format!("The party playing {song}") };
         ask_card(ctx, "along-knock", pos2(cx, bottom), width, 1.0, p.accent2, 0.0, |ui, rect| {
             let left = card_words(ui, rect, "\u{f0c0}", p.accent2, |buttons| {
                 if pill(buttons, "Cancel", false, "Stop asking") {
                     crate::along::stop_knocking();
                 }
             });
-            card_lines(ui, rect, left, "Asking the host to let you listen along…", &sub);
+            card_lines(ui, rect, left, "Asking the host to let you in…", &sub);
         });
         bottom -= ASK_CARD + ASK_GAP;
     } else if let Some(why) = &said {
@@ -6504,7 +6524,7 @@ fn along_requests(ctx: &egui::Context, bar: Rect, page_right: f32) {
         let lit = ask_lit(ctx, r.seq);
         moving |= lit > 0.0;
         let name: String = r.name.chars().take(32).collect();
-        let sub = if r.by_discord() { "Asked on Discord".to_owned() } else { "Name as their noobify gives it".to_owned() };
+        let sub = if r.by_discord() { "Asking on Discord to join your party".to_owned() } else { "Asking to join your party".to_owned() };
         ask_card(ctx, &format!("along-ask-{}", r.seq), pos2(cx, bottom), width, rise, p.accent, lit, |ui, rect| {
             let left = card_words(ui, rect, "\u{f0c0}", p.accent, |buttons| {
                 let fold = Rect::from_center_size(buttons.max_rect().right_center() - vec2(12.0, 0.0), vec2(24.0, 24.0));

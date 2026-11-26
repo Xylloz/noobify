@@ -1669,6 +1669,14 @@ pub fn fake_ask(name: &str) {
     }
 }
 
+/// `--offscreen --fake-knock <song>`: a test run waits to be let into a party playing
+/// `song`, as a link's knock does, knocking nowhere.
+pub fn fake_knock(song: &str) {
+    if crate::offscreen() {
+        *KNOCKING.lock().unwrap() = Some(("fake-knock".into(), clean(song, 80), Arc::new(AtomicBool::new(false))));
+    }
+}
+
 /// How the song plays for a showcase friend, from the word their entry has for it.
 fn show_status(word: &str) -> &'static str {
     match word {
