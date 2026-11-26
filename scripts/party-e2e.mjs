@@ -11,6 +11,14 @@
 // long as the test says to "fetch" one. With those it times a song changed in the
 // party, by a friend and by the host: how soon the one who changed it sees it, how
 // soon each one hears it, and how far apart.
+// Then lists and files of anyone's own: a list played by a friend is what the party
+// plays next, after what anyone queued; a file of the host's or a friend's is heard by
+// each from their own copy of its song (a file of theirs that is that song, or its
+// record, which the test's catalogue says), or by nobody who has none, who stays in the
+// party, in time; a friend's file the host has no copy of isn't played; a friend who
+// may not steer is asked before leaving to play something, and nothing leaves without
+// their yes; one who comes back mid-song comes in where it is; and the host leaving
+// while a file of theirs plays hands the party on without the song starting over.
 //
 //   cargo.exe build --release --features e2e --target-dir target/e2e
 //   node scripts/party-e2e.mjs [--exe target/e2e/release/noobify.exe] [--port 8799] [--relay http://localhost:8799]
@@ -141,11 +149,28 @@ function windowsTemp() {
 }
 
 // A silent song: 8 kHz, 8 bits, `secs` long (each its own length, so its own song).
-function silence(file, secs) {
+// With `tags`, a LIST INFO chunk saying its title and artist (as `{title, artist}`).
+function silence(file, secs, tags) {
   const n = 8000 * secs;
   const head = Buffer.alloc(44);
+  let info = Buffer.alloc(0);
+  if (tags) {
+    const sub = (id, text) => {
+      const body = Buffer.from(text + "\0", "latin1");
+      const pad = body.length % 2 ? Buffer.alloc(1) : Buffer.alloc(0);
+      const h = Buffer.alloc(8);
+      h.write(id, 0);
+      h.writeUInt32LE(body.length, 4);
+      return Buffer.concat([h, body, pad]);
+    };
+    const subs = Buffer.concat([Buffer.from("INFO"), sub("INAM", tags.title), sub("IART", tags.artist)]);
+    const h = Buffer.alloc(8);
+    h.write("LIST", 0);
+    h.writeUInt32LE(subs.length, 4);
+    info = Buffer.concat([h, subs]);
+  }
   head.write("RIFF", 0);
-  head.writeUInt32LE(36 + n, 4);
+  head.writeUInt32LE(36 + n + info.length, 4);
   head.write("WAVEfmt ", 8);
   head.writeUInt32LE(16, 16);
   head.writeUInt16LE(1, 20);
@@ -156,7 +181,7 @@ function silence(file, secs) {
   head.writeUInt16LE(8, 34);
   head.write("data", 36);
   head.writeUInt32LE(n, 40);
-  fs.writeFileSync(file, Buffer.concat([head, Buffer.alloc(n, 128)]));
+  fs.writeFileSync(file, Buffer.concat([head, Buffer.alloc(n, 128), info]));
 }
 
 let lastLaunch = 0;
@@ -266,7 +291,28 @@ try {
     return `${base.win}\\songs\\E2E - ${n}.wav`;
   });
   // (Everyone's: `youtube:e2e<Name>`, as long as the e2e build says they are.)
-  for (const n of ["Six", "Seven"]) silence(`${base.wsl}/songs/${n}.wav`, 200);
+  for (const n of ["Six", "Seven", "Eight", "L1", "L2", "Q1", "Q2", "Q3"]) silence(`${base.wsl}/songs/${n}.wav`, 200);
+  // Records the test's catalogue knows, as everyone fetches them.
+  silence(`${base.wsl}/songs/Shared.wav`, 150);
+  silence(`${base.wsl}/songs/Second.wav`, 160);
+  // Files of each one's own, tagged: the host's, Ari's and Bea's, in folders of theirs.
+  const own = (who, file, secs, tags) => {
+    fs.mkdirSync(`${base.wsl}/own-${who}`, { recursive: true });
+    silence(`${base.wsl}/own-${who}/${file}.wav`, secs, tags);
+    return `${base.win}\\own-${who}\\${file}.wav`;
+  };
+  const S1 = { title: "Shared Song", artist: "Matchers" };
+  const S2 = { title: "Second Song", artist: "Matchers" };
+  const S3 = { title: "Twin Song", artist: "Pair" };
+  const S4 = { title: "Lonely Tune", artist: "Nobody Known" };
+  const files = {
+    hostS1: own("host", "s1", 150, S1),
+    beaS1: own("bea", "copy of s1", 151, S1),
+    ariS2: own("ari", "s2", 159, S2),
+    ariS3: own("ari", "s3", 130, S3),
+    hostS3: own("host", "twin", 131, S3),
+    ariS4: own("ari", "s4", 140, S4),
+  };
   const host = new Noobify("Hana");
   const ari = new Noobify("Ari");
   const bea = new Noobify("Bea");
@@ -291,7 +337,8 @@ try {
     await host.saw(/along: a friend knocked/);
     host.say("accept");
     await who.saw(/along: listening along/);
-    await who.saw(/along: One is a file of the host's/);
+    // (The host's own file, which nobody else has a copy of.)
+    await who.saw(/along: One isn't anywhere here/);
     await host.saw(/along: a friend said who they are/);
   };
   let ariToken;
@@ -305,9 +352,10 @@ try {
 
   await step("skip", async () => {
     host.say("next");
-    await ari.saw(/along: Two is a file of the host's/);
-    await bea.saw(/along: Two is a file of the host's/);
-    check(true, "the host skips, and both follow");
+    await ari.saw(/along: Two isn't anywhere here/);
+    await bea.saw(/along: Two isn't anywhere here/);
+    const [a, b] = [await ari.status(), await bea.status()];
+    check(a.following === door && b.following === door && a.failed && b.failed, "the host skips to a file of theirs nobody else has: both stay, silent, saying they can't play it");
   });
 
   // A song changed in the party, timed: who changed it sees it at once, and everyone
@@ -337,22 +385,116 @@ try {
     await change(ari, "youtube:e2eSix", "Six");
     await sleep(1500);
     await change(host, "youtube:e2eSeven", "Seven");
-    host.say("control off");
-    await sleep(3000);
+  });
+
+  // Waits for `who`'s status to fit `ok`, a few seconds at most.
+  const until = async (who, ok, ms = 8000) => {
+    const end = Date.now() + ms;
+    let s;
+    while (Date.now() < end) {
+      s = await who.status();
+      if (ok(s)) return s;
+      await sleep(250);
+    }
+    return s;
+  };
+  const ids = {};
+
+  await step("list", async () => {
+    ids.ari = (await ari.status()).my_id;
+    ids.bea = (await bea.status()).my_id;
+    // Songs queued by hand, by the host and by a friend.
+    host.say("queue youtube:e2eQ1 Q1");
+    bea.say("queue youtube:e2eQ2 Q2");
+    await until(host, (s) => s.queue.includes("youtube:e2eQ2"));
+    // A friend plays a list from its first song.
+    ari.say("picklist youtube:e2eEight Eight|youtube:e2eL1 L1|youtube:e2eL2 L2");
+    for (const n of all) await n.saw(/plays youtube:e2eEight/, 15_000);
+    const want = ["youtube:e2eQ1 host", `youtube:e2eQ2 ${ids.bea}`, `youtube:e2eL1 ${ids.ari}`, `youtube:e2eL2 ${ids.ari}`].join();
+    const h = await until(host, (s) => s.up_next.join() === want);
+    check(h.up_next.join() === want, `a friend plays a list: it plays now, and the party's up next is what was queued, then the rest of the list, as theirs (${h.up_next.join()})`);
+    const a = await until(ari, (s) => s.up_next.join() === want);
+    check(a.up_next.join() === want, "and so the friend sees it");
+    // The host plays a list of its own: the friend's list's rest goes, what was queued stays.
+    host.say("picklist youtube:e2eSix Six|youtube:e2eSeven Seven");
+    for (const n of all) await n.saw(/plays youtube:e2eSix/, 15_000);
+    const want2 = ["youtube:e2eQ1 host", `youtube:e2eQ2 ${ids.bea}`, "youtube:e2eSeven host"].join();
+    const h2 = await until(host, (s) => s.up_next.join() === want2);
+    check(h2.up_next.join() === want2, `the host plays a list of its own: it replaces the friend's, after what was queued (${h2.up_next.join()})`);
+    host.say("unqueue youtube:e2eQ1");
+    host.say("unqueue youtube:e2eQ2");
+    host.say("unqueue youtube:e2eSeven");
+  });
+
+  await step("files", async () => {
+    for (const n of all) n.say("release Matchers|Shared Song|150|youtube:e2eShared");
+    for (const n of all) n.say("release Matchers|Second Song|160|youtube:e2eSecond");
+    bea.say(`import ${files.beaS1}`);
+    host.say(`import ${files.hostS3}`);
+    await sleep(500);
+    // The host's file that is a record: Ari plays the record, Bea her own copy.
+    host.say(`pickfile ${files.hostS1}`);
+    await host.saw(/plays local:/, 15_000);
+    await ari.saw(/plays youtube:e2eShared/, 15_000);
+    await bea.saw(/along: Shared Song plays here from a file of this PC's/);
+    await bea.saw(/plays local:/, 15_000);
+    check(true, "the host plays a file of theirs: a friend hears its record, another her own copy");
+    // Ari's file that is a record: the host and Bea play the record, Ari her file.
+    ari.say(`pickfile ${files.ariS2}`);
+    await ari.saw(/plays local:/, 15_000);
+    await host.saw(/plays youtube:e2eSecond/, 15_000);
+    await bea.saw(/plays youtube:e2eSecond/, 15_000);
+    check((await ari.status()).following === door, "a friend plays a file of theirs: it is the party's song, everyone hears its record, and she her file, still in the party");
+    // Ari's file the host has a copy of, and Bea none: Bea stays, silent, in time.
+    ari.say(`pickfile ${files.ariS3}`);
+    await host.saw(/along: Twin Song plays here from a file of this PC's/);
+    await host.saw(/plays local:/, 15_000);
+    await ari.saw(/plays local:/, 15_000);
+    await bea.saw(/along: Twin Song isn't anywhere here/, 15_000);
+    const b = await until(bea, (s) => s.failed);
+    const hs = await until(host, (s) => s.members.length === 2);
+    check(b.following === door && b.failed && hs.members.join() === "Ari,Bea", "a file the host has a copy of: the host and its owner hear it; one with no copy stays in the party, saying she can't play it");
+    // Ari's file nobody has: not played; she's told, and stays.
+    ari.say(`pickfile ${files.ariS4}`);
+    await host.saw(/along: a listener's Lonely Tune isn't played/, 15_000);
+    await ari.saw(/along: the room didn't play the song asked for/, 15_000);
+    const a = await ari.status();
+    check(a.following === door, "a file nobody else has a copy of isn't played for the party, and its owner stays in it");
   });
 
   await step("ask", async () => {
-    // (Only the host steers this party: a song to play now is asked to join its queue.)
-    ari.say("ask youtube:e2eNoSong01 Asked Song");
+    host.say("control off");
+    await sleep(3000);
+    // Only the host steers: a song picked is asked about, and nothing leaves without a yes.
+    ari.say("pick youtube:e2eSix Six");
+    await ari.saw(/along: asking whether to leave the party/);
+    check((await ari.status()).leave_asked === "Six", "a friend who may not steer picks a song: asked whether to leave the party to play it");
+    ari.say("stay");
+    await ari.saw(/along: staying in the party/);
+    const a = await ari.status();
+    check(a.following === door && !a.leave_asked, "Stay: still in the party");
+    // Add to queue is anyone's.
+    ari.say("queue youtube:e2eQ3 Q3");
     await ari.saw(/along: asking the host: "queue"/);
-    let queued = false;
-    for (let i = 0; i < 20 && !queued; i++) {
-      queued = (await host.status()).queue.includes("youtube:e2eNoSong01");
-      if (!queued) await sleep(250);
-    }
-    check(queued, "a friend asks for a song, and it joins the host's queue");
-    // (Taken out again: nobody is to fetch it.)
-    host.say("unqueue youtube:e2eNoSong01");
+    const h = await until(host, (s) => s.queue.includes("youtube:e2eQ3"));
+    check(h.queue.includes("youtube:e2eQ3"), "a friend adds a song to the queue, and it joins the host's");
+    host.say("unqueue youtube:e2eQ3");
+    // Leave: out of the party, playing her own file.
+    ari.say(`pickfile ${files.ariS4}`);
+    await ari.saw(/along: asking whether to leave the party/);
+    ari.say("leaveparty");
+    await ari.saw(/along: left the room/);
+    await ari.saw(/plays local:/, 15_000);
+    check((await ari.status()).following === null, "Leave: out of the party, playing what she picked");
+    // The host plays a file of theirs, and she comes back to it mid-song.
+    host.say(`pickfile ${files.hostS1}`);
+    await bea.saw(/plays local:/, 15_000);
+    await sleep(4000);
+    ari.say("rejoin");
+    await ari.saw(/along: listening along/);
+    await ari.saw(/plays youtube:e2eShared/, 15_000);
+    await ari.saw(/along: to \d+\.\d s/, 15_000);
+    check((await ari.status()).following === door, "back in the party mid-song: she hears its record, from where the party is");
   });
 
   await step("remove", async () => {
@@ -368,12 +510,15 @@ try {
   });
 
   await step("hand", async () => {
+    // (The host's file plays; Bea hears her own copy of it.)
+    const before = await bea.status();
     host.say("leave");
     await host.saw(/along: left the party to its next host/);
     await bea.saw(/along: the host left: this noobify hosts the party now/);
     await bea.saw(/along: sharing in the room/);
     const s = await bea.status();
     check(s.door === door && s.started, "the host leaves, and the party carries on in the same room with its friend as host");
+    check(before.uri && before.uri.startsWith("local:") && s.uri === before.uri && !bea.lines().slice(bea.read).some((l) => / shows /.test(l)), "the host's file playing as it left plays on from her copy, not started over");
   });
 
   await step("end", async () => {
