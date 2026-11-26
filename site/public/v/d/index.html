@@ -1,8 +1,8 @@
 <!doctype html>
 <!-- data-demos: the /demos/ components this page loads into its [data-demo] mounts
-     (search dig party lyrics visualiser) once they're on the site. Until then, and if
+     (search dig party lyrics visualiser). Until one has started, and if
      one can't load, each mount keeps the screenshot inside it. -->
-<html lang="en" data-demos="">
+<html lang="en" data-demos="search dig party lyrics visualiser">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -189,25 +189,13 @@
         </div>
       </article>
 
-      <!-- The party, credited like a record's personnel. -->
       <article class="tile t-party reveal">
         <div class="tile-copy">
           <p class="tag">Listening parties</p>
           <h3>Press play together.</h3>
           <p>Send the invite link and friends hear what you play, in time, through pauses and skips. Up to 10 people, one shared queue, and each song shows who added it. No Premium, no accounts.</p>
+          <p class="aside">The people are made up. <em>The music is real.</em></p>
         </div>
-        <div class="party-body">
-          <div class="liner">
-            <p class="liner-title">Personnel</p>
-            <dl class="credits">
-              <div><dt>maya <span class="crown" aria-label="host">♛</span></dt><dd>host · playing</dd></div>
-              <div><dt>juno</dt><dd>playing</dd></div>
-              <div><dt>rafa.wav</dt><dd>from SoundCloud</dd></div>
-              <div><dt>kenji</dt><dd>playing</dd></div>
-              <div class="asking"><dt>someone</dt><dd>asking to join</dd></div>
-            </dl>
-            <p class="liner-note">The people are made up. The music is real.</p>
-          </div>
           <div class="mount" data-demo="party">
             <div class="crop demo-fallback c-party">
               <picture>
@@ -217,7 +205,6 @@
               </picture>
             </div>
           </div>
-        </div>
       </article>
 
       <article class="tile t-dig reveal">
@@ -233,6 +220,30 @@
               <source type="image/webp" srcset="/img/dig-1600.webp">
               <img src="/img/dig-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="Crates by place: West and Central Africa, with crates for 1970s Nigerian afrobeat, Ghanaian highlife, Afro-funk, soukous and more.">
             </picture>
+          </div>
+        </div>
+      </article>
+
+      <article class="tile t-search reveal">
+        <div class="tile-copy">
+          <p class="tag">Search</p>
+          <h3>One box. Every source.</h3>
+          <p>Search everything at once, or paste any Spotify, YouTube or SoundCloud playlist link to open it. Wrong upload? Pick another and it remembers.</p>
+        </div>
+        <div class="mount" data-demo="search">
+          <div class="demo-fallback">
+            <div class="crop crop-bar c-search">
+              <picture>
+                <source type="image/avif" srcset="/img/hero-skyline-1600.avif">
+                <source type="image/webp" srcset="/img/hero-skyline-1600.webp">
+                <img src="/img/hero-skyline-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="noobify's search box: Search songs, or paste a Spotify, YouTube or SoundCloud link.">
+              </picture>
+            </div>
+            <ul class="links" aria-label="Links that open in noobify">
+              <li><code>open.spotify.com/playlist/…</code></li>
+              <li><code>youtube.com/playlist?list=…</code></li>
+              <li><code>soundcloud.com/…/sets/…</code></li>
+            </ul>
           </div>
         </div>
       </article>
@@ -264,30 +275,6 @@
         </div>
       </article>
 
-      <article class="tile t-search reveal">
-        <div class="tile-copy">
-          <p class="tag">Search</p>
-          <h3>One box. Every source.</h3>
-          <p>Search everything at once, or paste any Spotify, YouTube or SoundCloud playlist link to open it. Wrong upload? Pick another and it remembers.</p>
-        </div>
-        <div class="mount" data-demo="search">
-          <div class="demo-fallback">
-            <div class="crop crop-bar c-search">
-              <picture>
-                <source type="image/avif" srcset="/img/hero-skyline-1600.avif">
-                <source type="image/webp" srcset="/img/hero-skyline-1600.webp">
-                <img src="/img/hero-skyline-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="noobify's search box: Search songs, or paste a Spotify, YouTube or SoundCloud link.">
-              </picture>
-            </div>
-            <ul class="links" aria-label="Links that open in noobify">
-              <li><code>open.spotify.com/playlist/…</code></li>
-              <li><code>youtube.com/playlist?list=…</code></li>
-              <li><code>soundcloud.com/…/sets/…</code></li>
-            </ul>
-          </div>
-        </div>
-      </article>
-
       <article class="tile t-stats reveal">
         <div class="tile-copy">
           <p class="tag">Stats</p>
@@ -301,6 +288,19 @@
             <img src="/img/stats-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="Time listened per day over 30 days, with plays, songs, artists and a day streak.">
           </picture>
         </div>
+      </article>
+
+      <article class="tile t-mini reveal">
+        <div class="tile-copy">
+          <p class="tag">Mini player</p>
+          <h3>Out of the way, on top.</h3>
+          <p>A small window that stays over the others, for when the music should keep to itself. Media keys, Windows' media panel and the lock screen all work too.</p>
+        </div>
+        <picture class="mini-shot">
+          <source type="image/avif" srcset="/img/mini-420.avif">
+          <source type="image/webp" srcset="/img/mini-420.webp">
+          <img src="/img/mini-420.png" width="420" height="128" loading="lazy" decoding="async" alt="The mini player: cover, title, artist and controls in a small window.">
+        </picture>
       </article>
 
       <article class="tile t-foryou reveal">
@@ -321,19 +321,6 @@
           <li><kbd>H</kbd><kbd>D</kbd><kbd>N</kbd><span>get around</span></li>
           <li><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>Space</kbd><span>from any app</span></li>
         </ul>
-      </article>
-
-      <article class="tile t-mini reveal">
-        <div class="tile-copy">
-          <p class="tag">Mini player</p>
-          <h3>Out of the way, on top.</h3>
-          <p>A small window that stays over the others, for when the music should keep to itself. Media keys, Windows' media panel and the lock screen all work too.</p>
-        </div>
-        <picture class="mini-shot">
-          <source type="image/avif" srcset="/img/mini-420.avif">
-          <source type="image/webp" srcset="/img/mini-420.webp">
-          <img src="/img/mini-420.png" width="420" height="128" loading="lazy" decoding="async" alt="The mini player: cover, title, artist and controls in a small window.">
-        </picture>
       </article>
 
     </div>

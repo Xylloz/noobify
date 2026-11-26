@@ -73,7 +73,6 @@
   --faint: #9296a8;
   --accent: var(--lamp);
   --accent-2: var(--sky);
-  --mark: var(--violet);
   --numeral: rgba(236, 184, 112, 0.5);
   --on-accent: var(--ink);
   --shade: rgba(2, 3, 10, 0.6);
@@ -104,7 +103,6 @@
     --faint: #64606c;
     --accent: #8a4d0a;
     --accent-2: #1d6a9a;
-    --mark: #5a3ec8;
     --numeral: rgba(138, 77, 10, 0.42);
     --on-accent: #fff9ef;
     --shade: rgba(90, 60, 20, 0.16);
@@ -134,7 +132,6 @@
   --faint: #a2a6b6;
   --accent: var(--lamp);
   --accent-2: var(--sky);
-  --mark: var(--violet);
   --numeral: rgba(236, 184, 112, 0.55);
   --on-accent: var(--ink);
   --shade: rgba(2, 3, 10, 0.75);
@@ -378,7 +375,7 @@ figcaption { margin-top: 12px; font-size: 0.9rem; color: var(--dim); line-height
 }
 .tile:hover { border-color: var(--line-strong); box-shadow: inset 0 1px 0 var(--glass-edge), 0 30px 60px -34px var(--shade-deep); }
 .tile h3 { font: 600 1.35rem/1.15 var(--sans); letter-spacing: -0.02em; }
-.tile-copy p:not(.tag):not(.onair) { margin-top: 8px; color: var(--dim); font-size: 0.95rem; line-height: 1.55; }
+.tile-copy p:not(.tag):not(.onair):not(.aside) { margin-top: 8px; color: var(--dim); font-size: 0.95rem; line-height: 1.55; }
 .tag { font: 500 0.72rem/1 var(--mono); text-transform: uppercase; letter-spacing: 0.1em; color: var(--accent); margin-bottom: 10px; }
 .t-lib { background: linear-gradient(160deg, color-mix(in srgb, var(--violet) 12%, var(--glass)), var(--glass) 55%); }
 .t-party { background: linear-gradient(200deg, color-mix(in srgb, var(--sky) 10%, var(--glass)), var(--glass) 55%); }
@@ -396,8 +393,15 @@ figcaption { margin-top: 12px; font-size: 0.9rem; color: var(--dim); line-height
   box-shadow: 0 16px 34px -22px var(--shade-deep);
 }
 .mount .crop { margin-top: 0; }
+.crop { container-type: size; }
 .crop picture { display: contents; }
-.crop img { position: absolute; left: 0; top: 0; max-width: none; width: calc(100% / var(--cw)); transform: translate(calc(var(--cx) * -100%), calc(var(--cy) * -100%)); }
+/* Wide enough for the crop's width, and, when a tile stretches the frame taller than
+   its shape, wide enough again that the picture still reaches its bottom. */
+.crop img {
+  position: absolute; left: 0; top: 0; max-width: none;
+  width: max(100cqw / var(--cw), 100cqh * 1.6 / (1 - var(--cy)));
+  transform: translate(calc(var(--cx) * -100%), calc(var(--cy) * -100%));
+}
 /* Each crop: its corner and width as parts of the 1600x1000 screenshot, and the
    frame's shape to match. */
 .c-lib { --cx: 0.18; --cy: 0.06; --cw: 0.56; --ar: 1.5; }
@@ -426,7 +430,7 @@ figcaption { margin-top: 12px; font-size: 0.9rem; color: var(--dim); line-height
 
 /* Local first: where everything lives, written like a tape's J-card. */
 .jcard {
-  margin-top: auto; padding: 16px 16px 14px; border-radius: 6px;
+  margin-block: auto; padding: 16px 16px 14px; border-radius: 6px;
   background:
     linear-gradient(90deg, transparent 0 14px, var(--line) 14px 15px, transparent 15px) no-repeat,
     var(--surface);
@@ -448,24 +452,9 @@ figcaption { margin-top: 12px; font-size: 0.9rem; color: var(--dim); line-height
 .jcard dd span { color: var(--dim); text-align: right; margin-left: auto; }
 .jcard figcaption { padding-left: 14px; font: italic 400 1.05rem/1.3 var(--display); color: var(--text); }
 
-/* Parties: the people credited like a record's personnel. */
-.party-body { display: grid; gap: 16px; margin-top: auto; }
-.liner {
-  padding: 18px 18px 16px; border-radius: var(--r);
-  background: var(--surface); border: 1px solid var(--line);
-}
-.liner-title { font: italic 400 1.7rem/1 var(--display); }
-.credits { margin-top: 14px; display: grid; gap: 8px; }
-.credits div { display: flex; align-items: baseline; gap: 8px; }
-.credits dt { font: 600 0.85rem var(--mono); white-space: nowrap; }
-.credits dd {
-  flex: 1; display: flex; align-items: baseline; gap: 8px; justify-content: flex-end;
-  font: italic 400 1rem var(--display); color: var(--dim); text-align: right; white-space: nowrap;
-}
-.credits dd::before { content: ""; flex: 1; min-width: 12px; border-bottom: 1px dotted var(--line-strong); transform: translateY(-4px); }
-.crown { color: var(--accent); }
-.credits .asking dt, .credits .asking dd { color: var(--mark); }
-.liner-note { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); font: 400 0.75rem/1.5 var(--mono); color: var(--faint); }
+/* Parties: a line under the copy, in the cover's voice. */
+.tile-copy .aside { font: italic 400 1.15rem/1.3 var(--display); color: var(--text); }
+.tile-copy .aside em { color: var(--accent); }
 
 /* Song radio: a late-night station, its needle drifting between stations. */
 .t-radio {
@@ -552,15 +541,13 @@ kbd {
 .mini-shot { margin-top: auto; align-self: flex-start; max-width: 420px; width: 100%; }
 .mini-shot img { width: 100%; border-radius: 12px; box-shadow: 0 20px 40px -22px var(--shade-deep); }
 
-@media (min-width: 560px) {
-  .party-body { grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); align-items: center; }
-}
 @media (min-width: 720px) {
   .bento { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .t-lib, .t-viz, .t-party, .t-dig, .t-radio, .t-mini { grid-column: span 2; }
-  .t-viz, .t-mini, .t-radio { flex-direction: row; align-items: center; }
-  .t-viz > *, .t-mini > *, .t-radio > * { flex: 1 1 0; min-width: 0; }
-  .t-viz .mount, .t-mini .mini-shot { margin-top: 0; }
+  .t-lib, .t-viz, .t-party, .t-dig, .t-search, .t-radio, .t-stats, .t-mini { grid-column: span 2; }
+  .t-viz, .t-mini, .t-radio, .t-party { flex-direction: row; align-items: center; }
+  .t-viz > *, .t-mini > *, .t-radio > *, .t-party > * { flex: 1 1 0; min-width: 0; }
+  .t-viz .mount, .t-mini .mini-shot, .t-party .mount { margin-top: 0; }
+  .t-party { gap: 32px; align-items: flex-start; }
   .t-mini .mini-shot { align-self: center; }
   .t-radio { gap: 40px; padding: 32px; }
 }
@@ -574,11 +561,16 @@ kbd {
   .t-viz { grid-column: span 1; flex-direction: column; align-items: stretch; }
   .t-viz > * { flex: 0 0 auto; }
   .t-viz .mount { margin-top: auto; }
-  .t-party, .t-dig, .t-search, .t-stats, .t-mini { grid-column: span 2; }
+  .t-party { grid-column: span 2; grid-row: span 2; flex-direction: column; align-items: stretch; gap: 18px; }
+  .t-party > * { flex: 0 0 auto; }
+  .t-party .mount { margin-top: auto; }
+  .t-party .mount > :not(.demo-fallback) { flex: 1 0 auto; }
+  .t-dig, .t-search, .t-stats, .t-mini, .t-foryou, .t-keys { grid-column: span 2; }
+  .t-foryou .mini-list { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; }
+  .t-foryou .mini-list div + div { padding-top: 0; border-top: 0; padding-left: 20px; border-left: 1px solid var(--line); }
   .t-radio { grid-column: span 4; padding: 40px 48px; gap: 64px; }
   .t-radio > .tile-copy { flex: 5 1 0; }
   .t-radio > .dial { flex: 6 1 0; }
-  .t-foryou, .t-keys { grid-column: span 1; }
   /* Tiles in a row are as tall as the tallest; their pictures take up the slack,
      their shape the least they keep. */
   .tile > .crop, .tile > .mount { flex: 1 0 auto; display: flex; flex-direction: column; }
@@ -752,7 +744,8 @@ kbd {
 .foot-links { display: flex; flex-wrap: wrap; gap: 6px 22px; font: 500 0.82rem var(--mono); }
 .foot-links a { text-decoration: none; padding: 6px 0; }
 .foot-links a:hover { color: var(--accent); }
-.colophon { margin-top: 32px; display: grid; gap: 8px; font-size: 0.82rem; color: var(--faint); max-width: 820px; }
+.colophon { margin-top: 32px; display: grid; gap: 8px; font-size: 0.82rem; color: var(--faint); }
+.colophon p { max-width: 820px; }
 @media (min-width: 800px) { .foot-in { grid-template-columns: 1fr auto; align-items: center; } }
 
 /* Coming in as they're reached. Only with scripts on and motion allowed. */
