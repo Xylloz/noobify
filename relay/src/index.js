@@ -34,11 +34,16 @@
 // it is handed to. Older noobifys take no part: an older host is never replaced, and
 // an older listener is never made host.
 //
-// What a room keeps (its host's key, its tokens) is kept only while the party lasts:
-// a party ended, or with no host for `IDLE_MS`, is wiped, and only that it ended is
-// kept, for `ENDED_MS`, so old invites say so. The song (which names who is in the
-// party) is kept in storage only while it must: never once the host has been gone
-// past `GRACE_MS`. Nothing is kept of anyone's address: what limits how often one
+// What a room keeps (its host's key, its tokens) is kept only while the party lasts.
+// It is over the moment its host ends it, or the moment the last one in it leaves (on
+// purpose: Leave, End party, noobify closed, its host no longer sharing). Only a host
+// that dropped (a crash, its Wi-Fi gone) with nobody else left is waited for, for
+// `EMPTY_MS`, to come back to it; and a room with listeners but no host for `IDLE_MS`
+// is over too. An ended room is wiped, and only that it ended is kept, for `ENDED_MS`,
+// so old invites say so. (A room that closed as everyone left, rather than ended by its
+// host, can be opened again by its own host, afresh: see `wipe`.) The song (which names
+// who is in the party) is kept in storage only while it must: never once the host has
+// been gone past `GRACE_MS`. Nothing is kept of anyone's address: what limits how often one
 // address may open rooms or knock is Cloudflare's own counting (see wrangler.toml).
 //
 // What says who someone is (the host's key, a token, a knock's name) comes in the
@@ -82,6 +87,10 @@ const GRACE_MS = 20_000;
 const TAKE_OVER_MS = 15_000;
 // A room with no host this long is over: everyone in it is told, and it is wiped.
 const IDLE_MS = 10 * 60_000;
+// How long a room nobody is in waits for a host that dropped (rather than left) to come
+// back: a reconnect, or noobify started again after a crash. (`EMPTY_MS` in the
+// Worker's settings shortens it, for tests.)
+const EMPTY_MS = 75_000;
 // How long an ended room says it ended, before even that is forgotten.
 const ENDED_MS = 7 * 24 * 3600_000;
 
@@ -149,6 +158,12 @@ function said(request, url, header, query) {
   return url.searchParams.get(query) || "";
 }
 
+// A key as an ended room remembers it (see `wipe`): no use for opening anything else.
+async function digest(key) {
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("noobify room key " + key));
+  return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 // A random token or key, as a URL takes it.
 function randomKey(len) {
   return [...crypto.getRandomValues(new Uint8Array(len))].map((b) => "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"[b & 63]).join("");
@@ -190,6 +205,13 @@ export class Room {
       // only as long as any other's.)
       await this.wipe();
       ended = await this.state.storage.get("ended");
+    }
+    // A room that closed because everyone had gone, its own host back: it opens again,
+    // afresh. (Its door is the only one an older noobify has while it runs, and a newer
+    // one's Discord status may still show it.)
+    if (ended && role === "host" && Array.isArray(ended.by) && ended.by.includes(await digest(said(request, url, "X-Noobify-Key", "key")))) {
+      await this.state.storage.deleteAll();
+      ended = null;
     }
     if (ended) {
       return new Response("this party has ended\n", { status: 410 });
@@ -236,7 +258,7 @@ export class Room {
         old.close(back ? 4005 : 4000, back ? "the host is back" : "replaced");
       }
       // Back in time (or the one handed the room, in): nothing to hand on.
-      await this.state.storage.delete(["gone", "promoteAt"]);
+      await this.state.storage.delete(["gone", "promoteAt", "taking"]);
       // (Whoever was made host before may be again, another time.)
       for (const l of this.state.getWebSockets("listener")) {
         const seen = l.deserializeAttachment() || {};
@@ -470,9 +492,10 @@ export class Room {
   }
 
   // The party is over (its host ended it, or left it with nobody to carry it on, or it
-  // had no host for too long): everyone is told, and the room is wiped, but for that it
-  // ended, for a while.
-  async end() {
+  // had no host for too long, or nobody is in it): everyone is told, and the room is
+  // wiped, but for that it ended, for a while. `closed`: it wasn't ended by its host,
+  // whose key may open it again (see `wipe`).
+  async end(closed = false) {
     for (const s of this.state.getWebSockets("listener").concat(this.state.getWebSockets("knock"), this.state.getWebSockets("host"))) {
       try {
         s.serializeAttachment({ role: "ended" });
@@ -480,16 +503,20 @@ export class Room {
         s.close(4001, "ended");
       } catch {}
     }
-    await this.wipe();
+    await this.wipe(closed);
   }
 
-  // Forgets all the room kept, but that it ended (until when that, too, goes).
-  async wipe() {
+  // Forgets all the room kept, but that it ended (until when that, too, goes). `closed`:
+  // and, but as a hash, the keys of its host and of the one it was opened by, which open
+  // it again from nothing (and nothing else: everyone it let in has to be let in anew).
+  async wipe(closed = false) {
     this.now = null;
     this.stored = false;
+    const keys = closed ? [await this.state.storage.get("key"), await this.state.storage.get("owner")].filter(Boolean) : [];
+    const by = await Promise.all([...new Set(keys)].map(digest));
     await this.state.storage.deleteAll();
     const until = Date.now() + ENDED_MS;
-    await this.state.storage.put("ended", { until });
+    await this.state.storage.put("ended", by.length ? { until, by } : { until });
     await this.state.storage.setAlarm(until);
   }
 
@@ -528,7 +555,9 @@ export class Room {
     }
   }
 
-  async webSocketClose(ws) {
+  // A connection closed. `dropped`: it went without saying so (a crash, a network gone),
+  // rather than closed by the noobify at the other end (or by the room).
+  async webSocketClose(ws, code, reason, wasClean) {
     try {
       ws.close();
     } catch {}
@@ -536,6 +565,7 @@ export class Room {
     if (seen.role === "ended") {
       return;
     }
+    const dropped = code === 1006 || wasClean === false;
     if (seen.role === "host") {
       // (One replaced by its own reconnection, or that handed the room on, was seen to.)
       if (seen.replaced || seen.handed) {
@@ -544,10 +574,14 @@ export class Room {
       this.hostGone();
       // Gone: if it isn't back in a moment, the song (and who is in it) is forgotten,
       // and a host that hands its party on has the next in line take the room; and if
-      // nobody is its host for a long while, the party is over.
-      await this.state.storage.put("gone", { at: Date.now(), hands: seen.hands === true });
+      // nobody is its host for a long while, the party is over. With nobody else in
+      // it, it is over now, unless the host only dropped.
+      await this.state.storage.put("gone", { at: Date.now(), hands: seen.hands === true, ...(dropped ? { dropped } : {}) });
       await this.state.storage.delete("promoteAt");
-      await this.schedule();
+      if (!(await this.vacate())) {
+        await this.schedule();
+      }
+      return;
     } else if (seen.role === "knock") {
       this.toHost({ gone: seen.id });
     } else if (seen.replaced || seen.removed) {
@@ -560,10 +594,39 @@ export class Room {
     } else {
       this.tellCount();
     }
+    // The last listener gone, and no host: the party with them.
+    if (seen.role === "listener" && !(await this.vacate())) {
+      await this.schedule();
+    }
   }
 
   webSocketError(ws) {
-    return this.webSocketClose(ws);
+    return this.webSocketClose(ws, 1006, "", false);
+  }
+
+  // When the room, with nobody in it, is over: at once, but that a host that dropped has
+  // `EMPTY_MS` from then to come back, and one it was just handed to has until it is due
+  // in as host. `null` while anyone is in it.
+  async emptyUntil() {
+    const open = (tag) => this.state.getWebSockets(tag).filter((s) => s.readyState === 1).length;
+    if (open("host") || open("listener")) {
+      return null;
+    }
+    const gone = await this.state.storage.get("gone");
+    const taking = (await this.state.storage.get("taking")) || 0;
+    const wait = Number(this.env.EMPTY_MS) || EMPTY_MS;
+    return Math.max(gone && gone.dropped ? gone.at + wait : 0, taking);
+  }
+
+  // Ends the room if nobody is in it and nobody is to come back to it (see
+  // `emptyUntil`): true when it did.
+  async vacate() {
+    const until = await this.emptyUntil();
+    if (until === null || Date.now() < until || (await this.state.storage.get("ended"))) {
+      return false;
+    }
+    await this.end(true);
+    return true;
   }
 
   // The host is gone (for now): the listeners are told, and knocks, which only the host
@@ -629,6 +692,10 @@ export class Room {
       }
       due.push(gone.at + IDLE_MS);
     }
+    const empty = ended ? null : await this.emptyUntil();
+    if (empty !== null) {
+      due.push(empty);
+    }
     if (due.length) {
       await this.state.storage.setAlarm(Math.min(...due));
     } else {
@@ -652,7 +719,7 @@ export class Room {
     const gone = await this.state.storage.get("gone");
     if (gone && this.state.getWebSockets("host").length === 0) {
       if (at >= gone.at + IDLE_MS) {
-        await this.end();
+        await this.end(true);
         return;
       }
       if (at >= gone.at + GRACE_MS) {
@@ -667,6 +734,9 @@ export class Room {
           await this.state.storage.put("promoteAt", gone.at + IDLE_MS);
         }
       }
+    }
+    if (await this.vacate()) {
+      return;
     }
     await this.schedule();
   }
@@ -694,8 +764,10 @@ export class Room {
     try {
       heir.send(JSON.stringify({ lead: { key } }));
     } catch {}
-    // If they don't come in as the host, the next one is made it.
+    // If they don't come in as the host, the next one is made it. (Meanwhile the room
+    // waits for them, though nobody else may be in it: see `emptyUntil`.)
     await this.state.storage.put("promoteAt", Date.now() + TAKE_OVER_MS);
+    await this.state.storage.put("taking", Date.now() + TAKE_OVER_MS);
     await this.schedule();
     return true;
   }

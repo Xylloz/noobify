@@ -43,6 +43,9 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Inpu
 [features]
 # Counts every allocation, for the memory lines of `--trace` (see src/mem.rs).
 memprobe = []
+# Lets a test drive a test run by file (scripts/party-e2e.mjs, see src/e2e.rs). Never
+# in a release: nothing but a test should be able to steer noobify.
+e2e = []
 
 [build-dependencies]
 # Embeds the icon in noobify.exe, for the taskbar pin and Explorer.

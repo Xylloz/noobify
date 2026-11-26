@@ -43,6 +43,14 @@ pub fn repaint() {
     }
 }
 
+/// Closes the window, as its close button does (a test's `quit`, see `e2e`).
+#[cfg(feature = "e2e")]
+pub fn close() {
+    if let Some(ctx) = APP_WINDOW.get() {
+        ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+    }
+}
+
 /// Tells the feed which window "show" brings forward.
 pub fn window(ctx: &eframe::egui::Context) {
     let _ = APP_WINDOW.set(ctx.clone());
@@ -116,6 +124,8 @@ pub fn serve(player: PlayerHandle) {
     if first {
         crate::along::from_args();
         crate::along::start();
+        #[cfg(feature = "e2e")]
+        crate::e2e::start();
     }
     if !first || crate::offscreen() {
         return;

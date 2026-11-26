@@ -7,6 +7,8 @@ mod config;
 mod vibe;
 mod discord;
 mod along;
+#[cfg(feature = "e2e")]
+mod e2e;
 mod profile;
 mod link;
 mod share;
