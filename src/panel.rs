@@ -92,7 +92,7 @@ fn press(event: souvlaki::MediaControlEvent) {
     use souvlaki::{MediaControlEvent as E, SeekDirection};
     crate::player::drive(|player| {
         let (playing, pos) = {
-            let s = player.state.lock().unwrap();
+            let s = crate::lock(&player.state);
             (s.playing, s.position_ms())
         };
         let by = |forward: bool, ms: u32| player.seek(if forward { pos + ms } else { pos.saturating_sub(ms) });

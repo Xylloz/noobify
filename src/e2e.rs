@@ -7,6 +7,7 @@
 //!
 //! The lines: `name <name>`; `party <file>...` (a party started here, playing those
 //! files, `|` between them); `knock <door>` (a link's ask to listen along, said yes to);
+//! `invite` (the party panel's "Invite someone": its link said, a party started);
 //! `accept`; `next`; `ask <uri> <title>` (a song asked of the host); `unqueue <uri>`;
 //! `remove <name>`; `react <kind>` (a reaction sent, `heart`…); `rejoin` (the last
 //! room followed, on the token it had); `leave`; `end`; `status`; `quit` (the window
@@ -83,9 +84,15 @@ pub fn fetching(path: &Path, stop: &AtomicBool) {
 /// Says when the song shown changes, and when its sound starts.
 fn watch(player: crate::player::PlayerHandle) {
     std::thread::spawn(move || {
-        let (mut shown, mut played) = (None, None);
+        let (mut shown, mut played, mut knock) = (None, None, None);
         loop {
             std::thread::sleep(Duration::from_millis(5));
+            // Why a knock didn't get in, as the listener is told.
+            let why = crate::along::knock_said();
+            if why.is_some() && why != knock {
+                said(&format!("knock said {}", why.as_deref().unwrap_or_default()));
+            }
+            knock = why;
             let s = player.state.lock().unwrap_or_else(|e| e.into_inner());
             let current = s.current().map(|t| t.uri.clone());
             let sounds = s.playing && !s.loading;
@@ -154,6 +161,17 @@ pub fn start() {
                         // As the "Ask to listen along" button's link does.
                         crate::link::open(&format!("noobify://along?d={rest}&t=a%20song"));
                         Ok(())
+                    }
+                    // As the party panel's "Invite someone" does.
+                    "invite" => {
+                        crate::along::start_party();
+                        match crate::discord::invite_link() {
+                            Some(link) => {
+                                said(&format!("invite {link}"));
+                                Ok(())
+                            }
+                            None => Err("no invite link".to_owned()),
+                        }
                     }
                     "accept" => match crate::along::requests().first() {
                         Some(r) => {

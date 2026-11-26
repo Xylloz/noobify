@@ -78,6 +78,10 @@ const MOST_ASKS_PER_10S = 15;
 // is turned away (noobify gives up after three minutes).
 const MOST_KNOCKS = 5;
 const KNOCK_MS = 190_000;
+// How long a host that says it hears knocks (`X-Noobify-Acks`) has to say it heard one:
+// one that doesn't is taken to be unreachable (frozen, or its power gone, its
+// connection not yet seen to be), and the knock is told so rather than left waiting.
+const HEARD_MS = 15_000;
 // Tokens handed to knocks let in, at most, over a party's life.
 const MOST_MEMBERS = 64;
 const NAME = (s) => clean(s, 64);
@@ -180,6 +184,11 @@ function said(request, url, header, query) {
     }
   }
   return url.searchParams.get(query) || "";
+}
+
+// A knock turned away, saying why in a header as well as its status (see `fetch`).
+function refused(status, why) {
+  return new Response(why + "\n", { status, headers: { "X-Noobify-Why": why } });
 }
 
 // A random token or key, as a URL takes it.
@@ -289,7 +298,7 @@ export class Room {
         if (seen.tried) l.serializeAttachment({ ...seen, tried: undefined });
       }
       this.state.acceptWebSocket(server, ["host"]);
-      server.serializeAttachment({ role: "host", sent: [] });
+      server.serializeAttachment({ role: "host", sent: [], acks: request.headers.get("X-Noobify-Acks") === "1" });
       await this.schedule();
       // Who is listening, for a host coming back to its room: anyone who left while it
       // was away is no longer in its list.
@@ -331,20 +340,29 @@ export class Room {
       if (!name) {
         return new Response("a knock says who\n", { status: 400 });
       }
-      if (!(await this.state.storage.get("key")) || this.state.getWebSockets("host").length === 0) {
-        return new Response("not sharing\n", { status: 404 });
+      // No party here (`X-Noobify-Why` says which, for noobify to tell the listener; older
+      // ones read only the status): a room no host has opened (a link to an older party,
+      // long forgotten, or one never opened), or one whose host's noobify isn't in it just
+      // now (it dropped, and is on its way back, or not).
+      if (!(await this.state.storage.get("key"))) {
+        return refused(404, "no party");
+      }
+      if (this.state.getWebSockets("host").length === 0) {
+        return refused(404, "host away");
       }
       this.expireKnocks(Date.now());
       if (this.state.getWebSockets("knock").length >= MOST_KNOCKS || this.state.getWebSockets("listener").length >= MOST_LISTENERS) {
-        return new Response("room is full\n", { status: 429 });
+        return refused(429, "full");
       }
       if (!(await this.allowed("KNOCKS", request))) {
-        return new Response("too many knocks\n", { status: 429 });
+        return refused(429, "too many knocks");
       }
       const id = crypto.randomUUID().slice(0, 12);
+      // (A host that hears knocks says so of each: see `HEARD_MS`.)
+      const acks = this.state.getWebSockets("host").some((h) => (h.deserializeAttachment() || {}).acks === true);
       this.state.acceptWebSocket(server, ["knock"]);
-      server.serializeAttachment({ role: "knock", id, name, at: Date.now() });
-      this.toHost({ knock: { id, name } });
+      server.serializeAttachment({ role: "knock", id, name, at: Date.now(), unheard: acks || undefined });
+      this.toHost({ knock: acks ? { id, name, ack: true } : { id, name } });
       await this.schedule();
       return new Response(null, { status: 101, webSocket: client });
     } else {
@@ -376,7 +394,7 @@ export class Room {
     }
     const at = Date.now();
     const sent = (seen.sent || []).filter((t) => at - t < 10_000);
-    const counts = !(seen.role === "host" && said && (typeof said.let === "string" || typeof said.no === "string" || said.end === true || said.hand === true || typeof said.remove === "string"));
+    const counts = !(seen.role === "host" && said && (typeof said.let === "string" || typeof said.no === "string" || typeof said.heard === "string" || said.end === true || said.hand === true || typeof said.remove === "string"));
     if (counts && sent.length >= (seen.role === "host" ? MOST_PER_10S : MOST_ASKS_PER_10S)) {
       // (Older noobifys pay this no mind.)
       try {
@@ -417,6 +435,11 @@ export class Room {
     }
     if (said && (typeof said.let === "string" || typeof said.no === "string")) {
       await this.answerKnock(said.let || said.no, typeof said.let === "string");
+      return;
+    }
+    if (said && typeof said.heard === "string") {
+      this.heardKnock(said.heard);
+      await this.schedule();
       return;
     }
     if (said && typeof said.remove === "string") {
@@ -770,10 +793,26 @@ export class Room {
     }
   }
 
-  // Knocks the host hasn't answered in a while are turned away.
+  // The host heard the knock `id`: it is waited on for its answer now.
+  heardKnock(id) {
+    for (const k of this.state.getWebSockets("knock")) {
+      const seen = k.deserializeAttachment() || {};
+      if (seen.id === id && seen.unheard) k.serializeAttachment({ ...seen, unheard: undefined });
+    }
+  }
+
+  // Knocks the host hasn't answered in a while are turned away; and soon, those it
+  // didn't say it heard, saying its noobify can't be reached.
   expireKnocks(at) {
     for (const k of this.state.getWebSockets("knock")) {
       const seen = k.deserializeAttachment() || {};
+      if (seen.unheard && at - (seen.at || 0) >= HEARD_MS) {
+        try {
+          k.send(JSON.stringify({ gone: true, unreachable: true }));
+          k.close(1000, "host unreachable");
+        } catch {}
+        continue;
+      }
       if (at - (seen.at || 0) < KNOCK_MS) continue;
       try {
         k.send(JSON.stringify({ gone: true }));
@@ -800,7 +839,8 @@ export class Room {
   async schedule() {
     const due = [];
     for (const k of this.state.getWebSockets("knock")) {
-      due.push(((k.deserializeAttachment() || {}).at || 0) + KNOCK_MS);
+      const seen = k.deserializeAttachment() || {};
+      due.push((seen.at || 0) + (seen.unheard ? HEARD_MS : KNOCK_MS));
     }
     const ended = await this.state.storage.get("ended");
     if (ended && ended.until) {

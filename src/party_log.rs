@@ -513,7 +513,7 @@ fn seen() -> Option<Seen> {
         }
     }
     let player = crate::remote::player()?;
-    let st = player.state.lock().unwrap();
+    let st = crate::lock(&player.state);
     let here = st.current().cloned();
     s.playing = st.playing && !st.loading;
     drop(st);
