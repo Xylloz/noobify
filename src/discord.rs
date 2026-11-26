@@ -341,8 +341,8 @@ fn line(s: &str) -> String {
 
 /// The link that invites a friend to the listener's party: the song playing's "Play on
 /// noobify" page with the room's door, where "Ask to listen along" knocks for them (the
-/// host lets them in). `None` while nothing plays that a friend's noobify could, as the
-/// page is the song's.
+/// host lets them in); with no song on, or one with no page, the party's own page
+/// (`party_url`). (`None` before the player is.)
 ///
 /// (Discord's own invite, the Join an early listen-along sent with the room's token in
 /// its secret, would go out from here too: `SEND_ACTIVITY_JOIN_INVITE` to a friend
@@ -350,9 +350,11 @@ fn line(s: &str) -> String {
 /// buttons won; its Ask to Join still reaches the host, see `along::asked_on_discord`.)
 pub fn invite_link() -> Option<String> {
     let player = crate::remote::player()?;
-    let t = player.state.locked().current().cloned()?;
+    let t = player.state.locked().current().cloned();
     let door = crate::along::room().door;
-    Some(play_url(&t.uri, &t.name, &t.artists, Some(&door))).filter(|u| u.starts_with(&crate::along::site()) && u.contains(&door))
+    // (A song with no page of its own, someone's file, has the party's.)
+    let song = t.map(|t| play_url(&t.uri, &t.name, &t.artists, Some(&door))).filter(|u| u.starts_with(&crate::along::site()) && u.contains(&door));
+    Some(song.unwrap_or_else(|| party_url(&door)))
 }
 
 /// Discord's pipe, each read and write on it waited for a few seconds at most: a Discord

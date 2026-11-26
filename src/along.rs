@@ -33,6 +33,7 @@
 //! Only a connection that drops is waited for by the relay, a minute or so, when there
 //! is nobody else in the room. See relay/src/index.js.
 
+use crate::Locked;
 use crate::api::Track;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -140,14 +141,14 @@ pub fn from_args() {
 /// Says something to the listener where the player says it couldn't play.
 fn say(msg: &str) {
     if let Some(player) = crate::remote::player() {
-        player.state.lock().unwrap().error = Some(msg.to_owned());
+        player.state.locked().error = Some(msg.to_owned());
     }
 }
 
 /// Takes back what `say` said, if the player still says it.
 fn unsay(msg: &str) {
     if let Some(player) = crate::remote::player() {
-        let mut s = player.state.lock().unwrap();
+        let mut s = player.state.locked();
         if s.error.as_deref() == Some(msg) {
             s.error = None;
         }
@@ -439,12 +440,19 @@ fn share(now: Option<(&Track, u32, bool)>, next: &[Track], cue: Option<Option<i6
     }
 }
 
-/// Whether this noobify holds its room as its host: while it shares something, and for
-/// as long as a party is on, music or none (its host is in it, and a room is over only
-/// once the last one in it leaves: see relay/src/index.js).
+/// Whether this noobify holds its room as its host: while it shares something, while
+/// its Discord status offers the room's door, and for as long as a party is on, music
+/// or none (its host is in it, and a room is over only once the last one in it leaves:
+/// see relay/src/index.js).
 fn holds_room() -> bool {
-    SHARED.lock().unwrap().is_some() || started()
+    SHARED.lock().unwrap().is_some() || OFFERED.load(Ordering::Relaxed) || started()
 }
+
+/// Whether Discord may show the room's door just now: a song is on here (loading too:
+/// under a YouTube limit a song can take a minute to come), and the status is on. The
+/// door is held from then, not once the song plays: a friend knocking at it meanwhile
+/// would otherwise find no room there.
+static OFFERED: AtomicBool = AtomicBool::new(false);
 
 /// Hands the song playing here to the room (see `share`), with every detail of it: its
 /// cover as well, which a friend's noobify would otherwise have to look up. While
@@ -455,8 +463,11 @@ fn holds_room() -> bool {
 pub fn share_playing() {
     start_when_ready();
     let Some(player) = crate::remote::player() else { return };
-    let on = started() || crate::config::load().discord;
-    let s = player.state.lock().unwrap();
+    let discord = crate::config::load().discord;
+    let on = started() || discord;
+    // (Asked before the player's state is locked, which is never locked around it.)
+    let hosting = following().is_none();
+    let s = player.state.locked();
     // The song held for the party to start together, while it is (see `Cue`).
     let cue = {
         let mut cue = CUE.lock().unwrap();
@@ -465,10 +476,16 @@ pub fn share_playing() {
         }
         cue.as_ref().map(|c| c.start)
     };
+    OFFERED.store(discord && hosting && s.current().is_some(), Ordering::Relaxed);
     // Any other song on its way isn't shared until it plays: where it is isn't known
     // yet, and the room keeps the last song meanwhile. (Its place is read with it,
-    // under one lock, so it is always this song's.)
+    // under one lock, so it is always this song's.) The room is held meanwhile all the
+    // same, for whoever is offered its door.
     if on && s.loading && cue.is_none() {
+        drop(s);
+        if hosting && holds_room() {
+            keep_hosting();
+        }
         return;
     }
     let track = s.current().filter(|_| on).cloned();
@@ -607,7 +624,7 @@ fn start_when_ready() {
     // (The host's own player not waited for once it can't play the song.)
     let here = is_primed(&uri)
         || crate::remote::player().is_some_and(|p| {
-            let s = p.state.lock().unwrap();
+            let s = p.state.locked();
             s.failed && s.current().is_some_and(|t| t.uri == uri)
         });
     let everyone = all_ready(&ROSTER.lock().unwrap(), &SYNCED.lock().unwrap(), &shared);
@@ -643,10 +660,14 @@ fn start_when_ready() {
 pub fn start() {
     static STARTED_SHARING: std::sync::Once = std::sync::Once::new();
     STARTED_SHARING.call_once(|| {
+        // (A panic in one round doesn't end them all: this is what holds the room again
+        // once the thread holding it is gone, see `keep_hosting`.)
         std::thread::spawn(|| loop {
             std::thread::sleep(Duration::from_secs(1));
-            share_playing();
-            crate::party_log::tick();
+            let _ = std::panic::catch_unwind(|| {
+                share_playing();
+                crate::party_log::tick();
+            });
         });
     });
 }
@@ -667,6 +688,19 @@ fn keep_hosting() {
         return;
     }
     std::thread::spawn(|| {
+        // Should this thread fall over, the next share starts another: one that never
+        // let go of `HOSTING` would leave the room unheld for good, every knock at its
+        // door turned away.
+        struct LetGo;
+        impl Drop for LetGo {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    HOST_IN.store(false, Ordering::Relaxed);
+                    HOSTING.store(false, Ordering::Release);
+                }
+            }
+        }
+        let _let_go = LetGo;
         loop {
             host();
             HOSTING.store(false, Ordering::Release);
@@ -686,6 +720,12 @@ type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<t
 /// there, after a sleep, would otherwise be waited on for good): the relay's answer
 /// when it said no (its HTTP status), or `None` when it couldn't be reached.
 async fn connect(url: &str, said: &[(&'static str, String)]) -> Result<Ws, Option<u16>> {
+    connect_why(url, said).await.map_err(|no| no.map(|(status, _)| status))
+}
+
+/// `connect`, with why the relay said no as well as its status: what its
+/// `X-Noobify-Why` says (empty from a relay that says nothing of it).
+async fn connect_why(url: &str, said: &[(&'static str, String)]) -> Result<Ws, Option<(u16, String)>> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let Ok(mut request) = url.into_client_request() else { return Err(None) };
     for (name, value) in said {
@@ -694,7 +734,10 @@ async fn connect(url: &str, said: &[(&'static str, String)]) -> Result<Ws, Optio
     }
     match tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(request)).await {
         Ok(Ok((ws, _))) => Ok(ws),
-        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(r))) => Err(Some(r.status().as_u16())),
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(r))) => {
+            let why = r.headers().get("x-noobify-why").and_then(|v| v.to_str().ok()).unwrap_or_default();
+            Err(Some((r.status().as_u16(), why.to_owned())))
+        }
         _ => Err(None),
     }
 }
@@ -909,10 +952,12 @@ fn host() {
             // (Asked each time: a party ended moves this noobify to a new room.)
             let (room, key) = own_room();
             // (No token of the room's: those this host lets in are each handed their own,
-            // which it can take back. See relay/src/index.js.)
+            // which it can take back. `acks`: it says it heard each knock, for the relay
+            // to tell one that this noobify can't be reached when it doesn't. See
+            // relay/src/index.js.)
             let url = format!("{}/room/{}?as=host", relay(), room.door);
             let began = Instant::now();
-            match connect(&url, &[("x-noobify-key", key), ("x-noobify-members", "1".into())]).await {
+            match connect(&url, &[("x-noobify-key", key), ("x-noobify-members", "1".into()), ("x-noobify-acks", "1".into())]).await {
                 Ok(ws) => {
                     note("sharing in the room");
                     HOST_IN.store(true, Ordering::Relaxed);
@@ -923,7 +968,15 @@ fn host() {
                     REQUESTS.lock().unwrap().retain(|r| r.discord);
                     crate::remote::repaint();
                     match done {
-                        Hosted::Stopped => return,
+                        // Left on purpose, the room is over at the relay: a door friends
+                        // are offered from now on is a new room's, never that one's.
+                        Hosted::Stopped => {
+                            let mut own = OWN.lock().unwrap();
+                            if own.as_ref().is_some_and(|(r, _)| *r == room) {
+                                *own = None;
+                            }
+                            return;
+                        }
                         // On to a new room at once.
                         Hosted::Over => continue,
                         Hosted::Back => {
@@ -1034,6 +1087,10 @@ impl Hosting {
             self.pace.slowed(Instant::now());
         }
         if let (Some(id), Some(name)) = (v["knock"]["id"].as_str(), v["knock"]["name"].as_str()) {
+            // Heard, as the relay asks (else it tells the knock this noobify is out of reach).
+            if v["knock"]["ack"] == true {
+                OUTBOX.lock().unwrap().push(json!({"heard": id}));
+            }
             let r = Request::new(id, &clean_name(name), false);
             // (One by a name the host blocked in this party, or any while a test run
             // shares: answered at once.)
@@ -1403,13 +1460,18 @@ fn moved_on(room: Room, how: Moved) {
         crate::party_log::party_ended();
     }
     let mut own = OWN.lock().unwrap();
-    if own.as_ref().is_some_and(|(r, _)| *r == room) {
+    // A room this noobify had already moved on from (a party started on its new one
+    // meanwhile, the invite out at its door) leaves that party be.
+    let was_own = own.as_ref().is_none_or(|(r, _)| *r == room);
+    if was_own {
         *own = None;
     }
     drop(own);
-    LISTENERS.store(0, Ordering::Relaxed);
-    REQUESTS.lock().unwrap().retain(|r| r.discord);
-    party_over();
+    if was_own {
+        LISTENERS.store(0, Ordering::Relaxed);
+        REQUESTS.lock().unwrap().retain(|r| r.discord);
+        party_over();
+    }
     match how {
         Moved::Back if fits_relay(&room.token) => {
             say("The party's host is back, so you're listening along again");
@@ -1504,7 +1566,7 @@ fn own_status() -> String {
         return PLAYING.into();
     }
     let Some(player) = crate::remote::player() else { return String::new() };
-    let s = player.state.lock().unwrap();
+    let s = player.state.locked();
     let current = s.current().cloned();
     let (loading, failed, playing) = (s.loading, s.failed, s.playing);
     drop(s);
@@ -2198,17 +2260,33 @@ pub fn knock(door: &str, song: &str) {
 }
 
 /// Knocks and waits for the host's answer: the room's token, or why not.
+/// A knock's host isn't in its room (it dropped, froze, or lost its power), or didn't
+/// say it heard the knock.
+const UNREACHABLE: &str = "Your friend's noobify isn't reachable right now, so their listening party can't let you in";
+
+/// What the listener is told of a knock the relay turned away, by its status and what
+/// it says of why (see relay/src/index.js; an older relay says nothing, and a 404 from
+/// it is either of the first two).
+fn turned_away(status: u16, why: &str) -> &'static str {
+    match (status, why) {
+        (410, _) => "That listening party has ended",
+        (404, "no party") => "There's no listening party at that link: it's from an older one, or one not open yet",
+        (404, _) => UNREACHABLE,
+        (429, "too many knocks") => "Too many asks to listen along from here just now: try again in a minute",
+        (429, _) => "Your friend's listening party is full",
+        _ => "Couldn't ask to join your friend's listening party",
+    }
+}
+
 fn knock_at(door: &str, stop: &AtomicBool) -> Result<String, &'static str> {
     // By the name their noobify goes by, as the party will show them.
     let name = my_name();
     let url = format!("{}/room/{door}?as=knock", relay());
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| "Couldn't ask to listen along")?;
     rt.block_on(async {
-        let mut ws = match connect(&url, &[("x-noobify-name", crate::api::encode(&name))]).await {
+        let mut ws = match connect_why(&url, &[("x-noobify-name", crate::api::encode(&name))]).await {
             Ok(ws) => ws,
-            Err(Some(429)) => return Err("Your friend's listening party is full"),
-            Err(Some(410)) => return Err("That listening party has ended"),
-            Err(Some(_)) => return Err("Your friend isn't sharing what they play right now"),
+            Err(Some((status, why))) => return Err(turned_away(status, &why)),
             Err(None) => return Err("Couldn't reach the listening-along service"),
         };
         note("knocked; waiting to be let in");
@@ -2226,13 +2304,16 @@ fn knock_at(door: &str, stop: &AtomicBool) -> Result<String, &'static str> {
                         if v["no"] == true {
                             return Err("Your friend didn't let you in this time");
                         }
+                        if v["unreachable"] == true {
+                            return Err(UNREACHABLE);
+                        }
                         if v["gone"] == true || v["ended"] == true {
-                            return Err("Your friend stopped sharing before answering");
+                            return Err("Your friend's listening party closed before they answered");
                         }
                         live.heard(Instant::now());
                     }
                     Some(Ok(_)) => live.heard(Instant::now()),
-                    _ => return Err("Your friend stopped sharing before answering"),
+                    _ => return Err("Your friend's listening party closed before they answered"),
                 },
                 _ = tick.tick() => {
                     if stop.load(Ordering::Relaxed) {
@@ -2284,7 +2365,7 @@ fn obey(ask: &Value) {
         }
     }
     let (playing, ended, there, current) = {
-        let s = player.state.lock().unwrap();
+        let s = player.state.locked();
         (s.playing, s.ended, s.current().is_some(), s.current().map(|t| t.uri.clone()))
     };
     if !for_this_song(ask, current.as_deref()) {
@@ -2304,7 +2385,7 @@ fn obey(ask: &Value) {
             return MOST_ASKED;
         }
         let who = by.clone().unwrap_or_default();
-        let s = player.state.lock().unwrap();
+        let s = player.state.locked();
         let waiting = s.upcoming().iter().filter(|&&i| s.queue.get(i).is_some_and(|t| added_by(&t.uri) == who)).count();
         drop(s);
         may_add(adds_lately(&who, Instant::now()), waiting)
@@ -2335,7 +2416,7 @@ fn obey(ask: &Value) {
         return;
     }
     let upcoming = |uri: &str, at: u64| {
-        let s = player.state.lock().unwrap();
+        let s = player.state.locked();
         s.upcoming().get(at as usize).copied().filter(|&i| s.queue.get(i).is_some_and(|t| t.uri == uri))
     };
     match what {
@@ -3257,7 +3338,7 @@ impl Listening {
             return Some(Listened::Lost);
         }
         if self.alone_since.is_some_and(|at| at.elapsed() > Duration::from_secs(120)) {
-            say("Your friend stopped sharing; listening along ended");
+            say("Your friend left the listening party, so listening along ended");
             leave();
             return Some(Listened::Done);
         }
@@ -3343,7 +3424,7 @@ fn status_of(a: &Along) -> String {
         return CANT.into();
     }
     let Some(player) = crate::remote::player() else { return String::new() };
-    let s = player.state.lock().unwrap();
+    let s = player.state.locked();
     let current = s.current().cloned();
     let (loading, failed, playing) = (s.loading, s.failed, s.playing);
     drop(s);
@@ -3410,11 +3491,11 @@ fn take_over(f: &Follow, key: &str, along: Option<&Along>) {
     *MY_STATUS.lock().unwrap() = String::new();
     if let Some(player) = crate::remote::player() {
         // (The party's song as it plays here: someone's file, as the copy found here.)
-        let here = player.state.lock().unwrap().current().map(|t| t.uri.clone());
+        let here = player.state.locked().current().map(|t| t.uri.clone());
         let song = along.map(|a| here.clone().filter(|h| shared_uri(h) == a.track.uri).unwrap_or_else(|| a.track.uri.clone()));
         player.carry_on(song.as_deref(), queue.into_iter().map(|(t, _)| t).collect());
         // The song had run out here, waiting for the old host's next: this one plays it.
-        let ended = player.state.lock().unwrap().ended;
+        let ended = player.state.locked().ended;
         if ended {
             player.next();
         }
@@ -3450,7 +3531,7 @@ fn over(pos: u32, there: Option<u32>, host: u32, here: u32) -> bool {
 fn carry_out(a: &mut Along, ahead: i64) -> bool {
     let Some(player) = crate::remote::player() else { return true };
     let (current, playing, loading, pos, done, failed, error) = {
-        let s = player.state.lock().unwrap();
+        let s = player.state.locked();
         (s.current().map(|t| t.uri.clone()), s.playing, s.loading, s.position_ms(), s.ended, s.failed, s.error.clone())
     };
     // (Someone's own file plays here as the same song found here: see `look_for`.)
@@ -3572,6 +3653,33 @@ mod tests {
 
     fn song(uri: &str, artist: &str, name: &str, secs: u32) -> Track {
         Track { uri: uri.into(), name: name.into(), artists: artist.into(), duration_ms: secs * 1000, ..Default::default() }
+    }
+
+    #[test]
+    fn a_room_moved_on_from_leaves_the_party_on_the_newer_one_be() {
+        use super::*;
+        let now = own_room().0;
+        STARTED.store(true, Ordering::Relaxed);
+        moved_on(Room { door: "olderroom0123456789".into(), token: String::new() }, Moved::Ended);
+        assert!(STARTED.load(Ordering::Relaxed), "the party started since goes on");
+        assert_eq!(own_room().0, now, "in its own room");
+        STARTED.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_knock_turned_away_is_told_why_and_never_that_nothing_is_shared() {
+        use super::turned_away;
+        assert_eq!(turned_away(410, ""), "That listening party has ended");
+        assert!(turned_away(404, "no party").contains("older one"));
+        assert!(turned_away(404, "host away").contains("isn't reachable"));
+        // An older relay says only 404: no party there, or its host away just now.
+        assert!(turned_away(404, "").contains("isn't reachable"));
+        assert_eq!(turned_away(429, "full"), "Your friend's listening party is full");
+        assert_eq!(turned_away(429, ""), "Your friend's listening party is full");
+        assert!(turned_away(429, "too many knocks").contains("try again"));
+        for (status, why) in [(400, ""), (404, ""), (404, "no party"), (404, "host away"), (403, ""), (500, "")] {
+            assert!(!turned_away(status, why).contains("sharing"));
+        }
     }
 
     #[test]

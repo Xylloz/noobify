@@ -7482,12 +7482,13 @@ fn avatar(ui: &Ui, rect: Rect, name: &str) {
 /// Copies the link that invites a friend to the party (starting one, as its host, if
 /// need be), and says what happens next. `hosting`: the party is this noobify's own.
 fn invite(ctx: &egui::Context, hosting: bool) -> String {
-    let Some(link) = crate::discord::invite_link() else {
-        return "Play a song first: the invite opens on the song you're playing".to_owned();
-    };
+    // (The party first: the room is held from now, before its door goes out.)
     if hosting {
         crate::along::start_party();
     }
+    let Some(link) = crate::discord::invite_link() else {
+        return "Couldn't make an invite link just now: try again in a moment".to_owned();
+    };
     ctx.copy_text(link);
     if hosting { "Invite link copied. Send it to a friend: they ask to join, and you let them in".to_owned() } else { "Invite link copied. Your friend asks to join, and the host lets them in".to_owned() }
 }
