@@ -2185,7 +2185,13 @@ impl App {
                     self.growing = true;
                     let (tx, ctx, id) = (self.tx.clone(), ui.ctx().clone(), self.page_id());
                     let have: Vec<String> = self.page.tracks.iter().map(|t| t.uri.clone()).collect();
+                    // Dug on and on, a batch waits its turn (its songs are all YouTube's).
+                    let (wait, slower) = crate::steady::wait(crate::steady::Flow::Endless);
+                    if let Some(words) = slower {
+                        self.toast = Some((std::time::Instant::now(), words.to_owned()));
+                    }
                     std::thread::spawn(move || {
+                        std::thread::sleep(wait);
                         let _ = tx.send(crate::Msg::Grew(id, crate::dig::stream(&config::load().dig, &have), None));
                         ctx.request_repaint();
                     });
@@ -4775,7 +4781,7 @@ impl App {
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
         let again = Rect::from_center_size(pos2(row.right() - 11.0, row.center().y), vec2(22.0, 22.0));
         if list.is_some() && ctl_at(ui, again, "new-batch", "\u{f021}", 13.0, p.dim, "Find a different batch").clicked() {
-            self.suggested = None;
+            self.find_suggestions(&ui.ctx().clone(), &cur, true);
             self.side_visit += 1;
         }
         let words = Rect::from_min_max(row.min, pos2(again.left() - 6.0, row.max.y));

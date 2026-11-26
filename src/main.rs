@@ -39,6 +39,7 @@ mod pinned;
 mod lists;
 mod saveto;
 mod songs;
+mod steady;
 mod shelf;
 mod news;
 mod catalog;
@@ -3460,26 +3461,46 @@ impl App {
         if self.suggested.as_ref().is_some_and(|(uri, _)| *uri == track.uri) {
             return;
         }
+        self.find_suggestions(ctx, track, false);
+    }
+
+    /// Looks for songs like `track` for For You. `anew`: a different batch was asked
+    /// for, so what is kept is not it; asked for again and again, each waits its turn
+    /// (see `steady`).
+    pub(crate) fn find_suggestions(&mut self, ctx: &egui::Context, track: &Track, anew: bool) {
         self.suggested = Some((track.uri.clone(), None));
         let Some(player) = self.player.clone() else { return };
         let (tx, ctx, track, demo) = (self.tx.clone(), ctx.clone(), track.clone(), self.demo);
         let heard: Vec<Track> = self.history.iter().map(|(_, t)| t.clone()).chain(self.recent.iter().cloned()).collect();
+        let wait = if anew && !demo {
+            let (wait, slower) = steady::wait(steady::Flow::Refresh);
+            if let Some(words) = slower {
+                self.say(words.to_owned(), None);
+            }
+            wait
+        } else {
+            Duration::ZERO
+        };
         // Made ready while nothing else is going on; at once if For You is on screen.
         let shown = self.show_queue && !self.side_party && self.queue_tab == 1;
         let find = move || {
+            std::thread::sleep(wait);
+            let key = format!("for-you {}", track.uri);
             let found = if demo {
                 player.state.locked().queue.iter().rev().take(8).filter(|t| t.uri != track.uri).cloned().collect()
             } else if youtube::refused() {
                 // Not while YouTube refuses this computer: asking keeps the refusal going.
                 Vec::new()
+            } else if anew {
+                youtube::kept_anew(&key, Vec::is_empty, || discover(&track, &player, &heard))
             } else {
                 // Kept for a few days: a song played again doesn't ask again.
-                youtube::kept(&format!("for-you {}", track.uri), 72, Vec::is_empty, || discover(&track, &player, &heard))
+                youtube::kept(&key, 72, Vec::is_empty, || discover(&track, &player, &heard))
             };
             let _ = tx.send(Msg::Suggested(track.uri, found));
             ctx.request_repaint();
         };
-        if shown {
+        if shown || anew {
             std::thread::spawn(find);
         } else {
             jobs::later(jobs::Pri::Idle, find);
