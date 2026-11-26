@@ -49,10 +49,32 @@ pub fn wake() {
 /// Whether Discord is running on this PC: its pipe is there to connect to (asked
 /// without connecting).
 fn discord_running() -> bool {
-    (0..10).any(|i| {
-        let name: Vec<u16> = format!(r"\\.\pipe\discord-ipc-{i}").encode_utf16().chain([0]).collect();
+    pipes().iter().any(|name| {
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
         unsafe { windows_sys::Win32::System::Pipes::WaitNamedPipeW(name.as_ptr(), 1) != 0 }
     })
+}
+
+/// The pipes Discord may be listening on: its ten, or a test's stand-in for it alone
+/// (see `faked`).
+fn pipes() -> Vec<String> {
+    match fake_pipe() {
+        Some(name) => vec![name],
+        None => (0..10).map(|i| format!(r"\\.\pipe\discord-ipc-{i}")).collect(),
+    }
+}
+
+/// A test's stand-in for Discord (scripts/fake-discord.mjs): the pipe it listens on,
+/// `NOOBIFY_DISCORD_PIPE` (a developer build only, see `args::var`), named
+/// `\\.\pipe\noobify-…` so it is never Discord's own.
+fn fake_pipe() -> Option<String> {
+    crate::args::var("NOOBIFY_DISCORD_PIPE").filter(|p| p.starts_with(r"\\.\pipe\noobify-"))
+}
+
+/// Whether this run talks to a test's stand-in for Discord rather than Discord: a test
+/// run (`--offscreen`) does then, which otherwise never reaches Discord.
+pub fn faked() -> bool {
+    fake_pipe().is_some()
 }
 
 /// Whether Discord is running (and so noobify's status can show), for Settings to say.
@@ -157,19 +179,21 @@ pub fn start() {
                 log::info!("discord: {cmd}: {}", said.map(|v| v["evt"].to_string()).unwrap_or_else(|e| e.to_string()));
             }
             let room = crate::along::room();
+            // In a party this noobify hosts, Discord's own Join (see `joins`).
+            let secret = crate::along::join_secret();
             let tell = match showing {
                 Showing::Song => {
                     let start = crate::now_secs() as i64 * 1000 - now["position_ms"].as_i64().unwrap_or(0);
-                    Told::Song(now["track"]["uri"].as_str().unwrap_or_default().to_owned(), start, seen.size, room)
+                    Told::Song(now["track"]["uri"].as_str().unwrap_or_default().to_owned(), start, seen.size, room, secret.clone())
                 }
-                other => Told::Idle(idle_activity(other, since.map_or(0, |(_, at)| at), &room.door, crate::along::room_name().as_deref())),
+                other => Told::Idle(idle_activity(other, since.map_or(0, |(_, at)| at), &room.door, crate::along::room_name().as_deref(), secret.as_deref())),
             };
             // (A fresh connection shows nothing of ours: nothing to clear.)
             if told.as_ref().map_or(tell == Told::Idle(Value::Null), |t| t.same(&tell)) {
                 continue;
             }
             let activity = match &tell {
-                Told::Song(_, start, ..) => activity(Some((&now["track"], *start))),
+                Told::Song(_, start, .., secret) => activity(Some((&now["track"], *start)), secret.as_deref()),
                 Told::Idle(a) => a.clone(),
             };
             match send(p, &activity) {
@@ -183,11 +207,12 @@ pub fn start() {
     });
 }
 
-/// What Discord was told: a song (its uri, when it started, and the party's size and
-/// room), or the status with nothing playing as it was sent (`Null`: cleared).
+/// What Discord was told: a song (its uri, when it started, the party's size and room,
+/// and its Join secret, in a party this noobify hosts), or the status with nothing
+/// playing as it was sent (`Null`: cleared).
 #[derive(PartialEq, Debug)]
 enum Told {
-    Song(String, i64, usize, crate::along::Room),
+    Song(String, i64, usize, crate::along::Room, Option<String>),
     Idle(Value),
 }
 
@@ -196,7 +221,7 @@ impl Told {
     /// start stays put; a seek moves it.
     fn same(&self, other: &Told) -> bool {
         match (self, other) {
-            (Told::Song(uri, at, n, r), Told::Song(uri2, start, n2, r2)) => uri == uri2 && (at - start).abs() < 3000 && n == n2 && r == r2,
+            (Told::Song(uri, at, n, r, j), Told::Song(uri2, start, n2, r2, j2)) => uri == uri2 && (at - start).abs() < 3000 && n == n2 && r == r2 && j == j2,
             _ => self == other,
         }
     }
@@ -300,9 +325,10 @@ fn party_url(door: &str) -> String {
 }
 
 /// "Playing noobify", with nothing playing: what `showing` says, counting up from
-/// `since`. A party's says how full it is and has a button to join it; browsing says
-/// nothing of what is browsed. (`Null` for a song or nothing, which aren't this.)
-fn idle_activity(showing: Showing, since: i64, door: &str, name: Option<&str>) -> Value {
+/// `since`. A party's says how full it is and has a button to join it, or in a party
+/// this noobify hosts, Discord's own Join (`join`, its secret: see `joins`); browsing
+/// says nothing of what is browsed. (`Null` for a song or nothing, which aren't this.)
+fn idle_activity(showing: Showing, since: i64, door: &str, name: Option<&str>, join: Option<&str>) -> Value {
     let get = format!("{}/get", crate::along::site());
     let party = |size: usize, details: String, state: Option<&str>| {
         let link = party_url(door);
@@ -317,6 +343,7 @@ fn idle_activity(showing: Showing, since: i64, door: &str, name: Option<&str>) -
         if let Some(state) = state {
             a["state"] = json!(state);
         }
+        joins(&mut a, join);
         a
     };
     match showing {
@@ -333,28 +360,42 @@ fn idle_activity(showing: Showing, since: i64, door: &str, name: Option<&str>) -
     }
 }
 
+/// In a party this noobify hosts (`join`, the party's Join secret: see
+/// `along::join_secret`), the status takes Discord's own Join in place of its buttons,
+/// as Discord has one or the other: friends get Join and Ask to Join on it, and the
+/// party's invite in a DM. Join hands their noobify the secret, which knocks with the
+/// invite link's pass (see `join`). Out of one, the buttons stay.
+fn joins(a: &mut Value, join: Option<&str>) {
+    let Some(secret) = join else { return };
+    if let Some(o) = a.as_object_mut() {
+        o.remove("buttons");
+    }
+    a["secrets"] = json!({"join": secret});
+}
+
 /// A line as Discord takes it: 2 to 128 characters.
 fn line(s: &str) -> String {
     let s: String = s.chars().take(128).collect();
     if s.chars().count() < 2 { format!("{s:<2}") } else { s }
 }
 
-/// The link that invites a friend to the listener's party: the song playing's "Play on
-/// noobify" page with the room's door, where "Ask to listen along" knocks for them (the
-/// host lets them in); with no song on, or one with no page, the party's own page
-/// (`party_url`). (`None` before the player is.)
+/// The link that invites a friend to the listener's party: the party's own page
+/// (`<site>/p/<door>`), which shows what it plays now and opens noobify there to join.
+/// The host's carries its party's pass (`?k=`, see `along::invite_pass`), which lets
+/// whoever has it straight in while the party says so; a listener's has none, and the
+/// host is asked. (`None` before the player is.)
 ///
-/// (Discord's own invite, the Join an early listen-along sent with the room's token in
-/// its secret, would go out from here too: `SEND_ACTIVITY_JOIN_INVITE` to a friend
-/// picked in Discord. Discord takes buttons or Join on a status, not both, and the
-/// buttons won; its Ask to Join still reaches the host, see `along::asked_on_discord`.)
+/// (In a party this noobify hosts, Discord's own Join carries the same pass: see `joins`.
+/// Its Ask to Join reaches the host as an ask, see `along::asked_on_discord`.)
 pub fn invite_link() -> Option<String> {
-    let player = crate::remote::player()?;
-    let t = player.state.locked().current().cloned();
-    let door = crate::along::room().door;
-    // (A song with no page of its own, someone's file, has the party's.)
-    let song = t.map(|t| play_url(&t.uri, &t.name, &t.artists, Some(&door))).filter(|u| u.starts_with(&crate::along::site()) && u.contains(&door));
-    Some(song.unwrap_or_else(|| party_url(&door)))
+    crate::remote::player()?;
+    Some(party_link(&crate::along::room().door, crate::along::invite_pass().as_deref()))
+}
+
+/// A party's own page, at `door`, with its pass when there is one.
+fn party_link(door: &str, pass: Option<&str>) -> String {
+    let pass = pass.map(|p| format!("?k={p}")).unwrap_or_default();
+    format!("{}/p/{door}{pass}", crate::along::site())
 }
 
 /// Discord's pipe, each read and write on it waited for a few seconds at most: a Discord
@@ -466,6 +507,10 @@ fn waiting(p: &mut Pipe) -> std::io::Result<()> {
 /// not running (as Discord's own SDK does): a link kind of its own, "discord-<app>".
 fn register_launch() {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+    // (A test's stand-in for Discord launches nothing: the PC's own setting is left be.)
+    if faked() {
+        return;
+    }
     let Ok(exe) = std::env::current_exe() else { return };
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let key = format!(r"Software\Classes\discord-{APP_ID}");
@@ -480,12 +525,19 @@ fn register_launch() {
     set(&format!(r"{key}\shell\open\command"), None, &format!("\"{}\" --discord", exe.display()));
 }
 
-/// Listens along with the friend whose Join was clicked (on a noobify from before the
-/// Listen along button, whose status carried Join): the secret is "3", the room's door
-/// and its token; just the song came from the oldest. (A "2" and the room alone, from
-/// those between, whose room let in anyone who knew of it, is no longer followed: the
-/// relay no longer opens such a room.)
+/// Listens along with the friend whose Join was clicked (or whose invite was, in a DM):
+/// the secret of a party they host is its door and its invite link's pass (see
+/// `along::join_secret`), and this noobify knocks with them, let in at once while the
+/// party lets its link in straight. A noobify from before the Listen along button, whose
+/// status carried Join too, said "3", the room's door and its token; just the song came
+/// from the oldest. (A "2" and the room alone, from those between, whose room let in
+/// anyone who knew of it, is no longer followed: the relay no longer opens such a room.)
 fn join(secret: &str) {
+    if let Some((door, pass)) = crate::along::read_join_secret(secret) {
+        log::info!("discord: joining a party");
+        crate::along::knock(&door, "", &pass);
+        return;
+    }
     if let Some((door, token)) = secret.strip_prefix("3\t").and_then(|r| r.split_once('\t')) {
         log::info!("discord: listening along");
         crate::along::follow(crate::along::Room { door: door.trim().to_owned(), token: token.trim().to_owned() });
@@ -523,8 +575,8 @@ fn join(secret: &str) {
 
 /// Discord's pipe, after the handshake, if Discord is running.
 fn connect() -> Option<Pipe> {
-    (0..10).find_map(|i| {
-        let mut p = Pipe::open(&format!(r"\\.\pipe\discord-ipc-{i}")).ok()?;
+    pipes().into_iter().find_map(|name| {
+        let mut p = Pipe::open(&name).ok()?;
         frame(&mut p, 0, &json!({"v": 1, "client_id": APP_ID})).ok()?;
         // (READY comes as an event, which `reply` would pass over.)
         let (_, ready) = read_frame(&mut p).ok()?;
@@ -535,19 +587,21 @@ fn connect() -> Option<Pipe> {
     })
 }
 
-/// The song as Discord's activity, or `None` to clear it.
-fn activity(song: Option<(&Value, i64)>) -> Value {
-    activity_with(song, crate::along::party_size())
+/// The song as Discord's activity, or `None` to clear it; with Discord's own Join in a
+/// party this noobify hosts (`join`, see `joins`).
+fn activity(song: Option<(&Value, i64)>, join: Option<&str>) -> Value {
+    activity_with(song, crate::along::party_size(), join)
 }
 
 /// `activity`, with this many in the party (1: alone).
-fn activity_with(song: Option<(&Value, i64)>, size: usize) -> Value {
+fn activity_with(song: Option<(&Value, i64)>, size: usize, join: Option<&str>) -> Value {
     let Some((t, start)) = song else {
         return json!(null);
     };
     let artists = artists_of(t);
     let name = t["name"].as_str().unwrap_or("Unknown");
-    // The song's page asks to listen along too, at the room's door.
+    // The song's page asks to listen along too, at the room's door (never with the
+    // party's pass: the status is anyone's to see).
     let song = play_url(t["uri"].as_str().unwrap_or_default(), name, &artists, Some(&crate::along::room().door));
     let search = |q: &str| format!("https://www.youtube.com/results?search_query={}", crate::api::encode(q));
     // In a listening party (anyone else in the room), every part of the status that
@@ -609,6 +663,7 @@ fn activity_with(song: Option<(&Value, i64)>, size: usize) -> Value {
     if let Some(art) = t["art"].as_str().filter(|u| u.starts_with("https://") && u.len() <= 256) {
         a["assets"]["large_image"] = json!(art);
     }
+    joins(&mut a, join);
     a
 }
 
@@ -804,7 +859,7 @@ mod tests {
     #[test]
     fn a_party_between_songs_is_playing_noobify_with_a_way_in() {
         let link = format!("{}/play?d={DOOR}", crate::along::site());
-        let a = idle_activity(Showing::Party { size: 3, paused: false }, 5000, DOOR, None);
+        let a = idle_activity(Showing::Party { size: 3, paused: false }, 5000, DOOR, None, None);
         assert_eq!(a["type"], 0);
         assert_eq!(a["details"], "In a listening party (3/10)");
         assert_eq!(a["state"], "Picking the next song");
@@ -814,11 +869,11 @@ mod tests {
         assert_eq!(a["party"]["id"], crate::along::party_id(DOOR));
         assert_eq!(a["party"]["size"], serde_json::json!([3, 10]));
         assert_eq!(a["buttons"], serde_json::json!([{"label": "Join party (3/10)", "url": link}]));
-        assert_eq!(idle_activity(Showing::Party { size: 3, paused: true }, 5000, DOOR, None)["state"], "Paused");
+        assert_eq!(idle_activity(Showing::Party { size: 3, paused: true }, 5000, DOOR, None, None)["state"], "Paused");
         // A named room says its name.
-        assert_eq!(idle_activity(Showing::Party { size: 2, paused: false }, 0, DOOR, Some("Friday mix"))["details"], "In Friday mix (2/10)");
+        assert_eq!(idle_activity(Showing::Party { size: 2, paused: false }, 0, DOOR, Some("Friday mix"), None)["details"], "In Friday mix (2/10)");
         // Alone in one's own.
-        let h = idle_activity(Showing::Hosting, 7000, DOOR, None);
+        let h = idle_activity(Showing::Hosting, 7000, DOOR, None, None);
         assert_eq!(h["type"], 0);
         assert_eq!(h["details"], "Hosting a listening party (1/10)");
         assert!(h["state"].is_null());
@@ -830,7 +885,7 @@ mod tests {
     #[test]
     fn browsing_never_says_what() {
         let get = format!("{}/get", crate::along::site());
-        let b = idle_activity(Showing::Browsing { digging: false }, 9000, DOOR, Some("Friday mix"));
+        let b = idle_activity(Showing::Browsing { digging: false }, 9000, DOOR, Some("Friday mix"), None);
         assert_eq!(b["type"], 0);
         assert_eq!(b["details"], "Browsing music");
         assert_eq!(b["timestamps"]["start"], 9000);
@@ -838,33 +893,75 @@ mod tests {
         // No party, no room, no state line: nothing of who or what.
         assert!(b["party"].is_null() && b["state"].is_null());
         assert!(!b.to_string().contains(DOOR) && !b.to_string().contains("Friday"));
-        assert_eq!(idle_activity(Showing::Browsing { digging: true }, 0, DOOR, None)["details"], "Digging for new music");
-        assert!(idle_activity(Showing::Nothing, 0, DOOR, None).is_null());
+        assert_eq!(idle_activity(Showing::Browsing { digging: true }, 0, DOOR, None, None)["details"], "Digging for new music");
+        assert!(idle_activity(Showing::Nothing, 0, DOOR, None, None).is_null());
     }
 
     #[test]
     fn told_again_only_when_it_changes() {
         use super::Told;
         let room = crate::along::room();
-        let song = Told::Song("youtube:a".into(), 10_000, 1, room.clone());
-        assert!(song.same(&Told::Song("youtube:a".into(), 11_500, 1, room.clone())));
-        assert!(!song.same(&Told::Song("youtube:a".into(), 20_000, 1, room.clone())));
-        assert!(!song.same(&Told::Song("youtube:a".into(), 10_000, 2, room)));
-        let party = |paused| Told::Idle(idle_activity(Showing::Party { size: 2, paused }, 0, DOOR, None));
+        let song = Told::Song("youtube:a".into(), 10_000, 1, room.clone(), None);
+        assert!(song.same(&Told::Song("youtube:a".into(), 11_500, 1, room.clone(), None)));
+        assert!(!song.same(&Told::Song("youtube:a".into(), 20_000, 1, room.clone(), None)));
+        assert!(!song.same(&Told::Song("youtube:a".into(), 10_000, 2, room, None)));
+        let party = |paused| Told::Idle(idle_activity(Showing::Party { size: 2, paused }, 0, DOOR, None, None));
         assert!(party(false).same(&party(false)));
         assert!(!party(false).same(&party(true)));
         assert!(!song.same(&party(false)));
     }
 
     #[test]
+    fn a_party_this_noobify_hosts_has_discord_s_join_in_place_of_the_buttons() {
+        let secret = "joindoor0123456789abcd.pass0123456789abcdefghij";
+        let t = serde_json::json!({"uri": "youtube:abc_-1", "name": "Redbone", "artists": "Childish Gambino", "duration_ms": 1000});
+        // A song in a party it hosts: Join (and Ask to Join, and invites), no buttons, as
+        // Discord takes one or the other; the party's id and size as before.
+        let a = super::activity_with(Some((&t, 0)), 3, Some(secret));
+        assert_eq!(a["secrets"], serde_json::json!({"join": secret}));
+        assert!(a["buttons"].is_null());
+        assert_eq!(a["party"]["size"], serde_json::json!([3, 10]));
+        assert_eq!(a["party"]["id"], crate::along::party_id(&crate::along::room().door));
+        // The pass is in the secret alone: nothing anyone sees on the status has it.
+        let mut seen = a.clone();
+        seen.as_object_mut().unwrap().remove("secrets");
+        assert!(!seen.to_string().contains("pass0123456789abcdefghij"));
+        // Between songs, and alone in it, the same.
+        for showing in [super::Showing::Party { size: 2, paused: false }, super::Showing::Hosting] {
+            let a = super::idle_activity(showing, 0, DOOR, None, Some(secret));
+            assert_eq!(a["secrets"]["join"], secret);
+            assert!(a["buttons"].is_null() && a["party"]["id"] == crate::along::party_id(DOOR));
+        }
+        // Out of one (listening along, or no party): the buttons, no Join.
+        let b = super::activity_with(Some((&t, 0)), 3, None);
+        assert!(b["secrets"].is_null() && b["buttons"].as_array().is_some_and(|b| b.len() == 2));
+        assert!(super::idle_activity(super::Showing::Party { size: 2, paused: false }, 0, DOOR, None, None)["secrets"].is_null());
+        // Told again when the secret changes (a new link), not otherwise.
+        use super::Told;
+        let room = crate::along::room();
+        let told = Told::Song("youtube:a".into(), 0, 3, room.clone(), Some(secret.into()));
+        assert!(told.same(&Told::Song("youtube:a".into(), 0, 3, room.clone(), Some(secret.into()))));
+        assert!(!told.same(&Told::Song("youtube:a".into(), 0, 3, room.clone(), Some("joindoor0123456789abcd.another0123456789abcdef".into()))));
+        assert!(!told.same(&Told::Song("youtube:a".into(), 0, 3, room, None)));
+    }
+
+    #[test]
+    fn the_invite_link_is_the_party_s_page_with_its_pass() {
+        assert_eq!(super::party_link(DOOR, Some("pass0123456789abcdefghij")), format!("{}/p/{DOOR}?k=pass0123456789abcdefghij", crate::along::site()));
+        assert_eq!(super::party_link(DOOR, None), format!("{}/p/{DOOR}", crate::along::site()));
+        // What a link pasted in noobify reads back.
+        assert_eq!(crate::along::party_link(&super::party_link(DOOR, Some("pass0123456789abcdefghij"))), Some((DOOR.to_owned(), "pass0123456789abcdefghij".to_owned())));
+    }
+
+    #[test]
     fn a_party_says_so_and_how_full_it_is() {
         let t = serde_json::json!({"uri": "youtube:abc_-1", "name": "Redbone", "artists": "Childish Gambino", "album": "Awaken, My Love!", "duration_ms": 1000});
-        let a = super::activity_with(Some((&t, 0)), 3);
+        let a = super::activity_with(Some((&t, 0)), 3, None);
         assert_eq!(a["assets"]["large_text"], "In a listening party (3/10) \u{b7} Awaken, My Love!");
         assert_eq!(a["assets"]["small_text"], "Join the listening party (3/10)");
         assert_eq!(a["buttons"][0]["label"], "Join party (3/10)");
         assert_eq!(a["party"]["size"], serde_json::json!([3, 10]));
-        let alone = super::activity_with(Some((&t, 0)), 1);
+        let alone = super::activity_with(Some((&t, 0)), 1, None);
         assert_eq!(alone["assets"]["large_text"], "Awaken, My Love!");
         assert_eq!(alone["buttons"][0]["label"], "Listen along");
     }
@@ -872,17 +969,17 @@ mod tests {
     #[test]
     fn a_song_becomes_a_listening_activity() {
         let t = serde_json::json!({"name": "X", "artists": ["A", "B"], "album": "LP", "art": "https://i.scdn.co/image/1", "duration_ms": 200000});
-        let a = super::activity(Some((&t, 1000)));
+        let a = super::activity(Some((&t, 1000)), None);
         assert_eq!(a["type"], 2);
         assert_eq!(a["details"], "X ");
         assert_eq!(a["state"], "A, B");
         assert_eq!(a["timestamps"]["end"], 201000);
         assert_eq!(a["assets"]["large_image"], "https://i.scdn.co/image/1");
         assert_eq!(a["assets"]["large_text"], "LP");
-        assert!(super::activity(None).is_null());
+        assert!(super::activity(None, None).is_null());
         // The song in the member list, each line a link, and the buttons.
         let yt = serde_json::json!({"uri": "youtube:abc_-1", "name": "Redbone", "artists": "Childish Gambino", "album": "YouTube", "duration_ms": 1000});
-        let a = super::activity(Some((&yt, 0)));
+        let a = super::activity(Some((&yt, 0)), None);
         assert_eq!(a["status_display_type"], 2);
         // The artists as the player gives them (one string), not the album "YouTube".
         assert_eq!(a["state"], "Childish Gambino");
@@ -904,7 +1001,7 @@ mod tests {
         assert_eq!(a["party"]["size"], serde_json::json!([1, 10]));
         // Nothing over Discord's 256 characters, which would lose the whole status.
         let many = serde_json::json!({"uri": "youtube:abc", "name": "X", "artists": "A ".repeat(200), "art": format!("https://x/{}", "y".repeat(300))});
-        let a = super::activity(Some((&many, 0)));
+        let a = super::activity(Some((&many, 0)), None);
         assert!(a["state_url"].is_null() && a["assets"]["large_image"].is_null());
         assert!(a["details_url"].as_str().unwrap().len() <= 256);
         assert_eq!(super::song_url("file:C:/x.mp3", "X", "A"), "https://www.youtube.com/results?search_query=A%20X");
@@ -929,7 +1026,7 @@ mod tests {
         let mut p = super::connect().expect("Discord answers the handshake");
         let t = json!({"uri": "youtube:Kp7eSUU9oy8", "name": "Redbone", "artists": "Childish Gambino", "album": "Awaken, My Love!", "art": "https://e-cdns-images.dzcdn.net/images/cover/0e0f4b6d0e9a5f6b8f3e6b7e0b3f0b5e/500x500-000000-80-0-0.jpg", "duration_ms": 326000});
         let start = crate::now_secs() as i64 * 1000;
-        super::frame(&mut p, 1, &json!({"cmd": "SET_ACTIVITY", "args": {"pid": std::process::id(), "activity": super::activity(Some((&t, start)))}, "nonce": "1"})).unwrap();
+        super::frame(&mut p, 1, &json!({"cmd": "SET_ACTIVITY", "args": {"pid": std::process::id(), "activity": super::activity(Some((&t, start)), None)}, "nonce": "1"})).unwrap();
         let answer = super::reply(&mut p).unwrap();
         println!("set: evt {} name {}\nkept: {}", answer["evt"], answer["data"]["name"], answer["data"]);
         assert_ne!(answer["evt"], "ERROR", "{answer}");
@@ -939,10 +1036,10 @@ mod tests {
             assert!(!answer["data"][kept].is_null(), "Discord dropped {kept}");
         }
         std::thread::sleep(std::time::Duration::from_secs(6));
-        super::send(&mut p, &super::activity(None)).unwrap();
+        super::send(&mut p, &super::activity(None, None)).unwrap();
         // Join events are taken without logging in to Discord.
         super::frame(&mut p, 1, &json!({"cmd": "SUBSCRIBE", "evt": "ACTIVITY_JOIN", "nonce": "3"})).unwrap();
         assert_eq!(super::reply(&mut p).unwrap()["data"]["evt"], "ACTIVITY_JOIN");
-        super::send(&mut p, &super::activity(None)).unwrap();
+        super::send(&mut p, &super::activity(None, None)).unwrap();
     }
 }

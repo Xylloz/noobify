@@ -67,7 +67,8 @@ pub fn playable(uri: &str) -> bool {
 /// Carries out a `noobify://` link: `along?d=<door>&t=<title>&a=<artists>` asks a
 /// friend to let this noobify listen along with them, the song they play saying which
 /// party it is (see `along::knock`: the link comes from the "Ask to listen along"
-/// button on their page, the listener's own say); `discord?…` is Discord's answer to
+/// button on their page, the listener's own say), and `along?d=<door>&k=<pass>`, from
+/// a party's invite page, knocks with the link's pass; `discord?…` is Discord's answer to
 /// the profile widget's Connect, or a sign-in begun on Discord's side asking to start
 /// it (see `discord_link`); a song
 /// plays.
@@ -83,7 +84,8 @@ pub fn open(link: &str) {
                 (t, a) if a.is_empty() || t.is_empty() => t,
                 (t, a) => format!("{t} by {a}"),
             };
-            crate::along::knock(&door, &song);
+            // (`k`: the invite link's pass, which lets the knock straight in.)
+            crate::along::knock(&door, &song, &part("k=").unwrap_or_default());
         }
         return;
     }

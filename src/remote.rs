@@ -139,6 +139,10 @@ pub fn serve(player: PlayerHandle) {
         crate::along::start();
         #[cfg(feature = "e2e")]
         crate::e2e::start();
+        // A test run talks to Discord only through a test's stand-in for it.
+        if crate::offscreen() && crate::discord::faked() {
+            crate::discord::start();
+        }
     }
     if !first || crate::offscreen() {
         return;

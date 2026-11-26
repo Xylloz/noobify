@@ -42,9 +42,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::Message;
 
-/// Where the relay runs. `NOOBIFY_RELAY` in the environment points a build at
-/// another (a local `wrangler dev`, for testing).
-const RELAY: &str = "https://relay.example.invalid";
+/// Where the relay runs: under noobify's own name, whose site hands the relay's paths
+/// (its pages and rooms, a room's WebSocket too) to the relay worker (site/src/index.js).
+/// Rooms are kept by their door alone, whatever name a connection came by, so a noobify
+/// that still asks the relay's workers.dev name meets this one in the same room.
+/// `NOOBIFY_RELAY` in the environment points a build at another (a local `wrangler dev`,
+/// for testing).
+const RELAY: &str = "https://noobify.xyz";
 
 fn relay() -> String {
     site().replacen("http", "ws", 1)
@@ -1092,11 +1096,21 @@ impl Hosting {
                 OUTBOX.lock().unwrap().push(json!({"heard": id}));
             }
             let r = Request::new(id, &clean_name(name), false);
-            // (One by a name the host blocked in this party, or any while a test run
-            // shares: answered at once.)
-            if BLOCKED.lock().unwrap().contains(&r.name.to_lowercase()) {
+            // (One by a name the host blocked in this party, one that brought the party's
+            // pass, or any while a test run shares: answered at once. The pass is only
+            // what the relay handed on: it is checked here, and kept nowhere.)
+            let lower = r.name.to_lowercase();
+            let blocked = BLOCKED.lock().unwrap().contains(&lower);
+            let put_out = PUT_OUT.lock().unwrap().contains(&lower);
+            let pass = is_our_pass(v["knock"]["pass"].as_str());
+            let straight = link_joins_straight();
+            let knocked = on_knock(blocked, put_out, pass, straight, pass && !straight && !blocked && !put_out && take_grant());
+            if knocked == Knocked::No {
                 note("a knock by a name blocked in this party: turned down");
                 answer(&r, false);
+            } else if knocked == Knocked::In {
+                note("a friend with the invite link: let in");
+                answer(&r, true);
             } else if TESTING.load(Ordering::Relaxed) {
                 note("a friend knocked: let in (a test run)");
                 answer(&r, true);
@@ -1305,6 +1319,11 @@ pub fn answer(r: &Request, yes: bool) {
     REQUESTS.lock().unwrap().retain(|o| !o.same(r));
     note(if yes { "let a friend in" } else { "turned a friend down" });
     if r.discord {
+        // (Discord sends the friend its Join on the accept, which knocks with the pass:
+        // let in then, not asked about again. See `GRANTED`.)
+        if yes && !link_joins_straight() {
+            GRANTED.lock().unwrap().push(Instant::now());
+        }
         crate::discord::answer(&r.id, yes);
     } else {
         OUTBOX.lock().unwrap().push(json!({ if yes { "let" } else { "no" }: r.id }));
@@ -1316,6 +1335,10 @@ pub fn answer(r: &Request, yes: bool) {
 /// this keeps out only someone who knocks by it again; their token, taken back, is what
 /// keeps them out (see `remove`).
 static BLOCKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Names the host put out of this party, not blocked (as `BLOCKED` has them): a knock
+/// by one is asked about, though it brings the invite link's pass.
+static PUT_OUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// The host puts the member `id` (their id in the party) out of it: the relay takes back
 /// the token they came in with and lets them go, and they are told. `block`: knocks by
@@ -1330,6 +1353,8 @@ pub fn remove(id: &str, block: bool) {
     drop(roster);
     if block {
         BLOCKED.lock().unwrap().push(m.name.to_lowercase());
+    } else {
+        PUT_OUT.lock().unwrap().push(m.name.to_lowercase());
     }
     // (One in a party taken over, not yet known by the id they ask by, is put out once
     // the relay names them: see `gone`.)
@@ -1729,6 +1754,144 @@ pub fn set_party_open(open: bool) {
     crate::remote::repaint();
 }
 
+// ---- The party's invite link: who comes straight in ----
+//
+// The invite link this noobify hands out for its own party (`invite_link`) carries a
+// pass besides the room's door: random, made here, and kept only in memory and only for
+// the party's life (a new room has a new one). A knock that brings it (the link opened,
+// or Discord's Join, whose secret carries it: see `join_secret`) is let in at once while
+// the party's "People with the link" says so (`STRAIGHT_IN`, the default), with nobody
+// asked; set to ask first, it is asked about as any other. A knock without it (a door
+// read off someone's public status, an older noobify's) is always asked about. The relay
+// only hands the pass on to the host with the knock, and keeps nothing of it: this
+// noobify alone says whether it is the party's. "Reset link" makes a new one, and links
+// with the old one are asked about from then on.
+
+/// This noobify's party's pass, with the door of the room it is for.
+static PASS: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+/// Whether a knock with the pass comes straight in ("Join straight in"), or is asked
+/// about ("Ask me first"). Straight in in each new party.
+static STRAIGHT_IN: AtomicBool = AtomicBool::new(true);
+
+/// Accepts given on Discord to an Ask to Join while the party asks first, each to be
+/// used once, a little while, by the knock that follows it: the friend's Join, which
+/// Discord sends on the accept, carries the pass, and isn't asked about a second time.
+static GRANTED: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
+
+/// How long an accept on Discord waits for the friend's Join to knock.
+const GRANT_FOR: Duration = Duration::from_secs(120);
+
+/// What the passes look like: as a URL takes them, and as the relay hands them on.
+fn fits_pass(s: &str) -> bool {
+    (16..=64).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The pass for this noobify's own room, made now if it has none (or one for an older
+/// room). `None` while it listens along in someone else's party: their pass is theirs.
+pub fn invite_pass() -> Option<String> {
+    if following().is_some() {
+        return None;
+    }
+    let door = own_room().0.door;
+    let mut pass = PASS.lock().unwrap();
+    Some(match &*pass {
+        Some((d, p)) if *d == door => p.clone(),
+        _ => pass.insert((door, random_id(24))).1.clone(),
+    })
+}
+
+/// "Reset link": a new pass for this noobify's party, so links with the old one are
+/// asked about from now on (and its Discord Join carries the new one).
+pub fn reset_link() {
+    if following().is_some() {
+        return;
+    }
+    *PASS.lock().unwrap() = None;
+    GRANTED.lock().unwrap().clear();
+    note("made a new invite link");
+    crate::remote::repaint();
+}
+
+/// Whether a knock with this party's pass comes straight in (see `STRAIGHT_IN`).
+pub fn link_joins_straight() -> bool {
+    STRAIGHT_IN.load(Ordering::Relaxed)
+}
+
+/// "People with the link": join straight in, or ask first.
+pub fn set_link_joins_straight(on: bool) {
+    STRAIGHT_IN.store(on, Ordering::Relaxed);
+    if on {
+        GRANTED.lock().unwrap().clear();
+    }
+    crate::remote::repaint();
+}
+
+/// Whether `pass` is this noobify's party's, as it stands (one never made is nobody's).
+fn is_our_pass(pass: Option<&str>) -> bool {
+    let Some(pass) = pass.filter(|p| fits_pass(p)) else { return false };
+    let door = own_room().0.door;
+    PASS.lock().unwrap().as_ref().is_some_and(|(d, p)| *d == door && same_secret(p, pass))
+}
+
+/// `a == b`, in the same time whatever of them is alike.
+fn same_secret(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// Discord's Join for this noobify's own party (see `discord`): its door and pass,
+/// `<door>.<pass>`, nothing else. `None` outside a party it hosts.
+pub fn join_secret() -> Option<String> {
+    if !started() {
+        return None;
+    }
+    let pass = invite_pass()?;
+    Some(secret_for(&own_room().0.door, &pass))
+}
+
+/// A Join secret: the door and the pass, and nothing else.
+fn secret_for(door: &str, pass: &str) -> String {
+    format!("{door}.{pass}")
+}
+
+/// The door and pass in a Join secret `join_secret` made; `None` for anything else.
+pub fn read_join_secret(secret: &str) -> Option<(String, String)> {
+    let (door, pass) = secret.split_once('.')?;
+    (fits_relay(door) && fits_pass(pass)).then(|| (door.to_owned(), pass.to_owned()))
+}
+
+/// What becomes of a knock at this noobify's own party.
+#[derive(Debug, PartialEq)]
+enum Knocked {
+    /// Turned down unasked: by someone blocked in this party.
+    No,
+    /// The host is asked.
+    Ask,
+    /// Let in at once: it brought the party's pass.
+    In,
+}
+
+/// What becomes of a knock: by a name blocked in this party (`blocked`), turned down
+/// whatever it brings; by one put out of it (`put_out`), asked about though it brings
+/// the pass; with the pass (`pass`), let in while the party lets the link in straight
+/// (`straight`), or the host just accepted the friend on Discord (`granted`); else asked.
+fn on_knock(blocked: bool, put_out: bool, pass: bool, straight: bool, granted: bool) -> Knocked {
+    if blocked {
+        Knocked::No
+    } else if pass && !put_out && (straight || granted) {
+        Knocked::In
+    } else {
+        Knocked::Ask
+    }
+}
+
+/// Takes one accept given on Discord lately (see `GRANTED`), if there is one.
+fn take_grant() -> bool {
+    let mut granted = GRANTED.lock().unwrap();
+    granted.retain(|at| at.elapsed() < GRANT_FOR);
+    granted.pop().is_some()
+}
+
 /// Starts a party: this noobify holds its room for friends to join, though it isn't
 /// sharing on Discord, whether anything plays or not.
 pub fn start_party() {
@@ -1994,6 +2157,7 @@ fn party_over() {
     ROSTER.lock().unwrap().clear();
     ADDED.lock().unwrap().clear();
     BLOCKED.lock().unwrap().clear();
+    PUT_OUT.lock().unwrap().clear();
     REMOVING.lock().unwrap().clear();
     ADDS.lock().unwrap().clear();
     FACES_FOR.fetch_add(1, Ordering::Relaxed);
@@ -2001,6 +2165,10 @@ fn party_over() {
     SYNCED.lock().unwrap().clear();
     STARTED.store(false, Ordering::Relaxed);
     OPEN.store(true, Ordering::Relaxed);
+    // (The pass goes with the party: a new room has a new one.)
+    *PASS.lock().unwrap() = None;
+    STRAIGHT_IN.store(true, Ordering::Relaxed);
+    GRANTED.lock().unwrap().clear();
 }
 
 /// The pictures for the room, as messages to the relay, each within its 8 KB: every
@@ -2223,9 +2391,11 @@ pub fn forget_knock_said() {
 /// Asks the host of the room at `door` to let this noobify listen along, by the name
 /// it goes by, and follows the room once let in: a `noobify://along` link opened,
 /// from the "Ask to listen along" button on a friend's page, which is the listener's
-/// say. `song`: what the link says plays there, to say which party it is. A link for
-/// the door already knocked at is that same knock (a page clicked twice).
-pub fn knock(door: &str, song: &str) {
+/// say. `song`: what the link says plays there, to say which party it is. `pass`: the
+/// invite link's (see `PASS`), or empty, handed to the host with the knock, which lets
+/// it in at once if it is the party's. A link for the door already knocked at is that
+/// same knock (a page clicked twice).
+pub fn knock(door: &str, song: &str, pass: &str) {
     if !fits_relay(door) || door == own_room().0.door || following().is_some_and(|f| f.room.door == door) {
         return;
     }
@@ -2242,8 +2412,9 @@ pub fn knock(door: &str, song: &str) {
         return;
     }
     let door = door.to_owned();
+    let pass = if fits_pass(pass) { pass.to_owned() } else { String::new() };
     std::thread::spawn(move || {
-        let said = knock_at(&door, &stop);
+        let said = knock_at(&door, &pass, &stop);
         let mut k = KNOCKING.lock().unwrap();
         if k.as_ref().is_some_and(|(d, ..)| *d == door) {
             *k = None;
@@ -2257,6 +2428,32 @@ pub fn knock(door: &str, song: &str) {
         }
         crate::remote::repaint();
     });
+}
+
+/// The door and pass (empty when it has none) of a party's invite link, as pasted in
+/// the search box: `<site>/p/<door>?k=<pass>`, on noobify's site or the relay's own
+/// name. `None` for anything else.
+pub fn party_link(text: &str) -> Option<(String, String)> {
+    let text = text.trim();
+    let site = site();
+    let rest = [site.as_str(), "https://noobify.xyz", "https://www.noobify.xyz", "https://relay.example.invalid"].iter().find_map(|s| text.strip_prefix(s))?;
+    let rest = rest.strip_prefix("/p/")?;
+    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let door = path.split('#').next().unwrap_or_default().trim_end_matches('/');
+    if !fits_relay(door) {
+        return None;
+    }
+    let query = query.split('#').next().unwrap_or_default();
+    let pass = query.split('&').find_map(|p| p.strip_prefix("k=")).filter(|k| fits_pass(k)).unwrap_or_default();
+    Some((door.to_owned(), pass.to_owned()))
+}
+
+/// A party's invite link pasted in the search box: this noobify knocks there, with the
+/// link's pass, as opening the link does. Whether it was one.
+pub fn join_link(text: &str) -> bool {
+    let Some((door, pass)) = party_link(text) else { return false };
+    knock(&door, "", &pass);
+    true
 }
 
 /// Knocks and waits for the host's answer: the room's token, or why not.
@@ -2278,13 +2475,18 @@ fn turned_away(status: u16, why: &str) -> &'static str {
     }
 }
 
-fn knock_at(door: &str, stop: &AtomicBool) -> Result<String, &'static str> {
+fn knock_at(door: &str, pass: &str, stop: &AtomicBool) -> Result<String, &'static str> {
     // By the name their noobify goes by, as the party will show them.
     let name = my_name();
     let url = format!("{}/room/{door}?as=knock", relay());
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| "Couldn't ask to listen along")?;
     rt.block_on(async {
-        let mut ws = match connect_why(&url, &[("x-noobify-name", crate::api::encode(&name))]).await {
+        // (The pass in a header, never the address, which logs keep.)
+        let mut said = vec![("x-noobify-name", crate::api::encode(&name))];
+        if !pass.is_empty() {
+            said.push(("x-noobify-pass", pass.to_owned()));
+        }
+        let mut ws = match connect_why(&url, &said).await {
             Ok(ws) => ws,
             Err(Some((status, why))) => return Err(turned_away(status, &why)),
             Err(None) => return Err("Couldn't reach the listening-along service"),
@@ -4106,6 +4308,66 @@ mod tests {
         assert!(super::new_asks(&mut seen, &[]).is_empty() && seen == 4);
         // The same friend asking again is a new ask (`asked_to_join` numbers it anew).
         assert_eq!(super::new_asks(&mut seen, &[ask("b", 4), ask("a", 5)]).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["a"]);
+    }
+
+    #[test]
+    fn a_join_secret_is_the_door_and_pass_and_nothing_else() {
+        use super::*;
+        let door = "joindoor0123456789abcd";
+        let pass = random_id(24);
+        let secret = secret_for(door, &pass);
+        assert_eq!(secret, format!("{door}.{pass}"));
+        assert_eq!(read_join_secret(&secret), Some((door.to_owned(), pass.clone())));
+        // Within Discord's 128 characters, the longest door and pass the relay takes too.
+        assert!(secret_for(&"d".repeat(40), &"p".repeat(64)).len() <= 128);
+        // Anything else isn't one: an older noobify's ("3", a door and a token), a song's,
+        // a door or pass the relay wouldn't take, or something more besides.
+        for not in [format!("3\t{door}\ttok0123456789abcdefgh"), "1\t0\tyoutube:abc\t1000\tX\tA".into(), format!("{door}."), format!(".{pass}"), format!("short.{pass}"), format!("{door}.short"), format!("{door}.{pass}.more"), format!("{door}.{pass}&x=1"), format!("{door}/x.{pass}")] {
+            assert_eq!(read_join_secret(&not), None, "{not}");
+        }
+        // The pass is random, the same for the party until reset, and one never made
+        // (or another) isn't it.
+        let first = invite_pass().unwrap();
+        assert!(fits_pass(&first) && first.len() == 24);
+        assert_eq!(invite_pass().unwrap(), first);
+        assert!(is_our_pass(Some(&first)) && !is_our_pass(None) && !is_our_pass(Some(&pass)) && !is_our_pass(Some("")));
+        reset_link();
+        let second = invite_pass().unwrap();
+        assert_ne!(second, first);
+        assert!(!is_our_pass(Some(&first)) && is_our_pass(Some(&second)));
+        assert!(same_secret("abc", "abc") && !same_secret("abc", "abd") && !same_secret("abc", "abcd"));
+    }
+
+    #[test]
+    fn a_knock_with_the_link_comes_straight_in_unless_the_host_says_otherwise() {
+        use super::{Knocked, on_knock};
+        // (blocked, put out, pass, straight in, accepted on Discord)
+        assert_eq!(on_knock(false, false, true, true, false), Knocked::In, "the link, joining straight in: in at once");
+        assert_eq!(on_knock(false, false, true, false, false), Knocked::Ask, "the party asks first: asked");
+        assert_eq!(on_knock(false, false, true, false, true), Knocked::In, "unless just accepted on Discord");
+        assert_eq!(on_knock(false, false, false, true, false), Knocked::Ask, "no pass (a door off a public status, an older noobify): asked");
+        assert_eq!(on_knock(false, false, false, true, true), Knocked::Ask, "and an accept on Discord is no pass");
+        assert_eq!(on_knock(false, true, true, true, false), Knocked::Ask, "put out of the party: asked, pass or not");
+        assert_eq!(on_knock(true, false, true, true, false), Knocked::No, "blocked: turned down, pass or not");
+        assert_eq!(on_knock(true, false, false, false, true), Knocked::No);
+    }
+
+    #[test]
+    fn a_party_link_pasted_is_its_door_and_pass() {
+        let door = "pastedoor0123456789abc";
+        let pass = "pass0123456789abcdefghij";
+        let site = super::site();
+        for link in [format!("{site}/p/{door}?k={pass}"), format!("  https://noobify.xyz/p/{door}/?k={pass}#x "), format!("https://www.noobify.xyz/p/{door}?x=1&k={pass}"), format!("https://relay.example.invalid/p/{door}?k={pass}")] {
+            assert_eq!(super::party_link(&link), Some((door.to_owned(), pass.to_owned())), "{link}");
+        }
+        // Without a pass (a listener's invite), or a pass that isn't one: the door alone.
+        assert_eq!(super::party_link(&format!("https://noobify.xyz/p/{door}")), Some((door.to_owned(), String::new())));
+        assert_eq!(super::party_link(&format!("https://noobify.xyz/p/{door}?k=a%20b")), Some((door.to_owned(), String::new())));
+        // Anything else is searched for as before: another site, a song's page, a door
+        // the relay wouldn't take.
+        for not in [format!("https://example.com/p/{door}?k={pass}"), format!("https://noobify.xyz.example.com/p/{door}"), format!("https://noobify.xyz/play?d={door}"), "https://noobify.xyz/p/short".into(), format!("https://noobify.xyz/p/{door}/more"), "never gonna give you up".into()] {
+            assert_eq!(super::party_link(&not), None, "{not}");
+        }
     }
 
     #[test]

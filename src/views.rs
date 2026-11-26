@@ -1154,10 +1154,15 @@ impl App {
             }
             self.search_ahead(&ctx);
             // A link opens its page: pasted, straight away; typed, on Enter.
-            let pasted_now = search.changed() && self.search.len() >= searched_before + 12 && crate::pasted(&self.search).is_some();
+            // (A party's invite link joins the party, as opening it does.)
+            let pasted_now = search.changed() && self.search.len() >= searched_before + 12 && (crate::pasted(&self.search).is_some() || crate::along::party_link(&self.search).is_some());
             if pasted_now || (search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !self.search.trim().is_empty()) {
                 let q = self.search.trim().to_owned();
-                self.open(&ctx, crate::pasted(&q).unwrap_or(Nav::Search(q)));
+                if crate::along::join_link(&q) {
+                    self.search.clear();
+                } else {
+                    self.open(&ctx, crate::pasted(&q).unwrap_or(Nav::Search(q)));
+                }
             }
 
             let right = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4827,6 +4832,26 @@ impl App {
                     ui.add_space(4.0);
                     let about = if open { "Everyone can skip, pause and change the queue." } else { "Everyone can add songs; only you skip, pause or change the order." };
                     ui.label(RichText::new(about).size(12.0).color(p.dim));
+                    // Who the invite link lets in: straight in, or asking first; and a new
+                    // link, which the old ones ask with from then on.
+                    // (One pill a row: the panel is too narrow for two side by side.)
+                    ui.add_space(12.0);
+                    let straight = crate::along::link_joins_straight();
+                    ui.horizontal(|ui| {
+                        if switch(ui, "Link joins straight in", straight, "On: anyone you send your invite link to (or who clicks Join on your Discord status) joins at once. Off: they ask to join, and you let them in or not.") {
+                            crate::along::set_link_joins_straight(!straight);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let about = if straight { "Your invite link lets people straight in; anyone else asks to join." } else { "Everyone asks to join, your invite link too." };
+                    ui.label(RichText::new(about).size(12.0).color(p.dim));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if switch(ui, "Reset link", false, "Makes a new invite link: anyone with an old one asks to join from now on") {
+                            crate::along::reset_link();
+                            said = Some("New invite link made: old links ask to join from now on".to_owned());
+                        }
+                    });
                 } else if !party.open {
                     ui.add_space(14.0);
                     ui.label(RichText::new("Everyone can add songs; the host skips, pauses and changes the order.").size(12.0).color(p.dim));
@@ -7490,7 +7515,11 @@ fn invite(ctx: &egui::Context, hosting: bool) -> String {
         return "Couldn't make an invite link just now: try again in a moment".to_owned();
     };
     ctx.copy_text(link);
-    if hosting { "Invite link copied. Send it to a friend: they ask to join, and you let them in".to_owned() } else { "Invite link copied. Your friend asks to join, and the host lets them in".to_owned() }
+    match (hosting, crate::along::link_joins_straight()) {
+        (true, true) => "Invite link copied. Send it to a friend: it opens noobify, and they join straight in".to_owned(),
+        (true, false) => "Invite link copied. Send it to a friend: they ask to join, and you let them in".to_owned(),
+        (false, _) => "Invite link copied. Your friend asks to join, and the host lets them in".to_owned(),
+    }
 }
 
 /// One of a listening party: their picture (or letter), their name, a crown for the
@@ -7569,7 +7598,7 @@ fn invite_row(ui: &mut Ui, words: &str) -> bool {
     ui.painter().circle_stroke(c, 15.5, Stroke::new(1.0, p.border.lerp_to_gamma(p.accent, if resp.hovered() { 0.6 } else { 0.0 })));
     icon_at(ui, c, "+", 16.0, ink);
     ui.painter().text(pos2(c.x + 26.0, rect.center().y), Align2::LEFT_CENTER, words, FontId::proportional(14.0), ink);
-    resp.on_hover_text("Copies a link to send a friend (on Discord, or anywhere): it opens on the song playing, where they ask to join").clicked()
+    resp.on_hover_text("Copies a link to send a friend (on Discord, or anywhere): it shows what the party plays now, and opens noobify to join it").clicked()
 }
 
 /// Who added a song to the party's queue: their mark on the song's cover in its row
