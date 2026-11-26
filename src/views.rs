@@ -147,18 +147,22 @@ fn test_drag(raw: &mut egui::RawInput) {
 
 /// `--offscreen --point <x,y> [right]`: a test run rests the pointer there 8 s in (a
 /// row's hover), and with `right` right-clicks it half a second later (its menu), for a
-/// screenshot. (As above: nothing posted reaches a window off the screen.)
+/// screenshot. (As above: nothing posted reaches a window off the screen.) In place of
+/// `x,y`, `bar-title` is the middle of the player bar's song title, wherever the
+/// window's size puts it.
 fn test_point(raw: &mut egui::RawInput) {
     use std::sync::OnceLock;
     use std::time::Instant;
-    static PLAN: OnceLock<Option<(egui::Pos2, bool, Instant)>> = OnceLock::new();
+    static PLAN: OnceLock<Option<(Option<egui::Pos2>, bool, Instant)>> = OnceLock::new();
     static STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     let plan = PLAN.get_or_init(|| {
         let mut args = crate::args::all().skip_while(|a| a != "--point").skip(1);
-        let at = args.next().and_then(|s| s.split_once(',').and_then(|(x, y)| Some(pos2(x.parse().ok()?, y.parse().ok()?))))?;
+        let spot = args.next()?;
+        let at = if spot == "bar-title" { None } else { Some(spot.split_once(',').and_then(|(x, y)| Some(pos2(x.parse().ok()?, y.parse().ok()?)))?) };
         crate::offscreen().then(|| (at, args.next().as_deref() == Some("right"), Instant::now()))
     });
     let Some((at, right, began)) = *plan else { return };
+    let Some(at) = at.or_else(|| *BAR_TITLE.lock().unwrap()) else { return };
     let t = began.elapsed().as_secs_f32();
     let stage = STAGE.load(std::sync::atomic::Ordering::Relaxed);
     let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
@@ -176,6 +180,9 @@ fn test_point(raw: &mut egui::RawInput) {
         crate::remote::repaint();
     }
 }
+
+/// Where the player bar's song title was last drawn, for `--point bar-title`.
+static BAR_TITLE: std::sync::Mutex<Option<egui::Pos2>> = std::sync::Mutex::new(None);
 
 impl eframe::App for App {
     /// Nothing under the frame: the theme's own `base` colour is the first thing drawn
@@ -4156,6 +4163,9 @@ impl App {
                     let title = ui.add(Label::new(name.clone()).truncate().show_tooltip_when_elided(false).sense(Sense::click()));
                     let whole = egui::WidgetText::from(name).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontSelection::Default).size().x;
                     full_soon(ui, &title, whole > title.rect.width() + 0.5, &t.name);
+                    if crate::offscreen() {
+                        *BAR_TITLE.lock().unwrap() = Some(title.rect.center());
+                    }
                     let title = title.on_hover_cursor(egui::CursorIcon::PointingHand);
                     to_page |= title.clicked();
                     title.context_menu(|ui| song_menu(ui, t, liked, &Place::default(), &self.playlists, &mut song_pick));
@@ -5134,13 +5144,21 @@ fn full_soon(ui: &Ui, resp: &egui::Response, cut: bool, text: &str) {
     const SOON: f64 = 0.15;
     let id = resp.id.with("full_soon");
     let now = ui.input(|i| i.time);
-    if !cut || !resp.hovered() {
+    // (Not while its menu is open: that opens over the title, where this would show.)
+    if !cut || !resp.hovered() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(resp)) {
         ui.ctx().data_mut(|d| d.remove::<f64>(id));
         return;
     }
     let since = ui.ctx().data_mut(|d| *d.get_temp_mut_or(id, now));
     if now - since >= SOON {
-        resp.show_tooltip_text(text);
+        // Over the text, from its left edge, so it reads as the same line in full and
+        // stays clear of the pointer resting on it (below only where there's no room
+        // above). A tooltip of its own: `Response::show_tooltip_text` shows in the area
+        // the widget's menu uses (`Popup::default_response_id`), so with both up each
+        // took the other's size, and the menu went off the window and this far away.
+        let mut tip = egui::Tooltip::for_widget(resp);
+        tip.popup = tip.popup.align(egui::RectAlign::TOP_START).align_alternatives(&[egui::RectAlign::BOTTOM_START]);
+        tip.show(|ui| ui.label(text));
     } else {
         ui.ctx().request_repaint_after_secs((SOON - (now - since)) as f32);
     }
@@ -6457,6 +6475,41 @@ fn clickable_things_show_the_pointing_hand() {
     assert_eq!(cursor_over(pos2(125.0, 25.0)), egui::CursorIcon::Default);
     assert_eq!(cursor_over(pos2(225.0, 25.0)), egui::CursorIcon::Default);
     assert_eq!(cursor_over(pos2(325.0, 25.0)), egui::CursorIcon::Default);
+}
+
+#[cfg(test)]
+#[test]
+fn a_cut_titles_menu_and_full_name_both_fit_at_the_bottom() {
+    // A cut-off title at the foot of the window, as the player bar's: hovered long enough
+    // for its full name, then right-clicked for its menu, with the pointer still on it.
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0));
+    let title = Rect::from_min_size(pos2(40.0, 270.0), vec2(120.0, 18.0));
+    let at = title.center();
+    let (mut menu, mut id) = (None, egui::Id::NULL);
+    for frame in 0..12 {
+        let mut events = vec![egui::Event::PointerMoved(at)];
+        let right = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+        match frame {
+            4 => events.push(right(true)),
+            5 => events.push(right(false)),
+            _ => {}
+        }
+        let input = egui::RawInput { events, screen_rect: Some(screen), time: Some(frame as f64 * 0.2), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let resp = ui.interact(title, egui::Id::NULL.with("title"), Sense::click());
+            full_soon(ui, &resp, true, "A song title far too long for the bar");
+            menu = resp.context_menu(|ui| (0..10).for_each(|i| drop(ui.button(format!("Item {i}"))))).map(|m| m.response.rect);
+            id = resp.id;
+        });
+        out.textures_delta.clear();
+    }
+    let menu = menu.expect("the menu is open");
+    assert!(screen.contains_rect(menu), "menu {menu:?} goes off the window");
+    assert!(menu.bottom() <= at.y + 0.5, "menu {menu:?} doesn't open upward");
+    let tip = ctx.memory(|m| m.area_rect(egui::Tooltip::tooltip_id(id, 0))).expect("the full name shows");
+    assert!(tip.bottom() <= title.top() && tip.bottom() > title.top() - 12.0, "full name {tip:?} isn't just above the title");
+    assert!((tip.left() - title.left()).abs() < 0.5, "full name {tip:?} isn't from the title's left edge");
 }
 
 /// A plus drawn as two bars on whole screen pixels, so its four arms are always the
