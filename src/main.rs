@@ -184,8 +184,8 @@ enum Msg {
     Library(Kind, Vec<Card>),
     Recent(Vec<Track>),
     Page(u64, Page),
-    /// The next stretch of a dig, for the page it was asked from.
-    Dug(u64, Vec<Track>),
+    /// The next stretch of a page that grows (see `grows`), for the page it was asked from.
+    Grew(u64, Vec<Track>, Option<String>),
     Tiles(u64, Vec<(Kind, Card)>),
     Tracks(u64, Vec<Track>),
     /// Songs that Spotify wouldn't describe at first, got on asking again: each takes
@@ -488,14 +488,14 @@ struct App {
     /// Which of the stats page's four figures is opened into its list: 0 none, 1 every
     /// listen, 2 every song, 3 every artist, 4 the days listened.
     stats_open: u8,
-    /// The next stretch of the Dig page is being fetched.
-    dig_more: bool,
+    /// The next stretch of a page that grows (the Dig, a radio) is being fetched.
+    growing: bool,
     /// An artist's page shows all ten of the popular songs, not the first five.
     popular_all: bool,
     /// The next stretch of an opened row of releases is being fetched.
     releases_loading: bool,
     /// The last stretch asked for came back empty: it is not asked for again unasked.
-    dig_dry: bool,
+    dry: bool,
     /// The SoundCloud profile's rows in the library, and whether they were asked for.
     sc_cards: Vec<Card>,
     sc_asked: bool,
@@ -1146,6 +1146,12 @@ fn fetch_missing(tracks: &[Track], pri: jobs::Pri) -> usize {
     n
 }
 
+/// Whether the page of this label grows at its end: the Dig as it is listened to, a
+/// radio as it is scrolled too (see `Msg::Grew`).
+fn grows(label: &str) -> bool {
+    matches!(label, "dig" | "radio")
+}
+
 /// What a page is known by, for keeping a copy of it; None for one not kept.
 fn page_key(nav: &Nav) -> Option<String> {
     Some(match nav {
@@ -1447,10 +1453,10 @@ impl App {
             stats_day: None,
             stats_more: 0,
             stats_open: 0,
-            dig_more: false,
+            growing: false,
             popular_all: false,
             releases_loading: false,
-            dig_dry: false,
+            dry: false,
             sc_cards: Vec::new(),
             sc_asked: false,
             lyric_at: usize::MAX,
@@ -1887,6 +1893,28 @@ impl App {
         self.go(ctx, nav);
     }
 
+    /// Finds the open radio's next batch (see `radio::more`), as a `Msg::Grew`.
+    pub(crate) fn more_radio(&mut self, ctx: &egui::Context) {
+        let Some(Nav::Radio(c)) = self.nav.clone() else { return };
+        self.growing = true;
+        let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.page_id());
+        let have = self.page.tracks.clone();
+        let (player, spotify) = (self.player.clone(), !self.no_spotify);
+        std::thread::spawn(move || {
+            // Spotify's station for a song of its own, as the radio's first songs had.
+            let station = |uri: &str| -> Vec<Track> {
+                if !spotify || !uri.starts_with("spotify:") {
+                    return Vec::new();
+                }
+                player.as_ref().and_then(|p| p.radio(uri).inspect_err(|e| trace(&format!("spotify station {uri}: {e}"))).ok()).unwrap_or_default()
+            };
+            let batch = radio::more(&c, &have, &station);
+            trace(&format!("radio batch {}{}", batch.songs.len(), if batch.note.is_some() { ", YouTube stops" } else { "" }));
+            let _ = tx.send(Msg::Grew(id, batch.songs, batch.note));
+            ctx.request_repaint();
+        });
+    }
+
     /// Looks up the next stretch of the releases the open row still has by id only.
     fn more_releases(&mut self, ctx: &egui::Context) {
         let (Some(section), Some(player), false) = (self.page.sections.first_mut(), self.player.clone(), self.releases_loading) else { return };
@@ -1947,7 +1975,7 @@ impl App {
         self.filter.clear();
         self.chips_open = false;
         self.loading = false;
-        self.dig_dry = false;
+        self.dry = false;
         self.popular_all = false;
         self.releases_loading = false;
         self.playing_from = None;
@@ -3808,7 +3836,7 @@ impl App {
         let current = self.page_id();
         while let Ok(msg) = self.rx.try_recv() {
             let page_id = match &msg {
-                Msg::Page(id, _) | Msg::Tiles(id, _) | Msg::Tracks(id, _) | Msg::Section(id, _) | Msg::Covers(id, _) | Msg::Done(id, _) | Msg::Dug(id, _) | Msg::Releases(id, _) => Some(*id),
+                Msg::Page(id, _) | Msg::Tiles(id, _) | Msg::Tracks(id, _) | Msg::Section(id, _) | Msg::Covers(id, _) | Msg::Done(id, _) | Msg::Grew(id, ..) | Msg::Releases(id, _) => Some(*id),
                 _ => None,
             };
             if let Some(id) = page_id.filter(|id| self.ahead.contains_key(id)) {
@@ -4036,17 +4064,21 @@ impl App {
                     // (The filter's lower-cased copy is made again: the names changed.)
                     self.lowered.0 = usize::MAX;
                 }
-                Msg::Dug(id, more) => {
-                    (self.dig_more, self.dig_dry) = (false, more.is_empty());
-                    if id == current && self.page.label == "dig" {
-                        // Listening from this page, the dig goes on in the queue too.
+                Msg::Grew(id, more, note) => {
+                    (self.growing, self.dry) = (false, more.is_empty());
+                    if id == current && grows(&self.page.label) {
+                        // Listening from this page, it goes on in the queue too.
                         if let Some(player) = &self.player {
                             let playing = player.state.locked().current().map(|t| t.uri.clone());
                             if playing.is_some_and(|uri| self.page.tracks.iter().any(|t| t.uri == uri)) {
                                 player.enqueue_all(more.clone());
                             }
                         }
+                        self.check_liked(ctx, &more);
                         self.page.tracks.extend(more);
+                        if let Some(note) = note {
+                            self.toast = Some((Instant::now(), note));
+                        }
                     }
                 }
                 Msg::Section(id, s) if id == current => self.fresh.as_mut().unwrap_or(&mut self.page).sections.push(s),
