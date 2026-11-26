@@ -20,9 +20,6 @@
 <meta property="og:description" content="Your own music files plus Spotify, YouTube and SoundCloud, in one library on your disk that plays offline. No account, no cloud, no tracking. Free.">
 <meta property="og:image" content="https://noobify.xyz/img/og.jpg">
 <meta name="twitter:card" content="summary_large_image">
-<link rel="preload" href="/v/d/fonts/instrument-serif.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="/v/d/fonts/instrument-serif-italic.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="/v/d/fonts/instrument-sans.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" as="image" type="image/avif" imagesrcset="/img/vb-skyline-960.avif 960w, /img/vb-skyline-1440.avif 1440w, /img/vb-skyline-1920.avif 1920w" imagesizes="(max-aspect-ratio: 16/9) 178vh, 100vw">
 <link rel="stylesheet" href="/css/clips.css">
 <link rel="stylesheet" href="/v/d/d.css">
@@ -45,11 +42,11 @@
   <div class="wrap bar-in">
     <a class="brand" href="#top" aria-label="noobify, back to the top"><img src="/favicon.svg" width="28" height="28" alt=""><span>noob<span class="ify">ify</span></span></a>
     <nav class="bar-nav" aria-label="Sections">
-      <a href="#features"><i>01</i> Features</a>
-      <a href="#compare"><i>02</i> Compare</a>
-      <a href="#themes"><i>03</i> Themes</a>
-      <a href="#privacy"><i>04</i> Privacy</a>
-      <a href="#faq"><i>05</i> FAQ</a>
+      <a href="#features">Features</a>
+      <a href="#compare">Compare</a>
+      <a href="#themes">Themes</a>
+      <a href="#privacy">Privacy</a>
+      <a href="#faq">FAQ</a>
     </nav>
     <a class="btn btn-sm" href="/download">Download</a>
   </div>
@@ -69,8 +66,8 @@
   </div>
   <div class="cover-shade" aria-hidden="true"></div>
   <div class="wrap cover-copy">
-    <p class="kicker"><span class="dot" aria-hidden="true"></span>A free music player for Windows</p>
-    <h1 id="cover-h">All your music,<br><em>one quiet player.</em></h1>
+    <p class="kicker">A free music player for Windows</p>
+    <h1 id="cover-h">All your music, one quiet player.</h1>
     <p class="lede">The files on your PC, plus Spotify, YouTube and SoundCloud, in one library, one queue and one search. It all lives on your disk and plays offline. No account, no cloud, no tracking.</p>
     <div class="cta">
       <a class="btn btn-lg" href="/download"><svg aria-hidden="true" width="18" height="18"><use href="#i-win"/></svg>Download for Windows</a>
@@ -94,229 +91,218 @@
         <source type="image/webp" srcset="/img/hero-skyline-640.webp 640w, /img/hero-skyline-1024.webp 1024w, /img/hero-skyline-1600.webp 1600w" sizes="(min-width: 1240px) 1120px, calc(100vw - 32px)">
         <img src="/img/hero-skyline-1024.png" width="1600" height="1000" decoding="async" alt="noobify's Now Playing page in the Skyline theme: the music video of See You Again by Tyler, The Creator beside its lyrics, the line being sung lit in amber, the queue on the right and the city behind it all.">
       </picture>
-      <figcaption><span class="fig">Fig. 1</span> Now Playing, in the Skyline theme: the video lined up with the record, the lyrics beside it.</figcaption>
+      <figcaption>Now Playing, in the Skyline theme: the video lined up with the record, the lyrics beside it.</figcaption>
     </figure>
     <p class="sources"><span class="sources-k">Plays from</span><span>Your files</span><span>Spotify</span><span>YouTube</span><span>SoundCloud</span></p>
   </div>
 </section>
 
-<!-- 01 -->
-<section class="sec sec-glow" id="features" aria-labelledby="features-h">
+<section class="sec" id="features" aria-labelledby="features-h">
   <div class="wrap">
     <header class="sec-head reveal">
-      <span class="numeral" aria-hidden="true">01</span>
-      <div>
-        <p class="kicker">Features</p>
-        <h2 id="features-h">One player, <em>everything in it.</em></h2>
-        <p>Underneath it all, noobify is a plain local music player. Everything else is there for when you want it.</p>
-      </div>
+      <h2 id="features-h">One player, everything in it</h2>
+      <p>Underneath it all, noobify is a plain local music player. Everything else is there for when you want it.</p>
     </header>
 
     <div class="bento">
 
-      <article class="tile t-lib reveal">
-        <div class="tile-copy">
-          <p class="tag">Library</p>
-          <h3>Stop choosing where to listen.</h3>
-          <p>A Spotify playlist, a remix that only exists on YouTube, a SoundCloud upload and an MP3 off your drive can sit in one playlist and play one after another. Your queue and your stats don't care where a song came from.</p>
-          <ul class="chips" aria-label="Sources">
-            <li>Spotify playlists, likes, albums</li><li>YouTube</li><li>SoundCloud</li><li>MP3 · FLAC · WAV · M4A · OGG · Opus · WMA · AIFF</li>
-          </ul>
-        </div>
-        <div class="crop c-lib">
-          <picture>
-            <source type="image/avif" srcset="/img/library-1600.avif">
-            <source type="image/webp" srcset="/img/library-1600.webp">
-            <img src="/img/library-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="Liked Songs: songs from Spotify, YouTube and SoundCloud in one list, each marked with where it plays from.">
-          </picture>
-        </div>
-      </article>
-
-      <article class="tile t-lyrics reveal">
-        <div class="tile-copy">
-          <p class="tag">Lyrics &amp; video</p>
-          <h3>Sing along, or watch.</h3>
-          <p>Synced lyrics, word by word when the timing's there, beside the official video lined up with the record.</p>
-        </div>
-        <div class="clip clip-lyrics" data-clip="lyrics">
-          <picture>
-            <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/lyrics-light.avif">
-            <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/lyrics-light.webp">
-            <source type="image/avif" srcset="/img/clips/lyrics-dark.avif">
-            <img src="/img/clips/lyrics-dark.webp" width="1192" height="808" loading="lazy" decoding="async" alt="noobify's Now Playing page: a song's synced lyrics moving up line by line, the line being sung lit, over the Stage visualiser.">
-          </picture>
-          <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
-        </div>
-      </article>
-
-      <!-- Where everything lives, written like a tape's J-card. -->
-      <article class="tile t-disk reveal">
-        <div class="tile-copy">
-          <p class="tag">Local first</p>
-          <h3>On your disk, not ours.</h3>
-          <p>Your files play in place. Every song you stream is kept, so replays start at once and work offline.</p>
-        </div>
-        <figure class="jcard">
-          <div class="jcard-top" aria-hidden="true"><span>Where it lives</span><span>C-60</span></div>
-          <dl>
-            <dt>Side A <code>%APPDATA%\noobify\</code></dt>
-            <dd><code>library.json</code><span>playlists</span></dd>
-            <dd><code>songbank\</code><span>offline songs</span></dd>
-            <dd><code>plays.jsonl</code><span>every play</span></dd>
-            <dd><code>config.json</code><span>settings</span></dd>
-            <dt>Side B <code>Music\Noobify\</code></dt>
-            <dd><code>*.mp3 *.wav</code><span>downloads</span></dd>
-            <dt>Bonus <code>anywhere you like</code></dt>
-            <dd><code>*.flac *.opus …</code><span>your files</span></dd>
-          </dl>
-          <figcaption>Plain files in one folder. Back them up, move them, delete them.</figcaption>
-        </figure>
-      </article>
-
-      <article class="tile t-viz reveal">
-        <div class="tile-copy">
-          <p class="tag">Visualisers</p>
-          <h3>See the song.</h3>
-          <p>Stage, a club's wall of light. Aurora, with sparks thrown up by the kicks. Or the classic bars.</p>
-        </div>
-        <div class="clip clip-viz" data-clip="viz">
-          <picture>
-            <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/viz-light.avif">
-            <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/viz-light.webp">
-            <source type="image/avif" srcset="/img/clips/viz-dark.avif">
-            <img src="/img/clips/viz-dark.webp" width="1600" height="730" loading="lazy" decoding="async" alt="Now Playing with the visualiser under the cover: Stage, a wall of light in rows, then Aurora, then the classic bars, as its button steps through them.">
-          </picture>
-          <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
-        </div>
-      </article>
-
-      <article class="tile t-party reveal">
-        <div class="tile-copy">
-          <p class="tag">Listening parties</p>
-          <h3>Press play together.</h3>
-          <p>Send the invite link and up to ten friends listen with you, in time. The controls are shared from the start, so anyone can play, pause or skip, and a new song starts for everyone together. One shared queue, each song wearing who added it, and the room closes when the last person leaves. No Premium, no accounts.</p>
-          <p class="aside">The people are made up. <em>The music is real.</em></p>
-        </div>
-        <div class="clip clip-party" data-clip="party">
-          <picture>
-            <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/party-light.avif">
-            <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/party-light.webp">
-            <source type="image/avif" srcset="/img/clips/party-dark.avif">
-            <img src="/img/clips/party-dark.webp" width="1400" height="864" loading="lazy" decoding="async" alt="The listening party panel: maya hosting, then juno, rafa.wav, kenji and lou coming in one by one, each with how the song is playing for them, and sol asking to join.">
-          </picture>
-          <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
-        </div>
-      </article>
-
-      <article class="tile t-dig reveal">
-        <div class="tile-copy">
-          <p class="tag">The Dig</p>
-          <h3>Music you'd never have found.</h3>
-          <p>An endless shuffle through more than 150 crates, scenes from one place and time, from Nigerian afrobeat to Seoul's hip-hop. Inside a crate, the less-played songs come forward.</p>
-        </div>
-        <div class="clip clip-dig" data-clip="dig">
-          <picture>
-            <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/dig-light.avif">
-            <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/dig-light.webp">
-            <source type="image/avif" srcset="/img/clips/dig-dark.avif">
-            <img src="/img/clips/dig-dark.webp" width="888" height="798" loading="lazy" decoding="async" alt="The Dig and its filters: Jazz, then Latin America, the 1970s and under 25 thousand plays picked one after another.">
-          </picture>
-          <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
-        </div>
-      </article>
-
-      <article class="tile t-search reveal">
-        <div class="tile-copy">
-          <p class="tag">Search</p>
-          <h3>One box. Every source.</h3>
-          <p>Search everything at once, or paste any Spotify, YouTube or SoundCloud playlist link to open it. Wrong upload? Pick another and it remembers.</p>
-        </div>
-        <div class="clip clip-search" data-clip="search">
-          <picture>
-            <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/search-light.avif">
-            <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/search-light.webp">
-            <source type="image/avif" srcset="/img/clips/search-dark.avif">
-            <img src="/img/clips/search-dark.webp" width="918" height="912" loading="lazy" decoding="async" alt="Typing travis into noobify's search: Travis Scott's songs, each marked with where it plays from, with tabs for YouTube, SoundCloud and Spotify, and his albums under them.">
-          </picture>
-          <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
-        </div>
-      </article>
-
-      <!-- Song radio, as a late-night station: the dial's names are radios the app would make. -->
-      <article class="tile t-radio night reveal">
-        <div class="tile-copy">
-          <p class="onair"><span class="onair-lamp" aria-hidden="true"></span>On air</p>
-          <h3>Song radio, <em>all night.</em></h3>
-          <p>Start a radio from any song, artist, album or playlist, your Liked Songs or a crate, wherever it plays from. It never runs out: more songs like it keep coming as you listen and scroll.</p>
-          <ul class="radio-specs">
-            <li><b>8</b><span>songs before an artist comes back</span></li>
-            <li><b>∞</b><span>it keeps going for as long as you do</span></li>
-          </ul>
-        </div>
-        <div class="dial" aria-hidden="true">
-          <div class="dial-face">
-            <div class="dial-scale"><span>88</span><span>92</span><span>96</span><span>100</span><span>104</span><span>108</span></div>
-            <div class="dial-ticks"></div>
-            <ul class="dial-stations">
-              <li>See You Again Radio</li>
-              <li>SZA Radio</li>
-              <li>Liked Songs Radio</li>
-              <li>Blonde Radio</li>
-            </ul>
-            <span class="needle"></span>
+      <div class="row r-pair r-media">
+        <article class="tile t-lib reveal">
+          <div class="tile-copy">
+            <p class="tag">Library</p>
+            <h3>Stop choosing where to listen.</h3>
+            <p>A Spotify playlist, a remix that only exists on YouTube, a SoundCloud upload and an MP3 off your drive can sit in one playlist and play one after another. Your queue and your stats don't care where a song came from.</p>
           </div>
-          <div class="dial-knobs"><span></span><span></span></div>
-        </div>
-      </article>
+          <div class="crop c-lib">
+            <picture>
+              <source type="image/avif" srcset="/img/library-1600.avif">
+              <source type="image/webp" srcset="/img/library-1600.webp">
+              <img src="/img/library-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="Liked Songs: songs from Spotify, YouTube and SoundCloud in one list, each marked with where it plays from.">
+            </picture>
+          </div>
+        </article>
+        <article class="tile t-lyrics reveal">
+          <div class="tile-copy">
+            <p class="tag">Lyrics &amp; video</p>
+            <h3>Sing along, or watch.</h3>
+            <p>Synced lyrics, word by word when the timing's there, beside the official video lined up with the record.</p>
+          </div>
+          <div class="clip clip-lyrics" data-clip="lyrics">
+            <picture>
+              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/lyrics-light.avif">
+              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/lyrics-light.webp">
+              <source type="image/avif" srcset="/img/clips/lyrics-dark.avif">
+              <img src="/img/clips/lyrics-dark.webp" width="1192" height="808" loading="lazy" decoding="async" alt="noobify's Now Playing page: a song's synced lyrics moving up line by line, the line being sung lit, over the Stage visualiser.">
+            </picture>
+            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+          </div>
+        </article>
+      </div>
 
-      <article class="tile t-stats reveal">
-        <div class="tile-copy">
-          <p class="tag">Stats</p>
-          <h3>Your listening, counted on your PC.</h3>
-          <p>Time listened, top artists and songs, every play, your streaks. Import your Spotify history to start with years of it.</p>
-        </div>
-        <div class="crop c-stats">
-          <picture>
-            <source type="image/avif" srcset="/img/stats-1600.avif">
-            <source type="image/webp" srcset="/img/stats-1600.webp">
-            <img src="/img/stats-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="Time listened per day over 30 days, with plays, songs, artists and a day streak.">
+      <div class="row r-one">
+        <article class="tile t-party reveal">
+          <div class="tile-copy">
+            <p class="tag">Listening parties</p>
+            <h3>Press play together.</h3>
+            <p>Send the invite link and up to ten friends listen with you, in time. The controls are shared from the start, so anyone can play, pause or skip, and a new song starts for everyone together. One shared queue, each song wearing who added it, and the room closes when the last person leaves. No Premium, no accounts.</p>
+            <p class="aside">The people here are made up. The music is real.</p>
+          </div>
+          <div class="clip clip-party" data-clip="party">
+            <picture>
+              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/party-light.avif">
+              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/party-light.webp">
+              <source type="image/avif" srcset="/img/clips/party-dark.avif">
+              <img src="/img/clips/party-dark.webp" width="1400" height="864" loading="lazy" decoding="async" alt="The listening party panel: maya hosting, then juno, rafa.wav, kenji and lou coming in one by one, each with how the song is playing for them, and sol asking to join.">
+            </picture>
+            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+          </div>
+        </article>
+      </div>
+
+      <div class="row r-pair r-media">
+        <article class="tile t-dig reveal">
+          <div class="tile-copy">
+            <p class="tag">The Dig</p>
+            <h3>Music you'd never have found.</h3>
+            <p>An endless shuffle through more than 150 crates, scenes from one place and time, from Nigerian afrobeat to Seoul's hip-hop. Inside a crate, the less-played songs come forward.</p>
+          </div>
+          <div class="clip clip-dig" data-clip="dig">
+            <picture>
+              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/dig-light.avif">
+              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/dig-light.webp">
+              <source type="image/avif" srcset="/img/clips/dig-dark.avif">
+              <img src="/img/clips/dig-dark.webp" width="888" height="798" loading="lazy" decoding="async" alt="The Dig and its filters: Jazz, then Latin America, the 1970s and under 25 thousand plays picked one after another.">
+            </picture>
+            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+          </div>
+        </article>
+        <article class="tile t-search reveal">
+          <div class="tile-copy">
+            <p class="tag">Search</p>
+            <h3>One box. Every source.</h3>
+            <p>Search everything at once, or paste any Spotify, YouTube or SoundCloud playlist link to open it. Wrong upload? Pick another and it remembers.</p>
+          </div>
+          <div class="clip clip-search" data-clip="search">
+            <picture>
+              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/search-light.avif">
+              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/search-light.webp">
+              <source type="image/avif" srcset="/img/clips/search-dark.avif">
+              <img src="/img/clips/search-dark.webp" width="918" height="912" loading="lazy" decoding="async" alt="Typing travis into noobify's search: Travis Scott's songs, each marked with where it plays from, with tabs for YouTube, SoundCloud and Spotify, and his albums under them.">
+            </picture>
+            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+          </div>
+        </article>
+      </div>
+
+      <div class="row r-pair r-media">
+        <article class="tile t-viz reveal">
+          <div class="tile-copy">
+            <p class="tag">Visualisers</p>
+            <h3>See the song.</h3>
+            <p>Stage, a club's wall of light. Aurora, with sparks thrown up by the kicks. Or the classic bars.</p>
+          </div>
+          <div class="clip clip-viz" data-clip="viz">
+            <picture>
+              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/viz-light.avif">
+              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/viz-light.webp">
+              <source type="image/avif" srcset="/img/clips/viz-dark.avif">
+              <img src="/img/clips/viz-dark.webp" width="1600" height="730" loading="lazy" decoding="async" alt="Now Playing with the visualiser under the cover: Stage, a wall of light in rows, then Aurora, then the classic bars, as its button steps through them.">
+            </picture>
+            <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+          </div>
+        </article>
+        <article class="tile t-stats reveal">
+          <div class="tile-copy">
+            <p class="tag">Stats</p>
+            <h3>Your listening, counted on your PC.</h3>
+            <p>Time listened, top artists and songs, every play, your streaks. Import your Spotify history to start with years of it.</p>
+          </div>
+          <div class="crop c-stats">
+            <picture>
+              <source type="image/avif" srcset="/img/stats-1600.avif">
+              <source type="image/webp" srcset="/img/stats-1600.webp">
+              <img src="/img/stats-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="Time listened per day over 30 days, with plays, songs, artists and a day streak.">
+            </picture>
+          </div>
+        </article>
+      </div>
+
+      <div class="row r-one">
+        <article class="tile t-radio reveal">
+          <div class="tile-copy">
+            <p class="tag">Song radio</p>
+            <h3>It never runs out.</h3>
+            <p>Start a radio from any song, artist, album or playlist, your Liked Songs or a crate. More songs like it keep coming as you listen.</p>
+          </div>
+          <dl class="facts">
+            <div><dt>Before an artist comes back</dt><dd>8 songs</dd></div>
+            <div><dt>How long it plays</dt><dd>As long as you listen</dd></div>
+          </dl>
+        </article>
+      </div>
+
+      <div class="row r-pair">
+        <article class="tile t-disk reveal">
+          <div class="tile-copy">
+            <p class="tag">Local first</p>
+            <h3>On your disk, not ours.</h3>
+            <p>Your files play in place, and every song you stream is kept, so replays start at once and work offline.</p>
+          </div>
+          <div class="files">
+            <p><code>%APPDATA%\noobify\</code></p>
+            <dl>
+              <div><dt><code>library.json</code></dt><dd>playlists</dd></div>
+              <div><dt><code>songbank\</code></dt><dd>offline songs</dd></div>
+              <div><dt><code>plays.jsonl</code></dt><dd>every play</dd></div>
+              <div><dt><code>config.json</code></dt><dd>settings</dd></div>
+            </dl>
+            <p><code>Music\Noobify\</code></p>
+            <dl>
+              <div><dt><code>*.mp3 *.wav</code></dt><dd>downloads</dd></div>
+            </dl>
+          </div>
+        </article>
+        <article class="tile t-foryou reveal">
+          <div class="tile-copy">
+            <p class="tag">Discovery</p>
+            <h3>More ways in.</h3>
+            <p>Beyond the Dig, a few quieter ways to find something new.</p>
+          </div>
+          <dl class="rows">
+            <div><dt>For You</dt><dd>Songs picked from what you actually play, beside your queue.</dd></div>
+            <div><dt>Discogs digging</dt><dd>Records sorted by how few people own them.</dd></div>
+            <div><dt>Not interested</dt><dd>Hide a crate or an artist, and less of its kind comes up.</dd></div>
+          </dl>
+        </article>
+      </div>
+
+      <div class="row r-pair">
+        <article class="tile t-mini reveal">
+          <div class="tile-copy">
+            <p class="tag">Mini player</p>
+            <h3>Out of the way, on top.</h3>
+            <p>A small window that stays over the others. Media keys, Windows' media panel and the lock screen all work too.</p>
+          </div>
+          <picture class="mini-shot">
+            <source type="image/avif" srcset="/img/mini-420.avif">
+            <source type="image/webp" srcset="/img/mini-420.webp">
+            <img src="/img/mini-420.png" width="420" height="128" loading="lazy" decoding="async" alt="The mini player: cover, title, artist and controls in a small window.">
           </picture>
-        </div>
-      </article>
-
-      <article class="tile t-foryou reveal">
-        <p class="tag">Discovery</p>
-        <h3>More ways in.</h3>
-        <dl class="mini-list">
-          <div><dt>For You</dt><dd>Songs picked from what you actually play, beside your queue.</dd></div>
-          <div><dt>Discogs digging</dt><dd>Records sorted by how few people own them.</dd></div>
-          <div><dt>Not interested</dt><dd>Hide a crate or an artist, and less of its kind comes up.</dd></div>
-        </dl>
-      </article>
-
-      <article class="tile t-mini reveal">
-        <div class="tile-copy">
-          <p class="tag">Mini player</p>
-          <h3>Out of the way, on top.</h3>
-          <p>A small window that stays over the others, for when the music should keep to itself. Media keys, Windows' media panel and the lock screen all work too.</p>
-        </div>
-        <picture class="mini-shot">
-          <source type="image/avif" srcset="/img/mini-420.avif">
-          <source type="image/webp" srcset="/img/mini-420.webp">
-          <img src="/img/mini-420.png" width="420" height="128" loading="lazy" decoding="async" alt="The mini player: cover, title, artist and controls in a small window.">
-        </picture>
-      </article>
-
-      <article class="tile t-keys reveal">
-        <p class="tag">Keyboard first</p>
-        <h3>Hands stay on the keys.</h3>
-        <ul class="keys" aria-label="Some shortcuts">
-          <li><kbd>Space</kbd><span>play / pause</span></li>
-          <li><kbd>/</kbd><span>search</span></li>
-          <li><kbd>H</kbd><kbd>D</kbd><kbd>N</kbd><span>get around</span></li>
-          <li><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>Space</kbd><span>from any app</span></li>
-        </ul>
-      </article>
+        </article>
+        <article class="tile t-keys reveal">
+          <div class="tile-copy">
+            <p class="tag">Keyboard first</p>
+            <h3>Hands stay on the keys.</h3>
+            <p>Play, search and get around without the mouse, even from another app.</p>
+          </div>
+          <ul class="rows keys" aria-label="Some shortcuts">
+            <li><span class="k"><kbd>Space</kbd></span><span>Play or pause</span></li>
+            <li><span class="k"><kbd>/</kbd></span><span>Search</span></li>
+            <li><span class="k"><kbd>H</kbd><kbd>D</kbd><kbd>N</kbd></span><span>Get around</span></li>
+            <li><span class="k"><kbd>Ctrl</kbd><kbd>Alt</kbd><kbd>Space</kbd></span><span>From any app</span></li>
+          </ul>
+        </article>
+      </div>
 
     </div>
 
@@ -329,8 +315,8 @@
         <div><dt>Equaliser</dt><dd>Ten bands, heard the moment a slider moves.</dd></div>
         <div><dt>Chapters</dt><dd>Long YouTube and SoundCloud mixes you can skip through.</dd></div>
         <div><dt>Last.fm</dt><dd>Scrobbles what you play, if you want it to.</dd></div>
-        <div><dt>Interface size</dt><dd>Default, Large or Larger. Ctrl+= and Ctrl+-.</dd></div>
-        <div><dt>Your font</dt><dd>JetBrains Mono, Cascadia Code, Bahnschrift or Segoe UI.</dd></div>
+        <div><dt>Your size and font</dt><dd>Default, Large or Larger (Ctrl+= and Ctrl+-), in Segoe UI, JetBrains Mono, Cascadia Code or Bahnschrift.</dd></div>
+        <div><dt>Every format</dt><dd>MP3, FLAC, WAV, M4A, AAC, OGG, Opus, WMA and AIFF.</dd></div>
         <div><dt>Native</dt><dd>Written in Rust: a real app, not a website in a window.</dd></div>
         <div><dt>Updates itself</dt><dd>Each update is checked before it's installed. Never asks for admin rights.</dd></div>
         <div><dt>Gentle on YouTube</dt><dd>Told to slow down, it plays what's on your PC and fills in from SoundCloud.</dd></div>
@@ -341,19 +327,14 @@
 </section>
 
 <div class="wrap">
-  <blockquote class="pull reveal"><p>A library in someone else's cloud can change overnight. <em>One on your disk can't.</em></p></blockquote>
+  <blockquote class="pull reveal"><p>A library in someone else's cloud can change overnight. One on your disk can't.</p></blockquote>
 </div>
 
-<!-- 02 -->
 <section class="sec sec-alt" id="compare" aria-labelledby="compare-h">
   <div class="wrap">
     <header class="sec-head reveal">
-      <span class="numeral" aria-hidden="true">02</span>
-      <div>
-        <p class="kicker">Compare</p>
-        <h2 id="compare-h">Where it <em>fits.</em></h2>
-        <p>noobify isn't a streaming service, and it's only for Windows. Here's how it sits beside the usual choices.</p>
-      </div>
+      <h2 id="compare-h">How it compares</h2>
+      <p>noobify isn't a streaming service, and it's only for Windows. Here's how it sits beside the usual choices.</p>
     </header>
     <div class="table-wrap reveal">
       <table class="compare">
@@ -435,16 +416,11 @@
   </div>
 </section>
 
-<!-- 03 -->
-<section class="sec sec-glow" id="themes" aria-labelledby="themes-h">
+<section class="sec" id="themes" aria-labelledby="themes-h">
   <div class="wrap">
     <header class="sec-head reveal">
-      <span class="numeral" aria-hidden="true">03</span>
-      <div>
-        <p class="kicker">Themes</p>
-        <h2 id="themes-h">Seven themes.<br> <em>One follows your desktop.</em></h2>
-        <p>Desktop takes its colours from your wallpaper, Wallpaper Engine included. Clear shows what's behind noobify through frosted glass. Ctrl+T steps through them.</p>
-      </div>
+      <h2 id="themes-h">Seven themes, one that follows your desktop</h2>
+      <p>Desktop takes its colours from your wallpaper, Wallpaper Engine included. Clear shows what's behind noobify through frosted glass. Ctrl+T steps through them.</p>
     </header>
     <div class="themes reveal" data-themes>
       <div class="swatches" role="group" aria-label="Pick a theme to preview">
@@ -468,17 +444,11 @@
   </div>
 </section>
 
-<!-- 04 -->
 <section class="sec sec-alt" id="privacy" aria-labelledby="privacy-h">
   <div class="wrap privacy">
     <header class="sec-head reveal">
-      <span class="numeral" aria-hidden="true">04</span>
-      <div>
-        <p class="kicker">Privacy</p>
-        <h2 id="privacy-h">Nothing about you <em>is kept.</em></h2>
-        <p>noobify talks to YouTube, Spotify and SoundCloud straight from your PC. Nothing passes through us on the way.</p>
-        <p><a class="link" href="/privacy">Read exactly what the relay does</a></p>
-      </div>
+      <h2 id="privacy-h">Nothing about you is kept</h2>
+      <p>noobify talks to YouTube, Spotify and SoundCloud straight from your PC. Nothing passes through us on the way. <a class="link" href="/privacy">What the relay does</a>.</p>
     </header>
     <ul class="tally reveal" aria-label="Privacy in short">
       <li><b>0</b><div><strong>accounts.</strong> There's no noobify account, and there never will be.</div></li>
@@ -490,16 +460,11 @@
   </div>
 </section>
 
-<!-- 05 -->
 <section class="sec" id="faq" aria-labelledby="faq-h">
   <div class="wrap faq-grid">
     <header class="sec-head reveal">
-      <span class="numeral" aria-hidden="true">05</span>
-      <div>
-        <p class="kicker">FAQ</p>
-        <h2 id="faq-h">Asked <em>often.</em></h2>
-        <p>Something else? <a class="link" href="https://github.com/Xylloz/noobify-releases/issues">Ask on GitHub</a>.</p>
-      </div>
+      <h2 id="faq-h">Questions</h2>
+      <p>Something else? <a class="link" href="https://github.com/Xylloz/noobify-releases/issues">Ask on GitHub</a>.</p>
     </header>
     <div class="faq reveal">
       <details>
@@ -550,7 +515,7 @@
         </picture>
       </div>
       <img class="get-logo" src="/favicon.svg" width="72" height="72" alt="">
-      <h2 id="get-h">Get <em>noobify.</em></h2>
+      <h2 id="get-h">Get noobify.</h2>
       <p>Free for Windows. Open the installer, press play, and it keeps itself up to date from then on.</p>
       <a class="btn btn-lg" href="/download"><svg width="18" height="18" aria-hidden="true"><use href="#i-win"/></svg>Download for Windows</a>
       <p class="meta">Windows · free · no admin rights · <a class="link" href="https://github.com/Xylloz/noobify-releases/releases">what's new</a></p>
@@ -575,7 +540,7 @@
     </nav>
   </div>
   <div class="wrap colophon">
-    <p>Set in Instrument Serif and Instrument Sans, with JetBrains Mono, the app's own font. Skyline's city is by <a href="https://catzz.work">catzz.work</a>, used with credit; it isn't under noobify's licence.</p>
+    <p>Set in Segoe UI, the app's own face (Selawik where it isn't installed). Skyline's city is by <a href="https://catzz.work">catzz.work</a>, used with credit; it isn't under noobify's licence.</p>
     <p>noobify isn't affiliated with Spotify, YouTube, SoundCloud or Google. Album covers, artist pictures, lyrics and the music video shown belong to their owners and appear as they do in the app.</p>
   </div>
 </footer>
