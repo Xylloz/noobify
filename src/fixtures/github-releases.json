@@ -1,0 +1,230 @@
+[
+ {
+  "html_url": "https://github.com/Xylloz/noobify-releases/releases/tag/v0.5.0-beta.2",
+  "tag_name": "v0.5.0-beta.2",
+  "name": "noobify 0.5.0-beta.2 (experimental)",
+  "draft": false,
+  "prerelease": true,
+  "created_at": "2026-11-25T10:54:54Z",
+  "published_at": "2026-11-25T20:32:46Z",
+  "assets": [
+   {
+    "name": "latest-experimental.json",
+    "size": 439,
+    "digest": "sha256:14c055142550d8cd7f916daa3f5f4fdbead024cedcc0ac0f748f88b4e6c4be23",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.5.0-beta.2/latest-experimental.json"
+   },
+   {
+    "name": "Noobify-0.5.0-beta.2-setup.exe",
+    "size": 90645231,
+    "digest": "sha256:13dc2681ec704e5057a611226928513845b625a61d18a57c7b95eb2a912e1562",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.5.0-beta.2/Noobify-0.5.0-beta.2-setup.exe"
+   },
+   {
+    "name": "Noobify-0.5.0-beta.2.zip",
+    "size": 115034021,
+    "digest": "sha256:d882c2432b7e4465bf891ce8eb290b9b5be1d12f7ef9d80c676c25d8275f681f",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.5.0-beta.2/Noobify-0.5.0-beta.2.zip"
+   }
+  ],
+  "body": "## What's new in 0.5.0-beta.2\n<!-- summary -->\nSongs that never get stuck, downloads you can see and pause, music videos in time, and a safer listening party.\n\n(rest of the notes trimmed)"
+ },
+ {
+  "html_url": "https://github.com/Xylloz/noobify-releases/releases/tag/v0.5.0-beta.1",
+  "tag_name": "v0.5.0-beta.1",
+  "name": "noobify 0.5.0-beta.1 (experimental)",
+  "draft": false,
+  "prerelease": true,
+  "created_at": "2026-11-25T09:38:24Z",
+  "published_at": "2026-11-25T10:49:57Z",
+  "assets": [
+   {
+    "name": "latest-experimental.json",
+    "size": 421,
+    "digest": "sha256:800fb424aafa3f1b3dfd6dc81db8dad820fa551468e792ac1888cf6be81abb7b",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.5.0-beta.1/latest-experimental.json"
+   },
+   {
+    "name": "Noobify-0.5.0-beta.1-setup.exe",
+    "size": 92617536,
+    "digest": "sha256:937763fa427388c2e01173aa9a9e0953240de51559835d0829248f3e3035b050",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.5.0-beta.1/Noobify-0.5.0-beta.1-setup.exe"
+   },
+   {
+    "name": "Noobify-0.5.0-beta.1.zip",
+    "size": 117739775,
+    "digest": "sha256:a692b73f55c58e8170b132d7cfa391ddcf51610d661b5ce8b2d92f782a1a6294",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.5.0-beta.1/Noobify-0.5.0-beta.1.zip"
+   }
+  ],
+  "body": "## What's new in 0.5.0-beta.1\n<!-- summary -->\nThe first experimental 0.5.0: a listening party that keeps going when its host leaves.\n\n(rest of the notes trimmed)"
+ },
+ {
+  "html_url": "https://github.com/Xylloz/noobify-releases/releases/tag/v0.4.5.1",
+  "tag_name": "v0.4.5.1",
+  "name": "noobify 0.4.5.1",
+  "draft": false,
+  "prerelease": false,
+  "created_at": "2026-11-25T06:10:34Z",
+  "published_at": "2026-11-25T09:35:34Z",
+  "assets": [
+   {
+    "name": "latest.json",
+    "size": 389,
+    "digest": "sha256:bfec18e2098556f848bd8442764f9d4c448938a5719851b025fd34146e7ea681",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.4.5.1/latest.json"
+   },
+   {
+    "name": "Noobify-0.4.5.1-setup.exe",
+    "size": 92595356,
+    "digest": "sha256:0c41d39def27d0e6b7aa01849b2649fd9c07e4a7752aaf06a652dafec8ff8528",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.4.5.1/Noobify-0.4.5.1-setup.exe"
+   },
+   {
+    "name": "Noobify-0.4.5.1.zip",
+    "size": 117715699,
+    "digest": "sha256:b395efe7a48b69222d15b23b74a8b43a6648fb79052e1167c6ded5ad034e3967",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.4.5.1/Noobify-0.4.5.1.zip"
+   }
+  ],
+  "body": "## What's new in 0.4.5.1\n<!-- summary -->\nA tidier player bar, a proper New playlist window, and the library's own button.\n\n(rest of the notes trimmed)"
+ },
+ {
+  "html_url": "https://github.com/Xylloz/noobify-releases/releases/tag/v0.4.5",
+  "tag_name": "v0.4.5",
+  "name": "noobify 0.4.5",
+  "draft": false,
+  "prerelease": false,
+  "created_at": "2026-11-25T05:18:57Z",
+  "published_at": "2026-11-25T06:07:14Z",
+  "assets": [
+   {
+    "name": "latest.json",
+    "size": 477,
+    "digest": "sha256:e77d840604a7abeab9ba755761c8538dd3928cce7b653e7b15a6f0cf7550933b",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.4.5/latest.json"
+   },
+   {
+    "name": "Noobify-0.4.5-setup.exe",
+    "size": 92589421,
+    "digest": "sha256:b18ae2702bd8f97280980179b10a01098d20a1a8bf2b6d41466bcda82257acde",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.4.5/Noobify-0.4.5-setup.exe"
+   },
+   {
+    "name": "Noobify-0.4.5.zip",
+    "size": 117712883,
+    "digest": "sha256:02364d74a325b5258736e1e335a4fe0257004db06d938f8b0049b52bd187b470",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.4.5/Noobify-0.4.5.zip"
+   }
+  ],
+  "body": "## What's new in 0.4.5\n<!-- summary -->\nListening parties: one shared queue, everyone in it, and who added what. Albums turn up however you type them, and experimental updates for anyone who wants new things early.\n\n(rest of the notes trimmed)"
+ },
+ {
+  "html_url": "https://github.com/Xylloz/noobify-releases/releases/tag/v0.4.3.1",
+  "tag_name": "v0.4.3.1",
+  "name": "noobify 0.4.3.1",
+  "draft": false,
+  "prerelease": false,
+  "created_at": "2026-11-25T02:23:38Z",
+  "published_at": "2026-11-25T05:14:39Z",
+  "assets": [
+   {
+    "name": "latest.json",
+    "size": 348,
+    "digest": "sha256:f947946f7cdfebab8bcab2fb6941d4d8970132db5dc33c62473c803d26c9cc3f",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.4.3.1/latest.json"
+   },
+   {
+    "name": "Noobify-0.4.3.1-setup.exe",
+    "size": 92513901,
+    "digest": "sha256:92ebeda905c159a76a6b399906579de3bc7be7df1e7957d29c263e147853def5",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.4.3.1/Noobify-0.4.3.1-setup.exe"
+   },
+   {
+    "name": "Noobify-0.4.3.1.zip",
+    "size": 117597077,
+    "digest": "sha256:333e84ef56b222cac7f122ecabaf7c27e5f4fbf02fde5b0f0b3628bad6c54856",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.4.3.1/Noobify-0.4.3.1.zip"
+   }
+  ],
+  "body": "## What's new in 0.4.3.1\n<!-- summary -->\nMusic videos and timed lyrics are back.\n\n(rest of the notes trimmed)"
+ },
+ {
+  "html_url": "https://github.com/Xylloz/noobify-releases/releases/tag/experimental",
+  "tag_name": "experimental",
+  "name": "Experimental updates",
+  "draft": false,
+  "prerelease": true,
+  "created_at": "2026-11-25T09:38:24Z",
+  "published_at": "2026-11-25T10:49:58Z",
+  "assets": [
+   {
+    "name": "latest-experimental.json",
+    "size": 439,
+    "digest": "sha256:14c055142550d8cd7f916daa3f5f4fdbead024cedcc0ac0f748f88b4e6c4be23",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/experimental/latest-experimental.json"
+   }
+  ],
+  "body": "Where noobify copies with Settings > Experimental updates on look for the newest experimental version. The versions themselves are the releases marked experimental."
+ },
+ {
+  "html_url": "https://github.com/Xylloz/noobify-releases/releases/tag/v0.4.3",
+  "tag_name": "v0.4.3",
+  "name": "noobify 0.4.3",
+  "draft": false,
+  "prerelease": false,
+  "created_at": "2026-11-24T23:52:11Z",
+  "published_at": "2026-11-25T02:20:48Z",
+  "assets": [
+   {
+    "name": "latest.json",
+    "size": 462,
+    "digest": "sha256:999ff258315fdf2676cbcf5ba026b1b8d97097a34c1b25a628dc17ceb74ed97a",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.4.3/latest.json"
+   },
+   {
+    "name": "Noobify-0.4.3-setup.exe",
+    "size": 92509123,
+    "digest": "sha256:b863034095c2b501ee22f5a849bca40bb67ec32b0daad22f8077f3660a890954",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.4.3/Noobify-0.4.3-setup.exe"
+   },
+   {
+    "name": "Noobify-0.4.3.zip",
+    "size": 117595407,
+    "digest": "sha256:1a24f83a7fee514704f2731875bd7077e78f6161729586a91789e6280779beaf",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.4.3/Noobify-0.4.3.zip"
+   }
+  ],
+  "body": "## What's new in 0.4.3\n<!-- summary -->\nThe songs you queue play next, listening along stays in step, and noobify handles YouTube's limits gently. The fixes from 0.4.0 to 0.4.2 in one steady version.\n\n(rest of the notes trimmed)"
+ },
+ {
+  "html_url": "https://github.com/Xylloz/noobify-releases/releases/tag/v0.4.2",
+  "tag_name": "v0.4.2",
+  "name": "noobify 0.4.2",
+  "draft": false,
+  "prerelease": false,
+  "created_at": "2026-11-24T22:55:27Z",
+  "published_at": "2026-11-24T23:47:55Z",
+  "assets": [
+   {
+    "name": "latest.json",
+    "size": 405,
+    "digest": "sha256:213f1d70322f3fafd3cc5118ba9c5a4464ebb09657cbc13d2248cec403c43bec",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.4.2/latest.json"
+   },
+   {
+    "name": "Noobify-0.4.2-setup.exe",
+    "size": 92474972,
+    "digest": "sha256:1ff747da0b534d6bdb6a88106a7be1dc0a04776bc4b4dee3e7e54a6ddf48c3e0",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.4.2/Noobify-0.4.2-setup.exe"
+   },
+   {
+    "name": "Noobify-0.4.2.zip",
+    "size": 117556801,
+    "digest": "sha256:ed141ac93f367db18b9aaf4c1aa7174bd2bc42a2c589908c56a0ec305a781dab",
+    "browser_download_url": "https://github.com/Xylloz/noobify-releases/releases/download/v0.4.2/Noobify-0.4.2.zip"
+   }
+  ],
+  "body": "## What's new in 0.4.2\n<!-- summary -->\nSongs that YouTube won't play no longer get stuck loading, and the queue's songs can be clicked again.\n\n(rest of the notes trimmed)"
+ }
+]

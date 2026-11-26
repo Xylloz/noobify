@@ -832,7 +832,16 @@ fn updates(ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
     let about = state.words();
     row(ui, &format!("noobify {}", update::label(update::CURRENT)), &about, |ui| {
         match &state {
+            State::Ready(m) if update::older(&m.version) && !update::going_back(&m.version) => {
+                if chip(ui, "Stay on this version", false) {
+                    update::stay();
+                }
+                if chip(ui, "Restart to go back", true) {
+                    update::restart();
+                }
+            }
             State::Ready(m) if chip(ui, if update::going_back(&m.version) { "Restart to go back" } else { "Restart to update" }, true) => update::restart(),
+            State::Held(_) if chip(ui, "Update", true) => update::resume(),
             State::Available(_) if installed && chip(ui, "Download", true) => update::download_now(),
             State::Available(m) if !installed && m.page.starts_with("https://") && chip(ui, "Download page", true) => ctx.open_url(egui::OpenUrl::new_tab(&m.page)),
             State::Blocked(_) if chip(ui, "Why?", false) => ctx.open_url(egui::OpenUrl::new_tab(update::BLOCKED_HELP)),
@@ -844,10 +853,13 @@ fn updates(ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
             update::check_now();
         }
     });
-    if let State::Available(m) | State::Downloading(m, _) | State::Ready(m) = &state
+    if let State::Available(m) | State::Downloading(m, _) | State::Ready(m) | State::Held(m) = &state
         && !m.notes.trim().is_empty()
     {
         ui.label(RichText::new(m.notes.trim()).size(11.5).color(theme::pal().dim));
+    }
+    if update::can_go_back() {
+        older_versions(ui, ctx, &state);
     }
     if state != State::Off && installed {
         row(ui, "Update automatically", "Downloads new versions by itself, ready for your next restart. Off: it only tells you.", |ui| {
@@ -868,6 +880,132 @@ fn updates(ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
                 update::set_experimental(!cfg.update_experimental);
             }
         });
+    }
+}
+
+/// "Install an older version": the past releases there are to go back to, each with
+/// the line its notes sum it up in, opened under the row.
+fn older_versions(ui: &mut Ui, ctx: &egui::Context, state: &update::State) {
+    use update::{Older, State};
+    let p = theme::pal();
+    let open_id = egui::Id::unique("settings-older-versions");
+    // (`--releases` is a look at the list: it starts open.)
+    let mut open = ctx.data(|d| d.get_temp(open_id)).unwrap_or_else(|| std::env::args().any(|a| a == "--releases"));
+    if open && update::older_versions() == Older::Unasked {
+        update::look_for_older();
+    }
+    row(ui, "Older versions", "Go back to an earlier noobify if this one gives you trouble. Your library and settings are kept, and updates wait until you choose to update.", |ui| {
+        if chip(ui, if open { "Close" } else { "Install an older version\u{2026}" }, false) {
+            open = !open;
+        }
+    });
+    ctx.data_mut(|d| d.insert_temp(open_id, open));
+    // Going back that didn't happen is said here until it does, whether the list is
+    // open or not.
+    if let Some(failed) = update::back_failed() {
+        let mut retry = false;
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(RichText::new(crate::said::short(&failed.why, "GitHub")).size(12.0).color(p.accent)).wrap());
+        });
+        ui.horizontal(|ui| retry = chip(ui, "Try again", true));
+        if retry {
+            update::retry_back(failed.version);
+        }
+    }
+    if !open {
+        return;
+    }
+    // The version picked, waiting for the listener to say yes to what going back means.
+    // (`--confirm-back <version>` starts with it asked, for a look.)
+    let confirm_id = egui::Id::unique("settings-older-versions-confirm");
+    let mut confirm: Option<String> = ctx.data(|d| d.get_temp(confirm_id)).unwrap_or_else(|| std::env::args().skip_while(|a| a != "--confirm-back").nth(1));
+    // One thing at a time: nothing is picked while an update is being fetched or one
+    // is ready to install.
+    let busy = matches!(state, State::Checking | State::Downloading(..) | State::Ready(_));
+    let mut picked: Option<update::Past> = None;
+    let (mut again, mut cancel) = (false, false);
+    egui::Frame::new().fill(p.hover.gamma_multiply(0.5)).corner_radius(6).inner_margin(10).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        match update::older_versions() {
+            Older::Unasked | Older::Looking => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("Looking up the older versions on GitHub\u{2026}").size(12.0).color(p.dim));
+                });
+            }
+            Older::Failed(why) => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(crate::said::short(&why, "GitHub")).size(12.0).color(p.dim));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| again = chip(ui, "Try again", false));
+                });
+            }
+            Older::Found(past) => {
+                if past.is_empty() {
+                    ui.label(RichText::new(format!("There's no older version to go back to: noobify goes back as far as {}.", update::FLOOR)).size(12.0).color(p.dim));
+                }
+                for (i, one) in past.iter().enumerate() {
+                    if i > 0 {
+                        ui.add_space(4.0);
+                    }
+                    // (Each the same height, with a summary or without.)
+                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::right_to_left(Align::Center)), |ui| {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if chip(ui, "Install", false) {
+                                confirm = Some(one.version.clone());
+                            }
+                        });
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(update::label(&one.version)).size(13.0).color(p.text));
+                                if !one.date.is_empty() {
+                                    ui.label(RichText::new(&one.date).size(11.5).color(p.dim));
+                                }
+                            });
+                            if !one.summary.is_empty() {
+                                ui.add(egui::Label::new(RichText::new(&one.summary).size(11.5).color(p.dim)).truncate());
+                            }
+                        });
+                    });
+                    if confirm.as_deref() == Some(one.version.as_str()) {
+                        egui::Frame::new().fill(p.hover).corner_radius(6).inner_margin(8).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(egui::Label::new(RichText::new(update::going_back_to(&one.version)).size(12.0).color(p.text)).wrap());
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add_enabled_ui(!busy, |ui| {
+                                    if chip(ui, &format!("Install {}", one.version), true) {
+                                        picked = Some(one.clone());
+                                    }
+                                });
+                                if chip(ui, "Cancel", false) {
+                                    cancel = true;
+                                }
+                            });
+                        });
+                    }
+                }
+            }
+        }
+    });
+    // (`--releases` brings the list into view, over the first frames while the page
+    // is still finding its height.)
+    let shown_id = egui::Id::unique("settings-older-versions-shown");
+    let frames: u32 = ctx.data(|d| d.get_temp(shown_id)).unwrap_or(0);
+    if frames < 30 && std::env::args().any(|a| a == "--releases") {
+        ui.scroll_to_cursor(Some(Align::Center));
+        ctx.data_mut(|d| d.insert_temp(shown_id, frames + 1));
+    }
+    if again {
+        update::look_for_older();
+    }
+    if cancel || picked.is_some() {
+        confirm = None;
+    }
+    ctx.data_mut(|d| d.insert_temp(confirm_id, confirm));
+    if let Some(one) = picked {
+        update::go_back(one);
     }
 }
 
