@@ -1,6 +1,6 @@
-//! "Save to": where a song is kept, picked in one place. The heart saves a song to
-//! Liked Songs with one click; clicked again (or right-clicked, or "Save to
-//! playlists…" in a song's menu) it opens this panel: Liked Songs and every playlist,
+//! "Save to": where a song is kept, picked in one place. The heart puts a song in
+//! Liked Songs with one click and takes it out with another; right-clicked, it opens
+//! this panel: Liked Songs and every playlist,
 //! each ticked when the song is in it, any number of them changed at once. A change
 //! is made as it is clicked, so there is nothing to confirm or lose.
 
@@ -34,13 +34,6 @@ pub struct SaveTo {
     added: HashMap<String, usize>,
     /// The frame it opened on: that frame's click is the one that opened it.
     opened: u64,
-}
-
-impl SaveTo {
-    /// Whether this is open for the song `uri`.
-    pub fn is_for(&self, uri: &str) -> bool {
-        self.track.uri == uri
-    }
 }
 
 impl App {

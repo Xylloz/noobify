@@ -474,6 +474,12 @@ fn play_url(uri: &str, name: &str, artist: &str, door: Option<&str>) -> String {
     }
 }
 
+/// A link to the song on the web, as the presence's button has it, to share: none for
+/// a file on this PC.
+pub fn song_link(t: &crate::api::Track) -> Option<String> {
+    (!crate::local::is_local(&t.uri)).then(|| song_url(&t.uri, &t.name, &t.artists))
+}
+
 fn song_url(uri: &str, name: &str, artist: &str) -> String {
     if let Some(id) = uri.strip_prefix("youtube:").filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
         return format!("https://www.youtube.com/watch?v={id}");

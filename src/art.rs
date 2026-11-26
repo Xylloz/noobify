@@ -244,6 +244,18 @@ impl Loader {
     }
 }
 
+/// A cover's bytes, as it is drawn: from this PC's own drives (never a network path,
+/// as above) or the web, kept on disk as any picture fetched. Off the UI thread.
+pub fn picture(url: &str) -> Result<Arc<[u8]>, String> {
+    let url = plain(url).0;
+    match url.strip_prefix("file://") {
+        Some(path) if on_own_drive(path) => std::fs::read(path).map(Into::into).map_err(|e| e.to_string()),
+        Some(_) => Err("That picture isn't on this PC".into()),
+        None if url.starts_with("https://") || url.starts_with("http://") => fetch(url),
+        None => Err("That isn't a picture's address".into()),
+    }
+}
+
 impl load::BytesLoader for Loader {
     fn id(&self) -> &str {
         "noobify::art"
