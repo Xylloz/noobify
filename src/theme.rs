@@ -5,7 +5,7 @@ use crate::Locked;
 use eframe::egui::{self, Color32, ColorImage, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke};
 use std::path::PathBuf;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::SystemTime;
 
 pub const GAP: i8 = 8;
@@ -24,6 +24,9 @@ pub struct Palette {
     pub base: Color32,
     /// Translucent fill of each tile, letting the blurred wallpaper through.
     pub tile: Color32,
+    /// Each tile's fill while the visualiser across the app is drawn behind it (see
+    /// `lit_tiles`): `tile` itself, except where the tiles are too solid to show it.
+    pub lit_tile: Color32,
     /// Edges of the tiles and lines between things.
     pub border: Color32,
     /// Under a row or button that is pointed at, and the fill of buttons.
@@ -41,6 +44,23 @@ static PALETTE: RwLock<Palette> = RwLock::new(Palette::FIRST_FRAME);
 
 pub fn pal() -> Palette {
     *PALETTE.read().unwrap()
+}
+
+/// How far the visualiser across the app is in behind the tiles this frame, 0 to 1
+/// (as `f32` bits).
+static LIT: AtomicU32 = AtomicU32::new(0);
+
+/// Says how far the visualiser across the app is shown behind the tiles this frame
+/// (0 to 1, as it fades), before they are drawn.
+pub fn lit_tiles(k: f32) {
+    LIT.store(k.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+}
+
+/// The fill of a tile now: `tile`, turning to `lit_tile` as the visualiser across the
+/// app comes in behind it. Exactly `tile` while it is not shown.
+pub fn tile_fill(p: &Palette) -> Color32 {
+    let k = f32::from_bits(LIT.load(Ordering::Relaxed));
+    if k <= 0.0 { p.tile } else { p.tile.lerp_to_gamma(p.lit_tile, k) }
 }
 
 pub fn hsl(h: f32, s: f32, l: f32) -> [u8; 3] {
@@ -96,6 +116,7 @@ impl Palette {
         bg: rgb(crate::logo::INK),
         base: rgb(crate::logo::INK),
         tile: Color32::from_rgb(22, 22, 28),
+        lit_tile: Color32::from_rgb(22, 22, 28),
         border: Color32::from_rgb(60, 60, 75),
         hover: Color32::from_rgb(42, 42, 52),
         text: Color32::from_rgb(236, 236, 241),
@@ -112,6 +133,7 @@ impl Palette {
             bg: rgb(hsl(hue, tint * 0.6, 0.06)),
             base: rgb(hsl(hue, tint * 0.6, 0.06)),
             tile: rgba(hsl(hue, tint * 0.6, 0.07), 128),
+            lit_tile: rgba(hsl(hue, tint * 0.6, 0.07), 128),
             border: rgba(hsl(hue, tint, 0.72), 96),
             hover: rgba(hsl(hue, tint * 0.8, 0.7), 44),
             text: rgb(hsl(hue, tint * 0.5, 0.92)),
@@ -129,7 +151,7 @@ impl Palette {
     /// Part way from `self` to `to`, every token alike.
     fn lerp(&self, to: &Self, k: f32) -> Self {
         let mix = |a: Color32, b: Color32| a.lerp_to_gamma(b, k);
-        Self { bg: mix(self.bg, to.bg), base: mix(self.base, to.base), tile: mix(self.tile, to.tile), border: mix(self.border, to.border), hover: mix(self.hover, to.hover), text: mix(self.text, to.text), dim: mix(self.dim, to.dim), accent: mix(self.accent, to.accent), accent2: mix(self.accent2, to.accent2) }
+        Self { bg: mix(self.bg, to.bg), base: mix(self.base, to.base), tile: mix(self.tile, to.tile), lit_tile: mix(self.lit_tile, to.lit_tile), border: mix(self.border, to.border), hover: mix(self.hover, to.hover), text: mix(self.text, to.text), dim: mix(self.dim, to.dim), accent: mix(self.accent, to.accent), accent2: mix(self.accent2, to.accent2) }
     }
 }
 
@@ -276,16 +298,21 @@ const fn c(r: u8, g: u8, b: u8) -> Color32 {
 // playing song's cover and the visualiser glow colour them from behind.
 
 /// Dark: near-black and neutral with one green accent.
-const DARK: Palette = Palette { bg: c(9, 9, 10), base: c(9, 9, 10), tile: rgba([27, 27, 30], 140), border: c(44, 44, 48), hover: c(40, 40, 44), text: c(240, 240, 240), dim: c(158, 158, 164), accent: c(48, 215, 110), accent2: c(126, 200, 255) };
+const DARK: Palette = Palette { bg: c(9, 9, 10), base: c(9, 9, 10), tile: rgba([27, 27, 30], 140), lit_tile: rgba([27, 27, 30], 140), border: c(44, 44, 48), hover: c(40, 40, 44), text: c(240, 240, 240), dim: c(158, 158, 164), accent: c(48, 215, 110), accent2: c(126, 200, 255) };
+/// How solid Midnight's tiles stay over the visualiser across the app (out of 255):
+/// less shows off the look, more keeps the black and the words on it crisp.
+const MIDNIGHT_LIT_TILE: u8 = 206;
 /// Midnight, all black like Discord's darkest look: solid black tiles told apart by
-/// a barely-there edge, soft white text, and one deep blue for what is chosen.
-const MIDNIGHT: Palette = Palette { bg: c(0, 0, 0), base: c(0, 0, 0), tile: c(0, 0, 0), border: c(24, 24, 28), hover: c(15, 15, 18), text: c(221, 222, 226), dim: c(128, 131, 140), accent: c(96, 110, 245), accent2: c(122, 162, 255) };
+/// a barely-there edge, soft white text, and one deep blue for what is chosen. With
+/// the visualiser across the app its tiles turn a little see-through, still black,
+/// so the look glows dimly through them as it does on Now Playing.
+const MIDNIGHT: Palette = Palette { bg: c(0, 0, 0), base: c(0, 0, 0), tile: c(0, 0, 0), lit_tile: rgba([0, 0, 0], MIDNIGHT_LIT_TILE), border: c(24, 24, 28), hover: c(15, 15, 18), text: c(221, 222, 226), dim: c(128, 131, 140), accent: c(96, 110, 245), accent2: c(122, 162, 255) };
 /// The light theme: warm off-white paper, tiles a shade brighter and nearly solid so
 /// the cover behind only tints them, near-black ink, and accents deep enough to read
 /// as text on the paper and to carry pale text as a fill.
-const LIGHT: Palette = Palette { bg: c(240, 236, 228), base: c(240, 236, 228), tile: rgba([252, 250, 246], 218), border: c(206, 198, 186), hover: c(229, 223, 212), text: c(30, 26, 22), dim: c(102, 94, 84), accent: c(194, 60, 26), accent2: c(22, 104, 138) };
+const LIGHT: Palette = Palette { bg: c(240, 236, 228), base: c(240, 236, 228), tile: rgba([252, 250, 246], 218), lit_tile: rgba([252, 250, 246], 218), border: c(206, 198, 186), hover: c(229, 223, 212), text: c(30, 26, 22), dim: c(102, 94, 84), accent: c(194, 60, 26), accent2: c(22, 104, 138) };
 /// Ember: charcoal warmed by firelight, orange and amber.
-const EMBER: Palette = Palette { bg: c(15, 10, 8), base: c(15, 10, 8), tile: rgba([36, 25, 20], 150), border: c(88, 58, 42), hover: c(62, 42, 31), text: c(248, 237, 227), dim: c(188, 164, 147), accent: c(255, 138, 64), accent2: c(255, 202, 122) };
+const EMBER: Palette = Palette { bg: c(15, 10, 8), base: c(15, 10, 8), tile: rgba([36, 25, 20], 150), lit_tile: rgba([36, 25, 20], 150), border: c(88, 58, 42), hover: c(62, 42, 31), text: c(248, 237, 227), dim: c(188, 164, 147), accent: c(255, 138, 64), accent2: c(255, 202, 122) };
 
 /// How frosted Clear's glass is, over the blur Windows gives it: how much dark tint
 /// (out of 255) lies over the whole window, and then over each tile on top of that.
@@ -300,6 +327,7 @@ const CLEAR: Palette = Palette {
     bg: c(18, 20, 26),
     base: rgba([10, 12, 18], CLEAR_WINDOW_TINT),
     tile: rgba([12, 14, 20], CLEAR_TILE_TINT),
+    lit_tile: rgba([12, 14, 20], CLEAR_TILE_TINT),
     border: rgba([255, 255, 255], 44),
     hover: rgba([255, 255, 255], 28),
     text: c(246, 247, 250),
@@ -312,6 +340,22 @@ impl Palette {
     /// Whether the background is pure black (Midnight), which no cover tints.
     pub fn black(&self) -> bool {
         self.bg == Color32::BLACK
+    }
+
+    /// How strongly the visualiser across the app is drawn on this theme. It is seen
+    /// fully only in the gaps between the tiles and through each tile's fill
+    /// (`lit_tile`) as much as that lets through, so it is made about as faint through
+    /// every tile (so words on them read as well as ever) and stronger only where the
+    /// tiles are near solid. The light theme's tiles are nearly solid, so it is drawn
+    /// stronger there, and still fainter through them: dark ink on paper needs the
+    /// contrast more than light on dark. On Midnight nothing else is behind the tiles
+    /// (no cover, no picture, just black), so between them it is drawn nearly as
+    /// brightly as on Now Playing, and its lit tiles are just solid enough to keep it
+    /// as faint through them as elsewhere.
+    pub fn lit_strength(&self) -> f32 {
+        let through = 1.0 - self.lit_tile.a() as f32 / 255.0;
+        let (aim, most) = if self.light() { (0.09, 0.65) } else if self.black() { (0.16, 0.85) } else { (0.16, 0.5) };
+        (aim / through.max(0.01)).clamp(0.25, most)
     }
 
     /// Whether this is a light theme (dark text on a pale background).
@@ -874,6 +918,49 @@ mod tests {
             assert_eq!(p.bg.a(), 255, "{}: popups are filled with it", t.name);
         }
         assert_eq!(Palette::neutral().base, Palette::neutral().bg);
+    }
+
+    #[test]
+    fn only_midnight_lets_the_visualiser_through_its_tiles_differently() {
+        for t in &THEMES {
+            let Some(p) = t.palette else { continue };
+            if t.name == "Midnight" {
+                // Still black, only see-through, and the words over it stay clear.
+                assert_eq!(p.lit_tile.to_array()[..3], [0, 0, 0]);
+                assert!(p.lit_tile.a() > 160 && p.lit_tile.a() < 255);
+            } else {
+                assert_eq!(p.lit_tile, p.tile, "{}", t.name);
+            }
+        }
+        let n = Palette::neutral();
+        assert_eq!(n.lit_tile, n.tile);
+        // Off, a tile is exactly the theme's; fully in, Midnight's is the lit one.
+        lit_tiles(0.0);
+        assert_eq!(tile_fill(&MIDNIGHT), MIDNIGHT.tile);
+        lit_tiles(1.0);
+        assert_eq!(tile_fill(&MIDNIGHT), MIDNIGHT.lit_tile);
+        assert_eq!(tile_fill(&DARK), DARK.tile);
+        lit_tiles(0.0);
+    }
+
+    #[test]
+    fn midnight_words_stay_clear_over_the_visualiser_through_its_tiles() {
+        // Relative luminance and contrast ratio, as WCAG counts them.
+        let lum = |c: [f32; 3]| {
+            let lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+        };
+        let ratio = |a: f32, b: f32| (a.max(b) + 0.05) / (a.min(b) + 0.05);
+        let p = MIDNIGHT;
+        // The brightest the look is drawn: a full bar in the brighter accent, at the
+        // theme's strength, under the lit tile's black.
+        let through = p.lit_strength() * (1.0 - p.lit_tile.a() as f32 / 255.0);
+        let under = lum([p.accent.r(), p.accent.g(), p.accent.b()].map(|v| v as f32 / 255.0 * through)).max(lum([p.accent2.r(), p.accent2.g(), p.accent2.b()].map(|v| v as f32 / 255.0 * through)));
+        let ink = |c: Color32| lum([c.r(), c.g(), c.b()].map(|v| v as f32 / 255.0));
+        assert!(ratio(ink(p.dim), under) >= 4.5, "quiet words: {}", ratio(ink(p.dim), under));
+        assert!(ratio(ink(p.text), under) >= 10.0, "words: {}", ratio(ink(p.text), under));
+        // And between the tiles it is near as bright as on Now Playing.
+        assert!(p.lit_strength() >= 0.8, "{}", p.lit_strength());
     }
 
     #[test]
