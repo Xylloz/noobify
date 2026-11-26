@@ -695,9 +695,13 @@ pub(crate) mod tests {
         assert_eq!(asked, ["SoundCloud", "Spotify", "YouTube", "catalogue"], "each asked once, as before, and nothing more");
         // Without Spotify, from the catalogue's artists.
         let src = Arc::new(Canned { catalogue: vec![song("deezer:1", "Drake", "One Dance", 173)], catalogue_artists: vec![artist("Drake")], ..Default::default() });
-        let (found, _) = songs(src.clone(), "drake", true).unwrap();
+        let (found, sounds) = songs(src.clone(), "drake", true).unwrap();
+        // (SoundCloud is asked alongside, on its own thread: counted once it's done.)
+        sounds.join().unwrap();
         assert_eq!(found.artist.map(|m| m.card.name), Some("Drake".into()));
-        assert_eq!(src.asked.lock().unwrap().len(), 3);
+        let mut asked: Vec<&str> = src.asked.lock().unwrap().iter().map(|(s, _)| *s).collect();
+        asked.sort();
+        assert_eq!(asked, ["SoundCloud", "YouTube", "catalogue"], "each asked once, and nothing more");
     }
 
     #[test]
