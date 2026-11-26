@@ -6,6 +6,7 @@ use crate::player::Repeat;
 use crate::theme::{self, icons, pal};
 use crate::keys::{self, Act as Hot};
 use crate::pinned::{Pin, Shelf, Spot};
+use crate::songs::Place;
 use crate::{App, Edit, Kind, NameDialog, Nav, config, liked_card, nav_for};
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Frame, Key, Label, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2,
@@ -65,6 +66,24 @@ enum Act {
     Local(Track, LocalDo),
     /// Show the page's list this way (sorted, kept to, tight: see `arrange`).
     Arrange(crate::arrange::View),
+    /// Take queue entry `n` out of the queue.
+    Unqueue(usize),
+    /// Take a song out of Recent.
+    Forget(Track),
+    /// Ask the party's host for something done to its queue.
+    Party(crate::along::Ask),
+    /// Open a web page.
+    Link(String),
+    /// A song row was picked up, to be dragged onto the queue (see `carry_ui`).
+    Carry(Track),
+}
+
+/// Where a song dragged onto the queue goes: ahead of the song to come with this uri,
+/// or after them all.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Landing {
+    Before(String),
+    End,
 }
 
 /// What can be done to a local song, from its right-click menu.
@@ -91,6 +110,10 @@ struct RowInfo<'a> {
     view: crate::arrange::View,
     /// A list songs are put in (a playlist, the liked songs): it has a Date added column.
     dated: bool,
+    /// Songs picked for the listener (Dig, a radio): Not interested applies to them.
+    picked: bool,
+    /// The playlists a song can be added to from its menu.
+    playlists: &'a [Card],
 }
 
 fn time(ms: u32) -> String {
@@ -132,6 +155,38 @@ fn test_drag(raw: &mut egui::RawInput) {
     }
 }
 
+/// `--offscreen --point <x,y> [right]`: a test run rests the pointer there 8 s in (a
+/// row's hover), and with `right` right-clicks it half a second later (its menu), for a
+/// screenshot. (As above: nothing posted reaches a window off the screen.)
+fn test_point(raw: &mut egui::RawInput) {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static PLAN: OnceLock<Option<(egui::Pos2, bool, Instant)>> = OnceLock::new();
+    static STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let plan = PLAN.get_or_init(|| {
+        let mut args = std::env::args().skip_while(|a| a != "--point").skip(1);
+        let at = args.next().and_then(|s| s.split_once(',').and_then(|(x, y)| Some(pos2(x.parse().ok()?, y.parse().ok()?))))?;
+        crate::offscreen().then(|| (at, args.next().as_deref() == Some("right"), Instant::now()))
+    });
+    let Some((at, right, began)) = *plan else { return };
+    let t = began.elapsed().as_secs_f32();
+    let stage = STAGE.load(std::sync::atomic::Ordering::Relaxed);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+    if t >= 8.0 && stage == 0 {
+        raw.events.push(egui::Event::PointerMoved(at));
+        STAGE.store(if right { 1 } else { 3 }, std::sync::atomic::Ordering::Relaxed);
+    } else if t >= 8.5 && stage == 1 {
+        raw.events.push(button(true));
+        STAGE.store(2, std::sync::atomic::Ordering::Relaxed);
+    } else if stage == 2 {
+        raw.events.push(button(false));
+        STAGE.store(3, std::sync::atomic::Ordering::Relaxed);
+    }
+    if stage < 3 {
+        crate::remote::repaint();
+    }
+}
+
 impl eframe::App for App {
     /// Nothing under the frame: the theme's own `base` colour is the first thing drawn
     /// (see `paint_theme_backdrop`), solid for every theme but Clear, whose glass shows
@@ -146,6 +201,7 @@ impl eframe::App for App {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         crate::remote::drew();
         test_drag(raw);
+        test_point(raw);
         static SPIN: std::sync::Mutex<Option<(std::time::Instant, f32)>> = std::sync::Mutex::new(None);
         let mut spin = SPIN.lock().unwrap();
         for event in &mut raw.events {
@@ -377,6 +433,8 @@ impl eframe::App for App {
         // Over every view, not only pages: the keys first, so the Escape that closes a
         // window does not also leave the view under it.
         let ctx = ui.ctx().clone();
+        // (Before the keys: its Escape lets the song go, and does nothing else.)
+        self.carry_ui(&ctx);
         self.tour_ui(&ctx);
         self.keys(&ctx);
         self.save_to_ui(&ctx);
@@ -1644,6 +1702,16 @@ impl App {
                         }
                         None => drop(ui.add(Label::new(title).truncate())),
                     }
+                    // One of Spotify's renamed or given a cover here: what it is on Spotify,
+                    // which leads there.
+                    let spotify = self.page.playlist_id.as_deref().filter(|id| !crate::library::is_own(id)).and_then(|id| self.spotify_lists.iter().find(|c| c.id == id));
+                    if let Some(c) = spotify.filter(|c| c.name != self.page.title || crate::library::has_cover(&c.id)) {
+                        let line = RichText::new(format!("On Spotify: {}", c.name)).size(12.0).color(p.dim);
+                        let link = ui.add(Label::new(line).truncate().sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if link.on_hover_text("Its name and cover here are noobify's own: Spotify's playlist is as it was. Opens it on Spotify").clicked() {
+                            act = Some(Act::Link(format!("https://open.spotify.com/playlist/{}", c.id)));
+                        }
+                    }
                     if !self.page.sub.is_empty() {
                         match album_by(&self.page) {
                             Some(by) => {
@@ -1728,10 +1796,9 @@ impl App {
                                 // results) can be kept whole as a playlist of your own.
                                 let all = &self.page.tracks;
                                 let name = self.page.title.trim_matches('"').to_owned();
-                                // The app's own "+" (drawn to the pixel), a button the
-                                // height of the pills beside it.
+                                // Add to playlist, as a song's menu has it, for all of them.
                                 let (at, plus) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-                                paint_ctl(ui, snap(ui, at), &plus, "+", 16.0, p.dim);
+                                paint_ctl(ui, snap(ui, at), &plus, crate::songs::SongAction::AddToPlaylist.icon(), 16.0, p.dim);
                                 let plus = hover(plus, "Save all of these to a playlist");
                                 egui::Popup::menu(&plus).show(|ui| {
                                     ui.label(RichText::new(format!("Save all {n} to a playlist")).color(p.dim));
@@ -1753,6 +1820,13 @@ impl App {
                                         if ui.button("Change cover…").clicked() {
                                             act = Some(Act::Edit(Edit::Cover(id.clone(), true)));
                                             ui.close();
+                                        }
+                                        // One of its own songs' covers: kept as a copy, so it stays
+                                        // when the song is taken out.
+                                        if crate::library::is_own(id) {
+                                            if let Some(Some(t)) = ui.menu_button("Use a song's cover\u{2026}", |ui| song_cover_choices(ui, &self.page.tracks)).inner {
+                                                act = Some(Act::Edit(Edit::SongCover(id.clone(), t)));
+                                            }
                                         }
                                         if crate::library::has_cover(id) && ui.button(if crate::library::is_own(id) { "Use the first song's cover" } else { "Use Spotify's cover" }).clicked() {
                                             act = Some(Act::Edit(Edit::Cover(id.clone(), false)));
@@ -1867,7 +1941,7 @@ impl App {
             if self.page.tracks.is_empty() && !self.loading && self.page_error.is_none() {
                 let empty = match (self.page.label, &self.nav) {
                     (_, Some(Nav::Liked)) => Some("Nothing liked yet. The heart beside a song puts it here."),
-                    ("playlist", _) => Some("This playlist is empty. Right-click a song, or use the + of an album or a search, to add to it."),
+                    ("playlist", _) => Some("This playlist is empty. Add songs from their menu (right-click or ⋯), or all of an album or a search at once from its Add to playlist button."),
                     _ => None,
                 };
                 if let Some(empty) = empty {
@@ -2055,7 +2129,8 @@ impl App {
                 let app = &*self;
                 let is_liked = |uri: &str| app.is_liked(uri);
                 let dated = matches!(self.nav, Some(Nav::Liked | Nav::Playlist(_)));
-                let info = RowInfo { liked: &is_liked, playlist_id: self.page.playlist_id.as_deref(), view, dated };
+                let picked = self.picks_page();
+                let info = RowInfo { liked: &is_liked, playlist_id: self.page.playlist_id.as_deref(), view, dated, picked, playlists: &self.playlists };
                 track_rows(ui, &self.page.tracks, rows, playing_uri.as_deref(), is_playing, thumbs, &info, &mut act);
                 // A search goes on as far as it's scrolled: YouTube's next page comes in
                 // once the end of the list is near.
@@ -2171,19 +2246,21 @@ impl App {
                         resp.context_menu(|ui| {
                             let song = (0u8, c.id.clone(), if c.sub.is_empty() { c.name.clone() } else { format!("{} - {}", c.sub, c.name) });
                             let mut picked = None;
+                            // (Told as a song is: the same line, icon and all.)
+                            use crate::songs::{SongAction::NotInterested, item_for};
                             if let Some(name) = c.id.strip_prefix("crate:") {
-                                if ui.button(format!("Not interested in {name}")).on_hover_text("Hides this crate and puts less of its kind of music forward").clicked() {
+                                if item_for(ui, NotInterested, &format!("Not interested in {name}"), "Hides this crate and puts less of its kind of music forward").clicked() {
                                     picked = Some(vec![(2, name.to_owned(), name.to_owned())]);
                                 }
                             } else if s.kind == Kind::Artist {
-                                if ui.button(format!("Not interested in {}", c.name)).clicked() {
+                                if item_for(ui, NotInterested, &format!("Not interested in {}", c.name), "").clicked() {
                                     picked = Some(vec![song, (1, c.name.clone(), c.name.clone())]);
                                 }
                             } else {
-                                if ui.button("Not interested in this").on_hover_text("Hides it and stops suggesting it").clicked() {
+                                if crate::songs::item(ui, NotInterested).clicked() {
                                     picked = Some(vec![song]);
                                 }
-                                if s.kind == Kind::YtVideo && !c.sub.is_empty() && ui.button(format!("Not interested in {}", c.sub)).on_hover_text("Stops suggesting anything from them").clicked() {
+                                if s.kind == Kind::YtVideo && !c.sub.is_empty() && item_for(ui, NotInterested, &format!("Not interested in {}", c.sub), "Stops suggesting anything from them").clicked() {
                                     picked = Some(vec![(1, c.sub.clone(), c.sub.clone())]);
                                 }
                             }
@@ -2310,8 +2387,27 @@ impl App {
                 });
                 self.versions = Some((track, None));
             }
-            Act::Like(t, on) => self.set_liked(t, on),
+            Act::Like(t, on) => self.like(t, on),
             Act::SaveTo(t, from) => self.open_save_to(ctx, t, from),
+            Act::Pass(what) => self.not_interested(&what),
+            Act::Unqueue(i) => {
+                if let Some(pl) = &self.player {
+                    pl.remove(i);
+                }
+            }
+            Act::Forget(t) => self.forget_played(&[t.uri.clone()].into_iter().collect(), format!("Removed \"{}\" from Recent", t.name)),
+            Act::Party(ask) => drop(crate::along::ask(ask)),
+            Act::Link(url) => crate::open_link(&url),
+            Act::Carry(t) => {
+                // The queue is where it can go: shown, if it wasn't.
+                let was = (self.show_queue, self.side_party);
+                let opened = (!self.show_queue || self.side_party).then_some(was);
+                if opened.is_some() {
+                    (self.show_queue, self.side_party, self.queue_tab) = (true, false, 0);
+                    self.side_visit += 1;
+                }
+                self.song_drag = Some((t, opened));
+            }
             Act::FindAlbum(t) => self.find_album(ctx, t),
             Act::Share(t) => {
                 if let Some(link) = crate::share::song_link(&t) {
@@ -2326,24 +2422,22 @@ impl App {
         }
     }
 
-    /// The heart: saving a song, and where else it goes. Not saved yet, a click saves
-    /// it to Liked Songs; saved, a click opens "Save to" (see `saveto`), where it can
-    /// go into any playlists, or out of Liked Songs. A right-click opens that either way.
-    fn heart(&mut self, ui: &mut Ui, t: &Track) -> egui::Response {
-        let p = pal();
-        let liked = self.is_liked(&t.uri);
-        let open = self.save_to.as_ref().is_some_and(|s| s.is_for(&t.uri));
-        let hint = if liked { "Saved to Liked Songs. Click to add it to playlists" } else { "Save to Liked Songs. Click again to add it to playlists" };
-        let heart = ctl(ui, icons().heart, 15.0, if liked { p.accent } else { p.dim.gamma_multiply(0.6) }, &keys::hint(hint, Hot::Like));
-        if heart.clicked() && open {
-            self.save_to = None;
-        } else if heart.clicked() && !liked {
-            self.set_liked(t.clone(), true);
-            self.toast = Some((std::time::Instant::now(), "Saved to Liked Songs · click the heart again to add it to playlists".to_owned()));
-        } else if heart.clicked() || heart.secondary_clicked() {
-            self.open_save_to(&ui.ctx().clone(), t.clone(), heart.rect);
+    /// A song into Liked Songs or out of them, from its heart, its menu or the
+    /// shortcut alike, said with the way back.
+    fn like(&mut self, t: Track, on: bool) {
+        // (Taken out on the Liked Songs page, that page says so itself.)
+        let says = !on && !matches!(self.nav, Some(Nav::Liked));
+        self.set_liked(t.clone(), on);
+        if on {
+            self.toast = Some((std::time::Instant::now(), format!("Saved to Liked Songs · {}", t.name)));
+        } else if says {
+            self.say(format!("Removed \"{}\" from Liked Songs", t.name), Some(crate::Undo::Liked(t)));
         }
-        heart
+    }
+
+    /// The pages of songs picked for the listener, where Not interested applies.
+    fn picks_page(&self) -> bool {
+        matches!(self.page.label, "dig" | "radio")
     }
 
     /// The small "name this playlist" window.
@@ -2931,6 +3025,52 @@ impl App {
         }
     }
 
+    /// A song row picked up from a list (see `Act::Carry`): it follows the pointer, and
+    /// let go over the queue it goes where the queue marked (see `queue_ui`). Let go
+    /// anywhere else, or Escape, and nothing changes.
+    fn carry_ui(&mut self, ctx: &egui::Context) {
+        // (Found anew each frame, by the queue as it was drawn.)
+        let landing = self.song_drop.take();
+        let Some((t, _)) = &self.song_drag else { return };
+        let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        let (down, at) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
+        if esc || !down {
+            let Some((t, opened)) = self.song_drag.take() else { return };
+            match (landing.filter(|_| !esc), &self.player) {
+                (Some(to), Some(pl)) => {
+                    pl.enqueue_at(t.clone(), match &to {
+                        Landing::Before(uri) => Some(uri.as_str()),
+                        Landing::End => None,
+                    });
+                    self.toast = Some((std::time::Instant::now(), format!("Added to queue · {}", t.name)));
+                }
+                _ => {
+                    if let Some((shown, party)) = opened {
+                        (self.show_queue, self.side_party) = (shown, party);
+                    }
+                }
+            }
+            return;
+        }
+        let Some(at) = at else { return };
+        let p = pal();
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        // Over the queue it says where it goes.
+        let words = if landing.is_some() { format!("Add to queue \u{b7} {}", t.name) } else { t.name.clone() };
+        egui::Area::new(egui::Id::unique("carried-song")).order(egui::Order::Tooltip).interactable(false).fixed_pos(at + vec2(14.0, 8.0)).show(ctx, |ui| {
+            let galley = ui.painter().layout_no_wrap(words.clone(), FontId::proportional(13.0), p.text);
+            let (pill, _) = ui.allocate_exact_size(vec2((galley.size().x + 52.0).min(360.0), 36.0), Sense::hover());
+            ui.painter().rect_filled(pill.translate(vec2(0.0, 2.0)), 6.0, Color32::from_black_alpha(70));
+            ui.painter().rect_filled(pill, 6.0, p.tile);
+            ui.painter().rect_stroke(pill, 6.0, Stroke::new(1.0, if landing.is_some() { p.accent } else { p.border }), egui::StrokeKind::Inside);
+            let art = Rect::from_min_size(pill.min + vec2(4.0, 4.0), vec2(28.0, 28.0));
+            cover(ui, art, t.art.as_deref(), 3.0, &t.album, Kind::Album);
+            let text = Rect::from_min_max(pos2(art.right() + 8.0, pill.top()), pos2(pill.right() - 8.0, pill.bottom()));
+            text_in(ui, text, &words, 13.0, p.text);
+        });
+        ctx.request_repaint();
+    }
+
     /// Music files dragged in from Explorer: while held over the window, where they'd
     /// go is shown; dropped, they're added there as local songs (see `local`). They go
     /// to the playlist in the library they're dropped on, else the playlist open, else
@@ -3360,7 +3500,7 @@ impl App {
             if pic.clicked() {
                 player.toggle();
             }
-            pic.context_menu(|ui| song_menu(ui, &t, liked, None, &mut song_pick));
+            pic.context_menu(|ui| song_menu(ui, &t, liked, &Place::default(), &self.playlists, &mut song_pick));
             // Full screen: a button in the corner, there only while the pointer is on the
             // picture; a double-click does the same.
             // (`--video-strip` shows them without the pointer, for a look at them.)
@@ -3388,7 +3528,7 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             }
             cover(ui, art, sharp.or(t.art_big.as_deref()).or(t.art.as_deref()), 6.0, &t.album, Kind::Album);
-            ui.interact(art, ui.scope_id().with("song-cover"), Sense::click()).context_menu(|ui| song_menu(ui, &t, liked, None, &mut song_pick));
+            ui.interact(art, ui.scope_id().with("song-cover"), Sense::click()).context_menu(|ui| song_menu(ui, &t, liked, &Place::default(), &self.playlists, &mut song_pick));
         }
         let centred = !has_words;
         let text = if stacked { Rect::from_min_max(pos2(art.right() + 16.0, art.top()), info.max) } else { Rect::from_min_max(pos2(info.left(), art.bottom() + 12.0), info.max) };
@@ -3396,7 +3536,7 @@ impl App {
         let mut words_ui = ui.new_child(egui::UiBuilder::new().max_rect(text).layout(layout));
         words_ui
             .add(Label::new(RichText::new(&t.name).size(if stacked { 18.0 } else { 23.0 }).strong().family(theme::bold())).truncate().sense(Sense::click()))
-            .context_menu(|ui| song_menu(ui, &t, liked, None, &mut song_pick));
+            .context_menu(|ui| song_menu(ui, &t, liked, &Place::default(), &self.playlists, &mut song_pick));
         if let Some(act) = song_pick.take() {
             self.song_act(&ctx, act);
         }
@@ -3734,7 +3874,7 @@ impl App {
                 Hot::Like => {
                     if let Some(t) = cur.clone() {
                         let liked = self.is_liked(&t.uri);
-                        self.set_liked(t, !liked);
+                        self.like(t, !liked);
                     }
                 }
                 Hot::Queue => {
@@ -3783,7 +3923,7 @@ impl App {
                 let mut song_pick = None;
                 let cover_resp = cover_resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(page_hint);
                 to_page = cover_resp.clicked();
-                cover_resp.context_menu(|ui| song_menu(ui, t, liked, None, &mut song_pick));
+                cover_resp.context_menu(|ui| song_menu(ui, t, liked, &Place::default(), &self.playlists, &mut song_pick));
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.set_max_width(name_w);
@@ -3792,7 +3932,7 @@ impl App {
                     let title = ui.add(Label::new(RichText::new(&t.name).size(14.0).strong().family(theme::bold())).truncate().sense(Sense::click()));
                     let title = title.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(page_hint);
                     to_page |= title.clicked();
-                    title.context_menu(|ui| song_menu(ui, t, liked, None, &mut song_pick));
+                    title.context_menu(|ui| song_menu(ui, t, liked, &Place::default(), &self.playlists, &mut song_pick));
                     // A song taking long to start says so, and why, until it starts or is
                     // given up on (see `player::Cmd::Overdue`).
                     let text = match (&error, &slow) {
@@ -3830,7 +3970,13 @@ impl App {
                 // in a playlist.
                 ui.spacing_mut().item_spacing.x = 0.0;
                 {
-                    self.heart(ui, &t);
+                    let (spot, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                    let spot = snap(ui, spot);
+                    match crate::songs::heart(ui, spot, "bar", liked, true, 15.0, Some(Hot::Like)) {
+                        Some(crate::songs::HeartDo::Toggle) => song_pick = Some(Act::Like(t.clone(), !liked)),
+                        Some(crate::songs::HeartDo::SaveTo) => song_pick = Some(Act::SaveTo(t.clone(), spot)),
+                        None => {}
+                    }
                     if let Some(act) = song_pick.take() {
                         self.song_act(&ui.ctx().clone(), act);
                     }
@@ -4274,7 +4420,9 @@ impl App {
                 if on {
                     ui.painter().hline(tab.rect.x_range(), row.bottom() - 1.0, Stroke::new(2.0, p.accent));
                 }
-                if tab.clicked() {
+                // A song carried over the Queue tab opens it, to be let go on it.
+                let carried_in = recent == 0 && !on && self.song_drag.is_some() && ui.rect_contains_pointer(tab.rect);
+                if tab.clicked() || carried_in {
                     self.queue_tab = recent;
                     self.side_visit += 1;
                 }
@@ -4282,6 +4430,13 @@ impl App {
         });
         // Every tab's first heading starts at the same height below this.
         ui.add_space(10.0);
+        // A song carried over the queue: let go, it goes after the rest, unless the
+        // queue's rows below find it a place among them. The panel says it takes it.
+        let panel = ui.max_rect();
+        if self.song_drag.is_some() && self.queue_tab == 0 && ui.rect_contains_pointer(panel) {
+            self.song_drop = Some(Landing::End);
+            ui.painter().rect_stroke(panel.expand(1.0), 6.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+        }
 
         if self.queue_tab == 1 {
             return self.suggested_ui(ui, &player);
@@ -4372,15 +4527,16 @@ impl App {
                                 }
                             }
                             Row::Song(t) => {
-                                let (start, pressed, row) = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| song_row_with(ui, t, false, &[("\u{f00d}", "Remove from Recent"), ("+", "Add to queue")])).inner;
-                                row.context_menu(|ui| song_menu(ui, t, self.is_liked(&t.uri), None, &mut pick));
-                                if start {
+                                let (liked, place) = (self.is_liked(&t.uri), Place { recent: true, ..Default::default() });
+                                let playlists = &self.playlists;
+                                let did = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                                    song_row(ui, t, liked, &[crate::songs::SongAction::RemoveFromRecent], true, &mut |ui| song_menu(ui, t, liked, &place, playlists, &mut pick))
+                                }).inner;
+                                if did.play {
                                     play = Some((*t).clone());
                                 }
-                                match pressed {
-                                    Some(0) => forget = Some(([t.uri.clone()].into_iter().collect(), format!("Removed \"{}\" from Recent", t.name))),
-                                    Some(_) => player.enqueue((*t).clone(), false),
-                                    None => {}
+                                if let Some(a) = did.act(t, liked, &place) {
+                                    pick = Some(a);
                                 }
                             }
                         }
@@ -4431,7 +4587,7 @@ impl App {
             self.open(&ui.ctx().clone(), nav);
         }
         let mut pick = None;
-        row_resp.context_menu(|ui| song_menu(ui, &cur, self.is_liked(&cur.uri), None, &mut pick));
+        row_resp.context_menu(|ui| song_menu(ui, &cur, self.is_liked(&cur.uri), &Place::default(), &self.playlists, &mut pick));
         if let Some(act) = pick.take() {
             self.song_act(&ui.ctx().clone(), act);
         }
@@ -4480,24 +4636,25 @@ impl App {
             // or played next from here (asked of the host, as the room's songs are).
             let party = crate::along::party();
             let steer = party.as_ref().is_some_and(|p| p.open);
-            let extras: &[(&str, &str)] = if steer { &[("\u{f00d}", "Take it out of the party's queue"), ("\u{f062}", "Play it next")] } else { &[] };
-            let mut asked = None;
+            let quick: &[crate::songs::SongAction] = if steer { &[crate::songs::SongAction::RemoveFromQueue] } else { &[] };
+            let mut pick = None;
+            let playlists = &self.playlists;
             egui::ScrollArea::vertical().id_salt(("room-queue", self.side_visit)).auto_shrink([false, false]).show_rows(ui, 50.0, room.len(), |ui, rows| {
                 for i in rows {
                     let (t, by) = &room[i];
-                    let (_, pressed, row) = song_row_with(ui, t, false, extras);
+                    let liked = self.is_liked(&t.uri);
+                    let place = Place { queued: steer.then_some(i), party: true, ..Default::default() };
+                    let did = song_row(ui, t, liked, quick, false, &mut |ui| song_menu(ui, t, liked, &place, playlists, &mut pick));
                     if let Some(party) = &party {
-                        added_mark(ui, row.rect, by, party);
+                        added_mark(ui, did.resp.rect, by, party);
                     }
-                    match pressed {
-                        Some(0) => asked = Some(crate::along::Ask::Drop(t.uri.clone(), i)),
-                        Some(_) => asked = Some(crate::along::Ask::Move(t.uri.clone(), i, 0)),
-                        None => {}
+                    if let Some(a) = did.act(t, liked, &place) {
+                        pick = Some(a);
                     }
                 }
             });
-            if let Some(a) = asked {
-                crate::along::ask(a);
+            if let Some(act) = pick {
+                self.song_act(&ui.ctx().clone(), act);
             }
             return;
         }
@@ -4519,10 +4676,13 @@ impl App {
             });
         });
         ui.add_space(4.0);
-        let mut remove = None;
         let mut jump = None;
-        let mut pass = None;
         let mut pick = None;
+        // A song carried here from a list: where among these it would go.
+        let carrying = self.song_drag.is_some();
+        let mut landing = None;
+        let playlists = &self.playlists;
+        let liked_of = |uri: &str| self.is_liked(uri);
         // Dragging a song: where it would land (a place among those to come), and
         // whether it was let go there.
         let mut drag = self.queue_drag;
@@ -4533,12 +4693,12 @@ impl App {
         let area = egui::ScrollArea::vertical().id_salt(("queue", self.side_visit)).auto_shrink([false, false]).show_rows(ui, 50.0, upcoming, |ui, rows| {
             // Copy just the visible slice so the engine is not blocked while painting.
             let first = rows.start;
-            let visible: Vec<(usize, usize, Track)> = {
+            let visible: Vec<(usize, usize, Track, bool)> = {
                 let s = player.state.locked();
-                rows.filter_map(|r| coming.get(r).and_then(|&i| s.queue.get(i).map(|t| (r, i, t.clone())))).collect()
+                rows.filter_map(|r| coming.get(r).and_then(|&i| s.queue.get(i).map(|t| (r, i, t.clone(), s.picked(&t.uri))))).collect()
             };
             let mut rects = Vec::new();
-            for (r, i, t) in visible {
+            for (r, i, t, picked) in visible {
                 // The picked-up highlight goes behind the row, not over its cover and words.
                 let under = ui.painter().add(egui::Shape::Noop);
                 // Held and moved, the row is picked up. The handle lies under the row
@@ -4548,12 +4708,18 @@ impl App {
                 // and every click on the row's buttons started a drag instead.
                 let slot = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 50.0));
                 let grip = ui.interact(slot, ui.scope_id().with(("queue-grip", r)), Sense::click_and_drag());
-                let (start, pressed, row) = song_row_with(ui, &t, false, &[("\u{f00d}", "Remove from queue"), ("\u{f05e}", "Not interested: remove it and stop suggesting it")]);
-                rects.push((r, row.rect));
+                let liked = liked_of(&t.uri);
+                // (Not interested is for the songs noobify picked by itself.)
+                let place = Place { queued: Some(i), picked, ..Default::default() };
+                let did = song_row(ui, &t, liked, &[crate::songs::SongAction::RemoveFromQueue], false, &mut |ui| song_menu(ui, &t, liked, &place, playlists, &mut pick));
+                let row = did.resp.clone();
+                rects.push((r, row.rect, t.uri.clone()));
                 if let Some(party) = &party {
                     added_mark(ui, row.rect, &crate::along::added_by(&t.uri), party);
                 }
-                row.context_menu(|ui| song_menu(ui, &t, self.is_liked(&t.uri), None, &mut pick));
+                if let Some(a) = did.act(&t, liked, &place) {
+                    pick = Some(a);
+                }
                 if grip.drag_started() {
                     drag = Some(r);
                 }
@@ -4566,28 +4732,36 @@ impl App {
                 if grip.drag_stopped() {
                     land = Some((r, true));
                 }
-                if start {
+                if did.play {
                     jump = Some(i);
-                }
-                if pressed.is_some() {
-                    remove = Some(i);
-                }
-                if pressed == Some(1) {
-                    pass = Some(t.clone());
                 }
             }
             // Where a dragged song would land: the gap nearest the pointer, marked.
             if let (Some(from), Some(at)) = (drag, pointer) {
-                let to = rects.iter().find(|(_, rect)| at.y < rect.bottom()).map(|(r, _)| *r).unwrap_or_else(|| rects.last().map_or(first, |(r, _)| *r));
-                if let Some((_, rect)) = rects.iter().find(|(r, _)| *r == to) {
+                let to = rects.iter().find(|(_, rect, _)| at.y < rect.bottom()).map(|(r, ..)| *r).unwrap_or_else(|| rects.last().map_or(first, |(r, ..)| *r));
+                if let Some((_, rect, _)) = rects.iter().find(|(r, ..)| *r == to) {
                     let y = if to > from { rect.bottom() } else { rect.top() };
                     ui.painter().hline(rect.x_range(), y, Stroke::new(2.0, p.accent));
                 }
                 land = Some((to, land.is_some_and(|(_, done)| done)));
             }
+            // A song carried in from a list goes in the gap above the row it's over the
+            // upper half of, else after it: the gap is marked.
+            if let (true, Some(at)) = (carrying, pointer.filter(|at| ui.clip_rect().contains(*at))) {
+                let over = rects.iter().find(|(_, rect, _)| at.y < rect.center().y);
+                let (y, to) = match over {
+                    Some((_, rect, uri)) => (rect.top(), Landing::Before(uri.clone())),
+                    None => (rects.last().map_or(ui.min_rect().top(), |(_, rect, _)| rect.bottom()), Landing::End),
+                };
+                ui.painter().hline(ui.clip_rect().x_range(), y, Stroke::new(2.0, p.accent));
+                landing = Some(to);
+            }
         });
+        if landing.is_some() {
+            self.song_drop = landing;
+        }
         // Near the top or bottom edge, the list scrolls to follow the dragged song.
-        if let (Some(_), Some(at)) = (drag, pointer) {
+        if let (true, Some(at)) = (drag.is_some() || self.song_drag.is_some() && self.song_drop.is_some(), pointer) {
             let view = area.inner_rect;
             let step = if at.y < view.top() + 24.0 { 8.0 } else if at.y > view.bottom() - 24.0 { -8.0 } else { 0.0 };
             if step != 0.0 {
@@ -4609,11 +4783,6 @@ impl App {
         }
         if let Some(i) = jump {
             player.jump(i);
-        } else if let Some(i) = remove {
-            player.remove(i);
-        }
-        if let Some(t) = pass {
-            self.not_interested(&[(0, t.uri.clone(), format!("{} - {}", t.artists, t.name))]);
         }
     }
 
@@ -4664,7 +4833,7 @@ impl App {
             ui.label(RichText::new("All of these are in your queue.").color(p.dim));
             return;
         }
-        let (mut play, mut add, mut pass, mut pick, mut add_all) = (None, None, None, None, false);
+        let (mut play, mut pick, mut add_all) = (None, None, false);
         // A new batch starts at its top too.
         let batch = self.suggested.as_ref().map(|(uri, _)| uri.clone()).unwrap_or_default();
         egui::ScrollArea::vertical().id_salt(("for-you", self.side_visit, batch)).auto_shrink([false, false]).show_rows(ui, 50.0, fresh.len() + 1, |ui, rows| {
@@ -4680,20 +4849,21 @@ impl App {
                     let ink = if resp.hovered() { p.text } else { p.dim };
                     let disc = Rect::from_min_size(rect.min + vec2(5.0, 5.0), vec2(40.0, 40.0));
                     ui.painter().rect_stroke(disc, 3.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
-                    icon_at(ui, disc.center(), "+", 16.0, ink);
+                    icon_at(ui, disc.center(), crate::songs::SongAction::AddToQueue.icon(), 15.0, ink);
                     ui.painter().text(pos2(disc.right() + 10.0, rect.center().y), Align2::LEFT_CENTER, format!("Add all {} to the queue", fresh.len()), FontId::proportional(13.0), ink);
                     add_all |= resp.clicked();
                     continue;
                 }
-                let (start, pressed, row) = song_row_with(ui, fresh[i], false, &[("+", "Add to queue"), ("\u{f05e}", "Not interested: stop suggesting it")]);
-                row.context_menu(|ui| song_menu(ui, fresh[i], self.is_liked(&fresh[i].uri), None, &mut pick));
-                if start {
+                let t = fresh[i];
+                let liked = self.is_liked(&t.uri);
+                let place = Place { picked: true, ..Default::default() };
+                let playlists = &self.playlists;
+                let did = song_row(ui, t, liked, &[crate::songs::SongAction::NotInterested], true, &mut |ui| song_menu(ui, t, liked, &place, playlists, &mut pick));
+                if did.play {
                     play = Some(i);
                 }
-                match pressed {
-                    Some(0) => add = Some(i),
-                    Some(_) => pass = Some(fresh[i].clone()),
-                    None => {}
+                if let Some(a) = did.act(t, liked, &place) {
+                    pick = Some(a);
                 }
             }
         });
@@ -4708,11 +4878,6 @@ impl App {
             // Plays it next and moves straight to it, keeping the rest of the queue.
             player.enqueue(fresh[i].clone(), true);
             player.next();
-        } else if let Some(i) = add {
-            player.enqueue(fresh[i].clone(), false);
-        }
-        if let Some(t) = pass {
-            self.not_interested(&[(0, t.uri.clone(), format!("{} - {}", t.artists, t.name))]);
         }
     }
 }
@@ -4976,7 +5141,7 @@ pub(crate) fn cover(ui: &Ui, rect: Rect, art: Option<&str>, radius: f32, seed: &
         }
         (None, Kind::Liked) => {
             ui.painter().rect_filled(rect, radius, p.accent.gamma_multiply(0.85));
-            icon_at(ui, rect.center(), icons().heart, rect.height() * 0.38, p.bg);
+            icon_at(ui, rect.center(), crate::songs::HEART, rect.height() * 0.38, p.bg);
         }
         (None, _) => {
             let icon = if kind == Kind::Artist { icons().user } else { icons().album };
@@ -5837,45 +6002,74 @@ fn lib_row_at(ui: &mut Ui, kind: Kind, c: &Card, here: bool, pinned: Option<bool
     resp
 }
 
-/// Thumbnail, title and artist on two lines; used by the queue and recents lists.
-/// A compact song row. It plays on a double-click anywhere, or one click on the cover,
-/// which shows a play button while the row is hovered. There can also be a small button at its right end while hovered (`extra` is its
-/// glyph and hint). Returns (play, button clicked).
-/// Gives whether to play it, the extra button pressed, and the row (for its menu).
-fn song_row_with(ui: &mut Ui, t: &Track, current: bool, extras: &[(&str, &str)]) -> (bool, Option<usize>, egui::Response) {
+/// What was done on a compact song row (see `song_row`).
+struct RowDid {
+    /// Play it: a double-click anywhere, or a click on its cover.
+    play: bool,
+    /// One of the row's own buttons.
+    quick: Option<crate::songs::SongAction>,
+    heart: Option<crate::songs::HeartDo>,
+    /// Picked up, to be dragged onto the queue.
+    carried: bool,
+    resp: egui::Response,
+}
+
+/// A compact song row: cover, title and artist on two lines, as the side panel's lists
+/// have them. The cover shows a play button while the row is hovered. At its right end,
+/// as in every song list: the row's own buttons (`quick`, while hovered), the heart and
+/// the ⋯ of the song's menu, which a right-click opens too. `carry`: the row can be
+/// dragged onto the queue.
+fn song_row(ui: &mut Ui, t: &Track, liked: bool, quick: &[crate::songs::SongAction], carry: bool, menu: &mut dyn FnMut(&mut Ui)) -> RowDid {
     let p = pal();
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), if carry { Sense::click_and_drag() } else { Sense::click() });
     let rect = snap(ui, rect);
-    if resp.hovered() {
+    let id = resp.id;
+    let hot = ui.rect_contains_pointer(rect) || crate::songs::more_open(ui, id) || resp.context_menu_opened();
+    if hot {
         ui.painter().rect_filled(rect, 4.0, p.hover);
     }
     let art = Rect::from_min_size(rect.min + vec2(5.0, 5.0), vec2(40.0, 40.0));
     cover(ui, art, t.art.as_deref(), 3.0, &t.album, Kind::Album);
-    let button = ui.interact(art, resp.id.with("play"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    if ui.rect_contains_pointer(rect) {
-        ui.painter().rect_filled(rect, 4.0, if resp.hovered() { Color32::TRANSPARENT } else { p.hover });
+    let button = ui.interact(art, id.with("play"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if hot {
         ui.painter().rect_filled(art, 3.0, Color32::from_black_alpha(150));
         let c = art.center();
         let tri = vec![pos2(c.x - 5.0, c.y - 7.0), pos2(c.x + 7.0, c.y), pos2(c.x - 5.0, c.y + 7.0)];
         ui.painter().add(egui::Shape::convex_polygon(tri, if button.hovered() { p.accent } else { Color32::WHITE }, Stroke::NONE));
     }
+    // From the right end: the ⋯, the heart, then the row's own.
+    let spot = |i: usize| Rect::from_center_size(pos2(rect.right() - 17.0 - 26.0 * i as f32, rect.center().y), vec2(26.0, 26.0));
+    crate::songs::more(ui, spot(0), id, hot, &mut *menu);
+    let heart = crate::songs::heart(ui, spot(1), id, liked, hot, 13.0, None);
     let mut pressed = None;
-    let mut right = rect.right() - 6.0;
-    if ui.rect_contains_pointer(rect) {
-        // The first button sits at the right end, the next ones to its left.
-        for (i, (glyph, hint)) in extras.iter().enumerate() {
-            let at = Rect::from_center_size(pos2(rect.right() - 17.0 - 26.0 * i as f32, rect.center().y), vec2(26.0, 26.0));
-            if ctl_at(ui, at, &format!("extra{i}{:?}", resp.id), glyph, 15.0, p.dim, hint).clicked() {
-                pressed = Some(i);
+    if hot {
+        for (i, a) in quick.iter().enumerate() {
+            if crate::songs::quick(ui, spot(2 + i), (id, i), *a).clicked() {
+                pressed = Some(*a);
             }
-            right = at.left() - 4.0;
         }
     }
+    let used = if hot { 2 + quick.len() } else if liked { 2 } else { 0 };
+    let right = if used == 0 { rect.right() - 6.0 } else { spot(used - 1).left() - 4.0 };
     let text = Rect::from_min_max(pos2(art.right() + 10.0, rect.top() + 6.0), pos2(right, rect.bottom() - 6.0));
     let (top, bottom) = text.split_top_bottom_at_fraction(0.54);
-    text_in(ui, top, &t.name, 14.0, if current { p.accent } else { p.text });
+    text_in(ui, top, &t.name, 14.0, p.text);
     text_in(ui, bottom, &t.artists, 12.0, p.dim);
-    (resp.double_clicked() || button.clicked(), pressed, resp)
+    resp.context_menu(|ui| menu(ui));
+    RowDid { play: resp.double_clicked() || button.clicked(), quick: pressed, heart, carried: carry && resp.drag_started(), resp }
+}
+
+impl RowDid {
+    /// What its heart, its own buttons or picking it up come to (playing it is the
+    /// list's own to say).
+    fn act(&self, t: &Track, liked: bool, place: &Place) -> Option<Act> {
+        match (self.heart, self.quick) {
+            (Some(crate::songs::HeartDo::Toggle), _) => Some(Act::Like(t.clone(), !liked)),
+            (Some(crate::songs::HeartDo::SaveTo), _) => Some(Act::SaveTo(t.clone(), self.resp.rect)),
+            (None, Some(a)) => song_do(a, t, place),
+            (None, None) => self.carried.then(|| Act::Carry(t.clone())),
+        }
+    }
 }
 
 /// The grid of wide shortcut tiles at the top of Home. Returns the one clicked.
@@ -6041,17 +6235,26 @@ fn every_song_offers_its_radio_in_the_same_place() {
     // catalogue's, Discogs', and a file of the listener's own.
     for uri in ["spotify:track:4uLU6hMCjMI75M1A2tKUQC", "youtube:dQw4w9WgXcQ", "soundcloud:123", "deezer:487484152", "discogs:9", "local:abc"] {
         let t = Track { uri: uri.into(), name: "Let's Groove".into(), artists: "Earth, Wind & Fire".into(), album: "Raise!".into(), ..Default::default() };
-        let choices = listening(&t);
-        assert_eq!(choices[2].0, "Go to song radio", "{uri}");
-        assert!(matches!(&choices[2].1, Act::Open(Nav::Radio(c)) if c.id == uri && c.name == "Let's Groove Radio"), "{uri}");
-        // And the menu as drawn has it third, after the two for the queue.
+        use crate::songs::SongAction as A;
+        assert!(matches!(song_do(A::Radio, &t, &Place::default()), Some(Act::Open(Nav::Radio(c))) if c.id == uri && c.name == "Let's Groove Radio"), "{uri}");
+        // And the menu as drawn has it third, after the two for the queue, every line
+        // as the registry has it, in its order.
         let ctx = egui::Context::default();
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| song_menu(ui, &t, false, None, &mut None));
+        let place = Place { picked: true, ..Default::default() };
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| song_menu(ui, &t, false, &place, &[], &mut None));
         // (No painter here to take the font pictures: let go of them on purpose.)
         out.textures_delta.clear();
         let words: Vec<String> = out.shapes.iter().filter_map(|s| if let egui::Shape::Text(text) = &s.shape { Some(text.galley.text().to_owned()) } else { None }).collect();
-        assert_eq!(words.get(..3), Some(&["Play next".to_owned(), "Add to queue".to_owned(), "Go to song radio".to_owned()][..]), "{uri}: {words:?}");
-        assert!(!words.iter().any(|w| w == "Similar on YouTube"), "{uri}");
+        let lines: Vec<&String> = words.iter().filter(|w| w.chars().count() > 1).collect();
+        let want: Vec<&str> = crate::songs::menu(&crate::songs::Song::of(&t, false), &place).into_iter().filter_map(|e| match e {
+            crate::songs::Entry::Do(a) => Some(a.label()),
+            crate::songs::Entry::Line => None,
+        }).collect();
+        assert_eq!(lines, want, "{uri}");
+        assert_eq!(want[..3], [A::AddToQueue.label(), A::PlayNext.label(), A::Radio.label()], "{uri}");
+        // Each with its icon before it.
+        let icons: Vec<&String> = words.iter().filter(|w| w.chars().count() == 1).collect();
+        assert_eq!(icons.len(), want.len(), "{uri}: {words:?}");
     }
 }
 
@@ -6061,7 +6264,7 @@ fn a_song_is_shared_from_its_menu_but_never_a_file_of_ones_own() {
     for (uri, shared) in [("spotify:track:4uLU6hMCjMI75M1A2tKUQC", true), ("youtube:dQw4w9WgXcQ", true), ("discogs:9", true), ("local:abc", false)] {
         let t = Track { uri: uri.into(), name: "Let's Groove".into(), artists: "Earth, Wind & Fire".into(), ..Default::default() };
         let ctx = egui::Context::default();
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| song_menu(ui, &t, false, None, &mut None));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| song_menu(ui, &t, false, &Place::default(), &[], &mut None));
         out.textures_delta.clear();
         let offered = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text) if text.galley.text() == "Share"));
         assert_eq!(offered, shared, "{uri}");
@@ -6467,7 +6670,7 @@ fn member_row(ui: &mut Ui, m: &crate::along::Member, host: bool, you: bool, remo
             }
         };
         let more = Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(22.0, 22.0));
-        let button = ctl_at(ui, more, &format!("member-more-{}", m.id), "\u{f141}", 13.0, p.dim, "Remove from the party, or block");
+        let button = ctl_at(ui, more, &format!("member-more-{}", m.id), crate::songs::MORE, 13.0, p.dim, "Remove from the party, or block");
         egui::Popup::menu(&button).show(menu);
         resp.context_menu(menu);
     }
@@ -6636,16 +6839,16 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
     let last = (((clip.bottom() - top) / row_h).ceil().max(0.0) as usize).min(shown.len());
 
     // Column edges: number, title (with artist beneath), album, date added, the heart,
-    // duration.
+    // duration, and the ⋯ of everything else.
     // A narrow table gives the album column's room to the titles, and before that
     // the date's (a playlist's) to both.
     let with_album = width >= 540.0;
     let date_w = if info.dated && width >= 760.0 { 128.0 } else { 0.0 };
-    let flex = (width - 44.0 - 96.0 - date_w).max(100.0);
+    let flex = (width - 44.0 - 126.0 - date_w).max(100.0);
     // Songs from more than one place each say where they are from.
     let mixed = tracks.first().is_some_and(|first| tracks.iter().any(|t| source_of(t).0 != source_of(first).0));
-    let date_at = width - 124.0 - date_w;
-    let cols = [0.0, 44.0, if with_album { 44.0 + flex * 0.6 } else { date_at }, date_at, width - 124.0, width - 60.0, width];
+    let date_at = width - 154.0 - date_w;
+    let cols = [0.0, 44.0, if with_album { 44.0 + flex * 0.6 } else { date_at }, date_at, width - 154.0, width - 90.0, width - 30.0, width];
     let cell = |row: Rect, c: usize| Rect::from_min_max(pos2(row.left() + cols[c] + 10.0, row.top()), pos2(row.left() + cols[c + 1] - 8.0, row.bottom()));
 
     // The headers sort the list by their column: one way, the other, then back to the
@@ -6688,10 +6891,11 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
             gap_row(ui, rect, row, t, index, &cell, info, act);
             continue;
         }
-        let resp = ui.interact(rect, ui.scope_id().with(("track", index)), Sense::click());
+        // (A row can be picked up and dragged onto the queue.)
+        let resp = ui.interact(rect, ui.scope_id().with(("track", index)), Sense::click_and_drag());
         // The pointer is "on the row" even when it is over the row's own buttons.
         let hot = ui.rect_contains_pointer(rect);
-        if hot || resp.context_menu_opened() {
+        if hot || resp.context_menu_opened() || crate::songs::more_open(ui, ("row", index)) {
             ui.painter().rect_filled(rect, 4.0, p.hover);
         }
         let current = playing == Some(t.uri.as_str());
@@ -6788,20 +6992,16 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
             }
         }
         let liked = (info.liked)(&t.uri);
-        // One mark per row: the heart on saved songs, otherwise a "+" to queue the
-        // song while the row is hovered. Saving is in the right-click menu too.
         if date_w > 0.0 {
             text_in(ui, cell(rect, 3), &crate::arrange::added_words(t.added_at, now), 13.0, p.dim);
         }
+        // Left of the duration, only ever the heart: filled on a liked song, an outline
+        // on the others while the row is pointed at.
         let heart = Rect::from_center_size(pos2(cell(rect, 4).right() - 18.0, rect.center().y), vec2(26.0, 26.0));
-        if liked {
-            let heart_resp = ui.interact(heart, ui.scope_id().with(("heart", index)), Sense::click());
-            icon_at(ui, heart.center(), icons().heart, 13.0, p.accent);
-            if heart_resp.on_hover_text("Saved to Liked Songs. Click to choose where it's saved").clicked() {
-                *act = Some(Act::SaveTo(t.clone(), heart));
-            }
-        } else if hot && ctl_at(ui, heart, &format!("queue{index}"), "+", 16.0, p.dim, "Add to queue").clicked() {
-            *act = Some(Act::Enqueue(t.clone(), false));
+        match crate::songs::heart(ui, heart, ("row", index), liked, hot, 13.0, None) {
+            Some(crate::songs::HeartDo::Toggle) => *act = Some(Act::Like(t.clone(), !liked)),
+            Some(crate::songs::HeartDo::SaveTo) => *act = Some(Act::SaveTo(t.clone(), heart)),
+            None => {}
         }
         // A small dot marks songs already in the bank: these start and seek instantly.
         if crate::youtube::is_banked(t) {
@@ -6809,10 +7009,16 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
         }
         let length = if t.duration_ms == 0 { "–".to_owned() } else { time(t.duration_ms) };
         mono_in(ui, cell(rect, 5), &length, 12.0, p.dim);
+        let place = Place { playlist: info.playlist_id, picked: info.picked, ..Default::default() };
+        let more = Rect::from_center_size(pos2(cell(rect, 6).center().x - 4.0, rect.center().y), vec2(26.0, 26.0));
+        crate::songs::more(ui, more, ("row", index), hot, |ui| song_menu(ui, t, liked, &place, info.playlists, act));
         if resp.double_clicked() {
             *act = Some(Act::Play(index));
         }
-        resp.context_menu(|ui| song_menu(ui, t, liked, info.playlist_id, act));
+        resp.context_menu(|ui| song_menu(ui, t, liked, &place, info.playlists, act));
+        if resp.drag_started() {
+            *act = Some(Act::Carry(t.clone()));
+        }
     }
 }
 
@@ -6843,117 +7049,113 @@ fn gap_row(ui: &mut Ui, rect: Rect, row: usize, t: &Track, index: usize, cell: &
         text_in(ui, upper, "Couldn't get this song from Spotify", 14.0, faint);
         text_in(ui, lower, "It's asked for again next time", 12.0, faint);
     }
-    let out = Rect::from_center_size(pos2(cell(rect, 4).right() - 18.0, rect.center().y), vec2(26.0, 26.0));
+    // (In the ⋯'s place at the end: the heart's is only ever the heart.)
+    let out = Rect::from_center_size(pos2(cell(rect, 6).center().x - 4.0, rect.center().y), vec2(26.0, 26.0));
     let take_out = match info.playlist_id {
         Some(id) => Some(Act::Edit(Edit::Remove(id.to_owned(), t.clone()))),
         None if (info.liked)(&t.uri) => Some(Act::Like(t.clone(), false)),
         None => None,
     };
     if let Some(take_out) = take_out.filter(|_| hot) {
-        if ctl_at(ui, out, &format!("out{index}"), "\u{f00d}", 13.0, p.dim, "Take it out of this list").clicked() {
+        if ctl_at(ui, out, &format!("out{index}"), crate::songs::SongAction::RemoveFromPlaylist.icon(), 13.0, p.dim, "Take it out of this list").clicked() {
             *act = Some(take_out);
         }
     }
 }
 
-/// The first of a song's menu, the same for every song wherever it plays from (Spotify,
-/// YouTube, SoundCloud, the catalogue, a file of the listener's own): now-ish, later,
-/// or more like it.
-fn listening(t: &Track) -> [(&'static str, Act); 3] {
-    [
-        ("Play next", Act::Enqueue(t.clone(), true)),
-        ("Add to queue", Act::Enqueue(t.clone(), false)),
-        ("Go to song radio", Act::Open(Nav::Radio(crate::radio_card(t)))),
-    ]
-}
-
-/// What can be done with a song, on a right-click: in a list, on Now Playing and in
-/// the player bar alike. `playlist_id` is the playlist it is listed in, if any.
-fn song_menu(ui: &mut Ui, t: &Track, liked: bool, playlist_id: Option<&str>, act: &mut Option<Act>) {
-        // In the order they are reached for: listening, keeping, going to, fixing.
-        for (label, what) in listening(t) {
-            if ui.button(label).clicked() {
-                *act = Some(what);
-                ui.close();
+/// A song's menu, on a right-click or its ⋯, wherever the song is: what's in it and in
+/// what order is `songs::menu`'s. `playlists` are those it can be added to.
+fn song_menu(ui: &mut Ui, t: &Track, liked: bool, place: &Place, playlists: &[Card], act: &mut Option<Act>) {
+    use crate::songs::{Entry, SongAction as A};
+    for entry in crate::songs::menu(&crate::songs::Song::of(t, liked), place) {
+        let a = match entry {
+            Entry::Line => {
+                ui.separator();
+                continue;
             }
-        }
-        let local = crate::local::is_local(&t.uri);
-        if local {
-            // A file of the listener's own: what it's called and looks like here, and
-            // where it is. (Nothing here changes the file itself.)
-            ui.separator();
-            let mut item = |ui: &mut Ui, label: &str, hint: &str, what: LocalDo| {
-                if ui.button(label).on_hover_text(hint).clicked() {
-                    *act = Some(Act::Local(t.clone(), what));
+            Entry::Do(a) => a,
+        };
+        match a {
+            A::AddToPlaylist => {
+                if let Some(Some(pick)) = crate::songs::submenu(ui, a, |ui| playlist_choices(ui, playlists, "", || vec![t.clone()])) {
+                    *act = Some(pick);
+                }
+            }
+            A::Download => {
+                if let Some(Some(kind)) = crate::songs::submenu(ui, a, export_choices) {
+                    *act = Some(Act::Export(t.clone(), kind));
+                }
+            }
+            _ => {
+                if crate::songs::item(ui, a).clicked() {
+                    *act = song_do(a, t, place);
                     ui.close();
                 }
-            };
-            item(ui, "Edit details\u{2026}", "Its title, artist and album as shown in noobify. The file itself isn't changed", LocalDo::Edit);
-            item(ui, "Change cover\u{2026}", "Pick a picture. It's kept by noobify, so it stays if the file moves", LocalDo::Cover);
-            if crate::local::entry(&t.uri).is_some_and(|e| e.cover.is_some() || e.art.is_some()) {
-                item(ui, "Remove cover", "Goes back to no cover, and one is looked for again by its artist and title", LocalDo::NoCover);
-            }
-            if crate::local::missing(&t.uri) {
-                item(ui, "Locate file\u{2026}", "Point noobify at where the file is now", LocalDo::Locate);
-            } else {
-                item(ui, "Show in folder", "Opens the folder the file is in", LocalDo::Reveal);
-                item(ui, "Use another file\u{2026}", "Plays this song from another file (a better copy, say), keeping its name, cover and place in playlists", LocalDo::Locate);
             }
         }
-        ui.separator();
-        // Keeping: in the library, in a playlist, or out of this one.
-        if ui.button(if liked { "Remove from your library" } else { "Save to your library" }).clicked() {
-            *act = Some(Act::Like(t.clone(), !liked));
-            ui.close();
-        }
-        if ui.button("Add to playlists…").clicked() {
-            // Beside where the menu was opened.
-            let at = ui.ctx().input(|i| i.pointer.interact_pos()).unwrap_or(ui.min_rect().center());
-            *act = Some(Act::SaveTo(t.clone(), Rect::from_center_size(at, vec2(2.0, 2.0))));
-            ui.close();
-        }
-        if let Some(id) = playlist_id {
-            if ui.button("Remove from this playlist").clicked() {
-                *act = Some(Act::Edit(Edit::Remove(id.to_owned(), t.clone())));
+    }
+}
+
+/// What a song action picked from its menu, or a row's own button, comes to.
+fn song_do(a: crate::songs::SongAction, t: &Track, place: &Place) -> Option<Act> {
+    use crate::songs::SongAction as A;
+    let song = t.clone();
+    let party = |i: usize, to: Option<usize>| Act::Party(match to {
+        Some(to) => crate::along::Ask::Move(t.uri.clone(), i, to),
+        None => crate::along::Ask::Drop(t.uri.clone(), i),
+    });
+    Some(match a {
+        A::AddToQueue => Act::Enqueue(song, false),
+        // In the party's queue, moved up to next.
+        A::PlayNext => match place.queued {
+            Some(i) if place.party => party(i, Some(0)),
+            _ => Act::Enqueue(song, true),
+        },
+        A::Radio => Act::Open(Nav::Radio(crate::radio_card(t))),
+        A::AddToPlaylist | A::Download => return None,
+        A::Like => Act::Like(song, true),
+        A::Unlike => Act::Like(song, false),
+        A::GoToArtist => Act::Open(artist_nav(t)),
+        // An upload's album is not known until it is looked up.
+        A::GoToAlbum if t.album_id.is_empty() => Act::FindAlbum(song),
+        A::GoToAlbum => Act::Open(Nav::Album(t.album_id.clone())),
+        A::NotInterested => Act::Pass(vec![(0, t.uri.clone(), format!("{} - {}", t.artists, t.name))]),
+        A::Share => Act::Share(song),
+        A::OpenOnSoundCloud => Act::Link(crate::youtube::sound_link(&t.uri)?),
+        A::WrongVersion => Act::Rematch(song),
+        A::RemoveFromPlaylist => Act::Edit(Edit::Remove(place.playlist?.to_owned(), song)),
+        A::RemoveFromQueue if place.party => party(place.queued?, None),
+        A::RemoveFromQueue => Act::Unqueue(place.queued?),
+        A::RemoveFromRecent => Act::Forget(song),
+        A::EditDetails => Act::Local(song, LocalDo::Edit),
+        A::ChangeCover => Act::Local(song, LocalDo::Cover),
+        A::RemoveCover => Act::Local(song, LocalDo::NoCover),
+        A::LocateFile | A::UseAnotherFile => Act::Local(song, LocalDo::Locate),
+        A::ShowInFolder => Act::Local(song, LocalDo::Reveal),
+    })
+}
+
+/// The songs a playlist's cover can be taken from: each cover once, as small as a
+/// menu line, with the song it's from. Gives the one picked.
+fn song_cover_choices(ui: &mut Ui, tracks: &[Track]) -> Option<Track> {
+    let mut seen = std::collections::HashSet::new();
+    let with: Vec<&Track> = tracks.iter().filter(|t| t.art_big.as_ref().or(t.art.as_ref()).is_some_and(|a| seen.insert(a.clone()))).collect();
+    if with.is_empty() {
+        ui.label(RichText::new("None of its songs has a cover yet").color(pal().dim));
+        return None;
+    }
+    let mut picked = None;
+    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+        for t in with {
+            let url = t.art.as_deref().or(t.art_big.as_deref()).unwrap_or_default();
+            let thumb = egui::Image::new(crate::art::sized(url, 24.0 * ui.pixels_per_point())).fit_to_exact_size(vec2(24.0, 24.0)).corner_radius(2.0);
+            if ui.add(egui::Button::new((thumb, format!("{} \u{b7} {}", t.name, t.artists)))).clicked() {
+                picked = Some(t.clone());
                 ui.close();
             }
         }
-        ui.separator();
-        // Going to: who made it, and what it is from.
-        if !t.artists.is_empty() && ui.button("Go to artist").clicked() {
-            *act = Some(Act::Open(artist_nav(t)));
-            ui.close();
-        }
-        if !(local && t.album.is_empty()) && ui.button("Go to album").clicked() {
-            // An upload's album is not known until it is looked up.
-            *act = Some(if t.album_id.is_empty() { Act::FindAlbum(t.clone()) } else { Act::Open(Nav::Album(t.album_id.clone())) });
-            ui.close();
-        }
-        if let Some(page) = crate::youtube::sound_link(&t.uri) {
-            if ui.button("Open on SoundCloud").clicked() {
-                crate::open_link(&page);
-                ui.close();
-            }
-        }
-        // (Never a file of the listener's own: its link would say where it is.)
-        if crate::share::song_link(t).is_some() && ui.button("Share").on_hover_text("Copies a link to this song: it plays in a friend's noobify, or opens on Spotify, YouTube and the like").clicked() {
-            *act = Some(Act::Share(t.clone()));
-            ui.close();
-        }
-        ui.separator();
-        // Fixing and taking away: the version it plays, and a copy as a file.
-        if local {
-            return;
-        }
-        if crate::youtube::can_pick(t) && ui.button("Wrong version? Choose another").on_hover_text("Shows the uploads this song could play from. The one you pick is remembered for good").clicked() {
-            *act = Some(Act::Rematch(t.clone()));
-            ui.close();
-        }
-        ui.menu_button("Download", |ui| {
-            if let Some(kind) = export_choices(ui) {
-                *act = Some(Act::Export(t.clone(), kind));
-            }
-        });
+    });
+    picked
 }
 
 /// The inside of an "add to playlist" menu: a new playlist, or one of the listener's

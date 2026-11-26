@@ -36,6 +36,7 @@ mod scale;
 mod pinned;
 mod lists;
 mod saveto;
+mod songs;
 mod shelf;
 mod news;
 mod catalog;
@@ -257,6 +258,8 @@ enum Edit {
     Delete(String),
     /// Pick a picture as this playlist's cover, or (`false`) go back to the one it had.
     Cover(String, bool),
+    /// This song's cover as the playlist's, kept as a copy of its own.
+    SongCover(String, Track),
 }
 
 /// A small window asking for a playlist name.
@@ -558,6 +561,12 @@ struct App {
     queue_under_party: bool,
     /// The queue song being dragged to a new place: its place among those to come.
     queue_drag: Option<usize>,
+    /// A song being dragged from a list towards the queue, and where it would go if let
+    /// go now (found by the queue as it is drawn, each frame anew; see `carry_ui`).
+    /// (With how the side panel was, when it was opened on the queue for it: if the song
+    /// isn't let go there, it goes back to that.)
+    song_drag: Option<(Track, Option<(bool, bool)>)>,
+    song_drop: Option<views::Landing>,
     /// The library row being dragged to a place among the pins (see `pinned`).
     lib_drag: Option<pinned::Pin>,
     /// A playlist's name being changed where it is, at the top of its page: the visit
@@ -1521,6 +1530,8 @@ impl App {
             side_party: false,
             queue_under_party: false,
             queue_drag: None,
+            song_drag: None,
+            song_drop: None,
             lib_drag: None,
             title_edit: None,
             // The oldest section starts shut: what was just played is what is looked for.
@@ -1792,6 +1803,23 @@ impl App {
     fn not_interested(&mut self, what: &[(u8, String, String)]) {
         for (kind, key, label) in what {
             dig::pass(*kind, key, label);
+        }
+        // A song turned down goes from where it was picked: the queue's songs to come
+        // and Dig's or a radio's list.
+        let songs: Vec<&str> = what.iter().filter(|(kind, ..)| *kind == 0).map(|(_, uri, _)| uri.as_str()).collect();
+        if let Some(pl) = self.player.as_ref().filter(|_| !songs.is_empty()) {
+            let mut gone: Vec<usize> = {
+                let s = pl.state.locked();
+                s.upcoming().into_iter().filter(|&i| s.queue.get(i).is_some_and(|t| songs.contains(&t.uri.as_str()))).collect()
+            };
+            gone.sort_unstable();
+            // (From the last, so the places before it stay as they are.)
+            for i in gone.into_iter().rev() {
+                pl.remove(i);
+            }
+        }
+        if matches!(self.page.label, "dig" | "radio") {
+            self.page.tracks.retain(|t| !songs.contains(&t.uri.as_str()));
         }
         if let Some((_, _, label)) = what.last() {
             let label: String = label.chars().take(40).collect();
@@ -3608,6 +3636,23 @@ impl App {
                 });
                 return;
             }
+            Edit::SongCover(id, t) => {
+                let (tx, wake) = (self.tx.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let said = t
+                        .art_big
+                        .as_deref()
+                        .or(t.art.as_deref())
+                        .ok_or_else(|| "That song has no cover".to_owned())
+                        .and_then(art::picture)
+                        .and_then(|bytes| image::load_from_memory(&bytes).map_err(|_| "That song's cover couldn't be read".to_owned()))
+                        .and_then(|picture| library::set_cover_picture(&id, &picture))
+                        .map(|_| format!("Cover changed to that of \"{}\"", t.name));
+                    let _ = tx.send(Msg::Covered(id, said));
+                    wake.request_repaint();
+                });
+                return;
+            }
             Edit::Rename(id, name) => {
                 // (Renamed from the library, it needn't be the page open.)
                 if self.page.playlist_id.as_deref() == Some(id.as_str()) {
@@ -4199,6 +4244,7 @@ impl App {
                 ..Default::default()
             },
             Nav::Radio(c) => Page { label: "radio", title: c.name.clone(), sub: format!("Songs like {}", c.sub), tracks, ..Default::default() },
+            Nav::YouTube(url) if url == "crates:dig" => Page { label: "dig", title: "Dig".into(), sub: "An endless shuffle through 12 crates. It keeps going as you listen.".into(), tracks, ..Default::default() },
             _ => Page::default(),
         }
     }
@@ -4255,6 +4301,7 @@ impl App {
             Some("album") => self.open(ctx, Nav::Album("demo".into())),
             Some("artist") => self.open(ctx, Nav::Artist(Self::demo_cards("Artist").remove(0))),
             Some("liked") => self.open(ctx, Nav::Liked),
+            Some("dig") => self.open(ctx, Nav::YouTube("crates:dig".into())),
             Some("playlist") => {
                 if let Some(c) = self.playlists.first().cloned() {
                     self.open(ctx, Nav::Playlist(c));
