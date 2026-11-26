@@ -25,6 +25,10 @@ struct Own {
     artists: Vec<Card>,
     /// The pictures picked here as playlists' covers (files in `covers()`), by id.
     covers: HashMap<String, String>,
+    /// The playlist made for music files dropped in with no list of the listener's to
+    /// go to ("Local files"), by id, once there is one (see `catch_all`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catch_all: Option<String>,
 }
 
 fn file() -> std::path::PathBuf {
@@ -44,6 +48,44 @@ fn change(f: impl FnOnce(&mut Own)) {
 /// Whether a playlist was made here, as opposed to read from Spotify.
 pub fn is_own(id: &str) -> bool {
     id.starts_with("own:")
+}
+
+/// Whether songs dropped on `list` go into it: Liked Songs, a playlist made here, or
+/// one of the listener's own on Spotify (made by `me`, what they are called there).
+/// Anyone else's playlist, an album or an artist is only looked at.
+pub fn takes_drops(list: &Card, me: &str) -> bool {
+    list.id == "liked" || is_own(&list.id) || (!me.is_empty() && list.sub == me)
+}
+
+/// Where music files dropped in go: the list they were let go over (`over`), as long
+/// as it's one of the listener's own; else, dropped over nothing in particular, the
+/// list open (`open`) if it's theirs. `None`: neither, so they go to "Local files"
+/// (see `catch_all`). (Let go over someone else's playlist, they don't go to the page
+/// open behind it.)
+pub fn drop_into(over: Option<&Card>, open: Option<&Card>, me: &str) -> Option<Card> {
+    match over {
+        Some(list) => Some(list).filter(|l| takes_drops(l, me)).cloned(),
+        None => open.filter(|l| takes_drops(l, me)).cloned(),
+    }
+}
+
+/// The playlist songs dropped in with nowhere else to go are put in, while it's there
+/// (it can be renamed, pinned or deleted like any other). One made before it was noted
+/// as such is known by its name.
+pub fn catch_all() -> Option<Card> {
+    let own = load();
+    let id = own.catch_all.clone().filter(|id| own.lists.iter().any(|l| l.0 == *id)).or_else(|| own.lists.iter().find(|l| l.1 == CATCH_ALL).map(|l| l.0.clone()))?;
+    playlists(&[]).into_iter().find(|c| c.id == id)
+}
+
+/// What the playlist for dropped songs is called when it's made.
+pub const CATCH_ALL: &str = "Local files";
+
+/// Makes the playlist for dropped songs (see `catch_all`), empty for now.
+pub fn make_catch_all() -> Card {
+    let card = create(CATCH_ALL);
+    change(|own| own.catch_all = Some(card.id.clone()));
+    card
 }
 
 /// The ids of the playlists made here.
@@ -363,5 +405,62 @@ mod tests {
         let small = super::squared(&image::DynamicImage::new_rgb8(200, 300)).unwrap();
         assert_eq!((small.width(), small.height()), (200, 200));
         assert!(super::squared(&image::DynamicImage::new_rgb8(10, 300)).is_err());
+    }
+
+    #[test]
+    fn songs_dropped_go_to_the_listeners_own_list_they_are_let_go_over_else_the_one_open() {
+        use crate::api::Card;
+        let list = |id: &str, sub: &str| Card { id: id.into(), name: id.into(), sub: sub.into(), ..Default::default() };
+        let (liked, mine, made_here, theirs) = (list("liked", "Playlist"), list("37i9dQZF1DX0000000000a", "kylie"), list("own:1700000000000", ""), list("37i9dQZF1DX0000000000b", "Spotify"));
+        let into = |over: Option<&Card>, open: Option<&Card>| super::drop_into(over, open, "kylie").map(|c| c.id);
+        // Over a row or a tile: that list, when it's the listener's.
+        assert_eq!(into(Some(&liked), None).as_deref(), Some("liked"));
+        assert_eq!(into(Some(&mine), Some(&liked)).as_deref(), Some(mine.id.as_str()));
+        assert_eq!(into(Some(&made_here), Some(&mine)).as_deref(), Some("own:1700000000000"));
+        // Someone else's: "Local files", not the page open behind it.
+        assert_eq!(into(Some(&theirs), Some(&liked)), None);
+        // Over the page: the list open, when it's the listener's.
+        assert_eq!(into(None, Some(&liked)).as_deref(), Some("liked"));
+        assert_eq!(into(None, Some(&theirs)), None);
+        assert_eq!(into(None, None), None);
+        // Signed out, no one's name matches: only Liked Songs and those made here.
+        assert!(super::drop_into(Some(&list("x", "")), None, "").is_none());
+        assert!(super::takes_drops(&made_here, "") && super::takes_drops(&liked, "") && !super::takes_drops(&mine, ""));
+    }
+
+    #[test]
+    fn the_local_files_playlist_is_made_once_and_is_a_playlist_like_any_other() {
+        crate::store::test_profile();
+        // (Its name the listener's to change: it's still the one dropped songs go to.)
+        let made = super::make_catch_all();
+        assert!(super::is_own(&made.id));
+        super::rename(&made.id, "Dropped in");
+        assert_eq!(super::catch_all().map(|c| (c.id, c.name)), Some((made.id.clone(), "Dropped in".to_owned())));
+        assert!(super::playlists(&[]).iter().any(|c| c.id == made.id && c.added > 0));
+        // Deleted, there's none until songs are dropped with nowhere to go again.
+        super::delete(&made.id);
+        assert!(super::catch_all().is_none_or(|c| c.id != made.id));
+    }
+
+    #[test]
+    fn a_song_put_in_a_playlist_is_its_newest() {
+        crate::store::test_profile();
+        // (An id of its own: one made by `create` in the same millisecond as another
+        // test's would be that one.)
+        let list = "own:9000000000001".to_owned();
+        let song = |uri: &str, added_at: u64| crate::api::Track { uri: uri.into(), name: uri.into(), added_at, ..Default::default() };
+        super::add(&list, vec![song("youtube:aaaaaaaaaaa", 0)]);
+        // (That one put in a while ago.)
+        crate::youtube::edit_extras(&list, |held| held[0].added_at = 1_000);
+        let before = crate::now_secs();
+        super::add(&list, vec![song("local:dropped", 5)]);
+        let held = crate::youtube::extras(&list);
+        let last = held.last().unwrap();
+        assert_eq!(last.uri, "local:dropped");
+        // Put in now, whatever date it came with: first under Date added, newest first.
+        assert!(last.added_at >= before);
+        let mut shown: Vec<usize> = (0..held.len()).collect();
+        crate::arrange::arrange(&held, &mut shown, &crate::arrange::View { sort: crate::arrange::Sort::Added, desc: true, ..Default::default() }, &crate::arrange::Known::default());
+        assert_eq!(held[shown[0]].uri, "local:dropped");
     }
 }

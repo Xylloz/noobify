@@ -188,7 +188,8 @@ enum Msg {
     Rice(theme::Rice),
     /// A local song as it is now (its details, cover or file changed).
     Local(Track),
-    /// Local songs dropped in, read, for this playlist (`None`: "Local files").
+    /// Local songs dropped in, read, for this list (Liked Songs or a playlist; `None`:
+    /// "Local files").
     Dropped(Option<Card>, Vec<Track>),
     Auth(Result<Arc<Auth>, String>),
     /// The copy of a page kept from last time, read from disk (see `go`).
@@ -388,6 +389,9 @@ struct App {
     lib_rail: bool,
     /// How the library lists what isn't pinned (see `config::lib_sort`).
     lib_sort: arrange::LibSort,
+    /// When each thing in the library was last played from, as its Recently played
+    /// shows it (held while the pointer is over the library).
+    lib_played: arrange::HeldPlays,
     /// The library closed altogether (see `config::lib_hidden`).
     lib_hidden: bool,
     /// The library opened full on Now Playing, where it shows folded at first (and where
@@ -1594,7 +1598,12 @@ impl App {
             lib_narrow: false,
             lib_edge_drag: false,
             recent: Vec::new(),
-            history: HISTORY.read(Vec::clone),
+            history: {
+                let history = HISTORY.read(Vec::clone);
+                arrange::seed_plays(&history);
+                history
+            },
+            lib_played: arrange::HeldPlays::default(),
             heard_uri: String::new(),
             nav: None,
             back: Vec::new(),
@@ -2069,10 +2078,6 @@ impl App {
         self.popular_all = false;
         self.releases_loading = false;
         self.playing_from = None;
-        // (For the library's Recently played.)
-        if let Nav::Playlist(Card { id, .. }) | Nav::Album(id) | Nav::Artist(Card { id, .. }) | Nav::YouTube(id) = &nav {
-            arrange::opened(id);
-        }
 
         // Pages that need no network.
         match &nav {
@@ -3380,6 +3385,8 @@ impl App {
         let party = along::following().is_some() || along::started();
         let from = track.from.as_deref().filter(|_| !party).cloned();
         let (at, heard) = (now_secs(), jump::Heard { track: Track { from: None, ..track.clone() }, from });
+        // (And the library's Recently played, by the same list.)
+        arrange::note_play(heard.from.as_ref(), at);
         self.change_history(move |history| {
             history.retain(|(_, t)| t.uri != heard.uri);
             history.insert(0, (at, heard.clone()));
@@ -3627,9 +3634,6 @@ impl App {
     /// The play button on a cover. A video plays alone (songs like it follow, as a
     /// radio would pick them); anything else is fetched and played from its first song.
     fn play_card(&mut self, ctx: &egui::Context, kind: Kind, c: Card) {
-        if matches!(kind, Kind::Playlist | Kind::Album | Kind::Artist | Kind::YtList) {
-            arrange::opened(&c.id);
-        }
         if kind == Kind::YtVideo && youtube::is_record(&c.id) {
             let (tx, ctx) = (self.tx.clone(), ctx.clone());
             std::thread::spawn(move || {
@@ -3888,16 +3892,18 @@ impl App {
                 self.open(ctx, Nav::NowPlaying);
             }
         }
-        // For testing local files without Explorer: `--drop <files…> [--into <playlist>]`
-        // drops them in as if dragged onto that playlist (else "Local files"), then
-        // opens it.
+        // For testing local files without Explorer: `--drop <files…> [--into <list>]`
+        // drops them in as if let go over that list ("liked" or a playlist, by
+        // name or id; else over the page open), then opens where they went. (With
+        // `--drop-hover` they're only held there: see `file_drop`.)
         static DROP_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         static DROPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if crate::args::all().any(|a| a == "--drop") {
+        if crate::args::all().any(|a| a == "--drop") && !crate::args::all().any(|a| a == "--drop-hover") {
             ctx.request_repaint_after(Duration::from_millis(200));
             if DROP_AT.get_or_init(Instant::now).elapsed() > Duration::from_secs(4) && !DROPPED.swap(true, Ordering::Relaxed) {
                 let files: Vec<std::path::PathBuf> = crate::args::all().skip_while(|a| a != "--drop").skip(1).take_while(|a| !a.starts_with("--")).map(Into::into).collect();
-                let into = crate::args::all().skip_while(|a| a != "--into").nth(1).and_then(|name| self.playlists.iter().find(|c| c.name == name).cloned());
+                let over = crate::args::all().skip_while(|a| a != "--into").nth(1).and_then(|name| std::iter::once(liked_card()).chain(self.playlists.iter().cloned()).find(|c| c.name == name || c.id == name));
+                let into = self.drop_into(over.as_ref());
                 let songs = local::import(&files);
                 trace(&format!("drop: {} files read as {} songs", files.len(), songs.len()));
                 let first = songs.first().cloned();
