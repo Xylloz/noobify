@@ -301,7 +301,7 @@ pub fn start(window: &egui::Context) {
     // (A test run looks only when told to, at a build pointed at this computer. One
     // given `--releases` shows what the settings say of the last look, fetching
     // nothing.)
-    if crate::offscreen() && !(std::env::args().any(|a| a == "--updates") && source().is_some_and(local)) {
+    if crate::offscreen() && !(crate::args::all().any(|a| a == "--updates") && source().is_some_and(local)) {
         if fixture().is_some() {
             let _ = WINDOW.set(window.clone());
             match config::load().update_seen {
@@ -465,7 +465,7 @@ fn download(manifest: Manifest) {
     set(State::Ready(manifest));
     // `--apply-update` installs it without waiting to be asked, for testing the
     // whole way through with nobody at the window.
-    if std::env::args().any(|a| a == "--apply-update") {
+    if crate::args::all().any(|a| a == "--apply-update") {
         restart();
     }
 }
@@ -584,7 +584,7 @@ pub fn finish() {
     let State::Ready(manifest) = state() else { return };
     // Arguments with spaces or quotes would not survive the trip through setup's
     // command line; noobify has none that matter.
-    let args: Vec<String> = std::env::args().skip(1).filter(|a| a != "--apply-update" && !a.contains([' ', '"'])).collect();
+    let args: Vec<String> = crate::args::all().skip(1).filter(|a| a != "--apply-update" && !a.contains([' ', '"'])).collect();
     // Going back holds updates at the version gone back to, for a version that knows
     // of holds. One from before them passes over the setting, and only offers what is
     // newer: it installs nothing unless asked.
@@ -709,7 +709,7 @@ fn set_older(older: Older) {
 /// `--releases <file>` (with `--offscreen`): GitHub's list of releases is read from the
 /// file instead, for a look at the settings with nothing fetched.
 fn fixture() -> Option<PathBuf> {
-    crate::offscreen().then(|| std::env::args().skip_while(|a| a != "--releases").nth(1).map(PathBuf::from)).flatten()
+    crate::offscreen().then(|| crate::args::all().skip_while(|a| a != "--releases").nth(1).map(PathBuf::from)).flatten()
 }
 
 /// Where GitHub lists this build's releases: beside the manifest it looks at.

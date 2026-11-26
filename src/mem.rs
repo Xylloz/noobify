@@ -74,7 +74,7 @@ static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 
 pub fn report(ctx: &eframe::egui::Context) {
     static STARTED: std::sync::Once = std::sync::Once::new();
-    if !std::env::args().any(|a| a == "--trace") {
+    if !crate::args::all().any(|a| a == "--trace") {
         return;
     }
     FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -65,7 +65,7 @@ pub fn start() {
     if !available() {
         return;
     }
-    if std::env::args().any(|a| a == "--discord") {
+    if crate::args::all().any(|a| a == "--discord") {
         wake();
     }
     std::thread::spawn(|| {

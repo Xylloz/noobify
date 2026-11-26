@@ -153,17 +153,17 @@ pub fn play() {
 }
 
 pub fn run() {
-    if std::env::args().any(|a| a == "--remote") {
+    if crate::args::all().any(|a| a == "--remote") {
         let cfg = config::load();
         let api = Api::new(Auth::resume(&cfg.client_id, &cfg.refresh_token).expect("resume"));
         println!("devices: {}", api.get("/me/player/devices").map(|v| v["devices"].as_array().into_iter().flatten().map(|d| format!("{} ({}, active={}, vol={})", d["name"], d["type"], d["is_active"], d["volume_percent"])).collect::<Vec<_>>().join("; ")).unwrap_or_else(|e| e));
         println!("player: {}", api.get("/me/player").map(|v| format!("playing={} pos={} item={} / {} repeat={} shuffle={}", v["is_playing"], v["progress_ms"], v["item"]["name"], v["item"]["uri"], v["repeat_state"], v["shuffle_state"])).unwrap_or_else(|e| e));
         return;
     }
-    if let Some(id) = std::env::args().skip_while(|a| a != "--yt-play").nth(1) {
+    if let Some(id) = crate::args::all().skip_while(|a| a != "--yt-play").nth(1) {
         let volume = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0.001f32.to_bits()));
         let begun = std::time::Instant::now();
-        let _playing = crate::youtube::play(if id.contains(' ') { crate::youtube::Source::Match(id, 369, "probe-match".into()) } else { crate::youtube::Source::Video(id, std::env::args().skip_while(|a| a != "--as").nth(1).map(|song| (song, 0))) }, volume, |_| false, move |ev| match ev {
+        let _playing = crate::youtube::play(if id.contains(' ') { crate::youtube::Source::Match(id, 369, "probe-match".into()) } else { crate::youtube::Source::Video(id, crate::args::all().skip_while(|a| a != "--as").nth(1).map(|song| (song, 0))) }, volume, |_| false, move |ev| match ev {
             crate::youtube::Event::Playing(ms) => println!("EVENT playing at {ms} (t={:.1}s)", begun.elapsed().as_secs_f32()),
             crate::youtube::Event::Paused(ms) => println!("EVENT paused at {ms}"),
             crate::youtube::Event::Ended => println!("EVENT ended"),
@@ -178,7 +178,7 @@ pub fn run() {
         }
         return;
     }
-    if let Some(id) = std::env::args().skip_while(|a| a != "--viz-test").nth(1) {
+    if let Some(id) = crate::args::all().skip_while(|a| a != "--viz-test").nth(1) {
         // Runs the visualiser's analysis over a banked song as if it were playing, at
         // 60 frames a second, and prints what the bars would do. Makes no sound.
         let track = crate::api::Track { uri: format!("youtube:{id}"), ..Default::default() };
@@ -216,7 +216,7 @@ pub fn run() {
         println!("frames {frames}, mean height {:.2}, bars pinned at the top {:.1}%, beats {beats} in 20 s (= {} a minute)", sum / frames as f32, top as f32 * 100.0 / (frames * 64) as f32, beats * 3);
         return;
     }
-    if let Some(spec) = std::env::args().skip_while(|a| a != "--facts").nth(1) {
+    if let Some(spec) = crate::args::all().skip_while(|a| a != "--facts").nth(1) {
         // "<youtube id>|<video title>|<channel>"
         let mut parts = spec.split('|');
         let track = crate::api::Track { uri: format!("youtube:{}", parts.next().unwrap_or_default()), name: parts.next().unwrap_or_default().into(), artists: parts.next().unwrap_or_default().into(), duration_ms: 200_000, ..Default::default() };
@@ -225,7 +225,7 @@ pub fn run() {
         println!("samples: {:?}", crate::details::samples(&track));
         return;
     }
-    if let Some(id) = std::env::args().skip_while(|a| a != "--video-test").nth(1) {
+    if let Some(id) = crate::args::all().skip_while(|a| a != "--video-test").nth(1) {
         // Plays a music video against a pretend clock (from one minute in, jumping to
         // two and a half minutes half-way) and reports how the pictures kept up.
         println!("official music video: {:?}", crate::video::is_music_video(&id));
@@ -266,11 +266,11 @@ pub fn run() {
         println!("{shown} pictures after the jump; failed: {}; slowest lookup {late} ms", video.failed());
         return;
     }
-    if std::env::args().any(|a| a == "--stats-looks") {
+    if crate::args::all().any(|a| a == "--stats-looks") {
         crate::stats::probe();
         return;
     }
-    if let Some(what) = std::env::args().skip_while(|a| a != "--sc").nth(1) {
+    if let Some(what) = crate::args::all().skip_while(|a| a != "--sc").nth(1) {
         // SoundCloud: a search, or with a link the page, its related tracks and what Up next adds.
         let begun = std::time::Instant::now();
         if what.contains("soundcloud.com/") {
@@ -302,7 +302,7 @@ pub fn run() {
         }
         return;
     }
-    if let Some(id) = std::env::args().skip_while(|a| a != "--radio").nth(1) {
+    if let Some(id) = crate::args::all().skip_while(|a| a != "--radio").nth(1) {
         // What Up next would add after the newest song in the history that has this id.
         // Or, for words instead of an id, after the catalogue's first song for them.
         let Some(cur) = crate::dig::history().into_iter().find(|t| t.uri.ends_with(&id)).or_else(|| crate::catalog::search(&id).0.into_iter().next()) else { return println!("not in the history") };
@@ -314,9 +314,9 @@ pub fn run() {
         }
         return;
     }
-    if let Some(query) = std::env::args().skip_while(|a| a != "--match").nth(1) {
+    if let Some(query) = crate::args::all().skip_while(|a| a != "--match").nth(1) {
         // How each search result fits "artist - title" of so many seconds.
-        let secs = std::env::args().skip_while(|a| a != "--match").nth(2).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let secs = crate::args::all().skip_while(|a| a != "--match").nth(2).and_then(|s| s.parse().ok()).unwrap_or(0);
         crate::youtube::fits(&query, secs).iter().for_each(|line| println!("{line}"));
         // And the song's official video: which one, and whether its picture can be
         // shown in step with the record. (The record's audio is fetched for this.)
@@ -337,7 +337,7 @@ pub fn run() {
         println!("audio from {:?}; picture: {picture:?} ({:.1}s)", crate::youtube::matched_id(&track), begun.elapsed().as_secs_f32());
         return;
     }
-    if let Some(id) = std::env::args().skip_while(|a| a != "--export").nth(1) {
+    if let Some(id) = crate::args::all().skip_while(|a| a != "--export").nth(1) {
         let Some(t) = crate::dig::history().into_iter().find(|t| t.uri.ends_with(&id)) else { return println!("not in the history") };
         for wav in [0, 1, 2] {
             let begun = std::time::Instant::now();
@@ -346,18 +346,18 @@ pub fn run() {
         }
         return;
     }
-    if std::env::args().any(|a| a == "--tools") {
+    if crate::args::all().any(|a| a == "--tools") {
         // Which copy of each tool would be run.
         for name in ["yt-dlp", "ffmpeg", "deno"] {
             println!("{name}: {}", crate::youtube::tool(name).get_program().to_string_lossy());
         }
         return;
     }
-    if std::env::args().any(|a| a == "--dig") {
+    if crate::args::all().any(|a| a == "--dig") {
         // Where the listener's artists are from (asked in the background, so wait for it),
         // and the shelves that stay near them.
         crate::dig::places();
-        std::thread::sleep(std::time::Duration::from_secs(if std::env::args().any(|a| a == "--wait") { 55 } else { 0 }));
+        std::thread::sleep(std::time::Duration::from_secs(if crate::args::all().any(|a| a == "--wait") { 55 } else { 0 }));
         println!("places: {:?}", crate::dig::places());
         let mut seeds: Vec<crate::api::Track> = Vec::new();
         for t in crate::dig::history() {
@@ -410,7 +410,7 @@ pub fn run() {
         }
         return;
     }
-    if let Some(q) = std::env::args().skip_while(|a| a != "--yt-home").nth(1) {
+    if let Some(q) = crate::args::all().skip_while(|a| a != "--yt-home").nth(1) {
         // Home's YouTube shelves for songs given as "artist - title; artist - title".
         let seeds: Vec<crate::api::Track> = q.split(';').filter_map(|s| s.split_once(" - ")).map(|(a, n)| crate::api::Track { uri: format!("spotify:track:{n}"), name: n.trim().into(), artists: a.trim().into(), ..Default::default() }).collect();
         let begun = std::time::Instant::now();
@@ -425,12 +425,12 @@ pub fn run() {
         }
         return;
     }
-    if let Some(q) = std::env::args().skip_while(|a| a != "--search").nth(1) {
+    if let Some(q) = crate::args::all().skip_while(|a| a != "--search").nth(1) {
         let found = crate::youtube::search(&q);
         println!("{} results: {:?}", found.len(), found.iter().take(4).map(|t| format!("{} [{}s]", t.name, t.duration_ms / 1000)).collect::<Vec<_>>());
         return;
     }
-    if let Some(id) = std::env::args().skip_while(|a| a != "--artist").nth(1) {
+    if let Some(id) = crate::args::all().skip_while(|a| a != "--artist").nth(1) {
         match crate::player::PlayerHandle::start(false, None, std::sync::Arc::new(|| {}), 0.0) {
             Err(e) => println!("player: {e}"),
             Ok(p) => {
@@ -447,7 +447,7 @@ pub fn run() {
                         println!("{} similar: {:?}", r.len(), r.iter().take(4).map(|c| (c.name.clone(), c.art.is_some())).collect::<Vec<_>>());
                     }
                 }
-                if let Some(album) = std::env::args().skip_while(|a| a != "--album").nth(1) {
+                if let Some(album) = crate::args::all().skip_while(|a| a != "--album").nth(1) {
                     match p.album(&album) {
                         Err(e) => println!("album failed: {e}"),
                         Ok(a) => println!("album {} / {} / {} / {} tracks / {:?}", a.card.name, a.card.sub, a.card.date, a.tracks.len(), a.card.art),
@@ -457,7 +457,7 @@ pub fn run() {
         }
         return;
     }
-    if let Some(id) = std::env::args().skip_while(|a| a != "--playlist").nth(1) {
+    if let Some(id) = crate::args::all().skip_while(|a| a != "--playlist").nth(1) {
         match crate::player::PlayerHandle::start(false, None, std::sync::Arc::new(|| {}), 0.0) {
             Err(e) => println!("player: {e}"),
             Ok(p) => match p.playlist(&id) {
@@ -467,7 +467,7 @@ pub fn run() {
         }
         return;
     }
-    if let Some(spec) = std::env::args().skip_while(|a| a != "--lyrics").nth(1) {
+    if let Some(spec) = crate::args::all().skip_while(|a| a != "--lyrics").nth(1) {
         // "<video title>|<channel>|<seconds>"
         // "<video title>|<channel>|<seconds>|<video id>"
         let mut parts = spec.split('|');
@@ -475,12 +475,12 @@ pub fn run() {
         let track = crate::api::Track { uri: format!("youtube:{id}"), name: parts.next().unwrap_or_default().into(), artists: parts.next().unwrap_or_default().into(), duration_ms: parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0) * 1000, ..Default::default() };
         let lines = crate::lyrics::fetch(&track);
         println!("{} lines, timed={}, first: {:?}", lines.len(), lines.iter().any(|l| l.0.is_some()), lines.iter().find(|l| !l.1.is_empty()));
-        for (at, text) in lines.iter().filter(|l| !l.1.is_empty()).take(if std::env::args().any(|a| a == "--all") { 999 } else { 6 }) {
+        for (at, text) in lines.iter().filter(|l| !l.1.is_empty()).take(if crate::args::all().any(|a| a == "--all") { 999 } else { 6 }) {
             println!("  {:>7.1}  {}", at.unwrap_or(0) as f32 / 1000.0, text.chars().take(60).collect::<String>());
         }
         return;
     }
-    if let Some(url) = std::env::args().skip_while(|a| a != "--yt").nth(1) {
+    if let Some(url) = crate::args::all().skip_while(|a| a != "--yt").nth(1) {
         use crate::youtube;
         match youtube::open(&url) {
             Err(e) => println!("open failed: {e}"),
@@ -502,7 +502,7 @@ pub fn run() {
         return;
     }
     let cfg = config::load();
-    if std::env::args().any(|a| a == "--relogin") {
+    if crate::args::all().any(|a| a == "--relogin") {
         let auth = Auth::login(&cfg.client_id).expect("login");
         let api = Api::new(auth);
         for path in ["/me/player/devices", "/me/player"] {
@@ -513,7 +513,7 @@ pub fn run() {
     let auth = Auth::resume(&cfg.client_id, &cfg.refresh_token).expect("resume");
     let api = Api::new(auth.clone());
     println!("account product: {:?}", api.get("/me").map(|v| v["product"].clone()));
-    if std::env::args().any(|a| a == "--me") {
+    if crate::args::all().any(|a| a == "--me") {
         return;
     }
     let recent = api.get("/me/player/recently-played?limit=3").expect("recent");

@@ -28,7 +28,7 @@ impl Panel {
     pub fn new(frame: &eframe::Frame) -> Option<Self> {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         // Test runs stay out of it, unless a test is of the panel itself (--panel).
-        if crate::offscreen() && !std::env::args().any(|a| a == "--panel") {
+        if crate::offscreen() && !crate::args::all().any(|a| a == "--panel") {
             return None;
         }
         let RawWindowHandle::Win32(handle) = frame.window_handle().ok()?.as_raw() else { return None };

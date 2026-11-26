@@ -34,7 +34,7 @@ pub struct Engine {
 /// The wallpaper Wallpaper Engine is showing on noobify's monitor, while it runs.
 pub fn engine() -> Option<Engine> {
     // For tests: another config.json, as if Wallpaper Engine were running since 1970.
-    let (started, config) = match std::env::var_os("NOOBIFY_WALLPAPER_ENGINE") {
+    let (started, config) = match crate::args::var_os("NOOBIFY_WALLPAPER_ENGINE") {
         Some(c) => (SystemTime::UNIX_EPOCH, PathBuf::from(c)),
         None => (running()?, install_dir()?.join("config.json")),
     };

@@ -87,7 +87,7 @@ pub fn show_running() -> bool {
         windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(u32::MAX);
     }
     // Opened by Discord for a friend's Join: the Join waits for the running one.
-    let discord = std::env::args().any(|a| a == "--discord");
+    let discord = crate::args::all().any(|a| a == "--discord");
     // Opened for a "Play on noobify" link: the open one plays it.
     if writeln!(stream, "{}", json!({"cmd": "show", "discord": discord, "open": crate::link::from_args()})).is_err() {
         return false;

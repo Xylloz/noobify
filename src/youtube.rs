@@ -1607,7 +1607,7 @@ pub enum Source {
 }
 
 fn debug_output() -> Stdio {
-    if std::env::var_os("NOOBIFY_DEBUG").is_some() { Stdio::inherit() } else { Stdio::null() }
+    if crate::args::var_os("NOOBIFY_DEBUG").is_some() { Stdio::inherit() } else { Stdio::null() }
 }
 
 /// Runs yt-dlp (it knows how to talk to YouTube) and returns its audio output, with

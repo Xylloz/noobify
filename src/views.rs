@@ -120,7 +120,7 @@ fn test_drag(raw: &mut egui::RawInput) {
     static PLAN: OnceLock<Option<(egui::Pos2, egui::Pos2, f32, Instant)>> = OnceLock::new();
     static STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     let plan = PLAN.get_or_init(|| {
-        let mut args = std::env::args().skip_while(|a| a != "--drag").skip(1);
+        let mut args = crate::args::all().skip_while(|a| a != "--drag").skip(1);
         let point = |s: Option<String>| s.and_then(|s| s.split_once(',').and_then(|(x, y)| Some(pos2(x.parse().ok()?, y.parse().ok()?))));
         let (from, to) = (point(args.next())?, point(args.next())?);
         crate::offscreen().then(|| (from, to, args.next().and_then(|s| s.parse().ok()).unwrap_or(14.0), Instant::now()))
@@ -154,7 +154,7 @@ fn test_point(raw: &mut egui::RawInput) {
     static PLAN: OnceLock<Option<(egui::Pos2, bool, Instant)>> = OnceLock::new();
     static STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     let plan = PLAN.get_or_init(|| {
-        let mut args = std::env::args().skip_while(|a| a != "--point").skip(1);
+        let mut args = crate::args::all().skip_while(|a| a != "--point").skip(1);
         let at = args.next().and_then(|s| s.split_once(',').and_then(|(x, y)| Some(pos2(x.parse().ok()?, y.parse().ok()?))))?;
         crate::offscreen().then(|| (at, args.next().as_deref() == Some("right"), Instant::now()))
     });
@@ -1643,7 +1643,7 @@ impl App {
         // For looking further down a page than a window is tall: `--scroll 900`, or
         // `--scroll end` (kept to as the page grows).
         static SCROLL: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
-        let down = *SCROLL.get_or_init(|| std::env::args().skip_while(|a| a != "--scroll").nth(1).and_then(|n| if n == "end" { Some(f32::INFINITY) } else { n.parse().ok() }));
+        let down = *SCROLL.get_or_init(|| crate::args::all().skip_while(|a| a != "--scroll").nth(1).and_then(|n| if n == "end" { Some(f32::INFINITY) } else { n.parse().ok() }));
         let area = egui::ScrollArea::vertical().id_salt(("page", self.visit)).auto_shrink([false, false]);
         down.filter(|y| y.is_finite()).map_or(area.clone(), |y| area.vertical_scroll_offset(y)).show(ui, |ui| {
             // (Inside the header's row a layout has no right edge of its own.)
@@ -2263,7 +2263,7 @@ impl App {
                 // For trying it offscreen: `--batches 3` asks for three at most by itself.
                 static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
                 static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-                let most = *MOST.get_or_init(|| std::env::args().skip_while(|a| a != "--batches").nth(1).and_then(|n| n.parse().ok()).unwrap_or(usize::MAX));
+                let most = *MOST.get_or_init(|| crate::args::all().skip_while(|a| a != "--batches").nth(1).and_then(|n| n.parse().ok()).unwrap_or(usize::MAX));
                 let mut asked = false;
                 if self.growing {
                     ui.add_space(4.0);
@@ -3364,7 +3364,7 @@ impl App {
             }
             None => self.edit(ctx, Edit::Create("Local files".into(), songs)),
         }
-        if std::env::args().any(|a| a == "--drop")
+        if crate::args::all().any(|a| a == "--drop")
             && let Some(list) = crate::library::playlists(&[]).into_iter().find(|c| c.name == name)
         {
             self.open(ctx, Nav::Playlist(list));
@@ -3724,7 +3724,7 @@ impl App {
             // Full screen: a button in the corner, there only while the pointer is on the
             // picture; a double-click does the same.
             // (`--video-strip` shows them without the pointer, for a look at them.)
-            if ui.rect_contains_pointer(art) || pic.double_clicked() || std::env::args().any(|a| a == "--video-strip") {
+            if ui.rect_contains_pointer(art) || pic.double_clicked() || crate::args::all().any(|a| a == "--video-strip") {
                 let corner = Rect::from_min_size(art.right_top() + vec2(-40.0, 8.0), vec2(32.0, 32.0));
                 ui.painter().circle_filled(corner.center(), 15.0, Color32::from_black_alpha(140));
                 let go = ctl_at(ui, corner, "video-full", "\u{f065}", 13.0, Color32::WHITE, "Full screen (double-click the video, Esc to leave)");

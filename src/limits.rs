@@ -306,7 +306,7 @@ static PRETEND: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 /// Reads `--pretend-limit` (once, at the start).
 pub fn pretend_from_args() {
-    let Some(list) = std::env::args().skip_while(|a| a != "--pretend-limit").nth(1) else { return };
+    let Some(list) = crate::args::all().skip_while(|a| a != "--pretend-limit").nth(1) else { return };
     let now = crate::now_secs();
     for part in list.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         let (name, minutes) = part.split_once('=').map_or((part, 30), |(n, m)| (n, m.trim().parse().unwrap_or(30)));
