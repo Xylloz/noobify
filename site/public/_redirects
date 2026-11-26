@@ -1,5 +1,0 @@
-# The download goes through the relay, which finds the newest installer on GitHub
-# (relay/src/index.js, "/download"). Point these at relay.noobify.xyz once the relay
-# has that name.
-/download https://relay.example.invalid/download 302
-/get https://relay.example.invalid/get 302

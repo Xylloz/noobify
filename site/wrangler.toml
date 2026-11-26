@@ -1,21 +1,29 @@
-# noobify.xyz: the landing site, plain files served by a Worker with static assets
-# (no script of its own). public/_headers sets its security and caching headers and
-# public/_redirects sends /download and /get on to the relay.
+# noobify.xyz: the landing site's files (public/, with public/_headers for its security
+# and caching headers), and the relay's pages and rooms under the same name: src/index.js
+# hands those paths to the relay worker (../relay) through the RELAY service binding.
 #
-# Not deployed from here by anything automatic. To publish, from site/:
+# Not deployed by anything automatic. To publish, from site/ (the relay deployed first):
 #   npx wrangler deploy
-# then in the Cloudflare dashboard (Workers, noobify-site, Settings, Domains & Routes)
-# add noobify.xyz and www.noobify.xyz as custom domains. To look at it locally:
-#   npx wrangler dev
+# To look at it locally with the relay beside it, from the repo's root:
+#   npx wrangler dev -c site/wrangler.toml -c relay/wrangler.toml
 name = "noobify-site"
 compatibility_date = "2026-10-01"
 
+main = "src/index.js"
+routes = [
+  { pattern = "noobify.xyz", custom_domain = true },
+  { pattern = "www.noobify.xyz", custom_domain = true },
+]
+
 [assets]
 directory = "./public"
+binding = "ASSETS"
 not_found_handling = "404-page"
+# The relay's paths (RELAY_PATHS in src/index.js) reach the script; every other request
+# is a file, or the 404 page, without it.
+run_worker_first = ["/play", "/song", "/download", "/get", "/discord/*", "/room/*"]
 
-# Once the domain is attached here instead of in the dashboard:
-# routes = [
-#   { pattern = "noobify.xyz", custom_domain = true },
-#   { pattern = "www.noobify.xyz", custom_domain = true },
-# ]
+[[services]]
+binding = "RELAY"
+service = "noobify-relay"
+

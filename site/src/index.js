@@ -1,0 +1,19 @@
+// noobify.xyz: the site's own files, and the relay's pages and rooms under the same name.
+// The relay (../relay, worker "noobify-relay") answers the listen-along rooms, the "Play
+// on noobify" pages friends open from a Discord status or a shared link, the newest
+// installer, and Discord's sign-in. Those paths go to it through a service binding, as
+// they come (a room's WebSocket too), so a link reads noobify.xyz and not the relay's
+// workers.dev name. Everything else is a file of the site's (see wrangler.toml).
+export default {
+  async fetch(request, env) {
+    const { pathname } = new URL(request.url);
+    if (RELAY_PATHS.some((p) => (p.endsWith("/") ? pathname.startsWith(p) : pathname === p))) {
+      return env.RELAY.fetch(request);
+    }
+    return env.ASSETS.fetch(request);
+  },
+};
+
+// The relay's own paths (relay/src/index.js): kept in step with `run_worker_first` in
+// wrangler.toml. A path ending in "/" takes everything under it.
+const RELAY_PATHS = ["/play", "/song", "/download", "/get", "/discord/", "/room/"];

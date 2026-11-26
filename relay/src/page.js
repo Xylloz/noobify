@@ -16,7 +16,7 @@ import { clean } from "./clean.js";
 
 export const LOGO = "https://raw.githubusercontent.com/Xylloz/noobify-releases/main/brand/noobify.png";
 // What noobify is and how to install it (the download page's README).
-export const GET = "https://github.com/Xylloz/noobify-releases#readme";
+export const GET = "https://noobify.xyz/";
 
 const ROOM_ID = /^[A-Za-z0-9_-]{16,40}$/;
 const PLAYABLE = /^(youtube:[A-Za-z0-9_-]{6,20}|soundcloud:[0-9A-Za-z:_-]{1,40}|spotify:track:[A-Za-z0-9]{22}|deezer:[0-9]{1,20})$/;
