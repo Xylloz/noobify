@@ -431,6 +431,14 @@ try {
     };
     check((await hearts(host)) === 3 && (await hearts(bea)) === 3, "a friend's three hearts reach the host and the other friend");
     check(!ari.lines().some((l) => /react heard/.test(l)), "and not back to her");
+    // Each keeps them with the song for their recap (src/party_log.rs): Ari's as hers,
+    // the others' as a friend's (by her id in the party, not the host's).
+    await sleep(1500);
+    const hearts_kept = (who, mine) => {
+      const now = JSON.parse(fs.readFileSync(`${who.wsl}/noobify/party-now.json`, "utf8"));
+      return (now.reactions || []).filter((r) => r.emoji === "heart" && (r.from === now.me) === mine && r.from !== "host").reduce((n, r) => n + r.n, 0);
+    };
+    check(hearts_kept(ari, true) === 3 && hearts_kept(host, false) === 3 && hearts_kept(bea, false) === 3, "and each one's record of the party keeps them, for its recap");
   });
 
   // Someone's stats, asked of their own noobify through the room (to them alone), by a
