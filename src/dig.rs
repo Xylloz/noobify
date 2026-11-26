@@ -436,16 +436,18 @@ pub fn unpass(key: Option<&str>) {
 }
 
 /// Whether something with this id, by this artist or uploader, was turned down.
+/// `by` is a credit as shown, one artist or several (see `catalog::credited`).
 pub fn turned_down(list: &[(u8, String, String)], id: &str, by: &str) -> bool {
-    if list.is_empty() {
-        return false;
-    }
-    let id = id.trim_start_matches("youtube:");
     // (A cover from SoundCloud says so before the name.)
-    let by = crate::lyrics::norm(by.rsplit(" · ").next().unwrap_or_default().split([',', '&']).next().unwrap_or_default());
+    turned_down_as(list, id, &crate::catalog::readings(by.rsplit(" · ").next().unwrap_or_default()))
+}
+
+/// `turned_down`, with the artist's names (boiled down) known.
+fn turned_down_as(list: &[(u8, String, String)], id: &str, names: &[String]) -> bool {
+    let id = id.trim_start_matches("youtube:");
     list.iter().any(|(kind, key, _)| match kind {
         0 => key == id,
-        1 => !by.is_empty() && *key == by,
+        1 => names.iter().any(|n| !n.is_empty() && n == key),
         _ => id.strip_prefix("crate:") == Some(key.as_str()),
     })
 }
@@ -542,7 +544,13 @@ pub fn unwanted(t: &Track) -> bool {
         return true;
     }
     let list = passed();
-    turned_down(&list, &t.uri, &t.artists) || turned_down(&list, "", &crate::lyrics::wanted(t).0)
+    if list.is_empty() {
+        return false;
+    }
+    // A record names each of its artists whole: turning down Earth leaves Earth, Wind &
+    // Fire be. An upload says only "A, B - Song" (see `catalog::by`).
+    let names: Vec<String> = if t.credits.is_empty() { crate::catalog::readings(&t.artists).into_iter().chain(crate::catalog::by(t)).collect() } else { t.credits.iter().map(|c| crate::lyrics::norm(&c.0)).chain(crate::catalog::by(t)).collect() };
+    turned_down_as(&list, &t.uri, &names)
 }
 
 /// How much each family of sound is held back by what was turned down: a crate counts
@@ -1002,14 +1010,18 @@ fn dig_junk(title: &str) -> bool {
 /// played gets two songs at most, and nothing turned down comes back.
 pub fn radio(cur: &Track, similar: Vec<Track>) -> Vec<Track> {
     // The lead artist, boiled down: "2Pac ft. Dr. Dre" and "2Pac" are one artist, and so
-    // are "Snoop Dogg" and the channel "SnoopDoggTV".
-    let who = |t: &Track| crate::lyrics::norm(crate::lyrics::wanted(t).0.split([',', '&']).next().unwrap_or_default());
-    let song = |t: &Track| format!("{}|{}", who(t), crate::lyrics::norm(&crate::lyrics::wanted(t).1));
+    // are "Snoop Dogg" and the channel "SnoopDoggTV"; but "Earth" is not "Earth, Wind &
+    // Fire" (see `catalog::one_artist`).
+    let who = crate::catalog::by;
+    let song = |t: &Track| {
+        let (artist, title, _) = crate::lyrics::wanted(t);
+        format!("{}|{}", crate::catalog::readings(&artist).pop().unwrap_or_default(), crate::lyrics::norm(&title))
+    };
     let turn = crate::now_secs() as usize / 600;
     let (own, adjacent) = crate::catalog::around(cur, turn);
     let heard: std::collections::HashSet<String> = history().into_iter().take(300).map(|t| song(&t)).collect();
     let seed = who(cur);
-    let same = |a: &str, b: &str| a.len() > 2 && b.len() > 2 && (a.contains(b) || b.contains(a));
+    let same = |a: &[String], b: &[String]| crate::catalog::one_artist(a, b);
     // How close to stay is the listener's choice: the order to draw from, and how many
     // of the twelve may be the artist's own.
     let (order, own_most) = match crate::config::load().reach {
@@ -1018,7 +1030,7 @@ pub fn radio(cur: &Track, similar: Vec<Track>) -> Vec<Track> {
         _ => ([1, 2, 1, 2, 0, 1, 2, 1, 2, 1, 2, 1], 1),
     };
     let mut songs = vec![song(cur)];
-    let mut artists: Vec<(String, usize)> = vec![(seed.clone(), 0)];
+    let mut artists: Vec<(Vec<String>, usize)> = vec![(seed.clone(), 0)];
     // Takes the next song of a list that is new here and whose artist still has room.
     let mut next = |list: &mut std::vec::IntoIter<Track>, again: bool| -> Option<Track> {
         for t in list.by_ref() {

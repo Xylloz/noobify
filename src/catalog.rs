@@ -159,14 +159,43 @@ fn leading(credit: &str, song: &str, search: impl Fn(&str) -> Vec<Card>, songs: 
     None
 }
 
-/// Whether two artist names (already `norm`ed) are the same artist: spelled alike give
-/// or take a slip, or with a "the" in front. A name inside a longer one is not it:
-/// "earth" is not "earthwindfire".
-fn same_artist(a: &str, b: &str) -> bool {
+/// Whether two artist names (already `norm`ed) are the same artist: spelled the same,
+/// with or without a "the" in front, or as a channel names itself ("snoopdoggtv"). A
+/// name inside a longer one is not it: "earth" is not "earthwindfire", and "artist1"
+/// is not "artist12" (so not even a slip of the keys counts).
+pub fn same_artist(a: &str, b: &str) -> bool {
     fn bare(s: &str) -> &str {
         s.strip_prefix("the").filter(|r| r.len() > 1).unwrap_or(s)
     }
-    near(a, b) || near(bare(a), bare(b))
+    let channel = |long: &str, short: &str| short.len() > 2 && ["tv", "music", "official", "vevo", "hd"].iter().any(|w| long.strip_suffix(w) == Some(short) || long.strip_prefix(w) == Some(short));
+    !a.is_empty() && !b.is_empty() && (a == b || bare(a) == bare(b) || channel(a, b) || channel(b, a))
+}
+
+/// Who a song is by, to tell artists apart without asking the catalogue: its lead
+/// artist's name boiled down, when the song says who that is (a record, a Spotify
+/// song). An upload says only "A, B - Song", which may be one artist or two (see
+/// `credited`), so it gives each reading, the whole first.
+pub fn by(t: &Track) -> Vec<String> {
+    let artist = crate::lyrics::wanted(t).0;
+    if t.credits.first().is_some_and(|c| c.0 == artist) {
+        return vec![crate::lyrics::norm(&artist)];
+    }
+    readings(&artist)
+}
+
+/// Each reading of a credit (see `credited`), boiled down.
+pub fn readings(credit: &str) -> Vec<String> {
+    credited(credit).iter().map(|n| crate::lyrics::norm(n)).collect()
+}
+
+/// Whether songs by `a` and by `b` (as `by` tells them) are by one artist: the whole
+/// of one is the other or a reading of it. Earth's records are not Earth, Wind &
+/// Fire's, nor Tyler's Tyler, The Creator's, while an upload "Kid Francescoli, Julia
+/// Minkin - Moon" is Kid Francescoli's (and so, with nothing else to go on, an upload
+/// "Earth, Wind & Fire - September" may be taken for Earth's).
+pub fn one_artist(a: &[String], b: &[String]) -> bool {
+    let whole = |x: &[String], y: &[String]| x.first().is_some_and(|w| y.iter().any(|r| same_artist(w, r)));
+    whole(a, b) || whole(b, a)
 }
 
 /// An artist's best known songs.
@@ -552,6 +581,25 @@ mod tests {
         assert_eq!(by_credit("Kid Francescoli, Julia Minkin", duet).map(|t| t.uri).as_deref(), Some("moon"));
         assert!(!same_artist("earth", "earthwindfire"));
         assert!(same_artist("beatles", "thebeatles"));
+    }
+
+    #[test]
+    fn artists_are_told_apart_by_their_whole_names() {
+        let record = |by: &str| Track { uri: "deezer:1".into(), name: "Song".into(), artists: by.into(), credits: vec![(by.into(), "deezer:2".into())], ..Default::default() };
+        let upload = |title: &str| Track { uri: "youtube:abc".into(), name: title.into(), artists: "Some Channel".into(), ..Default::default() };
+        let one = |a: &Track, b: &Track| one_artist(&by(a), &by(b));
+        assert!(!one(&record("Earth"), &record("Earth, Wind & Fire")));
+        assert!(!one(&upload("Earth - Even Hell Has Its Heroes"), &record("Earth, Wind & Fire")));
+        assert!(one(&upload("Earth, Wind & Fire - September"), &record("Earth, Wind & Fire")));
+        assert!(!one(&record("Tyler"), &record("Tyler, The Creator")));
+        assert!(one(&upload("Tyler, The Creator - EARFQUAKE"), &record("Tyler, The Creator")));
+        assert!(!one(&record("Simon & Garfunkel"), &record("Paul Simon")));
+        // Two artists credited: the song is the first one's.
+        assert!(one(&upload("Kid Francescoli, Julia Minkin - Moon"), &record("Kid Francescoli")));
+        assert!(!one(&upload("Kid Francescoli, Julia Minkin - Moon"), &record("Julia")));
+        // A channel named after the artist is them.
+        assert!(same_artist("snoopdoggtv", "snoopdogg"));
+        assert!(!same_artist("", ""));
     }
 
     #[test]
