@@ -63,6 +63,28 @@ addEventListener("DOMContentLoaded", () => {
   addEventListener("scroll", edge, { passive: true });
   edge();
 
+  // Menu, on a narrow screen: opens the sections under the bar, and closes when one
+  // is picked, on Escape, on a click elsewhere, or once the screen is wide enough to
+  // show them in the bar.
+  const menu = top.querySelector(".menu-btn");
+  const nav = top.querySelector(".nav");
+  if (menu && nav) {
+    const open = (yes) => {
+      top.classList.toggle("open", yes);
+      menu.setAttribute("aria-expanded", String(yes));
+    };
+    menu.addEventListener("click", () => open(!top.classList.contains("open")));
+    nav.addEventListener("click", (e) => e.target.closest("a") && open(false));
+    addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && top.classList.contains("open")) {
+        open(false);
+        menu.focus();
+      }
+    });
+    addEventListener("click", (e) => top.contains(e.target) || open(false));
+    matchMedia("(min-width: 900px)").addEventListener("change", () => open(false));
+  }
+
   // Sections come in as they're reached.
   const reveals = document.querySelectorAll(".reveal");
   if (still.matches || !("IntersectionObserver" in window)) {
@@ -91,7 +113,7 @@ addEventListener("DOMContentLoaded", () => {
           el.classList.toggle("playing", e.isIntersecting && !still.matches);
         } else if (el.matches("video")) {
           if (e.isIntersecting && !still.matches) {
-            el.play().catch(() => {});
+            el.play().catch(() => (el.controls = true));
           } else {
             el.pause();
           }
@@ -101,10 +123,10 @@ addEventListener("DOMContentLoaded", () => {
     { threshold: 0.25 },
   );
   document.querySelectorAll(".party-panel, video[data-autoplay]").forEach((el) => lively.observe(el));
-  // Asked for no motion: the video waits to be played by hand.
-  document.querySelectorAll("video[data-autoplay]").forEach((v) => {
-    if (still.matches) v.controls = true;
-  });
+  // The video plays itself without controls in the way, unless motion is unwelcome
+  // or the browser won't let it: then it keeps the controls it has without script,
+  // and waits to be played by hand.
+  document.querySelectorAll("video[data-autoplay]").forEach((v) => (v.controls = still.matches));
 
   // Themes: the buttons scroll to their window, say which one is showing, and paint
   // the page in it (Desktop gives the page back its own colours). Pointing at one
@@ -120,7 +142,18 @@ addEventListener("DOMContentLoaded", () => {
       paint(chosen);
       kept.set("noobify-theme", THEMES.includes(chosen) ? chosen : "");
     };
-    const show = (i, smooth) => track.scrollTo({ left: slides[i].offsetLeft - track.offsetLeft, behavior: smooth && !still.matches ? "smooth" : "auto" });
+    // The window nearest the track's left edge. (Each is as wide as the track, but
+    // the gap between them adds up, so the scroll over the width drifts off a whole
+    // number further along.)
+    const from = (i) => slides[i].offsetLeft - slides[0].offsetLeft;
+    const nearest = () => {
+      let best = 0;
+      slides.forEach((_, i) => {
+        if (Math.abs(from(i) - track.scrollLeft) < Math.abs(from(best) - track.scrollLeft)) best = i;
+      });
+      return best;
+    };
+    const show = (i, smooth) => track.scrollTo({ left: from(i), behavior: smooth && !still.matches ? "smooth" : "auto" });
     // Clicking scrolls past the windows between; only where it stops counts.
     let going = -1;
     buttons.forEach((b, i) => {
@@ -147,7 +180,7 @@ addEventListener("DOMContentLoaded", () => {
       () => {
         cancelAnimationFrame(pending);
         pending = requestAnimationFrame(() => {
-          const now = Math.round(track.scrollLeft / track.clientWidth);
+          const now = nearest();
           if (going < 0) mark(now);
           clearTimeout(settle);
           settle = setTimeout(() => {
@@ -161,7 +194,7 @@ addEventListener("DOMContentLoaded", () => {
     track.addEventListener("keydown", (e) => {
       if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
       e.preventDefault();
-      const now = Math.round(track.scrollLeft / track.clientWidth);
+      const now = nearest();
       const next = Math.max(0, Math.min(slides.length - 1, now + (e.key === "ArrowRight" ? 1 : -1)));
       buttons[next].click();
     });

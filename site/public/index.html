@@ -29,6 +29,7 @@
 <link rel="preload" href="/fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/css/site.css">
 <script src="/js/site.js"></script>
+<script type="module" src="/demos/demos.js"></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -36,7 +37,8 @@
 <header class="top" id="top">
   <div class="wrap top-in">
     <a class="brand" href="/" aria-label="noobify home"><svg class="logo" viewBox="0 0 100 100" width="30" height="30" aria-hidden="true"><defs><linearGradient id="lg-top" x1="0" y1="0" x2="1" y2="1"><stop class="from" offset=".15"/><stop class="to" offset=".85"/></linearGradient><linearGradient id="ll-top" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".28"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient><clipPath id="lc-top"><rect width="100" height="50"/></clipPath></defs><rect width="100" height="100" rx="27" fill="url(#lg-top)"/><rect width="100" height="100" rx="27" fill="url(#ll-top)"/><g class="n" fill="none" stroke-width="13" stroke-linecap="round"><circle cx="50" cy="50" r="18" clip-path="url(#lc-top)"/><path d="M32 32.5V70M68 50v20"/></g></svg><span>noob<span class="ify">ify</span></span></a>
-    <nav class="nav" aria-label="Sections">
+    <button class="menu-btn" type="button" aria-expanded="false" aria-controls="site-nav"><span class="menu-icon" aria-hidden="true"></span>Menu</button>
+    <nav class="nav" id="site-nav" aria-label="Sections">
       <a href="#local">Local</a>
       <a href="#one-place">Library</a>
       <a href="#party">Parties</a>
@@ -138,6 +140,16 @@
       <figcaption>Liked Songs, with Spotify, YouTube and SoundCloud side by side. Ember theme.</figcaption>
     </figure>
   </div>
+  <div class="wrap">
+    <div class="demo-row reveal">
+      <div class="copy">
+        <h3>One search for all of it.</h3>
+        <p>Type a song and noobify asks Spotify, YouTube and SoundCloud at once: the records first, then the uploads, each marked with where it plays from, with a tab for each. SoundCloud's arrive a moment after the rest.</p>
+        <p class="small">Try it here. The results are made up from what you type; nothing is searched for.</p>
+      </div>
+      <div data-demo="search"><p class="demo-fallback">Search shows the records first, then YouTube's and SoundCloud's uploads, each marked with where it plays from.</p></div>
+    </div>
+  </div>
 </section>
 
 <section class="band band-alt" id="party" aria-labelledby="party-h">
@@ -223,6 +235,14 @@
         </ul>
       </div>
     </div>
+    <div class="demo-row demo-row-flip reveal">
+      <div class="copy">
+        <h3>Shuffle the crates.</h3>
+        <p>These are the Dig's own crates, every one of them. Narrow them by sound, part of the world and time, as the app's filters do, and shuffle. In noobify each crate opens onto its songs.</p>
+        <p class="small">The sleeves are drawn for this page; they aren't records.</p>
+      </div>
+      <div data-demo="dig"><p class="demo-fallback">Afrobeat from 1970s Nigeria, City pop from 1980s Japan, Tropicália from late-1960s Brazil, Memphis rap tapes, Ethio-jazz, and more than 150 others.</p></div>
+    </div>
   </div>
 </section>
 
@@ -239,12 +259,22 @@
       </ul>
     </div>
     <figure class="shot reveal">
-      <video class="loop" muted loop playsinline preload="none" poster="/img/stage-poster-1024.webp" width="1280" height="800" aria-label="The Stage visualiser moving to See You Again in the Ember theme." data-autoplay>
+      <video class="loop" controls muted loop playsinline preload="none" poster="/img/stage-poster-1024.webp" width="1280" height="800" aria-label="The Stage visualiser moving to See You Again in the Ember theme." data-autoplay>
         <source src="/img/stage.webm" type="video/webm">
         <source src="/img/stage.mp4" type="video/mp4">
       </video>
       <figcaption>The Stage visualiser. Ember theme.</figcaption>
     </figure>
+  </div>
+  <div class="wrap">
+    <div class="demo-row reveal">
+      <div class="copy">
+        <h3>Lyrics, word by word.</h3>
+        <p>When a song's lyrics are timed word by word, each word lights as it's sung, and the line being sung stays in the middle. Press any line and the song jumps there.</p>
+        <p class="small">A made-up song, and a silent one: only the clock runs.</p>
+      </div>
+      <div data-demo="lyrics"><ol class="demo-fallback"><li>Low sun on the window</li><li>and the radio half asleep</li><li>I kept the songs you gave me</li><li>in a folder, safe and deep</li></ol></div>
+    </div>
   </div>
   <div class="wrap">
     <figure class="shot reveal stats-shot">
@@ -283,6 +313,14 @@
         <figure class="theme-slide"><picture><source type="image/avif" srcset="/img/theme-ember-640.avif 640w, /img/theme-ember-1024.avif 1024w" sizes="(min-width: 1180px) 1024px, calc(100vw - 32px)"><source type="image/webp" srcset="/img/theme-ember-640.webp 640w, /img/theme-ember-1024.webp 1024w" sizes="(min-width: 1180px) 1024px, calc(100vw - 32px)"><img src="/img/theme-ember-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="Home in the Ember theme: deep brown with orange highlights."></picture><figcaption>Ember</figcaption></figure>
         <figure class="theme-slide"><picture><source type="image/avif" srcset="/img/theme-skyline-640.avif 640w, /img/theme-skyline-1024.avif 1024w" sizes="(min-width: 1180px) 1024px, calc(100vw - 32px)"><source type="image/webp" srcset="/img/theme-skyline-640.webp 640w, /img/theme-skyline-1024.webp 1024w" sizes="(min-width: 1180px) 1024px, calc(100vw - 32px)"><img src="/img/theme-skyline-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="Home in the Skyline theme: a blurred city at dusk behind the window, with amber highlights."></picture><figcaption>Skyline, with a city by catzz.work</figcaption></figure>
       </div>
+    </div>
+    <div class="demo-row demo-row-flip reveal">
+      <div class="copy">
+        <h3>The visualisers, in any theme.</h3>
+        <p>Stage, Aurora and the classic bars take their colours from the theme, as they do in the app. Pick a theme above and watch them change.</p>
+        <p class="small">Moved by a made-up beat here, with no sound. In noobify they move to the song.</p>
+      </div>
+      <div data-demo="viz"><p class="demo-fallback">Stage, a club's wall of light; Aurora, soft light with sparks thrown up by the kicks; or the classic bars.</p></div>
     </div>
     <div class="looks-more">
       <div class="mini-card reveal">
