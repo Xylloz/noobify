@@ -6,6 +6,13 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0-beta.4
+
+A fix for the seek bar in videos with chapters.
+
+### Fixed
+- **Seek bar handle over chapter marks**: The round handle on the seek bar is drawn on top of a video's chapter marks, instead of being cut through by them.
+
 ## 0.5.0-beta.3
 
 Parties that change songs together, radio from anything, endless radio, a gentler way with YouTube, and noobify made more your own.
