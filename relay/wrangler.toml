@@ -11,6 +11,9 @@ compatibility_date = "2026-10-01"
 # and never written here.
 [vars]
 DISCORD_CLIENT_ID = "1573427918020026541"
+# What noobify.xyz/download hands out: "experimental" (the newest release, betas
+# included) until 0.5.0 is stable, then "stable".
+DOWNLOAD = "experimental"
 
 [[durable_objects.bindings]]
 name = "ROOMS"

@@ -134,23 +134,33 @@ const ENDED_MS = 7 * 24 * 3600_000;
 const RELEASES = "https://github.com/Xylloz/noobify-releases/releases/latest";
 
 // "/download": the newest setup program itself, so a link can start the download in
-// one click without anyone picking through a release's files. GitHub's answer is
-// cached for ten minutes; without it, the newest release's page.
-async function download() {
+// one click without anyone picking through a release's files. Which release:
+// `DOWNLOAD` "experimental" takes the newest one at all, pre-releases (0.5.0-beta.7)
+// included, while they are better than the last stable one; anything else, the newest
+// stable one. GitHub's answer is cached for ten minutes; without it, the releases page.
+export function newestSetup(releases, experimental) {
+  for (const release of Array.isArray(releases) ? releases : []) {
+    if (!release || release.draft || (release.prerelease && !experimental)) continue;
+    const setup = (release.assets || []).find((a) => /^Noobify-[0-9.]+(-beta\.[0-9]+)?-setup\.exe$/.test(a.name));
+    if (setup && typeof setup.browser_download_url === "string" && setup.browser_download_url.startsWith("https://github.com/")) {
+      return setup.browser_download_url;
+    }
+  }
+  return null;
+}
+
+async function download(env) {
   try {
-    const answer = await fetch("https://api.github.com/repos/Xylloz/noobify-releases/releases/latest", {
+    const answer = await fetch("https://api.github.com/repos/Xylloz/noobify-releases/releases?per_page=20", {
       headers: { "user-agent": "noobify-relay", accept: "application/vnd.github+json" },
       cf: { cacheTtl: 600, cacheEverything: true },
     });
     if (answer.ok) {
-      const release = await answer.json();
-      const setup = (release.assets || []).find((a) => /^Noobify-[0-9.]+-setup\.exe$/.test(a.name));
-      if (setup && setup.browser_download_url.startsWith("https://github.com/")) {
-        return Response.redirect(setup.browser_download_url, 302);
-      }
+      const url = newestSetup(await answer.json(), env.DOWNLOAD === "experimental");
+      if (url) return Response.redirect(url, 302);
     }
   } catch {}
-  return Response.redirect(RELEASES, 302);
+  return Response.redirect(env.DOWNLOAD === "experimental" ? RELEASES.replace(/\/latest$/, "") : RELEASES, 302);
 }
 export default {
   async fetch(request, env) {
@@ -168,7 +178,7 @@ export default {
       return await sharedPage(url);
     }
     if (url.pathname === "/download") {
-      return download();
+      return download(env);
     }
     if (url.pathname === "/get") {
       return Response.redirect(GET, 302);

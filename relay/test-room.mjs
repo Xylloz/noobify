@@ -45,7 +45,7 @@ globalThis.Response = class {
     this.webSocket = init.webSocket;
   }
 };
-const { Room } = await import("./src/index.js");
+const { Room, newestSetup } = await import("./src/index.js");
 const { clean } = await import("./src/clean.js");
 
 const sockets = [];
@@ -652,4 +652,13 @@ check(!tenth && status === 429 && why === "full", "link: a full party is full, w
 // Ended: said so.
 await say(fh, { end: true });
 check(JSON.stringify(await room.look()) === JSON.stringify({ party: false, ended: true }), "look: a party over is said to be");
+// The download: the newest stable setup, or with betas wanted the newest of all.
+{
+  const gh = (tag, pre, draft = false) => ({ tag_name: tag, prerelease: pre, draft, assets: [{ name: `Noobify-${tag.slice(1)}-setup.exe`, browser_download_url: `https://github.com/x/r/${tag}.exe` }, { name: "latest.json", browser_download_url: "https://github.com/x/r/j" }] });
+  const list = [gh("v0.5.1-beta.1", false, true), gh("v0.5.0-beta.7", true), gh("v0.5.0-beta.6", true), gh("v0.4.5.1", false)];
+  check(newestSetup(list, true) === "https://github.com/x/r/v0.5.0-beta.7.exe", "download: betas wanted, the newest beta (a draft never)");
+  check(newestSetup(list, false) === "https://github.com/x/r/v0.4.5.1.exe", "download: stable, the newest stable one");
+  check(newestSetup([{ prerelease: false, assets: [{ name: "Noobify-1.0-setup.exe", browser_download_url: "https://evil.example/x.exe" }] }], false) === null, "download: only from GitHub");
+  check(newestSetup({ message: "rate limited" }, true) === null && newestSetup([], false) === null, "download: nothing to give, nothing given");
+}
 console.log("all good");
