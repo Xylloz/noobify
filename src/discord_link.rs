@@ -303,19 +303,19 @@ fn now_secs() -> u64 {
 
 /// What the widget can show, from the listening kept on this PC.
 #[derive(Clone, PartialEq, Debug, Default)]
-struct Figures {
+pub(crate) struct Figures {
     /// The last 30 days' favourites: (name, its artist, a cover).
     top_artist: Option<(String, Option<String>)>,
     top_song: Option<(String, String, Option<String>)>,
-    top_album: Option<(String, String, Option<String>)>,
+    pub(crate) top_album: Option<(String, String, Option<String>)>,
     /// The playlist most played from lately.
     top_playlist: Option<String>,
     /// This calendar month's time (in hours) and listens.
-    hours_month: f64,
-    songs_month: u64,
-    streak_days: u32,
+    pub(crate) hours_month: f64,
+    pub(crate) songs_month: u64,
+    pub(crate) streak_days: u32,
     /// The first listen's day (days since 1970), when there is one.
-    listening_since: Option<i64>,
+    pub(crate) listening_since: Option<i64>,
     /// All the time listened, in hours.
     hours_total: f64,
 }
@@ -323,7 +323,7 @@ struct Figures {
 /// The figures of the listens in `plays` (in the order they were played) and the
 /// playlists played from lately (`lists`, each when and its name, newest first),
 /// `today` being a local day as `stats::day_of` counts them.
-fn figures(plays: &[Play], lists: &[(u64, String)], today: i64) -> Figures {
+pub(crate) fn figures(plays: &[Play], lists: &[(u64, String)], today: i64) -> Figures {
     let month = |day: i64| {
         let (y, m, _) = crate::stats::civil(day);
         (y, m)

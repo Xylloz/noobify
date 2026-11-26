@@ -1060,6 +1060,10 @@ impl Hosting {
         if v["left"].is_string() || v["here"].is_array() {
             gone(v["left"].as_str(), v["here"].as_array().map(|h| h.as_slice()));
         }
+        // A member's word to this noobify alone (see `pass`).
+        if let Some(from) = v["from"].as_str().filter(|_| v["pass"].is_object()) {
+            crate::member_stats::heard(&v["pass"], from);
+        }
         if v["ask"]["do"] == "hello" && newer(&mut self.seqs, &v["ask"]) {
             let by = v["ask"]["by"].as_str().unwrap_or_default();
             // A listener's first hello on a connection carries their picture (or none):
@@ -1800,6 +1804,27 @@ fn gone(left: Option<&str>, here: Option<&[Value]>) {
 /// Whether the party is the demo's (see `demo_party`): nothing goes to the relay.
 static DEMO: AtomicBool = AtomicBool::new(false);
 
+/// Whether this noobify's party is the demo's, whose friends aren't really there.
+pub(crate) fn demo() -> bool {
+    DEMO.load(Ordering::Relaxed)
+}
+
+/// Says `msg` to one member of the party (`to`, their id in it) through the room: the
+/// relay hands it to them alone, saying who it is from (see "pass" in
+/// relay/src/index.js). An older noobify, or relay, pays it no mind. False when this
+/// noobify is in no party, or not in its room just now.
+pub(crate) fn pass(to: &str, msg: Value) -> bool {
+    let out = json!({"pass": msg, "to": to});
+    if let Some(f) = following() {
+        return !LISTENING_GONE.load(Ordering::Relaxed) && f.asks.send(out).is_ok();
+    }
+    if !started() || !HOST_IN.load(Ordering::Relaxed) {
+        return false;
+    }
+    OUTBOX.lock().unwrap().push(out);
+    true
+}
+
 /// `--demo --party`: a party hosted here to look at, with friends in it who aren't
 /// really there: three who said who they are (two with pictures; one playing from
 /// SoundCloud, one getting the song ready), one on an older noobify, someone knocking,
@@ -2459,7 +2484,7 @@ fn heard_track(v: &Value) -> Option<Track> {
     Some(t)
 }
 
-fn cover_from_known_place(url: &str) -> bool {
+pub(crate) fn cover_from_known_place(url: &str) -> bool {
     let Some(host) = url.strip_prefix("https://").and_then(|r| r.split(['/', '?', '#', ':']).next()) else { return false };
     ["scdn.co", "spotifycdn.com", "ytimg.com", "ggpht.com", "googleusercontent.com", "sndcdn.com", "dzcdn.net"]
         .iter()
@@ -3073,6 +3098,10 @@ impl Listening {
         }
         if let Some(faces) = v["faces"].as_array() {
             faces_heard(faces);
+        }
+        // A member's word to this noobify alone (see `pass`).
+        if let Some(from) = v["from"].as_str().filter(|_| v["pass"].is_object()) {
+            crate::member_stats::heard(&v["pass"], from);
         }
         let now = v.get("now").filter(|n| n.is_object())?;
         self.alone_since = None;

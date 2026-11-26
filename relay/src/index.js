@@ -21,7 +21,8 @@
 // are once (a name and a small picture, from their own noobify) in a "hello" ask, and the
 // relay tells the host when one of them leaves, and stamps each ask with who made it, so
 // one listener can't speak as another. The host hands the pictures on to the room once
-// (see "faces"); they are never kept here.
+// (see "faces"); they are never kept here. A member may say something to one other,
+// and to them alone (their listening stats, asked of their own noobify: see `pass`).
 //
 // A party outlives its host leaving. A host that goes (Leave, closing noobify, or its
 // connection gone for longer than a reconnect takes) hands the room to the member who
@@ -91,6 +92,15 @@ const REACT_BURST = 8;
 const REACT_MOST = 20;
 const REACT_MS = 5_000;
 const REACT_WORD = /^[a-z]{1,12}$/;
+
+// Who a listener is to the others in the party: a hash of the id they ask by (see
+// `publicId`), which can't be used to speak as them. The host is "host".
+const MEMBER = /^[0-9a-f]{12}$/;
+// A member's word to another (`pass`): their stats, asked and answered. A few KB.
+const MOST_PASS_BYTES = 6 * 1024;
+
+// Whether `v` is a plain object (not a list, not null).
+const isObject = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 // How long a host that dropped has to come back before the party is handed on: enough
 // for a reconnect (noobify tries again within a second, then after longer and longer waits).
 const GRACE_MS = 20_000;
@@ -392,7 +402,17 @@ export class Room {
       const was = by && !seen.by ? this.replace(by, ws) : null;
       const back = was ? { since: Math.min(was.since || Infinity, seen.since || Date.now()), ...(typeof was.rank === "number" ? { rank: was.rank } : {}) } : {};
       ws.serializeAttachment({ ...seen, sent, ...(by ? { by } : {}), ...(lead ? { lead } : { lead: undefined }), ...back });
+      // (Only from one who said who they are: it goes saying so.)
+      if (said && isObject(said.pass)) {
+        if (by) await this.pass(said.pass, said.to, await publicId(by));
+        return;
+      }
       this.passAsk(said, by);
+      return;
+    }
+    if (said && isObject(said.pass)) {
+      ws.serializeAttachment({ ...seen, sent });
+      await this.pass(said.pass, said.to, "host");
       return;
     }
     if (said && (typeof said.let === "string" || typeof said.no === "string")) {
@@ -608,6 +628,33 @@ export class Room {
       if (s === ws) continue;
       try {
         s.send(msg);
+      } catch {}
+    }
+  }
+
+  // A member's word to one other in the party, `to` (by their id in it, see `MEMBER`),
+  // to them alone, said to be `from` whoever it came from: one listener can't speak as
+  // another, nor as the host. It is their stats, asked and answered (noobify's
+  // src/member_stats.rs), passed on as it is and kept nowhere. An older noobify pays it
+  // no mind.
+  async pass(msg, to, from) {
+    if (typeof to !== "string" || to === from || !(to === "host" || MEMBER.test(to))) {
+      return;
+    }
+    const out = JSON.stringify({ pass: msg, from });
+    if (out.length > MOST_PASS_BYTES) {
+      return;
+    }
+    const them = to === "host" ? this.state.getWebSockets("host") : [];
+    if (to !== "host") {
+      for (const l of this.state.getWebSockets("listener")) {
+        const seen = l.deserializeAttachment() || {};
+        if (seen.by && !seen.removed && (await publicId(seen.by)) === to) them.push(l);
+      }
+    }
+    for (const s of them) {
+      try {
+        s.send(out);
       } catch {}
     }
   }

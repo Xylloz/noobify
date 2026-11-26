@@ -363,6 +363,24 @@ try {
     check(!ari.lines().some((l) => /react heard/.test(l)), "and not back to her");
   });
 
+  // Someone's stats, asked of their own noobify through the room (to them alone), by a
+  // friend, the host and of the host; then not shared, once she says so.
+  await step("stats", async () => {
+    const card = /stats (?:Hana|Ari|Bea) (card \S+|not-shared|unreached)$/;
+    ari.say("stats Bea");
+    host.say("stats Ari");
+    bea.say("stats Hana");
+    const [a, h, b] = [(await ari.saw(card))[1], (await host.saw(card))[1], (await bea.saw(card))[1]];
+    check([a, h, b].every((c) => c.startsWith("card")), `a friend's stats card comes from their noobify: friend to friend, host to friend, friend to host (${a}; ${h}; ${b})`);
+    bea.say("sharestats off");
+    await sleep(500);
+    // (Asked afresh: one ask in 10 s from each noobify.)
+    ari.say("statsagain Bea");
+    const not = (await ari.saw(card, 25_000))[1];
+    check(not === "not-shared", `and once she stops sharing them, she is asked and says so (${not})`);
+    bea.say("sharestats on");
+  });
+
   await step("skip", async () => {
     host.say("next");
     await ari.saw(/along: Two isn't anywhere here/);

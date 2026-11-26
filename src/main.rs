@@ -73,6 +73,8 @@ mod lastfm;
 mod stats;
 mod party_log;
 mod recap;
+mod stats_card;
+mod member_stats;
 mod remote;
 mod logo;
 mod update;

@@ -10,7 +10,8 @@
 //! `accept`; `next`; `ask <uri> <title>` (a song asked of the host); `unqueue <uri>`;
 //! `remove <name>`; `react <kind>` (a reaction sent, `heart`…); `rejoin` (the last
 //! room followed, on the token it had); `leave`; `end`; `status`; `quit` (the window
-//! closed, as its close button does).
+//! closed, as its close button does); `stats <name>` and `statsagain <name>` (a member's
+//! stats card, see `member_stats`), `sharestats on|off`.
 //!
 //! For a party's timing: `songs <dir>` (songs anyone in the party can play,
 //! `youtube:e2e<Name>` playing `<dir>\<Name>.wav`, as if fetched); `fetch <ms>` (how long
@@ -276,6 +277,16 @@ pub fn start() {
                     }
                     "quit" => {
                         crate::remote::close();
+                        Ok(())
+                    }
+                    // A member's stats card opened, as from their row (afresh: `statsagain`),
+                    // said as `stats <name> card <top artist>|not-shared|unreached`; and
+                    // whether this noobify shares its own.
+                    "stats" => crate::member_stats::e2e_ask(rest, false),
+                    "statsagain" => crate::member_stats::e2e_ask(rest, true),
+                    "sharestats" => {
+                        let on = rest == "on";
+                        crate::config::update(|c| c.party_stats.on = on);
                         Ok(())
                     }
                     _ => Err("no such line".to_owned()),

@@ -4838,6 +4838,10 @@ impl App {
                     }
                 });
             });
+            // A member's stats card, if one is open, beside their row.
+            if let Some(nav) = crate::member_stats::show(ui.ctx(), &party) {
+                self.go(ui.ctx(), nav);
+            }
             // Leaving, at the foot of the panel. The host may leave too: the party carries
             // on without them, with the one in it longest as its host (whose noobify can:
             // an older one can't); or end it for everyone.
@@ -7491,25 +7495,36 @@ fn invite(ctx: &egui::Context, hosting: bool) -> String {
 /// host's own list, where a right click or the row's ⋯ puts someone out.
 fn member_row(ui: &mut Ui, m: &crate::along::Member, host: bool, you: bool, removable: bool) {
     let p = pal();
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), if removable { Sense::click() } else { Sense::hover() });
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+    // Their listening stats, by a right click or their picture (see `member_stats`).
     crate::reactions::row(ui.ctx(), &m.id, rect);
+    crate::member_stats::row_drawn(ui.ctx(), &m.id, rect);
+    let menu = |ui: &mut Ui| {
+        crate::member_stats::menu_item(ui, m, you);
+        if !removable {
+            return;
+        }
+        ui.separator();
+        if ui.button("Remove from party").on_hover_text("They stop hearing your music. They can ask to join again").clicked() {
+            crate::along::remove(&m.id, false);
+            ui.close();
+        }
+        if ui.button("Block for this party").on_hover_text("They stop hearing your music, and asks to join by this name are turned down until the party ends").clicked() {
+            crate::along::remove(&m.id, true);
+            ui.close();
+        }
+    };
     if removable {
-        let menu = |ui: &mut Ui| {
-            if ui.button("Remove from party").on_hover_text("They stop hearing your music. They can ask to join again").clicked() {
-                crate::along::remove(&m.id, false);
-                ui.close();
-            }
-            if ui.button("Block for this party").on_hover_text("They stop hearing your music, and asks to join by this name are turned down until the party ends").clicked() {
-                crate::along::remove(&m.id, true);
-                ui.close();
-            }
-        };
         let more = Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(22.0, 22.0));
-        let button = ctl_at(ui, more, &format!("member-more-{}", m.id), crate::songs::MORE, 13.0, p.dim, "Remove from the party, or block");
+        let button = ctl_at(ui, more, &format!("member-more-{}", m.id), crate::songs::MORE, 13.0, p.dim, "Their listening stats, or remove them from the party");
         egui::Popup::menu(&button).show(menu);
-        resp.context_menu(menu);
     }
+    resp.context_menu(menu);
     let mark = Rect::from_center_size(pos2(rect.left() + 21.0, rect.center().y), vec2(32.0, 32.0));
+    let pic = ui.interact(mark, ui.scope_id().with(("member-face", &m.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if pic.clicked() {
+        crate::member_stats::open(ui.ctx(), m);
+    }
     face(ui, mark, &m.name, crate::along::face(&m.id).as_ref());
     let left = mark.right() + 10.0;
     let (name_y, status_y) = if m.status.is_empty() { (rect.center().y, 0.0) } else { (rect.center().y - 8.0, rect.center().y + 9.0) };
