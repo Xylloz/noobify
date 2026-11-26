@@ -88,6 +88,7 @@ fn track(v: &Value, album: Option<&Value>) -> Option<Track> {
         duration_ms: v["duration"].as_u64().unwrap_or(0) as u32 * 1000,
         uploader: String::new(),
         added_at: 0,
+        from: None,
     })
 }
 

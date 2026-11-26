@@ -686,8 +686,17 @@ impl PlayerHandle {
         self.state.locked().move_upcoming(from, to);
     }
 
-    /// Adds several songs to the end of the queue.
-    pub fn enqueue_all(&self, tracks: Vec<Track>) {
+    /// Adds several songs to the end of the queue, as the listener's own (see
+    /// `Track::from`: songs queued by hand count as themselves, whatever list they
+    /// were queued from).
+    pub fn enqueue_all(&self, mut tracks: Vec<Track>) {
+        crate::jump::tag(&mut tracks, None);
+        self.enqueue_listed(tracks);
+    }
+
+    /// Adds the rest of a list that is playing to the end of the queue (songs that
+    /// arrived after Play, a radio's next batch), each still saying which list it is.
+    pub fn enqueue_listed(&self, tracks: Vec<Track>) {
         let tracks: Vec<Track> = tracks.into_iter().filter(|t| !t.unloaded()).collect();
         if !tracks.is_empty() && crate::along::ask(crate::along::Ask::Queue(tracks.clone(), false)) {
             return;
@@ -709,6 +718,7 @@ impl PlayerHandle {
 
     /// Inserts right after the current track, or appends to the end.
     pub fn enqueue(&self, track: Track, next: bool) {
+        let track = Track { from: None, ..track };
         if crate::along::ask(crate::along::Ask::Queue(vec![track.clone()], next)) {
             return;
         }
@@ -1384,7 +1394,8 @@ impl Engine {
         let add = move |state: &Mutex<State>, found: Vec<Track>| {
             let mut s = state.locked();
             if s.current().is_some_and(|t| t.uri == playing) {
-                let fresh: Vec<Track> = found.into_iter().filter(|t| !s.queue.iter().any(|q| q.uri == t.uri) && !crate::dig::unwanted(t)).take(ADD).collect();
+                // (Each counts as itself, not as the list that ran out: see `jump`.)
+                let fresh: Vec<Track> = found.into_iter().filter(|t| !s.queue.iter().any(|q| q.uri == t.uri) && !crate::dig::unwanted(t)).take(ADD).map(|t| Track { from: None, ..t }).collect();
                 s.auto.extend(fresh.iter().map(|t| t.uri.clone()));
                 s.append(fresh);
             }
@@ -1577,6 +1588,7 @@ impl Engine {
                     duration_ms: 0, // filled in when the track starts playing
                     uploader: String::new(),
                     added_at: 0,
+                    from: None,
                 })
             })
             .collect())
@@ -1759,6 +1771,7 @@ fn track_from(t: &librespot_metadata::Track) -> Track {
         duration_ms: t.duration.max(0) as u32,
         uploader: String::new(),
         added_at: 0,
+        from: None,
         credits,
     }
 }

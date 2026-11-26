@@ -2308,7 +2308,7 @@ impl App {
                 let fit = (((width + CARD_GAP) / (CARD_MIN + CARD_GAP)).floor() as usize).max(1);
                 let card_w = (width - (fit - 1) as f32 * CARD_GAP) / fit as f32;
                 // Without what the listener turned down.
-                let wanted: Vec<&Card> = s.cards.iter().filter(|c| !crate::dig::turned_down(&passed, &c.id, if s.kind == Kind::Artist { &c.name } else { &c.sub })).collect();
+                let wanted: Vec<(Kind, &Card)> = s.cards.iter().enumerate().map(|(i, c)| (s.kind_of(i), c)).filter(|(kind, c)| !crate::dig::turned_down(&passed, &c.id, if *kind == Kind::Artist { &c.name } else { &c.sub })).collect();
                 if wanted.is_empty() && !s.cards.is_empty() {
                     continue;
                 }
@@ -2328,28 +2328,30 @@ impl App {
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(CARD_GAP, CARD_GAP);
-                    for c in cards.iter().copied() {
-                        let (clicked, resp, to_artist) = card(ui, c, s.kind, card_w.floor());
+                    for &(kind, c) in cards {
+                        let (clicked, resp, to_artist) = card(ui, c, kind, card_w.floor());
                         match (clicked, to_artist) {
                             (_, Some(nav)) => act = Some(Act::Open(nav)),
-                            (Some(true), _) => act = Some(Act::PlayCard(s.kind, c.clone())),
-                            (Some(false), _) => act = Some(Act::Open(nav_for(s.kind, c))),
+                            (Some(true), _) => act = Some(Act::PlayCard(kind, c.clone())),
+                            (Some(false), _) => act = Some(Act::Open(nav_for(kind, c))),
                             _ => {}
                         }
-                        if resp.hovered() && matches!(s.kind, Kind::Album | Kind::Artist) {
-                            warm = Some(nav_for(s.kind, c));
+                        if resp.hovered() && matches!(kind, Kind::Album | Kind::Artist) {
+                            warm = Some(nav_for(kind, c));
                         }
                         // Its radio, wherever it is; on Home, what it says shapes what
-                        // Home, the crates and Up next put forward.
-                        let radio = crate::cards::menu(s.kind, &crate::cards::Place::default());
-                        let pass = is_home && s.kind != Kind::Liked;
+                        // Home, the crates and Up next put forward. (Nothing to turn down in
+                        // the listener's own lists, Jump back in's included, or a radio.)
+                        let radio = crate::cards::menu(kind, &crate::cards::Place::default());
+                        let own = kind == Kind::Liked || kind == Kind::Playlist && s.kind != Kind::Playlist;
+                        let pass = is_home && s.kind != Kind::Liked && !own && kind != Kind::Radio;
                         if c.id.starts_with("crates:") || (radio.is_empty() && !pass) {
                             continue;
                         }
                         resp.context_menu(|ui| {
                             for a in &radio {
                                 if crate::cards::item(ui, *a).clicked() {
-                                    act = crate::list_radio(s.kind, c, None).map(|r| Act::Open(Nav::Radio(r)));
+                                    act = crate::list_radio(kind, c, None).map(|r| Act::Open(Nav::Radio(r)));
                                     ui.close();
                                 }
                             }
@@ -2367,7 +2369,7 @@ impl App {
                                 if item_for(ui, NotInterested, &format!("Not interested in {name}"), "Hides this crate and puts less of its kind of music forward").clicked() {
                                     picked = Some(vec![(2, name.to_owned(), name.to_owned())]);
                                 }
-                            } else if s.kind == Kind::Artist {
+                            } else if kind == Kind::Artist {
                                 if item_for(ui, NotInterested, &format!("Not interested in {}", c.name), "").clicked() {
                                     picked = Some(vec![song, (1, c.name.clone(), c.name.clone())]);
                                 }
@@ -2375,7 +2377,7 @@ impl App {
                                 if crate::songs::item(ui, NotInterested).clicked() {
                                     picked = Some(vec![song]);
                                 }
-                                if s.kind == Kind::YtVideo && !c.sub.is_empty() && item_for(ui, NotInterested, &format!("Not interested in {}", c.sub), "Stops suggesting anything from them").clicked() {
+                                if kind == Kind::YtVideo && !c.sub.is_empty() && item_for(ui, NotInterested, &format!("Not interested in {}", c.sub), "Stops suggesting anything from them").clicked() {
                                     picked = Some(vec![(1, c.sub.clone(), c.sub.clone())]);
                                 }
                             }
@@ -2433,14 +2435,18 @@ impl App {
                         pl.play_tracks(vec![self.page.tracks[i].clone()], 0);
                     } else {
                         // Play what is listed, as it is sorted and kept to, from the chosen row.
-                        let (songs, at) = crate::arrange::queue(&self.page.tracks, &shown, i);
+                        // (Each saying which list it is, if the page is one: see `jump`.)
+                        let (mut songs, at) = crate::arrange::queue(&self.page.tracks, &shown, i);
+                        crate::jump::tag(&mut songs, self.page_source());
                         pl.play_tracks(songs, at);
                     }
                 }
             }
             Some(Act::Shuffle) => {
                 if let (Some(pl), false) = (&self.player, shown.is_empty()) {
-                    pl.play_shuffled(list());
+                    let mut songs = list();
+                    crate::jump::tag(&mut songs, self.page_source());
+                    pl.play_shuffled(songs);
                 }
             }
             Some(Act::Toggle) => {
@@ -4543,7 +4549,7 @@ impl App {
                     *n += 1;
                 }
                 if !self.recent_folded.contains(head) {
-                    rows.push(Row::Song(t));
+                    rows.push(Row::Song(&t.track));
                 }
             }
             let mut fold = None;

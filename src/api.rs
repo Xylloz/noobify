@@ -50,6 +50,11 @@ pub struct Track {
     /// Spotify or the times kept here say, and for a song put in a playlist here, when
     /// it was put in.
     pub added_at: u64,
+    /// The list (album, playlist, radio…) this song was queued from, while it is in
+    /// the queue: what Home's Jump back in counts it towards (see `jump`). Only the
+    /// queue knows it, so it goes nowhere else: not to files, not to a party.
+    #[serde(skip)]
+    pub from: Option<Arc<crate::jump::Source>>,
 }
 
 impl Track {
@@ -152,6 +157,7 @@ fn track(v: &Value, album: Option<&Card>) -> Option<Track> {
         duration_ms: v["duration_ms"].as_u64().unwrap_or(0) as u32,
         uploader: String::new(),
         added_at: 0,
+        from: None,
     })
 }
 
