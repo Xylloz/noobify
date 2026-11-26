@@ -1079,6 +1079,11 @@ fn status_here(ours: bool, loading: bool, failed: bool, playing: bool, current: 
 
 /// How the song plays here for the host, as its party is told.
 fn own_status() -> String {
+    // A showcase plays nothing but looks as if it does (its visualiser moves), so its
+    // demo party's host is playing too, as everyone else in it is.
+    if crate::showcase() && DEMO.load(Ordering::Relaxed) {
+        return PLAYING.into();
+    }
     let Some(player) = crate::remote::player() else { return String::new() };
     let s = player.state.lock().unwrap();
     let current = s.current().cloned();
@@ -1349,11 +1354,45 @@ static DEMO: AtomicBool = AtomicBool::new(false);
 /// `--demo --party`: a party hosted here to look at, with friends in it who aren't
 /// really there: three who said who they are (two with pictures; one playing from
 /// SoundCloud, one getting the song ready), one on an older noobify, someone knocking,
-/// and songs in the queue (`coming`, by uri) added by them.
+/// and songs in the queue (`coming`, by uri) added by them. A showcase set with a
+/// `party` has its own made-up friends instead, every one named and with their picture
+/// (see `ShowSet`).
 pub fn demo_party(coming: Vec<String>) {
     DEMO.store(true, Ordering::Relaxed);
     STARTED.store(true, Ordering::Relaxed);
-    LISTENERS.store(4, Ordering::Relaxed);
+    let set = crate::show_set().filter(|s| !s.party.is_empty());
+    let friends: Vec<(String, String, &str, Option<Vec<u8>>)> = match set {
+        Some(set) => set.party.iter().enumerate().map(|(i, f)| (format!("demofriend{i:04}"), f.name.clone(), show_status(&f.status), crate::show_bytes(&f.picture).and_then(|b| crate::profile::shrunk(&b, u32::MAX)))).collect(),
+        None => demo_friends(),
+    };
+    // The demo's own party has one more, on an older noobify, who says no name.
+    LISTENERS.store(friends.len() + usize::from(set.is_none()), Ordering::Relaxed);
+    let mut roster = ROSTER.lock().unwrap();
+    roster.clear();
+    for (by, name, status, picture) in &friends {
+        let id = public_id(by);
+        keep_face(&id, picture.clone());
+        roster.push((by.clone(), Member { id, name: name.clone(), status: (*status).into(), lead: true }));
+    }
+    for (uri, (by, ..)) in coming.iter().skip(1).step_by(2).zip(friends.iter().cycle()) {
+        added(uri, &public_id(by));
+    }
+    drop(roster);
+    let knock = set.map(|s| s.knock.clone()).filter(|k| !k.is_empty()).unwrap_or_else(|| "Dee".into());
+    asked_to_join(Request { id: "demo-knock".into(), name: knock, discord: false });
+}
+
+/// How the song plays for a showcase friend, from the word their entry has for it.
+fn show_status(word: &str) -> &'static str {
+    match word {
+        "soundcloud" => STOOD_IN,
+        "ready" => GETTING_READY,
+        _ => PLAYING,
+    }
+}
+
+/// The demo party's own friends: by, name, how it plays for them, picture.
+fn demo_friends() -> Vec<(String, String, &'static str, Option<Vec<u8>>)> {
     let picture = |a: [u8; 3], b: [u8; 3]| {
         let img = image::RgbImage::from_fn(64, 64, |x, y| {
             let t = (x + y) as f32 / 126.0;
@@ -1364,18 +1403,7 @@ pub fn demo_party(coming: Vec<String>) {
         crate::profile::shrunk(&png, 128)
     };
     let friends = [("demoana000001", "Ana", PLAYING, Some(([255, 120, 90], [120, 40, 200]))), ("demobo0000002", "Bo", STOOD_IN, Some(([40, 200, 160], [20, 60, 140]))), ("democy0000003", "Cy", GETTING_READY, None)];
-    let mut roster = ROSTER.lock().unwrap();
-    roster.clear();
-    for (by, name, status, colours) in friends {
-        let id = public_id(by);
-        keep_face(&id, colours.and_then(|(a, b)| picture(a, b)));
-        roster.push((by.to_owned(), Member { id, name: name.into(), status: status.into(), lead: true }));
-    }
-    for (uri, (by, ..)) in coming.iter().skip(1).step_by(2).zip(friends.iter().cycle()) {
-        added(uri, &public_id(by));
-    }
-    drop(roster);
-    asked_to_join(Request { id: "demo-knock".into(), name: "Dee".into(), discord: false });
+    friends.into_iter().map(|(by, name, status, colours)| (by.to_owned(), name.to_owned(), status, colours.and_then(|(a, b)| picture(a, b)))).collect()
 }
 
 /// The party is over for this host: nobody is in it, nothing was added by anyone.
@@ -2551,6 +2579,19 @@ fn carry_out(a: &mut Along, ahead: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn showcase_friends_say_how_it_plays_for_them() {
+        assert_eq!(super::show_status("soundcloud"), super::STOOD_IN);
+        assert_eq!(super::show_status("ready"), super::GETTING_READY);
+        assert_eq!(super::show_status(""), super::PLAYING);
+        assert_eq!(super::show_status("playing"), super::PLAYING);
+        // A set from before parties had friends of its own still reads, with none.
+        let set: crate::ShowSet = serde_json::from_str(r#"{"songs": [], "artists": [], "playlists": [], "lyrics": []}"#).unwrap();
+        assert!(set.party.is_empty() && set.knock.is_empty());
+        let set: crate::ShowSet = serde_json::from_str(r#"{"songs": [], "artists": [], "playlists": [], "lyrics": [], "party": [{"name": "Juno", "picture": "friend-1.jpg"}, {"name": "Rafa", "status": "ready"}]}"#).unwrap();
+        assert_eq!((set.party[0].picture.as_str(), set.party[1].status.as_str()), ("friend-1.jpg", "ready"));
+    }
+
     #[test]
     fn rooms_and_keys_are_random_and_fit_the_relay() {
         let (a, b) = (super::random_id(22), super::random_id(22));
