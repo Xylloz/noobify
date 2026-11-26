@@ -661,49 +661,8 @@ b { font-weight: 650; color: var(--text); }
   .cards-4 { grid-template-columns: repeat(4, 1fr); }
 }
 
-/* The party: the app's panel, its friends coming in one by one. */
+/* The party: the app filmed with its party panel open. */
 .party-stage { position: relative; }
-.party-panel {
-  position: absolute;
-  right: -8px;
-  bottom: -36px;
-  width: min(290px, 52%);
-  border-radius: 12px;
-  overflow: hidden;
-  background: var(--surface-solid);
-  box-shadow: 0 30px 70px -20px var(--shade), 0 0 0 1px var(--border-strong);
-}
-.party-panel img { width: 100%; }
-@media (max-width: 619px) {
-  .party-panel { position: relative; right: auto; bottom: auto; width: min(290px, 100%); margin: -60px 12px 0 auto; }
-}
-.js .party-panel .row1, .js .party-panel .row2, .js .party-panel .row3, .js .party-panel .row4 {
-  transform-origin: top;
-}
-.js .party-panel.playing .row1, .js .party-panel.playing .row2, .js .party-panel.playing .row3, .js .party-panel.playing .row4 {
-  animation: join 9s cubic-bezier(0.2, 0.7, 0.2, 1) infinite both;
-}
-.js .party-panel.playing .row2 { animation-name: join2; }
-.js .party-panel.playing .row3 { animation-name: join3; }
-.js .party-panel.playing .row4 { animation-name: join4; }
-/* Each friend comes in a beat after the last; all go together at the loop's end. */
-@keyframes join {
-  0%, 6% { opacity: 0; transform: translateX(24px); max-height: 0; }
-  12%, 92% { opacity: 1; transform: none; max-height: 47px; }
-  100% { opacity: 0; transform: none; max-height: 47px; }
-}
-@keyframes join2 {
-  0%, 22% { opacity: 0; transform: translateX(24px); max-height: 0; }
-  28%, 92% { opacity: 1; transform: none; max-height: 47px; }
-  100% { opacity: 0; transform: none; max-height: 47px; }
-}
-@keyframes join3 {
-  0%, 38% { opacity: 0; transform: translateX(24px); max-height: 0; }
-  44%, 92% { opacity: 1; transform: none; max-height: 47px; }
-  100% { opacity: 0; transform: none; max-height: 47px; }
-}
-@keyframes join4 {
-  0%, 54% { opacity: 0; transform: translateX(24px); max-height: 0; }
   60%, 92% { opacity: 1; transform: none; max-height: 47px; }
   100% { opacity: 0; transform: none; max-height: 47px; }
 }
@@ -912,23 +871,7 @@ html:not(.js) .theme-track { grid-auto-flow: row; grid-template-columns: repeat(
 .page li { margin-bottom: 8px; }
 .page code { font: 0.9em var(--mono); background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 1px 6px; }
 
-/* The demos (/demos/): small working pieces of the app, painted in the page's
-   colours, so a theme picked above repaints them too. */
-[data-demo] {
-  --demo-bg: var(--surface-solid);
-  --demo-surface: var(--surface);
-  --demo-border: var(--border);
-  --demo-text: var(--text);
-  --demo-dim: var(--dim);
-  --demo-accent: var(--accent);
-  --demo-accent-2: var(--accent-2);
-  --demo-on-accent: var(--on-accent);
-  --demo-radius: var(--radius);
-  --demo-font: var(--mono);
-  min-width: 0;
-  box-shadow: 0 30px 80px -40px var(--shade);
-  border-radius: var(--radius);
-}
+/* A row: copy beside a clip of the app. */
 .demo-row { display: grid; gap: 28px; align-items: center; margin-top: 72px; }
 .demo-row .copy { max-width: 520px; }
 .demo-row h3 { font-size: clamp(1.25rem, 2.6vw, 1.6rem); margin-bottom: 12px; }
@@ -937,14 +880,6 @@ html:not(.js) .theme-track { grid-auto-flow: row; grid-template-columns: repeat(
   .demo-row-flip { grid-template-columns: 1.45fr 1fr; }
   .demo-row-flip > :first-child { order: 2; }
 }
-/* What a demo is until it starts, or without script. */
-[data-demo]:not([data-demo-state="ready"]) {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  padding: 20px;
-}
-.demo-fallback { margin: 0; color: var(--dim); }
-ol.demo-fallback { padding-left: 22px; font: 600 1.05rem/1.7 var(--mono); }
 
 /* Things come in as they're scrolled to, unless motion is unwelcome. */
 .js .reveal {
@@ -957,6 +892,5 @@ ol.demo-fallback { padding-left: 22px; font: 600 1.05rem/1.7 var(--mono); }
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   .js .reveal { opacity: 1; transform: none; transition: none; }
-  .js .party-panel.playing .row1, .js .party-panel.playing .row2, .js .party-panel.playing .row3, .js .party-panel.playing .row4 { animation: none; }
   .btn, .cards li, body, .band-alt { transition: none; }
 }

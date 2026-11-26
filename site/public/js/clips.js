@@ -1,0 +1,105 @@
+// The site's clips: noobify itself, filmed (an offscreen run with --record, see
+// src/record.rs), each over its poster, a still of the same run. A clip loads as it
+// comes near and plays while it can be seen; for anyone who asks for less motion, and
+// without script, the poster is all there is. Each comes in the page's colours: the
+// app's Light theme on a light page, Skyline on a dark one.
+//
+// <div class="clip clip-NAME" data-clip="NAME"><picture>…</picture><video muted loop
+// playsinline preload="none"></video></div>, with /img/clips/NAME-dark|light.webm|mp4.
+(() => {
+  const root = document.documentElement;
+  const still = matchMedia("(prefers-reduced-motion: reduce)");
+  const day = matchMedia("(prefers-color-scheme: light)");
+  // A theme the page was painted in (the home page's picker) wins over the system's.
+  const tone = () => (root.dataset.theme ? (root.dataset.theme === "light" ? "light" : "dark") : day.matches ? "light" : "dark");
+
+  const clips = [];
+
+  // The clip's video in the colours wanted, from where it had got to.
+  function load(c) {
+    // (A clip can keep to one, data-tone="dark" or "light", as the gallery's do.)
+    const want = c.el.dataset.tone || tone();
+    if (c.tone === want) return;
+    const at = c.tone ? c.video.currentTime : 0;
+    c.tone = want;
+    const base = `/img/clips/${c.name}-${want}`;
+    c.video.replaceChildren(
+      ...[
+        ["webm", "video/webm"],
+        ["mp4", "video/mp4"],
+      ].map(([ext, type]) => Object.assign(document.createElement("source"), { src: `${base}.${ext}`, type })),
+    );
+    c.video.load();
+    if (at) c.video.addEventListener("loadedmetadata", () => (c.video.currentTime = at), { once: true });
+  }
+
+  // The poster's light sources go by the system's colours, unless the page was painted.
+  function poster(c) {
+    const painted = root.dataset.theme;
+    for (const s of c.el.querySelectorAll("picture source[data-day]")) {
+      s.media = painted ? (tone() === "light" ? "all" : "not all") : s.dataset.day;
+    }
+  }
+
+  function update(c) {
+    poster(c);
+    // (Nothing is fetched that won't be played.)
+    if (c.near && !still.matches) load(c);
+    if (c.seen && !still.matches) {
+      c.video.play().catch(() => {});
+    } else {
+      c.video.pause();
+      if (still.matches) c.el.classList.remove("live");
+    }
+  }
+
+  function start() {
+    for (const el of document.querySelectorAll("[data-clip]")) {
+      const video = el.querySelector("video");
+      if (!video) continue;
+      const c = { el, video, name: el.dataset.clip, tone: "", near: false, seen: false };
+      for (const s of el.querySelectorAll("picture source[media]")) s.dataset.day = s.media;
+      // Shown once it moves, so the poster never gives way to a blank frame.
+      video.addEventListener("playing", () => el.classList.add("live"));
+      clips.push(c);
+    }
+    if (!clips.length) return;
+    const byEl = new Map(clips.map((c) => [c.el, c]));
+    if (!("IntersectionObserver" in window)) {
+      clips.forEach((c) => ((c.near = c.seen = true), update(c)));
+    } else {
+      // Fetched a screen ahead; played only while some of it can be seen.
+      const near = new IntersectionObserver(
+        (seen) => {
+          for (const e of seen) {
+            const c = byEl.get(e.target);
+            if (e.isIntersecting && !c.near) {
+              c.near = true;
+              update(c);
+            }
+          }
+        },
+        { rootMargin: "100% 0px" },
+      );
+      const view = new IntersectionObserver(
+        (seen) => {
+          for (const e of seen) {
+            const c = byEl.get(e.target);
+            c.seen = e.isIntersecting;
+            if (c.seen) c.near = true;
+            update(c);
+          }
+        },
+        { threshold: 0.15 },
+      );
+      clips.forEach((c) => (near.observe(c.el), view.observe(c.el)));
+    }
+    const all = () => clips.forEach(update);
+    still.addEventListener("change", all);
+    day.addEventListener("change", all);
+    new MutationObserver(all).observe(root, { attributes: true, attributeFilter: ["data-theme"] });
+  }
+
+  if (document.readyState === "loading") addEventListener("DOMContentLoaded", start);
+  else start();
+})();

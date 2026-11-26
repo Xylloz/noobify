@@ -1,8 +1,5 @@
 <!doctype html>
-<!-- data-demos: the /demos/ components this page loads into its [data-demo] mounts
-     (search dig party lyrics visualiser). Until one has started, and if
-     one can't load, each mount keeps the screenshot inside it. -->
-<html lang="en" data-demos="search dig party lyrics visualiser">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -27,8 +24,10 @@
 <link rel="preload" href="/v/d/fonts/instrument-serif-italic.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/v/d/fonts/instrument-sans.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" as="image" type="image/avif" imagesrcset="/img/vb-skyline-960.avif 960w, /img/vb-skyline-1440.avif 1440w, /img/vb-skyline-1920.avif 1920w" imagesizes="(max-aspect-ratio: 16/9) 178vh, 100vw">
+<link rel="stylesheet" href="/css/clips.css">
 <link rel="stylesheet" href="/v/d/d.css">
 <script src="/v/d/d.js"></script>
+<script src="/js/clips.js" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -139,14 +138,14 @@
           <h3>Sing along, or watch.</h3>
           <p>Synced lyrics, word by word when the timing's there, beside the official video lined up with the record.</p>
         </div>
-        <div class="mount" data-demo="lyrics">
-          <div class="crop demo-fallback c-lyrics">
-            <picture>
-              <source type="image/avif" srcset="/img/hero-ember-1600.avif">
-              <source type="image/webp" srcset="/img/hero-ember-1600.webp">
-              <img src="/img/hero-ember-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="Lyrics of See You Again, the line being sung lit in orange.">
-            </picture>
-          </div>
+        <div class="clip clip-lyrics" data-clip="lyrics">
+          <picture>
+            <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/lyrics-light.avif">
+            <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/lyrics-light.webp">
+            <source type="image/avif" srcset="/img/clips/lyrics-dark.avif">
+            <img src="/img/clips/lyrics-dark.webp" width="1192" height="808" loading="lazy" decoding="async" alt="noobify's Now Playing page: a song's synced lyrics moving up line by line, the line being sung lit, over the Stage visualiser.">
+          </picture>
+          <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
         </div>
       </article>
 
@@ -180,14 +179,14 @@
           <h3>See the song.</h3>
           <p>Stage, a club's wall of light. Aurora, with sparks thrown up by the kicks. Or the classic bars.</p>
         </div>
-        <div class="mount" data-demo="visualiser">
-          <div class="media demo-fallback">
-            <picture>
-              <source type="image/avif" srcset="/img/stage-poster-640.avif 640w, /img/stage-poster-1024.avif 1024w" sizes="(min-width: 1240px) 840px, calc(100vw - 80px)">
-              <source type="image/webp" srcset="/img/stage-poster-640.webp 640w, /img/stage-poster-1024.webp 1024w" sizes="(min-width: 1240px) 840px, calc(100vw - 80px)">
-              <img src="/img/stage-poster-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="The Stage visualiser: a wall of light in rows, tallest in the middle, over a floor that shines it back.">
-            </picture>
-          </div>
+        <div class="clip clip-viz" data-clip="viz">
+          <picture>
+            <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/viz-light.avif">
+            <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/viz-light.webp">
+            <source type="image/avif" srcset="/img/clips/viz-dark.avif">
+            <img src="/img/clips/viz-dark.webp" width="1600" height="730" loading="lazy" decoding="async" alt="Now Playing with the visualiser under the cover: Stage, a wall of light in rows, then Aurora, then the classic bars, as its button steps through them.">
+          </picture>
+          <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
         </div>
       </article>
 
@@ -198,15 +197,15 @@
           <p>Send the invite link and up to ten friends listen with you, in time. The controls are shared from the start, so anyone can play, pause or skip, and a new song starts for everyone together. One shared queue, each song wearing who added it, and the room closes when the last person leaves. No Premium, no accounts.</p>
           <p class="aside">The people are made up. <em>The music is real.</em></p>
         </div>
-          <div class="mount" data-demo="party">
-            <div class="crop demo-fallback c-party">
-              <picture>
-                <source type="image/avif" srcset="/img/party-1600.avif">
-                <source type="image/webp" srcset="/img/party-1600.webp">
-                <img src="/img/party-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="The listening party panel: maya hosting, four friends in the party, how the song is playing for each, and one asking to join.">
-              </picture>
-            </div>
-          </div>
+        <div class="clip clip-party" data-clip="party">
+          <picture>
+            <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/party-light.avif">
+            <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/party-light.webp">
+            <source type="image/avif" srcset="/img/clips/party-dark.avif">
+            <img src="/img/clips/party-dark.webp" width="1400" height="864" loading="lazy" decoding="async" alt="The listening party panel: maya hosting, then juno, rafa.wav, kenji and lou coming in one by one, each with how the song is playing for them, and sol asking to join.">
+          </picture>
+          <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+        </div>
       </article>
 
       <article class="tile t-dig reveal">
@@ -215,14 +214,14 @@
           <h3>Music you'd never have found.</h3>
           <p>An endless shuffle through more than 150 crates, scenes from one place and time, from Nigerian afrobeat to Seoul's hip-hop. Inside a crate, the less-played songs come forward.</p>
         </div>
-        <div class="mount" data-demo="dig">
-          <div class="crop demo-fallback c-dig">
-            <picture>
-              <source type="image/avif" srcset="/img/dig-1600.avif">
-              <source type="image/webp" srcset="/img/dig-1600.webp">
-              <img src="/img/dig-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="Crates by place: West and Central Africa, with crates for 1970s Nigerian afrobeat, Ghanaian highlife, Afro-funk, soukous and more.">
-            </picture>
-          </div>
+        <div class="clip clip-dig" data-clip="dig">
+          <picture>
+            <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/dig-light.avif">
+            <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/dig-light.webp">
+            <source type="image/avif" srcset="/img/clips/dig-dark.avif">
+            <img src="/img/clips/dig-dark.webp" width="888" height="798" loading="lazy" decoding="async" alt="The Dig and its filters: Jazz, then Latin America, the 1970s and under 25 thousand plays picked one after another.">
+          </picture>
+          <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
         </div>
       </article>
 
@@ -232,21 +231,14 @@
           <h3>One box. Every source.</h3>
           <p>Search everything at once, or paste any Spotify, YouTube or SoundCloud playlist link to open it. Wrong upload? Pick another and it remembers.</p>
         </div>
-        <div class="mount" data-demo="search">
-          <div class="demo-fallback">
-            <div class="crop crop-bar c-search">
-              <picture>
-                <source type="image/avif" srcset="/img/hero-skyline-1600.avif">
-                <source type="image/webp" srcset="/img/hero-skyline-1600.webp">
-                <img src="/img/hero-skyline-1024.png" width="1600" height="1000" loading="lazy" decoding="async" alt="noobify's search box: Search songs, or paste a Spotify, YouTube or SoundCloud link.">
-              </picture>
-            </div>
-            <ul class="links" aria-label="Links that open in noobify">
-              <li><code>open.spotify.com/playlist/…</code></li>
-              <li><code>youtube.com/playlist?list=…</code></li>
-              <li><code>soundcloud.com/…/sets/…</code></li>
-            </ul>
-          </div>
+        <div class="clip clip-search" data-clip="search">
+          <picture>
+            <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/search-light.avif">
+            <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/search-light.webp">
+            <source type="image/avif" srcset="/img/clips/search-dark.avif">
+            <img src="/img/clips/search-dark.webp" width="918" height="912" loading="lazy" decoding="async" alt="Typing travis into noobify's search: Travis Scott's songs, each marked with where it plays from, with tabs for YouTube, SoundCloud and Spotify, and his albums under them.">
+          </picture>
+          <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
         </div>
       </article>
 

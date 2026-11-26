@@ -205,6 +205,7 @@ impl eframe::App for App {
         if raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::MouseWheel { .. } | egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Touch { .. })) {
             crate::discord::touched();
         }
+        crate::record::keys(raw);
         static SPIN: std::sync::Mutex<Option<(std::time::Instant, f32)>> = std::sync::Mutex::new(None);
         let mut spin = SPIN.lock().unwrap();
         for event in &mut raw.events {
@@ -226,6 +227,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        crate::record::frame(&ctx);
         self.poll(&ctx);
         // Once a song is on, its cover is the backdrop everywhere; the wallpaper is for
         // a fresh start with nothing played yet.

@@ -6,23 +6,6 @@ root.classList.add("js");
 
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 
-// The demos that can take a slot's place: each is /demos/NAME.js and .css, loaded
-// when its slot comes near. Until one loads, or if it can't, the slot keeps the
-// picture it was written with. Only the demos <html data-demos="..."> names are
-// asked for, so a demo that isn't on the site yet costs no request and no error.
-const DEMOS = (root.dataset.demos || "").split(/\s+/).filter(Boolean);
-const loaded = new Set();
-function loadDemo(name) {
-  if (loaded.has(name) || !DEMOS.includes(name)) return;
-  loaded.add(name);
-  const css = document.createElement("link");
-  css.rel = "stylesheet";
-  css.href = `/demos/${name}.css`;
-  css.onerror = () => css.remove();
-  document.head.append(css);
-  import(`/demos/${name}.js`).catch(() => css.remove());
-}
-
 addEventListener("DOMContentLoaded", () => {
   // The bar gets its glass once the cover has moved under it.
   const bar = document.getElementById("bar");
@@ -87,21 +70,4 @@ addEventListener("DOMContentLoaded", () => {
     { threshold: 0.25 },
   );
   videos.forEach((v) => lively.observe(v));
-
-  // Demos load as their slot comes within a screen of the view.
-  const slots = document.querySelectorAll("[data-demo]");
-  if ("IntersectionObserver" in window) {
-    const near = new IntersectionObserver(
-      (seen) => {
-        for (const e of seen) {
-          if (e.isIntersecting) {
-            loadDemo(e.target.dataset.demo);
-            near.unobserve(e.target);
-          }
-        }
-      },
-      { rootMargin: "100% 0px" },
-    );
-    slots.forEach((s) => near.observe(s));
-  }
 });

@@ -38,6 +38,7 @@ mod library;
 mod local;
 mod pin;
 mod radio;
+mod record;
 mod scale;
 mod search;
 mod versions;
@@ -1341,6 +1342,20 @@ pub(crate) fn show_set() -> Option<&'static ShowSet> {
 pub(crate) fn show_pic(file: &str) -> Option<String> {
     let dir = crate::args::var("NOOBIFY_DEMO_ART")?;
     Some(format!("file://{}/{file}", dir.replace('\\', "/")))
+}
+
+/// The demo's songs a search for `q` finds: those whose title, artist or album hold
+/// every word of it, the title's own first.
+fn demo_found(tracks: &[Track], q: &str) -> Vec<Track> {
+    let mut found: Vec<Track> = tracks.iter().filter(|t| holds_words(q, &format!("{} {} {}", t.name, t.artists, t.album))).cloned().collect();
+    found.sort_by_key(|t| !holds_words(q, &t.name));
+    found
+}
+
+/// Whether `text` holds every word of `q`, in any case.
+fn holds_words(q: &str, text: &str) -> bool {
+    let text = text.to_lowercase();
+    q.split_whitespace().all(|w| text.contains(&w.to_lowercase()))
 }
 
 /// A picture of the showcase set itself, by its file name (none for an empty name).
@@ -4403,13 +4418,23 @@ impl App {
                 ],
                 ..Default::default()
             },
-            Nav::Search(q) => Page {
-                label: "search",
-                title: format!("\"{q}\""),
-                tracks: tracks[..6].to_vec(),
-                sections: vec![shelf("Albums", Kind::Album, Self::demo_cards("Vela")), shelf("Artists", Kind::Artist, Self::demo_cards("Artist"))],
-                ..Default::default()
-            },
+            Nav::Search(q) => {
+                // The showcase's songs, albums and artists that the words find, as a
+                // search would.
+                let found = show_set().map(|_| demo_found(&tracks, q)).filter(|found| !found.is_empty());
+                let (mut albums, mut artists) = (Self::demo_cards("Vela"), Self::demo_cards("Artist"));
+                if found.is_some() {
+                    albums.retain(|c| holds_words(q, &format!("{} {}", c.name, c.sub)));
+                    artists.retain(|c| holds_words(q, &c.name));
+                }
+                Page {
+                    label: "search",
+                    title: format!("\"{q}\""),
+                    tracks: found.unwrap_or_else(|| tracks[..6].to_vec()),
+                    sections: [shelf("Albums", Kind::Album, albums), shelf("Artists", Kind::Artist, artists)].into_iter().filter(|s| !s.cards.is_empty()).collect(),
+                    ..Default::default()
+                }
+            }
             Nav::Radio(c) => Page { label: "radio", title: c.name.clone(), sub: format!("Songs like {}", c.sub), tracks, ..Default::default() },
             Nav::YouTube(url) if url == "crates:dig" => Page { label: "dig", title: "Dig".into(), sub: "An endless shuffle through 12 crates. It keeps going as you listen.".into(), tracks, ..Default::default() },
             _ => Page::default(),
@@ -4439,8 +4464,13 @@ impl App {
                     let song = Track { uri: format!("youtube:{id}"), name: named(2, "Music video"), artists: named(3, "Demo"), art_big: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")), duration_ms: 240_000, ..Self::demo_tracks().remove(0) };
                     p.play_tracks(vec![song], 0);
                 }
-                // (The showcase set's lyrics are its first song's.)
-                None => p.play_tracks(Self::demo_tracks(), if show_set().is_some() { 0 } else { 2 }),
+                // (The showcase set's lyrics are its first song's.) `--playing 12`: shown
+                // playing from 0:12 on, its lyrics and clock moving, though nothing is
+                // heard (for the site's clips).
+                None => match crate::args::all().skip_while(|a| a != "--playing").nth(1).and_then(|s| s.parse::<f32>().ok()) {
+                    Some(from) => p.seem_playing(Self::demo_tracks(), if show_set().is_some() { 0 } else { 2 }, (from * 1000.0) as u32),
+                    None => p.play_tracks(Self::demo_tracks(), if show_set().is_some() { 0 } else { 2 }),
+                },
             }
             let repaint = ctx.clone();
             p.media_keys(move || repaint.request_repaint());
@@ -4623,5 +4653,21 @@ mod link_tests {
         assert!(matches!(pasted("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"), Some(Nav::Playlist(_))));
         assert!(is_yt("https://spotify.link/ZcYhXRbPbBb"));
         assert!(pasted("just some words").is_none());
+    }
+}
+
+#[cfg(test)]
+mod demo_search {
+    use super::{Track, demo_found};
+
+    #[test]
+    fn finds_the_songs_every_word_is_in_titles_first() {
+        let song = |name: &str, artists: &str, album: &str| Track { name: name.into(), artists: artists.into(), album: album.into(), ..Default::default() };
+        let tracks = [song("Nights", "Frank Ocean", "Blonde"), song("Dreams", "Fleetwood Mac", "Rumours"), song("Blonde Radio", "Somebody", "Frank Ocean Tribute"), song("Ivy", "Frank Ocean", "Blonde")];
+        let names = |q: &str| demo_found(&tracks, q).into_iter().map(|t| t.name).collect::<Vec<_>>();
+        assert_eq!(names("frank ocean"), ["Nights", "Blonde Radio", "Ivy"]);
+        assert_eq!(names("blonde"), ["Blonde Radio", "Nights", "Ivy"]);
+        assert_eq!(names("DREAMS"), ["Dreams"]);
+        assert!(names("nothing like it").is_empty());
     }
 }

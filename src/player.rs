@@ -659,6 +659,18 @@ impl PlayerHandle {
         load_current(&self.tx, &self.loads);
     }
 
+    /// For the demo's clips (`--playing`): `tracks` queued and the one at `index` shown
+    /// playing from `from_ms`, its clock running, though nothing is loaded or heard.
+    pub fn seem_playing(&self, tracks: Vec<Track>, index: usize, from_ms: u32) {
+        let mut s = self.state.locked();
+        s.queue = tracks;
+        s.auto.clear();
+        s.mine.clear();
+        s.select(index);
+        s.set_pos(from_ms);
+        (s.playing, s.loading) = (true, false);
+    }
+
     /// A party's member played `first` from a list (see `along::obey`): it plays now,
     /// and `rest`, the rest of the list, comes after what anyone queued themselves.
     pub fn play_list_now(&self, first: Track, rest: Vec<Track>) {

@@ -398,14 +398,12 @@ figcaption { margin-top: 12px; font-size: 0.9rem; color: var(--dim); line-height
    then moved by its own size to the crop's corner. A crop keeps its shape (never
    stretched, which would zoom the picture and cut its side); a tile with more room
    than it needs keeps the slack between its copy and its picture. */
-.mount { margin-top: auto; min-width: 0; }
 .crop {
   position: relative; margin-top: auto; overflow: hidden; flex: none;
   aspect-ratio: var(--ar); border-radius: var(--r);
   border: 1px solid var(--line); background: #0b0d12;
   box-shadow: 0 16px 34px -22px var(--shade-deep);
 }
-.mount .crop { margin-top: 0; }
 .crop { container-type: size; }
 .crop picture { display: contents; }
 .crop img {
@@ -416,35 +414,15 @@ figcaption { margin-top: 12px; font-size: 0.9rem; color: var(--dim); line-height
 /* Each crop: its corner and width as parts of the 1600x1000 screenshot, and the
    frame's shape to match. The library is the app's middle panel, edge to edge. */
 .c-lib { --cx: 0.179; --cy: 0.068; --cw: 0.635; --ar: 1.24; }
-.c-lyrics { --cx: 0.452; --cy: 0.124; --cw: 0.37; --ar: 1.4; }
-.c-party { --cx: 0.52; --cy: 0.07; --cw: 0.48; --ar: 1.42; }
-.c-dig { --cx: 0.18; --cy: 0.07; --cw: 0.63; --ar: 1.95; }
-.c-search { --cx: 0.315; --cy: 0.012; --cw: 0.37; --ar: 12; }
 .c-stats { --cx: 0.19; --cy: 0.16; --cw: 0.6; --ar: 2.4; }
-.media { border-radius: var(--r); overflow: hidden; border: 1px solid var(--line); background: #000; box-shadow: 0 16px 34px -22px var(--shade-deep); }
-.media img { width: 100%; aspect-ratio: 16 / 10; object-fit: cover; }
 
-/* What the demos are painted in. */
-[data-demo] {
-  --demo-bg: var(--bg);
-  --demo-surface: var(--surface);
-  --demo-border: var(--line-strong);
-  --demo-text: var(--text);
-  --demo-dim: var(--dim);
-  --demo-accent: var(--accent);
-  --demo-accent-2: var(--accent-2);
-  --demo-on-accent: var(--on-accent);
-  --demo-radius: var(--r);
-  --demo-font: var(--sans);
-  /* Their buttons set as the page's are, in the app's mono. */
-  --demo-button-font: var(--mono);
-  --demo-control: 40px;
-  /* The lit lyric a line and a half down its box, the line before it fading out above. */
-  --demo-lyrics-height: 230px;
-  --demo-lyrics-lead: 56px;
+/* The clips (/css/clips.css), framed as the crops are and kept to their shape the
+   same way: a tile with room to spare keeps it above the clip. */
+.clip {
+  flex: none; margin-top: auto; min-width: 0;
+  --clip-radius: var(--r); --clip-border: var(--line); --clip-bg: #0b0d12;
+  --clip-shadow: 0 16px 34px -22px var(--shade-deep);
 }
-@media (max-width: 899px) { [data-demo] { --demo-control: 44px; } }
-[data-demo].demo-live > .demo-fallback { display: none; }
 
 /* Local first: where everything lives, written like a tape's J-card. */
 .jcard {
@@ -543,12 +521,6 @@ figcaption { margin-top: 12px; font-size: 0.9rem; color: var(--dim); line-height
 @media (min-width: 560px) { .dial-face { height: 160px; } }
 @media (min-width: 560px) and (max-width: 719px), (min-width: 1080px) { .dial-stations li:nth-child(n + 3) { display: block; } }
 
-.crop-bar { border-radius: 999px; }
-.links { display: grid; gap: 6px; margin-top: 14px; }
-.links li { display: flex; align-items: center; gap: 10px; font-size: 0.8rem; padding: 9px 12px; border-radius: var(--r-sm); background: var(--glass-hi); border: 1px solid var(--line); color: var(--dim); overflow: hidden; }
-.links li::after { content: "opens"; margin-left: auto; font: 500 0.66rem/1 var(--mono); text-transform: uppercase; letter-spacing: 0.08em; color: var(--accent); }
-.links code { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-
 .mini-list { display: grid; gap: 14px; }
 .mini-list dt { font: italic 400 1.45rem/1.1 var(--display); }
 .mini-list dd { margin-top: 3px; color: var(--dim); font-size: 0.9rem; line-height: 1.5; }
@@ -568,10 +540,10 @@ kbd {
 .mini-shot img { width: 100%; border-radius: 12px; box-shadow: 0 20px 40px -22px var(--shade-deep); }
 
 /* The bento. On a phone, one tile under another. From a tablet's width, a tile is
-   either a row (its copy beside its picture or demo, both centred on each other) or
+   either a row (its copy beside its picture or clip, both centred on each other) or
    a stack (copy over it), and tiles side by side are paired so their contents come
-   out about as tall; a demo in a stack that's been stretched by its neighbour takes
-   the slack itself (the demos grow into the room they're given). */
+   out about as tall; a stack stretched by its neighbour keeps the slack between its
+   copy and its picture. */
 @media (min-width: 720px) {
   /* Two columns: the wide tiles rows across both, Discovery and the keys a pair. */
   .bento { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-flow: row dense; }
@@ -596,14 +568,11 @@ kbd {
   .t-party, .t-radio { grid-column: span 4; }
   /* Stacks, whatever they were as rows. */
   .t-lyrics, .t-disk, .t-viz, .t-dig, .t-search, .t-stats, .t-mini { display: flex; align-items: stretch; gap: 22px; }
-  .t-lyrics > .mount, .t-viz > .mount, .t-dig > .mount, .t-search > .mount { flex: 1 0 auto; display: flex; flex-direction: column; margin-top: 0; }
-  .t-lyrics .mount > :not(.demo-fallback), .t-viz .mount > :not(.demo-fallback), .t-dig .mount > :not(.demo-fallback), .t-search .mount > :not(.demo-fallback) { flex: 1 0 auto; }
-  .t-disk > .jcard, .t-stats > .crop, .t-mini > .mini-shot { margin-top: auto; }
+  .t-disk > .jcard, .t-stats > .crop, .tile > .clip, .t-mini > .mini-shot { margin-top: auto; }
   .t-mini > .mini-shot { align-self: flex-start; }
-  /* The party: its copy beside a panel wide enough for the people and the queue side
-     by side. */
+  /* The party: its copy beside the clip of the app with its party panel. */
   .t-party { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.7fr); gap: 48px; align-items: center; padding: 40px 48px; }
-  .t-party > .mount { margin-top: 0; }
+  .t-party > .clip { margin-top: 0; }
   .t-radio { grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); padding: 40px 48px; gap: 64px; }
 }
 

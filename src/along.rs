@@ -1801,21 +1801,52 @@ pub fn demo_party(coming: Vec<String>) {
         Some(set) => set.party.iter().enumerate().map(|(i, f)| (format!("demofriend{i:04}"), f.name.clone(), show_status(&f.status), crate::show_bytes(&f.picture).and_then(|b| crate::profile::shrunk(&b, u32::MAX)))).collect(),
         None => demo_friends(),
     };
+    // (`--party arrive`: they come in one by one instead, see `demo_tick`.)
+    let arrive = crate::args::all().skip_while(|a| a != "--party").nth(1).as_deref() == Some("arrive");
     // The demo's own party has one more, on an older noobify, who says no name.
-    LISTENERS.store(friends.len() + usize::from(set.is_none()), Ordering::Relaxed);
-    let mut roster = ROSTER.lock().unwrap();
-    roster.clear();
+    LISTENERS.store(if arrive { 0 } else { friends.len() + usize::from(set.is_none()) }, Ordering::Relaxed);
+    let mut members = Vec::new();
     for (by, name, status, picture) in &friends {
         let id = public_id(by);
         keep_face(&id, picture.clone());
-        roster.push((by.clone(), Member { id, name: name.clone(), status: (*status).into(), lead: true }));
+        members.push((by.clone(), Member { id, name: name.clone(), status: (*status).into(), lead: true }));
     }
     for (uri, (by, ..)) in coming.iter().skip(1).step_by(2).zip(friends.iter().cycle()) {
         added(uri, &public_id(by));
     }
-    drop(roster);
     let knock = set.map(|s| s.knock.clone()).filter(|k| !k.is_empty()).unwrap_or_else(|| "Dee".into());
+    let mut roster = ROSTER.lock().unwrap();
+    roster.clear();
+    if arrive {
+        *DEMO_COMING.lock().unwrap() = Some((members, knock));
+        return;
+    }
+    roster.extend(members);
+    drop(roster);
     asked_to_join(Request::new("demo-knock", &knock, false));
+}
+
+/// `--party arrive`'s friends still to come in, and who knocks once they're all in.
+static DEMO_COMING: Mutex<Option<(Vec<(String, Member)>, String)>> = Mutex::new(None);
+
+/// `--party arrive`, each frame (`t`: the second of the recording, see `record`): from
+/// second 1 a friend comes in every second and a half, and after them someone knocks.
+pub fn demo_tick(t: f32) {
+    let mut coming = DEMO_COMING.lock().unwrap();
+    let Some((members, knock)) = coming.as_mut() else { return };
+    let mut roster = ROSTER.lock().unwrap();
+    let due = ((t - 1.0) / 1.5).floor();
+    if due < roster.len() as f32 {
+        return;
+    }
+    if members.is_empty() {
+        asked_to_join(Request::new("demo-knock", knock, false));
+        *coming = None;
+        return;
+    }
+    roster.push(members.remove(0));
+    LISTENERS.store(roster.len(), Ordering::Relaxed);
+    crate::remote::repaint();
 }
 
 /// `--offscreen --fake-ask <name>`: a test run is asked to let `name` listen along, as

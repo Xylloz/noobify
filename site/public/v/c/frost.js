@@ -69,44 +69,4 @@ addEventListener("DOMContentLoaded", () => {
     buttons.forEach((b) => b.addEventListener("click", () => show(b)));
   }
 
-  // Interactive demos (site/public/demos), for those the page lists in data-demos:
-  // each mount keeps its screenshot until its demo has drawn something of its own.
-  const wanted = (document.body.dataset.demos || "").split(/\s+/).filter(Boolean);
-  const mounts = [...document.querySelectorAll("[data-demo]")].filter((m) => wanted.includes(m.dataset.demo));
-  const fetched = new Set();
-  const load = (name) => {
-    if (fetched.has(name)) return;
-    fetched.add(name);
-    const css = document.createElement("link");
-    css.rel = "stylesheet";
-    css.href = `/demos/${name}.css`;
-    document.head.append(css);
-    const js = document.createElement("script");
-    js.src = `/demos/${name}.js`;
-    document.head.append(js);
-  };
-  for (const m of mounts) {
-    const drawn = new MutationObserver(() => {
-      if ([...m.children].some((c) => !c.classList.contains("demo-fallback"))) {
-        m.classList.add("demo-live");
-        drawn.disconnect();
-      }
-    });
-    drawn.observe(m, { childList: true });
-  }
-  if (mounts.length && "IntersectionObserver" in window) {
-    const near = new IntersectionObserver(
-      (seen) => {
-        for (const e of seen) {
-          if (!e.isIntersecting) continue;
-          load(e.target.dataset.demo);
-          near.unobserve(e.target);
-        }
-      },
-      { rootMargin: "600px 0px" },
-    );
-    mounts.forEach((m) => near.observe(m));
-  } else {
-    mounts.forEach((m) => load(m.dataset.demo));
-  }
 });
