@@ -202,6 +202,36 @@ impl State {
         start
     }
 
+    /// A list played from its song at `index` in a listening party: as alone (see
+    /// `PlayerHandle::play_tracks`), but the songs anyone queued themselves, still to
+    /// come, stay, in their order, between that song and the rest of the list; what
+    /// was to come of the last list played goes.
+    fn play_list(&mut self, tracks: Vec<Track>, index: usize) {
+        if tracks.is_empty() {
+            return;
+        }
+        let index = index.min(tracks.len() - 1);
+        let kept: Vec<Track> = self.upcoming().into_iter().filter_map(|i| self.queue.get(i)).filter(|t| self.mine.contains(&t.uri)).cloned().collect();
+        let kept: Vec<Track> = kept.into_iter().filter(|k| k.uri != tracks[index].uri).collect();
+        let n = kept.len();
+        let mut queue = tracks;
+        let after = queue.split_off(index + 1);
+        queue.extend(kept);
+        queue.extend(after);
+        self.mine = queue[index + 1..index + 1 + n].iter().map(|t| t.uri.clone()).collect();
+        self.queue = queue;
+        self.auto.clear();
+        self.select(index);
+        if self.shuffle {
+            // (Shuffled, the songs queued still come first, in their order.)
+            self.deal();
+            let first: Vec<usize> = (index + 1..index + 1 + n).collect();
+            self.order.retain(|i| !first.contains(i));
+            let at = (self.at + 1).min(self.order.len());
+            self.order.splice(at..at, first);
+        }
+    }
+
     /// See `PlayerHandle::carry_on`: `cur`, playing, then `tracks`. The order is theirs
     /// with shuffle on too (it is the party's, already).
     fn carry_on(&mut self, cur: Track, tracks: Vec<Track>) {
@@ -597,9 +627,10 @@ impl PlayerHandle {
     }
 
     pub fn play_tracks(&self, tracks: Vec<Track>, index: usize) {
-        // Listening along, the song is asked of the room's host instead.
-        if let Some(t) = tracks.get(index).filter(|t| !t.unloaded())
-            && crate::along::ask(crate::along::Ask::Song(t.clone()))
+        // Listening along, the song (and its list) is asked of the room's host instead.
+        if tracks.get(index).is_some_and(|t| !t.unloaded())
+            && crate::along::following().is_some()
+            && crate::along::ask(crate::along::Ask::Play(tracks.clone(), index))
         {
             return;
         }
@@ -611,15 +642,39 @@ impl PlayerHandle {
         }
         let index = chosen.and_then(|uri| tracks.iter().position(|t| t.uri == uri)).unwrap_or(0);
         let mut s = self.state.locked();
-        s.queue = tracks;
-        s.auto.clear();
-        s.mine.clear();
-        s.select(index);
-        if s.shuffle {
-            s.deal();
+        // Hosting a party, what anyone in it queued themselves stays, ahead of the list.
+        if crate::along::started() && crate::along::following().is_none() {
+            crate::along::host_listed(&tracks);
+            s.play_list(tracks, index);
+        } else {
+            s.queue = tracks;
+            s.auto.clear();
+            s.mine.clear();
+            s.select(index);
+            if s.shuffle {
+                s.deal();
+            }
         }
         drop(s);
         load_current(&self.tx, &self.loads);
+    }
+
+    /// A party's member played `first` from a list (see `along::obey`): it plays now,
+    /// and `rest`, the rest of the list, comes after what anyone queued themselves.
+    pub fn play_list_now(&self, first: Track, rest: Vec<Track>) {
+        let mut s = self.state.locked();
+        s.play_list(std::iter::once(first).chain(rest).collect(), 0);
+        drop(s);
+        load_current(&self.tx, &self.loads);
+    }
+
+    /// More of the list playing, at the end of the queue (not anyone's own queue: a list
+    /// played next takes its place, see `State::play_list`).
+    pub fn append_list(&self, tracks: Vec<Track>) {
+        let tracks: Vec<Track> = tracks.into_iter().filter(|t| !t.unloaded()).collect();
+        if self.state.locked().append(tracks) {
+            load_current(&self.tx, &self.loads);
+        }
     }
 
     pub fn jump(&self, index: usize) {
@@ -698,10 +753,12 @@ impl PlayerHandle {
     /// arrived after Play, a radio's next batch), each still saying which list it is.
     pub fn enqueue_listed(&self, tracks: Vec<Track>) {
         let tracks: Vec<Track> = tracks.into_iter().filter(|t| !t.unloaded()).collect();
-        if !tracks.is_empty() && crate::along::ask(crate::along::Ask::Queue(tracks.clone(), false)) {
+        if tracks.is_empty() || crate::along::ask(crate::along::Ask::More(tracks.clone())) {
             return;
         }
-        if tracks.is_empty() {
+        // Hosting a party: the list goes on, as the list (see `State::play_list`).
+        if crate::along::started() && crate::along::following().is_none() {
+            self.append_list(tracks);
             return;
         }
         let mut s = self.state.locked();
@@ -1183,9 +1240,44 @@ impl Engine {
             s.slow = None;
             s.set_pos(0);
         }
+        let n = self.loads.load(Ordering::SeqCst);
+        // A song of someone's own file, in a listening party: the same song as found
+        // here plays, in its place in the queue (see `along::look_for`), once looked for.
+        let mut track = track;
+        if crate::along::is_private(&track.uri) {
+            match crate::along::found(&track) {
+                None => {
+                    let (tx, loads) = (self.tx.clone(), self.loads.clone());
+                    std::thread::spawn(move || {
+                        crate::along::look_for(&track);
+                        if loads.load(Ordering::SeqCst) == n {
+                            let _ = tx.send(Cmd::LoadCurrent(n));
+                        }
+                    });
+                    return;
+                }
+                Some(Some(here)) => {
+                    let mut s = self.state.locked();
+                    if let Some(i) = s.index.filter(|&i| s.queue.get(i).is_some_and(|t| t.uri == track.uri)) {
+                        s.queue[i] = Track { from: track.from.clone(), ..here.clone() };
+                    }
+                    drop(s);
+                    track = here;
+                }
+                Some(None) => {
+                    // Listening along, the party plays on, unheard here till its next
+                    // song; anywhere else, the next song plays.
+                    if crate::along::following().is_none() && self.state.locked().advance(false) {
+                        load_current(&self.tx, &self.loads);
+                        return;
+                    }
+                    self.fail(format!("Can't play {}: no copy of it was found on this PC or online", track.name));
+                    return;
+                }
+            }
+        }
         // However the song comes, it either starts, fails with why, or is given up on
         // at the limit, saying why: a song never just loads for ever.
-        let n = self.loads.load(Ordering::SeqCst);
         self.waiting = Some(n);
         let tx = self.tx.clone();
         tokio::spawn(async move {
@@ -1991,6 +2083,44 @@ mod tests {
             auto: Default::default(),
             mine: Default::default(),
             voice: None,
+        }
+    }
+
+    fn song(uri: &str) -> Track {
+        Track { uri: uri.into(), ..Default::default() }
+    }
+
+    fn up_next(s: &State) -> Vec<String> {
+        s.coming(20).into_iter().map(|t| t.uri).collect()
+    }
+
+    #[test]
+    fn a_list_played_in_a_party_follows_what_anyone_queued_and_replaces_the_last_list() {
+        for shuffle in [false, true] {
+            let mut s = state(4);
+            s.queue_mine(song("q1"));
+            s.queue_mine(song("q2"));
+            assert_eq!(up_next(&s), ["q1", "q2", "t1", "t2", "t3"]);
+            s.set_shuffle(shuffle);
+            // Played from its second song: that one now; the songs queued; then the rest
+            // of the list (the last list's to come gone).
+            s.play_list(vec![song("a0"), song("a1"), song("a2"), song("a3")], 1);
+            assert_eq!(s.current().map(|t| t.uri.as_str()), Some("a1"));
+            let next = up_next(&s);
+            assert_eq!(next[..2], ["q1", "q2"], "shuffle {shuffle}");
+            let mut rest = next[2..].to_vec();
+            rest.sort();
+            assert_eq!(rest, if shuffle { vec!["a0", "a2", "a3"] } else { vec!["a2", "a3"] });
+            assert_eq!(s.mine_ahead(), 2);
+            // Another list after it: the queued songs still first; this list's rest gone.
+            s.play_list(vec![song("b0"), song("b1")], 0);
+            assert_eq!(up_next(&s), ["q1", "q2", "b1"]);
+            // A song queued after that goes after the others queued, before the list.
+            s.queue_mine(song("q3"));
+            assert_eq!(up_next(&s), ["q1", "q2", "q3", "b1"]);
+            // Picking a song that was queued: it plays now, and isn't twice in the queue.
+            s.play_list(vec![song("q2")], 0);
+            assert_eq!(up_next(&s), ["q1", "q3"]);
         }
     }
 
