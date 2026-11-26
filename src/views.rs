@@ -74,16 +74,6 @@ enum Act {
     Party(crate::along::Ask),
     /// Open a web page.
     Link(String),
-    /// A song row was picked up, to be dragged onto the queue (see `carry_ui`).
-    Carry(Track),
-}
-
-/// Where a song dragged onto the queue goes: ahead of the song to come with this uri,
-/// or after them all.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Landing {
-    Before(String),
-    End,
 }
 
 /// What can be done to a local song, from its right-click menu.
@@ -433,8 +423,6 @@ impl eframe::App for App {
         // Over every view, not only pages: the keys first, so the Escape that closes a
         // window does not also leave the view under it.
         let ctx = ui.ctx().clone();
-        // (Before the keys: its Escape lets the song go, and does nothing else.)
-        self.carry_ui(&ctx);
         self.tour_ui(&ctx);
         self.keys(&ctx);
         self.save_to_ui(&ctx);
@@ -2398,16 +2386,6 @@ impl App {
             Act::Forget(t) => self.forget_played(&[t.uri.clone()].into_iter().collect(), format!("Removed \"{}\" from Recent", t.name)),
             Act::Party(ask) => drop(crate::along::ask(ask)),
             Act::Link(url) => crate::open_link(&url),
-            Act::Carry(t) => {
-                // The queue is where it can go: shown, if it wasn't.
-                let was = (self.show_queue, self.side_party);
-                let opened = (!self.show_queue || self.side_party).then_some(was);
-                if opened.is_some() {
-                    (self.show_queue, self.side_party, self.queue_tab) = (true, false, 0);
-                    self.side_visit += 1;
-                }
-                self.song_drag = Some((t, opened));
-            }
             Act::FindAlbum(t) => self.find_album(ctx, t),
             Act::Share(t) => {
                 if let Some(link) = crate::share::song_link(&t) {
@@ -3023,52 +3001,6 @@ impl App {
                 });
             }
         }
-    }
-
-    /// A song row picked up from a list (see `Act::Carry`): it follows the pointer, and
-    /// let go over the queue it goes where the queue marked (see `queue_ui`). Let go
-    /// anywhere else, or Escape, and nothing changes.
-    fn carry_ui(&mut self, ctx: &egui::Context) {
-        // (Found anew each frame, by the queue as it was drawn.)
-        let landing = self.song_drop.take();
-        let Some((t, _)) = &self.song_drag else { return };
-        let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
-        let (down, at) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
-        if esc || !down {
-            let Some((t, opened)) = self.song_drag.take() else { return };
-            match (landing.filter(|_| !esc), &self.player) {
-                (Some(to), Some(pl)) => {
-                    pl.enqueue_at(t.clone(), match &to {
-                        Landing::Before(uri) => Some(uri.as_str()),
-                        Landing::End => None,
-                    });
-                    self.toast = Some((std::time::Instant::now(), format!("Added to queue · {}", t.name)));
-                }
-                _ => {
-                    if let Some((shown, party)) = opened {
-                        (self.show_queue, self.side_party) = (shown, party);
-                    }
-                }
-            }
-            return;
-        }
-        let Some(at) = at else { return };
-        let p = pal();
-        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-        // Over the queue it says where it goes.
-        let words = if landing.is_some() { format!("Add to queue \u{b7} {}", t.name) } else { t.name.clone() };
-        egui::Area::new(egui::Id::unique("carried-song")).order(egui::Order::Tooltip).interactable(false).fixed_pos(at + vec2(14.0, 8.0)).show(ctx, |ui| {
-            let galley = ui.painter().layout_no_wrap(words.clone(), FontId::proportional(13.0), p.text);
-            let (pill, _) = ui.allocate_exact_size(vec2((galley.size().x + 52.0).min(360.0), 36.0), Sense::hover());
-            ui.painter().rect_filled(pill.translate(vec2(0.0, 2.0)), 6.0, Color32::from_black_alpha(70));
-            ui.painter().rect_filled(pill, 6.0, p.tile);
-            ui.painter().rect_stroke(pill, 6.0, Stroke::new(1.0, if landing.is_some() { p.accent } else { p.border }), egui::StrokeKind::Inside);
-            let art = Rect::from_min_size(pill.min + vec2(4.0, 4.0), vec2(28.0, 28.0));
-            cover(ui, art, t.art.as_deref(), 3.0, &t.album, Kind::Album);
-            let text = Rect::from_min_max(pos2(art.right() + 8.0, pill.top()), pos2(pill.right() - 8.0, pill.bottom()));
-            text_in(ui, text, &words, 13.0, p.text);
-        });
-        ctx.request_repaint();
     }
 
     /// Music files dragged in from Explorer: while held over the window, where they'd
@@ -4420,9 +4352,7 @@ impl App {
                 if on {
                     ui.painter().hline(tab.rect.x_range(), row.bottom() - 1.0, Stroke::new(2.0, p.accent));
                 }
-                // A song carried over the Queue tab opens it, to be let go on it.
-                let carried_in = recent == 0 && !on && self.song_drag.is_some() && ui.rect_contains_pointer(tab.rect);
-                if tab.clicked() || carried_in {
+                if tab.clicked() {
                     self.queue_tab = recent;
                     self.side_visit += 1;
                 }
@@ -4430,13 +4360,6 @@ impl App {
         });
         // Every tab's first heading starts at the same height below this.
         ui.add_space(10.0);
-        // A song carried over the queue: let go, it goes after the rest, unless the
-        // queue's rows below find it a place among them. The panel says it takes it.
-        let panel = ui.max_rect();
-        if self.song_drag.is_some() && self.queue_tab == 0 && ui.rect_contains_pointer(panel) {
-            self.song_drop = Some(Landing::End);
-            ui.painter().rect_stroke(panel.expand(1.0), 6.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
-        }
 
         if self.queue_tab == 1 {
             return self.suggested_ui(ui, &player);
@@ -4530,7 +4453,7 @@ impl App {
                                 let (liked, place) = (self.is_liked(&t.uri), Place { recent: true, ..Default::default() });
                                 let playlists = &self.playlists;
                                 let did = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                                    song_row(ui, t, liked, &[crate::songs::SongAction::RemoveFromRecent], true, &mut |ui| song_menu(ui, t, liked, &place, playlists, &mut pick))
+                                    song_row(ui, t, liked, &[crate::songs::SongAction::RemoveFromRecent], &mut |ui| song_menu(ui, t, liked, &place, playlists, &mut pick))
                                 }).inner;
                                 if did.play {
                                     play = Some((*t).clone());
@@ -4644,7 +4567,7 @@ impl App {
                     let (t, by) = &room[i];
                     let liked = self.is_liked(&t.uri);
                     let place = Place { queued: steer.then_some(i), party: true, ..Default::default() };
-                    let did = song_row(ui, t, liked, quick, false, &mut |ui| song_menu(ui, t, liked, &place, playlists, &mut pick));
+                    let did = song_row(ui, t, liked, quick, &mut |ui| song_menu(ui, t, liked, &place, playlists, &mut pick));
                     if let Some(party) = &party {
                         added_mark(ui, did.resp.rect, by, party);
                     }
@@ -4678,9 +4601,6 @@ impl App {
         ui.add_space(4.0);
         let mut jump = None;
         let mut pick = None;
-        // A song carried here from a list: where among these it would go.
-        let carrying = self.song_drag.is_some();
-        let mut landing = None;
         let playlists = &self.playlists;
         let liked_of = |uri: &str| self.is_liked(uri);
         // Dragging a song: where it would land (a place among those to come), and
@@ -4711,9 +4631,9 @@ impl App {
                 let liked = liked_of(&t.uri);
                 // (Not interested is for the songs noobify picked by itself.)
                 let place = Place { queued: Some(i), picked, ..Default::default() };
-                let did = song_row(ui, &t, liked, &[crate::songs::SongAction::RemoveFromQueue], false, &mut |ui| song_menu(ui, &t, liked, &place, playlists, &mut pick));
+                let did = song_row(ui, &t, liked, &[crate::songs::SongAction::RemoveFromQueue], &mut |ui| song_menu(ui, &t, liked, &place, playlists, &mut pick));
                 let row = did.resp.clone();
-                rects.push((r, row.rect, t.uri.clone()));
+                rects.push((r, row.rect));
                 if let Some(party) = &party {
                     added_mark(ui, row.rect, &crate::along::added_by(&t.uri), party);
                 }
@@ -4738,30 +4658,16 @@ impl App {
             }
             // Where a dragged song would land: the gap nearest the pointer, marked.
             if let (Some(from), Some(at)) = (drag, pointer) {
-                let to = rects.iter().find(|(_, rect, _)| at.y < rect.bottom()).map(|(r, ..)| *r).unwrap_or_else(|| rects.last().map_or(first, |(r, ..)| *r));
-                if let Some((_, rect, _)) = rects.iter().find(|(r, ..)| *r == to) {
+                let to = rects.iter().find(|(_, rect)| at.y < rect.bottom()).map(|(r, _)| *r).unwrap_or_else(|| rects.last().map_or(first, |(r, _)| *r));
+                if let Some((_, rect)) = rects.iter().find(|(r, _)| *r == to) {
                     let y = if to > from { rect.bottom() } else { rect.top() };
                     ui.painter().hline(rect.x_range(), y, Stroke::new(2.0, p.accent));
                 }
                 land = Some((to, land.is_some_and(|(_, done)| done)));
             }
-            // A song carried in from a list goes in the gap above the row it's over the
-            // upper half of, else after it: the gap is marked.
-            if let (true, Some(at)) = (carrying, pointer.filter(|at| ui.clip_rect().contains(*at))) {
-                let over = rects.iter().find(|(_, rect, _)| at.y < rect.center().y);
-                let (y, to) = match over {
-                    Some((_, rect, uri)) => (rect.top(), Landing::Before(uri.clone())),
-                    None => (rects.last().map_or(ui.min_rect().top(), |(_, rect, _)| rect.bottom()), Landing::End),
-                };
-                ui.painter().hline(ui.clip_rect().x_range(), y, Stroke::new(2.0, p.accent));
-                landing = Some(to);
-            }
         });
-        if landing.is_some() {
-            self.song_drop = landing;
-        }
         // Near the top or bottom edge, the list scrolls to follow the dragged song.
-        if let (true, Some(at)) = (drag.is_some() || self.song_drag.is_some() && self.song_drop.is_some(), pointer) {
+        if let (Some(_), Some(at)) = (drag, pointer) {
             let view = area.inner_rect;
             let step = if at.y < view.top() + 24.0 { 8.0 } else if at.y > view.bottom() - 24.0 { -8.0 } else { 0.0 };
             if step != 0.0 {
@@ -4858,7 +4764,7 @@ impl App {
                 let liked = self.is_liked(&t.uri);
                 let place = Place { picked: true, ..Default::default() };
                 let playlists = &self.playlists;
-                let did = song_row(ui, t, liked, &[crate::songs::SongAction::NotInterested], true, &mut |ui| song_menu(ui, t, liked, &place, playlists, &mut pick));
+                let did = song_row(ui, t, liked, &[crate::songs::SongAction::NotInterested], &mut |ui| song_menu(ui, t, liked, &place, playlists, &mut pick));
                 if did.play {
                     play = Some(i);
                 }
@@ -6009,19 +5915,16 @@ struct RowDid {
     /// One of the row's own buttons.
     quick: Option<crate::songs::SongAction>,
     heart: Option<crate::songs::HeartDo>,
-    /// Picked up, to be dragged onto the queue.
-    carried: bool,
     resp: egui::Response,
 }
 
 /// A compact song row: cover, title and artist on two lines, as the side panel's lists
 /// have them. The cover shows a play button while the row is hovered. At its right end,
 /// as in every song list: the row's own buttons (`quick`, while hovered), the heart and
-/// the ⋯ of the song's menu, which a right-click opens too. `carry`: the row can be
-/// dragged onto the queue.
-fn song_row(ui: &mut Ui, t: &Track, liked: bool, quick: &[crate::songs::SongAction], carry: bool, menu: &mut dyn FnMut(&mut Ui)) -> RowDid {
+/// the ⋯ of the song's menu, which a right-click opens too.
+fn song_row(ui: &mut Ui, t: &Track, liked: bool, quick: &[crate::songs::SongAction], menu: &mut dyn FnMut(&mut Ui)) -> RowDid {
     let p = pal();
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), if carry { Sense::click_and_drag() } else { Sense::click() });
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
     let rect = snap(ui, rect);
     let id = resp.id;
     let hot = ui.rect_contains_pointer(rect) || crate::songs::more_open(ui, id) || resp.context_menu_opened();
@@ -6056,18 +5959,17 @@ fn song_row(ui: &mut Ui, t: &Track, liked: bool, quick: &[crate::songs::SongActi
     text_in(ui, top, &t.name, 14.0, p.text);
     text_in(ui, bottom, &t.artists, 12.0, p.dim);
     resp.context_menu(|ui| menu(ui));
-    RowDid { play: resp.double_clicked() || button.clicked(), quick: pressed, heart, carried: carry && resp.drag_started(), resp }
+    RowDid { play: resp.double_clicked() || button.clicked(), quick: pressed, heart, resp }
 }
 
 impl RowDid {
-    /// What its heart, its own buttons or picking it up come to (playing it is the
-    /// list's own to say).
+    /// What its heart or its own buttons come to (playing it is the list's own to say).
     fn act(&self, t: &Track, liked: bool, place: &Place) -> Option<Act> {
         match (self.heart, self.quick) {
             (Some(crate::songs::HeartDo::Toggle), _) => Some(Act::Like(t.clone(), !liked)),
             (Some(crate::songs::HeartDo::SaveTo), _) => Some(Act::SaveTo(t.clone(), self.resp.rect)),
             (None, Some(a)) => song_do(a, t, place),
-            (None, None) => self.carried.then(|| Act::Carry(t.clone())),
+            (None, None) => None,
         }
     }
 }
@@ -6891,8 +6793,7 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
             gap_row(ui, rect, row, t, index, &cell, info, act);
             continue;
         }
-        // (A row can be picked up and dragged onto the queue.)
-        let resp = ui.interact(rect, ui.scope_id().with(("track", index)), Sense::click_and_drag());
+        let resp = ui.interact(rect, ui.scope_id().with(("track", index)), Sense::click());
         // The pointer is "on the row" even when it is over the row's own buttons.
         let hot = ui.rect_contains_pointer(rect);
         if hot || resp.context_menu_opened() || crate::songs::more_open(ui, ("row", index)) {
@@ -7016,9 +6917,6 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
             *act = Some(Act::Play(index));
         }
         resp.context_menu(|ui| song_menu(ui, t, liked, &place, info.playlists, act));
-        if resp.drag_started() {
-            *act = Some(Act::Carry(t.clone()));
-        }
     }
 }
 

@@ -105,7 +105,7 @@ impl SongAction {
 
     pub fn hint(self) -> &'static str {
         match self {
-            AddToQueue => "After the songs you queued before it. A song can also be dragged onto the queue",
+            AddToQueue => "After the songs you queued before it",
             PlayNext => "Right after the song playing",
             Radio => "Songs like this one, it first",
             NotInterested => "Takes it away and stops suggesting it, or songs much like it",
