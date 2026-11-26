@@ -247,7 +247,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let mut area = egui::ScrollArea::vertical().id_salt(("settings", self.visit)).auto_shrink([false, false]);
         // `--settings 400` shows the page scrolled that far down, for looking at it.
-        if let Some(down) = std::env::args().skip_while(|a| a != "--settings").nth(1).and_then(|n| n.parse::<f32>().ok()) {
+        if let Some(down) = crate::args::all().skip_while(|a| a != "--settings").nth(1).and_then(|n| n.parse::<f32>().ok()) {
             area = area.vertical_scroll_offset(down);
         }
         area.show(ui, |ui| {
@@ -890,7 +890,7 @@ fn older_versions(ui: &mut Ui, ctx: &egui::Context, state: &update::State) {
     let p = theme::pal();
     let open_id = egui::Id::unique("settings-older-versions");
     // (`--releases` is a look at the list: it starts open.)
-    let mut open = ctx.data(|d| d.get_temp(open_id)).unwrap_or_else(|| std::env::args().any(|a| a == "--releases"));
+    let mut open = ctx.data(|d| d.get_temp(open_id)).unwrap_or_else(|| crate::args::all().any(|a| a == "--releases"));
     if open && update::older_versions() == Older::Unasked {
         update::look_for_older();
     }
@@ -918,7 +918,7 @@ fn older_versions(ui: &mut Ui, ctx: &egui::Context, state: &update::State) {
     // The version picked, waiting for the listener to say yes to what going back means.
     // (`--confirm-back <version>` starts with it asked, for a look.)
     let confirm_id = egui::Id::unique("settings-older-versions-confirm");
-    let mut confirm: Option<String> = ctx.data(|d| d.get_temp(confirm_id)).unwrap_or_else(|| std::env::args().skip_while(|a| a != "--confirm-back").nth(1));
+    let mut confirm: Option<String> = ctx.data(|d| d.get_temp(confirm_id)).unwrap_or_else(|| crate::args::all().skip_while(|a| a != "--confirm-back").nth(1));
     // One thing at a time: nothing is picked while an update is being fetched or one
     // is ready to install.
     let busy = matches!(state, State::Checking | State::Downloading(..) | State::Ready(_));
@@ -993,7 +993,7 @@ fn older_versions(ui: &mut Ui, ctx: &egui::Context, state: &update::State) {
     // is still finding its height.)
     let shown_id = egui::Id::unique("settings-older-versions-shown");
     let frames: u32 = ctx.data(|d| d.get_temp(shown_id)).unwrap_or(0);
-    if frames < 30 && std::env::args().any(|a| a == "--releases") {
+    if frames < 30 && crate::args::all().any(|a| a == "--releases") {
         ui.scroll_to_cursor(Some(Align::Center));
         ctx.data_mut(|d| d.insert_temp(shown_id, frames + 1));
     }

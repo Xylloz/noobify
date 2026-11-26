@@ -163,7 +163,7 @@ pub fn set_spotify(api: Option<crate::api::Api>) {
 /// Whether this song would have to come from YouTube: not on this PC, not in the
 /// song bank, and not its own service's to stream.
 pub fn needs_one(t: &Track) -> bool {
-    !t.unloaded() && !t.uri.starts_with("soundcloud:") && !crate::local::is_local(&t.uri) && !crate::player::spotify_streams(t) && !crate::youtube::is_banked(t) && crate::youtube::source_for(t, true).is_some()
+    !t.unloaded() && !t.uri.starts_with("soundcloud:") && !crate::local::is_local(&t.uri) && !crate::player::spotify_streams(t) && !crate::youtube::is_banked(t) && !crate::youtube::chose_sound(t) && crate::youtube::source_for(t, true).is_some()
 }
 
 /// The demo's (`--demo`): stand-ins as if found, and nothing looked up.

@@ -158,7 +158,7 @@ impl Palette {
 /// Where the current desktop wallpaper lives, if we can tell: Wallpaper Engine's
 /// wallpaper while it runs (its preview picture), else the Windows one.
 pub fn wallpaper_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("NOOBIFY_WALLPAPER") {
+    if let Some(p) = crate::args::var_os("NOOBIFY_WALLPAPER") {
         return Some(p.into());
     }
     if let Some(engine) = crate::wallpaper::engine() {
@@ -719,7 +719,7 @@ fn glow(p: Palette) -> ColorImage {
 /// Slow-ish; run off the UI thread.
 pub fn compute() -> Rice {
     // `--theme N` picks a theme for one run without changing the saved choice.
-    let theme = std::env::args().skip_while(|a| a != "--theme").nth(1).and_then(|n| n.parse().ok()).unwrap_or_else(|| crate::config::load().theme);
+    let theme = crate::args::all().skip_while(|a| a != "--theme").nth(1).and_then(|n| n.parse().ok()).unwrap_or_else(|| crate::config::load().theme);
     let fallback = Rice { palette: Palette::neutral(), backdrop: None };
     // Only Desktop has a moving wallpaper, and only for a video one.
     crate::wallpaper::set_source(None);
@@ -737,7 +737,7 @@ pub fn compute() -> Rice {
         Ground::Image(picture) => return image::load_from_memory(picture).map_or(fallback, |img| from_picture(img.to_rgb8())),
         Ground::Wallpaper => {}
     }
-    let engine = crate::wallpaper::engine().filter(|_| std::env::var_os("NOOBIFY_WALLPAPER").is_none());
+    let engine = crate::wallpaper::engine().filter(|_| crate::args::var_os("NOOBIFY_WALLPAPER").is_none());
     let Some(path) = engine.as_ref().map(|e| e.still.clone()).or_else(wallpaper_path) else { return fallback };
     let reader = match image::ImageReader::open(&path).and_then(|r| r.with_guessed_format()) {
         Ok(r) => r,
@@ -942,7 +942,7 @@ pub mod glass {
     /// Desktop's look instead. `NOOBIFY_NO_GLASS` says no, to see that.
     pub fn possible() -> bool {
         static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *CAN.get_or_init(|| std::env::var_os("NOOBIFY_NO_GLASS").is_none() && build().is_some_and(|b| b >= 22000))
+        *CAN.get_or_init(|| crate::args::var_os("NOOBIFY_NO_GLASS").is_none() && build().is_some_and(|b| b >= 22000))
     }
 
     #[cfg(windows)]
@@ -1091,7 +1091,7 @@ fn cap_offset(ascent: f32, descent: f32, leading: f32, cap: f32, em: f32) -> f32
 
 pub fn install_fonts(ctx: &egui::Context) {
     // `--font N` on the command line overrides the setting, for trying one out.
-    let choice = std::env::args().skip_while(|a| a != "--font").nth(1).and_then(|n| n.parse().ok()).unwrap_or_else(|| crate::config::load().font);
+    let choice = crate::args::all().skip_while(|a| a != "--font").nth(1).and_then(|n| n.parse().ok()).unwrap_or_else(|| crate::config::load().font);
     // The regular and heavier files of the text font. JetBrains Mono is the icon
     // font itself, so it needs no file of its own.
     MONO_TEXT.store(matches!(choice, 1 | 2), Ordering::Relaxed);

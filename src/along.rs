@@ -51,7 +51,7 @@ fn relay() -> String {
 
 /// The relay's web address, which also serves the "Play on noobify" page.
 pub fn site() -> String {
-    std::env::var("NOOBIFY_RELAY").unwrap_or_else(|_| RELAY.to_owned()).trim_end_matches('/').to_owned()
+    crate::args::var("NOOBIFY_RELAY").unwrap_or_else(|| RELAY.to_owned()).trim_end_matches('/').to_owned()
 }
 
 /// A random id of `len` characters a URL takes as it is, from the system's own
@@ -89,7 +89,7 @@ static TESTING: AtomicBool = AtomicBool::new(false);
 /// `--offscreen --share <video id>`: it plays that video and shares it as if Discord
 /// showed it, printing its room for relay/test-listen.mjs to follow.
 pub fn from_args() {
-    if let Some(id) = std::env::args().skip_while(|a| a != "--share").nth(1).filter(|_| crate::offscreen()) {
+    if let Some(id) = crate::args::all().skip_while(|a| a != "--share").nth(1).filter(|_| crate::offscreen()) {
         TESTING.store(true, Ordering::Relaxed);
         std::thread::spawn(move || {
             let player = loop {
@@ -119,7 +119,7 @@ pub fn from_args() {
         return;
     }
     // `--along <door> [<token>]`.
-    let mut args = std::env::args().skip_while(|a| a != "--along").skip(1);
+    let mut args = crate::args::all().skip_while(|a| a != "--along").skip(1);
     let Some(door) = args.next().filter(|_| crate::offscreen()) else { return };
     let token = args.next().filter(|t| !t.starts_with("--")).unwrap_or_default();
     TESTING.store(true, Ordering::Relaxed);

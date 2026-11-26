@@ -1607,7 +1607,7 @@ pub enum Source {
 }
 
 fn debug_output() -> Stdio {
-    if std::env::var_os("NOOBIFY_DEBUG").is_some() { Stdio::inherit() } else { Stdio::null() }
+    if crate::args::var_os("NOOBIFY_DEBUG").is_some() { Stdio::inherit() } else { Stdio::null() }
 }
 
 /// Runs yt-dlp (it knows how to talk to YouTube) and returns its audio output, with
@@ -1699,6 +1699,8 @@ pub fn refused() -> bool {
 fn service_of(source: &Source) -> &'static crate::limits::Limiter {
     match source {
         Source::Video(id, _) if id.starts_with("soundcloud:") => &crate::limits::SOUNDCLOUD,
+        // (A song whose upload was chosen by hand plays that one: see `download`.)
+        Source::Video(_, Some(_)) | Source::Match(..) if chosen(&key_of(source)).is_some_and(|id| is_sound(&id)) => &crate::limits::SOUNDCLOUD,
         _ => &crate::limits::YOUTUBE,
     }
 }
@@ -2323,16 +2325,6 @@ pub fn decode_mono(path: &std::path::Path, from: u32, secs: u32, rate: usize) ->
     bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
 }
 
-/// One upload that could be a song's audio, for choosing between by hand.
-pub struct Version {
-    pub id: String,
-    pub title: String,
-    pub by: String,
-    pub secs: u32,
-    /// The one the song plays from now.
-    pub current: bool,
-}
-
 /// What picking a song's version goes by: its search words, length, key in the bank,
 /// and, for an upload, the upload's own id. A matched song (Spotify's, the catalogue's)
 /// and an upload whose song is known both have other versions: another upload of the
@@ -2350,38 +2342,47 @@ pub fn can_pick(track: &Track) -> bool {
     pickable(track).is_some()
 }
 
-/// The uploads a song could play from, the best fit first.
-pub fn versions(track: &Track) -> Result<Vec<Version>, String> {
-    let Some((query, secs, key, own)) = pickable(track) else {
-        return Err("This song has no other versions to pick from".into());
-    };
+/// The upload a song is heard from now: the one chosen by hand (see `use_version`),
+/// else the one its match settled on, else the upload itself. `None` for a song with
+/// no other versions, or one not fetched yet.
+pub fn heard_upload(track: &Track) -> Option<String> {
+    let (_, _, key, own) = pickable(track)?;
     let base = bank().join(&key);
     let last = |ext: &str| std::fs::read_to_string(base.with_extension(ext)).ok().and_then(|s| s.lines().last().map(|l| l.trim().to_owned())).filter(|l| !l.is_empty());
-    let now = last("pick").or_else(|| last("id")).or_else(|| own.clone());
-    let (artist, title) = query.split_once(" - ").unwrap_or(("", query.as_str()));
-    let mut found: Vec<(f32, Version)> = candidates(&query)
-        .into_iter()
-        .map(|(id, name, by, length, plays)| {
-            // Uploads that do not fit at all still show, after the ones that do.
-            let fit = fit_of(artist, title, secs, &name, &by, length, plays).unwrap_or(-2.0);
-            (fit, Version { current: now.as_deref() == Some(id.as_str()), id, title: name, by, secs: length as u32 })
-        })
-        .collect();
-    // The video a Discogs release names for the song is one of its versions too,
-    // whether or not the search turned it up.
-    if let Some(named) = key.strip_prefix("dg-").and_then(crate::discogs::video).filter(|named| !found.iter().any(|(_, v)| v.id == *named)) {
-        found.push((f32::MAX, Version { current: now.as_deref() == Some(named.as_str()), id: named, title: track.name.clone(), by: "The video its release names on Discogs".into(), secs: track.duration_ms / 1000 }));
+    last("pick").or_else(|| last("id")).or(own)
+}
+
+/// Every upload a song has been heard from: chosen by hand, matched, and its own.
+pub fn tried(track: &Track) -> Vec<String> {
+    let Some((_, _, key, own)) = pickable(track) else { return Vec::new() };
+    let base = bank().join(&key);
+    let mut tried: Vec<String> = ["pick", "id"].iter().flat_map(|ext| std::fs::read_to_string(base.with_extension(ext)).unwrap_or_default().lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect::<Vec<_>>()).collect();
+    tried.extend(own);
+    tried
+}
+
+/// What `chosen` has read, by key in the bank.
+static CHOSEN: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
+
+/// The upload chosen by hand for the song filed under `key` in the bank, if one was
+/// (see `use_version`): a YouTube video's id, or a SoundCloud track's uri. Read once,
+/// then kept, as the gates ask it for every download.
+fn chosen(key: &str) -> Option<String> {
+    let mut known = CHOSEN.lock().unwrap();
+    if let Some((_, id)) = known.iter().find(|(k, _)| k == key) {
+        return id.clone();
     }
-    // An upload is one of its own versions, whether or not the search turned it up.
-    if let Some(own) = own.filter(|own| !found.iter().any(|(_, v)| v.id == *own)) {
-        let by = if track.uploader.is_empty() { track.artists.clone() } else { track.uploader.clone() };
-        found.push((f32::MIN, Version { current: now.as_deref() == Some(own.as_str()), id: own, title: track.name.clone(), by, secs: track.duration_ms / 1000 }));
-    }
-    if found.is_empty() {
-        return Err("No versions were found".into());
-    }
-    found.sort_by(|a, b| b.0.total_cmp(&a.0));
-    Ok(found.into_iter().map(|(_, v)| v).collect())
+    let id = std::fs::read_to_string(bank().join(key).with_extension("pick")).ok().and_then(|s| s.lines().last().map(|l| l.trim().to_owned())).filter(|id| !id.is_empty());
+    known.push((key.to_owned(), id.clone()));
+    let over = known.len().saturating_sub(2000);
+    known.drain(..over);
+    id
+}
+
+/// Whether the song's audio is a SoundCloud upload chosen by hand: SoundCloud's to
+/// give, so it needs nothing of YouTube (nor a stand-in while YouTube limits noobify).
+pub fn chose_sound(track: &Track) -> bool {
+    pickable(track).is_some_and(|(_, _, key, _)| chosen(&key).is_some_and(|id| is_sound(&id)))
 }
 
 /// Makes `want` the upload a Spotify song plays from, or with `None` the next one
@@ -2440,6 +2441,7 @@ pub fn use_version(track: &Track, want: Option<String>) -> Result<(), String> {
     tried.push(next);
     let _ = std::fs::create_dir_all(bank());
     crate::config::save(base.with_extension("pick"), tried.join("\n")).map_err(|e| e.to_string())?;
+    CHOSEN.lock().unwrap().retain(|(k, _)| *k != key);
     let _ = std::fs::remove_file(base.with_extension("ok"));
     let _ = std::fs::remove_file(base.with_extension("loud"));
     let _ = std::fs::remove_file(base.with_extension("id"));

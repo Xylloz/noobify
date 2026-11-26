@@ -471,7 +471,7 @@ pub fn spotify_streaming() -> bool {
 /// Whether a song plays without asking YouTube (see `State::ready`): from this PC, the
 /// bank, SoundCloud, Spotify, or (while YouTube limits noobify) a stand-in.
 pub fn playable_now(t: &Track) -> bool {
-    t.uri.starts_with("soundcloud:") || (crate::local::is_local(&t.uri) && !crate::local::missing(&t.uri)) || (t.uri.starts_with("spotify:track:") && SPOTIFY_STREAMS.load(Ordering::Relaxed)) || youtube::is_banked(t) || crate::standin::ready(t).is_some()
+    t.uri.starts_with("soundcloud:") || (crate::local::is_local(&t.uri) && !crate::local::missing(&t.uri)) || (t.uri.starts_with("spotify:track:") && SPOTIFY_STREAMS.load(Ordering::Relaxed)) || youtube::is_banked(t) || (youtube::chose_sound(t) && !crate::limits::SOUNDCLOUD.limited()) || crate::standin::ready(t).is_some()
 }
 
 enum Cmd {
@@ -684,6 +684,34 @@ impl PlayerHandle {
             drop(s);
             load_current(&self.tx, &self.loads);
         }
+    }
+
+    /// Puts `with` in the place of song `uri` wherever it is in the queue (another
+    /// version of it, chosen in "Choose a version"), starting it if that song was the
+    /// one playing. False when the song was nowhere in the queue.
+    pub fn replace(&self, uri: &str, with: Track) -> bool {
+        let current = self.state.locked().current().is_some_and(|t| t.uri == uri);
+        // Listening along, the song is asked of the room's host instead.
+        if current && crate::along::ask(crate::along::Ask::Song(with.clone())) {
+            return true;
+        }
+        let mut s = self.state.locked();
+        let mut found = false;
+        for t in s.queue.iter_mut().filter(|t| t.uri == uri) {
+            *t = Track { from: t.from.clone(), ..with.clone() };
+            found = true;
+        }
+        if s.auto.remove(uri) {
+            s.auto.insert(with.uri.clone());
+        }
+        if s.mine.remove(uri) {
+            s.mine.insert(with.uri.clone());
+        }
+        drop(s);
+        if current {
+            load_current(&self.tx, &self.loads);
+        }
+        found
     }
 
     /// Takes one upcoming song out of the queue.

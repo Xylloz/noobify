@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
+mod args;
 mod arrange;
 mod auth;
 mod config;
@@ -37,6 +38,8 @@ mod local;
 mod pin;
 mod radio;
 mod scale;
+mod search;
+mod versions;
 mod pinned;
 mod lists;
 mod saveto;
@@ -185,7 +188,8 @@ enum Msg {
     Rice(theme::Rice),
     /// A local song as it is now (its details, cover or file changed).
     Local(Track),
-    /// Local songs dropped in, read, for this playlist (`None`: "Local files").
+    /// Local songs dropped in, read, for this list (Liked Songs or a playlist; `None`:
+    /// "Local files").
     Dropped(Option<Card>, Vec<Track>),
     Auth(Result<Arc<Auth>, String>),
     /// The copy of a page kept from last time, read from disk (see `go`).
@@ -227,8 +231,8 @@ enum Msg {
     Covered(String, Result<String, String>),
     /// The saved SoundCloud profile's rows for the library.
     SoundCloud(Vec<Card>),
-    /// The uploads a song could play from, for the song with this uri.
-    Versions(String, Result<Vec<youtube::Version>, String>),
+    /// The versions found for the song with this uri, by the lookup with this number.
+    Versions(String, u64, Result<versions::Found, String>),
     Chapters(String, Vec<(u32, String)>),
     /// The record an upload plays (by its uri), when the catalogue has it.
     Record(String, Track),
@@ -333,33 +337,6 @@ struct NameDialog {
 }
 
 /// The seed card for a song's radio.
-/// A search's songs in the order shown: the records lead (five of them), then the
-/// uploads, then the rest of the records. Except that YouTube's own first answer
-/// leads when it names a song none of those five records is: YouTube is nearly always
-/// right about which song is meant, and the catalogue can lack it altogether (it has
-/// no "Money Trees" by Kendrick Lamar, only covers). Also how many records lead.
-fn search_order(mut known: Vec<Track>, mut uploads: Vec<Track>, lead: usize) -> (Vec<Track>, usize) {
-    let rest = known.split_off(known.len().min(lead));
-    let first = uploads.first().map(|t| {
-        let (artist, title, sure) = lyrics::wanted(t);
-        let (artist, title) = (lyrics::norm(&artist), lyrics::norm(&title));
-        let missing = !known.iter().any(|k| {
-            let (by, name) = (lyrics::norm(&k.artists), lyrics::norm(&k.name));
-            (by.contains(&artist) || artist.contains(&by)) && (name.contains(&title) || title.contains(&name))
-        });
-        sure && !artist.is_empty() && missing
-    });
-    let lead = known.len();
-    let mut out: Vec<Track> = Vec::new();
-    if first == Some(true) {
-        out.push(uploads.remove(0));
-    }
-    out.extend(known);
-    out.extend(uploads);
-    out.extend(rest);
-    (out, lead)
-}
-
 fn radio_card(t: &Track) -> Card {
     radio::card(t)
 }
@@ -412,6 +389,9 @@ struct App {
     lib_rail: bool,
     /// How the library lists what isn't pinned (see `config::lib_sort`).
     lib_sort: arrange::LibSort,
+    /// When each thing in the library was last played from, as its Recently played
+    /// shows it (held while the pointer is over the library).
+    lib_played: arrange::HeldPlays,
     /// The library closed altogether (see `config::lib_hidden`).
     lib_hidden: bool,
     /// The library opened full on Now Playing, where it shows folded at first (and where
@@ -468,8 +448,8 @@ struct App {
     undo: Option<(Instant, Undo)>,
     /// The "what's new" window is open, on what came after this version.
     news: Option<String>,
-    /// The "choose a version" window: the song, and its uploads once they are found.
-    versions: Option<(Track, Option<Result<Vec<youtube::Version>, String>>)>,
+    /// The "choose a version" window: the song, the search for its versions, and what it found.
+    versions: Option<versions::Dialog>,
     dialog: Option<NameDialog>,
     local_edit: Option<LocalEdit>,
     /// A big download waiting to be confirmed: the page's key, its title, its songs.
@@ -766,29 +746,29 @@ fn main() -> eframe::Result {
             report_fatal(&format!("a background task crashed: {info}"), false);
         }
     }));
-    if let Some(most) = std::env::args().skip_while(|a| a != "--probe-lyrics").nth(1) {
+    if let Some(most) = crate::args::all().skip_while(|a| a != "--probe-lyrics").nth(1) {
         return Ok(probe::lyrics(most.parse().unwrap_or(20)));
     }
-    if std::env::args().any(|a| a == "--probe-library") {
+    if crate::args::all().any(|a| a == "--probe-library") {
         return Ok(probe::library());
     }
-    if std::env::args().any(|a| a == "--probe-sync") {
+    if crate::args::all().any(|a| a == "--probe-sync") {
         return Ok(probe::sync());
     }
-    if std::env::args().any(|a| a == "--probe-session") {
+    if crate::args::all().any(|a| a == "--probe-session") {
         return Ok(probe::session());
     }
-    if std::env::args().any(|a| a == "--probe-play") {
+    if crate::args::all().any(|a| a == "--probe-play") {
         probe::play();
         return Ok(());
     }
-    if std::env::args().any(|a| a == "--probe") {
+    if crate::args::all().any(|a| a == "--probe") {
         probe::run();
         return Ok(());
     }
     // `--offscreen` keeps a test run out of the way: off the desktop, never focused,
     // not on the taskbar. It can still be captured.
-    let offscreen = std::env::args().any(|a| a == "--offscreen");
+    let offscreen = crate::args::all().any(|a| a == "--offscreen");
     if started_inside_zip() {
         alert("noobify was opened from inside the zip file, so the rest of it is missing.\n\nExtract the whole Noobify folder first (right-click the zip, Extract All), then run noobify.exe from the extracted folder.");
         return Ok(());
@@ -886,7 +866,7 @@ fn main() -> eframe::Result {
 /// The window's size at launch. `--size 860x540` sets it, for looking at the layout
 /// at a given size.
 fn start_size() -> [f32; 2] {
-    let asked = std::env::args().skip_while(|a| a != "--size").nth(1);
+    let asked = crate::args::all().skip_while(|a| a != "--size").nth(1);
     let parsed = asked.as_deref().and_then(|s| s.split_once('x')).and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?]));
     parsed.unwrap_or([1280.0, 800.0])
 }
@@ -1275,7 +1255,7 @@ fn keeps(nav: &Nav) -> bool {
 /// window is on the screen (drawing costs are only real for a window that is seen).
 pub(crate) fn offscreen() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OFF.get_or_init(|| std::env::args().any(|a| a == "--offscreen" || a == "--bench"))
+    *OFF.get_or_init(|| crate::args::all().any(|a| a == "--offscreen" || a == "--bench"))
 }
 
 /// Whether the window can be seen: not minimized (nor covered, where Windows says).
@@ -1292,7 +1272,7 @@ pub(crate) fn lively(ctx: &egui::Context, only_focused: bool) -> bool {
 /// A demo run for screenshots (NOOBIFY_DEMO_ART names a folder of covers): covers on
 /// everything, and a visualiser that moves though nothing is heard.
 pub(crate) fn showcase() -> bool {
-    std::env::var_os("NOOBIFY_DEMO_ART").is_some()
+    crate::args::var_os("NOOBIFY_DEMO_ART").is_some()
 }
 
 /// Real songs for screenshots, so they look like what people see: `set.json` in the
@@ -1343,7 +1323,7 @@ pub(crate) struct ShowPic {
 pub(crate) fn show_set() -> Option<&'static ShowSet> {
     static SET: std::sync::OnceLock<Option<(String, ShowSet)>> = std::sync::OnceLock::new();
     SET.get_or_init(|| {
-        let dir = std::env::var("NOOBIFY_DEMO_ART").ok()?;
+        let dir = crate::args::var("NOOBIFY_DEMO_ART")?;
         let set: ShowSet = serde_json::from_slice(&std::fs::read(std::path::Path::new(&dir).join("set.json")).ok()?).ok()?;
         (!set.songs.is_empty()).then(|| (dir.replace('\\', "/"), set))
     })
@@ -1353,13 +1333,13 @@ pub(crate) fn show_set() -> Option<&'static ShowSet> {
 
 /// A picture of the showcase set, by its file name.
 pub(crate) fn show_pic(file: &str) -> Option<String> {
-    let dir = std::env::var("NOOBIFY_DEMO_ART").ok()?;
+    let dir = crate::args::var("NOOBIFY_DEMO_ART")?;
     Some(format!("file://{}/{file}", dir.replace('\\', "/")))
 }
 
 /// A picture of the showcase set itself, by its file name (none for an empty name).
 pub(crate) fn show_bytes(file: &str) -> Option<Vec<u8>> {
-    let dir = std::env::var("NOOBIFY_DEMO_ART").ok().filter(|_| !file.is_empty())?;
+    let dir = crate::args::var("NOOBIFY_DEMO_ART").filter(|_| !file.is_empty())?;
     std::fs::read(std::path::Path::new(&dir).join(file)).ok()
 }
 
@@ -1367,7 +1347,7 @@ pub(crate) fn show_bytes(file: &str) -> Option<Vec<u8>> {
 /// had the focus (with `--blur`, as it does without the focus).
 pub(crate) fn bench() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::args().any(|a| a == "--bench") && !std::env::args().any(|a| a == "--blur"))
+    *ON.get_or_init(|| crate::args::all().any(|a| a == "--bench") && !crate::args::all().any(|a| a == "--blur"))
 }
 
 /// Songs whose words came back not to be kept (not timed to the upload yet), with when.
@@ -1400,7 +1380,7 @@ impl<T: ?Sized> Locked<T> for std::sync::Mutex<T> {
 fn trace(what: &str) {
     use std::io::Write;
     static START: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
-    let Some(start) = START.get_or_init(|| std::env::args().any(|a| a == "--trace").then(Instant::now)) else { return };
+    let Some(start) = START.get_or_init(|| crate::args::all().any(|a| a == "--trace").then(Instant::now)) else { return };
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(config::dir().join("trace.log")) {
         let _ = writeln!(f, "{:7.2}s  {}", start.elapsed().as_secs_f32(), secrets::redacted(what));
     }
@@ -1523,6 +1503,7 @@ impl App {
             yt_saved: {
                 let saved = youtube::saved();
                 bank::start();
+                limits::pretend_from_args();
                 limits::start();
                 youtube::set_levelling(config::load().level_volume);
                 youtube::preload(jobs::Pri::Idle, saved.iter().filter_map(|t| youtube::source_for(t, true)).collect());
@@ -1542,7 +1523,7 @@ impl App {
             undo: None,
             // After an update, once: what is new. (Not on a first run, which has no history.)
             // (`--news` shows it whatever was seen, for looking at it.)
-            news: (std::env::args().any(|a| a == "--news") || (cfg.seen_version != update::CURRENT && config::dir().join("history.json").exists() && !std::env::args().any(|a| a == "--offscreen" || a == "--demo"))).then(|| cfg.seen_version.clone()),
+            news: (crate::args::all().any(|a| a == "--news") || (cfg.seen_version != update::CURRENT && config::dir().join("history.json").exists() && !crate::args::all().any(|a| a == "--offscreen" || a == "--demo"))).then(|| cfg.seen_version.clone()),
             versions: None,
             dialog: None,
             local_edit: None,
@@ -1573,7 +1554,7 @@ impl App {
             facts: None,
             viz: None,
             viz_error: None,
-            viz_style: std::env::args().skip_while(|a| a != "--viz").nth(1).and_then(|n| n.parse().ok()).map_or(crate::scenes::known(config::load().viz_style), crate::scenes::known),
+            viz_style: crate::args::all().skip_while(|a| a != "--viz").nth(1).and_then(|n| n.parse().ok()).map_or(crate::scenes::known(config::load().viz_style), crate::scenes::known),
             bar_viz: config::load().bar_viz,
             eq_on: config::load().eq_on,
             eq: config::load().eq,
@@ -1584,7 +1565,7 @@ impl App {
             show_lyrics: config::load().lyrics,
             lyric_words: config::load().lyric_words,
             mini: false,
-            mini_wanted: std::env::args().any(|a| a == "--mini"),
+            mini_wanted: crate::args::all().any(|a| a == "--mini"),
             full_place: None,
             pulse: 0.0,
             beat: 0.0,
@@ -1617,7 +1598,12 @@ impl App {
             lib_narrow: false,
             lib_edge_drag: false,
             recent: Vec::new(),
-            history: HISTORY.read(Vec::clone),
+            history: {
+                let history = HISTORY.read(Vec::clone);
+                arrange::seed_plays(&history);
+                history
+            },
+            lib_played: arrange::HeldPlays::default(),
             heard_uri: String::new(),
             nav: None,
             back: Vec::new(),
@@ -1650,7 +1636,7 @@ impl App {
             recent_folded: ["Earlier"].into_iter().collect(),
             search_tab: (0, 0),
             search_all: 0,
-            shortcuts: std::env::args().any(|a| a == "--keys"),
+            shortcuts: crate::args::all().any(|a| a == "--keys"),
             panel: None,
             panel_tried: false,
             queue_tab: 0,
@@ -1678,10 +1664,10 @@ impl App {
             rematched: None,
             revoicing: None,
             video: None,
-            demo: std::env::args().any(|a| a == "--demo"),
+            demo: crate::args::all().any(|a| a == "--demo"),
             // A first run's, once its sign-in is done (until then the start screen is
             // all that shows). `--tour 3` opens it on its third step, for looking at it.
-            tour: tour::Tour::wanted(cfg.tour_seen, std::env::args().skip_while(|a| a != "--tour").nth(1).and_then(|n| n.parse().ok()), crate::offscreen() || std::env::args().any(|a| a == "--demo")),
+            tour: tour::Tour::wanted(cfg.tour_seen, crate::args::all().skip_while(|a| a != "--tour").nth(1).and_then(|n| n.parse().ok()), crate::offscreen() || crate::args::all().any(|a| a == "--demo")),
         };
         // A first run has nothing to be told about: this is the version it knows.
         if app.news.is_none() && !config::dir().join("history.json").exists() {
@@ -1816,8 +1802,8 @@ impl App {
     /// Opens the page noobify starts on: Home, unless a page was asked for to look at
     /// straight away (`--find "words"` starts on that search).
     fn start_page(&mut self, ctx: &egui::Context) {
-        match std::env::args().skip_while(|a| a != "--find").nth(1) {
-            _ if std::env::args().any(|a| a == "--settings") => self.go(ctx, Nav::Settings),
+        match crate::args::all().skip_while(|a| a != "--find").nth(1) {
+            _ if crate::args::all().any(|a| a == "--settings") => self.go(ctx, Nav::Settings),
             // (`--find crates:dig` starts on the Dig page.)
             Some(q) if q.starts_with("crates:") => self.go(ctx, Nav::YouTube(q)),
             // (`--find "radio:album:<id>|<name>"` starts on a list's radio: an album's, a
@@ -2092,10 +2078,6 @@ impl App {
         self.popular_all = false;
         self.releases_loading = false;
         self.playing_from = None;
-        // (For the library's Recently played.)
-        if let Nav::Playlist(Card { id, .. }) | Nav::Album(id) | Nav::Artist(Card { id, .. }) | Nav::YouTube(id) = &nav {
-            arrange::opened(id);
-        }
 
         // Pages that need no network.
         match &nav {
@@ -2986,77 +2968,9 @@ impl App {
                         Ok(())
                     }
                     Nav::Search(q) => {
-                        // Everything is asked at the same time. The records themselves lead
-                        // (they know their album and artist), then YouTube's uploads.
-                        let videos = {
-                            let q = q.clone();
-                            std::thread::spawn(move || youtube::search_songs(&q))
-                        };
-                        let sounds = {
-                            let q = q.clone();
-                            std::thread::spawn(move || youtube::sound_search(&q, 20))
-                        };
-                        // The open catalogue says which records there are: without Spotify,
-                        // and when Spotify will not answer (it limits how often its search
-                        // may be asked), so the records still lead and not whatever
-                        // upload YouTube puts first.
-                        let records = {
-                            let q = q.clone();
-                            std::thread::spawn(move || catalog::search(&q))
-                        };
-                        let spotify = if api.connected() { api.search(&q) } else { Ok(Default::default()) };
-                        let from_catalogue = !api.connected() || spotify.is_err();
-                        // (The catalogue's albums are kept either way: they say which album
-                        // a search names, however it is typed.)
-                        let (records, albums, artists) = records.join().unwrap_or_default();
-                        let records = if from_catalogue { records } else { Vec::new() };
-                        let mut tracks = videos.join().unwrap_or_default();
-                        let found = match spotify {
-                            Ok(found) => Some(found),
-                            Err(e) if tracks.is_empty() && records.is_empty() => return Err(e),
-                            Err(_) => None,
-                        };
-                        let from_spotify = found.as_ref().map_or(0, |f| f.tracks.len());
-                        // A search that names an album ("iceman", "drake icemans") is answered
-                        // with its songs too, the most played first, two for each other
-                        // song, and the album itself leads the page.
-                        let spotify_albums = found.as_ref().map(|f| f.albums.as_slice()).unwrap_or_default();
-                        let meant = match catalog::meant_album(&q, spotify_albums) {
-                            Some(a) => api.album(&a.id).ok().map(|al| (a.clone(), al.tracks)),
-                            None => catalog::meant_album(&q, &albums).map(|a| (a.clone(), catalog::album_songs(&a.id))),
-                        };
-                        // (A single named like the search is the song itself, not an album.)
-                        let meant = meant.filter(|(_, songs)| songs.len() >= 4);
-                        let others: Vec<Track> = found.iter().flat_map(|f| f.tracks.iter().cloned()).chain(records).collect();
-                        let mixed: Vec<Track> = match &meant {
-                            Some((_, songs)) => {
-                                let (mut a, mut b) = (songs.iter().take(10).cloned(), others.into_iter());
-                                let mut mixed = Vec::new();
-                                loop {
-                                    let before = mixed.len();
-                                    mixed.extend(a.next().into_iter().chain(a.next()).chain(b.next()));
-                                    if mixed.len() == before {
-                                        break mixed;
-                                    }
-                                }
-                            }
-                            None => others,
-                        };
-                        let mut known: Vec<Track> = Vec::new();
-                        // A song is often listed once per album, single and deluxe edition
-                        // it is on: the first of those alike stands for them all.
-                        for t in mixed {
-                            let alike = |k: &Track| lyrics::norm(&k.name) == lyrics::norm(&t.name) && lead_artist(k) == lead_artist(&t) && k.duration_ms.abs_diff(t.duration_ms) <= 2000;
-                            if !known.iter().any(alike) {
-                                known.push(t);
-                            }
-                        }
-                        // And an upload that is one of those very recordings, with no
-                        // picture of its own, is that song a second time.
-                        tracks.retain(|t| !known.iter().any(|k| youtube::same_recording(k, t)));
-                        let from_youtube = tracks.len();
-                        // (Naming an album, its songs lead: up to 15 records before YouTube's.)
-                        let (tracks, lead) = search_order(known, tracks, if meant.is_some() { 15 } else { 5 });
+                        // Everything is asked at the same time (see `search`).
+                        let (found, sounds) = search::songs(Arc::new(search::Web(Some(api.clone()))), &q, true)?;
+                        let search::Songs { tracks, lead, from_spotify, from_youtube, from_catalogue, meant, spotify: found, albums, artists } = found;
                         let sub = if let Some((a, _)) = &meant {
                             format!("Songs from the album {} by {}, then {from_youtube} from YouTube", a.name, a.sub)
                         } else if !from_catalogue { format!("{from_spotify} from Spotify, {from_youtube} from YouTube") } else if lead > 0 { format!("{lead} records, then {from_youtube} from YouTube") } else { format!("{from_youtube} from YouTube") };
@@ -3097,7 +3011,7 @@ impl App {
                         // at the end, so nothing on the page moves when it arrives.
                         // Its songs also join the list for its own tab (All leaves them out, so
                         // nothing there moves).
-                        let sound_tracks = youtube::sound_playable(sounds.join().unwrap_or_default().into_iter().map(|(t, _)| t).collect());
+                        let sound_tracks = sounds.join().unwrap_or_default();
                         let sounds: Vec<Card> = sound_tracks.iter().map(youtube::video_card).collect();
                         if !sounds.is_empty() {
                             send(Msg::Section(id, shelf("On SoundCloud", Kind::YtVideo, sounds)));
@@ -3471,6 +3385,8 @@ impl App {
         let party = along::following().is_some() || along::started();
         let from = track.from.as_deref().filter(|_| !party).cloned();
         let (at, heard) = (now_secs(), jump::Heard { track: Track { from: None, ..track.clone() }, from });
+        // (And the library's Recently played, by the same list.)
+        arrange::note_play(heard.from.as_ref(), at);
         self.change_history(move |history| {
             history.retain(|(_, t)| t.uri != heard.uri);
             history.insert(0, (at, heard.clone()));
@@ -3718,9 +3634,6 @@ impl App {
     /// The play button on a cover. A video plays alone (songs like it follow, as a
     /// radio would pick them); anything else is fetched and played from its first song.
     fn play_card(&mut self, ctx: &egui::Context, kind: Kind, c: Card) {
-        if matches!(kind, Kind::Playlist | Kind::Album | Kind::Artist | Kind::YtList) {
-            arrange::opened(&c.id);
-        }
         if kind == Kind::YtVideo && youtube::is_record(&c.id) {
             let (tx, ctx) = (self.tx.clone(), ctx.clone());
             std::thread::spawn(move || {
@@ -3967,7 +3880,7 @@ impl App {
         // For measuring noobify while it plays: `--play-page` plays the page opened
         // first, once its songs are in (and with `--now`, then shows Now Playing).
         static PLAYED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !self.loading && !self.page.tracks.is_empty() && std::env::args().any(|a| a == "--play-page") && !PLAYED.swap(true, Ordering::Relaxed) {
+        if !self.loading && !self.page.tracks.is_empty() && crate::args::all().any(|a| a == "--play-page") && !PLAYED.swap(true, Ordering::Relaxed) {
             if let Some(player) = &self.player {
                 trace(&format!("play-page {}", self.page.tracks[0].name));
                 // (As Play on the page would: from the list the page is, if it is one.)
@@ -3975,25 +3888,27 @@ impl App {
                 jump::tag(&mut songs, self.page_source());
                 player.play_tracks(songs, 0);
             }
-            if std::env::args().any(|a| a == "--now") {
+            if crate::args::all().any(|a| a == "--now") {
                 self.open(ctx, Nav::NowPlaying);
             }
         }
-        // For testing local files without Explorer: `--drop <files…> [--into <playlist>]`
-        // drops them in as if dragged onto that playlist (else "Local files"), then
-        // opens it.
+        // For testing local files without Explorer: `--drop <files…> [--into <list>]`
+        // drops them in as if let go over that list ("liked" or a playlist, by
+        // name or id; else over the page open), then opens where they went. (With
+        // `--drop-hover` they're only held there: see `file_drop`.)
         static DROP_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         static DROPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if std::env::args().any(|a| a == "--drop") {
+        if crate::args::all().any(|a| a == "--drop") && !crate::args::all().any(|a| a == "--drop-hover") {
             ctx.request_repaint_after(Duration::from_millis(200));
             if DROP_AT.get_or_init(Instant::now).elapsed() > Duration::from_secs(4) && !DROPPED.swap(true, Ordering::Relaxed) {
-                let files: Vec<std::path::PathBuf> = std::env::args().skip_while(|a| a != "--drop").skip(1).take_while(|a| !a.starts_with("--")).map(Into::into).collect();
-                let into = std::env::args().skip_while(|a| a != "--into").nth(1).and_then(|name| self.playlists.iter().find(|c| c.name == name).cloned());
+                let files: Vec<std::path::PathBuf> = crate::args::all().skip_while(|a| a != "--drop").skip(1).take_while(|a| !a.starts_with("--")).map(Into::into).collect();
+                let over = crate::args::all().skip_while(|a| a != "--into").nth(1).and_then(|name| std::iter::once(liked_card()).chain(self.playlists.iter().cloned()).find(|c| c.name == name || c.id == name));
+                let into = self.drop_into(over.as_ref());
                 let songs = local::import(&files);
                 trace(&format!("drop: {} files read as {} songs", files.len(), songs.len()));
                 let first = songs.first().cloned();
                 self.dropped(ctx, into, songs);
-                if let Some(t) = first.filter(|_| std::env::args().any(|a| a == "--edit")) {
+                if let Some(t) = first.filter(|_| crate::args::all().any(|a| a == "--edit")) {
                     self.local_do(ctx, t, views::LocalDo::Edit);
                 }
             }
@@ -4002,8 +3917,8 @@ impl App {
         // a new place every 6 seconds (Home, the Dig, searches, Now Playing, Stats),
         // playing the songs of the page it's on every five minutes. `--soak pages` only moves
         // between pages; `--soak songs` stays put and only plays.
-        if std::env::args().any(|a| a == "--soak") {
-            let only = std::env::args().skip_while(|a| a != "--soak").nth(1).unwrap_or_default();
+        if crate::args::all().any(|a| a == "--soak") {
+            let only = crate::args::all().skip_while(|a| a != "--soak").nth(1).unwrap_or_default();
             static BEGAN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
             static STEP: AtomicU64 = AtomicU64::new(0);
             let step = BEGAN.get_or_init(Instant::now).elapsed().as_secs() / 6 + 1;
@@ -4071,7 +3986,7 @@ impl App {
                     self.artists = library::artists(&self.artists);
                     // For looking at an artist's page straight away: `--artist <spotify id>`,
                     // by its id alone, as a song's artist link opens it.
-                    if let Some(id) = std::env::args().skip_while(|a| a != "--artist").nth(1) {
+                    if let Some(id) = crate::args::all().skip_while(|a| a != "--artist").nth(1) {
                         self.open(ctx, Nav::Artist(Card { id, sub: "Artist".into(), ..Default::default() }));
                     }
                 }
@@ -4219,11 +4134,9 @@ impl App {
                     }
                 }
                 Msg::Toast(text) => self.toast = Some((Instant::now(), said::short(&text, "the internet"))),
-                Msg::Versions(uri, found) => {
-                    if let Some((track, list)) = &mut self.versions {
-                        if track.uri == uri {
-                            *list = Some(found);
-                        }
+                Msg::Versions(uri, turn, found) => {
+                    if let Some(d) = self.versions.as_mut().filter(|d| d.track.uri == uri) {
+                        d.answered(turn, found);
                     }
                 }
                 Msg::Go(nav) => self.go(ctx, nav),
@@ -4363,7 +4276,7 @@ impl App {
                     }
                     // For looking at a row opened in full: `--shelf "Appears on"` opens
                     // the row of that name once its page is there.
-                    let wanted = std::env::args().skip_while(|a| a != "--shelf").nth(1);
+                    let wanted = crate::args::all().skip_while(|a| a != "--shelf").nth(1);
                     if let Some(row) = wanted.and_then(|title| self.page.sections.iter().find(|s| s.title == title).cloned()) {
                         self.open(ctx, Nav::Shelf(row));
                     }
@@ -4376,7 +4289,7 @@ impl App {
     /// A demo cover for the `i`th name, from the pictures in NOOBIFY_DEMO_ART (01.jpg,
     /// 02.jpg...), for screenshots (see `showcase`); none without it.
     pub(crate) fn demo_art(i: usize) -> Option<String> {
-        let dir = std::env::var("NOOBIFY_DEMO_ART").ok()?;
+        let dir = crate::args::var("NOOBIFY_DEMO_ART")?;
         let count = std::fs::read_dir(&dir).ok()?.filter(|e| e.as_ref().is_ok_and(|e| e.path().extension().is_some_and(|x| x == "jpg"))).count();
         (count > 0).then(|| format!("file://{}/{:02}.jpg", dir.replace('\\', "/"), i % count + 1))
     }
@@ -4513,8 +4426,8 @@ impl App {
             // `--video <id>` puts a YouTube video on, to look at the music video player;
             // `--video <id> "<title>" "<artist>"` a record by its name, whose video is
             // then looked for and shown under it.
-            let named = |n: usize, or: &str| std::env::args().skip_while(|a| a != "--video").nth(n).filter(|a| !a.starts_with("--")).unwrap_or(or.into());
-            match std::env::args().skip_while(|a| a != "--video").nth(1) {
+            let named = |n: usize, or: &str| crate::args::all().skip_while(|a| a != "--video").nth(n).filter(|a| !a.starts_with("--")).unwrap_or(or.into());
+            match crate::args::all().skip_while(|a| a != "--video").nth(1) {
                 Some(id) => {
                     self.video_on = true;
                     let song = Track { uri: format!("youtube:{id}"), name: named(2, "Music video"), artists: named(3, "Demo"), art_big: Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")), duration_ms: 240_000, ..Self::demo_tracks().remove(0) };
@@ -4528,26 +4441,26 @@ impl App {
             self.player = Some(p);
         }
         self.go(ctx, Nav::Home);
-        if std::env::args().any(|a| a == "--now") {
+        if crate::args::all().any(|a| a == "--now") {
             self.open(ctx, Nav::NowPlaying);
         }
         // More pages to look at: `--settings`, `--find "words"`, `--page album`.
-        if std::env::args().any(|a| a == "--settings") {
+        if crate::args::all().any(|a| a == "--settings") {
             self.open(ctx, Nav::Settings);
         }
-        if let Some(q) = std::env::args().skip_while(|a| a != "--find").nth(1) {
+        if let Some(q) = crate::args::all().skip_while(|a| a != "--find").nth(1) {
             self.open(ctx, Nav::Search(q));
         }
-        if std::env::args().any(|a| a == "--stats") {
+        if crate::args::all().any(|a| a == "--stats") {
             // `--stats 3` opens on the fourth span; `--stats-all` shows every ranking in full.
-            self.stats_span = std::env::args().skip_while(|a| a != "--stats").nth(1).and_then(|n| n.parse().ok()).unwrap_or(1);
-            self.stats_more = if std::env::args().any(|a| a == "--stats-all") { 15 } else { 0 };
+            self.stats_span = crate::args::all().skip_while(|a| a != "--stats").nth(1).and_then(|n| n.parse().ok()).unwrap_or(1);
+            self.stats_more = if crate::args::all().any(|a| a == "--stats-all") { 15 } else { 0 };
             // `--stats-open 2` opens a figure's list (see `stats_open`).
-            self.stats_open = std::env::args().skip_while(|a| a != "--stats-open").nth(1).and_then(|n| n.parse().ok()).unwrap_or(0);
-            self.stats_day = std::env::args().any(|a| a == "--stats-day").then(|| (now_secs() / 86_400) as i64 - 2);
+            self.stats_open = crate::args::all().skip_while(|a| a != "--stats-open").nth(1).and_then(|n| n.parse().ok()).unwrap_or(0);
+            self.stats_day = crate::args::all().any(|a| a == "--stats-day").then(|| (now_secs() / 86_400) as i64 - 2);
             self.open(ctx, Nav::Stats);
         }
-        match std::env::args().skip_while(|a| a != "--page").nth(1).as_deref() {
+        match crate::args::all().skip_while(|a| a != "--page").nth(1).as_deref() {
             Some("album") => self.open(ctx, Nav::Album("demo".into())),
             Some("artist") => self.open(ctx, Nav::Artist(Self::demo_cards("Artist").remove(0))),
             Some("liked") => self.open(ctx, Nav::Liked),
@@ -4561,24 +4474,24 @@ impl App {
         }
         // `--sort added-desc`: the open page's list sorted, as its headers and its sort
         // menu do (`title`, `artist`, `album`, `added`, `duration`, `platform`, `played`).
-        if let Some(how) = std::env::args().skip_while(|a| a != "--sort").nth(1) {
+        if let Some(how) = crate::args::all().skip_while(|a| a != "--sort").nth(1) {
             let (name, desc) = how.strip_suffix("-desc").map_or((how.as_str(), false), |n| (n, true));
             if let Some(sort) = arrange::Sort::ALL.into_iter().find(|s| format!("{s:?}").eq_ignore_ascii_case(name) || s.name().eq_ignore_ascii_case(name)) {
                 self.view = (self.visit, arrange::View { sort, desc, ..self.view.1 });
             }
         }
         // `--lib-sort played|added|name|creator`: the library listed that way.
-        if let Some(sort) = std::env::args().skip_while(|a| a != "--lib-sort").nth(1) {
+        if let Some(sort) = crate::args::all().skip_while(|a| a != "--lib-sort").nth(1) {
             self.lib_sort = serde_json::from_value(serde_json::Value::String(sort)).unwrap_or_default();
         }
         // `--compact`: the page's list shown compact.
-        if std::env::args().any(|a| a == "--compact") {
+        if crate::args::all().any(|a| a == "--compact") {
             self.view = (self.visit, arrange::View { compact: true, ..self.view.1 });
         }
         // `--chips`: the filter's chips open under the page's header. `--only youtube,
         // downloaded,video,unplayed`: the list kept to those, as its chips do.
-        self.chips_open |= std::env::args().any(|a| a == "--chips");
-        if let Some(only) = std::env::args().skip_while(|a| a != "--only").nth(1) {
+        self.chips_open |= crate::args::all().any(|a| a == "--chips");
+        if let Some(only) = crate::args::all().skip_while(|a| a != "--only").nth(1) {
             let mut kept = arrange::Only::default();
             for word in only.split(',') {
                 match word {
@@ -4591,35 +4504,58 @@ impl App {
             self.view = (self.visit, arrange::View { only: kept, ..self.view.1 });
         }
         // `--rename-title`: the open playlist's name being changed in place, to look at.
-        if std::env::args().any(|a| a == "--rename-title") {
+        if crate::args::all().any(|a| a == "--rename-title") {
             self.title_edit = Some((self.visit, self.page.title.clone(), true));
         }
         // The downloaded page's songs that couldn't be had, as its Download button opens.
-        if std::env::args().any(|a| a == "--download-fails") {
+        if crate::args::all().any(|a| a == "--download-fails") {
             self.download_fails = true;
         }
-        if std::env::args().any(|a| a == "--versions") {
-            let list = (1..=6).map(|i| youtube::Version { id: format!("demo{i}"), title: format!("Low Tide (Official Audio) take {i}"), by: "Vela - Topic".into(), secs: 160 + i * 3, current: i == 1 });
-            self.versions = Some((Self::demo_tracks().remove(2), Some(Ok(list.collect()))));
+        // "Choose a version" for the demo's song, with versions from everywhere (YouTube's
+        // left out while it limits noobify); `--versions live` looks them up for real.
+        match crate::args::all().skip_while(|a| a != "--versions").nth(1).as_deref() {
+            Some("live") => {
+                let song = Track { uri: "spotify:track:feelthelovedemo".into(), name: "Feel The Love".into(), artists: "KIDS SEE GHOSTS, Pusha T".into(), credits: vec![("KIDS SEE GHOSTS".into(), String::new()), ("Pusha T".into(), String::new())], duration_ms: 165_000, ..Default::default() };
+                self.choose_version(ctx, song);
+            }
+            _ if crate::args::all().any(|a| a == "--versions") => {
+                let own = Self::demo_tracks().remove(2);
+                let take = |uri: &str, name: &str, by: &str, secs: u32| Track { uri: uri.into(), name: name.into(), artists: by.into(), duration_ms: secs * 1000, ..own.clone() };
+                let songs = vec![
+                    take("deezer:demo1", "Low Tide", "Vela", own.duration_ms / 1000 + 1),
+                    take("youtube:demoaaaaaa1", "Vela - Low Tide (Official Audio)", "Vela - Topic", own.duration_ms / 1000 + 2),
+                    take("youtube:demoaaaaaa2", "Vela - Low Tide (Live at the Harbour)", "Harbour Sessions", own.duration_ms / 1000 + 48),
+                    take("spotify:track:demolow2", "Low Tide - 2024 Remaster", "Vela", own.duration_ms / 1000 - 1),
+                    take("youtube:demoaaaaaa3", "Low Tide [Lyrics]", "7clouds", own.duration_ms / 1000 + 9),
+                ];
+                let sounds = vec![take("soundcloud:demo7", "Low Tide (Slowed + Reverb)", "velamusic", own.duration_ms / 1000 + 61), take("soundcloud:demo8", "Vela - Low Tide", "velamusic", own.duration_ms / 1000)];
+                let files = vec![take("local:demo9", "Low Tide", "Vela", own.duration_ms / 1000 + 3)];
+                let youtube = !youtube::refused();
+                let found = versions::Found { query: versions::release_of(&own).query(), versions: versions::merge(&own, None, songs, sounds, files, youtube), youtube_left_out: !youtube };
+                let mut d = versions::Dialog::new(own);
+                d.answered(0, Ok(found));
+                self.versions = Some(d);
+            }
+            _ => {}
         }
-        if std::env::args().any(|a| a == "--save-to") {
+        if crate::args::all().any(|a| a == "--save-to") {
             // "Save to" for the demo's song, as from the player bar's heart.
             self.open_save_to(ctx, Self::demo_tracks().remove(2), egui::Rect::from_center_size(egui::pos2(300.0, 659.0), egui::vec2(26.0, 26.0)));
         }
-        if std::env::args().any(|a| a == "--no-queue") {
+        if crate::args::all().any(|a| a == "--no-queue") {
             self.show_queue = false;
         }
         // `--party`: a listening party to look at, hosted here, with friends in it who
         // aren't really there (nothing goes to the relay). `--party queue` opens on its
         // queue, where each song says who added it.
-        if std::env::args().any(|a| a == "--party") {
+        if crate::args::all().any(|a| a == "--party") {
             let coming = self.player.as_ref().map(|p| p.state.locked().coming(6)).unwrap_or_default();
             crate::along::demo_party(coming.iter().map(|t| t.uri.clone()).collect());
-            let queue = std::env::args().skip_while(|a| a != "--party").nth(1).as_deref() == Some("queue");
+            let queue = crate::args::all().skip_while(|a| a != "--party").nth(1).as_deref() == Some("queue");
             (self.show_queue, self.side_party) = (true, !queue);
         }
         // `--fake-ask <name>` (any number of times): someone asking to listen along.
-        let args: Vec<String> = std::env::args().collect();
+        let args: Vec<String> = crate::args::all().collect();
         for name in args.windows(2).filter(|w| w[0] == "--fake-ask").map(|w| &w[1]) {
             crate::along::fake_ask(name);
         }
@@ -4628,14 +4564,14 @@ impl App {
             crate::along::fake_knock(song);
         }
         // `--new-playlist`: the dialog that names one, open, to look at.
-        if std::env::args().any(|a| a == "--new-playlist") {
+        if crate::args::all().any(|a| a == "--new-playlist") {
             self.dialog = Some(NameDialog { heading: "New playlist", text: String::new(), rename: None, with: Vec::new() });
         }
-        if std::env::args().any(|a| a == "--no-lyrics") {
+        if crate::args::all().any(|a| a == "--no-lyrics") {
             self.show_lyrics = false;
         }
         // `--side 1` or `--side 2` opens the side panel on For You or Recent.
-        if let Some(tab) = std::env::args().skip_while(|a| a != "--side").nth(1).and_then(|t| t.parse().ok()) {
+        if let Some(tab) = crate::args::all().skip_while(|a| a != "--side").nth(1).and_then(|t| t.parse().ok()) {
             self.queue_tab = tab;
             self.side_visit += 1;
         }

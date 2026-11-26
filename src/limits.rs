@@ -139,7 +139,32 @@ impl std::fmt::Display for Limited {
 
 /// Limit mode in words, the same everywhere it is said.
 pub fn words(service: &str, minutes: u64) -> String {
-    format!("{service} is limiting noobify for now. noobify checks again in about {minutes} min")
+    format!("{service} is limiting noobify for now. noobify checks again in about {}", wait(minutes))
+}
+
+/// A wait in words: minutes up to an hour and a half, then hours ("1440 min" read as
+/// nothing anyone would say).
+pub fn wait(minutes: u64) -> String {
+    match minutes {
+        0..=1 => "a minute".to_owned(),
+        2..=90 => format!("{minutes} min"),
+        _ => match (minutes + 30) / 60 {
+            1 => "an hour".to_owned(),
+            h => format!("{h} hours"),
+        },
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    #[test]
+    fn long_waits_are_told_in_hours() {
+        assert_eq!(super::wait(1), "a minute");
+        assert_eq!(super::wait(38), "38 min");
+        assert_eq!(super::wait(90), "90 min");
+        assert_eq!(super::wait(100), "2 hours");
+        assert_eq!(super::wait(1440), "24 hours");
+    }
 }
 
 /// Limit mode's end in words.
@@ -207,14 +232,16 @@ impl Limiter {
     }
 
     /// Whether this service is limiting noobify: from its refusal until a probe finds
-    /// it answering again (also after the wait, while the probe is out).
+    /// it answering again (also after the wait, while the probe is out), or while a
+    /// limit is pretended (see `pretend`).
     pub fn limited(&self) -> bool {
-        self.with(|s| s.held)
+        pretended(self.name).is_some() || self.with(|s| s.held)
     }
 
     /// Whole minutes until it is asked again (at least one), while it limits noobify.
     pub fn minutes(&self) -> u64 {
-        self.with(|s| s.until).saturating_sub(crate::now_secs()).div_ceil(60).max(1)
+        let until = pretended(self.name).unwrap_or_else(|| self.with(|s| s.until));
+        until.saturating_sub(crate::now_secs()).div_ceil(60).max(1)
     }
 
     fn refused(&self, by_probe: bool, retry_after: Option<u64>, now: u64) {
@@ -227,9 +254,19 @@ impl Limiter {
         }
     }
 
-    /// Sends the probe when it is due, on a thread of its own.
+    /// Sends the probe when it is due, on a thread of its own. (A pretended limit sends
+    /// none: it ends by itself, as if a probe had found the service answering.)
     pub fn tick(&'static self) {
         let now = crate::now_secs();
+        if pretend_over(self.name, now) {
+            crate::trace(&format!("limits: the pretended {} limit is over", self.name));
+            NEWS.lock().unwrap().push((self.name, false));
+            (self.lifted)();
+            return;
+        }
+        if pretended(self.name).is_some() {
+            return;
+        }
         if !self.with(|s| s.due(now) && { s.probing = true; true }) {
             return;
         }
@@ -260,6 +297,45 @@ impl Limiter {
 }
 
 fn nothing() {}
+
+/// Limits pretended for working on noobify while a service holds it off, without one
+/// (`--pretend-limit youtube=30,soundcloud=5`, minutes; a name alone is 30): everything
+/// behaves as in a real limit (nothing is asked of it, stand-ins, the notes), but no
+/// refusal is kept, no probe is sent, and it ends by itself when its time is up.
+static PRETEND: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+/// Reads `--pretend-limit` (once, at the start).
+pub fn pretend_from_args() {
+    let Some(list) = crate::args::all().skip_while(|a| a != "--pretend-limit").nth(1) else { return };
+    let now = crate::now_secs();
+    for part in list.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (name, minutes) = part.split_once('=').map_or((part, 30), |(n, m)| (n, m.trim().parse().unwrap_or(30)));
+        pretend(name, minutes, now);
+    }
+}
+
+/// Pretends `service` (by name, any case) limits noobify for `minutes` from `now`.
+pub fn pretend(service: &str, minutes: u64, now: u64) {
+    let Some(l) = ALL.iter().find(|l| l.name.eq_ignore_ascii_case(service.trim())) else { return };
+    let mut p = PRETEND.lock().unwrap();
+    p.retain(|(n, _)| n != l.name);
+    p.push((l.name.to_owned(), now + minutes.max(1) * 60));
+    crate::trace(&format!("limits: pretending {} limits noobify for {minutes} min", l.name));
+    NEWS.lock().unwrap().push((l.name, true));
+}
+
+/// Until when a limit of `name` is pretended, if one is.
+fn pretended(name: &str) -> Option<u64> {
+    PRETEND.lock().unwrap().iter().find(|(n, _)| n == name).map(|(_, until)| *until)
+}
+
+/// Ends a pretended limit whose time is up; true when this did.
+fn pretend_over(name: &str, now: u64) -> bool {
+    let mut p = PRETEND.lock().unwrap();
+    let before = p.len();
+    p.retain(|(n, until)| n != name || *until > now);
+    p.len() != before
+}
 
 pub static YOUTUBE: Limiter = Limiter::new("YouTube", "youtube-limited.json", crate::youtube::probe, crate::youtube::lifted);
 pub static SOUNDCLOUD: Limiter = Limiter::new("SoundCloud", "soundcloud-limited.json", crate::youtube::sound_probe, nothing);
@@ -310,6 +386,20 @@ pub(crate) mod tests {
 
     pub(crate) fn open(l: &'static Limiter) {
         l.with(|s| *s = State::default());
+    }
+
+    #[test]
+    fn a_pretended_limit_holds_like_a_real_one_and_ends_by_itself() {
+        let _g = lock();
+        open(&LASTFM);
+        let now = crate::now_secs();
+        pretend("last.fm", 2, now);
+        assert!(LASTFM.limited() && LASTFM.gate().is_err());
+        assert_eq!(LASTFM.minutes(), 2);
+        // Nothing of it is kept as a real refusal.
+        assert!(!LASTFM.with(|s| s.held));
+        assert!(!pretend_over("Last.fm", now + 60) && pretend_over("Last.fm", now + 121));
+        assert!(!LASTFM.limited() && LASTFM.gate().is_ok());
     }
 
     static PROBES: AtomicUsize = AtomicUsize::new(0);

@@ -31,7 +31,7 @@ pub fn linkable(uri: &str) -> bool {
 
 /// The link this noobify was opened with (`--open <link>`), if any.
 pub fn from_args() -> Option<String> {
-    std::env::args().skip_while(|a| a != "--open").nth(1)
+    crate::args::all().skip_while(|a| a != "--open").nth(1)
 }
 
 fn decode(s: &str) -> String {

@@ -50,7 +50,7 @@ static WAITS: Mutex<Option<Waits>> = Mutex::new(None);
 
 fn tracing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::args().any(|a| a == "--trace"))
+    *ON.get_or_init(|| crate::args::all().any(|a| a == "--trace"))
 }
 
 fn waiting(uri: &str) {

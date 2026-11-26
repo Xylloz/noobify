@@ -120,7 +120,7 @@ fn test_drag(raw: &mut egui::RawInput) {
     static PLAN: OnceLock<Option<(egui::Pos2, egui::Pos2, f32, Instant)>> = OnceLock::new();
     static STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     let plan = PLAN.get_or_init(|| {
-        let mut args = std::env::args().skip_while(|a| a != "--drag").skip(1);
+        let mut args = crate::args::all().skip_while(|a| a != "--drag").skip(1);
         let point = |s: Option<String>| s.and_then(|s| s.split_once(',').and_then(|(x, y)| Some(pos2(x.parse().ok()?, y.parse().ok()?))));
         let (from, to) = (point(args.next())?, point(args.next())?);
         crate::offscreen().then(|| (from, to, args.next().and_then(|s| s.parse().ok()).unwrap_or(14.0), Instant::now()))
@@ -147,18 +147,22 @@ fn test_drag(raw: &mut egui::RawInput) {
 
 /// `--offscreen --point <x,y> [right]`: a test run rests the pointer there 8 s in (a
 /// row's hover), and with `right` right-clicks it half a second later (its menu), for a
-/// screenshot. (As above: nothing posted reaches a window off the screen.)
+/// screenshot. (As above: nothing posted reaches a window off the screen.) In place of
+/// `x,y`, `bar-title` is the middle of the player bar's song title, wherever the
+/// window's size puts it.
 fn test_point(raw: &mut egui::RawInput) {
     use std::sync::OnceLock;
     use std::time::Instant;
-    static PLAN: OnceLock<Option<(egui::Pos2, bool, Instant)>> = OnceLock::new();
+    static PLAN: OnceLock<Option<(Option<egui::Pos2>, bool, Instant)>> = OnceLock::new();
     static STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     let plan = PLAN.get_or_init(|| {
-        let mut args = std::env::args().skip_while(|a| a != "--point").skip(1);
-        let at = args.next().and_then(|s| s.split_once(',').and_then(|(x, y)| Some(pos2(x.parse().ok()?, y.parse().ok()?))))?;
+        let mut args = crate::args::all().skip_while(|a| a != "--point").skip(1);
+        let spot = args.next()?;
+        let at = if spot == "bar-title" { None } else { Some(spot.split_once(',').and_then(|(x, y)| Some(pos2(x.parse().ok()?, y.parse().ok()?)))?) };
         crate::offscreen().then(|| (at, args.next().as_deref() == Some("right"), Instant::now()))
     });
     let Some((at, right, began)) = *plan else { return };
+    let Some(at) = at.or_else(|| *BAR_TITLE.lock().unwrap()) else { return };
     let t = began.elapsed().as_secs_f32();
     let stage = STAGE.load(std::sync::atomic::Ordering::Relaxed);
     let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
@@ -176,6 +180,9 @@ fn test_point(raw: &mut egui::RawInput) {
         crate::remote::repaint();
     }
 }
+
+/// Where the player bar's song title was last drawn, for `--point bar-title`.
+static BAR_TITLE: std::sync::Mutex<Option<egui::Pos2>> = std::sync::Mutex::new(None);
 
 impl eframe::App for App {
     /// Nothing under the frame: the theme's own `base` colour is the first thing drawn
@@ -417,12 +424,16 @@ impl eframe::App for App {
         // And while it is on screen as songs start, each song's video is part of its
         // start, and the next song's is fetched near the end of this one.
         crate::video::set_watching(matches!(self.nav, Some(Nav::NowPlaying)) && self.video_on && crate::lively(ui.ctx(), self.video_focus));
-        egui::CentralPanel::default().frame(tile(false)).show(ui, |ui| match self.nav {
+        let page = egui::CentralPanel::default().frame(tile(false)).show(ui, |ui| match self.nav {
             Some(Nav::NowPlaying) => self.now_playing_ui(ui),
             Some(Nav::Settings) => self.settings_ui(ui),
             Some(Nav::Stats) => self.stats_ui(ui),
             _ => self.page_ui(ui),
         });
+        // Files dropped on the page of a list go into that list (see `file_drop`).
+        if let Some(list) = self.open_list() {
+            drop_target(ui, page.response.rect, &list);
+        }
         // Over every view, not only pages: the keys first, so the Escape that closes a
         // window does not also leave the view under it.
         let ctx = ui.ctx().clone();
@@ -1343,8 +1354,6 @@ impl App {
         let mut warm = None;
         let mut hide: Option<Card> = None;
         let mut again = false;
-        // Where each playlist's row is, for files dropped onto one (see `file_drop`).
-        let mut targets: Vec<(Rect, Card)> = Vec::new();
         // (The rail shows everything: its tabs are folded away with it.)
         let wanted = |kind: Kind| rail || self.lib_filter.is_none_or(|f| f == kind);
         // The library keeps its place while pages change beside it.
@@ -1368,7 +1377,9 @@ impl App {
                 listed.extend(list.iter().map(|c| (kind, Pin::new(shelf, &c.id), c)));
             }
         }
-        crate::arrange::library_order(&mut listed, self.lib_sort, |(_, _, c)| c);
+        // (Not moved from under the pointer: see `HeldPlays`.)
+        let pointer_over = ui.rect_contains_pointer(ui.max_rect());
+        crate::arrange::library_order(&mut listed, self.lib_sort, |(_, _, c)| c, self.lib_played.get(pointer_over));
         let (listed, pins) = crate::pinned::ordered(&crate::pinned::all(), listed, |(_, key, _)| key.clone());
         let mut pin: Option<(Pin, bool)> = None;
         let mut rename = None;
@@ -1381,6 +1392,7 @@ impl App {
             ui.spacing_mut().item_spacing.y = 2.0;
             if wanted(Kind::Playlist) {
                 let liked = lib_row_at(ui, Kind::Liked, &liked_card(), matches!(self.nav, Some(Nav::Liked)), None);
+                drop_target(ui, liked.rect, &liked_card());
                 if liked.clicked() {
                     open = Some(Nav::Liked);
                 }
@@ -1401,8 +1413,8 @@ impl App {
                     _ => false,
                 };
                 let row = lib_row_at(ui, kind, c, here, Some(is_pinned));
-                if kind == Kind::Playlist && ui.is_rect_visible(row.rect) {
-                    targets.push((row.rect.intersect(ui.clip_rect()), c.clone()));
+                if kind == Kind::Playlist {
+                    drop_target(ui, row.rect, c);
                 }
                 if is_pinned {
                     pinned_rows.push((row.rect, key.clone()));
@@ -1444,7 +1456,6 @@ impl App {
                     drop_at = Some(spot);
                 }
             }
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("drop-lists"), targets));
             if rail {
                 // (No room for words: the rail's covers say it all.)
             } else if let Some(why) = &self.reconnecting {
@@ -1643,7 +1654,7 @@ impl App {
         // For looking further down a page than a window is tall: `--scroll 900`, or
         // `--scroll end` (kept to as the page grows).
         static SCROLL: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
-        let down = *SCROLL.get_or_init(|| std::env::args().skip_while(|a| a != "--scroll").nth(1).and_then(|n| if n == "end" { Some(f32::INFINITY) } else { n.parse().ok() }));
+        let down = *SCROLL.get_or_init(|| crate::args::all().skip_while(|a| a != "--scroll").nth(1).and_then(|n| if n == "end" { Some(f32::INFINITY) } else { n.parse().ok() }));
         let area = egui::ScrollArea::vertical().id_salt(("page", self.visit)).auto_shrink([false, false]);
         down.filter(|y| y.is_finite()).map_or(area.clone(), |y| area.vertical_scroll_offset(y)).show(ui, |ui| {
             // (Inside the header's row a layout has no right edge of its own.)
@@ -2263,7 +2274,7 @@ impl App {
                 // For trying it offscreen: `--batches 3` asks for three at most by itself.
                 static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
                 static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-                let most = *MOST.get_or_init(|| std::env::args().skip_while(|a| a != "--batches").nth(1).and_then(|n| n.parse().ok()).unwrap_or(usize::MAX));
+                let most = *MOST.get_or_init(|| crate::args::all().skip_while(|a| a != "--batches").nth(1).and_then(|n| n.parse().ok()).unwrap_or(usize::MAX));
                 let mut asked = false;
                 if self.growing {
                     ui.add_space(4.0);
@@ -2503,15 +2514,7 @@ impl App {
             }
             Act::Open(nav) => self.open(ctx, nav),
             Act::Export(track, kind) => self.export(ctx, track, kind),
-            Act::Rematch(track) => {
-                // The uploads are looked up off the UI thread; the window shows meanwhile.
-                let (tx, wake, song) = (self.tx.clone(), ctx.clone(), track.clone());
-                std::thread::spawn(move || {
-                    let _ = tx.send(crate::Msg::Versions(song.uri.clone(), crate::youtube::versions(&song)));
-                    wake.request_repaint();
-                });
-                self.versions = Some((track, None));
-            }
+            Act::Rematch(track) => self.choose_version(ctx, track),
             Act::Like(t, on) => self.like(t, on),
             Act::SaveTo(t, from) => self.open_save_to(ctx, t, from),
             Act::Pass(what) => self.not_interested(&what),
@@ -2556,73 +2559,212 @@ impl App {
     }
 
     /// The small "name this playlist" window.
-    /// "Wrong version?": every upload the song could play from, to pick the right one.
+    /// "Wrong version?": opens "Choose a version" for the song, and looks for its versions.
+    pub(crate) fn choose_version(&mut self, ctx: &egui::Context, track: Track) {
+        self.versions = Some(crate::versions::Dialog::new(track));
+        self.look_for_versions(ctx, None);
+    }
+
+    /// Looks for the open window's versions, off the UI thread: for the record the song
+    /// is, or (`query`) for the words typed in its search field.
+    fn look_for_versions(&mut self, ctx: &egui::Context, query: Option<String>) {
+        let Some(d) = &mut self.versions else { return };
+        d.turn += 1;
+        d.found = None;
+        let (tx, wake, song, turn, api) = (self.tx.clone(), ctx.clone(), d.track.clone(), d.turn, self.api.clone());
+        std::thread::spawn(move || {
+            let found = crate::versions::look(std::sync::Arc::new(crate::search::Web(api)), &song, query, crate::versions::files_here);
+            let _ = tx.send(crate::Msg::Versions(song.uri.clone(), turn, found));
+            wake.request_repaint();
+        });
+    }
+
+    /// "Choose a version": the song's versions from everywhere the top bar's search
+    /// looks (see `versions`), by where they're from, to pick the right one.
     fn versions_ui(&mut self, ctx: &egui::Context) {
-        let Some((track, found)) = &self.versions else { return };
+        use crate::arrange::Place;
+        use crate::versions::{Version, close_length, counts, next_of, shown, upload_id};
+        let Some(d) = &mut self.versions else { return };
         let p = pal();
         let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
-        let mut pick: Option<Option<String>> = None;
+        // What was chosen: a version (by its place in the list), or "the next one".
+        let (mut pick, mut next, mut search) = (None::<Version>, false, false);
+        let secs = d.track.duration_ms / 1000;
         egui::Window::new("Choose a version").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
             // Never wider or taller than the window it sits in.
             let room = ctx.content_rect().size();
-            ui.set_width((room.x - 80.0).clamp(260.0, 520.0));
-            ui.label(RichText::new(format!("{} · {}", track.name, track.artists)).color(p.dim));
+            let width = (room.x - 80.0).clamp(260.0, 560.0);
+            ui.set_width(width);
+            ui.label(RichText::new(format!("{} · {}", d.track.name, d.track.artists)).color(p.dim));
+            ui.add_space(8.0);
+            // The search the versions come from, as the top bar would search it: other
+            // words are searched on Enter, not at each key.
+            ui.horizontal(|ui| {
+                let field = search_field(ui, &mut d.query, "Search for another version", width - 78.0);
+                search |= field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                search |= ui.add_enabled(!d.query.trim().is_empty(), egui::Button::new("Search")).on_hover_text("Searches for these words as the search at the top would").clicked();
+            });
             ui.add_space(6.0);
-            match found {
+            let found = match &d.found {
                 None => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Looking for versions");
+                        ui.label(RichText::new("Looking for versions everywhere the search looks").color(p.dim));
                     });
+                    None
                 }
                 Some(Err(e)) => {
-                    ui.colored_label(theme::danger(), crate::said::short(e, "YouTube"));
+                    ui.colored_label(theme::danger(), crate::said::short(e, "the internet"));
+                    ui.label(RichText::new("Try other words in the search above.").size(12.0).color(p.dim));
+                    None
                 }
-                Some(Ok(list)) => {
-                    egui::ScrollArea::vertical().max_height((room.y - 260.0).max(120.0)).show(ui, |ui| {
-                        for v in list {
-                            let (row, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
-                            if v.current {
-                                ui.painter().rect_filled(row, 5.0, p.accent.gamma_multiply(0.18));
-                            } else if hit.hovered() {
-                                ui.painter().rect_filled(row, 5.0, p.hover);
-                            }
-                            let inner = row.shrink2(vec2(8.0, 4.0));
-                            let words = inner.with_max_x(inner.right() - 52.0);
-                            text_in(ui, words.with_max_y(inner.center().y), &v.title, 13.0, if v.current { p.accent } else { p.text });
-                            let by = if v.current { format!("{} · playing now", v.by) } else { v.by.clone() };
-                            text_in(ui, words.with_min_y(inner.center().y), &by, 11.5, p.dim);
-                            ui.painter().text(inner.right_center(), Align2::RIGHT_CENTER, time(v.secs * 1000), FontId::monospace(12.0), p.dim);
-                            if hit.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !v.current {
-                                pick = Some(Some(v.id.clone()));
-                            }
+                Some(Ok(found)) => Some(found),
+            };
+            if let Some(found) = found {
+                if found.youtube_left_out {
+                    let words = format!("{}, so its uploads are left out.", crate::limits::words("YouTube", crate::youtube::refused_minutes()));
+                    ui.label(RichText::new(words).size(12.0).color(p.accent2));
+                    ui.add_space(4.0);
+                }
+                // Tabs by where each is from, with how many (the one playing is on every tab).
+                let n = counts(&found.versions);
+                let (tabs, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                ui.scope_builder(egui::UiBuilder::new().max_rect(tabs).layout(Layout::left_to_right(Align::Center)), |ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    let all = n.iter().sum::<usize>();
+                    let label = |place: Place| match place {
+                        Place::Local => "This PC",
+                        Place::Release => "Releases",
+                        other => other.name(),
+                    };
+                    let tabs_of = std::iter::once((None, "All", all)).chain(Place::ALL.iter().enumerate().filter(|(i, _)| n[*i] > 0).map(|(i, &place)| (Some(place), label(place), n[i])));
+                    for (place, name, count) in tabs_of {
+                        let on = d.tab == place;
+                        let name = ui.painter().layout_no_wrap(name.to_owned(), FontId::monospace(12.0), if on { p.accent } else { p.dim });
+                        let count = ui.painter().layout_no_wrap(count.to_string(), FontId::monospace(10.5), p.dim.gamma_multiply(0.75));
+                        let (at, tab) = ui.allocate_exact_size(vec2(name.size().x + 5.0 + count.size().x, name.size().y), Sense::click());
+                        ui.painter().galley(at.min, name.clone(), p.dim);
+                        ui.painter().galley(pos2(at.min.x + name.size().x + 5.0, at.min.y + (name.size().y - count.size().y) * 0.7), count, p.dim);
+                        let tab = tab.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if on {
+                            ui.painter().hline(tab.rect.x_range(), tabs.bottom() - 1.0, Stroke::new(2.0, p.accent));
+                        } else if tab.hovered() {
+                            ui.painter().hline(tab.rect.x_range(), tabs.bottom() - 1.0, Stroke::new(1.0, p.border));
+                        }
+                        if tab.clicked() {
+                            d.tab = place;
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let order = if d.by_length { "Closest length" } else { "Best match" };
+                        let hint = if d.by_length { "The closest to this song's length first. Click for the best match first" } else { "As the search ranks them. Click for the closest to this song's length first" };
+                        if ui.add(Label::new(RichText::new(format!("\u{2195} {order}")).size(11.5).monospace().color(p.dim)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked() {
+                            d.by_length = !d.by_length;
                         }
                     });
+                });
+                ui.add_space(6.0);
+                let order = shown(&found.versions, d.tab, d.by_length, secs);
+                if order.len() <= 1 {
+                    let what = if found.versions.len() <= 1 { format!("Nothing else was found for \"{}\".", found.query) } else { "Nothing from here for this song.".into() };
+                    ui.label(RichText::new(what).size(13.0).color(p.dim));
+                    ui.label(RichText::new("Try other words in the search above: the title as the record has it, and the artist.").size(12.0).color(p.dim));
+                    ui.add_space(6.0);
                 }
+                egui::ScrollArea::vertical().max_height((room.y - 320.0).max(120.0)).show(ui, |ui| {
+                    for &i in &order {
+                        let v = &found.versions[i];
+                        let (row, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+                        if v.current {
+                            ui.painter().rect_filled(row, 5.0, p.accent.gamma_multiply(0.18));
+                        } else if hit.hovered() {
+                            ui.painter().rect_filled(row, 5.0, p.hover);
+                        }
+                        let inner = row.shrink2(vec2(8.0, 4.0));
+                        // Where it's from, as a small tag, then its length (lit when it
+                        // is about as long as this song is).
+                        let (from, colour) = source_of(&v.track);
+                        let tag = ui.painter().layout_no_wrap(from.to_owned(), FontId::monospace(10.0), colour);
+                        let length = v.track.duration_ms / 1000;
+                        let near = !v.current && close_length(secs, length);
+                        let clock = if length > 0 { time(length * 1000) } else { "\u{2013}".into() };
+                        let clock = ui.painter().layout_no_wrap(clock, FontId::monospace(12.0), if near { p.accent } else { p.dim });
+                        let clock_at = pos2(inner.right() - clock.size().x, inner.center().y - clock.size().y / 2.0);
+                        let tag_rect = Rect::from_min_size(pos2(clock_at.x - 12.0 - tag.size().x - 10.0, inner.center().y - tag.size().y / 2.0 - 2.0), tag.size() + vec2(10.0, 4.0));
+                        ui.painter().rect_filled(tag_rect, 4.0, colour.gamma_multiply(0.14));
+                        ui.painter().galley(tag_rect.min + vec2(5.0, 2.0), tag, colour);
+                        ui.painter().galley(clock_at, clock, p.dim);
+                        let words = inner.with_max_x(tag_rect.left() - 10.0);
+                        text_in(ui, words.with_max_y(inner.center().y), &v.track.name, 13.0, if v.current { p.accent } else { p.text });
+                        let by = if v.current { format!("{} · playing now", v.track.artists) } else { v.track.artists.clone() };
+                        text_in(ui, words.with_min_y(inner.center().y), &by, 11.5, p.dim);
+                        let hint = if upload_id(&v.track).is_some() { "Plays this song from this upload, from now on" } else { "Plays this one in the song's place" };
+                        let hint = if near { format!("{hint}. About as long as the song: likely the same recording") } else { hint.to_owned() };
+                        if !v.current && hit.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked() {
+                            pick = Some(v.clone());
+                        }
+                    }
+                });
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button("Try the next one").on_hover_text("Moves to the next best fit not tried yet").clicked() {
-                    pick = Some(None);
+                // The next upload from these, in the order shown; before they're here (or
+                // with none of them), the next best on YouTube, unless it limits noobify.
+                let listed = d.found.as_ref().and_then(|f| f.as_ref().ok());
+                let ahead = listed.map(|f| (f, shown(&f.versions, d.tab, d.by_length, secs))).and_then(|(f, order)| next_of(&f.versions, &order, &crate::youtube::tried(&d.track)).map(|i| f.versions[i].clone()));
+                let can = ahead.is_some() || !crate::youtube::refused();
+                let hint = if can { "Moves to the next upload not tried yet" } else { "No other upload to move to while YouTube is limiting noobify" };
+                if ui.add_enabled(can, egui::Button::new("Try the next one")).on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
+                    match ahead {
+                        Some(v) => pick = Some(v),
+                        None => next = true,
+                    }
                 }
                 close |= ui.button("Close").clicked();
             });
         });
-        if let Some(want) = pick {
-            let (track, _) = self.versions.take().unwrap();
-            if let Some(pl) = &self.player {
-                self.toast = Some((std::time::Instant::now(), format!("Switching the version of {}", track.name)));
-                // Its video was lined up with the audio it had: no picture until the new
-                // audio plays, when it is lined up afresh (see where `rematched` is read).
-                self.video_kind.insert(track.uri.clone(), Some(None));
-                self.video = None;
-                let playing = pl.state.locked().current().is_some_and(|t| t.uri == track.uri);
-                self.rematched = Some((track.uri.clone(), !playing));
-                pl.rematch(track, want);
-            }
-        } else if close {
-            self.versions = None;
+        if search {
+            let query = d.query.trim().to_owned();
+            self.look_for_versions(ctx, Some(query));
+            return;
         }
+        if pick.is_none() && !next {
+            if close {
+                self.versions = None;
+            }
+            return;
+        }
+        let track = self.versions.take().map(|d| d.track).unwrap_or_default();
+        let Some(pl) = &self.player else { return };
+        match pick.as_ref().map(|v| (upload_id(&v.track), v)) {
+            // Another upload: the song's audio from now on (remembered, see `use_version`).
+            Some((Some(id), _)) => self.rematch(track, Some(id)),
+            None => self.rematch(track, None),
+            // A record or a file: it takes the song's place in the queue.
+            Some((None, v)) => {
+                let with = v.track.clone();
+                let words = if pl.replace(&track.uri, with.clone()) {
+                    format!("Playing {} in its place", with.name)
+                } else {
+                    pl.enqueue(with.clone(), true);
+                    format!("Playing next · {}", with.name)
+                };
+                self.toast = Some((std::time::Instant::now(), words));
+            }
+        }
+    }
+
+    /// Swaps the upload a song plays from (`None`: the next best not tried yet).
+    fn rematch(&mut self, track: Track, want: Option<String>) {
+        let Some(pl) = &self.player else { return };
+        self.toast = Some((std::time::Instant::now(), format!("Switching the version of {}", track.name)));
+        // Its video was lined up with the audio it had: no picture until the new
+        // audio plays, when it is lined up afresh (see where `rematched` is read).
+        self.video_kind.insert(track.uri.clone(), Some(None));
+        self.video = None;
+        let playing = pl.state.locked().current().is_some_and(|t| t.uri == track.uri);
+        self.rematched = Some((track.uri.clone(), !playing));
+        pl.rematch(track, want);
     }
 
     /// Going about by keys and the mouse's side buttons: back and forward, and Escape
@@ -3140,37 +3282,68 @@ impl App {
         }
     }
 
+    /// The list whose page is open, if it's a list songs could be dropped into: Liked
+    /// Songs or a playlist, as the library has it (its name as given here).
+    pub(crate) fn open_list(&self) -> Option<Card> {
+        match &self.nav {
+            Some(Nav::Liked) => Some(liked_card()),
+            Some(Nav::Playlist(c)) if c.id == "liked" => Some(liked_card()),
+            Some(Nav::Playlist(c)) => Some(self.playlists.iter().find(|p| p.id == c.id).unwrap_or(c).clone()),
+            _ => None,
+        }
+    }
+
+    /// Where songs dropped on `over` (a list's row, tile or page; `None`: nothing in
+    /// particular) go: that list if it's the listener's own, else "Local files"
+    /// (`None`). See `library::drop_into`.
+    pub(crate) fn drop_into(&self, over: Option<&Card>) -> Option<Card> {
+        // (As the library has it: a tile's card may not say whose it is.)
+        let known = over.map(|c| self.playlists.iter().find(|p| p.id == c.id).unwrap_or(c).clone());
+        crate::library::drop_into(known.as_ref(), self.open_list().as_ref(), &self.user)
+    }
+
     /// Music files dragged in from Explorer: while held over the window, where they'd
-    /// go is shown; dropped, they're added there as local songs (see `local`). They go
-    /// to the playlist in the library they're dropped on, else the playlist open, else
-    /// one called "Local files" (made the first time).
+    /// go is shown, the list lit; dropped, they're added there as local songs (see
+    /// `local`), as its newest. They go into the list they're let go over (its row in
+    /// the library, its tile on Home, its open page) when it's the listener's own:
+    /// Liked Songs or one of their playlists. Anywhere else, into "Local files", a
+    /// playlist made the first time that happens.
     fn file_drop(&mut self, ctx: &egui::Context) {
-        let (hovered, dropped) = ctx.input(|i| (i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>(), i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect::<Vec<_>>()));
+        // (Taken every frame: they're noted again as they're drawn.)
+        let targets: Vec<(Rect, Card)> = ctx.data_mut(|d| d.remove_temp(egui::Id::unique(DROP_TARGETS))).unwrap_or_default();
+        let (mut hovered, dropped) = ctx.input(|i| (i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>(), i.raw.dropped_files.iter().map(|f| f.path().to_owned()).collect::<Vec<_>>()));
+        // For looking at it without Explorer: `--drop <files…> --drop-hover [--into
+        // <list>]` holds them over that list (else the middle of the window).
+        let held = crate::args::all().any(|a| a == "--drop-hover");
+        if held {
+            hovered = crate::args::all().skip_while(|a| a != "--drop").skip(1).take_while(|a| !a.starts_with("--")).map(Into::into).collect();
+        }
         if hovered.is_empty() && dropped.is_empty() {
             return;
         }
         // (Windows doesn't move egui's pointer while something is dragged in from
         // another app: where the mouse is comes from Windows itself.)
-        let at = crate::cursor_at(ctx).or_else(|| ctx.input(|i| i.pointer.latest_pos()));
-        let targets: Vec<(Rect, Card)> = ctx.data(|d| d.get_temp(egui::Id::unique("drop-lists"))).unwrap_or_default();
-        let over = at.and_then(|at| targets.iter().find(|(r, _)| r.contains(at))).cloned();
-        let open = match &self.nav {
-            Some(Nav::Playlist(c)) if c.id != "liked" => Some(c.clone()),
-            _ => None,
+        let at = if held {
+            let name = crate::args::all().skip_while(|a| a != "--into").nth(1);
+            Some(targets.iter().find(|(_, c)| name.as_ref().is_some_and(|n| *n == c.name || *n == c.id)).map_or(ctx.content_rect().center(), |(r, _)| r.center()))
+        } else {
+            crate::cursor_at(ctx).or_else(|| ctx.input(|i| i.pointer.latest_pos()))
         };
-        const CATCH_ALL: &str = "Local files";
-        let catch_all = self.playlists.iter().find(|c| c.name == CATCH_ALL && crate::library::is_own(&c.id)).cloned();
-        let into = over.as_ref().map(|(_, c)| c.clone()).or(open).or(catch_all);
-        let name = into.as_ref().map_or(CATCH_ALL.to_owned(), |c| c.name.clone());
+        // (The innermost: a tile on the page before the page.)
+        let over = at.and_then(|at| targets.iter().filter(|(r, _)| r.contains(at)).min_by(|(a, _), (b, _)| a.area().total_cmp(&b.area()))).cloned();
+        let into = self.drop_into(over.as_ref().map(|(_, c)| c));
         if !hovered.is_empty() {
+            let name = into.clone().or_else(crate::library::catch_all).map_or(crate::library::CATCH_ALL.to_owned(), |c| c.name);
             let p = pal();
             let music = hovered.iter().filter(|f| f.is_dir() || crate::local::takes(f)).count();
             let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("file-drop"));
             let painter = ctx.layer_painter(layer);
             let screen = ctx.content_rect();
             painter.rect_filled(screen, 0.0, Color32::from_black_alpha(110));
-            if let Some((row, _)) = &over {
-                painter.rect_stroke(row.shrink(1.0), 6.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
+            // The list they'd go into, lit where it's held over.
+            if let Some((rect, _)) = over.as_ref().filter(|_| into.is_some() && music > 0) {
+                painter.rect_filled(rect.shrink(1.0), 6.0, p.accent.gamma_multiply(0.18));
+                painter.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
             }
             let words = if music == 0 {
                 "None of these are music files noobify plays (MP3, WAV, FLAC, M4A, OGG, Opus\u{2026})".to_owned()
@@ -3183,8 +3356,12 @@ impl App {
             painter.rect_filled(pill, pill.height() / 2.0, p.tile);
             painter.rect_stroke(pill, pill.height() / 2.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
             painter.galley(pill.center() - galley.size() / 2.0, galley, p.text);
-            if over.is_none() && music > 0 {
-                let tip = painter.layout_no_wrap("Hold over a playlist in your library to add them there".to_owned(), egui::FontId::proportional(12.0), p.dim);
+            if into.is_none() && music > 0 {
+                let why = match &over {
+                    Some((_, c)) => format!("\u{201c}{}\u{201d} isn't yours to add to: hold over Liked Songs or one of your playlists", c.name),
+                    None => "Hold over Liked Songs or one of your playlists to add them there".to_owned(),
+                };
+                let tip = painter.layout_no_wrap(why, egui::FontId::proportional(12.0), p.dim);
                 painter.galley(pos2(screen.center().x - tip.size().x / 2.0, pill.bottom() + 8.0), tip, p.dim);
             }
             ctx.request_repaint();
@@ -3201,7 +3378,8 @@ impl App {
         });
     }
 
-    /// Local songs dropped in, read: added to `into`, or to a new "Local files".
+    /// Local songs dropped in, read: added to `into` (Liked Songs, as liked now, or a
+    /// playlist) as its newest, or (`None`) to "Local files", made the first time.
     pub fn dropped(&mut self, ctx: &egui::Context, into: Option<Card>, songs: Vec<Track>) {
         if songs.is_empty() {
             self.toast = Some((std::time::Instant::now(), "None of those are music files noobify plays (MP3, WAV, FLAC, M4A, OGG, Opus\u{2026})".into()));
@@ -3216,11 +3394,24 @@ impl App {
                 wake.request_repaint();
             }
         });
-        let shown = into.as_ref().is_some_and(|c| matches!(&self.nav, Some(Nav::Playlist(x)) if x.id == c.id));
-        let name = into.as_ref().map_or("Local files".to_owned(), |c| c.name.clone());
-        // (The "Local files" made last time, if it's still there.)
-        let into = into.or_else(|| crate::library::playlists(&[]).into_iter().find(|c| c.name == "Local files" && crate::library::is_own(&c.id)));
-        match into {
+        let list = match into.or_else(crate::library::catch_all) {
+            Some(list) if list.id == "liked" => {
+                // Liked here, as a song from YouTube is: Spotify can't hold a file on
+                // this computer, and its own list is never changed. The first dropped
+                // on top, each as liked now.
+                let new: Vec<Track> = songs.into_iter().filter(|t| !self.is_liked(&t.uri)).collect();
+                let n = new.len();
+                for t in new.into_iter().rev() {
+                    self.set_liked(t, true);
+                }
+                let said = match n {
+                    0 => "Already in Liked Songs".to_owned(),
+                    1 => "Added to Liked Songs".to_owned(),
+                    n => format!("Added {n} songs to Liked Songs"),
+                };
+                self.toast = Some((std::time::Instant::now(), said));
+                list
+            }
             Some(list) => {
                 // (Ones it holds already aren't added twice, nor said to be.)
                 let held: Vec<String> = crate::youtube::extras(&list.id).into_iter().map(|t| t.uri).collect();
@@ -3228,22 +3419,21 @@ impl App {
                 if new.is_empty() {
                     self.toast = Some((std::time::Instant::now(), format!("Already in \u{201c}{}\u{201d}", list.name)));
                 } else {
-                    self.edit(ctx, Edit::Add(list, new));
+                    self.edit(ctx, Edit::Add(list.clone(), new));
                 }
+                list
             }
-            None => self.edit(ctx, Edit::Create("Local files".into(), songs)),
-        }
-        if std::env::args().any(|a| a == "--drop")
-            && let Some(list) = crate::library::playlists(&[]).into_iter().find(|c| c.name == name)
-        {
-            self.open(ctx, Nav::Playlist(list));
-            return;
-        }
-        // The open playlist shows them straight away.
-        if shown {
-            if let Some(nav) = self.nav.clone() {
-                self.go(ctx, nav);
+            None => {
+                let list = crate::library::make_catch_all();
+                self.edit(ctx, Edit::Add(list.clone(), songs));
+                list
             }
+        };
+        // The list's page, open, shows them straight away (`--drop` opens it).
+        let showing = self.open_list().is_some_and(|open| open.id == list.id);
+        if showing || crate::args::all().any(|a| a == "--drop") {
+            let nav = if list.id == "liked" { Nav::Liked } else { Nav::Playlist(self.playlists.iter().find(|c| c.id == list.id).cloned().unwrap_or(list)) };
+            if showing { self.go(ctx, nav) } else { self.open(ctx, nav) }
         }
     }
 
@@ -3450,7 +3640,10 @@ impl App {
         let tempo = facts.and_then(|f| f.tempo.clone()).flatten();
         let (uses, used_by) = facts.and_then(|f| f.samples.clone()).unwrap_or_default();
         // (Tempo and key share the album's line, or take one of their own without it.)
-        let own_line = tempo.is_some() && (t.album_id.is_empty() || t.album.is_empty() || !has_words);
+        // Under the cover (no lyrics beside it) the text is centred, and a row can't be:
+        // the album and the tempo each get their own line there from the first frame, not
+        // only once the tempo is known (the album sat to the left until then).
+        let own_line = !has_words;
         let fact_lines = own_line as usize + !uses.is_empty() as usize + !used_by.is_empty() as usize;
         #[allow(non_snake_case)]
         let TEXT_H: f32 = if theater { 58.0 } else { 84.0 + fact_lines as f32 * 19.0 };
@@ -3590,7 +3783,7 @@ impl App {
             // Full screen: a button in the corner, there only while the pointer is on the
             // picture; a double-click does the same.
             // (`--video-strip` shows them without the pointer, for a look at them.)
-            if ui.rect_contains_pointer(art) || pic.double_clicked() || std::env::args().any(|a| a == "--video-strip") {
+            if ui.rect_contains_pointer(art) || pic.double_clicked() || crate::args::all().any(|a| a == "--video-strip") {
                 let corner = Rect::from_min_size(art.right_top() + vec2(-40.0, 8.0), vec2(32.0, 32.0));
                 ui.painter().circle_filled(corner.center(), 15.0, Color32::from_black_alpha(140));
                 let go = ctl_at(ui, corner, "video-full", "\u{f065}", 13.0, Color32::WHITE, "Full screen (double-click the video, Esc to leave)");
@@ -4022,6 +4215,9 @@ impl App {
                     let title = ui.add(Label::new(name.clone()).truncate().show_tooltip_when_elided(false).sense(Sense::click()));
                     let whole = egui::WidgetText::from(name).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontSelection::Default).size().x;
                     full_soon(ui, &title, whole > title.rect.width() + 0.5, &t.name);
+                    if crate::offscreen() {
+                        *BAR_TITLE.lock().unwrap() = Some(title.rect.center());
+                    }
                     let title = title.on_hover_cursor(egui::CursorIcon::PointingHand);
                     to_page |= title.clicked();
                     title.context_menu(|ui| song_menu(ui, t, liked, &Place::default(), &self.playlists, &mut song_pick));
@@ -5000,13 +5196,21 @@ fn full_soon(ui: &Ui, resp: &egui::Response, cut: bool, text: &str) {
     const SOON: f64 = 0.15;
     let id = resp.id.with("full_soon");
     let now = ui.input(|i| i.time);
-    if !cut || !resp.hovered() {
+    // (Not while its menu is open: that opens over the title, where this would show.)
+    if !cut || !resp.hovered() || egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(resp)) {
         ui.ctx().data_mut(|d| d.remove::<f64>(id));
         return;
     }
     let since = ui.ctx().data_mut(|d| *d.get_temp_mut_or(id, now));
     if now - since >= SOON {
-        resp.show_tooltip_text(text);
+        // Over the text, from its left edge, so it reads as the same line in full and
+        // stays clear of the pointer resting on it (below only where there's no room
+        // above). A tooltip of its own: `Response::show_tooltip_text` shows in the area
+        // the widget's menu uses (`Popup::default_response_id`), so with both up each
+        // took the other's size, and the menu went off the window and this far away.
+        let mut tip = egui::Tooltip::for_widget(resp);
+        tip.popup = tip.popup.align(egui::RectAlign::TOP_START).align_alternatives(&[egui::RectAlign::BOTTOM_START]);
+        tip.show(|ui| ui.label(text));
     } else {
         ui.ctx().request_repaint_after_secs((SOON - (now - since)) as f32);
     }
@@ -6228,11 +6432,27 @@ fn quick_tiles(ui: &mut Ui, tiles: &[(Kind, Card)], told: bool) -> Option<Nav> {
         } else {
             text_in(ui, text, &c.name, 14.0, p.text);
         }
+        if matches!(kind, Kind::Liked | Kind::Playlist) {
+            drop_target(ui, rect, c);
+        }
         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             picked = Some(nav_for(*kind, c));
         }
     }
     picked
+}
+
+/// Where the lists files can be dropped on are this frame: a list's row in the library,
+/// its tile on Home, its open page (see `file_drop`, which takes them each frame).
+const DROP_TARGETS: &str = "drop-lists";
+
+/// Notes that files let go over `rect` would be dropped on `list` (whether they go into
+/// it is `library::drop_into`'s to say).
+fn drop_target(ui: &Ui, rect: Rect, list: &Card) {
+    let rect = rect.intersect(ui.clip_rect());
+    if rect.is_positive() {
+        ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Vec<(Rect, Card)>>(egui::Id::unique(DROP_TARGETS)).push((rect, list.clone())));
+    }
 }
 
 /// Paints a thin seek/volume bar in `rect`. Returns the fraction under the pointer
@@ -6323,6 +6543,41 @@ fn clickable_things_show_the_pointing_hand() {
     assert_eq!(cursor_over(pos2(125.0, 25.0)), egui::CursorIcon::Default);
     assert_eq!(cursor_over(pos2(225.0, 25.0)), egui::CursorIcon::Default);
     assert_eq!(cursor_over(pos2(325.0, 25.0)), egui::CursorIcon::Default);
+}
+
+#[cfg(test)]
+#[test]
+fn a_cut_titles_menu_and_full_name_both_fit_at_the_bottom() {
+    // A cut-off title at the foot of the window, as the player bar's: hovered long enough
+    // for its full name, then right-clicked for its menu, with the pointer still on it.
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0));
+    let title = Rect::from_min_size(pos2(40.0, 270.0), vec2(120.0, 18.0));
+    let at = title.center();
+    let (mut menu, mut id) = (None, egui::Id::NULL);
+    for frame in 0..12 {
+        let mut events = vec![egui::Event::PointerMoved(at)];
+        let right = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+        match frame {
+            4 => events.push(right(true)),
+            5 => events.push(right(false)),
+            _ => {}
+        }
+        let input = egui::RawInput { events, screen_rect: Some(screen), time: Some(frame as f64 * 0.2), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let resp = ui.interact(title, egui::Id::NULL.with("title"), Sense::click());
+            full_soon(ui, &resp, true, "A song title far too long for the bar");
+            menu = resp.context_menu(|ui| (0..10).for_each(|i| drop(ui.button(format!("Item {i}"))))).map(|m| m.response.rect);
+            id = resp.id;
+        });
+        out.textures_delta.clear();
+    }
+    let menu = menu.expect("the menu is open");
+    assert!(screen.contains_rect(menu), "menu {menu:?} goes off the window");
+    assert!(menu.bottom() <= at.y + 0.5, "menu {menu:?} doesn't open upward");
+    let tip = ctx.memory(|m| m.area_rect(egui::Tooltip::tooltip_id(id, 0))).expect("the full name shows");
+    assert!(tip.bottom() <= title.top() && tip.bottom() > title.top() - 12.0, "full name {tip:?} isn't just above the title");
+    assert!((tip.left() - title.left()).abs() < 0.5, "full name {tip:?} isn't from the title's left edge");
 }
 
 /// A plus drawn as two bars on whole screen pixels, so its four arms are always the
