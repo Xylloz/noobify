@@ -1462,7 +1462,7 @@ fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()
                     // (Taken with the ones before: a start that waited for a part on its way
                     // says little about the next.)
                     let took = begun.elapsed().as_millis() as u32;
-                    let _ = s.startup_ms.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |was| Some((was + took) / 2));
+                    s.startup_ms.store((s.startup_ms.load(Ordering::Relaxed) + took) / 2, Ordering::Relaxed);
                 }
                 // A few pictures ahead of the sound is enough; wait for room.
                 while !cut.load(Ordering::Relaxed) {
