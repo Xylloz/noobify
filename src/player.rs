@@ -337,6 +337,12 @@ impl State {
         gone
     }
 
+    /// For `--trace`: how many of autoplay's songs are to come, and how many wait.
+    fn autoplay_said(&self) -> String {
+        let coming = self.upcoming().iter().filter(|&&i| self.queue.get(i).is_some_and(|t| self.auto.contains(&t.uri))).count();
+        format!("{coming} picked to come, {} waiting", self.picks.reserved())
+    }
+
     /// Whether everything still to come (if anything) is autoplay's.
     fn only_picks_ahead(&self) -> bool {
         self.upcoming().iter().all(|&i| self.queue.get(i).is_some_and(|t| self.auto.contains(&t.uri)))
@@ -1663,7 +1669,13 @@ impl Engine {
     /// those waiting are used up (see `State::autoplay_start`).
     async fn top_up(&mut self) {
         let on = autoplay_on();
-        let ask = self.state.locked().autoplay_start(on, clock_ms(), &crate::dig::unwanted);
+        let (ask, said) = {
+            let mut s = self.state.locked();
+            let ask = s.autoplay_start(on, clock_ms(), &crate::dig::unwanted);
+            (ask, s.autoplay_said())
+        };
+        // (With `--trace`, to count what autoplay asks as songs play.)
+        crate::trace(&format!("autoplay: song started; {said}{}", if ask.is_some() { "; asking for more" } else { "" }));
         if let Some(ask) = ask {
             self.ask_picks(ask).await;
         }
@@ -1688,7 +1700,13 @@ impl Engine {
             .unwrap_or_default();
             // (Asked before the player's state is locked: see `along::share_playing`.)
             let on = autoplay_on();
-            let again = state.locked().autoplay_answer(&ask, found, on, clock_ms(), &crate::dig::unwanted);
+            let came = found.len();
+            let (again, said) = {
+                let mut s = state.locked();
+                let again = s.autoplay_answer(&ask, found, on, clock_ms(), &crate::dig::unwanted);
+                (again, s.autoplay_said())
+            };
+            crate::trace(&format!("autoplay: {came} songs came for {}; {said}", ask.seed.uri));
             notify();
             if let Some(again) = again {
                 let _ = tx.send(Cmd::Picks(again));
