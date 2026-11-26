@@ -3009,53 +3009,66 @@ impl App {
         }
     }
 
-    /// The page's Download button, a pill that says what it does: "Download" (with
-    /// the space it takes on hover), then "Downloading 120 of 409" and "Downloaded"
-    /// once kept. True when clicked.
-    /// How the page's songs stand in the bank, and those that couldn't be downloaded
-    /// with why: counted every couple of seconds (a list can be thousands long).
-    fn page_tally(&self) -> (crate::downloads::Tally, Vec<(Track, String)>) {
-        type Counted = (String, usize, std::time::Instant, crate::downloads::Tally, Vec<(Track, String)>);
+    /// How the page's songs stand in the bank, those that couldn't be downloaded with
+    /// why, and the space the songs not here yet would take: counted every couple of
+    /// seconds (a list can be thousands long), and again at once for another list.
+    fn page_tally(&self) -> (crate::downloads::Tally, Vec<(Track, String)>, u64) {
+        type Counted = (String, usize, String, std::time::Instant, crate::downloads::Tally, Vec<(Track, String)>, u64);
         static COUNT: std::sync::Mutex<Option<Counted>> = std::sync::Mutex::new(None);
         let name = self.nav.as_ref().and_then(crate::page_key).unwrap_or_default();
         let tracks = || self.page.tracks.iter().filter(|t| !t.unloaded());
         let total = tracks().count();
+        // (A search has no key: its first song tells one from another.)
+        let first = tracks().next().map(|t| t.uri.clone()).unwrap_or_default();
         let mut c = COUNT.lock().unwrap();
         match &*c {
-            Some((k, n, at, tally, failed)) if *k == name && *n == total && at.elapsed() < Duration::from_secs(2) => (*tally, failed.clone()),
+            Some((k, n, f, at, tally, failed, bytes)) if *k == name && *n == total && *f == first && at.elapsed() < Duration::from_secs(2) => (*tally, failed.clone(), *bytes),
             _ => {
                 let (tally, failed) = crate::downloads::tally(tracks());
-                *c = Some((name, total, std::time::Instant::now(), tally, failed.clone()));
-                (tally, failed)
+                let bytes: u64 = tracks().filter(|t| !crate::youtube::is_banked(t)).map(|t| crate::bank::song_bytes(t.duration_ms)).sum();
+                *c = Some((name, total, first, std::time::Instant::now(), tally, failed.clone(), bytes));
+                (tally, failed, bytes)
             }
         }
     }
 
+    /// The page's Download button, the same on every list (`downloads::button`): a
+    /// plain "Download" while none of its songs are here; "5 of 6 on this PC" with a
+    /// ring once some are, though the list isn't kept; and once it is, Liked Songs'
+    /// badge, a ring filling as its songs come in. True when clicked.
     fn download_button(&self, ui: &mut Ui) -> bool {
+        use crate::downloads::{Button, Standing};
         let p = pal();
         let key = self.nav.as_ref().and_then(crate::page_key);
         let kept = key.as_ref().is_some_and(|k| config::load().kept_pages.contains(k));
-        let tracks: Vec<&Track> = self.page.tracks.iter().filter(|t| !t.unloaded()).collect();
-        if !kept {
-            let bytes: u64 = tracks.iter().filter(|t| !crate::youtube::is_banked(t)).map(|t| crate::bank::song_bytes(t.duration_ms)).sum();
+        let (tally, _, bytes) = self.page_tally();
+        let hold = if kept { crate::downloads::hold() } else { None };
+        match crate::downloads::button(kept, tally, hold) {
             // Lit on hover as the other pills are (a plain button sank in instead).
-            return outline_pill(ui, "\u{f019}", "Download", p.dim, &format!("Keep these songs on this PC so they play instantly, even offline: about {}", gb(bytes)));
+            Button::Plain => outline_pill(ui, "\u{f019}", "Download", p.dim, &format!("Keep these songs on this PC so they play instantly, even offline: about {}", gb(bytes))),
+            Button::Here(words) => {
+                let hint = if tally.done >= tally.total {
+                    "Every song here is on this PC now, but songs only played can be cleared to make room. Download keeps them all, so they play instantly, even offline.".to_owned()
+                } else {
+                    format!("{} of these {} on this PC now, but songs only played can be cleared to make room. Download keeps them all, so they play instantly, even offline: about {} more.", count(tally.done), if tally.done == 1 { "is" } else { "are" }, gb(bytes))
+                };
+                status_pill(ui, tally, None, &words, &hint)
+            }
+            Button::Kept(words, standing) => {
+                if tally.done < tally.total {
+                    ui.ctx().request_repaint_after(Duration::from_secs(2));
+                }
+                let hint = match standing {
+                    Standing::Done => "Every song is here: they play instantly, even offline. Songs added later come in too.".to_owned(),
+                    Standing::Short => format!("{} couldn't be downloaded. Click to see why, and what you can do.", songs_said(tally.failed)),
+                    _ => match hold {
+                        Some(hold) => crate::downloads::hold_said(hold, &gb(crate::bank::reserve())),
+                        None => format!("{} to come, one at a time. Click to see what's coming in, or pause it.", tally.waiting()),
+                    },
+                };
+                status_pill(ui, tally, Some(standing), &words, &hint)
+            }
         }
-        let (tally, _) = self.page_tally();
-        if tally.done < tally.total {
-            ui.ctx().request_repaint_after(Duration::from_secs(2));
-        }
-        let hold = crate::downloads::hold();
-        let (words, standing) = crate::downloads::badge(tally, hold);
-        let hint = match standing {
-            crate::downloads::Standing::Done => "Every song is here: they play instantly, even offline. Songs added later come in too.".to_owned(),
-            crate::downloads::Standing::Short => format!("{} couldn't be downloaded. Click to see why, and what you can do.", songs_said(tally.failed)),
-            _ => match hold {
-                Some(hold) => crate::downloads::hold_said(hold, &gb(crate::bank::reserve())),
-                None => format!("{} to come, one at a time. Click to see what's coming in, or pause it.", tally.waiting()),
-            },
-        };
-        status_pill(ui, tally, standing, &words, &hint)
     }
 
     /// Asks before downloading a playlist: how many songs, the space they take and the
@@ -3078,7 +3091,7 @@ impl App {
                 ui.set_max_width(360.0);
                 ui.label(RichText::new(format!("Download {}?", title)).size(17.0).strong());
                 ui.add_space(6.0);
-                let songs = if missing.len() == tracks.len() { format!("{} songs", missing.len()) } else { format!("{} songs ({} of {} are here already)", missing.len(), tracks.len() - missing.len(), tracks.len()) };
+                let songs = ask_songs(missing.len(), tracks.len());
                 ui.label(RichText::new(format!("{songs}, about {}.", gb(bytes))).size(14.0));
                 ui.add_space(4.0);
                 ui.label(RichText::new("They stay on this PC and play instantly, even offline. Songs added to it later come in too. About the space Spotify's High quality takes.").size(12.5).color(p.dim));
@@ -3154,7 +3167,7 @@ impl App {
             return;
         }
         ctx.request_repaint_after(Duration::from_secs(1));
-        let (tally, failed) = self.page_tally();
+        let (tally, failed, _) = self.page_tally();
         let p = pal();
         let asking_id = egui::Id::unique("download-stop-ask");
         let mut asking = ctx.data(|d| d.get_temp::<bool>(asking_id)).unwrap_or(false);
@@ -3200,7 +3213,7 @@ impl App {
             // How far: the count, the bar, and what is left.
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{} of {}", count(tally.done), count(tally.total))).size(15.0).family(theme::bold()).color(p.text));
-                ui.label(RichText::new(" songs").size(15.0).color(p.dim));
+                ui.label(RichText::new(if tally.total == 1 { " song" } else { " songs" }).size(15.0).color(p.dim));
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     let left = match standing {
                         Standing::Done => "All here".to_owned(),
@@ -7179,10 +7192,22 @@ fn songs_said(n: usize) -> String {
     if n == 1 { "1 song".to_owned() } else { format!("{} songs", count(n)) }
 }
 
-/// A downloaded page's badge: a ring filling as its songs come in (a tick in it once
+/// What the Download question says it takes: "1 song (5 of 6 are here already)".
+fn ask_songs(missing: usize, total: usize) -> String {
+    let here = total.saturating_sub(missing);
+    if here == 0 {
+        songs_said(missing)
+    } else {
+        format!("{} ({} of {} {} here already)", songs_said(missing), count(here), count(total), if here == 1 { "is" } else { "are" })
+    }
+}
+
+/// A page's Download badge: a ring filling as its songs come in (a tick in it once
 /// they all have, two bars while it waits, a dot in the warning colour when some
-/// couldn't come), and a few words. Lit on hover as the other pills are.
-fn status_pill(ui: &mut Ui, tally: crate::downloads::Tally, standing: crate::downloads::Standing, words: &str, hint: &str) -> bool {
+/// couldn't come), and a few words. `standing` None for a list not kept: the ring,
+/// quiet, shows how many are here anyway, around the download arrow. Lit on hover as
+/// the other pills are.
+fn status_pill(ui: &mut Ui, tally: crate::downloads::Tally, standing: Option<crate::downloads::Standing>, words: &str, hint: &str) -> bool {
     use crate::downloads::Standing;
     let p = pal();
     let font = FontId::new(12.5, egui::TextStyle::Button.resolve(ui.style()).family);
@@ -7191,7 +7216,7 @@ fn status_pill(ui: &mut Ui, tally: crate::downloads::Tally, standing: crate::dow
     let (rect, resp) = ui.allocate_exact_size(vec2(line.size().x + ring + 30.0, 28.0), Sense::click());
     let rect = snap(ui, rect);
     let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), 0.12);
-    let ink = standing_ink(standing);
+    let ink = standing.map_or(p.dim, standing_ink);
     let fill = Color32::TRANSPARENT.lerp_to_gamma(p.hover.lerp_to_gamma(p.accent, 0.18), lit);
     ui.painter().rect(rect, rect.height() / 2.0, fill, Stroke::new(1.0, ink.gamma_multiply(0.45).lerp_to_gamma(p.accent, lit)), egui::StrokeKind::Inside);
     let c = pos2(rect.left() + 12.0 + ring / 2.0, rect.center().y);
@@ -7207,16 +7232,17 @@ fn status_pill(ui: &mut Ui, tally: crate::downloads::Tally, standing: crate::dow
         ui.painter().add(egui::Shape::line(arc, Stroke::new(2.0, ink)));
     }
     match standing {
-        Standing::Done => icon_at(ui, c, "\u{f00c}", 7.5, ink),
-        Standing::Held => {
+        None => icon_at(ui, c, "\u{f019}", 7.0, p.dim),
+        Some(Standing::Done) => icon_at(ui, c, "\u{f00c}", 7.5, ink),
+        Some(Standing::Held) => {
             for dx in [-1.6, 1.6] {
                 ui.painter().rect_filled(Rect::from_center_size(c + vec2(dx, 0.0), vec2(1.6, 5.5)), 0.5, p.dim);
             }
         }
-        Standing::Short => {
+        Some(Standing::Short) => {
             ui.painter().circle_filled(c + vec2(r * 0.72, -r * 0.72), 2.6, theme::danger());
         }
-        Standing::Coming => {}
+        Some(Standing::Coming) => {}
     }
     let at = pos2(c.x + ring / 2.0 + 7.0, rect.center().y - line.size().y / 2.0);
     let px = ui.pixels_per_point();
@@ -8337,4 +8363,14 @@ fn card(ui: &mut Ui, c: &Card, kind: Kind, width: f32) -> (Option<bool>, egui::R
 #[test]
 fn counts_set_thousands_apart() {
     assert_eq!([count(0), count(999), count(1000), count(12480), count(1234567)], ["0", "999", "1,000", "12,480", "1,234,567"]);
+}
+
+#[cfg(test)]
+#[test]
+fn the_download_question_counts_in_plain_english() {
+    assert_eq!(ask_songs(1, 6), "1 song (5 of 6 are here already)");
+    assert_eq!(ask_songs(5, 6), "5 songs (1 of 6 is here already)");
+    assert_eq!(ask_songs(1, 1), "1 song");
+    assert_eq!(ask_songs(1200, 1200), "1,200 songs");
+    assert_eq!(ask_songs(2, 1502), "2 songs (1,500 of 1,502 are here already)");
 }
