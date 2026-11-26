@@ -2119,7 +2119,7 @@ pub(crate) fn bank_dir() -> std::path::PathBuf {
 /// Songs being fetched or played from the bank right now, which must stay.
 pub(crate) fn busy() -> Vec<String> {
     let mut busy: Vec<String> = ACTIVE.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
-    busy.extend(SWAPPING.lock().unwrap().clone());
+    busy.extend(SWAPPING.lock().unwrap().iter().map(|(k, _)| k.clone()));
     busy
 }
 
@@ -2530,6 +2530,12 @@ pub fn chose_sound(track: &Track) -> bool {
 
 /// Makes `want` the upload a Spotify song plays from, or with `None` the next one
 /// not tried yet. The choice sticks.
+///
+/// Audio of the song here stays, and plays, until the chosen version is whole beside
+/// it (see `swap_in`); then that takes its place, at once or, while the song plays,
+/// as it starts again. A download that fails (YouTube limiting noobify, no internet,
+/// an upload gone) leaves the song as it was: the choice is kept, and the chosen one
+/// is fetched again the next time the song is wanted (see `rematch`).
 pub fn use_version(track: &Track, want: Option<String>) -> Result<(), String> {
     let Some((query, secs, key, own)) = pickable(track) else {
         return Err("This song has no other versions to pick from".into());
@@ -2548,7 +2554,8 @@ pub fn use_version(track: &Track, want: Option<String>) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    if ACTIVE.lock().unwrap().iter().any(|(k, _)| *k == key) {
+    // So is a copy of another version coming in beside it (a new match, see `rematch`).
+    if ACTIVE.lock().unwrap().iter().any(|(k, _)| *k == key) || !stop_swap(&key) {
         return Err("The old version is still being let go of. Try again in a moment.".into());
     }
     let base = bank().join(&key);
@@ -2585,21 +2592,48 @@ pub fn use_version(track: &Track, want: Option<String>) -> Result<(), String> {
     let _ = std::fs::create_dir_all(bank());
     crate::config::save(base.with_extension("pick"), tried.join("\n")).map_err(|e| e.to_string())?;
     CHOSEN.lock().unwrap().retain(|(k, _)| *k != key);
-    let _ = std::fs::remove_file(base.with_extension("ok"));
-    let _ = std::fs::remove_file(base.with_extension("loud"));
-    let _ = std::fs::remove_file(base.with_extension("id"));
-    let _ = std::fs::remove_file(base.with_extension("stale"));
-    banked(|set| set.remove(&key));
     // One that couldn't be downloaded may well come from this one: tried now.
     crate::downloads::try_again(&key);
-    // The player may need a moment to let go of the old file.
-    for _ in 0..30 {
-        if !base.with_extension("audio").exists() || std::fs::remove_file(base.with_extension("audio")).is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    // A copy of another version that came whole beside it is not the one chosen.
+    for ext in ["swap", "swapid", "swapok"] {
+        let _ = std::fs::remove_file(base.with_extension(ext));
     }
-    Ok(())
+    if !base.with_extension("ok").exists() {
+        // Nothing whole here to keep (none yet, or a download cut short): the chosen
+        // one comes as any song not here does, the next time it is wanted.
+        for ext in ["loud", "id", "stale", "audio"] {
+            let _ = std::fs::remove_file(base.with_extension(ext));
+        }
+        banked(|set| set.remove(&key));
+        return Ok(());
+    }
+    // What is here plays on, and stays, until the chosen one is whole beside it.
+    let source = source_for(track, true).ok_or("This song has no other versions to pick from")?;
+    crate::config::save(base.with_extension("stale"), b"").map_err(|e| e.to_string())?;
+    match swap_in(source) {
+        Brought::Got => {
+            // (In its place already, unless the song is playing: then as it starts again.)
+            if !base.with_extension("swapok").exists() {
+                let _ = std::fs::remove_file(base.with_extension("stale"));
+            }
+            Ok(())
+        }
+        Brought::Failed(why) => Err(format!("The version you chose couldn't be downloaded ({why}). The one you had plays on; noobify tries again by itself later.")),
+        _ if refused() => Err(format!("{}. The version you chose comes once it answers; the one you had plays on meanwhile.", crate::limits::words("YouTube", minutes_left()))),
+        _ => Err("The version you chose couldn't be downloaded just now. The one you had plays on; noobify tries again by itself later.".into()),
+    }
+}
+
+/// Whether a whole copy of another version of this song waits beside the audio being
+/// played, to take its place as the song starts again (see `use_version`).
+pub fn swap_waits(track: &Track) -> bool {
+    pickable(track).is_some_and(|(_, _, key, _)| bank().join(key).with_extension("swapok").exists())
+}
+
+/// Whether the song's audio here is whole (it plays on while another version is
+/// chosen and comes in: see `use_version`).
+pub fn whole_here(track: &Track) -> bool {
+    pickable(track).is_some_and(|(_, _, key, _)| bank().join(key).with_extension("ok").exists())
 }
 
 /// Words in a video's title that say it is not the record itself, each with how much
@@ -3084,15 +3118,16 @@ fn ensure_for(source: Source, listener: bool) -> Arc<Cache> {
     if let Some(cache) = running(&key) {
         return cache;
     }
+    // Found to be another song since (see `recheck`), or another version chosen by hand
+    // (see `use_version`, for a known upload as for a match): the new one comes in
+    // beside it and takes its place once whole, while what is here plays on.
+    if path.with_extension("stale").exists() {
+        rematch(&key, source.clone());
+    }
     // A match is kept with what was searched for. Audio that was matched to a search
     // since put differently may be another song altogether, so it is matched afresh;
     // a version chosen by hand stays.
     if let Source::Match(query, secs, _) = &source {
-        // Found to be another song since (see `recheck`): the new match comes in beside
-        // it and takes its place once whole, while what is here plays on.
-        if path.with_extension("stale").exists() {
-            rematch(&key, source.clone());
-        }
         let asked = path.with_extension("q");
         let was = std::fs::read_to_string(&asked).ok();
         let now = format!("{MATCHER} {query}");
@@ -3861,7 +3896,8 @@ fn drop_stand_in(source: &Source, starting: bool) {
     let key = key_of(source);
     let playing = !starting && PLAYING.lock().unwrap().as_deref() == Some(key.as_str());
     let Some(kept) = temps(|t| t.get(&key).copied()) else { return };
-    if refused() || playing || ACTIVE.lock().unwrap().iter().any(|(k, _)| *k == key) {
+    // (Nor one coming in, or with another copy coming in beside it: see `swap_in`.)
+    if refused() || playing || busy().contains(&key) {
         return;
     }
     // A kept one stays until YouTube's copy is here (see `swap_in`): then that plays.
@@ -3884,6 +3920,11 @@ fn forget_stand_in(key: &str) {
     // Only audio marked on disk as a stand-in: what is remembered may be out of date.
     if !path.with_extension("temp").exists() {
         temps(|t| t.remove(key));
+        return;
+    }
+    // A whole copy waiting beside it (a version chosen by hand, say) takes its place
+    // instead: the song is never left with nothing.
+    if swapped(key) {
         return;
     }
     // (The audio first: while it is being played it can't be, and the notes stay with it.)
@@ -3915,9 +3956,24 @@ pub(crate) fn tidy_stand_ins() {
     }
 }
 
-/// The copy of a song coming in from YouTube to take its stand-in's place (see
-/// `swap_in`), by key: one at a time, as the downloads come.
-static SWAPPING: Mutex<Option<String>> = Mutex::new(None);
+/// The copies of songs coming in beside their audio to take its place (see
+/// `swap_in`), by key, each with what lets go of it (another version was chosen).
+static SWAPPING: Mutex<Vec<(String, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
+
+/// Lets go of the copy of `key` coming in beside its audio, if one is, and waits
+/// (a few seconds at most) until it has cleared out. False if it still hasn't.
+fn stop_swap(key: &str) -> bool {
+    for (_, stop) in SWAPPING.lock().unwrap().iter().filter(|(k, _)| k == key) {
+        stop.store(true, Ordering::Relaxed);
+    }
+    for _ in 0..50 {
+        if !SWAPPING.lock().unwrap().iter().any(|(k, _)| k == key) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
 
 /// Puts YouTube's copy of a song in its stand-in's place, if it has all come and the
 /// stand-in isn't being played: the audio in one step (a rename over it), then its
@@ -3972,14 +4028,23 @@ pub fn swap_in(source: Source) -> Brought {
     }
     let base = bank().join(&key);
     if !base.with_extension("swapok").exists() {
-        *SWAPPING.lock().unwrap() = Some(key.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            // One copy of a song at a time: two would write the same file.
+            let mut swapping = SWAPPING.lock().unwrap();
+            if swapping.iter().any(|(k, _)| *k == key) {
+                return Brought::Waiting;
+            }
+            swapping.push((key.clone(), stop.clone()));
+        }
         let job = Cache { path: base.with_extension("swap"), bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false) };
         let over = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            // Paused, or YouTube limiting noobify meanwhile: let go of at once.
+            // Paused, YouTube limiting noobify meanwhile, or another version chosen:
+            // let go of at once.
             scope.spawn(|| {
                 while !over.load(Ordering::Relaxed) {
-                    if crate::downloads::paused() || refused() {
+                    if crate::downloads::paused() || refused() || stop.load(Ordering::Relaxed) {
                         job.cancel.store(true, Ordering::Relaxed);
                         if let Some(child) = job.proc.lock().unwrap().as_mut() {
                             crate::procs::kill(child);
@@ -3996,7 +4061,7 @@ pub fn swap_in(source: Source) -> Brought {
             }
             over.store(true, Ordering::Relaxed);
         });
-        *SWAPPING.lock().unwrap() = None;
+        SWAPPING.lock().unwrap().retain(|(k, _)| *k != key);
         let (bytes, whole) = (job.bytes.load(Ordering::Relaxed), job.whole.load(Ordering::Relaxed));
         if bytes == 0 || !whole || job.cancel.load(Ordering::Relaxed) {
             // Nothing kept of a copy that didn't come whole; the stand-in plays on.
@@ -4023,6 +4088,24 @@ fn stand_ins_to_let_go(mut kept: Vec<String>, playing: Option<&str>, busy: &[Str
     kept.retain(|key| Some(key.as_str()) != playing && !busy.contains(key));
     kept.sort();
     kept
+}
+
+/// A whole copy waiting beside a song's audio (another version chosen by hand, or a
+/// new match: see `rematch`) takes its place as the song starts, when nothing plays
+/// the old file any more. The song played before (this one, started again) may need a
+/// moment to let go of it; one that holds on longer still keeps it for the next start.
+fn swap_as_it_starts(key: &str) {
+    let base = bank().join(key);
+    if !base.with_extension("swapok").exists() || !base.with_extension("swap").exists() {
+        return;
+    }
+    for _ in 0..30 {
+        if swapped(key) {
+            let _ = std::fs::remove_file(base.with_extension("stale"));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// The song playing, by key (see `drop_stand_in`).
@@ -4065,6 +4148,7 @@ pub fn play(source: Source, listener: bool, volume: Arc<AtomicU32>, hold: impl F
         if let Source::File(path) = &source {
             crate::e2e::fetching(path, &shared.stop);
         }
+        swap_as_it_starts(&key_of(&source));
         let cache = ensure_for(source, listener);
         if let Err(e) = stream(&cache, &shared, &volume, &hold, &on, &mut waited) {
             // (Not for a song already skipped past: a newer one is on.)
@@ -4449,6 +4533,63 @@ mod tests {
     /// upload since keeps what it has until the new match is whole (then that takes its
     /// place in one step), and only audio marked on disk as a stand-in is let go of as
     /// one, whatever is remembered.
+    /// Choosing another version of a song keeps what is here until the chosen one is
+    /// whole beside it: a download that fails (YouTube limiting noobify, an upload gone)
+    /// leaves the song as it was, still banked and marked whole, with the choice kept;
+    /// one that comes takes its place in one step, or, while the song plays, as it
+    /// starts again. (The old way threw the song's audio away first, and a failed
+    /// download left it with nothing.)
+    #[cfg(windows)]
+    #[test]
+    fn a_chosen_version_takes_the_old_ones_place_only_once_whole() {
+        let _lock = crate::limits::tests::lock();
+        let _ = std::fs::create_dir_all(bank());
+        let track = Track { uri: "spotify:track:chooseversion000001".into(), name: "Song".into(), artists: "Artist".into(), duration_ms: 200_000, ..Default::default() };
+        let key = key_of(&source_for(&track, true).unwrap());
+        let base = bank().join(&key);
+        std::fs::write(base.with_extension("audio"), "the old version").unwrap();
+        std::fs::write(base.with_extension("ok"), "").unwrap();
+        std::fs::write(base.with_extension("id"), "oldversion01").unwrap();
+        banked(|set| set.insert(key.clone()));
+        *PLAYING.lock().unwrap() = None;
+
+        // YouTube limiting noobify: nothing asked, nothing lost, the choice kept.
+        crate::limits::tests::hold(&crate::limits::YOUTUBE);
+        assert!(use_version(&track, Some("newversion01".into())).is_err());
+        assert_eq!(read(&key, "audio").as_deref(), Some("the old version"));
+        assert_eq!(read(&key, "pick").and_then(|p| p.lines().last().map(str::to_owned)).as_deref(), Some("newversion01"));
+        assert!(read(&key, "ok").is_some() && read(&key, "stale").is_some() && here_now(&key));
+
+        // YouTube answers but the download fails: the old one stays, whole and banked.
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        *FAKE_DOWNLOAD.lock().unwrap() = Some("exit 1".into());
+        assert!(use_version(&track, Some("newversion01".into())).is_err());
+        assert_eq!(read(&key, "audio").as_deref(), Some("the old version"));
+        assert_eq!(read(&key, "id").as_deref(), Some("oldversion01"));
+        assert!(read(&key, "ok").is_some() && read(&key, "swap").is_none() && read(&key, "swapok").is_none() && own_audio(&key));
+        assert_eq!(read(&key, "pick").and_then(|p| p.lines().last().map(str::to_owned)).as_deref(), Some("newversion01"));
+        assert!(read(&key, "stale").is_some(), "the choice is fetched again the next time the song is wanted");
+
+        // It comes: in the old one's place at once.
+        *FAKE_DOWNLOAD.lock().unwrap() = Some("echo the new version".into());
+        assert!(use_version(&track, Some("newversion01".into())).is_ok());
+        assert_eq!(read(&key, "audio").as_deref(), Some("the new version"));
+        assert!(read(&key, "ok").is_some() && read(&key, "stale").is_none() && read(&key, "swap").is_none() && read(&key, "swapok").is_none() && own_audio(&key));
+
+        // Chosen while the song plays: it waits beside it, and takes its place as the
+        // song starts again.
+        *PLAYING.lock().unwrap() = Some(key.clone());
+        *FAKE_DOWNLOAD.lock().unwrap() = Some("echo the third version".into());
+        assert!(use_version(&track, Some("thirdversion1".into())).is_ok());
+        assert_eq!(read(&key, "audio").as_deref(), Some("the new version"));
+        assert!(swap_waits(&track) && read(&key, "stale").is_some());
+        swap_as_it_starts(&key);
+        assert_eq!(read(&key, "audio").as_deref(), Some("the third version"));
+        assert!(!swap_waits(&track) && read(&key, "stale").is_none() && read(&key, "ok").is_some() && own_audio(&key));
+        *PLAYING.lock().unwrap() = None;
+        *FAKE_DOWNLOAD.lock().unwrap() = None;
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_songs_own_audio_goes_only_for_a_whole_copy() {

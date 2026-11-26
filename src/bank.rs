@@ -301,20 +301,8 @@ pub fn tidy() {
             gone.insert(key.clone());
         }
     }
-    // Leftovers: a download that never finished, and a song's notes without its audio.
-    let dir = crate::youtube::bank_dir();
-    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-        let path = e.path();
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
-        if busy.iter().any(|b| b == stem) {
-            continue;
-        }
-        let ext = path.extension().and_then(|x| x.to_str()).unwrap_or_default();
-        let unfinished = ext == "audio" && !path.with_extension("ok").exists();
-        let orphan = BESIDES.contains(&ext) && !path.with_extension("audio").exists();
-        if unfinished || orphan {
-            let _ = std::fs::remove_file(&path);
-        }
+    for path in leftovers(&crate::youtube::bank_dir(), &busy) {
+        let _ = std::fs::remove_file(&path);
     }
     let left: Vec<&Song> = songs.iter().filter(|s| !gone.contains(&s.key)).collect();
     let held = Held {
@@ -327,6 +315,28 @@ pub fn tidy() {
     if !gone.is_empty() {
         crate::trace(&format!("song bank: let go of {} songs", gone.len()));
     }
+}
+
+/// The leftovers in the bank `dir`: a download that never finished, and a song's
+/// notes without its audio. Never a song coming in or played (`busy`), nor whole audio:
+/// a song with another version coming in beside it (see `youtube::use_version`) keeps
+/// its own, marked whole, until the new one takes its place.
+fn leftovers(dir: &std::path::Path, busy: &[String]) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = e.path();
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+        if busy.iter().any(|b| b == stem) {
+            continue;
+        }
+        let ext = path.extension().and_then(|x| x.to_str()).unwrap_or_default();
+        let unfinished = ext == "audio" && !path.with_extension("ok").exists();
+        let orphan = BESIDES.contains(&ext) && !path.with_extension("audio").exists();
+        if unfinished || orphan {
+            out.push(path);
+        }
+    }
+    out
 }
 
 /// Removes one song from the bank. The audio goes first: while it is being played it
@@ -443,6 +453,36 @@ mod tests {
         assert_eq!(key_for("spotify:track:4P6B85nK5qQPYycpgNq7Jb").as_deref(), Some("sp-4P6B85nK5qQPYycpgNq7Jb"));
         // (A file on this PC is never downloaded.)
         assert_eq!(key_for("local:00000000000000aa"), None);
+    }
+
+    /// The keeper never takes a song's only copy: not its audio while another version
+    /// comes in beside it (nor what has come of that), nor a whole copy waiting to
+    /// take its place; only a download that never finished, and notes left alone.
+    #[test]
+    fn the_keeper_never_takes_a_songs_only_copy() {
+        let dir = crate::store::test_run().join("keeper-leftovers");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str| std::fs::write(dir.join(name), "x").unwrap();
+        // Another version coming in beside a whole song (busy while it comes).
+        for ext in ["audio", "ok", "id", "pick", "stale", "swap", "swapid"] {
+            put(&format!("coming.{ext}"));
+        }
+        // Another version whole beside it, waiting for the song to start again.
+        for ext in ["audio", "ok", "id", "pick", "stale", "swap", "swapid", "swapok"] {
+            put(&format!("waiting.{ext}"));
+        }
+        // A download cut short, and notes of a song no longer here.
+        put("cut.audio");
+        put("gone.loud");
+        put("gone.swap");
+        let mut out: Vec<String> = leftovers(&dir, &["coming".to_owned()]).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        out.sort();
+        assert_eq!(out, ["cut.audio", "gone.loud", "gone.swap"]);
+        // Once that version has come, the song is still whole and nothing of it goes.
+        let out = leftovers(&dir, &[]);
+        assert!(out.iter().all(|p| !p.file_name().unwrap().to_string_lossy().starts_with("coming.")), "{out:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A liked Spotify song downloaded days ago and never played stays: it is saved.

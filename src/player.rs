@@ -1191,8 +1191,11 @@ impl Engine {
             }
             Cmd::Rematch(track, want) => {
                 let current = self.state.locked().current().is_some_and(|t| t.uri == track.uri);
-                if current {
-                    // Stop first: the old audio file cannot be replaced while it plays.
+                // A whole song here plays on while the version chosen comes in beside it
+                // (see `youtube::use_version`). One still coming is stopped: the chosen
+                // one comes in its place.
+                let plays_on = youtube::whole_here(&track);
+                if current && !plays_on {
                     self.yt = None;
                     self.state.locked().loading = true;
                 }
@@ -1201,7 +1204,10 @@ impl Engine {
                     if let Err(e) = youtube::use_version(&track, want) {
                         state.locked().error = Some(e);
                     }
-                    if current {
+                    // Started again to be heard as chosen: the version that came takes the
+                    // old one's place as it starts (if it is still the song on).
+                    let still = state.locked().current().is_some_and(|t| t.uri == track.uri);
+                    if current && (!plays_on || still && youtube::swap_waits(&track)) {
                         load_current(&tx, &loads);
                     }
                     notify();
