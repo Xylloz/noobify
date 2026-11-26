@@ -342,20 +342,47 @@ impl Palette {
         self.bg == Color32::BLACK
     }
 
-    /// How strongly the visualiser across the app is drawn on this theme. It is seen
-    /// fully only in the gaps between the tiles and through each tile's fill
-    /// (`lit_tile`) as much as that lets through, so it is made about as faint through
-    /// every tile (so words on them read as well as ever) and stronger only where the
-    /// tiles are near solid. The light theme's tiles are nearly solid, so it is drawn
-    /// stronger there, and still fainter through them: dark ink on paper needs the
-    /// contrast more than light on dark. On Midnight nothing else is behind the tiles
-    /// (no cover, no picture, just black), so between them it is drawn nearly as
+    /// How strongly the visualiser across the app is drawn on this theme, over
+    /// `ground` (what it is drawn on, see `viz_ground`). It is seen fully only in the
+    /// gaps between the tiles and through each tile's fill (`lit_tile`) as much as that
+    /// lets through.
+    ///
+    /// As light on a dark ground it brightens what it is under, so it is made about as
+    /// faint through every tile (so words on them read as well as ever) and stronger
+    /// only where the tiles are near solid. On Midnight nothing else is behind the
+    /// tiles (no cover, no picture, just black), so between them it is drawn nearly as
     /// brightly as on Now Playing, and its lit tiles are just solid enough to keep it
     /// as faint through them as elsewhere.
-    pub fn lit_strength(&self) -> f32 {
+    ///
+    /// As ink on a light ground (the light theme's paper, a pale wallpaper) a faint
+    /// wash of it is only a pastel smudge, so it is drawn stronger: a little more of
+    /// it let through every tile than of light on dark, and between nearly solid
+    /// tiles (Light's) as strong as their words allow, which is as strong as leaves
+    /// the quiet words 4.5:1 over the darkest it could be drawn (black) seen through
+    /// a lit tile.
+    pub fn lit_strength(&self, ground: Color32) -> f32 {
         let through = 1.0 - self.lit_tile.a() as f32 / 255.0;
-        let (aim, most) = if self.light() { (0.09, 0.65) } else if self.black() { (0.16, 0.85) } else { (0.16, 0.5) };
+        if VizInk::on(ground).ink() {
+            return (INK_THROUGH / through.max(0.01)).min(self.ink_strength(ground));
+        }
+        let (aim, most) = if self.black() { (0.16, 0.85) } else { (0.16, 0.5) };
         (aim / through.max(0.01)).clamp(0.25, most)
+    }
+
+    /// See `lit_strength`: the most black can be laid over `ground` with the quiet
+    /// words still 4.5:1 over it through a lit tile.
+    fn ink_strength(&self, ground: Color32) -> f32 {
+        let ground = Color32::from_rgb(ground.r(), ground.g(), ground.b());
+        let reads = |s: f32| contrast(self.dim, over(self.lit_tile, over(Color32::BLACK.gamma_multiply(s), ground))) >= 4.5;
+        if reads(1.0) {
+            return 1.0;
+        }
+        let (mut low, mut high) = (0.0, 1.0);
+        for _ in 0..16 {
+            let mid = (low + high) / 2.0;
+            if reads(mid) { low = mid } else { high = mid }
+        }
+        low
     }
 
     /// Whether this is a light theme (dark text on a pale background).
@@ -371,7 +398,7 @@ impl Palette {
         if !self.black() {
             return 1.0;
         }
-        let through = self.lit_strength() * (1.0 - self.lit_tile.a() as f32 / 255.0);
+        let through = self.lit_strength(self.bg) * (1.0 - self.lit_tile.a() as f32 / 255.0);
         let most = (luminance(self.dim) + 0.05) / 4.5 - 0.05;
         // The grey whose dimmed copy is just that bright.
         let grey = |v: f32| Color32::from_gray((v * 255.0).round() as u8);
@@ -407,6 +434,9 @@ const EDGE_BELOW: f32 = 1.3;
 pub const EDGE_CONTRAST: f32 = 4.5;
 /// How light a ground is (luminance) for the look to be drawn as ink on it.
 const INK_GROUND: f32 = 0.4;
+/// How much of the visualiser across the app at most shows through a tile when it is
+/// drawn as ink (see `Palette::lit_strength`).
+const INK_THROUGH: f32 = 0.25;
 
 fn linear(v: u8) -> f32 {
     let v = v as f32 / 255.0;
@@ -496,10 +526,14 @@ fn at_most(color: Color32, most: f32) -> Color32 {
 
 /// A colour darkened by itself, as a multiply blend darkens: its strong channels keep
 /// most of their strength and its weak ones lose more, so it comes out deeper and
-/// richer rather than greyer, as ink on paper does.
+/// richer rather than greyer, as ink on paper does. Its hue is kept: the blend alone
+/// tips it towards its strongest channel (a rust towards crimson), and that, drawn
+/// faint on paper, reads as pink.
 fn deepen(c: Color32) -> Color32 {
     let f = |v: u8| (v as f32 * (0.35 + 0.65 * v as f32 / 255.0)).round() as u8;
-    Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
+    let (h, s, _) = to_hsl(c);
+    let (_, richer, l) = to_hsl(Color32::from_rgb(f(c.r()), f(c.g()), f(c.b())));
+    rgb(hsl(h, s.max(richer), l))
 }
 
 /// How the visualisers draw on one ground (see above).
@@ -1244,13 +1278,13 @@ mod tests {
         let p = MIDNIGHT;
         // The brightest the look is drawn: a full bar in the brighter accent, at the
         // theme's strength, under the lit tile's black.
-        let through = p.lit_strength() * (1.0 - p.lit_tile.a() as f32 / 255.0);
+        let through = p.lit_strength(p.bg) * (1.0 - p.lit_tile.a() as f32 / 255.0);
         let under = lum([p.accent.r(), p.accent.g(), p.accent.b()].map(|v| v as f32 / 255.0 * through)).max(lum([p.accent2.r(), p.accent2.g(), p.accent2.b()].map(|v| v as f32 / 255.0 * through)));
         let ink = |c: Color32| lum([c.r(), c.g(), c.b()].map(|v| v as f32 / 255.0));
         assert!(ratio(ink(p.dim), under) >= 4.5, "quiet words: {}", ratio(ink(p.dim), under));
         assert!(ratio(ink(p.text), under) >= 10.0, "words: {}", ratio(ink(p.text), under));
         // And between the tiles it is near as bright as on Now Playing.
-        assert!(p.lit_strength() >= 0.8, "{}", p.lit_strength());
+        assert!(p.lit_strength(p.bg) >= 0.8, "{}", p.lit_strength(p.bg));
     }
 
     /// What the visualisers can be drawn on in each theme: its background, its tiles
@@ -1358,12 +1392,42 @@ mod tests {
             for c in [LIGHT.accent, LIGHT.accent2, mix_for_test(LIGHT.accent, LIGHT.accent2)] {
                 let drawn = ink.color(c);
                 assert!(luminance(drawn) < luminance(c), "{c:?} became {drawn:?}");
+                // The same hue, not tipped towards its strongest channel (the rust
+                // towards a crimson that reads pink drawn faint on the paper).
+                assert!((to_hsl(drawn).0 - to_hsl(c).0).abs() < 2.0, "{c:?} became {drawn:?}");
                 assert!(contrast(drawn, ground) >= INK_CONTRAST - 0.01);
                 assert_eq!(ink.edge(drawn), None);
             }
             assert!(ink.alpha(0.3) > 0.45 && ink.alpha(1.0) == 1.0 && ink.alpha(0.0) == 0.0);
             assert!(luminance(ink.glint()) < 0.05);
         }
+    }
+
+    #[test]
+    fn across_the_app_light_is_drawn_as_strongly_as_its_words_allow() {
+        // On Light's paper and its glow, the look across the app is ink drawn nearly
+        // solid between the tiles (a faint wash of it was only a pink smudge), and the
+        // quiet words on the lit tiles keep 4.5:1 over the darkest it could be.
+        let p = LIGHT;
+        for ground in [p.bg, average(&glow(p)).unwrap()] {
+            let s = p.lit_strength(ground);
+            assert!(s >= 0.8, "{s}");
+            let under = over(p.lit_tile, over(Color32::BLACK.gamma_multiply(s), ground));
+            assert!(contrast(p.dim, under) >= 4.5, "{:.2}:1", contrast(p.dim, under));
+            assert!(contrast(p.text, under) >= 10.0);
+            // And no stronger than that.
+            let more = over(p.lit_tile, over(Color32::BLACK.gamma_multiply((s + 0.02).min(1.0)), ground));
+            assert!(s >= 1.0 || contrast(p.dim, more) < 4.5);
+        }
+        // A pale wallpaper behind Desktop's see-through tiles: stronger than light on
+        // dark, still no more than a quarter of it through each tile.
+        let desktop = Palette::neutral();
+        let through = 1.0 - desktop.lit_tile.a() as f32 / 255.0;
+        let s = desktop.lit_strength(Color32::from_gray(200));
+        assert!(s > desktop.lit_strength(desktop.bg) && (s * through - INK_THROUGH).abs() < 1e-4, "{s}");
+        // The dark grounds are as they were.
+        assert!((DARK.lit_strength(DARK.bg) - 0.16 / (1.0 - 140.0 / 255.0)).abs() < 1e-4);
+        assert!((desktop.lit_strength(desktop.bg) - 0.16 / (1.0 - 128.0 / 255.0)).abs() < 1e-4);
     }
 
     fn mix_for_test(a: Color32, b: Color32) -> Color32 {
@@ -1388,7 +1452,7 @@ mod tests {
         // tiles: never so bright that its quiet words lose 4.5:1.
         let p = MIDNIGHT;
         let ink = VizInk::on(p.bg).at_most(p.lit_ceiling());
-        let through = p.lit_strength() * (1.0 - p.lit_tile.a() as f32 / 255.0);
+        let through = p.lit_strength(p.bg) * (1.0 - p.lit_tile.a() as f32 / 255.0);
         for c in worst_colours(p.bg) {
             for drawn in [ink.color(c), ink.toward_glint(ink.color(c), 0.55), ink.glint()] {
                 let under = over(drawn.gamma_multiply(through), Color32::BLACK);

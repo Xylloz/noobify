@@ -673,12 +673,13 @@ impl App {
         if here <= 0.0 {
             return;
         }
-        let mut soft = ui.new_child(egui::UiBuilder::new().max_rect(area));
-        soft.multiply_opacity(here * pal().lit_strength());
-        let strip = area.with_min_y(area.top() + area.height() * 0.35);
         // Drawn behind the tiles, straight on the theme's own backdrop.
         let p = pal();
-        let ink = theme::VizInk::on(theme::viz_ground(0.0, false)).at_most(p.lit_ceiling());
+        let ground = theme::viz_ground(0.0, false);
+        let mut soft = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        soft.multiply_opacity(here * p.lit_strength(ground));
+        let strip = area.with_min_y(area.top() + area.height() * 0.35);
+        let ink = theme::VizInk::on(ground).at_most(p.lit_ceiling());
         // In the theme's own two accents rather than the song's vibe: it is part of the
         // app around the page, not of the song's page. Except on Midnight, whose black
         // has no colour of its own to set it in: there it is the song's.
