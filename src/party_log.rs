@@ -185,7 +185,24 @@ pub enum Step {
 pub struct Log {
     pub now: Option<Stretch>,
     pub past: Vec<Recap>,
+    /// Reactions seen before the stretch or its song was noted (that is at the next
+    /// look, up to a second on): kept for it, by when they came (ms since 1970).
+    #[serde(skip)]
+    early: Vec<Early>,
 }
+
+/// A reaction waiting for its stretch's song to be noted (see `Log::early`).
+#[derive(Clone, Debug, PartialEq)]
+struct Early {
+    from: String,
+    emoji: String,
+    n: u32,
+    at: u64,
+}
+
+/// How long a reaction waits for its stretch's song: past it, it came before this
+/// noobify was in the party (or as it left), and is for no song of its stretch.
+const EARLY_WAIT: u64 = 5000;
 
 impl Log {
     /// One look at the party (`None`: not in one) at `at` (ms since 1970).
@@ -267,6 +284,42 @@ impl Log {
     pub fn react(&mut self, from: &str, emoji: &str, n: u32) -> bool {
         let Some(now) = self.now.as_mut() else { return false };
         let Some(play) = now.plays.len().checked_sub(1) else { return false };
+        Self::kept(now, play, from, emoji, n)
+    }
+
+    /// `react`, at `at`; one that came before the stretch or its song was noted waits
+    /// for them (see `early`). Whether the stretch changed.
+    pub fn react_at(&mut self, from: &str, emoji: &str, n: u32, at: u64) -> bool {
+        if self.now.as_ref().is_some_and(|now| !now.plays.is_empty()) {
+            return self.react(from, emoji, n);
+        }
+        if self.early.len() < 64 {
+            self.early.push(Early { from: from.to_owned(), emoji: emoji.to_owned(), n, at });
+        }
+        false
+    }
+
+    /// The reactions waiting (see `early`) go to the song now noted, if one is and they
+    /// came no longer than `EARLY_WAIT` before; the rest are let go once too old.
+    /// Whether the stretch changed.
+    fn take_early(&mut self, at: u64) -> bool {
+        let ready = self.now.as_ref().is_some_and(|now| !now.plays.is_empty());
+        let early = std::mem::take(&mut self.early);
+        let mut changed = false;
+        for e in early {
+            if at.saturating_sub(e.at) > EARLY_WAIT {
+                continue;
+            }
+            if ready {
+                changed |= self.react(&e.from, &e.emoji, e.n);
+            } else {
+                self.early.push(e);
+            }
+        }
+        changed
+    }
+
+    fn kept(now: &mut Stretch, play: usize, from: &str, emoji: &str, n: u32) -> bool {
         match now.reactions.iter().position(|r| r.play == play && r.from == from && r.emoji == emoji) {
             Some(i) => now.reactions[i].n = now.reactions[i].n.saturating_add(n),
             None if now.reactions.len() < MOST_REACTED => now.reactions.push(Reacted { play, from: from.to_owned(), emoji: emoji.to_owned(), n }),
@@ -543,7 +596,7 @@ impl Log {
     /// `true` says so, to show it.
     pub fn read(dir: &Path) -> (Log, bool) {
         let past = std::fs::read(past_file(dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let mut log = Log { now: None, past };
+        let mut log = Log { now: None, past, early: Vec::new() };
         let left: Option<Stretch> = std::fs::read(now_file(dir)).ok().and_then(|b| serde_json::from_slice(&b).ok());
         let ended = left.is_some();
         if let Some(left) = left {
@@ -671,6 +724,9 @@ pub fn tick() {
         if k.log.now.is_none() && step != Step::Ended {
             ENDED.store(false, Ordering::Relaxed);
         }
+        if k.log.take_early(at) {
+            k.dirty = true;
+        }
         let due = step != Step::Nothing || std::mem::take(&mut k.dirty) || (k.log.now.is_some() && at.saturating_sub(k.written) >= SAVE_EVERY);
         if write && due {
             k.log.write_now(&dir);
@@ -691,7 +747,7 @@ pub fn reacted(from: &str, kind: usize, n: usize) {
         return;
     }
     with_log(|k| {
-        if k.log.react(from, emoji, n.min(u32::MAX as usize) as u32) {
+        if k.log.react_at(from, emoji, n.min(u32::MAX as usize) as u32, now_ms()) {
             k.dirty = true;
         }
     });
@@ -1025,6 +1081,29 @@ mod tests {
 
     fn react(s: &mut Stretch, play: usize, from: &str, emoji: &str, n: u32) {
         s.reactions.push(Reacted { play, from: from.into(), emoji: emoji.into(), n });
+    }
+
+    #[test]
+    fn a_reaction_before_the_song_is_noted_waits_for_it_and_an_old_one_is_let_go() {
+        let mut log = Log::default();
+        // Not in a stretch yet (it is noted at the next look): kept waiting.
+        assert!(!log.react_at("bo1", "heart", 2, 10_000));
+        assert!(!log.react_at("bo1", "heart", 1, 10_500));
+        // Still nothing to put them on: they wait on.
+        assert!(!log.take_early(11_000));
+        log.now = Some(stretch(&[("a", "host", 60)]));
+        assert!(log.take_early(11_200));
+        let now = log.now.as_ref().unwrap();
+        assert_eq!(now.reactions.iter().map(|r| (r.play, r.from.as_str(), r.n)).collect::<Vec<_>>(), [(0, "bo1", 3)]);
+        assert!(log.early.is_empty());
+        // Once the song is noted, one goes straight to it.
+        assert!(log.react_at("cy1", "fire", 1, 12_000));
+        // One that waited too long came before this noobify was in it: let go.
+        let mut log = Log::default();
+        log.react_at("bo1", "heart", 1, 10_000);
+        log.now = Some(stretch(&[("a", "host", 60)]));
+        assert!(!log.take_early(10_000 + EARLY_WAIT + 1));
+        assert!(log.now.as_ref().unwrap().reactions.is_empty() && log.early.is_empty());
     }
 
     #[test]
