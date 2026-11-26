@@ -2,7 +2,7 @@
 // views.rs's Classic bars) drawn as the app draws them, moved by a made-up beat
 // rather than a song, so the page plays no sound. Coloured from the page's accents,
 // as the app colours them from the theme's when no song's colours are in play.
-import { frames, h, restyled, still, tone } from "./demos.js";
+import { frames, h, restyled, still, tone } from "../demos.js";
 
 const N = 64; // bands, bass to treble
 const BANDS = 32; // each side of a mirrored scene

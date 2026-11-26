@@ -14,6 +14,8 @@
   border-radius: var(--nd-radius);
   padding: 14px;
   min-width: 0;
+  /* its parts size themselves to it, not to the window */
+  container-type: inline-size;
 }
 .nd-ly-head { display: flex; align-items: center; gap: 12px; }
 .nd-ly-art {
@@ -66,7 +68,7 @@
   padding: 6px 8px;
   border-radius: 8px;
   font-family: var(--demo-font, ui-monospace, monospace);
-  font-size: clamp(16px, 4.4vw, 21px);
+  font-size: clamp(16px, 4.6cqi, 21px);
   font-weight: 700;
   line-height: 1.3;
   letter-spacing: -0.01em;

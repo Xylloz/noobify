@@ -14,7 +14,7 @@
 <body>
 <main>
   <h1>noobify demos</h1>
-  <p>Each demo is one module and one stylesheet in <code>/demos/</code>. Put <code>&lt;div data-demo="viz"&gt;&lt;/div&gt;</code> (or <code>lyrics</code>, <code>dig</code>, <code>search</code>) on a page, load <code>/demos/demos.js</code> as a module, and paint it with <code>--demo-bg</code>, <code>--demo-surface</code>, <code>--demo-border</code>, <code>--demo-text</code>, <code>--demo-dim</code>, <code>--demo-accent</code>, <code>--demo-accent-2</code>, <code>--demo-on-accent</code>, <code>--demo-radius</code> and <code>--demo-font</code>. What's inside the div is shown without script.</p>
+  <p>Put <code>&lt;div data-demo="visualiser"&gt;&lt;/div&gt;</code> (or <code>lyrics</code>, <code>party</code>, <code>dig</code>, <code>search</code>) on a page, load <code>/demos/demos.js</code> as a module (or any <code>/demos/NAME.js</code>, which starts it), optionally list the ones wanted in <code>data-demos="…"</code> on <code>&lt;html&gt;</code> or <code>&lt;body&gt;</code>, and paint it with <code>--demo-bg</code>, <code>--demo-surface</code>, <code>--demo-border</code>, <code>--demo-text</code>, <code>--demo-dim</code>, <code>--demo-accent</code>, <code>--demo-accent-2</code>, <code>--demo-on-accent</code>, <code>--demo-radius</code> and <code>--demo-font</code>. What's inside the div is shown without script.</p>
   <div class="palettes" role="group" aria-label="Palette">
     <button type="button" data-p="" aria-pressed="true">System</button>
     <button type="button" data-p="a" aria-pressed="false">A Ember glass</button>
@@ -30,7 +30,7 @@
     <section class="wide">
       <h2>Visualiser</h2>
       <p>Stage, Aurora and Classic, drawn as the app draws them, moved by a made-up beat.</p>
-      <div data-demo="viz"><p>Stage, a club's wall of light; Aurora, soft light with sparks thrown up by the kicks; or the classic bars.</p></div>
+      <div data-demo="visualiser"><p>Stage, a club's wall of light; Aurora, soft light with sparks thrown up by the kicks; or the classic bars.</p></div>
     </section>
     <section>
       <h2>Synced lyrics</h2>
@@ -41,6 +41,11 @@
       <h2>The Dig</h2>
       <p>The app's own crates, narrowed as its filters narrow them.</p>
       <div data-demo="dig"><ul><li>Afrobeat, Nigeria, 1970s</li><li>City pop, Japan, 1980s</li><li>Tropicália, Brazil, late 1960s</li></ul></div>
+    </section>
+    <section class="wide">
+      <h2>Listening party</h2>
+      <p>Made-up friends come in and fill the queue, each song wearing who added it. Knock to join.</p>
+      <div data-demo="party"><p>maya hosts; juno, rafa.wav, kenji and lou come in one by one and add songs to the party's queue.</p></div>
     </section>
     <section class="wide">
       <h2>One search</h2>

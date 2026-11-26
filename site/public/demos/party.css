@@ -1,0 +1,91 @@
+/* The listening party demo. Painted only by the page's --demo-* properties. */
+.nd-party {
+  --nd-bg: var(--demo-bg, #0b0b0d);
+  --nd-surface: var(--demo-surface, rgba(255, 255, 255, 0.06));
+  --nd-border: var(--demo-border, rgba(128, 128, 128, 0.25));
+  --nd-text: var(--demo-text, #f0f0f0);
+  --nd-dim: var(--demo-dim, #a3a3aa);
+  --nd-accent: var(--demo-accent, #ff8a40);
+  --nd-accent-2: var(--demo-accent-2, #ffca7a);
+  --nd-on-accent: var(--demo-on-accent, #111);
+  --nd-radius: var(--demo-radius, 14px);
+  font-family: var(--demo-font, ui-monospace, "Cascadia Code", Consolas, monospace);
+  color: var(--nd-text);
+  background: var(--nd-bg);
+  border: 1px solid var(--nd-border);
+  border-radius: var(--nd-radius);
+  padding: 14px;
+  min-width: 0;
+  /* its parts size themselves to it, not to the window */
+  container-type: inline-size;
+}
+.nd-pa-now { display: flex; align-items: center; gap: 12px; }
+.nd-pa-art {
+  flex: none;
+  width: 48px;
+  height: 48px;
+  border-radius: 8px;
+  background: radial-gradient(circle at 30% 70%, #f6c14a 0 18%, transparent 19%), radial-gradient(circle at 72% 64%, #f08a3e 0 14%, transparent 15%), linear-gradient(#7fc0e8 55%, #5c9a48 55%);
+}
+.nd-pa-what, .nd-pa-who { display: grid; min-width: 0; }
+.nd-pa-what small { font-size: 11px; color: var(--nd-accent); letter-spacing: 0.04em; }
+.nd-pa-what b { font-size: 15px; }
+.nd-pa-what span, .nd-pa-who small { font-size: 12px; color: var(--nd-dim); }
+.nd-pa-who b, .nd-pa-who small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nd-pa-who b { font-size: 13.5px; font-weight: 650; }
+.nd-pa-time { height: 3px; margin: 12px 0 14px; border-radius: 3px; background: color-mix(in srgb, var(--nd-text) 12%, transparent); overflow: hidden; }
+.nd-pa-time i { display: block; height: 100%; background: var(--nd-accent); transform-origin: left; transform: scaleX(0); }
+.nd-pa-cols { display: grid; gap: 14px; }
+@container (min-width: 560px) { .nd-pa-cols { grid-template-columns: 1fr 1.2fr; } }
+.nd-party h4 { margin: 0 0 8px; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--nd-dim); font-weight: 700; }
+.nd-pa-count { margin-left: 4px; color: var(--nd-accent); }
+.nd-party .nd-pa-people, .nd-party .nd-pa-queue { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; align-content: start; }
+/* Room kept for everyone and every song, so nothing below jumps as they come. */
+.nd-party .nd-pa-people { min-height: 270px; }
+.nd-party .nd-pa-queue { min-height: 330px; }
+.nd-pa-person, .nd-pa-song { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 4px; border-radius: 8px; }
+.nd-pa-person[data-new], .nd-pa-song[data-new] { animation: nd-pa-in 0.45s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
+@keyframes nd-pa-in { from { opacity: 0; transform: translateX(18px); } }
+.nd-pa-asking { background: color-mix(in srgb, var(--nd-accent) 12%, transparent); }
+.nd-pa-face {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  font-size: 13px;
+  font-weight: 800;
+  color: #fff;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+  background: linear-gradient(135deg, var(--f1), var(--f2));
+}
+.nd-pa-crown { margin-left: 6px; color: var(--nd-accent); font-size: 13px; }
+.nd-pa-cover {
+  position: relative;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: 6px;
+  background: linear-gradient(135deg, color-mix(in srgb, var(--nd-text) 18%, var(--nd-bg)), color-mix(in srgb, var(--nd-text) 6%, var(--nd-bg)));
+}
+/* The picture of whoever added it, on the cover's corner, as in the app's queue. */
+.nd-pa-cover .nd-pa-face { position: absolute; right: -5px; bottom: -5px; width: 20px; height: 20px; font-size: 9px; box-shadow: 0 0 0 2px var(--nd-bg); }
+.nd-pa-empty { font-size: 12px; color: var(--nd-dim); padding: 8px 4px; }
+.nd-pa-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
+.nd-pa-join {
+  font: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--nd-on-accent);
+  background: linear-gradient(135deg, var(--nd-accent), color-mix(in srgb, var(--nd-accent) 70%, var(--nd-accent-2)));
+  border: 0;
+  border-radius: 999px;
+  padding: 10px 20px;
+  min-height: 40px;
+  cursor: pointer;
+}
+.nd-pa-join:disabled { opacity: 0.6; cursor: default; }
+.nd-pa-note { flex: 1 1 220px; margin: 0; font-size: 12px; color: var(--nd-dim); }
+.nd-party :focus-visible { outline: 2px solid var(--nd-accent); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { .nd-pa-person[data-new], .nd-pa-song[data-new] { animation: none; } }

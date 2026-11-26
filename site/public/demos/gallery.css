@@ -38,4 +38,4 @@ section { min-width: 0; }
 [data-demo] { min-height: 120px; }
 /* What the demos are without script. */
 [data-demo]:not([data-demo-state="ready"]) { border: 1px solid var(--demo-border); border-radius: var(--demo-radius); padding: 14px; background: var(--demo-bg); }
-[data-demo] ol, [data-demo] ul { margin: 0; padding-left: 20px; color: var(--demo-dim); }
+[data-demo]:not([data-demo-state="ready"]) :is(ol, ul) { margin: 0; padding-left: 20px; color: var(--demo-dim); }

@@ -1,7 +1,10 @@
-// noobify's site demos: small working pieces of the app, each one module and one
-// stylesheet beside this file. Put <div data-demo="viz|lyrics|dig|search"></div>
-// anywhere and load this file as a module; what's inside the div is the page without
-// script, and is replaced when the demo starts. Each demo loads as it comes near,
+// noobify's site demos: small working pieces of the app, each a module in parts/ and
+// a stylesheet beside this file. Put <div data-demo="visualiser|lyrics|party|dig|search">
+// </div> anywhere ("viz" is the visualiser too) and load this file as a module, or
+// any of the NAME.js beside it, as a module or a plain script: each just starts this.
+// It mounts every [data-demo], or, if the page's <html> or <body> has data-demos="…",
+// only the ones named there. What's inside the div is the page without script, and
+// is replaced when the demo starts. Each demo loads as it comes near,
 // moves only while it can be seen, and holds still for anyone who asks for less
 // motion (they can still press play). Colours come from --demo-* custom properties
 // (see the gallery, index.html here), so any page can paint them. Nothing here talks
@@ -75,14 +78,20 @@ export function h(tag, attrs, ...kids) {
   return el;
 }
 
-const styled = new Set();
+// Each demo's stylesheet, once, even if the page linked it itself.
 function style(name) {
-  if (styled.has(name)) return;
-  styled.add(name);
-  document.head.append(h("link", { rel: "stylesheet", href: new URL(name + ".css", here).href }));
+  const href = new URL(name + ".css", here).href;
+  if ([...document.querySelectorAll('link[rel="stylesheet"]')].some((l) => l.href === href)) return;
+  document.head.append(h("link", { rel: "stylesheet", href }));
 }
 
-const KNOWN = ["viz", "lyrics", "dig", "search"];
+const KNOWN = ["visualiser", "lyrics", "party", "dig", "search"];
+const ALSO = { viz: "visualiser" };
+// The demos the page asked for, if it names them.
+const listed = () => {
+  const list = document.documentElement.dataset.demos ?? document.body?.dataset.demos;
+  return list == null ? null : list.split(/\s+/).filter(Boolean).map((n) => ALSO[n] || n);
+};
 
 // Mounted demos play while at least a little of them shows and the tab is in front.
 const shown = new Map();
@@ -99,12 +108,12 @@ document.addEventListener("visibilitychange", () => {
 });
 
 async function mount(el) {
-  const name = el.dataset.demo;
+  const name = ALSO[el.dataset.demo] || el.dataset.demo;
   if (!KNOWN.includes(name) || el.dataset.demoState) return;
   el.dataset.demoState = "loading";
   style(name);
   try {
-    const { mount } = await import(new URL(name + ".js", here).href);
+    const { mount } = await import(new URL(`parts/${name}.js`, here).href);
     const demo = await mount(el);
     el.dataset.demoState = "ready";
     demo.visible = false;
@@ -130,6 +139,9 @@ const near = new IntersectionObserver(
   { rootMargin: "100% 0px" },
 );
 function scan() {
-  document.querySelectorAll("[data-demo]:not([data-demo-state])").forEach((el) => near.observe(el));
+  const wanted = listed();
+  document.querySelectorAll("[data-demo]:not([data-demo-state])").forEach((el) => {
+    if (!wanted || wanted.includes(ALSO[el.dataset.demo] || el.dataset.demo)) near.observe(el);
+  });
 }
 document.readyState === "loading" ? addEventListener("DOMContentLoaded", scan) : scan();
