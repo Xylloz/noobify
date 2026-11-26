@@ -71,24 +71,6 @@ addEventListener("DOMContentLoaded", () => {
     reveals.forEach((el) => io.observe(el));
   }
 
-  // The visualiser's clip plays only while it's in view; asked for less motion, it
-  // waits to be played by hand.
-  const videos = document.querySelectorAll("video[data-autoplay]");
-  if (still.matches) {
-    videos.forEach((v) => (v.controls = true));
-  } else if ("IntersectionObserver" in window) {
-    const lively = new IntersectionObserver(
-      (seen) => {
-        for (const e of seen) {
-          if (e.isIntersecting) e.target.play().catch(() => {});
-          else e.target.pause();
-        }
-      },
-      { threshold: 0.3 },
-    );
-    videos.forEach((v) => lively.observe(v));
-  }
-
   // Themes: each swatch shows that theme's window, and says which one is showing.
   const themes = document.querySelector("[data-themes]");
   if (themes) {
