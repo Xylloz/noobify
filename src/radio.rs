@@ -41,17 +41,20 @@ pub struct Found {
 
 /// The lead artist, boiled down: "2Pac ft. Dr. Dre" and "2Pac" are one artist, and so
 /// are "Snoop Dogg" and the channel "SnoopDoggTV" (as `dig::radio` tells them).
-fn who(t: &Track) -> String {
-    crate::lyrics::norm(crate::lyrics::wanted(t).0.split([',', '&']).next().unwrap_or_default())
+/// But "Earth" is not "Earth, Wind & Fire" (see `catalog::one_artist`).
+fn who(t: &Track) -> Vec<String> {
+    crate::catalog::by(t)
 }
 
-fn same(a: &str, b: &str) -> bool {
-    a == b || (a.len() > 2 && b.len() > 2 && (a.contains(b) || b.contains(a)))
+fn same(a: &[String], b: &[String]) -> bool {
+    crate::catalog::one_artist(a, b)
 }
 
-/// One song, whichever upload or record of it: its artist and title.
+/// One song, whichever upload or record of it: its artist and title. The artist is
+/// the shortest reading of the credit, which a record and an upload of it share.
 fn song_of(t: &Track) -> String {
-    format!("{}|{}", who(t), crate::lyrics::norm(&crate::lyrics::wanted(t).1))
+    let (artist, title, _) = crate::lyrics::wanted(t);
+    format!("{}|{}", crate::catalog::readings(&artist).pop().unwrap_or_default(), crate::lyrics::norm(&title))
 }
 
 /// A song from YouTube: finding more like it, and playing it, is asking YouTube.
@@ -87,7 +90,7 @@ fn mix_onto(before: &[Track], found: Found, (own_every, own_most): (usize, usize
     // once its share is used.
     let take = |list: &mut Vec<Track>, out: &[Track], songs: &HashSet<String>, uris: &HashSet<String>, theirs: bool, youtube_ok: bool| -> Option<Track> {
         list.retain(|t| !t.uri.is_empty() && !uris.contains(&t.uri) && !songs.contains(&song_of(t)) && (youtube_ok || !from_youtube(t)));
-        let lately: Vec<String> = out.iter().rev().take(STRETCH).map(who).collect();
+        let lately: Vec<Vec<String>> = out.iter().rev().take(STRETCH).map(who).collect();
         let at = list.iter().position(|t| {
             let by = who(t);
             if same(&by, &first) { theirs } else { !theirs && !lately.iter().any(|l| same(l, &by)) }
@@ -284,7 +287,7 @@ fn playable(src: &impl Sources, asks: &Asks, artist: &str, title: &str) -> Optio
     if asks.take() {
         return src.search(&query).into_iter().next();
     }
-    let want = crate::lyrics::norm(artist);
+    let want = crate::catalog::readings(artist);
     src.search_sound(&query).into_iter().find(|t| same(&who(t), &want))
 }
 

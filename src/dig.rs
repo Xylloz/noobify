@@ -270,9 +270,11 @@ pub fn artist_families(artist: &str) -> [f32; 7] {
 /// names. Nothing when neither is known.
 pub fn subject(t: &Track) -> Option<String> {
     let (artist, _, sure) = crate::lyrics::wanted(t);
-    // The lead artist alone: "Aaliyah feat. DMX" is Aaliyah.
+    // Who it features is not who it is by: "Aaliyah feat. DMX" is Aaliyah. A comma
+    // stays, as it may be in the artist's name ("Earth, Wind & Fire"): the catalogue
+    // tells one artist from two (`catalog::lead`).
     let lower = artist.to_lowercase();
-    let end = [",", " feat", " ft.", " ft ", " featuring"].iter().filter_map(|w| lower.find(w)).min().filter(|at| artist.is_char_boundary(*at)).unwrap_or(artist.len());
+    let end = [" feat", " ft.", " ft ", " featuring"].iter().filter_map(|w| lower.find(w)).min().filter(|at| artist.is_char_boundary(*at)).unwrap_or(artist.len());
     let artist = artist[..end].trim().to_owned();
     if sure {
         return Some(artist).filter(|a| a.len() > 1);
@@ -434,16 +436,18 @@ pub fn unpass(key: Option<&str>) {
 }
 
 /// Whether something with this id, by this artist or uploader, was turned down.
+/// `by` is a credit as shown, one artist or several (see `catalog::credited`).
 pub fn turned_down(list: &[(u8, String, String)], id: &str, by: &str) -> bool {
-    if list.is_empty() {
-        return false;
-    }
-    let id = id.trim_start_matches("youtube:");
     // (A cover from SoundCloud says so before the name.)
-    let by = crate::lyrics::norm(by.rsplit(" · ").next().unwrap_or_default().split([',', '&']).next().unwrap_or_default());
+    turned_down_as(list, id, &crate::catalog::readings(by.rsplit(" · ").next().unwrap_or_default()))
+}
+
+/// `turned_down`, with the artist's names (boiled down) known.
+fn turned_down_as(list: &[(u8, String, String)], id: &str, names: &[String]) -> bool {
+    let id = id.trim_start_matches("youtube:");
     list.iter().any(|(kind, key, _)| match kind {
         0 => key == id,
-        1 => !by.is_empty() && *key == by,
+        1 => names.iter().any(|n| !n.is_empty() && n == key),
         _ => id.strip_prefix("crate:") == Some(key.as_str()),
     })
 }
@@ -540,7 +544,13 @@ pub fn unwanted(t: &Track) -> bool {
         return true;
     }
     let list = passed();
-    turned_down(&list, &t.uri, &t.artists) || turned_down(&list, "", &crate::lyrics::wanted(t).0)
+    if list.is_empty() {
+        return false;
+    }
+    // A record names each of its artists whole: turning down Earth leaves Earth, Wind &
+    // Fire be. An upload says only "A, B - Song" (see `catalog::by`).
+    let names: Vec<String> = if t.credits.is_empty() { crate::catalog::readings(&t.artists).into_iter().chain(crate::catalog::by(t)).collect() } else { t.credits.iter().map(|c| crate::lyrics::norm(&c.0)).chain(crate::catalog::by(t)).collect() };
+    turned_down_as(&list, &t.uri, &names)
 }
 
 /// How much each family of sound is held back by what was turned down: a crate counts
@@ -689,7 +699,7 @@ pub fn places() -> [f32; 10] {
         std::thread::spawn(move || {
             // The artists really listened to (see `heard_artists`), and only names the
             // catalogue knows as artists: an upload's title is often something else.
-            let artists: Vec<String> = heard_artists(30).into_iter().map(|(a, _)| a).filter(|a| crate::catalog::artist(a).is_some()).take(14).collect();
+            let artists: Vec<String> = heard_artists(30).into_iter().filter_map(|(a, _)| crate::catalog::lead(&a, "").map(|c| c.name)).take(14).collect();
             let mut weights = [0.0f32; 10];
             for artist in &artists {
                 // MusicBrainz is often busy; a second go a little later usually gets through.
@@ -1000,14 +1010,18 @@ fn dig_junk(title: &str) -> bool {
 /// played gets two songs at most, and nothing turned down comes back.
 pub fn radio(cur: &Track, similar: Vec<Track>) -> Vec<Track> {
     // The lead artist, boiled down: "2Pac ft. Dr. Dre" and "2Pac" are one artist, and so
-    // are "Snoop Dogg" and the channel "SnoopDoggTV".
-    let who = |t: &Track| crate::lyrics::norm(crate::lyrics::wanted(t).0.split([',', '&']).next().unwrap_or_default());
-    let song = |t: &Track| format!("{}|{}", who(t), crate::lyrics::norm(&crate::lyrics::wanted(t).1));
+    // are "Snoop Dogg" and the channel "SnoopDoggTV"; but "Earth" is not "Earth, Wind &
+    // Fire" (see `catalog::one_artist`).
+    let who = crate::catalog::by;
+    let song = |t: &Track| {
+        let (artist, title, _) = crate::lyrics::wanted(t);
+        format!("{}|{}", crate::catalog::readings(&artist).pop().unwrap_or_default(), crate::lyrics::norm(&title))
+    };
     let turn = crate::now_secs() as usize / 600;
     let (own, adjacent) = crate::catalog::around(cur, turn);
     let heard: std::collections::HashSet<String> = history().into_iter().take(300).map(|t| song(&t)).collect();
     let seed = who(cur);
-    let same = |a: &str, b: &str| a.len() > 2 && b.len() > 2 && (a.contains(b) || b.contains(a));
+    let same = |a: &[String], b: &[String]| crate::catalog::one_artist(a, b);
     // How close to stay is the listener's choice: the order to draw from, and how many
     // of the twelve may be the artist's own.
     let (order, own_most) = match crate::config::load().reach {
@@ -1016,7 +1030,7 @@ pub fn radio(cur: &Track, similar: Vec<Track>) -> Vec<Track> {
         _ => ([1, 2, 1, 2, 0, 1, 2, 1, 2, 1, 2, 1], 1),
     };
     let mut songs = vec![song(cur)];
-    let mut artists: Vec<(String, usize)> = vec![(seed.clone(), 0)];
+    let mut artists: Vec<(Vec<String>, usize)> = vec![(seed.clone(), 0)];
     // Takes the next song of a list that is new here and whose artist still has room.
     let mut next = |list: &mut std::vec::IntoIter<Track>, again: bool| -> Option<Track> {
         for t in list.by_ref() {
@@ -1057,14 +1071,15 @@ pub fn radio(cur: &Track, similar: Vec<Track>) -> Vec<Track> {
 /// one row of those neighbouring artists themselves.
 pub fn near(seeds: &[Track]) -> (Vec<(String, Vec<Card>)>, Vec<Card>) {
     let turn = day() as usize;
-    let mut names: Vec<String> = Vec::new();
-    for name in seeds.iter().filter_map(subject) {
-        if names.len() < 6 && !names.iter().any(|n| crate::lyrics::norm(n) == crate::lyrics::norm(&name)) {
-            names.push(name);
+    // Each with a song of theirs, which tells apart artists of one name.
+    let mut names: Vec<(String, String)> = Vec::new();
+    for (name, song) in seeds.iter().filter_map(|t| Some((subject(t)?, crate::lyrics::wanted(t).1))) {
+        if names.len() < 6 && !names.iter().any(|n| crate::lyrics::norm(&n.0) == crate::lyrics::norm(&name)) {
+            names.push((name, song));
         }
     }
     let found: Vec<Option<(Card, Vec<Card>)>> = std::thread::scope(|s| {
-        let jobs: Vec<_> = names.iter().map(|name| s.spawn(move || crate::catalog::artist(name).map(|a| { let near = crate::catalog::related(&a.id); (a, near) }))).collect();
+        let jobs: Vec<_> = names.iter().map(|(name, song)| s.spawn(move || crate::catalog::lead(name, song).map(|a| { let near = crate::catalog::related(&a.id); (a, near) }))).collect();
         jobs.into_iter().map(|j| j.join().ok().flatten()).collect()
     });
     let found: Vec<(Card, Vec<Card>)> = found.into_iter().flatten().filter(|(_, near)| near.len() >= 4).collect();
