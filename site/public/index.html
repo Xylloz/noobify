@@ -83,11 +83,16 @@
 <section class="plate" aria-label="noobify playing a song">
   <div class="wrap">
     <figure class="plate-fig">
-      <picture>
-        <source type="image/avif" srcset="/img/hero-skyline-640.avif 640w, /img/hero-skyline-1024.avif 1024w, /img/hero-skyline-1600.avif 1600w" sizes="(min-width: 1240px) 1120px, calc(100vw - 32px)">
-        <source type="image/webp" srcset="/img/hero-skyline-640.webp 640w, /img/hero-skyline-1024.webp 1024w, /img/hero-skyline-1600.webp 1600w" sizes="(min-width: 1240px) 1120px, calc(100vw - 32px)">
-        <img src="/img/hero-skyline-1024.png" width="1600" height="1000" decoding="async" alt="noobify's Now Playing page in the Skyline theme: the music video of See You Again by Tyler, The Creator beside its lyrics, the line being sung lit in amber, the queue on the right and the city behind it all.">
-      </picture>
+      <div class="clip clip-hero" data-clip="hero" data-tone="dark">
+        <picture>
+          <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/hero-dark-m.avif">
+          <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/hero-dark-m.webp">
+          <source type="image/avif" srcset="/img/hero-skyline-640.avif 640w, /img/hero-skyline-1024.avif 1024w, /img/hero-skyline-1600.avif 1600w" sizes="(min-width: 1240px) 1120px, calc(100vw - 32px)">
+          <source type="image/webp" srcset="/img/hero-skyline-640.webp 640w, /img/hero-skyline-1024.webp 1024w, /img/hero-skyline-1600.webp 1600w" sizes="(min-width: 1240px) 1120px, calc(100vw - 32px)">
+          <img src="/img/hero-skyline-1024.png" width="1600" height="1000" decoding="async" alt="noobify's Now Playing page in the Skyline theme: the music video of See You Again by Tyler, The Creator beside its lyrics, the line being sung lit in amber, the queue on the right and the city behind it all. Filmed, the lifeboat's crew go over the side as the chorus ends, and the video cuts to the carrier's deck as the lit line turns to the verse.">
+        </picture>
+        <video muted loop playsinline autoplay preload="none" aria-hidden="true" tabindex="-1"></video>
+      </div>
       <figcaption>Now Playing, in the Skyline theme: the video lined up with the record, the lyrics beside it.</figcaption>
     </figure>
     <p class="sources"><span class="sources-k">Plays from</span><span>Your files</span><span>Spotify</span><span>YouTube</span><span>SoundCloud</span></p>

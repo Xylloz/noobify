@@ -291,9 +291,11 @@ b, strong { font-weight: 600; }
 
 /* The plate: the app, pulled up over the cover's edge, framed as a window is. */
 .plate { position: relative; z-index: 2; margin-top: -110px; }
-.plate-fig img {
-  width: 100%; border-radius: var(--r-tile);
-  box-shadow: 0 40px 90px -30px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(169, 179, 208, 0.22);
+/* (A clip, see /css/clips.css: the still until the film plays over it.) */
+.plate-fig .clip {
+  --clip-radius: var(--r-tile); --clip-border: transparent; --clip-bg: #161a24;
+  --clip-shadow: 0 40px 90px -30px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(169, 179, 208, 0.22);
+  border-width: 0;
 }
 figcaption { margin-top: 12px; font-size: 0.875rem; color: var(--dim); line-height: 1.5; }
 .plate-fig figcaption { max-width: var(--measure); }

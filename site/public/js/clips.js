@@ -52,8 +52,9 @@
 
   function update(c) {
     poster(c);
-    // (Nothing is fetched that won't be played.)
-    if (c.near && !still.matches) load(c);
+    // (Nothing is fetched that won't be played, nor before its poster is in: the
+    // page's first shot paints as a still first, its film coming after.)
+    if (c.near && !still.matches && (!c.img || c.img.complete)) load(c);
     if (c.seen && !still.matches) {
       c.video.play().catch(() => {});
     } else {
@@ -66,7 +67,10 @@
     for (const el of document.querySelectorAll("[data-clip]")) {
       const video = el.querySelector("video");
       if (!video) continue;
-      const c = { el, video, name: el.dataset.clip, tone: "", near: false, seen: false };
+      const c = { el, video, img: el.querySelector("img"), name: el.dataset.clip, tone: "", near: false, seen: false };
+      // (A poster that fails still lets its film come.)
+      c.img?.addEventListener("load", () => update(c));
+      c.img?.addEventListener("error", () => update(c));
       for (const s of el.querySelectorAll("picture source[media]")) s.dataset.day = s.media;
       // Shown once it moves, so the poster never gives way to a blank frame.
       video.addEventListener("playing", () => el.classList.add("live"));
