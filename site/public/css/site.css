@@ -344,6 +344,50 @@ b { font-weight: 650; color: var(--text); }
   .top .btn-small { margin-left: 8px; }
 }
 
+/* On a narrow screen the sections are behind Menu, which opens them under the bar;
+   without script they're a row of their own that scrolls sideways. */
+.menu-btn { display: none; }
+@media (max-width: 899px) {
+  html:not(.js) .top-in { flex-wrap: wrap; height: auto; padding-block: 12px 0; row-gap: 4px; }
+  html:not(.js) .nav { display: flex; order: 3; width: 100%; margin: 0 -10px; overflow-x: auto; scrollbar-width: none; }
+  .js .menu-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+    font: 600 14px var(--mono);
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 8px 14px;
+    min-height: 38px;
+    cursor: pointer;
+  }
+  .js .top .btn-small { margin-left: 0; }
+  .menu-icon, .menu-icon::before, .menu-icon::after { display: block; width: 14px; height: 2px; border-radius: 2px; background: currentColor; transition: transform 0.2s, opacity 0.2s; }
+  .menu-icon { position: relative; }
+  .menu-icon::before, .menu-icon::after { content: ""; position: absolute; left: 0; }
+  .menu-icon::before { top: -5px; }
+  .menu-icon::after { top: 5px; }
+  .top.open .menu-icon { background: transparent; }
+  .top.open .menu-icon::before { transform: translateY(5px) rotate(45deg); }
+  .top.open .menu-icon::after { transform: translateY(-5px) rotate(-45deg); }
+  .js .top.open .nav {
+    display: grid;
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    padding: 8px var(--gutter) 16px;
+    /* solid: the bar's own frosting doesn't reach a panel hanging below it */
+    background: var(--bg);
+    border-bottom: 1px solid var(--border);
+    box-shadow: 0 30px 60px -30px var(--shade);
+  }
+  .js .top.open .nav a { padding: 12px 10px; font-size: 16px; }
+}
+
 /* Buttons. */
 .btn {
   display: inline-flex;
@@ -359,7 +403,10 @@ b { font-weight: 650; color: var(--text); }
   box-shadow: 0 10px 30px -10px var(--glow), inset 0 1px 0 rgba(255, 255, 255, 0.22);
   transition: transform 0.2s, box-shadow 0.2s, filter 0.2s;
 }
-.btn:hover { transform: translateY(-1px); filter: brightness(1.06); box-shadow: 0 14px 36px -10px var(--glow), inset 0 1px 0 rgba(255, 255, 255, 0.28); }
+/* (Lifts only under a mouse: a tap would leave it lifted.) */
+@media (hover: hover) {
+  .btn:hover { transform: translateY(-1px); filter: brightness(1.06); box-shadow: 0 14px 36px -10px var(--glow), inset 0 1px 0 rgba(255, 255, 255, 0.28); }
+}
 .btn:active { transform: translateY(0); }
 .btn-small { font-size: 14px; padding: 9px 16px; }
 .btn-big { font-size: 1.05rem; padding: 16px 26px; }
@@ -602,7 +649,9 @@ b { font-weight: 650; color: var(--text); }
   padding: 20px;
   transition: border-color 0.25s, transform 0.25s;
 }
-.cards li:hover { border-color: var(--border-strong); transform: translateY(-2px); }
+@media (hover: hover) {
+  .cards li:hover { border-color: var(--border-strong); transform: translateY(-2px); }
+}
 .cards p { color: var(--dim); font-size: 0.95rem; margin: 0; }
 @media (min-width: 620px) {
   .cards-2, .cards-3, .cards-4 { grid-template-columns: repeat(2, 1fr); }
@@ -740,6 +789,10 @@ b { font-weight: 650; color: var(--text); }
   padding: 1px;
 }
 .theme-track::-webkit-scrollbar { display: none; }
+/* Without script the buttons can't do anything, so they go, and the windows stand
+   one under another. */
+html:not(.js) .theme-tabs, html:not(.js) .theme-note { display: none; }
+html:not(.js) .theme-track { grid-auto-flow: row; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); overflow: visible; }
 .theme-slide { margin: 0; scroll-snap-align: start; }
 .theme-slide picture { border-radius: var(--radius); overflow: hidden; box-shadow: 0 0 0 1px var(--border); }
 .theme-slide figcaption { margin-top: 12px; font: 13px var(--mono); color: var(--dim); }
@@ -858,6 +911,40 @@ b { font-weight: 650; color: var(--text); }
 .page ul { padding-left: 22px; }
 .page li { margin-bottom: 8px; }
 .page code { font: 0.9em var(--mono); background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 1px 6px; }
+
+/* The demos (/demos/): small working pieces of the app, painted in the page's
+   colours, so a theme picked above repaints them too. */
+[data-demo] {
+  --demo-bg: var(--surface-solid);
+  --demo-surface: var(--surface);
+  --demo-border: var(--border);
+  --demo-text: var(--text);
+  --demo-dim: var(--dim);
+  --demo-accent: var(--accent);
+  --demo-accent-2: var(--accent-2);
+  --demo-on-accent: var(--on-accent);
+  --demo-radius: var(--radius);
+  --demo-font: var(--mono);
+  min-width: 0;
+  box-shadow: 0 30px 80px -40px var(--shade);
+  border-radius: var(--radius);
+}
+.demo-row { display: grid; gap: 28px; align-items: center; margin-top: 72px; }
+.demo-row .copy { max-width: 520px; }
+.demo-row h3 { font-size: clamp(1.25rem, 2.6vw, 1.6rem); margin-bottom: 12px; }
+@media (min-width: 980px) {
+  .demo-row { grid-template-columns: 1fr 1.45fr; gap: 56px; }
+  .demo-row-flip { grid-template-columns: 1.45fr 1fr; }
+  .demo-row-flip > :first-child { order: 2; }
+}
+/* What a demo is until it starts, or without script. */
+[data-demo]:not([data-demo-state="ready"]) {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  padding: 20px;
+}
+.demo-fallback { margin: 0; color: var(--dim); }
+ol.demo-fallback { padding-left: 22px; font: 600 1.05rem/1.7 var(--mono); }
 
 /* Things come in as they're scrolled to, unless motion is unwelcome. */
 .js .reveal {
