@@ -563,6 +563,11 @@ struct App {
     page_room: Option<egui::Rect>,
     /// How tall Now Playing last drew its visualiser (0 before it has).
     now_viz_h: f32,
+    /// How far the visualiser across the app is shown (0 to 1, as it fades in and out).
+    viz_shown: f32,
+    /// Where Now Playing last drew its visualiser: the one across the app moves from
+    /// there to its own place as it recedes, and back (see `wide_viz_strip`).
+    now_viz_at: Option<egui::Rect>,
     /// The settings' preview of the visualiser, with a scene of its own so no other
     /// is eased twice in a frame, and whether it was drawn last frame (so the sound
     /// is read for it).
@@ -1653,6 +1658,8 @@ impl App {
             viz_wide: config::load().viz_wide,
             page_room: None,
             now_viz_h: 0.0,
+            viz_shown: 0.0,
+            now_viz_at: None,
             viz_previewed: false,
             api: None,
             player: None,
