@@ -120,7 +120,9 @@ pub fn set_cover_picture(id: &str, picture: &image::DynamicImage) -> Result<Stri
     // Named anew each time: a picture is remembered by its address while shown.
     let safe: String = id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let file = covers().join(format!("{safe}-{now}.jpg"));
+    // (Two within the same millisecond must not share one, or the old one let go of
+    // below would be the new one.)
+    let file = (0..).map(|n| covers().join(format!("{safe}-{now}-{n}.jpg"))).find(|f| !f.exists()).unwrap_or_default();
     square.to_rgb8().save_with_format(&file, image::ImageFormat::Jpeg).map_err(|e| format!("Couldn't keep the cover: {e}"))?;
     Ok(keep_cover(id, Some(file.to_string_lossy().into_owned())).unwrap_or_default())
 }
@@ -324,6 +326,27 @@ mod tests {
         assert!(crate::youtube::extras(&theirs).is_empty());
         // A song not from Spotify is never in Spotify's own listing.
         assert_eq!(super::holding("youtube:abcdefghijk", &ids)[&unread], Some(false));
+    }
+
+    #[test]
+    fn a_songs_cover_stays_the_playlists_once_the_song_is_gone() {
+        crate::store::test_profile();
+        let song = crate::api::Track { uri: "youtube:abcdefghijk".into(), name: "Song".into(), ..Default::default() };
+        let mine = super::create("Covered").id;
+        super::add(&mine, vec![song.clone()]);
+        // Its cover, as fetched: a copy is kept of it, square.
+        let art = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(640, 360, image::Rgb([200, 40, 90])));
+        let url = super::set_cover_picture(&mine, &art).unwrap();
+        assert!(super::has_cover(&mine) && url.starts_with("file://"));
+        let kept = super::OWN.read(|own| own.covers[&mine].clone());
+        assert_eq!(image::open(&kept).unwrap().width(), image::open(&kept).unwrap().height());
+        // The song taken out, the cover stays; another put in place of it lets go of it.
+        super::remove(&mine, &song.uri);
+        assert!(super::has_cover(&mine) && std::path::Path::new(&kept).exists());
+        super::set_cover_picture(&mine, &art).unwrap();
+        assert!(!std::path::Path::new(&kept).exists());
+        super::set_cover(&mine, None).unwrap();
+        assert!(!super::has_cover(&mine));
     }
 
     #[test]
