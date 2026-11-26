@@ -5,7 +5,9 @@
 // listeners (0.4.5, 0.5.0-beta.1: all in the address, the room's own token) carry on as
 // before beside newer ones (headers, a token each), and what someone who means harm
 // can't do: come back once put out, speak as another, take a party from its host, keep
-// a knock waiting, hide behind invisible letters, or have a room kept after it ends:
+// a knock waiting, hide behind invisible letters, or have a room kept after it ends; and
+// how long a room lasts (over when its host ends it or the last one in it leaves; a host
+// that only dropped is waited for a moment):
 //   node test-room.mjs
 class Socket {
   constructor() {
@@ -80,7 +82,9 @@ const open = async (q, h = {}) => {
   return r.status === 101 ? sockets[before].ws : null;
 };
 const say = (ws, msg) => room.webSocketMessage(ws, JSON.stringify(msg));
-const leave = async (ws) => { ws.close(); await room.webSocketClose(ws); };
+// Leaving on purpose (noobify closes its connection), or dropping (the network gone).
+const leave = async (ws) => { ws.close(); await room.webSocketClose(ws, 1005, "", true); };
+const drop = async (ws) => { ws.close(); await room.webSocketClose(ws, 1006, "", false); };
 const settle = () => new Promise((r) => setTimeout(r, 0));
 const last = (ws, key) => ws.got.filter((m) => key in m).at(-1);
 // Time going by, for the room's alarm.
@@ -370,7 +374,8 @@ await later(21_000);
 check(kept.get("now") === undefined, "the song, which names who is in the party, is forgotten once the host has been gone a while");
 await later(10 * 60_000);
 check(last(il2, "ended")?.ended && [...kept.keys()].join() === "ended", "a room with no host for long is over, and wiped");
-check(!(await open("as=host", NEW)) && status === 410, "and stays over");
+check(!(await open("as=host&key=someoneelse0123456789", { "X-Noobify-Members": "1" })) && status === 410 && !(await open("as=knock&name=K")) && status === 410, "and stays over for anyone else");
+check((await open("as=host", NEW)) && !kept.get("ended") && kept.get("owner") === KEY && (await state.storage.list({ prefix: "m:" })).size === 0, "but its own host opens it again, afresh: nobody it let in before is let in on that");
 // The oldest noobifys' rooms (no token at all) are no longer taken; an older relay's
 // end, kept for good, is wiped too once seen.
 await fresh();
@@ -380,4 +385,93 @@ await fresh();
 kept.set("ended", true);
 kept.set("key", KEY);
 check(!(await open("as=listener&token=" + TOKEN)) && status === 410 && !kept.has("key") && kept.get("ended").until, "an older relay's ended room is wiped when next seen");
+// LIFETIME. A host alone who stops sharing (or closes noobify): the room is over at once.
+const knockStatus = async () => (await open("as=knock", { "X-Noobify-Name": "K" }), status);
+await fresh();
+let lh = await open("as=host", NEW);
+await leave(lh);
+check(kept.get("ended")?.by?.length === 1 && Object.keys(kept.get("ended")).length === 2 && (await knockStatus()) === 410, "lifetime: a host alone leaving on purpose closes the room at once, keeping nothing but a hash of its key");
+lh = await open("as=host", NEW);
+check(lh && kept.get("key") === KEY && !kept.get("ended"), "lifetime: and its own host opens it again from nothing");
+// A host alone that only dropped: waited for, a moment.
+const lk = await open("as=knock", { "X-Noobify-Name": "A" });
+await say(lh, { let: last(lh, "knock").knock.id });
+const lTok = last(lk, "token").token;
+await drop(lh);
+check(!kept.get("ended") && (await knockStatus()) === 404, "lifetime: a host alone that dropped is waited for");
+await later(60_000);
+check(!kept.get("ended") && alarm > Date.now() && alarm <= Date.now() + 30_000, "lifetime: a minute or so");
+lh = await open("as=host", NEW);
+check(lh && kept.get("m:" + lTok), "lifetime: back in time, it has its room as it was");
+await drop(lh);
+await later(80_000);
+check(kept.get("ended")?.by && (await knockStatus()) === 410 && !(await open("as=listener", { "X-Noobify-Token": lTok })) && status === 410, "lifetime: not back in time, the room is over and wiped");
+// With a listener in it, a host that goes is waited for as before; the last one in it
+// leaving on purpose closes it.
+await fresh();
+lh = await open("as=host", NEW);
+let lk2 = await open("as=knock", { "X-Noobify-Name": "B" });
+await say(lh, { let: last(lh, "knock").knock.id });
+let ll = await open("as=listener", { "X-Noobify-Token": last(lk2, "token").token, "X-Noobify-By": "lister000001" });
+await say(ll, { ask: { do: "hello", by: "lister000001", name: "B" } });
+await leave(lh);
+check(!kept.get("ended") && ll.readyState === 1, "lifetime: a host leaving a listener behind leaves the room to them");
+await leave(ll);
+check(kept.get("ended") && (await knockStatus()) === 410, "lifetime: and the last listener leaving closes it at once");
+// A host that dropped, its last listener leaving: the host still has its moment.
+await fresh();
+lh = await open("as=host", NEW);
+lk2 = await open("as=knock", { "X-Noobify-Name": "B" });
+await say(lh, { let: last(lh, "knock").knock.id });
+ll = await open("as=listener", { "X-Noobify-Token": last(lk2, "token").token });
+await drop(lh);
+await later(30_000);
+await leave(ll);
+check(!kept.get("ended") && alarm <= Date.now() + 45_000 + 1000, "lifetime: a host that dropped keeps its moment though the last listener leaves meanwhile");
+await later(50_000);
+check(kept.get("ended"), "lifetime: and once it is up the room is over");
+// Handed to its only listener: the room waits for them to come in as host.
+await fresh();
+lh = await open("as=host", NEW);
+lk2 = await open("as=knock", { "X-Noobify-Name": "C" });
+await say(lh, { let: last(lh, "knock").knock.id });
+ll = await open("as=listener", { "X-Noobify-Token": last(lk2, "token").token });
+await say(ll, { ask: { do: "hello", by: "heir00000001", name: "C", lead: true } });
+await say(lh, { heirs: ["heir00000001"] });
+await say(lh, { hand: true });
+const lKey = last(ll, "lead")?.lead?.key;
+await leave(ll);
+check(lKey && !kept.get("ended"), "lifetime: a room handed to its only listener waits for them to come back as its host");
+const lNew = await open("as=host", { "X-Noobify-Key": lKey, "X-Noobify-Members": "1" });
+check(lNew && !kept.get("ended"), "lifetime: who comes in as its host");
+await later(20_000);
+check(!kept.get("ended") && lNew.readyState === 1, "lifetime: and has it, alone, for as long as they stay");
+await leave(lNew);
+check(kept.get("ended"), "lifetime: then leaving it closes it");
+// Not coming in after all: the room is over once their time is up.
+await fresh();
+lh = await open("as=host", NEW);
+lk2 = await open("as=knock", { "X-Noobify-Name": "C" });
+await say(lh, { let: last(lh, "knock").knock.id });
+ll = await open("as=listener", { "X-Noobify-Token": last(lk2, "token").token });
+await say(ll, { ask: { do: "hello", by: "heir00000001", name: "C", lead: true } });
+await say(lh, { heirs: ["heir00000001"] });
+await say(lh, { hand: true });
+await drop(ll);
+await later(16_000);
+check(kept.get("ended") && (await knockStatus()) === 410, "lifetime: one handed the room who never comes in leaves it over");
+// Ended by its host: over for everyone, its host too, alone or not.
+await fresh();
+lh = await open("as=host", NEW);
+await say(lh, { end: true });
+check(kept.get("ended") && !kept.get("ended").by && !(await open("as=host", NEW)) && status === 410, "lifetime: a party ended by its host stays ended, for its host as well");
+// A connection's error is a drop; and the wait can be set shorter (for tests).
+await fresh();
+room = new Room(state, { EMPTY_MS: "5000" });
+lh = await open("as=host", NEW);
+lh.close();
+await room.webSocketError(lh);
+check(!kept.get("ended") && alarm <= Date.now() + 5000, "lifetime: an error is taken for a drop, waited for as set");
+await later(6000);
+check(kept.get("ended"), "lifetime: and then over");
 console.log("all good");
