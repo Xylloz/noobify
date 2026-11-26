@@ -2118,6 +2118,10 @@ pub(crate) fn key_of(source: &Source) -> String {
 /// Where this track's audio would come from on YouTube. A Spotify song is matched by
 /// artist and title when `match_spotify` is set, and is `None` otherwise.
 pub fn source_for(track: &Track, match_spotify: bool) -> Option<Source> {
+    #[cfg(feature = "e2e")]
+    if let Some(path) = crate::e2e::song(&track.uri) {
+        return Some(Source::File(path));
+    }
     if crate::local::is_local(&track.uri) {
         // (Not found, the path it had: playing it then says it's missing.)
         let path = crate::local::path(&track.uri).or_else(|| crate::local::entry(&track.uri).map(|e| e.path.into()))?;
@@ -3637,6 +3641,10 @@ pub fn play(source: Source, volume: Arc<AtomicU32>, on: impl Fn(Event) + Send + 
                     return;
                 }
             }
+        }
+        #[cfg(feature = "e2e")]
+        if let Source::File(path) = &source {
+            crate::e2e::fetching(path, &shared.stop);
         }
         let cache = ensure(source);
         if let Err(e) = stream(&cache, &shared, &volume, &on, &mut waited) {

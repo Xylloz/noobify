@@ -6,7 +6,11 @@
 // a friend asking for a song, one put out who can't come back on their old token, the
 // host leaving it to the other, and the room closed as its party ends: at once when
 // its last one ends it, leaves or closes noobify, a moment after one that only dropped.
-// The songs are silent files of its own, so nothing is fetched from YouTube.
+// The songs are silent files of its own, so nothing is fetched from YouTube: the host's
+// own, which only it plays, and songs everyone plays (`songs`), each noobify taking as
+// long as the test says to "fetch" one. With those it times a song changed in the
+// party, by a friend and by the host: how soon the one who changed it sees it, how
+// soon each one hears it, and how far apart.
 //
 //   cargo.exe build --release --features e2e --target-dir target/e2e
 //   node scripts/party-e2e.mjs [--exe target/e2e/release/noobify.exe] [--port 8799] [--relay http://localhost:8799]
@@ -241,6 +245,7 @@ class Noobify {
 
 // ---- The party ----
 const timed = {};
+const timing = {};
 const step = async (what, f) => {
   const at = Date.now();
   await f();
@@ -260,6 +265,8 @@ try {
     silence(`${base.wsl}/songs/E2E - ${n}.wav`, 120 + i);
     return `${base.win}\\songs\\E2E - ${n}.wav`;
   });
+  // (Everyone's: `youtube:e2e<Name>`, as long as the e2e build says they are.)
+  for (const n of ["Six", "Seven"]) silence(`${base.wsl}/songs/${n}.wav`, 200);
   const host = new Noobify("Hana");
   const ari = new Noobify("Ari");
   const bea = new Noobify("Bea");
@@ -301,6 +308,37 @@ try {
     await ari.saw(/along: Two is a file of the host's/);
     await bea.saw(/along: Two is a file of the host's/);
     check(true, "the host skips, and both follow");
+  });
+
+  // A song changed in the party, timed: who changed it sees it at once, and everyone
+  // starts it together, within a few seconds, however long each takes to fetch it.
+  const change = async (who, uri, name) => {
+    who.say(`pick ${uri} ${name}`);
+    const picked = Number((await who.saw(new RegExp(`picked ${uri} (\\d+)`)))[1]);
+    const shows = Number((await who.saw(new RegExp(`shows ${uri} (\\d+)`), 15_000))[1]) - picked;
+    const starts = [];
+    for (const n of [host, ari, bea]) starts.push(Number((await n.saw(new RegExp(`plays ${uri} (\\d+)`), 15_000))[1]) - picked);
+    const spread = Math.max(...starts) - Math.min(...starts);
+    timing[name] = `${who.name} sees it in ${shows} ms; starts ${starts.join("/")} ms (host/Ari/Bea); spread ${spread} ms`;
+    log(name + ":", timing[name]);
+    check(shows < 250, `${who.name}, who changed the song, sees the new one at once (${shows} ms)`);
+    check(Math.max(...starts) < 3000, `everyone hears it within 3 s (${Math.max(...starts)} ms)`);
+    check(spread < 250, `all together (${spread} ms apart)`);
+  };
+  await step("sync", async () => {
+    for (const n of all) n.say(`songs ${base.win}\\songs`);
+    host.say("control on");
+    // Fetching takes each its own time: the host the least, a friend over a second.
+    host.say("fetch 300");
+    ari.say("fetch 1200");
+    bea.say("fetch 700");
+    // (The party says it is everyone's with its next word, two seconds on at most.)
+    await sleep(3000);
+    await change(ari, "youtube:e2eSix", "Six");
+    await sleep(1500);
+    await change(host, "youtube:e2eSeven", "Seven");
+    host.say("control off");
+    await sleep(3000);
   });
 
   await step("ask", async () => {
@@ -373,5 +411,6 @@ try {
   for (const n of all) n.dump();
 }
 const total = ((Date.now() - began) / 1000).toFixed(0);
+for (const [k, v] of Object.entries(timing)) console.log(`timing ${k}: ${v}`);
 console.log(failed ? `party e2e failed after ${total} s` : `party e2e passed in ${total} s (${Object.entries(timed).map(([k, v]) => `${k} ${v}s`).join(", ")})`);
 process.exit(failed ? 1 : 0);
