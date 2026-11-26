@@ -414,6 +414,9 @@ impl eframe::App for App {
         // A song started while the video is being shown plays the sound that goes with
         // it (see `video::voice`); one started elsewhere plays the record.
         crate::video::set_showing(matches!(self.nav, Some(Nav::NowPlaying)) && self.video_on);
+        // And while it is on screen as songs start, each song's video is part of its
+        // start, and the next song's is fetched near the end of this one.
+        crate::video::set_watching(matches!(self.nav, Some(Nav::NowPlaying)) && self.video_on && crate::lively(ui.ctx(), self.video_focus));
         egui::CentralPanel::default().frame(tile(false)).show(ui, |ui| match self.nav {
             Some(Nav::NowPlaying) => self.now_playing_ui(ui),
             Some(Nav::Settings) => self.settings_ui(ui),
@@ -3390,6 +3393,14 @@ impl App {
         // wide picture instead of a square.
         let picture = self.has_video(&ctx, &t);
         let has_video = picture.is_some();
+        // Near the end of the song, the next one's video is fetched (see `video::ahead`).
+        if playing && crate::video::fetch_ahead(pos, player.state.locked().length_ms()) {
+            let next = player.state.locked().coming(1).pop().filter(|next| next.uri != t.uri);
+            if let Some(next) = next {
+                let wake = ctx.clone();
+                crate::video::ahead(&next, move || wake.request_repaint());
+            }
+        }
         // The sound that goes with the video: the record's, or the video's own (see
         // `video::plays_own_sound`). Playing the video's own, the player's clock is the
         // video's (`clock`), and the song's place, which the lyrics follow, is found
@@ -3522,7 +3533,7 @@ impl App {
                 let wake = ctx.clone();
                 // A song that starts in full screen is fetched for the screen, not the page.
                 let open_px = if self.video_full { ctx.content_rect().height() * ui.pixels_per_point() } else { px };
-                self.video = Some((id.clone(), crate::video::Video::open(&id, pos, open_px, move || wake.request_repaint()), None));
+                self.video = Some((id.clone(), crate::video::Video::take_or_open(&t.uri, &id, pos, open_px, move || wake.request_repaint()), None));
             }
             if let Some((_, video, shown)) = &mut self.video {
                 video.want(px);
@@ -3536,21 +3547,30 @@ impl App {
                 // Fallen behind the sound (after a jump to a part still arriving): the
                 // still stands in rather than a picture stuck in place.
                 let behind = video.behind(pos);
+                // Until the first picture arrives: the video's own still, uncropped.
+                let still = |ui: &mut Ui| {
+                    let of_video = format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg");
+                    let still = if t.uri.ends_with(&id) { sharp.or(t.art_big.as_deref()).unwrap_or_default() } else { &of_video };
+                    let bars = if still.ends_with("/sddefault.jpg") || still.ends_with("/hqdefault.jpg") { 0.125 } else { 0.0 };
+                    if !still.is_empty() {
+                        let uri = crate::art::sized(still, art.width().max(art.height()) * ui.pixels_per_point());
+                        crate::art::touch(&uri);
+                        egui::Image::new(uri).uv(Rect::from_min_max(pos2(0.0, bars), pos2(1.0, 1.0 - bars))).corner_radius(6.0).paint_at(ui, art);
+                    }
+                };
                 match shown {
                     // (Where the video doesn't have the song, the cover stands in.)
                     Some(_) if under_record && !picture.shows(pos_heard) => cover(ui, art, sharp.or(t.art_big.as_deref()).or(t.art.as_deref()), 6.0, &t.album, Kind::Album),
-                    Some(tex) if !behind => egui::Image::from_texture(&*tex).corner_radius(6.0).paint_at(ui, art),
-                    _ => {
-                        // Until the first picture arrives: the video's own still, uncropped.
-                        let of_video = format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg");
-                        let still = if t.uri.ends_with(&id) { sharp.or(t.art_big.as_deref()).unwrap_or_default() } else { &of_video };
-                        let bars = if still.ends_with("/sddefault.jpg") || still.ends_with("/hqdefault.jpg") { 0.125 } else { 0.0 };
-                        if !still.is_empty() {
-                            let uri = crate::art::sized(still, art.width().max(art.height()) * ui.pixels_per_point());
-                            crate::art::touch(&uri);
-                            egui::Image::new(uri).uv(Rect::from_min_max(pos2(0.0, bars), pos2(1.0, 1.0 - bars))).corner_radius(6.0).paint_at(ui, art);
+                    Some(tex) if !behind => {
+                        // The picture fades in over the still as it first comes.
+                        let fade = video.shown();
+                        if fade < 1.0 {
+                            still(ui);
+                            ctx.request_repaint();
                         }
+                        egui::Image::from_texture(&*tex).tint(Color32::WHITE.gamma_multiply(fade)).corner_radius(6.0).paint_at(ui, art);
                     }
+                    _ => still(ui),
                 }
                 ui.painter().rect_stroke(art, 6.0, Stroke::new(1.0, p.text.gamma_multiply(0.14)), egui::StrokeKind::Inside);
             }
