@@ -19,9 +19,38 @@ fn encode(q: &str) -> String {
 /// One answer from the catalogue, kept for a week: records do not change.
 fn get(path: &str) -> Value {
     crate::youtube::kept(&format!("deezer {path}"), 168, |v: &Value| v.is_null() || v.get("error").is_some(), || {
-        let asked = crate::http::get(&format!("https://api.deezer.com/{path}")).header("User-Agent", "noobify (desktop music player)").call();
-        asked.ok().and_then(|mut r| r.body_mut().read_json().ok()).unwrap_or(Value::Null)
+        let Ok(pass) = crate::limits::DEEZER.gate() else { return Value::Null };
+        ask(&pass, path)
     })
+}
+
+/// One question of the catalogue, with leave to ask: Deezer's gate's. Its "Quota
+/// limit exceeded" (error 4: too many questions in a few seconds) closes the gate.
+fn ask(pass: &crate::limits::Pass, path: &str) -> Value {
+    if cfg!(test) {
+        return Value::Null;
+    }
+    let asked = crate::http::get(&format!("https://api.deezer.com/{path}")).header("User-Agent", "noobify (desktop music player)").call();
+    let v = asked.ok().and_then(|mut r| r.body_mut().read_json().ok()).unwrap_or(Value::Null);
+    if quota(&v) {
+        pass.refused(None);
+    }
+    v
+}
+
+/// Whether an answer is Deezer's "too many questions".
+fn quota(v: &Value) -> bool {
+    v["error"]["code"].as_u64() == Some(4)
+}
+
+/// Whether the catalogue answers again: its top song, the smallest list it has.
+pub(crate) fn probe(pass: &crate::limits::Pass) -> crate::limits::Probe {
+    use crate::limits::Probe;
+    if cfg!(test) {
+        return Probe::NoAnswer;
+    }
+    // (A refusal is told through the pass.)
+    if ask(pass, "chart/0/tracks?limit=1").is_null() { Probe::NoAnswer } else { Probe::Back }
 }
 
 fn list(v: &Value) -> impl Iterator<Item = &Value> {

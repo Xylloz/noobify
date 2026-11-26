@@ -3887,8 +3887,9 @@ impl App {
                         }
                         // Another upload standing in for YouTube's while it limits noobify:
                         // said, so what's heard isn't taken for the song's own.
-                        if error.is_none() && crate::youtube::stood_in(t) {
-                            ui.add(Label::new(RichText::new(" · SoundCloud").size(12.0).color(p.accent2)).selectable(false)).on_hover_text("YouTube is limiting noobify, so this is the same song from an upload on SoundCloud. The next time you play it after YouTube answers again, it's YouTube's.");
+                        // (The song playing may go on from SoundCloud's after YouTube is back.)
+                        if let Some(from) = crate::standin::heard_from(t).or_else(|| crate::youtube::stood_in(t).then_some("SoundCloud")).filter(|_| error.is_none()) {
+                            ui.add(Label::new(RichText::new(format!(" · from {from}")).size(12.0).color(p.accent2)).selectable(false)).on_hover_text(format!("YouTube is limiting noobify, so this is the very same song from {from}. Once YouTube is back, the next time it plays it's YouTube's."));
                         }
                         if let Some(album) = album {
                             let link = ui.add(Label::new(RichText::new(format!(" · {album}")).size(12.0).color(p.dim)).truncate().sense(Sense::click()));
@@ -3969,10 +3970,11 @@ impl App {
                 if crate::youtube::refused() {
                     let words = if wordless { "\u{f071}".to_owned() } else { format!("\u{f071}{}YouTube limited", theme::gap()) };
                     ui.add(Label::new(RichText::new(words).size(12.0).monospace().color(p.accent2)).selectable(false)).on_hover_text(format!(
-                        "YouTube is limiting noobify for now (it does that after a lot of requests). Until it answers again, in about {} min: songs already on this PC play as usual, songs YouTube would give play from the same song on SoundCloud (marked SoundCloud under the title), and videos with no other upload, like mixes, wait. Shuffle and Next pass over what can't play; it's dimmed in lists. Nothing needs doing: it goes back to normal by itself, and SoundCloud's stand-ins go back to YouTube's.",
-                        crate::youtube::refused_minutes()
+                        "{}. Nothing is asked of YouTube until then, not even when a song is clicked, so the wait doesn't grow. Songs already on this PC play as usual; others play from the very same song on Spotify, SoundCloud or this PC where there is one (marked under the title), and the rest are dimmed and passed over. Nothing needs doing: it goes back to normal by itself.",
+                        crate::limits::words("YouTube", crate::youtube::refused_minutes())
                     ));
-                    ctx.request_repaint_after(Duration::from_secs(30));
+                    // (So "YouTube is back" is said when it is.)
+                    ctx.request_repaint_after(Duration::from_secs(3));
                     ui.add_space(4.0);
                 }
                 // Two round controls, the two labelled buttons and the gaps come to
@@ -4731,7 +4733,7 @@ impl App {
             return;
         };
         if list.is_empty() {
-            let why = if crate::youtube::refused() { format!("YouTube is refusing noobify for now, so there are no suggestions. Try again in {} min.", crate::youtube::refused_minutes()) } else { "Nothing similar was found for this one.".to_owned() };
+            let why = if crate::youtube::refused() { format!("{}, so there are no suggestions until then.", crate::limits::words("YouTube", crate::youtube::refused_minutes())) } else { "Nothing similar was found for this one.".to_owned() };
             ui.label(RichText::new(why).color(p.dim));
             return;
         }
@@ -6785,6 +6787,11 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
     // While YouTube refuses this computer, songs that would have to come from it are
     // dimmed: shuffle and Next pass them by until it answers again.
     let refused = crate::youtube::refused();
+    // (And stand-ins are looked for for the songs on screen, after what plays next.)
+    if refused {
+        crate::standin::want(crate::standin::Tier::Page, &shown[first..last].iter().map(|&i| tracks[i].clone()).collect::<Vec<_>>());
+    }
+    let stand_ins = refused || crate::standin::heard_from(&Track { uri: playing.unwrap_or_default().to_owned(), ..Default::default() }).is_some();
     for row in first..last {
         let index = shown[row];
         let t = &tracks[index];
@@ -6806,7 +6813,7 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
         if gone {
             resp.clone().on_hover_text("This file isn't where it was any more, and noobify couldn't find where it went. Right-click it and pick Locate file\u{2026}");
         } else if waits {
-            resp.clone().on_hover_text(format!("Not on this PC yet, and YouTube is refusing noobify for now: it's passed over until YouTube answers again, in about {} min.", crate::youtube::refused_minutes()));
+            resp.clone().on_hover_text(format!("{}. This song isn't on this PC, and no stand-in that is the very same song was found, so it's passed over until then.", crate::limits::words("YouTube", crate::youtube::refused_minutes())));
         }
         // Hovering a row turns its number into a play (or pause) button.
         let number = Rect::from_min_max(rect.left_top(), pos2(rect.left() + 44.0, rect.bottom()));
@@ -6849,6 +6856,13 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
                 ui.painter().rect_filled(art, 2.0, p.bg.gamma_multiply(0.6));
             }
             title.set_left(art.right() + if compact { 8.0 } else { 10.0 });
+        }
+        // A song playing from its stand-in says where from, at the end of its title.
+        if let Some(from) = stand_ins.then(|| crate::standin::heard_from(t)).flatten() {
+            let words = ui.painter().layout_no_wrap(format!("from {from}"), FontId::proportional(11.0), p.accent2);
+            let at = pos2(title.right() - words.size().x, rect.center().y - words.size().y / 2.0);
+            ui.painter().galley(at, words, p.accent2);
+            title.set_right(at.x - 8.0);
         }
         let ink = if current { p.accent } else if waits { p.dim.gamma_multiply(0.7) } else { p.text };
         let credits = if compact {

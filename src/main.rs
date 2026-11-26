@@ -28,6 +28,8 @@ mod probe;
 mod secrets;
 mod session;
 mod youtube;
+mod limits;
+mod standin;
 mod library;
 mod local;
 mod pin;
@@ -1428,6 +1430,7 @@ impl App {
             yt_saved: {
                 let saved = youtube::saved();
                 bank::start();
+                limits::start();
                 youtube::set_levelling(config::load().level_volume);
                 youtube::preload(jobs::Pri::Idle, saved.iter().filter_map(|t| youtube::source_for(t, true)).collect());
                 // Downloads not finished last time (noobify closed, or the drive was
@@ -1702,6 +1705,7 @@ impl App {
         }
 
         let api = Api::new(auth);
+        standin::set_spotify(Some(api.clone()));
         let repaint = ctx.clone();
         match PlayerHandle::start(false, Some(api.clone()), Arc::new(move || repaint.request_repaint()), self.volume) {
             Ok(p) => {
@@ -3106,6 +3110,7 @@ impl App {
     /// its limit (songs skipped through quickly), and what it does about it. Said
     /// again only after the pace has been back to calm.
     fn say_pace(&mut self) {
+        self.say_limits();
         static SAID: std::sync::Mutex<Option<(youtube::Pace, Instant)>> = std::sync::Mutex::new(None);
         let mut said = SAID.lock().unwrap();
         if said.as_ref().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(2)) {
@@ -3126,6 +3131,32 @@ impl App {
                 _ => "That's close to YouTube's limit: songs not on this PC wait a few seconds, and music videos pause for a few minutes. Songs on this PC still play at once.",
             };
             self.say(words.to_owned(), None);
+        }
+    }
+
+    /// Says once when a service starts limiting noobify, and once when it is back (see
+    /// `limits`); and while YouTube limits it, wants stand-ins for what plays next.
+    fn say_limits(&mut self) {
+        for (service, held) in limits::news() {
+            // (Only YouTube's is the listener's to know: the others' only mean a page or
+            // a lookup comes a little later.)
+            if service != "YouTube" {
+                continue;
+            }
+            let words = if held { format!("{}. Songs on this PC, and stand-ins from elsewhere, still play.", limits::words(service, limits::YOUTUBE.minutes())) } else { format!("{}.", limits::back_words(service)) };
+            self.say(words, None);
+        }
+        static WANTED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        let mut wanted = WANTED.lock().unwrap();
+        if !youtube::refused() || wanted.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        *wanted = Some(Instant::now());
+        drop(wanted);
+        if let Some(p) = &self.player {
+            let (playing, next) = p.state.locked().wanted_stand_ins(40);
+            standin::want(standin::Tier::Playing, &playing);
+            standin::want(standin::Tier::Next, &next);
         }
     }
 
@@ -4274,6 +4305,8 @@ impl App {
         self.albums = Self::demo_cards("Vela").into_iter().take(5).collect();
         self.artists = Self::demo_cards("Artist").into_iter().take(4).collect();
         self.recent = Self::demo_tracks().into_iter().rev().take(20).collect();
+        // (While YouTube limits noobify, some of its songs have stand-ins, none looked up.)
+        standin::demo(&Self::demo_tracks());
         let repaint = ctx.clone();
         if let Ok(p) = PlayerHandle::start(true, None, Arc::new(move || repaint.request_repaint()), self.volume) {
             // `--video <id>` puts a YouTube video on, to look at the music video player;

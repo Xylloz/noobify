@@ -4,9 +4,27 @@ use crate::auth::Auth;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const BASE: &str = "https://api.spotify.com/v1";
+
+/// The signed-in account's web API, as last used: what Spotify's probe asks with.
+static PROBER: Mutex<Option<Api>> = Mutex::new(None);
+
+/// Whether Spotify's web API answers again: the account's own name, about the
+/// smallest thing there is to ask. With no account signed in there is nothing to ask
+/// with, and the gate opens (its own wait, Spotify's word, is over).
+pub(crate) fn probe(pass: &crate::limits::Pass) -> crate::limits::Probe {
+    use crate::limits::Probe;
+    let Some(api) = PROBER.lock().unwrap().clone().filter(|_| !cfg!(test)) else { return Probe::Back };
+    // (A refusal is told through the pass, with Spotify's own wait.)
+    match api.get_with(pass, "/me") {
+        Ok(_) => Probe::Back,
+        // Any other answer is an answer.
+        Err(e) if e.starts_with("Spotify returned") => Probe::Back,
+        Err(_) => Probe::NoAnswer,
+    }
+}
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -197,16 +215,22 @@ impl Api {
     }
 
     pub fn get(&self, path: &str) -> Result<Value, String> {
+        // (Signed in, it is what Spotify's probe asks with: see `probe`.)
+        if self.connected() {
+            *PROBER.lock().unwrap() = Some(self.clone());
+        }
+        let pass = crate::limits::SPOTIFY.gate().map_err(|no| no.to_string())?;
+        self.get_with(&pass, path)
+    }
+
+    /// `get`, with leave to ask: Spotify's gate's (see `limits`). Spotify's limit is
+    /// the app's as a whole, over its last half minute of requests, and every 429 says
+    /// how long to wait ("Retry-After"): that long, nothing is asked of it.
+    fn get_with(&self, pass: &crate::limits::Pass, path: &str) -> Result<Value, String> {
         let url = if path.starts_with("http") { path.to_owned() } else { format!("{BASE}{path}") };
         let token = self.auth.token()?;
         let what = url.trim_start_matches(BASE).split('?').next().unwrap_or_default().to_owned();
-        // Requests of one kind share a rate limit ("/artists/<id>/albums" for any id).
-        let family: String = what.split('/').map(|part| if part.len() == 22 { "*" } else { part }).collect::<Vec<_>>().join("/");
-        static LIMITED: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
-        let limited = "Spotify is asking noobify to slow down. This clears up by itself, usually within a few minutes: try again shortly.".to_owned();
-        if LIMITED.lock().unwrap().iter().any(|(f, until)| *f == family && Instant::now() < *until) {
-            return Err(limited);
-        }
+        let limited = || crate::limits::words("Spotify", crate::limits::SPOTIFY.minutes());
         for _ in 0..2 {
             crate::trace(&format!("get {what}"));
             let mut r = crate::http::get(&url)
@@ -222,21 +246,20 @@ impl Api {
                 429 => {
                     // A short wait is worth one more try. A long one means this kind of
                     // request is shut for now: stop asking, so nothing sits waiting on it.
-                    let wait = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(30);
+                    let wait = crate::youtube::retry_after(&r).unwrap_or(30);
                     if wait <= 2 {
                         std::thread::sleep(Duration::from_secs(wait.max(1)));
                         continue;
                     }
-                    crate::trace(&format!("limited {family} for {wait}s"));
-                    let mut list = LIMITED.lock().unwrap();
-                    list.retain(|(f, _)| *f != family);
-                    list.push((family, Instant::now() + Duration::from_secs(wait.min(900))));
-                    return Err(limited);
+                    crate::trace(&format!("spotify: 429 for {what}, wait {wait}s"));
+                    pass.refused(Some(wait));
+                    return Err(limited());
                 }
                 c => return Err(format!("Spotify returned {c} (status) for {what}")),
             }
         }
-        Err(limited)
+        pass.refused(Some(2));
+        Err(limited())
     }
 
     /// Walks a paged listing, handing each page to `f`. Stops early when `f` returns false.
@@ -308,6 +331,12 @@ impl Api {
     pub fn top_tracks(&self) -> Result<Vec<Track>, String> {
         let v = self.get("/me/top/tracks?limit=50")?;
         Ok(items(&v).filter_map(|t| track(t, None)).collect())
+    }
+
+    /// Songs only, the first `limit` (for a stand-in: see `standin`).
+    pub fn search_tracks(&self, q: &str, limit: usize) -> Result<Vec<Track>, String> {
+        let v = self.get(&format!("/search?q={}&type=track&limit={limit}", encode(q)))?;
+        Ok(items(&v["tracks"]).filter_map(|t| track(t, None)).collect())
     }
 
     pub fn search(&self, q: &str) -> Result<SearchResults, String> {

@@ -80,6 +80,11 @@ fn change<R: Default>(f: impl FnOnce(&mut HashMap<String, Entry>) -> R) -> R {
     ALL.edit(f).unwrap_or_default()
 }
 
+/// Every local song, as shown and played.
+pub fn all() -> Vec<Track> {
+    with(|all| all.iter().map(|(uri, e)| track(uri, e)).collect())
+}
+
 pub fn entry(uri: &str) -> Option<Entry> {
     with(|all| all.get(uri).cloned())
 }

@@ -101,10 +101,10 @@ pub fn kind(id: &str) -> Option<Kind> {
     if let Some(known) = known_kind(id) {
         return Some(known);
     }
+    let pass = crate::limits::YOUTUBE.gate().ok()?;
     crate::youtube::asked("kind");
     let body = serde_json::json!({ "videoId": id, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en" } } });
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build().into();
-    let v: serde_json::Value = agent.post("https://music.youtube.com/youtubei/v1/player?prettyPrint=false").send_json(&body).ok()?.body_mut().read_json().ok()?;
+    let v = crate::youtube::ask_youtube(&pass, "https://music.youtube.com/youtubei/v1/player?prettyPrint=false", Some(&body), 8)?;
     // (An answer without the video's details is a refusal, not a "no": YouTube now
     // and then answers every such question with "sign in to confirm you're not a bot".)
     let details = v["videoDetails"].as_object()?;
@@ -500,11 +500,12 @@ fn moving(streams: &serde_json::Value) -> bool {
 /// smallest DASH copy, whose own lead-in ffmpeg doesn't take off either: the
 /// smallest Opus is (or AAC-LC), whose lead-in is noted in the file and taken off.
 fn sound_of(id: &str) -> Option<Vec<f32>> {
+    let pass = crate::limits::YOUTUBE.gate().ok()?;
     crate::youtube::asked("video");
     let folder = crate::config::dir().join("lineup");
     std::fs::create_dir_all(&folder).ok()?;
     let file = Temp(folder.join(format!("{id}.sound")));
-    let fetched = crate::procs::output_within(crate::youtube::tool("yt-dlp")
+    let fetched = crate::procs::output_within(crate::youtube::yt_dlp(&pass)
         .args(["--no-js-runtimes", "--no-warnings", "--quiet", "--no-playlist", "--no-part", "--force-overwrites", "--no-simulate"])
         .args(["--print", "%(formats.:.{height,vcodec,vbr})j", "-f", "worstaudio[acodec=opus][protocol^=http]/worstaudio[acodec^=mp4a.40.2][protocol^=http]/bestaudio[protocol^=http]/worstaudio/bestaudio/worst", "-o"])
         .arg(&file.0)
@@ -514,7 +515,7 @@ fn sound_of(id: &str) -> Option<Vec<f32>> {
     if !fetched.status.success() {
         // A refusal of the whole computer holds everything from YouTube off.
         if let Some(error) = String::from_utf8_lossy(&fetched.stderr).lines().rev().find(|l| l.contains("ERROR")) {
-            crate::youtube::saw_error(id, error);
+            crate::youtube::saw_error(&pass, id, error);
         }
         return None;
     }
@@ -1021,6 +1022,7 @@ const FIRST_WORD: Duration = Duration::from_secs(45);
 /// (every PC decodes it cheaply; above 1080 lines YouTube has VP9). Back once YouTube
 /// has said what it is sending, while it arrives.
 fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Option<Fetch> {
+    let pass = crate::limits::YOUTUBE.gate().ok()?;
     crate::youtube::asked("video");
     use std::io::BufRead;
     let path = folder().join(format!("{id}-{tier}.video"));
@@ -1029,7 +1031,7 @@ fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Option<Fetch> {
     // In order from the start (yt-dlp fetches it in fast pieces, where reading
     // YouTube's stream directly is held to playing speed and seeks slowly), and left
     // as it comes (no fixing up afterwards, which would rewrite it while it is read).
-    let mut child = crate::youtube::tool("yt-dlp")
+    let mut child = crate::youtube::yt_dlp(&pass)
         .args(["--no-js-runtimes", "--no-warnings", "--no-playlist", "--no-part", "--force-overwrites", "--no-simulate", "--fixup", "never"])
         .args(["-f", &format, "--print", "%(width)s %(height)s %(fps)s", "-o"])
         .arg(&path)
