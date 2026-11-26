@@ -5,6 +5,7 @@
 //! source when signed in to it, never the only one: it can answer with nothing.
 
 use crate::api::{Card, Track};
+use crate::youtube::Pace;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -15,10 +16,42 @@ pub const LENGTH: usize = 50;
 /// How many songs each further batch adds, as the station is scrolled to its end.
 pub const BATCH: usize = 25;
 
-/// The most requests of YouTube a station starts with: what plays after the song (two
-/// for a song from elsewhere: finding its upload, then what plays after that), and an
-/// upload for each of Last.fm's 16 picks the catalogue does not have.
-const FIRST_ASKS: usize = 18;
+/// What a station may ask of YouTube, by how fast all of noobify has been asking it
+/// lately (see `share`): as many requests at most, and as many of its songs at most
+/// (each one played is more asked of YouTube: its page and its audio).
+///
+/// - Opening, calm: 18 requests (what plays after the song, two for a song from
+///   elsewhere: its upload, then what plays after that; and an upload for each of
+///   Last.fm's 16 picks the catalogue does not have), its songs as many as come.
+/// - Opening, busy: 6 requests, 10 of its songs.
+/// - A further batch, calm: 6 requests, 8 of its 25 songs. Busy: 2 and 3.
+/// - Hot (near YouTube's limit, or it limits noobify): nothing, opening or not. The
+///   station goes on from the catalogue, SoundCloud and Last.fm's picks (and
+///   Spotify's station, when signed in).
+///
+/// There is no cap on a station as such: one opened again tomorrow, or scrolled for
+/// an hour while noobify is otherwise quiet, asks as one just opened would. What keeps
+/// the listener from being limited is the pace of everything together, and the
+/// spacing of long runs of batches (see `steady`).
+fn allowance(pace: Pace, opening: bool) -> (usize, usize) {
+    match (pace, opening) {
+        (Pace::Calm, true) => (18, usize::MAX),
+        (Pace::Busy, true) => (6, 10),
+        (Pace::Calm, false) => (6, 8),
+        (Pace::Busy, false) => (2, 3),
+        (Pace::Hot, _) => (0, 0),
+    }
+}
+
+/// How hard YouTube is being asked just now, by everything in noobify together: the
+/// songs started (`youtube::pace`) and the lookups made (`youtube::lookup_pace`),
+/// whichever is the faster; hot while YouTube limits noobify.
+fn share() -> Pace {
+    if crate::youtube::refused() {
+        return Pace::Hot;
+    }
+    crate::youtube::pace().max(crate::youtube::lookup_pace())
+}
 
 /// No artist comes back within this many songs.
 const STRETCH: usize = 8;
@@ -29,6 +62,19 @@ const SONG_OWN: (usize, usize) = (7, 6);
 
 /// An artist radio is theirs more: every third song, as many as there are.
 const ARTIST_OWN: (usize, usize) = (3, LENGTH);
+
+/// A list's radio, when one artist has most of the list (an album, say): theirs every
+/// fifth song at most, ten in all. It is about the list's sound and the artists near
+/// it, not the list again.
+const LIST_OWN: (usize, usize) = (5, 10);
+
+/// How many of Last.fm's picks around a song are made playable: for a song's or an
+/// artist's radio, and for each of a list radio's seeds (there are `LIST_SEEDS`).
+const PICKS: usize = 16;
+const LIST_PICKS: usize = 8;
+
+/// How many of a list's songs its radio is found around.
+const LIST_SEEDS: usize = 4;
 
 /// What was found around a seed, before it is put in order.
 #[derive(Default)]
@@ -65,23 +111,25 @@ fn from_youtube(t: &Track) -> bool {
 /// The station: the seed first, then the sources taking turns, one song each, so no
 /// one source decides it. No artist twice within `STRETCH` songs; the seed's artist
 /// only on every `own_every`th song, `own_most` times at most; no song twice (by its
-/// artist and title, so the video and the record of one song count as one).
-pub fn mix(seed: &Track, found: Found, own: (usize, usize)) -> Vec<Track> {
+/// artist and title, so the video and the record of one song count as one). At most
+/// `youtube_most` of YouTube's songs.
+fn mix(seed: &Track, found: Found, own: (usize, usize), youtube_most: usize) -> Vec<Track> {
     let mut out = vec![seed.clone()];
-    out.extend(mix_onto(&out, found, own, LENGTH - 1, usize::MAX));
+    out.extend(mix_onto(&out, &who(seed), &[], found, own, LENGTH - 1, youtube_most));
     out
 }
 
-/// Up to `count` songs more for a station that has `before` (its seed first), by the
-/// rules of `mix` carried on from where it is: no artist again within `STRETCH` of its
-/// last songs, nothing it has already, the seed's artist spaced as through the rest.
-/// At most `youtube_most` of them YouTube's (see `allowance`).
-fn mix_onto(before: &[Track], found: Found, (own_every, own_most): (usize, usize), count: usize, youtube_most: usize) -> Vec<Track> {
-    let Some(seed) = before.first() else { return Vec::new() };
-    let first = who(seed);
+/// Up to `count` songs more for a station that has `before` (its seed first, or
+/// nothing yet), by the rules of `mix` carried on from where it is: no artist again
+/// within `STRETCH` of its last songs, nothing it has already nor any of `not` (a
+/// list's own songs, for its radio), the `lead` artist (the seed's, a list's own if it
+/// has one, or none) spaced as through the rest. At most `youtube_most` of them
+/// YouTube's (see `allowance`).
+fn mix_onto(before: &[Track], lead: &[String], not: &[Track], found: Found, (own_every, own_most): (usize, usize), count: usize, youtube_most: usize) -> Vec<Track> {
+    let first = lead;
     let mut out: Vec<Track> = before.to_vec();
-    let mut songs: HashSet<String> = before.iter().map(song_of).collect();
-    let mut uris: HashSet<String> = before.iter().map(|t| t.uri.clone()).collect();
+    let mut songs: HashSet<String> = before.iter().chain(not).map(song_of).collect();
+    let mut uris: HashSet<String> = before.iter().chain(not).map(|t| t.uri.clone()).collect();
     let mut lists: Vec<Vec<Track>> = found.similar.into_iter().filter(|l| !l.is_empty()).collect();
     let mut own = found.own;
     let (mut turn, mut owned, mut youtube) = (0, 0, 0);
@@ -93,12 +141,12 @@ fn mix_onto(before: &[Track], found: Found, (own_every, own_most): (usize, usize
         let lately: Vec<Vec<String>> = out.iter().rev().take(STRETCH).map(who).collect();
         let at = list.iter().position(|t| {
             let by = who(t);
-            if same(&by, &first) { theirs } else { !theirs && !lately.iter().any(|l| same(l, &by)) }
+            if same(&by, first) { theirs } else { !theirs && !lately.iter().any(|l| same(l, &by)) }
         })?;
         Some(list.remove(at))
     };
     while out.len() - before.len() < count {
-        let theirs = own_every > 0 && out.len() % own_every == 0 && owned < own_most;
+        let theirs = own_every > 0 && !out.is_empty() && out.len() % own_every == 0 && owned < own_most;
         let youtube_ok = youtube < youtube_most;
         let mut picked = None;
         if theirs {
@@ -125,7 +173,7 @@ fn mix_onto(before: &[Track], found: Found, (own_every, own_most): (usize, usize
             picked = take(&mut own, &out, &songs, &uris, true, youtube_ok);
         }
         let Some(t) = picked else { break };
-        if same(&who(&t), &first) {
+        if same(&who(&t), first) {
             owned += 1;
         }
         if from_youtube(&t) {
@@ -158,17 +206,54 @@ pub fn card(t: &Track) -> Card {
     Card { id: t.uri.clone(), name: format!("{} Radio", t.name), sub: t.artists.clone(), art: t.art_big.clone().or(t.art.clone()), date: String::new(), by: t.credits.clone(), added: 0 }
 }
 
+/// The songs of the lists radio cards were made for, by card id, while known (from the
+/// list's page, or fetched as its radio opened).
+fn lists() -> &'static Mutex<HashMap<String, Vec<Track>>> {
+    static LISTS: OnceLock<Mutex<HashMap<String, Vec<Track>>>> = OnceLock::new();
+    LISTS.get_or_init(Default::default)
+}
+
+/// The card that opens a list's radio: "<List> Radio", with the list's cover. Its id
+/// says which list (`radio:<kind>:<id>`), so a card kept from before still opens it.
+/// `kind`: album, playlist (one made here, with files of one's own or not, or
+/// Spotify's), liked (Liked Songs) or list (a Dig crate, a YouTube or SoundCloud
+/// playlist: any other list of songs, by its page's link). `songs`: the list's songs,
+/// when at hand.
+pub fn list_card(kind: &str, id: &str, name: &str, art: Option<String>, songs: Option<&[Track]>) -> Card {
+    let card = Card { id: format!("radio:{kind}:{id}"), name: format!("{name} Radio"), sub: name.to_owned(), art, date: String::new(), by: Vec::new(), added: 0 };
+    if let Some(songs) = songs.filter(|s| !s.is_empty()) {
+        keep_list(&card, songs.to_vec());
+    }
+    card
+}
+
+/// A list's songs, for its radio card, once fetched.
+pub fn keep_list(c: &Card, songs: Vec<Track>) {
+    lists().lock().unwrap().insert(c.id.clone(), songs);
+}
+
+/// A list's songs, if known.
+pub fn list_songs(c: &Card) -> Option<Vec<Track>> {
+    lists().lock().unwrap().get(&c.id).cloned()
+}
+
 /// What a radio card plays songs like.
 pub enum Seed {
     /// An artist, by their id (Spotify's `spotify:artist:…`, or the catalogue's) and name.
     Artist(String, String),
     Song(Track),
+    /// A list of songs: its kind and id (as `list_card` has them), and its name.
+    List(String, String, String),
 }
 
 /// An artist's radio card names the artist as its only credit, by the card's own id;
 /// a song's credits are its artists, never the song. (Both kinds of id look alike for
 /// the catalogue: `deezer:<number>`.)
 pub fn seed_of(c: &Card) -> Seed {
+    if let Some(list) = c.id.strip_prefix("radio:") {
+        let (kind, id) = list.split_once(':').unwrap_or((list, ""));
+        return Seed::List(kind.to_owned(), id.to_owned(), c.sub.clone());
+    }
     let artist = c.id.strip_prefix("spotify:artist:").is_some() || (c.by.len() == 1 && c.by[0].1 == c.id);
     if artist {
         return Seed::Artist(c.id.clone(), c.sub.clone());
@@ -296,18 +381,20 @@ fn playable(src: &impl Sources, asks: &Asks, artist: &str, title: &str) -> Optio
 /// for its artist and the artists next to them, and `station` (Spotify's, when there
 /// is one to ask). At most eight lookups at once, and no more of YouTube than `asks`
 /// has left: without it, the picks are found in the catalogue and on SoundCloud, and
-/// only a SoundCloud song has what plays after it asked.
-fn gather(src: &impl Sources, seed: &Track, station: &(dyn Fn() -> Vec<Track> + Sync), asks: &Asks, turn: usize) -> Found {
+/// only a SoundCloud song has what plays after it asked. `picks`: how many of Last.fm's
+/// to make playable.
+fn gather(src: &impl Sources, seed: &Track, station: &(dyn Fn() -> Vec<Track> + Sync), asks: &Asks, turn: usize, picks: usize) -> Found {
     let (artist, title, _) = crate::lyrics::wanted(seed);
     let (listeners, after, catalogue, (own, adjacent), spotify) = std::thread::scope(|s| {
         let listeners = s.spawn(|| {
             let pairs = src.similar_tracks(&artist, &title);
-            let pairs: Vec<(String, String)> = if pairs.is_empty() {
+            let mut pairs: Vec<(String, String)> = if pairs.is_empty() {
                 // Not known there as a song: the best known song of each similar artist.
                 src.similar_artists(&artist).into_iter().map(|a| (a, String::new())).collect()
             } else {
                 pairs
             };
+            pairs.truncate(picks);
             let jobs: Vec<Box<dyn FnOnce() -> Option<Track> + Send>> = pairs
                 .into_iter()
                 .map(|(a, t)| -> Box<dyn FnOnce() -> Option<Track> + Send> { Box::new(move || if t.is_empty() { src.best_of(&a) } else { playable(src, asks, &a, &t) }) })
@@ -349,7 +436,8 @@ pub fn song(seed: &Track, station: &(dyn Fn() -> Vec<Track> + Sync)) -> Vec<Trac
     if let Some(kept) = made().lock().unwrap().get(&key) {
         return kept.clone();
     }
-    let out = mix(seed, gather(&Web, seed, station, &Asks::new(FIRST_ASKS), now_turn()), SONG_OWN);
+    let (asks, most) = allowance(share(), true);
+    let out = mix(seed, gather(&Web, seed, station, &Asks::new(asks), now_turn(), PICKS), SONG_OWN, most);
     if out.len() > 1 {
         made().lock().unwrap().insert(key, out.clone());
     }
@@ -364,31 +452,97 @@ pub fn artist(id: &str, top: Vec<Track>, station: &(dyn Fn() -> Vec<Track> + Syn
         return kept.clone();
     }
     let Some(seed) = top.first().cloned() else { return Vec::new() };
-    let mut found = gather(&Web, &seed, station, &Asks::new(FIRST_ASKS), now_turn());
+    let (asks, most) = allowance(share(), true);
+    let mut found = gather(&Web, &seed, station, &Asks::new(asks), now_turn(), PICKS);
     // Their best known first, then the rest of what is theirs.
     let mut own: Vec<Track> = top.into_iter().skip(1).collect();
     own.append(&mut found.own);
     found.own = own;
-    let out = mix(&seed, found, ARTIST_OWN);
+    let out = mix(&seed, found, ARTIST_OWN, most);
     if out.len() > 1 {
         made().lock().unwrap().insert(key, out.clone());
     }
     out
 }
 
-/// What YouTube is asked for a station's further batch, by its number (the first is
-/// 1): as many requests at most, and as many of its songs at most. Less each time,
-/// then none; none at all while YouTube is limiting noobify or near to (`limited`).
-/// So a station asks YouTube `FIRST_ASKS` + 6 + 3 + 1 = 28 times at most, however far
-/// it is scrolled, and its songs from the fourth batch on are the catalogue's and
-/// SoundCloud's (and Spotify's, when signed in).
-fn allowance(batch: usize, limited: bool) -> (usize, usize) {
-    const ASKS: [usize; 3] = [6, 3, 1];
-    const SONGS: [usize; 3] = [8, 4, 2];
-    if limited || batch == 0 || batch > ASKS.len() {
-        return (0, 0);
+/// How often each song was played here, by artist and title (see `song_of`).
+fn played() -> HashMap<String, u32> {
+    let mut out = HashMap::new();
+    for p in crate::stats::load() {
+        let t = Track { name: p.name, artists: p.artist, ..Default::default() };
+        *out.entry(song_of(&t)).or_insert(0) += 1;
     }
-    (ASKS[batch - 1], SONGS[batch - 1])
+    out
+}
+
+/// The artist with most of a list, if one has half of it or more (an album, an
+/// artist's playlist): a list radio's own artist. Else none.
+fn lead_of(songs: &[Track]) -> Vec<String> {
+    let mut counts: Vec<(Vec<String>, usize)> = Vec::new();
+    for by in songs.iter().map(who) {
+        match counts.iter_mut().find(|(a, _)| same(a, &by)) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((by, 1)),
+        }
+    }
+    counts.into_iter().max_by_key(|(_, n)| *n).filter(|(_, n)| n * 2 >= songs.len()).map(|(a, _)| a).unwrap_or_default()
+}
+
+/// The songs a list's radio is found around, best first: the list cut into `n` stretches
+/// so they come from all through it, from each the one played most here (the first of
+/// those, if none was), by an artist not picked yet while there is one.
+fn list_seeds(songs: &[Track], plays: &HashMap<String, u32>, n: usize) -> Vec<Track> {
+    let usable: Vec<&Track> = songs.iter().filter(|t| !t.uri.is_empty() && !t.name.is_empty()).collect();
+    let n = n.min(usable.len());
+    let played = |t: &Track| plays.get(&song_of(t)).copied().unwrap_or(0);
+    let mut out: Vec<&Track> = Vec::new();
+    for k in 0..n {
+        let stretch = &usable[k * usable.len() / n..(k + 1) * usable.len() / n];
+        // The most played first, then in the list's order.
+        let mut order: Vec<&Track> = stretch.to_vec();
+        order.sort_by_key(|t| std::cmp::Reverse(played(t)));
+        let unpicked: Vec<&Track> = order.into_iter().filter(|t| !out.iter().any(|o| o.uri == t.uri)).collect();
+        let pick = unpicked.iter().find(|t| !out.iter().any(|o| same(&who(o), &who(t)))).or(unpicked.first()).copied();
+        out.extend(pick);
+    }
+    out.into_iter().cloned().collect()
+}
+
+/// A list's radio: songs like a handful of its own (see `list_seeds`), none of its
+/// own. Its own artist, if it has one (an album's), only now and then (`LIST_OWN`);
+/// the rest from the songs and artists near it. `station`: Spotify's for a song, by
+/// its uri, or nothing.
+pub fn list(c: &Card, songs: &[Track], station: &(dyn Fn(&str) -> Vec<Track> + Sync)) -> Vec<Track> {
+    let key = c.id.clone();
+    if let Some(kept) = made().lock().unwrap().get(&key) {
+        return kept.clone();
+    }
+    let out = list_station(&Web, songs, &played(), station, allowance(share(), true), now_turn());
+    if !out.is_empty() {
+        made().lock().unwrap().insert(key, out.clone());
+    }
+    out
+}
+
+/// `list`, from these sources, with what was played here and what YouTube may be asked.
+fn list_station(src: &impl Sources, songs: &[Track], plays: &HashMap<String, u32>, station: &(dyn Fn(&str) -> Vec<Track> + Sync), (asks, most): (usize, usize), turn: usize) -> Vec<Track> {
+    let lead = lead_of(songs);
+    let asks = Asks::new(asks);
+    let mut found = Found::default();
+    // Two seeds at a time, each at most eight lookups at once.
+    for pair in list_seeds(songs, plays, LIST_SEEDS).chunks(2) {
+        let arounds: Vec<Found> = std::thread::scope(|s| {
+            let jobs: Vec<_> = pair.iter().map(|seed| s.spawn(|| gather(src, seed, &|| station(&seed.uri), &asks, turn, LIST_PICKS))).collect();
+            jobs.into_iter().filter_map(|j| j.join().ok()).collect()
+        });
+        for (seed, around) in pair.iter().zip(arounds) {
+            found.similar.extend(around.similar);
+            // More by a seed's artist is the list's own artist's, or one more neighbour.
+            if same(&who(seed), &lead) { found.own.extend(around.own) } else { found.similar.push(around.own) }
+        }
+    }
+    let own = if lead.is_empty() { (0, 0) } else { LIST_OWN };
+    mix_onto(&[], &lead, songs, found, own, LENGTH, most)
 }
 
 /// A station's further batches so far, this session.
@@ -397,7 +551,8 @@ struct Going {
     batches: usize,
     /// The songs batches were found around, so the next is found around others.
     seeded: Vec<String>,
-    /// Whether it was said that YouTube's songs stop here.
+    /// Whether it was said that YouTube's songs stop for now: said once each time
+    /// they stop, not with every batch after.
     told: bool,
 }
 
@@ -409,21 +564,36 @@ fn goings() -> &'static Mutex<HashMap<String, Going>> {
 /// A further batch of a station.
 pub struct Batch {
     pub songs: Vec<Track>,
-    /// Said once, at the batch from which YouTube's songs stop.
+    /// Said once, at the batch from which YouTube's songs stop for now, or from
+    /// which a long run of batches is taken more slowly (see `steady`).
     pub note: Option<String>,
 }
 
+/// How a station's batches go on, by what it is of.
+struct Rules<'a> {
+    /// Its own artist (the seed's, or a list's if it has one), or none.
+    lead: Vec<String>,
+    /// How often its own artist comes (see `mix`).
+    own: (usize, usize),
+    /// Never on it: a list's own songs, for its radio.
+    not: &'a [Track],
+    /// Where it began, best first, for the batches to keep near: a list's seeds (see
+    /// `list_seeds`). For a song's or an artist's radio, its own first songs.
+    home: Vec<Track>,
+}
+
 /// The songs a further batch is found around: one of those furthest out on the
-/// station (in its later half), so it drifts on, and one of its first songs, the
-/// closest to the seed, so it does not drift off altogether. By different artists,
-/// neither the station's own artist nor a song a batch was found around before.
-/// Without YouTube to ask, songs from elsewhere come first: what plays after a video
-/// is YouTube's to say.
-fn next_seeds(have: &[Track], seeded: &[String], youtube: bool) -> Vec<Track> {
-    let Some(first) = have.first().map(who) else { return Vec::new() };
-    let fits = |t: &&Track| !t.uri.is_empty() && !seeded.contains(&t.uri) && !same(&who(t), &first);
+/// station (in its later half), so it drifts on, and one from where it began (its first
+/// songs, the closest to the seed, or a list's own), so it does not drift off
+/// altogether. By different artists, neither the station's own artist nor a song a
+/// batch was found around before. Without YouTube to ask, songs from elsewhere come
+/// first: what plays after a video is YouTube's to say.
+fn next_seeds(have: &[Track], rules: &Rules, seeded: &[String], youtube: bool) -> Vec<Track> {
+    let first = &rules.lead;
+    let fits = |t: &&Track| !t.uri.is_empty() && !seeded.contains(&t.uri) && !same(&who(t), first);
     let mut far: Vec<&Track> = have[have.len() / 2..].iter().rev().filter(fits).collect();
-    let mut near: Vec<&Track> = have[1..have.len().min(LENGTH)].iter().filter(fits).collect();
+    let home = if rules.home.is_empty() { &have[1.min(have.len())..have.len().min(LENGTH)] } else { &rules.home[..] };
+    let mut near: Vec<&Track> = home.iter().filter(fits).collect();
     if !youtube {
         far.sort_by_key(|t| from_youtube(t));
         near.sort_by_key(|t| from_youtube(t));
@@ -435,47 +605,83 @@ fn next_seeds(have: &[Track], seeded: &[String], youtube: bool) -> Vec<Track> {
     out
 }
 
-/// The next batch of a station that has `have` so far (its seed first): about
-/// `BATCH` songs like those furthest out on it, so it drifts on as a station does,
-/// by the same rules across batches, never a song it has. `station` is Spotify's for
-/// a song (by its uri), or nothing.
+/// The next batch of a station that has `have` so far (its seed first, for a song's
+/// or an artist's): about `BATCH` songs like those furthest out on it, so it drifts on
+/// as a station does, by the same rules across batches, never a song it has (nor one
+/// of a list's own). `station` is Spotify's for a song (by its uri), or nothing.
 pub fn more(c: &Card, have: &[Track], station: &(dyn Fn(&str) -> Vec<Track> + Sync)) -> Batch {
+    let list = list_songs(c).unwrap_or_default();
+    let lead = || have.first().map(who).unwrap_or_default();
     let (key, rules) = match seed_of(c) {
-        Seed::Artist(id, _) => (format!("artist {id}"), ARTIST_OWN),
-        Seed::Song(t) => (format!("song {}", t.uri), SONG_OWN),
+        Seed::Artist(id, _) => (format!("artist {id}"), Rules { lead: lead(), own: ARTIST_OWN, not: &[], home: Vec::new() }),
+        Seed::Song(t) => (format!("song {}", t.uri), Rules { lead: lead(), own: SONG_OWN, not: &[], home: Vec::new() }),
+        Seed::List(..) => (c.id.clone(), list_rules(&list, &played())),
     };
-    let limited = crate::youtube::refused() || crate::youtube::pace() == crate::youtube::Pace::Hot;
+    // A long run of batches (scrolling on and on, here and on the Dig) asks YouTube
+    // for one now and then only: the rest come from elsewhere, at once.
+    let (may, slower) = crate::steady::may(crate::steady::Flow::Endless);
+    let allow = Allow { pace: share(), spaced: !may, limited: crate::youtube::refused(), slower: slower.map(str::to_owned) };
     let mut going = goings().lock().unwrap().get(&key).cloned().unwrap_or_default();
-    let batch = further(&Web, &mut going, have, rules, station, limited, now_turn());
+    let batch = further(&Web, &mut going, have, &rules, station, allow, now_turn());
     goings().lock().unwrap().insert(key, going);
     batch
 }
 
+/// A list radio's rules: its own artist if it has one, none of its songs, and its
+/// seeds to come back to.
+fn list_rules<'a>(songs: &'a [Track], plays: &HashMap<String, u32>) -> Rules<'a> {
+    let lead = lead_of(songs);
+    let own = if lead.is_empty() { (0, 0) } else { LIST_OWN };
+    Rules { lead, own, not: songs, home: list_seeds(songs, plays, 16) }
+}
+
+/// What a further batch may have of YouTube.
+struct Allow {
+    /// The pace to budget by (see `allowance`).
+    pace: Pace,
+    /// One of a long run of batches, between those that may ask YouTube: none of its
+    /// songs, and nothing asked of it.
+    spaced: bool,
+    /// YouTube limits noobify.
+    limited: bool,
+    /// What to say, once, as a long run of batches is spaced out.
+    slower: Option<String>,
+}
+
 /// `more`, from these sources and this station's batches so far.
-fn further(src: &impl Sources, going: &mut Going, have: &[Track], (own_every, own_most): (usize, usize), station: &(dyn Fn(&str) -> Vec<Track> + Sync), limited: bool, turn: usize) -> Batch {
+fn further(src: &impl Sources, going: &mut Going, have: &[Track], rules: &Rules, station: &(dyn Fn(&str) -> Vec<Track> + Sync), allow: Allow, turn: usize) -> Batch {
     going.batches += 1;
-    let (asks, youtube_most) = allowance(going.batches, limited);
-    let note = (asks == 0 && !going.told).then(|| {
-        going.told = true;
-        if limited {
-            "YouTube is limiting noobify, so this radio carries on without its songs".to_owned()
-        } else {
-            "No more YouTube songs on this radio from here, so YouTube doesn't limit noobify".to_owned()
-        }
-    });
+    // A batch spaced out says only what `steady` has to (once for the whole run).
+    // Otherwise it is said once as YouTube's songs stop, and again only after they
+    // came back.
+    let (asks, youtube_most) = if allow.spaced { (0, 0) } else { allowance(allow.pace, false) };
+    let note = if allow.spaced {
+        allow.slower
+    } else {
+        let stopped = asks == 0 && !going.told;
+        going.told = asks == 0;
+        stopped.then(|| {
+            if allow.limited {
+                "YouTube is limiting noobify, so this radio carries on without its songs for now".to_owned()
+            } else {
+                "Taking it slower to keep YouTube from limiting you: this radio carries on without its songs for a bit".to_owned()
+            }
+        })
+    };
     let asks = Asks::new(asks);
     let mut found = Found::default();
-    for seed in next_seeds(have, &going.seeded, asks.left() > 0) {
+    for seed in next_seeds(have, rules, &going.seeded, asks.left() > 0) {
         going.seeded.push(seed.uri.clone());
-        let around = gather(src, &seed, &|| station(&seed.uri), &asks, turn + going.batches);
+        let around = gather(src, &seed, &|| station(&seed.uri), &asks, turn + going.batches, PICKS);
         // What is the seed's artist's here is one more neighbour's: the station's own
         // artist is still the first's.
         found.similar.extend(around.similar);
         found.similar.push(around.own);
     }
-    // The first's artist as often as through the rest of the station.
+    // Its own artist as often as through the rest of the station.
+    let (own_every, own_most) = rules.own;
     let own = (own_every, (own_most * BATCH).div_ceil(LENGTH));
-    Batch { songs: mix_onto(have, found, own, BATCH, youtube_most), note }
+    Batch { songs: mix_onto(have, &rules.lead, rules.not, found, own, BATCH, youtube_most), note }
 }
 
 #[cfg(test)]
@@ -497,7 +703,7 @@ mod tests {
             similar: vec![vec![t("a1", "A1", "Alpha"), t("b1", "B1", "Bravo")], vec![t("c1", "C1", "Charlie")], vec![t("d1", "D1", "Delta")]],
             own: vec![t("o1", "September", "Earth Wind Fire")],
         };
-        let out = mix(&seed, found, SONG_OWN);
+        let out = mix(&seed, found, SONG_OWN, usize::MAX);
         // (The artist's own is not due before the seventh song: it comes here only
         // because the rest ran out first.)
         assert_eq!(by(&out), ["Earth Wind Fire", "Alpha", "Charlie", "Delta", "Bravo", "Earth Wind Fire"]);
@@ -508,7 +714,7 @@ mod tests {
         let seed = t("s", "Seed", "Seedy");
         let list: Vec<Track> = (0..20).map(|i| t(&format!("x{i}"), &format!("X{i}"), if i % 2 == 0 { "Echo" } else { "Fox" })).collect();
         let others: Vec<Track> = (0..20).map(|i| t(&format!("y{i}"), &format!("Y{i}"), &format!("Artist{i}"))).collect();
-        let out = mix(&seed, Found { similar: vec![list, others], own: Vec::new() }, SONG_OWN);
+        let out = mix(&seed, Found { similar: vec![list, others], own: Vec::new() }, SONG_OWN, usize::MAX);
         for (i, a) in out.iter().enumerate() {
             let near = &out[i.saturating_sub(STRETCH - 1)..i];
             assert!(!near.iter().any(|b| b.artists == a.artists), "{} came back within a stretch: {:?}", a.artists, by(&out));
@@ -523,7 +729,7 @@ mod tests {
         let similar: Vec<Track> = (0..80).map(|i| t(&format!("n{i}"), &format!("Near {i}"), &format!("Near Artist {i}"))).collect();
         // Their songs sprinkled through the similar lists too.
         let mixed: Vec<Track> = (0..10).map(|i| t(&format!("m{i}"), &format!("Mixed {i}"), "Mono")).collect();
-        let out = mix(&seed, Found { similar: vec![similar, mixed], own }, SONG_OWN);
+        let out = mix(&seed, Found { similar: vec![similar, mixed], own }, SONG_OWN, usize::MAX);
         assert_eq!(out.len(), LENGTH);
         let theirs = out.iter().filter(|t| t.artists == "Mono").count();
         assert!(theirs <= 1 + SONG_OWN.1, "{theirs} of {LENGTH} by the seed's artist");
@@ -531,7 +737,7 @@ mod tests {
         // An artist radio is theirs more.
         let own: Vec<Track> = (0..40).map(|i| t(&format!("o{i}"), &format!("Own {i}"), "Mono")).collect();
         let similar: Vec<Track> = (0..80).map(|i| t(&format!("n{i}"), &format!("Near {i}"), &format!("Near Artist {i}"))).collect();
-        let out = mix(&seed, Found { similar: vec![similar], own }, ARTIST_OWN);
+        let out = mix(&seed, Found { similar: vec![similar], own }, ARTIST_OWN, usize::MAX);
         assert!(out.iter().filter(|t| t.artists == "Mono").count() >= LENGTH / 3);
     }
 
@@ -541,14 +747,14 @@ mod tests {
         let a = t("a", "Same Song", "Other");
         let mut video = a.clone();
         video.uri = "youtube:abcdefghijk".into();
-        let out = mix(&seed, Found { similar: vec![vec![a.clone(), seed.clone()], vec![video, a]], own: Vec::new() }, SONG_OWN);
+        let out = mix(&seed, Found { similar: vec![vec![a.clone(), seed.clone()], vec![video, a]], own: Vec::new() }, SONG_OWN, usize::MAX);
         assert_eq!(out.len(), 2, "{:?}", out.iter().map(|t| &t.uri).collect::<Vec<_>>());
     }
 
     #[test]
     fn nothing_found_is_just_the_seed() {
         let seed = t("s", "Seed", "Solo");
-        assert_eq!(mix(&seed, Found::default(), SONG_OWN).len(), 1);
+        assert_eq!(mix(&seed, Found::default(), SONG_OWN, usize::MAX).len(), 1);
     }
 
     #[test]
@@ -640,26 +846,40 @@ mod tests {
         Vec::new()
     }
 
-    /// A station as it opens, and `n` batches after: each batch's songs, with what it said.
-    fn scrolled(src: &Fake, limited: bool, n: usize) -> (Vec<Track>, Vec<Batch>, Going) {
+    fn allow(pace: Pace) -> Allow {
+        Allow { pace, spaced: false, limited: false, slower: None }
+    }
+
+    /// A station as it opens at `pace`, and a batch after for each of `paces`: each
+    /// batch's songs, with what it said, and what each asked of YouTube.
+    fn scrolled(src: &Fake, pace: Pace, paces: &[Allow]) -> (Vec<Track>, Vec<(Batch, usize)>, Going) {
         let seed = of("deezer:seed".into(), "Seed Song".into(), "Seedy".into());
-        let mut have = mix(&seed, gather(src, &seed, &|| Vec::new(), &Asks::new(FIRST_ASKS), 0), SONG_OWN);
+        let (asks, most) = allowance(pace, true);
+        let mut have = mix(&seed, gather(src, &seed, &|| Vec::new(), &Asks::new(asks), 0, PICKS), SONG_OWN, most);
         let first = have.len();
         let mut going = Going::default();
         let mut batches = Vec::new();
-        for _ in 0..n {
-            let batch = further(src, &mut going, &have, SONG_OWN, &none, limited, 0);
+        let rules = Rules { lead: who(&seed), own: SONG_OWN, not: &[], home: Vec::new() };
+        for a in paces {
+            let before = src.youtube.load(Ordering::Relaxed);
+            let a = Allow { pace: a.pace, spaced: a.spaced, limited: a.limited, slower: a.slower.clone() };
+            let batch = further(src, &mut going, &have, &rules, &none, a, 0);
             have.extend(batch.songs.iter().cloned());
-            batches.push(batch);
+            batches.push((batch, src.youtube.load(Ordering::Relaxed) - before));
         }
         assert!(first > 30, "the station opens full: {first}");
         (have, batches, going)
     }
 
+    fn calm(n: usize) -> Vec<Allow> {
+        (0..n).map(|_| allow(Pace::Calm)).collect()
+    }
+
     #[test]
     fn batches_drift_on_and_never_repeat() {
         let src = Fake::default();
-        let (have, batches, going) = scrolled(&src, false, 6);
+        let (have, batches, going) = scrolled(&src, Pace::Calm, &calm(6));
+        let batches: Vec<&Batch> = batches.iter().map(|(b, _)| b).collect();
         assert!(batches.iter().all(|b| b.songs.len() >= BATCH / 2), "each batch brings songs: {:?}", batches.iter().map(|b| b.songs.len()).collect::<Vec<_>>());
         // Nothing twice, by uri or as the same song.
         let uris: HashSet<&str> = have.iter().map(|t| t.uri.as_str()).collect();
@@ -687,55 +907,166 @@ mod tests {
         assert!(!going.seeded.iter().any(|s| s.contains("Seedy")), "not the station's own artist");
     }
 
-    #[test]
-    fn youtube_gives_way_batch_by_batch() {
-        let src = Fake::default();
-        let (_, batches, _) = scrolled(&src, false, 6);
-        let theirs: Vec<usize> = batches.iter().map(|b| b.songs.iter().filter(|t| from_youtube(t)).count()).collect();
-        assert!(theirs[0] > 0, "{theirs:?}");
-        assert!(theirs.windows(2).all(|w| w[1] < w[0] || w[1] == 0), "fewer each batch: {theirs:?}");
-        assert!(theirs[3..].iter().all(|&n| n == 0), "then none: {theirs:?}");
-        for (n, b) in theirs.iter().zip(batches.iter().enumerate().map(|(i, _)| allowance(i + 1, false).1)) {
-            assert!(*n <= b);
-        }
-        // Said once, at the batch from which they stop; the batches go on without them.
-        let told: Vec<usize> = batches.iter().enumerate().filter(|(_, b)| b.note.is_some()).map(|(i, _)| i + 1).collect();
-        assert_eq!(told, [4]);
-        assert!(batches[3..].iter().all(|b| b.songs.len() >= BATCH / 2));
+    fn youtube_songs(b: &Batch) -> usize {
+        b.songs.iter().filter(|t| from_youtube(t)).count()
     }
 
     #[test]
-    fn a_station_asks_youtube_a_bounded_number_of_times() {
+    fn while_calm_a_station_keeps_its_share_of_youtube_however_far_it_goes() {
         let src = Fake::default();
-        let (_, _, _) = scrolled(&src, false, 0);
-        let opened = src.youtube.load(Ordering::Relaxed);
-        assert!(opened <= FIRST_ASKS && opened > 0, "{opened}");
-        let src = Fake::default();
-        let (have, _, mut going) = scrolled(&src, false, 3);
-        let after_three = src.youtube.load(Ordering::Relaxed);
-        assert!(after_three <= FIRST_ASKS + 6 + 3 + 1, "{after_three}");
-        assert!(after_three > opened, "early batches may ask a little");
-        // However far it is scrolled from there, YouTube is asked nothing more.
-        let mut have = have;
-        for _ in 0..10 {
-            let batch = further(&src, &mut going, &have, SONG_OWN, &none, false, 0);
-            have.extend(batch.songs);
+        let (_, batches, _) = scrolled(&src, Pace::Calm, &calm(8));
+        let (asks, most) = allowance(Pace::Calm, false);
+        // No cap on the station: the eighth batch has YouTube's songs as the first did.
+        for (i, (b, asked)) in batches.iter().enumerate() {
+            assert!(youtube_songs(b) > 0 && youtube_songs(b) <= most, "batch {}: {}", i + 1, youtube_songs(b));
+            assert!(*asked > 0 && *asked <= asks, "batch {}: {asked} asked", i + 1);
+            assert!(b.note.is_none());
         }
-        assert_eq!(src.youtube.load(Ordering::Relaxed), after_three);
+    }
+
+    #[test]
+    fn a_busy_pace_takes_less_of_youtube_and_a_hot_one_none() {
+        let src = Fake::default();
+        let (_, batches, _) = scrolled(&src, Pace::Calm, &[allow(Pace::Calm), allow(Pace::Busy), allow(Pace::Busy), allow(Pace::Hot)]);
+        let theirs: Vec<usize> = batches.iter().map(|(b, _)| youtube_songs(b)).collect();
+        let asked: Vec<usize> = batches.iter().map(|(_, n)| *n).collect();
+        assert!(theirs[1] <= allowance(Pace::Busy, false).1 && theirs[1] < theirs[0], "{theirs:?}");
+        assert!(asked[1] <= allowance(Pace::Busy, false).0 && asked[2] <= allowance(Pace::Busy, false).0, "{asked:?}");
+        assert_eq!((theirs[3], asked[3]), (0, 0));
+        // The station goes on just the same without YouTube.
+        assert!(batches.iter().all(|(b, _)| b.songs.len() >= BATCH / 2));
+        // The opening keeps to the pace too.
+        let src = Fake::default();
+        scrolled(&src, Pace::Busy, &[]);
+        assert!(src.youtube.load(Ordering::Relaxed) <= allowance(Pace::Busy, true).0);
+        let src = Fake::default();
+        let (have, _, _) = scrolled(&src, Pace::Hot, &[]);
+        assert_eq!(src.youtube.load(Ordering::Relaxed), 0);
+        assert!(!have.iter().any(from_youtube));
+    }
+
+    #[test]
+    fn it_is_said_once_as_youtube_stops_and_again_only_after_it_came_back() {
+        let src = Fake::default();
+        let (_, batches, _) = scrolled(&src, Pace::Calm, &[allow(Pace::Hot), allow(Pace::Hot), allow(Pace::Hot), allow(Pace::Calm), allow(Pace::Hot)]);
+        let told: Vec<usize> = batches.iter().enumerate().filter(|(_, (b, _))| b.note.is_some()).map(|(i, _)| i + 1).collect();
+        assert_eq!(told, [1, 5]);
+        assert!(batches[0].0.note.as_deref().unwrap().starts_with("Taking it slower to keep YouTube from limiting you"));
     }
 
     #[test]
     fn while_youtube_limits_noobify_batches_ask_it_nothing() {
         let src = Fake::default();
-        let (_, _, _) = scrolled(&src, false, 0);
-        let opened = src.youtube.load(Ordering::Relaxed);
-        let src = Fake::default();
-        let (_, batches, _) = scrolled(&src, true, 3);
-        assert_eq!(src.youtube.load(Ordering::Relaxed), opened, "only what the opening asked");
-        assert!(batches.iter().all(|b| !b.songs.is_empty() && !b.songs.iter().any(from_youtube)));
-        assert!(batches[0].note.as_deref().is_some_and(|n| n.contains("limiting")));
-        assert!(batches[1..].iter().all(|b| b.note.is_none()), "said once");
+        let limited = || Allow { pace: Pace::Hot, spaced: false, limited: true, slower: None };
+        let (_, batches, _) = scrolled(&src, Pace::Calm, &[limited(), limited(), limited()]);
+        assert!(batches.iter().all(|(b, asked)| *asked == 0 && !b.songs.is_empty() && !b.songs.iter().any(from_youtube)));
+        assert!(batches[0].0.note.as_deref().is_some_and(|n| n.contains("limiting")));
+        assert!(batches[1..].iter().all(|(b, _)| b.note.is_none()), "said once");
         // SoundCloud's stand in for what the catalogue lacks.
-        assert!(batches.iter().flat_map(|b| &b.songs).any(|t| crate::youtube::is_sound(&t.uri)));
+        assert!(batches.iter().flat_map(|(b, _)| &b.songs).any(|t| crate::youtube::is_sound(&t.uri)));
+    }
+
+    #[test]
+    fn a_batch_spaced_out_asks_youtube_nothing_and_comes_all_the_same() {
+        let src = Fake::default();
+        let slower = "Taking it slower to keep YouTube from limiting you".to_owned();
+        let spaced = |said: bool| Allow { pace: Pace::Calm, spaced: true, limited: false, slower: said.then(|| slower.clone()) };
+        let (_, batches, _) = scrolled(&src, Pace::Calm, &[spaced(true), spaced(false), allow(Pace::Calm)]);
+        assert!(batches[..2].iter().all(|(b, asked)| *asked == 0 && youtube_songs(b) == 0 && b.songs.len() >= BATCH / 2));
+        assert_eq!(batches.iter().map(|(b, _)| b.note.clone()).collect::<Vec<_>>(), [Some(slower), None, None]);
+        // The next one let through asks YouTube as usual.
+        assert!(batches[2].1 > 0 && youtube_songs(&batches[2].0) > 0);
+    }
+
+    /// A playlist of twenty songs: artists A to E, four songs each, in runs.
+    fn playlist() -> Vec<Track> {
+        (0..20).map(|i| of(format!("deezer:list{i}"), format!("Listed {i}"), format!("Band{}", (b'A' + (i / 4) as u8) as char))).collect()
+    }
+
+    #[test]
+    fn a_lists_seeds_are_spread_through_it_by_different_artists_and_lean_to_what_is_played() {
+        let list = playlist();
+        let none = HashMap::new();
+        let seeds = list_seeds(&list, &none, LIST_SEEDS);
+        assert_eq!(seeds.len(), LIST_SEEDS);
+        // From all through it: one from each quarter.
+        let at: Vec<usize> = seeds.iter().map(|s| list.iter().position(|t| t.uri == s.uri).unwrap()).collect();
+        assert!(at.iter().enumerate().all(|(k, &i)| i >= k * 5 && i < (k + 1) * 5), "{at:?}");
+        // By as many artists as there are seeds.
+        let artists: HashSet<&str> = seeds.iter().map(|t| t.artists.as_str()).collect();
+        assert_eq!(artists.len(), LIST_SEEDS);
+        // What is played most of each stretch.
+        let mut plays = HashMap::new();
+        plays.insert(song_of(&list[3]), 9);
+        plays.insert(song_of(&list[13]), 2);
+        let seeds = list_seeds(&list, &plays, LIST_SEEDS);
+        assert!(seeds.iter().any(|t| t.uri == list[3].uri) && seeds.iter().any(|t| t.uri == list[13].uri));
+        // An album, one artist: still from all through it.
+        let album: Vec<Track> = (0..12).map(|i| of(format!("deezer:a{i}"), format!("Track {i}"), "Albumy".into())).collect();
+        let seeds = list_seeds(&album, &none, LIST_SEEDS);
+        let at: Vec<usize> = seeds.iter().map(|s| album.iter().position(|t| t.uri == s.uri).unwrap()).collect();
+        assert_eq!(at, [0, 3, 6, 9]);
+        // A short list: each of its songs once.
+        assert_eq!(list_seeds(&list[..2], &none, LIST_SEEDS).len(), 2);
+    }
+
+    #[test]
+    fn a_lists_radio_is_none_of_its_own_songs() {
+        let src = Fake::default();
+        let list = playlist();
+        let out = list_station(&src, &list, &HashMap::new(), &none, allowance(Pace::Calm, true), 0);
+        assert!(out.len() >= 30, "{}", out.len());
+        let listed: HashSet<String> = list.iter().map(song_of).collect();
+        assert!(!out.iter().any(|t| listed.contains(&song_of(t)) || list.iter().any(|l| l.uri == t.uri)));
+        let uris: HashSet<&str> = out.iter().map(|t| t.uri.as_str()).collect();
+        assert_eq!(uris.len(), out.len(), "no song twice");
+        // A playlist of many artists has no artist of its own: none is held back, and
+        // none comes back within a stretch.
+        assert!(lead_of(&list).is_empty());
+        for (i, a) in out.iter().enumerate() {
+            assert!(!out[i.saturating_sub(STRETCH - 1)..i].iter().any(|b| same(&who(b), &who(a))), "{} again at {i}", a.artists);
+        }
+        // Batches go on the same way, found around its own songs as well as the radio's.
+        let rules = list_rules(&list, &HashMap::new());
+        let (mut have, mut going) = (out, Going::default());
+        for _ in 0..3 {
+            let batch = further(&src, &mut going, &have, &rules, &none, allow(Pace::Calm), 0);
+            assert!(batch.songs.len() >= BATCH / 2);
+            assert!(!batch.songs.iter().any(|t| listed.contains(&song_of(t))));
+            have.extend(batch.songs);
+        }
+        assert!(going.seeded.iter().filter(|s| list.iter().any(|t| t.uri == **s)).count() >= 3, "{:?}", going.seeded);
+    }
+
+    #[test]
+    fn an_albums_radio_is_its_sound_not_the_album_artist_over_and_over() {
+        let album: Vec<Track> = (0..10).map(|i| of(format!("deezer:a{i}"), format!("Track {i}"), "Albumy".into())).collect();
+        let lead = lead_of(&album);
+        assert!(!lead.is_empty());
+        // Sources full of the album's artist, as the catalogue's station for them is.
+        let theirs = |from: usize| -> Vec<Track> { (from..from + 40).map(|i| of(format!("deezer:o{i}"), format!("Other {i}"), "Albumy".into())).collect() };
+        let near: Vec<Track> = (0..60).map(|i| of(format!("deezer:n{i}"), format!("Near {i}"), art(i))).collect();
+        // (One of the album's own songs, as a video, among them too.)
+        let mut video = album[2].clone();
+        video.uri = "youtube:albumtrack2".into();
+        let found = Found { similar: vec![theirs(0), near, vec![video]], own: theirs(100) };
+        let out = mix_onto(&[], &lead, &album, found, LIST_OWN, LENGTH, usize::MAX);
+        assert_eq!(out.len(), LENGTH);
+        let share = out.iter().filter(|t| t.artists == "Albumy").count();
+        assert!((3..=LIST_OWN.1).contains(&share), "{share} of {LENGTH} by the album's artist");
+        assert!(out.first().is_some_and(|t| t.artists != "Albumy"), "it starts with a neighbour");
+        assert!(!out.iter().any(|t| t.name == "Track 2"));
+    }
+
+    #[test]
+    fn a_list_radio_card_says_its_list() {
+        let list = playlist();
+        let c = list_card("album", "deezer:302127", "Discovery", Some("cover".into()), Some(&list));
+        assert_eq!((c.name.as_str(), c.art.as_deref()), ("Discovery Radio", Some("cover")));
+        assert!(matches!(seed_of(&c), Seed::List(kind, id, name) if kind == "album" && id == "deezer:302127" && name == "Discovery"));
+        assert_eq!(list_songs(&c).map(|s| s.len()), Some(20));
+        // Liked Songs has no id of its own; a link has colons in it.
+        assert!(matches!(seed_of(&list_card("liked", "", "Liked Songs", None, None)), Seed::List(kind, id, _) if kind == "liked" && id.is_empty()));
+        assert!(matches!(seed_of(&list_card("list", "https://x/y?list=1", "Mix", None, None)), Seed::List(_, id, _) if id == "https://x/y?list=1"));
     }
 }

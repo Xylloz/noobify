@@ -1360,8 +1360,19 @@ impl App {
         let mut drop_at = None;
         let area = egui::ScrollArea::vertical().id_salt("library").auto_shrink([false, false]).scroll_bar_visibility(bar).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            if wanted(Kind::Playlist) && lib_row(ui, Kind::Liked, &liked_card(), matches!(self.nav, Some(Nav::Liked))) {
-                open = Some(Nav::Liked);
+            if wanted(Kind::Playlist) {
+                let liked = lib_row_at(ui, Kind::Liked, &liked_card(), matches!(self.nav, Some(Nav::Liked)), None);
+                if liked.clicked() {
+                    open = Some(Nav::Liked);
+                }
+                liked.context_menu(|ui| {
+                    for a in crate::cards::menu(Kind::Liked, &crate::cards::Place::default()) {
+                        if crate::cards::item(ui, a).clicked() {
+                            open = crate::list_radio(Kind::Liked, &liked_card(), None).map(Nav::Radio);
+                            ui.close();
+                        }
+                    }
+                });
             }
             for (i, (kind, key, c)) in listed.into_iter().enumerate() {
                 let is_pinned = i < pins;
@@ -1387,31 +1398,21 @@ impl App {
                     warm = Some(nav_for(kind, c));
                 }
                 row.context_menu(|ui| {
-                    // A playlist made here can be renamed and given a cover from here too.
-                    let own = kind == Kind::Playlist && crate::library::is_own(&c.id);
-                    if own {
-                        if ui.button("Rename…").clicked() {
-                            rename = Some(c.clone());
-                            ui.close();
+                    // A playlist made here can be renamed and given a cover from here too;
+                    // one made here is deleted, one of Spotify's only leaves this list.
+                    use crate::cards::CardAction as Do;
+                    let place = crate::cards::Place { own: kind == Kind::Playlist && crate::library::is_own(&c.id), pinned: Some(is_pinned) };
+                    for a in crate::cards::menu(kind, &place) {
+                        if !crate::cards::item(ui, a).clicked() {
+                            continue;
                         }
-                        if ui.button("Change cover…").clicked() {
-                            recover = Some(c.id.clone());
-                            ui.close();
+                        match a {
+                            Do::Radio(_) => open = crate::list_radio(kind, c, None).map(Nav::Radio),
+                            Do::Rename => rename = Some(c.clone()),
+                            Do::ChangeCover => recover = Some(c.id.clone()),
+                            Do::Pin | Do::Unpin => pin = Some((key.clone(), !is_pinned)),
+                            Do::Delete | Do::RemoveFromLibrary => hide = Some(c.clone()),
                         }
-                    }
-                    let hint = if is_pinned { "Takes it off the top of your library." } else { "Keeps it at the top of your library. Pinned ones can be dragged into an order." };
-                    if ui.button(if is_pinned { "Unpin" } else { "Pin" }).on_hover_text(hint).clicked() {
-                        pin = Some((key.clone(), !is_pinned));
-                        ui.close();
-                    }
-                    if kind == Kind::YtList {
-                        // (SoundCloud's come from the profile in Settings, and go with it.)
-                        return;
-                    }
-                    // One made here is deleted; one of Spotify's only leaves this list.
-                    let (label, hint) = if own { ("Delete playlist", "Deletes this playlist and what was put in it.") } else { ("Remove from library", "Takes it out of noobify only. Nothing changes on Spotify, and it can be brought back from the account menu.") };
-                    if ui.button(label).on_hover_text(hint).clicked() {
-                        hide = Some(c.clone());
                         ui.close();
                     }
                 });
@@ -1525,6 +1526,27 @@ impl App {
             Nav::Artist(c) if has(&self.artists, &c.id) => Some(Pin::new(Shelf::Artist, &c.id)),
             _ => None,
         }
+    }
+
+    /// The open page's radio, when it is a list of songs (an album, a playlist, Liked
+    /// Songs, a crate, a YouTube or SoundCloud playlist): the kind of list, and the
+    /// radio's card (see `radio::list_card`).
+    fn page_radio(&self) -> Option<(Kind, Card)> {
+        if self.page.tracks.is_empty() {
+            return None;
+        }
+        let id = |id: &str| Card { id: id.to_owned(), ..Default::default() };
+        let (kind, c) = match self.nav.as_ref()? {
+            Nav::Album(a) => (Kind::Album, id(a)),
+            Nav::Playlist(c) => (Kind::Playlist, c.clone()),
+            Nav::Liked => (Kind::Liked, liked_card()),
+            // (The catalogue's albums open by their link too.)
+            Nav::YouTube(url) if self.page.label == "album" => (Kind::Album, id(url)),
+            Nav::YouTube(url) if self.page.label == "crate" || (self.page.label == "youtube" && self.page.keepable) => (Kind::YtList, id(url)),
+            _ => return None,
+        };
+        let c = Card { name: self.page.title.clone(), art: self.page.art.clone(), ..c };
+        crate::list_radio(kind, &c, None).map(|r| (kind, r))
     }
 
     fn page_ui(&mut self, ui: &mut Ui) {
@@ -1799,8 +1821,22 @@ impl App {
                             // What's in the library can be pinned from its page as well.
                             let pin = self.page_pin();
                             let list = self.page.playlist_id.clone();
-                            if list.is_some() || pin.is_some() {
+                            // Any list of songs has its radio, first in its menu.
+                            let radio = self.page_radio();
+                            if list.is_some() || pin.is_some() || radio.is_some() {
                                 ui.menu_button(RichText::new("···").color(p.dim), |ui| {
+                                    if let Some((kind, card)) = &radio {
+                                        let of = crate::cards::RadioOf::of(*kind).unwrap_or(crate::cards::RadioOf::Playlist);
+                                        if crate::cards::item(ui, crate::cards::CardAction::Radio(of)).clicked() {
+                                            // Found around the songs as the page has them.
+                                            crate::radio::keep_list(card, self.page.tracks.clone());
+                                            act = Some(Act::Open(Nav::Radio(card.clone())));
+                                            ui.close();
+                                        }
+                                        if list.is_some() || pin.is_some() {
+                                            ui.separator();
+                                        }
+                                    }
                                     if let Some(id) = &list {
                                         if ui.button("Rename playlist").clicked() {
                                             act = Some(Act::Ask(NameDialog { heading: "Rename playlist", text: self.page.title.clone(), rename: Some(id.clone()), with: Vec::new() }));
@@ -1914,7 +1950,7 @@ impl App {
                     // page that failed to load can be asked for again.
                     match &self.nav {
                         Some(Nav::Playlist(c)) if self.page_error.as_deref() == Some(crate::PLAYLIST_GONE) => {
-                            if ui.link("Remove from library").on_hover_text("Takes it out of noobify only. It can be brought back from Settings.").clicked() {
+                            if ui.link(crate::cards::CardAction::RemoveFromLibrary.label()).on_hover_text("Takes it out of noobify only. It can be brought back from Settings.").clicked() {
                                 act = Some(Act::Remove(c.clone()));
                             }
                         }
@@ -2284,11 +2320,26 @@ impl App {
                         if resp.hovered() && matches!(s.kind, Kind::Album | Kind::Artist) {
                             warm = Some(nav_for(s.kind, c));
                         }
-                        if !is_home || s.kind == Kind::Liked || c.id.starts_with("crates:") {
+                        // Its radio, wherever it is; on Home, what it says shapes what
+                        // Home, the crates and Up next put forward.
+                        let radio = crate::cards::menu(s.kind, &crate::cards::Place::default());
+                        let pass = is_home && s.kind != Kind::Liked;
+                        if c.id.starts_with("crates:") || (radio.is_empty() && !pass) {
                             continue;
                         }
-                        // What it says shapes what Home, the crates and Up next put forward.
                         resp.context_menu(|ui| {
+                            for a in &radio {
+                                if crate::cards::item(ui, *a).clicked() {
+                                    act = crate::list_radio(s.kind, c, None).map(|r| Act::Open(Nav::Radio(r)));
+                                    ui.close();
+                                }
+                            }
+                            if !pass {
+                                return;
+                            }
+                            if !radio.is_empty() {
+                                ui.separator();
+                            }
                             let song = (0u8, c.id.clone(), if c.sub.is_empty() { c.name.clone() } else { format!("{} - {}", c.sub, c.name) });
                             let mut picked = None;
                             // (Told as a song is: the same line, icon and all.)
@@ -5929,12 +5980,7 @@ fn drop_spot(pins: &[(Rect, Pin)], dragged: &Pin, y: f32) -> Option<(Spot, f32)>
     }
 }
 
-/// One library entry in the sidebar: artwork, name and what kind of thing it is.
-fn lib_row(ui: &mut Ui, kind: Kind, c: &Card, here: bool) -> bool {
-    lib_row_at(ui, kind, c, here, None).clicked()
-}
-
-/// A row of the library sidebar; the answer says whether it was clicked, and takes a
+/// One library entry in the sidebar (artwork, name and what kind of thing it is); the answer says whether it was clicked, and takes a
 /// right-click menu. `pinned` is whether it is pinned, for one that can be: that one
 /// can also be dragged (among the pins, see `sidebar`).
 fn lib_row_at(ui: &mut Ui, kind: Kind, c: &Card, here: bool, pinned: Option<bool>) -> egui::Response {
