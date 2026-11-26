@@ -1406,7 +1406,7 @@ pub fn playlists(topic: &str) -> Vec<Card> {
     if !found.is_empty() {
         return music_lists(found);
     }
-    asked("page");
+    // (Counted by `dump`, once it is really asked: not here as well, nor when it isn't.)
     // `sp=EgIQAw==` is YouTube's "playlists only" search filter.
     let url = format!("https://www.youtube.com/results?search_query={}&sp=EgIQAw%253D%253D", encode(topic));
     let Ok(v) = dump(&["--playlist-end", "12", &url]) else { return Vec::new() };
