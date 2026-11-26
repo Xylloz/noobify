@@ -22,6 +22,26 @@ say check ok
 out="$(cargo.exe test --release -q 2>&1)" || { echo "$out" | grep -vE "^\s*$|^running|^test .* ok$" | tail -30 >&2; say tests failed; exit 1; }
 say tests "$(echo "$out" | grep -oE "[0-9]+ passed" | head -1)"
 
+# The listen-along relay's rooms, played with no network (needs node), and a listening
+# party end to end: three test runs of a build made for it against a relay of their own
+# (scripts/party-e2e.mjs, a minute or so; needs node and wrangler, fetched once by
+# `npx wrangler@4`). Without them they are skipped; NOOBIFY_SKIP_E2E=1 skips the party.
+if ! command -v node >/dev/null; then
+  say relay "skipped: no node"
+else
+  out="$(node relay/test-room.mjs 2>&1)" || { echo "$out" | grep -v "^ok" >&2; say relay failed; exit 1; }
+  say relay "$(echo "$out" | grep -c "^ok") checks ok"
+fi
+if [ "${NOOBIFY_SKIP_E2E:-}" = 1 ]; then
+  say e2e skipped
+elif ! command -v node >/dev/null || ! (cd relay && timeout 60 npx --no-install wrangler@4 --version >/dev/null 2>&1); then
+  say e2e "skipped: no node or wrangler"
+else
+  out="$(cargo.exe build --release --features e2e --target-dir target/e2e --message-format short 2>&1)" || { echo "$out" | grep -E "^(src|build).*error|^error" >&2; say e2e "build failed"; exit 1; }
+  out="$(node scripts/party-e2e.mjs 2>&1)" || { echo "$out" | tail -60 >&2; say e2e failed; exit 1; }
+  say e2e "$(echo "$out" | tail -1)"
+fi
+
 ./release.sh --check
 say release "notes and manifest for $(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 | tr '+' '.') ok"
 
