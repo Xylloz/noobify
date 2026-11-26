@@ -453,6 +453,10 @@ struct App {
     toast: Option<(Instant, String)>,
     /// What the message on screen can take back, with the time of that message.
     undo: Option<(Instant, Undo)>,
+    /// The time of the message on screen when it is what YouTube's "Try now" found:
+    /// the Downloads panel says that itself, beside its Try now, so while it is open
+    /// the page doesn't say it too (see `toast_line`).
+    check_said: Option<Instant>,
     /// The "what's new" window is open, on what came after this version.
     news: Option<String>,
     /// The "choose a version" window: the song, the search for its versions, and what it found.
@@ -1552,6 +1556,7 @@ impl App {
             },
             toast: None,
             undo: None,
+            check_said: None,
             // After an update, once: what is new. (Not on a first run, which has no history.)
             // (`--news` shows it whatever was seen, for looking at it.)
             news: (crate::args::all().any(|a| a == "--news") || (cfg.seen_version != update::CURRENT && config::dir().join("history.json").exists() && !crate::args::all().any(|a| a == "--offscreen" || a == "--demo"))).then(|| cfg.seen_version.clone()),
@@ -3260,6 +3265,7 @@ impl App {
             && let Some(words) = limits::YOUTUBE.check_words()
         {
             self.say(words, None);
+            self.check_said = self.toast.as_ref().map(|(at, _)| *at);
         }
         static WANTED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
         let mut wanted = WANTED.lock().unwrap();

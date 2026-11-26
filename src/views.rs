@@ -2120,7 +2120,7 @@ impl App {
             }
             // (Where it is said: a radio scrolled past it says it at its end too.)
             let toast_at = ui.cursor().top();
-            if let Some((at, text)) = &self.toast {
+            if let Some((at, text)) = self.toast_line() {
                 if at.elapsed().as_secs() < 8 {
                     // (Wrapped: a long note set on one line made the page wider than the window.)
                     ui.horizontal_wrapped(|ui| {
@@ -2321,7 +2321,7 @@ impl App {
                 }
                 // What a batch had to say (that YouTube's songs stop), where it is
                 // looked at: down here, once the page's top is scrolled away.
-                if let Some((at, text)) = self.toast.as_ref().filter(|(at, _)| at.elapsed().as_secs() < 8 && toast_at < ui.clip_rect().top()) {
+                if let Some((at, text)) = self.toast_line().filter(|(at, _)| at.elapsed().as_secs() < 8 && toast_at < ui.clip_rect().top()) {
                     // Fading out over its last two seconds.
                     let fade = (8.0 - at.elapsed().as_secs_f32()).clamp(0.0, 2.0) / 2.0;
                     ui.add_space(4.0);
@@ -3099,6 +3099,13 @@ impl App {
         let keys: Vec<String> = self.page.tracks.iter().filter(|t| !saved.contains(t.uri.as_str())).filter_map(|t| crate::youtube::source_for(t, true)).map(|s| crate::youtube::key_of(&s)).collect();
         crate::downloads::unwant(&keys);
         self.toast = Some((std::time::Instant::now(), format!("{} is no longer kept offline. Songs already here stay until the space is needed.", self.page.title)));
+    }
+
+    /// The message the page says under its title, if any: not what YouTube's "Try now"
+    /// found while the Downloads panel is open, which says it itself, beside its own
+    /// Try now (the same line twice, at once, otherwise).
+    fn toast_line(&self) -> Option<&(std::time::Instant, String)> {
+        self.toast.as_ref().filter(|(at, _)| !(self.download_fails && self.check_said == Some(*at)))
     }
 
     /// The downloaded page's Downloads panel, which its badge opens. From the top: how
