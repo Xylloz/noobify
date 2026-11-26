@@ -10,6 +10,7 @@ mod discord;
 mod discord_link;
 mod along;
 mod attention;
+mod autoplay;
 #[cfg(feature = "e2e")]
 mod e2e;
 mod profile;
