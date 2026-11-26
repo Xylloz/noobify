@@ -1,0 +1,117 @@
+/* The Dig demo. Painted only by the page's --demo-* properties. */
+.nd-dig {
+  --nd-bg: var(--demo-bg, #0b0b0d);
+  --nd-surface: var(--demo-surface, rgba(255, 255, 255, 0.06));
+  --nd-border: var(--demo-border, rgba(128, 128, 128, 0.25));
+  --nd-text: var(--demo-text, #f0f0f0);
+  --nd-dim: var(--demo-dim, #a3a3aa);
+  --nd-accent: var(--demo-accent, #ff8a40);
+  --nd-accent-2: var(--demo-accent-2, #ffca7a);
+  --nd-on-accent: var(--demo-on-accent, #111);
+  --nd-radius: var(--demo-radius, 14px);
+  font-family: var(--demo-font, ui-monospace, "Cascadia Code", Consolas, monospace);
+  color: var(--nd-text);
+  background: var(--nd-bg);
+  border: 1px solid var(--nd-border);
+  border-radius: var(--nd-radius);
+  padding: 14px;
+  min-width: 0;
+}
+.nd-dig-filters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.nd-dig-pick { display: grid; gap: 4px; font-size: 11px; color: var(--nd-dim); letter-spacing: 0.04em; text-transform: uppercase; min-width: 0; }
+.nd-dig-select {
+  font: inherit;
+  font-size: 13px;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--nd-text);
+  background: var(--nd-surface);
+  border: 1px solid var(--nd-border);
+  border-radius: 8px;
+  padding: 7px 8px;
+  min-height: 36px;
+  width: 100%;
+  min-width: 0;
+  cursor: pointer;
+}
+.nd-dig-select option { color: initial; background: initial; }
+.nd-dig-deck { position: relative; margin: 16px 0 14px; padding-top: 10px; }
+.nd-dig-edge {
+  position: absolute;
+  inset: 0 18px auto;
+  height: 40px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--nd-accent) 22%, var(--nd-bg));
+  border: 1px solid var(--nd-border);
+}
+.nd-dig-edge + .nd-dig-edge { inset: 5px 9px auto; background: color-mix(in srgb, var(--nd-accent-2) 22%, var(--nd-bg)); }
+.nd-dig-card {
+  position: relative;
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  padding: 12px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--nd-text) 5%, var(--nd-bg));
+  border: 1px solid var(--nd-border);
+  box-shadow: 0 18px 40px -22px rgba(0, 0, 0, 0.6);
+}
+.nd-dig-sleeve {
+  --a: 0deg;
+  --x: 40%;
+  --deep: color-mix(in srgb, var(--nd-accent) 30%, #000);
+  flex: none;
+  width: clamp(92px, 26vw, 128px);
+  aspect-ratio: 1;
+  border-radius: 6px;
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(var(--a), var(--nd-accent), var(--deep));
+}
+/* A record peeking out of its sleeve. */
+.nd-dig-sleeve i {
+  position: absolute;
+  right: -38%;
+  top: 8%;
+  width: 84%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: radial-gradient(circle, var(--nd-accent-2) 0 14%, #111 15% 18%, #1b1b1f 19% 100%);
+  box-shadow: inset 0 0 0 6px #141417, -6px 0 14px rgba(0, 0, 0, 0.35);
+}
+/* Each family of sound its own kind of sleeve. */
+.nd-dig-f0 { background: repeating-conic-gradient(from var(--a) at 30% 70%, var(--nd-accent) 0 12deg, var(--deep) 12deg 24deg); }
+.nd-dig-f1 { background: radial-gradient(circle at var(--x) 38%, var(--nd-accent-2) 0 20%, transparent 21%), linear-gradient(var(--a), var(--deep), #000); }
+.nd-dig-f2 { background: repeating-linear-gradient(var(--a), var(--nd-accent) 0 12px, var(--nd-accent-2) 12px 20px, var(--deep) 20px 30px); }
+.nd-dig-f3 { background: radial-gradient(circle, var(--nd-accent-2) 0 1.6px, transparent 2px) 0 0 / 10px 10px, linear-gradient(var(--a), var(--deep), #050508); }
+.nd-dig-f4 { background: linear-gradient(var(--a), transparent 55%, var(--nd-accent) 55% 70%, var(--nd-accent-2) 70%), #0c0c0e; }
+.nd-dig-f5 { background: radial-gradient(120% 60% at var(--x) 110%, var(--deep) 0 50%, transparent 51%), radial-gradient(90% 50% at 20% 100%, var(--nd-accent) 0 60%, transparent 61%), linear-gradient(var(--nd-accent-2), color-mix(in srgb, var(--nd-accent-2) 40%, #fff)); }
+.nd-dig-f6 { background: conic-gradient(from var(--a), var(--nd-accent), var(--nd-accent-2), var(--nd-accent)); }
+.nd-dig-text { display: grid; gap: 3px; min-width: 0; min-height: 112px; align-content: center; }
+.nd-dig-kicker { font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--nd-accent); font-weight: 700; }
+.nd-dig-name { font-size: clamp(18px, 5vw, 24px); font-weight: 750; letter-spacing: -0.02em; line-height: 1.15; overflow-wrap: anywhere; }
+.nd-dig-place { font-size: 14px; color: var(--nd-dim); }
+.nd-dig-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.nd-dig-tags span { font-size: 11px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--nd-border); color: var(--nd-dim); white-space: nowrap; }
+.nd-dig-tags .nd-dig-now { color: var(--nd-accent); border-color: color-mix(in srgb, var(--nd-accent) 50%, transparent); }
+.nd-dig-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.nd-dig-shuffle {
+  font: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--nd-on-accent);
+  background: linear-gradient(135deg, var(--nd-accent), color-mix(in srgb, var(--nd-accent) 70%, var(--nd-accent-2)));
+  border: 0;
+  border-radius: 999px;
+  padding: 10px 20px;
+  min-height: 40px;
+  cursor: pointer;
+}
+.nd-dig-shuffle:hover { filter: brightness(1.07); }
+.nd-dig-shuffle:disabled { opacity: 0.45; cursor: default; filter: none; }
+.nd-dig-count { font-size: 12px; color: var(--nd-dim); }
+.nd-dig :focus-visible { outline: 2px solid var(--nd-accent); outline-offset: 2px; }
+@media (max-width: 440px) {
+  .nd-dig-filters { grid-template-columns: 1fr 1fr; }
+  .nd-dig-pick:first-child { grid-column: 1 / -1; }
+}

@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>noobify demos</title>
+<meta name="robots" content="noindex">
+<meta name="color-scheme" content="dark light">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="gallery.css">
+<script type="module" src="demos.js"></script>
+<script type="module" src="gallery.js"></script>
+</head>
+<body>
+<main>
+  <h1>noobify demos</h1>
+  <p>Each demo is one module and one stylesheet in <code>/demos/</code>. Put <code>&lt;div data-demo="viz"&gt;&lt;/div&gt;</code> (or <code>lyrics</code>, <code>dig</code>, <code>search</code>) on a page, load <code>/demos/demos.js</code> as a module, and paint it with <code>--demo-bg</code>, <code>--demo-surface</code>, <code>--demo-border</code>, <code>--demo-text</code>, <code>--demo-dim</code>, <code>--demo-accent</code>, <code>--demo-accent-2</code>, <code>--demo-on-accent</code>, <code>--demo-radius</code> and <code>--demo-font</code>. What's inside the div is shown without script.</p>
+  <div class="palettes" role="group" aria-label="Palette">
+    <button type="button" data-p="" aria-pressed="true">System</button>
+    <button type="button" data-p="a" aria-pressed="false">A Ember glass</button>
+    <button type="button" data-p="b" aria-pressed="false">B Skyline night</button>
+    <button type="button" data-p="c" aria-pressed="false">C Frost</button>
+    <button type="button" data-p="a-day" aria-pressed="false">A by day</button>
+    <button type="button" data-p="b-day" aria-pressed="false">B by day</button>
+    <button type="button" data-p="c-day" aria-pressed="false">C by day</button>
+    <button type="button" data-p="dark" aria-pressed="false">Dark theme</button>
+    <button type="button" data-p="paper" aria-pressed="false">Light theme</button>
+  </div>
+  <div class="grid">
+    <section class="wide">
+      <h2>Visualiser</h2>
+      <p>Stage, Aurora and Classic, drawn as the app draws them, moved by a made-up beat.</p>
+      <div data-demo="viz"><p>Stage, a club's wall of light; Aurora, soft light with sparks thrown up by the kicks; or the classic bars.</p></div>
+    </section>
+    <section>
+      <h2>Synced lyrics</h2>
+      <p>A made-up song lit word by word. Press a line to jump to it.</p>
+      <div data-demo="lyrics"><ol><li>Low sun on the window</li><li>and the radio half asleep</li><li>I kept the songs you gave me</li><li>in a folder, safe and deep</li></ol></div>
+    </section>
+    <section>
+      <h2>The Dig</h2>
+      <p>The app's own crates, narrowed as its filters narrow them.</p>
+      <div data-demo="dig"><ul><li>Afrobeat, Nigeria, 1970s</li><li>City pop, Japan, 1980s</li><li>Tropicália, Brazil, late 1960s</li></ul></div>
+    </section>
+    <section class="wide">
+      <h2>One search</h2>
+      <p>Type anything: records first, then YouTube and SoundCloud, each marked with where it plays from.</p>
+      <div data-demo="search"><p>One search across Spotify, YouTube and SoundCloud.</p></div>
+    </section>
+  </div>
+</main>
+</body>
+</html>
