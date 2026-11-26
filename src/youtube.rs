@@ -2159,28 +2159,56 @@ pub fn source_for(track: &Track, match_spotify: bool) -> Option<Source> {
         let path = crate::local::path(&track.uri).or_else(|| crate::local::entry(&track.uri).map(|e| e.path.into()))?;
         return Some(Source::File(path));
     }
-    let found = is_record(&track.uri);
     // Everyone credited, not the first name alone: that one may be a group's sign
     // ("¥$") that no search and no upload's title can be checked against.
     let credited = track.credits.iter().take(3).map(|c| c.0.as_str()).collect::<Vec<_>>().join(", ");
     let artist = if credited.is_empty() { &track.artists } else { &credited };
-    if is_track(&track.uri) && !found {
+    if is_track(&track.uri) && !is_record(&track.uri) {
         let song = (!track.name.is_empty() && !artist.is_empty() && !track.uri.contains("soundcloud:")).then(|| (format!("{artist} - {}", track.name), track.duration_ms / 1000));
         return Some(Source::Video(track.uri.trim_start_matches("youtube:").to_owned(), song));
     }
-    // A local file in a Spotify playlist: never Spotify's to play, so always matched.
-    if track.uri.starts_with("spotify:local:") {
-        let mut hash = 0xcbf29ce484222325u64;
-        track.uri.bytes().for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
-        let query = if artist.is_empty() { track.name.clone() } else { format!("{artist} - {}", track.name) };
-        return Some(Source::Match(query, track.duration_ms / 1000, format!("lo-{hash:016x}")));
-    }
-    if !found && (!match_spotify || !track.uri.starts_with("spotify:track:")) || track.unloaded() {
+    // (A song Spotify couldn't describe has nothing to search YouTube by. Its key in
+    // the bank is still its uri's: see `bank_key`.)
+    if track.unloaded() {
         return None;
     }
-    let from = if crate::discogs::is_found(&track.uri) { "dg" } else if found { "dz" } else { "sp" };
-    let key = format!("{from}-{}", track.uri.rsplit(':').next().unwrap_or_default());
-    Some(Source::Match(format!("{artist} - {}", track.name), track.duration_ms / 1000, key))
+    let key = matched_key(&track.uri, match_spotify)?;
+    let query = if artist.is_empty() && track.uri.starts_with("spotify:local:") { track.name.clone() } else { format!("{artist} - {}", track.name) };
+    Some(Source::Match(query, track.duration_ms / 1000, key))
+}
+
+/// The name a song's audio is filed under in the bank, from its uri alone: what
+/// `key_of(source_for(..))` gives for that song, whatever else is known of it. The
+/// bank's keeper goes by this to know which songs are liked, saved and played (it has
+/// nothing but their uris), so it must never need the song's name: a liked song it
+/// couldn't name was taken for a guess fetched ahead, and let go two days later.
+/// `None` for a song never downloaded (a file on this PC).
+pub(crate) fn bank_key(uri: &str) -> Option<String> {
+    if crate::local::is_local(uri) {
+        return None;
+    }
+    if is_track(uri) && !is_record(uri) {
+        return Some(clean(uri.trim_start_matches("youtube:")));
+    }
+    matched_key(uri, true)
+}
+
+/// The bank's key for a song matched on YouTube by artist and title (a Spotify song,
+/// a record, a local file in a Spotify playlist), from its uri: `None` for any other,
+/// and for a Spotify song unless `match_spotify`.
+fn matched_key(uri: &str, match_spotify: bool) -> Option<String> {
+    // A local file in a Spotify playlist: never Spotify's to play, so always matched.
+    if uri.starts_with("spotify:local:") {
+        let mut hash = 0xcbf29ce484222325u64;
+        uri.bytes().for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
+        return Some(format!("lo-{hash:016x}"));
+    }
+    let found = is_record(uri);
+    if !found && (!match_spotify || !uri.starts_with("spotify:track:")) {
+        return None;
+    }
+    let from = if crate::discogs::is_found(uri) { "dg" } else if found { "dz" } else { "sp" };
+    Some(clean(&format!("{from}-{}", uri.rsplit(':').next().unwrap_or_default())))
 }
 
 /// True when the track's audio is already saved, so it will start at once.
