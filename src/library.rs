@@ -233,12 +233,9 @@ pub fn rename(id: &str, name: &str) {
 /// Deletes a playlist made here, songs and all. (A cover picked for it stays until
 /// the next start, so that undoing brings it back too; see `tidy_covers`.)
 pub fn delete(id: &str) {
-    change(|own| {
-        own.lists.retain(|l| l.0 != id);
-        if own.catch_all.as_deref() == Some(id) {
-            own.catch_all = None;
-        }
-    });
+    // (`catch_all` is left as it was: it passes over an id no longer listed, and an undo
+    // that puts this one back makes it the one for dropped songs again.)
+    change(|own| own.lists.retain(|l| l.0 != id));
     youtube::edit_extras(id, Vec::clear);
 }
 
