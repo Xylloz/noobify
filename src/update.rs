@@ -346,7 +346,7 @@ fn tidy() {
     }
     if hold_over(&cfg.update_hold, CURRENT) {
         if cfg.update_tried == cfg.update_hold {
-            log::warn!("update: going back to {} did not install; setup's log is {}", cfg.update_hold, setup_log().display());
+            failed_back(&cfg.update_hold, format!("Going back to noobify {} didn't finish installing, so this is still {}, which works as before. Click Try again, or install it yourself from GitHub.", cfg.update_hold, CURRENT));
         }
         config::update(|c| c.update_hold.clear());
     }
@@ -662,8 +662,7 @@ pub struct Past {
 pub enum Older {
     Unasked,
     Looking,
-    /// The versions, and what went wrong going back to one, if anything did.
-    Found(Vec<Past>, String),
+    Found(Vec<Past>),
     Failed(String),
 }
 
@@ -671,13 +670,30 @@ pub fn older_versions() -> Older {
     OLDER.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// What went wrong going back, said under the list of versions.
-fn trouble(why: String) {
-    let mut older = OLDER.lock().unwrap_or_else(|e| e.into_inner());
-    if let Older::Found(_, said) = &mut *older {
-        *said = why;
-    }
-    drop(older);
+/// Going back to a version that didn't happen: the version, and why, said on the
+/// Older versions row (with Try again) and once as a toast (see `said`).
+#[derive(Clone, PartialEq, Debug)]
+pub struct Failed {
+    pub version: String,
+    pub why: String,
+}
+
+static BACK_FAILED: Mutex<Option<Failed>> = Mutex::new(None);
+static TO_SAY: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn back_failed() -> Option<Failed> {
+    BACK_FAILED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The next thing to say about going back, once.
+pub fn said() -> Option<String> {
+    TO_SAY.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+fn failed_back(version: &str, why: String) {
+    log::warn!("update: going back to {version}: {why}");
+    *TO_SAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::said::short(&why, "GitHub"));
+    *BACK_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Failed { version: version.to_owned(), why });
     if let Some(window) = WINDOW.get() {
         window.request_repaint();
     }
@@ -787,7 +803,7 @@ pub fn look_for_older() {
     std::thread::spawn(|| {
         let found = releases_json().and_then(|json| past_versions(&json, CURRENT, experimental_on()));
         set_older(match found {
-            Ok(past) => Older::Found(past, String::new()),
+            Ok(past) => Older::Found(past),
             Err(e) => Older::Failed(crate::said::with_details("Couldn't get the list of older versions from GitHub. Try again in a while.", e)),
         });
     });
@@ -836,28 +852,79 @@ pub fn go_back(past: Past) {
     if fixture().is_some() || !installed() {
         return;
     }
+    std::thread::spawn(move || back_to(&past));
+}
+
+/// Try again, after going back to `version` didn't happen: finds it among the
+/// versions there are to go back to and goes back to it.
+pub fn retry_back(version: String) {
+    if fixture().is_some() || !installed() {
+        return;
+    }
     std::thread::spawn(move || {
-        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-        trouble(String::new());
-        let manifest = match fetch(&past.manifest) {
-            Ok(m) => m,
-            Err(e) => return trouble(crate::said::with_details(&format!("Couldn't get noobify {} from GitHub. Try again in a while.", past.version), e)),
-        };
-        // The release's own manifest names this version's setup program, and the
-        // file GitHub holds is the one it names.
-        if manifest.version != past.version || manifest.url != past.setup || (!past.digest.is_empty() && !past.digest.eq_ignore_ascii_case(&manifest.sha256)) {
-            return trouble(format!("The details of noobify {} didn't add up, so it wasn't downloaded.", past.version));
-        }
-        if !manifest.signed && smart_app_control_on() {
-            return trouble(format!("Windows' Smart App Control won't run noobify {}: it isn't signed. {} keeps working as it is.", past.version, CURRENT));
-        }
-        *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(past.version.clone());
-        download(manifest);
-        // A download that didn't come through leaves nothing chosen.
-        if !matches!(state(), State::Ready(_)) {
-            *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let found = releases_json().and_then(|json| past_versions(&json, CURRENT, experimental_on()));
+        match found {
+            Ok(past) => {
+                let one = past.iter().find(|p| p.version == version).cloned();
+                set_older(Older::Found(past));
+                match one {
+                    Some(one) => back_to(&one),
+                    None => failed_back(&version, format!("noobify {version} is no longer offered to go back to.")),
+                }
+            }
+            Err(e) => failed_back(&version, crate::said::with_details("Couldn't get the list of older versions from GitHub. Try again in a while.", e)),
         }
     });
+}
+
+fn back_to(past: &Past) {
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    *BACK_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let manifest = match fetch(&past.manifest) {
+        Ok(m) => m,
+        Err(e) => return failed_back(&past.version, crate::said::with_details(&format!("Couldn't get noobify {} from GitHub. Check your internet connection and click Try again.", past.version), e)),
+    };
+    // The release's own manifest names this version's setup program, and the file
+    // GitHub holds is the one it names.
+    if manifest.version != past.version || manifest.url != past.setup || (!past.digest.is_empty() && !past.digest.eq_ignore_ascii_case(&manifest.sha256)) {
+        return failed_back(&past.version, format!("The details of noobify {} didn't add up, so it wasn't downloaded. {} keeps working as it is.", past.version, CURRENT));
+    }
+    if !manifest.signed && smart_app_control_on() {
+        return failed_back(&past.version, format!("Windows' Smart App Control won't run noobify {}: it isn't signed. {} keeps working as it is.", past.version, CURRENT));
+    }
+    *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(past.version.clone());
+    download(manifest);
+    // A download that didn't come through leaves nothing chosen, and says so.
+    if let State::Failed(why) = state() {
+        *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        failed_back(&past.version, format!("noobify {} didn't download. {}", past.version, crate::said::short(&why, "GitHub")));
+        match config::load().update_seen {
+            Some(seen) => consider(seen),
+            None => set(State::Current),
+        }
+    }
+}
+
+/// What a version from before each of these doesn't show of what newer ones keep,
+/// said before going back to it: from what the kept files gained since `FLOOR`.
+const NEWER: [(&str, &str); 5] = [("0.5.0-beta.2", "the order of your pins"), ("0.5.0-beta.3", "the interface size"), ("0.5.0-beta.3", "the Clear theme"), ("0.5.0-beta.3", "how your lists are sorted"), ("0.5.0-beta.3", "when songs were added")];
+/// The first version that keeps sign-ins sealed apart from the settings (see
+/// `secrets`): one from before reads none of them.
+const SEALED_SINCE: &str = "0.5.0-beta.3";
+
+/// What to expect going back to `version`, in two or three lines.
+pub fn going_back_to(version: &str) -> String {
+    let mut said = Vec::new();
+    if newer(SEALED_SINCE, version) {
+        said.push("It keeps sign-ins differently, so you'll sign in to Spotify, SoundCloud, Last.fm and Discogs again there.".to_owned());
+    }
+    let missing: Vec<&str> = NEWER.iter().filter(|(since, _)| newer(since, version)).map(|(_, what)| *what).collect();
+    if let Some((last, rest)) = missing.split_last() {
+        let list = if rest.is_empty() { (*last).to_owned() } else { format!("{} or {last}", rest.join(", ")) };
+        said.push(format!("It doesn't show {list}, and some of that may be lost when it saves."));
+    }
+    said.push("Your library, playlists and history stay.".to_owned());
+    format!("Going back to noobify {}. {}", label(version), said.join(" "))
 }
 
 /// "Stay on this version", once an older one is ready: offers again what the last
@@ -1009,6 +1076,18 @@ mod tests {
         let one = &past_versions(&release("v0.4.6", false, &files("0.4.6", "latest.json")), "0.5.0", false).unwrap()[0];
         assert_eq!((one.date.as_str(), one.summary.as_str(), one.digest.as_str()), ("", "", ""));
         assert!(past_versions("not json", "0.5.0", false).is_err());
+    }
+
+    #[test]
+    fn going_back_says_what_the_older_version_wont_have() {
+        let to_floor = going_back_to("0.4.5.1");
+        assert!(to_floor.contains("sign in to Spotify, SoundCloud, Last.fm and Discogs again"), "{to_floor}");
+        assert!(to_floor.contains("the order of your pins, the interface size, the Clear theme, how your lists are sorted or when songs were added"), "{to_floor}");
+        // 0.5.0-beta.2 has the pins, not the rest.
+        let to_beta = going_back_to("0.5.0-beta.2");
+        assert!(to_beta.contains("sign in") && !to_beta.contains("pins") && to_beta.contains("the interface size"), "{to_beta}");
+        // A version with sealed sign-ins and all of these says only what stays.
+        assert_eq!(going_back_to("0.5.0"), "Going back to noobify 0.5.0. Your library, playlists and history stay.");
     }
 
     #[test]

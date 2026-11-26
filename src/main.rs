@@ -3754,6 +3754,10 @@ impl App {
         if let Some(why) = store::said() {
             self.toast = Some((Instant::now(), why));
         }
+        // So is going back to an older version that didn't happen.
+        if let Some(why) = update::said() {
+            self.toast = Some((Instant::now(), why));
+        }
         let current = self.page_id();
         while let Ok(msg) = self.rx.try_recv() {
             let page_id = match &msg {
