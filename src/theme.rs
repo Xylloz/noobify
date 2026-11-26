@@ -391,21 +391,29 @@ impl Palette {
     }
 
     /// The brightest (as luminance) the visualiser across the app may be drawn on this
-    /// theme. Only Midnight needs one: it draws the song's own colours, which can be
-    /// near white, and through its lit tiles they would wash out the quiet words on
-    /// them. There it is as bright as leaves those words 4.5:1 over it.
-    pub fn lit_ceiling(&self) -> f32 {
-        if !self.black() {
+    /// theme over `ground`. It draws the song's own colours, which can be near white,
+    /// and through the lit tiles they could wash out the quiet words on them: it is
+    /// never so bright that those words keep less than 4.5:1 over it, seen through a
+    /// tile at the strength it is drawn (`lit_strength`). (Or, on a ground where they
+    /// already keep less, less than they have without it.) Drawn as ink on a light
+    /// ground it only darkens, which `lit_strength` sees to.
+    pub fn lit_ceiling(&self, ground: Color32) -> f32 {
+        if VizInk::on(ground).ink() {
             return 1.0;
         }
-        let through = self.lit_strength(self.bg) * (1.0 - self.lit_tile.a() as f32 / 255.0);
-        let most = (luminance(self.dim) + 0.05) / 4.5 - 0.05;
-        // The grey whose dimmed copy is just that bright.
+        let ground = Color32::from_rgb(ground.r(), ground.g(), ground.b());
+        let strength = self.lit_strength(ground);
         let grey = |v: f32| Color32::from_gray((v * 255.0).round() as u8);
+        let under = |v: f32| over(self.lit_tile, over(grey(v).gamma_multiply(strength), ground));
+        let least = contrast(self.dim, under(0.0)).min(4.5);
+        let reads = |v: f32| contrast(self.dim, under(v)) >= least;
+        if reads(1.0) {
+            return 1.0;
+        }
         let (mut low, mut high) = (0.0, 1.0);
         for _ in 0..16 {
             let mid = (low + high) / 2.0;
-            if luminance(grey(mid * through)) <= most { low = mid } else { high = mid }
+            if reads(mid) { low = mid } else { high = mid }
         }
         luminance(grey(low))
     }
@@ -1451,7 +1459,7 @@ mod tests {
         // Across the app Midnight draws the song's colours, any of them, under its lit
         // tiles: never so bright that its quiet words lose 4.5:1.
         let p = MIDNIGHT;
-        let ink = VizInk::on(p.bg).at_most(p.lit_ceiling());
+        let ink = VizInk::on(p.bg).at_most(p.lit_ceiling(p.bg));
         let through = p.lit_strength(p.bg) * (1.0 - p.lit_tile.a() as f32 / 255.0);
         for c in worst_colours(p.bg) {
             for drawn in [ink.color(c), ink.toward_glint(ink.color(c), 0.55), ink.glint()] {
@@ -1461,8 +1469,36 @@ mod tests {
             }
         }
         // And it still lets the bright ones be bright.
-        assert!(p.lit_ceiling() > 0.3, "{}", p.lit_ceiling());
-        assert_eq!(DARK.lit_ceiling(), 1.0);
+        assert!(p.lit_ceiling(p.bg) > 0.3, "{}", p.lit_ceiling(p.bg));
+    }
+
+    #[test]
+    fn every_themes_words_stay_clear_over_the_songs_colours_across_the_app() {
+        // Across the app every theme draws the song's colours now, any of them, behind
+        // its lit tiles: never so bright (or, on a light ground, so dark) that the
+        // quiet words lose 4.5:1, on its background and on its glow.
+        let mut themes: Vec<Palette> = THEMES.iter().filter_map(|t| t.palette).collect();
+        themes.push(Palette::neutral());
+        for p in themes {
+            for ground in [p.bg, average(&glow(p)).unwrap()] {
+                let ink = VizInk::on(ground).at_most(p.lit_ceiling(ground));
+                let strength = p.lit_strength(ground);
+                for c in worst_colours(ground) {
+                    for drawn in [ink.color(c), ink.toward_glint(ink.color(c), 0.55), ink.glint()] {
+                        let under = over(p.lit_tile, over(drawn.gamma_multiply(strength), ground));
+                        assert!(contrast(p.dim, under) >= 4.4, "{:?} on {ground:?}, {c:?}: {:.2}:1", p.bg, contrast(p.dim, under));
+                    }
+                }
+            }
+        }
+        // Light on dark is held back only as far as it has to be: the theme's own
+        // accents (which it drew before) are as bright as they were.
+        for p in [DARK, EMBER] {
+            let ink = VizInk::on(p.bg).at_most(p.lit_ceiling(p.bg));
+            for c in [p.accent, p.accent2] {
+                assert_eq!(ink.color(c), VizInk::on(p.bg).color(c), "{c:?}");
+            }
+        }
     }
 
     #[test]

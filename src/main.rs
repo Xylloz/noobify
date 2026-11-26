@@ -552,11 +552,17 @@ struct App {
     pulse: f32,
     /// The visualiser's beat, from 1 as a kick lands down to 0.
     beat: f32,
-    /// What the big visualiser's scenes remember between frames.
+    /// What the big visualiser's scenes remember between frames: Now Playing's, and
+    /// the same one behind the other pages (see `paint_wide_viz`), so the look carries
+    /// on as it was from one to the other.
     scene: scenes::Scene,
-    /// The visualiser across the app (`Config::viz_wide`), and its scene.
+    /// The visualiser across the app (`Config::viz_wide`).
     viz_wide: bool,
-    scene_wide: scenes::Scene,
+    /// The room inside the page's tile last frame, where Now Playing lays itself out
+    /// and the visualiser across the app lines up with it.
+    page_room: Option<egui::Rect>,
+    /// How tall Now Playing last drew its visualiser (0 before it has).
+    now_viz_h: f32,
     /// The settings' preview of the visualiser, with a scene of its own so no other
     /// is eased twice in a frame, and whether it was drawn last frame (so the sound
     /// is read for it).
@@ -1645,7 +1651,8 @@ impl App {
             scene: Default::default(),
             scene_preview: Default::default(),
             viz_wide: config::load().viz_wide,
-            scene_wide: Default::default(),
+            page_room: None,
+            now_viz_h: 0.0,
             viz_previewed: false,
             api: None,
             player: None,
