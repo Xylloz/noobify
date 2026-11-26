@@ -159,13 +159,16 @@ fn run(cmd: &mut Command) -> Result<Vec<u8>, String> {
     Err(err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("yt-dlp failed").to_owned())
 }
 
-/// Metadata only: never downloads media.
-fn dump(args: &[&str]) -> Result<Value, String> {
+/// Metadata only: never downloads media. `kind` is what is asked of YouTube, as
+/// `asked` counts it: "page" for one video's own page, "search" for a search or a
+/// list (a playlist, a channel, a mix), which are lookups. (Nothing is counted for
+/// SoundCloud's.)
+fn dump(kind: &'static str, args: &[&str]) -> Result<Value, String> {
     let sound = args.iter().any(|a| a.contains("soundcloud.com/") || a.starts_with("scsearch"));
     let pass = if sound { crate::limits::SOUNDCLOUD.gate() } else { crate::limits::YOUTUBE.gate() }.map_err(|no| no.to_string())?;
     let account = if sound { sound_auth() } else { SoundAuth(None) };
     if !sound {
-        asked("page");
+        asked(kind);
     }
     let out = run(yt_dlp(&pass).args(["-J", "--flat-playlist", "--no-warnings"]).args(account.args()).args(args)).inspect_err(|e| {
         // What YouTube says to a page, a search or a list counts as much as what it
@@ -336,7 +339,7 @@ pub fn sound_account() -> Vec<Card> {
     let row = |id: String, title: &str, sub: &str| Card { id, name: title.to_owned(), sub: sub.to_owned(), ..Default::default() };
     let mut cards = vec![row(format!("{page}/likes"), "SoundCloud likes", &format!("Liked by {name}"))];
     let sets: Vec<(String, String)> = kept(&format!("sets {name}"), 3, Vec::is_empty, || {
-        let Ok(v) = dump(&[&format!("{page}/sets")]) else { return Vec::new() };
+        let Ok(v) = dump("search", &[&format!("{page}/sets")]) else { return Vec::new() };
         let named = |e: &Value| {
             let url = e["url"].as_str()?.to_owned();
             // A list of sets may come without their titles: the link's last part stands in.
@@ -360,7 +363,7 @@ pub fn sound_search(query: &str, count: usize) -> Vec<(Track, u64)> {
         if let Some(found) = sound_api_search(query, count) {
             return found;
         }
-        let Ok(v) = dump(&[&format!("scsearch{count}:{query}")]) else { return Vec::new() };
+        let Ok(v) = dump("search", &[&format!("scsearch{count}:{query}")]) else { return Vec::new() };
         let found: Vec<(Track, u64)> = entries(&v).filter_map(|e| Some((sound(e)?, e["view_count"].as_u64().unwrap_or(0)))).collect();
         save_sound_pages();
         found
@@ -536,12 +539,12 @@ pub fn sound_playable(tracks: Vec<Track>) -> Vec<Track> {
 pub fn sound_related(t: &Track) -> Vec<Track> {
     kept(&format!("related {}", t.uri), 24, Vec::is_empty, || {
         let page = sound_link(&t.uri).or_else(|| {
-            let v = dump(&[&watch_url(&t.uri)]).ok()?;
+            let v = dump("page", &[&watch_url(&t.uri)]).ok()?;
             v["webpage_url"].as_str().map(str::to_owned)
         });
         let Some(page) = page else { return Vec::new() };
         // The list names its tracks only; their details are looked up after.
-        let Ok(v) = dump(&["--playlist-end", "12", &format!("{}/recommended", page.trim_end_matches('/'))]) else { return Vec::new() };
+        let Ok(v) = dump("search", &["--playlist-end", "12", &format!("{}/recommended", page.trim_end_matches('/'))]) else { return Vec::new() };
         let pages: Vec<String> = entries(&v).filter_map(|e| e["url"].as_str().map(str::to_owned)).collect();
         sound_details(&pages)
     })
@@ -716,6 +719,13 @@ pub struct Lookup {
     pub single: bool,
 }
 
+/// What opening a link asks of YouTube (see `dump`): a list (a playlist, a video in
+/// one, a channel) is a lookup, as a search is; anything else is one video's page.
+fn link_kind(url: &str) -> &'static str {
+    let list = ["list=", "/playlist", "/@", "/channel/", "/c/", "/user/"].iter().any(|w| url.contains(w));
+    if list { "search" } else { "page" }
+}
+
 pub fn open(url: &str) -> Result<Lookup, String> {
     // A phone's short share link (on.soundcloud.com/…) is followed to the page itself.
     let long;
@@ -728,7 +738,7 @@ pub fn open(url: &str) -> Result<Lookup, String> {
     } else {
         url
     };
-    let v = dump(&[url])?;
+    let v = dump(link_kind(url), &[url])?;
     if v["_type"].as_str() == Some("playlist") {
         let tracks: Vec<Track> = if url.contains("soundcloud.com/") {
             // A set or a profile lists its tracks by page only: up to 60 are looked up.
@@ -779,7 +789,7 @@ pub fn chapters(id: &str) -> Vec<(u32, String)> {
     if refused() && page.is_none() {
         return Vec::new(); // asked again once YouTube answers
     }
-    let Ok(v) = dump(&[page.as_deref().unwrap_or(&watch_url(&id))]) else { return Vec::new() };
+    let Ok(v) = dump("page", &[page.as_deref().unwrap_or(&watch_url(&id))]) else { return Vec::new() };
     let list: Vec<(u32, String)> = match page {
         Some(_) => chapters_in(&text(&v["description"]), (v["duration"].as_f64().unwrap_or(0.0) * 1000.0) as u32),
         None => v["chapters"].as_array().into_iter().flatten().filter_map(|c| Some(((c["start_time"].as_f64()? * 1000.0) as u32, text(&c["title"])))).collect(),
@@ -842,7 +852,7 @@ pub fn search(query: &str) -> Vec<Track> {
     if !quick.is_empty() {
         return quick;
     }
-    let found: Vec<Track> = dump(&[&format!("ytsearch12:{query}")]).map(|v| entries(&v).filter_map(track).filter(|t| t.duration_ms > 0).collect()).unwrap_or_default();
+    let found: Vec<Track> = dump("search", &[&format!("ytsearch12:{query}")]).map(|v| entries(&v).filter_map(track).filter(|t| t.duration_ms > 0).collect()).unwrap_or_default();
     if !found.is_empty() {
         return found;
     }
@@ -850,7 +860,7 @@ pub fn search(query: &str) -> Vec<Track> {
     // in and lists nothing. Its music search has no such wall and finds the same
     // videos, but leaves out their lengths, which are then looked up.
     let url = format!("https://music.youtube.com/search?q={}", encode(query));
-    let mut found: Vec<Track> = dump(&["--playlist-end", "12", &url]).map(|v| entries(&v).filter_map(track).filter(|t| !t.name.is_empty()).collect()).unwrap_or_default();
+    let mut found: Vec<Track> = dump("search", &["--playlist-end", "12", &url]).map(|v| entries(&v).filter_map(track).filter(|t| !t.name.is_empty()).collect()).unwrap_or_default();
     fill_lengths(&mut found);
     found.retain(|t| t.duration_ms > 0);
     found
@@ -900,7 +910,7 @@ fn mix_now(id: &str) -> Vec<Track> {
         }
     }
     let url = format!("{}&list=RD{id}", watch_url(id));
-    dump(&["--playlist-end", "50", &url]).map(|v| entries(&v).filter_map(track).collect()).unwrap_or_default()
+    dump("search", &["--playlist-end", "50", &url]).map(|v| entries(&v).filter_map(track).collect()).unwrap_or_default()
 }
 
 /// The part of a video title worth searching for: no "(Official Video)" and the like.
@@ -1409,7 +1419,7 @@ pub fn playlists(topic: &str) -> Vec<Card> {
     // (Counted by `dump`, once it is really asked: not here as well, nor when it isn't.)
     // `sp=EgIQAw==` is YouTube's "playlists only" search filter.
     let url = format!("https://www.youtube.com/results?search_query={}&sp=EgIQAw%253D%253D", encode(topic));
-    let Ok(v) = dump(&["--playlist-end", "12", &url]) else { return Vec::new() };
+    let Ok(v) = dump("search", &["--playlist-end", "12", &url]) else { return Vec::new() };
     entries(&v)
         .filter_map(|e| {
             let url = e["url"].as_str().filter(|u| u.contains("list="))?;
@@ -1882,7 +1892,12 @@ pub(crate) fn lifted() {
 /// skipped through are fetched (see `pace`).
 static ASKS: Mutex<std::collections::VecDeque<(std::time::Instant, &'static str)>> = Mutex::new(std::collections::VecDeque::new());
 
-/// Notes one request of YouTube.
+/// Notes one request of YouTube, by what it was: "page" (a video's own page) and
+/// "audio" (its download) when a song is started, which is what `pace` goes by;
+/// "search" (a search or a list, by yt-dlp or YouTube Music) and "api" (YouTube's web
+/// service), which are lookups (`lookup_pace`); "video" (a music video, which the
+/// downloads also wait on); and "captions", "kind", "music", "lengths" and "probe",
+/// counted for the trace only.
 pub fn asked(kind: &'static str) {
     let mut asks = ASKS.lock().unwrap();
     asks.push_back((std::time::Instant::now(), kind));
@@ -2570,7 +2585,7 @@ pub fn use_version(track: &Track, want: Option<String>) -> Result<(), String> {
     // Only searched for when stepping to the next one: a version chosen by hand is known.
     let mut ids = Vec::new();
     if want.is_none() {
-        let found = dump(&[&format!("ytsearch8:{query}")])?;
+        let found = dump("search", &[&format!("ytsearch8:{query}")])?;
         ids = ranked(&query, secs, &key, true);
         for id in entries(&found).filter_map(track_id) {
             if !ids.contains(&id) {
@@ -2965,7 +2980,7 @@ fn candidates(query: &str) -> Vec<(String, String, String, f64, f64)> {
     if !quick.is_empty() {
         return quick;
     }
-    let found = dump(&[&format!("ytsearch10:{query}")]).unwrap_or_default();
+    let found = dump("search", &[&format!("ytsearch10:{query}")]).unwrap_or_default();
     entries(&found).map(|v| (text(&v["id"]), text(&v["title"]), channel(v), v["duration"].as_f64().unwrap_or(0.0), v["view_count"].as_f64().unwrap_or(0.0))).filter(|c| c.0.len() == 11).collect()
 }
 
@@ -3797,6 +3812,8 @@ mod pace_tests {
         for _ in 0..30 {
             super::asked("api");
             super::asked("kind");
+            // (yt-dlp's searches and lists, as `dump` counts them: lookups.)
+            super::asked("search");
         }
         assert_eq!(super::pace(), super::Pace::Calm);
         for _ in 0..23 {
@@ -3804,6 +3821,18 @@ mod pace_tests {
             super::asked("audio");
         }
         assert_eq!(super::pace(), super::Pace::Hot);
+    }
+
+    /// A link opened asks for one video's page (part of starting a song), or, for a
+    /// list, a lookup as a search is.
+    #[test]
+    fn a_link_is_asked_as_a_page_or_a_list() {
+        use super::link_kind;
+        assert_eq!(link_kind("https://www.youtube.com/watch?v=jzOVuUQxuWE"), "page");
+        assert_eq!(link_kind("https://youtu.be/jzOVuUQxuWE"), "page");
+        assert_eq!(link_kind("https://www.youtube.com/playlist?list=PL123"), "search");
+        assert_eq!(link_kind("https://www.youtube.com/watch?v=jzOVuUQxuWE&list=RDjzOVuUQxuWE"), "search");
+        assert_eq!(link_kind("https://www.youtube.com/@SomeArtist"), "search");
     }
 
     /// Lookups have a pace of their own, well above what listening comes to.
