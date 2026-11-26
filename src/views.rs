@@ -3861,8 +3861,13 @@ impl App {
                     ui.set_max_width(name_w);
                     ui.set_min_width(name_w);
                     ui.add_space(((row.height() - 36.0) / 2.0 - 1.0).max(0.0));
-                    let title = ui.add(Label::new(RichText::new(&t.name).size(14.0).strong().family(theme::bold())).truncate().sense(Sense::click()));
-                    let title = title.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(page_hint);
+                    // A cut-off title shows in full almost at once on hover (the cover keeps
+                    // the hint of what a click does).
+                    let name = RichText::new(&t.name).size(14.0).strong().family(theme::bold());
+                    let title = ui.add(Label::new(name.clone()).truncate().show_tooltip_when_elided(false).sense(Sense::click()));
+                    let whole = egui::WidgetText::from(name).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontSelection::Default).size().x;
+                    full_soon(ui, &title, whole > title.rect.width() + 0.5, &t.name);
+                    let title = title.on_hover_cursor(egui::CursorIcon::PointingHand);
                     to_page |= title.clicked();
                     title.context_menu(|ui| song_menu(ui, t, liked, &Place::default(), &self.playlists, &mut song_pick));
                     // A song taking long to start says so, and why, until it starts or is
@@ -4809,6 +4814,24 @@ fn text_action(ui: &mut Ui, word: &str, hint: &str) -> egui::Response {
 }
 
 /// For an upload matched to its record, says on hover whose upload it plays from.
+/// Shows `text` in full beside a widget that cut it off, after a short hover (a tenth
+/// of egui's usual wait), so a long song title can be read without waiting.
+fn full_soon(ui: &Ui, resp: &egui::Response, cut: bool, text: &str) {
+    const SOON: f64 = 0.15;
+    let id = resp.id.with("full_soon");
+    let now = ui.input(|i| i.time);
+    if !cut || !resp.hovered() {
+        ui.ctx().data_mut(|d| d.remove::<f64>(id));
+        return;
+    }
+    let since = ui.ctx().data_mut(|d| *d.get_temp_mut_or(id, now));
+    if now - since >= SOON {
+        resp.show_tooltip_text(text);
+    } else {
+        ui.ctx().request_repaint_after_secs((SOON - (now - since)) as f32);
+    }
+}
+
 fn uploaded_by(resp: egui::Response, uploader: &str) -> egui::Response {
     if uploader.is_empty() { resp } else { resp.on_hover_text(format!("Uploaded by {uploader}")) }
 }
