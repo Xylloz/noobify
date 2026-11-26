@@ -417,7 +417,10 @@ try {
     ids.ari = (await ari.status()).my_id;
     ids.bea = (await bea.status()).my_id;
     // Songs queued by hand, by the host and by a friend.
+    // (One after the other: the host's own, read from its test file, could otherwise come
+    // after Bea's, over the relay.)
     host.say("queue youtube:e2eQ1 Q1");
+    await until(host, (s) => s.queue.includes("youtube:e2eQ1"));
     bea.say("queue youtube:e2eQ2 Q2");
     await until(host, (s) => s.queue.includes("youtube:e2eQ2"));
     // A friend plays a list from its first song.
@@ -520,6 +523,22 @@ try {
     check((await answer(door, "as=listener", { "X-Noobify-Token": ariToken })) === 403, "and can't come back on their old token");
     const s = await host.status();
     check(s.members.join() === "Bea", "the party is the host and the other friend");
+    // Each keeps their own record of the party (src/party_log.rs): Ari's ended as she
+    // went, so a song played after isn't in her recap or its mix; Bea's has it.
+    await sleep(2000);
+    const out = Date.now();
+    host.say("pick youtube:e2eSix Six");
+    await bea.saw(/plays youtube:e2eSix/, 15_000);
+    await sleep(1500);
+    const read = (who, file) => JSON.parse(fs.readFileSync(`${who.wsl}/noobify/${file}`, "utf8"));
+    const recap = read(ari, "parties.json")[0];
+    const beaNow = read(bea, "party-now.json");
+    check(recap && recap.stretch.plays.length > 0 && recap.stretch.plays.every((p) => p.at < out), "a friend out of the party early has a recap of only what played while she was in it");
+    check(beaNow.plays.some((p) => p.key === "youtube:e2eSix" && p.at >= out - 500), "while the others' record of it goes on");
+    // (The host's file again, for the hand over to start from.)
+    host.say(`pickfile ${files.hostS1}`);
+    await bea.saw(/plays local:/, 15_000);
+    await sleep(2000);
   });
 
   await step("hand", async () => {

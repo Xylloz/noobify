@@ -410,7 +410,7 @@ const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Au
 const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 /// "Oct 11", with the year when it is not this one.
-fn short_day(day: i64, today: i64) -> String {
+pub(crate) fn short_day(day: i64, today: i64) -> String {
     let ((y, m, d), (this, ..)) = (civil(day), civil(today));
     if y == this { format!("{} {d}", MONTHS[m as usize - 1]) } else { format!("{} {d}, {y}", MONTHS[m as usize - 1]) }
 }
@@ -425,7 +425,7 @@ fn day_title(day: i64, today: i64) -> String {
 }
 
 /// "3 h 20 min", "2 h", or "45 min" under an hour. A listen is never "0 min".
-fn length(ms: u64) -> String {
+pub(crate) fn length(ms: u64) -> String {
     if ms == 0 {
         return "0 min".to_owned();
     }

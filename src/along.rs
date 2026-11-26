@@ -423,7 +423,8 @@ fn share(now: Option<(&Track, u32, bool)>, next: &[Track], cue: Option<Option<i6
         // `party`: who is in it, and whether everyone steers it (see `Party`).
         // `list`: who played the list the party plays from, and by which ask (see `LIST`).
         let list = LIST.lock().unwrap().clone();
-        let mut now = json!({"track": track, "start": start, "playing": playing, "ctl": true, "next": next_shared(next), "party": party_shared(), "list": {"by": list.0, "n": list.1}});
+        // `by`: who in the party picked the song (see `added_by`).
+        let mut now = json!({"track": track, "start": start, "playing": playing, "ctl": true, "next": next_shared(next), "party": party_shared(), "list": {"by": list.0, "n": list.1}, "by": added_by(&track.uri)});
         if cue == Some(None) {
             now["cue"] = json!(true);
         }
@@ -645,6 +646,7 @@ pub fn start() {
         std::thread::spawn(|| loop {
             std::thread::sleep(Duration::from_secs(1));
             share_playing();
+            crate::party_log::tick();
         });
     });
 }
@@ -1290,6 +1292,7 @@ pub fn end_party() {
     if following().is_some() {
         return;
     }
+    crate::party_log::party_ended();
     close_room();
     crate::remote::repaint();
 }
@@ -1392,6 +1395,9 @@ fn moved_on(room: Room, how: Moved) {
         Moved::Elsewhere => "the party has another host now",
         Moved::Ended => "the party ended while this one was away",
     });
+    if how == Moved::Ended {
+        crate::party_log::party_ended();
+    }
     let mut own = OWN.lock().unwrap();
     if own.as_ref().is_some_and(|(r, _)| *r == room) {
         *own = None;
@@ -2016,6 +2022,38 @@ fn added(uri: &str, by: &str) {
 pub fn added_by(uri: &str) -> String {
     let shared = shared_uri(uri);
     ADDED.lock().unwrap().iter().rev().find(|(u, _)| *u == uri || *u == shared).map_or_else(|| HOST.to_owned(), |(_, by)| by.clone())
+}
+
+/// Who in the party picked its song playing here (`uri`, as the player has it): a
+/// member's id, or the host's. Listening along, as the host last said (an older host
+/// doesn't: its own, then).
+pub fn picked_by(uri: &str) -> String {
+    if following().is_none() {
+        return added_by(uri);
+    }
+    let (song, by) = NOW_BY.lock().unwrap().clone();
+    if song == shared_uri(uri) && !by.is_empty() { by } else { HOST.to_owned() }
+}
+
+/// The room's song as the host last said it, and who picked it (see `picked_by`).
+static NOW_BY: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+
+/// The party's song playing here (`t`, as the player has it), as the room knows it: a
+/// file of this PC's, or one found here for someone's file, goes by that file's name in
+/// the party (see `shareable`).
+pub fn room_song(t: &Track) -> Track {
+    if let Some(stands) = standing_for(&t.uri) {
+        return stands;
+    }
+    if crate::link::playable(&t.uri) || is_private(&t.uri) || t.uri.is_empty() {
+        return t.clone();
+    }
+    Track { uri: shared_uri(&t.uri), ..t.clone() }
+}
+
+/// Whether the party is the demo's, made up (see `demo_party`).
+pub fn is_demo() -> bool {
+    DEMO.load(Ordering::Relaxed)
 }
 
 /// Whether an ask is one that steers the party (rather than adding to it): only the
@@ -3021,6 +3059,7 @@ impl Listening {
             return Some(Listened::Done);
         }
         if v["ended"] == true {
+            crate::party_log::party_ended();
             note("the party ended");
             say("Your friend ended the listening party");
             leave();
@@ -3042,6 +3081,7 @@ impl Listening {
         }
         heard.first = false;
         let track = heard_track(&now["track"])?;
+        *NOW_BY.lock().unwrap() = (track.uri.clone(), now["by"].as_str().unwrap_or(HOST).chars().take(16).collect());
         // (An older host shares no queue: none is shown rather than an empty one.)
         *ROOM_QUEUE.lock().unwrap() = Some(queue_heard(&now["next"])).filter(|_| now.get("next").is_some());
         // Whose list the party plays from, and by which ask (see `LIST`): another's now,
