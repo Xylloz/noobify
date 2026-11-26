@@ -14,7 +14,7 @@ impl log::Log for Stderr {
     }
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) {
-            let line: String = r.args().to_string().chars().take(300).collect();
+            let line: String = crate::secrets::redacted(&r.args().to_string()).chars().take(300).collect();
             eprintln!("[{} {}] {line}", r.level(), r.target());
         }
     }

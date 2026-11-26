@@ -23,6 +23,7 @@ mod keys;
 mod panel;
 mod player;
 mod probe;
+mod secrets;
 mod session;
 mod youtube;
 mod library;
@@ -636,7 +637,8 @@ fn report_fatal(what: &str, tell: bool) {
     let secs = now_secs();
     let (y, m, d) = stats::civil((secs / 86_400) as i64);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
-        let _ = writeln!(f, "{y}-{m:02}-{d:02} {:02}:{:02} UTC  noobify {}  {what}", secs % 86_400 / 3600, secs % 3600 / 60, update::CURRENT);
+        // (crash.log goes with bug reports: no tokens in it.)
+        let _ = writeln!(f, "{y}-{m:02}-{d:02} {:02}:{:02} UTC  noobify {}  {}", secs % 86_400 / 3600, secs % 3600 / 60, update::CURRENT, secrets::redacted(what));
     }
     if tell {
         alert(&format!("{what}\n\nThis was saved to {}", log.display()));
@@ -1292,7 +1294,7 @@ fn trace(what: &str) {
     static START: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
     let Some(start) = START.get_or_init(|| std::env::args().any(|a| a == "--trace").then(Instant::now)) else { return };
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(config::dir().join("trace.log")) {
-        let _ = writeln!(f, "{:7.2}s  {what}", start.elapsed().as_secs_f32());
+        let _ = writeln!(f, "{:7.2}s  {}", start.elapsed().as_secs_f32(), secrets::redacted(what));
     }
 }
 
