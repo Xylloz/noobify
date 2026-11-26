@@ -67,8 +67,15 @@ pub fn playable(uri: &str) -> bool {
 /// Carries out a `noobify://` link: `along?d=<door>&t=<title>&a=<artists>` asks a
 /// friend to let this noobify listen along with them, the song they play saying which
 /// party it is (see `along::knock`: the link comes from the "Ask to listen along"
-/// button on their page, the listener's own say); a song plays.
+/// button on their page, the listener's own say); `discord?…` is Discord's answer to
+/// the profile widget's Connect, or a sign-in begun on Discord's side asking to start
+/// it (see `discord_link`); a song
+/// plays.
 pub fn open(link: &str) {
+    if link.starts_with("noobify://discord") {
+        crate::discord_link::open(link);
+        return;
+    }
     if let Some(query) = link.strip_prefix("noobify://along").map(|r| r.trim_start_matches('/')).and_then(|r| r.strip_prefix('?')) {
         let part = |key: &str| query.split('&').find_map(|p| p.strip_prefix(key)).map(decode);
         if let Some(door) = part("d=") {

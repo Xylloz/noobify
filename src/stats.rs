@@ -549,9 +549,21 @@ fn top(plays: &[&Play], limit: usize, key: impl Fn(&Play) -> Option<(String, Str
     all
 }
 
+/// The most played artist, song (mixes and sets left out, as Stats has them) and album
+/// among `plays`, ranked as Stats ranks them: each as (name, its artist, a cover).
+pub(crate) fn favourites(plays: &[&Play]) -> [Option<(String, String, Option<String>)>; 3] {
+    let first = |ranked: Vec<Top>| ranked.into_iter().next().map(|t| (t.name, t.sub, t.art));
+    let songs: Vec<&Play> = plays.iter().copied().filter(|p| !p.long()).collect();
+    [
+        first(top(plays, 1, |p| (!p.artist.is_empty()).then(|| (p.artist.clone(), String::new())))),
+        first(top(&songs, 1, |p| Some((p.name.clone(), p.artist.clone())))),
+        first(top(plays, 1, |p| (!p.album.is_empty()).then(|| (p.album.clone(), p.artist.clone())))),
+    ]
+}
+
 /// The run of listening days ending today (or yesterday, while today is still
 /// going), and the longest run there has been.
-fn streaks(days: &BTreeMap<i64, (u32, u64)>, today: i64) -> (u32, u32) {
+pub(crate) fn streaks(days: &BTreeMap<i64, (u32, u64)>, today: i64) -> (u32, u32) {
     let (mut best, mut run, mut last) = (0u32, 0u32, i64::MIN);
     for &day in days.keys() {
         run = if last != i64::MIN && day == last + 1 { run + 1 } else { 1 };

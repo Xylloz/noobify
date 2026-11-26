@@ -51,6 +51,19 @@ pub fn close() {
     }
 }
 
+/// Opens `url` in the browser, from any thread. Never in a test run (`--offscreen`),
+/// which must not reach past its own window.
+pub fn open_url(url: &str) {
+    if crate::offscreen() {
+        crate::trace(&format!("would open {}", url.split('?').next().unwrap_or_default()));
+        return;
+    }
+    if let Some(ctx) = APP_WINDOW.get() {
+        ctx.open_url(eframe::egui::OpenUrl::new_tab(url));
+        ctx.request_repaint();
+    }
+}
+
 /// Tells the feed which window "show" brings forward.
 pub fn window(ctx: &eframe::egui::Context) {
     let _ = APP_WINDOW.set(ctx.clone());
@@ -135,6 +148,7 @@ pub fn serve(player: PlayerHandle) {
         crate::link::open(&link);
     }
     crate::discord::start();
+    crate::discord_link::start();
     std::thread::spawn(move || {
         // A noobify that was just closed can still hold the port for a moment (a quick
         // restart): keep trying, or this one would run without a feed for good.

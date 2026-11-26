@@ -602,6 +602,29 @@ impl App {
                 });
             }
         }
+        // Stats on the Discord profile, only for those who connect it (see `discord_link`).
+        if crate::discord::available() {
+            let (about, connected) = crate::discord_link::about();
+            let mut pressed = false;
+            row(ui, "Discord profile widget", &about, |ui| pressed = chip(ui, if connected { "Disconnect" } else { "Connect" }, !connected));
+            match (pressed, connected) {
+                (true, true) => crate::discord_link::disconnect(),
+                (true, false) => crate::discord_link::connect(),
+                _ => {}
+            }
+            if connected {
+                row_wide(ui, "What the widget shows", "A change goes to Discord within ten minutes.", |ui| {
+                    // (Laid out from the right edge, they go in backwards, as `choice`'s.)
+                    let (items, rtl) = (crate::discord_link::ITEMS, ui.layout().prefer_right_to_left());
+                    for (item, name) in (0..items.len()).map(|i| items[if rtl { items.len() - 1 - i } else { i }]) {
+                        let on = crate::discord_link::shown(item);
+                        if chip(ui, name, on) {
+                            crate::discord_link::show(item, !on);
+                        }
+                    }
+                });
+            }
+        }
         let mut sound = None;
         row(ui, "SoundCloud", "Your SoundCloud likes and playlists in your library. Type your profile name or paste its link.", |ui| sound = field(ui, "sc-user", &cfg.soundcloud_user, "profile name or link", false));
         if let Some(text) = sound {

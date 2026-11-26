@@ -1543,7 +1543,7 @@ pub fn set_me(name: &str) {
     }
 }
 
-fn my_name() -> String {
+pub(crate) fn my_name() -> String {
     let me = ME.lock().unwrap().clone();
     if me.trim().is_empty() { "A friend".to_owned() } else { me }
 }

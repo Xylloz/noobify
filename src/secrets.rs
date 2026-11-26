@@ -1,5 +1,6 @@
 //! The sign-ins and tokens noobify keeps (Spotify's refresh token and its playback
-//! session, the SoundCloud and Discogs tokens, Last.fm's shared secret and session),
+//! session, the SoundCloud and Discogs tokens, Last.fm's shared secret and session, the
+//! Discord profile widget's tokens),
 //! kept apart from the settings in secrets.bin, sealed by Windows for this Windows
 //! account (DPAPI): copied off the computer, sent along with a bug report or read by
 //! another account, it is noise. config.json, which people do send and copy, holds
@@ -43,6 +44,8 @@ pub struct Secrets {
     pub lastfm_secret: String,
     pub lastfm_session: String,
     pub discogs_token: String,
+    pub discord_access: String,
+    pub discord_refresh: String,
 }
 
 impl Secrets {
@@ -54,20 +57,23 @@ impl Secrets {
             lastfm_secret: c.lastfm_secret.clone(),
             lastfm_session: c.lastfm_session.clone(),
             discogs_token: c.discogs_token.clone(),
+            discord_access: c.discord_access.clone(),
+            discord_refresh: c.discord_refresh.clone(),
         }
     }
 
     fn put(self, c: &mut Config) {
         (c.refresh_token, c.spotify_session, c.soundcloud_token) = (self.refresh_token, self.spotify_session, self.soundcloud_token);
         (c.lastfm_secret, c.lastfm_session, c.discogs_token) = (self.lastfm_secret, self.lastfm_session, self.discogs_token);
+        (c.discord_access, c.discord_refresh) = (self.discord_access, self.discord_refresh);
     }
 
-    fn all(&self) -> [&String; 6] {
-        [&self.refresh_token, &self.spotify_session, &self.soundcloud_token, &self.lastfm_secret, &self.lastfm_session, &self.discogs_token]
+    fn all(&self) -> [&String; 8] {
+        [&self.refresh_token, &self.spotify_session, &self.soundcloud_token, &self.lastfm_secret, &self.lastfm_session, &self.discogs_token, &self.discord_access, &self.discord_refresh]
     }
 
-    fn all_mut(&mut self) -> [&mut String; 6] {
-        [&mut self.refresh_token, &mut self.spotify_session, &mut self.soundcloud_token, &mut self.lastfm_secret, &mut self.lastfm_session, &mut self.discogs_token]
+    fn all_mut(&mut self) -> [&mut String; 8] {
+        [&mut self.refresh_token, &mut self.spotify_session, &mut self.soundcloud_token, &mut self.lastfm_secret, &mut self.lastfm_session, &mut self.discogs_token, &mut self.discord_access, &mut self.discord_refresh]
     }
 
     fn any(&self) -> bool {

@@ -7,6 +7,7 @@ mod auth;
 mod config;
 mod vibe;
 mod discord;
+mod discord_link;
 mod along;
 mod attention;
 #[cfg(feature = "e2e")]
@@ -899,6 +900,11 @@ fn history_file() -> std::path::PathBuf {
 
 /// What was played lately, for the Recent tab (see `note_played`).
 static HISTORY: store::Store<Vec<(u64, jump::Heard)>> = store::Store::new(history_file, "what you played lately");
+
+/// What was played lately (the Recent tab's), newest first, with when (seconds since 1970).
+pub(crate) fn played_lately() -> Vec<(u64, jump::Heard)> {
+    HISTORY.read(Vec::clone)
+}
 
 /// Goes with a page's loader, and says the page is done (as failed) if the loader goes
 /// without saying so itself: a page queued and then let go of without being loaded, or
