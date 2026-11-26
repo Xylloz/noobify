@@ -72,7 +72,7 @@
   --on-accent: #0e0e12;
   --yes: #62d6a0;
   --no: #ff8f8f;
-  --part: #9aa0b4;
+  --catch: #e8a030;
   color-scheme: dark;
 }
 
@@ -92,7 +92,7 @@
     --on-accent: #fffaf4;
     --yes: #0d7a4a;
     --no: #a33a3a;
-    --part: #6a6572;
+    --catch: #a8640c;
     color-scheme: light;
   }
 }
@@ -422,59 +422,116 @@ kbd {
 .pull { margin: 0 auto; max-width: 40rem; text-align: center; padding: 72px 0; }
 .pull p { font: 600 clamp(1.375rem, 2.6vw, 1.75rem)/1.35 var(--font-display); letter-spacing: -0.01em; text-wrap: balance; }
 
-/* Comparison. */
-.table-wrap { border-radius: var(--r-tile); border: 1px solid var(--border); overflow: hidden; background: var(--tile); }
-.compare { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.9375rem; }
-
-/* On a phone each row is a card: the question, then the four answers two by two,
-   each named. */
-@media (max-width: 759px) {
-  .compare thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
-  .compare tbody { display: block; }
-  .compare tr { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 16px; border-bottom: 1px solid var(--border); }
-  .compare tbody tr:last-child { border-bottom: 0; }
-  .compare tbody tr th { grid-column: 1 / -1; width: auto; padding: 0 0 4px; border: 0; background: none; font-size: 1rem; }
-  .compare td { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-chip); font-size: 0.875rem; }
-  .compare td::before { content: attr(data-col); font-size: 0.75rem; color: var(--dim); }
-  .compare td.us { border-color: color-mix(in srgb, var(--accent) 55%, transparent); }
-  .compare td.us::before { color: var(--accent); font-weight: 600; }
-  .compare td .v { align-items: flex-start; }
-  .compare td .v svg { margin-top: 1px; }
-}
-@media (min-width: 760px) and (max-width: 899px) { .compare { font-size: 0.875rem; } .compare th, .compare td { padding: 12px 10px; } }
-.compare th, .compare td { padding: 14px 16px; text-align: left; vertical-align: middle; border-bottom: 1px solid var(--border); }
-.compare tbody tr:last-child > * { border-bottom: 0; }
-.compare thead th { font-weight: 600; line-height: 1.3; vertical-align: top; }
+/* Comparison: Settings' rows, one question to a line, with noobify's answers in a tile
+   of their own down the middle, as a view sits in the app. Each answer is said in
+   words; the dot before it is the tag the app puts beside a setting's name (Settings,
+   cost_tag): green for yes, amber for a catch, red for no. On a phone the table keeps
+   noobify and one other, picked with the app's chips. */
+.compare { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.9375rem; line-height: 1.45; }
+.compare th, .compare td { padding: 16px 20px; text-align: left; vertical-align: top; font-weight: 400; }
+.compare thead th { padding-top: 18px; padding-bottom: 14px; vertical-align: bottom; font-weight: 600; }
 .th-sub { display: block; margin-top: 2px; font-size: 0.8125rem; font-weight: 400; color: var(--dim); }
-.compare tbody th { font-weight: 600; width: 26%; }
-.compare .us { background: color-mix(in srgb, var(--accent) 7%, transparent); }
-.compare thead .us { color: var(--accent); box-shadow: inset 0 2px 0 var(--accent); }
-.v { display: inline-flex; align-items: center; gap: 7px; color: var(--dim); }
-.v svg { flex: none; }
-.v.yes svg { color: var(--yes); }
-.v.no svg { color: var(--no); }
-.v.part svg { color: var(--part); }
-.us .v { color: var(--text); font-weight: 600; }
-.v sup { font-size: 0.65rem; line-height: 1; }
-.v sup a { color: var(--accent-2); text-decoration: none; padding: 2px; }
-.notes { margin-top: 16px; padding-left: 20px; list-style: decimal; display: grid; gap: 4px; font-size: 0.8125rem; color: var(--dim); max-width: var(--measure); }
+.us-name { display: flex; align-items: center; gap: 8px; }
+.us-name img { width: 20px; height: 20px; }
+.compare tbody th { padding-left: 0; font-weight: 600; }
+.compare tbody > tr > * { border-top: 1px solid var(--border); }
 
-/* Themes: the quick switcher's rows, each with the theme's swatch. */
+/* noobify's column: one tile from its name to its last answer. */
+.compare .us { background: var(--tile); border-inline: 1px solid var(--border); }
+.compare thead .us { border-top: 1px solid var(--border); border-radius: var(--r-tile) var(--r-tile) 0 0; }
+.compare tbody tr:last-child .us { border-bottom: 1px solid var(--border); border-radius: 0 0 var(--r-tile) var(--r-tile); }
+.compare tbody .us .a { font-weight: 600; }
+
+.a { display: grid; grid-template-columns: 7px minmax(0, 1fr); column-gap: 10px; align-items: start; }
+.a i { width: 7px; height: 7px; margin-top: calc(0.725em - 3.5px); border-radius: 50%; background: var(--dot); }
+.a-good { --dot: var(--yes); }
+.a-catch { --dot: var(--catch); }
+.a-no { --dot: var(--no); }
+.compare small { display: block; margin: 6px 0 0 17px; font-size: 0.8125rem; line-height: 1.45; color: var(--dim); }
+
+.cmp-foot { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 10px 32px; margin-top: 20px; font-size: 0.8125rem; color: var(--dim); }
+.cmp-foot p { max-width: var(--measure); }
+.key { display: flex; flex-wrap: wrap; gap: 4px 18px; }
+.key .a { column-gap: 8px; }
+
+/* Which one to set beside noobify, when there's only room for two. */
+.vs { display: none; margin: 0 0 20px; padding: 0; border: 0; min-width: 0; }
+.vs legend { float: left; margin-right: 12px; padding: 0; line-height: 40px; font-size: 0.875rem; color: var(--dim); }
+.vs-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.vs input { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; pointer-events: none; }
+.vs label {
+  display: inline-flex; align-items: center; min-height: 40px; padding: 0 16px;
+  border-radius: 20px; border: 1px solid var(--border); background: var(--hover);
+  font-size: 0.875rem; cursor: pointer; transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.vs label:hover { border-color: var(--border-strong); }
+.vs input:checked + label { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+.vs input:focus-visible + label { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+
+@media (min-width: 900px) {
+  .compare { table-layout: fixed; }
+  .compare .c-feat { width: 21%; }
+  .compare .c-us { width: 25%; }
+}
+@supports selector(:has(*)) {
+  @media (max-width: 899px) {
+    .vs { display: block; }
+    .compare [data-col] { display: none; }
+    .cmp:has(#vs-spotify:checked) [data-col="spotify"],
+    .cmp:has(#vs-ytm:checked) [data-col="ytm"],
+    .cmp:has(#vs-local:checked) [data-col="local"] { display: table-cell; }
+  }
+}
+@media (min-width: 600px) and (max-width: 899px) {
+  .compare tbody th { width: 34%; }
+  .compare td { width: 33%; }
+}
+/* A phone: each question across the top of its row, the two answers under it. */
+@media (max-width: 599px) {
+  .vs legend { float: none; margin-bottom: 8px; line-height: 1.4; }
+  .vs-chips { flex-wrap: nowrap; }
+  .vs label { flex: 1 1 auto; justify-content: center; padding: 0 12px; white-space: nowrap; }
+  .compare, .compare thead, .compare tbody { display: block; }
+  .compare tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 8px; }
+  .compare thead { position: sticky; top: 60px; z-index: 1; background: var(--bg-alt); border-bottom: 1px solid var(--border); }
+  .compare thead td { display: none; }
+  .compare thead th, .compare thead .us { padding: 10px 12px; border: 0; background: none; border-radius: 0; }
+  .compare .th-sub { display: none; }
+  .compare tbody tr { padding: 16px 0; border-top: 1px solid var(--border); }
+  .compare tbody tr:first-child { border-top: 0; }
+  .compare tbody > tr > * { border-top: 0; }
+  .compare tbody th { grid-column: 1 / -1; padding: 0 0 10px; }
+  .compare tbody td { padding: 10px 12px; }
+  .compare tbody .us, .compare tbody tr:last-child .us { border: 1px solid var(--border); border-radius: var(--r-tile); }
+  @supports selector(:has(*)) {
+    .cmp:has(#vs-spotify:checked) [data-col="spotify"],
+    .cmp:has(#vs-ytm:checked) [data-col="ytm"],
+    .cmp:has(#vs-local:checked) [data-col="local"] { display: block; }
+  }
+}
+
+/* Themes: the seven as the app lists its rows, each with the theme's swatch, its name
+   and a few words; the one showing lit as the app lights a chosen row. Beside the
+   window on a wide screen, a grid of the same over it on a narrower one. */
 .themes { display: grid; gap: 20px; }
-.swatches { display: flex; flex-wrap: wrap; gap: 6px; }
+.swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 168px), 1fr)); gap: 6px; }
 .swatches button {
-  display: inline-flex; align-items: center; gap: 10px; min-height: 44px; padding: 6px 14px 6px 8px;
-  border-radius: var(--r-chip); border: 1px solid var(--border); background: var(--tile); color: var(--text);
-  font: 400 0.9375rem/1 var(--font); cursor: pointer;
+  display: grid; grid-template-columns: 28px minmax(0, 1fr); grid-template-rows: auto auto; column-gap: 12px; align-items: center;
+  min-height: 56px; padding: 8px 12px; text-align: left;
+  border-radius: var(--r-tile); border: 1px solid var(--border); background: var(--tile); color: var(--text);
+  font: 400 0.9375rem/1.3 var(--font); cursor: pointer;
   transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 .swatches button:hover { background: var(--hover); }
-.swatches button[aria-pressed="true"] { border-color: var(--accent); background: var(--hover); font-weight: 600; }
+.swatches button[aria-pressed="true"] { border-color: var(--accent); background: var(--hover); }
 .swatches i {
-  width: 24px; height: 24px; border-radius: 50%;
+  grid-row: 1 / 3; width: 28px; height: 28px; border-radius: 50%;
   background: conic-gradient(from 200deg, var(--s1) 0 50%, var(--s2) 50% 75%, var(--s3) 75% 100%);
   box-shadow: inset 0 0 0 1px rgba(128, 128, 140, 0.35);
 }
+.sw-n { font-weight: 600; }
+.sw-d { font-size: 0.8125rem; color: var(--dim); }
+.swatches button { align-content: center; }
 /* Each theme's background and two accents, as src/theme.rs's swatches. */
 .sw-desktop { --s1: #343842; --s2: #d6dae2; --s3: #8096be; }
 .sw-dark { --s1: #09090a; --s2: #30d76e; --s3: #7ec8ff; }
@@ -487,80 +544,104 @@ kbd {
 .theme-frame img.swapping { opacity: 0.35; }
 .theme-frame figcaption { max-width: var(--measure); }
 @media (min-width: 1080px) {
-  .themes { grid-template-columns: 220px 1fr; align-items: start; gap: 32px; }
-  .swatches { flex-direction: column; }
-  .swatches button { width: 100%; }
+  .themes { grid-template-columns: 248px minmax(0, 1fr); align-items: start; gap: 24px; }
+  .swatches { grid-template-columns: 1fr; gap: 2px; padding: 6px; background: var(--tile); border: 1px solid var(--border); border-radius: var(--r-tile); }
+  .swatches button { border-color: transparent; background: none; border-radius: var(--r-menu); }
+  .swatches button:hover { background: var(--hover); }
+  .swatches button[aria-pressed="true"] { background: var(--hover); border-color: transparent; box-shadow: inset 3px 0 0 var(--accent); }
 }
 
-/* Privacy: a short tally, as rows. */
-.privacy { display: grid; }
-.tally { display: grid; border-top: 1px solid var(--border); }
-.tally li {
-  display: grid; grid-template-columns: 1.75rem 1fr; gap: 12px; align-items: baseline; padding: 16px 0;
-  border-bottom: 1px solid var(--border); color: var(--dim);
+/* Privacy: three tiles, each a Settings section: what's on your PC, what never
+   happens, and what goes over the network, a line to each. */
+.trio { display: grid; gap: calc(var(--gap) * 2); }
+.p-tile { grid-template-rows: auto 1fr auto; }
+.p-tile .rows { padding-bottom: 8px; }
+.p-foot {
+  display: grid; gap: 4px; padding: 14px var(--pad) 18px; border-top: 1px solid var(--border);
+  font-size: 0.875rem; color: var(--dim);
 }
-.tally b { font: 600 1.75rem/1 var(--font-display); color: var(--text); font-variant-numeric: tabular-nums; }
-.tally strong { color: var(--text); font-weight: 600; }
-.tally .one b { color: var(--accent); }
-@media (min-width: 1000px) {
-  .privacy { grid-template-columns: 5fr 7fr; gap: 56px; align-items: start; }
-  .privacy .sec-head { position: sticky; top: 100px; margin-bottom: 0; }
-}
+.p-foot code { justify-self: start; padding: 3px 8px; border-radius: var(--r-ctl); background: var(--hover); color: var(--text); font-size: 0.8125rem; }
+@media (min-width: 900px) { .trio { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 
-/* FAQ. */
-.faq-grid { display: grid; }
-@media (min-width: 1000px) {
-  .faq-grid { grid-template-columns: 5fr 7fr; gap: 56px; align-items: start; }
-  .faq-grid .sec-head { margin-bottom: 0; }
-}
-.faq details { border-bottom: 1px solid var(--border); }
-.faq details:first-child { border-top: 1px solid var(--border); }
+/* FAQ: two tiles of questions, a hairline between each as the app's lists have, the
+   app's chevron at the right turning up when one is open. Each is a <details>, so it
+   opens with Enter or Space and is found by the browser's find. */
+.faq { display: grid; gap: calc(var(--gap) * 2); align-items: start; }
+.faq-col { display: block; }
+.faq details + details { border-top: 1px solid var(--border); }
 .faq summary {
   display: flex; justify-content: space-between; align-items: center; gap: 16px;
-  min-height: 56px; padding: 14px 0; cursor: pointer; list-style: none;
-  font-weight: 600; font-size: 1.0625rem; line-height: 1.35;
+  min-height: 60px; padding: 16px var(--pad); cursor: pointer; list-style: none;
+  font-weight: 600; font-size: 1rem; line-height: 1.4;
+  transition: background-color 0.15s ease;
 }
 .faq summary::-webkit-details-marker { display: none; }
-/* The app's chevron: pointing down, turned up when open. */
-.faq summary::after {
-  content: ""; flex: none; width: 8px; height: 8px; margin-right: 4px;
-  border: solid var(--dim); border-width: 0 1.5px 1.5px 0;
-  transform: translateY(-2px) rotate(45deg); transition: transform 0.2s ease;
-}
-.faq summary:hover { color: var(--accent); }
-.faq details[open] summary::after { transform: translateY(2px) rotate(-135deg); }
-.faq details p { padding: 0 0 20px; color: var(--dim); max-width: var(--measure); }
+.faq summary:hover { background: var(--hover); }
+.faq summary:focus-visible { outline-offset: -2px; border-radius: 0; }
+.faq details:first-child summary:focus-visible { border-radius: var(--r-tile) var(--r-tile) 0 0; }
+.faq details:last-child:not([open]) summary:focus-visible { border-radius: 0 0 var(--r-tile) var(--r-tile); }
+.faq summary svg { flex: none; color: var(--dim); transition: transform 0.2s ease; }
+.faq details[open] summary svg { transform: rotate(180deg); color: var(--accent); }
+.faq details p { padding: 0 var(--pad) 20px; max-width: var(--measure); color: var(--dim); font-size: 0.9375rem; }
+.faq details p b { color: var(--text); }
+@media (min-width: 900px) { .faq { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
-/* The last call: the city again, in a window of its own. */
+/* The last call: the city again, in a window of its own. Its words and buttons on
+   one side; on the other what it needs and how it installs, set as the Stats page
+   sets its figures, a small dim label over the value. */
 .get { padding: 24px 0 96px; }
+@media (min-width: 1024px) { .get { padding: 32px 0 120px; } }
 .get-card {
-  position: relative; isolation: isolate; overflow: hidden; text-align: center;
-  display: grid; justify-items: center; gap: 14px;
-  padding: 64px 22px 48px; border-radius: var(--r-tile); border: 1px solid var(--border);
+  position: relative; isolation: isolate; overflow: hidden;
+  display: grid; gap: 32px; align-items: center;
+  padding: 40px var(--pad); border-radius: var(--r-tile); border: 1px solid var(--border);
 }
 .get-sky { position: absolute; inset: 0; z-index: -2; }
 .get-sky img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 80%; }
 .get-card::before {
   content: ""; position: absolute; inset: 0; z-index: -1;
-  background: linear-gradient(180deg, rgba(11, 13, 21, 0.88) 0%, rgba(11, 13, 21, 0.7) 45%, rgba(11, 13, 21, 0.9) 100%);
+  background: linear-gradient(180deg, rgba(11, 13, 21, 0.86) 0%, rgba(11, 13, 21, 0.72) 50%, rgba(11, 13, 21, 0.92) 100%);
 }
-.get-logo { width: 56px; height: 56px; }
-.get-card h2 { font: 600 clamp(2rem, 4vw, 2.75rem)/1.1 var(--font-display); letter-spacing: -0.02em; }
-.get-card > p { max-width: 32em; color: #c9ccd6; font-size: 1.0625rem; text-wrap: balance; }
-.get-card > .btn { margin-top: 6px; }
-.get-card .meta, .get-card .fine { font-size: 0.875rem; color: var(--dim); }
-.get-card .fine { max-width: 440px; }
+.get-logo { width: 48px; height: 48px; }
+.get-main h2 { margin-top: 20px; font: 600 clamp(2rem, 4vw, 2.75rem)/1.1 var(--font-display); letter-spacing: -0.02em; }
+.get-main > p { margin-top: 12px; max-width: 30em; color: #c9ccd6; font-size: 1.0625rem; }
+.get-main .cta { margin-top: 24px; }
+.get-spec {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px;
+  border-radius: var(--r-tile); border: 1px solid var(--border); overflow: hidden;
+  background: var(--border);
+}
+.get-spec div { display: grid; align-content: start; gap: 2px; padding: 14px 18px; background: rgba(14, 17, 25, 0.82); }
+.get-spec dt { font-size: 0.8125rem; color: var(--dim); }
+.get-spec dd { font-weight: 600; font-size: 0.9375rem; line-height: 1.4; }
+.get-spec .get-warn { grid-column: 1 / -1; }
+.get-spec .get-warn dd { font-weight: 400; color: var(--dim); font-size: 0.875rem; }
+.get-spec .get-warn b { color: var(--text); }
+@media (max-width: 459px) { .get-spec { grid-template-columns: minmax(0, 1fr); } }
+@media (min-width: 960px) {
+  .get-card { grid-template-columns: minmax(0, 1fr) minmax(0, 30rem); gap: 56px; padding: 64px; }
+}
 
-/* Footer. */
-.foot { padding: 48px 0 40px; border-top: 1px solid var(--border); font-size: 0.9375rem; }
-.foot-in { display: grid; gap: 24px; }
-.foot-brand p { margin-top: 6px; color: var(--dim); }
-.foot-links { display: flex; flex-wrap: wrap; gap: 0 22px; }
-.foot-links a { display: inline-flex; align-items: center; min-height: 44px; text-decoration: none; }
-.foot-links a:hover { color: var(--accent); }
-.colophon { margin-top: 32px; display: grid; gap: 8px; font-size: 0.8125rem; color: var(--dim); }
-.colophon p { max-width: var(--measure); }
-@media (min-width: 800px) { .foot-in { grid-template-columns: 1fr auto; align-items: center; } }
+/* Footer: the name and what it is, then the links in two short columns headed as
+   Settings heads its sections, then the credits under a hairline. */
+.foot { padding: 56px 0 40px; border-top: 1px solid var(--border); background: var(--bg-alt); font-size: 0.9375rem; }
+.foot-in { display: grid; gap: 32px; }
+.foot-brand p { margin-top: 4px; color: var(--dim); }
+.foot-brand .brand { min-height: 36px; }
+.foot-nav { display: grid; grid-template-columns: repeat(2, max-content); gap: 48px; }
+.foot-nav .tag { margin-bottom: 4px; }
+.foot-nav a { display: inline-flex; align-items: center; min-height: 36px; text-decoration: none; color: var(--text); }
+.foot-nav a:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; }
+.colophon {
+  display: grid; gap: 8px; margin-top: 40px; padding-top: 20px; border-top: 1px solid var(--border);
+  font-size: 0.8125rem; line-height: 1.55; color: var(--dim);
+}
+.colophon p { max-width: 80ch; }
+@media (max-width: 899px) { .foot-nav a { min-height: 44px; } }
+@media (min-width: 720px) {
+  .foot-in { grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
+  .foot-nav { gap: 72px; }
+}
 
 /* Coming in as they're reached. Only with scripts on and motion allowed. */
 @media (prefers-reduced-motion: no-preference) {
@@ -569,5 +650,5 @@ kbd {
 }
 @media (prefers-reduced-motion: reduce) {
   .lamp { animation: none; }
-  .btn, .swatches button, .theme-frame img { transition: none; }
+  .btn, .swatches button, .theme-frame img, .vs label, .faq summary, .faq summary svg { transition: none; }
 }
