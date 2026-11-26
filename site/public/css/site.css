@@ -1,5 +1,15 @@
-/* noobify.xyz: the app's own look. Ember's colours by night, Light's by day, and
-   JetBrains Mono, the app's font, for everything that isn't a paragraph. */
+/* noobify.xyz: the app's own look, and JetBrains Mono, the app's font, for everything
+   that isn't a paragraph.
+
+   Colours are tokens, in three layers:
+   1. A look: the page's own palette, by night and by day. Three are on trial, picked
+      with ?look=a|b|c (site.js sets data-look; a is the default):
+        a  Ember glass:  Midnight's black, Clear's frosted panels, Dark's greys, Ember's fire
+        b  Skyline night: the logo's ink, violet and sky, with Skyline's lamplight
+        c  Frost:        Clear's ice blue and lilac on Midnight's black, under glass
+   2. A theme: the themes section's buttons paint the page in one of the app's themes
+      (data-theme, colours from src/theme.rs), over whichever look it has.
+   3. Everything below the tokens uses only the tokens. */
 
 @font-face {
   font-family: "JetBrains Mono";
@@ -9,46 +19,202 @@
   font-display: swap;
 }
 
+/* What every look shares. */
 :root {
-  --bg: #0f0a08;
-  --bg-alt: #160f0c;
-  --surface: rgba(36, 25, 20, 0.62);
-  --surface-solid: #1d1410;
-  --border: rgba(255, 196, 150, 0.14);
-  --border-strong: rgba(255, 196, 150, 0.26);
-  --text: #f8ede3;
-  --dim: #c3ab99;
-  --accent: #ff8a40;
-  --accent-2: #ffca7a;
-  --on-accent: #1a0f08;
-  --glow: rgba(255, 138, 64, 0.22);
-  --shadow: 0 30px 80px -30px rgba(0, 0, 0, 0.8), 0 0 0 1px var(--border);
   --mono: "JetBrains Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --radius: 14px;
   --gutter: 16px;
   --max: 1180px;
+  --shadow: 0 30px 80px -30px var(--shade), 0 0 0 1px var(--border);
+}
+
+/* a, Ember glass, by night: true black, panels of smoked glass with a light edge,
+   neutral greys, and Ember's orange into amber as the only colour. */
+:root {
+  --bg: #000000;
+  --bg-alt: #08080a;
+  --surface: rgba(255, 255, 255, 0.05);
+  --surface-solid: #111113;
+  --border: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.22);
+  --edge: rgba(255, 255, 255, 0.09);
+  --blur: 18px;
+  --text: #f0f0f0;
+  --dim: #a3a3aa;
+  --accent: #ff8a40;
+  --accent-2: #ffca7a;
+  --spark: #ffca7a;
+  --ify: var(--accent);
+  --on-accent: #140b05;
+  --glow: rgba(255, 138, 64, 0.26);
+  --glow-1: rgba(255, 120, 48, 0.24);
+  --glow-2: rgba(255, 190, 110, 0.12);
+  --glow-3: rgba(255, 90, 40, 0.16);
+  --shade: rgba(0, 0, 0, 0.9);
   color-scheme: dark;
 }
 
+/* b, Skyline night: the logo's ink and its violet into sky, Skyline's navy tiles,
+   and its lamplight amber kept for small things (the "ify", the sparks). */
+:root[data-look="b"] {
+  --bg: #0b0c12;
+  --bg-alt: #10131c;
+  --surface: rgba(22, 26, 38, 0.62);
+  --surface-solid: #151a26;
+  --border: rgba(160, 180, 230, 0.13);
+  --border-strong: rgba(160, 180, 230, 0.26);
+  --edge: rgba(200, 210, 255, 0.07);
+  --blur: 14px;
+  --text: #eceef6;
+  --dim: #a3abc2;
+  --accent: #9b7dff;
+  --accent-2: #78c8ff;
+  --spark: #ecb870;
+  --ify: var(--spark);
+  --on-accent: #0e0e12;
+  --glow: rgba(155, 125, 255, 0.26);
+  --glow-1: rgba(155, 125, 255, 0.34);
+  --glow-2: rgba(120, 200, 255, 0.2);
+  --glow-3: rgba(236, 184, 112, 0.14);
+  --shade: rgba(2, 3, 10, 0.85);
+}
+
+/* c, Frost: black under frosted glass, Clear's ice blue with lilac beside it. */
+:root[data-look="c"] {
+  --bg: #000000;
+  --bg-alt: #06070b;
+  --surface: rgba(200, 220, 255, 0.05);
+  --surface-solid: #0e1118;
+  --border: rgba(210, 225, 255, 0.12);
+  --border-strong: rgba(210, 225, 255, 0.24);
+  --edge: rgba(230, 240, 255, 0.1);
+  --blur: 20px;
+  --text: #eef3fa;
+  --dim: #a4aec0;
+  --accent: #6ec4ff;
+  --accent-2: #c4acff;
+  --spark: #c4acff;
+  --ify: var(--accent);
+  --on-accent: #061019;
+  --glow: rgba(110, 196, 255, 0.24);
+  --glow-1: rgba(110, 196, 255, 0.28);
+  --glow-2: rgba(196, 172, 255, 0.22);
+  --glow-3: rgba(150, 230, 255, 0.1);
+  --shade: rgba(0, 0, 0, 0.9);
+}
+
+/* By day, each look on its own paper, its colours deepened to read on it. */
 @media (prefers-color-scheme: light) {
   :root {
-    --bg: #f0ece4;
-    --bg-alt: #e8e2d7;
-    --surface: rgba(252, 250, 246, 0.85);
-    --surface-solid: #fcfaf6;
-    --border: rgba(80, 60, 40, 0.16);
-    --border-strong: rgba(80, 60, 40, 0.28);
-    --text: #1e1a16;
-    --dim: #5e564d;
-    --accent: #c23c1a;
-    --accent-2: #16688a;
+    --bg: #f6f5f3;
+    --bg-alt: #eeece9;
+    --surface: rgba(255, 255, 255, 0.72);
+    --surface-solid: #ffffff;
+    --border: rgba(20, 20, 24, 0.12);
+    --border-strong: rgba(20, 20, 24, 0.24);
+    --edge: rgba(255, 255, 255, 0.9);
+    --text: #161616;
+    --dim: #55555c;
+    --accent: #b23f0c;
+    --accent-2: #8a5200;
+    --spark: #8a5200;
     --on-accent: #ffffff;
-    --glow: rgba(194, 60, 26, 0.14);
-    --shadow: 0 30px 70px -34px rgba(60, 40, 20, 0.45), 0 0 0 1px var(--border);
+    --glow: rgba(230, 100, 30, 0.2);
+    --glow-1: rgba(255, 140, 60, 0.22);
+    --glow-2: rgba(255, 200, 120, 0.22);
+    --glow-3: rgba(255, 110, 60, 0.12);
+    --shade: rgba(40, 30, 20, 0.3);
     color-scheme: light;
   }
+  :root[data-look="b"] {
+    --bg: #f4f3f8;
+    --bg-alt: #ebe9f3;
+    --surface: rgba(255, 255, 255, 0.82);
+    --surface-solid: #ffffff;
+    --border: rgba(40, 36, 80, 0.13);
+    --border-strong: rgba(40, 36, 80, 0.26);
+    --edge: rgba(255, 255, 255, 0.9);
+    --text: #15141f;
+    --dim: #4f4e66;
+    --accent: #5b3fd6;
+    --accent-2: #0b6a96;
+    --spark: #8f5300;
+    --on-accent: #ffffff;
+    --glow: rgba(91, 63, 214, 0.18);
+    --glow-1: rgba(120, 90, 255, 0.2);
+    --glow-2: rgba(80, 180, 255, 0.18);
+    --glow-3: rgba(236, 184, 112, 0.2);
+    --shade: rgba(40, 36, 90, 0.3);
+  }
+  :root[data-look="c"] {
+    --bg: #f3f6fa;
+    --bg-alt: #e9eef5;
+    --surface: rgba(255, 255, 255, 0.72);
+    --surface-solid: #ffffff;
+    --border: rgba(20, 40, 80, 0.12);
+    --border-strong: rgba(20, 40, 80, 0.24);
+    --edge: rgba(255, 255, 255, 0.95);
+    --text: #0f1620;
+    --dim: #4a5568;
+    --accent: #0a64a0;
+    --accent-2: #6544c8;
+    --spark: #6544c8;
+    --on-accent: #ffffff;
+    --glow: rgba(10, 100, 160, 0.16);
+    --glow-1: rgba(90, 180, 255, 0.24);
+    --glow-2: rgba(170, 140, 255, 0.2);
+    --glow-3: rgba(150, 230, 255, 0.2);
+    --shade: rgba(20, 40, 80, 0.28);
+  }
 }
+
+/* The app's themes, over any look: src/theme.rs's colours, deepened only where they
+   wouldn't read as text. Each brings its own night or day, as it does in the app. */
+:root[data-theme] { --ify: var(--accent); }
+:root[data-theme="dark"] {
+  --bg: #09090a; --bg-alt: #111113; --surface: rgba(27, 27, 30, 0.62); --surface-solid: #1b1b1e;
+  --border: rgba(255, 255, 255, 0.1); --border-strong: rgba(255, 255, 255, 0.2); --edge: rgba(255, 255, 255, 0.05);
+  --text: #f0f0f0; --dim: #9e9ea4; --accent: #30d76e; --accent-2: #7ec8ff; --spark: #7ec8ff; --on-accent: #09090a;
+  --glow: rgba(48, 215, 110, 0.2); --glow-1: rgba(48, 215, 110, 0.16); --glow-2: rgba(126, 200, 255, 0.1); --glow-3: rgba(48, 215, 110, 0.08);
+  --shade: rgba(0, 0, 0, 0.85); color-scheme: dark;
+}
+:root[data-theme="midnight"] {
+  --bg: #000000; --bg-alt: #07070a; --surface: rgba(12, 12, 16, 0.9); --surface-solid: #0c0c10;
+  --border: rgba(255, 255, 255, 0.1); --border-strong: rgba(255, 255, 255, 0.2); --edge: rgba(255, 255, 255, 0.04);
+  --text: #dddee2; --dim: #868993; --accent: #7783ff; --accent-2: #7aa2ff; --spark: #7aa2ff; --on-accent: #000000;
+  --glow: rgba(96, 110, 245, 0.22); --glow-1: rgba(96, 110, 245, 0.18); --glow-2: rgba(122, 162, 255, 0.1); --glow-3: rgba(96, 110, 245, 0.08);
+  --shade: rgba(0, 0, 0, 0.9); color-scheme: dark;
+}
+:root[data-theme="light"] {
+  --bg: #f0ece4; --bg-alt: #e8e2d7; --surface: rgba(252, 250, 246, 0.85); --surface-solid: #fcfaf6;
+  --border: rgba(80, 60, 40, 0.16); --border-strong: rgba(80, 60, 40, 0.28); --edge: rgba(255, 255, 255, 0.8);
+  --text: #1e1a16; --dim: #5e564d; --accent: #b8371a; --accent-2: #16688a; --spark: #16688a; --on-accent: #ffffff;
+  --glow: rgba(194, 60, 26, 0.14); --glow-1: rgba(194, 60, 26, 0.12); --glow-2: rgba(22, 104, 138, 0.12); --glow-3: rgba(194, 60, 26, 0.06);
+  --shade: rgba(60, 40, 20, 0.35); color-scheme: light;
+}
+:root[data-theme="ember"] {
+  --bg: #0f0a08; --bg-alt: #160f0c; --surface: rgba(36, 25, 20, 0.62); --surface-solid: #1d1410;
+  --border: rgba(255, 196, 150, 0.14); --border-strong: rgba(255, 196, 150, 0.26); --edge: rgba(255, 196, 150, 0.06);
+  --text: #f8ede3; --dim: #c3ab99; --accent: #ff8a40; --accent-2: #ffca7a; --spark: #ffca7a; --on-accent: #1a0f08;
+  --glow: rgba(255, 138, 64, 0.22); --glow-1: rgba(255, 138, 64, 0.2); --glow-2: rgba(255, 202, 122, 0.12); --glow-3: rgba(255, 138, 64, 0.08);
+  --shade: rgba(0, 0, 0, 0.8); color-scheme: dark;
+}
+:root[data-theme="skyline"] {
+  --bg: #0d1018; --bg-alt: #131722; --surface: rgba(22, 26, 36, 0.66); --surface-solid: #161a24;
+  --border: rgba(160, 180, 230, 0.14); --border-strong: rgba(160, 180, 230, 0.26); --edge: rgba(200, 210, 255, 0.06);
+  --text: #eef0f6; --dim: #a6adc0; --accent: #ecb870; --accent-2: #80a0dc; --spark: #ecb870; --on-accent: #161a24;
+  --glow: rgba(236, 184, 112, 0.2); --glow-1: rgba(128, 160, 220, 0.18); --glow-2: rgba(236, 184, 112, 0.14); --glow-3: rgba(236, 184, 112, 0.1);
+  --shade: rgba(2, 4, 10, 0.85); color-scheme: dark;
+}
+:root[data-theme="clear"] {
+  --bg: #12141a; --bg-alt: #181b22; --surface: rgba(255, 255, 255, 0.07); --surface-solid: #1c2029;
+  --border: rgba(255, 255, 255, 0.17); --border-strong: rgba(255, 255, 255, 0.3); --edge: rgba(255, 255, 255, 0.12);
+  --text: #f6f7fa; --dim: #c8ccd6; --accent: #6ec4ff; --accent-2: #c4acff; --spark: #c4acff; --on-accent: #12141a;
+  --glow: rgba(110, 196, 255, 0.2); --glow-1: rgba(110, 196, 255, 0.16); --glow-2: rgba(196, 172, 255, 0.14); --glow-3: rgba(110, 196, 255, 0.08);
+  --shade: rgba(0, 0, 0, 0.8); color-scheme: dark;
+}
+
 
 *, *::before, *::after { box-sizing: border-box; }
 
@@ -62,6 +228,7 @@ html {
 body {
   margin: 0;
   background: var(--bg);
+  transition: background-color 0.45s, color 0.45s;
   color: var(--text);
   font: 17px/1.6 var(--sans);
   -webkit-font-smoothing: antialiased;
@@ -146,6 +313,16 @@ b { font-weight: 650; color: var(--text); }
   text-decoration: none;
 }
 
+.ify { color: var(--ify); }
+
+/* The logo, drawn as src/logo.rs draws it and tinted as the app tints it: the
+   accent into the second accent, with the "n" in the ground's colour. */
+.logo { flex: none; }
+.logo .from { stop-color: var(--accent); }
+.logo .to { stop-color: var(--accent-2); }
+.logo .n { stroke: var(--bg); }
+.logo-big { filter: drop-shadow(0 16px 30px var(--glow)); margin-bottom: 16px; }
+
 .nav {
   display: none;
   gap: 4px;
@@ -179,17 +356,19 @@ b { font-weight: 650; color: var(--text); }
   border-radius: 999px;
   background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 70%, var(--accent-2)));
   color: var(--on-accent);
-  box-shadow: 0 10px 30px -10px var(--glow), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  box-shadow: 0 10px 30px -10px var(--glow), inset 0 1px 0 rgba(255, 255, 255, 0.22);
   transition: transform 0.2s, box-shadow 0.2s, filter 0.2s;
 }
-.btn:hover { transform: translateY(-1px); filter: brightness(1.06); box-shadow: 0 14px 36px -10px var(--glow), inset 0 1px 0 rgba(255, 255, 255, 0.3); }
+.btn:hover { transform: translateY(-1px); filter: brightness(1.06); box-shadow: 0 14px 36px -10px var(--glow), inset 0 1px 0 rgba(255, 255, 255, 0.28); }
 .btn:active { transform: translateY(0); }
 .btn-small { font-size: 14px; padding: 9px 16px; }
 .btn-big { font-size: 1.05rem; padding: 16px 26px; }
 .btn-ghost {
   background: var(--surface);
   color: var(--text);
-  box-shadow: inset 0 0 0 1px var(--border-strong);
+  -webkit-backdrop-filter: blur(var(--blur));
+  backdrop-filter: blur(var(--blur));
+  box-shadow: inset 0 0 0 1px var(--border-strong), inset 0 1px 0 var(--edge);
   font-size: 1rem;
   padding: 15px 22px;
 }
@@ -207,9 +386,12 @@ b { font-weight: 650; color: var(--text); }
   inset: -20% -10% auto;
   height: 900px;
   z-index: -1;
+  /* the look's first light high on the right, its second high on the left, and a
+     small point of the third */
   background:
-    radial-gradient(50% 45% at 70% 30%, var(--glow), transparent 70%),
-    radial-gradient(40% 40% at 20% 10%, color-mix(in srgb, var(--accent-2) 16%, transparent), transparent 70%);
+    radial-gradient(48% 42% at 72% 28%, var(--glow-1), transparent 70%),
+    radial-gradient(42% 40% at 18% 12%, var(--glow-2), transparent 70%),
+    radial-gradient(16% 14% at 86% 46%, var(--glow-3), transparent 70%);
   filter: blur(10px);
 }
 .hero-copy { text-align: center; }
@@ -256,8 +438,8 @@ b { font-weight: 650; color: var(--text); }
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 10px var(--accent);
+  background: var(--spark);
+  box-shadow: 0 0 10px var(--spark);
 }
 
 .shot.hero-shot { margin-top: 56px; }
@@ -297,6 +479,8 @@ b { font-weight: 650; color: var(--text); }
   padding: 14px 16px 18px;
   border-radius: 0 0 var(--radius) var(--radius);
   background: var(--surface);
+  -webkit-backdrop-filter: blur(var(--blur));
+  backdrop-filter: blur(var(--blur));
   box-shadow: var(--shadow);
   font: 13.5px/1.5 var(--mono);
 }
@@ -321,8 +505,21 @@ b { font-weight: 650; color: var(--text); }
 .disk figcaption { margin-top: 12px; font: 13px var(--mono); color: var(--dim); }
 
 /* Sections. */
-.band { padding: 88px 0; }
-.band-alt { background: var(--bg-alt); border-block: 1px solid var(--border); }
+.band { padding: 88px 0; position: relative; isolation: isolate; overflow: hidden; }
+.band-alt { background: var(--bg-alt); border-block: 1px solid var(--border); transition: background-color 0.45s; }
+/* A soft pool of the look's light behind some sections, for the glass to frost. */
+.band-alt::before, #one-place::before, #looks::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  width: min(760px, 110vw);
+  height: 560px;
+  top: 6%;
+  left: -14%;
+  pointer-events: none;
+  background: radial-gradient(closest-side, var(--glow-2), transparent);
+}
+#one-place::before, #looks::before { left: auto; right: -14%; background: radial-gradient(closest-side, var(--glow-1), transparent); }
 
 .head { max-width: 760px; margin-bottom: 40px; }
 .head p:not(.eyebrow) { color: var(--dim); font-size: 1.08rem; }
@@ -393,6 +590,11 @@ b { font-weight: 650; color: var(--text); }
   display: grid;
   gap: 14px;
 }
+.cards li, .facts li, .faq details, .mini-card {
+  -webkit-backdrop-filter: blur(var(--blur));
+  backdrop-filter: blur(var(--blur));
+  box-shadow: inset 0 1px 0 var(--edge);
+}
 .cards li {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -419,8 +621,8 @@ b { font-weight: 650; color: var(--text); }
   width: min(290px, 52%);
   border-radius: 12px;
   overflow: hidden;
-  background: #1c1a1d;
-  box-shadow: 0 30px 70px -20px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(255, 255, 255, 0.1);
+  background: var(--surface-solid);
+  box-shadow: 0 30px 70px -20px var(--shade), 0 0 0 1px var(--border-strong);
 }
 .party-panel img { width: 100%; }
 @media (max-width: 619px) {
@@ -506,7 +708,24 @@ b { font-weight: 650; color: var(--text); }
   transition: color 0.2s, border-color 0.2s, background 0.2s;
 }
 .theme-tabs button:hover { color: var(--text); border-color: var(--border-strong); }
+.theme-tabs button { display: inline-flex; align-items: center; gap: 9px; }
 .theme-tabs button[aria-pressed="true"] { color: var(--on-accent); background: var(--accent); border-color: var(--accent); }
+/* Each theme's ground and two accents, as the app's quick switcher shows them. */
+.swatch { display: inline-flex; }
+.swatch i {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1.5px var(--surface-solid);
+}
+.swatch i + i { margin-left: -4px; }
+.sw-desktop i:nth-child(1) { background: #343842; } .sw-desktop i:nth-child(2) { background: #d6dae2; } .sw-desktop i:nth-child(3) { background: #8096be; }
+.sw-dark i:nth-child(1) { background: #09090a; } .sw-dark i:nth-child(2) { background: #30d76e; } .sw-dark i:nth-child(3) { background: #7ec8ff; }
+.sw-midnight i:nth-child(1) { background: #000000; } .sw-midnight i:nth-child(2) { background: #606ef5; } .sw-midnight i:nth-child(3) { background: #7aa2ff; }
+.sw-light i:nth-child(1) { background: #f0ece4; } .sw-light i:nth-child(2) { background: #c23c1a; } .sw-light i:nth-child(3) { background: #16688a; }
+.sw-ember i:nth-child(1) { background: #0f0a08; } .sw-ember i:nth-child(2) { background: #ff8a40; } .sw-ember i:nth-child(3) { background: #ffca7a; }
+.sw-skyline i:nth-child(1) { background: #161a24; } .sw-skyline i:nth-child(2) { background: #ecb870; } .sw-skyline i:nth-child(3) { background: #80a0dc; }
+.theme-note { margin: 0 0 18px; font: 13px var(--mono); color: var(--dim); }
 
 .theme-track {
   display: grid;
@@ -535,7 +754,7 @@ b { font-weight: 650; color: var(--text); }
   border-radius: var(--radius);
   padding: 20px;
 }
-.mini-card picture { border-radius: 10px; overflow: hidden; box-shadow: 0 16px 40px -16px rgba(0, 0, 0, 0.7); max-width: 420px; }
+.mini-card picture { border-radius: 10px; overflow: hidden; box-shadow: 0 16px 40px -16px var(--shade); max-width: 420px; }
 .mini-card p { color: var(--dim); margin: 0; }
 @media (min-width: 720px) {
   .mini-card { grid-template-columns: auto 1fr; gap: 28px; }
@@ -613,10 +832,11 @@ b { font-weight: 650; color: var(--text); }
   position: absolute;
   inset: 10% 15%;
   z-index: -1;
-  background: radial-gradient(closest-side, var(--glow), transparent);
+  background:
+    radial-gradient(closest-side at 40% 50%, var(--glow-1), transparent),
+    radial-gradient(closest-side at 64% 46%, var(--glow-2), transparent);
 }
 .final-in { display: grid; justify-items: center; gap: 6px; }
-.final-in img { margin-bottom: 16px; filter: drop-shadow(0 16px 30px var(--glow)); }
 .final-in p { color: var(--dim); max-width: 520px; }
 .final-in .btn { margin: 12px 0 18px; }
 
@@ -651,5 +871,5 @@ b { font-weight: 650; color: var(--text); }
   html { scroll-behavior: auto; }
   .js .reveal { opacity: 1; transform: none; transition: none; }
   .js .party-panel.playing .row1, .js .party-panel.playing .row2, .js .party-panel.playing .row3, .js .party-panel.playing .row4 { animation: none; }
-  .btn, .cards li { transition: none; }
+  .btn, .cards li, body, .band-alt { transition: none; }
 }
