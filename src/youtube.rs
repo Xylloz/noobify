@@ -3926,41 +3926,56 @@ mod tests {
         begun.elapsed()
     }
 
+    /// The fake download that hangs: says nothing for about a minute, holding the pipe
+    /// from a process of its own (as yt-dlp's launcher does), unless it is stopped.
+    #[cfg(windows)]
+    const HANGS: &str = "ping -n 60 127.0.0.1 >nul";
+    /// Well short of `HANGS` ending by itself: a download done by then was stopped, not
+    /// waited on. (Not a measure of how quickly: these tests share the PC with the rest
+    /// of the suite and whatever else runs on it, so a stop that takes a second and a
+    /// half on its own now and then takes several.)
+    #[cfg(windows)]
+    const STOPPED_BY: Duration = Duration::from_secs(30);
+
     // (One test, as the fake download is shared by all of them.)
     #[cfg(windows)]
     #[test]
     fn a_download_that_hangs_is_stopped_and_only_a_whole_one_is_kept() {
         // (YouTube not held by another test meanwhile: the fake download passes its gate.)
         let _lock = crate::limits::tests::lock();
-        // Sends nothing, and holds the pipe from a process of its own (as yt-dlp's
-        // launcher does): stopped in time, saying why, rather than waited on for good.
+        // Sends nothing: stopped, saying why, rather than waited on for good.
         let silent = job("silent");
-        let took = fill_with(&silent, "ping -n 60 127.0.0.1 >nul");
-        assert!(took < Duration::from_secs(6), "took {took:?}");
+        let took = fill_with(&silent, HANGS);
+        assert!(took < STOPPED_BY, "took {took:?}");
         assert_eq!((silent.bytes.load(Ordering::Relaxed), silent.whole.load(Ordering::Relaxed)), (0, false));
         assert_eq!(*silent.why.lock().unwrap(), "YouTube didn't send this song in time");
         // Sends a little, then stalls: stopped, and what came is not the whole song.
         let stalled = job("stalled");
-        let took = fill_with(&stalled, "echo some audio & ping -n 60 127.0.0.1 >nul");
-        assert!(took < Duration::from_secs(6), "took {took:?}");
+        let took = fill_with(&stalled, &format!("echo some audio & {HANGS}"));
+        assert!(took < STOPPED_BY, "took {took:?}");
         assert!(stalled.bytes.load(Ordering::Relaxed) > 0 && !stalled.whole.load(Ordering::Relaxed));
         // Sends it all and finishes: whole.
         let whole = job("whole");
         fill_with(&whole, "echo all of the audio");
         assert!(whole.bytes.load(Ordering::Relaxed) > 0 && whole.whole.load(Ordering::Relaxed));
-        // Let go of while it says nothing: stopped at once, not at its next word.
+        // Let go of while it says nothing: stopped then, by being let go of, not later
+        // by the guard once it has waited its time for the first bytes.
         let dropped = Arc::new(job("dropped"));
-        *FAKE_DOWNLOAD.lock().unwrap() = Some("ping -n 60 127.0.0.1 >nul".into());
+        *FAKE_DOWNLOAD.lock().unwrap() = Some(HANGS.into());
         let running = dropped.clone();
-        let begun = std::time::Instant::now();
         let filling = std::thread::spawn(move || fill(&running, &Source::Video("test".into(), None), true));
-        std::thread::sleep(Duration::from_millis(400));
+        // (Let go of once it is under way, however long starting it takes here.)
+        let begun = std::time::Instant::now();
+        while dropped.proc.lock().unwrap().is_none() && begun.elapsed() < STOPPED_BY {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         dropped.cancel.store(true, Ordering::Relaxed);
         if let Some(child) = dropped.proc.lock().unwrap().as_mut() {
             crate::procs::kill(child);
         }
         filling.join().unwrap();
-        assert!(begun.elapsed() < Duration::from_millis(1400), "took {:?}", begun.elapsed());
+        assert!(begun.elapsed() < STOPPED_BY, "took {:?}", begun.elapsed());
+        assert_eq!(*dropped.why.lock().unwrap(), "", "stopped by the guard, not by being let go of");
         *FAKE_DOWNLOAD.lock().unwrap() = None;
         let _ = std::fs::remove_file(&dropped.path);
     }
