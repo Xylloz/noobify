@@ -1155,6 +1155,7 @@ impl Engine {
 
     /// Starts the current queue entry, from Spotify or YouTube.
     async fn load(&mut self) {
+        started_now();
         self.yt = None;
         let Some(track) = self.state.locked().current().cloned() else { return };
         {
@@ -1911,6 +1912,21 @@ fn hotkeys() {
             woke();
         }
     }
+}
+
+/// When the last songs were started (picked, skipped to, or come to in turn).
+static STARTS: std::sync::Mutex<Vec<Instant>> = std::sync::Mutex::new(Vec::new());
+
+fn started_now() {
+    let mut s = STARTS.lock().unwrap();
+    s.retain(|t| t.elapsed() < std::time::Duration::from_secs(600));
+    s.push(Instant::now());
+}
+
+/// How many songs were started in the last `within`: changing songs quickly is what
+/// "skipping" means to the listener, unlike pages opened (which ask YouTube too).
+pub fn starts_within(within: std::time::Duration) -> usize {
+    STARTS.lock().unwrap().iter().filter(|t| t.elapsed() < within).count()
 }
 
 #[cfg(test)]

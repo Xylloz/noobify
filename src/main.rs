@@ -3146,17 +3146,17 @@ impl App {
         }
         let was = said.map_or(youtube::Pace::Calm, |(p, _)| p);
         let now = if youtube::refused() { youtube::Pace::Calm } else { youtube::pace() };
-        // "Skipping fast" only when songs are being started quickly (a song's page and
-        // its audio are asked as it starts), not after a search's own lookups.
-        let skipping = youtube::asks_of(&["page", "audio"], Duration::from_secs(180)) >= 6;
+        // "Changing songs quickly" only when songs are being started quickly: not after
+        // opening pages (an artist's or an album's asks YouTube too) or a search.
+        let skipping = crate::player::starts_within(Duration::from_secs(60)) >= 4;
         let speak = now > was && (now == youtube::Pace::Hot || skipping);
         // The highest said so far is kept until calm again, so it isn't said twice.
         *said = Some((if now == youtube::Pace::Calm { now } else if speak { now.max(was) } else { was }, Instant::now()));
         if speak {
             drop(said);
             let words = match now {
-                youtube::Pace::Busy => "Skipping fast: songs not on this PC start a moment after you land on them, so YouTube doesn't limit noobify.",
-                _ => "That's close to YouTube's limit: songs not on this PC wait a few seconds, and music videos pause for a few minutes. Songs on this PC still play at once.",
+                youtube::Pace::Busy => "You're changing songs quickly, so noobify waits a moment before loading each one from YouTube. That keeps YouTube from limiting you. Songs on this PC still start at once.",
+                _ => "noobify has asked YouTube for a lot in the last few minutes, so for now songs not on this PC take a few seconds to start and music videos wait. That keeps YouTube from limiting you. Songs on this PC still play at once.",
             };
             self.say(words.to_owned(), None);
         }
