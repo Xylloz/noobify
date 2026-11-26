@@ -2264,7 +2264,10 @@ impl App {
     fn dig_from_disk(&mut self) {
         let Some(key) = page_key(&Nav::YouTube("crates:dig".into())) else { return };
         let kept = std::fs::read_to_string(dig_file()).ok().and_then(|s| serde_json::from_str::<(String, u64, Page)>(&s).ok());
-        if let Some((k, made, page)) = kept {
+        if let Some((k, made, mut page)) = kept {
+            // (Its label is not kept on disk, and the Dig's tabs, filters and endless
+            // shuffle all go by it.)
+            page.label = "dig";
             // A week at most: what the crates hold moves on.
             if k == key && now_secs().saturating_sub(made) < 7 * 86400 && !page.tracks.is_empty() {
                 self.ready.insert(key, (Instant::now(), page));
