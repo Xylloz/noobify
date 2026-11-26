@@ -21,7 +21,7 @@ binding = "ASSETS"
 not_found_handling = "404-page"
 # The relay's paths (RELAY_PATHS in src/index.js) reach the script; every other request
 # is a file, or the 404 page, without it.
-run_worker_first = ["/play", "/song", "/download", "/get", "/discord/*", "/room/*"]
+run_worker_first = ["/play", "/p/*", "/song", "/download", "/get", "/discord/*", "/room/*"]
 
 [[services]]
 binding = "RELAY"

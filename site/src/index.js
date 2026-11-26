@@ -16,4 +16,4 @@ export default {
 
 // The relay's own paths (relay/src/index.js): kept in step with `run_worker_first` in
 // wrangler.toml. A path ending in "/" takes everything under it.
-const RELAY_PATHS = ["/play", "/song", "/download", "/get", "/discord/", "/room/"];
+const RELAY_PATHS = ["/play", "/p/", "/song", "/download", "/get", "/discord/", "/room/"];
