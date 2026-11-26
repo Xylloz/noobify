@@ -1187,7 +1187,7 @@ fn keep_page(file: std::path::PathBuf, page: Page) {
 
 /// Downloads the songs of `tracks` not in the bank yet; how many that is.
 fn fetch_missing(tracks: &[Track], pri: jobs::Pri) -> usize {
-    let sources: Vec<_> = tracks.iter().filter(|t| !t.unloaded() && !youtube::is_banked(t)).filter_map(|t| youtube::source_for(t, true)).collect();
+    let sources: Vec<_> = tracks.iter().filter(|t| !t.unloaded() && !youtube::is_own(t)).filter_map(|t| youtube::source_for(t, true)).collect();
     let n = sources.len();
     youtube::preload(pri, sources);
     n

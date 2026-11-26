@@ -296,8 +296,31 @@ pub(crate) fn sound_stand_in(t: &Track) -> Option<String> {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     let (query, ..) = words(t);
     let found = paced(&LAST, Duration::from_secs(1), || crate::youtube::sound_search(&query, 10));
-    let fitting: Vec<Track> = found.into_iter().map(|(c, _)| c).filter(|c| fits(t, c)).collect();
+    let fitting: Vec<Track> = found.into_iter().map(|(c, _)| c).filter(|c| same_release(t, c)).collect();
     crate::youtube::sound_playable(fitting).into_iter().next().map(|c| c.uri)
+}
+
+/// Whether SoundCloud's upload `candidate` is plainly the release `want` itself, as
+/// strictly as a copy that is kept (an offline list's song, standing in until YouTube's
+/// comes) asks: all of `fits`, and its length within 3 s, and its title the release's
+/// own once both are boiled down (an "Artist - " before it, brackets, featured artists
+/// and a " - 2011 Remaster" after it aside). When in doubt, no: the song waits for
+/// YouTube's instead.
+pub fn same_release(want: &Track, candidate: &Track) -> bool {
+    if !fits(want, candidate) || (want.duration_ms / 1000).abs_diff(candidate.duration_ms / 1000) > 3 {
+        return false;
+    }
+    let (artist, title, _) = crate::lyrics::wanted(want);
+    let main = crate::lyrics::norm(artist.split([',', '&']).next().unwrap_or_default());
+    // ("Song - 2011 Remaster", "Song - Radio Edit": the song.)
+    let head = |s: &str| [" - ", " – ", " — "].iter().fold(s.to_owned(), |s, dash| s.split(dash).next().unwrap_or_default().to_owned());
+    let own = crate::lyrics::norm(&head(&title));
+    // An upload's title often names its artist first: "Artist - Song".
+    let name = [" - ", " – ", " — "]
+        .iter()
+        .find_map(|dash| candidate.name.split_once(dash).filter(|(by, _)| !main.is_empty() && crate::lyrics::norm(by).contains(&main)).map(|(_, song)| song.to_owned()))
+        .unwrap_or_else(|| candidate.name.clone());
+    !own.is_empty() && crate::lyrics::norm(&head(&name)) == own
 }
 
 fn local(t: &Track) -> Option<StandIn> {
@@ -305,8 +328,8 @@ fn local(t: &Track) -> Option<StandIn> {
 }
 
 /// What makes a song another take of it, unless the song itself says so.
-const OTHER_TAKES: [&str; 26] = [
-    "cover", "remix", "rework", "mashup", "bootleg", "flip", "vip", "karaoke", "instrumental", "acapella", "a cappella", "sped up", "speed up", "nightcore", "slowed", "reverb", "8d", "bass boosted", "live", "concert", "unplugged", "acoustic", "session", "demo", "extended", "tribute",
+const OTHER_TAKES: [&str; 28] = [
+    "cover", "remix", "rework", "mashup", "bootleg", "flip", "vip", "karaoke", "instrumental", "acapella", "a cappella", "sped up", "speed up", "nightcore", "slowed", "reverb", "8d", "bass boosted", "live", "concert", "unplugged", "acoustic", "session", "demo", "extended", "tribute", "edit", "mix",
 ];
 
 /// Whether `candidate` is the very song `want` is: its title and artist, its length
@@ -362,6 +385,34 @@ mod tests {
         // A live song's stand-in may be live: it is the song.
         let live = song("youtube:bbbbbbbbbbb", "Nirvana", "Nirvana - About A Girl (Live On MTV Unplugged)", 217);
         assert!(fits(&live, &song("spotify:track:u", "Nirvana", "About A Girl (Live On MTV Unplugged, 1993)", 217)));
+    }
+
+    /// What is kept on this PC from SoundCloud for now has to be plainly the release:
+    /// title and main artist, length within 3 s, and no other take of it.
+    #[test]
+    fn a_kept_stand_in_is_the_release_itself() {
+        // A record (as an offline list's matched song is asked for).
+        let record = song("", "The Smiths", "Heaven Knows I'm Miserable Now - 2011 Remaster", 214);
+        assert!(same_release(&record, &song("soundcloud:1", "The Smiths", "Heaven Knows I'm Miserable Now", 215)));
+        assert!(same_release(&record, &song("soundcloud:2", "Rough Trade", "The Smiths - Heaven Knows I'm Miserable Now (2011 Remaster)", 213)));
+        assert!(same_release(&record, &song("soundcloud:3", "The Smiths", "Heaven Knows I'm Miserable Now [Official Audio]", 217)));
+        // Too long or short by more than 3 s, though `fits` would let 6 through.
+        assert!(!same_release(&record, &song("soundcloud:4", "The Smiths", "Heaven Knows I'm Miserable Now", 219)));
+        assert!(fits(&record, &song("soundcloud:4", "The Smiths", "Heaven Knows I'm Miserable Now", 219)));
+        // Another title that only starts or ends the same, another take, another artist.
+        assert!(!same_release(&record, &song("soundcloud:5", "The Smiths", "Heaven Knows I'm Miserable Now Pt. 2", 214)));
+        assert!(!same_release(&record, &song("soundcloud:6", "The Smiths", "Heaven Knows I'm Miserable Now (Sped Up)", 214)));
+        assert!(!same_release(&record, &song("soundcloud:7", "The Smiths", "Heaven Knows I'm Miserable Now - Live at Brixton", 214)));
+        assert!(!same_release(&record, &song("soundcloud:8", "The Smiths", "Heaven Knows I'm Miserable Now (Club Edit)", 214)));
+        assert!(!same_release(&record, &song("soundcloud:9", "Morrissey Fan", "Heaven Knows I'm Miserable Now", 214)));
+        assert!(!same_release(&record, &song("soundcloud:10", "The Smiths", "Heaven Knows I'm Miserable Now", 0)));
+        // A video's title ("Artist - Song (Official Video)"), as a YouTube song's is.
+        let video = song("youtube:aaaaaaaaaaa", "Rick Astley", "Rick Astley - Never Gonna Give You Up (Official Video)", 213);
+        assert!(same_release(&video, &song("soundcloud:11", "Rick Astley", "Never Gonna Give You Up", 211)));
+        assert!(!same_release(&video, &song("soundcloud:12", "Rick Astley", "Never Gonna Give You Up (Extended Mix)", 213)));
+        // An edit is fine for a release that is the edit.
+        let edit = song("", "Daft Punk", "One More Time - Radio Edit", 320);
+        assert!(same_release(&edit, &song("soundcloud:13", "Daft Punk", "One More Time (Radio Edit)", 320)));
     }
 
     #[test]

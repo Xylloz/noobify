@@ -104,6 +104,8 @@ struct RowInfo<'a> {
     picked: bool,
     /// The playlists a song can be added to from its menu.
     playlists: &'a [Card],
+    /// The list is kept on this PC: each row says whether its song is here yet.
+    kept: bool,
 }
 
 fn time(ms: u32) -> String {
@@ -2187,7 +2189,8 @@ impl App {
                 let is_liked = |uri: &str| app.is_liked(uri);
                 let dated = matches!(self.nav, Some(Nav::Liked | Nav::Playlist(_)));
                 let picked = self.picks_page();
-                let info = RowInfo { liked: &is_liked, playlist_id: self.page.playlist_id.as_deref(), view, dated, picked, playlists: &self.playlists };
+                let kept = self.nav.as_ref().and_then(crate::page_key).is_some_and(|k| config::load().kept_pages.contains(&k));
+                let info = RowInfo { liked: &is_liked, playlist_id: self.page.playlist_id.as_deref(), view, dated, picked, playlists: &self.playlists, kept };
                 track_rows(ui, &self.page.tracks, rows, playing_uri.as_deref(), is_playing, thumbs, &info, &mut act);
                 // A search goes on as far as it's scrolled: YouTube's next page comes in
                 // once the end of the list is near.
@@ -2986,30 +2989,26 @@ impl App {
         let key = self.nav.as_ref().and_then(crate::page_key);
         let kept = key.as_ref().is_some_and(|k| config::load().kept_pages.contains(k));
         let tracks: Vec<&Track> = self.page.tracks.iter().filter(|t| !t.unloaded()).collect();
+        if !kept {
+            let bytes: u64 = tracks.iter().filter(|t| !crate::youtube::is_banked(t)).map(|t| crate::bank::song_bytes(t.duration_ms)).sum();
+            // Lit on hover as the other pills are (a plain button sank in instead).
+            return outline_pill(ui, "\u{f019}", "Download", p.dim, &format!("Keep these songs on this PC so they play instantly, even offline: about {}", gb(bytes)));
+        }
         let (tally, _) = self.page_tally();
-        if kept && tally.done < tally.total {
+        if tally.done < tally.total {
             ui.ctx().request_repaint_after(Duration::from_secs(2));
         }
-        let (text, color, hint) = if kept {
-            let hold = crate::downloads::hold();
-            let text = crate::downloads::counter(tally, hold);
-            let settled = tally.done + tally.failed >= tally.total;
-            let mut hint = match hold.filter(|_| !settled) {
+        let hold = crate::downloads::hold();
+        let (words, standing) = crate::downloads::badge(tally, hold);
+        let hint = match standing {
+            crate::downloads::Standing::Done => "Every song is here: they play instantly, even offline. Songs added later come in too.".to_owned(),
+            crate::downloads::Standing::Short => format!("{} couldn't be downloaded. Click to see why, and what you can do.", songs_said(tally.failed)),
+            _ => match hold {
                 Some(hold) => crate::downloads::hold_said(hold, &gb(crate::bank::reserve())),
-                None if settled => "On this PC, and kept up to date.".to_owned(),
-                None => match crate::downloads::coming_in() {
-                    Some(now) => format!("Coming in now: {now}. One at a time and gently, so YouTube never minds."),
-                    None => "One at a time and gently, so YouTube never minds.".to_owned(),
-                },
-            };
-            hint.push_str(" Click to see what's coming in, pause it, or see any songs that couldn't be downloaded.");
-            (text, p.accent, hint)
-        } else {
-            let bytes: u64 = tracks.iter().filter(|t| !crate::youtube::is_banked(t)).map(|t| crate::bank::song_bytes(t.duration_ms)).sum();
-            ("Download".to_owned(), p.dim, format!("Keep these songs on this PC so they play instantly, even offline: about {}", gb(bytes)))
+                None => format!("{} to come, one at a time. Click to see what's coming in, or pause it.", tally.waiting()),
+            },
         };
-        // Lit on hover as the other pills are (a plain button sank in instead).
-        outline_pill(ui, "\u{f019}", &text, color, &hint)
+        status_pill(ui, tally, standing, &words, &hint)
     }
 
     /// Asks before downloading a playlist: how many songs, the space they take and the
@@ -3083,11 +3082,14 @@ impl App {
         self.toast = Some((std::time::Instant::now(), format!("{} is no longer kept offline. Songs already here stay until the space is needed.", self.page.title)));
     }
 
-    /// The downloaded page's Downloads panel, which its Download button opens: how far it
-    /// has come and what holds it back, the song coming in now and those next, the songs
-    /// that couldn't be had (each with why: try it again, pick another version, take it
-    /// out), pausing, and, behind a question of its own, no longer keeping the page.
+    /// The downloaded page's Downloads panel, which its badge opens. From the top: how
+    /// far it has come, with a bar; what is happening, in one plain sentence; the songs
+    /// here from SoundCloud for now, those still to come, and those that couldn't be
+    /// downloaded (each with why in a few words, and trying it again, choosing another
+    /// version or taking it out); then pausing, and, quietly and behind a question of its
+    /// own, no longer keeping the page.
     fn download_fails_ui(&mut self, ctx: &egui::Context) {
+        use crate::downloads::{Hold, Standing};
         if !self.download_fails {
             return;
         }
@@ -3108,108 +3110,217 @@ impl App {
         let title = self.page.title.clone();
         let hold = crate::downloads::hold();
         let paused = crate::downloads::paused();
-        let settled = tally.done + tally.failed >= tally.total;
-        // This page's songs still to come, in the order they will.
+        let (_, standing) = crate::downloads::badge(tally, hold);
+        // This page's songs still to come, in the order they will, and those here from
+        // SoundCloud for now.
         let mine: std::collections::HashMap<String, &Track> = self.page.tracks.iter().filter(|t| !t.unloaded() && !crate::youtube::is_banked(t)).filter_map(|t| Some((crate::youtube::key_of(&crate::youtube::source_for(t, true)?), t))).collect();
-        let next: Vec<&Track> = crate::downloads::waiting().iter().filter_map(|k| mine.get(k).copied()).filter(|t| !failed.iter().any(|(f, _)| f.uri == t.uri)).collect();
-        egui::Window::new("Downloads").title_bar(false).frame(Frame::popup(&ctx.global_style()).inner_margin(18)).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
-            ui.set_max_width(460.0);
-            ui.label(RichText::new(format!("{title} on this PC")).size(17.0).strong());
-            ui.add_space(2.0);
-            ui.label(RichText::new(crate::downloads::counter(tally, hold)).size(13.5).color(p.accent));
-            let said = match hold.filter(|_| !settled) {
-                Some(hold) => crate::downloads::hold_said(hold, &gb(crate::bank::reserve())),
-                None if settled && tally.failed == 0 => "Every song is here: they play instantly, even offline, and songs added later come in too.".to_owned(),
-                None if settled => "Everything that could be is here. The rest are tried again by themselves now and then.".to_owned(),
-                None => "One song at a time and gently, so YouTube never minds. Keep using noobify meanwhile.".to_owned(),
+        let mut next: Vec<&Track> = crate::downloads::waiting().iter().filter_map(|k| mine.get(k).copied()).filter(|t| !failed.iter().any(|(f, _)| f.uri == t.uri)).collect();
+        // (Any not in the line yet, say just added, after those that are.)
+        for t in self.page.tracks.iter().filter(|t| !t.unloaded() && !crate::youtube::is_banked(t) && !failed.iter().any(|(f, _)| f.uri == t.uri)) {
+            if next.len() >= tally.waiting() {
+                break;
+            }
+            if !next.iter().any(|n| n.uri == t.uri) {
+                next.push(t);
+            }
+        }
+        let stood_in: Vec<&Track> = if tally.stand_ins > 0 { self.page.tracks.iter().filter(|t| crate::youtube::banked_stand_in(t)).collect() } else { Vec::new() };
+        let width = 440.0;
+        egui::Window::new("Downloads").title_bar(false).frame(Frame::popup(&ctx.global_style()).inner_margin(20)).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            // The page, and a way out.
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_max_width(width - 40.0);
+                    ui.add(Label::new(RichText::new(&title).size(18.0).family(theme::bold()).color(p.text)).truncate());
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("Kept on this PC").size(12.5).color(p.dim));
+                });
+                ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
+                    close |= small_icon(ui, "\u{f00d}", 13.0, p.dim, "Close");
+                });
+            });
+            ui.add_space(16.0);
+            // How far: the count, the bar, and what is left.
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} of {}", count(tally.done), count(tally.total))).size(15.0).family(theme::bold()).color(p.text));
+                ui.label(RichText::new(" songs").size(15.0).color(p.dim));
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                    let left = match standing {
+                        Standing::Done => "All here".to_owned(),
+                        _ if tally.waiting() == 0 => format!("{} couldn't come", tally.failed),
+                        _ => format!("{} to go", count(tally.waiting())),
+                    };
+                    ui.label(RichText::new(left).size(12.5).color(p.dim));
+                });
+            });
+            ui.add_space(8.0);
+            let (bar, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
+            let frac = if tally.total == 0 { 1.0 } else { tally.done as f32 / tally.total as f32 };
+            ui.painter().rect_filled(bar, 3.0, p.border);
+            let ink = standing_ink(standing);
+            if frac > 0.0 {
+                ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2((bar.width() * frac).max(6.0), bar.height())), 3.0, ink);
+            }
+            if tally.failed > 0 {
+                // (The songs that couldn't come, at the bar's end, in their own colour.)
+                let w = (bar.width() * tally.failed as f32 / tally.total.max(1) as f32).max(4.0);
+                ui.painter().rect_filled(Rect::from_min_max(pos2(bar.right() - w, bar.top()), bar.max), 3.0, theme::danger().gamma_multiply(0.8));
+            }
+            ui.add_space(14.0);
+            // What is happening, in one sentence.
+            let (icon, said, tone) = match (standing, hold) {
+                (Standing::Done, _) => ("\u{f00c}", "Every song is here. They play instantly, even offline, and songs added later come in too.".to_owned(), p.accent2),
+                (Standing::Short, _) => ("\u{f00c}", "Everything that could be downloaded is here. The rest are tried again by themselves now and then.".to_owned(), p.accent2),
+                (_, Some(Hold::Limited(_))) => ("\u{f04c}", crate::downloads::hold_said(hold.unwrap(), ""), p.accent),
+                (_, Some(Hold::Paused)) => ("\u{f04c}", crate::downloads::hold_said(Hold::Paused, ""), p.accent),
+                (_, Some(Hold::Offline)) => ("\u{f1eb}", crate::downloads::hold_said(Hold::Offline, ""), p.accent),
+                (_, Some(Hold::Full)) => ("\u{f0a0}", crate::downloads::hold_said(Hold::Full, &gb(crate::bank::reserve())), theme::danger()),
+                (_, Some(Hold::Pacing)) => ("\u{f017}", crate::downloads::hold_said(Hold::Pacing, ""), p.accent2),
+                (_, None) => (
+                    "\u{f019}",
+                    match crate::downloads::coming_in() {
+                        Some(now) => format!("Coming in now: {now}"),
+                        None => "Coming in one at a time, gently, so YouTube never minds.".to_owned(),
+                    },
+                    p.accent2,
+                ),
             };
-            ui.label(RichText::new(said).size(12.5).color(p.dim));
-            if !settled {
-                ui.add_space(10.0);
-                if let Some(now) = crate::downloads::coming_in().filter(|_| !paused) {
+            Frame::new().fill(tone.gamma_multiply(if p.light() { 0.10 } else { 0.12 })).stroke(Stroke::new(1.0, tone.gamma_multiply(0.30))).corner_radius(10.0).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+                ui.set_width(width - 24.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let (spot, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                    if standing == Standing::Coming && hold.is_none() && crate::downloads::coming_in().is_some() && !paused {
+                        egui::Spinner::new().size(14.0).color(tone).paint_at(ui, spot);
+                    } else {
+                        icon_at(ui, spot.center(), icon, 13.0, tone);
+                    }
+                    ui.add(Label::new(RichText::new(said).size(13.0).color(p.text)).wrap());
+                });
+                if tally.stand_ins > 0 && matches!(hold, Some(Hold::Limited(_))) {
+                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(RichText::new(format!("Coming in now: {now}")).size(13.0));
+                        ui.add_space(28.0);
+                        ui.add(Label::new(RichText::new("Songs on SoundCloud as the very same release come from there for now.").size(12.0).color(p.dim)).wrap());
                     });
                 }
-                if !next.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new("Next").size(12.0).color(p.dim));
-                    for t in next.iter().take(4) {
-                        let by = if t.artists.is_empty() { String::new() } else { format!(" · {}", t.artists) };
-                        ui.add(Label::new(RichText::new(format!("{}{by}", t.name)).size(13.0)).truncate());
-                    }
-                    if next.len() > 4 {
-                        ui.label(RichText::new(format!("and {} more", next.len() - 4)).size(12.0).color(p.dim));
-                    }
+            });
+            // The lists, each folded to a line until opened.
+            if !stood_in.is_empty() {
+                ui.add_space(14.0);
+                if section(ui, "dl-from-sc", "From SoundCloud for now", stood_in.len(), false, "Swaps to YouTube's later") {
+                    list_box(ui, width, |ui| {
+                        for t in &stood_in {
+                            song_line(ui, t, p.accent2, Some("from SoundCloud for now \u{b7} swaps to the YouTube copy later"));
+                        }
+                    });
+                }
+            }
+            if !next.is_empty() {
+                ui.add_space(14.0);
+                let note = match hold {
+                    Some(Hold::Limited(_)) => "Each comes once YouTube is back",
+                    Some(Hold::Paused) => "Paused",
+                    _ => "In the order they come",
+                };
+                if section(ui, "dl-waiting", "Waiting", tally.waiting(), false, note) {
+                    list_box(ui, width, |ui| {
+                        for t in next.iter().take(200) {
+                            song_line(ui, t, p.dim, None);
+                        }
+                        if next.len() > 200 {
+                            ui.label(RichText::new(format!("and {} more", count(next.len() - 200))).size(12.0).color(p.dim));
+                        }
+                    });
                 }
             }
             if !failed.is_empty() {
-                ui.add_space(12.0);
-                let songs = if tally.failed == 1 { "1 song".to_owned() } else { format!("{} songs", tally.failed) };
-                ui.label(RichText::new(format!("{songs} couldn't be downloaded")).size(14.5).strong());
-                ui.label(RichText::new("Each is tried again by itself now and then, less often as time goes on. You can also try one now, pick another version of it, or take it out of the list.").size(12.5).color(p.dim));
-                ui.add_space(6.0);
-                egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
-                    for (i, (t, why)) in failed.iter().enumerate() {
-                        ui.push_id(i, |ui| {
-                            let by = if t.artists.is_empty() { String::new() } else { format!(" · {}", t.artists) };
-                            ui.label(RichText::new(format!("{}{by}", t.name)).size(14.0));
-                            ui.label(RichText::new(crate::said::short(why, "YouTube")).size(12.0).color(p.dim));
-                            ui.horizontal(|ui| {
-                                if let Some(source) = &crate::youtube::source_for(t, true) {
-                                    if ui.small_button("Try again").on_hover_text("Asks for it again now, ahead of the rest").clicked() {
-                                        again.push((crate::youtube::key_of(source), t.name.clone()));
-                                    }
-                                }
-                                if crate::youtube::can_pick(t) && ui.small_button("Wrong version?").on_hover_text("Shows the uploads this song could come from, to pick one that works").clicked() {
-                                    act = Some(Act::Rematch(t.clone()));
-                                }
+                ui.add_space(14.0);
+                if section(ui, "dl-failed", "Couldn't download", failed.len(), true, "Tried again by themselves, less often as time goes on") {
+                    list_box(ui, width, |ui| {
+                        for (i, (t, why)) in failed.iter().enumerate() {
+                            ui.push_id(i, |ui| {
+                                let source = crate::youtube::source_for(t, true);
                                 let out = match &playlist_id {
-                                    Some(id) => Some((Act::Edit(Edit::Remove(id.clone(), t.clone())), "Remove from playlist")),
+                                    Some(id) => Some((Act::Edit(Edit::Remove(id.clone(), t.clone())), "Remove from the playlist")),
                                     None if liked_page => Some((Act::Like(t.clone(), false), "Remove from Liked Songs")),
                                     None => None,
                                 };
-                                if let Some((out, words)) = out {
-                                    if ui.small_button(words).clicked() {
-                                        act = Some(out);
-                                    }
-                                }
+                                let buttons = 1 + usize::from(crate::youtube::can_pick(t)) + usize::from(out.is_some());
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_width(width - 28.0 - 26.0 * buttons as f32 - 8.0);
+                                        let by = if t.artists.is_empty() { String::new() } else { format!(" \u{b7} {}", t.artists) };
+                                        ui.add(Label::new(RichText::new(format!("{}{by}", t.name)).size(13.0).color(p.text)).truncate());
+                                        ui.add_space(2.0);
+                                        ui.add(Label::new(RichText::new(crate::downloads::plain_reason(why)).size(12.0).color(theme::danger().gamma_multiply(0.9))).truncate()).on_hover_text(crate::said::short(why, "YouTube"));
+                                    });
+                                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        if let Some((out, words)) = out {
+                                            if small_icon(ui, "\u{f1f8}", 12.0, p.dim, words) {
+                                                act = Some(out);
+                                            }
+                                        }
+                                        if crate::youtube::can_pick(t) && small_icon(ui, "\u{f0ec}", 12.0, p.dim, "Choose another version of this song to download") {
+                                            act = Some(Act::Rematch(t.clone()));
+                                        }
+                                        if let Some(source) = &source {
+                                            if small_icon(ui, "\u{f01e}", 12.0, p.dim, "Try again now, ahead of the rest") {
+                                                again.push((crate::youtube::key_of(source), t.name.clone()));
+                                            }
+                                        }
+                                    });
+                                });
+                                ui.add_space(8.0);
                             });
-                            ui.add_space(8.0);
-                        });
+                        }
+                    });
+                    if failed.len() > 1 {
+                        ui.add_space(4.0);
+                        if text_action(ui, "Try them all again", "Asks for each of them again now").clicked() {
+                            again = failed.iter().filter_map(|(t, _)| Some((crate::youtube::key_of(&crate::youtube::source_for(t, true)?), t.name.clone()))).collect();
+                        }
                     }
-                });
+                }
             }
-            ui.add_space(10.0);
+            ui.add_space(18.0);
+            ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, p.border));
+            ui.add_space(14.0);
             if asking {
                 // What no longer keeping it does, said before it is done: nothing is
                 // deleted and the list itself is untouched.
-                let here = if tally.done == 1 { "The 1 song already here stays".to_owned() } else { format!("The {} songs already here stay", tally.done) };
-                ui.label(RichText::new(format!("Stop keeping {title} on this PC?")).size(14.5).strong());
-                ui.label(RichText::new(format!("{here} for now, and are cleared only when the space is needed. Songs not here yet won't be fetched. {title} itself isn't changed.")).size(12.5).color(p.dim));
-                ui.add_space(6.0);
+                let here = if tally.done == 1 { "The 1 song already here stays".to_owned() } else { format!("The {} songs already here stay", count(tally.done)) };
+                ui.label(RichText::new(format!("Stop keeping {title} on this PC?")).size(14.5).family(theme::bold()).color(p.text));
+                ui.add_space(4.0);
+                ui.add(Label::new(RichText::new(format!("{here} until the space is needed. Songs not here yet won't be downloaded. {title} itself isn't changed.")).size(12.5).color(p.dim)).wrap());
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    remove = ui.button(RichText::new("Stop keeping it").strong()).clicked();
-                    if ui.button("Cancel").clicked() {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if ui.add(egui::Button::new(RichText::new("Cancel").size(13.0))).clicked() {
                         asking = false;
                     }
+                    remove = ui.add(egui::Button::new(RichText::new("Stop keeping it").size(13.0).color(theme::danger()))).clicked();
                 });
             } else {
                 ui.horizontal(|ui| {
-                    if !settled || paused {
-                        let (words, hint) = if paused { ("Resume", "Carries on where it left off") } else { ("Pause", "Stops the song coming in now and waits until you resume (or noobify starts again). Nothing here is removed") };
-                        if ui.button(words).on_hover_text(hint).clicked() {
-                            crate::downloads::pause(!paused);
-                        }
-                    }
-                    if failed.len() > 1 && ui.button("Try them all again").clicked() {
-                        again = failed.iter().filter_map(|(t, _)| Some((crate::youtube::key_of(&crate::youtube::source_for(t, true)?), t.name.clone()))).collect();
-                    }
-                    if ui.button("Stop keeping offline\u{2026}").on_hover_text("Asks first. Nothing is deleted now").clicked() {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    // Quiet, and on its own side: it is the one that undoes.
+                    if text_action(ui, "Stop keeping offline\u{2026}", "Asks first. Nothing is deleted now").clicked() {
                         asking = true;
                     }
-                    close |= ui.button("Close").clicked();
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        if tally.waiting() > 0 || paused {
+                            let (words, hint) = if paused { ("Resume", "Carries on where it left off") } else { ("Pause", "Stops the song coming in now and waits until you resume (or noobify starts again). Nothing here is removed") };
+                            let primary = egui::Button::new(RichText::new(format!("{}  {words}", if paused { "\u{f04b}" } else { "\u{f04c}" })).size(13.0).color(p.bg)).fill(p.accent).corner_radius(14.0).min_size(vec2(96.0, 28.0));
+                            if ui.add(primary).on_hover_text(hint).clicked() {
+                                crate::downloads::pause(!paused);
+                            }
+                        }
+                        close |= ui.add(egui::Button::new(RichText::new("Close").size(13.0)).corner_radius(14.0).min_size(vec2(72.0, 28.0))).clicked();
+                    });
                 });
             }
         });
@@ -6904,6 +7015,128 @@ fn outline_pill(ui: &mut Ui, icon: &str, words: &str, color: Color32, hint: &str
     hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), hint).clicked()
 }
 
+/// The colour a downloaded page's standing is drawn in.
+fn standing_ink(standing: crate::downloads::Standing) -> Color32 {
+    use crate::downloads::Standing;
+    let p = pal();
+    match standing {
+        Standing::Done | Standing::Short => p.accent2,
+        Standing::Coming => p.accent,
+        Standing::Held => p.dim,
+    }
+}
+
+/// "1 song", "3 songs".
+fn songs_said(n: usize) -> String {
+    if n == 1 { "1 song".to_owned() } else { format!("{} songs", count(n)) }
+}
+
+/// A downloaded page's badge: a ring filling as its songs come in (a tick in it once
+/// they all have, two bars while it waits, a dot in the warning colour when some
+/// couldn't come), and a few words. Lit on hover as the other pills are.
+fn status_pill(ui: &mut Ui, tally: crate::downloads::Tally, standing: crate::downloads::Standing, words: &str, hint: &str) -> bool {
+    use crate::downloads::Standing;
+    let p = pal();
+    let font = FontId::new(12.5, egui::TextStyle::Button.resolve(ui.style()).family);
+    let line = ui.painter().layout_no_wrap(words.to_owned(), font, p.text);
+    let ring = 16.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(line.size().x + ring + 30.0, 28.0), Sense::click());
+    let rect = snap(ui, rect);
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), 0.12);
+    let ink = standing_ink(standing);
+    let fill = Color32::TRANSPARENT.lerp_to_gamma(p.hover.lerp_to_gamma(p.accent, 0.18), lit);
+    ui.painter().rect(rect, rect.height() / 2.0, fill, Stroke::new(1.0, ink.gamma_multiply(0.45).lerp_to_gamma(p.accent, lit)), egui::StrokeKind::Inside);
+    let c = pos2(rect.left() + 12.0 + ring / 2.0, rect.center().y);
+    let r = ring / 2.0 - 1.0;
+    ui.painter().circle_stroke(c, r, Stroke::new(2.0, p.border));
+    let frac = if tally.total == 0 { 1.0 } else { tally.done as f32 / tally.total as f32 };
+    if frac > 0.0 {
+        let steps = (48.0 * frac).ceil().max(2.0) as usize;
+        let arc: Vec<egui::Pos2> = (0..=steps).map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * frac * i as f32 / steps as f32;
+            c + vec2(a.cos(), a.sin()) * r
+        }).collect();
+        ui.painter().add(egui::Shape::line(arc, Stroke::new(2.0, ink)));
+    }
+    match standing {
+        Standing::Done => icon_at(ui, c, "\u{f00c}", 7.5, ink),
+        Standing::Held => {
+            for dx in [-1.6, 1.6] {
+                ui.painter().rect_filled(Rect::from_center_size(c + vec2(dx, 0.0), vec2(1.6, 5.5)), 0.5, p.dim);
+            }
+        }
+        Standing::Short => {
+            ui.painter().circle_filled(c + vec2(r * 0.72, -r * 0.72), 2.6, theme::danger());
+        }
+        Standing::Coming => {}
+    }
+    let at = pos2(c.x + ring / 2.0 + 7.0, rect.center().y - line.size().y / 2.0);
+    let px = ui.pixels_per_point();
+    ui.painter().galley(pos2((at.x * px).round() / px, (at.y * px).round() / px), line, p.text);
+    hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), hint).clicked()
+}
+
+/// A small round icon control in line (the Downloads panel's row actions).
+fn small_icon(ui: &mut Ui, icon: &str, size: f32, color: Color32, hint: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+    let rect = snap(ui, rect);
+    paint_ctl(ui, rect, &resp, icon, size, color);
+    hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), hint).clicked()
+}
+
+/// A folding section's line: a chevron, its name and how many, and a quiet note. True
+/// while it is open (`open` the first time it is shown).
+fn section(ui: &mut Ui, id: &str, name: &str, n: usize, open: bool, note: &str) -> bool {
+    let p = pal();
+    let id = egui::Id::unique(id);
+    let mut is_open = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(open);
+    let resp = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (spot, _) = ui.allocate_exact_size(vec2(12.0, 18.0), Sense::hover());
+        icon_at(ui, spot.center(), if is_open { "\u{f078}" } else { "\u{f054}" }, 9.0, p.dim);
+        ui.label(RichText::new(name).size(13.5).family(theme::bold()).color(p.text));
+        ui.label(RichText::new(count(n)).size(12.5).color(p.dim));
+        ui.add(Label::new(RichText::new(format!("\u{b7} {note}")).size(12.0).color(p.dim)).truncate());
+    });
+    let hit = ui.interact(resp.response.rect, id.with("hit"), Sense::click());
+    if hit.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        is_open = !is_open;
+        ui.ctx().data_mut(|d| d.insert_temp(id, is_open));
+    }
+    if is_open {
+        ui.add_space(8.0);
+    }
+    is_open
+}
+
+/// A section's songs, in a box of their own that scrolls past a few.
+fn list_box(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
+    let p = pal();
+    Frame::new().fill(p.hover.gamma_multiply(0.5)).corner_radius(8.0).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+        ui.set_width(width - 24.0);
+        egui::ScrollArea::vertical().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            add(ui);
+        });
+    });
+}
+
+/// One song in a section: a dot in its state's colour, its title and artist, and a
+/// hint.
+fn song_line(ui: &mut Ui, t: &Track, dot: Color32, hint: Option<&str>) {
+    let p = pal();
+    let row = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (spot, _) = ui.allocate_exact_size(vec2(6.0, 16.0), Sense::hover());
+        ui.painter().circle_filled(spot.center(), 2.5, dot);
+        let by = if t.artists.is_empty() { String::new() } else { format!(" \u{b7} {}", t.artists) };
+        ui.add(Label::new(RichText::new(format!("{}{by}", t.name)).size(12.5).color(p.text)).truncate());
+    });
+    if let Some(hint) = hint {
+        row.response.on_hover_text(hint);
+    }
+}
+
 fn pill(ui: &mut Ui, words: &str, on: bool, hint: &str) -> bool {
     let p = pal();
     let family = egui::TextStyle::Button.resolve(ui.style()).family;
@@ -7483,9 +7716,31 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
             Some(crate::songs::HeartDo::SaveTo) => *act = Some(Act::SaveTo(t.clone(), heart)),
             None => {}
         }
-        // A small dot marks songs already in the bank: these start and seek instantly.
-        if crate::youtube::is_banked(t) {
-            ui.painter().circle_filled(pos2(cell(rect, 5).left() - 5.0, rect.center().y), 2.5, p.accent2.gamma_multiply(0.9));
+        // A small mark before the length says where the song stands on this PC: a dot
+        // once it is here (it starts and seeks instantly), a ring while it is here from
+        // SoundCloud for now, and, in a list kept on this PC, a faint ring while it
+        // waits to come in and a dot in the warning colour when it couldn't.
+        let spot = pos2(cell(rect, 5).left() - 5.0, rect.center().y);
+        let mark = Rect::from_center_size(spot, vec2(12.0, 12.0));
+        if crate::youtube::banked_stand_in(t) {
+            ui.painter().circle_stroke(spot, 2.5, Stroke::new(1.4, p.accent2));
+            if ui.rect_contains_pointer(mark) {
+                resp.clone().on_hover_text("From SoundCloud for now: the very same release. Swaps to the YouTube copy later, by itself.");
+            }
+        } else if crate::youtube::is_banked(t) {
+            ui.painter().circle_filled(spot, 2.5, p.accent2.gamma_multiply(0.9));
+        } else if info.kept {
+            match crate::youtube::source_for(t, true).and_then(|s| crate::downloads::failure(&crate::youtube::key_of(&s))) {
+                Some(f) => {
+                    ui.painter().circle_filled(spot, 2.5, theme::danger());
+                    if ui.rect_contains_pointer(mark) {
+                        resp.clone().on_hover_text(format!("Couldn't download: {}", crate::downloads::plain_reason(&f.why)));
+                    }
+                }
+                None => {
+                    ui.painter().circle_stroke(spot, 2.5, Stroke::new(1.0, p.dim.gamma_multiply(0.7)));
+                }
+            }
         }
         let length = if t.duration_ms == 0 { "–".to_owned() } else { time(t.duration_ms) };
         mono_in(ui, cell(rect, 5), &length, 12.0, p.dim);

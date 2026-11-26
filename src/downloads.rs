@@ -10,6 +10,10 @@
 //! download always comes to an end: every song is either here or said not to be.
 //! YouTube limiting noobify, the drive filling up or the internet going are no
 //! song's fault: they only hold everything back until they pass, and are said as such.
+//! While YouTube limits noobify only what comes from YouTube waits (SoundCloud's own
+//! songs come as usual), and a song waiting for it comes from SoundCloud for now only
+//! where SoundCloud's upload is plainly the release itself: that copy is a stand-in,
+//! kept until YouTube's own takes its place once it answers (see `youtube::bring`).
 
 use crate::api::Track;
 use crate::youtube::{self, Source};
@@ -157,38 +161,85 @@ pub struct Tally {
     pub done: usize,
     pub failed: usize,
     pub total: usize,
+    /// Of those here, the ones from SoundCloud for now (stand-ins, waiting for
+    /// YouTube's own copy to take their place).
+    pub stand_ins: usize,
 }
 
-/// What a downloaded page's Download button says: how far it has come, the songs that
-/// couldn't be had, and, while it waits, why.
-pub fn counter(t: Tally, hold: Option<Hold>) -> String {
+impl Tally {
+    /// The songs still to come (not here, and not given up on for now).
+    pub fn waiting(&self) -> usize {
+        self.total.saturating_sub(self.done + self.failed)
+    }
+}
+
+/// Where a downloaded page stands, at a glance: what its badge shows beside the words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// Every song is here.
+    Done,
+    /// Songs are coming in.
+    Coming,
+    /// Waiting on something that passes by itself, or on the listener (see `Hold`).
+    Held,
+    /// Everything that could come has; some couldn't be downloaded.
+    Short,
+}
+
+/// What a downloaded page's badge says, short enough to read at a glance ("495 of 506
+/// on this PC"), and how it stands. Why it waits, and which songs couldn't come, are
+/// the Downloads panel's to say.
+pub fn badge(t: Tally, hold: Option<Hold>) -> (String, Standing) {
     if t.done >= t.total {
-        return "Downloaded".to_owned();
+        return ("On this PC".to_owned(), Standing::Done);
     }
-    let (done, total) = (t.done, t.total);
-    let couldnt = if t.failed > 0 { format!(" · {} couldn't be", t.failed) } else { String::new() };
-    // Everything that could be is here: the rest are said, not waited on.
-    if done + t.failed >= total {
-        return format!("Downloaded {done} of {total}{couldnt}");
+    let count = format!("{} of {} on this PC", t.done, t.total);
+    if t.waiting() == 0 {
+        return (count, Standing::Short);
     }
-    let head = match hold {
-        Some(Hold::Full) => format!("Drive full: {done} of {total}"),
-        Some(Hold::Offline) => format!("Offline: {done} of {total}"),
-        Some(Hold::Limited(minutes)) => format!("Waiting for YouTube ({minutes} min): {done} of {total}"),
-        Some(Hold::Paused) => format!("Paused: {done} of {total}"),
-        Some(Hold::Pacing) | None => format!("Downloading {done} of {total}"),
-    };
-    format!("{head}{couldnt}")
+    match hold {
+        Some(Hold::Pacing) | None => (count, Standing::Coming),
+        Some(_) => (count, Standing::Held),
+    }
 }
 
-/// Why downloads are waiting, in a sentence, for the button's hint.
+/// Why downloads are waiting, in plain words: one sentence of what is happening, and
+/// whether anything needs doing.
 pub fn hold_said(hold: Hold, reserve: &str) -> String {
     match hold {
-        Hold::Full => format!("Stopped to leave {reserve} free on your drive. Free up space and the rest come in."),
-        Hold::Offline => "Waiting for the internet: the rest come in once this PC is back online.".to_owned(),
-        Hold::Limited(minutes) => format!("YouTube is limiting noobify for about {minutes} min more; the rest come in after that, nothing is lost."),
-        Hold::Pacing => "Going gently: noobify has asked YouTube for a fair few songs lately, so the next one waits a moment.".to_owned(),
-        Hold::Paused => "Paused by you. The songs already here stay; the rest come in when you resume, or when noobify starts again.".to_owned(),
+        Hold::Full => format!("Stopped to leave {reserve} free on your drive. Free up some space and the rest come in by themselves."),
+        Hold::Offline => "Waiting for the internet. Resumes by itself once this PC is back online.".to_owned(),
+        Hold::Limited(minutes) => format!("Paused while YouTube is limiting noobify. Resumes by itself in about {}. Nothing is lost.", crate::limits::wait(minutes)),
+        Hold::Pacing => "Taking a short breather so YouTube never minds. The next song comes in a moment.".to_owned(),
+        Hold::Paused => "Paused by you. The songs here stay; the rest come in when you resume (or when noobify starts again).".to_owned(),
+    }
+}
+
+/// Why a song couldn't be downloaded, in a few plain words for its row (what was said
+/// in full is the row's hint).
+pub fn plain_reason(why: &str) -> &'static str {
+    let s = why.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| s.contains(w));
+    if has(&["age check", "confirm your age", "age-restricted", "inappropriate for some users"]) {
+        "Age-restricted on YouTube"
+    } else if has(&["private"]) {
+        "Private on YouTube"
+    } else if has(&["in your country"]) {
+        "Blocked in your country"
+    } else if has(&["members only", "members-only"]) {
+        "For the channel's members only"
+    } else if has(&["subscribers only"]) {
+        "For SoundCloud subscribers only"
+    } else if has(&["taken down", "removed", "no longer available", "unavailable"]) {
+        "Removed from YouTube"
+    } else if has(&["sign-in", "sign in"]) {
+        "YouTube wants a sign-in for it"
+    } else if has(&["no way to download"]) {
+        "Can't be downloaded"
+    } else if has(&["in time"]) {
+        "YouTube didn't send it"
+    } else {
+        "No copy found"
     }
 }
 
@@ -200,6 +251,7 @@ pub fn tally<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> (Tally, Vec<(Tr
         t.total += 1;
         if youtube::is_banked(track) {
             t.done += 1;
+            t.stand_ins += usize::from(youtube::banked_stand_in(track));
             continue;
         }
         let why = match youtube::source_for(track, true) {
@@ -291,11 +343,12 @@ pub fn try_again(key: &str) {
     WAKE.notify_all();
 }
 
-/// What holds downloads back now, if anything. (YouTube's minutes as they are now:
-/// the line looks only every half a minute while it waits.)
+/// What holds downloads back now, if anything. (YouTube's limit as it is now, not as
+/// the line last looked: it looks only every half a minute while it waits, and not
+/// at all before noobify has started up.)
 pub fn hold() -> Option<Hold> {
     match line(|l| l.hold) {
-        Some(Hold::Limited(_)) if youtube::refused() => Some(Hold::Limited(youtube::refused_minutes())),
+        Some(Hold::Limited(_) | Hold::Pacing) | None if youtube::refused() => Some(Hold::Limited(youtube::refused_minutes())),
         Some(Hold::Limited(_)) => None,
         other => other,
     }
@@ -309,6 +362,34 @@ pub fn coming_in() -> Option<String> {
 /// The songs waiting to come in, by key, in the order they will.
 pub fn waiting() -> Vec<String> {
     line(|l| l.songs.iter().map(|(k, _)| k.clone()).collect())
+}
+
+/// The songs a stand-in was looked for on SoundCloud for, during this hold of
+/// YouTube's: each is looked for once a hold.
+static LOOKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// YouTube answers again: what waited for it goes on at once (the line would only
+/// have looked in half a minute), stand-ins first given way to YouTube's copies.
+pub(crate) fn lifted() {
+    LOOKED.lock().unwrap().clear();
+    line(|l| l.kicked = true);
+    WAKE.notify_all();
+}
+
+/// Whether a song wanted may be brought in now. `youtube`: it comes from YouTube
+/// (else SoundCloud, its own song, held back only by SoundCloud's own limit,
+/// `sound_limited`). `held` is what holds YouTube's songs back, if anything; `stand_in`
+/// that a stand-in is here for it, `can_stand_in` that one could be looked for, and
+/// `looked` that one was this hold.
+fn may_go(youtube: bool, held: Option<Hold>, stand_in: bool, can_stand_in: bool, looked: bool, sound_limited: bool) -> bool {
+    match held {
+        _ if !youtube => !sound_limited,
+        // Nothing is asked of YouTube: only SoundCloud, once, for the release itself.
+        Some(Hold::Limited(_)) => !stand_in && can_stand_in && !looked && !sound_limited,
+        Some(_) => false,
+        // (A stand-in here gives way to YouTube's copy: see `youtube::swap_in`.)
+        None => true,
+    }
 }
 
 /// Whether this PC can reach the internet: the name of YouTube's site can be looked up
@@ -355,7 +436,7 @@ fn rest(long: Duration) {
 
 /// The next song to bring in: the first wanted one that isn't here, and that couldn't
 /// be had before only if its time to try again has come. Those here are let go of.
-fn next(now: u64) -> Option<(String, Source)> {
+fn next(now: u64, held: Option<Hold>) -> Option<(String, Source)> {
     let playing = youtube::playing_key();
     // (Looked over outside the lock: the bank is asked after each song, and the
     // Download button asks after the line every frame.)
@@ -370,7 +451,14 @@ fn next(now: u64) -> Option<(String, Source)> {
     }
     let here: std::collections::HashSet<String> = here.into_iter().collect();
     // (Not the song playing: it is coming in already, or is played from as it is.)
-    songs.into_iter().find(|(key, _)| !here.contains(key) && playing.as_deref() != Some(key.as_str()) && failure(key).is_none_or(|f| f.due(now)))
+    let looked = LOOKED.lock().unwrap().clone();
+    let sound_limited = crate::limits::SOUNDCLOUD.limited();
+    songs.into_iter().find(|(key, source)| {
+        !here.contains(key)
+            && playing.as_deref() != Some(key.as_str())
+            && failure(key).is_none_or(|f| f.due(now))
+            && may_go(youtube::from_youtube(source), held, youtube::is_stand_in(key), youtube::can_stand_in(source), looked.contains(key), sound_limited)
+    })
 }
 
 fn run() {
@@ -381,20 +469,25 @@ fn run() {
         let limited = youtube::refused().then(youtube::refused_minutes);
         // (Only looked up when there is something to say it for.)
         let wanted = line(|l| !l.songs.is_empty());
-        let hold = if paused() { Some(Hold::Paused) } else if wanted { gate(full, limited, online(), youtube::asks_of(&["page", "audio"], Duration::from_secs(600))) } else { None };
+        // What holds every download back, and what holds back only YouTube's.
+        let hold = if paused() { Some(Hold::Paused) } else if wanted { gate(full, None, online(), 0) } else { None };
+        let held = if wanted { gate(false, limited, true, youtube::asks_of(&["page", "audio", "video"], Duration::from_secs(600))) } else { None };
         // (Said once as the drive fills, not at every look.)
         if hold == Some(Hold::Full) && line(|l| l.hold) != Some(Hold::Full) {
             crate::bank::STOPPED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        line(|l| l.hold = hold);
+        line(|l| l.hold = hold.or(held));
         if hold.is_some() {
             rest(HELD);
             continue;
         }
-        let Some((key, source)) = next(crate::now_secs()) else {
-            rest(RESTING);
+        let Some((key, source)) = next(crate::now_secs(), held) else {
+            rest(if held.is_some() { HELD } else { RESTING });
             continue;
         };
+        if limited.is_some() && youtube::from_youtube(&source) {
+            LOOKED.lock().unwrap().push(key.clone());
+        }
         line(|l| l.now = Some(youtube::words(&source)));
         let (tx, rx) = std::sync::mpsc::channel();
         crate::jobs::fetch(crate::jobs::Pri::Idle, move || {
@@ -462,21 +555,56 @@ mod tests {
         assert!(GENTLE < 30, "downloads must hold back before the pace turns busy");
     }
 
+    /// While YouTube limits noobify its songs wait (each may be looked for on
+    /// SoundCloud once), SoundCloud's own come as usual, and once it answers every one
+    /// goes on, a stand-in here making way for YouTube's copy.
     #[test]
-    fn the_button_says_how_far_it_has_come() {
-        let t = |done, failed, total| Tally { done, failed, total };
-        assert_eq!(counter(t(500, 0, 500), None), "Downloaded");
-        assert_eq!(counter(t(458, 0, 500), None), "Downloading 458 of 500");
-        assert_eq!(counter(t(458, 3, 500), None), "Downloading 458 of 500 · 3 couldn't be");
-        // Everything that could come has: done, with the rest said.
-        assert_eq!(counter(t(497, 3, 500), None), "Downloaded 497 of 500 · 3 couldn't be");
-        assert_eq!(counter(t(497, 3, 500), Some(Hold::Offline)), "Downloaded 497 of 500 · 3 couldn't be");
-        assert_eq!(counter(t(458, 0, 500), Some(Hold::Pacing)), "Downloading 458 of 500");
-        assert_eq!(counter(t(498, 0, 500), Some(Hold::Paused)), "Paused: 498 of 500");
-        assert_eq!(counter(t(458, 1, 500), Some(Hold::Limited(12))), "Waiting for YouTube (12 min): 458 of 500 · 1 couldn't be");
-        assert_eq!(counter(t(458, 0, 500), Some(Hold::Full)), "Drive full: 458 of 500");
-        assert_eq!(counter(t(458, 0, 500), Some(Hold::Offline)), "Offline: 458 of 500");
-        assert_eq!(counter(t(0, 0, 0), None), "Downloaded");
+    fn only_youtubes_songs_wait_while_it_limits_noobify() {
+        let limited = Some(Hold::Limited(38));
+        // (youtube, held, stand-in here, could have one, looked for this hold, SoundCloud limited)
+        assert!(!may_go(true, limited, false, false, false, false), "asked of YouTube while it limits noobify");
+        assert!(may_go(true, limited, false, true, false, false), "a stand-in is looked for once");
+        assert!(!may_go(true, limited, false, true, true, false), "and only once a hold");
+        assert!(!may_go(true, limited, true, true, false, false), "a stand-in here is the song for now");
+        assert!(!may_go(true, limited, false, true, false, true), "SoundCloud limits noobify too");
+        // SoundCloud's own songs come whatever YouTube does, unless SoundCloud limits.
+        assert!(may_go(false, limited, false, false, false, false));
+        assert!(may_go(false, Some(Hold::Pacing), false, false, false, false));
+        assert!(!may_go(false, None, false, false, false, true));
+        // Going gently: YouTube's wait.
+        assert!(!may_go(true, Some(Hold::Pacing), false, true, false, false));
+        // YouTube answers: all go on by themselves, a stand-in to be swapped too.
+        assert!(may_go(true, None, false, false, true, false));
+        assert!(may_go(true, None, true, false, false, false));
+    }
+
+    #[test]
+    fn the_badge_says_how_far_it_has_come_in_a_few_words() {
+        let t = |done, failed, total| Tally { done, failed, total, stand_ins: 0 };
+        assert_eq!(badge(t(500, 0, 500), None), ("On this PC".to_owned(), Standing::Done));
+        assert_eq!(badge(t(0, 0, 0), None).1, Standing::Done);
+        assert_eq!(badge(t(458, 3, 500), None), ("458 of 500 on this PC".to_owned(), Standing::Coming));
+        assert_eq!(badge(t(458, 0, 500), Some(Hold::Pacing)).1, Standing::Coming);
+        for hold in [Hold::Limited(38), Hold::Paused, Hold::Offline, Hold::Full] {
+            assert_eq!(badge(t(495, 2, 506), Some(hold)), ("495 of 506 on this PC".to_owned(), Standing::Held));
+        }
+        // Everything that could come has: what's missing is said, not waited on.
+        assert_eq!(badge(t(497, 3, 500), Some(Hold::Offline)).1, Standing::Short);
+        // Short enough for the header whatever holds it back: the why is the panel's.
+        assert!(badge(t(12_345, 7, 12_399), Some(Hold::Limited(38))).0.chars().count() <= 26);
+        assert!(hold_said(Hold::Limited(38), "5 GB").contains("Resumes by itself in about 38 min. Nothing is lost."));
+        assert!(hold_said(Hold::Limited(1440), "5 GB").contains("in about 24 hours."));
+    }
+
+    #[test]
+    fn why_a_song_couldnt_come_is_said_plainly() {
+        assert_eq!(plain_reason("YouTube keeps this video behind an age check, and no other upload of the song, on YouTube or SoundCloud, would give it"), "Age-restricted on YouTube");
+        assert_eq!(plain_reason("Neither this upload nor any other of the song, on YouTube or SoundCloud, would give it"), "No copy found");
+        assert_eq!(plain_reason("This video is private"), "Private on YouTube");
+        assert_eq!(plain_reason("This video was taken down"), "Removed from YouTube");
+        assert_eq!(plain_reason("This video is blocked in your country"), "Blocked in your country");
+        assert_eq!(plain_reason("noobify has no way to download this one"), "Can't be downloaded");
+        assert_eq!(plain_reason("YouTube didn't send this song in time"), "YouTube didn't send it");
     }
 
     #[test]
