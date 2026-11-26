@@ -364,8 +364,13 @@ fn poll(me: &str) -> Option<Duration> {
                 let id = id.to_owned();
                 std::thread::spawn(move || {
                     std::thread::sleep(Duration::from_millis(700));
-                    if let Some(v) = demo_answer() {
-                        heard(&v, &id);
+                    // (Taken as it is, not read as a word from the room would be: its
+                    // covers are the demo's pictures on this PC, which that drops.)
+                    if let Some(got) = demo_answer()
+                        && with(|a| a.answer(&id, got, Instant::now()))
+                    {
+                        said(&id);
+                        crate::remote::repaint();
                     }
                 });
                 return true;
@@ -378,37 +383,50 @@ fn poll(me: &str) -> Option<Duration> {
 /// A friend's answer in the demo's party: their card, made of the demo's listening;
 /// or, for a test run's screenshots (`--member-stats not-shared`, `unreached`,
 /// `asking`), not shared, or none (taken as not reached, in time), or none ever.
-fn demo_answer() -> Option<Value> {
+fn demo_answer() -> Option<Got> {
     match wanted_at_start().as_deref() {
-        Some("not-shared") => Some(json!({"do": ANSWER, "shared": false})),
+        Some("not-shared") => Some(Got::NotShared),
         Some("unreached" | "asking") => None,
         _ => {
-            let card = summary(&crate::stats::demo(), crate::stats::day_of(crate::now_secs()), |_| true, Some(&Showcase { id: "own:1".into(), name: "Late night drives".into(), art: None }));
-            // (The demo's covers are files of this PC: kept for the look, as only
-            // this noobify sees them.)
-            let mut v = fit(card);
-            dress_demo(&mut v);
-            Some(v)
+            let plays = demo_friend_plays();
+            let mut card = summary(&plays, crate::stats::day_of(crate::now_secs()), |_| true, Some(&Showcase { id: "own:1".into(), name: "Late night drives".into(), art: None }));
+            dress_demo(&mut card, &plays);
+            Some(Got::Card(card))
         }
     }
 }
 
-/// The demo's covers on its card (see `App::demo_art`), which a real answer never has.
-fn dress_demo(v: &mut Value) {
+/// A demo friend's listening: the demo's, as someone who listens most of the day
+/// would have it (each play heard again a few times over the hours after).
+fn demo_friend_plays() -> Vec<Play> {
+    let mut plays: Vec<Play> = crate::stats::demo().into_iter().flat_map(|p| (0..5u64).map(move |k| Play { at: p.at.saturating_sub(k * 47 * 60), ..p.clone() })).collect();
+    plays.sort_by_key(|p| p.at);
+    plays
+}
+
+/// The demo's covers on its card, which a real answer never has (they are pictures of
+/// this PC, kept for the look, as only this noobify sees them): each song's and album's
+/// own from the plays, each artist's picture from the showcase set, and the demo's
+/// covers in turn for what has none (see `App::demo_art`).
+fn dress_demo(card: &mut Card, plays: &[Play]) {
+    let set = crate::show_set();
     let mut i = 0;
     let mut next = || {
         i += 1;
         crate::App::demo_art(i)
     };
-    for key in ["artists", "songs"] {
-        if let Some(list) = v["card"][key].as_array_mut() {
-            list.iter_mut().for_each(|p| p["art"] = json!(next()));
-        }
+    for p in &mut card.songs {
+        p.art = plays.iter().rev().find(|s| s.name == p.name && s.artist == p.by).and_then(|s| s.art.clone()).or_else(&mut next);
     }
-    for key in ["album", "list"] {
-        if v["card"][key].is_object() {
-            v["card"][key]["art"] = json!(next());
-        }
+    for p in &mut card.artists {
+        let pictured = set.and_then(|s| s.artists.iter().find(|a| a.name == p.name)).and_then(|a| crate::show_pic(&a.cover));
+        p.art = pictured.or_else(|| plays.iter().rev().find(|s| s.artist == p.name).and_then(|s| s.art.clone())).or_else(&mut next);
+    }
+    if let Some(p) = &mut card.album {
+        p.art = plays.iter().rev().find(|s| s.album == p.name).and_then(|s| s.art.clone()).or_else(&mut next);
+    }
+    if let Some(p) = &mut card.list {
+        p.art = set.and_then(|s| s.playlists.first()).and_then(|l| crate::show_pic(&l.cover)).or_else(&mut next);
     }
 }
 
