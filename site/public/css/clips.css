@@ -30,6 +30,7 @@
 .clip-search { --ar: 918 / 912; }
 .clip-library { --ar: 16 / 9; }
 .clip-radio { --ar: 16 / 9; }
+.clip-hero { --ar: 1600 / 1000; }
 
 /* On a phone each clip is its -m cut (see /js/clips.js): a crop of the same take to
    what the clip is about, upright, so the app's words can be read at that width. */
@@ -41,4 +42,5 @@
   .clip.clip-search { --ar: 490 / 832; }
   .clip.clip-library { --ar: 3 / 4; }
   .clip.clip-radio { --ar: 3 / 4; }
+  .clip.clip-hero { --ar: 540 / 796; }
 }
