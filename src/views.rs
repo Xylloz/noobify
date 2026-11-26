@@ -3888,11 +3888,10 @@ impl App {
 
     fn player_bar(&mut self, ui: &mut Ui) {
         let Some(player) = self.player.clone() else { return };
-        // (Friends' asks are listed in the party's own view, with the rest of the party,
-        // when there is room for it beside the page. A link's ask is always shown here:
-        // that view has no place for it, and it was once kept from showing at all.)
-        let panel = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::unique("queue-left"))).is_some();
-        along_requests(ui.ctx(), ui.max_rect(), !(self.show_queue && self.side_party && panel));
+        // Friends' asks to listen along, and this noobify's own, over the page's middle
+        // (the side panel open or not: the party's view, when it is, lists the asks too).
+        let page_right = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::unique("queue-left"))).map_or(ui.max_rect().right(), |left| left - 12.0);
+        along_requests(ui.ctx(), ui.max_rect(), page_right);
         if self.bar_viz < 3 && !self.spectrum.is_empty() {
             // A faint wave (or row of bars) of the music along the bottom of the bar,
             // behind everything.
@@ -4113,6 +4112,13 @@ impl App {
                 };
                 let party = ui.scope(|ui| pill(ui, &words, in_party || party_shown, &hint));
                 crate::tour::mark(ui, "party", party.response.rect);
+                // Friends asking to join, while the party's view is shut: counted on it.
+                let asking = crate::along::requests().len();
+                if asking > 0 && !party_shown {
+                    let at = party.response.rect.right_top() + vec2(-3.0, 3.0);
+                    ui.painter().circle(at, 7.5, p.accent, Stroke::new(1.5, p.bg.to_opaque()));
+                    ui.painter().text(at, Align2::CENTER_CENTER, asking.to_string(), FontId::new(10.0, theme::bold()), p.bg.to_opaque());
+                }
                 if party.inner {
                     if party_shown {
                         self.close_party_view();
@@ -4141,10 +4147,8 @@ impl App {
                 // Two round controls, the two labelled buttons and the gaps come to
                 // about 300; the volume slider takes what is left, and goes when that
                 // is too little to use.
-                // Listening along: with a friend (leaves on a click), asking a friend to
-                // be let in (stops asking), or as the host of friends (ends the party).
                 // (The party button beside the queue's takes about 44 more.)
-                let vol_w = (side - 344.0 - if crate::along::knocking() { 76.0 } else { 0.0 }).min(84.0);
+                let vol_w = (side - 344.0).min(84.0);
                 if vol_w >= 36.0 {
                     let (rect, vol) = ui.allocate_exact_size(vec2(vol_w, 16.0), Sense::click_and_drag());
                     let vol = hover(vol, "Volume\t↑↓ or scroll");
@@ -4189,13 +4193,8 @@ impl App {
                 if ctl(ui, icon, 16.0, p.dim, &keys::hint("Mute", Hot::Mute)).clicked() {
                     self.toggle_mute(&player);
                 }
-                // (Leaving or ending a party is in its view, by the party button.)
-                if crate::along::knocking() {
-                    ui.add_space(6.0);
-                    if pill(ui, "Asking…", false, "Waiting for your friend to let you listen along. Click to stop asking") {
-                        crate::along::stop_knocking();
-                    }
-                }
+                // (Leaving or ending a party is in its view, by the party button; asking
+                // to be let in is said, with Cancel, over the bar: see `along_requests`.)
                 // The way into the big view (cover, lyrics, visualiser, song details) is the
                 // one labelled button here, nearest the transport controls.
                 ui.add_space(6.0);
@@ -4434,6 +4433,11 @@ impl App {
                     ui.add_space(4.0);
                     for r in &asks {
                         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+                        // A new one glows a moment, as its card over the player bar does.
+                        let lit = ask_lit(ui.ctx(), r.seq);
+                        if lit > 0.0 {
+                            ui.painter().rect_filled(rect, 8.0, p.accent.gamma_multiply(0.22 * lit));
+                        }
                         let mark = Rect::from_center_size(pos2(rect.left() + 21.0, rect.center().y), vec2(32.0, 32.0));
                         avatar(ui, mark, &r.name);
                         let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(rect.left(), rect.top() + 8.0), pos2(rect.right(), rect.bottom() - 8.0))).layout(Layout::right_to_left(Align::Center)));
@@ -6407,81 +6411,174 @@ fn caption(label: &str) -> String {
     }
 }
 
-/// Friends asking to listen along, each with Accept and Decline, over the top of the
-/// player bar (`bar`), where the host sees them whatever page is open. And above them,
-/// a link's ask to listen along in someone's party, which only goes once the listener
-/// says so here (a web page can open a link without them meaning it). `asks`: whether
-/// friends' asks are shown here too (not while the party's view lists them).
-fn along_requests(ctx: &egui::Context, bar: Rect, asks: bool) {
-    let asks = if asks { crate::along::requests() } else { Vec::new() };
-    let confirm = crate::along::to_confirm();
-    if asks.is_empty() && confirm.is_none() {
+/// What the asks over the player bar have shown (see `along_requests`): the last
+/// ask's `seq` seen, when each came into view (by the app's clock: a window away on
+/// arrival shows its ask coming in once the listener is back), and those folded away.
+#[derive(Clone, Default)]
+struct AsksShown {
+    seen: u64,
+    at: Vec<(u64, f64)>,
+    folded: Vec<u64>,
+}
+
+fn asks_shown() -> egui::Id {
+    egui::Id::unique("along-asks-shown")
+}
+
+/// For how long a new ask stays lit as new, in seconds.
+const ASK_LIT: f32 = 4.0;
+
+/// How lit an ask still is as a new one: 1 as it comes into view, down to 0 a few
+/// seconds on. Its card's edge, and its row in the party's view, glow by it.
+fn ask_lit(ctx: &egui::Context, seq: u64) -> f32 {
+    let now = ctx.input(|i| i.time);
+    let at = ctx.data(|d| d.get_temp::<AsksShown>(asks_shown())).and_then(|s| s.at.iter().find(|(q, _)| *q == seq).map(|(_, t)| *t));
+    at.map_or(0.0, |t| (1.0 - (now - t) as f32 / ASK_LIT).clamp(0.0, 1.0))
+}
+
+/// How tall each card over the player bar is, and the gap between them.
+const ASK_CARD: f32 = 58.0;
+const ASK_GAP: f32 = 8.0;
+
+/// Friends asking to listen along, and this noobify's own ask while it waits for an
+/// answer (or why it didn't get in): cards just above the player bar (`bar`), over
+/// the middle of the page (`page_right`: where the side panel starts, if it's open),
+/// where they're seen whatever page is open and cover nothing of the bar. Each new
+/// ask slides up into place by the party's mark, its accent edge lit, with Accept
+/// and Decline right on it. The party's view lists the same asks, answerable there
+/// too: answering either answers both. Folded away ("Later"), an ask waits in the
+/// party's view alone, its button counting those waiting.
+fn along_requests(ctx: &egui::Context, bar: Rect, page_right: f32) {
+    let p = pal();
+    let asks = crate::along::requests();
+    let now = ctx.input(|i| i.time);
+    let shown = ctx.data_mut(|d| {
+        let s = d.get_temp_mut_or_default::<AsksShown>(asks_shown());
+        for r in crate::along::new_asks(&mut s.seen, &asks) {
+            s.at.push((r.seq, now));
+        }
+        s.at.retain(|(q, _)| asks.iter().any(|r| r.seq == *q));
+        s.folded.retain(|q| asks.iter().any(|r| r.seq == *q));
+        s.clone()
+    });
+    let open: Vec<&crate::along::Request> = asks.iter().filter(|r| !shown.folded.contains(&r.seq)).collect();
+    let knock = crate::along::knocking_for();
+    let said = if knock.is_none() { crate::along::knock_said() } else { None };
+    if open.is_empty() && knock.is_none() && said.is_none() {
         return;
     }
-    let p = pal();
-    let rows = asks.len() + confirm.is_some() as usize;
-    egui::Area::new(egui::Id::unique("along-requests"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(pos2(bar.center().x - 250.0, bar.top() - 12.0 - 52.0 * rows as f32))
-        .show(ctx, |ui| {
-            if let Some(c) = &confirm {
-                egui::Frame::new()
-                    .fill(p.bg.to_opaque())
-                    .stroke(egui::Stroke::new(1.0, p.accent.gamma_multiply(0.6)))
-                    .shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(90) })
-                    .corner_radius(12.0)
-                    .inner_margin(egui::Margin::symmetric(14, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(472.0);
-                        ui.horizontal(|ui| {
-                            let song: String = c.song.chars().take(40).collect();
-                            let words = if song.is_empty() { "Ask to listen along with this party?".to_owned() } else { format!("Ask to listen along with this party? ({song})") };
-                            // The buttons first, from the right; the words wrap in what is
-                            // left, never under them.
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if pill(ui, "Not now", false, "Don't ask") {
-                                    crate::along::confirmed(false);
-                                }
-                                if pill(ui, "Ask", true, "Asks the host, by your name, to let you listen along") {
-                                    crate::along::confirmed(true);
-                                }
-                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                    ui.add(Label::new(RichText::new(words).size(13.0).color(p.text)).wrap()).on_hover_text("A link asked noobify to ask this party's host to let you listen along. They see your name. Nothing is asked unless you say so");
-                                });
-                            });
-                        });
-                    });
-                ui.add_space(6.0);
-            }
-            for r in &asks {
-                egui::Frame::new()
-                    // Solid, over whatever page is behind it.
-                    .fill(p.bg.to_opaque())
-                    .stroke(egui::Stroke::new(1.0, p.accent.gamma_multiply(0.6)))
-                    .shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(90) })
-                    .corner_radius(12.0)
-                    .inner_margin(egui::Margin::symmetric(14, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(472.0);
-                        ui.horizontal(|ui| {
-                            let who: String = r.who().chars().take(44).collect();
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if pill(ui, "Decline", false, "Say no: they aren't told why") {
-                                    crate::along::answer(r, false);
-                                }
-                                if pill(ui, "Accept", true, "They hear what you play, and can pause, skip or pick songs too") {
-                                    crate::along::answer(r, true);
-                                }
-                                // (Wrapping beside the buttons, as above.)
-                                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                    ui.add(Label::new(RichText::new(format!("{who} wants to listen along")).size(13.0).color(p.text)).wrap());
-                                });
-                            });
-                        });
-                    });
-                ui.add_space(6.0);
-            }
+    let width = (page_right - bar.left() - 32.0).clamp(300.0, 470.0);
+    let cx = (bar.left() + page_right) / 2.0;
+    let mut bottom = bar.top() - 22.0;
+    let mut moving = false;
+    // This noobify's own ask first, nearest the bar.
+    if let Some(song) = &knock {
+        let sub = if song.is_empty() { "You join as soon as they say yes".to_owned() } else { format!("{song} · you join as soon as they say yes") };
+        ask_card(ctx, "along-knock", pos2(cx, bottom), width, 1.0, p.accent2, 0.0, |ui, rect| {
+            let left = card_words(ui, rect, "\u{f0c0}", p.accent2, |buttons| {
+                if pill(buttons, "Cancel", false, "Stop asking") {
+                    crate::along::stop_knocking();
+                }
+            });
+            card_lines(ui, rect, left, "Asking the host to let you listen along…", &sub);
         });
+        bottom -= ASK_CARD + ASK_GAP;
+    } else if let Some(why) = &said {
+        ask_card(ctx, "along-knock", pos2(cx, bottom), width, 1.0, p.accent2, 0.0, |ui, rect| {
+            let left = card_words(ui, rect, "\u{f0c0}", p.accent2, |buttons| {
+                if pill(buttons, "OK", false, "Close") {
+                    crate::along::forget_knock_said();
+                }
+            });
+            card_lines(ui, rect, left, "Couldn't listen along", why);
+        });
+        bottom -= ASK_CARD + ASK_GAP;
+        // (Gone by itself a little later.)
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    }
+    // Then friends' asks, the newest nearest the bar; a few at most, the rest said.
+    const MOST: usize = 3;
+    for r in open.iter().rev().take(MOST) {
+        let came = shown.at.iter().find(|(q, _)| *q == r.seq).map_or(now, |(_, t)| *t);
+        let rise = ((now - came) as f32 / 0.28).clamp(0.0, 1.0);
+        let lit = ask_lit(ctx, r.seq);
+        moving |= lit > 0.0;
+        let name: String = r.name.chars().take(32).collect();
+        let sub = if r.by_discord() { "Asked on Discord".to_owned() } else { "Name as their noobify gives it".to_owned() };
+        ask_card(ctx, &format!("along-ask-{}", r.seq), pos2(cx, bottom), width, rise, p.accent, lit, |ui, rect| {
+            let left = card_words(ui, rect, "\u{f0c0}", p.accent, |buttons| {
+                let fold = Rect::from_center_size(buttons.max_rect().right_center() - vec2(12.0, 0.0), vec2(24.0, 24.0));
+                if ctl_at(buttons, fold, "fold", "\u{f078}", 11.0, p.dim, "Later: it waits in the party's view, unanswered").clicked() {
+                    ctx.data_mut(|d| d.get_temp_mut_or_default::<AsksShown>(asks_shown()).folded.push(r.seq));
+                }
+                buttons.add_space(28.0);
+                if pill(buttons, "Decline", false, "Say no: they aren't told why") {
+                    crate::along::answer(r, false);
+                }
+                if pill(buttons, "Accept", true, "They hear what you play, and can add songs to the queue") {
+                    crate::along::answer(r, true);
+                }
+            });
+            card_lines(ui, rect, left, &format!("{name} wants to listen along"), &sub);
+        });
+        bottom -= ASK_CARD + ASK_GAP;
+    }
+    if open.len() > MOST {
+        let more = open.len() - MOST;
+        let words = format!("+{more} more asking to join, in the party's view");
+        egui::Area::new(egui::Id::unique("along-asks-more")).order(egui::Order::Foreground).interactable(false).pivot(Align2::CENTER_BOTTOM).fixed_pos(pos2(cx, bottom + 2.0)).show(ctx, |ui| {
+            egui::Frame::new().fill(p.bg.to_opaque()).corner_radius(10.0).inner_margin(egui::Margin::symmetric(10, 3)).show(ui, |ui| {
+                ui.label(RichText::new(words).size(12.0).color(p.dim));
+            });
+        });
+    }
+    if moving {
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+}
+
+/// One card over the player bar, its bottom's middle at `at`: solid, with a shadow,
+/// an edge in `edge` down its left, lit brighter by `lit` (an ask still new), sliding
+/// up and in as `rise` goes from 0 to 1. `body` fills the card's rect.
+fn ask_card(ctx: &egui::Context, id: &str, at: egui::Pos2, width: f32, rise: f32, edge: Color32, lit: f32, body: impl FnOnce(&mut Ui, Rect)) {
+    let p = pal();
+    let ease = 1.0 - (1.0 - rise).powi(3);
+    egui::Area::new(egui::Id::unique(id)).order(egui::Order::Foreground).pivot(Align2::CENTER_BOTTOM).fixed_pos(at + vec2(0.0, (1.0 - ease) * 18.0)).show(ctx, |ui| {
+        ui.set_opacity(ease);
+        let (rect, _) = ui.allocate_exact_size(vec2(width, ASK_CARD), Sense::hover());
+        let round = egui::CornerRadius::same(12);
+        let shadow = egui::Shadow { offset: [0, 4], blur: 18, spread: 0, color: Color32::from_black_alpha(100) };
+        ui.painter().add(shadow.as_shape(rect, round));
+        ui.painter().rect_filled(rect, round, p.bg.to_opaque());
+        ui.painter().rect_filled(rect, round, edge.gamma_multiply(0.06 + 0.10 * lit));
+        let line = egui::Stroke::new(1.0 + lit, edge.gamma_multiply(0.45 + 0.55 * lit));
+        ui.painter().rect_stroke(rect, round, line, egui::StrokeKind::Inside);
+        // The accent edge, inside the card's rounded corner.
+        let bar = Rect::from_min_max(pos2(rect.left() + 5.0, rect.top() + 10.0), pos2(rect.left() + 9.0, rect.bottom() - 10.0));
+        ui.painter().rect_filled(bar, egui::CornerRadius::same(2), edge);
+        body(ui, rect);
+    });
+}
+
+/// A card's mark (`icon` on a disc of `color`) at its left and, from its right,
+/// whatever `buttons` puts there; returns where the words go between them.
+fn card_words(ui: &mut Ui, rect: Rect, icon: &str, color: Color32, buttons: impl FnOnce(&mut Ui)) -> Rect {
+    let mark = pos2(rect.left() + 34.0, rect.center().y);
+    ui.painter().circle_filled(mark, 16.0, color.gamma_multiply(0.2));
+    icon_at(ui, mark, icon, 14.0, color);
+    let room = Rect::from_min_max(pos2(rect.left(), rect.top() + 12.0), pos2(rect.right() - 12.0, rect.bottom() - 12.0));
+    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(Layout::right_to_left(Align::Center)));
+    row.spacing_mut().item_spacing.x = 6.0;
+    buttons(&mut row);
+    Rect::from_min_max(pos2(mark.x + 26.0, rect.top()), pos2(row.min_rect().left() - 8.0, rect.bottom()))
+}
+
+/// A card's two lines in `words`: what it is, in bold, and a quieter one under it.
+fn card_lines(ui: &Ui, rect: Rect, words: Rect, title: &str, sub: &str) {
+    let p = pal();
+    let mid = rect.center().y;
+    font_in(ui, Rect::from_min_max(pos2(words.left(), mid - 19.0), pos2(words.right(), mid - 1.0)), title, FontId::new(14.0, theme::bold()), p.text);
+    text_in(ui, Rect::from_min_max(pos2(words.left(), mid + 1.0), pos2(words.right(), mid + 19.0)), sub, 12.0, p.dim);
 }
 
 /// A search field as every one in noobify is: the glass drawn inside its left end

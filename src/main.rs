@@ -7,6 +7,7 @@ mod config;
 mod vibe;
 mod discord;
 mod along;
+mod attention;
 #[cfg(feature = "e2e")]
 mod e2e;
 mod profile;
@@ -1494,6 +1495,7 @@ impl App {
         theme::install_fonts(ctx);
         theme::apply(ctx, theme::pal());
         theme::glass::attach(cc);
+        attention::attach(cc);
         remote::window(ctx);
         update::start(ctx);
 
@@ -4615,6 +4617,11 @@ impl App {
             crate::along::demo_party(coming.iter().map(|t| t.uri.clone()).collect());
             let queue = std::env::args().skip_while(|a| a != "--party").nth(1).as_deref() == Some("queue");
             (self.show_queue, self.side_party) = (true, !queue);
+        }
+        // `--fake-ask <name>` (any number of times): someone asking to listen along.
+        let args: Vec<String> = std::env::args().collect();
+        for name in args.windows(2).filter(|w| w[0] == "--fake-ask").map(|w| &w[1]) {
+            crate::along::fake_ask(name);
         }
         // `--new-playlist`: the dialog that names one, open, to look at.
         if std::env::args().any(|a| a == "--new-playlist") {

@@ -86,8 +86,9 @@ async function songPage(url, shared) {
   }
   const song = `t=${encodeURIComponent(title)}&a=${encodeURIComponent(artist)}`;
   const open = uri ? `noobify://play?u=${encodeURIComponent(uri)}&${song}` : "";
-  // While the friend shares: their room's door, to ask to listen along (noobify asks
-  // first whether to, naming the song; an older one reads only the door).
+  // While the friend shares: their room's door, to ask to listen along (the button is
+  // the listener's say: noobify knocks at once, naming the song while it waits; an
+  // older one reads only the door).
   const door = shared ? "" : url.searchParams.get("d") || "";
   const along = ROOM_ID.test(door) ? `noobify://along?d=${door}&${song}` : "";
   const art = uri ? await cover(uri) : LOGO;

@@ -135,8 +135,8 @@ pub fn start() {
                         }
                     }
                     "knock" => {
-                        crate::along::ask_first(rest, "a song");
-                        crate::along::confirmed(true);
+                        // As the "Ask to listen along" button's link does.
+                        crate::link::open(&format!("noobify://along?d={rest}&t=a%20song"));
                         Ok(())
                     }
                     "accept" => match crate::along::requests().first() {

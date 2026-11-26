@@ -6,8 +6,8 @@
 //!
 //! Listening along is opt-in on both sides: a friend comes in by knocking (the song's
 //! title on the host's Discord status, or an invite link, leads to a page whose "Ask to
-//! listen along" asks their noobify, which asks them first, see `ask_first`), by the
-//! name their noobify goes by, and the host lets them in or not (see `knock`). A name
+//! listen along" button, the friend's own say, has their noobify knock, see `knock`),
+//! by the name their noobify goes by, and the host lets them in or not. A name
 //! is only what a knock says, and the host is shown it as that. A room has a public
 //! door (its name on the relay, in that link); a knock let in is handed a token of its
 //! own, which the host can take back, putting them out (see `remove`). (An older host's
@@ -881,7 +881,7 @@ impl Hosting {
             self.pace.slowed(Instant::now());
         }
         if let (Some(id), Some(name)) = (v["knock"]["id"].as_str(), v["knock"]["name"].as_str()) {
-            let r = Request { id: id.to_owned(), name: clean_name(name), discord: false };
+            let r = Request::new(id, &clean_name(name), false);
             // (One by a name the host blocked in this party, or any while a test run
             // shares: answered at once.)
             if BLOCKED.lock().unwrap().contains(&r.name.to_lowercase()) {
@@ -1009,9 +1009,28 @@ pub struct Request {
     pub id: String,
     pub name: String,
     discord: bool,
+    /// Its place among every ask made while noobify runs, later ones higher: an ask
+    /// made again is a new one (see `asked_to_join`), for the host to be told of again.
+    pub seq: u64,
+    /// When it came.
+    pub at: Instant,
 }
 
 impl Request {
+    fn new(id: &str, name: &str, discord: bool) -> Request {
+        Request { id: id.to_owned(), name: name.to_owned(), discord, seq: 0, at: Instant::now() }
+    }
+
+    /// Whether Discord asked (by the name it knows them by), not a knock.
+    pub fn by_discord(&self) -> bool {
+        self.discord
+    }
+
+    /// Whether `other` is the same person's ask.
+    fn same(&self, other: &Request) -> bool {
+        self.discord == other.discord && self.id == other.id
+    }
+
     /// Who is asking, as the host is shown it: Discord's ask is by the name Discord
     /// knows them by; a knock's name is only what their noobify says, which anyone can.
     pub fn who(&self) -> String {
@@ -1029,25 +1048,41 @@ pub fn requests() -> Vec<Request> {
     REQUESTS.lock().unwrap().clone()
 }
 
-fn asked_to_join(r: Request) {
+/// The `seq` the next ask gets.
+static NEXT_ASK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn asked_to_join(mut r: Request) {
+    r.seq = NEXT_ASK.fetch_add(1, Ordering::Relaxed);
+    r.at = Instant::now();
     let mut all = REQUESTS.lock().unwrap();
-    all.retain(|o| !(o.discord == r.discord && o.id == r.id));
+    all.retain(|o| !o.same(&r));
     all.push(r);
     // A handful at most; the oldest go unanswered.
     let extra = all.len().saturating_sub(5);
     all.drain(..extra);
     drop(all);
+    // The host may be looking at something else: noobify's taskbar button flashes,
+    // the window left where it is.
+    crate::attention::flash();
     crate::remote::repaint();
+}
+
+/// The asks in `asks` the host hasn't been shown yet, `seen` being the last `seq`
+/// shown (and made the newest's).
+pub fn new_asks<'a>(seen: &mut u64, asks: &'a [Request]) -> Vec<&'a Request> {
+    let fresh = asks.iter().filter(|r| r.seq > *seen).collect();
+    *seen = asks.iter().map(|r| r.seq).fold(*seen, u64::max);
+    fresh
 }
 
 /// Discord's Ask to Join from the user `id` (named `name`), for the host to answer.
 pub fn asked_on_discord(id: &str, name: &str) {
-    asked_to_join(Request { id: id.to_owned(), name: name.to_owned(), discord: true });
+    asked_to_join(Request::new(id, name, true));
 }
 
 /// The host lets `r` in, or not.
 pub fn answer(r: &Request, yes: bool) {
-    REQUESTS.lock().unwrap().retain(|o| !(o.discord == r.discord && o.id == r.id));
+    REQUESTS.lock().unwrap().retain(|o| !o.same(r));
     note(if yes { "let a friend in" } else { "turned a friend down" });
     if r.discord {
         crate::discord::answer(&r.id, yes);
@@ -1623,7 +1658,15 @@ pub fn demo_party(coming: Vec<String>) {
     }
     drop(roster);
     let knock = set.map(|s| s.knock.clone()).filter(|k| !k.is_empty()).unwrap_or_else(|| "Dee".into());
-    asked_to_join(Request { id: "demo-knock".into(), name: knock, discord: false });
+    asked_to_join(Request::new("demo-knock", &knock, false));
+}
+
+/// `--offscreen --fake-ask <name>`: a test run is asked to let `name` listen along, as
+/// a knock would, beside `--party`'s own.
+pub fn fake_ask(name: &str) {
+    if crate::offscreen() {
+        asked_to_join(Request::new(&format!("fake-{}", clean_name(name)), &clean_name(name), false));
+    }
 }
 
 /// How the song plays for a showcase friend, from the word their entry has for it.
@@ -1799,79 +1842,75 @@ fn unbase64(text: &str) -> Option<Vec<u8>> {
 
 // ---- Knocking: asking a friend to let this noobify listen along ----
 
-/// The door knocked at while waiting for an answer, and how to stop waiting.
-static KNOCKING: Mutex<Option<(String, Arc<AtomicBool>)>> = Mutex::new(None);
+/// The door knocked at while waiting for an answer, what the link said plays there,
+/// and how to stop waiting.
+static KNOCKING: Mutex<Option<(String, String, Arc<AtomicBool>)>> = Mutex::new(None);
+
+/// Why the last knock didn't get in, and when that was said (see `knock_said`).
+static KNOCK_SAID: Mutex<Option<(String, Instant)>> = Mutex::new(None);
 
 /// Whether this noobify is waiting to be let in somewhere.
 pub fn knocking() -> bool {
     KNOCKING.lock().unwrap().is_some()
 }
 
+/// While waiting to be let in: what the link said plays in that party (empty if it
+/// didn't say).
+pub fn knocking_for() -> Option<String> {
+    KNOCKING.lock().unwrap().as_ref().map(|(_, song, _)| song.clone())
+}
+
 /// Stops waiting to be let in.
 pub fn stop_knocking() {
-    if let Some((_, stop)) = KNOCKING.lock().unwrap().take() {
+    if let Some((.., stop)) = KNOCKING.lock().unwrap().take() {
         stop.store(true, Ordering::Relaxed);
     }
 }
 
-/// A link's ask to listen along (from the "Ask to listen along" page), waiting for the
-/// listener to say so in noobify: its door, and what the link says the host is playing.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Confirm {
-    pub door: String,
-    pub song: String,
+/// Why the last knock didn't get in (turned down, no answer, the party gone), for a
+/// little while after.
+pub fn knock_said() -> Option<String> {
+    KNOCK_SAID.lock().unwrap().as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(15)).map(|(why, _)| why.clone())
 }
 
-static TO_CONFIRM: Mutex<Option<Confirm>> = Mutex::new(None);
-
-/// A `noobify://along` link opened: noobify asks the listener first whether to knock
-/// (any web page can open such a link, and a knock tells a stranger's room this
-/// noobify's name). `song`: what the link says plays there, to say which party it is.
-pub fn ask_first(door: &str, song: &str) {
-    if !fits_relay(door) || door == own_room().0.door || following().is_some_and(|f| f.room.door == door) {
-        return;
-    }
-    *TO_CONFIRM.lock().unwrap() = Some(Confirm { door: door.to_owned(), song: clean(song, 80) });
-    crate::remote::repaint();
-}
-
-/// The link's ask waiting for the listener to say yes or no to, if any.
-pub fn to_confirm() -> Option<Confirm> {
-    TO_CONFIRM.lock().unwrap().clone()
-}
-
-/// The listener's answer to the link's ask: only yes knocks.
-pub fn confirmed(yes: bool) {
-    let Some(c) = TO_CONFIRM.lock().unwrap().take() else { return };
-    if yes {
-        knock(&c.door);
-    }
-    crate::remote::repaint();
+/// The listener has read `knock_said`.
+pub fn forget_knock_said() {
+    *KNOCK_SAID.lock().unwrap() = None;
 }
 
 /// Asks the host of the room at `door` to let this noobify listen along, by the name
-/// it goes by, and follows the room once let in. Only ever from the listener's own
-/// say (see `confirmed`).
-fn knock(door: &str) {
+/// it goes by, and follows the room once let in: a `noobify://along` link opened,
+/// from the "Ask to listen along" button on a friend's page, which is the listener's
+/// say. `song`: what the link says plays there, to say which party it is. A link for
+/// the door already knocked at is that same knock (a page clicked twice).
+pub fn knock(door: &str, song: &str) {
     if !fits_relay(door) || door == own_room().0.door || following().is_some_and(|f| f.room.door == door) {
         return;
     }
+    if KNOCKING.lock().unwrap().as_ref().is_some_and(|(d, ..)| d == door) {
+        return;
+    }
     stop_knocking();
+    forget_knock_said();
     let stop = Arc::new(AtomicBool::new(false));
-    *KNOCKING.lock().unwrap() = Some((door.to_owned(), stop.clone()));
+    *KNOCKING.lock().unwrap() = Some((door.to_owned(), clean(song, 80), stop.clone()));
     crate::remote::repaint();
+    // (A test asks no relay.)
+    if cfg!(test) {
+        return;
+    }
     let door = door.to_owned();
     std::thread::spawn(move || {
         let said = knock_at(&door, &stop);
         let mut k = KNOCKING.lock().unwrap();
-        if k.as_ref().is_some_and(|(d, _)| *d == door) {
+        if k.as_ref().is_some_and(|(d, ..)| *d == door) {
             *k = None;
         }
         drop(k);
         match said {
             Ok(token) if !stop.load(Ordering::Relaxed) => follow(Room { door, token }),
             Ok(_) => {}
-            Err(why) if !stop.load(Ordering::Relaxed) => say(why),
+            Err(why) if !stop.load(Ordering::Relaxed) => *KNOCK_SAID.lock().unwrap() = Some((why.to_owned(), Instant::now())),
             Err(_) => {}
         }
         crate::remote::repaint();
@@ -3367,17 +3406,42 @@ mod tests {
     }
 
     #[test]
-    fn a_link_never_knocks_until_the_listener_says_so() {
+    fn a_new_ask_is_told_of_once_and_an_ask_again_anew() {
+        let ask = |id: &str, seq| super::Request { seq, ..super::Request::new(id, "Dee", false) };
+        let mut seen = 0;
+        let asks = vec![ask("a", 3), ask("b", 4)];
+        assert_eq!(super::new_asks(&mut seen, &asks).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(seen, 4);
+        // Shown, they aren't new on the next frame, nor once one is answered.
+        assert!(super::new_asks(&mut seen, &asks).is_empty());
+        assert!(super::new_asks(&mut seen, &asks[1..]).is_empty());
+        // Nor is anything once all are answered: what was seen stays seen.
+        assert!(super::new_asks(&mut seen, &[]).is_empty() && seen == 4);
+        // The same friend asking again is a new ask (`asked_to_join` numbers it anew).
+        assert_eq!(super::new_asks(&mut seen, &[ask("b", 4), ask("a", 5)]).iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["a"]);
+    }
+
+    #[test]
+    fn a_link_knocks_at_once_and_once() {
         let door = "linkdoor0123456789abcd";
+        // The page's button was the listener's say: the link knocks straight away,
+        // naming the song (without what is hidden in its words).
         crate::link::open(&format!("noobify://along?d={door}&t=Mellow%20My%20Man&a=The%20Roots%E2%80%AE"));
-        assert_eq!(super::to_confirm(), Some(super::Confirm { door: door.into(), song: "Mellow My Man by The Roots".into() }));
-        assert!(!super::knocking());
-        // An older page's link, the door alone: asked all the same.
-        super::confirmed(false);
-        assert!(super::to_confirm().is_none() && !super::knocking());
+        assert_eq!(super::knocking_for().as_deref(), Some("Mellow My Man by The Roots"));
+        // The same link again (the button clicked twice) is that same knock.
+        let first = super::KNOCKING.lock().unwrap().as_ref().map(|(.., stop)| stop.clone()).unwrap();
         crate::link::open(&format!("noobify://along?d={door}"));
-        assert_eq!(super::to_confirm().map(|c| c.song), Some(String::new()));
-        super::confirmed(false);
+        assert!(!first.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(super::knocking_for().as_deref(), Some("Mellow My Man by The Roots"));
+        super::stop_knocking();
+        assert!(first.load(std::sync::atomic::Ordering::Relaxed) && !super::knocking());
+        // An older page's link, the door alone: knocks all the same.
+        crate::link::open(&format!("noobify://along?d={door}"));
+        assert_eq!(super::knocking_for(), Some(String::new()));
+        super::stop_knocking();
+        // Never at a door that isn't one, nor at this noobify's own.
+        crate::link::open("noobify://along?d=no%20door");
+        crate::link::open(&format!("noobify://along?d={}", super::own_room().0.door));
         assert!(!super::knocking());
         // Nor is a room without a token followed (the oldest noobifys'): nothing lets
         // anyone in there but knowing of it.

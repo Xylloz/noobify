@@ -284,7 +284,7 @@ try {
     check(door, "the host starts a party, in a room of its own");
   });
 
-  // Each friend knocks (said yes to, as from the link's page), and is let in.
+  // Each friend knocks (by the link the page's "Ask to listen along" opens), and is let in.
   const letIn = async (who) => {
     who.say(`knock ${door}`);
     await who.saw(/along: knocked; waiting to be let in/);
