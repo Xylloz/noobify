@@ -127,6 +127,19 @@ check(last(a, "faces")?.faces?.[0]?.id === "f1" && !last(b, "faces"), "pictures 
 await say(host, { faces: [{ id: "f2", pic: "q" }] });
 check(last(a, "faces").faces[0].id === "f2" && last(b, "faces").faces[0].id === "f2", "and the rest to everyone");
 
+// A member's word to another (their stats, asked and answered): to them alone, saying
+// who it is from. (A's id in the party, as noobify works it out from the id they ask by.)
+const aId = "48cde40d504e";
+await say(host, { pass: { do: "stats?" }, to: aId });
+check(last(a, "pass")?.from === "host" && last(a, "pass").pass.do === "stats?" && !last(b, "pass") && !last(host, "pass"), "pass: the host's word to one listener goes to them alone, from the host");
+await say(a, { pass: { do: "stats", card: { hours: 2 } }, to: "host", from: "host" });
+check(last(host, "pass")?.from === aId && last(host, "pass").pass.card.hours === 2, "pass: and their answer to the host, from them, whoever they claim to be");
+await say(b, { pass: { do: "stats?" }, to: "host" });
+await say(a, { pass: { do: "stats?" }, to: aId });
+await say(a, { pass: { do: "stats", big: "x".repeat(7000) }, to: "host" });
+await say(a, { pass: "stats?", to: "host" });
+check(last(host, "pass").pass.card?.hours === 2 && host.got.filter((m) => "pass" in m).length === 1 && a.got.filter((m) => "pass" in m).length === 1, "pass: not from one who hasn't said who they are, nor to oneself, nor too big, nor anything but an object");
+
 // A song with a long queue: too big to keep on the host's socket, kept all the same.
 const next = Array.from({ length: 15 }, (_, i) => ({ uri: `youtube:${i}`, name: "N".repeat(150), artists: "A".repeat(100) }));
 await say(host, { now: { track: { uri: "youtube:abc", name: "One" }, start: 1, playing: true, next } });
