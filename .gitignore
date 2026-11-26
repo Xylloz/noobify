@@ -10,3 +10,6 @@
 
 # The local preview's own state (wrangler dev)
 .wrangler/
+
+# Local Worker secrets for wrangler dev (DISCORD_CLIENT_SECRET): never committed.
+.dev.vars*

@@ -54,6 +54,7 @@
 
 import { playPage, sharedPage, GET } from "./page.js";
 import { clean } from "./clean.js";
+import { discord } from "./discord.js";
 
 
 const ROOM_ID = /^[A-Za-z0-9_-]{16,40}$/;
@@ -131,6 +132,9 @@ export default {
     }
     if (url.pathname === "/get") {
       return Response.redirect(GET, 302);
+    }
+    if (url.pathname.startsWith("/discord/")) {
+      return await discord(request, env, url);
     }
     const match = url.pathname.match(/^\/room\/([^/]+)$/);
     if (!match) {

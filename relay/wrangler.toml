@@ -4,6 +4,14 @@ name = "noobify-relay"
 main = "src/index.js"
 compatibility_date = "2026-10-01"
 
+# The Discord profile widget (src/discord.js): noobify's Discord application (its id
+# is no secret). Its client secret and bot token are Worker secrets, set once with
+#   npx wrangler@4 secret put DISCORD_CLIENT_SECRET
+#   npx wrangler@4 secret put DISCORD_BOT_TOKEN
+# and never written here.
+[vars]
+DISCORD_CLIENT_ID = "1573427918020026541"
+
 [[durable_objects.bindings]]
 name = "ROOMS"
 class_name = "Room"
@@ -28,3 +36,11 @@ simple = { limit = 10, period = 60 }
 name = "KNOCKS"
 namespace_id = "4302"
 simple = { limit = 12, period = 60 }
+
+# The Discord widget's asks (/discord/token, /refresh, /revoke, /widget): a listener
+# connects once, refreshes about weekly and sends figures every six hours at most, so
+# a few a minute is plenty.
+[[ratelimits]]
+name = "TOKENS"
+namespace_id = "4303"
+simple = { limit = 10, period = 60 }
