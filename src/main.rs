@@ -3239,6 +3239,15 @@ impl App {
             let words = if held { format!("{}. Songs on this PC, and stand-ins from elsewhere, still play.", limits::words(service, limits::YOUTUBE.minutes())) } else { format!("{}.", limits::back_words(service)) };
             self.say(words, None);
         }
+        // What the listener's "Try now" found, said once. (Its being back is said above.)
+        static CHECKED: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+        if let Some(limits::Check::Found(found, at)) = limits::YOUTUBE.check()
+            && found != limits::Probe::Back
+            && std::mem::replace(&mut *CHECKED.lock().unwrap(), at) < at
+            && let Some(words) = limits::YOUTUBE.check_words()
+        {
+            self.say(words, None);
+        }
         static WANTED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
         let mut wanted = WANTED.lock().unwrap();
         if !youtube::refused() || wanted.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
@@ -4546,6 +4555,11 @@ impl App {
         // The downloaded page's songs that couldn't be had, as its Download button opens.
         if crate::args::all().any(|a| a == "--download-fails") {
             self.download_fails = true;
+        }
+        // `--try-now`: "Try now" pressed at the start, while YouTube limits noobify (with
+        // `--pretend-limit`, nothing is sent: it is found still limited).
+        if crate::args::all().any(|a| a == "--try-now") {
+            limits::YOUTUBE.try_now();
         }
         // "Choose a version" for the demo's song, with versions from everywhere (YouTube's
         // left out while it limits noobify); `--versions live` looks them up for real.

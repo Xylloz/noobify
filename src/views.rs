@@ -3209,6 +3209,20 @@ impl App {
                     }
                     ui.add(Label::new(RichText::new(said).size(13.0).color(p.text)).wrap());
                 });
+                // What YouTube said, and when, and a way to check at once.
+                if matches!(hold, Some(Hold::Limited(_))) {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(28.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            if let Some(said) = crate::limits::YOUTUBE.said_words() {
+                                ui.add(Label::new(RichText::new(format!("{said}.")).size(12.0).color(p.dim)).wrap());
+                            }
+                            youtube_try_now(ui);
+                        });
+                    });
+                }
                 if tally.stand_ins > 0 && matches!(hold, Some(Hold::Limited(_))) {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -4471,11 +4485,14 @@ impl App {
                 }
                 ui.add_space(4.0);
                 // While YouTube refuses this computer: said, and what noobify does about it.
+                // Clicked, it checks at once whether YouTube answers again.
                 if let Some(words) = youtube_words(note_words) {
-                    ui.add(Label::new(RichText::new(words).size(12.0).monospace().color(p.accent2)).selectable(false)).on_hover_text(format!(
-                        "{}. Nothing is asked of YouTube until then, not even when a song is clicked, so the wait doesn't grow. Songs already on this PC play as usual; others play from the very same song on Spotify, SoundCloud or this PC where there is one (marked under the title), and the rest are dimmed and passed over. Nothing needs doing: it goes back to normal by itself.",
-                        crate::limits::words("YouTube", crate::youtube::refused_minutes())
-                    ));
+                    let checking = crate::limits::YOUTUBE.check() == Some(crate::limits::Check::Checking);
+                    let words = if checking { words.replace("YouTube limited", "Checking\u{2026}") } else { words };
+                    let chip = ui.add(Label::new(RichText::new(words).size(12.0).monospace().color(p.accent2)).selectable(false).sense(Sense::click()));
+                    if chip.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(youtube_limit_hint()).clicked() {
+                        crate::limits::YOUTUBE.try_now();
+                    }
                     // (So "YouTube is back" is said when it is.)
                     ctx.request_repaint_after(Duration::from_secs(3));
                     ui.add_space(4.0);
@@ -7163,6 +7180,57 @@ fn song_line(ui: &mut Ui, t: &Track, dot: Color32, hint: Option<&str>) {
     if let Some(hint) = hint {
         row.response.on_hover_text(hint);
     }
+}
+
+/// What the player bar's "YouTube limited" says when pointed at: what YouTube said and
+/// when, what noobify does meanwhile, and the check the listener can ask for.
+fn youtube_limit_hint() -> String {
+    let yt = &crate::limits::YOUTUBE;
+    let said = yt.said_words().map(|s| format!("{s}. ")).unwrap_or_default();
+    let mut hint = format!(
+        "{said}{}. Nothing in the background is asked of YouTube until then, so the wait doesn't grow, but a song you start yourself still gets a try (one a minute at most). Songs already on this PC play as usual; others play from the very same song on Spotify, SoundCloud or this PC where there is one (marked under the title), and the rest are dimmed and passed over.",
+        crate::limits::words("YouTube", crate::youtube::refused_minutes())
+    );
+    hint.push_str("\n\n");
+    hint.push_str(&youtube_check_said(true));
+    hint
+}
+
+/// The listener's check of YouTube in a line: what it found, or how to ask for one
+/// (`click`: by clicking what this is said under; otherwise with "Try now").
+fn youtube_check_said(click: bool) -> String {
+    let yt = &crate::limits::YOUTUBE;
+    let wait = yt.turn_in();
+    let ask = match (wait, click) {
+        (0, true) => "Click to check now.".to_owned(),
+        (0, false) => String::new(),
+        (s, _) => format!("It can be checked again in {s} s."),
+    };
+    match yt.check_words() {
+        Some(found) if yt.check() == Some(crate::limits::Check::Checking) => found,
+        Some(found) => format!("{found} {ask}").trim_end().to_owned(),
+        None => ask,
+    }
+}
+
+/// "Try now" beside what is said of YouTube limiting noobify: checks at once, at most
+/// once a minute, saying "Checking…" and then what it found.
+fn youtube_try_now(ui: &mut Ui) {
+    let p = pal();
+    let yt = &crate::limits::YOUTUBE;
+    let can = yt.turn_in() == 0 && yt.check() != Some(crate::limits::Check::Checking);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let button = egui::Button::new(RichText::new("\u{f021}  Try now").size(12.5)).corner_radius(14.0).min_size(vec2(0.0, 26.0));
+        if ui.add_enabled(can, button).on_hover_text("Ask YouTube now whether it answers again").on_disabled_hover_text("Checked a moment ago: once a minute at most, so the wait doesn't grow").clicked() {
+            yt.try_now();
+        }
+        let said = youtube_check_said(false);
+        if !said.is_empty() {
+            ui.add(Label::new(RichText::new(said).size(12.0).color(p.dim)).wrap());
+        }
+    });
+    ui.ctx().request_repaint_after(Duration::from_millis(500));
 }
 
 fn pill(ui: &mut Ui, words: &str, on: bool, hint: &str) -> bool {
