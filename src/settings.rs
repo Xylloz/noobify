@@ -603,6 +603,7 @@ impl App {
             }
         }
         // Stats on the Discord profile, only for those who connect it (see `discord_link`).
+        let mut widget = false;
         if crate::discord::available() && crate::discord_link::READY {
             let (about, connected) = crate::discord_link::about();
             let mut pressed = false;
@@ -612,19 +613,9 @@ impl App {
                 (true, false) => crate::discord_link::connect(),
                 _ => {}
             }
-            if connected {
-                row_wide(ui, "What the widget shows", "A change goes to Discord within ten minutes.", |ui| {
-                    // (Laid out from the right edge, they go in backwards, as `choice`'s.)
-                    let (items, rtl) = (crate::discord_link::ITEMS, ui.layout().prefer_right_to_left());
-                    for (item, name) in (0..items.len()).map(|i| items[if rtl { items.len() - 1 - i } else { i }]) {
-                        let on = crate::discord_link::shown(item);
-                        if chip(ui, name, on) {
-                            crate::discord_link::show(item, !on);
-                        }
-                    }
-                });
-            }
+            widget = connected;
         }
+        self.party_stats_rows(ui, &cfg, widget);
         let mut sound = None;
         row(ui, "SoundCloud", "Your SoundCloud likes and playlists in your library. Type your profile name or paste its link.", |ui| sound = field(ui, "sc-user", &cfg.soundcloud_user, "profile name or link", false));
         if let Some(text) = sound {
@@ -747,6 +738,71 @@ impl App {
     }
 
     /// The equaliser: one of its shapes from a list, or Custom, which shows its bands.
+    /// Sharing one's stats with friends in a party (see `member_stats`), and what one's
+    /// stats card shows: the same choice there as on the Discord widget (`widget`: it is
+    /// connected), so it is made once.
+    fn party_stats_rows(&mut self, ui: &mut Ui, cfg: &config::Config, widget: bool) {
+        let sharing = cfg.party_stats.on;
+        row(ui, "Share my stats in parties", "Friends in a listening party with you can right-click you to see your stats card. Your noobify answers them each time: nothing is kept anywhere.", |ui| {
+            if switch(ui, sharing) {
+                config::update(|c| c.party_stats.on = !sharing);
+            }
+        });
+        if sharing {
+            // One of the listener's own playlists: made here, or theirs on Spotify. Its
+            // cover only from the web (one picked here is a file of this PC).
+            let own: Vec<&crate::api::Card> = self.playlists.iter().filter(|c| c.id != "liked" && crate::library::takes_drops(c, &self.user)).collect();
+            let showcase = |c: &crate::api::Card| crate::member_stats::Showcase { id: c.id.clone(), name: c.name.clone(), art: c.art.clone().filter(|a| a.starts_with("https://")) };
+            let now = cfg.party_stats.showcase.clone();
+            // (Kept as the library has it now: renamed since, or one made here deleted.
+            // One of Spotify's missing may only not be read yet.)
+            if let Some(now) = &now {
+                let found = self.playlists.iter().find(|c| c.id == now.id).map(showcase);
+                let gone = found.is_none() && crate::library::is_own(&now.id) && !crate::library::own_ids().contains(&now.id);
+                if gone || found.as_ref().is_some_and(|f| f != now) {
+                    config::update(move |c| c.party_stats.showcase = found);
+                }
+            }
+            let mut pick = None;
+            row(ui, "Showcased playlist", "One of your playlists, on your stats card for friends to see.", |ui| {
+                let words = now.as_ref().map_or("None", |s| s.name.as_str());
+                egui::ComboBox::from_id_salt("showcase").selected_text(words).width(170.0).truncate().show_ui(ui, |ui| {
+                    if ui.selectable_label(now.is_none(), "None").clicked() {
+                        pick = Some(None);
+                    }
+                    for c in &own {
+                        if ui.selectable_label(now.as_ref().is_some_and(|s| s.id == c.id), &c.name).clicked() {
+                            pick = Some(Some(showcase(c)));
+                        }
+                    }
+                });
+            });
+            if let Some(pick) = pick {
+                config::update(move |c| c.party_stats.showcase = pick);
+            }
+        }
+        if !sharing && !widget {
+            return;
+        }
+        let about = match (sharing, widget) {
+            (true, true) => "The same on your stats card in parties and on your Discord widget. A change goes to Discord within ten minutes.",
+            (true, false) => "What friends in a party see on your stats card.",
+            _ => "On your Discord widget. A change goes to Discord within ten minutes.",
+        };
+        row_wide(ui, "What your stats show", about, |ui| {
+            // (The top playlist is only the widget's: the card has the one showcased.)
+            let items: Vec<(&str, &str)> = crate::discord_link::ITEMS.into_iter().filter(|(item, _)| widget || *item != "top_playlist").collect();
+            // (Laid out from the right edge, they go in backwards, as `choice`'s.)
+            let rtl = ui.layout().prefer_right_to_left();
+            for (item, name) in (0..items.len()).map(|i| items[if rtl { items.len() - 1 - i } else { i }]) {
+                let on = crate::discord_link::shown(item);
+                if chip(ui, name, on) {
+                    crate::discord_link::show(item, !on);
+                }
+            }
+        });
+    }
+
     fn equaliser_row(&mut self, ui: &mut Ui) {
         let presets = crate::eq::PRESETS;
         let shaping = self.unfolded == Unfolded::Equaliser;

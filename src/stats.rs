@@ -248,12 +248,20 @@ impl Looks {
     }
 }
 
+/// What `look_up` found of each artist (by their name in lower case) and song (see
+/// `Play::song`), or that nothing was, so neither is asked about again.
+type Known = (HashMap<String, Option<(String, Option<String>)>>, HashMap<String, Option<(Option<String>, String)>>);
+static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
+
+/// An artist's portrait, when `look_up` found one already.
+fn known_face(artist: &str) -> Option<String> {
+    KNOWN.lock().unwrap().as_ref()?.0.get(&artist.to_lowercase())?.as_ref()?.1.clone()
+}
+
 /// Looks up the artists and songs in the log, the most listened to first. Slow the
 /// first time (it asks the catalogue about each); answers are remembered, so asking
 /// again after a new listen only looks up what is new. Run it off the main thread.
 pub fn look_up(plays: &[Play]) -> Looks {
-    type Known = (HashMap<String, Option<(String, Option<String>)>>, HashMap<String, Option<(Option<String>, String)>>);
-    static KNOWN: std::sync::Mutex<Option<Known>> = std::sync::Mutex::new(None);
     let ranked = |key: &dyn Fn(&Play) -> Option<String>| {
         let mut sums: HashMap<String, (u64, &Play)> = HashMap::new();
         for p in plays {
@@ -299,7 +307,7 @@ pub fn probe() {
 }
 
 /// Made-up listening for looking at the page in the demo: most of a year, with gaps.
-fn demo() -> Vec<Play> {
+pub(crate) fn demo() -> Vec<Play> {
     let now = crate::now_secs();
     let artists = ["Vela", "Mono Harbor", "The Lamplighters", "Quiet Engines", "Harbor Lights", "Soft Machines", "Paper Kites Club", "Nightjar"];
     let songs = ["Low Tide", "Night Drive", "Paper Lanterns", "Static Bloom", "Glass Hours", "Ember Line", "Slow Orbit", "Kite Season"];
@@ -559,6 +567,22 @@ pub(crate) fn favourites(plays: &[&Play]) -> [Option<(String, String, Option<Str
         first(top(&songs, 1, |p| Some((p.name.clone(), p.artist.clone())))),
         first(top(plays, 1, |p| (!p.album.is_empty()).then(|| (p.album.clone(), p.artist.clone())))),
     ]
+}
+
+/// The `most` most played artists, songs and albums among `plays`, ranked as
+/// `favourites` ranks them: each as (name, its artist, a cover). An artist's cover is
+/// their portrait when the Stats page has looked it up already (nothing is asked for
+/// here), else a cover of theirs.
+pub(crate) fn tops(plays: &[&Play], most: usize) -> [Vec<(String, String, Option<String>)>; 3] {
+    let named = |ranked: Vec<Top>| ranked.into_iter().map(|t| (t.name, t.sub, t.art)).collect::<Vec<_>>();
+    let songs: Vec<&Play> = plays.iter().copied().filter(|p| !p.long()).collect();
+    let mut artists = named(top(plays, most, |p| (!p.artist.is_empty()).then(|| (p.artist.clone(), String::new()))));
+    for (name, _, art) in &mut artists {
+        if let Some(face) = known_face(name) {
+            *art = Some(face);
+        }
+    }
+    [artists, named(top(&songs, most, |p| Some((p.name.clone(), p.artist.clone())))), named(top(plays, most, |p| (!p.album.is_empty()).then(|| (p.album.clone(), p.artist.clone()))))]
 }
 
 /// The run of listening days ending today (or yesterday, while today is still

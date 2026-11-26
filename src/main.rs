@@ -70,6 +70,8 @@ mod views;
 mod settings;
 mod lastfm;
 mod stats;
+mod stats_card;
+mod member_stats;
 mod remote;
 mod logo;
 mod update;

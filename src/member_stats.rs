@@ -1,0 +1,736 @@
+//! A party member's listening stats, on their stats card (see `stats_card`): right-click
+//! someone in the party's list, View listening stats.
+//!
+//! Nothing of anyone's listening is kept anywhere but on their own PC. So the stats are
+//! asked of the member's own noobify, through the party's room, each time: this one
+//! says "stats?" to them alone (see `along::pass`), and theirs answers with a summary
+//! of a few KB, if they share their stats in parties (Settings, on by default), and
+//! with only what they chose to show: the same choice as their Discord widget's (see
+//! `discord_link::ITEMS`), and the playlist they showcase, if any. Covers go as the web
+//! addresses they have on the places songs come from, never anything of their PC. An
+//! answer is kept in memory for the party, and asked again when the card is opened
+//! more than two minutes on.
+//!
+//! Asks are few: one at a time to each member, and one in 10 s from this noobify in
+//! all. An answer that hasn't come in 8 s is taken as none (an older noobify, or
+//! relay, which pays the ask no mind).
+
+use crate::stats::Play;
+use crate::stats_card::{Body, Card, Did, Pick, Who};
+use eframe::egui::{self, Rect, Ui, pos2};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// The ask, and its answer, as said in the room.
+pub const ASK: &str = "stats?";
+pub const ANSWER: &str = "stats";
+
+/// The most an answer comes to, as sent: well within one message to the relay.
+const MOST_BYTES: usize = 3800;
+
+/// How long an answer is waited for, how long one is good for, and how often this
+/// noobify asks anyone.
+const WAIT: Duration = Duration::from_secs(8);
+const FRESH: Duration = Duration::from_secs(120);
+const EVERY: Duration = Duration::from_secs(10);
+
+/// How often this noobify answers any one member: they ask at most every 10 s.
+const ANSWERS_EVERY: Duration = Duration::from_secs(3);
+
+/// What this listener shares of their stats with friends in a party.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Sharing {
+    /// Whether their noobify answers at all.
+    pub on: bool,
+    /// The playlist of theirs they show off on the card, if any.
+    pub showcase: Option<Showcase>,
+}
+
+impl Default for Sharing {
+    fn default() -> Self {
+        Sharing { on: true, showcase: None }
+    }
+}
+
+/// A playlist shown off: its id in the library, and its name and cover as they were
+/// when it was picked (or Settings last saw it).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Showcase {
+    pub id: String,
+    pub name: String,
+    pub art: Option<String>,
+}
+
+// ---- The summary ----
+
+/// A cover that may go to (or be shown from) a friend: a web address on one of the
+/// places songs come from, not too long. Never a file of anyone's PC.
+fn art_to_share(art: Option<&str>) -> Option<String> {
+    art.filter(|a| a.len() <= 300 && crate::along::cover_from_known_place(a)).map(str::to_owned)
+}
+
+/// A name as the card shows it.
+fn name(s: &str) -> String {
+    crate::along::clean(s, 80)
+}
+
+fn pick(name_of: &str, by: &str, art: Option<&str>) -> Pick {
+    Pick { name: name(name_of), by: name(by), art: art_to_share(art) }
+}
+
+/// The card of the listens in `plays` (in the order they were played), `today` being
+/// a local day as `stats::day_of` counts them: only what `shown` says of `ITEMS`, and
+/// the playlist showcased.
+fn summary(plays: &[Play], today: i64, shown: impl Fn(&str) -> bool, showcase: Option<&Showcase>) -> Card {
+    let f = crate::discord_link::figures(plays, &[], today);
+    let recent: Vec<&Play> = plays.iter().filter(|p| (today - 29..=today).contains(&crate::stats::day_of(p.at))).collect();
+    let [artists, songs, _] = crate::stats::tops(&recent, 3);
+    let has = |item: &str| shown(item).then_some(());
+    Card {
+        artists: if shown("top_artist") { artists.iter().map(|(n, _, art)| pick(n, "", art.as_deref())).collect() } else { Vec::new() },
+        songs: if shown("top_song") { songs.iter().map(|(n, by, art)| pick(n, by, art.as_deref())).collect() } else { Vec::new() },
+        album: has("top_album").and(f.top_album.as_ref()).map(|(n, by, art)| pick(n, by, art.as_deref())),
+        hours: has("hours_month").map(|_| f.hours_month),
+        plays: has("songs_month").map(|_| f.songs_month),
+        streak: has("streak_days").map(|_| f.streak_days),
+        since: has("listening_since").and(f.listening_since),
+        list: showcase.filter(|s| !s.name.trim().is_empty()).map(|s| pick(&s.name, "", s.art.as_deref())),
+    }
+}
+
+/// The answer that carries `card`, within `MOST_BYTES`: covers are left off, the
+/// showcased playlist's first and the top artist's last, then names are said shorter.
+fn fit(mut card: Card) -> Value {
+    let answer = |card: &Card| json!({"do": ANSWER, "card": card});
+    let size = |card: &Card| answer(card).to_string().len();
+    while size(&card) > MOST_BYTES {
+        let arts = card.list.iter_mut().chain(card.album.iter_mut()).chain(card.songs.iter_mut().rev()).chain(card.artists.iter_mut().rev());
+        let Some(p) = arts.into_iter().find(|p| p.art.is_some()) else { break };
+        p.art = None;
+    }
+    if size(&card) > MOST_BYTES {
+        let all = card.list.iter_mut().chain(card.album.iter_mut()).chain(card.songs.iter_mut()).chain(card.artists.iter_mut());
+        for p in all {
+            p.name = crate::along::clean(&p.name, 40);
+            p.by = crate::along::clean(&p.by, 40);
+        }
+    }
+    answer(&card)
+}
+
+/// What a member said to this noobify.
+#[derive(Debug, PartialEq)]
+enum Heard {
+    /// They ask for this listener's stats.
+    Ask,
+    /// Their stats, or `None`: they don't share them.
+    Answer(Option<Card>),
+}
+
+/// A member's word, read as nothing more than it may be: names cut short and cleaned
+/// of anything hidden, covers only from the places songs come from, three of each
+/// top at most, figures within reason. `None` for anything else.
+fn parse(v: &Value) -> Option<Heard> {
+    match v["do"].as_str()? {
+        ASK => Some(Heard::Ask),
+        ANSWER if v["shared"] == false => Some(Heard::Answer(None)),
+        ANSWER => {
+            let card: Card = serde_json::from_value(v["card"].clone()).ok()?;
+            let clean = |p: &Pick| pick(&p.name, &p.by, p.art.as_deref());
+            let named = |p: &Pick| !name(&p.name).is_empty();
+            Some(Heard::Answer(Some(Card {
+                artists: card.artists.iter().filter(|p| named(p)).take(3).map(clean).collect(),
+                songs: card.songs.iter().filter(|p| named(p)).take(3).map(clean).collect(),
+                album: card.album.as_ref().filter(|p| named(p)).map(clean),
+                hours: card.hours.filter(|h| h.is_finite()).map(|h| h.clamp(0.0, 744.0)),
+                plays: card.plays.map(|n| n.min(100_000)),
+                streak: card.streak.map(|n| n.min(100_000)),
+                // (From noobify's first year on, and not after tomorrow.)
+                since: card.since.filter(|d| (19_000..=crate::stats::day_of(crate::now_secs()) + 1).contains(d)),
+                list: card.list.as_ref().filter(|p| named(p)).map(clean),
+            })))
+        }
+        _ => None,
+    }
+}
+
+// ---- Asking ----
+
+/// What came of asking a member.
+#[derive(Clone, Debug, PartialEq)]
+enum Got {
+    Card(Card),
+    NotShared,
+    Unreached,
+}
+
+/// What this noobify knows of one member's stats.
+#[derive(Debug)]
+struct Entry {
+    /// Who they were when asked: another in their place (a new host) is asked anew.
+    name: String,
+    got: Option<(Got, Instant)>,
+    /// When the ask waiting on an answer went.
+    asked: Option<Instant>,
+    /// An ask is wanted, and goes as soon as it may.
+    due: bool,
+}
+
+/// What the card shows of a member.
+#[derive(Clone, Debug, PartialEq)]
+pub enum View {
+    Asking,
+    Card(Card),
+    NotShared,
+    Unreached,
+}
+
+/// Asks made and answered in one party.
+#[derive(Default)]
+struct Asks {
+    /// The room these are of.
+    room: String,
+    members: BTreeMap<String, Entry>,
+    /// When this noobify last asked anyone.
+    last: Option<Instant>,
+    /// When it last answered each member.
+    answered: BTreeMap<String, Instant>,
+}
+
+impl Asks {
+    /// The card of member `id` (called `name`) is opened: asked for unless an answer
+    /// fresher than `FRESH` is here, or an ask is on its way.
+    fn open(&mut self, id: &str, name: &str, now: Instant) {
+        let e = self.members.entry(id.to_owned()).or_insert_with(|| Entry { name: name.to_owned(), got: None, asked: None, due: false });
+        if e.name != name {
+            *e = Entry { name: name.to_owned(), got: None, asked: None, due: false };
+        }
+        if e.asked.is_none() && e.got.as_ref().is_none_or(|(_, at)| now.duration_since(*at) >= FRESH) {
+            e.due = true;
+        }
+    }
+
+    /// Asked again, whatever is here (Try again).
+    fn again(&mut self, id: &str) {
+        if let Some(e) = self.members.get_mut(id).filter(|e| e.asked.is_none()) {
+            e.due = true;
+        }
+    }
+
+    /// Gives up on answers that didn't come in time, and sends the asks due that may
+    /// go (`send` says whether one went). How long until the next waiting may, if one
+    /// waits.
+    fn poll(&mut self, now: Instant, mut send: impl FnMut(&str) -> bool) -> Option<Duration> {
+        let mut wait = None;
+        for (id, e) in self.members.iter_mut() {
+            if e.asked.is_some_and(|at| now.duration_since(at) >= WAIT) {
+                (e.asked, e.got) = (None, Some((Got::Unreached, now)));
+            }
+            if !e.due || e.asked.is_some() {
+                continue;
+            }
+            if let Some(since) = self.last.map(|l| now.duration_since(l)).filter(|s| *s < EVERY) {
+                wait = Some(EVERY - since);
+                continue;
+            }
+            e.due = false;
+            if send(id) {
+                (e.asked, self.last) = (Some(now), Some(now));
+            } else {
+                e.got = Some((Got::Unreached, now));
+            }
+        }
+        wait
+    }
+
+    /// `from`'s answer. Only from one asked: nobody else's stats are taken.
+    fn answer(&mut self, from: &str, got: Got, now: Instant) -> bool {
+        let Some(e) = self.members.get_mut(from) else { return false };
+        (e.asked, e.got) = (None, Some((got, now)));
+        true
+    }
+
+    fn view(&self, id: &str) -> View {
+        let Some(e) = self.members.get(id) else { return View::Asking };
+        let waiting = e.asked.is_some() || e.due;
+        match &e.got {
+            // (A card is shown while it is asked for anew.)
+            Some((Got::Card(c), _)) => View::Card(c.clone()),
+            _ if waiting => View::Asking,
+            Some((Got::NotShared, _)) => View::NotShared,
+            Some((Got::Unreached, _)) => View::Unreached,
+            None => View::Asking,
+        }
+    }
+
+    /// Whether to answer `from` now: not more often than `ANSWERS_EVERY`.
+    fn may_answer(&mut self, from: &str, now: Instant) -> bool {
+        if self.answered.get(from).is_some_and(|at| now.duration_since(*at) < ANSWERS_EVERY) {
+            return false;
+        }
+        self.answered.insert(from.to_owned(), now);
+        true
+    }
+}
+
+static ASKS: Mutex<Option<Asks>> = Mutex::new(None);
+
+/// The asks of the party this noobify is in: a new party starts afresh.
+fn with<R>(f: impl FnOnce(&mut Asks) -> R) -> R {
+    let room = crate::along::room().door;
+    let mut asks = ASKS.lock().unwrap();
+    let asks = asks.get_or_insert_with(Asks::default);
+    if asks.room != room {
+        *asks = Asks { room, ..Default::default() };
+    }
+    f(asks)
+}
+
+/// What a member said to this noobify alone, through the room (see `along::pass`).
+/// Called on the thread that keeps the room.
+pub fn heard(v: &Value, from: &str) {
+    match parse(v) {
+        Some(Heard::Ask) => {
+            if !with(|a| a.may_answer(from, Instant::now())) {
+                return;
+            }
+            let from = from.to_owned();
+            // (Reading the listening log takes a moment: not on the room's thread.)
+            std::thread::spawn(move || {
+                crate::along::pass(&from, answer());
+            });
+        }
+        Some(Heard::Answer(card)) => {
+            let got = card.map_or(Got::NotShared, Got::Card);
+            if with(|a| a.answer(from, got, Instant::now())) {
+                said(from);
+                crate::remote::repaint();
+            }
+        }
+        None => {}
+    }
+}
+
+/// This listener's answer, as their Settings say.
+fn answer() -> Value {
+    let cfg = crate::config::load();
+    if !cfg.party_stats.on {
+        return json!({"do": ANSWER, "shared": false});
+    }
+    fit(own_card(&cfg))
+}
+
+/// What this listener shows of their stats, as a friend would see it.
+fn own_card(cfg: &crate::config::Config) -> Card {
+    // (Read again at most once a minute, however many ask.)
+    static MADE: Mutex<Option<(Instant, Vec<String>, Option<Showcase>, Card)>> = Mutex::new(None);
+    let (hidden, showcase) = (cfg.discord_link.hidden.clone(), cfg.party_stats.showcase.clone());
+    let mut made = MADE.lock().unwrap();
+    if let Some((at, h, s, card)) = made.as_ref()
+        && at.elapsed() < Duration::from_secs(60)
+        && *h == hidden
+        && *s == showcase
+    {
+        return card.clone();
+    }
+    let plays = if crate::along::demo() { crate::stats::demo() } else { crate::stats::load() };
+    let today = crate::stats::day_of(crate::now_secs());
+    let card = summary(&plays, today, |item| !hidden.iter().any(|h| h == item), showcase.as_ref());
+    *made = Some((Instant::now(), hidden, showcase, card.clone()));
+    card
+}
+
+/// Sends what is due to go (see `Asks::poll`): to the member's noobify, through the
+/// room; or, for this listener's own card, or a friend in the demo's party (who isn't
+/// really there), made here.
+fn poll(me: &str) -> Option<Duration> {
+    // (`--member-stats asking`: a card asked for, its answer never given up on.)
+    if crate::along::demo() && wanted_at_start().as_deref() == Some("asking") {
+        return None;
+    }
+    with(|a| {
+        a.poll(Instant::now(), |id| {
+            if id == me {
+                let id = id.to_owned();
+                std::thread::spawn(move || heard(&answer(), &id));
+                return true;
+            }
+            if crate::along::demo() {
+                let id = id.to_owned();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(700));
+                    if let Some(v) = demo_answer() {
+                        heard(&v, &id);
+                    }
+                });
+                return true;
+            }
+            crate::along::pass(id, json!({"do": ASK}))
+        })
+    })
+}
+
+/// A friend's answer in the demo's party: their card, made of the demo's listening;
+/// or, for a test run's screenshots (`--member-stats not-shared`, `unreached`,
+/// `asking`), not shared, or none (taken as not reached, in time), or none ever.
+fn demo_answer() -> Option<Value> {
+    match wanted_at_start().as_deref() {
+        Some("not-shared") => Some(json!({"do": ANSWER, "shared": false})),
+        Some("unreached" | "asking") => None,
+        _ => {
+            let card = summary(&crate::stats::demo(), crate::stats::day_of(crate::now_secs()), |_| true, Some(&Showcase { id: "own:1".into(), name: "Late night drives".into(), art: None }));
+            // (The demo's covers are files of this PC: kept for the look, as only
+            // this noobify sees them.)
+            let mut v = fit(card);
+            dress_demo(&mut v);
+            Some(v)
+        }
+    }
+}
+
+/// The demo's covers on its card (see `App::demo_art`), which a real answer never has.
+fn dress_demo(v: &mut Value) {
+    let mut i = 0;
+    let mut next = || {
+        i += 1;
+        crate::App::demo_art(i)
+    };
+    for key in ["artists", "songs"] {
+        if let Some(list) = v["card"][key].as_array_mut() {
+            list.iter_mut().for_each(|p| p["art"] = json!(next()));
+        }
+    }
+    for key in ["album", "list"] {
+        if v["card"][key].is_object() {
+            v["card"][key]["art"] = json!(next());
+        }
+    }
+}
+
+/// `--member-stats [card|not-shared|unreached|asking]`: a test run opens the card of
+/// the first friend in its demo party, as it is in that state.
+fn wanted_at_start() -> Option<String> {
+    let mut args = crate::args::all().skip_while(|a| a != "--member-stats");
+    args.next()?;
+    Some(args.next().filter(|a| !a.starts_with("--")).unwrap_or_else(|| "card".into()))
+}
+
+/// What a test run is told of an answer that came (see `e2e`).
+fn said(_from: &str) {
+    #[cfg(feature = "e2e")]
+    {
+        let party = crate::along::party();
+        let who = party.as_ref().and_then(|p| std::iter::once(&p.host).chain(&p.members).find(|m| m.id == _from)).map_or(_from.to_owned(), |m| m.name.clone());
+        let what = match with(|a| a.view(_from)) {
+            View::Card(c) => format!("card {}", c.artists.first().map_or("-", |a| a.name.as_str())),
+            View::NotShared => "not-shared".into(),
+            View::Unreached => "unreached".into(),
+            View::Asking => "asking".into(),
+        };
+        crate::e2e::said(&format!("stats {who} {what}"));
+    }
+}
+
+/// A test run asks `name` in its party for their stats, as the card does (see `e2e`),
+/// afresh when `again`.
+#[cfg(feature = "e2e")]
+pub fn e2e_ask(name: &str, again: bool) -> Result<(), String> {
+    let party = crate::along::party().ok_or("not in a party")?;
+    let m = std::iter::once(&party.host).chain(&party.members).find(|m| m.name == name).ok_or(format!("{name} isn't in the party"))?.clone();
+    with(|a| {
+        if again && let Some(e) = a.members.get_mut(&m.id) {
+            e.got = None;
+        }
+        a.open(&m.id, &m.name, Instant::now());
+    });
+    // (Kept going until it went: the 10 s between asks.)
+    std::thread::spawn(move || {
+        while let Some(wait) = poll(&party.me) {
+            std::thread::sleep(wait);
+        }
+        // (And on, so an answer not come in time is said too.)
+        std::thread::sleep(WAIT);
+        poll(&party.me);
+        if with(|a| a.view(&m.id)) == View::Unreached {
+            said(&m.id);
+        }
+    });
+    Ok(())
+}
+
+// ---- On screen ----
+
+/// The card open beside the party's list: whose (their id), where their row was last
+/// drawn, and the frame it was opened on.
+#[derive(Clone)]
+struct Open {
+    id: String,
+    row: Option<Rect>,
+    since: u64,
+}
+
+fn open_id() -> egui::Id {
+    egui::Id::unique("member-stats-open")
+}
+
+/// Opens `m`'s card beside their row in the party's list.
+pub fn open(ctx: &egui::Context, m: &crate::along::Member) {
+    with(|a| a.open(&m.id, &m.name, Instant::now()));
+    let since = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(open_id(), Some(Open { id: m.id.clone(), row: None, since })));
+}
+
+/// The menu entry that opens `m`'s card (`you`: their own).
+pub fn menu_item(ui: &mut Ui, m: &crate::along::Member, you: bool) {
+    let (words, hint) = if you { ("View my listening stats", "Your stats card, as friends in the party see it") } else { ("View listening stats", "Asks their noobify for their stats card. Nothing is kept anywhere") };
+    if ui.button(words).on_hover_text(hint).clicked() {
+        open(ui.ctx(), m);
+        ui.close();
+    }
+}
+
+/// Where `id`'s row in the party's list is drawn, for their card (if open) to sit by.
+pub fn row_drawn(ctx: &egui::Context, id: &str, row: Rect) {
+    ctx.data_mut(|d| {
+        if let Some(open) = d.get_temp_mut_or_default::<Option<Open>>(open_id()).as_mut().filter(|o| o.id == id) {
+            open.row = Some(row);
+        }
+    });
+}
+
+/// The card open beside the party's list, if one is: to the left of its member's row.
+/// Called each frame the list is drawn, after it. Gone with a click elsewhere, Escape,
+/// or its member leaving the party. Where it led, if anywhere.
+pub fn show(ctx: &egui::Context, party: &crate::along::Party) -> Option<crate::Nav> {
+    open_at_start(ctx, party);
+    let open = ctx.data(|d| d.get_temp::<Option<Open>>(open_id())).flatten()?;
+    let close = || ctx.data_mut(|d| d.insert_temp::<Option<Open>>(open_id(), None));
+    let Some(m) = std::iter::once(&party.host).chain(&party.members).find(|m| m.id == open.id) else {
+        close();
+        return None;
+    };
+    // (Drawn from the next frame, once its row has said where it is.)
+    let Some(row) = open.row else {
+        ctx.request_repaint();
+        return None;
+    };
+    if let Some(wait) = poll(&party.me) {
+        ctx.request_repaint_after(wait);
+    }
+    let you = m.id == party.me;
+    let view = with(|a| a.view(&m.id));
+    let pic = crate::along::face(&m.id);
+    let who = Who { name: &m.name, pic: pic.as_ref() };
+    let (title, sub);
+    let body = match &view {
+        View::Card(c) => Body::Card(c),
+        View::Asking => Body::Asking,
+        View::NotShared if you => Body::Note { icon: "\u{f023}", title: "You don't share your stats", sub: "Settings, Share my stats in parties", button: None },
+        View::NotShared => {
+            title = format!("{} keeps their stats to themselves", first_name(&m.name));
+            Body::Note { icon: "\u{f023}", title: &title, sub: "They don't share them in parties", button: None }
+        }
+        View::Unreached => {
+            sub = format!("No answer from {}'s noobify. It may be an older one", first_name(&m.name));
+            Body::Note { icon: "\u{f127}", title: "Couldn't reach them", sub: &sub, button: Some("Try again") }
+        }
+    };
+    const WIDTH: f32 = 330.0;
+    let at = pos2(row.left() - 10.0, row.top() - 6.0);
+    let area = egui::Area::new(open_id().with("card")).order(egui::Order::Foreground).pivot(egui::Align2::RIGHT_TOP).fixed_pos(at).constrain(true).show(ctx, |ui| {
+        ui.set_width(WIDTH);
+        let shadow = egui::Shadow { offset: [0, 6], blur: 22, spread: 0, color: egui::Color32::from_black_alpha(110) };
+        let back = ui.painter().add(egui::Shape::Noop);
+        let did = crate::stats_card::show(ui, &who, &body);
+        ui.painter().set(back, shadow.as_shape(ui.min_rect(), egui::CornerRadius::same(12)));
+        did
+    });
+    let mut went = None;
+    match area.inner {
+        Some(Did::Button) => with(|a| a.again(&m.id)),
+        Some(Did::Go(nav)) => went = Some(nav),
+        None => {}
+    }
+    // (Not the click that opened it: on its menu, a frame or two before.)
+    let elsewhere = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p) && !row.contains(p)));
+    if went.is_some() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) || (elsewhere && ctx.cumulative_frame_nr() > open.since + 1) {
+        close();
+    }
+    went
+}
+
+/// The first word of a name, for a line that says it.
+fn first_name(name: &str) -> &str {
+    name.split_whitespace().next().unwrap_or(name)
+}
+
+/// `--member-stats`: once the demo party is in, the first friend's card is opened.
+fn open_at_start(ctx: &egui::Context, party: &crate::along::Party) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !crate::offscreen() || wanted_at_start().is_none() || DONE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if let Some(m) = party.members.first() {
+        DONE.store(true, std::sync::atomic::Ordering::Relaxed);
+        open(ctx, m);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn play(at: u64, name: &str, artist: &str, art: Option<&str>) -> Play {
+        Play { at, ms: 200_000, uri: format!("youtube:{name}"), name: name.into(), artist: artist.into(), album: format!("{artist} LP"), art: art.map(str::to_owned), dur: 200_000, from: String::new() }
+    }
+
+    /// Five artists, each with a song played as often as their place says, just now.
+    fn plays(now: u64) -> Vec<Play> {
+        let mut all = Vec::new();
+        for (i, artist) in ["Ana", "Bo", "Cy", "Dee", "Eve"].iter().enumerate() {
+            for k in 0..(10 - i) {
+                let art = if i == 1 { "C:\\Users\\me\\Music\\cover.jpg".to_owned() } else { format!("https://i.scdn.co/image/{artist}") };
+                all.push(play(now - 600 - k as u64 * 60, &format!("{artist} song"), artist, Some(&art)));
+            }
+        }
+        all.sort_by_key(|p| p.at);
+        all
+    }
+
+    #[test]
+    fn a_card_has_three_of_each_top_and_only_what_is_shown() {
+        let now = crate::now_secs();
+        let today = crate::stats::day_of(now);
+        let list = Showcase { id: "own:1".into(), name: "Late night".into(), art: Some("file:///C:/covers/late.jpg".into()) };
+        let card = summary(&plays(now), today, |_| true, Some(&list));
+        assert_eq!(card.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Ana", "Bo", "Cy"]);
+        assert_eq!(card.songs.len(), 3);
+        assert_eq!(card.songs[0].by, "Ana");
+        assert_eq!(card.album.as_ref().map(|a| a.name.as_str()), Some("Ana LP"));
+        assert_eq!((card.plays, card.streak), (Some(40), Some(1)));
+        assert!(card.since.is_some() && card.hours.is_some());
+        // Covers only by their web address: none of a file on this PC.
+        assert_eq!(card.artists[0].art.as_deref(), Some("https://i.scdn.co/image/Ana"));
+        assert_eq!(card.artists[1].art, None);
+        assert_eq!(card.list, Some(Pick { name: "Late night".into(), by: String::new(), art: None }));
+
+        let hidden = ["top_artist", "hours_month", "listening_since"];
+        let card = summary(&plays(now), today, |item| !hidden.contains(&item), None);
+        assert!(card.artists.is_empty() && card.hours.is_none() && card.since.is_none() && card.list.is_none());
+        assert!(!card.songs.is_empty() && card.plays.is_some() && card.streak.is_some() && card.album.is_some());
+        assert!(summary(&plays(now), today, |_| false, None).is_empty());
+        // (The top playlist is the Discord widget's alone: the card shows the one showcased.)
+        assert!(summary(&plays(now), today, |item| item == "top_playlist", None).is_empty());
+    }
+
+    #[test]
+    fn an_answer_fits_well_within_one_message() {
+        let long = |c: char| c.to_string().repeat(80);
+        let art = format!("https://i.scdn.co/image/{}", "a".repeat(270));
+        let p = || Pick { name: long('n'), by: long('b'), art: Some(art.clone()) };
+        let card = Card { artists: vec![p(), p(), p()], songs: vec![p(), p(), p()], album: Some(p()), list: Some(p()), hours: Some(12.5), plays: Some(300), streak: Some(4), since: Some(19_800) };
+        let v = fit(card.clone());
+        assert!(v.to_string().len() <= MOST_BYTES);
+        let back: Card = serde_json::from_value(v["card"].clone()).unwrap();
+        // The covers go first, the top artist's last; the figures stay.
+        assert!(back.artists[0].art.is_some() && back.list.as_ref().unwrap().art.is_none());
+        assert_eq!((back.hours, back.plays, back.streak, back.since), (card.hours, card.plays, card.streak, card.since));
+        // Names five times as long: said shorter.
+        let huge = |c: char| c.to_string().repeat(400);
+        let q = || Pick { name: huge('n'), by: huge('b'), art: None };
+        let v = fit(Card { artists: vec![q(), q(), q()], songs: vec![q(), q(), q()], album: Some(q()), list: Some(q()), ..Default::default() });
+        assert!(v.to_string().len() <= MOST_BYTES);
+        // A small card goes as it is.
+        assert_eq!(fit(Card { hours: Some(1.0), ..Default::default() }), json!({"do": ANSWER, "card": {"hours": 1.0}}));
+    }
+
+    #[test]
+    fn what_a_member_says_is_read_as_no_more_than_it_may_be() {
+        assert_eq!(parse(&json!({"do": "stats?"})), Some(Heard::Ask));
+        assert_eq!(parse(&json!({"do": "stats", "shared": false})), Some(Heard::Answer(None)));
+        assert_eq!(parse(&json!({"do": "reaction", "emoji": "x"})), None);
+        assert_eq!(parse(&json!({"no": "do"})), None);
+        assert_eq!(parse(&json!({"do": "stats", "card": "not a card"})), None);
+        let a = |name: &str, art: &str| json!({"name": name, "art": art});
+        let v = json!({"do": "stats", "card": {
+            "artists": [a("One\u{202e}", "https://i.scdn.co/1"), a("Two", "http://example.com/x.jpg"), a("", "https://i.scdn.co/3"), a("Three", "\\\\server\\share\\x.jpg"), a("Four", "https://i.scdn.co/4")],
+            "hours": 1e9, "streak": 7, "since": 3, "list": {"name": "Mine", "art": "https://lh3.googleusercontent.com/x"},
+            "unknown": true
+        }});
+        let Some(Heard::Answer(Some(card))) = parse(&v) else { panic!("a card") };
+        assert_eq!(card.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["One", "Two", "Three"]);
+        assert_eq!(card.artists.iter().map(|a| a.art.is_some()).collect::<Vec<_>>(), [true, false, false]);
+        assert_eq!((card.hours, card.streak, card.since), (Some(744.0), Some(7), None));
+        assert_eq!(card.list.unwrap().art.as_deref(), Some("https://lh3.googleusercontent.com/x"));
+    }
+
+    #[test]
+    fn asks_are_one_at_a_time_to_each_and_one_in_ten_seconds_in_all() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut asks = Asks::default();
+        let mut sent: Vec<String> = Vec::new();
+        let send = |sent: &mut Vec<String>, id: &str| {
+            sent.push(id.to_owned());
+            true
+        };
+        asks.open("ana", "Ana", at(0));
+        asks.open("bo", "Bo", at(0));
+        // Ana's goes; Bo's waits its turn, 10 s on.
+        assert_eq!(asks.poll(at(0), |id| send(&mut sent, id)), Some(EVERY));
+        assert_eq!(sent, ["ana"]);
+        assert_eq!(asks.view("ana"), View::Asking);
+        // Opened again while asked: no second ask to her.
+        asks.open("ana", "Ana", at(1));
+        assert_eq!(asks.poll(at(5), |id| send(&mut sent, id)), Some(Duration::from_secs(5)));
+        assert_eq!(sent, ["ana"]);
+        assert!(asks.answer("ana", Got::Card(Card { streak: Some(3), ..Default::default() }), at(6)));
+        assert!(matches!(asks.view("ana"), View::Card(_)));
+        assert_eq!(asks.poll(at(10), |id| send(&mut sent, id)), None);
+        assert_eq!(sent, ["ana", "bo"]);
+        // Bo's noobify never answers: not reached, 8 s on.
+        asks.poll(at(17), |_| unreachable!());
+        assert_eq!(asks.view("bo"), View::Asking);
+        asks.poll(at(18), |_| unreachable!());
+        assert_eq!(asks.view("bo"), View::Unreached);
+        // An answer is good for two minutes: opened again sooner, nothing is asked.
+        asks.open("ana", "Ana", at(60));
+        assert_eq!(asks.poll(at(60), |_| unreachable!()), None);
+        asks.open("ana", "Ana", at(130));
+        asks.poll(at(130), |id| send(&mut sent, id));
+        assert_eq!(sent, ["ana", "bo", "ana"]);
+        // (Still shown while asked for anew.)
+        assert!(matches!(asks.view("ana"), View::Card(_)));
+        // Try again, once the 10 s are up.
+        asks.again("bo");
+        assert_eq!(asks.view("bo"), View::Asking);
+        assert_eq!(asks.poll(at(135), |_| unreachable!()), Some(Duration::from_secs(5)));
+        asks.poll(at(140), |id| send(&mut sent, id));
+        assert_eq!(sent.last().map(String::as_str), Some("bo"));
+        // An ask that can't go (not in the room just now) is not reached at once.
+        asks.open("cy", "Cy", at(150));
+        asks.poll(at(150), |_| false);
+        assert_eq!(asks.view("cy"), View::Unreached);
+        // Another in their place (a new host) is asked anew; and nobody's stats are
+        // taken who wasn't asked.
+        asks.open("cy", "Dee", at(151));
+        assert_eq!(asks.view("cy"), View::Asking);
+        assert!(!asks.answer("eve", Got::NotShared, at(152)));
+    }
+
+    #[test]
+    fn a_member_is_answered_at_most_every_few_seconds() {
+        let t0 = Instant::now();
+        let mut asks = Asks::default();
+        assert!(asks.may_answer("ana", t0));
+        assert!(!asks.may_answer("ana", t0 + Duration::from_secs(1)));
+        assert!(asks.may_answer("bo", t0 + Duration::from_secs(1)));
+        assert!(asks.may_answer("ana", t0 + ANSWERS_EVERY));
+    }
+}
+
