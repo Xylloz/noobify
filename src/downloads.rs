@@ -173,36 +173,73 @@ impl Tally {
     }
 }
 
-/// What a downloaded page's Download button says: how far it has come, the songs that
-/// couldn't be had, and, while it waits, why.
-pub fn counter(t: Tally, hold: Option<Hold>) -> String {
-    if t.done >= t.total {
-        return "Downloaded".to_owned();
-    }
-    let (done, total) = (t.done, t.total);
-    let couldnt = if t.failed > 0 { format!(" · {} couldn't be", t.failed) } else { String::new() };
-    // Everything that could be is here: the rest are said, not waited on.
-    if done + t.failed >= total {
-        return format!("Downloaded {done} of {total}{couldnt}");
-    }
-    let head = match hold {
-        Some(Hold::Full) => format!("Drive full: {done} of {total}"),
-        Some(Hold::Offline) => format!("Offline: {done} of {total}"),
-        Some(Hold::Limited(minutes)) => format!("Waiting for YouTube ({minutes} min): {done} of {total}"),
-        Some(Hold::Paused) => format!("Paused: {done} of {total}"),
-        Some(Hold::Pacing) | None => format!("Downloading {done} of {total}"),
-    };
-    format!("{head}{couldnt}")
+/// Where a downloaded page stands, at a glance: what its badge shows beside the words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// Every song is here.
+    Done,
+    /// Songs are coming in.
+    Coming,
+    /// Waiting on something that passes by itself, or on the listener (see `Hold`).
+    Held,
+    /// Everything that could come has; some couldn't be downloaded.
+    Short,
 }
 
-/// Why downloads are waiting, in a sentence, for the button's hint.
+/// What a downloaded page's badge says, short enough to read at a glance ("495 of 506
+/// on this PC"), and how it stands. Why it waits, and which songs couldn't come, are
+/// the Downloads panel's to say.
+pub fn badge(t: Tally, hold: Option<Hold>) -> (String, Standing) {
+    if t.done >= t.total {
+        return ("On this PC".to_owned(), Standing::Done);
+    }
+    let count = format!("{} of {} on this PC", t.done, t.total);
+    if t.waiting() == 0 {
+        return (count, Standing::Short);
+    }
+    match hold {
+        Some(Hold::Pacing) | None => (count, Standing::Coming),
+        Some(_) => (count, Standing::Held),
+    }
+}
+
+/// Why downloads are waiting, in plain words: one sentence of what is happening, and
+/// whether anything needs doing.
 pub fn hold_said(hold: Hold, reserve: &str) -> String {
     match hold {
-        Hold::Full => format!("Stopped to leave {reserve} free on your drive. Free up space and the rest come in."),
-        Hold::Offline => "Waiting for the internet: the rest come in once this PC is back online.".to_owned(),
-        Hold::Limited(minutes) => format!("YouTube is limiting noobify for about {minutes} min more; the rest come in after that, nothing is lost."),
-        Hold::Pacing => "Going gently: noobify has asked YouTube for a fair few songs lately, so the next one waits a moment.".to_owned(),
-        Hold::Paused => "Paused by you. The songs already here stay; the rest come in when you resume, or when noobify starts again.".to_owned(),
+        Hold::Full => format!("Stopped to leave {reserve} free on your drive. Free up some space and the rest come in by themselves."),
+        Hold::Offline => "Waiting for the internet. Resumes by itself once this PC is back online.".to_owned(),
+        Hold::Limited(minutes) => format!("Paused while YouTube is limiting noobify. Resumes by itself in about {}. Nothing is lost.", crate::limits::wait(minutes)),
+        Hold::Pacing => "Taking a short breather so YouTube never minds. The next song comes in a moment.".to_owned(),
+        Hold::Paused => "Paused by you. The songs here stay; the rest come in when you resume (or when noobify starts again).".to_owned(),
+    }
+}
+
+/// Why a song couldn't be downloaded, in a few plain words for its row (what was said
+/// in full is the row's hint).
+pub fn plain_reason(why: &str) -> &'static str {
+    let s = why.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| s.contains(w));
+    if has(&["age check", "confirm your age", "age-restricted", "inappropriate for some users"]) {
+        "Age-restricted on YouTube"
+    } else if has(&["private"]) {
+        "Private on YouTube"
+    } else if has(&["in your country"]) {
+        "Blocked in your country"
+    } else if has(&["members only", "members-only"]) {
+        "For the channel's members only"
+    } else if has(&["subscribers only"]) {
+        "For SoundCloud subscribers only"
+    } else if has(&["taken down", "removed", "no longer available", "unavailable"]) {
+        "Removed from YouTube"
+    } else if has(&["sign-in", "sign in"]) {
+        "YouTube wants a sign-in for it"
+    } else if has(&["no way to download"]) {
+        "Can't be downloaded"
+    } else if has(&["in time"]) {
+        "YouTube didn't send it"
+    } else {
+        "No copy found"
     }
 }
 
@@ -306,11 +343,12 @@ pub fn try_again(key: &str) {
     WAKE.notify_all();
 }
 
-/// What holds downloads back now, if anything. (YouTube's minutes as they are now:
-/// the line looks only every half a minute while it waits.)
+/// What holds downloads back now, if anything. (YouTube's limit as it is now, not as
+/// the line last looked: it looks only every half a minute while it waits, and not
+/// at all before noobify has started up.)
 pub fn hold() -> Option<Hold> {
     match line(|l| l.hold) {
-        Some(Hold::Limited(_)) if youtube::refused() => Some(Hold::Limited(youtube::refused_minutes())),
+        Some(Hold::Limited(_) | Hold::Pacing) | None if youtube::refused() => Some(Hold::Limited(youtube::refused_minutes())),
         Some(Hold::Limited(_)) => None,
         other => other,
     }
@@ -541,20 +579,32 @@ mod tests {
     }
 
     #[test]
-    fn the_button_says_how_far_it_has_come() {
+    fn the_badge_says_how_far_it_has_come_in_a_few_words() {
         let t = |done, failed, total| Tally { done, failed, total, stand_ins: 0 };
-        assert_eq!(counter(t(500, 0, 500), None), "Downloaded");
-        assert_eq!(counter(t(458, 0, 500), None), "Downloading 458 of 500");
-        assert_eq!(counter(t(458, 3, 500), None), "Downloading 458 of 500 · 3 couldn't be");
-        // Everything that could come has: done, with the rest said.
-        assert_eq!(counter(t(497, 3, 500), None), "Downloaded 497 of 500 · 3 couldn't be");
-        assert_eq!(counter(t(497, 3, 500), Some(Hold::Offline)), "Downloaded 497 of 500 · 3 couldn't be");
-        assert_eq!(counter(t(458, 0, 500), Some(Hold::Pacing)), "Downloading 458 of 500");
-        assert_eq!(counter(t(498, 0, 500), Some(Hold::Paused)), "Paused: 498 of 500");
-        assert_eq!(counter(t(458, 1, 500), Some(Hold::Limited(12))), "Waiting for YouTube (12 min): 458 of 500 · 1 couldn't be");
-        assert_eq!(counter(t(458, 0, 500), Some(Hold::Full)), "Drive full: 458 of 500");
-        assert_eq!(counter(t(458, 0, 500), Some(Hold::Offline)), "Offline: 458 of 500");
-        assert_eq!(counter(t(0, 0, 0), None), "Downloaded");
+        assert_eq!(badge(t(500, 0, 500), None), ("On this PC".to_owned(), Standing::Done));
+        assert_eq!(badge(t(0, 0, 0), None).1, Standing::Done);
+        assert_eq!(badge(t(458, 3, 500), None), ("458 of 500 on this PC".to_owned(), Standing::Coming));
+        assert_eq!(badge(t(458, 0, 500), Some(Hold::Pacing)).1, Standing::Coming);
+        for hold in [Hold::Limited(38), Hold::Paused, Hold::Offline, Hold::Full] {
+            assert_eq!(badge(t(495, 2, 506), Some(hold)), ("495 of 506 on this PC".to_owned(), Standing::Held));
+        }
+        // Everything that could come has: what's missing is said, not waited on.
+        assert_eq!(badge(t(497, 3, 500), Some(Hold::Offline)).1, Standing::Short);
+        // Short enough for the header whatever holds it back: the why is the panel's.
+        assert!(badge(t(12_345, 7, 12_399), Some(Hold::Limited(38))).0.chars().count() <= 26);
+        assert!(hold_said(Hold::Limited(38), "5 GB").contains("Resumes by itself in about 38 min. Nothing is lost."));
+        assert!(hold_said(Hold::Limited(1440), "5 GB").contains("in about 24 hours."));
+    }
+
+    #[test]
+    fn why_a_song_couldnt_come_is_said_plainly() {
+        assert_eq!(plain_reason("YouTube keeps this video behind an age check, and no other upload of the song, on YouTube or SoundCloud, would give it"), "Age-restricted on YouTube");
+        assert_eq!(plain_reason("Neither this upload nor any other of the song, on YouTube or SoundCloud, would give it"), "No copy found");
+        assert_eq!(plain_reason("This video is private"), "Private on YouTube");
+        assert_eq!(plain_reason("This video was taken down"), "Removed from YouTube");
+        assert_eq!(plain_reason("This video is blocked in your country"), "Blocked in your country");
+        assert_eq!(plain_reason("noobify has no way to download this one"), "Can't be downloaded");
+        assert_eq!(plain_reason("YouTube didn't send this song in time"), "YouTube didn't send it");
     }
 
     #[test]
