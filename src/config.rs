@@ -29,6 +29,11 @@ pub struct Config {
     /// Written by a noobify that seals them: an older one rewrites config.json without
     /// this, which says that what it signed out of is to be forgotten (see `secrets`).
     pub secrets_sealed: bool,
+    /// Read from a config.json that was there and made sense; not when there was none,
+    /// or it was set aside as damaged and they started afresh. Only then does a missing
+    /// `secrets_sealed` say an older noobify wrote it.
+    #[serde(skip, default = "yes")]
+    pub from_file: bool,
     pub volume: f32,
     /// Show lyrics in the Now Playing view.
     pub lyrics: bool,
@@ -182,7 +187,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, party_control: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, volume: 0.7, lyrics: true, level_volume: true, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_full: 0, media_keys: true, global_keys: true, viz_style: 0, viz_in_bar: true, bar_viz: 0, theme: 5, autoplay: true, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, dig_list: 1, video: true, video_focus: false, video_rev: 0, calm: false, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: false, update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), discogs_token: String::new(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: false, theater: false, video_share: 0.5, video_px: 0 }
+        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, party_control: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.7, lyrics: true, level_volume: true, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_full: 0, media_keys: true, global_keys: true, viz_style: 0, viz_in_bar: true, bar_viz: 0, theme: 5, autoplay: true, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, dig_list: 1, video: true, video_focus: false, video_rev: 0, calm: false, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: false, update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), discogs_token: String::new(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: false, theater: false, video_share: 0.5, video_px: 0 }
     }
 }
 
@@ -314,6 +319,44 @@ mod tests {
             }
         });
         assert!(!secrets.exists(), "signed out of everything, secrets.bin goes");
+        let _ = std::fs::remove_dir_all(folder());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn settings_lost_or_damaged_keep_the_sign_ins() {
+        use std::path::PathBuf;
+        fn folder() -> PathBuf {
+            std::env::temp_dir().join(format!("noobify-test-config-lost-{}", std::process::id()))
+        }
+        fn file() -> PathBuf {
+            folder().join("config.json")
+        }
+        // Each a new start: the settings read afresh from the same folder.
+        static FIRST: crate::store::Store<super::Config> = crate::store::Store::pretty(file, "the first test settings");
+        static LOST: crate::store::Store<super::Config> = crate::store::Store::pretty(file, "the lost test settings");
+        static DAMAGED: crate::store::Store<super::Config> = crate::store::Store::pretty(file, "the damaged test settings");
+        let _ = std::fs::remove_dir_all(folder());
+        std::fs::create_dir_all(folder()).unwrap();
+        let secrets = folder().join("secrets.bin");
+        std::fs::write(file(), r#"{"volume": 0.0, "refresh_token": "fake-refresh-token", "discogs_token": "fake-discogs-token"}"#).unwrap();
+        assert_eq!(super::loaded(&FIRST, &secrets).refresh_token, "fake-refresh-token");
+        assert!(secrets.exists());
+
+        // config.json gone: everything sealed comes back, and it is marked again.
+        std::fs::remove_file(file()).unwrap();
+        crate::secrets::forget(&secrets);
+        let cfg = super::loaded(&LOST, &secrets);
+        assert_eq!((cfg.refresh_token.as_str(), cfg.discogs_token.as_str()), ("fake-refresh-token", "fake-discogs-token"));
+        assert!(std::fs::read_to_string(file()).unwrap().contains("\"secrets_sealed\": true"));
+
+        // config.json that makes no sense, set aside: the same.
+        std::fs::write(file(), "{ not json").unwrap();
+        crate::secrets::forget(&secrets);
+        let cfg = super::loaded(&DAMAGED, &secrets);
+        assert_eq!((cfg.refresh_token.as_str(), cfg.discogs_token.as_str()), ("fake-refresh-token", "fake-discogs-token"));
+        assert!(folder().join("config.damaged.json").exists());
+        assert!(std::fs::read_to_string(file()).unwrap().contains("\"secrets_sealed\": true"));
         let _ = std::fs::remove_dir_all(folder());
     }
 

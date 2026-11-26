@@ -92,6 +92,12 @@ pub fn kept_apart(value: &str) -> bool {
 /// What each secrets.bin holds, by where it is (one, but the tests each have their own).
 static KEPT: Mutex<Vec<(PathBuf, Secrets)>> = Mutex::new(Vec::new());
 
+/// As if secrets.bin had not been read yet (a new start, for the tests).
+#[cfg(test)]
+pub fn forget(file: &Path) {
+    crate::lock(&KEPT).retain(|(at, _)| at != file);
+}
+
 /// Fills in what secrets.bin holds, the first time the settings are read from it;
 /// whatever config.json still held in plain text is sealed. Whether config.json is to
 /// be written again, now without them.
@@ -122,8 +128,10 @@ pub fn settle(cfg: &mut Config, file: &Path) -> bool {
     // Plain text in config.json is newer than what was sealed: an older noobify wrote
     // it, or it was kept there while sealing failed. Without the mark that this noobify
     // wrote config.json last (an older one drops it), one missing there was signed out
-    // of in an older noobify, and is not to come back from secrets.bin.
-    let ours = cfg.secrets_sealed;
+    // of in an older noobify, and is not to come back from secrets.bin. Settings that
+    // start afresh (no config.json, or a damaged one set aside) say nothing of that:
+    // everything sealed comes back.
+    let ours = cfg.secrets_sealed || !cfg.from_file;
     for (mine, theirs) in now.all_mut().into_iter().zip(saved.all()) {
         if mine.is_empty() && ours {
             mine.clone_from(theirs);
@@ -143,7 +151,7 @@ pub fn settle(cfg: &mut Config, file: &Path) -> bool {
     let sealed = keep_in(&mut kept, cfg, file);
     // Marked only once secrets.bin holds what config.json now goes by: marked before,
     // what an older noobify signed out of would come back next time.
-    if sealed && !ours {
+    if sealed && !cfg.secrets_sealed {
         cfg.secrets_sealed = true;
         moved = true;
     }
@@ -352,9 +360,6 @@ mod tests {
     /// One at a time: both use `PLAIN`, and look at what was traced.
     static ONE: Mutex<()> = Mutex::new(());
 
-    fn forget(file: &Path) {
-        crate::lock(&KEPT).retain(|(at, _)| at != file);
-    }
 
     fn folder(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("noobify-test-secrets-{}-{name}", std::process::id()));
