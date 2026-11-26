@@ -8,9 +8,10 @@ Each version has a one-line summary, then its changes under **New**, **Improved*
 
 ## 0.5.0-beta.4
 
-A fix for the seek bar in videos with chapters.
+Fixes for listen-along links and the seek bar.
 
 ### Fixed
+- **Listen along links that did nothing**: With the party panel open, clicking Listen along on a friend's link now asks whether to join, instead of doing nothing.
 - **Seek bar handle over chapter marks**: The round handle on the seek bar is drawn on top of a video's chapter marks, instead of being cut through by them.
 
 ## 0.5.0-beta.3
