@@ -949,7 +949,7 @@ impl App {
                 return;
             };
             cover(ui, art, t.art.as_deref(), 5.0, &t.album, Kind::Album);
-            text_in(ui, Rect::from_min_max(pos2(left, full.top() + 2.0), pos2(expand.left() - 30.0, full.top() + 24.0)), &t.name, 14.0, p.text);
+            title_in(ui, Rect::from_min_max(pos2(left, full.top() + 2.0), pos2(expand.left() - 30.0, full.top() + 24.0)), &t.name, FontId::proportional(14.0), p.text);
             // Volume is just a speaker under the expand button until the pointer is on
             // it; then the slider opens out to its left and stays while it is in use.
             let line = full.top() + 34.0;
@@ -4473,7 +4473,13 @@ impl App {
         // The transport controls own the middle (107 either side of centre); each side
         // block gets what is left of its half and sizes itself to that.
         let side = (full.width() / 2.0 - 107.0 - 10.0).max(120.0);
-        let left_w = side.min(326.0);
+        // Wide, the song's block takes what the seek bar can spare, by the bar's width
+        // alone (never by the song, so it doesn't jump from one song to the next): 368
+        // costs the seek bar nothing, as the right-hand group is wider still and the
+        // seek bar, centred, is held to the room on that side; past that the block grows
+        // only as the seek bar reaches its longest (640: 320 a side, then its time (47
+        // for "3:35") and 8 clear of the block, hence half the bar less 375), up to 420.
+        let wide_w = (full.width() / 2.0 - 375.0).clamp(368.0, 420.0);
         // The right-hand group has only what the transport controls leave of the
         // bar's right half (they reach 107 past its centre, repeat's "1" a little
         // more), and gives up its lesser parts, as measured in the font in use,
@@ -4503,9 +4509,11 @@ impl App {
         // into a shorter row above it.
         let cx = full.center().x;
         let times_w = ui.painter().layout_no_wrap(time(dur), FontId::monospace(12.0), p.text).size().x + 12.0 + 10.0;
-        let seek_room = |right_left: f32| 2.0 * ((cx - (full.left() + left_w + 8.0)).min(right_left - 8.0 - cx) - times_w);
+        let seek_room = |left_w: f32, right_left: f32| 2.0 * ((cx - (full.left() + left_w + 8.0)).min(right_left - 8.0 - cx) - times_w);
         let right_need = need(words, note_words, if vol_w >= 36.0 { vol_w } else { 0.0 });
-        let compact = full.width() < 1160.0 || seek_room(full.right() - right_need) < 240.0;
+        let compact = full.width() < 1160.0 || seek_room(wide_w, full.right() - right_need) < 240.0;
+        // Compact, on its own row, it has what is left of its half, up to 326.
+        let left_w = if compact { side.min(326.0) } else { wide_w };
         let (row, art) = if compact { (full.with_max_y(full.top() + 40.0), 40.0) } else { (full, 58.0) };
         let mut right_left = full.right() - right_need;
         // Save and download follow the title; download goes when room is very short.
@@ -4540,11 +4548,12 @@ impl App {
                     ui.set_min_width(name_w);
                     ui.add_space(((row.height() - 36.0) / 2.0 - 1.0).max(0.0));
                     // A cut-off title shows in full almost at once on hover (the cover keeps
-                    // the hint of what a click does).
-                    let name = RichText::new(&t.name).size(14.0).strong().family(theme::bold());
-                    let title = ui.add(Label::new(name.clone()).truncate().show_tooltip_when_elided(false).sense(Sense::click()));
-                    let whole = egui::WidgetText::from(name).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontSelection::Default).size().x;
-                    full_soon(ui, &title, whole > title.rect.width() + 0.5, &t.name);
+                    // the hint of what a click does). Short of room, what is only about the
+                    // upload goes first, then the title ends after a whole word (`fit_title`).
+                    let name = |s: &str| RichText::new(s).size(14.0).strong().family(theme::bold());
+                    let shown = fit_title(&t.name, name_w, |s| egui::WidgetText::from(name(s)).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontSelection::Default).size().x);
+                    let title = ui.add(Label::new(name(&shown)).truncate().show_tooltip_when_elided(false).sense(Sense::click()));
+                    full_soon(ui, &title, shown != t.name, &t.name);
                     if crate::offscreen() {
                         *BAR_TITLE.lock().unwrap() = Some(title.rect.center());
                     }
@@ -4782,7 +4791,7 @@ impl App {
         // Seek bar with the elapsed and total time either side.
         // Wide: between the side blocks as drawn, its times clear of both. Compact: the
         // whole line.
-        let width = if compact { full.width() - 2.0 * 52.0 } else { seek_room(right_left).clamp(160.0, 640.0) };
+        let width = if compact { full.width() - 2.0 * 52.0 } else { seek_room(left_w, right_left).clamp(160.0, 640.0) };
         let track = Rect::from_center_size(pos2(cx, full.bottom() - 9.0), vec2(width, 16.0));
         let seek = ui.interact(track, ui.scope_id().with("seek"), Sense::click_and_drag());
         let frac = self.seeking.unwrap_or(if dur == 0 { 0.0 } else { pos as f32 / dur as f32 });
@@ -5225,7 +5234,7 @@ impl App {
         cover(ui, art, cur.art.as_deref().or(cur.art_big.as_deref()), 4.0, &cur.album, Kind::Album);
         let text = Rect::from_min_max(pos2(art.right() + 10.0, row.top() + 10.0), pos2(row.right(), row.bottom() - 10.0));
         let (top, bottom) = text.split_top_bottom_at_fraction(0.52);
-        text_in(ui, top, &cur.name, 15.0, p.accent);
+        title_in(ui, top, &cur.name, FontId::proportional(15.0), p.accent);
         if let Some(nav) = credit_links(ui, bottom, &cur, 13.0, usize::MAX - 1) {
             self.open(&ui.ctx().clone(), nav);
         }
@@ -5758,6 +5767,55 @@ pub(crate) fn font_in(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Colo
     let galley = ui.painter().layout_job(job);
     let at = snap(ui, Rect::from_min_size(pos2(rect.left(), top), galley.size())).min;
     ui.painter().galley(at, galley, color);
+}
+
+/// Paints a song title in one line inside `rect`, as `fit_title` shows it there.
+pub(crate) fn title_in(ui: &Ui, rect: Rect, title: &str, font: FontId, color: Color32) {
+    let shown = fit_title(title, rect.width(), |s| ui.painter().layout_no_wrap(s.to_owned(), font.clone(), color).size().x);
+    font_in(ui, rect, &shown, font, color);
+}
+
+/// A song title as it is shown in `room` (`width` measuring text as it is drawn): whole
+/// when it fits; else without what is only about its upload ("(Official Music Video)",
+/// "| HD": see `versions::without_upload_noise`); else that cut after its last whole
+/// word, "…" in place of the rest, or mid-word when a whole word would leave more than
+/// 30% of the room empty. Cut only between whole characters as they are seen, so an
+/// emoji, a flag or an accent is never split. For showing only: the song keeps its name.
+pub(crate) fn fit_title(title: &str, room: f32, width: impl Fn(&str) -> f32) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    if width(title) <= room {
+        return title.to_owned();
+    }
+    let text = crate::versions::without_upload_noise(title);
+    if width(&text) <= room {
+        return text;
+    }
+    let with_dots = |end: &str| format!("{}…", end.trim_end());
+    // The longest start that fits with its "…", between whole characters (from the
+    // first one on: a start that fits only with more is not wanted).
+    let ends: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| i).skip(1).collect();
+    let (mut lo, mut hi) = (0usize, ends.len());
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if width(&with_dots(&text[..ends[mid - 1]])) <= room { lo = mid } else { hi = mid - 1 }
+    }
+    if lo == 0 {
+        return "…".to_owned();
+    }
+    let end = ends[lo - 1];
+    let start = &text[..end];
+    // Already at a word's end, or back to the last one's.
+    if text[end..].starts_with(char::is_whitespace) {
+        return with_dots(start);
+    }
+    let stray = |c: char| c.is_whitespace() || "-–—|:~_,;/&·•(".contains(c);
+    if let Some(space) = start.rfind(char::is_whitespace) {
+        let words = start[..space].trim_end_matches(stray);
+        if !words.is_empty() && width(&with_dots(words)) >= room * 0.7 {
+            return with_dots(words);
+        }
+    }
+    with_dots(start)
 }
 
 /// Where a line of text in `font` goes so its letters sit centred on `y`: by the
@@ -6775,7 +6833,7 @@ fn song_row(ui: &mut Ui, t: &Track, liked: bool, quick: &[crate::songs::SongActi
     let right = if used == 0 { rect.right() - 6.0 } else { spot(used - 1).left() - 4.0 };
     let text = Rect::from_min_max(pos2(art.right() + 10.0, rect.top() + 6.0), pos2(right, rect.bottom() - 6.0));
     let (top, bottom) = text.split_top_bottom_at_fraction(0.54);
-    text_in(ui, top, &t.name, 14.0, p.text);
+    title_in(ui, top, &t.name, FontId::proportional(14.0), p.text);
     text_in(ui, bottom, &t.artists, 12.0, p.dim);
     resp.context_menu(|ui| menu(ui));
     RowDid { play: resp.double_clicked() || button.clicked(), quick: pressed, heart, resp }
@@ -8268,7 +8326,7 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
             Rect::from_min_max(pos2(name.right() + 16.0, title.top()), title.max)
         } else {
             let (upper, lower) = title.shrink2(vec2(0.0, 5.0)).split_top_bottom_at_fraction(0.54);
-            text_in(ui, upper, &t.name, 14.0, ink);
+            title_in(ui, upper, &t.name, FontId::proportional(14.0), ink);
             lower
         };
         if let Some(nav) = credit_links(ui, credits, t, 12.0, index) {
@@ -8572,4 +8630,73 @@ fn the_download_question_counts_in_plain_english() {
     assert_eq!(ask_songs(1, 1), "1 song");
     assert_eq!(ask_songs(1200, 1200), "1,200 songs");
     assert_eq!(ask_songs(2, 1502), "2 songs (1,500 of 1,502 are here already)");
+}
+
+#[cfg(test)]
+mod fit_title_tests {
+    use super::fit_title;
+    use unicode_segmentation::UnicodeSegmentation;
+
+    /// A face where each character as seen is one wide, a wide one (kana, hangul,
+    /// emoji) two, and "…" one.
+    fn width(s: &str) -> f32 {
+        s.graphemes(true).map(|g| if g == "…" || g.starts_with(|c: char| (c as u32) < 0x1100) { 1.0 } else { 2.0 }).sum()
+    }
+
+    fn fit(title: &str, room: f32) -> String {
+        let shown = fit_title(title, room, width);
+        assert!(width(&shown) <= room.max(1.0), "{title:?} in {room}: {shown:?} is too wide");
+        shown
+    }
+
+    #[test]
+    fn titles_are_cut_after_noise_then_at_a_whole_word() {
+        let table: &[(&str, f32, &str)] = &[
+            // Whole when it fits, noise and all.
+            ("Kanye West - Dark Matter", 30.0, "Kanye West - Dark Matter"),
+            ("Kanye West - Dark Matter (Official Music Video)", 60.0, "Kanye West - Dark Matter (Official Music Video)"),
+            // The upload's noise goes first.
+            ("Kanye West - Dark Matter (Official Music Video)", 30.0, "Kanye West - Dark Matter"),
+            ("Avicii - Wake Me Up (Official Video) | HD", 19.0, "Avicii - Wake Me Up"),
+            ("Juice WRLD - Lucid Dreams (Lyrics)", 30.0, "Juice WRLD - Lucid Dreams"),
+            // Then after a whole word, the dash before it dropped too.
+            ("Kanye West - Dark Matter", 20.0, "Kanye West - Dark…"),
+            ("Kanye West - Dark Matter", 15.0, "Kanye West…"),
+            ("Kanye West - Dark Matter (Official Music Video)", 20.0, "Kanye West - Dark…"),
+            // Mid-word when a whole word would leave more than 30% of the room empty.
+            ("Supercalifragilistic expialidocious", 30.0, "Supercalifragilistic…"),
+            ("Supercalifragilistic expialidocious", 32.0, "Supercalifragilistic expialidoc…"),
+            ("Pneumonoultramicroscopicsilicovolcanoconiosis", 10.0, "Pneumonou…"),
+            // feat., remixes and live takes are never noise.
+            ("Kids See Ghosts - Feel The Love (feat. Pusha T) [Official Audio]", 47.0, "Kids See Ghosts - Feel The Love (feat. Pusha T)"),
+            ("Kids See Ghosts - Feel The Love (feat. Pusha T) [Official Audio]", 44.0, "Kids See Ghosts - Feel The Love (feat.…"),
+            ("Old Town Road (Remix) (Official Video)", 22.0, "Old Town Road (Remix)"),
+            ("Nirvana - About a Girl (Live) [HD]", 30.0, "Nirvana - About a Girl (Live)"),
+            ("Song (Sped Up) [Official Audio]", 15.0, "Song (Sped Up)"),
+            ("Song (Slowed + Reverb) (Official Audio)", 22.0, "Song (Slowed + Reverb)"),
+            ("Here Comes The Sun (Remastered 2019)", 24.0, "Here Comes The Sun…"),
+            ("Here Comes The Sun (Remastered 2019)", 30.0, "Here Comes The Sun (Remastere…"),
+            // Non-Latin text: no spaces to end at, so between characters.
+            ("【MV】YOASOBI「アイドル」Official Music Video", 20.0, "YOASOBI「アイドル」"),
+            ("【MV】YOASOBI「アイドル」Official Music Video", 14.0, "YOASOBI「アイ…"),
+            ("Sigur Rós - Hoppípolla", 13.0, "Sigur Rós…"),
+            ("BTS (방탄소년단) 'Dynamite' Official MV", 18.0, "BTS (방탄소년단)…"),
+            // Emoji stay whole: a family, a skin tone, a flag.
+            ("Family 👨‍👩‍👧‍👦👨‍👩‍👧‍👦 Song", 11.0, "Family 👨‍👩‍👧‍👦…"),
+            ("Thumbs 👍🏽👍🏽👍🏽 up", 12.0, "Thumbs 👍🏽👍🏽…"),
+            ("Flags 🇯🇵🇰🇷🇫🇷 tour", 11.0, "Flags 🇯🇵🇰🇷…"),
+            ("Daft Punk - One More Time (Official Video) 🎵✨", 30.0, "Daft Punk - One More Time 🎵✨"),
+            // An accent made of two characters stays on its letter.
+            ("Cafe\u{301}tacvba", 5.0, "Cafe\u{301}…"),
+            // A title of nothing but brackets is cut like any other.
+            ("(Official Music Video)", 12.0, "(Official…"),
+            // Nothing, or no room at all.
+            ("", 10.0, ""),
+            ("", 0.0, ""),
+            ("Kanye West", 0.5, "…"),
+        ];
+        for (title, room, shown) in table {
+            assert_eq!(fit(title, *room), *shown, "{title:?} in {room}");
+        }
+    }
 }
