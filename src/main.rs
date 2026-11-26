@@ -4238,6 +4238,7 @@ impl App {
                 ..Default::default()
             },
             Nav::Radio(c) => Page { label: "radio", title: c.name.clone(), sub: format!("Songs like {}", c.sub), tracks, ..Default::default() },
+            Nav::YouTube(url) if url == "crates:dig" => Page { label: "dig", title: "Dig".into(), sub: "An endless shuffle through 12 crates. It keeps going as you listen.".into(), tracks, ..Default::default() },
             _ => Page::default(),
         }
     }
@@ -4294,6 +4295,7 @@ impl App {
             Some("album") => self.open(ctx, Nav::Album("demo".into())),
             Some("artist") => self.open(ctx, Nav::Artist(Self::demo_cards("Artist").remove(0))),
             Some("liked") => self.open(ctx, Nav::Liked),
+            Some("dig") => self.open(ctx, Nav::YouTube("crates:dig".into())),
             Some("playlist") => {
                 if let Some(c) = self.playlists.first().cloned() {
                     self.open(ctx, Nav::Playlist(c));

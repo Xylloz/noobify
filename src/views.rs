@@ -155,6 +155,38 @@ fn test_drag(raw: &mut egui::RawInput) {
     }
 }
 
+/// `--offscreen --point <x,y> [right]`: a test run rests the pointer there 8 s in (a
+/// row's hover), and with `right` right-clicks it half a second later (its menu), for a
+/// screenshot. (As above: nothing posted reaches a window off the screen.)
+fn test_point(raw: &mut egui::RawInput) {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static PLAN: OnceLock<Option<(egui::Pos2, bool, Instant)>> = OnceLock::new();
+    static STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let plan = PLAN.get_or_init(|| {
+        let mut args = std::env::args().skip_while(|a| a != "--point").skip(1);
+        let at = args.next().and_then(|s| s.split_once(',').and_then(|(x, y)| Some(pos2(x.parse().ok()?, y.parse().ok()?))))?;
+        crate::offscreen().then(|| (at, args.next().as_deref() == Some("right"), Instant::now()))
+    });
+    let Some((at, right, began)) = *plan else { return };
+    let t = began.elapsed().as_secs_f32();
+    let stage = STAGE.load(std::sync::atomic::Ordering::Relaxed);
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+    if t >= 8.0 && stage == 0 {
+        raw.events.push(egui::Event::PointerMoved(at));
+        STAGE.store(if right { 1 } else { 3 }, std::sync::atomic::Ordering::Relaxed);
+    } else if t >= 8.5 && stage == 1 {
+        raw.events.push(button(true));
+        STAGE.store(2, std::sync::atomic::Ordering::Relaxed);
+    } else if stage == 2 {
+        raw.events.push(button(false));
+        STAGE.store(3, std::sync::atomic::Ordering::Relaxed);
+    }
+    if stage < 3 {
+        crate::remote::repaint();
+    }
+}
+
 impl eframe::App for App {
     /// Nothing under the frame: the theme's own `base` colour is the first thing drawn
     /// (see `paint_theme_backdrop`), solid for every theme but Clear, whose glass shows
@@ -169,6 +201,7 @@ impl eframe::App for App {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         crate::remote::drew();
         test_drag(raw);
+        test_point(raw);
         static SPIN: std::sync::Mutex<Option<(std::time::Instant, f32)>> = std::sync::Mutex::new(None);
         let mut spin = SPIN.lock().unwrap();
         for event in &mut raw.events {
