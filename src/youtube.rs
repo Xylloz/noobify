@@ -2105,10 +2105,11 @@ fn reason(said: &str) -> String {
 
 fn bank() -> std::path::PathBuf {
     // (The tests' own, never the profile's: they bring songs in.)
-    if cfg!(test) {
-        return std::env::temp_dir().join(format!("noobify-test-bank-{}", std::process::id()));
-    }
-    config::dir().join("songbank")
+    #[cfg(test)]
+    let bank = crate::store::test_run().join("bank");
+    #[cfg(not(test))]
+    let bank = config::dir().join("songbank");
+    bank
 }
 
 pub(crate) fn bank_dir() -> std::path::PathBuf {
