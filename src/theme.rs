@@ -362,6 +362,261 @@ impl Palette {
     pub fn light(&self) -> bool {
         self.bg.r() as u32 + self.bg.g() as u32 + self.bg.b() as u32 > 384
     }
+
+    /// The brightest (as luminance) the visualiser across the app may be drawn on this
+    /// theme. Only Midnight needs one: it draws the song's own colours, which can be
+    /// near white, and through its lit tiles they would wash out the quiet words on
+    /// them. There it is as bright as leaves those words 4.5:1 over it.
+    pub fn lit_ceiling(&self) -> f32 {
+        if !self.black() {
+            return 1.0;
+        }
+        let through = self.lit_strength() * (1.0 - self.lit_tile.a() as f32 / 255.0);
+        let most = (luminance(self.dim) + 0.05) / 4.5 - 0.05;
+        // The grey whose dimmed copy is just that bright.
+        let grey = |v: f32| Color32::from_gray((v * 255.0).round() as u8);
+        let (mut low, mut high) = (0.0, 1.0);
+        for _ in 0..16 {
+            let mid = (low + high) / 2.0;
+            if luminance(grey(mid * through)) <= most { low = mid } else { high = mid }
+        }
+        luminance(grey(low))
+    }
+}
+
+// The visualisers' colours against what they are drawn on. Every look takes its
+// colours through a `VizInk` made for the ground under it, so a song's colours (or a
+// theme's accents) that would sink into that ground are moved until they read:
+// lightness only, the hue kept; on a light ground they are drawn as ink, deep and
+// fairly solid, rather than as faint light; and where a colour still can't stand
+// far enough off its ground, marks get a fine edge.
+
+/// The least contrast (as WCAG counts it, 1 to 21) a visualiser's colour keeps with
+/// its ground: the usual floor for a mark to be told from what is behind it.
+pub const VIZ_CONTRAST: f32 = 3.0;
+/// On a light ground the look is ink and drawn deeper.
+pub const INK_CONTRAST: f32 = 4.5;
+/// How dark and how light (HSL lightness) a colour may be moved for it, and still be
+/// that colour rather than black or white.
+const DARKEST: f32 = 0.12;
+const LIGHTEST: f32 = 0.9;
+/// A mark half drawn standing less than this off its ground gets an edge.
+const EDGE_BELOW: f32 = 1.3;
+/// What the edge stands off the ground at least: every ground has a colour this far
+/// from it (the hardest, mid grey, still has 4.58:1 to black).
+pub const EDGE_CONTRAST: f32 = 4.5;
+/// How light a ground is (luminance) for the look to be drawn as ink on it.
+const INK_GROUND: f32 = 0.4;
+
+fn linear(v: u8) -> f32 {
+    let v = v as f32 / 255.0;
+    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+}
+
+/// Relative luminance of a colour's own red, green and blue (its alpha left out).
+pub fn luminance(c: Color32) -> f32 {
+    0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+}
+
+/// The contrast ratio between two colours, 1 (the same) to 21 (black and white).
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `top` (premultiplied, as egui keeps it) laid over the solid `under`, as egui draws it.
+pub fn over(top: Color32, under: Color32) -> Color32 {
+    let k = 1.0 - top.a() as f32 / 255.0;
+    let f = |t: u8, u: u8| (t as f32 + u as f32 * k).round().min(255.0) as u8;
+    Color32::from_rgb(f(top.r(), under.r()), f(top.g(), under.g()), f(top.b(), under.b()))
+}
+
+/// Hue (degrees), saturation and lightness, as `hsl` takes them.
+fn to_hsl(c: Color32) -> (f32, f32, f32) {
+    let [r, g, b] = [c.r(), c.g(), c.b()].map(|v| v as f32 / 255.0);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    if d <= 0.0 {
+        return (0.0, 0.0, l);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-6);
+    let h = 60.0
+        * if max == r {
+            ((g - b) / d).rem_euclid(6.0)
+        } else if max == g {
+            (b - r) / d + 2.0
+        } else {
+            (r - g) / d + 4.0
+        };
+    (h, s.min(1.0), l)
+}
+
+/// Whether a mark stands out more on `ground` darker than it (else lighter).
+fn darker_on(ground: Color32) -> bool {
+    contrast(Color32::BLACK, ground) >= contrast(Color32::WHITE, ground)
+}
+
+/// `color` with its hue and saturation kept and its lightness moved away from
+/// `ground`, as little as will do, until the two stand `least` apart; no darker than
+/// `dark` nor lighter than `light`, so where that is not enough it stops there.
+fn apart(color: Color32, ground: Color32, least: f32, dark: f32, light: f32) -> Color32 {
+    let color = Color32::from_rgb(color.r(), color.g(), color.b());
+    if contrast(color, ground) >= least {
+        return color;
+    }
+    let (h, s, l) = to_hsl(color);
+    let at = |l: f32| rgb(hsl(h, s, l));
+    let end = if darker_on(ground) { dark.min(l) } else { light.max(l) };
+    if contrast(at(end), ground) < least {
+        return at(end);
+    }
+    let (mut near, mut far) = (l, end);
+    for _ in 0..20 {
+        let mid = (near + far) / 2.0;
+        if contrast(at(mid), ground) >= least { far = mid } else { near = mid }
+    }
+    at(far)
+}
+
+/// `color` with its hue kept and its lightness lowered until its luminance is at most
+/// `most`.
+fn at_most(color: Color32, most: f32) -> Color32 {
+    if luminance(color) <= most {
+        return color;
+    }
+    let (h, s, l) = to_hsl(color);
+    let (mut low, mut high) = (0.0, l);
+    for _ in 0..20 {
+        let mid = (low + high) / 2.0;
+        if luminance(rgb(hsl(h, s, mid))) <= most { low = mid } else { high = mid }
+    }
+    rgb(hsl(h, s, low))
+}
+
+/// A colour darkened by itself, as a multiply blend darkens: its strong channels keep
+/// most of their strength and its weak ones lose more, so it comes out deeper and
+/// richer rather than greyer, as ink on paper does.
+fn deepen(c: Color32) -> Color32 {
+    let f = |v: u8| (v as f32 * (0.35 + 0.65 * v as f32 / 255.0)).round() as u8;
+    Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
+}
+
+/// How the visualisers draw on one ground (see above).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VizInk {
+    /// What the look is drawn on, as one solid colour.
+    pub ground: Color32,
+    /// The brightest (luminance) it may be drawn (see `Palette::lit_ceiling`).
+    most: f32,
+}
+
+impl VizInk {
+    pub fn on(ground: Color32) -> Self {
+        Self { ground: Color32::from_rgb(ground.r(), ground.g(), ground.b()), most: 1.0 }
+    }
+
+    /// The same, never brighter than luminance `most`.
+    pub fn at_most(self, most: f32) -> Self {
+        Self { most: most.clamp(0.0, 1.0), ..self }
+    }
+
+    /// Whether the ground is light enough for the look to be drawn as ink.
+    pub fn ink(&self) -> bool {
+        luminance(self.ground) > INK_GROUND
+    }
+
+    /// `color` as the look draws it here: moved until it reads on the ground, and on
+    /// a light one deepened as ink.
+    pub fn color(&self, color: Color32) -> Color32 {
+        let c = if self.ink() { apart(deepen(color), self.ground, INK_CONTRAST, DARKEST, LIGHTEST) } else { apart(color, self.ground, VIZ_CONTRAST, DARKEST, LIGHTEST) };
+        at_most(c, self.most)
+    }
+
+    /// How solid a mark the look draws at strength `a` is drawn here: on a light ground
+    /// more solid, since a faint dark colour on paper only greys it.
+    pub fn alpha(&self, a: f32) -> f32 {
+        let a = a.clamp(0.0, 1.0);
+        if self.ink() { 1.0 - (1.0 - a).powf(2.6) } else { a }
+    }
+
+    /// What the look's highlights lean towards: away from the ground, white on a dark
+    /// one and deep ink on a light one.
+    pub fn glint(&self) -> Color32 {
+        if darker_on(self.ground) { Color32::from_rgb(34, 30, 28) } else { at_most(Color32::WHITE, self.most) }
+    }
+
+    /// `color` part way (`k`) to the highlight.
+    pub fn toward_glint(&self, color: Color32, k: f32) -> Color32 {
+        let g = self.glint();
+        let f = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * k.clamp(0.0, 1.0)).round() as u8;
+        at_most(Color32::from_rgb(f(color.r(), g.r()), f(color.g(), g.g()), f(color.b(), g.b())), self.most)
+    }
+
+    /// The fine edge for marks in `color` (as `color` gave it), when they need one: when
+    /// it could not be moved far enough off the ground and stay its colour, or drawn
+    /// half strength it would barely stand off it. In the same hue, as far off the
+    /// ground as it takes.
+    pub fn edge(&self, color: Color32) -> Option<Color32> {
+        let least = if self.ink() { INK_CONTRAST } else { VIZ_CONTRAST };
+        let half = over(color.gamma_multiply(self.alpha(0.5)), self.ground);
+        let close = contrast(color, self.ground) < least - 0.01 || contrast(half, self.ground) < EDGE_BELOW;
+        close.then(|| at_most(apart(color, self.ground, EDGE_CONTRAST, 0.0, 1.0), self.most))
+    }
+}
+
+/// The average colours of the theme's backdrop picture and of the playing song's
+/// cover backdrop, while there are those (see `note_backdrop`).
+static PICTURE: RwLock<Option<Color32>> = RwLock::new(None);
+static COVER: RwLock<Option<Color32>> = RwLock::new(None);
+
+/// A picture's average colour (averaged as light is, then back to sRGB).
+pub fn average(img: &ColorImage) -> Option<Color32> {
+    let n = img.pixels.len();
+    if n == 0 {
+        return None;
+    }
+    let mut sum = [0.0f32; 3];
+    for p in &img.pixels {
+        for (s, v) in sum.iter_mut().zip([p.r(), p.g(), p.b()]) {
+            *s += linear(v);
+        }
+    }
+    let back = |v: f32| {
+        let v = v / n as f32;
+        let s = if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+        (s.clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+    Some(Color32::from_rgb(back(sum[0]), back(sum[1]), back(sum[2])))
+}
+
+/// Notes the theme's backdrop picture (None for a theme without one), for `viz_ground`.
+pub fn note_backdrop(img: Option<&ColorImage>) {
+    *PICTURE.write().unwrap() = img.and_then(average);
+}
+
+/// Notes the playing song's cover backdrop (None once there is none).
+pub fn note_cover(img: Option<&ColorImage>) {
+    *COVER.write().unwrap() = img.and_then(average);
+}
+
+/// What a visualiser is drawn on, as one colour: the theme's background or picture,
+/// the song's cover over it at `cover` strength (0 where it is not shown), and, for
+/// a look drawn inside a tile, the tile's fill over that.
+pub fn viz_ground(cover: f32, in_tile: bool) -> Color32 {
+    let p = pal();
+    // (Clear's window is see-through: what is behind it can't be known, so its solid
+    // background stands for it.)
+    let mut ground = if p.base.a() == 255 { p.base } else { p.bg };
+    if let Some(picture) = *PICTURE.read().unwrap() {
+        ground = picture;
+    }
+    if let Some(art) = *COVER.read().unwrap()
+        && cover > 0.0
+    {
+        ground = over(art.gamma_multiply(cover), ground);
+    }
+    if in_tile { over(tile_fill(&p), ground) } else { ground }
 }
 
 /// Three colours that stand for a theme in the quick switcher: background and the
@@ -996,6 +1251,163 @@ mod tests {
         assert!(ratio(ink(p.text), under) >= 10.0, "words: {}", ratio(ink(p.text), under));
         // And between the tiles it is near as bright as on Now Playing.
         assert!(p.lit_strength() >= 0.8, "{}", p.lit_strength());
+    }
+
+    /// What the visualisers can be drawn on in each theme: its background, its tiles
+    /// (lit or not) over it, its glow's average; for the themes that take their
+    /// colours from a picture, the neutral palette's and a spread of picture averages,
+    /// greys and colours, dark to light.
+    fn grounds() -> Vec<(String, Color32)> {
+        let mut out = Vec::new();
+        for t in &THEMES {
+            let p = t.palette.unwrap_or_else(Palette::neutral);
+            out.push((format!("{} bg", t.name), p.bg));
+            out.push((format!("{} tile", t.name), over(p.tile, p.bg)));
+            out.push((format!("{} lit tile", t.name), over(p.lit_tile, p.bg)));
+            if t.ground == Ground::Gradient {
+                out.push((format!("{} glow", t.name), average(&glow(p)).unwrap()));
+            }
+        }
+        for v in (0..=255).step_by(15) {
+            out.push((format!("grey {v}"), Color32::from_gray(v as u8)));
+        }
+        for h in (0..360).step_by(30) {
+            for l in [0.2, 0.45, 0.7] {
+                out.push((format!("picture {h}/{l}"), rgb(hsl(h as f32, 0.6, l))));
+            }
+        }
+        out
+    }
+
+    /// Song colours at their worst: the theme's own colours (a cover that matches the
+    /// accent), black, white, greys, and every hue from deep to pale, the ground's
+    /// own colour among them.
+    fn worst_colours(ground: Color32) -> Vec<Color32> {
+        let mut out = vec![ground, Color32::BLACK, Color32::WHITE, Color32::from_gray(119), Color32::from_gray(60), Color32::from_gray(200)];
+        for t in &THEMES {
+            let p = t.palette.unwrap_or_else(Palette::neutral);
+            out.extend([p.bg, p.accent, p.accent2, p.text, p.dim]);
+        }
+        for h in (0..360).step_by(20) {
+            for (s, l) in [(1.0, 0.5), (0.7, 0.15), (0.7, 0.3), (0.6, 0.7), (0.5, 0.88), (0.25, 0.5)] {
+                out.push(rgb(hsl(h as f32, s, l)));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_visualiser_reads_on_every_ground_of_every_theme() {
+        for (name, ground) in grounds() {
+            let ink = VizInk::on(ground);
+            let least = if ink.ink() { INK_CONTRAST } else { VIZ_CONTRAST };
+            for c in worst_colours(ground) {
+                let drawn = ink.color(c);
+                let edge = ink.edge(drawn);
+                // It reads on its own, or the edge it gets does.
+                if contrast(drawn, ground) < least - 0.01 {
+                    let edge = edge.unwrap_or_else(|| panic!("{name}: {c:?} became {drawn:?} at {:.2}:1 with no edge", contrast(drawn, ground)));
+                    assert!(contrast(edge, ground) >= EDGE_CONTRAST - 0.02, "{name}: edge {edge:?} for {c:?} at {:.2}:1", contrast(edge, ground));
+                }
+                if let Some(edge) = edge {
+                    assert!(contrast(edge, ground) >= EDGE_CONTRAST - 0.02, "{name}: edge {edge:?} for {c:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_visualiser_keeps_its_colours_hue() {
+        let hue_apart = |a: f32, b: f32| {
+            let d = (a - b).rem_euclid(360.0);
+            d.min(360.0 - d)
+        };
+        for (name, ground) in grounds() {
+            let ink = VizInk::on(ground);
+            for h in (0..360).step_by(20) {
+                let c = rgb(hsl(h as f32, 0.8, 0.5));
+                let (got, s, _) = to_hsl(ink.color(c));
+                assert!(s > 0.3, "{name}: hue {h} lost its colour");
+                assert!(hue_apart(got, h as f32) < 15.0, "{name}: hue {h} became {got}");
+            }
+        }
+    }
+
+    #[test]
+    fn colours_that_read_already_are_left_as_they_are() {
+        for p in [DARK, EMBER, MIDNIGHT] {
+            let ink = VizInk::on(p.bg);
+            assert!(!ink.ink());
+            for c in [p.accent, p.accent2] {
+                assert_eq!(ink.color(c), c);
+                assert_eq!(ink.edge(c), None, "{c:?}");
+            }
+            assert_eq!(ink.alpha(0.3), 0.3);
+            assert_eq!(ink.glint(), Color32::WHITE);
+        }
+    }
+
+    #[test]
+    fn on_light_the_visualiser_is_ink_not_a_faint_glow() {
+        // Light's accents on its paper and its glow: deeper than they are, more solid
+        // than asked, and its highlights go dark rather than to white.
+        let paper = average(&glow(LIGHT)).unwrap();
+        for ground in [LIGHT.bg, paper, over(LIGHT.tile, LIGHT.bg)] {
+            let ink = VizInk::on(ground);
+            assert!(ink.ink());
+            for c in [LIGHT.accent, LIGHT.accent2, mix_for_test(LIGHT.accent, LIGHT.accent2)] {
+                let drawn = ink.color(c);
+                assert!(luminance(drawn) < luminance(c), "{c:?} became {drawn:?}");
+                assert!(contrast(drawn, ground) >= INK_CONTRAST - 0.01);
+                assert_eq!(ink.edge(drawn), None);
+            }
+            assert!(ink.alpha(0.3) > 0.45 && ink.alpha(1.0) == 1.0 && ink.alpha(0.0) == 0.0);
+            assert!(luminance(ink.glint()) < 0.05);
+        }
+    }
+
+    fn mix_for_test(a: Color32, b: Color32) -> Color32 {
+        a.lerp_to_gamma(b, 0.5)
+    }
+
+    #[test]
+    fn only_a_colour_too_close_to_its_ground_gets_an_edge() {
+        // An olive yellow as light as mid grey can't be made dark enough to stand off
+        // it and stay yellow.
+        let ink = VizInk::on(Color32::from_gray(119));
+        let yellow = ink.color(rgb(hsl(60.0, 1.0, 0.3)));
+        assert!(ink.edge(yellow).is_some(), "{yellow:?} at {:.2}:1", contrast(yellow, ink.ground));
+        // Blue can.
+        let blue = ink.color(rgb(hsl(230.0, 1.0, 0.5)));
+        assert_eq!(ink.edge(blue), None);
+    }
+
+    #[test]
+    fn midnight_words_stay_clear_over_the_songs_colours_too() {
+        // Across the app Midnight draws the song's colours, any of them, under its lit
+        // tiles: never so bright that its quiet words lose 4.5:1.
+        let p = MIDNIGHT;
+        let ink = VizInk::on(p.bg).at_most(p.lit_ceiling());
+        let through = p.lit_strength() * (1.0 - p.lit_tile.a() as f32 / 255.0);
+        for c in worst_colours(p.bg) {
+            for drawn in [ink.color(c), ink.toward_glint(ink.color(c), 0.55), ink.glint()] {
+                let under = over(drawn.gamma_multiply(through), Color32::BLACK);
+                assert!(contrast(p.dim, under) >= 4.4, "{c:?}: {:.2}:1", contrast(p.dim, under));
+                assert!(contrast(p.text, under) >= 10.0);
+            }
+        }
+        // And it still lets the bright ones be bright.
+        assert!(p.lit_ceiling() > 0.3, "{}", p.lit_ceiling());
+        assert_eq!(DARK.lit_ceiling(), 1.0);
+    }
+
+    #[test]
+    fn the_ground_is_what_is_painted_under_the_visualiser() {
+        let img = ColorImage::from_rgb([2, 1], &[0, 0, 0, 255, 255, 255]);
+        // Averaged as light: half white is far lighter than grey 128.
+        assert_eq!(average(&img), Some(Color32::from_gray(188)));
+        let half = over(Color32::BLACK.gamma_multiply(0.5), Color32::WHITE);
+        assert!((127..=128).contains(&half.r()) && half.r() == half.g() && half.g() == half.b(), "{half:?}");
     }
 
     #[test]

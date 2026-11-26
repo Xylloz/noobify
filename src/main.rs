@@ -3897,6 +3897,8 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(Arc::new(theme::icon(rice.palette)))));
                     // The old one fades out under the new, as the colours do.
                     self.backdrop_was = self.backdrop.take().map(|t| (t, Instant::now()));
+                    // (What the visualisers are drawn on, to keep their colours off it.)
+                    theme::note_backdrop(rice.backdrop.as_ref());
                     self.backdrop = rice.backdrop.map(|img| ctx.load_texture("backdrop", img, egui::TextureOptions::LINEAR));
                 }
                 Msg::Auth(Ok(auth)) => {
@@ -4044,12 +4046,14 @@ impl App {
                 }
                 Msg::Backdrop(uri, url, image) => {
                     if uri == self.art_for {
+                        theme::note_cover(Some(&image));
                         self.art_backdrop = Some(ctx.load_texture("art-backdrop", image, egui::TextureOptions::LINEAR));
                         self.big_art = Some((uri, url));
                     }
                 }
                 Msg::NoBackdrop(uri) => {
                     if uri == self.art_for {
+                        theme::note_cover(None);
                         self.art_backdrop = None;
                         self.big_art = None;
                     }

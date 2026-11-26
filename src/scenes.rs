@@ -5,7 +5,8 @@
 //! Each scene mirrors the spectrum, bass in the middle and treble out to both sides,
 //! and takes its colours from the visualiser's moods (`views::spectrum_color`).
 
-use eframe::egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, Ui, pos2, vec2};
+use crate::theme::VizInk;
+use eframe::egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 
 /// The scenes in the order they are offered; their numbers are `Config::viz_style`.
 /// (1 and 5 were Halo and Bars, since retired: a choice of either now reads as Stage.)
@@ -59,18 +60,21 @@ struct Spark {
 }
 
 /// The colours of a scene: `paint` the mood's colour at some strength, `hot` the same
-/// colour run halfway to white, for the brightest parts.
-struct Ink {
+/// colour run halfway to the highlight (white on a dark ground), for the brightest
+/// parts; each as solid as `viz` draws that strength on its ground. `edge`, when the
+/// colour needs one to stand off its ground (see `VizInk::edge`).
+struct Ink<'a> {
     color: Color32,
-    glint: Color32,
+    viz: &'a VizInk,
+    edge: Option<Color32>,
 }
 
-impl Ink {
+impl Ink<'_> {
     fn paint(&self, a: f32) -> Color32 {
-        self.color.gamma_multiply(a.clamp(0.0, 1.0))
+        self.color.gamma_multiply(self.viz.alpha(a))
     }
     fn hot(&self, a: f32) -> Color32 {
-        mix(self.color, self.glint, 0.55).gamma_multiply(a.clamp(0.0, 1.0))
+        self.viz.toward_glint(self.color, 0.55).gamma_multiply(self.viz.alpha(a))
     }
 }
 
@@ -79,11 +83,6 @@ fn lerp(a: Color32, b: Color32, k: f32) -> Color32 {
     let k = k.clamp(0.0, 1.0);
     let f = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * k).round() as u8;
     Color32::from_rgba_premultiplied(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()), f(a.a(), b.a()))
-}
-
-fn mix(a: Color32, b: Color32, k: f32) -> Color32 {
-    let f = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * k.clamp(0.0, 1.0)) as u8;
-    Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
 }
 
 /// `values` shared out into `count` bands, each the loudest of what it covers.
@@ -145,8 +144,9 @@ fn glowing(painter: &Painter, line: Vec<Pos2>, width: f32, color: Color32, glow:
 
 impl Scene {
     /// Draws scene `which` in `area`. `bars` and `peaks` run from bass to treble, each
-    /// between 0 and 1; `beat` is the kick, from 1 as it lands down to 0.
-    pub fn draw(&mut self, ui: &Ui, area: Rect, which: u8, bars: &[f32], peaks: &[f32], beat: f32, color: impl Fn(f32) -> Color32, glint: Color32) {
+    /// between 0 and 1; `beat` is the kick, from 1 as it lands down to 0. `color` is
+    /// already as `viz` draws it.
+    pub fn draw(&mut self, ui: &Ui, area: Rect, which: u8, bars: &[f32], peaks: &[f32], beat: f32, color: impl Fn(f32) -> Color32, viz: &VizInk) {
         let now = ui.input(|i| i.time);
         // The easing was worked out at 60 frames a second: `per` is how many of those
         // this frame stands for.
@@ -171,7 +171,8 @@ impl Scene {
         } else if beat < 0.35 {
             self.kicked = false;
         }
-        let ink = Ink { color: color(0.0), glint };
+        let color = color(0.0);
+        let ink = Ink { color, viz, edge: viz.edge(color) };
         // Nothing is drawn outside the strip.
         let painter = ui.painter_at(area);
         match which {
@@ -199,8 +200,8 @@ impl Scene {
         let shade = |up: f32| {
             let up = up.clamp(0.0, 1.0);
             let base = if up < 0.45 { ink.paint(0.3 + 0.45 * up / 0.45) } else { lerp(ink.paint(0.75), ink.hot(0.95), (up - 0.45) / 0.55) };
-            // A kick lights the wall from the floor up.
-            lerp(base, Color32::WHITE.gamma_multiply(base.a() as f32 / 255.0), 0.22 * self.beat * (1.0 - up)).gamma_multiply(bright)
+            // A kick lights the wall from the floor up (on a light ground, darkens it).
+            lerp(base, ink.viz.glint().gamma_multiply(base.a() as f32 / 255.0), 0.22 * self.beat * (1.0 - up)).gamma_multiply(bright)
         };
         const ROW: f32 = 7.0;
         const LINE: f32 = 2.0;
@@ -224,6 +225,14 @@ impl Scene {
             quad(&mut mesh, Rect::from_min_size(pos2(x, floor + 1.0), vec2(width, mirror)), ink.paint(0.3), Color32::TRANSPARENT);
         }
         painter.add(Shape::mesh(mesh));
+        // A colour too close to its ground to read on its own: each column edged.
+        if let Some(edge) = ink.edge {
+            for n in 0..all {
+                let x = area.left() + n as f32 * (width + gap);
+                let lit = (fine[band(n)] * wall).max(2.0);
+                painter.rect_stroke(Rect::from_min_max(pos2(x, floor - lit), pos2(x + width, floor)), 0.0, Stroke::new(1.0, edge.gamma_multiply(0.8)), StrokeKind::Inside);
+            }
+        }
     }
 
     /// Light rising like an aurora: two soft layers, the song's shape behind and the
@@ -268,6 +277,10 @@ impl Scene {
                 }
             }
             painter.add(Shape::mesh(mesh));
+            // A colour too close to its ground to read on its own: each layer edged.
+            if let Some(line) = ink.edge {
+                painter.add(Shape::line(edge.clone(), Stroke::new(1.0, line.gamma_multiply(0.7))));
+            }
             front = edge;
         }
         glowing(painter, front, 1.5, ink.hot(0.85), ink.paint(0.9), 3.0 + 6.0 * self.beat);
