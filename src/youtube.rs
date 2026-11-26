@@ -3125,6 +3125,17 @@ pub(crate) fn official_videos(artist: &str, title: &str, secs: u32) -> Option<Ve
 /// searches go on answering), a search for the song is asked instead: the song is
 /// nearly always in its own listing, where every row says what it is.
 pub(crate) fn kind_of(track: &Track) -> Option<crate::video::Kind> {
+    // For testing a song whose first ask fails (as when YouTube refuses it):
+    // `--fail-kind-once` makes the first ask of the run come back unanswered, asking
+    // nothing.
+    #[cfg(feature = "dev")]
+    {
+        static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if crate::args::all().any(|a| a == "--fail-kind-once") && !FAILED.swap(true, Ordering::Relaxed) {
+            crate::trace("video: --fail-kind-once: this kind ask fails");
+            return None;
+        }
+    }
     let id = video_id(track);
     crate::video::kind(&id).or_else(|| {
         let query = format!("{} {}", track.artists, track.name);

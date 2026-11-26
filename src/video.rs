@@ -838,62 +838,200 @@ pub fn ahead(next: &Track, wake: impl Fn() + Send + Sync + 'static) {
     });
 }
 
-/// The official music video to show for a song and where the song lies in it, or
-/// `None` when there is none (see the top of this file). A song that is itself the
-/// video's upload has it by nature. Takes a few seconds the first time a song is
-/// asked about, and is read from a note after that.
-pub fn picture_for(track: &Track) -> Option<Picture> {
+/// What looking for a song's music video came to.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Found {
+    /// This video, and where the song lies in it.
+    Video(Picture),
+    /// The song has no music video: YouTube said what its upload is, or the videos
+    /// it lists were tried and none is the song's (also a local file, which has no
+    /// YouTube audio to line one up with). Not asked again.
+    NoVideo,
+    /// Not known now: YouTube wouldn't say (a refusal, the checks' allowance spent,
+    /// a bot check), the song's audio didn't come, or a video couldn't be tried. Asked
+    /// again later (see `Retries`).
+    Unsure,
+}
+
+/// What a YouTube song's own upload being `said` (by YouTube, or `None` when it
+/// wouldn't say) settles about its video, or `None` when a video is still to be looked
+/// for (the label's audio, whose video is another upload).
+fn by_kind(id: &str, said: Option<Kind>) -> Option<Found> {
+    match said {
+        None => Some(Found::Unsure),
+        Some(Kind::Video) => Some(Found::Video(Picture::own(id))),
+        Some(Kind::Record) => None,
+        Some(Kind::Other) => Some(Found::NoVideo),
+    }
+}
+
+/// What trying a song's official videos came to: the one that is the song's, or none
+/// of them when every one could be tried (`sure`), or else not known.
+fn tried(picture: Option<Picture>, sure: bool) -> Found {
+    match picture {
+        Some(picture) => Found::Video(picture),
+        None if sure => Found::NoVideo,
+        None => Found::Unsure,
+    }
+}
+
+/// How long after each answer that couldn't tell (`Found::Unsure`) a song's video is
+/// asked about again: after the last, not again this session (a song played again
+/// in another session is asked afresh).
+const RETRY_AFTER: [Duration; 3] = [Duration::from_secs(30), Duration::from_secs(120), Duration::from_secs(600)];
+
+/// The music videos of the songs played this session, as far as they are known: what
+/// was found, and for a song whose answer couldn't tell, when to ask again.
+#[derive(Default)]
+pub struct Retries {
+    songs: HashMap<String, Asked>,
+}
+
+#[derive(Clone, Debug)]
+enum Asked {
+    /// Being looked for, after this many answers that couldn't tell.
+    Asking(usize),
+    /// Settled for the session.
+    Known(Option<Picture>),
+    /// Couldn't tell this many times; asked again from `Instant` on.
+    Waiting(usize, Instant),
+}
+
+/// What to do about a song's video now (see `Retries::look`).
+#[derive(Debug, PartialEq)]
+pub enum Look {
+    /// Known: this picture, or none.
+    Known(Option<Picture>),
+    /// Look for it now (and tell `answered` what was found).
+    Ask,
+    /// Not known yet: being looked for, or held back; asked again in this long if
+    /// that is known.
+    Wait(Option<Duration>),
+}
+
+impl Retries {
+    /// What to do about `uri`'s video at `now`. Nothing is asked while `holding` (YouTube
+    /// refuses this computer, or noobify is near its limit): it is asked once that is
+    /// over. `Look::Ask` is given once per try; the song is then being looked for.
+    pub fn look(&mut self, uri: &str, now: Instant, holding: bool) -> Look {
+        let unsure = match self.songs.get(uri) {
+            Some(Asked::Known(picture)) => return Look::Known(picture.clone()),
+            Some(Asked::Asking(_)) => return Look::Wait(None),
+            Some(Asked::Waiting(_, at)) if now < *at => return Look::Wait(Some(*at - now)),
+            Some(Asked::Waiting(unsure, _)) => *unsure,
+            None => 0,
+        };
+        if holding {
+            return Look::Wait(None);
+        }
+        self.songs.insert(uri.to_owned(), Asked::Asking(unsure));
+        Look::Ask
+    }
+
+    /// What looking for `uri`'s video found, at `now`. One that couldn't tell while
+    /// `holding` (YouTube began refusing this computer, or noobify neared its limit,
+    /// while it was being looked for) is no try: it is asked once that is over, however
+    /// long it lasts, and is never given up on for it.
+    pub fn answered(&mut self, uri: &str, found: Found, now: Instant, holding: bool) {
+        let asked = match found {
+            Found::Video(picture) => Asked::Known(Some(picture)),
+            Found::NoVideo => Asked::Known(None),
+            Found::Unsure if holding => {
+                let unsure = match self.songs.get(uri) {
+                    Some(Asked::Asking(n) | Asked::Waiting(n, _)) => *n,
+                    _ => 0,
+                };
+                Asked::Waiting(unsure, now)
+            }
+            Found::Unsure => {
+                let unsure = match self.songs.get(uri) {
+                    Some(Asked::Asking(n) | Asked::Waiting(n, _)) => *n,
+                    _ => 0,
+                };
+                match RETRY_AFTER.get(unsure) {
+                    Some(after) => Asked::Waiting(unsure + 1, now + *after),
+                    None => Asked::Known(None),
+                }
+            }
+        };
+        self.songs.insert(uri.to_owned(), asked);
+    }
+
+    /// Settles `uri`'s video as `picture` for now, whatever was known.
+    pub fn set(&mut self, uri: &str, picture: Option<Picture>) {
+        self.songs.insert(uri.to_owned(), Asked::Known(picture));
+    }
+
+    /// Forgets what was known of `uri`'s video: it is looked for afresh.
+    pub fn forget(&mut self, uri: &str) {
+        self.songs.remove(uri);
+    }
+}
+
+/// The official music video to show for a song and where the song lies in it (see the
+/// top of this file). A song that is itself the video's upload has it by nature. Takes
+/// a few seconds the first time a song is asked about, and is read from a note after
+/// that.
+pub fn picture_for(track: &Track) -> Found {
     find_picture(track, &mut |line| crate::trace(&format!("video: {line}")))
 }
 
 /// `picture_for`, telling `say` how it went.
-pub fn find_picture(track: &Track, say: &mut dyn FnMut(String)) -> Option<Picture> {
+pub fn find_picture(track: &Track, say: &mut dyn FnMut(String)) -> Found {
     // Every step below asks YouTube something; while it refuses this computer, asking
     // only keeps that going.
     if crate::youtube::holding_extras() {
         say("YouTube is refusing this computer, or noobify is near its limit: not looked for".into());
-        return None;
+        return Found::Unsure;
     }
-    let source = crate::youtube::source_for(track, true)?;
+    let Some(source) = crate::youtube::source_for(track, true) else {
+        // A file on this PC that isn't there any more, or a song not described yet
+        // (which may be by the next time it is asked about).
+        return if crate::local::is_local(&track.uri) { Found::NoVideo } else { Found::Unsure };
+    };
     let (artist, title) = match &source {
         crate::youtube::Source::Video(id, _) => {
             let said = if id.starts_with("soundcloud:") { Some(Kind::Other) } else { crate::youtube::kind_of(track) };
-            let Some(said) = said else {
+            if said.is_none() {
                 say(format!("YouTube would not say what {id} is"));
-                return None;
-            };
-            match said {
-                Kind::Video => return Some(Picture::own(id)),
-                // The label's audio: its video is another upload, looked for below.
-                Kind::Record => (track.artists.clone(), track.name.clone()),
-                Kind::Other => return None,
             }
+            if let Some(settled) = by_kind(id, said) {
+                return settled;
+            }
+            // The label's audio: its video is another upload, looked for below.
+            (track.artists.clone(), track.name.clone())
         }
-        crate::youtube::Source::Match(query, ..) => query.split_once(" - ").map(|(artist, title)| (artist.to_owned(), title.to_owned()))?,
+        crate::youtube::Source::Match(query, ..) => match query.split_once(" - ") {
+            Some((artist, title)) => (artist.to_owned(), title.to_owned()),
+            // (Nothing to search for its video by, and there never will be.)
+            None => return Found::NoVideo,
+        },
         // (A music video is lined up against YouTube's copy of the audio, which a
         // local file doesn't have.)
         crate::youtube::Source::File(_) => {
             say("a local file: no video".into());
-            return None;
+            return Found::NoVideo;
         }
     };
     let Some(audio) = crate::youtube::banked_within(track, 90) else {
         say(format!("the audio of {title} did not come: nothing to line a picture up with"));
-        return None;
+        return Found::Unsure;
     };
-    let from = crate::youtube::matched_id(track)?;
-    let note = crate::youtube::video_note(track)?;
+    let (Some(from), Some(note)) = (crate::youtube::matched_id(track), crate::youtube::video_note(track)) else {
+        say(format!("which upload the audio of {title} came from is not known"));
+        return Found::Unsure;
+    };
     if let Some(known) = std::fs::read_to_string(&note).ok().and_then(|note| noted(&note, &from)) {
-        return known;
+        return tried(known, true);
     }
     // No label's audio was found and the song plays from the video itself.
     if from.len() == 11 && kind(&from) == Some(Kind::Video) {
-        return Some(Picture::own(&from));
+        return Found::Video(Picture::own(&from));
     }
     let song_ms = Some(track.duration_ms).filter(|ms| *ms > 0).or_else(|| crate::youtube::length_of(track)).unwrap_or(0);
     let Some(found) = crate::youtube::official_videos(&artist, &title, song_ms / 1000) else {
         say(format!("YouTube could not be asked for the video of {title}"));
-        return None;
+        return Found::Unsure;
     };
     say(format!("{} official video(s) for {artist} - {title}: {found:?}", found.len()));
     let song = crate::youtube::decode_mono(&audio, 0, 1200, RATE);
@@ -931,7 +1069,7 @@ pub fn find_picture(track: &Track, say: &mut dyn FnMut(String)) -> Option<Pictur
     if picture.is_some() || sure {
         let _ = crate::config::save(&note, note_of(&from, picture.as_ref()));
     }
-    picture
+    tried(picture, sure)
 }
 
 /// One decoded picture: when it belongs in the song (ms), its size and RGBA pixels.
@@ -1550,6 +1688,103 @@ fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What YouTube said a song's own upload is settles its video, except a record's
+    /// (looked for further) and no answer at all (not known: asked again later).
+    #[test]
+    fn what_an_upload_is_settles_its_video_but_no_answer_does_not() {
+        assert_eq!(by_kind("ux3QETpLcPs", Some(Kind::Video)), Some(Found::Video(Picture::own("ux3QETpLcPs"))));
+        assert_eq!(by_kind("ux3QETpLcPs", Some(Kind::Other)), Some(Found::NoVideo));
+        assert_eq!(by_kind("ux3QETpLcPs", Some(Kind::Record)), None);
+        assert_eq!(by_kind("ux3QETpLcPs", None), Some(Found::Unsure));
+        // Its videos tried: one found, none of them (every one tried), or some untried.
+        let picture = Picture { id: "aaaaaaaaaaa".into(), pieces: vec![(0, 7000)], off: Vec::new(), sure: 90, len_ms: 200_000, own: false };
+        assert_eq!(tried(Some(picture.clone()), false), Found::Video(picture));
+        assert_eq!(tried(None, true), Found::NoVideo);
+        assert_eq!(tried(None, false), Found::Unsure);
+    }
+
+    /// An answer that couldn't tell is asked again 30 s, 2 min and 10 min after each,
+    /// then not this session; nothing is asked while YouTube is held off, or twice at
+    /// once; a settled answer is never asked again.
+    #[test]
+    fn a_video_not_known_is_asked_again_further_apart_then_left() {
+        let mut songs = Retries::default();
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        // Held off: not asked, and nothing noted.
+        assert_eq!(songs.look("a", t0, true), Look::Wait(None));
+        assert_eq!(songs.look("a", t0, false), Look::Ask);
+        // Being asked: not asked again meanwhile.
+        assert_eq!(songs.look("a", t0 + s(1), false), Look::Wait(None));
+        let mut at = t0 + s(5);
+        for after in [30, 120, 600] {
+            songs.answered("a", Found::Unsure, at, false);
+            assert_eq!(songs.look("a", at + s(after - 1), false), Look::Wait(Some(s(1))));
+            // Due, but held off: waits for that to end.
+            assert_eq!(songs.look("a", at + s(after), true), Look::Wait(None));
+            assert_eq!(songs.look("a", at + s(after), false), Look::Ask);
+            at += s(after + 3);
+        }
+        // The fourth that couldn't tell: none for the session.
+        songs.answered("a", Found::Unsure, at, false);
+        assert_eq!(songs.look("a", at + s(86_400), false), Look::Known(None));
+        // A settled answer stays.
+        assert_eq!(songs.look("b", t0, false), Look::Ask);
+        songs.answered("b", Found::NoVideo, t0, false);
+        assert_eq!(songs.look("b", t0 + s(86_400), false), Look::Known(None));
+        // Forgotten (switched to another version), it is looked for afresh.
+        songs.forget("b");
+        assert_eq!(songs.look("b", t0, false), Look::Ask);
+    }
+
+    /// The radio's case: a song's audio is banked and its video being looked for when
+    /// noobify nears YouTube's limit (the "slow down" hold) and the ask is refused under
+    /// it. However long the hold lasts, nothing is asked meanwhile and the song is never
+    /// settled as having no video; once the hold lifts it is looked for again, and
+    /// its video (and the Video toggle) comes. Holds that begin during several asks in
+    /// turn use up none of the retries.
+    #[test]
+    fn a_video_refused_under_the_hold_is_looked_for_once_it_lifts() {
+        let mut songs = Retries::default();
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let uri = "youtube:ux3QETpLcPs";
+        // 1. The audio is banked; Now Playing asks about its video.
+        assert_eq!(songs.look(uri, t0, false), Look::Ask);
+        // 2-3. The hold begins while it is asked, and the ask comes back refused.
+        for k in 0..10 {
+            let at = t0 + s(1 + k * 1000);
+            songs.answered(uri, Found::Unsure, at, true);
+            // Skipped all through the hold: never asked, never "no video".
+            for later in [0, 30, 120, 600, 900] {
+                assert_eq!(songs.look(uri, at + s(later), true), Look::Wait(None));
+            }
+            // 4. The hold lifts: looked for again at once.
+            assert_eq!(songs.look(uri, at + s(950), false), Look::Ask);
+        }
+        // 5. This time YouTube answers: the video shows, the Video toggle with it.
+        songs.answered(uri, by_kind("ux3QETpLcPs", Some(Kind::Video)).unwrap(), t0 + s(20_000), false);
+        assert_eq!(songs.look(uri, t0 + s(20_001), false), Look::Known(Some(Picture::own("ux3QETpLcPs"))));
+        // A song first seen during a hold: not asked, nothing noted, asked once it lifts.
+        assert_eq!(songs.look("youtube:other", t0, true), Look::Wait(None));
+        assert_eq!(songs.look("youtube:other", t0 + s(3600), false), Look::Ask);
+    }
+
+    /// The party's case: the first ask about a song's own upload fails (YouTube
+    /// wouldn't say), the next one says it is a music video, and from then on it is
+    /// shown (Now Playing gives it its picture and the Video toggle).
+    #[test]
+    fn a_song_whose_first_ask_failed_gets_its_video_on_the_next() {
+        let mut songs = Retries::default();
+        let t0 = Instant::now();
+        assert_eq!(songs.look("youtube:ux3QETpLcPs", t0, false), Look::Ask);
+        songs.answered("youtube:ux3QETpLcPs", by_kind("ux3QETpLcPs", None).unwrap(), t0, false);
+        assert_eq!(songs.look("youtube:ux3QETpLcPs", t0 + Duration::from_secs(10), false), Look::Wait(Some(Duration::from_secs(20))));
+        assert_eq!(songs.look("youtube:ux3QETpLcPs", t0 + Duration::from_secs(30), false), Look::Ask);
+        songs.answered("youtube:ux3QETpLcPs", by_kind("ux3QETpLcPs", Some(Kind::Video)).unwrap(), t0 + Duration::from_secs(31), false);
+        assert_eq!(songs.look("youtube:ux3QETpLcPs", t0 + Duration::from_secs(32), false), Look::Known(Some(Picture::own("ux3QETpLcPs"))));
+    }
 
     /// A made-up video played against a pretend clock while its file arrives at a
     /// download's pace (as `play` does one from YouTube): the picture shows within a

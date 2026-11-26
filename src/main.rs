@@ -254,8 +254,8 @@ enum Msg {
     /// The record an upload plays (by its uri), when the catalogue has it.
     Record(String, Track),
     Suggested(String, Vec<Track>),
-    /// The official music video to show for a song (by uri), if it has one.
-    VideoKind(String, Option<video::Picture>),
+    /// What looking for a song's official music video found (by uri).
+    VideoKind(String, video::Found),
     /// A song's backdrop is ready: (song uri, its sharpest cover url, blurred cover).
     Backdrop(String, String, egui::ColorImage),
     /// No cover could be found for this song.
@@ -650,8 +650,8 @@ struct App {
     video_full: bool,
     calm: bool,
     /// The official music video of each song (by uri), if it has one that can be shown
-    /// in step with it; `None` while being asked.
-    video_kind: std::collections::HashMap<String, Option<Option<video::Picture>>>,
+    /// in step with it, as far as it is known (see `video::Retries`).
+    video_kind: video::Retries,
     /// The song switched to another version, whose video is asked about afresh once
     /// the new audio plays; and whether the switch was seen to begin.
     rematched: Option<(String, bool)>,
@@ -3518,15 +3518,19 @@ impl App {
     /// The official music video to show for `track`: its own picture when the song is
     /// that video, or the video found for a song that plays from the record (see
     /// `video::picture_for`). Asked the first time (the answer arrives a moment later,
-    /// or some seconds later for a record), so this is `None` until it is known.
+    /// or some seconds later for a record), so this is `None` until it is known. An
+    /// answer that couldn't tell (YouTube wouldn't say, say) is asked again a few
+    /// times, further apart each time (see `video::Retries`); never while YouTube
+    /// refuses this computer, as asking keeps the refusal going.
     fn has_video(&mut self, ctx: &egui::Context, track: &Track) -> Option<video::Picture> {
-        match self.video_kind.get(&track.uri) {
-            Some(known) => known.clone().flatten(),
-            // Not while YouTube refuses this computer: asking keeps the refusal going.
-            // It is asked once that is over.
-            None if youtube::holding_extras() => None,
-            None => {
-                self.video_kind.insert(track.uri.clone(), None);
+        match self.video_kind.look(&track.uri, Instant::now(), youtube::holding_extras()) {
+            video::Look::Known(picture) => picture,
+            video::Look::Wait(Some(after)) => {
+                ctx.request_repaint_after(after);
+                None
+            }
+            video::Look::Wait(None) => None,
+            video::Look::Ask => {
                 let (tx, ctx, track) = (self.tx.clone(), ctx.clone(), track.clone());
                 std::thread::spawn(move || {
                     let _ = tx.send(Msg::VideoKind(track.uri.clone(), video::picture_for(&track)));
@@ -4257,14 +4261,13 @@ impl App {
                         self.chapters = Some((uri, list));
                     }
                 }
-                Msg::VideoKind(uri, picture) => {
-                    // No video because YouTube began refusing meanwhile isn't an answer:
-                    // it is asked again later.
-                    if picture.is_none() && youtube::holding_extras() {
-                        self.video_kind.remove(&uri);
-                    } else {
-                        self.video_kind.insert(uri, Some(picture));
+                Msg::VideoKind(uri, found) => {
+                    // (One that couldn't tell, YouTube refusing meanwhile among them, is
+                    // asked again later.)
+                    if found == video::Found::Unsure {
+                        trace(&format!("video: not known yet for {uri}, asked again later"));
                     }
+                    self.video_kind.answered(&uri, found, Instant::now(), youtube::holding_extras());
                 }
                 Msg::Suggested(uri, tracks) => {
                     if self.suggested.as_ref().is_some_and(|(u, _)| *u == uri) {

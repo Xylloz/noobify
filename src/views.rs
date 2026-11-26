@@ -917,7 +917,7 @@ impl App {
                 if loading {
                     *begun = true;
                 } else if *begun && playing && pos > 500 {
-                    self.video_kind.remove(uri.as_str());
+                    self.video_kind.forget(uri);
                     crate::video::forget_choice(uri);
                     self.rematched = None;
                 }
@@ -2881,7 +2881,7 @@ impl App {
         self.toast = Some((std::time::Instant::now(), format!("Switching the version of {}", track.name)));
         // Its video was lined up with the audio it had: no picture until the new
         // audio plays, when it is lined up afresh (see where `rematched` is read).
-        self.video_kind.insert(track.uri.clone(), Some(None));
+        self.video_kind.set(&track.uri, None);
         self.video = None;
         let playing = pl.state.locked().current().is_some_and(|t| t.uri == track.uri);
         self.rematched = Some((track.uri.clone(), !playing));
