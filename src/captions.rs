@@ -3,7 +3,6 @@
 
 use crate::lyrics::Line;
 use serde_json::Value;
-use std::time::Duration;
 
 pub struct Captions {
     /// Every word with the time it is heard (ms), in order.
@@ -32,11 +31,15 @@ pub fn fetch(id: &str) -> Option<Captions> {
     if crate::youtube::holding_extras() {
         return None;
     }
+    let pass = crate::limits::YOUTUBE.gate().ok()?;
     crate::youtube::asked("captions");
-    let out = crate::procs::output_within(crate::youtube::tool("yt-dlp")
+    let out = crate::procs::output_within(crate::youtube::yt_dlp(&pass)
         .args(["--no-js-runtimes", "--no-warnings", "--no-playlist", "--skip-download", "-J"])
         .arg(format!("https://www.youtube.com/watch?v={id}")), std::time::Duration::from_secs(30))
         .ok()?;
+    if let Some(error) = String::from_utf8_lossy(&out.stderr).lines().rev().find(|l| l.contains("ERROR")) {
+        crate::youtube::saw_error(&pass, id, error);
+    }
     let info: Value = serde_json::from_slice(&out.stdout).ok()?;
     let pick = |tracks: &Value, want: &dyn Fn(&str) -> bool| -> Option<String> {
         let (_, formats) = tracks.as_object()?.iter().find(|(lang, _)| want(lang))?;
@@ -46,8 +49,8 @@ pub fn fetch(id: &str) -> Option<Captions> {
     let own = pick(subs, &|l| l.starts_with("en")).or_else(|| pick(subs, &|l| l != "live_chat"));
     let written = own.is_some();
     let url = own.or_else(|| pick(auto, &|l| l.ends_with("-orig")).or_else(|| pick(auto, &|l| l == "en")))?;
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build().into();
-    let body: Value = agent.get(&url).call().ok()?.body_mut().read_json().ok()?;
+    // (YouTube's own: asked through its gate, as everything of YouTube's is.)
+    let body: Value = crate::youtube::ask_youtube(&crate::limits::YOUTUBE.gate().ok()?, &url, None, 8)?;
 
     let (mut words, mut lines, mut timed) = (Vec::new(), Vec::new(), 0);
     for event in body["events"].as_array()? {

@@ -60,6 +60,27 @@ pub fn user() -> Option<String> {
 /// One call. `signed` adds the signature writes and sign-in need; `post` sends it as
 /// a form, which writes must be.
 fn call(method: &str, params: &[(&str, &str)], signed: bool, post: bool) -> Result<Value, String> {
+    let pass = crate::limits::LASTFM.gate().map_err(|no| no.to_string())?;
+    call_with(&pass, method, params, signed, post)
+}
+
+/// Whether Last.fm answers again: its top artist, the smallest list it has.
+pub(crate) fn probe(pass: &crate::limits::Pass) -> crate::limits::Probe {
+    use crate::limits::Probe;
+    if cfg!(test) || keys().is_none() {
+        return Probe::Back;
+    }
+    // (A refusal is told through the pass.)
+    match call_with(pass, "chart.getTopArtists", &[("limit", "1")], false, false) {
+        Ok(_) => Probe::Back,
+        Err(e) if e.starts_with("Last.fm:") => Probe::Back,
+        Err(_) => Probe::NoAnswer,
+    }
+}
+
+/// `call`, with leave to ask: Last.fm's gate's. Its "Rate limit exceeded" (error 29,
+/// or a 429) closes the gate.
+fn call_with(pass: &crate::limits::Pass, method: &str, params: &[(&str, &str)], signed: bool, post: bool) -> Result<Value, String> {
     let (key, secret) = keys().ok_or("No Last.fm API key is saved")?;
     let mut all: Vec<(String, String)> = params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     all.push(("method".into(), method.into()));
@@ -84,7 +105,17 @@ fn call(method: &str, params: &[(&str, &str)], signed: bool, post: bool) -> Resu
         }
         get.call()
     };
-    let v: Value = sent.map_err(|e| e.to_string())?.body_mut().read_json().map_err(|e| e.to_string())?;
+    let mut sent = sent.map_err(|e| {
+        if matches!(e, ureq::Error::StatusCode(429)) {
+            pass.refused(None);
+        }
+        e.to_string()
+    })?;
+    let v: Value = sent.body_mut().read_json().map_err(|e| e.to_string())?;
+    if v["error"].as_u64() == Some(29) {
+        pass.refused(None);
+        return Err(crate::limits::words("Last.fm", crate::limits::LASTFM.minutes()));
+    }
     match v["message"].as_str().filter(|_| v["error"].is_number()) {
         Some(why) => Err(format!("Last.fm: {why}")),
         None => Ok(v),

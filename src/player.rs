@@ -335,6 +335,17 @@ impl State {
         order.into_iter().map(|i| self.queue[i].clone()).collect()
     }
 
+    /// The songs to look for stand-ins for while YouTube limits noobify, the first
+    /// wanted first: the song playing and the rest of what it is playing from (its
+    /// playlist, album or mix, from the song playing on), and the listener's queue
+    /// with the songs the player queued itself.
+    pub fn wanted_stand_ins(&self, count: usize) -> (Vec<Track>, Vec<Track>) {
+        let queued = |t: &Track| self.mine.contains(&t.uri) || self.auto.contains(&t.uri);
+        let coming = self.coming(count);
+        let playing = self.current().into_iter().cloned().chain(coming.iter().filter(|t| !queued(t)).cloned()).collect();
+        (playing, coming.into_iter().filter(|t| queued(t)).collect())
+    }
+
     /// Moves to the next track. `auto` is true when the current track ended by itself.
     fn advance(&mut self, auto: bool) -> bool {
         let Some(cur) = self.index else { return false };
@@ -422,9 +433,15 @@ pub fn spotify_streams(t: &Track) -> bool {
     t.uri.starts_with("spotify:track:") && SPOTIFY_STREAMS.load(Ordering::Relaxed)
 }
 
-/// Whether a song plays without asking YouTube (see `State::ready`).
+/// Whether Spotify streams to this account at all (any of its songs plays here).
+pub fn spotify_streaming() -> bool {
+    SPOTIFY_STREAMS.load(Ordering::Relaxed)
+}
+
+/// Whether a song plays without asking YouTube (see `State::ready`): from this PC, the
+/// bank, SoundCloud, Spotify, or (while YouTube limits noobify) a stand-in.
 pub fn playable_now(t: &Track) -> bool {
-    t.uri.starts_with("soundcloud:") || (crate::local::is_local(&t.uri) && !crate::local::missing(&t.uri)) || (t.uri.starts_with("spotify:track:") && SPOTIFY_STREAMS.load(Ordering::Relaxed)) || youtube::is_banked(t)
+    t.uri.starts_with("soundcloud:") || (crate::local::is_local(&t.uri) && !crate::local::missing(&t.uri)) || (t.uri.starts_with("spotify:track:") && SPOTIFY_STREAMS.load(Ordering::Relaxed)) || youtube::is_banked(t) || crate::standin::ready(t).is_some()
 }
 
 enum Cmd {
@@ -1165,13 +1182,27 @@ impl Engine {
         // A song whose music video is shown with its own sound plays that.
         let voice = crate::video::voice(&track);
         self.state.locked().voice = voice.as_ref().map(|(id, ms)| (track.uri.clone(), id.clone(), *ms));
-        let source = match voice {
+        let mut source = match voice {
             Some((id, ms)) => {
                 crate::trace(&format!("audio: the music video's own sound, {id} ({ms} ms)"));
                 Some(youtube::Source::Video(id, None))
             }
             None => self.youtube_source(&track),
         };
+        // While YouTube limits noobify, a song that would have to come from it plays
+        // its stand-in: Spotify's through Spotify, a file here where it is. (One from
+        // SoundCloud comes through the bank under the song's own name: see `ensure`.)
+        let stand = source.as_ref().filter(|_| !youtube::is_banked(&track)).and_then(|_| crate::standin::ready(&track)).filter(|s| !matches!(s, crate::standin::StandIn::SoundCloud(_)));
+        crate::standin::playing(&track.uri, stand.as_ref());
+        let mut spotify_uri = None;
+        match &stand {
+            Some(crate::standin::StandIn::Spotify(uri)) => (source, spotify_uri) = (None, Some(uri.clone())),
+            Some(crate::standin::StandIn::Local(uri)) => source = crate::local::path(uri).map(youtube::Source::File),
+            _ => {}
+        }
+        if let Some(stand) = &stand {
+            crate::trace(&format!("audio: {} plays from its stand-in, {}", track.uri, stand.uri()));
+        }
         if let Some(source) = source {
             if let Some(p) = &self.player {
                 p.stop();
@@ -1186,7 +1217,7 @@ impl Engine {
             self.ahead(&track);
             return;
         }
-        match (self.connect().await, SpotifyUri::from_uri(&track.uri)) {
+        match (self.connect().await, SpotifyUri::from_uri(spotify_uri.as_deref().unwrap_or(&track.uri))) {
             (Ok(player), Ok(uri)) => {
                 self.spotify_loads += 1;
                 player.load(uri, true, 0);
@@ -1202,13 +1233,8 @@ impl Engine {
     fn ahead(&self, track: &Track) {
         let next = self.coming(2);
         youtube::ahead(self.source_now(track).as_ref(), next.iter().filter_map(|t| self.source_now(t)).collect());
-        // While YouTube refuses this computer, the next ten songs not here yet are
-        // looked for on SoundCloud, slowly, behind everything else: each one found
-        // plays (and stops being passed over) until YouTube answers again.
-        if youtube::refused() {
-            let later: Vec<youtube::Source> = self.coming(12).iter().skip(2).filter(|t| !playable_now(t)).take(10).filter_map(|t| self.youtube_source(t)).collect();
-            youtube::stand_ins_ahead(later);
-        }
+        // (While YouTube refuses this computer, stand-ins for the songs to come are
+        // looked for: see `State::wanted_stand_ins`.)
     }
 
     /// The next `count` songs to play here: the queue's; or, listening along, the
