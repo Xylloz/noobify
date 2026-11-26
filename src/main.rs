@@ -1498,6 +1498,7 @@ impl App {
             yt_saved: {
                 let saved = youtube::saved();
                 bank::start();
+                limits::pretend_from_args();
                 limits::start();
                 youtube::set_levelling(config::load().level_volume);
                 youtube::preload(jobs::Pri::Idle, saved.iter().filter_map(|t| youtube::source_for(t, true)).collect());
