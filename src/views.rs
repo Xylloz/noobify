@@ -3450,7 +3450,10 @@ impl App {
         let tempo = facts.and_then(|f| f.tempo.clone()).flatten();
         let (uses, used_by) = facts.and_then(|f| f.samples.clone()).unwrap_or_default();
         // (Tempo and key share the album's line, or take one of their own without it.)
-        let own_line = tempo.is_some() && (t.album_id.is_empty() || t.album.is_empty() || !has_words);
+        // Under the cover (no lyrics beside it) the text is centred, and a row can't be:
+        // the album and the tempo each get their own line there from the first frame, not
+        // only once the tempo is known (the album sat to the left until then).
+        let own_line = !has_words;
         let fact_lines = own_line as usize + !uses.is_empty() as usize + !used_by.is_empty() as usize;
         #[allow(non_snake_case)]
         let TEXT_H: f32 = if theater { 58.0 } else { 84.0 + fact_lines as f32 * 19.0 };
