@@ -8,7 +8,7 @@
 //! The lines: `name <name>`; `party <file>...` (a party started here, playing those
 //! files, `|` between them); `knock <door>` (a link's ask to listen along, said yes to);
 //! `accept`; `next`; `ask <uri> <title>` (a song asked of the host); `unqueue <uri>`;
-//! `remove <name>`; `rejoin` (the last
+//! `remove <name>`; `react <kind>` (a reaction sent, `heart`…); `rejoin` (the last
 //! room followed, on the token it had); `leave`; `end`; `status`; `quit` (the window
 //! closed, as its close button does).
 //!
@@ -265,6 +265,11 @@ pub fn start() {
                         crate::along::end_party();
                         Ok(())
                     }
+                    "react" => match crate::reactions::KINDS.iter().position(|(w, _)| *w == rest) {
+                        Some(kind) if crate::reactions::send(kind) => Ok(()),
+                        Some(_) => Err("the reaction wasn't sent".to_owned()),
+                        None => Err(format!("no reaction {rest}")),
+                    },
                     "status" => {
                         said(&format!("status {}", status(&player)));
                         Ok(())

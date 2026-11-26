@@ -350,6 +350,19 @@ try {
     check(s.hosting === 2 && s.members.join() === "Ari,Bea", "two friends knock, are let in and follow the host's song");
   });
 
+  // Reactions: three hearts in a row reach everyone else in the party.
+  await step("react", async () => {
+    for (let i = 0; i < 3; i++) ari.say("react heart");
+    // (In one message, or two should the half second they're counted in end between them.)
+    const hearts = async (who) => {
+      let n = 0;
+      while (n < 3) n += Number((await who.saw(/react heard heart x(\d+)/))[1]);
+      return n;
+    };
+    check((await hearts(host)) === 3 && (await hearts(bea)) === 3, "a friend's three hearts reach the host and the other friend");
+    check(!ari.lines().some((l) => /react heard/.test(l)), "and not back to her");
+  });
+
   await step("skip", async () => {
     host.say("next");
     await ari.saw(/along: Two isn't anywhere here/);
