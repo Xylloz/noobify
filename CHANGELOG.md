@@ -6,6 +6,13 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0-beta.6
+
+An urgent fix: downloaded Spotify songs are kept again.
+
+### Fixed
+- **Downloaded songs kept**: Spotify songs you downloaded, liked or kept on this PC were being cleared from the song bank two days after they downloaded, then downloaded again. They now stay.
+
 ## 0.5.0-beta.5
 
 Join requests you can't miss, a better Choose a version, and dropped files that land where you drop them.
