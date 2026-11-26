@@ -4388,10 +4388,17 @@ impl App {
             let area = ui.max_rect().expand2(vec2(8.0, 6.0));
             let area = Rect::from_min_max(pos2(area.left(), area.top() + area.height() * 0.35), area.max);
             let ink = theme::VizInk::on(theme::viz_ground(self.cover_shown(), true));
+            // (A livelier one to try, `--bar-viz-lively`: see `livelier`.)
+            let lively = bar_viz_lively();
+            let values = |count: usize| {
+                let v = mirrored(&self.spectrum, count);
+                if lively { livelier(&v, self.beat) } else { v }
+            };
             if self.bar_viz == 2 {
-                draw_bar_bars(ui, area, &mirrored(&self.spectrum, (area.width() / 9.0) as usize), &ink);
+                draw_bar_bars(ui, area, &values((area.width() / 9.0) as usize), &ink);
             } else {
-                draw_wave(ui, area, area.bottom(), &mirrored(&self.spectrum, (area.width() / 7.0) as usize), 0.5, false, &ink);
+                let strength = if lively { 0.5 + 0.1 * self.beat } else { 0.5 };
+                draw_wave(ui, area, area.bottom(), &values((area.width() / 7.0) as usize), strength, false, &ink);
             }
         }
         let ctx = ui.ctx().clone();
@@ -5894,6 +5901,30 @@ fn draw_wave(ui: &Ui, area: Rect, floor: f32, values: &[f32], strength: f32, out
         // Too close to what is under it to read on its own: a fine line along its top.
         ui.painter().add(egui::Shape::line(line, Stroke::new(1.0, edge.gamma_multiply(ink.alpha(0.6 * strength)))));
     }
+}
+
+/// `--bar-viz-lively`, a developer switch to try out: the player bar's wave (or bars)
+/// livelier, as `livelier` makes it.
+fn bar_viz_lively() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::args::all().any(|a| a == "--bar-viz-lively"))
+}
+
+/// The player bar's `values` (as `mirrored` lays them out, the bass in the middle)
+/// livelier: spread further from their mean, so the shape moves more, and lifted in
+/// the middle as a kick lands (`beat`, 1 as it lands down to 0).
+fn livelier(values: &[f32], beat: f32) -> Vec<f32> {
+    let n = values.len().max(1) as f32;
+    let mean = values.iter().sum::<f32>() / n;
+    let beat = beat.clamp(0.0, 1.0);
+    values
+        .iter()
+        .enumerate()
+        .map(|(i, &h)| {
+            let from_middle = ((i as f32 + 0.5) / n - 0.5).abs() * 2.0;
+            (mean + (h - mean) * 1.7 + beat * 0.35 * (1.0 - from_middle).powi(2)).clamp(0.0, 1.0)
+        })
+        .collect()
 }
 
 /// Faint rounded bars along the bottom of the player bar, one per value, coloured
