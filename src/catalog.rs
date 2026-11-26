@@ -87,6 +87,7 @@ fn track(v: &Value, album: Option<&Value>) -> Option<Track> {
         art_big: album["cover_xl"].as_str().or(album["cover_big"].as_str()).map(str::to_owned),
         duration_ms: v["duration"].as_u64().unwrap_or(0) as u32 * 1000,
         uploader: String::new(),
+        channel: String::new(),
         added_at: 0,
         from: None,
     })
