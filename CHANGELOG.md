@@ -6,6 +6,22 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0-beta.8
+
+A cleaner party panel, reactions that float up properly for everyone, and pages for YouTube channels.
+
+### New
+- **Channel pages**: Clicking the name of a YouTube channel that uploaded a song opens that channel's page, with its picture, banner and latest uploads to play and queue, instead of "No page was found".
+
+### Improved
+- **Party panel**: Party settings, Leave party and End party are in the ⋯ menu at the top of the panel. Party settings opens inside the panel, laid out like Settings.
+- **Invite link setting**: "Link joins straight in" is now "Who your invite link lets in": Anyone with the link, or Ask me first. "Reset link" is now "Make a new link".
+- **Reactions**: One button on the player bar opens the reactions, with a Show reactions switch. They rise up the right edge whether or not the party panel is open, spread out instead of piling up, and at most 12 show at once. Settings has "Show reactions in parties".
+
+### Fixed
+- **Host's reactions**: Reactions shown from the host no longer stay stuck at the top of the party panel.
+- **Stats settings**: "What your stats show" no longer squeezes its title into a column of single letters in wide windows.
+
 ## 0.5.0-beta.7
 
 Invite links that let friends straight in, reactions, party recaps and stats, and noobify's own website.
