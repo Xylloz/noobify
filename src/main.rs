@@ -37,6 +37,7 @@ mod pin;
 mod radio;
 mod scale;
 mod search;
+mod versions;
 mod pinned;
 mod lists;
 mod saveto;
@@ -227,8 +228,8 @@ enum Msg {
     Covered(String, Result<String, String>),
     /// The saved SoundCloud profile's rows for the library.
     SoundCloud(Vec<Card>),
-    /// The uploads a song could play from, for the song with this uri.
-    Versions(String, Result<Vec<youtube::Version>, String>),
+    /// The versions found for the song with this uri, by the lookup with this number.
+    Versions(String, u64, Result<versions::Found, String>),
     Chapters(String, Vec<(u32, String)>),
     /// The record an upload plays (by its uri), when the catalogue has it.
     Record(String, Track),
@@ -441,8 +442,8 @@ struct App {
     undo: Option<(Instant, Undo)>,
     /// The "what's new" window is open, on what came after this version.
     news: Option<String>,
-    /// The "choose a version" window: the song, and its uploads once they are found.
-    versions: Option<(Track, Option<Result<Vec<youtube::Version>, String>>)>,
+    /// The "choose a version" window: the song, the search for its versions, and what it found.
+    versions: Option<versions::Dialog>,
     dialog: Option<NameDialog>,
     local_edit: Option<LocalEdit>,
     /// A big download waiting to be confirmed: the page's key, its title, its songs.
@@ -4123,11 +4124,9 @@ impl App {
                     }
                 }
                 Msg::Toast(text) => self.toast = Some((Instant::now(), said::short(&text, "the internet"))),
-                Msg::Versions(uri, found) => {
-                    if let Some((track, list)) = &mut self.versions {
-                        if track.uri == uri {
-                            *list = Some(found);
-                        }
+                Msg::Versions(uri, turn, found) => {
+                    if let Some(d) = self.versions.as_mut().filter(|d| d.track.uri == uri) {
+                        d.answered(turn, found);
                     }
                 }
                 Msg::Go(nav) => self.go(ctx, nav),
@@ -4502,9 +4501,32 @@ impl App {
         if std::env::args().any(|a| a == "--download-fails") {
             self.download_fails = true;
         }
-        if std::env::args().any(|a| a == "--versions") {
-            let list = (1..=6).map(|i| youtube::Version { id: format!("demo{i}"), title: format!("Low Tide (Official Audio) take {i}"), by: "Vela - Topic".into(), secs: 160 + i * 3, current: i == 1 });
-            self.versions = Some((Self::demo_tracks().remove(2), Some(Ok(list.collect()))));
+        // "Choose a version" for the demo's song, with versions from everywhere (YouTube's
+        // left out while it limits noobify); `--versions live` looks them up for real.
+        match std::env::args().skip_while(|a| a != "--versions").nth(1).as_deref() {
+            Some("live") => {
+                let song = Track { uri: "spotify:track:feelthelovedemo".into(), name: "Feel The Love".into(), artists: "KIDS SEE GHOSTS, Pusha T".into(), credits: vec![("KIDS SEE GHOSTS".into(), String::new()), ("Pusha T".into(), String::new())], duration_ms: 165_000, ..Default::default() };
+                self.choose_version(ctx, song);
+            }
+            _ if std::env::args().any(|a| a == "--versions") => {
+                let own = Self::demo_tracks().remove(2);
+                let take = |uri: &str, name: &str, by: &str, secs: u32| Track { uri: uri.into(), name: name.into(), artists: by.into(), duration_ms: secs * 1000, ..own.clone() };
+                let songs = vec![
+                    take("deezer:demo1", "Low Tide", "Vela", own.duration_ms / 1000 + 1),
+                    take("youtube:demoaaaaaa1", "Vela - Low Tide (Official Audio)", "Vela - Topic", own.duration_ms / 1000 + 2),
+                    take("youtube:demoaaaaaa2", "Vela - Low Tide (Live at the Harbour)", "Harbour Sessions", own.duration_ms / 1000 + 48),
+                    take("spotify:track:demolow2", "Low Tide - 2024 Remaster", "Vela", own.duration_ms / 1000 - 1),
+                    take("youtube:demoaaaaaa3", "Low Tide [Lyrics]", "7clouds", own.duration_ms / 1000 + 9),
+                ];
+                let sounds = vec![take("soundcloud:demo7", "Low Tide (Slowed + Reverb)", "velamusic", own.duration_ms / 1000 + 61), take("soundcloud:demo8", "Vela - Low Tide", "velamusic", own.duration_ms / 1000)];
+                let files = vec![take("local:demo9", "Low Tide", "Vela", own.duration_ms / 1000 + 3)];
+                let youtube = !youtube::refused();
+                let found = versions::Found { query: versions::release_of(&own).query(), versions: versions::merge(&own, None, songs, sounds, files, youtube), youtube_left_out: !youtube };
+                let mut d = versions::Dialog::new(own);
+                d.answered(0, Ok(found));
+                self.versions = Some(d);
+            }
+            _ => {}
         }
         if std::env::args().any(|a| a == "--save-to") {
             // "Save to" for the demo's song, as from the player bar's heart.

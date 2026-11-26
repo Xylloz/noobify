@@ -1,0 +1,708 @@
+//! "Choose a version": the other versions of a song, found as the top bar's search
+//! would find them (see `search`). The song is first boiled down to the record it is
+//! (its title without "(Official Video)", "[Lyrics]" and featured artists, by its
+//! main artists rather than the channel that put it up) and matched to the
+//! catalogue's record of it, so that the search finds it everywhere, not only where it
+//! came from: searched as an upload's title is written, other places find little.
+//! While YouTube limits noobify, its uploads are left out and nothing is asked of it.
+
+use crate::api::Track;
+use crate::arrange::Place;
+use crate::lyrics::norm;
+use std::sync::Arc;
+
+/// The record a song is, as searched for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Release {
+    pub title: String,
+    /// Its main artists, the first leading.
+    pub artists: Vec<String>,
+    /// Those only featured ("feat. Pusha T").
+    pub featured: Vec<String>,
+}
+
+impl Release {
+    /// The words the top bar would be given: "artist title".
+    pub fn query(&self) -> String {
+        format!("{} {}", self.artists.first().map(String::as_str).unwrap_or_default(), self.title).trim().to_owned()
+    }
+}
+
+/// Words that say a take is another take of the song (kept: a remix's versions are
+/// the remix's), and that a bracket or a dash's tail is part of the title.
+const TAKES: [&str; 26] = [
+    "remix", "live", "acoustic", "unplugged", "slowed", "sped up", "reverb", "nightcore", "instrumental", "acapella", "a cappella", "cover", "demo", "rework", "bootleg", "flip", "vip", "edit", "version", "interlude", "intro", "outro", "reprise", "part", "pt", "vol",
+];
+
+/// Words that say a bracket or a dash's tail is about the upload or the edition, not
+/// the song: dropped.
+const NOISE: [&str; 44] = [
+    "official", "oficial", "video", "audio", "lyric", "lyrics", "letra", "visualizer", "visualiser", "mv", "m/v", "hd", "hq", "4k", "1080p", "720p", "remaster", "remastered", "explicit", "clean", "radio edit", "single edit", "album version", "single version", "radio version", "original version", "explicit version", "clean version", "video version", "mono", "stereo", "bonus track", "prod", "directed", "dir.", "from", "color coded", "subtitulado", "traducida", "sub español", "full song", "out now", "premiere", "original mix",
+];
+
+/// Whether `text` says `word` (as words, not inside another: "live" is not in "olive").
+fn says(text: &str, word: &str) -> bool {
+    let low = format!(" {} ", text.to_lowercase().chars().map(|c| if c.is_alphanumeric() || c == '/' || c == '.' { c } else { ' ' }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" "));
+    let word = word.trim_end_matches('.');
+    low.contains(&format!(" {word} ")) || low.contains(&format!(" {word}. "))
+}
+
+fn noise(text: &str) -> bool {
+    NOISE.iter().any(|w| says(text, w))
+}
+
+/// A bracket's or a dash's tail ("Taylor's Version", "Live at Wembley") that is part
+/// of the title. Noise said with it ("Official Video Remastered") drops it; a take's
+/// word keeps it, but not one of noise's own ("Radio Edit", "Album Version").
+fn take(text: &str) -> bool {
+    let low = text.to_lowercase();
+    let edition = NOISE.iter().filter(|w| w.contains(' ')).any(|w| low.contains(w));
+    !edition && TAKES.iter().any(|w| says(text, w)) && !(noise(text) && !says(text, "remix") && !says(text, "live"))
+}
+
+/// Noise an upload's title can end with, without brackets.
+const TRAILING: [&str; 13] = ["official", "oficial", "video", "audio", "lyrics", "lyric", "letra", "visualizer", "hd", "hq", "4k", "mv", "explicit"];
+
+/// Where featured artists are named.
+const FEATURING: [&str; 6] = ["feat.", "feat", "ft.", "ft", "featuring", "with"];
+
+/// The names after "feat." in `text`, if it starts so.
+fn featuring(text: &str) -> Option<Vec<String>> {
+    let low = text.trim().to_lowercase();
+    let word = FEATURING.iter().find(|w| low.starts_with(*w) && low[w.len()..].starts_with([' ', '.']))?;
+    let names = text.trim()[word.len()..].trim_start_matches('.').trim();
+    Some(names_in(names))
+}
+
+/// Names in a list of them: "A, B & C".
+fn names_in(text: &str) -> Vec<String> {
+    let mut names = vec![text.to_owned()];
+    for sep in [", ", " & ", " and ", " x ", " X ", " × "] {
+        names = names.iter().flat_map(|n| n.split(sep).map(str::to_owned).collect::<Vec<_>>()).collect();
+    }
+    names.into_iter().map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()).collect()
+}
+
+/// Cuts "feat. X" off the end of `text` (outside brackets): (what is left, X's names).
+fn cut_featuring(text: &str) -> (String, Vec<String>) {
+    let low = text.to_lowercase();
+    let at = FEATURING.iter().filter(|w| **w != "with").filter_map(|w| low.find(&format!(" {w} "))).min();
+    match at {
+        Some(at) if text.is_char_boundary(at) => (text[..at].trim().to_owned(), featuring(&text[at..]).unwrap_or_default()),
+        _ => (text.trim().to_owned(), Vec::new()),
+    }
+}
+
+/// Characters kept in a title: letters and figures in any script, and the marks a
+/// title or a name has ("SAD!", "¥$", "Feel Good Inc."), not emoji or ornaments.
+fn kept(c: char) -> bool {
+    c.is_alphanumeric() || c.is_whitespace() || "-–—'’\"“”&,.!?()[]{}【】「」『』$¥€£/:;+#@*%=~_|×".contains(c)
+}
+
+/// The brackets in `text` sorted out: noise dropped, featured artists taken out, and
+/// takes kept; for a record, what isn't known as noise is kept too ("(I Can't Get
+/// No) Satisfaction"). "【MV】" and the like go the same way.
+fn brackets(text: &str, record: bool, featured: &mut Vec<String>) -> String {
+    let (mut out, mut inner, mut depth) = (String::new(), String::new(), 0u32);
+    for c in text.chars() {
+        match c {
+            '(' | '[' | '{' | '【' => {
+                if depth == 0 {
+                    inner.clear();
+                } else {
+                    inner.push(c);
+                }
+                depth += 1;
+            }
+            ')' | ']' | '}' | '】' if depth > 0 => {
+                depth -= 1;
+                if depth > 0 {
+                    inner.push(c);
+                    continue;
+                }
+                if let Some(names) = featuring(&inner) {
+                    featured.extend(names);
+                } else if take(&inner) || (record && !noise(&inner)) {
+                    out.push_str(&format!(" ({})", inner.trim()));
+                }
+            }
+            _ if depth > 0 => inner.push(c),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// One space between words, and no stray marks at the ends.
+fn tidy(s: &str) -> String {
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    s.trim_matches(|c: char| " -–—|:~_\"“”'’「」『』".contains(c)).trim().to_owned()
+}
+
+/// A title boiled down: brackets sorted out (see `brackets`), "feat." taken out, and
+/// a dash's tail that is noise ("- Remastered 2011", "- official music video") dropped
+/// (one that is a take is kept, in brackets).
+fn title_of(text: &str, record: bool, featured: &mut Vec<String>) -> String {
+    let text: String = text.chars().filter(|&c| kept(c)).collect();
+    let text = brackets(&text, record, featured);
+    let text = text.split('|').next().unwrap_or_default().to_owned();
+    let mut parts = dashes(&text);
+    let mut title = parts.remove(0);
+    for part in parts {
+        if take(&part) {
+            title = format!("{} ({})", title.trim(), part.trim());
+        } else if !noise(&part) {
+            title = format!("{} - {}", title.trim(), part.trim());
+        }
+    }
+    let (title, more) = cut_featuring(&title);
+    featured.extend(more);
+    // An upload's noise said without brackets at the end: "Song Official Video".
+    let mut words: Vec<&str> = title.split_whitespace().collect();
+    while !record && words.len() > 1 && words.last().is_some_and(|w| TRAILING.iter().any(|n| w.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case(n))) {
+        words.pop();
+    }
+    tidy(&words.join(" "))
+}
+
+/// `text` cut at each dash between words.
+fn dashes(text: &str) -> Vec<String> {
+    let mut parts = vec![text.to_owned()];
+    for dash in [" - ", " – ", " — ", " -- ", " ~ "] {
+        parts = parts.iter().flat_map(|p| p.split(dash).map(str::to_owned).collect::<Vec<_>>()).collect();
+    }
+    parts.retain(|p| !p.trim().is_empty());
+    if parts.is_empty() {
+        parts.push(String::new());
+    }
+    parts
+}
+
+/// The artist a channel's name says, and whether it surely is the artist's own:
+/// "Rick Astley - Topic", "DrakeVEVO" ("JuiceWRLDVEVO" is Juice WRLD).
+fn channel(name: &str) -> (String, bool) {
+    let name = name.trim();
+    if let Some(artist) = name.strip_suffix(" - Topic") {
+        return (artist.trim().to_owned(), true);
+    }
+    for suffix in ["VEVO", "Vevo", "vevo"] {
+        if let Some(artist) = name.strip_suffix(suffix).filter(|a| !a.trim().is_empty()) {
+            let artist = artist.trim();
+            // Run together as VEVO's channels are: spaced again at each capital that follows a small letter.
+            let spaced = if artist.contains(' ') {
+                artist.to_owned()
+            } else {
+                let mut out = String::new();
+                let mut last: Option<char> = None;
+                for c in artist.chars() {
+                    if c.is_uppercase() && last.is_some_and(char::is_lowercase) {
+                        out.push(' ');
+                    }
+                    out.push(c);
+                    last = Some(c);
+                }
+                out
+            };
+            return (channel(&spaced).0, true);
+        }
+    }
+    for suffix in [" Official Artist Channel", " Official Channel", " Official", "Official", " Music Official"] {
+        if let Some(artist) = name.strip_suffix(suffix).filter(|a| !a.trim().is_empty()) {
+            return (artist.trim().to_owned(), true);
+        }
+    }
+    (name.to_owned(), false)
+}
+
+/// The main artists in an artist's credit, and those it says are featured.
+fn credit_of(text: &str) -> (Vec<String>, Vec<String>) {
+    let text = brackets(text, false, &mut Vec::new());
+    let (main, featured) = cut_featuring(&text);
+    // Not cut at commas or "&": "Tyler, The Creator" and "Earth, Wind & Fire" are one.
+    let mut names = vec![main];
+    for sep in [" x ", " X ", " × ", " vs. ", " vs "] {
+        names = names.iter().flat_map(|n| n.split(sep).map(str::to_owned).collect::<Vec<_>>()).collect();
+    }
+    (names.into_iter().map(|n| tidy(&n)).filter(|n| !n.is_empty()).collect(), featured)
+}
+
+/// Whether two artists' names are the same artist.
+fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (norm(a), norm(b));
+    !a.is_empty() && !b.is_empty() && (a == b || crate::catalog::same_artist(&a, &b))
+}
+
+/// The record a song is, from what the song says of itself (nothing is asked).
+pub fn release_of(t: &Track) -> Release {
+    let upload = (crate::youtube::is_video(&t.uri) || crate::youtube::is_sound(&t.uri)) && t.uploader.is_empty();
+    // A file with no tags is named as an upload is ("Artist - Song").
+    let untagged = crate::local::is_local(&t.uri) && t.artists.trim().is_empty();
+    let mut featured = Vec::new();
+    if !upload && !untagged {
+        // A record (or an upload whose record is known): its credits are its artists.
+        let title = title_of(&t.name, true, &mut featured);
+        let mut artists: Vec<String> = if t.credits.is_empty() { credit_of(&t.artists).0 } else { t.credits.iter().map(|c| c.0.trim().to_owned()).collect() };
+        if t.credits.is_empty() {
+            featured.extend(credit_of(&t.artists).1);
+        }
+        // Those the title says are featured aren't its main artists, unless that's all of them.
+        let main: Vec<String> = artists.iter().filter(|a| !featured.iter().any(|f| same(f, a))).cloned().collect();
+        if !main.is_empty() {
+            artists = main;
+        }
+        return finish(title, artists, featured);
+    }
+    let (by, sure) = channel(&t.artists);
+    let name: String = t.name.chars().filter(|&c| kept(c)).collect();
+    let base = brackets(&name, false, &mut featured);
+    let base = tidy(base.split('|').next().unwrap_or_default());
+    // "Artist - Song", or the other way round when the channel is named on the right.
+    let parts = dashes(&base);
+    if parts.len() > 1 {
+        let (left, right) = (parts[0].clone(), parts[1..].join(" - "));
+        let channel_right = same(credit_of(&right).0.first().map(String::as_str).unwrap_or_default(), &by) && !same(credit_of(&left).0.first().map(String::as_str).unwrap_or_default(), &by);
+        let (credit, title) = if channel_right { (right, left) } else { (left, right) };
+        let (artists, more) = credit_of(&credit);
+        featured.extend(more);
+        let title = title_of(&title, false, &mut featured);
+        return finish(title, artists, featured);
+    }
+    // Artist "Song", or Artist「Song」.
+    for (open, close) in [('"', '"'), ('“', '”'), ('「', '」'), ('『', '』'), ('\'', '\'')] {
+        if let Some((before, rest)) = base.split_once(open)
+            && let Some((inside, after)) = rest.split_once(close)
+            && !before.trim().is_empty()
+            && !inside.trim().is_empty()
+            // (An apostrophe only as a quote: "Don't" and "Guns N' Roses" are not.)
+            && (open != '\'' || before.ends_with(' '))
+        {
+            let (artists, more) = credit_of(before);
+            featured.extend(more);
+            featured.extend(cut_featuring(&format!("x {after}")).1);
+            let title = title_of(inside, false, &mut featured);
+            return finish(title, artists, featured);
+        }
+    }
+    // Only the channel to go on for the artist.
+    let _ = sure;
+    let title = title_of(&base, false, &mut featured);
+    finish(title, credit_of(&by).0, featured)
+}
+
+fn finish(title: String, artists: Vec<String>, featured: Vec<String>) -> Release {
+    let mut seen: Vec<String> = Vec::new();
+    let featured = featured.into_iter().map(|f| tidy(&f)).filter(|f| !f.is_empty() && !artists.iter().any(|a| same(a, f)) && !seen.contains(f) && { seen.push(f.clone()); true }).collect();
+    Release { title, artists, featured }
+}
+
+/// The record a song is, matched to the catalogue's record of it when that has one
+/// (its title and main artists as the label released them), else as `release_of`
+/// makes it out. Asks the catalogue once (kept a week: see `catalog`).
+pub fn canonical(t: &Track) -> Release {
+    let own = release_of(t);
+    let Some(lead) = own.artists.first() else { return own };
+    // (A record, or a file's tags, already say it; so does an upload whose record is known.)
+    let upload = (crate::youtube::is_video(&t.uri) || crate::youtube::is_sound(&t.uri)) && t.uploader.is_empty();
+    if own.title.is_empty() || !upload {
+        return own;
+    }
+    // When the artist is only the channel's name, the record has to be as long as the
+    // song too, give or take a few seconds (as `want_record` has it).
+    let (by, surely) = channel(&t.artists);
+    let sure = surely || own.artists.iter().any(|a| !same(a, &by));
+    let fits = |r: &Track| sure || (t.duration_ms > 0 && r.duration_ms.abs_diff(t.duration_ms) <= 6_000);
+    match crate::catalog::find(lead, &own.title).filter(fits) {
+        Some(record) => {
+            let found = release_of(&record);
+            // (Its featured artists as the song named them, when the record leaves them out.)
+            let mut featured = found.featured.clone();
+            featured.extend(own.featured.iter().filter(|f| !found.featured.iter().any(|g| same(g, f))).cloned());
+            finish(found.title, found.artists, featured)
+        }
+        None => own,
+    }
+}
+
+/// One version of a song, as found.
+#[derive(Clone)]
+pub struct Version {
+    pub track: Track,
+    pub place: Place,
+    /// The one the song plays from now.
+    pub current: bool,
+}
+
+/// What a lookup found.
+#[derive(Clone, Default)]
+pub struct Found {
+    /// The words searched for.
+    pub query: String,
+    /// The current version first, then the rest as the search ranks them.
+    pub versions: Vec<Version>,
+    /// YouTube was limiting noobify: its uploads are left out, and it wasn't asked.
+    pub youtube_left_out: bool,
+}
+
+/// The upload a version is, as the song bank names it: a YouTube video's id, or a
+/// SoundCloud track's uri. `None` for a record or a file.
+pub fn upload_id(t: &Track) -> Option<String> {
+    if crate::youtube::is_video(&t.uri) {
+        Some(t.uri.trim_start_matches("youtube:").to_owned())
+    } else if crate::youtube::is_sound(&t.uri) {
+        Some(t.uri.clone())
+    } else {
+        None
+    }
+}
+
+/// The versions in the order shown: the one heard now first (the song itself when the
+/// search did not turn it up), then the search's songs (the records, then YouTube's),
+/// then SoundCloud's, then the files here, each once. YouTube's only with `youtube`.
+/// `now` is the upload the song is heard from (see `youtube::heard_upload`).
+pub fn merge(own: &Track, now: Option<&str>, songs: Vec<Track>, sounds: Vec<Track>, files: Vec<Track>, youtube: bool) -> Vec<Version> {
+    let mut out: Vec<Version> = Vec::new();
+    for t in songs.into_iter().chain(sounds).chain(files) {
+        let place = Place::of(&t.uri);
+        if (place == Place::YouTube && !youtube) || out.iter().any(|v| v.track.uri == t.uri) {
+            continue;
+        }
+        let current = t.uri == own.uri || (now.is_some() && upload_id(&t).as_deref() == now);
+        out.push(Version { track: t, place, current });
+    }
+    match out.iter().position(|v| v.current) {
+        Some(at) => {
+            let v = out.remove(at);
+            out.insert(0, v);
+        }
+        None => out.insert(0, Version { track: own.clone(), place: Place::of(&own.uri), current: true }),
+    }
+    out
+}
+
+/// The files here that answer `query` as a search would: every word of it in the
+/// song's title or artists (give or take a slip of the keys).
+pub fn files_for(query: &str, files: Vec<Track>) -> Vec<Track> {
+    let words: Vec<String> = query.split_whitespace().map(norm).filter(|w| !w.is_empty()).collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    files
+        .into_iter()
+        .filter(|t| {
+            let said: Vec<String> = format!("{} {}", t.name, t.artists).split_whitespace().map(norm).filter(|w| !w.is_empty()).collect();
+            words.iter().all(|w| said.iter().any(|s| crate::catalog::near(w, s)))
+        })
+        .collect()
+}
+
+/// Looks for a song's versions: with `query`, for those words, as typed; without, for
+/// the record the song is (see `canonical`). As the top bar's search finds them, but
+/// with nothing asked of YouTube while it limits noobify.
+pub fn look(src: Arc<dyn crate::search::Sources>, own: &Track, query: Option<String>, files: impl FnOnce() -> Vec<Track>) -> Result<Found, String> {
+    let query = query.map(|q| q.trim().to_owned()).filter(|q| !q.is_empty()).unwrap_or_else(|| canonical(own).query());
+    let youtube = !crate::youtube::refused();
+    let (songs, sounds) = crate::search::songs(src, &query, youtube)?;
+    let sounds = sounds.join().unwrap_or_default();
+    let files = files_for(&query, files());
+    let now = crate::youtube::heard_upload(own);
+    Ok(Found { versions: merge(own, now.as_deref(), songs.tracks, sounds, files, youtube), query, youtube_left_out: !youtube })
+}
+
+/// The files here, not missing, for `look`.
+pub fn files_here() -> Vec<Track> {
+    crate::local::all().into_iter().filter(|t| !crate::local::missing(&t.uri)).collect()
+}
+
+/// The versions shown on a tab (`None`: all of them), in the order chosen: as ranked,
+/// or (`by_length`) the closest to the song's length first. The current one leads.
+pub fn shown(versions: &[Version], tab: Option<Place>, by_length: bool, secs: u32) -> Vec<usize> {
+    let mut shown: Vec<usize> = (0..versions.len()).filter(|&i| versions[i].current || tab.is_none_or(|p| versions[i].place == p)).collect();
+    if by_length {
+        shown.sort_by_key(|&i| (!versions[i].current, (versions[i].track.duration_ms / 1000).abs_diff(secs)));
+    }
+    shown
+}
+
+/// How many versions each place has (the current one aside), in `Place::ALL`'s order.
+pub fn counts(versions: &[Version]) -> [usize; 5] {
+    let mut n = [0; 5];
+    for v in versions.iter().filter(|v| !v.current) {
+        if let Some(i) = Place::ALL.iter().position(|p| *p == v.place) {
+            n[i] += 1;
+        }
+    }
+    n
+}
+
+/// Whether a version's length is close to the song's: a few seconds either way.
+pub fn close_length(secs: u32, other: u32) -> bool {
+    secs > 0 && other > 0 && secs.abs_diff(other) <= 3
+}
+
+/// "Try the next one": the next upload in `order` after the current one that the song
+/// hasn't been heard from (`tried`), round to the start; with every one tried, the
+/// first that isn't the current one. (Only uploads: they become the song's audio.)
+pub fn next_of(versions: &[Version], order: &[usize], tried: &[String]) -> Option<usize> {
+    let uploads: Vec<usize> = order.iter().copied().filter(|&i| upload_id(&versions[i].track).is_some()).collect();
+    let from = order.iter().position(|&i| versions[i].current).map_or(0, |at| at + 1);
+    let after: Vec<usize> = order[from.min(order.len())..].iter().chain(&order[..from.min(order.len())]).copied().filter(|i| uploads.contains(i)).collect();
+    after
+        .iter()
+        .copied()
+        .find(|&i| !versions[i].current && upload_id(&versions[i].track).is_some_and(|id| !tried.contains(&id)))
+        .or_else(|| after.iter().copied().find(|&i| !versions[i].current))
+}
+
+/// The "Choose a version" window's state.
+pub struct Dialog {
+    pub track: Track,
+    /// The search field.
+    pub query: String,
+    /// What the field was filled with: while it reads so, the record the lookup
+    /// matched fills it instead.
+    pub filled: String,
+    /// The lookup's answer, once it is here.
+    pub found: Option<Result<Found, String>>,
+    /// Which lookup is wanted (an older one's answer is let go of).
+    pub turn: u64,
+    pub tab: Option<Place>,
+    pub by_length: bool,
+}
+
+impl Dialog {
+    pub fn new(track: Track) -> Self {
+        let query = release_of(&track).query();
+        Self { track, filled: query.clone(), query, found: None, turn: 0, tab: None, by_length: false }
+    }
+
+    /// A lookup's answer: shown if it is the one wanted.
+    pub fn answered(&mut self, turn: u64, found: Result<Found, String>) {
+        if turn != self.turn {
+            return;
+        }
+        if let Ok(f) = &found
+            && self.query == self.filled
+        {
+            (self.query, self.filled) = (f.query.clone(), f.query.clone());
+        }
+        self.found = Some(found);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::tests::{Canned, song};
+
+    fn video(name: &str, channel: &str) -> Track {
+        Track { uri: "youtube:aaaaaaaaaaa".into(), name: name.into(), artists: channel.into(), duration_ms: 200_000, ..Default::default() }
+    }
+
+    fn record(name: &str, credits: &[&str]) -> Track {
+        Track { uri: "spotify:track:1".into(), name: name.into(), artists: credits.join(", "), credits: credits.iter().map(|c| (c.to_string(), String::new())).collect(), duration_ms: 200_000, ..Default::default() }
+    }
+
+    /// (title, main artists, featured)
+    fn of(t: &Track) -> (String, Vec<String>, Vec<String>) {
+        let r = release_of(t);
+        (r.title, r.artists, r.featured)
+    }
+
+    fn want(title: &str, artists: &[&str], featured: &[&str]) -> (String, Vec<String>, Vec<String>) {
+        (title.into(), artists.iter().map(|s| s.to_string()).collect(), featured.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn records_keep_their_title_and_lose_editions_and_featured_artists() {
+        assert_eq!(of(&record("Feel The Love", &["KIDS SEE GHOSTS", "Pusha T"])), want("Feel The Love", &["KIDS SEE GHOSTS", "Pusha T"], &[]));
+        assert_eq!(release_of(&record("Feel The Love", &["KIDS SEE GHOSTS", "Pusha T"])).query(), "KIDS SEE GHOSTS Feel The Love");
+        assert_eq!(of(&record("Feel The Love (feat. Pusha T)", &["KIDS SEE GHOSTS", "Pusha T"])), want("Feel The Love", &["KIDS SEE GHOSTS"], &["Pusha T"]));
+        assert_eq!(of(&record("Here Comes The Sun - Remastered 2019", &["The Beatles"])).0, "Here Comes The Sun");
+        assert_eq!(of(&record("(I Can't Get No) Satisfaction - Mono Version", &["The Rolling Stones"])).0, "(I Can't Get No) Satisfaction");
+        assert_eq!(of(&record("Old Town Road (feat. Billy Ray Cyrus) - Remix", &["Lil Nas X", "Billy Ray Cyrus"])), want("Old Town Road (Remix)", &["Lil Nas X"], &["Billy Ray Cyrus"]));
+        assert_eq!(of(&record("Love Story (Taylor's Version)", &["Taylor Swift"])).0, "Love Story (Taylor's Version)");
+        assert_eq!(of(&record("Bohemian Rhapsody - Remastered 2011", &["Queen"])).0, "Bohemian Rhapsody");
+        assert_eq!(of(&record("Blinding Lights", &["The Weeknd"])).0, "Blinding Lights");
+        assert_eq!(of(&record("Mr. Brightside", &["The Killers"])).0, "Mr. Brightside");
+        assert_eq!(of(&record("Ghost Town - Radio Edit", &["Kanye West"])).0, "Ghost Town");
+        // One credit with commas in it is one artist.
+        assert_eq!(of(&record("EARFQUAKE", &["Tyler, The Creator"])).1, ["Tyler, The Creator"]);
+        // Credited as one string: "feat." there is featured.
+        let t = Track { uri: "deezer:1".into(), name: "One Kiss".into(), artists: "Calvin Harris feat. Dua Lipa".into(), ..Default::default() };
+        assert_eq!(of(&t), want("One Kiss", &["Calvin Harris"], &["Dua Lipa"]));
+    }
+
+    #[test]
+    fn uploads_lose_what_the_upload_says_of_itself() {
+        let cases: &[(&str, &str, &str, &[&str], &[&str])] = &[
+            ("Kids See Ghosts - Feel The Love (feat. Pusha T) [Official Audio]", "KIDS SEE GHOSTS", "Feel The Love", &["Kids See Ghosts"], &["Pusha T"]),
+            ("Rick Astley - Never Gonna Give You Up (Official Music Video)", "Rick Astley", "Never Gonna Give You Up", &["Rick Astley"], &[]),
+            ("Never Gonna Give You Up", "Rick Astley - Topic", "Never Gonna Give You Up", &["Rick Astley"], &[]),
+            ("Lucid Dreams", "JuiceWRLDVEVO", "Lucid Dreams", &["Juice WRLD"], &[]),
+            ("Juice WRLD - Lucid Dreams (Directed by Cole Bennett)", "Lyrical Lemonade", "Lucid Dreams", &["Juice WRLD"], &[]),
+            ("Blinding Lights - The Weeknd", "The Weeknd", "Blinding Lights", &["The Weeknd"], &[]),
+            ("The Weeknd ft. Daft Punk - Starboy (Official Video)", "TheWeekndVEVO", "Starboy", &["The Weeknd"], &["Daft Punk"]),
+            ("Drake – God's Plan [Lyrics]", "7clouds Rap", "God's Plan", &["Drake"], &[]),
+            ("Daft Punk 'Get Lucky' (Official Audio) ft. Pharrell Williams, Nile Rodgers", "Daft Punk", "Get Lucky", &["Daft Punk"], &["Pharrell Williams", "Nile Rodgers"]),
+            ("Billie Eilish - bad guy (Lyrics)", "Dan Music", "bad guy", &["Billie Eilish"], &[]),
+            ("XXXTENTACION - SAD! (OFFICIAL MUSIC VIDEO)", "XXXTENTACION", "SAD!", &["XXXTENTACION"], &[]),
+            ("Mark Ronson - Uptown Funk (Official Video) ft. Bruno Mars", "Mark Ronson", "Uptown Funk", &["Mark Ronson"], &["Bruno Mars"]),
+            ("Avicii - Wake Me Up (Official Video) | HD", "AviciiOfficialVEVO", "Wake Me Up", &["Avicii"], &[]),
+            ("Tame Impala - The Less I Know The Better (Live at Coachella)", "Coachella", "The Less I Know The Better (Live at Coachella)", &["Tame Impala"], &[]),
+            ("Gotye - Somebody That I Used To Know (feat. Kimbra) - official music video", "gotyemusic", "Somebody That I Used To Know", &["Gotye"], &["Kimbra"]),
+            ("Bad Bunny x Jhay Cortez - DÁKITI (Video Oficial)", "Bad Bunny", "DÁKITI", &["Bad Bunny", "Jhay Cortez"], &[]),
+            ("Gorillaz - Feel Good Inc. (Official Video)", "Gorillaz", "Feel Good Inc.", &["Gorillaz"], &[]),
+            ("Calvin Harris, Dua Lipa - One Kiss (Official Video)", "CalvinHarrisVEVO", "One Kiss", &["Calvin Harris, Dua Lipa"], &[]),
+            ("Rich Flex (prod. by Tay Keith)", "Drake - Topic", "Rich Flex", &["Drake"], &[]),
+            ("Kendrick Lamar - HUMBLE. (Explicit)", "KendrickLamarVEVO", "HUMBLE.", &["Kendrick Lamar"], &[]),
+            ("M83 'Midnight City' Official video", "M83", "Midnight City", &["M83"], &[]),
+            ("Coldplay - Viva La Vida (Official Video) [4K Remaster]", "Coldplay", "Viva La Vida", &["Coldplay"], &[]),
+            ("Queen – Bohemian Rhapsody (Official Video Remastered)", "Queen Official", "Bohemian Rhapsody", &["Queen"], &[]),
+            ("Eminem - Lose Yourself [HD]", "msvogue23", "Lose Yourself", &["Eminem"], &[]),
+            ("Earth, Wind & Fire - September (Official Video)", "Earth, Wind & Fire", "September", &["Earth, Wind & Fire"], &[]),
+            ("【MV】YOASOBI「アイドル」Official Music Video", "Ayase / YOASOBI", "アイドル", &["YOASOBI"], &[]),
+            ("Taylor Swift - Love Story (Taylor's Version) (Lyric Video)", "Taylor Swift", "Love Story (Taylor's Version)", &["Taylor Swift"], &[]),
+            ("Daft Punk - One More Time (Official Video) 🎵✨", "Daft Punk", "One More Time", &["Daft Punk"], &[]),
+            ("Fred again.. - Delilah (pull me out of this) [Official Audio]", "Fred again..", "Delilah", &["Fred again.."], &[]),
+            ("Linkin Park - Numb [Official Music Video] [4K UPGRADE]", "Linkin Park", "Numb", &["Linkin Park"], &[]),
+            ("Dua Lipa - Levitating Featuring DaBaby (Official Music Video)", "Dua Lipa", "Levitating", &["Dua Lipa"], &["DaBaby"]),
+            ("ROSALÍA - DESPECHÁ (Official Video)", "ROSALÍA", "DESPECHÁ", &["ROSALÍA"], &[]),
+            ("Bad Habit", "Steve Lacy", "Bad Habit", &["Steve Lacy"], &[]),
+        ];
+        for (name, channel, title, artists, featured) in cases {
+            assert_eq!(of(&video(name, channel)), want(title, artists, featured), "{name} by {channel}");
+        }
+        // SoundCloud's the same way.
+        let sc = Track { uri: "soundcloud:1".into(), name: "Flume - Never Be Like You feat. Kai".into(), artists: "Flume".into(), ..Default::default() };
+        assert_eq!(of(&sc), want("Never Be Like You", &["Flume"], &["Kai"]));
+        // An upload whose record is known: the record's.
+        let known = Track { uploader: "Lyrical Lemonade".into(), ..record("Lucid Dreams", &["Juice WRLD"]) };
+        assert_eq!(of(&Track { uri: "youtube:aaaaaaaaaaa".into(), ..known }).1, ["Juice WRLD"]);
+        // A file with no tags, named as an upload is.
+        let file = Track { uri: "local:1".into(), name: "Gorillaz - Clint Eastwood (Official Video)".into(), ..Default::default() };
+        assert_eq!(of(&file), want("Clint Eastwood", &["Gorillaz"], &[]));
+    }
+
+    #[test]
+    fn the_query_is_the_lead_artist_and_the_title() {
+        assert_eq!(release_of(&video("Bad Bunny x Jhay Cortez - DÁKITI (Video Oficial)", "Bad Bunny")).query(), "Bad Bunny DÁKITI");
+        assert_eq!(release_of(&video("Feel The Love", "")).query(), "Feel The Love");
+    }
+
+    fn v(uri: &str, secs: u32) -> Track {
+        song(uri, "Vela", "Low Tide", secs)
+    }
+
+    #[test]
+    fn the_current_version_leads_and_each_comes_once() {
+        let own = v("spotify:track:own", 180);
+        let songs = vec![v("deezer:1", 180), v("youtube:bbbbbbbbbbb", 183), v("deezer:1", 180)];
+        let sounds = vec![v("soundcloud:9", 181)];
+        let files = vec![v("local:5", 179)];
+        // Heard from the YouTube upload: that one is current, and leads.
+        let found = merge(&own, Some("bbbbbbbbbbb"), songs.clone(), sounds.clone(), files.clone(), true);
+        let uris: Vec<&str> = found.iter().map(|v| v.track.uri.as_str()).collect();
+        assert_eq!(uris, ["youtube:bbbbbbbbbbb", "deezer:1", "soundcloud:9", "local:5"]);
+        assert!(found[0].current && found.iter().skip(1).all(|v| !v.current));
+        assert_eq!(found.iter().map(|v| v.place).collect::<Vec<_>>(), [Place::YouTube, Place::Release, Place::SoundCloud, Place::Local]);
+        // Not turned up by the search: the song itself stands for the current one.
+        let found = merge(&own, None, songs.clone(), sounds.clone(), files.clone(), true);
+        assert_eq!(found[0].track.uri, "spotify:track:own");
+        assert!(found[0].current);
+        // A SoundCloud upload chosen before is current by its uri.
+        let found = merge(&own, Some("soundcloud:9"), songs, sounds, files, true);
+        assert_eq!(found[0].track.uri, "soundcloud:9");
+    }
+
+    #[test]
+    fn without_youtube_its_uploads_are_left_out() {
+        let own = v("spotify:track:own", 180);
+        let found = merge(&own, None, vec![v("youtube:bbbbbbbbbbb", 183), v("spotify:track:2", 180)], vec![v("soundcloud:9", 181)], Vec::new(), false);
+        assert!(found.iter().all(|v| v.place != Place::YouTube));
+        assert_eq!(found.len(), 3);
+        // (The song heard now is still shown as such, even from YouTube: nothing is asked for it.)
+        let upload = v("youtube:ccccccccccc", 180);
+        let found = merge(&upload, Some("ccccccccccc"), vec![v("youtube:bbbbbbbbbbb", 183)], Vec::new(), Vec::new(), false);
+        assert_eq!(found.iter().map(|v| v.track.uri.as_str()).collect::<Vec<_>>(), ["youtube:ccccccccccc"]);
+    }
+
+    #[test]
+    fn while_youtube_limits_noobify_a_lookup_asks_nothing_of_it() {
+        let _held = crate::limits::tests::lock();
+        crate::limits::tests::hold(&crate::limits::YOUTUBE);
+        let src = Arc::new(Canned {
+            // (Another take: one that is the record itself would count once, as the record.)
+            youtube: vec![song("youtube:bbbbbbbbbbb", "Vela", "Low Tide (Live)", 240)],
+            soundcloud: vec![v("soundcloud:9", 181)],
+            catalogue: vec![v("deezer:1", 180)],
+            ..Default::default()
+        });
+        let own = record("Feel The Love", &["KIDS SEE GHOSTS", "Pusha T"]);
+        let turned = crate::limits::tests::turned("YouTube");
+        let found = look(src.clone(), &own, Some("KIDS SEE GHOSTS Feel The Love".into()), Vec::new);
+        // (Not even turned away at the gate: it wasn't asked.)
+        let turned = crate::limits::tests::turned("YouTube") - turned;
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        let found = found.unwrap();
+        assert!(src.asked_of("YouTube").is_empty());
+        assert_eq!(turned, 0);
+        assert!(found.youtube_left_out);
+        assert_eq!(src.asked_of("catalogue"), ["KIDS SEE GHOSTS Feel The Love"]);
+        assert_eq!(src.asked_of("SoundCloud"), ["KIDS SEE GHOSTS Feel The Love"]);
+        assert_eq!(found.versions.iter().map(|v| v.track.uri.as_str()).collect::<Vec<_>>(), ["spotify:track:1", "deezer:1", "soundcloud:9"]);
+        // Answering again, YouTube's are asked for and shown.
+        let found = look(src.clone(), &own, Some("KIDS SEE GHOSTS Feel The Love".into()), Vec::new).unwrap();
+        assert_eq!(src.asked_of("YouTube").len(), 1);
+        assert!(!found.youtube_left_out && found.versions.iter().any(|v| v.place == Place::YouTube));
+    }
+
+    #[test]
+    fn files_answer_as_a_search_would() {
+        let files = vec![song("local:1", "Kids See Ghosts", "Feel The Love", 165), song("local:2", "Kanye West", "Ghost Town", 271), song("local:3", "Kid Cudi", "Love", 200)];
+        let found = files_for("KIDS SEE GHOSTS Feel The Love", files.clone());
+        assert_eq!(found.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>(), ["local:1"]);
+        assert!(files_for("", files).is_empty());
+    }
+
+    #[test]
+    fn tabs_counts_and_the_order_by_length() {
+        let own = v("spotify:track:own", 180);
+        let list = merge(&own, None, vec![v("deezer:1", 200), v("youtube:bbbbbbbbbbb", 181), v("youtube:ccccccccccc", 240)], vec![v("soundcloud:9", 179)], Vec::new(), true);
+        // (own, deezer:1, youtube b, youtube c, soundcloud 9)
+        assert_eq!(counts(&list), [2, 0, 1, 0, 1]);
+        assert_eq!(shown(&list, None, false, 180), [0, 1, 2, 3, 4]);
+        assert_eq!(shown(&list, Some(Place::YouTube), false, 180), [0, 2, 3]);
+        assert_eq!(shown(&list, None, true, 180), [0, 2, 4, 1, 3]);
+        assert!(close_length(180, 183) && !close_length(180, 184) && !close_length(0, 0));
+    }
+
+    #[test]
+    fn the_next_one_is_the_next_upload_not_heard_yet() {
+        let own = v("spotify:track:own", 180);
+        let list = merge(&own, Some("bbbbbbbbbbb"), vec![v("deezer:1", 200), v("youtube:bbbbbbbbbbb", 181), v("youtube:ccccccccccc", 240), v("youtube:ddddddddddd", 180)], vec![v("soundcloud:9", 179)], Vec::new(), true);
+        // (youtube b current, deezer 1, youtube c, youtube d, soundcloud 9)
+        let order: Vec<usize> = (0..list.len()).collect();
+        assert_eq!(next_of(&list, &order, &["bbbbbbbbbbb".into()]), Some(2));
+        assert_eq!(next_of(&list, &order, &["bbbbbbbbbbb".into(), "ccccccccccc".into()]), Some(3));
+        let all: Vec<String> = ["bbbbbbbbbbb", "ccccccccccc", "ddddddddddd", "soundcloud:9"].map(String::from).to_vec();
+        assert_eq!(next_of(&list, &order, &all), Some(2));
+        // Records are never stepped to.
+        let only_records = merge(&own, None, vec![v("deezer:1", 200)], Vec::new(), Vec::new(), true);
+        assert_eq!(next_of(&only_records, &[0, 1], &[]), None);
+    }
+
+    #[test]
+    fn the_field_takes_the_matched_record_until_it_is_typed_in() {
+        let mut d = Dialog::new(video("Kids See Ghosts - Feel The Love (feat. Pusha T) [Official Audio]", "KIDS SEE GHOSTS"));
+        assert_eq!(d.query, "Kids See Ghosts Feel The Love");
+        d.answered(0, Ok(Found { query: "KIDS SEE GHOSTS Feel The Love".into(), ..Default::default() }));
+        assert_eq!(d.query, "KIDS SEE GHOSTS Feel The Love");
+        // An older lookup's answer is let go of; one typed in is kept.
+        d.turn = 2;
+        d.query = "feel the love live".into();
+        d.answered(1, Ok(Found { query: "other".into(), ..Default::default() }));
+        assert!(d.query == "feel the love live" && d.found.as_ref().is_some_and(|f| f.as_ref().unwrap().query != "other"));
+        d.answered(2, Ok(Found { query: "feel the love live".into(), ..Default::default() }));
+        assert_eq!(d.found.unwrap().unwrap().query, "feel the love live");
+    }
+}
