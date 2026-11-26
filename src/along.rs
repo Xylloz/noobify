@@ -200,9 +200,6 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
-/// Tells the room what this noobify plays (`None`: nothing shared): the song, where in
-/// it, and whether it plays. Called each second; only a change is sent on. The
-/// connection to the relay is only held while something is shared.
 /// The host's next songs, as the room last said (`None`: not listening along). Each
 /// only as much as a row shows of it.
 static ROOM_QUEUE: Mutex<Option<Vec<(Track, String)>>> = Mutex::new(None);
@@ -269,12 +266,20 @@ fn salt() -> &'static [u8; 32] {
     })
 }
 
-pub fn share(now: Option<(&Track, u32, bool)>, next: &[Track]) {
+/// Tells the room what this noobify plays (`None`: nothing shared): the song, where in
+/// it, and whether it plays. Called each second; only a change is sent on. The
+/// connection to the relay is held while something is shared, or a party is on (see
+/// `holds_room`).
+/// A song held at its start for the party (`cue` is `Some`, see `Cue`) is said as not
+/// playing yet, with `cue` (everyone gets it ready, and holds it), until its start is
+/// named, from when it is said to play from then.
+fn share(now: Option<(&Track, u32, bool)>, next: &[Track], cue: Option<Option<i64>>) {
     if following().is_some() {
         return; // the room is someone else's
     }
     let mut shared = SHARED.lock().unwrap();
     let said = now.map(|(track, pos, playing)| {
+        let playing = cue.map_or(playing, |start| start.is_some());
         let mut start = now_ms() - pos as i64;
         if let Some(was) = shared.as_ref().filter(|was| was["track"]["uri"] == track.uri.as_str() && was["playing"] == playing) {
             let before = was["start"].as_i64().unwrap_or(0);
@@ -283,20 +288,32 @@ pub fn share(now: Option<(&Track, u32, bool)>, next: &[Track]) {
                 start = before;
             }
         }
+        if let Some(Some(at)) = cue {
+            start = at;
+        }
         // `ctl`: this host carries out what its listeners ask (older ones don't).
         // `next`: the host's queue, which its listeners see as the room's.
         // `party`: who is in it, and whether everyone steers it (see `Party`).
-        json!({"track": shareable(track), "start": start, "playing": playing, "ctl": true, "next": next_shared(next), "party": party_shared()})
+        let mut now = json!({"track": shareable(track), "start": start, "playing": playing, "ctl": true, "next": next_shared(next), "party": party_shared()});
+        if cue == Some(None) {
+            now["cue"] = json!(true);
+        }
+        now
     });
     if *shared != said {
         *shared = said;
     }
-    let sharing = shared.is_some();
     drop(shared);
-    // (Tests, and the demo's party, stay off the relay.)
-    if sharing && !cfg!(test) && !DEMO.load(Ordering::Relaxed) {
+    if holds_room() {
         keep_hosting();
     }
+}
+
+/// Whether this noobify holds its room as its host: while it shares something, and for
+/// as long as a party is on, music or none (its host is in it, and a room is over only
+/// once the last one in it leaves: see relay/src/index.js).
+fn holds_room() -> bool {
+    SHARED.lock().unwrap().is_some() || started()
 }
 
 /// Hands the song playing here to the room (see `share`), with every detail of it: its
@@ -306,20 +323,168 @@ pub fn share(now: Option<(&Track, u32, bool)>, next: &[Track]) {
 /// each second (see `start`) and by the room's own thread (see `host`), never by way of
 /// Discord: one that stops answering held up every change the party heard.
 pub fn share_playing() {
+    start_when_ready();
     let Some(player) = crate::remote::player() else { return };
     let on = started() || crate::config::load().discord;
     let s = player.state.lock().unwrap();
-    // A song on its way isn't shared until it plays: where it is isn't known yet, and
-    // the room keeps the last song meanwhile. (Its place is read with it, under one
-    // lock, so it is always this song's.)
-    if on && s.loading {
+    // The song held for the party to start together, while it is (see `Cue`).
+    let cue = {
+        let mut cue = CUE.lock().unwrap();
+        if cue.as_ref().is_some_and(|c| !s.loading || s.current().is_none_or(|t| t.uri != c.uri)) {
+            *cue = None;
+        }
+        cue.as_ref().map(|c| c.start)
+    };
+    // Any other song on its way isn't shared until it plays: where it is isn't known
+    // yet, and the room keeps the last song meanwhile. (Its place is read with it,
+    // under one lock, so it is always this song's.)
+    if on && s.loading && cue.is_none() {
         return;
     }
     let track = s.current().filter(|_| on).cloned();
     let (pos, playing) = (s.position_ms(), s.playing);
     let next = if on { s.coming(15) } else { Vec::new() };
     drop(s);
-    share(track.as_ref().map(|t| (t, pos, playing)), &next);
+    share(track.as_ref().map(|t| (t, pos, playing)), &next, cue);
+}
+
+// ---- Starting a song together ----
+//
+// A new song in a party starts for everyone in it at once, after the same wait. The
+// host's player gets it ready and holds it at its start (see `hold_start`), and the
+// room is told of it at once, as not playing yet (`cue`): every listener gets it ready
+// too, at the same time, and holds it. Each says when theirs is ready (its hello's
+// `ready`), and once all have (or `CUE_MOST` has gone by: one that is slow, or can't
+// play it, isn't waited for longer), the host names the moment it starts, `START_LEAD`
+// ahead, for the word to reach everyone; each player lets it go then. A listener who
+// asked for the song has it at once, before the host's word (see `Listening::cue_mine`).
+// An older noobify in the party isn't waited for: it plays the song once it has it,
+// from where the host is.
+
+/// The longest the party waits for everyone to have a new song ready.
+const CUE_MOST: Duration = Duration::from_secs(4);
+/// How far ahead the host names a song's start: time for the word to reach everyone.
+const START_LEAD: i64 = 350;
+
+/// A song the host holds at its start for its party to start together.
+struct Cue {
+    uri: String,
+    began: Instant,
+    /// When it starts (ms since 1970, on the host's clock), once that is named.
+    start: Option<i64>,
+}
+
+static CUE: Mutex<Option<Cue>> = Mutex::new(None);
+
+/// The song this player holds at its start for the party, and whether it is ready
+/// there (`primed`). Never locked with the player's state but inside it.
+static HOLDING: Mutex<String> = Mutex::new(String::new());
+static PRIMED: Mutex<String> = Mutex::new(String::new());
+
+/// Listening along: the room's song about to be played here, to be held at its start.
+static HOLD_NEXT: Mutex<String> = Mutex::new(String::new());
+
+/// The host's listeners that start songs together with it (an older noobify doesn't),
+/// by the id they ask by, each with the song it said it has ready.
+static SYNCED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// Wakes the thread holding the room, or following one, for a song held or ready.
+static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Asked by the player as it starts a song: whether to get it ready and hold it at its
+/// start (see `primed`), for its party to start it together. A host holds a new song
+/// while any of its listeners can start songs with it; a listener, the room's song it
+/// was told to (see `carry_out`).
+pub fn hold_start(uri: &str) -> bool {
+    let hold = if following().is_some() {
+        let mut next = HOLD_NEXT.lock().unwrap();
+        let hold = *next == uri;
+        if hold {
+            next.clear();
+        }
+        hold
+    } else {
+        let synced = {
+            let roster = ROSTER.lock().unwrap();
+            let synced = SYNCED.lock().unwrap();
+            roster.iter().any(|(by, _)| synced.iter().any(|(b, _)| b == by))
+        };
+        // (Not the song the room has already: that one starting over.)
+        let again = SHARED.lock().unwrap().as_ref().is_some_and(|s| s["track"]["uri"] == uri);
+        let hold = synced && !again && !DEMO.load(Ordering::Relaxed) && HOST_IN.load(Ordering::Relaxed) && crate::link::playable(uri);
+        *CUE.lock().unwrap() = hold.then(|| Cue { uri: uri.to_owned(), began: Instant::now(), start: None });
+        hold
+    };
+    *HOLDING.lock().unwrap() = if hold { uri.to_owned() } else { String::new() };
+    PRIMED.lock().unwrap().clear();
+    WAKE.notify_one();
+    hold
+}
+
+/// Told by the player (inside its state's lock) that a song stands ready at its start:
+/// whether it is one held for the party (see `hold_start`), which then waits there.
+pub fn primed(uri: &str) -> bool {
+    let held = *HOLDING.lock().unwrap() == uri;
+    if held {
+        *PRIMED.lock().unwrap() = uri.to_owned();
+        WAKE.notify_one();
+    }
+    held
+}
+
+/// Whether the song is held here, ready (see `primed`).
+fn is_primed(uri: &str) -> bool {
+    !uri.is_empty() && *PRIMED.lock().unwrap() == uri
+}
+
+/// Starts the song held here for the party, if it still is.
+fn let_go(uri: &str) {
+    {
+        let mut holding = HOLDING.lock().unwrap();
+        if *holding != uri || uri.is_empty() {
+            return;
+        }
+        holding.clear();
+    }
+    PRIMED.lock().unwrap().clear();
+    if let Some(player) = crate::remote::player() {
+        player.play_held();
+    }
+}
+
+/// Starts whatever is held here: this noobify is done waiting for a room.
+fn let_go_any() {
+    let held = HOLDING.lock().unwrap().clone();
+    HOLD_NEXT.lock().unwrap().clear();
+    let_go(&held);
+}
+
+/// The host's part: names the held song's start once everyone has it ready (see
+/// `Cue`), and lets it go here then.
+fn start_when_ready() {
+    let Some((uri, began)) = CUE.lock().unwrap().as_ref().filter(|c| c.start.is_none()).map(|c| (c.uri.clone(), c.began)) else { return };
+    // (The host's own player not waited for once it can't play the song.)
+    let here = is_primed(&uri)
+        || crate::remote::player().is_some_and(|p| {
+            let s = p.state.lock().unwrap();
+            s.failed && s.current().is_some_and(|t| t.uri == uri)
+        });
+    let everyone = all_ready(&ROSTER.lock().unwrap(), &SYNCED.lock().unwrap(), &uri);
+    let waited = began.elapsed();
+    if !(here && everyone) && waited < CUE_MOST {
+        return;
+    }
+    let start = now_ms() + START_LEAD;
+    match CUE.lock().unwrap().as_mut().filter(|c| c.uri == uri && c.start.is_none()) {
+        Some(c) => c.start = Some(start),
+        None => return,
+    }
+    note(&format!("the party starts the song together, {} ms after it was chosen{}", waited.as_millis() + START_LEAD as u128, if here && everyone { "" } else { " (not waiting for everyone any longer)" }));
+    WAKE.notify_one();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(START_LEAD as u64));
+        let_go(&uri);
+    });
 }
 
 /// Starts (once) what shares the song playing here each second (see `share_playing`),
@@ -342,17 +507,18 @@ static HOSTING: AtomicBool = AtomicBool::new(false);
 static HOST_IN: AtomicBool = AtomicBool::new(false);
 
 /// Starts the thread that holds the room, unless one does. As it ends, having found
-/// nothing shared, it looks once more: a song shared just then found it still running,
-/// and started none, so nobody would hold the room.
+/// nothing to hold the room for, it looks once more: a song shared just then found it
+/// still running, and started none, so nobody would hold the room. (Tests, and the
+/// demo's party, stay off the relay.)
 fn keep_hosting() {
-    if HOSTING.swap(true, Ordering::AcqRel) {
+    if cfg!(test) || DEMO.load(Ordering::Relaxed) || HOSTING.swap(true, Ordering::AcqRel) {
         return;
     }
     std::thread::spawn(|| {
         loop {
             host();
             HOSTING.store(false, Ordering::Release);
-            if SHARED.lock().unwrap().is_none() || HOSTING.swap(true, Ordering::AcqRel) {
+            if !holds_room() || HOSTING.swap(true, Ordering::AcqRel) {
                 break;
             }
         }
@@ -581,13 +747,13 @@ fn fit_now(now: &Value, at: i64) -> Option<String> {
     }
 }
 
-/// Holds the room as its host while something is shared, sending each change and
-/// hearing how many listen. Comes back after a dropped connection.
+/// Holds the room as its host (see `holds_room`), sending each change and hearing how
+/// many listen. Comes back after a dropped connection.
 fn host() {
     let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
     rt.block_on(async {
         let mut retry = Retry::default();
-        while SHARED.lock().unwrap().is_some() {
+        while holds_room() {
             // (Asked each time: a party ended moves this noobify to a new room.)
             let (room, key) = own_room();
             // (No token of the room's: those this host lets in are each handed their own,
@@ -636,7 +802,7 @@ enum Hosted {
     Lost,
     /// The party was ended, or left to its next host: a new room for this noobify.
     Over,
-    /// Nothing is shared any more.
+    /// Nothing is shared any more, and no party is on.
     Stopped,
     /// This noobify was made host when the room's own went, and that one is back: the
     /// room is theirs again.
@@ -686,6 +852,12 @@ impl Hosting {
                     }
                 }
                 _ = tick.tick() => {
+                    if let Some(done) = self.tick(&mut ws).await {
+                        return done;
+                    }
+                }
+                // A song held for the party, or its start named: said at once.
+                _ = WAKE.notified() => {
                     if let Some(done) = self.tick(&mut ws).await {
                         return done;
                     }
@@ -805,7 +977,11 @@ impl Hosting {
         }
         share_playing();
         let shared = SHARED.lock().unwrap().clone();
+        // Nothing playing in a party that is on: the host stays in its room, saying nothing.
         let Some(shared) = shared else {
+            if holds_room() {
+                return None;
+            }
             let _ = ws.close(None).await;
             return Some(Hosted::Stopped);
         };
@@ -1266,10 +1442,27 @@ fn keep_face(id: &str, pic: Option<Vec<u8>>) {
 /// Whether a party was started here though nobody is in it yet (see `start_party`).
 static STARTED: AtomicBool = AtomicBool::new(false);
 
-/// Starts a party: this noobify holds its room (while something plays) for friends to
-/// join, though it isn't sharing on Discord.
+/// Whether everyone in this noobify's own party may skip, pause, jump and change the
+/// queue's order, not only its host (anyone may add songs either way). On in each new
+/// party; its host can turn it off for that party.
+static OPEN: AtomicBool = AtomicBool::new(true);
+
+/// Whether everyone steers this noobify's own party (see `OPEN`).
+pub fn party_open() -> bool {
+    OPEN.load(Ordering::Relaxed)
+}
+
+/// Lets everyone in this noobify's own party steer it, or only its host.
+pub fn set_party_open(open: bool) {
+    OPEN.store(open, Ordering::Relaxed);
+    crate::remote::repaint();
+}
+
+/// Starts a party: this noobify holds its room for friends to join, though it isn't
+/// sharing on Discord, whether anything plays or not.
 pub fn start_party() {
     STARTED.store(true, Ordering::Relaxed);
+    keep_hosting();
     crate::remote::repaint();
 }
 
@@ -1300,7 +1493,7 @@ pub fn party() -> Option<Party> {
 fn own_party() -> Party {
     let members: Vec<Member> = ROSTER.lock().unwrap().iter().map(|(_, m)| m.clone()).collect();
     let unnamed = LISTENERS.load(Ordering::Relaxed).saturating_sub(members.len());
-    Party { host: Member { id: HOST.into(), name: my_name(), status: own_status(), lead: true }, members, unnamed, open: crate::config::load().party_control, me: HOST.into() }
+    Party { host: Member { id: HOST.into(), name: my_name(), status: own_status(), lead: true }, members, unnamed, open: party_open(), me: HOST.into() }
 }
 
 /// The party as the room is told it with each song.
@@ -1336,6 +1529,17 @@ fn hello(ask: &Value) -> (bool, bool) {
     let pictured = ask.get("pic").is_some();
     if pictured {
         face_later(&id, ask["pic"].as_str(), true);
+    }
+    // One that starts songs together with the host, and the song it has ready to.
+    if ask["sync"] == true {
+        let ready: String = ask["ready"].as_str().unwrap_or_default().chars().take(300).collect();
+        let mut synced = SYNCED.lock().unwrap();
+        match synced.iter_mut().find(|(b, _)| b == by) {
+            Some((_, was)) => *was = ready,
+            None => synced.push((by.to_owned(), ready)),
+        }
+        drop(synced);
+        WAKE.notify_one();
     }
     let mut roster = ROSTER.lock().unwrap();
     let member = Member { id: id.clone(), name: if name.is_empty() { "A friend".into() } else { name }, status, lead: ask["lead"] == true };
@@ -1455,7 +1659,9 @@ fn party_over() {
     ADDS.lock().unwrap().clear();
     FACES_FOR.fetch_add(1, Ordering::Relaxed);
     *FACES.lock().unwrap() = None;
+    SYNCED.lock().unwrap().clear();
     STARTED.store(false, Ordering::Relaxed);
+    OPEN.store(true, Ordering::Relaxed);
 }
 
 /// The pictures for the room, as messages to the relay, each within its 8 KB: every
@@ -1749,7 +1955,7 @@ fn obey(ask: &Value) {
     let what = ask["do"].as_str().unwrap_or("");
     // Unless the host lets everyone, only they steer the party: a listener's song to
     // play now joins the queue instead, as anyone's may; the rest isn't done.
-    let open = crate::config::load().party_control;
+    let open = party_open();
     // How many more songs they may add now: while only the host steers, so many a
     // minute and so many waiting at once, each (one can't bury the queue in theirs).
     let room = || {
@@ -2059,6 +2265,8 @@ pub fn leave() {
         FACES_FOR.fetch_add(1, Ordering::Relaxed);
         *FACES.lock().unwrap() = None;
         f.stop.store(true, Ordering::Relaxed);
+        // A song held for the room plays on, as the listener's own.
+        let_go_any();
         note("left the room");
     }
 }
@@ -2100,7 +2308,21 @@ struct Along {
     /// was last looked at.
     length: Option<u32>,
     measured: Option<Instant>,
+    /// Whether it is held at its start here, for the room to start it together (see
+    /// `Cue`); and when that start is due, once named.
+    cue: bool,
+    due: Option<Instant>,
 }
+
+impl Along {
+    fn new(track: Track, start: i64, playing: bool, cue: bool) -> Along {
+        Along { track, start, playing, asked: None, placed: false, made: None, cant: false, length: None, measured: None, cue, due: None }
+    }
+}
+
+/// How long a song a listener asked for is waited for from the room: not taken up in
+/// that time (turned down, lost on the way), the room's own is back.
+const CUED_MOST: Duration = Duration::from_secs(8);
 
 /// How far the host's clock is ahead of this PC's. Each message from the host says when
 /// it went, on the host's clock; less when it was heard here, that is how far ahead
@@ -2225,6 +2447,12 @@ struct Listening {
     host_was: Option<String>,
     /// The party's next songs, as last fetched ahead for (see `PlayerHandle::fetch_ahead`).
     readied: Vec<String>,
+    /// The songs the listener asked to play, here at once, as the room hasn't yet said
+    /// it plays them (see `cue_mine`): the newest last; when the first was; and the
+    /// room's own song as it was then, to go back to.
+    cued: Vec<String>,
+    cued_at: Option<Instant>,
+    before: Option<Along>,
 }
 
 /// What a listener keeps of one connection to the room.
@@ -2236,6 +2464,8 @@ struct Heard {
     /// said hello (see `hello_due`).
     told: Option<String>,
     hello_at: Option<Instant>,
+    /// The song it last said it has ready (see `Cue`).
+    ready_told: Option<String>,
     live: Live,
 }
 
@@ -2254,11 +2484,16 @@ fn hello_due(told: Option<&str>, status: &str, again: bool, since: Option<Durati
 }
 
 /// A listener's hello: who it is, its name, what it says of its playing (`status`),
-/// and its picture when `pic` is `Some` (`Some(None)`: it has none any more). Always
-/// within `MOST_SENT`, the largest picture and longest name included.
-fn hello_msg(by: &str, name: &str, status: &str, pic: Option<Option<Arc<Vec<u8>>>>, seq: u64) -> Value {
-    // `lead`: this noobify could carry the party on as its host.
-    let mut msg = json!({"do": "hello", "by": by, "name": clean_name(name), "lead": true, "seq": seq});
+/// its picture when `pic` is `Some` (`Some(None)`: it has none any more), and the song
+/// it has ready to start with the party (`ready`, see `Cue`). Always within
+/// `MOST_SENT`, the largest picture and longest name included.
+fn hello_msg(by: &str, name: &str, status: &str, pic: Option<Option<Arc<Vec<u8>>>>, seq: u64, ready: &str) -> Value {
+    // `lead`: this noobify could carry the party on as its host. `sync`: it starts
+    // songs together with the party.
+    let mut msg = json!({"do": "hello", "by": by, "name": clean_name(name), "lead": true, "sync": true, "seq": seq});
+    if !ready.is_empty() && ready.len() <= 300 {
+        msg["ready"] = json!(ready);
+    }
     if !status.is_empty() {
         msg["st"] = json!(status.chars().take(60).collect::<String>());
     }
@@ -2270,13 +2505,21 @@ fn hello_msg(by: &str, name: &str, status: &str, pic: Option<Option<Arc<Vec<u8>>
 
 impl Listening {
     fn new(f: Follow) -> Listening {
-        Listening { f, along: None, clock: Clock::default(), alone_since: None, host_was: None, readied: Vec::new() }
+        Listening { f, along: None, clock: Clock::default(), alone_since: None, host_was: None, readied: Vec::new(), cued: Vec::new(), cued_at: None, before: None }
     }
 
     async fn run(&mut self, mut ws: Ws, asked: &mut tokio::sync::mpsc::UnboundedReceiver<Value>) -> Listened {
-        let mut heard = Heard { first: true, told: None, hello_at: None, live: Live::new(Instant::now()) };
+        let mut heard = Heard { first: true, told: None, hello_at: None, ready_told: None, live: Live::new(Instant::now()) };
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         loop {
+            // When the song held here is due to start (see `Cue`).
+            let due = self.along.as_ref().and_then(|a| a.due);
+            let due = async move {
+                match due {
+                    Some(at) => tokio::time::sleep_until(at.into()).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 got = ws.next() => {
                     heard.live.heard(Instant::now());
@@ -2299,9 +2542,27 @@ impl Listening {
                         if !put(&mut ws, Message::text(ask.to_string())).await {
                             return Listened::Lost;
                         }
+                        self.cue_mine(&ask["ask"]);
+                    }
+                    if !self.carry() {
+                        return Listened::Done;
                     }
                 }
                 _ = tick.tick() => {
+                    if let Some(done) = self.tick(&mut ws, &mut heard).await {
+                        return done;
+                    }
+                }
+                // The song held here ready, or due to start: carried out, and said, at once.
+                _ = WAKE.notified() => {
+                    if let Some(done) = self.tick(&mut ws, &mut heard).await {
+                        return done;
+                    }
+                }
+                _ = due => {
+                    if let Some(a) = self.along.as_mut() {
+                        a.due = None;
+                    }
                     if let Some(done) = self.tick(&mut ws, &mut heard).await {
                         return done;
                     }
@@ -2370,6 +2631,25 @@ impl Listening {
             say(&format!("{} is the party's host now", p.host.name));
         }
         *ROOM_PARTY.lock().unwrap() = party;
+        let (start, playing) = (now["start"].as_i64().unwrap_or(0), now["playing"] == true);
+        // A song the listener asked for, playing here already: the room taking it up
+        // (the newest asked), still on its way to it (an earlier one asked, or the
+        // room's song before), or gone on to another (followed: it was turned down, or
+        // someone else's came after).
+        match cued_heard(&self.cued, self.before.as_ref().map(|b| b.track.uri.as_str()), &track.uri) {
+            Cued::None => {}
+            Cued::Taken => (self.cued, self.cued_at, self.before) = (Vec::new(), None, None),
+            Cued::Coming => {
+                if let Some(b) = self.before.as_mut().filter(|b| b.track.uri == track.uri) {
+                    (b.start, b.playing) = (start, playing);
+                }
+                return None;
+            }
+            Cued::Passed => {
+                note("the room went on to another song than the one asked for");
+                (self.cued, self.cued_at, self.before) = (Vec::new(), None, None);
+            }
+        }
         let same = self.along.as_ref().is_some_and(|a| a.track.uri == track.uri);
         // The party's next songs, got ready here before they are due (as the player does
         // for its own queue when a song starts; this is for a change to them while one
@@ -2382,7 +2662,6 @@ impl Listening {
             player.fetch_ahead();
         }
         self.readied = next;
-        let (start, playing) = (now["start"].as_i64().unwrap_or(0), now["playing"] == true);
         f.ctl.store(now["ctl"] == true && v["asks"] == true, Ordering::Relaxed);
         f.playing.store(playing, Ordering::Relaxed);
         *f.song.lock().unwrap() = track.uri.clone();
@@ -2394,9 +2673,49 @@ impl Listening {
                 }
                 (a.start, a.playing) = (start, playing);
             }
-            None => self.along = Some(Along { track, start, playing, asked: None, placed: false, made: None, cant: false, length: None, measured: None }),
+            None => self.along = Some(Along::new(track, start, playing, now["cue"] == true)),
+        }
+        // Carried out at once: a new song is got ready here as soon as the room says.
+        if !self.carry() {
+            return Some(Listened::Done);
         }
         None
+    }
+
+    /// Makes the player do what the room says (see `carry_out`). False once the
+    /// listener has gone their own way, and left the room.
+    fn carry(&mut self) -> bool {
+        let ahead = self.clock.ahead();
+        if let Some(a) = self.along.as_mut()
+            && !carry_out(a, ahead)
+        {
+            leave();
+            return false;
+        }
+        true
+    }
+
+    /// The listener asked the room to play a song (now, or the next in its queue): it
+    /// plays here at once, held at its start for the room to start it with everyone,
+    /// without waiting for the host's word (see `Cue`). Not taken up in time, the room's
+    /// own song is back (see `tick`).
+    fn cue_mine(&mut self, ask: &Value) {
+        if !may_steer() {
+            return;
+        }
+        let track = match ask["do"].as_str() {
+            Some("song") => heard_track(&ask["track"]),
+            Some("next") => room_queue().and_then(|q| q.into_iter().next()).map(|(t, _)| t),
+            _ => None,
+        };
+        let Some(track) = track.filter(|t| crate::link::playable(&t.uri)) else { return };
+        self.cued.retain(|u| *u != track.uri);
+        self.cued.push(track.uri.clone());
+        self.cued_at.get_or_insert_with(Instant::now);
+        let was = self.along.replace(Along::new(track, 0, false, true));
+        if self.before.is_none() {
+            self.before = was;
+        }
     }
 
     /// Keeps the player with the room, and says hello. `Some` when the room is done with.
@@ -2414,30 +2733,70 @@ impl Listening {
             leave();
             return Some(Listened::Done);
         }
-        if let Some(a) = self.along.as_mut()
-            && !carry_out(a, self.clock.ahead())
-        {
+        // A song asked for that the room didn't take up: back to the room's own.
+        if self.cued_at.is_some_and(|at| at.elapsed() > CUED_MOST) {
+            note("the room didn't play the song asked for: back to its own");
+            if let Some(a) = &self.along {
+                let_go(&a.track.uri);
+            }
+            self.along = self.before.take().map(|b| Along::new(b.track, b.start, b.playing, false));
+            (self.cued, self.cued_at) = (Vec::new(), None);
+        }
+        if !self.carry() {
             // The listener played something of their own.
-            leave();
             return Some(Listened::Done);
         }
+        let f = &self.f;
         // Said once the host is known to take asks (an older one has nothing to do with
-        // a hello).
+        // a hello). A song got ready to start with the party is said at once.
         let status = self.along.as_ref().map(status_of).unwrap_or_default();
         MY_STATUS.lock().unwrap().clone_from(&status);
+        let ready = self.along.as_ref().map(|a| a.track.uri.clone()).filter(|uri| is_primed(uri)).unwrap_or_default();
+        let ready_new = !ready.is_empty() && heard.ready_told.as_deref() != Some(ready.as_str());
         let since = heard.hello_at.map(|at| at.elapsed());
-        if f.ctl.load(Ordering::Relaxed) && hello_due(heard.told.as_deref(), &status, SAY_HELLO.load(Ordering::Relaxed), since) {
+        if f.ctl.load(Ordering::Relaxed) && (ready_new || hello_due(heard.told.as_deref(), &status, SAY_HELLO.load(Ordering::Relaxed), since)) {
             // With the picture the first time on each connection, and again when it changes.
             let again = SAY_HELLO.swap(false, Ordering::Relaxed);
             let pic = (since.is_none() || again).then(crate::profile::picture);
-            let msg = hello_msg(&f.by, &my_name(), &status, pic, ASKED.fetch_add(1, Ordering::Relaxed));
+            let msg = hello_msg(&f.by, &my_name(), &status, pic, ASKED.fetch_add(1, Ordering::Relaxed), &ready);
             if !put(ws, Message::text(msg.to_string())).await {
                 return Some(Listened::Lost);
             }
-            (heard.told, heard.hello_at) = (Some(status), Some(Instant::now()));
+            (heard.told, heard.hello_at, heard.ready_told) = (Some(status), Some(Instant::now()), Some(ready));
         }
         None
     }
+}
+
+/// What the room's song (`uri`) says of the songs a listener asked for, playing here
+/// already (`cued`, the newest last; `before`, the room's song when they asked).
+#[derive(Debug, PartialEq)]
+enum Cued {
+    /// None asked for.
+    None,
+    /// The room plays the newest asked for.
+    Taken,
+    /// The room is still on its way to it: on an earlier one asked for, or its song
+    /// from before.
+    Coming,
+    /// The room went on to another: someone else's came after, or it was turned down.
+    Passed,
+}
+
+fn cued_heard(cued: &[String], before: Option<&str>, uri: &str) -> Cued {
+    match cued.last() {
+        None => Cued::None,
+        Some(newest) if newest == uri => Cued::Taken,
+        _ if cued.iter().any(|u| u == uri) || before == Some(uri) => Cued::Coming,
+        _ => Cued::Passed,
+    }
+}
+
+/// Whether everyone in the host's party has the song `uri` ready to start together:
+/// each that starts songs with the host (`synced`, with the song each has ready), but
+/// one that can't play it. An older noobify isn't waited for.
+fn all_ready(roster: &[(String, Member)], synced: &[(String, String)], uri: &str) -> bool {
+    roster.iter().all(|(by, m)| m.status == CANT || m.status == HOST_ONLY || synced.iter().find(|(b, _)| b == by).is_none_or(|(_, ready)| ready == uri))
 }
 
 /// What a listener says of how the room's song plays for them, for the party's list.
@@ -2470,6 +2829,10 @@ fn status_of(a: &Along) -> String {
 fn take_over(f: &Follow, key: &str, along: Option<&Along>) {
     let me = public_id(&f.by);
     let party = ROOM_PARTY.lock().unwrap().take();
+    // (Steered as it was: an older host's lets everyone.)
+    OPEN.store(party.as_ref().is_none_or(|p| p.open), Ordering::Relaxed);
+    // A song held here for the room to start goes on now: this noobify starts them.
+    let_go_any();
     let queue = ROOM_QUEUE.lock().unwrap().take().unwrap_or_default();
     // Not following any more (without `leave`'s forgetting the pictures).
     if FOLLOWING.lock().unwrap().take().is_some() {
@@ -2557,6 +2920,12 @@ fn carry_out(a: &mut Along, ahead: i64) -> bool {
     }
     match a.asked {
         None => {
+            // A song the room is to start together (or has named a start for still to
+            // come): got ready here, and held at its start till then.
+            a.cue = a.cue || (a.playing && a.start > now_ms() + ahead);
+            if a.cue {
+                a.track.uri.clone_into(&mut HOLD_NEXT.lock().unwrap());
+            }
             note(&format!("playing {} by {}", a.track.name, a.track.artists));
             player.play_tracks(vec![a.track.clone()], 0);
             (a.asked, a.placed, a.made, a.cant, a.length, a.measured) = (Some(Instant::now()), false, None, false, None, None);
@@ -2573,7 +2942,27 @@ fn carry_out(a: &mut Along, ahead: i64) -> bool {
         }
         Some(_) => {}
     }
-    if loading {
+    let held = ours && loading && is_primed(&a.track.uri);
+    if loading && !held {
+        return true;
+    }
+    // Ready, and held at its start: let go as the room starts it (from where the room
+    // is, for one ready only after that).
+    if held {
+        if !a.playing {
+            return true;
+        }
+        let late = now_ms() + ahead - a.start;
+        if late < 0 {
+            a.due = Some(Instant::now() + Duration::from_millis(late.unsigned_abs()));
+            return true;
+        }
+        if late > 300 {
+            player.seek(late.min(u32::MAX as i64) as u32);
+        }
+        note(&format!("starting with the room ({late} ms after it)"));
+        let_go(&a.track.uri);
+        (a.placed, a.made, a.due) = (true, Some(true), None);
         return true;
     }
     // It can't play here (YouTube limiting this PC, say): the listener stays in the
@@ -2651,23 +3040,74 @@ mod tests {
     fn a_song_shared_each_second_only_changes_when_it_does() {
         let t = crate::api::Track { uri: "youtube:abc".into(), name: "One".into(), ..Default::default() };
         let start = || super::SHARED.lock().unwrap().as_ref().unwrap()["start"].as_i64().unwrap();
-        super::share(Some((&t, 10_000, true)), &[]);
+        super::share(Some((&t, 10_000, true)), &[], None);
         let first = start();
         // A second on, a second further in: the same start.
         std::thread::sleep(std::time::Duration::from_millis(300));
-        super::share(Some((&t, 10_300, true)), &[]);
+        super::share(Some((&t, 10_300, true)), &[], None);
         assert_eq!(start(), first);
         // Paused, it holds still however long it rests.
-        super::share(Some((&t, 10_300, false)), &[]);
+        super::share(Some((&t, 10_300, false)), &[], None);
         let paused = start();
         std::thread::sleep(std::time::Duration::from_millis(300));
-        super::share(Some((&t, 10_300, false)), &[]);
+        super::share(Some((&t, 10_300, false)), &[], None);
         assert_eq!(start(), paused);
         // A jump moves it.
-        super::share(Some((&t, 60_000, true)), &[]);
+        super::share(Some((&t, 60_000, true)), &[], None);
         assert!((first - start() - 50_000).abs() < 1000);
-        super::share(None, &[]);
+        // A new song held for the party to start together: said at once, not playing
+        // and cued, its start held still; then from the start the host names, which
+        // holds once it plays.
+        let shared = || super::SHARED.lock().unwrap().clone().unwrap();
+        let u = crate::api::Track { uri: "youtube:def".into(), name: "Two".into(), ..Default::default() };
+        super::share(Some((&u, 0, false)), &[], Some(None));
+        let cued = shared();
+        assert!(cued["track"]["uri"] == "youtube:def" && cued["playing"] == false && cued["cue"] == true);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        super::share(Some((&u, 0, false)), &[], Some(None));
+        assert_eq!(shared(), cued);
+        let at = super::now_ms() + super::START_LEAD;
+        super::share(Some((&u, 0, false)), &[], Some(Some(at)));
+        assert!(shared()["playing"] == true && shared()["start"] == at && shared().get("cue").is_none());
+        super::share(Some((&u, 20, true)), &[], None);
+        assert_eq!(shared()["start"], at);
+        super::share(None, &[], None);
         assert!(super::SHARED.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_song_a_listener_asked_for_is_kept_until_the_room_plays_it_or_another() {
+        use super::{Cued, cued_heard};
+        let cued = ["youtube:a".to_owned(), "youtube:b".to_owned()];
+        assert_eq!(cued_heard(&[], Some("youtube:old"), "youtube:x"), Cued::None);
+        assert_eq!(cued_heard(&cued, Some("youtube:old"), "youtube:b"), Cued::Taken);
+        // The room's song from before, and an earlier one asked for: on its way still.
+        assert_eq!(cued_heard(&cued, Some("youtube:old"), "youtube:old"), Cued::Coming);
+        assert_eq!(cued_heard(&cued, Some("youtube:old"), "youtube:a"), Cued::Coming);
+        // Another: turned down, or someone else's came after.
+        assert_eq!(cued_heard(&cued, Some("youtube:old"), "youtube:x"), Cued::Passed);
+    }
+
+    #[test]
+    fn the_party_starts_a_song_once_all_who_start_together_have_it_ready() {
+        use super::{CANT, Member, all_ready};
+        let m = |status: &str| Member { id: "x".into(), name: "A".into(), status: status.into(), lead: true };
+        let roster = vec![("ana".to_owned(), m("")), ("bo".to_owned(), m("")), ("older".to_owned(), m(""))];
+        let mut synced = vec![("ana".to_owned(), "youtube:a".to_owned()), ("bo".to_owned(), String::new())];
+        // Bo isn't ready yet; an older noobify, which doesn't say, isn't waited for.
+        assert!(!all_ready(&roster, &synced, "youtube:a"));
+        synced[1].1 = "youtube:a".into();
+        assert!(all_ready(&roster, &synced, "youtube:a"));
+        // Ready for another song is not ready for this one; one that can't play it isn't waited for.
+        assert!(!all_ready(&roster, &synced, "youtube:b"));
+        let roster = vec![("ana".to_owned(), m(CANT)), ("bo".to_owned(), m(CANT))];
+        assert!(all_ready(&roster, &synced, "youtube:b"));
+    }
+
+    #[test]
+    fn a_new_party_lets_everyone_steer_it() {
+        assert!(super::party_open());
+        assert!(super::own_party().open);
     }
 
     #[test]
@@ -3070,13 +3510,17 @@ mod tests {
     fn a_hello_and_a_picture_always_fit_one_message_to_the_relay() {
         let pic = std::sync::Arc::new(vec![0xffu8; crate::profile::MOST_BYTES]);
         let name = "😀".repeat(100);
-        let msg = super::hello_msg("abcdefghijkl", &name, &"S".repeat(200), Some(Some(pic.clone())), u64::MAX);
+        let msg = super::hello_msg("abcdefghijkl", &name, &"S".repeat(200), Some(Some(pic.clone())), u64::MAX, &"y".repeat(300));
         assert!(msg.to_string().len() <= super::MOST_SENT, "{}", msg.to_string().len());
         assert_eq!(msg["ask"]["name"].as_str().unwrap().chars().count(), 32);
         assert_eq!(super::unbase64(msg["ask"]["pic"].as_str().unwrap()).unwrap(), *pic);
         // Without one, or with none any more.
-        assert!(super::hello_msg("abcdefghijkl", "Ana", "", None, 1)["ask"].get("pic").is_none());
-        assert!(super::hello_msg("abcdefghijkl", "Ana", "", Some(None), 1)["ask"]["pic"].is_null());
+        assert!(super::hello_msg("abcdefghijkl", "Ana", "", None, 1, "")["ask"].get("pic").is_none());
+        // It says it starts songs together with the party, and the song it has ready.
+        let hello = super::hello_msg("abcdefghijkl", "Ana", "", None, 1, "youtube:abc");
+        assert!(hello["ask"]["sync"] == true && hello["ask"]["ready"] == "youtube:abc");
+        assert!(super::hello_msg("abcdefghijkl", "Ana", "", None, 1, "")["ask"].get("ready").is_none());
+        assert!(super::hello_msg("abcdefghijkl", "Ana", "", Some(None), 1, "")["ask"]["pic"].is_null());
         // The host hands the largest picture on whole.
         let text = super::base64(&pic);
         let faces = serde_json::json!({"faces": [{"id": "0123456789ab", "pic": text}], "to": "abcdefghijkl"});

@@ -3691,6 +3691,8 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event),
         let mut pcm = child.stdout.take().ok_or("ffmpeg gave no output")?;
         *ctl.decoder.lock().unwrap() = Some(child);
         let (mut frames, mut announced, mut paused) = (0u64, false, false);
+        // The first sound, read while the song is held before it (see below).
+        let mut read_ahead = false;
         let mut told: Option<(u32, std::time::Instant)> = None;
         let mut bytes = [0u8; FRAMES * 8];
         let mut samples = [0f32; FRAMES * 2];
@@ -3759,6 +3761,13 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event),
                 break Some(from_ms + (frames * 1000 / rate) as u32);
             }
             if ctl.paused.load(Ordering::Relaxed) {
+                // Held before its first sound (a song a listening party starts together,
+                // see `along::hold_start`): the decoder's start, which can take most of a
+                // second, is got over with first, so the song starts the moment it is
+                // let go. (A read that fails is failed again below, and dealt with there.)
+                if !announced && !read_ahead && !paused {
+                    read_ahead = pcm.read_exact(&mut bytes).is_ok();
+                }
                 if !paused {
                     paused = true;
                     out.pause(true);
@@ -3771,7 +3780,7 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event),
                 (paused, announced) = (false, false);
                 out.pause(false);
             }
-            if pcm.read_exact(&mut bytes).is_err() {
+            if !std::mem::take(&mut read_ahead) && pcm.read_exact(&mut bytes).is_err() {
                 // Interrupted by a seek or stop, or the audio is over.
                 if stopped() {
                     break None;

@@ -4352,10 +4352,10 @@ impl App {
                 // The host's say over the party.
                 if hosting {
                     ui.add_space(14.0);
-                    let open = config::load().party_control;
+                    let open = crate::along::party_open();
                     ui.horizontal(|ui| {
                         if switch(ui, "Let everyone control", open, "On: everyone in the party can skip, pause, jump in the song and change the queue's order. Off: only you can; everyone can still add songs.") {
-                            config::update(|c| c.party_control = !open);
+                            crate::along::set_party_open(!open);
                         }
                     });
                     ui.add_space(4.0);

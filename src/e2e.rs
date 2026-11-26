@@ -169,7 +169,7 @@ pub fn start() {
                     }
                     "control" => {
                         let on = rest == "on";
-                        crate::config::update(|c| c.party_control = on);
+                        crate::along::set_party_open(on);
                         Ok(())
                     }
                     "unqueue" => {
