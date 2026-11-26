@@ -3,56 +3,148 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>noobify demos</title>
+<title>noobify clips</title>
 <meta name="robots" content="noindex">
 <meta name="color-scheme" content="dark light">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/css/clips.css">
 <link rel="stylesheet" href="gallery.css">
-<script type="module" src="demos.js"></script>
-<script type="module" src="gallery.js"></script>
+<script src="/js/clips.js" defer></script>
 </head>
 <body>
 <main>
-  <h1>noobify demos</h1>
-  <p>Put <code>&lt;div data-demo="visualiser"&gt;&lt;/div&gt;</code> (or <code>lyrics</code>, <code>party</code>, <code>dig</code>, <code>search</code>) on a page, load <code>/demos/demos.js</code> as a module (or any <code>/demos/NAME.js</code>, which starts it), optionally list the ones wanted in <code>data-demos="…"</code> on <code>&lt;html&gt;</code> or <code>&lt;body&gt;</code>, and paint it with <code>--demo-bg</code>, <code>--demo-surface</code>, <code>--demo-border</code>, <code>--demo-text</code>, <code>--demo-dim</code>, <code>--demo-accent</code>, <code>--demo-accent-2</code>, <code>--demo-on-accent</code>, <code>--demo-radius</code> and <code>--demo-font</code>. What's inside the div is shown without script.</p>
-  <div class="palettes" role="group" aria-label="Palette">
-    <button type="button" data-p="" aria-pressed="true">System</button>
-    <button type="button" data-p="a" aria-pressed="false">A Ember glass</button>
-    <button type="button" data-p="b" aria-pressed="false">B Skyline night</button>
-    <button type="button" data-p="c" aria-pressed="false">C Frost</button>
-    <button type="button" data-p="a-day" aria-pressed="false">A by day</button>
-    <button type="button" data-p="b-day" aria-pressed="false">B by day</button>
-    <button type="button" data-p="c-day" aria-pressed="false">C by day</button>
-    <button type="button" data-p="dark" aria-pressed="false">Dark theme</button>
-    <button type="button" data-p="paper" aria-pressed="false">Light theme</button>
-  </div>
-  <div class="grid">
-    <section class="wide">
-      <h2>Visualiser</h2>
-      <p>Stage, Aurora and Classic, drawn as the app draws them, moved by a made-up beat.</p>
-      <div data-demo="visualiser"><p>Stage, a club's wall of light; Aurora, soft light with sparks thrown up by the kicks; or the classic bars.</p></div>
+  <h1>noobify clips</h1>
+  <p>Every clip on the site, in both themes: noobify itself, filmed by a test run (<code>--record</code>), not drawn for the page. Put one on a page as <code>&lt;div class="clip clip-NAME" data-clip="NAME"&gt;</code> holding its poster and an empty <code>&lt;video&gt;</code>, with <code>/css/clips.css</code> and <code>/js/clips.js</code>; it plays while it can be seen, in the page's colours, and stays a still for anyone who asks for less motion.</p>
+    <section>
+      <h2>One search</h2>
+      <p>Typing travis: the songs first, each marked with where it plays from, with a tab for each, then the albums.</p>
+      <div class="pair">
+      <figure>
+        <div class="clip clip-search" data-clip="search" data-tone="dark">
+          <picture>
+            <source type="image/avif" srcset="/img/clips/search-dark.avif">
+            <img src="/img/clips/search-dark.webp" width="918" height="912" loading="lazy" decoding="async" alt="Typing travis into noobify's search: Travis Scott's songs and albums. In the Skyline theme.">
+          </picture>
+          <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+        </div>
+        <figcaption>Skyline theme · <a href="/img/clips/search-dark.webm">WebM</a> · <a href="/img/clips/search-dark.mp4">MP4</a></figcaption>
+      </figure>
+      <figure>
+        <div class="clip clip-search" data-clip="search" data-tone="light">
+          <picture>
+            <source type="image/avif" srcset="/img/clips/search-light.avif">
+            <img src="/img/clips/search-light.webp" width="918" height="912" loading="lazy" decoding="async" alt="Typing travis into noobify's search: Travis Scott's songs and albums. In the Light theme.">
+          </picture>
+          <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+        </div>
+        <figcaption>Light theme · <a href="/img/clips/search-light.webm">WebM</a> · <a href="/img/clips/search-light.mp4">MP4</a></figcaption>
+      </figure>
+      </div>
     </section>
     <section>
       <h2>Synced lyrics</h2>
-      <p>A made-up song lit word by word. Press a line to jump to it.</p>
-      <div data-demo="lyrics"><ol><li>Low sun on the window</li><li>and the radio half asleep</li><li>I kept the songs you gave me</li><li>in a folder, safe and deep</li></ol></div>
+      <p>Now Playing with a made-up song's lyrics, the line being sung lit, over the Stage visualiser.</p>
+      <div class="pair">
+      <figure>
+        <div class="clip clip-lyrics" data-clip="lyrics" data-tone="dark">
+          <picture>
+            <source type="image/avif" srcset="/img/clips/lyrics-dark.avif">
+            <img src="/img/clips/lyrics-dark.webp" width="1192" height="808" loading="lazy" decoding="async" alt="Now Playing: synced lyrics moving up line by line, the line being sung lit. In the Skyline theme.">
+          </picture>
+          <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+        </div>
+        <figcaption>Skyline theme · <a href="/img/clips/lyrics-dark.webm">WebM</a> · <a href="/img/clips/lyrics-dark.mp4">MP4</a></figcaption>
+      </figure>
+      <figure>
+        <div class="clip clip-lyrics" data-clip="lyrics" data-tone="light">
+          <picture>
+            <source type="image/avif" srcset="/img/clips/lyrics-light.avif">
+            <img src="/img/clips/lyrics-light.webp" width="1192" height="808" loading="lazy" decoding="async" alt="Now Playing: synced lyrics moving up line by line, the line being sung lit. In the Light theme.">
+          </picture>
+          <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+        </div>
+        <figcaption>Light theme · <a href="/img/clips/lyrics-light.webm">WebM</a> · <a href="/img/clips/lyrics-light.mp4">MP4</a></figcaption>
+      </figure>
+      </div>
+    </section>
+    <section>
+      <h2>Visualisers</h2>
+      <p>Stage, then Aurora, then the classic bars, stepped through with the button over the cover.</p>
+      <div class="pair">
+      <figure>
+        <div class="clip clip-viz" data-clip="viz" data-tone="dark">
+          <picture>
+            <source type="image/avif" srcset="/img/clips/viz-dark.avif">
+            <img src="/img/clips/viz-dark.webp" width="1600" height="730" loading="lazy" decoding="async" alt="Now Playing with Stage, then Aurora, then the classic bars under the cover. In the Skyline theme.">
+          </picture>
+          <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+        </div>
+        <figcaption>Skyline theme · <a href="/img/clips/viz-dark.webm">WebM</a> · <a href="/img/clips/viz-dark.mp4">MP4</a></figcaption>
+      </figure>
+      <figure>
+        <div class="clip clip-viz" data-clip="viz" data-tone="light">
+          <picture>
+            <source type="image/avif" srcset="/img/clips/viz-light.avif">
+            <img src="/img/clips/viz-light.webp" width="1600" height="730" loading="lazy" decoding="async" alt="Now Playing with Stage, then Aurora, then the classic bars under the cover. In the Light theme.">
+          </picture>
+          <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+        </div>
+        <figcaption>Light theme · <a href="/img/clips/viz-light.webm">WebM</a> · <a href="/img/clips/viz-light.mp4">MP4</a></figcaption>
+      </figure>
+      </div>
+    </section>
+    <section>
+      <h2>Listening party</h2>
+      <p>Made-up friends come in one by one, each with how the song is playing for them, and one asks to join.</p>
+      <div class="pair">
+      <figure>
+        <div class="clip clip-party" data-clip="party" data-tone="dark">
+          <picture>
+            <source type="image/avif" srcset="/img/clips/party-dark.avif">
+            <img src="/img/clips/party-dark.webp" width="1400" height="864" loading="lazy" decoding="async" alt="The party panel: friends coming in one by one, and sol asking to join. In the Skyline theme.">
+          </picture>
+          <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+        </div>
+        <figcaption>Skyline theme · <a href="/img/clips/party-dark.webm">WebM</a> · <a href="/img/clips/party-dark.mp4">MP4</a></figcaption>
+      </figure>
+      <figure>
+        <div class="clip clip-party" data-clip="party" data-tone="light">
+          <picture>
+            <source type="image/avif" srcset="/img/clips/party-light.avif">
+            <img src="/img/clips/party-light.webp" width="1400" height="864" loading="lazy" decoding="async" alt="The party panel: friends coming in one by one, and sol asking to join. In the Light theme.">
+          </picture>
+          <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+        </div>
+        <figcaption>Light theme · <a href="/img/clips/party-light.webm">WebM</a> · <a href="/img/clips/party-light.mp4">MP4</a></figcaption>
+      </figure>
+      </div>
     </section>
     <section>
       <h2>The Dig</h2>
-      <p>The app's own crates, narrowed as its filters narrow them.</p>
-      <div data-demo="dig"><ul><li>Afrobeat, Nigeria, 1970s</li><li>City pop, Japan, 1980s</li><li>Tropicália, Brazil, late 1960s</li></ul></div>
+      <p>Jazz, then Latin America, the 1970s and under 25 thousand plays, picked one after another.</p>
+      <div class="pair">
+      <figure>
+        <div class="clip clip-dig" data-clip="dig" data-tone="dark">
+          <picture>
+            <source type="image/avif" srcset="/img/clips/dig-dark.avif">
+            <img src="/img/clips/dig-dark.webp" width="888" height="798" loading="lazy" decoding="async" alt="The Dig's filters picked one after another. In the Skyline theme.">
+          </picture>
+          <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+        </div>
+        <figcaption>Skyline theme · <a href="/img/clips/dig-dark.webm">WebM</a> · <a href="/img/clips/dig-dark.mp4">MP4</a></figcaption>
+      </figure>
+      <figure>
+        <div class="clip clip-dig" data-clip="dig" data-tone="light">
+          <picture>
+            <source type="image/avif" srcset="/img/clips/dig-light.avif">
+            <img src="/img/clips/dig-light.webp" width="888" height="798" loading="lazy" decoding="async" alt="The Dig's filters picked one after another. In the Light theme.">
+          </picture>
+          <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
+        </div>
+        <figcaption>Light theme · <a href="/img/clips/dig-light.webm">WebM</a> · <a href="/img/clips/dig-light.mp4">MP4</a></figcaption>
+      </figure>
+      </div>
     </section>
-    <section class="wide">
-      <h2>Listening party</h2>
-      <p>Made-up friends come in and fill the queue, each song wearing who added it. Knock to join.</p>
-      <div data-demo="party"><p>maya hosts; juno, rafa.wav, kenji and lou come in one by one and add songs to the party's queue.</p></div>
-    </section>
-    <section class="wide">
-      <h2>One search</h2>
-      <p>Type anything: records first, then YouTube and SoundCloud, each marked with where it plays from.</p>
-      <div data-demo="search"><p>One search across Spotify, YouTube and SoundCloud.</p></div>
-    </section>
-  </div>
 </main>
 </body>
 </html>
