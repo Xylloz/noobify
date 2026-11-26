@@ -751,6 +751,9 @@ fn main() -> eframe::Result {
     if let Some(most) = crate::args::all().skip_while(|a| a != "--probe-lyrics").nth(1) {
         return Ok(probe::lyrics(most.parse().unwrap_or(20)));
     }
+    if let Some(out) = crate::args::all().skip_while(|a| a != "--bank-report").nth(1) {
+        return Ok(probe::bank_report(&out));
+    }
     if crate::args::all().any(|a| a == "--probe-library") {
         return Ok(probe::library());
     }
