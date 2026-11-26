@@ -337,6 +337,8 @@ impl Limiter {
             tests::turned_away(self.name);
             return Err(Limited { service: self.name, minutes: self.minutes() });
         }
+        // (With `--trace`, each request is said, to count what a run asked.)
+        crate::trace(&format!("limits: asking {}", self.name));
         Ok(Pass { of: self, by: By::Gate })
     }
 
