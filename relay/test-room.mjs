@@ -282,6 +282,48 @@ for (let i = 0; i < 35; i++) await say(h7, { heirs: ["first0000001"] });
 await say(h7, { hand: true });
 check(last(l7, "lead")?.lead?.key, "and so does leaving it to the next host");
 
+// REACTIONS: handed on to everyone else in the party, said to be from who sent them (by
+// their id in the party, never the one they ask by), within a sender's limit, and apart
+// from what else they may say; nothing of them kept. A relay that hands them on says so.
+await fresh();
+const hr = await open(`as=host&key=${KEY}&token=${TOKEN}`);
+const ra = await open("as=listener&token=" + TOKEN);
+const rb = await open("as=listener&token=" + TOKEN);
+const rc = await open("as=listener&token=" + TOKEN); // an older noobify: no hello
+check(hr.got[0]?.reacts === true, "reactions: a relay that hands them on says so");
+await say(ra, { ask: { do: "hello", by: "reactor00001", name: "Ra" } });
+const keptBefore = [...kept.keys()].join();
+await say(ra, { react: { e: { heart: 3, fire: 1 } } });
+const raId = (await import("node:crypto")).createHash("sha256").update("noobify member reactor00001").digest("hex").slice(0, 12);
+const heard = last(rb, "react")?.react;
+check(heard?.from === raId && heard.e.heart === 3 && heard.e.fire === 1 && last(hr, "react")?.react?.from === raId, "reactions: a listener's reach everyone else, from their id in the party");
+check(!ra.got.some((m) => m.react) && !JSON.stringify(rb.got).includes("reactor00001"), "reactions: not back to who sent them, and never with the id they ask by");
+await say(hr, { react: { e: { notes: 1 } } });
+check(last(ra, "react")?.react?.from === "host" && last(rc, "react")?.react?.e?.notes === 1, "reactions: the host's go to every listener, an older one's too");
+await say(rc, { react: { e: { wow: 1 } } });
+check(last(rb, "react")?.react?.from === undefined && last(rb, "react")?.react?.e?.wow === 1, "reactions: one who said no hello is said to be from nobody");
+await say(ra, { react: { e: { "<b>": 2, heart: "2", skull: -1, cry: 1.5 } } });
+check(last(rb, "react")?.react?.e?.wow === 1, "reactions: words and counts that aren't are dropped");
+// The limit: eight in a second (three and one gone already), twenty in five.
+await say(ra, { react: { e: { heart: 10 } } });
+check(last(rb, "react").react.e.heart === 4, "reactions: past eight in a second, dropped");
+await say(ra, { react: { e: { heart: 1 } } });
+check(last(rb, "react").react.e.heart === 4 && !ra.got.some((m) => m.slow), "reactions: and nobody told");
+skew += 1000;
+for (let i = 0; i < 3; i++) {
+  await say(ra, { react: { e: { fire: 8 } } });
+  skew += 1000;
+}
+const fires = rb.got.filter((m) => m.react?.e?.fire).map((m) => m.react.e.fire);
+check(fires.join() === "1,8,4", `reactions: twenty in five seconds (${fires.join()})`);
+skew += 4000;
+await say(ra, { react: { e: { fire: 8 } } });
+check(last(rb, "react").react.e.fire === 8, "reactions: and more once they are past");
+for (let i = 0; i < 20; i++) await say(ra, { react: { e: { heart: 1 } } });
+await say(ra, { ask: { do: "next" } });
+check(last(hr, "ask")?.ask?.do === "next" && !ra.got.some((m) => m.slow), "reactions: a stream of them doesn't use up what a listener may ask");
+check([...kept.keys()].join() === keptBefore, "reactions: the room keeps nothing of them");
+
 // Too big: closed. A 0.4.5 listener's hello with its largest picture isn't.
 await fresh();
 const h8 = await open(`as=host&key=${KEY}&token=${TOKEN}`);
