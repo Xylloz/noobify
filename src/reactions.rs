@@ -205,7 +205,8 @@ pub fn outgoing() -> Option<String> {
 
 // ---- Drawing them ----
 
-/// Whether reactions are drawn here ("Show reactions"; sending works either way).
+/// Whether reactions are drawn here ("Show reactions in parties" in Settings, and the
+/// switch under the picker; sending works either way).
 static SHOWN: OnceLock<AtomicBool> = OnceLock::new();
 
 fn shown_flag() -> &'static AtomicBool {
@@ -431,14 +432,31 @@ fn within(origin: Pos2, moved: egui::Vec2, size: f32, bounds: Rect) -> Pos2 {
 }
 
 /// The reaction picker, opened by `button`: one click sends one, and holding one down
-/// (or clicking it again and again) sends a stream. It stays open until clicked away.
+/// (or clicking it again and again) sends a stream. It stays open until clicked away
+/// (or Escape). It opens above the button, its right edge on the button's, so it stays
+/// in the window from the player bar's right end; under them, whether everyone's are
+/// shown here ("Show reactions in parties" in Settings).
 pub fn picker(button: &egui::Response) {
-    egui::Popup::menu(button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+    egui::Popup::menu(button).align(egui::RectAlign::TOP_END).align_alternatives(&[egui::RectAlign::TOP_START]).gap(6.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        let p = crate::theme::pal();
         ui.spacing_mut().item_spacing.x = 2.0;
         ui.horizontal(|ui| {
             for kind in 0..KINDS.len() {
                 pick(ui, kind);
             }
+        });
+        // (As wide as the row of reactions: a layout to the right edge would widen it.)
+        let (line, _) = ui.allocate_exact_size(vec2(ui.min_rect().width(), 26.0), egui::Sense::hover());
+        let on = shown();
+        ui.scope_builder(egui::UiBuilder::new().max_rect(line).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
+            ui.add_space(6.0);
+            if crate::settings::switch(ui, on) {
+                set_shown(!on);
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Show reactions").size(12.0).color(p.dim)).on_hover_text("On: the hearts and emoji anyone in the party sends float up on your screen. Off: none are shown; you can still send yours.");
+            });
         });
     });
 }

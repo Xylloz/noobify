@@ -615,6 +615,13 @@ impl App {
             }
             widget = connected;
         }
+        // (Also under the reaction picker, in a party.)
+        let reactions = crate::reactions::shown();
+        row(ui, "Show reactions in parties", "The hearts and emoji friends send in a listening party float up on your screen. You can send yours either way.", |ui| {
+            if switch(ui, reactions) {
+                crate::reactions::set_shown(!reactions);
+            }
+        });
         self.party_stats_rows(ui, &cfg, widget);
         let mut sound = None;
         row(ui, "SoundCloud", "Your SoundCloud likes and playlists in your library. Type your profile name or paste its link.", |ui| sound = field(ui, "sc-user", &cfg.soundcloud_user, "profile name or link", false));
