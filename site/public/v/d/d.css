@@ -586,25 +586,41 @@ kbd {
 .faq details p b { color: var(--text); }
 @media (min-width: 900px) { .faq { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
-/* The last call: the city again, in a window of its own. */
+/* The last call: the city again, in a window of its own. Its words and buttons on
+   one side; on the other what it needs and how it installs, set as the Stats page
+   sets its figures, a small dim label over the value. */
 .get { padding: 24px 0 96px; }
+@media (min-width: 1024px) { .get { padding: 32px 0 120px; } }
 .get-card {
-  position: relative; isolation: isolate; overflow: hidden; text-align: center;
-  display: grid; justify-items: center; gap: 14px;
-  padding: 64px 22px 48px; border-radius: var(--r-tile); border: 1px solid var(--border);
+  position: relative; isolation: isolate; overflow: hidden;
+  display: grid; gap: 32px; align-items: center;
+  padding: 40px var(--pad); border-radius: var(--r-tile); border: 1px solid var(--border);
 }
 .get-sky { position: absolute; inset: 0; z-index: -2; }
 .get-sky img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 80%; }
 .get-card::before {
   content: ""; position: absolute; inset: 0; z-index: -1;
-  background: linear-gradient(180deg, rgba(11, 13, 21, 0.88) 0%, rgba(11, 13, 21, 0.7) 45%, rgba(11, 13, 21, 0.9) 100%);
+  background: linear-gradient(180deg, rgba(11, 13, 21, 0.86) 0%, rgba(11, 13, 21, 0.72) 50%, rgba(11, 13, 21, 0.92) 100%);
 }
-.get-logo { width: 56px; height: 56px; }
-.get-card h2 { font: 600 clamp(2rem, 4vw, 2.75rem)/1.1 var(--font-display); letter-spacing: -0.02em; }
-.get-card > p { max-width: 32em; color: #c9ccd6; font-size: 1.0625rem; text-wrap: balance; }
-.get-card > .btn { margin-top: 6px; }
-.get-card .meta, .get-card .fine { font-size: 0.875rem; color: var(--dim); }
-.get-card .fine { max-width: 440px; }
+.get-logo { width: 48px; height: 48px; }
+.get-main h2 { margin-top: 20px; font: 600 clamp(2rem, 4vw, 2.75rem)/1.1 var(--font-display); letter-spacing: -0.02em; }
+.get-main > p { margin-top: 12px; max-width: 30em; color: #c9ccd6; font-size: 1.0625rem; }
+.get-main .cta { margin-top: 24px; }
+.get-spec {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px;
+  border-radius: var(--r-tile); border: 1px solid var(--border); overflow: hidden;
+  background: var(--border);
+}
+.get-spec div { display: grid; align-content: start; gap: 2px; padding: 14px 18px; background: rgba(14, 17, 25, 0.82); }
+.get-spec dt { font-size: 0.8125rem; color: var(--dim); }
+.get-spec dd { font-weight: 600; font-size: 0.9375rem; line-height: 1.4; }
+.get-spec .get-warn { grid-column: 1 / -1; }
+.get-spec .get-warn dd { font-weight: 400; color: var(--dim); font-size: 0.875rem; }
+.get-spec .get-warn b { color: var(--text); }
+@media (max-width: 459px) { .get-spec { grid-template-columns: minmax(0, 1fr); } }
+@media (min-width: 960px) {
+  .get-card { grid-template-columns: minmax(0, 1fr) minmax(0, 30rem); gap: 56px; padding: 64px; }
+}
 
 /* Footer. */
 .foot { padding: 48px 0 40px; border-top: 1px solid var(--border); font-size: 0.9375rem; }
