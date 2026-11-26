@@ -7818,47 +7818,123 @@ fn ctl(ui: &mut Ui, icon: &str, size: f32, color: Color32, hint: &str) -> egui::
 /// The music video's timing, there only while the pointer is on the picture: a small
 /// strip in its lower left. Under the record's sound (`under_record`), where the
 /// picture's place is worked out and can be a little off, it nudges the picture 50 ms
-/// earlier or later, says by how much, and goes back to as lined up; and it switches
-/// to the video's own sound, in step by nature. Under the video's own sound it
-/// switches back to the record's. What is set is kept for the song (`video::choose`).
+/// earlier or later (250 with Shift, again and again while held: `held_steps`), says
+/// by how much ("auto": where noobify lined it up), and goes back to that; and it
+/// switches to the video's own sound, in step by nature. Under the video's own sound
+/// it switches back to the record's. What is set is kept for the song (`video::choose`).
 fn sync_ui(ui: &mut Ui, art: Rect, t: &Track, choice: crate::video::Choice, under_record: bool) {
-    use crate::video::{Choice, Sound};
+    use crate::video::{Choice, NUDGE_MAX_MS, Sound};
     let h = 26.0;
-    let label = (choice.nudge_ms != 0).then(|| format!("{:+} ms", choice.nudge_ms));
-    let text_w = if under_record { 58.0 } else { 0.0 };
+    let font = FontId::proportional(11.5);
+    let label = if choice.nudge_ms == 0 { "auto".to_owned() } else { format!("{:+} ms", choice.nudge_ms) };
+    // (As wide as the widest it says, so the strip holds still while it is nudged.)
+    let text_w = if under_record { ui.painter().layout_no_wrap(format!("{:+} ms", -NUDGE_MAX_MS), font.clone(), Color32::WHITE).size().x + 8.0 } else { 0.0 };
     let buttons = if under_record { 3.0 } else { 1.0 } + (choice != Choice::default()) as u8 as f32;
     let strip = Rect::from_min_size(art.left_bottom() + vec2(8.0, -8.0 - h), vec2(buttons * h + text_w + 8.0, h));
     ui.painter().rect_filled(strip, h / 2.0, Color32::from_black_alpha(140));
     let mut at = strip.left() + 4.0;
-    let button = |ui: &mut Ui, at: &mut f32, id: &str, icon: &str, hint: &str| {
-        let r = Rect::from_min_size(pos2(*at, strip.top()), vec2(h, h));
-        *at += h;
-        ctl_at(ui, r, id, icon, 11.0, Color32::WHITE, hint).clicked()
+    let place = |at: &mut f32, w: f32| {
+        let r = Rect::from_min_size(pos2(*at, strip.top()), vec2(w, h));
+        *at += w;
+        r
     };
     let mut set = None;
     if under_record {
-        if button(ui, &mut at, "video-earlier", "\u{f068}", "Show the picture 50 ms earlier") {
-            set = Some(Choice { nudge_ms: choice.nudge_ms - 50, ..choice });
-        }
-        let r = Rect::from_min_size(pos2(at, strip.top()), vec2(text_w, h));
-        at += text_w;
-        let said = label.unwrap_or_else(|| "in step".into());
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, said, FontId::proportional(11.5), Color32::from_white_alpha(200));
-        if button(ui, &mut at, "video-later", "\u{f067}", "Show the picture 50 ms later") {
-            set = Some(Choice { nudge_ms: choice.nudge_ms + 50, ..choice });
-        }
-        if button(ui, &mut at, "video-own-sound", "\u{f008}", "Use the video's own audio for this song (in step by nature, with its intro and scenes)") {
+        let mut nudge = |ui: &mut Ui, r: Rect, id: &str, icon: &str, way: i32, hint: &str| {
+            let resp = ctl_at(ui, r, id, icon, 11.0, Color32::WHITE, hint);
+            let steps = held(ui, &resp);
+            if steps > 0 {
+                let by = if ui.input(|i| i.modifiers.shift) { 250 } else { 50 };
+                set = Some(set.unwrap_or(choice).nudged(way * by * steps as i32));
+            }
+        };
+        nudge(ui, place(&mut at, h), "video-earlier", "\u{f068}", -1, "Show the picture 50 ms earlier (Shift: 250 ms). Hold to keep going");
+        let r = place(&mut at, text_w);
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, &label, font, Color32::from_white_alpha(200));
+        let what = match choice.nudge_ms {
+            0 => "auto: the picture is where noobify lined it up with the song".to_owned(),
+            ms => format!("The picture shows {} ms {} than noobify lined it up", ms.abs(), if ms > 0 { "later" } else { "earlier" }),
+        };
+        hover(ui.interact(r, ui.scope_id().with("video-nudge-said"), Sense::hover()), &what);
+        nudge(ui, place(&mut at, h), "video-later", "\u{f067}", 1, "Show the picture 50 ms later (Shift: 250 ms). Hold to keep going");
+        if ctl_at(ui, place(&mut at, h), "video-own-sound", "\u{f008}", 11.0, Color32::WHITE, "Use the video's own audio for this song (in step by nature, with its intro and scenes)").clicked() {
             set = Some(Choice { sound: Sound::Video, ..choice });
         }
-    } else if button(ui, &mut at, "video-record-sound", "\u{f001}", "Use the song's own audio under the video (the picture is lined up with it)") {
+    } else if ctl_at(ui, place(&mut at, h), "video-record-sound", "\u{f001}", 11.0, Color32::WHITE, "Use the song's own audio under the video (the picture is lined up with it)").clicked() {
         set = Some(Choice { sound: Sound::Song, ..choice });
     }
-    if choice != Choice::default() && button(ui, &mut at, "video-sync-reset", "\u{f0e2}", "Back to as noobify lined it up") {
+    if choice != Choice::default() && ctl_at(ui, place(&mut at, h), "video-sync-reset", "\u{f0e2}", 11.0, Color32::WHITE, "Back to as noobify lined it up").clicked() {
         set = Some(Choice::default());
     }
-    if let Some(c) = set {
+    if let Some(c) = set.filter(|c| *c != choice) {
         crate::video::choose(t, c);
     }
+}
+
+/// How many steps a button held down for `held_ms` has made in all: one as it is
+/// pressed, then, from 400 ms on, ten a second, and from 1.4 s (ten steps later) twenty.
+fn held_steps(held_ms: u64) -> u32 {
+    const FROM: u64 = 400;
+    const FASTER: u64 = 1400;
+    match held_ms {
+        ..FROM => 1,
+        ..FASTER => 2 + ((held_ms - FROM) / 100) as u32,
+        _ => 2 + ((FASTER - FROM) / 100) as u32 + ((held_ms - FASTER) / 50) as u32,
+    }
+}
+
+/// A button held down: when it was pressed (seconds, on any clock), and how many steps
+/// it has made since.
+#[derive(Clone, Copy, Debug)]
+struct Hold {
+    from: f64,
+    made: u32,
+}
+
+impl Hold {
+    fn new(now: f64) -> Self {
+        Self { from: now, made: 0 }
+    }
+
+    /// The steps to make at `now` (see `held_steps`): one as it is pressed, and more
+    /// the longer it is held, however unevenly the frames come.
+    fn steps(&mut self, now: f64) -> u32 {
+        let due = held_steps(((now - self.from).max(0.0) * 1000.0) as u64);
+        let steps = due.saturating_sub(self.made);
+        self.made = self.made.max(due);
+        steps
+    }
+}
+
+/// The steps a button makes this frame while it is held (`Hold`, kept with it while it
+/// is down, on the app's clock).
+fn held(ui: &Ui, resp: &egui::Response) -> u32 {
+    let ctx = ui.ctx();
+    let key = resp.id.with("held");
+    if !resp.is_pointer_button_down_on() {
+        ctx.data_mut(|d| d.remove::<Hold>(key));
+        return 0;
+    }
+    let now = ctx.input(|i| i.time);
+    let mut hold = ctx.data(|d| d.get_temp::<Hold>(key)).unwrap_or(Hold::new(now));
+    let steps = hold.steps(now);
+    ctx.data_mut(|d| d.insert_temp(key, hold));
+    ctx.request_repaint_after(Duration::from_millis(30));
+    steps
+}
+
+#[cfg(test)]
+#[test]
+fn a_held_nudge_waits_then_quickens() {
+    assert_eq!([held_steps(0), held_steps(399), held_steps(400), held_steps(499), held_steps(500)], [1, 1, 2, 2, 3]);
+    assert_eq!([held_steps(1399), held_steps(1400), held_steps(1450), held_steps(2400)], [11, 12, 13, 32]);
+    // On a clock of its own: frames at uneven times make each step once, none lost.
+    let mut hold = Hold::new(100.0);
+    let made: Vec<u32> = [100.0, 100.016, 100.39, 100.41, 100.45, 100.62, 101.42, 101.42, 101.52].iter().map(|now| hold.steps(*now)).collect();
+    assert_eq!(made, [1, 0, 0, 1, 0, 2, 8, 0, 2]);
+    assert_eq!(made.iter().sum::<u32>(), held_steps(1520));
+    // A clock that went back makes nothing more.
+    assert_eq!(hold.steps(99.0), 0);
 }
 
 pub(crate) fn ctl_at(ui: &Ui, rect: Rect, id: &str, icon: &str, size: f32, color: Color32, hint: &str) -> egui::Response {

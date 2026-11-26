@@ -11,7 +11,7 @@
 //! the video is its own telling of the song, and while it is being shown the song
 //! plays the video's own sound instead (`voice`), in step by nature. The listener can
 //! choose either for a song, and nudge the picture against the record's sound
-//! (`Choice`); that is kept beside the song and applied every time.
+//! (`Choice`); that is kept in the profile and applied every time.
 //!
 //! Lining up, and why so. Lengths say too little. Of the videos tried while this was
 //! written, the ones a few seconds longer than their records were the record whole
@@ -597,42 +597,112 @@ pub enum Sound {
 
 /// What the listener set for a song's video: how much later than lined up its
 /// picture shows (ms; earlier when less than nothing), and whose sound plays with it.
-/// Kept beside the song's audio in the bank (a ".sync", which stays as long as the
-/// song is liked or saved, as a version picked by hand does), and applied every time.
+/// Kept in the profile (`choices_file`), not beside the song's audio, so it outlives
+/// the bank letting the audio go, and applied every time.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Choice {
     pub nudge_ms: i32,
     pub sound: Sound,
 }
 
+/// The furthest a nudge goes either way, in ms. The record's sound is played under the
+/// picture by itself only when its place is settled to the ms (`clean`: a 60 ms reach
+/// either side of the 20 ms outline's place); what a nudge is for beyond that is the
+/// listener's own sense of it, a decoder's delay, or a place chosen by hand where the
+/// match was rough. A picture further out than the longest intro the record may sit
+/// behind (`LEAD_MS`) isn't a little off but lined up with the wrong part of the video,
+/// which no nudge mends: another version is ("Wrong version?").
+pub const NUDGE_MAX_MS: i32 = LEAD_MS;
+
+impl Choice {
+    /// This choice with the nudge moved by `by` ms, kept within `NUDGE_MAX_MS`.
+    pub fn nudged(self, by: i32) -> Self {
+        Self { nudge_ms: (self.nudge_ms.saturating_add(by)).clamp(-NUDGE_MAX_MS, NUDGE_MAX_MS), ..self }
+    }
+}
+
+/// How many songs' choices are kept: the latest made. An older one goes first.
+const KEPT_CHOICES: usize = 2000;
+
 /// The choices read so far, by song. (Asked for every frame the video shows.)
 static CHOICES: Mutex<Option<HashMap<String, Choice>>> = Mutex::new(None);
 
-fn choice_file(track: &Track) -> Option<std::path::PathBuf> {
+/// The choices as kept on disk, oldest first: (song's uri, `choice_note`).
+static NOTES: Mutex<Option<Vec<(String, String)>>> = Mutex::new(None);
+
+fn choices_file() -> std::path::PathBuf {
+    // (The tests' own, never the profile's.)
+    #[cfg(test)]
+    let file = crate::store::test_run().join("video-choices.json");
+    #[cfg(not(test))]
+    let file = crate::config::dir().join("video-choices.json");
+    file
+}
+
+/// Where an older noobify kept a song's choice: a ".sync" beside its audio in the bank.
+/// The bank's tidy never knew it (see `bank::BESIDES`), so it stayed behind, unbounded,
+/// as songs came and went; it is taken into `choices_file` the first time it is read.
+fn old_choice_file(track: &Track) -> Option<std::path::PathBuf> {
     Some(crate::youtube::video_note(track)?.with_extension("sync"))
 }
 
-/// A ".sync" read back: "<audio's id> <nudge> <auto|video|song>". The nudge was made
+fn read_notes(file: &std::path::Path) -> Vec<(String, String)> {
+    std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn save_notes(file: &std::path::Path, notes: &[(String, String)]) -> std::io::Result<()> {
+    crate::config::save(file, serde_json::to_vec(notes)?)
+}
+
+/// Puts a song's note last, as the latest, or takes it out (`None`), and keeps only
+/// the latest `KEPT_CHOICES`.
+fn note_down(notes: &mut Vec<(String, String)>, uri: &str, note: Option<String>) {
+    notes.retain(|(u, _)| u != uri);
+    notes.extend(note.map(|n| (uri.to_owned(), n)));
+    let over = notes.len().saturating_sub(KEPT_CHOICES);
+    notes.drain(..over);
+}
+
+/// A song's note in `notes` (kept in `file`), taking in its older ".sync" (`old`) when
+/// it has none yet: the ".sync" goes once its note is safely in `file`.
+fn note_of_song(file: &std::path::Path, notes: &mut Vec<(String, String)>, uri: &str, old: Option<&std::path::Path>) -> Option<String> {
+    if let Some((_, note)) = notes.iter().find(|(u, _)| u == uri) {
+        return Some(note.clone());
+    }
+    let old = old?;
+    let note = std::fs::read_to_string(old).ok()?.trim().to_owned();
+    note_down(notes, uri, Some(note.clone()));
+    if save_notes(file, notes).is_ok() {
+        let _ = std::fs::remove_file(old);
+    }
+    Some(note)
+}
+
+/// A note read back: "<audio's id> <nudge> <auto|video|song>". The nudge was made
 /// against the audio it names, and counts for nothing once the song plays another
-/// upload ("Wrong version?"); whose sound to play stays chosen.
+/// upload ("Wrong version?"); whose sound to play stays chosen. A nudge beyond
+/// `NUDGE_MAX_MS` (one an older noobify let grow) is taken as far as it goes.
 fn read_choice(note: &str, from: Option<&str>) -> Choice {
     let mut words = note.split_whitespace();
-    let (audio, nudge, sound) = (words.next(), words.next().and_then(|n| n.parse().ok()), words.next());
+    let (audio, nudge, sound) = (words.next(), words.next().and_then(|n| n.parse::<i64>().ok()), words.next());
     let sound = match sound {
         Some("video") => Sound::Video,
         Some("song") => Sound::Song,
         _ => Sound::Auto,
     };
-    Choice { nudge_ms: if audio.is_some() && audio == from { nudge.unwrap_or(0) } else { 0 }, sound }
+    let nudge = nudge.unwrap_or(0).clamp(-NUDGE_MAX_MS as i64, NUDGE_MAX_MS as i64) as i32;
+    Choice { nudge_ms: if audio.is_some() && audio == from { nudge } else { 0 }, sound }
 }
 
+/// The note of a choice made against the audio `from` ("-" when the song has none
+/// matched, which no audio's id is: a nudge then counts for nothing).
 fn choice_note(from: &str, c: Choice) -> String {
     let sound = match c.sound {
         Sound::Auto => "auto",
         Sound::Video => "video",
         Sound::Song => "song",
     };
-    format!("{from} {} {sound}", c.nudge_ms)
+    format!("{from} {} {sound}", c.nudge_ms.clamp(-NUDGE_MAX_MS, NUDGE_MAX_MS))
 }
 
 /// What the listener set for this song's video (nothing set: the defaults).
@@ -640,19 +710,31 @@ pub fn choice(track: &Track) -> Choice {
     if let Some(known) = CHOICES.lock().unwrap().get_or_insert_with(HashMap::new).get(&track.uri) {
         return *known;
     }
-    let read = choice_file(track).and_then(|file| std::fs::read_to_string(file).ok()).map(|note| read_choice(&note, crate::youtube::matched_id(track).as_deref())).unwrap_or_default();
+    let file = choices_file();
+    let note = {
+        let mut notes = NOTES.lock().unwrap();
+        let notes = notes.get_or_insert_with(|| read_notes(&file));
+        note_of_song(&file, notes, &track.uri, old_choice_file(track).as_deref())
+    };
+    let read = note.map(|note| read_choice(&note, crate::youtube::matched_id(track).as_deref())).unwrap_or_default();
     CHOICES.lock().unwrap().get_or_insert_with(HashMap::new).insert(track.uri.clone(), read);
     read
 }
 
 /// Keeps what the listener set for this song's video, for every time it plays.
 pub fn choose(track: &Track, c: Choice) {
+    let c = c.nudged(0);
     CHOICES.lock().unwrap().get_or_insert_with(HashMap::new).insert(track.uri.clone(), c);
-    let Some(file) = choice_file(track) else { return };
-    match crate::youtube::matched_id(track) {
-        _ if c == Choice::default() => drop(std::fs::remove_file(file)),
-        Some(from) => drop(crate::config::save(file, choice_note(&from, c))),
-        None => {}
+    let note = (c != Choice::default()).then(|| choice_note(crate::youtube::matched_id(track).as_deref().unwrap_or("-"), c));
+    let file = choices_file();
+    let mut notes = NOTES.lock().unwrap();
+    let notes = notes.get_or_insert_with(|| read_notes(&file));
+    note_down(notes, &track.uri, note);
+    if save_notes(&file, notes).is_ok() {
+        // (An older ".sync" would otherwise be taken in again once this one is let go.)
+        if let Some(old) = old_choice_file(track) {
+            let _ = std::fs::remove_file(old);
+        }
     }
 }
 
@@ -2150,6 +2232,64 @@ mod tests {
         // Another version of the song now: the nudge goes, the sound chosen stays.
         assert_eq!(read_choice(&note, Some("other")), Choice { nudge_ms: 0, sound: Sound::Video });
         assert_eq!(read_choice("", None), Choice::default());
+    }
+
+    #[test]
+    fn a_nudge_goes_no_further_than_three_seconds() {
+        assert_eq!(Choice::default().nudged(2_950).nudged(250).nudge_ms, NUDGE_MAX_MS);
+        assert_eq!(Choice::default().nudged(-99_999).nudge_ms, -NUDGE_MAX_MS);
+        assert_eq!(Choice { nudge_ms: i32::MAX, sound: Sound::Song }.nudged(50), Choice { nudge_ms: NUDGE_MAX_MS, sound: Sound::Song });
+        // An older noobify's note with a nudge grown huge, even past what fits.
+        assert_eq!(read_choice("aud 250000 auto", Some("aud")).nudge_ms, NUDGE_MAX_MS);
+        assert_eq!(read_choice("aud -99999999999 song", Some("aud")), Choice { nudge_ms: -NUDGE_MAX_MS, sound: Sound::Song });
+        assert_eq!(choice_note("aud", Choice { nudge_ms: 7_000, sound: Sound::Auto }), "aud 3000 auto");
+    }
+
+    #[test]
+    fn choices_are_kept_in_the_profile_and_old_ones_taken_in() {
+        let dir = crate::store::test_run().join("choices-kept");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("video-choices.json");
+        let old = dir.join("key.sync");
+        std::fs::write(&old, "aud -150 video\n").unwrap();
+        let mut notes = read_notes(&file);
+        assert!(notes.is_empty());
+        // Read once: the ".sync" moves into the profile's file, and goes.
+        assert_eq!(note_of_song(&file, &mut notes, "deezer:1", Some(&old)).as_deref(), Some("aud -150 video"));
+        assert!(!old.exists());
+        assert_eq!(read_notes(&file), vec![("deezer:1".to_owned(), "aud -150 video".to_owned())]);
+        // From then on it is the profile's that counts, with or without a ".sync".
+        let mut again = read_notes(&file);
+        assert_eq!(note_of_song(&file, &mut again, "deezer:1", None).as_deref(), Some("aud -150 video"));
+        assert_eq!(read_choice("aud -150 video", Some("aud")), Choice { nudge_ms: -150, sound: Sound::Video });
+        // A song with nothing set has no note.
+        assert_eq!(note_of_song(&file, &mut again, "deezer:2", Some(&dir.join("none.sync"))), None);
+        // Written, changed and let go of.
+        note_down(&mut again, "deezer:2", Some(choice_note("aud2", Choice { nudge_ms: 100, sound: Sound::Auto })));
+        note_down(&mut again, "deezer:1", Some(choice_note("aud", Choice { nudge_ms: 0, sound: Sound::Song })));
+        save_notes(&file, &again).unwrap();
+        assert_eq!(read_notes(&file), vec![("deezer:2".to_owned(), "aud2 100 auto".to_owned()), ("deezer:1".to_owned(), "aud 0 song".to_owned())]);
+        note_down(&mut again, "deezer:2", None);
+        assert_eq!(again, vec![("deezer:1".to_owned(), "aud 0 song".to_owned())]);
+        // A song with no audio matched: its sound stays chosen, its nudge counts for nothing.
+        assert_eq!(read_choice(&choice_note("-", Choice { nudge_ms: 300, sound: Sound::Video }), None), Choice { nudge_ms: 0, sound: Sound::Video });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_latest_songs_choices_are_kept() {
+        let mut notes = Vec::new();
+        for k in 0..KEPT_CHOICES + 5 {
+            note_down(&mut notes, &format!("deezer:{k}"), Some("aud 50 auto".into()));
+        }
+        assert_eq!(notes.len(), KEPT_CHOICES);
+        assert_eq!(notes[0].0, "deezer:5", "the oldest went first");
+        // Chosen again, a song becomes the latest, and the oldest left goes next.
+        note_down(&mut notes, "deezer:5", Some("aud 100 auto".into()));
+        note_down(&mut notes, "deezer:new", Some("aud 0 song".into()));
+        assert_eq!((notes.len(), notes[0].0.as_str()), (KEPT_CHOICES, "deezer:7"));
+        assert_eq!(notes[KEPT_CHOICES - 2], ("deezer:5".to_owned(), "aud 100 auto".to_owned()));
     }
 
     #[test]
