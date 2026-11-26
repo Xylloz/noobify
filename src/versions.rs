@@ -133,6 +133,126 @@ fn brackets(text: &str, record: bool, featured: &mut Vec<String>) -> String {
     out
 }
 
+/// Words only ever about an upload, never about the song or which take of it is
+/// heard: "(Official Music Video)", "[HQ]", "【MV】", "(Visualizer)", "(Lyrics)".
+/// Unlike `NOISE`, nothing that tells takes or editions apart: "Remastered",
+/// "Explicit", "Radio Edit", "Mono" and "prod." say something of what is heard.
+const UPLOAD: [&str; 19] = ["official", "oficial", "video", "videoclip", "audio", "lyric", "lyrics", "letra", "visualizer", "visualiser", "mv", "m/v", "hd", "hq", "4k", "1080p", "720p", "60fps", "premiere"];
+
+/// Words said with those ("Official Music Video", "Full Video HD", "Lyrics On
+/// Screen", "4K Upgrade") that make nothing noise on their own ("(Music)").
+const UPLOAD_ALSO: [&str; 12] = ["music", "musical", "full", "new", "with", "on", "screen", "the", "and", "upgrade", "out", "now"];
+
+/// Words that keep a "| …" tail on a title, besides a take's (`TAKES`): they say
+/// which take or edition it is ("| A COLORS SHOW", "| Tiny Desk Concert").
+const TAIL_KEEPS: [&str; 14] = ["remaster", "remastered", "explicit", "clean", "session", "sessions", "show", "concert", "performance", "feat", "ft", "featuring", "mix", "tiny desk"];
+
+/// The words of `text`, lowered: letters and figures in any script ("m/v" one word).
+fn words_of(text: &str) -> Vec<String> {
+    let low = text.to_lowercase();
+    let mut words = Vec::new();
+    for w in low.split(|c: char| !(c.is_alphanumeric() || c == '/')).filter(|w| !w.is_empty()) {
+        if w == "m/v" {
+            words.push(w.to_owned());
+        } else {
+            words.extend(w.split('/').filter(|w| !w.is_empty()).map(str::to_owned));
+        }
+    }
+    words
+}
+
+/// Whether `text` (a bracket's inside, a dash's tail) is only about the upload.
+fn upload_only(text: &str) -> bool {
+    let words = words_of(text);
+    !words.is_empty() && words.iter().all(|w| UPLOAD.contains(&w.as_str()) || UPLOAD_ALSO.contains(&w.as_str())) && words.iter().any(|w| UPLOAD.contains(&w.as_str()))
+}
+
+/// A song title without what is only about its upload, for showing it where it
+/// doesn't fit (the song's own name is never changed): brackets of nothing but that
+/// ("(Official Music Video)", "[HQ]", "【MV】"), a dash's tail of it ("- Official
+/// Video"), the same said at the end without brackets ("Official Music Video"), and
+/// "| …" tails ("| HD", "| Trap Nation") unless they say which take it is ("| Live at
+/// Wembley", "| A COLORS SHOW"). "(feat. …)", "(Remix)", "(Live)", "(Acoustic)",
+/// "(Slowed)", "(Sped Up)", "(Remastered 2011)" and every bracket not wholly the
+/// upload's stay. A title of nothing else is given back whole.
+pub fn without_upload_noise(title: &str) -> String {
+    // Brackets of nothing but the upload (the outermost, with all inside them).
+    let mut out = String::new();
+    let (mut open, mut depth) = (0usize, 0u32);
+    for (i, c) in title.char_indices() {
+        match c {
+            '(' | '[' | '{' | '【' => {
+                if depth == 0 {
+                    open = i;
+                }
+                depth += 1;
+            }
+            ')' | ']' | '}' | '】' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    let whole = &title[open..i + c.len_utf8()];
+                    let inner = &title[open + title[open..].chars().next().map_or(0, char::len_utf8)..i];
+                    out.push_str(if upload_only(inner) { " " } else { whole });
+                }
+            }
+            _ if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    // A bracket left open is the title's own.
+    if depth > 0 {
+        out.push_str(&title[open..]);
+    }
+    // "| …" tails, but those saying which take it is.
+    let mut parts = out.split(" | ");
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        if out.trim().is_empty() || TAKES.iter().chain(TAIL_KEEPS.iter()).any(|w| says(part, w)) {
+            out = format!("{out} | {part}");
+        }
+    }
+    // A dash's tail of nothing but the upload ("- Lyric Video"), of two words or more:
+    // one alone may be the song's name ("India.Arie - Video").
+    let mut parts = dashes_kept(&out);
+    while parts.len() > 2 && upload_only(&parts[parts.len() - 1]) && words_of(&parts[parts.len() - 1]).len() >= 2 {
+        parts.truncate(parts.len() - 2);
+    }
+    let out = parts.concat();
+    // The same said at the end without brackets, "Official" with it: "M83 'Midnight
+    // City' Official video", "YOASOBI「アイドル」Official Music Video".
+    let mut spans = Vec::new();
+    let mut at = None;
+    for (i, c) in out.char_indices().chain(std::iter::once((out.len(), ' '))) {
+        match (c.is_alphanumeric() || c == '/', at) {
+            (true, None) => at = Some(i),
+            (false, Some(start)) => {
+                spans.push((start, out[start..i].to_lowercase()));
+                at = None;
+            }
+            _ => {}
+        }
+    }
+    let said = spans.iter().rev().take_while(|(_, w)| UPLOAD.contains(&w.as_str()) || UPLOAD_ALSO.contains(&w.as_str())).count();
+    let run = &spans[spans.len() - said..];
+    let out = if said >= 2 && said < spans.len() && run.iter().any(|(_, w)| w == "official" || w == "oficial") { &out[..run[0].0] } else { &out[..] };
+    let shown = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    let shown = shown.trim_start_matches(|c: char| c.is_whitespace() || "-–—|:~_,;".contains(c)).trim_end_matches(|c: char| c.is_whitespace() || "-–—|:~_,;([{【".contains(c));
+    if shown.is_empty() { title.to_owned() } else { shown.to_owned() }
+}
+
+/// `text` cut at each dash between words, the dashes kept: [part, dash, part, …].
+fn dashes_kept(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while let Some((at, dash)) = [" - ", " – ", " — ", " -- "].iter().filter_map(|d| rest.find(d).map(|at| (at, *d))).min() {
+        parts.push(rest[..at].to_owned());
+        parts.push(dash.to_owned());
+        rest = &rest[at + dash.len()..];
+    }
+    parts.push(rest.to_owned());
+    parts
+}
+
 /// One space between words, and no stray marks at the ends.
 fn tidy(s: &str) -> String {
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -704,5 +824,66 @@ mod tests {
         assert!(d.query == "feel the love live" && d.found.as_ref().is_some_and(|f| f.as_ref().unwrap().query != "other"));
         d.answered(2, Ok(Found { query: "feel the love live".into(), ..Default::default() }));
         assert_eq!(d.found.unwrap().unwrap().query, "feel the love live");
+    }
+
+    #[test]
+    fn a_title_shown_short_of_room_loses_only_what_is_about_the_upload() {
+        let table: &[(&str, &str)] = &[
+            // Dropped: what only says what kind of upload it is.
+            ("Kanye West - Dark Matter (Official Music Video)", "Kanye West - Dark Matter"),
+            ("Rick Astley - Never Gonna Give You Up (Official Video)", "Rick Astley - Never Gonna Give You Up"),
+            ("Kids See Ghosts - Freeee (Official Audio)", "Kids See Ghosts - Freeee"),
+            ("Juice WRLD - Lucid Dreams (Lyrics)", "Juice WRLD - Lucid Dreams"),
+            ("Daft Punk - Around the World [HQ]", "Daft Punk - Around the World"),
+            ("Tame Impala - Borderline (Visualizer)", "Tame Impala - Borderline"),
+            ("Billie Eilish - bad guy (Official Lyric Video)", "Billie Eilish - bad guy"),
+            ("Linkin Park - Numb [Official Music Video] [4K UPGRADE]", "Linkin Park - Numb"),
+            ("Bad Bunny - Tití Me Preguntó (Video Oficial)", "Bad Bunny - Tití Me Preguntó"),
+            ("Avicii - Wake Me Up (Official Video) | HD", "Avicii - Wake Me Up"),
+            ("Kendrick Lamar - Not Like Us | Trap Nation", "Kendrick Lamar - Not Like Us"),
+            ("Song Name - Official Music Video", "Song Name"),
+            ("M83 'Midnight City' Official video", "M83 'Midnight City'"),
+            ("【MV】YOASOBI「アイドル」Official Music Video", "YOASOBI「アイドル」"),
+            ("Daft Punk - One More Time (Official Video) 🎵✨", "Daft Punk - One More Time 🎵✨"),
+            ("Mark Ronson - Uptown Funk (Official Video) ft. Bruno Mars", "Mark Ronson - Uptown Funk ft. Bruno Mars"),
+            ("Song [M/V]", "Song"),
+            ("Song (Official 4K Video)", "Song"),
+            // Kept: whatever tells one take or edition from another, and anything not
+            // wholly the upload's.
+            ("Kids See Ghosts - Feel The Love (feat. Pusha T) [Official Audio]", "Kids See Ghosts - Feel The Love (feat. Pusha T)"),
+            ("Old Town Road (Remix) (Official Video)", "Old Town Road (Remix)"),
+            ("Nirvana - About a Girl (Live) [HD]", "Nirvana - About a Girl (Live)"),
+            ("Song (Acoustic)", "Song (Acoustic)"),
+            ("Song (Slowed + Reverb)", "Song (Slowed + Reverb)"),
+            ("Song (Sped Up) [Official Audio]", "Song (Sped Up)"),
+            ("Queen – Bohemian Rhapsody (Official Video Remastered)", "Queen – Bohemian Rhapsody (Official Video Remastered)"),
+            ("Coldplay - Viva La Vida (Official Video) [4K Remaster]", "Coldplay - Viva La Vida [4K Remaster]"),
+            ("Here Comes The Sun (Remastered 2019)", "Here Comes The Sun (Remastered 2019)"),
+            ("Bohemian Rhapsody - Remastered 2011", "Bohemian Rhapsody - Remastered 2011"),
+            ("Song (Explicit) [Official Video]", "Song (Explicit)"),
+            ("Love Story (Taylor's Version)", "Love Story (Taylor's Version)"),
+            ("(I Can't Get No) Satisfaction (Official Lyric Video)", "(I Can't Get No) Satisfaction"),
+            ("Fred again.. - Delilah (pull me out of this) (Official Music Video)", "Fred again.. - Delilah (pull me out of this)"),
+            ("Billie Eilish - Ocean Eyes | A COLORS SHOW", "Billie Eilish - Ocean Eyes | A COLORS SHOW"),
+            ("Mac Miller - Small Worlds | NPR Music Tiny Desk Concert", "Mac Miller - Small Worlds | NPR Music Tiny Desk Concert"),
+            ("Song | Live at Wembley | HD", "Song | Live at Wembley"),
+            ("Song (Radio Edit)", "Song (Radio Edit)"),
+            ("Song (Music)", "Song (Music)"),
+            ("Video Killed the Radio Star", "Video Killed the Radio Star"),
+            ("India.Arie - Video", "India.Arie - Video"),
+            ("Charli XCX - Official", "Charli XCX - Official"),
+            ("Lyrics", "Lyrics"),
+            ("Song (Official Video", "Song"),
+            ("Song (Live", "Song (Live"),
+            ("Sigur Rós - Hoppípolla", "Sigur Rós - Hoppípolla"),
+            ("BTS (방탄소년단) 'Dynamite' Official MV", "BTS (방탄소년단) 'Dynamite'"),
+            // Nothing but the upload's words: given back whole, not emptied.
+            ("(Official Music Video)", "(Official Music Video)"),
+            ("[HQ] [Official Audio]", "[HQ] [Official Audio]"),
+            ("", ""),
+        ];
+        for (title, shown) in table {
+            assert_eq!(without_upload_noise(title), *shown, "{title}");
+        }
     }
 }
