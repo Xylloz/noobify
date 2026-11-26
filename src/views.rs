@@ -885,7 +885,7 @@ impl App {
                 self.toggle_mute(&player);
             }
             if was_open {
-                if let Some(v) = paint_bar(ui, vol_bar, &vol, self.volume, p.accent2) {
+                if let Some(v) = paint_bar(ui, vol_bar, &vol, self.volume, p.accent2, &[]) {
                     self.volume = v;
                     self.muted = None;
                     player.set_volume(v);
@@ -918,7 +918,7 @@ impl App {
             let seek = ui.interact(bar, ui.scope_id().with("seek"), Sense::click_and_drag());
             let dur = length;
             let frac = self.seeking.unwrap_or(if dur == 0 { 0.0 } else { pos as f32 / dur as f32 });
-            let picked = paint_bar(ui, bar, &seek, frac, p.accent);
+            let picked = paint_bar(ui, bar, &seek, frac, p.accent, &[]);
             if picked.is_some() && dur > 0 {
                 // (In the song the drag began on: see `seek_in`.)
                 if self.seeking.is_none() {
@@ -4149,7 +4149,7 @@ impl App {
                 if vol_w >= 36.0 {
                     let (rect, vol) = ui.allocate_exact_size(vec2(vol_w, 16.0), Sense::click_and_drag());
                     let vol = hover(vol, "Volume\t↑↓ or scroll");
-                    if let Some(v) = paint_bar(ui, rect, &vol, self.volume, p.accent2) {
+                    if let Some(v) = paint_bar(ui, rect, &vol, self.volume, p.accent2, &[]) {
                         self.volume = v;
                         self.muted = None;
                         player.set_volume(v);
@@ -4258,7 +4258,9 @@ impl App {
         let track = Rect::from_center_size(pos2(cx, full.bottom() - 9.0), vec2(width, 16.0));
         let seek = ui.interact(track, ui.scope_id().with("seek"), Sense::click_and_drag());
         let frac = self.seeking.unwrap_or(if dur == 0 { 0.0 } else { pos as f32 / dur as f32 });
-        let picked = paint_bar(ui, track, &seek, frac, p.accent);
+        // A video's chapters: a notch at each start after the first.
+        let marks: Vec<f32> = if dur == 0 { Vec::new() } else { chapters.iter().skip(1).map(|(ms, _)| *ms as f32 / dur as f32).collect() };
+        let picked = paint_bar(ui, track, &seek, frac, p.accent, &marks);
         if picked.is_some() && dur > 0 {
             // The jump is in the song the drag began on, not one that came on since.
             if self.seeking.is_none() {
@@ -4272,12 +4274,8 @@ impl App {
                 player.seek_in(load, (f * dur as f32) as u32);
             }
         }
-        // Chapter marks: a notch at each start, and the chapter's name under the pointer.
+        // The chapter's name under the pointer.
         if dur > 0 && !chapters.is_empty() {
-            for (ms, _) in chapters.iter().skip(1) {
-                let x = track.left() + track.width() * (*ms as f32 / dur as f32).min(1.0);
-                ui.painter().rect_filled(Rect::from_center_size(pos2(x.round(), track.center().y), vec2(2.0, 8.0)), 0.0, p.bg);
-            }
             if let Some(at) = seek.hover_pos() {
                 let ms = ((at.x - track.left()) / track.width()).clamp(0.0, 1.0) * dur as f32;
                 if let Some((start, name)) = chapters.iter().rev().find(|(start, _)| *start as f32 <= ms) {
@@ -6216,7 +6214,9 @@ fn quick_tiles(ui: &mut Ui, tiles: &[(Kind, Card)], told: bool) -> Option<Nav> {
 
 /// Paints a thin seek/volume bar in `rect`. Returns the fraction under the pointer
 /// while it is pressed.
-fn paint_bar(ui: &Ui, rect: Rect, resp: &egui::Response, frac: f32, color: Color32) -> Option<f32> {
+/// `marks`: where along it notches are cut (a video's chapters), as fractions. They are
+/// drawn under the grab handle, which is always on top.
+fn paint_bar(ui: &Ui, rect: Rect, resp: &egui::Response, frac: f32, color: Color32, marks: &[f32]) -> Option<f32> {
     let p = pal();
     let hot = resp.hovered() || resp.dragged();
     let track = snap(ui, Rect::from_center_size(rect.center(), vec2(rect.width(), if hot { 6.0 } else { 4.0 })));
@@ -6225,6 +6225,10 @@ fn paint_bar(ui: &Ui, rect: Rect, resp: &egui::Response, frac: f32, color: Color
     ui.painter().rect_filled(track, 2.0, p.text.gamma_multiply(if p.light() { 0.24 } else { 0.16 }));
     // Quiet until hovered, then the accent colour and a grab handle.
     ui.painter().rect_filled(filled, 2.0, if hot { color } else { color.gamma_multiply(0.85) });
+    for m in marks {
+        let x = track.left() + track.width() * m.clamp(0.0, 1.0);
+        ui.painter().rect_filled(Rect::from_center_size(pos2(x.round(), track.center().y), vec2(2.0, 8.0)), 0.0, p.bg);
+    }
     if hot {
         ui.painter().circle_filled(pos2(filled.right(), track.center().y), 5.5, p.text);
     }
