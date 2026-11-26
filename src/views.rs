@@ -616,7 +616,7 @@ impl App {
             return;
         }
         let mut soft = ui.new_child(egui::UiBuilder::new().max_rect(area));
-        soft.multiply_opacity(here * wide_strength(pal()));
+        soft.multiply_opacity(here * pal().lit_strength());
         let strip = area.with_min_y(area.top() + area.height() * 0.35);
         // In the theme's own two accents rather than the song's vibe: it is part of the
         // app around the page, not of the song's page.
@@ -5104,21 +5104,6 @@ fn draw_look(scene: &mut crate::scenes::Scene, ui: &Ui, area: Rect, style: u8, b
         crate::scenes::CLASSIC => draw_spectrum(ui, area, bars, peaks, color),
         _ => scene.draw(ui, area, style, bars, peaks, beat, color, glint()),
     }
-}
-
-/// How strongly the visualiser across the app is drawn on this theme. It is seen
-/// fully only in the gaps between the tiles and through each tile's fill as much as
-/// that lets through, so it is made about as faint through every tile (so words on
-/// them read as well as ever) and stronger only where the tiles are near solid.
-/// The light theme's tiles are nearly solid, so it is drawn stronger there, and still
-/// fainter through them: dark ink on paper needs the contrast more than light on dark.
-/// On Midnight nothing else is behind the tiles (no cover, no picture, just black),
-/// so between them it is drawn nearly as brightly as on Now Playing, and its tiles
-/// (`lit_tile`) are just solid enough to keep it as faint through them as elsewhere.
-fn wide_strength(p: theme::Palette) -> f32 {
-    let through = 1.0 - p.lit_tile.a() as f32 / 255.0;
-    let (aim, most) = if p.light() { (0.09, 0.65) } else if p.black() { (0.16, 0.85) } else { (0.16, 0.5) };
-    (aim / through.max(0.01)).clamp(0.25, most)
 }
 
 /// Music made up for when none is heard: `count` bands on a bass-heavy slope, a kick

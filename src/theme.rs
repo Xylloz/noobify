@@ -342,6 +342,22 @@ impl Palette {
         self.bg == Color32::BLACK
     }
 
+    /// How strongly the visualiser across the app is drawn on this theme. It is seen
+    /// fully only in the gaps between the tiles and through each tile's fill
+    /// (`lit_tile`) as much as that lets through, so it is made about as faint through
+    /// every tile (so words on them read as well as ever) and stronger only where the
+    /// tiles are near solid. The light theme's tiles are nearly solid, so it is drawn
+    /// stronger there, and still fainter through them: dark ink on paper needs the
+    /// contrast more than light on dark. On Midnight nothing else is behind the tiles
+    /// (no cover, no picture, just black), so between them it is drawn nearly as
+    /// brightly as on Now Playing, and its lit tiles are just solid enough to keep it
+    /// as faint through them as elsewhere.
+    pub fn lit_strength(&self) -> f32 {
+        let through = 1.0 - self.lit_tile.a() as f32 / 255.0;
+        let (aim, most) = if self.light() { (0.09, 0.65) } else if self.black() { (0.16, 0.85) } else { (0.16, 0.5) };
+        (aim / through.max(0.01)).clamp(0.25, most)
+    }
+
     /// Whether this is a light theme (dark text on a pale background).
     pub fn light(&self) -> bool {
         self.bg.r() as u32 + self.bg.g() as u32 + self.bg.b() as u32 > 384
@@ -925,6 +941,26 @@ mod tests {
         assert_eq!(tile_fill(&MIDNIGHT), MIDNIGHT.lit_tile);
         assert_eq!(tile_fill(&DARK), DARK.tile);
         lit_tiles(0.0);
+    }
+
+    #[test]
+    fn midnight_words_stay_clear_over_the_visualiser_through_its_tiles() {
+        // Relative luminance and contrast ratio, as WCAG counts them.
+        let lum = |c: [f32; 3]| {
+            let lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+            0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+        };
+        let ratio = |a: f32, b: f32| (a.max(b) + 0.05) / (a.min(b) + 0.05);
+        let p = MIDNIGHT;
+        // The brightest the look is drawn: a full bar in the brighter accent, at the
+        // theme's strength, under the lit tile's black.
+        let through = p.lit_strength() * (1.0 - p.lit_tile.a() as f32 / 255.0);
+        let under = lum([p.accent.r(), p.accent.g(), p.accent.b()].map(|v| v as f32 / 255.0 * through)).max(lum([p.accent2.r(), p.accent2.g(), p.accent2.b()].map(|v| v as f32 / 255.0 * through)));
+        let ink = |c: Color32| lum([c.r(), c.g(), c.b()].map(|v| v as f32 / 255.0));
+        assert!(ratio(ink(p.dim), under) >= 4.5, "quiet words: {}", ratio(ink(p.dim), under));
+        assert!(ratio(ink(p.text), under) >= 10.0, "words: {}", ratio(ink(p.text), under));
+        // And between the tiles it is near as bright as on Now Playing.
+        assert!(p.lit_strength() >= 0.8, "{}", p.lit_strength());
     }
 
     #[test]
