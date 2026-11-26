@@ -9,7 +9,9 @@
 //! files, `|` between them); `knock <door>` (a link's ask to listen along, said yes to);
 //! `invite` (the party panel's "Invite someone": its link said, a party started);
 //! `accept`; `next`; `ask <uri> <title>` (a song asked of the host); `unqueue <uri>`;
-//! `remove <name>`; `react <kind>` (a reaction sent, `heart`…); `rejoin` (the last
+//! `remove <name>`, `block <name>`; `open <link>` (a `noobify://` link opened); `paste
+//! <link>` (a party's invite link pasted in the search box); `linkjoins straight|ask`
+//! and `resetlink` (the party panel's "People with the link"); `react <kind>` (a reaction sent, `heart`…); `rejoin` (the last
 //! room followed, on the token it had); `leave`; `end`; `status`; `quit` (the window
 //! closed, as its close button does); `stats <name>` and `statsagain <name>` (a member's
 //! stats card, see `member_stats`), `sharestats on|off`.
@@ -258,13 +260,31 @@ pub fn start() {
                         let t = e2e_track(uri, name);
                         if crate::along::ask(crate::along::Ask::Play(vec![t], 0)) { Ok(()) } else { Err("not listening along".to_owned()) }
                     }
-                    "remove" => match crate::along::party().and_then(|p| p.members.into_iter().find(|m| m.name == rest)) {
+                    "remove" | "block" => match crate::along::party().and_then(|p| p.members.into_iter().find(|m| m.name == rest)) {
                         Some(m) => {
-                            crate::along::remove(&m.id, false);
+                            crate::along::remove(&m.id, what == "block");
                             Ok(())
                         }
                         None => Err(format!("{rest} isn't in the party")),
                     },
+                    // A link opened, as Windows hands noobify one (`noobify://along?…`).
+                    "open" => {
+                        crate::link::open(rest);
+                        Ok(())
+                    }
+                    // A party's invite link pasted in the search box.
+                    "paste" => {
+                        if crate::along::join_link(rest) { Ok(()) } else { Err("not a party's link".to_owned()) }
+                    }
+                    // The party panel's "People with the link", and its "Reset link".
+                    "linkjoins" => {
+                        crate::along::set_link_joins_straight(rest == "straight");
+                        Ok(())
+                    }
+                    "resetlink" => {
+                        crate::along::reset_link();
+                        Ok(())
+                    }
                     "rejoin" => match last_room.clone() {
                         Some(room) => {
                             crate::along::follow(room);
@@ -353,6 +373,8 @@ fn status(player: &crate::player::PlayerHandle) -> serde_json::Value {
         "queue": queue,
         "up_next": up_next,
         "leave_asked": crate::along::leave_asked().map(|t| t.name),
+        // Who asks to join, as the host's asks card shows them (from Discord or a knock).
+        "asking": crate::along::requests().into_iter().map(|r| r.name).collect::<Vec<_>>(),
         "my_id": crate::along::my_public_id(),
     })
 }

@@ -19,6 +19,12 @@
 // may not steer is asked before leaving to play something, and nothing leaves without
 // their yes; one who comes back mid-song comes in where it is; and the host leaving
 // while a file of theirs plays hands the party on without the song starting over.
+// And a party's invite link (its page, "/p/<door>?k=<pass>"): a friend with it joins
+// straight in, unless the host has the link ask first; Reset link has an old one ask;
+// someone blocked is turned down even with it; an older link (/play?d=) and a knock
+// with no pass (an older noobify's) ask as before; and on Discord (a stand-in for it,
+// scripts/fake-discord.mjs, never the real one), a host's status has Discord's Join,
+// which a friend's noobify follows straight in, while an Ask to Join asks the host.
 //
 //   cargo.exe build --release --features e2e --target-dir target/e2e
 //   node scripts/party-e2e.mjs [--exe target/e2e/release/noobify.exe] [--port 8799] [--relay http://localhost:8799]
@@ -38,6 +44,8 @@ const arg = (name, or) => {
 const repo = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const exe = path.resolve(repo, arg("--exe", "target/e2e/release/noobify.exe"));
 const port = Number(arg("--port", "8799"));
+// Windows' own node, for the Discord stand-in (named pipes are Windows').
+const winNode = arg("--node", "/mnt/c/Program Files/nodejs/node.exe");
 const EMPTY_MS = 6000;
 let site = arg("--relay", "");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -201,11 +209,13 @@ function silence(file, secs, tags) {
 let lastLaunch = 0;
 class Noobify {
   // `fresh`: a noobify as someone just onboarded has it, with no name of its own;
-  // `args`: more for its command line; `extra`: settings of its own.
-  constructor(name, { fresh = false, args = [], extra = {} } = {}) {
+  // `args`: more for its command line; `extra`: settings of its own; `env`: more for
+  // its environment (a test's NOOBIFY_* only).
+  constructor(name, { fresh = false, args = [], extra = {}, env = {} } = {}) {
     this.name = name;
     this.fresh = fresh;
     this.args = args;
+    this.env = env;
     this.win = `${base.win}\\${name}`;
     this.wsl = `${base.wsl}/${name}`;
     fs.mkdirSync(`${this.wsl}/noobify`, { recursive: true });
@@ -223,7 +233,8 @@ class Noobify {
     await sleep(Math.max(0, lastLaunch + 4000 - Date.now()));
     lastLaunch = Date.now();
     const q = (s) => `'${s.replace(/'/g, "''")}'`;
-    const ps = `$env:APPDATA=${q(this.win)}; $env:LOCALAPPDATA=${q(this.win)}; $env:NOOBIFY_RELAY=${q(site)}; (Start-Process -FilePath ${q(execFileSync("wslpath", ["-w", exe]).toString().trim())} -ArgumentList ${q(["--offscreen", ...this.args].join(" "))} -PassThru).Id`;
+    const env = Object.entries(this.env).filter(([k]) => /^NOOBIFY_[A-Z_]+$/.test(k)).map(([k, v]) => `$env:${k}=${q(v)}; `).join("");
+    const ps = `$env:APPDATA=${q(this.win)}; $env:LOCALAPPDATA=${q(this.win)}; $env:NOOBIFY_RELAY=${q(site)}; ${env}(Start-Process -FilePath ${q(execFileSync("wslpath", ["-w", exe]).toString().trim())} -ArgumentList ${q(["--offscreen", ...this.args].join(" "))} -PassThru).Id`;
     this.pid = Number(execFileSync("powershell.exe", ["-NoProfile", "-Command", ps]).toString().trim());
     running.push(this.pid);
     await this.saw(/ready$/, 30_000);
@@ -285,6 +296,44 @@ class Noobify {
     console.error(`---- ${this.name} said:\n` + this.lines().slice(-40).join("\n"));
   }
 }
+
+// A stand-in for Discord (scripts/fake-discord.mjs) on a pipe of its own, for one
+// noobify: what it was sent (`sent()`), and what it sends that noobify (`send`).
+async function fakeDiscord(name) {
+  const pipe = `\\\\.\\pipe\\noobify-e2e-${name}-${Math.random().toString(36).slice(2, 10)}`;
+  const out = { win: `${base.win}\\discord-${name}-out.txt`, wsl: `${base.wsl}/discord-${name}-out.txt` };
+  const input = { win: `${base.win}\\discord-${name}-in.txt`, wsl: `${base.wsl}/discord-${name}-in.txt` };
+  fs.writeFileSync(input.wsl, "");
+  const script = execFileSync("wslpath", ["-w", path.join(repo, "scripts/fake-discord.mjs")]).toString().trim();
+  spawn(winNode, [script, pipe, out.win, input.win], { stdio: "ignore", detached: true }).unref();
+  const sent = () => {
+    try {
+      return fs.readFileSync(out.wsl, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+    } catch {
+      return [];
+    }
+  };
+  for (let i = 0; i < 100 && !sent().some((m) => m.listening); i++) await sleep(100);
+  const up = sent().find((m) => m.listening);
+  if (!up) throw new Error(`the Discord stand-in for ${name} didn't start`);
+  running.push(up.pid);
+  return { pipe, sent, send: (msg) => fs.appendFileSync(input.wsl, JSON.stringify(msg) + "\n"), quit: () => fs.appendFileSync(input.wsl, "quit\n") };
+}
+
+// Waits for `f` to give something.
+async function waitFor(f, what, ms = 20_000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const v = await f();
+    if (v) return v;
+    await sleep(250);
+  }
+  throw new Error(`never: ${what}`);
+}
+
+// A party's invite link's door and pass ("/p/<door>?k=<pass>").
+const doorOf = (link) => new URL(link).pathname.split("/")[2];
+const passOf = (link) => new URL(link).searchParams.get("k");
 
 // ---- The party ----
 const timed = {};
@@ -629,8 +678,8 @@ try {
     await newbie.start();
     ivy.say("invite");
     const link = (await ivy.saw(/invite (\S+)$/))[1];
-    const invited = new URL(link).searchParams.get("d");
-    check(/\/play\?d=/.test(link) && invited === (await ivy.status()).door, "a host with nothing playing has an invite link to its party's page, at its room's door");
+    const invited = doorOf(link);
+    check(new URL(link).pathname === `/p/${invited}` && invited === (await ivy.status()).door, "a host with nothing playing has an invite link to its party's page, at its room's door");
     await ivy.saw(/along: sharing in the room/);
     const before = usage([ivy, newbie]);
     newbie.say(`knock ${invited}`);
@@ -668,7 +717,7 @@ try {
     await yuki.saw(/along: a friend knocked/);
     await sleep(1000);
     yuki.say("invite");
-    const invited = new URL((await yuki.saw(/invite (\S+)$/))[1]).searchParams.get("d");
+    const invited = doorOf((await yuki.saw(/invite (\S+)$/))[1]);
     nova.say(`knock ${invited}`);
     await yuki.saw(/along: a friend knocked/);
     yuki.say("accept");
@@ -682,10 +731,122 @@ try {
     const said = (await nova.saw(/knock said (.*)$/))[1];
     check(/isn't reachable/.test(said) && !/sharing/.test(said), "a knock at a host gone without a word is told its noobify isn't reachable");
   });
-  ari.say("quit");
-  newbie.say("quit");
-  nova.say("quit");
-  ivy.say("quit");
+  // ---- The party's invite link ----
+  // Ivy's party (Newbie in it) has its link; Lou has noobify, and the link.
+  const lou = new Noobify("Lou");
+  all.push(lou);
+  const following = async (who) => (await who.status()).following;
+  const leaves = async (who) => {
+    who.say("leave");
+    await waitFor(async () => (await following(who)) === null, `${who.name} leaves`);
+    await sleep(1500);
+  };
+  const asks = async (host, name) => waitFor(async () => (await host.status()).asking.includes(name), `${host.name} is asked by ${name}`);
+  let link;
+  await step("link", async () => {
+    await lou.start();
+    // (A song on: the page shows it, and friends in say who they are.)
+    for (const n of [ivy, newbie, lou]) n.say(`songs ${base.win}\\songs`);
+    ivy.say("pick youtube:e2eSeven Seven");
+    await newbie.saw(/plays youtube:e2eSeven/, 15_000);
+    ivy.say("invite");
+    link = (await ivy.saw(/invite (\S+)$/))[1];
+    const door = (await ivy.status()).door;
+    check(doorOf(link) === door && /^[A-Za-z0-9_-]{16,64}$/.test(passOf(link)) && link === `${site}/p/${door}?k=${passOf(link)}`, "a party's invite link is its page, with the party's pass");
+    // What the page opens: noobify, at the party, with the pass.
+    const page = await fetch(`${site}/p/${door}?k=${passOf(link)}`);
+    const html = await page.text();
+    const opens = html.match(/id="go" data-app href="([^"]+)"/)?.[1].replaceAll("&#38;", "&");
+    check(page.status === 200 && opens === `noobify://along?d=${door}&k=${passOf(link)}`, "its page opens noobify at the party, with the pass");
+    check(html.includes("<h1>Seven</h1>") && /(Ivy&#39;s|A) listening party · 2 of 10 in it/.test(html) && /og:title" content="Seven/.test(html), `and shows what it plays now, and how full it is (${html.includes("Ivy&#39;s") ? "and whose" : "its host's name not in what it shares"})`);
+    lou.say(`open ${opens}`);
+    await ivy.saw(/along: a friend with the invite link: let in/);
+    await lou.saw(/along: listening along/);
+    await waitFor(async () => (await ivy.status()).members.includes("Lou"), "Lou in Ivy's party");
+    check((await following(lou)) === door && !(await ivy.status()).asking.length, "a friend opening the link joins straight in, the host asked nothing");
+    await leaves(lou);
+    // The host has the link ask first.
+    ivy.say("linkjoins ask");
+    lou.say(`open ${opens}`);
+    await ivy.saw(/along: a friend knocked$/);
+    await asks(ivy, "Lou");
+    check((await following(lou)) === null, "with \"Ask me first\", the link asks the host");
+    ivy.say("accept");
+    await lou.saw(/along: listening along/);
+    await leaves(lou);
+    // A new link: the old one asks.
+    ivy.say("linkjoins straight");
+    ivy.say("resetlink");
+    await ivy.saw(/along: made a new invite link/);
+    lou.say(`open ${opens}`);
+    await ivy.saw(/along: a friend knocked$/);
+    await asks(ivy, "Lou");
+    check((await following(lou)) === null, "after Reset link, the old link asks");
+    ivy.say("accept");
+    await lou.saw(/along: listening along/);
+    await leaves(lou);
+    ivy.say("invite");
+    const fresh = (await ivy.saw(/invite (\S+)$/))[1];
+    check(doorOf(fresh) === door && passOf(fresh) !== passOf(link), "and the invite link is a new one");
+    // The new link, pasted in the search box: straight in.
+    lou.say(`paste ${fresh}`);
+    await ivy.saw(/along: a friend with the invite link: let in/);
+    await lou.saw(/along: listening along/);
+    await waitFor(async () => (await ivy.status()).members.includes("Lou"), "Lou in Ivy's party");
+    check((await following(lou)) === door, "the new link pasted in noobify's search joins straight in");
+    // Blocked: turned down, link or not.
+    ivy.say("block Lou");
+    await lou.saw(/along: the host took this noobify out of the party/);
+    await sleep(1500);
+    lou.say(`paste ${fresh}`);
+    await ivy.saw(/along: a knock by a name blocked in this party: turned down/);
+    const said = (await lou.saw(/knock said (.*)$/))[1];
+    check((await following(lou)) === null && !(await ivy.status()).members.includes("Lou"), `someone blocked is turned down, even with the link (told: ${said})`);
+    // An older link, its song's page at the party's door (/play?d=): still the party, and
+    // asks; as does a knock with no pass at all (an older noobify's).
+    const old = await fetch(`${site}/play?d=${door}`);
+    const oldHtml = await old.text();
+    const oldOpens = oldHtml.match(/href="(noobify:\/\/along[^"]*)"/)?.[1].replaceAll("&#38;", "&") || "";
+    check(old.status === 200 && oldOpens.startsWith(`noobify://along?d=${door}&t=Seven`) && !oldOpens.includes("k=") && oldHtml.includes("<h1>Seven</h1>") && old.headers.get("cache-control") === "no-store", "an older link to the party (/play?d=) still opens it, and shows what it plays now");
+    check((await knockAt(door)) === 101, "a knock with no pass gets in to wait");
+    await ivy.saw(/along: a friend knocked$/);
+    check(!(await ivy.status()).members.includes("e2e"), "and is asked about, as before the link had a pass");
+  });
+
+  // ---- Discord's Join (a stand-in for Discord: never the real one) ----
+  const deeDiscord = await fakeDiscord("dee");
+  const daxDiscord = await fakeDiscord("dax");
+  const dee = new Noobify("Dee", { env: { NOOBIFY_DISCORD_PIPE: deeDiscord.pipe }, extra: { discord: true } });
+  // (Started by Discord for a friend's Join, as Discord does: `--discord`.)
+  const dax = new Noobify("Dax", { args: ["--discord"], env: { NOOBIFY_DISCORD_PIPE: daxDiscord.pipe }, extra: { discord: true } });
+  all.push(dee, dax);
+  await step("discord", async () => {
+    await dee.start();
+    dee.say(`party ${songs.join("|")}`);
+    await dee.saw(/along: sharing in the room/);
+    const door = (await dee.status()).door;
+    const status = () => deeDiscord.sent().filter((m) => m.cmd === "SET_ACTIVITY").at(-1)?.args?.activity;
+    const shown = await waitFor(() => status()?.secrets?.join && status(), "Dee's status with Discord's Join");
+    const secret = shown.secrets.join;
+    check(secret.startsWith(`${door}.`) && /^[A-Za-z0-9_-]{16,64}$/.test(secret.slice(door.length + 1)) && !("buttons" in shown) && shown.party?.size?.[1] === 10, "a host's Discord status has Discord's own Join (the door and pass), not the buttons");
+    check(!JSON.stringify({ ...shown, secrets: null }).includes(secret.slice(door.length + 1)), "and the pass is nowhere else on it");
+    // A friend clicks Join: Discord starts their noobify, which joins straight in.
+    await dax.start();
+    daxDiscord.send({ evt: "ACTIVITY_JOIN", data: { secret } });
+    await dee.saw(/along: a friend with the invite link: let in/);
+    await dax.saw(/along: listening along/);
+    check((await following(dax)) === door, "a friend's Join on Discord joins straight in");
+    await waitFor(() => status()?.party?.size?.[0] === 2, "Dee's status says 2 in the party");
+    // Someone's Ask to Join still asks the host, whose yes Discord is told.
+    deeDiscord.send({ evt: "ACTIVITY_JOIN_REQUEST", data: { user: { id: "200000000000000002", username: "asker" } } });
+    await asks(dee, "asker");
+    dee.say("accept");
+    await waitFor(() => deeDiscord.sent().some((m) => m.cmd === "SEND_ACTIVITY_JOIN_INVITE" && m.args?.user_id === "200000000000000002"), "Discord told of the yes");
+    check(true, "an Ask to Join on Discord asks the host, and their yes goes back to Discord");
+  });
+  deeDiscord.quit();
+  daxDiscord.quit();
+  for (const n of [ari, newbie, nova, ivy, lou, dee, dax]) n.say("quit");
   await sleep(1500);
 } catch (e) {
   if (!failed) console.error(t(), "FAIL", e.message);
