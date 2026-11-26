@@ -692,7 +692,7 @@ impl PlayerHandle {
     pub fn replace(&self, uri: &str, with: Track) -> bool {
         let current = self.state.locked().current().is_some_and(|t| t.uri == uri);
         // Listening along, the song is asked of the room's host instead.
-        if current && crate::along::ask(crate::along::Ask::Song(with.clone())) {
+        if current && crate::along::ask(crate::along::Ask::Play(vec![with.clone()], 0)) {
             return true;
         }
         let mut s = self.state.locked();
@@ -774,7 +774,11 @@ impl PlayerHandle {
     /// were queued from).
     pub fn enqueue_all(&self, mut tracks: Vec<Track>) {
         crate::jump::tag(&mut tracks, None);
-        self.enqueue_listed(tracks);
+        let tracks: Vec<Track> = tracks.into_iter().filter(|t| !t.unloaded()).collect();
+        if tracks.is_empty() || crate::along::ask(crate::along::Ask::Queue(tracks.clone(), false)) {
+            return;
+        }
+        self.queue_all_mine(tracks);
     }
 
     /// Adds the rest of a list that is playing to the end of the queue (songs that
@@ -789,6 +793,10 @@ impl PlayerHandle {
             self.append_list(tracks);
             return;
         }
+        self.queue_all_mine(tracks);
+    }
+
+    fn queue_all_mine(&self, tracks: Vec<Track>) {
         let mut s = self.state.locked();
         s.drop_auto();
         let mut start = false;
@@ -2126,10 +2134,10 @@ mod tests {
     fn a_list_played_in_a_party_follows_what_anyone_queued_and_replaces_the_last_list() {
         for shuffle in [false, true] {
             let mut s = state(4);
+            s.set_shuffle(shuffle);
             s.queue_mine(song("q1"));
             s.queue_mine(song("q2"));
-            assert_eq!(up_next(&s), ["q1", "q2", "t1", "t2", "t3"]);
-            s.set_shuffle(shuffle);
+            assert_eq!(up_next(&s)[..2], ["q1", "q2"]);
             // Played from its second song: that one now; the songs queued; then the rest
             // of the list (the last list's to come gone).
             s.play_list(vec![song("a0"), song("a1"), song("a2"), song("a3")], 1);

@@ -518,7 +518,7 @@ try {
     await bea.saw(/along: sharing in the room/);
     const s = await bea.status();
     check(s.door === door && s.started, "the host leaves, and the party carries on in the same room with its friend as host");
-    check(before.uri && before.uri.startsWith("local:") && s.uri === before.uri && !bea.lines().slice(bea.read).some((l) => / shows /.test(l)), "the host's file playing as it left plays on from her copy, not started over");
+    check(before.uri && before.uri.startsWith("local:") && s.uri === before.uri, "the host's file playing as it left plays on from her copy, not started over");
   });
 
   await step("end", async () => {

@@ -310,7 +310,7 @@ pub fn look_for(t: &Track) -> Option<Track> {
     if let Some(found) = found(t) {
         return found;
     }
-    let here = find_here(t, &crate::local::all());
+    let here = find_here(t, &crate::local::all(), |uri| !crate::local::missing(uri));
     note(&match &here {
         Some(h) if crate::local::is_local(&h.uri) => format!("{} plays here from a file of this PC's", t.name),
         Some(h) => format!("{} plays here as {}", t.name, h.uri),
@@ -321,15 +321,16 @@ pub fn look_for(t: &Track) -> Option<Track> {
 }
 
 /// `look_for`'s finding, among the files of this PC's (`files`): the very file (this
-/// noobify's own song), else a file that is the same song, else the catalogue's record.
-fn find_here(t: &Track, files: &[Track]) -> Option<Track> {
+/// noobify's own song), else a file that is the same song and still `there`, else the
+/// catalogue's record.
+fn find_here(t: &Track, files: &[Track], there: impl Fn(&str) -> bool) -> Option<Track> {
     if !is_private(&t.uri) {
         return None;
     }
     if let Some(mine) = files.iter().find(|f| crate::local::is_local(&f.uri) && format!("{PRIVATE}{}", private_id(&f.uri)) == t.uri) {
         return Some(mine.clone());
     }
-    if let Some(copy) = files.iter().find(|f| very_song(t, f) && !crate::local::missing(&f.uri)) {
+    if let Some(copy) = files.iter().find(|f| very_song(t, f) && there(&f.uri)) {
         return Some(copy.clone());
     }
     // (A test of the party asks no catalogue: it says which records there are.)
@@ -612,7 +613,17 @@ fn start_when_ready() {
         Some(c) => c.start = Some(start),
         None => return,
     }
-    note(&format!("the party starts the song together, {} ms after it was chosen{}", waited.as_millis() + START_LEAD as u128, if here && everyone { "" } else { " (not waiting for everyone any longer)" }));
+    // (Who it didn't wait for any longer, by name.)
+    let late: Vec<String> = {
+        let synced = SYNCED.lock().unwrap();
+        let roster = ROSTER.lock().unwrap();
+        let mut late: Vec<String> = roster.iter().filter(|(by, _)| !all_ready(&[(by.clone(), Member::default())], &synced, &shared)).map(|(_, m)| m.name.clone()).collect();
+        if !here {
+            late.insert(0, "this noobify".into());
+        }
+        late
+    };
+    note(&format!("the party starts the song together, {} ms after it was chosen{}", waited.as_millis() + START_LEAD as u128, if here && everyone { String::new() } else { format!(" (not waiting for {} any longer)", late.join(", ")) }));
     WAKE.notify_one();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(START_LEAD as u64));
@@ -3473,13 +3484,12 @@ mod tests {
         assert_eq!((shared.name.as_str(), shared.artists.as_str(), shared.duration_ms, shared.art.as_deref()), ("Lonely Tune", "Nobody Known", 140_000, None));
         assert_eq!(shared_uri(&file.uri), shared.uri);
         assert!(!serde_json::to_string(&shared).unwrap().contains("someone"));
-        // The noobify it is from finds that very file; another, a file of the same song;
-        // one without, nothing (the test asks no catalogue).
+        // The noobify it is from finds that very file; another, a file of the same song.
+        // (One without asks the catalogue, which the party's e2e test covers.)
         let copy = song("local:00000000000000bb", "Nobody Known", "Lonely Tune", 141);
         let other = song("local:00000000000000cc", "Nobody Known", "Another Tune", 140);
-        assert_eq!(find_here(&shared, &[other.clone(), file.clone()]).map(|t| t.uri), Some(file.uri.clone()));
-        assert_eq!(find_here(&shared, &[other.clone(), copy.clone()]).map(|t| t.uri), Some(copy.uri.clone()));
-        assert!(find_here(&shared, &[other]).is_none());
+        assert_eq!(find_here(&shared, &[other.clone(), file.clone()], |_| true).map(|t| t.uri), Some(file.uri.clone()));
+        assert_eq!(find_here(&shared, &[other.clone(), copy.clone()], |_| true).map(|t| t.uri), Some(copy.uri.clone()));
         // A song found here for it is named to the room as that file is.
         super::keep_found(&shared, Some(copy.clone()));
         assert_eq!(shared_uri(&copy.uri), shared.uri);
