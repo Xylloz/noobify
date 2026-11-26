@@ -6647,9 +6647,13 @@ fn quick_tiles(ui: &mut Ui, tiles: &[(Kind, Card)], told: bool) -> Option<Nav> {
         ui.painter().rect_stroke(rect, 5.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
         let art = Rect::from_min_size(rect.min, vec2(h, h));
         let corners = egui::CornerRadius { nw: 5, sw: 5, ne: 0, se: 0 };
-        match &c.art {
-            Some(url) => art_image(ui, url, art).corner_radius(corners).paint_at(ui, art),
-            None => cover(ui, art, None, 5.0, &c.name, *kind),
+        match (&c.art, kind) {
+            // An artist (a search's top card): their picture round, as artists' are,
+            // else their initial on a disc of their name's colour.
+            (Some(url), Kind::Artist) => cover(ui, art.shrink(7.0), Some(url), (h - 14.0) / 2.0, &c.name, *kind),
+            (None, Kind::Artist) => initial_disc(ui, art.shrink(7.0), &c.name),
+            (Some(url), _) => art_image(ui, url, art).corner_radius(corners).paint_at(ui, art),
+            (None, _) => cover(ui, art, None, 5.0, &c.name, *kind),
         }
         let text = Rect::from_min_max(pos2(art.right() + 12.0, rect.top()), pos2(rect.right() - 10.0, rect.bottom()));
         if told {
@@ -6674,6 +6678,19 @@ fn quick_tiles(ui: &mut Ui, tiles: &[(Kind, Card)], told: bool) -> Option<Nav> {
         }
     }
     picked
+}
+
+/// Someone without a picture: the first letter of their name on a disc of a colour of
+/// its own (as a party's people without one are shown, see `recap`).
+fn initial_disc(ui: &Ui, rect: Rect, name: &str) {
+    let p = pal();
+    let fill = theme::tint(name);
+    let fill = if p.light() { fill.lerp_to_gamma(Color32::from_gray(90), 0.25) } else { fill.lerp_to_gamma(Color32::WHITE, 0.22) };
+    ui.painter().circle_filled(rect.center(), rect.width() / 2.0, fill);
+    let letter: String = name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into());
+    let luma = (0.299 * fill.r() as f32 + 0.587 * fill.g() as f32 + 0.114 * fill.b() as f32) / 255.0;
+    let ink = if luma > 0.55 { Color32::from_gray(24) } else { Color32::WHITE };
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, letter, FontId::new(rect.width() * 0.46, theme::bold()), ink);
 }
 
 /// Where the lists files can be dropped on are this frame: a list's row in the library,

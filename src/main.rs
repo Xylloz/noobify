@@ -134,6 +134,9 @@ enum Kind {
 fn nav_for(kind: Kind, card: &Card) -> Nav {
     match kind {
         Kind::Album => Nav::Album(card.id.clone()),
+        // An artist known only by their YouTube channel or SoundCloud profile (a
+        // search's top card, see `search::Meant`): the channel's way to their page.
+        Kind::Artist if card.id.starts_with("https://") => Nav::Channel(card.clone()),
         Kind::Artist => Nav::Artist(card.clone()),
         Kind::Playlist => Nav::Playlist(card.clone()),
         Kind::Liked => Nav::Liked,
@@ -3090,13 +3093,15 @@ impl App {
                     Nav::Search(q) => {
                         // Everything is asked at the same time (see `search`).
                         let (found, sounds) = search::songs(Arc::new(search::Web(Some(api.clone()))), &q, true)?;
-                        let search::Songs { tracks, lead, from_spotify, from_youtube, from_catalogue, meant, spotify: found, albums, artists } = found;
-                        let sub = if let Some((a, _)) = &meant {
-                            format!("Songs from the album {} by {}, then {from_youtube} from YouTube", a.name, a.sub)
-                        } else if !from_catalogue { format!("{from_spotify} from Spotify, {from_youtube} from YouTube") } else if lead > 0 { format!("{lead} records, then {from_youtube} from YouTube") } else { format!("{from_youtube} from YouTube") };
+                        // The album and the artist the search names, as cards at the top.
+                        let top = search::top_cards(&q, found.meant.as_ref().map(|m| &m.0), found.artist.as_ref());
+                        let tile = |(artist, c): (bool, Card)| (if artist { Kind::Artist } else { Kind::Album }, c);
+                        let sub = search::subtitle(&found, top.iter().find(|c| c.0).map(|c| &c.1));
+                        let named_artist = top.iter().any(|c| c.0);
+                        let mut tiles: Vec<(Kind, Card)> = top.into_iter().map(tile).collect();
+                        let search::Songs { tracks, from_catalogue, meant, spotify: found, albums, artists, .. } = found;
                         youtube::warm(&tracks);
-                        let tiles = meant.iter().map(|(a, _)| (Kind::Album, a.clone())).collect();
-                        send(Msg::Page(id, Page { label: "search", title: format!("\"{q}\""), sub, tracks, tiles, ..Default::default() }));
+                        send(Msg::Page(id, Page { label: "search", title: format!("\"{q}\""), sub, tracks, tiles: tiles.clone(), ..Default::default() }));
                         let r = found.unwrap_or_default();
                         let (mut albums, mut artists) = if from_catalogue { (albums, artists) } else { (r.albums, r.artists) };
                         // Naming an album, its artist leads the artists, and those only
@@ -3135,6 +3140,19 @@ impl App {
                         let sounds: Vec<Card> = sound_tracks.iter().map(youtube::video_card).collect();
                         if !sounds.is_empty() {
                             send(Msg::Section(id, shelf("On SoundCloud", Kind::YtVideo, sounds)));
+                        }
+                        // An artist only SoundCloud knows (a producer, say): their card
+                        // beside the album's, once its answer is here.
+                        if !named_artist {
+                            let artist = search::meant_on_soundcloud(&q, &sound_tracks);
+                            let album = tiles.iter().find(|t| t.0 == Kind::Album).map(|t| t.1.clone());
+                            let top = search::top_cards(&q, album.as_ref(), artist.as_ref());
+                            if top.iter().any(|c| c.0) {
+                                tiles = top.into_iter().map(tile).collect();
+                                send(Msg::Tiles(id, tiles));
+                            }
+                        }
+                        if !sound_tracks.is_empty() {
                             send(Msg::Tracks(id, sound_tracks));
                         }
                         Ok(())

@@ -462,6 +462,9 @@ fn sound_api_tracks(v: &Value) -> (Vec<(Track, u64)>, Vec<(String, bool)>) {
     let mut answers = Vec::new();
     for t in v["collection"].as_array().into_iter().flatten() {
         let Some(id) = t["id"].as_u64().map(|n| n.to_string()) else { continue };
+        if let (Some(at), Some(face)) = (t["user"]["permalink_url"].as_str().filter(|u| u.contains("//soundcloud.com/")), t["user"]["avatar_url"].as_str().filter(|u| u.contains("-large."))) {
+            FACES.lock().unwrap().insert(at.to_owned(), face.replace("-large.", "-t500x500."));
+        }
         let open = t["policy"].as_str() != Some("BLOCK")
             && t["media"]["transcodings"].as_array().into_iter().flatten().any(|c| !c["snipped"].as_bool().unwrap_or(false) && matches!(c["format"]["protocol"].as_str(), Some("hls" | "progressive")));
         answers.push((id.clone(), open));
@@ -850,6 +853,22 @@ pub fn channel_page(at: &str) -> Result<Channel, String> {
         None if found.tracks.is_empty() => Err(CHANNEL_EMPTY.to_owned()),
         None => Ok(found),
     }
+}
+
+/// Pictures of the SoundCloud profiles its answers named this run, by profile link.
+static FACES: Mutex<std::collections::BTreeMap<String, String>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// The picture of the channel or profile at `link` when it is known already: from a
+/// SoundCloud answer this run, or its page as kept (see `channel_page`). Never asks.
+pub fn channel_face(link: &str) -> Option<String> {
+    if !link.starts_with("https://") {
+        return None;
+    }
+    if let Some(face) = FACES.lock().unwrap().get(link) {
+        return Some(face.clone());
+    }
+    let (_, page): (u64, Channel) = serde_json::from_slice(&std::fs::read(kept_file(&format!("channel {link}"))).ok()?).ok()?;
+    page.art
 }
 
 /// What a failed listing of a channel says, for the page: `CHANNEL_GONE` for one that
