@@ -223,7 +223,7 @@ impl Limiter {
     /// Leave to ask this service one thing; while it limits noobify, why not, and
     /// nothing is sent. Every request of a service goes through here.
     pub fn gate(&'static self) -> Result<Pass, Limited> {
-        if self.limited() {
+        if self.limited() || sealed() {
             #[cfg(test)]
             tests::turned_away(self.name);
             return Err(Limited { service: self.name, minutes: self.minutes() });
@@ -305,6 +305,14 @@ fn nothing() {}
 static PRETEND: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 /// Reads `--pretend-limit` (once, at the start).
+/// Whether this is a test run (`--offscreen`) that may not reach YouTube, SoundCloud
+/// and the rest: none may unless started with `--net`, so tests and screenshots never
+/// spend the PC's standing with them (one refused test run limits the player too).
+fn sealed() -> bool {
+    static SEALED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SEALED.get_or_init(|| crate::offscreen() && !crate::args::all().any(|a| a == "--net"))
+}
+
 pub fn pretend_from_args() {
     let Some(list) = crate::args::all().skip_while(|a| a != "--pretend-limit").nth(1) else { return };
     let now = crate::now_secs();
