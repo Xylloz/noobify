@@ -14,7 +14,9 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const check = (ok, what) => { if (!ok) { console.error("FAIL", what); process.exit(1); } console.log("ok  ", what); };
 
 const TOK = "tok" + Math.random().toString(36).slice(2, 14) + "abcdefgh";
-const host = await open(`as=host&key=hostkey0123456789abcd&token=${TOK}`);
+// (A key of its own each run: a room that ended is never opened again, by its key either.)
+const KEY = "hostkey" + Math.random().toString(36).slice(2, 14) + "abcd";
+const host = await open(`as=host&key=${KEY}&token=${TOK}`);
 await host.send(JSON.stringify({ now: { track: { uri: "youtube:abc", name: "One" }, start: 1, playing: true } }));
 await wait(300);
 const a = await open(`as=listener&token=${TOK}`);

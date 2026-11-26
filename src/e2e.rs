@@ -11,10 +11,19 @@
 //! `remove <name>`; `rejoin` (the last
 //! room followed, on the token it had); `leave`; `end`; `status`; `quit` (the window
 //! closed, as its close button does).
+//!
+//! For a party's timing: `songs <dir>` (songs anyone in the party can play,
+//! `youtube:e2e<Name>` playing `<dir>\<Name>.wav`, as if fetched); `fetch <ms>` (how long
+//! fetching one takes here); `pick <uri> <title>` (a song played as a click plays it);
+//! `control on|off` (whether everyone steers the party hosted here). Each change of the
+//! song shown, and each start of its sound, is said with the time (`shows`, `plays`: ms
+//! since 1970, the same clock for every noobify on the PC).
 
 use crate::api::Track;
 use std::io::{Read, Seek, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 static OUT: Mutex<Option<Instant>> = Mutex::new(None);
@@ -26,6 +35,55 @@ pub fn said(what: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::config::dir().join("e2e-out.txt")) {
         let _ = writeln!(f, "{at:7.2} {what}");
     }
+}
+
+/// Now, in ms since 1970.
+fn unix_ms() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())
+}
+
+/// Where the test's songs are (`songs`), and how long one takes to come (`fetch`).
+static SONGS: Mutex<Option<PathBuf>> = Mutex::new(None);
+static FETCH_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The file a test's song (`youtube:e2e<Name>`) plays from, in place of YouTube.
+pub fn song(uri: &str) -> Option<PathBuf> {
+    let name = uri.strip_prefix("youtube:e2e")?;
+    let path = SONGS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.join(format!("{name}.wav"));
+    path.exists().then_some(path)
+}
+
+/// A test's song is on its way: it takes as long as `fetch` says (or until it is let go of).
+pub fn fetching(path: &Path, stop: &AtomicBool) {
+    if SONGS.lock().unwrap_or_else(|e| e.into_inner()).as_deref().is_none_or(|dir| path.parent() != Some(dir)) {
+        return;
+    }
+    let until = Instant::now() + Duration::from_millis(FETCH_MS.load(Ordering::Relaxed));
+    while Instant::now() < until && !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Says when the song shown changes, and when its sound starts.
+fn watch(player: crate::player::PlayerHandle) {
+    std::thread::spawn(move || {
+        let (mut shown, mut played) = (None, None);
+        loop {
+            std::thread::sleep(Duration::from_millis(5));
+            let s = player.state.lock().unwrap_or_else(|e| e.into_inner());
+            let current = s.current().map(|t| t.uri.clone());
+            let sounds = s.playing && !s.loading;
+            drop(s);
+            if current != shown {
+                said(&format!("shows {} {}", current.as_deref().unwrap_or("-"), unix_ms()));
+                (shown, played) = (current.clone(), None);
+            }
+            if sounds && played != current {
+                said(&format!("plays {} {}", current.as_deref().unwrap_or("-"), unix_ms()));
+                played = current;
+            }
+        }
+    });
 }
 
 /// Starts taking the test's lines, once the player is there.
@@ -41,6 +99,7 @@ pub fn start() {
             }
         };
         said("ready");
+        watch(player.clone());
         let path = crate::config::dir().join("e2e-in.txt");
         let mut read = 0u64;
         let mut last_room = None;
@@ -91,6 +150,28 @@ pub fn start() {
                         player.next();
                         Ok(())
                     }
+                    "songs" => {
+                        *SONGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(PathBuf::from(rest));
+                        Ok(())
+                    }
+                    "fetch" => match rest.parse() {
+                        Ok(ms) => {
+                            FETCH_MS.store(ms, Ordering::Relaxed);
+                            Ok(())
+                        }
+                        Err(_) => Err("fetch <ms>".to_owned()),
+                    },
+                    "pick" => {
+                        let (uri, name) = rest.split_once(' ').unwrap_or((rest, "Picked"));
+                        said(&format!("picked {uri} {}", unix_ms()));
+                        player.play_tracks(vec![e2e_track(uri, name)], 0);
+                        Ok(())
+                    }
+                    "control" => {
+                        let on = rest == "on";
+                        crate::along::set_party_open(on);
+                        Ok(())
+                    }
                     "unqueue" => {
                         let at = player.state.lock().unwrap_or_else(|e| e.into_inner()).queue.iter().position(|t| t.uri == rest);
                         match at {
@@ -103,7 +184,7 @@ pub fn start() {
                     }
                     "ask" => {
                         let (uri, name) = rest.split_once(' ').unwrap_or((rest, "Asked"));
-                        let t = Track { uri: uri.to_owned(), name: name.to_owned(), artists: "e2e".into(), duration_ms: 200_000, ..Default::default() };
+                        let t = e2e_track(uri, name);
                         if crate::along::ask(crate::along::Ask::Song(t)) { Ok(()) } else { Err("not listening along".to_owned()) }
                     }
                     "remove" => match crate::along::party().and_then(|p| p.members.into_iter().find(|m| m.name == rest)) {
@@ -148,6 +229,12 @@ pub fn start() {
             }
         }
     });
+}
+
+/// A song of the test's, as a song from YouTube would be (its album known: nothing is
+/// looked up for it).
+fn e2e_track(uri: &str, name: &str) -> Track {
+    Track { uri: uri.to_owned(), name: name.to_owned(), artists: "e2e".into(), album: "e2e".into(), album_id: "e2e".into(), duration_ms: 200_000, ..Default::default() }
 }
 
 /// How things are here, for the test: the room (followed, or this noobify's own), who is

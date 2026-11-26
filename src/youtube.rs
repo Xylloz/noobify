@@ -2148,6 +2148,10 @@ pub(crate) fn key_of(source: &Source) -> String {
 /// Where this track's audio would come from on YouTube. A Spotify song is matched by
 /// artist and title when `match_spotify` is set, and is `None` otherwise.
 pub fn source_for(track: &Track, match_spotify: bool) -> Option<Source> {
+    #[cfg(feature = "e2e")]
+    if let Some(path) = crate::e2e::song(&track.uri) {
+        return Some(Source::File(path));
+    }
     if crate::local::is_local(&track.uri) {
         // (Not found, the path it had: playing it then says it's missing.)
         let path = crate::local::path(&track.uri).or_else(|| crate::local::entry(&track.uri).map(|e| e.path.into()))?;
@@ -2182,6 +2186,11 @@ pub fn is_banked(track: &Track) -> bool {
     // A local song is on this PC already, wherever the bank is.
     if crate::local::is_local(&track.uri) {
         return !crate::local::missing(&track.uri);
+    }
+    // (So is an e2e run's song: it plays while YouTube refuses this PC, as the bank's do.)
+    #[cfg(feature = "e2e")]
+    if crate::e2e::song(&track.uri).is_some() {
+        return true;
     }
     source_for(track, true).is_some_and(|s| own_audio(&key_of(&s)))
 }
@@ -3678,6 +3687,10 @@ pub fn play(source: Source, volume: Arc<AtomicU32>, hold: impl Fn(Duration) -> b
                 }
             }
         }
+        #[cfg(feature = "e2e")]
+        if let Source::File(path) = &source {
+            crate::e2e::fetching(path, &shared.stop);
+        }
         let cache = ensure(source);
         if let Err(e) = stream(&cache, &shared, &volume, &hold, &on, &mut waited) {
             // (Not for a song already skipped past: a newer one is on.)
@@ -3735,6 +3748,8 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
         let mut pcm = child.stdout.take().ok_or("ffmpeg gave no output")?;
         *ctl.decoder.lock().unwrap() = Some(child);
         let (mut frames, mut announced, mut paused) = (0u64, false, false);
+        // The first sound, read while the song is held before it (see below).
+        let mut read_ahead = false;
         let mut told: Option<(u32, std::time::Instant)> = None;
         let mut bytes = [0u8; FRAMES * 8];
         let mut samples = [0f32; FRAMES * 2];
@@ -3810,6 +3825,13 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
                 break Some(from_ms + (frames * 1000 / rate) as u32);
             }
             if ctl.paused.load(Ordering::Relaxed) {
+                // Held before its first sound (a song a listening party starts together,
+                // see `along::hold_start`): the decoder's start, which can take most of a
+                // second, is got over with first, so the song starts the moment it is
+                // let go. (A read that fails is failed again below, and dealt with there.)
+                if !announced && !read_ahead && !paused {
+                    read_ahead = pcm.read_exact(&mut bytes).is_ok();
+                }
                 if !paused {
                     paused = true;
                     out.pause(true);
@@ -3822,7 +3844,7 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
                 (paused, announced) = (false, false);
                 out.pause(false);
             }
-            if pcm.read_exact(&mut bytes).is_err() {
+            if !std::mem::take(&mut read_ahead) && pcm.read_exact(&mut bytes).is_err() {
                 // Interrupted by a seek or stop, or the audio is over.
                 if stopped() {
                     break None;

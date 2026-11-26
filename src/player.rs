@@ -833,6 +833,12 @@ impl PlayerHandle {
         self.seek_in(self.load_number(), ms);
     }
 
+    /// Starts the song held at its start for a listening party (see `along::hold_start`),
+    /// when the party starts it.
+    pub fn play_held(&self) {
+        let _ = self.tx.send(Cmd::Play);
+    }
+
     /// Which start of a song this is (see `Cmd::LoadCurrent`). A jump is made in the
     /// song it was meant for: one dragged to on the seek bar while the song changed
     /// would otherwise land at that point of the next song.
@@ -1204,6 +1210,9 @@ impl Engine {
         if let Some(stand) = &stand {
             crate::trace(&format!("audio: {} plays from its stand-in, {}", track.uri, stand.uri()));
         }
+        // In a listening party a new song is got ready and held at its start, so that
+        // everyone in it starts it together (see `along::hold_start`).
+        let held = crate::along::hold_start(&track.uri);
         if let Some(source) = source {
             if let Some(p) = &self.player {
                 p.stop();
@@ -1219,6 +1228,7 @@ impl Engine {
                 let _ = tx.send(Cmd::Yt(number, ev));
                 notify();
             });
+            playback.pause(held);
             self.yt = Some((number, playback));
             self.ahead(&track);
             return;
@@ -1226,7 +1236,7 @@ impl Engine {
         match (self.connect().await, SpotifyUri::from_uri(spotify_uri.as_deref().unwrap_or(&track.uri))) {
             (Ok(player), Ok(uri)) => {
                 self.spotify_loads += 1;
-                player.load(uri, true, 0);
+                player.load(uri, !held, 0);
             }
             (Err(e), _) => self.fail(e),
             (_, Err(e)) => self.fail(format!("Cannot play this track: {e}")),
@@ -1331,6 +1341,13 @@ impl Engine {
             youtube::Event::Paused(ms) => {
                 s.playing = false;
                 s.set_pos(ms);
+                // Paused before it started: held at its start for a listening party, and
+                // ready (still getting ready, as far as the screen goes, till it starts).
+                if s.loading
+                    && let Some(t) = s.current()
+                {
+                    crate::along::primed(&t.uri);
+                }
             }
             youtube::Event::Ended => {
                 if s.advance(true) {
@@ -1592,7 +1609,10 @@ impl Engine {
             }
             PlayerEvent::Paused { position_ms, .. } => {
                 s.playing = false;
-                (s.loading, s.slow, self.waiting) = (false, None, None);
+                // (Held at its start for a listening party: ready, and getting ready still
+                // as far as the screen goes, till it starts. See `along::hold_start`.)
+                let held = s.loading && s.current().is_some_and(|t| crate::along::primed(&t.uri));
+                (s.loading, s.slow, self.waiting) = (held, None, None);
                 s.set_pos(position_ms);
             }
             PlayerEvent::Seeked { position_ms, .. }
