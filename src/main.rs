@@ -412,6 +412,9 @@ struct App {
     lib_rail: bool,
     /// How the library lists what isn't pinned (see `config::lib_sort`).
     lib_sort: arrange::LibSort,
+    /// When each thing in the library was last played from, as its Recently played
+    /// shows it (held while the pointer is over the library).
+    lib_played: arrange::HeldPlays,
     /// The library closed altogether (see `config::lib_hidden`).
     lib_hidden: bool,
     /// The library opened full on Now Playing, where it shows folded at first (and where
@@ -1616,7 +1619,12 @@ impl App {
             lib_narrow: false,
             lib_edge_drag: false,
             recent: Vec::new(),
-            history: HISTORY.read(Vec::clone),
+            history: {
+                let history = HISTORY.read(Vec::clone);
+                arrange::seed_plays(&history);
+                history
+            },
+            lib_played: arrange::HeldPlays::default(),
             heard_uri: String::new(),
             nav: None,
             back: Vec::new(),
@@ -2091,10 +2099,6 @@ impl App {
         self.popular_all = false;
         self.releases_loading = false;
         self.playing_from = None;
-        // (For the library's Recently played.)
-        if let Nav::Playlist(Card { id, .. }) | Nav::Album(id) | Nav::Artist(Card { id, .. }) | Nav::YouTube(id) = &nav {
-            arrange::opened(id);
-        }
 
         // Pages that need no network.
         match &nav {
@@ -3470,6 +3474,8 @@ impl App {
         let party = along::following().is_some() || along::started();
         let from = track.from.as_deref().filter(|_| !party).cloned();
         let (at, heard) = (now_secs(), jump::Heard { track: Track { from: None, ..track.clone() }, from });
+        // (And the library's Recently played, by the same list.)
+        arrange::note_play(heard.from.as_ref(), at);
         self.change_history(move |history| {
             history.retain(|(_, t)| t.uri != heard.uri);
             history.insert(0, (at, heard.clone()));
@@ -3717,9 +3723,6 @@ impl App {
     /// The play button on a cover. A video plays alone (songs like it follow, as a
     /// radio would pick them); anything else is fetched and played from its first song.
     fn play_card(&mut self, ctx: &egui::Context, kind: Kind, c: Card) {
-        if matches!(kind, Kind::Playlist | Kind::Album | Kind::Artist | Kind::YtList) {
-            arrange::opened(&c.id);
-        }
         if kind == Kind::YtVideo && youtube::is_record(&c.id) {
             let (tx, ctx) = (self.tx.clone(), ctx.clone());
             std::thread::spawn(move || {

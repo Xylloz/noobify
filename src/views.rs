@@ -1370,7 +1370,9 @@ impl App {
                 listed.extend(list.iter().map(|c| (kind, Pin::new(shelf, &c.id), c)));
             }
         }
-        crate::arrange::library_order(&mut listed, self.lib_sort, |(_, _, c)| c);
+        // (Not moved from under the pointer: see `HeldPlays`.)
+        let pointer_over = ui.rect_contains_pointer(ui.max_rect());
+        crate::arrange::library_order(&mut listed, self.lib_sort, |(_, _, c)| c, self.lib_played.get(pointer_over));
         let (listed, pins) = crate::pinned::ordered(&crate::pinned::all(), listed, |(_, key, _)| key.clone());
         let mut pin: Option<(Pin, bool)> = None;
         let mut rename = None;

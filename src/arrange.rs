@@ -326,8 +326,8 @@ pub fn added_words(at: u64, now: u64) -> String {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LibSort {
-    /// Last opened or played from first; what was never opened keeps its usual order
-    /// after them.
+    /// Last played from first (a song began from it; opening it alone doesn't count);
+    /// what was never played from keeps its usual order after them.
     #[default]
     Played,
     /// Last put in the library first: saved, followed or made.
@@ -354,33 +354,87 @@ fn opened_file() -> std::path::PathBuf {
     crate::config::dir().join("library-opened.json")
 }
 
-/// When each thing in the library (by its id) was last opened or played from, in
-/// unix seconds, for its Recently played.
-static OPENED: crate::store::Store<HashMap<String, u64>> = crate::store::Store::new(opened_file, "when your library was last played");
+fn played_file() -> std::path::PathBuf {
+    crate::config::dir().join("library-played.json")
+}
 
-/// Notes that the library's `id` was opened or played from just now.
-pub fn opened(id: &str) {
-    let now = crate::now_secs();
-    OPENED.edit_if(|all| {
-        let was = all.insert(id.to_owned(), now);
-        ((), was != Some(now))
+/// When each thing in the library (by its id) was last played from, in unix seconds,
+/// for its Recently played: when a song began playing from it, as Jump back in notes
+/// (`jump::Source`, the list a queue was started from). Opening it alone doesn't count.
+static PLAYED: crate::store::Store<HashMap<String, u64>> = crate::store::Store::new(played_file, "when your library was last played");
+
+/// Notes that a song began playing at `at`, from the list `from` it was started from
+/// (`None`: one started on its own, queued by hand, picked by the player or a party).
+pub fn note_play(from: Option<&crate::jump::Source>, at: u64) {
+    let Some(from) = from else { return };
+    PLAYED.edit_if(|all| {
+        let was = all.insert(from.card.id.clone(), at);
+        ((), was != Some(at))
     });
 }
 
-/// `items` put in `sort`'s order, `card` saying what each one is. Stable: alike, and
-/// with nothing to sort by (never opened, no date, no creator), they keep the order
-/// they came in, after the rest.
-pub fn library_order<T>(items: &mut [T], sort: LibSort, card: impl Fn(&T) -> &crate::api::Card) {
-    let opened = OPENED.read(|all| all.clone());
-    library_order_with(items, sort, card, &opened);
+/// When each thing in the library was last played from (see `note_play`).
+pub fn played_times() -> HashMap<String, u64> {
+    PLAYED.read(HashMap::clone)
 }
 
-fn library_order_with<T>(items: &mut [T], sort: LibSort, card: impl Fn(&T) -> &crate::api::Card, opened: &HashMap<String, u64>) {
+/// The first time noobify runs with plays noted: what is known of them from before.
+/// Within the history Jump back in reads (`history`, a month of it), the plays it holds
+/// and nothing else, so what was only opened there doesn't count; before the oldest of
+/// them, when each thing was last opened or played from, as Recently played went by
+/// until then (`library-opened.json`, left as it is). Plays from then on take over.
+pub fn seed_plays(history: &[(u64, crate::jump::Heard)]) {
+    if played_file().exists() {
+        return;
+    }
+    let opened: HashMap<String, u64> = std::fs::read(opened_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let seeded = seeded(&opened, history);
+    // (Kept even when there's nothing, so this is done once.)
+    PLAYED.edit(|all| {
+        for (id, at) in seeded {
+            let had = all.entry(id).or_insert(at);
+            *had = (*had).max(at);
+        }
+    });
+}
+
+fn seeded(opened: &HashMap<String, u64>, history: &[(u64, crate::jump::Heard)]) -> HashMap<String, u64> {
+    let since = history.iter().map(|(at, _)| *at).min();
+    let mut out: HashMap<String, u64> = opened.iter().filter(|(_, at)| since.is_none_or(|since| **at < since)).map(|(id, at)| (id.clone(), *at)).collect();
+    for (at, heard) in history {
+        if let Some(from) = &heard.from {
+            let had = out.entry(from.card.id.clone()).or_insert(*at);
+            *had = (*had).max(*at);
+        }
+    }
+    out
+}
+
+/// The plays Your Library's Recently played goes by, as read last while the pointer
+/// was away from the library: a song starting from a row as it's clicked doesn't move
+/// that row (and the rest) out from under the pointer. It moves once the pointer goes.
+#[derive(Default)]
+pub struct HeldPlays(Option<HashMap<String, u64>>);
+
+impl HeldPlays {
+    pub fn get(&mut self, pointer_over: bool) -> &HashMap<String, u64> {
+        if self.0.is_none() || !pointer_over {
+            self.0 = Some(played_times());
+        }
+        self.0.get_or_insert_default()
+    }
+}
+
+/// `items` put in `sort`'s order, `card` saying what each one is, `played` when each
+/// was last played from (see `HeldPlays`). Stable: alike, and with nothing to sort by
+/// (never played from, no date, no creator), they keep the order they came in, after
+/// the rest.
+pub fn library_order<T>(items: &mut [T], sort: LibSort, card: impl Fn(&T) -> &crate::api::Card, played: &HashMap<String, u64>) {
     let by = |c: &crate::api::Card| -> Option<By> {
         let words = |s: &str| Some(By::Words(s.trim().to_lowercase())).filter(|w| *w != By::Words(String::new()));
         match sort {
             // (Newest first: counted down from the top.)
-            LibSort::Played => opened.get(&c.id).map(|at| By::Number(u64::MAX - at)),
+            LibSort::Played => played.get(&c.id).map(|at| By::Number(u64::MAX - at)),
             LibSort::Added => Some(By::Number(u64::MAX - c.added)).filter(|_| c.added > 0),
             LibSort::Name => words(&c.name),
             // (An artist is no one's creation; their own name sorts them.)
@@ -406,7 +460,7 @@ mod tests {
         let items = vec![card("a", "beta", "Zed", 0), card("b", "Alpha", "", 300), card("c", "gamma", "amy", 100), card("d", "Delta", "Artist", 200)];
         let ids = |sort, opened: &HashMap<String, u64>| {
             let mut got = items.clone();
-            library_order_with(&mut got, sort, |c| c, opened);
+            library_order(&mut got, sort, |c| c, opened);
             got.iter().map(|c| c.id.as_str()).collect::<String>()
         };
         let opened: HashMap<String, u64> = [("c".to_owned(), 50), ("a".to_owned(), 90)].into();
@@ -416,6 +470,69 @@ mod tests {
         assert_eq!(ids(LibSort::Name, &opened), "badc");
         // (amy, Delta the artist, Zed; the playlist with no creator last.)
         assert_eq!(ids(LibSort::Creator, &opened), "cdab");
+    }
+
+    fn source(kind: crate::Kind, id: &str) -> crate::jump::Source {
+        crate::jump::Source { kind, card: card(id, id, "", 0) }
+    }
+
+    /// The library's ids in Recently played's order, as it reads the plays noted.
+    fn recently_played(items: &[crate::api::Card], played: &HashMap<String, u64>) -> Vec<String> {
+        let mut got = items.to_vec();
+        library_order(&mut got, LibSort::Played, |c| c, played);
+        got.into_iter().map(|c| c.id).collect()
+    }
+
+    #[test]
+    fn recently_played_moves_a_list_up_when_a_song_starts_from_it_and_only_then() {
+        crate::store::test_profile();
+        let items = vec![card("rp-album", "Album", "", 0), card("rp-list", "List", "", 0), card("rp-artist", "Artist", "Artist", 0)];
+        let at = crate::now_secs();
+        note_play(Some(&source(crate::Kind::Album, "rp-album")), at);
+        assert_eq!(recently_played(&items, &played_times())[0], "rp-album");
+        // A song on its own (queued by hand, picked by the player, a party's) moves
+        // nothing; nor does opening a list, which notes nothing at all.
+        note_play(None, at + 5);
+        assert_eq!(recently_played(&items, &played_times())[0], "rp-album");
+        // Played from the list: it's first.
+        note_play(Some(&source(crate::Kind::Playlist, "rp-list")), at + 10);
+        assert_eq!(recently_played(&items, &played_times())[..2], ["rp-list", "rp-album"]);
+        // Played from the artist's page, as its songs are tagged there: the artist.
+        let mut songs = vec![crate::api::Track { uri: "spotify:track:x".into(), ..Default::default() }];
+        crate::jump::tag(&mut songs, Some(source(crate::Kind::Artist, "rp-artist")));
+        note_play(songs[0].from.as_deref(), at + 20);
+        assert_eq!(recently_played(&items, &played_times()), ["rp-artist", "rp-list", "rp-album"]);
+    }
+
+    #[test]
+    fn the_library_doesnt_reorder_under_the_pointer() {
+        crate::store::test_profile();
+        let items = vec![card("hp-a", "A", "", 0), card("hp-b", "B", "", 0)];
+        let at = crate::now_secs();
+        note_play(Some(&source(crate::Kind::Album, "hp-a")), at);
+        let mut held = HeldPlays::default();
+        assert_eq!(recently_played(&items, held.get(false))[0], "hp-a");
+        // A song starts from B as its row is clicked: the rows stay put while the
+        // pointer is over them, and move once it's gone.
+        note_play(Some(&source(crate::Kind::Album, "hp-b")), at + 1);
+        assert_eq!(recently_played(&items, held.get(true))[0], "hp-a");
+        assert_eq!(recently_played(&items, held.get(false))[0], "hp-b");
+    }
+
+    #[test]
+    fn plays_from_before_come_from_the_history_and_older_opens() {
+        let heard = |at: u64, from: Option<&str>| (at, crate::jump::Heard { track: Default::default(), from: from.map(|id| source(crate::Kind::Playlist, id)) });
+        // The history goes back to 1000: within it, only what was played counts.
+        let history = vec![heard(3000, Some("played")), heard(2000, None), heard(1500, Some("played")), heard(1000, Some("artist"))];
+        let opened: HashMap<String, u64> = [("played", 2500), ("only-opened", 2800), ("long-ago", 400), ("artist", 600)].into_iter().map(|(id, at)| (id.to_owned(), at)).collect();
+        let seeded = seeded(&opened, &history);
+        assert_eq!(seeded.get("played"), Some(&3000));
+        assert_eq!(seeded.get("only-opened"), None);
+        // Before the history, the opens are all there is.
+        assert_eq!(seeded.get("long-ago"), Some(&400));
+        assert_eq!(seeded.get("artist"), Some(&1000));
+        // No history yet: the opens as they were.
+        assert_eq!(super::seeded(&opened, &[]).len(), 4);
     }
 
     #[test]
