@@ -1232,6 +1232,24 @@ pub(crate) struct ShowSet {
     pub playlists: Vec<ShowPic>,
     /// The first song's lyrics: (ms, line).
     pub lyrics: Vec<(u32, String)>,
+    /// Made-up friends for `--party`, in place of the demo's own (see `along::demo_party`).
+    #[serde(default)]
+    pub party: Vec<ShowFriend>,
+    /// The made-up name knocking on that party.
+    #[serde(default)]
+    pub knock: String,
+}
+
+/// A made-up friend in the showcase's party: never a real person.
+#[derive(serde::Deserialize, Clone)]
+pub(crate) struct ShowFriend {
+    pub name: String,
+    /// Their picture's file name, beside the covers; none for the letter of their name.
+    #[serde(default)]
+    pub picture: String,
+    /// How the song plays for them: "playing" (the default), "soundcloud" or "ready".
+    #[serde(default)]
+    pub status: String,
 }
 
 #[derive(serde::Deserialize, Clone)]
@@ -1264,6 +1282,12 @@ pub(crate) fn show_set() -> Option<&'static ShowSet> {
 pub(crate) fn show_pic(file: &str) -> Option<String> {
     let dir = std::env::var("NOOBIFY_DEMO_ART").ok()?;
     Some(format!("file://{}/{file}", dir.replace('\\', "/")))
+}
+
+/// A picture of the showcase set itself, by its file name (none for an empty name).
+pub(crate) fn show_bytes(file: &str) -> Option<Vec<u8>> {
+    let dir = std::env::var("NOOBIFY_DEMO_ART").ok().filter(|_| !file.is_empty())?;
+    std::fs::read(std::path::Path::new(&dir).join(file)).ok()
 }
 
 /// A `--bench` run: a test run whose window is on the screen, animating as if it

@@ -1,0 +1,21 @@
+# noobify.xyz: the landing site, plain files served by a Worker with static assets
+# (no script of its own). public/_headers sets its security and caching headers and
+# public/_redirects sends /download and /get on to the relay.
+#
+# Not deployed from here by anything automatic. To publish, from site/:
+#   npx wrangler deploy
+# then in the Cloudflare dashboard (Workers, noobify-site, Settings, Domains & Routes)
+# add noobify.xyz and www.noobify.xyz as custom domains. To look at it locally:
+#   npx wrangler dev
+name = "noobify-site"
+compatibility_date = "2026-10-01"
+
+[assets]
+directory = "./public"
+not_found_handling = "404-page"
+
+# Once the domain is attached here instead of in the dashboard:
+# routes = [
+#   { pattern = "noobify.xyz", custom_domain = true },
+#   { pattern = "www.noobify.xyz", custom_domain = true },
+# ]
