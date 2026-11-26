@@ -39,6 +39,8 @@ mod pinned;
 mod lists;
 mod saveto;
 mod songs;
+mod cards;
+mod steady;
 mod shelf;
 mod news;
 mod catalog;
@@ -1108,6 +1110,62 @@ fn snapshot_file(nav: &Nav) -> Option<std::path::PathBuf> {
     page_key(nav).as_deref().and_then(snapshot_path)
 }
 
+/// The songs kept from a page's last visit (see `snapshot_file`).
+fn snapshot_songs(nav: &Nav) -> Vec<Track> {
+    snapshot_file(nav)
+        .and_then(|f| std::fs::read(f).ok())
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| serde_json::from_value(v["tracks"].clone()).ok())
+        .unwrap_or_default()
+}
+
+/// The songs behind a card, without opening its page: a playlist's (one made here,
+/// or Spotify's less those taken out here), an album's, an artist's best known, a
+/// crate's, a YouTube or SoundCloud playlist's, Liked Songs (those liked here, and
+/// Spotify's as last seen). What its cover's play button plays, and what a list's
+/// radio is found around when opened from its card.
+fn card_songs(kind: Kind, c: &Card, session_player: Option<&PlayerHandle>, api: Option<&Api>) -> Result<Vec<Track>, String> {
+    let need = || api.ok_or("Sign in to Spotify to play this".to_owned());
+    match kind {
+        Kind::Liked => {
+            let mut songs = youtube::saved();
+            let have: std::collections::HashSet<String> = songs.iter().map(|t| t.uri.clone()).collect();
+            songs.extend(snapshot_songs(&Nav::Liked).into_iter().filter(|t| !have.contains(&t.uri)));
+            Ok(songs)
+        }
+        Kind::Playlist if library::is_own(&c.id) => Ok(youtube::extras(&c.id)),
+        Kind::YtList => Ok(match c.id.strip_prefix("crate:").and_then(dig::by_name) {
+            Some(cr) => dig::gems(cr, 40),
+            None => youtube::music_only(youtube::playlist_counted(&c.id).into_iter().map(|(t, _)| t).collect()),
+        }),
+        Kind::Album if catalog::is_found(&c.id) => catalog::album(&c.id).map(|a| a.1).ok_or("That album could not be found".to_owned()),
+        Kind::Artist if catalog::is_found(&c.id) => Ok(catalog::top(&c.id, 20)),
+        Kind::Album => match session_player.map(|p| p.album(&c.id)) {
+            Some(Ok(album)) => Ok(album.tracks),
+            _ => need().and_then(|api| api.album(&c.id)).map(|a| a.tracks),
+        },
+        Kind::Artist => match session_player.map(|p| p.artist(&c.id)) {
+            Some(Ok(artist)) => Ok(artist.top),
+            _ => need().and_then(|api| api.artist_top_tracks(&c.id)),
+        },
+        _ => {
+            let songs = match session_player {
+                Some(player) => player.playlist(&c.id),
+                None => need().and_then(|api| {
+                    let mut all = Vec::new();
+                    api.playlist(&c.id, |t| {
+                        all.extend(t);
+                        true
+                    })
+                    .map(|_| all)
+                }),
+            };
+            let dropped = library::dropped(&c.id);
+            songs.map(|s| s.into_iter().filter(|t| !dropped.contains(&t.uri)).collect())
+        }
+    }
+}
+
 /// The file for the page known as `key` (see `page_key`).
 fn snapshot_path(key: &str) -> Option<std::path::PathBuf> {
     let safe: String = key.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
@@ -1366,6 +1424,21 @@ fn shelf(title: &str, kind: Kind, cards: Vec<Card>) -> Section {
 fn artist_radio(id: &str, name: &str, art: Option<String>) -> Card {
     let uri = if catalog::is_found(id) { id.to_owned() } else { format!("spotify:artist:{id}") };
     Card { id: uri, name: format!("{name} Radio"), sub: name.to_owned(), art, date: String::new(), by: vec![(name.to_owned(), id.to_owned())], added: 0 }
+}
+
+/// The radio of a card of `kind`: a list's (see `radio::list_card`), or an artist's.
+/// None for a radio's own card, or a video's.
+fn list_radio(kind: Kind, c: &Card, songs: Option<&[Track]>) -> Option<Card> {
+    let what = match kind {
+        Kind::Album => "album",
+        Kind::Playlist => "playlist",
+        Kind::Liked => "liked",
+        Kind::YtList => "list",
+        Kind::Artist => return Some(artist_radio(&c.id, &c.name, c.art.clone())),
+        Kind::Radio | Kind::YtVideo => return None,
+    };
+    let id = if kind == Kind::Liked { "" } else { &c.id };
+    Some(radio::list_card(what, id, &c.name, c.art.clone(), songs))
 }
 
 /// The line under an artist's name: only what Spotify's session really says, which
@@ -1733,6 +1806,12 @@ impl App {
             _ if std::env::args().any(|a| a == "--settings") => self.go(ctx, Nav::Settings),
             // (`--find crates:dig` starts on the Dig page.)
             Some(q) if q.starts_with("crates:") => self.go(ctx, Nav::YouTube(q)),
+            // (`--find "radio:album:<id>|<name>"` starts on a list's radio: an album's, a
+            // playlist's, Liked Songs' or another list's, as `radio::list_card` has them.)
+            Some(q) if ["album", "playlist", "liked", "list"].iter().any(|kind| q.starts_with(&format!("radio:{kind}:"))) => {
+                let (id, name) = q.split_once('|').unwrap_or((&q, ""));
+                self.go(ctx, Nav::Radio(Card { id: id.to_owned(), name: format!("{name} Radio"), sub: name.to_owned(), ..Default::default() }));
+            }
             // (`--find "radio:<uri>|<artist>|<title>"` starts on that song's radio.)
             Some(q) if q.starts_with("radio:") => {
                 let mut said = q["radio:".len()..].splitn(3, '|').map(str::to_owned);
@@ -2290,7 +2369,7 @@ impl App {
                     Nav::Shelf(_) | Nav::NowPlaying | Nav::Settings | Nav::Stats => Ok(()),
                     Nav::Radio(c) => {
                         let seed = radio::seed_of(&c);
-                        let page = Page { label: "radio", title: c.name, sub: format!("Songs like {}", c.sub), art: c.art, ..Default::default() };
+                        let page = Page { label: "radio", title: c.name.clone(), sub: format!("Songs like {}", c.sub), art: c.art.clone(), ..Default::default() };
                         send(Msg::Page(id, page));
                         // Spotify's own station is one more source, for its own songs and
                         // artists while signed in; what it says when it fails is kept for
@@ -2319,6 +2398,33 @@ impl App {
                                     catalog::artist(&name).map(|a| catalog::top(&a.id, 10)).unwrap_or_default()
                                 };
                                 radio::artist(&artist, top, &|| station(&artist))
+                            }
+                            radio::Seed::List(kind, list, name) => {
+                                // The list's songs as its page had them, or fetched now
+                                // (opened from its card, or a card kept from before).
+                                let songs = match radio::list_songs(&c) {
+                                    Some(songs) => songs,
+                                    None => {
+                                        let kind = match kind.as_str() {
+                                            "album" => Kind::Album,
+                                            "liked" => Kind::Liked,
+                                            "list" => Kind::YtList,
+                                            _ => Kind::Playlist,
+                                        };
+                                        let songs = card_songs(kind, &Card { id: list, name: name.clone(), ..Default::default() }, session_player.as_ref(), Some(&api))?;
+                                        radio::keep_list(&c, songs.clone());
+                                        songs
+                                    }
+                                };
+                                if songs.is_empty() {
+                                    return Err(format!("{name} has no songs yet to find more like"));
+                                }
+                                // A card that came without the list's cover: its first song's.
+                                if c.art.is_none() {
+                                    let art = songs.iter().find_map(|t| t.art_big.clone().or(t.art.clone()));
+                                    send(Msg::Page(id, Page { label: "radio", title: c.name.clone(), sub: format!("Songs like {name}"), art, ..Default::default() }));
+                                }
+                                radio::list(&c, &songs, &station)
                             }
                         };
                         send(Msg::Tracks(id, songs));
@@ -3460,26 +3566,46 @@ impl App {
         if self.suggested.as_ref().is_some_and(|(uri, _)| *uri == track.uri) {
             return;
         }
+        self.find_suggestions(ctx, track, false);
+    }
+
+    /// Looks for songs like `track` for For You. `anew`: a different batch was asked
+    /// for, so what is kept is not it; asked for again and again, each waits its turn
+    /// (see `steady`).
+    pub(crate) fn find_suggestions(&mut self, ctx: &egui::Context, track: &Track, anew: bool) {
         self.suggested = Some((track.uri.clone(), None));
         let Some(player) = self.player.clone() else { return };
         let (tx, ctx, track, demo) = (self.tx.clone(), ctx.clone(), track.clone(), self.demo);
         let heard: Vec<Track> = self.history.iter().map(|(_, t)| t.clone()).chain(self.recent.iter().cloned()).collect();
+        let wait = if anew && !demo {
+            let (wait, slower) = steady::wait(steady::Flow::Refresh);
+            if let Some(words) = slower {
+                self.say(words.to_owned(), None);
+            }
+            wait
+        } else {
+            Duration::ZERO
+        };
         // Made ready while nothing else is going on; at once if For You is on screen.
         let shown = self.show_queue && !self.side_party && self.queue_tab == 1;
         let find = move || {
+            std::thread::sleep(wait);
+            let key = format!("for-you {}", track.uri);
             let found = if demo {
                 player.state.locked().queue.iter().rev().take(8).filter(|t| t.uri != track.uri).cloned().collect()
             } else if youtube::refused() {
                 // Not while YouTube refuses this computer: asking keeps the refusal going.
                 Vec::new()
+            } else if anew {
+                youtube::kept_anew(&key, Vec::is_empty, || discover(&track, &player, &heard))
             } else {
                 // Kept for a few days: a song played again doesn't ask again.
-                youtube::kept(&format!("for-you {}", track.uri), 72, Vec::is_empty, || discover(&track, &player, &heard))
+                youtube::kept(&key, 72, Vec::is_empty, || discover(&track, &player, &heard))
             };
             let _ = tx.send(Msg::Suggested(track.uri, found));
             ctx.request_repaint();
         };
-        if shown {
+        if shown || anew {
             std::thread::spawn(find);
         } else {
             jobs::later(jobs::Pri::Idle, find);
@@ -3568,34 +3694,7 @@ impl App {
         let session_player = self.player.clone();
         let (tx, ctx, api) = (self.tx.clone(), ctx.clone(), self.api.clone());
         std::thread::spawn(move || {
-            let need = || api.as_ref().ok_or("Sign in to Spotify to play this".to_owned());
-            let found: Result<Vec<Track>, String> = match kind {
-                Kind::YtList => Ok(match c.id.strip_prefix("crate:").and_then(dig::by_name) {
-                    Some(cr) => dig::gems(cr, 40),
-                    None => youtube::music_only(youtube::playlist_counted(&c.id).into_iter().map(|(t, _)| t).collect()),
-                }),
-                Kind::Album if catalog::is_found(&c.id) => catalog::album(&c.id).map(|a| a.1).ok_or("That album could not be found".to_owned()),
-                Kind::Artist if catalog::is_found(&c.id) => Ok(catalog::top(&c.id, 20)),
-                Kind::Album => match session_player.as_ref().map(|p| p.album(&c.id)) {
-                    Some(Ok(album)) => Ok(album.tracks),
-                    _ => need().and_then(|api| api.album(&c.id)).map(|a| a.tracks),
-                },
-                Kind::Artist => match session_player.as_ref().map(|p| p.artist(&c.id)) {
-                    Some(Ok(artist)) => Ok(artist.top),
-                    _ => need().and_then(|api| api.artist_top_tracks(&c.id)),
-                },
-                _ => match &session_player {
-                    Some(player) => player.playlist(&c.id),
-                    None => need().and_then(|api| {
-                        let mut all = Vec::new();
-                        api.playlist(&c.id, |t| {
-                            all.extend(t);
-                            true
-                        })
-                        .map(|_| all)
-                    }),
-                },
-            };
+            let found = card_songs(kind, &c, session_player.as_ref(), api.as_ref());
             let _ = tx.send(match found {
                 Ok(tracks) if !tracks.is_empty() => Msg::PlayAll(tracks),
                 Ok(_) => Msg::Toast(format!("Nothing to play in {}", c.name)),

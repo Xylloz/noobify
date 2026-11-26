@@ -1,0 +1,167 @@
+//! What can be done with a card (a playlist, an album, an artist, Liked Songs, a
+//! crate), in one place, as `songs` has it for a song: each action's words, icon and
+//! hint, and the order a card's menu lists them in. Every card's right-click menu,
+//! wherever the card is shown (the library, Home, a search, an artist's page, the Dig's
+//! crates), and a list page's ⋯ menu, are built from here.
+
+use crate::Kind;
+use crate::theme::pal;
+use eframe::egui::{self, AtomExt, RichText, Ui, vec2};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CardAction {
+    /// Songs like the list's (or the artist's), none of a list's own.
+    Radio(RadioOf),
+    Rename,
+    ChangeCover,
+    Pin,
+    Unpin,
+    /// A playlist made here.
+    Delete,
+    /// One of Spotify's, an album or an artist: out of noobify's library only.
+    RemoveFromLibrary,
+}
+
+/// Which radio a card has.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RadioOf {
+    Playlist,
+    Album,
+    Artist,
+}
+
+use CardAction::*;
+
+impl RadioOf {
+    /// A card of `kind`'s radio, if it has one (a radio's own card, or a video's, has not).
+    pub fn of(kind: Kind) -> Option<RadioOf> {
+        match kind {
+            Kind::Album => Some(RadioOf::Album),
+            Kind::Artist => Some(RadioOf::Artist),
+            Kind::Playlist | Kind::Liked | Kind::YtList => Some(RadioOf::Playlist),
+            Kind::Radio | Kind::YtVideo => None,
+        }
+    }
+}
+
+impl CardAction {
+    pub fn icon(self) -> &'static str {
+        match self {
+            Radio(_) => crate::songs::SongAction::Radio.icon(),
+            Rename => "\u{f040}",
+            ChangeCover => "\u{f03e}",
+            Pin | Unpin => "\u{f08d}",
+            Delete | RemoveFromLibrary => "\u{f00d}",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Radio(RadioOf::Playlist) => "Go to playlist radio",
+            Radio(RadioOf::Album) => "Go to album radio",
+            Radio(RadioOf::Artist) => "Go to artist radio",
+            Rename => "Rename\u{2026}",
+            ChangeCover => "Change cover\u{2026}",
+            Pin => "Pin",
+            Unpin => "Unpin",
+            Delete => "Delete playlist",
+            RemoveFromLibrary => "Remove from library",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Radio(RadioOf::Playlist) => "Songs like the ones in it, none of its own. It goes on as long as you listen",
+            Radio(RadioOf::Album) => "Songs with its sound, by its artist now and then and the artists near them. It goes on as long as you listen",
+            Radio(RadioOf::Artist) => "Songs like theirs, with theirs among them",
+            Pin => "Keeps it at the top of your library. Pinned ones can be dragged into an order.",
+            Unpin => "Takes it off the top of your library.",
+            Delete => "Deletes this playlist and what was put in it.",
+            RemoveFromLibrary => "Takes it out of noobify only. Nothing changes on Spotify, and it can be brought back from the account menu.",
+            Rename | ChangeCover => "",
+        }
+    }
+}
+
+/// Where a card is, as far as its menu is concerned.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Place {
+    /// A playlist made here: it can be renamed, given a cover, and deleted.
+    pub own: bool,
+    /// In the library's list, pinned or not.
+    pub pinned: Option<bool>,
+}
+
+/// A card's menu, in its one order: its radio, then what makes it one's own (its
+/// name, its cover), then its place in the library.
+pub fn menu(kind: Kind, place: &Place) -> Vec<CardAction> {
+    let mut out: Vec<CardAction> = RadioOf::of(kind).map(Radio).into_iter().collect();
+    if place.own {
+        out.extend([Rename, ChangeCover]);
+    }
+    if let Some(pinned) = place.pinned {
+        out.push(if pinned { Unpin } else { Pin });
+        // (A YouTube or SoundCloud playlist comes from the profile in Settings, and
+        // goes with it; Liked Songs is always there.)
+        if !matches!(kind, Kind::YtList | Kind::Liked) {
+            out.push(if place.own { Delete } else { RemoveFromLibrary });
+        }
+    }
+    out
+}
+
+/// One line of a card's menu: its icon, then its words.
+pub fn item(ui: &mut Ui, a: CardAction) -> egui::Response {
+    let icon = RichText::new(a.icon()).size(13.0).color(pal().dim).atom_size(vec2(18.0, 14.0));
+    let resp = ui.add(egui::Button::new((icon, a.label())));
+    if a.hint().is_empty() { resp } else { resp.on_hover_text(a.hint()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cards_menu_is_in_one_order_wherever_it_is() {
+        // On Home, a search or an artist's page: its radio.
+        assert_eq!(menu(Kind::Album, &Place::default()), [Radio(RadioOf::Album)]);
+        assert_eq!(menu(Kind::Playlist, &Place::default()), [Radio(RadioOf::Playlist)]);
+        assert_eq!(menu(Kind::Artist, &Place::default()), [Radio(RadioOf::Artist)]);
+        // A crate, Liked Songs: a playlist's radio.
+        assert_eq!(menu(Kind::YtList, &Place::default()), [Radio(RadioOf::Playlist)]);
+        assert_eq!(menu(Kind::Liked, &Place { pinned: Some(false), ..Default::default() }), [Radio(RadioOf::Playlist), Pin]);
+        // In the library: one made here, and one of Spotify's.
+        assert_eq!(menu(Kind::Playlist, &Place { own: true, pinned: Some(true) }), [Radio(RadioOf::Playlist), Rename, ChangeCover, Unpin, Delete]);
+        assert_eq!(menu(Kind::Playlist, &Place { own: false, pinned: Some(false) }), [Radio(RadioOf::Playlist), Pin, RemoveFromLibrary]);
+        assert_eq!(menu(Kind::YtList, &Place { own: false, pinned: Some(false) }), [Radio(RadioOf::Playlist), Pin]);
+        // A video's card and a radio's own have no radio of their own.
+        assert!(menu(Kind::YtVideo, &Place::default()).is_empty() && menu(Kind::Radio, &Place::default()).is_empty());
+    }
+
+    /// Card actions are drawn only from here: none of their words is written out
+    /// anywhere else, where it could come to read or work differently.
+    #[test]
+    fn no_card_action_is_drawn_outside_the_registry() {
+        let words = ["\"Go to playlist radio\"", "\"Go to album radio\"", "\"Go to artist radio\"", "\"Pin\"", "\"Rename…\"", "\"Remove from library\""];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.ends_with(".rs") || name == "cards.rs" {
+                continue;
+            }
+            seen += 1;
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (n, line) in text.lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                for w in &words {
+                    assert!(!line.contains(w), "{name}:{}: {w} belongs to `cards`: {line}", n + 1);
+                }
+            }
+        }
+        assert!(seen > 20);
+    }
+}

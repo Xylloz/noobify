@@ -258,14 +258,24 @@ pub fn prune_kept() {
 /// An answer that took a while to get, kept on disk for `hours`. Empty answers are not
 /// kept, so a failed lookup is tried again.
 pub(crate) fn kept<T: serde::Serialize + serde::de::DeserializeOwned>(name: &str, hours: u64, empty: impl Fn(&T) -> bool, make: impl FnOnce() -> T) -> T {
-    let mut hash = 0xcbf29ce484222325u64;
-    name.bytes().for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
-    let file = config::dir().join("pages").join(format!("sc-{hash:016x}.json"));
-    if let Some((when, known)) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, T)>(&b).ok()) {
+    if let Some((when, known)) = std::fs::read(kept_file(name)).ok().and_then(|b| serde_json::from_slice::<(u64, T)>(&b).ok()) {
         if crate::now_secs() < when + hours * 3600 {
             return known;
         }
     }
+    kept_anew(name, empty, make)
+}
+
+fn kept_file(name: &str) -> std::path::PathBuf {
+    let mut hash = 0xcbf29ce484222325u64;
+    name.bytes().for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
+    config::dir().join("pages").join(format!("sc-{hash:016x}.json"))
+}
+
+/// `kept`, made again now whatever is kept (asked for anew, as For You's different
+/// batch is), and kept in its place.
+pub(crate) fn kept_anew<T: serde::Serialize + serde::de::DeserializeOwned>(name: &str, empty: impl Fn(&T) -> bool, make: impl FnOnce() -> T) -> T {
+    let file = kept_file(name);
     let made = make();
     if !empty(&made) {
         let _ = std::fs::create_dir_all(config::dir().join("pages"));
@@ -1846,6 +1856,26 @@ pub fn pace() -> Pace {
     match asks_of(&["page", "audio"], Duration::from_secs(600)) {
         n if n >= 45 => Pace::Hot,
         n if n >= 30 => Pace::Busy,
+        _ => Pace::Calm,
+    }
+}
+
+/// The pace of what noobify looks up on YouTube (searches, and what plays after a
+/// song) in the last ten minutes, everything together: radios, For You, the queue's
+/// own picks, searches typed. Not what `pace` goes by (it does not stop music videos
+/// or captions), but what radios budget their own lookups by (see `radio::allowance`),
+/// so finding songs never adds to a pace that is already high.
+/// Busy from 120, hot from 200. A radio opening asks 18 at most and a further batch 6,
+/// For You about 12 a song: listening, searching and opening a radio now and then
+/// comes to well under 60.
+pub fn lookup_pace() -> Pace {
+    lookup_pace_of(asks_of(&["api", "search"], Duration::from_secs(600)))
+}
+
+fn lookup_pace_of(n: usize) -> Pace {
+    match n {
+        n if n >= 200 => Pace::Hot,
+        n if n >= 120 => Pace::Busy,
         _ => Pace::Calm,
     }
 }
@@ -3483,6 +3513,14 @@ mod pace_tests {
             super::asked("audio");
         }
         assert_eq!(super::pace(), super::Pace::Hot);
+    }
+
+    /// Lookups have a pace of their own, well above what listening comes to.
+    #[test]
+    fn lookups_set_a_pace_of_their_own() {
+        use super::{Pace, lookup_pace_of};
+        assert_eq!([lookup_pace_of(0), lookup_pace_of(60), lookup_pace_of(119)], [Pace::Calm; 3]);
+        assert_eq!([lookup_pace_of(120), lookup_pace_of(199), lookup_pace_of(200)], [Pace::Busy, Pace::Busy, Pace::Hot]);
     }
 }
 
