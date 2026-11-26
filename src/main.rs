@@ -55,6 +55,7 @@ mod catalog;
 mod art;
 mod output;
 mod captions;
+mod closing;
 mod dig;
 mod discogs;
 mod eq;
@@ -342,6 +343,9 @@ struct LocalEdit {
     title: String,
     artist: String,
     album: String,
+    /// Title, artist and album as it opened with: changed, it stays open until saved or
+    /// cancelled.
+    was: [String; 3],
 }
 
 struct NameDialog {

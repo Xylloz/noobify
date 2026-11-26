@@ -2704,11 +2704,12 @@ impl App {
         use crate::versions::{Version, close_length, counts, next_of, shown, upload_id};
         let Some(d) = &mut self.versions else { return };
         let p = pal();
-        let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+        let watch = crate::closing::Watch::before(ctx, egui::Id::unique("versions"));
+        let mut close = false;
         // What was chosen: a version (by its place in the list), or "the next one".
         let (mut pick, mut next, mut search) = (None::<Version>, false, false);
         let secs = d.track.duration_ms / 1000;
-        egui::Window::new("Choose a version").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+        let shown = egui::Window::new("Choose a version").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
             // Never wider or taller than the window it sits in.
             let room = ctx.content_rect().size();
             let width = (room.x - 80.0).clamp(260.0, 560.0);
@@ -2841,6 +2842,7 @@ impl App {
                 close |= ui.button("Close").clicked();
             });
         });
+        close |= watch.closes(ctx, shown.as_ref().map(|s| &s.response), false);
         if search {
             let query = d.query.trim().to_owned();
             self.look_for_versions(ctx, Some(query));
@@ -2925,18 +2927,13 @@ impl App {
     /// Every keyboard shortcut, by group: Ctrl+/ or ?, or Keyboard shortcuts in the
     /// account menu. Escape, the shortcut again, or a click outside closes it.
     fn shortcuts_ui(&mut self, ctx: &egui::Context) {
-        let since = egui::Id::NULL.with("shortcuts-since");
         if !self.shortcuts {
-            ctx.data_mut(|d| d.remove::<u64>(since));
             return;
         }
-        // The frame it opened in: the click that opened it (a link in Settings) is not
-        // also a click outside it that closes it.
-        let frame_nr = ctx.cumulative_frame_nr();
-        let opened = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(since, || frame_nr));
+        let watch = crate::closing::Watch::before(ctx, egui::Id::unique("shortcuts"));
         let p = pal();
         let room = ctx.content_rect().size();
-        let mut close = ctx.input(|i| i.key_pressed(Key::Escape)) || keys::hit(ctx, Hot::Shortcuts);
+        let mut close = keys::hit(ctx, Hot::Shortcuts);
         let frame = Frame::window(&ctx.global_style()).inner_margin(egui::Margin::symmetric(24, 20));
         let shown = egui::Window::new("Keyboard shortcuts").title_bar(false).frame(frame).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
             ui.set_width(360.0f32.min(room.x - 80.0));
@@ -2992,9 +2989,7 @@ impl App {
                 ui.add(Label::new(RichText::new(note).size(12.0).color(p.dim)).wrap());
             });
         });
-        if opened < frame_nr && shown.is_some_and(|s| s.response.clicked_elsewhere()) {
-            close = true;
-        }
+        close |= watch.closes(ctx, shown.as_ref().map(|s| &s.response), false);
         if close {
             self.shortcuts = false;
         }
@@ -3004,12 +2999,13 @@ impl App {
     fn news_ui(&mut self, ctx: &egui::Context) {
         let Some(seen) = &self.news else { return };
         let news = crate::news::since(seen);
-        let mut close = news.is_empty() || ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut close = news.is_empty();
         if !news.is_empty() {
+            let watch = crate::closing::Watch::before(ctx, egui::Id::unique("news"));
             let p = pal();
             let room = ctx.content_rect().size();
             let frame = Frame::window(&ctx.global_style()).inner_margin(egui::Margin::symmetric(28, 24));
-            egui::Window::new("What's new").title_bar(false).frame(frame).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            let shown = egui::Window::new("What's new").title_bar(false).frame(frame).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
                 ui.set_width(520.0f32.min(room.x - 120.0));
                 // One change: its name, and a quieter sentence under it, set in from the
                 // group's mark so the groups read as columns of a changelog.
@@ -3070,6 +3066,7 @@ impl App {
                 ui.add_space(14.0);
                 close |= ui.add(egui::Button::new(RichText::new("   Got it   ").size(14.5)).fill(p.accent.gamma_multiply(0.6))).clicked();
             });
+            close |= watch.closes(ctx, shown.as_ref().map(|s| &s.response), false);
         }
         if close {
             self.news = None;
@@ -3152,10 +3149,11 @@ impl App {
         let fits = after.is_none_or(|a| a >= reserve && free.unwrap_or(0) >= bytes);
         let low = after.is_some_and(|a| a < 2 * reserve);
         let small = missing.len() < 50 && bytes < 300_000_000 && !low;
-        let (mut go, mut cancel) = (fits && small, ctx.input(|i| i.key_pressed(Key::Escape)));
+        let (mut go, mut cancel) = (fits && small, false);
         if !go {
             let p = pal();
-            egui::Window::new("Download").title_bar(false).frame(Frame::popup(&ctx.global_style()).inner_margin(18)).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            let watch = crate::closing::Watch::before(ctx, egui::Id::unique("download-ask"));
+            let shown = egui::Window::new("Download").title_bar(false).frame(Frame::popup(&ctx.global_style()).inner_margin(18)).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
                 ui.set_max_width(360.0);
                 ui.label(RichText::new(format!("Download {}?", title)).size(17.0).strong());
                 ui.add_space(6.0);
@@ -3185,6 +3183,9 @@ impl App {
                     cancel |= ui.button("Cancel").clicked();
                 });
             });
+            // A click outside or Escape is Cancel: it never starts the download.
+            cancel |= watch.closes(ctx, shown.as_ref().map(|s| &s.response), false);
+            go &= !cancel;
         }
         if go {
             let (key, _, tracks) = self.download_ask.take().unwrap();
@@ -3239,7 +3240,8 @@ impl App {
         let p = pal();
         let asking_id = egui::Id::unique("download-stop-ask");
         let mut asking = ctx.data(|d| d.get_temp::<bool>(asking_id)).unwrap_or(false);
-        let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+        let watch = crate::closing::Watch::before(ctx, egui::Id::unique("downloads"));
+        let mut close = false;
         let (mut act, mut again, mut remove) = (None, Vec::new(), false);
         let playlist_id = self.page.playlist_id.clone();
         let liked_page = matches!(self.nav, Some(Nav::Liked));
@@ -3262,7 +3264,7 @@ impl App {
         }
         let stood_in: Vec<&Track> = if tally.stand_ins > 0 { self.page.tracks.iter().filter(|t| crate::youtube::banked_stand_in(t)).collect() } else { Vec::new() };
         let width = 440.0;
-        egui::Window::new("Downloads").title_bar(false).frame(Frame::popup(&ctx.global_style()).inner_margin(20)).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+        let shown = egui::Window::new("Downloads").title_bar(false).frame(Frame::popup(&ctx.global_style()).inner_margin(20)).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 0.0;
             // The page, and a way out.
@@ -3474,6 +3476,8 @@ impl App {
                 });
             }
         });
+        // Closing it only closes the list: the downloads carry on.
+        close |= watch.closes(ctx, shown.as_ref().map(|s| &s.response), false);
         // Last first, so the first asked for comes first.
         for (key, _) in again.iter().rev() {
             crate::downloads::try_again(key);
@@ -3504,7 +3508,8 @@ impl App {
         match what {
             LocalDo::Edit => {
                 let e = crate::local::entry(&t.uri).unwrap_or_default();
-                self.local_edit = Some(crate::LocalEdit { uri: t.uri, title: e.title, artist: e.artist, album: e.album });
+                let was = [e.title.clone(), e.artist.clone(), e.album.clone()];
+                self.local_edit = Some(crate::LocalEdit { uri: t.uri, title: e.title, artist: e.artist, album: e.album, was });
             }
             LocalDo::Reveal => {
                 if let Some(file) = crate::local::path(&t.uri) {
@@ -3701,8 +3706,9 @@ impl App {
     /// The window for a local song's details: title, artist and album.
     fn local_edit_ui(&mut self, ctx: &egui::Context) {
         let Some(d) = &mut self.local_edit else { return };
-        let (mut done, mut cancel) = (false, ctx.input(|i| i.key_pressed(Key::Escape)));
-        egui::Window::new("Edit details").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+        let watch = crate::closing::Watch::before(ctx, egui::Id::unique("local-edit"));
+        let (mut done, mut cancel) = (false, false);
+        let shown = egui::Window::new("Edit details").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
             let p = pal();
             egui::Grid::new("local-edit").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
                 for (label, text, hint) in [("Title", &mut d.title, "Song title"), ("Artist", &mut d.artist, "Who made it"), ("Album", &mut d.album, "What it's from (optional)")] {
@@ -3719,6 +3725,10 @@ impl App {
                 cancel |= ui.button("Cancel").clicked();
             });
         });
+        // Unchanged, a click outside or Escape closes it; changed, only Save or Cancel
+        // does, so typed changes are never lost by a stray click or key.
+        let edited = [&d.title, &d.artist, &d.album].into_iter().zip(&d.was).any(|(now, was)| now != was);
+        cancel |= !done && watch.closes(ctx, shown.as_ref().map(|s| &s.response), edited);
         if done && !d.title.trim().is_empty() {
             let d = self.local_edit.take().unwrap();
             if let Some(t) = crate::local::edit(&d.uri, &d.title, &d.artist, &d.album) {
