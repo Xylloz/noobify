@@ -2353,7 +2353,7 @@ fn steers(what: &str) -> bool {
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Bytes written as text, for a picture in a message (standard base64).
-fn base64(bytes: &[u8]) -> String {
+pub(crate) fn base64(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
@@ -2365,7 +2365,7 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 /// The bytes `base64` wrote; `None` for anything else.
-fn unbase64(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn unbase64(text: &str) -> Option<Vec<u8>> {
     let text = text.trim_end_matches('=');
     if text.len() > crate::profile::MOST_BYTES * 2 {
         return None;

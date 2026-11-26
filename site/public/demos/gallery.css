@@ -21,7 +21,7 @@ section { margin-top: 48px; }
 .pair { display: grid; gap: 20px; }
 @media (min-width: 860px) { .pair { grid-template-columns: 1fr 1fr; } }
 figure { margin: 0; min-width: 0; }
-figcaption { margin-top: 8px; font: 0.8rem/1.4 var(--mono); color: var(--dim); }
+figcaption { margin-top: 8px; font: 0.875rem/1.45 var(--mono); color: var(--dim); }
 /* Each in its own theme's frame, whatever the page's. */
 .clip[data-tone="dark"] { --clip-bg: #12141c; --clip-border: rgba(255, 255, 255, 0.1); }
 .clip[data-tone="light"] { --clip-bg: #f4efe8; --clip-border: rgba(0, 0, 0, 0.1); }

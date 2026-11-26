@@ -145,13 +145,16 @@ pub fn send(kind: usize) -> bool {
         return false;
     }
     let now = Instant::now();
-    let mut out = OUT.lock().unwrap();
-    let out = out.get_or_insert_with(|| Out { limit: Limit::default(), outbox: Outbox::default() });
+    let mut kept = OUT.lock().unwrap();
+    let out = kept.get_or_insert_with(|| Out { limit: Limit::default(), outbox: Outbox::default() });
     if out.limit.take(1, now) == 0 {
         return false;
     }
     out.outbox.add(kind, now);
+    drop(kept);
     let me = crate::along::party().map(|p| p.me).unwrap_or_default();
+    // (Kept for the party's recap, as everyone's are: see `party_log`.)
+    crate::party_log::reacted(&me, kind, 1);
     arrived(me, kind);
     true
 }
@@ -174,15 +177,17 @@ pub fn heard(v: &Value) {
     let Some(h) = parse(v) else { return };
     PASSED_ON.store(true, Ordering::Relaxed);
     let now = Instant::now();
-    let mut inbox = INBOX.lock().unwrap();
-    let inbox = inbox.get_or_insert_with(Default::default);
+    let mut held = INBOX.lock().unwrap();
+    let inbox = held.get_or_insert_with(Default::default);
     // (Ten in a party: more senders than that are from parties gone by.)
     if inbox.limits.len() > 32 {
         inbox.limits.clear();
     }
     let limit = inbox.limits.entry(h.from.clone()).or_default();
+    let mut kept = Vec::new();
     for (kind, n) in h.counts {
         let n = limit.take(n, now);
+        kept.push((kind, n));
         #[cfg(feature = "e2e")]
         if n > 0 {
             crate::e2e::said(&format!("react heard {} x{n}", KINDS[kind].0));
@@ -192,6 +197,10 @@ pub fn heard(v: &Value) {
                 inbox.waiting.push((h.from.clone(), kind));
             }
         }
+    }
+    drop(held);
+    for (kind, n) in kept {
+        crate::party_log::reacted(&h.from, kind, n);
     }
     crate::remote::repaint();
 }
@@ -362,6 +371,19 @@ fn pictures(ctx: &egui::Context) -> &'static [egui::TextureHandle] {
             })
             .collect()
     })
+}
+
+/// A reaction's picture, by the word the room knows it by, drawn in `rect` (nothing
+/// for one this noobify doesn't know). For the party's recap.
+pub fn draw(ui: &egui::Ui, rect: Rect, word: &str) {
+    if let Some(i) = kind_of(word) {
+        ui.painter().image(pictures(ui.ctx())[i].id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    }
+}
+
+/// What a reaction is called, by its word ("Love it"), for a hover.
+pub fn called(word: &str) -> &'static str {
+    kind_of(word).map_or("", |i| KINDS[i].1)
 }
 
 /// How a reaction is drawn `p` of the way through its flight (0 to 1): how far it has

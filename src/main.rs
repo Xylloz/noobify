@@ -2169,6 +2169,13 @@ impl App {
                 return;
             }
             Nav::NowPlaying | Nav::Settings | Nav::Stats => return,
+            // A party's mix, as its recap here keeps it (see `recap::mix_page`).
+            Nav::YouTube(link) if recap::mix_id(link).is_some() => {
+                self.page = recap::mix_page(link);
+                let tracks = self.page.tracks.clone();
+                self.check_liked(ctx, &tracks);
+                return;
+            }
             _ => {}
         }
         // Opened a little while ago, or got ready ahead of the click.
@@ -4702,14 +4709,20 @@ impl App {
             let queue = crate::args::all().skip_while(|a| a != "--party").nth(1).as_deref() == Some("queue");
             (self.show_queue, self.side_party) = (true, !queue);
         }
-        // `--party-recap`: the recap of a made-up party, as one shows when your time in
-        // it ends; `--party-recap past` lists it in the party's view, under Past parties.
+        // `--party-recap [rich|small|old|crowd] [past|mix]`: the recap of a made-up
+        // party, as one shows when your time in it ends (see `party_log::demo_recap`);
+        // `past` lists it in the party's view, under Past parties; `mix` opens its mix.
         if crate::args::all().any(|a| a == "--party-recap") {
-            let past = crate::args::all().skip_while(|a| a != "--party-recap").nth(1).as_deref() == Some("past");
+            let words: Vec<String> = crate::args::all().skip_while(|a| a != "--party-recap").skip(1).take(2).take_while(|a| !a.starts_with("--")).collect();
+            let has = |w: &str| words.iter().any(|a| a == w);
+            let how = ["small", "old", "crowd"].into_iter().find(|w| has(w)).unwrap_or("rich");
             let songs = self.player.as_ref().map(|p| p.state.locked().queue.clone()).unwrap_or_default();
-            crate::party_log::demo_recap(&songs, !past);
-            if past {
+            crate::party_log::demo_recap(&songs, how, !has("past") && !has("mix"));
+            if has("past") {
                 (self.show_queue, self.side_party) = (true, true);
+            }
+            if has("mix") && let Some(r) = crate::party_log::past().first() {
+                self.open(ctx, Nav::YouTube(crate::recap::mix_link(r.id())));
             }
         }
         // `--fake-ask <name>` (any number of times): someone asking to listen along.
