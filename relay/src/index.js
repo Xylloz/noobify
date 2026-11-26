@@ -83,6 +83,14 @@ const NAME = (s) => clean(s, 64);
 const ASKS = new Set(["play", "pause", "seek", "next", "prev", "song", "queue", "hello", "move", "drop"]);
 // Who a listener is, as their noobify names itself in its asks (random, its own).
 const BY = /^[A-Za-z0-9_-]{6,40}$/;
+// Reactions (a heart, an emoji) anyone in a party sends, handed on to everyone else in
+// it, nothing of them kept: how many each may send, in any second and in any five (as
+// noobify holds itself to); past that they are dropped, and nobody is told. Each is a
+// word (`heart`, `fire`…), which noobify draws, or passes over when it doesn't know it.
+const REACT_BURST = 8;
+const REACT_MOST = 20;
+const REACT_MS = 5_000;
+const REACT_WORD = /^[a-z]{1,12}$/;
 // How long a host that dropped has to come back before the party is handed on: enough
 // for a reconnect (noobify tries again within a second, then after longer and longer waits).
 const GRACE_MS = 20_000;
@@ -165,6 +173,13 @@ function said(request, url, header, query) {
 }
 
 // A random token or key, as a URL takes it.
+// Who a listener is to the rest of the party, from the id they ask by: as noobify reckons
+// it (`along::public_id`), and no use for asking as them.
+async function publicId(by) {
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("noobify member " + by)));
+  return [...hash.slice(0, 6)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 function randomKey(len) {
   return [...crypto.getRandomValues(new Uint8Array(len))].map((b) => "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"[b & 63]).join("");
 }
@@ -176,6 +191,9 @@ export class Room {
     // Survives the room sleeping between messages (hibernation): the host's key is in
     // storage, the song in each socket's attachment.
     this.now = null;
+    // The reactions each connection sent lately, and when (only while the room is
+    // awake: one asleep has had nothing from anyone for longer than they are counted).
+    this.reacted = new WeakMap();
   }
 
   // Whether the address this came from may do `what` again now (Cloudflare's rate
@@ -265,7 +283,8 @@ export class Room {
       await this.schedule();
       // Who is listening, for a host coming back to its room: anyone who left while it
       // was away is no longer in its list.
-      server.send(JSON.stringify({ listeners: this.listeners(), here: this.here() }));
+      // (`reacts`: this relay hands reactions on; noobify sends none to one that doesn't.)
+      server.send(JSON.stringify({ listeners: this.listeners(), here: this.here(), reacts: true }));
     } else if (role === "listener") {
       // A token handed to a knock let in, or the room's own (an older host's). A room
       // with neither lets nobody in: there is no room yet (or no more), and the oldest
@@ -295,7 +314,7 @@ export class Room {
       server.serializeAttachment({ role: "listener", tok: token, since: (was && was.since) || Date.now(), ...(BY.test(by) ? { by } : {}), ...(was && typeof was.rank === "number" ? { rank: was.rank } : {}) });
       const now = await this.current();
       if (now) {
-        server.send(JSON.stringify({ now, listeners: this.listeners(), asks: true }));
+        server.send(JSON.stringify({ now, listeners: this.listeners(), asks: true, reacts: true }));
       }
     } else if (role === "knock") {
       const name = NAME(said(request, url, "X-Noobify-Name", "name"));
@@ -339,6 +358,11 @@ export class Room {
     }
     if (seen.role === "knock") {
       return; // a knock only waits
+    }
+    // (Apart from what a host or listener may say otherwise: see `REACT_MOST`.)
+    if (said && said.react && typeof said.react === "object") {
+      await this.passReact(ws, seen, said.react);
+      return;
     }
     const at = Date.now();
     const sent = (seen.sent || []).filter((t) => at - t < 10_000);
@@ -433,7 +457,7 @@ export class Room {
       this.stored = true;
       this.state.storage.put("now", said.now);
     }
-    const out = JSON.stringify({ now: said.now, listeners: this.listeners(), asks: true });
+    const out = JSON.stringify({ now: said.now, listeners: this.listeners(), asks: true, reacts: true });
     for (const l of this.state.getWebSockets("listener")) {
       try {
         l.send(out);
@@ -550,6 +574,42 @@ export class Room {
       out.name = NAME(ask.name);
     }
     this.toHost({ ask: out });
+  }
+
+  // Reactions from one in the party (`ws`), on to everyone else in it, said to be from
+  // who sent them: "host", or the listener's id in the party (as noobify reckons it from
+  // the one they ask by, which nobody else sees). As many as `REACT_BURST` and
+  // `REACT_MOST` let through; the rest are dropped.
+  async passReact(ws, seen, react) {
+    const e = react.e;
+    if (!e || typeof e !== "object" || Array.isArray(e)) {
+      return;
+    }
+    const at = Date.now();
+    const lately = (this.reacted.get(ws) || []).filter(([t]) => at - t < REACT_MS);
+    const count = (list) => list.reduce((sum, [, n]) => sum + n, 0);
+    const room = Math.min(REACT_BURST - count(lately.filter(([t]) => at - t < 1000)), REACT_MOST - count(lately));
+    const out = {};
+    let sent = 0;
+    for (const [word, n] of Object.entries(e).slice(0, 16)) {
+      if (!REACT_WORD.test(word) || !Number.isInteger(n) || n < 1) continue;
+      const take = Math.min(n, room - sent);
+      if (take <= 0) break;
+      out[word] = take;
+      sent += take;
+    }
+    this.reacted.set(ws, sent > 0 ? lately.concat([[at, sent]]) : lately);
+    if (sent === 0) {
+      return;
+    }
+    const from = seen.role === "host" ? "host" : BY.test(seen.by || "") ? await publicId(seen.by) : null;
+    const msg = JSON.stringify({ react: { ...(from ? { from } : {}), e: out } });
+    for (const s of this.state.getWebSockets("host").concat(this.state.getWebSockets("listener"))) {
+      if (s === ws) continue;
+      try {
+        s.send(msg);
+      } catch {}
+    }
   }
 
   // The members' pictures, from the host, on to the listener `to` (one just in), or to

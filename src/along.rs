@@ -1019,6 +1019,7 @@ impl Hosting {
     /// What the relay said: who came and went, knocks, and the listeners' asks.
     fn heard(&mut self, text: &str) {
         let Ok(v) = serde_json::from_str::<Value>(text) else { return };
+        crate::reactions::heard(&v);
         if let Some(n) = v["listeners"].as_u64()
             && LISTENERS.swap(n as usize, Ordering::Relaxed) < n as usize
         {
@@ -1114,6 +1115,12 @@ impl Hosting {
                 return Some(Hosted::Over);
             }
             Some(_) => {}
+        }
+        // Reactions sent here, a half second's in one (see `reactions`).
+        if let Some(text) = crate::reactions::outgoing()
+            && !put(ws, Message::text(text)).await
+        {
+            return Some(Hosted::Lost);
         }
         let now = Instant::now();
         // Who would carry the party on, should this noobify go: said when that changes.
@@ -2990,6 +2997,7 @@ impl Listening {
     async fn heard(&mut self, text: &str, heard: &mut Heard, ws: &mut Ws) -> Option<Listened> {
         let f = &self.f;
         let Ok(v) = serde_json::from_str::<Value>(text) else { return None };
+        crate::reactions::heard(&v);
         if let Some(n) = v["listeners"].as_u64() {
             f.listeners.store(n as usize, Ordering::Relaxed);
         }
@@ -3172,6 +3180,11 @@ impl Listening {
             return Some(Listened::Done);
         }
         if !heard.live.keep(ws).await {
+            return Some(Listened::Lost);
+        }
+        if let Some(text) = crate::reactions::outgoing()
+            && !put(ws, Message::text(text)).await
+        {
             return Some(Listened::Lost);
         }
         if self.alone_since.is_some_and(|at| at.elapsed() > Duration::from_secs(120)) {

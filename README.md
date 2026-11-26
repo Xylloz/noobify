@@ -235,4 +235,6 @@ will notice the change, add a line for it in `CHANGELOG.md` under the next versi
 [MIT](LICENSE). noobify ships with yt-dlp (Unlicense), ffmpeg (GPL) and Deno (MIT), each
 under its own license. The Skyline theme's picture (`assets/skyline.jpg`) is artwork by
 [catzz.work](https://catzz.work). It's credited to the artist and isn't covered by the MIT
-license.
+license. The listening party's reaction emoji (`assets/twemoji`) are from
+[Twemoji](https://github.com/jdecked/twemoji), © Twitter, Inc and other contributors,
+licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/).
