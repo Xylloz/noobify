@@ -2159,11 +2159,14 @@ impl App {
             self.following = Some(ahead);
             return;
         }
-        if self.demo {
+        // `--real-search` (with `--net`): the demo's searches are real ones, as a fresh
+        // install signed out of Spotify makes them, for filming what a search finds.
+        let real = self.demo && matches!(nav, Nav::Search(_)) && crate::args::all().any(|a| a == "--real-search");
+        if self.demo && !real {
             self.page = self.demo_page(&nav);
             return;
         }
-        let Some(api) = self.api.clone() else { return };
+        let Some(api) = self.api.clone().or_else(|| real.then(|| Api::new(Auth::none()))) else { return };
         self.loading = true;
         // Show what this page held last time at once; the fresh copy replaces it. A
         // small copy is read here; a big one (a long playlist is megabytes) on a
