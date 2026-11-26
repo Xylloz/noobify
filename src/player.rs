@@ -50,10 +50,13 @@ pub struct State {
     at: usize,
     rng: u64,
     /// Songs the player queued by itself when the queue ran out (songs like the one
-    /// playing), by uri. They stand in until the listener queues something: then
-    /// the ones still to come go, and the queue is the listener's own until it runs
-    /// out and is filled again.
+    /// playing), by uri: about ten to come all along (see `autoplay`). They stand in
+    /// until the listener queues something: then the ones still to come wait unseen
+    /// again (in `picks`), and the queue is the listener's own until it runs out and
+    /// they come back.
     auto: std::collections::HashSet<String>,
+    /// Autoplay's songs waiting unseen, and when it asks for more (see `autoplay`).
+    picks: crate::autoplay::Picks,
     /// Songs the listener queued themselves, still to come, by uri: their own queue,
     /// played right after the song playing and before the rest of what was started (a
     /// playlist, an album, a page's songs), each new one after the last. A song leaves
@@ -220,7 +223,7 @@ impl State {
         queue.extend(after);
         self.mine = queue[index + 1..index + 1 + n].iter().map(|t| t.uri.clone()).collect();
         self.queue = queue;
-        self.auto.clear();
+        self.fresh_run();
         self.select(index);
         if self.shuffle {
             // (Shuffled, the songs queued still come first, in their order.)
@@ -239,7 +242,7 @@ impl State {
         self.index = Some(0);
         self.order = (0..self.queue.len()).collect();
         self.at = 0;
-        self.auto.clear();
+        self.fresh_run();
         self.mine.clear();
     }
 
@@ -273,14 +276,137 @@ impl State {
     }
 
     /// The listener is queueing songs: the ones the player queued by itself, still to
-    /// come, make way.
+    /// come, make way. They wait unseen, first, for when the listener's songs run out
+    /// (not asked for again).
     fn drop_auto(&mut self) {
-        let mut gone: Vec<usize> = self.upcoming().into_iter().filter(|&i| self.queue.get(i).is_some_and(|t| self.auto.contains(&t.uri))).collect();
+        let coming: Vec<usize> = self.upcoming().into_iter().filter(|&i| self.queue.get(i).is_some_and(|t| self.auto.contains(&t.uri))).collect();
+        let waiting: Vec<Track> = coming.iter().filter_map(|&i| self.queue.get(i).cloned()).collect();
+        let mut gone = coming;
         gone.sort_unstable_by(|a, b| b.cmp(a));
         for i in gone {
             self.take_out(i);
         }
         self.auto.clear();
+        self.picks.keep_first(waiting);
+    }
+
+    /// The listener started something new (a list, an album, a song of their own
+    /// picking, a party's song): the songs autoplay picked for what played before go,
+    /// those waiting unseen too, so the next ones follow what plays now.
+    fn fresh_run(&mut self) {
+        self.auto.clear();
+        self.picks.new_run();
+    }
+
+    /// Takes one upcoming song out of the queue. One autoplay picked isn't picked
+    /// again, and one waiting unseen takes its place (nothing is asked for).
+    fn remove(&mut self, index: usize, on: bool, unwanted: &dyn Fn(&Track) -> bool) {
+        if index >= self.queue.len() || self.index == Some(index) {
+            return;
+        }
+        let uri = self.queue[index].uri.clone();
+        self.take_out(index);
+        if self.auto.remove(&uri) {
+            self.picks.played(&uri);
+            self.fill_picks(on, unwanted);
+        }
+    }
+
+    /// Drops everything after the current song. Gives what was dropped, in the order
+    /// it would have played (for Undo).
+    fn clear_upcoming(&mut self) -> Vec<Track> {
+        let Some(cur) = self.index else { return Vec::new() };
+        let gone: Vec<Track> = self.upcoming().iter().filter_map(|&i| self.queue.get(i).cloned()).collect();
+        // Cleared stays cleared: autoplay's songs waiting unseen go too, and a batch on
+        // its way is let go; more are picked only once another song starts.
+        self.picks.new_run();
+        if !self.shuffle {
+            self.queue.truncate(cur + 1);
+            return gone;
+        }
+        // What has played stays, in the order it played (Back still walks it).
+        let heard: Vec<usize> = self.order.iter().take(self.at + 1).copied().collect();
+        let mut kept = heard.clone();
+        kept.sort_unstable();
+        let queue = std::mem::take(&mut self.queue);
+        self.queue = kept.iter().map(|&i| queue[i].clone()).collect();
+        let new = |i: usize| kept.binary_search(&i).unwrap_or(0);
+        self.order = heard.iter().map(|&i| new(i)).collect();
+        self.at = self.order.len().saturating_sub(1);
+        self.index = Some(new(cur));
+        gone
+    }
+
+    /// For `--trace`: how many of autoplay's songs are to come, and how many wait.
+    fn autoplay_said(&self) -> String {
+        let coming = self.upcoming().iter().filter(|&&i| self.queue.get(i).is_some_and(|t| self.auto.contains(&t.uri))).count();
+        format!("{coming} picked to come, {} waiting", self.picks.reserved())
+    }
+
+    /// Whether everything still to come (if anything) is autoplay's.
+    fn only_picks_ahead(&self) -> bool {
+        self.upcoming().iter().all(|&i| self.queue.get(i).is_some_and(|t| self.auto.contains(&t.uri)))
+    }
+
+    /// Next up topped up to `autoplay::SHOWN` of autoplay's songs, from those waiting
+    /// unseen (never anything asked for): when autoplay is `on`, repeat is off and
+    /// nothing but its songs is to come. None already queued, heard lately or
+    /// `unwanted`.
+    fn fill_picks(&mut self, on: bool, unwanted: &dyn Fn(&Track) -> bool) {
+        if !on || self.repeat != Repeat::Off || !self.only_picks_ahead() {
+            return;
+        }
+        let mut have: std::collections::HashSet<String> = self.queue.iter().map(|t| t.uri.clone()).collect();
+        let mut add = Vec::new();
+        for _ in self.upcoming().len()..crate::autoplay::SHOWN {
+            let Some(t) = self.picks.take(|t| !have.contains(&t.uri) && !unwanted(t)) else { break };
+            have.insert(t.uri.clone());
+            add.push(t);
+        }
+        // (Each counts as itself, not as the list that ran out: see `jump`.)
+        self.auto.extend(add.iter().map(|t| t.uri.clone()));
+        self.append(add);
+    }
+
+    /// A song started (and only that: never the queue being drawn or looked at).
+    /// Autoplay's songs to come are topped up from those waiting, and once those are
+    /// all used up and fewer than `autoplay::SHOWN` are to come, a batch is asked for:
+    /// the one to ask, if any. `on`: autoplay is on and this isn't listening along;
+    /// `now` in ms.
+    pub fn autoplay_start(&mut self, on: bool, now: u64, unwanted: &dyn Fn(&Track) -> bool) -> Option<crate::autoplay::Ask> {
+        let uri = self.current()?.uri.clone();
+        self.picks.played(&uri);
+        self.autoplay_want(on, now, unwanted)
+    }
+
+    fn autoplay_want(&mut self, on: bool, now: u64, unwanted: &dyn Fn(&Track) -> bool) -> Option<crate::autoplay::Ask> {
+        let cur = self.current()?.clone();
+        if !on || self.repeat != Repeat::Off || !self.only_picks_ahead() {
+            return None;
+        }
+        self.fill_picks(on, unwanted);
+        let left = self.upcoming().len();
+        if left >= crate::autoplay::SHOWN || self.picks.reserved() > 0 || !self.picks.may_ask(&cur.uri, left == 0, now) {
+            return None;
+        }
+        Some(self.picks.asked(cur, now))
+    }
+
+    /// The batch asked for came with `found`: kept unseen, and Next up topped up from
+    /// it (as `autoplay_start`). A batch for what played before the listener started
+    /// something else is let go; then, if a song started meanwhile wanted one, it is
+    /// the batch to ask for now.
+    pub fn autoplay_answer(&mut self, ask: &crate::autoplay::Ask, found: Vec<Track>, on: bool, now: u64, unwanted: &dyn Fn(&Track) -> bool) -> Option<crate::autoplay::Ask> {
+        let have: std::collections::HashSet<String> = self.queue.iter().map(|t| t.uri.clone()).collect();
+        let (now_run, waiting) = self.picks.answered(ask, found, |t| !have.contains(&t.uri) && !unwanted(t));
+        if now_run {
+            self.fill_picks(on, unwanted);
+            None
+        } else if waiting {
+            self.autoplay_want(on, now, unwanted)
+        } else {
+            None
+        }
     }
 
     /// Takes a song that isn't playing out of the queue; the rest keep their order.
@@ -501,6 +627,8 @@ enum Cmd {
     Revoice(String, u32),
     /// Fetch the songs to come ahead again: they changed while the song plays.
     Ahead,
+    /// Ask for this batch of autoplay's songs (see `Engine::ask_picks`).
+    Picks(crate::autoplay::Ask),
     /// The song of this load has not started in a while: said why (false), or, at the
     /// limit, given up on (true) rather than left loading for good.
     Overdue(u64, bool),
@@ -514,6 +642,18 @@ const SLOW: std::time::Duration = std::time::Duration::from_secs(8);
 const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
+
+/// Whether autoplay may pick songs: it is on, and this isn't listening along (the
+/// friend's next song comes instead). Never asked with the player's state locked.
+fn autoplay_on() -> bool {
+    crate::config::load().autoplay && crate::along::following().is_none()
+}
+
+/// Autoplay's clock (see `autoplay`): ms since the first time it was read.
+fn clock_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
 
 /// Asks the engine to start the current song (see `Cmd::LoadCurrent`).
 fn load_current(tx: &UnboundedSender<Cmd>, loads: &AtomicU64) {
@@ -572,6 +712,7 @@ impl PlayerHandle {
             at: 0,
             rng: seed,
             auto: Default::default(),
+            picks: Default::default(),
             mine: Default::default(),
             voice: None,
         }));
@@ -652,7 +793,7 @@ impl PlayerHandle {
             s.play_list(tracks, index);
         } else {
             s.queue = tracks;
-            s.auto.clear();
+            s.fresh_run();
             s.mine.clear();
             s.select(index);
             if s.shuffle {
@@ -668,7 +809,7 @@ impl PlayerHandle {
     pub fn seem_playing(&self, tracks: Vec<Track>, index: usize, from_ms: u32) {
         let mut s = self.state.locked();
         s.queue = tracks;
-        s.auto.clear();
+        s.fresh_run();
         s.mine.clear();
         s.select(index);
         s.set_pos(from_ms);
@@ -696,6 +837,11 @@ impl PlayerHandle {
     pub fn jump(&self, index: usize) {
         let mut s = self.state.locked();
         if index < s.queue.len() {
+            // One autoplay picked carries on its run; any other is something new (the
+            // songs it picked to come stay, as they are seen).
+            if !s.auto.contains(&s.queue[index].uri) {
+                s.picks.new_run();
+            }
             s.go_to(index);
             drop(s);
             self.load_chosen();
@@ -730,36 +876,16 @@ impl PlayerHandle {
         found
     }
 
-    /// Takes one upcoming song out of the queue.
+    /// Takes one upcoming song out of the queue (see `State::remove`).
     pub fn remove(&self, index: usize) {
-        let mut s = self.state.locked();
-        if index >= s.queue.len() || s.index == Some(index) {
-            return;
-        }
-        s.take_out(index);
+        let on = autoplay_on();
+        self.state.locked().remove(index, on, &crate::dig::unwanted);
     }
 
-    /// Drops everything after the current song. Gives what was dropped, in the order
-    /// it would have played (for Undo).
+    /// Drops everything after the current song (see `State::clear_upcoming`). Gives
+    /// what was dropped, in the order it would have played (for Undo).
     pub fn clear_upcoming(&self) -> Vec<Track> {
-        let mut s = self.state.locked();
-        let Some(cur) = s.index else { return Vec::new() };
-        let gone: Vec<Track> = s.upcoming().iter().filter_map(|&i| s.queue.get(i).cloned()).collect();
-        if !s.shuffle {
-            s.queue.truncate(cur + 1);
-            return gone;
-        }
-        // What has played stays, in the order it played (Back still walks it).
-        let heard: Vec<usize> = s.order.iter().take(s.at + 1).copied().collect();
-        let mut kept = heard.clone();
-        kept.sort_unstable();
-        let queue = std::mem::take(&mut s.queue);
-        s.queue = kept.iter().map(|&i| queue[i].clone()).collect();
-        let new = |i: usize| kept.binary_search(&i).unwrap_or(0);
-        s.order = heard.iter().map(|&i| new(i)).collect();
-        s.at = s.order.len().saturating_sub(1);
-        s.index = Some(new(cur));
-        gone
+        self.state.locked().clear_upcoming()
     }
 
     /// Puts cleared songs back after the song playing (Undo). Songs the player picked
@@ -1183,6 +1309,7 @@ impl Engine {
                 self.load().await;
                 self.top_up().await;
             }
+            Cmd::Picks(ask) => self.ask_picks(ask).await,
             Cmd::Ahead => {
                 let track = self.state.locked().current().cloned();
                 if let Some(track) = track.filter(|_| self.yt.is_some()) {
@@ -1538,40 +1665,52 @@ impl Engine {
         }
     }
 
-    /// When the song now starting is the last one queued, adds a few similar songs
-    /// behind it so the music carries on (and they can be fetched ahead of time).
+    /// A song started: autoplay's songs to come topped up, and a batch asked for when
+    /// those waiting are used up (see `State::autoplay_start`).
     async fn top_up(&mut self) {
-        const ADD: usize = 10;
-        let cur = {
-            let s = self.state.locked();
-            if s.repeat != Repeat::Off || !s.coming(1).is_empty() {
-                return;
-            }
-            s.current().cloned()
+        let on = autoplay_on();
+        let (ask, said) = {
+            let mut s = self.state.locked();
+            let ask = s.autoplay_start(on, clock_ms(), &crate::dig::unwanted);
+            (ask, s.autoplay_said())
         };
-        // Not while listening along: the friend's next song comes instead.
-        let Some(cur) = cur.filter(|_| crate::config::load().autoplay && crate::along::following().is_none()) else { return };
-        // Only if that song is still the one playing when the answer arrives.
-        let playing = cur.uri.clone();
-        let add = move |state: &Mutex<State>, found: Vec<Track>| {
-            let mut s = state.locked();
-            if s.current().is_some_and(|t| t.uri == playing) {
-                // (Each counts as itself, not as the list that ran out: see `jump`.)
-                let fresh: Vec<Track> = found.into_iter().filter(|t| !s.queue.iter().any(|q| q.uri == t.uri) && !crate::dig::unwanted(t)).take(ADD).map(|t| Track { from: None, ..t }).collect();
-                s.auto.extend(fresh.iter().map(|t| t.uri.clone()));
-                s.append(fresh);
-            }
-        };
+        // (With `--trace`, to count what autoplay asks as songs play.)
+        crate::trace(&format!("autoplay: song started; {said}{}", if ask.is_some() { "; asking for more" } else { "" }));
+        if let Some(ask) = ask {
+            self.ask_picks(ask).await;
+        }
+    }
+
+    /// Asks for a batch of songs to follow `ask.seed`, in the background; its answer
+    /// goes to `State::autoplay_answer`, always (nothing at all, if the asking failed),
+    /// so a batch is never thought on its way for good.
+    async fn ask_picks(&mut self, ask: crate::autoplay::Ask) {
+        let cur = ask.seed.clone();
         // Spotify's station for its own songs; it can answer with nothing, and a song
         // of the listener's own has none, so the catalogue's neighbours carry on either
         // way (see `dig::radio`).
         let spotify = if cur.uri.starts_with("spotify:track:") { self.radio(&cur.uri).await.unwrap_or_default() } else { Vec::new() };
         // YouTube's answer takes a few seconds; the player must stay responsive.
-        let (state, notify) = (self.state.clone(), self.notify.clone());
+        let (state, notify, tx) = (self.state.clone(), self.notify.clone(), self.tx.clone());
         std::thread::spawn(move || {
-            let similar = if youtube::is_track(&cur.uri) { crate::dig::similar(&cur) } else { spotify };
-            add(&state, crate::dig::radio(&cur, similar));
+            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let similar = if youtube::is_track(&cur.uri) { crate::dig::similar(&cur) } else { spotify };
+                crate::dig::radio(&cur, similar)
+            }))
+            .unwrap_or_default();
+            // (Asked before the player's state is locked: see `along::share_playing`.)
+            let on = autoplay_on();
+            let came = found.len();
+            let (again, said) = {
+                let mut s = state.locked();
+                let again = s.autoplay_answer(&ask, found, on, clock_ms(), &crate::dig::unwanted);
+                (again, s.autoplay_said())
+            };
+            crate::trace(&format!("autoplay: {came} songs came for {}; {said}", ask.seed.uri));
             notify();
+            if let Some(again) = again {
+                let _ = tx.send(Cmd::Picks(again));
+            }
         });
     }
 
@@ -2153,6 +2292,7 @@ mod tests {
             at: 0,
             rng: 0x9e3779b97f4a7c15,
             auto: Default::default(),
+            picks: Default::default(),
             mine: Default::default(),
             voice: None,
         }
@@ -2380,5 +2520,512 @@ mod tests {
         assert!(skip(&mut s));
         assert_ne!(s.index, last);
         assert_eq!(s.upcoming().len(), 4);
+    }
+}
+
+/// Autoplay's steady ten (see `autoplay`), driven song by song with a clock and
+/// answers of the test's own: no network.
+#[cfg(test)]
+mod steady_ten {
+    use super::*;
+    use crate::autoplay::{Ask, GAP_MS, SHOWN};
+    use std::collections::HashSet;
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Way {
+        /// As autoplay was before: when the song starting is the last queued, ten more
+        /// are asked for, each time, and added if that song still plays.
+        Before,
+        Steady,
+    }
+
+    struct Sim {
+        s: State,
+        way: Way,
+        on: bool,
+        now: u64,
+        /// Asks on their way, with when each is answered.
+        flying: Vec<(u64, Ask)>,
+        latency: u64,
+        /// Every ask: when, and how many songs were left to play then.
+        asks: Vec<(u64, usize)>,
+        made: usize,
+        unwanted: HashSet<String>,
+        /// The answers to give, in turn; once used up, twelve new songs each (as many
+        /// as `dig::radio` gives at most).
+        script: Vec<Vec<Track>>,
+    }
+
+    fn song(uri: &str) -> Track {
+        Track { uri: uri.into(), ..Default::default() }
+    }
+
+    impl Sim {
+        fn new(way: Way, latency: u64) -> Self {
+            let s = State {
+                queue: vec![song("seed")],
+                index: Some(0),
+                playing: false,
+                loading: false,
+                shuffle: false,
+                repeat: Repeat::Off,
+                error: None,
+                failed: false,
+                slow: None,
+                ended: false,
+                pos_ms: 0,
+                pos_at: Instant::now(),
+                order: Vec::new(),
+                at: 0,
+                rng: 0x9e3779b97f4a7c15,
+                auto: Default::default(),
+                picks: Default::default(),
+                mine: Default::default(),
+                voice: None,
+            };
+            Sim { s, way, on: true, now: 0, flying: Vec::new(), latency, asks: Vec::new(), made: 0, unwanted: HashSet::new(), script: Vec::new() }
+        }
+
+        /// The first song starts (as `Cmd::LoadCurrent` does).
+        fn begin(mut self) -> Self {
+            self.started();
+            self
+        }
+
+        fn ask(&mut self, ask: Ask) {
+            let left = self.s.upcoming().len();
+            self.asks.push((self.now, left));
+            self.flying.push((self.now + self.latency, ask));
+        }
+
+        fn started(&mut self) {
+            match self.way {
+                Way::Before => {
+                    if self.on && self.s.repeat == Repeat::Off && self.s.coming(1).is_empty() {
+                        let seed = self.s.current().unwrap().clone();
+                        self.ask(Ask { run: 0, seed });
+                    }
+                }
+                Way::Steady => {
+                    let un = &self.unwanted;
+                    if let Some(ask) = self.s.autoplay_start(self.on, self.now, &|t| un.contains(&t.uri)) {
+                        self.ask(ask);
+                    }
+                }
+            }
+        }
+
+        fn batch(&mut self) -> Vec<Track> {
+            if !self.script.is_empty() {
+                return self.script.remove(0);
+            }
+            (0..12)
+                .map(|_| {
+                    self.made += 1;
+                    song(&format!("p{}", self.made))
+                })
+                .collect()
+        }
+
+        /// Time goes on to `to`; the answers due meanwhile come.
+        fn tick(&mut self, to: u64) {
+            loop {
+                self.flying.sort_by_key(|(due, _)| *due);
+                let Some(&(due, _)) = self.flying.first().filter(|(due, _)| *due <= to) else { break };
+                let (_, ask) = self.flying.remove(0);
+                self.now = due.max(self.now);
+                let found = self.batch();
+                self.answer(ask, found);
+            }
+            self.now = to.max(self.now);
+        }
+
+        fn answer(&mut self, ask: Ask, found: Vec<Track>) {
+            match self.way {
+                Way::Before => {
+                    let s = &mut self.s;
+                    if s.current().is_some_and(|t| t.uri == ask.seed.uri) {
+                        let fresh: Vec<Track> = found.into_iter().filter(|t| !s.queue.iter().any(|q| q.uri == t.uri) && !self.unwanted.contains(&t.uri)).take(10).collect();
+                        s.auto.extend(fresh.iter().map(|t| t.uri.clone()));
+                        s.append(fresh);
+                    }
+                }
+                Way::Steady => {
+                    let un = &self.unwanted;
+                    if let Some(again) = self.s.autoplay_answer(&ask, found, self.on, self.now, &|t| un.contains(&t.uri)) {
+                        self.ask(again);
+                    }
+                }
+            }
+        }
+
+        /// The listener skips (or the song ends): the next starts, if there is one.
+        fn skip(&mut self) -> bool {
+            let on = self.s.advance(false);
+            if on {
+                self.started();
+            }
+            on
+        }
+
+        /// The listener plays a song of their own picking (as `play_tracks` does).
+        fn play(&mut self, uri: &str) {
+            self.s.queue = vec![song(uri)];
+            self.s.fresh_run();
+            self.s.mine.clear();
+            self.s.select(0);
+            self.started();
+        }
+
+        /// The listener queues a song (as `enqueue` does).
+        fn queue(&mut self, uri: &str) {
+            self.s.drop_auto();
+            self.s.queue_mine(song(uri));
+        }
+
+        fn coming(&self) -> Vec<String> {
+            self.s.upcoming().iter().map(|&i| self.s.queue[i].uri.clone()).collect()
+        }
+
+        fn shown(&self) -> usize {
+            self.s.upcoming().iter().filter(|&&i| self.s.auto.contains(&self.s.queue[i].uri)).count()
+        }
+
+        fn waiting(&self) -> usize {
+            self.s.picks.reserved()
+        }
+    }
+
+    /// Songs played one after another, each `every` ms long, for `songs` songs: the
+    /// asks made, and the fewest autoplay songs to come seen just before each
+    /// skip (once the first batch came).
+    fn listen(way: Way, songs: usize, every: u64, latency: u64) -> (usize, usize) {
+        let mut sim = Sim::new(way, latency).begin();
+        let mut fewest = usize::MAX;
+        for n in 1..=songs {
+            sim.tick(n as u64 * every);
+            fewest = fewest.min(sim.shown());
+            if !sim.skip() {
+                break;
+            }
+        }
+        (sim.asks.len(), fewest)
+    }
+
+    #[test]
+    fn next_up_keeps_ten_all_along_and_asks_no_more_than_before() {
+        // A hundred songs of three minutes, the answer taking a few seconds.
+        let (steady, fewest) = listen(Way::Steady, 100, 180_000, 3_000);
+        let (before, before_fewest) = listen(Way::Before, 100, 180_000, 3_000);
+        eprintln!("100 songs heard out: asks before {before} (Next up down to {before_fewest}), steady {steady} (down to {fewest})");
+        assert_eq!(fewest, SHOWN, "ten to come before every song changes");
+        assert!(before_fewest <= 1);
+        assert!(steady <= before, "steady {steady} > before {before}");
+        // Each song start, the moment it starts and once the answer is in.
+        let mut sim = Sim::new(Way::Steady, 3_000).begin();
+        sim.tick(5_000);
+        for n in 1..300u64 {
+            assert!(sim.skip());
+            assert!(sim.shown() >= SHOWN - 1, "song {n}: {} to come", sim.shown());
+            sim.tick(n * 180_000 + 5_000);
+            assert_eq!(sim.shown(), SHOWN, "song {n}");
+            assert!(sim.waiting() <= 12);
+        }
+        assert!(sim.asks.len() <= 1 + 300 / 10, "{} asks for 300 songs", sim.asks.len());
+    }
+
+    #[test]
+    fn a_batch_is_asked_for_once_those_waiting_are_used_up_and_next_up_is_short() {
+        let mut sim = Sim::new(Way::Steady, 1_000).begin();
+        assert_eq!(sim.asks.len(), 1, "nothing to come: asked at once");
+        sim.tick(1_000);
+        assert_eq!((sim.shown(), sim.waiting()), (10, 2));
+        let song = 180_000;
+        sim.tick(song);
+        sim.skip();
+        assert_eq!((sim.shown(), sim.waiting(), sim.asks.len()), (10, 1, 1));
+        sim.tick(2 * song);
+        sim.skip();
+        assert_eq!((sim.shown(), sim.waiting(), sim.asks.len()), (10, 0, 1), "ten to come: not yet");
+        sim.tick(3 * song);
+        sim.skip();
+        assert_eq!((sim.shown(), sim.waiting(), sim.asks.len()), (9, 0, 2), "short, nothing waiting: asked");
+        sim.tick(3 * song + 1_000);
+        assert_eq!((sim.shown(), sim.waiting()), (10, 11));
+        // The next ask only once those eleven are used up too.
+        for n in 4..=14 {
+            sim.tick(n * song);
+            sim.skip();
+        }
+        assert_eq!((sim.shown(), sim.waiting(), sim.asks.len()), (10, 0, 2));
+        sim.tick(15 * song);
+        sim.skip();
+        assert_eq!(sim.asks.len(), 3);
+    }
+
+    #[test]
+    fn one_ask_at_a_time() {
+        let mut sim = Sim::new(Way::Steady, 1_000).begin();
+        sim.tick(1_000);
+        for n in 1..=3 {
+            sim.tick(n * 180_000);
+            sim.skip();
+        }
+        assert_eq!(sim.asks.len(), 2);
+        // The answer is slow; songs skipped meanwhile, down to the last, ask nothing more.
+        sim.latency = 60_000;
+        sim.flying[0].0 = 3 * 180_000 + 60_000;
+        while sim.skip() {}
+        assert_eq!(sim.asks.len(), 2, "{:?}", sim.asks);
+        assert!(sim.coming().is_empty());
+        sim.tick(3 * 180_000 + 60_000);
+        assert_eq!(sim.shown(), SHOWN, "the answer fills Next up for the song playing now");
+        assert_eq!(sim.asks.len(), 2, "and, being for this run, isn't asked again");
+    }
+
+    /// `skips` skips, one every `every` ms, from the first song started with nothing
+    /// queued: the asks made, and when each was made with songs still to come.
+    fn skipping(way: Way, skips: usize, every: u64, latency: u64) -> Vec<(u64, usize)> {
+        let mut sim = Sim::new(way, latency).begin();
+        for n in 1..=skips {
+            sim.tick(n as u64 * every);
+            sim.skip();
+        }
+        sim.tick(skips as u64 * every + 60_000);
+        sim.asks
+    }
+
+    #[test]
+    fn skipping_fast_asks_no_more_than_before_and_two_minutes_apart() {
+        // Fifty skips in two minutes, the answers taking from no time to ten seconds.
+        for latency in [0, 500, 2_000, 3_000, 5_000, 10_000] {
+            let before = skipping(Way::Before, 50, 2_400, latency);
+            let steady = skipping(Way::Steady, 50, 2_400, latency);
+            eprintln!("50 skips in 2 min, answers in {latency} ms: asks before {}, steady {}", before.len(), steady.len());
+            assert!(steady.len() <= before.len(), "latency {latency}: steady {steady:?} before {before:?}");
+            // With songs still to come, never two asks within two minutes.
+            let mut last: Option<u64> = None;
+            for &(at, left) in &steady {
+                if left > 0 {
+                    assert!(last.is_none_or(|l| at - l >= GAP_MS), "latency {latency}: {steady:?}");
+                }
+                last = Some(at);
+            }
+        }
+        // Skipping as fast as can be: still no more.
+        for every in [100, 1_000, 5_000, 20_000] {
+            let before = skipping(Way::Before, 50, every, 3_000).len();
+            let steady = skipping(Way::Steady, 50, every, 3_000).len();
+            eprintln!("50 skips {every} ms apart: asks before {before}, steady {steady}");
+            assert!(steady <= before, "every {every}: steady {steady} before {before}");
+        }
+    }
+
+    #[test]
+    fn cleared_stays_cleared_until_another_song_starts() {
+        let mut sim = Sim::new(Way::Steady, 1_000).begin();
+        sim.tick(1_000);
+        assert_eq!((sim.shown(), sim.waiting()), (10, 2));
+        let gone = sim.s.clear_upcoming();
+        assert_eq!(gone.len(), 10);
+        assert_eq!((sim.shown(), sim.waiting()), (0, 0));
+        sim.tick(600_000);
+        assert!(sim.coming().is_empty());
+        assert_eq!(sim.asks.len(), 1, "nothing asked: no song started");
+        // A batch on its way when cleared is let go.
+        let mut sim = Sim::new(Way::Steady, 5_000).begin();
+        sim.s.clear_upcoming();
+        sim.tick(10_000);
+        assert_eq!((sim.shown(), sim.waiting(), sim.asks.len()), (0, 0, 1));
+        // The next song started is picked for, at once (nothing left to play).
+        sim.play("other");
+        assert_eq!(sim.asks.len(), 2);
+        sim.tick(20_000);
+        assert_eq!(sim.shown(), SHOWN);
+    }
+
+    #[test]
+    fn a_song_taken_out_is_replaced_from_those_waiting_without_asking() {
+        let mut sim = Sim::new(Way::Steady, 1_000).begin();
+        sim.tick(1_000);
+        let third = sim.coming()[2].clone();
+        let i = sim.s.upcoming()[2];
+        sim.s.remove(i, true, &|_| false);
+        assert_eq!((sim.shown(), sim.waiting(), sim.asks.len()), (10, 1, 1));
+        assert!(!sim.coming().contains(&third));
+        // Twice more: the last one waiting, then none, and still nothing asked for.
+        for _ in 0..2 {
+            let i = sim.s.upcoming()[0];
+            sim.s.remove(i, true, &|_| false);
+        }
+        assert_eq!((sim.shown(), sim.waiting(), sim.asks.len()), (9, 0, 1));
+        // Not picked again in a later batch.
+        sim.script = vec![vec![song(&third), song("new")]];
+        sim.tick(400_000);
+        sim.skip();
+        sim.tick(500_000);
+        assert!(!sim.coming().contains(&third));
+        assert!(sim.coming().contains(&"new".to_owned()));
+    }
+
+    #[test]
+    fn the_listeners_own_songs_come_first_and_the_picked_ones_wait_for_them() {
+        for shuffle in [false, true] {
+            let mut sim = Sim::new(Way::Steady, 1_000).begin();
+            sim.s.set_shuffle(shuffle);
+            sim.tick(1_000);
+            let picked = sim.coming();
+            sim.queue("mine1");
+            sim.queue("mine2");
+            assert_eq!(sim.coming(), ["mine1", "mine2"], "shuffle {shuffle}");
+            assert_eq!(sim.waiting(), 12);
+            // Their songs play; nothing is asked for meanwhile.
+            sim.tick(180_000);
+            assert!(sim.skip());
+            assert_eq!(sim.coming(), ["mine2"], "shuffle {shuffle}");
+            sim.tick(360_000);
+            assert!(sim.skip());
+            assert_eq!(sim.s.current().unwrap().uri, "mine2");
+            // The last of theirs: the picked songs come back, without asking.
+            assert_eq!(sim.asks.len(), 1, "shuffle {shuffle}");
+            assert_eq!(sim.shown(), SHOWN);
+            if !shuffle {
+                assert_eq!(sim.coming(), picked, "in their order");
+            }
+            assert_eq!(sim.waiting(), 2);
+        }
+    }
+
+    #[test]
+    fn nothing_while_listening_along_with_repeat_on_or_autoplay_off() {
+        for (on, repeat) in [(false, Repeat::Off), (true, Repeat::All), (true, Repeat::Track)] {
+            let mut sim = Sim::new(Way::Steady, 1_000);
+            sim.on = on;
+            sim.s.repeat = repeat;
+            let mut sim = sim.begin();
+            sim.tick(10_000);
+            assert_eq!((sim.asks.len(), sim.shown()), (0, 0), "on {on}, repeat {}", repeat as u8);
+        }
+        // Turned off (or listening along) while a batch is on its way: it waits unseen,
+        // and shows only once it may, as a song starts.
+        let mut sim = Sim::new(Way::Steady, 1_000).begin();
+        sim.on = false;
+        sim.tick(1_000);
+        assert_eq!((sim.shown(), sim.waiting()), (0, 12));
+        sim.on = true;
+        sim.s.select(0);
+        sim.started();
+        assert_eq!((sim.shown(), sim.waiting(), sim.asks.len()), (10, 2, 1));
+    }
+
+    #[test]
+    fn an_answer_after_the_song_changed() {
+        // Skipped on to a song autoplay picked: the answer is for this run, and kept.
+        let mut sim = Sim::new(Way::Steady, 1_000).begin();
+        sim.tick(1_000);
+        for n in 1..=3 {
+            sim.tick(n * 180_000);
+            sim.skip();
+        }
+        sim.flying[0].0 = 3 * 180_000 + 30_000;
+        sim.tick(3 * 180_000 + 10_000);
+        sim.skip();
+        sim.tick(3 * 180_000 + 30_000);
+        assert_eq!((sim.shown(), sim.asks.len()), (10, 2));
+        // The listener played something else meanwhile: let go, and the song they
+        // started (with nothing after it) is asked about once it is.
+        let mut sim = Sim::new(Way::Steady, 5_000).begin();
+        sim.tick(1_000);
+        sim.play("other");
+        assert_eq!(sim.asks.len(), 1, "one on its way already");
+        sim.script = vec![vec![song("for-seed")]];
+        sim.tick(5_000);
+        assert!(sim.coming().is_empty(), "the batch for the song before is let go");
+        assert_eq!(sim.asks.len(), 2);
+        assert_eq!(sim.flying[0].1.seed.uri, "other");
+        sim.tick(10_000);
+        assert_eq!(sim.shown(), SHOWN);
+        // Before: kept only if the very song asked for still played.
+        let mut sim = Sim::new(Way::Before, 5_000).begin();
+        sim.tick(1_000);
+        sim.play("other");
+        sim.tick(5_000);
+        assert_eq!((sim.shown(), sim.asks.len()), (0, 2));
+    }
+
+    #[test]
+    fn nothing_queued_heard_waiting_or_turned_down_is_picked_again() {
+        let mut sim = Sim::new(Way::Steady, 1_000);
+        sim.unwanted.insert("no".into());
+        sim.s.picks.played("heard-earlier");
+        let mut sim = sim.begin();
+        let batch = ["seed", "heard-earlier", "no", "a", "a", "b"].map(song).to_vec();
+        sim.script = vec![batch];
+        sim.tick(1_000);
+        assert_eq!(sim.coming(), ["a", "b"]);
+        // Queued, waiting or heard since: not again.
+        sim.queue("mine");
+        sim.tick(200_000);
+        sim.skip();
+        assert_eq!(sim.s.current().unwrap().uri, "mine");
+        assert_eq!(sim.coming(), ["a", "b"]);
+        // (Asked for now: only two to come, none waiting.)
+        assert_eq!(sim.asks.len(), 2);
+        sim.script = vec![["a", "b", "mine", "seed", "c", "c"].map(song).to_vec()];
+        sim.tick(201_000);
+        assert_eq!(sim.coming(), ["a", "b", "c"]);
+        let mut sim = Sim::new(Way::Steady, 1_000).begin();
+        sim.tick(1_000);
+        assert_eq!(sim.waiting(), 2);
+        // Turned down while it waited: passed over.
+        sim.unwanted.insert("p11".into());
+        sim.tick(180_000);
+        sim.skip();
+        assert!(!sim.coming().contains(&"p11".to_owned()));
+        assert_eq!(sim.coming().last().unwrap(), "p12");
+        // Never twice in Next up, however long it plays.
+        for n in 2..200 {
+            sim.tick(n * 180_000);
+            sim.skip();
+            sim.tick(n * 180_000 + 1_000);
+            let coming = sim.coming();
+            let unique: HashSet<&String> = coming.iter().collect();
+            assert_eq!(unique.len(), coming.len());
+            assert!(!coming.contains(&sim.s.current().unwrap().uri));
+        }
+    }
+
+    #[test]
+    fn an_answer_with_nothing_is_not_asked_again_and_again() {
+        let mut sim = Sim::new(Way::Steady, 1_000);
+        sim.script = vec![vec![]; 1000];
+        let mut sim = sim.begin();
+        sim.tick(1_000);
+        assert_eq!(sim.asks.len(), 1);
+        // The song started again and again (as from its page) asks nothing more.
+        for n in 0..50 {
+            sim.tick(2_000 + n * 1_000);
+            sim.s.select(0);
+            sim.started();
+        }
+        assert_eq!(sim.asks.len(), 1);
+        // Only after twice the wait.
+        sim.tick(2 * GAP_MS - 1);
+        sim.started();
+        assert_eq!(sim.asks.len(), 1);
+        sim.tick(2 * GAP_MS + 1_000);
+        sim.started();
+        assert_eq!(sim.asks.len(), 2);
+        sim.tick(2 * GAP_MS + 2_000);
+        // Nothing again: four times the wait.
+        sim.tick(2 * GAP_MS + 1_000 + 4 * GAP_MS - 1);
+        sim.started();
+        assert_eq!(sim.asks.len(), 2);
+        // In a whole hour of starting it every second, a handful at most.
+        for n in 0..3600 {
+            sim.tick(10 * GAP_MS + n * 1_000);
+            sim.started();
+        }
+        assert!(sim.asks.len() <= 6, "{} asks", sim.asks.len());
     }
 }
