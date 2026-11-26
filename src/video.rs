@@ -101,10 +101,10 @@ pub fn kind(id: &str) -> Option<Kind> {
     if let Some(known) = known_kind(id) {
         return Some(known);
     }
-    let pass = crate::limits::YOUTUBE.gate().ok()?;
+    let pass = crate::youtube::player_check()?;
     crate::youtube::asked("kind");
     let body = serde_json::json!({ "videoId": id, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en" } } });
-    let v = crate::youtube::ask_youtube(&pass, "https://music.youtube.com/youtubei/v1/player?prettyPrint=false", Some(&body), 8)?;
+    let v = crate::youtube::ask_youtube(&pass, &format!("{}?prettyPrint=false", crate::youtube::CHECKS_URL), Some(&body), 8)?;
     // (An answer without the video's details is a refusal, not a "no": YouTube now
     // and then answers every such question with "sign in to confirm you're not a bot".)
     let details = v["videoDetails"].as_object()?;
@@ -1316,7 +1316,9 @@ fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Option<Fetch> {
     let (d, o, c, job, file) = (done.clone(), ok.clone(), cancel.clone(), s.clone(), path.clone());
     std::thread::spawn(move || {
         let good = loop {
-            if c.load(Ordering::Relaxed) || job.stop.load(Ordering::Relaxed) {
+            // (Stopped too once YouTube starts limiting noobify: a picture is an extra,
+            // and nothing at all is asked of YouTube then, not even what was under way.)
+            if c.load(Ordering::Relaxed) || job.stop.load(Ordering::Relaxed) || crate::youtube::refused() {
                 crate::procs::kill(&mut child);
                 let _ = child.wait();
                 let _ = std::fs::remove_file(&file);

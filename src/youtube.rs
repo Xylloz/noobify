@@ -172,7 +172,9 @@ fn dump(args: &[&str]) -> Result<Value, String> {
         // says to a download: a refusal of this computer closes the gate.
         if let Some(id) = e.split_once("[youtube] ").and_then(|(_, rest)| rest.split_once(':')).map(|(id, _)| id.trim()) {
             saw_error(&pass, id, e);
-        } else if sound && (e.contains("HTTP Error 429") || e.contains("Too Many Requests")) {
+        } else if e.contains("HTTP Error 429") || e.contains("Too Many Requests") {
+            // (A search's or a list's, "[youtube:search]", "[youtube:tab]": no video's
+            // id to go by, and as much a refusal of this computer.)
             pass.refused(None);
         }
     })?;
@@ -914,10 +916,10 @@ fn music_file() -> std::path::PathBuf {
 /// Whether YouTube itself files this video under Music (lectures, gameplay, vlogs and
 /// the like are filed elsewhere).
 fn filed_as_music(id: &str) -> Option<bool> {
-    let pass = crate::limits::YOUTUBE.gate().ok()?;
+    let pass = player_check()?;
     asked("music");
     let body = serde_json::json!({ "videoId": id, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en" } } });
-    let v = ask_youtube(&pass, "https://music.youtube.com/youtubei/v1/player?prettyPrint=false", Some(&body), 8)?;
+    let v = ask_youtube(&pass, &format!("{CHECKS_URL}?prettyPrint=false"), Some(&body), 8)?;
     if v["videoDetails"]["musicVideoType"].is_string() {
         return Some(true);
     }
@@ -948,18 +950,8 @@ fn music_among(ids: &[String]) -> std::collections::HashSet<String> {
         return yes;
     }
     // These checks go to YouTube one video each, so they are kept few: four at a time,
-    // a couple of hundred an hour, and none while YouTube is refusing this computer.
-    static SPENT: Mutex<(u64, usize)> = Mutex::new((0, 0));
-    let allowed = {
-        let mut spent = SPENT.lock().unwrap();
-        let hour = crate::now_secs() / 3600;
-        if spent.0 != hour {
-            *spent = (hour, 0);
-        }
-        let allowed = if refused() { 0 } else { ask.len().min(200usize.saturating_sub(spent.1)) };
-        spent.1 += allowed;
-        allowed
-    };
+    // within the checks' own allowance (see `player_check`), the rest asked another hour.
+    let allowed = checks_left().min(ask.len());
     let mut answers: Vec<(String, Option<bool>)> = ask[allowed..].iter().map(|id| (id.clone(), None)).collect();
     for some in ask[..allowed].chunks(4) {
         answers.extend(std::thread::scope(|s| {
@@ -1745,9 +1737,64 @@ pub(crate) fn ask_youtube(pass: &crate::limits::Pass, url: &str, body: Option<&V
     let v: Value = answer.body_mut().read_json().ok()?;
     let why = v["playabilityStatus"]["reason"].as_str().unwrap_or_default();
     if why.contains("not a bot") {
-        saw_error(pass, body.and_then(|b| b["videoId"].as_str()).unwrap_or_default(), why);
+        if url.starts_with(CHECKS_URL) {
+            // YouTube Music's player refuses its checks for hours at a time while the
+            // songs themselves still come: only the checks wait (see `player_check`).
+            checks_refused();
+        } else {
+            saw_error(pass, body.and_then(|b| b["videoId"].as_str()).unwrap_or_default(), why);
+        }
     }
     Some(v)
+}
+
+/// Where the checks of what a video is (music or not, a music video or a still) are
+/// asked: YouTube Music's player, one video a question.
+pub(crate) const CHECKS_URL: &str = "https://music.youtube.com/youtubei/v1/player";
+
+/// How many checks an hour, everything together (Home's, a search's, a music video's).
+/// Each is a question of the player about one video, which YouTube weighs as it does a
+/// song being played: they were up to 200 an hour from Home alone, plus every search's
+/// and music video's, beside the songs themselves, and none of them counted by `pace`.
+const CHECKS_AN_HOUR: usize = 60;
+
+/// The checks asked this hour (which hour, and how many), and until when YouTube
+/// Music's player is left alone after refusing them (unix seconds).
+static CHECKS: Mutex<(u64, usize, u64)> = Mutex::new((0, 0, 0));
+
+fn checks_left_at(checks: &mut (u64, usize, u64), now: u64) -> usize {
+    if checks.0 != now / 3600 {
+        (checks.0, checks.1) = (now / 3600, 0);
+    }
+    if now < checks.2 { 0 } else { CHECKS_AN_HOUR.saturating_sub(checks.1) }
+}
+
+/// How many checks may still be asked now.
+fn checks_left() -> usize {
+    if refused() { 0 } else { checks_left_at(&mut CHECKS.lock().unwrap(), crate::now_secs()) }
+}
+
+/// Leave to ask YouTube Music's player what one video is: through the gate, within
+/// the hour's allowance, and not for an hour after it refused one ("confirm you're not
+/// a bot"). That refusal is the player's alone: it doesn't close YouTube's gate, which
+/// it did, and the probe, asking a player too, then kept it closed (the hold went to
+/// 40 minutes while the songs themselves would have come as usual).
+pub(crate) fn player_check() -> Option<crate::limits::Pass> {
+    let pass = crate::limits::YOUTUBE.gate().ok()?;
+    let mut checks = CHECKS.lock().unwrap();
+    if checks_left_at(&mut checks, crate::now_secs()) == 0 {
+        return None;
+    }
+    checks.1 += 1;
+    Some(pass)
+}
+
+fn checks_refused() {
+    let mut checks = CHECKS.lock().unwrap();
+    if checks.2 <= crate::now_secs() {
+        crate::trace(&format!("checks: YouTube Music's player refused one; none asked for an hour ({})", asks_said()));
+    }
+    checks.2 = crate::now_secs() + 3600;
 }
 
 /// How long an answer says to wait before asking again, in seconds, if it says.
@@ -4226,5 +4273,23 @@ pub(crate) mod gate_tests {
         assert_eq!(probed(&j(r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}"#)), Probe::Refused(None));
         assert_eq!(probed(&j(r#"{"playabilityStatus":{"status":"ERROR","reason":"Video unavailable"}}"#)), Probe::Back);
         assert_eq!(probed(&j(r#"{}"#)), Probe::NoAnswer);
+    }
+
+    /// The checks of what a video is have an allowance of their own, an hour's at a
+    /// time, and once YouTube Music's player refuses one none are asked for an hour.
+    #[test]
+    fn the_checks_are_kept_to_their_allowance() {
+        let hour = 1_000 * 3600;
+        let mut checks = (0, 0, 0);
+        assert_eq!(checks_left_at(&mut checks, hour), CHECKS_AN_HOUR);
+        checks.1 = CHECKS_AN_HOUR;
+        assert_eq!(checks_left_at(&mut checks, hour + 10), 0);
+        // The next hour, the whole allowance again.
+        assert_eq!(checks_left_at(&mut checks, hour + 3600), CHECKS_AN_HOUR);
+        // Refused: none until the hour is out, whatever hour it is.
+        checks.2 = hour + 3600 + 3600;
+        assert_eq!(checks_left_at(&mut checks, hour + 2 * 3600 - 1), 0);
+        assert_eq!(checks_left_at(&mut checks, hour + 2 * 3600), CHECKS_AN_HOUR);
+        assert!(CHECKS_AN_HOUR * 2 < 300, "the checks alone must stay far under what YouTube lets a guest have");
     }
 }
