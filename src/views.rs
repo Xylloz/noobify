@@ -319,10 +319,11 @@ impl eframe::App for App {
         let active = self.player.as_ref().is_some_and(|p| p.state.locked().playing);
         // The bar's controls stand 34 points tall; with the usual margins they would
         // overflow its 62 and the panel would cut off the tile's bottom edge.
-        egui::Panel::top("top").exact_size(62.0).show_separator_line(false).frame(tile(false).inner_margin(egui::Margin::symmetric(12, 7))).show(ui, |ui| self.top_bar(ui));
+        let top = egui::Panel::top("top").exact_size(62.0).show_separator_line(false).frame(tile(false).inner_margin(egui::Margin::symmetric(12, 7))).show(ui, |ui| self.top_bar(ui));
         let bar = egui::Panel::bottom("player").exact_size(96.0).show_separator_line(false).frame(tile(false)).show(ui, |ui| self.player_bar(ui));
         lit_edge(ui, "bar", bar.response.rect.shrink(theme::GAP as f32 / 2.0), active);
-        crate::reactions::paint(&ctx, bar.response.rect);
+        // (Reactions in a party float up over the page, between the two bars.)
+        crate::reactions::paint(&ctx, Rect::from_x_y_ranges(window.x_range().shrink(theme::GAP as f32 / 2.0), top.response.rect.bottom()..=bar.response.rect.top()));
         let window_w = ui.max_rect().width();
         // Too narrow a window for the library open beside a page: it shows folded (the
         // choice itself kept for when there's room again).
@@ -4726,6 +4727,7 @@ impl App {
     /// leaving or ending it. Outside a party, starting one.
     fn party_ui(&mut self, ui: &mut Ui) {
         let p = pal();
+        crate::reactions::panel(ui.ctx(), ui.max_rect().intersect(ui.clip_rect()));
         let following = crate::along::following().is_some();
         let in_party = following || crate::along::started();
         let party = crate::along::party();
