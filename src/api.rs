@@ -38,6 +38,11 @@ pub struct Track {
     /// Who put an upload up, once the record it carries is known: `name` and
     /// `artists` are then the record's own. Empty otherwise.
     pub uploader: String,
+    /// Where whoever put an upload up is: their YouTube channel's or SoundCloud
+    /// profile's link, as the listing it came from said. Empty for a record, and for
+    /// an upload listed before this was kept (see `youtube::channel_of`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub channel: String,
     pub album: String,
     pub album_id: String,
     /// Small cover for rows.
@@ -156,6 +161,7 @@ fn track(v: &Value, album: Option<&Card>) -> Option<Track> {
         art_big,
         duration_ms: v["duration_ms"].as_u64().unwrap_or(0) as u32,
         uploader: String::new(),
+        channel: String::new(),
         added_at: 0,
         from: None,
     })

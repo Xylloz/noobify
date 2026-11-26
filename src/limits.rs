@@ -244,6 +244,12 @@ pub fn words(service: &str, minutes: u64) -> String {
     format!("{service} is limiting noobify for now. noobify checks again in about {}", wait(minutes))
 }
 
+/// Whether `text` is `service`'s limit mode as `words` says it: a page that couldn't be
+/// fetched for it then shows the limit's own state, not an error.
+pub fn is_limit_words(text: &str, service: &str) -> bool {
+    text.starts_with(&format!("{service} is limiting noobify for now."))
+}
+
 /// A wait in words: minutes up to an hour and a half, then hours ("1440 min" read as
 /// nothing anyone would say).
 pub fn wait(minutes: u64) -> String {

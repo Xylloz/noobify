@@ -1664,10 +1664,13 @@ impl App {
             Some(Nav::Artist(c)) => Some(c.id.clone()),
             _ => None,
         };
-        let round = artist.is_some();
+        // A channel's page is laid out as an artist's: it is the page of the artist of
+        // the uploads it has.
+        let channel = matches!(self.nav, Some(Nav::Channel(_)));
+        let round = artist.is_some() || channel;
         // An artist's page lists the five best known songs until asked for all ten;
-        // playing from it plays them all either way.
-        let rows = if round && !self.popular_all { &shown[..shown.len().min(5)] } else { &shown[..] };
+        // playing from it plays them all either way. A channel's lists all its uploads.
+        let rows = if artist.is_some() && !self.popular_all { &shown[..shown.len().min(5)] } else { &shown[..] };
         // Album pages share one cover, so per-row thumbnails would only repeat it.
         let thumbs = !matches!(self.nav, Some(Nav::Album(_)));
 
@@ -1679,6 +1682,21 @@ impl App {
         down.filter(|y| y.is_finite()).map_or(area.clone(), |y| area.vertical_scroll_offset(y)).show(ui, |ui| {
             // (Inside the header's row a layout has no right edge of its own.)
             let page_right = ui.max_rect().right();
+            // A channel's banner across the top, as on its own page there: a strip
+            // YouTube makes about six times as wide as it is tall (SoundCloud's, about
+            // five), its middle shown when the page is wider than that.
+            if let Some(banner) = self.page.banner.as_deref().filter(|_| channel) {
+                let w = ui.available_width();
+                let aspect = if banner.contains("sndcdn.com/") { 4.77 } else { 6.06 };
+                let h = (w / aspect).clamp(56.0, 150.0);
+                let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                let rect = snap(ui, rect);
+                // The part of the picture that fills the strip without stretching it.
+                let (across, down) = if aspect * h / w <= 1.0 { (1.0, aspect * h / w) } else { (w / (aspect * h), 1.0) };
+                let image = art_image(ui, banner, rect).uv(Rect::from_center_size(pos2(0.5, 0.5), vec2(across, down)));
+                image.corner_radius(10.0).paint_at(ui, rect);
+                ui.add_space(16.0);
+            }
             // Header: cover, caption, title and the play controls.
             ui.horizontal(|ui| {
                 if !is_home && (self.page.art.is_some() || !self.page.label.is_empty() && !["search", "dig", "crates"].contains(&self.page.label)) {
@@ -1975,7 +1993,18 @@ impl App {
                     }
                 });
             });
-            if let Some(e) = self.page_error.as_ref().or(self.notice.as_ref()) {
+            // A channel whose uploads couldn't be listed says so as an empty or limited
+            // page does, not as an error.
+            let channel_trouble = match (&self.nav, &self.page_error) {
+                (Some(Nav::Channel(c)), Some(e)) => {
+                    if channel_unlisted(ui, e, &c.id) {
+                        act = self.nav.clone().map(Act::Reload);
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if let Some(e) = self.page_error.as_ref().filter(|_| !channel_trouble).or(self.notice.as_ref()) {
                 // Said for people: what happened, what to do, and the raw error behind
                 // "Details" for a bug report.
                 let service = match &self.nav {
@@ -2005,7 +2034,7 @@ impl App {
                             }
                         }
                         _ => {
-                            if self.page_error.is_some() && ui.link("Try again").clicked() {
+                            if self.page_error.is_some() && !channel_trouble && ui.link("Try again").clicked() {
                                 act = self.nav.clone().map(Act::Reload);
                             }
                         }
@@ -2200,7 +2229,7 @@ impl App {
             }
             if !shown.is_empty() {
                 if round {
-                    ui.label(RichText::new("Popular").size(19.0).strong().family(theme::bold()));
+                    ui.label(RichText::new(if channel { "Latest uploads" } else { "Popular" }).size(19.0).strong().family(theme::bold()));
                     ui.add_space(6.0);
                 }
                 let app = &*self;
@@ -2244,7 +2273,7 @@ impl App {
                         });
                     }
                 }
-                if round && shown.len() > 5 {
+                if artist.is_some() && shown.len() > 5 {
                     ui.add_space(6.0);
                     let word = if self.popular_all { "Show less" } else { "Show more" };
                     if ui.add(Label::new(RichText::new(word).size(12.0).monospace().color(p.dim)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -5450,10 +5479,9 @@ fn linked_line(ui: &mut Ui, parts: &[(String, Option<Nav>)], color: Color32) -> 
     open
 }
 
-/// The page of a song's first artist.
+/// The page of a song's first artist (see `crate::artist_page`).
 fn artist_nav(t: &Track) -> Nav {
-    let name = t.artists.split(", ").next().unwrap_or_default().to_owned();
-    Nav::Artist(Card { id: t.artist_id.clone(), name, sub: "Artist".into(), ..Default::default() })
+    crate::artist_page(t)
 }
 
 fn icon_button(ui: &mut Ui, icon: &str, size: f32, color: Color32, hint: &str) -> bool {
@@ -7286,6 +7314,54 @@ fn youtube_check_said(click: bool) -> String {
         Some(found) => format!("{found} {ask}").trim_end().to_owned(),
         None => ask,
     }
+}
+
+/// What a channel's page says when its uploads couldn't be listed (`e`, as
+/// `youtube::channel_page` said it; `at`, where the channel is), as the app's empty and
+/// limited states say it, not as an error. While YouTube limits noobify: the limit's
+/// own words, what YouTube said, and "Try now". A channel that is gone or has no
+/// uploads: just that, as asking again changes nothing. Anything else (offline,
+/// YouTube not answering): what happened, what to do, and Try again.
+/// True when Try again is clicked.
+fn channel_unlisted(ui: &mut Ui, e: &str, at: &str) -> bool {
+    let p = pal();
+    let service = if at.contains("soundcloud") { "SoundCloud" } else { "YouTube" };
+    let limited = crate::limits::is_limit_words(e, service);
+    let (headline, advice, detail, retry) = if limited {
+        ("Their uploads can't be listed right now".to_owned(), format!("{}.", e.trim_end_matches('.')), None, false)
+    } else if e == crate::youtube::CHANNEL_GONE || e == crate::youtube::CHANNEL_EMPTY {
+        let (headline, advice) = e.split_once(". ").map_or((e, ""), |(h, a)| (h, a));
+        (headline.to_owned(), advice.to_owned(), None, false)
+    } else {
+        let said = crate::said::said(e, service);
+        (said.headline, said.advice, said.detail, true)
+    };
+    let mut again = false;
+    ui.add_space(14.0);
+    ui.label(RichText::new(headline).size(15.0));
+    if !advice.is_empty() {
+        ui.add(Label::new(RichText::new(advice).color(p.dim)).wrap());
+    }
+    if limited && service == "YouTube" {
+        ui.add_space(6.0);
+        if let Some(said) = crate::limits::YOUTUBE.said_words() {
+            ui.add(Label::new(RichText::new(format!("{said}.")).size(12.0).color(p.dim)).wrap());
+        }
+        youtube_try_now(ui);
+    }
+    // Once YouTube answers again, the page can be asked for again.
+    let back = limited && !(if service == "YouTube" { &crate::limits::YOUTUBE } else { &crate::limits::SOUNDCLOUD }).limited();
+    if retry || back {
+        ui.add_space(6.0);
+        again = ui.button("Try again").clicked();
+    }
+    if let Some(raw) = detail {
+        let details = ui.add(Label::new(RichText::new("Details").size(11.5).color(p.dim).underline()).sense(Sense::click()));
+        if details.on_hover_text(format!("{raw}\n\nClick to copy, for a bug report.")).clicked() {
+            ui.ctx().copy_text(raw);
+        }
+    }
+    again
 }
 
 /// "Try now" beside what is said of YouTube limiting noobify: checks at once, at most

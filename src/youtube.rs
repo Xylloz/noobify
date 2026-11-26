@@ -192,6 +192,16 @@ fn channel(v: &Value) -> String {
     text(v.get("channel").filter(|c| c.is_string()).unwrap_or(&v["uploader"]))
 }
 
+/// The page of whoever put an upload up, as yt-dlp names it: a YouTube channel by its
+/// id (its handle can change, and often isn't its name), a SoundCloud profile by its
+/// link. Empty when the listing doesn't say.
+fn channel_link(v: &Value) -> String {
+    if let Some(id) = v["channel_id"].as_str().filter(|id| id.starts_with("UC")) {
+        return format!("https://www.youtube.com/channel/{id}");
+    }
+    [&v["channel_url"], &v["uploader_url"]].iter().filter_map(|u| u.as_str()).find(|u| u.contains("youtube.com/") || u.contains("//soundcloud.com/")).unwrap_or_default().to_owned()
+}
+
 fn thumb(id: &str) -> Option<String> {
     Some(format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"))
 }
@@ -221,6 +231,7 @@ fn sound(v: &Value) -> Option<Track> {
         uri: format!("soundcloud:{id}"),
         name: text(&v["title"]),
         artists: text(&v["uploader"]),
+        channel: channel_link(v),
         album: "SoundCloud".into(),
         art: cover("t300x300").or_else(|| any.clone()),
         art_big: cover("t500x500").or(any),
@@ -408,26 +419,39 @@ const BROWSER: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537
 /// `sound_search` through SoundCloud's API; None when it can't be reached, so yt-dlp
 /// is asked instead.
 fn sound_api_search(query: &str, count: usize) -> Option<Vec<(Track, u64)>> {
-    let pass = crate::limits::SOUNDCLOUD.gate().ok()?;
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false).build().into();
-    let url = |key: &str| format!("https://api-v2.soundcloud.com/search/tracks?q={}&limit={count}&client_id={key}", crate::api::encode(query));
-    let mut answer = agent.get(&url(&sound_key(false)?)).header("User-Agent", BROWSER).call().ok()?;
-    // A key SoundCloud has since changed: read the new one, once.
-    if matches!(answer.status().as_u16(), 401 | 403) {
-        answer = agent.get(&url(&sound_key(true)?)).header("User-Agent", BROWSER).call().ok()?;
-    }
-    if answer.status().as_u16() == 429 {
-        pass.refused(retry_after(&answer));
-        return None;
-    }
-    if !answer.status().is_success() {
-        return None;
-    }
-    let v: Value = answer.body_mut().read_json().ok()?;
+    let v = sound_api(&format!("search/tracks?q={}&limit={count}", crate::api::encode(query))).ok()?;
     let (found, answers) = sound_api_tracks(&v);
     note_sound(&answers);
     save_sound_pages();
     Some(found)
+}
+
+/// An answer of SoundCloud's own web API (`path`, with its query), asked as its site
+/// asks, with its key. Err says why not: SoundCloud limiting noobify (in the words said
+/// for that everywhere), what it answered ("SoundCloud answered 404"), or that it
+/// couldn't be reached.
+fn sound_api(path: &str) -> Result<Value, String> {
+    let pass = crate::limits::SOUNDCLOUD.gate().map_err(|no| no.to_string())?;
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false).build().into();
+    let sep = if path.contains('?') { '&' } else { '?' };
+    let url = |key: &str| format!("https://api-v2.soundcloud.com/{path}{sep}client_id={key}");
+    let offline = |raw: &dyn std::fmt::Display| crate::said::with_details("Couldn't reach SoundCloud. Check that you're connected to the internet, then try again.", raw);
+    let unreachable = |e: ureq::Error| offline(&e);
+    let key = sound_key(false).ok_or_else(|| offline(&"its key couldn't be read"))?;
+    let mut answer = agent.get(&url(&key)).header("User-Agent", BROWSER).call().map_err(unreachable)?;
+    // A key SoundCloud has since changed: read the new one, once.
+    if matches!(answer.status().as_u16(), 401 | 403) {
+        let key = sound_key(true).ok_or_else(|| offline(&"its key couldn't be read"))?;
+        answer = agent.get(&url(&key)).header("User-Agent", BROWSER).call().map_err(unreachable)?;
+    }
+    if answer.status().as_u16() == 429 {
+        pass.refused(retry_after(&answer));
+        return Err(crate::limits::SOUNDCLOUD.gate().err().map_or_else(|| "SoundCloud answered 429".to_owned(), |no| no.to_string()));
+    }
+    if !answer.status().is_success() {
+        return Err(format!("SoundCloud answered {}", answer.status().as_u16()));
+    }
+    answer.body_mut().read_json().map_err(|e| format!("SoundCloud's answer couldn't be read: {e}"))
 }
 
 /// The tracks in an API answer, with whether each can be played: a stream that is
@@ -454,6 +478,7 @@ fn sound_api_tracks(v: &Value) -> (Vec<(Track, u64)>, Vec<(String, bool)>) {
             uri: format!("soundcloud:{id}"),
             name: text(&t["title"]),
             artists: text(&t["user"]["username"]),
+            channel: t["user"]["permalink_url"].as_str().filter(|u| u.contains("//soundcloud.com/")).unwrap_or_default().to_owned(),
             album: "SoundCloud".into(),
             art: sized("t300x300"),
             art_big: sized("t500x500"),
@@ -586,6 +611,7 @@ fn track(v: &Value) -> Option<Track> {
         uri: format!("youtube:{id}"),
         name: text(&v["title"]),
         artists: channel(v),
+        channel: channel_link(v),
         album: "YouTube".into(),
         art: thumb(id),
         art_big: thumb(id),
@@ -630,6 +656,7 @@ fn listed(v: &Value, by: &str) -> Option<Track> {
         uri: format!("youtube:{id}"),
         name: name.to_owned(),
         artists: v[by]["runs"][0]["text"].as_str().unwrap_or_default().trim_end_matches(" - Topic").to_owned(),
+        channel: v[by]["runs"][0]["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str().filter(|id| id.starts_with("UC")).map(|id| format!("https://www.youtube.com/channel/{id}")).unwrap_or_default(),
         album: "YouTube".into(),
         art: thumb(id),
         art_big: thumb(id),
@@ -766,6 +793,154 @@ pub fn open(url: &str) -> Result<Lookup, String> {
     }
     let t = track(&v).ok_or(if url.contains("soundcloud.com/") { "That SoundCloud track is not there, or only a preview of it is free to play" } else { "That link is not a YouTube video or playlist" })?;
     Ok(Lookup { title: t.name.clone(), sub: t.artists.clone(), art: t.art.clone(), tracks: vec![t], single: true })
+}
+
+/// Where the page of an upload's artist is, when that artist is whoever put it up (a
+/// YouTube channel, a SoundCloud profile) rather than a record's: their page's link,
+/// or, for an upload listed before links were kept, the upload itself, to find it by
+/// (see `channel_page`). None for a record, and for an upload whose record is known: its
+/// artists are the record's then, with pages of their own.
+pub fn channel_of(t: &Track) -> Option<String> {
+    let upload = is_video(&t.uri) || is_sound(&t.uri);
+    let credited = !t.artist_id.is_empty() || t.credits.iter().any(|(_, id)| !id.is_empty());
+    (upload && t.uploader.is_empty() && !credited && !t.artists.is_empty()).then(|| if t.channel.is_empty() { t.uri.clone() } else { t.channel.clone() })
+}
+
+/// A YouTube channel or SoundCloud profile as its page shows it: its name, picture,
+/// banner, how many follow it, and its latest uploads, newest first.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Channel {
+    pub name: String,
+    pub link: String,
+    pub art: Option<String>,
+    pub banner: Option<String>,
+    pub followers: Option<u64>,
+    pub tracks: Vec<Track>,
+}
+
+/// How many of a channel's uploads its page lists: what YouTube sends on the first
+/// page of its Videos tab, so the listing is one request.
+const CHANNEL_SONGS: usize = 30;
+
+/// Said when a channel or profile is gone: deleted, closed or never there. Asking
+/// again doesn't bring it back, so its page offers no "Try again".
+pub const CHANNEL_GONE: &str = "This channel isn't there any more. It may have been deleted or closed by whoever ran it.";
+/// Said when a channel is there but has no uploads to list.
+pub const CHANNEL_EMPTY: &str = "This channel has no uploads to play yet.";
+
+/// The page of a channel or profile: `at` is its link, or an upload of theirs (see
+/// `channel_of`). One listing of YouTube's (counted as a lookup, as a pasted channel
+/// link is) or two answers of SoundCloud's API, kept six hours; finding the channel of
+/// an older upload asks once more, once ever. Err says why it couldn't be listed:
+/// `CHANNEL_GONE`, `CHANNEL_EMPTY`, YouTube or SoundCloud limiting noobify (in the
+/// words said for that everywhere), or what went wrong.
+pub fn channel_page(at: &str) -> Result<Channel, String> {
+    let link = if at.starts_with("https://") { at.to_owned() } else { channel_from_upload(at)? };
+    let mut failed = None;
+    let found = kept(&format!("channel {link}"), 6, |c: &Channel| c.tracks.is_empty(), || {
+        let listed = if link.contains("//soundcloud.com/") { sound_channel(&link) } else { dump("search", &["--playlist-end", &CHANNEL_SONGS.to_string(), &format!("{link}/videos")]).map(|v| channel_listing(&v, &link)) };
+        listed.unwrap_or_else(|e| {
+            failed = Some(channel_failure(&e));
+            Channel::default()
+        })
+    });
+    match failed {
+        Some(why) => Err(why),
+        None if found.tracks.is_empty() => Err(CHANNEL_EMPTY.to_owned()),
+        None => Ok(found),
+    }
+}
+
+/// What a failed listing of a channel says, for the page: `CHANNEL_GONE` for one that
+/// isn't there, else what went wrong as it was said.
+fn channel_failure(raw: &str) -> String {
+    let low = raw.to_lowercase();
+    let gone = ["does not exist", "has been terminated", "this account has been", "not available", "answered 404", "http error 404"].iter().any(|w| low.contains(w));
+    if gone { CHANNEL_GONE.to_owned() } else { raw.to_owned() }
+}
+
+/// A channel as yt-dlp lists its Videos tab (`-J --flat-playlist`): its uploads, less
+/// those gone and those not out yet (a premiere has no length), each one knowing the
+/// channel, as the listing doesn't say it for each.
+fn channel_listing(v: &Value, link: &str) -> Channel {
+    let name = [&v["channel"], &v["uploader"]].iter().filter_map(|n| n.as_str()).find(|n| !n.is_empty()).map(str::to_owned).unwrap_or_else(|| text(&v["title"]).trim_end_matches(" - Videos").to_owned());
+    let pictures: Vec<&Value> = v["thumbnails"].as_array().into_iter().flatten().collect();
+    let size = |t: &Value| (t["width"].as_u64().unwrap_or(0), t["height"].as_u64().unwrap_or(0));
+    // The picture is square; the banner is the wide strip, at the smallest size that
+    // is still sharp across a page (about 1000 pixels).
+    let art = pictures.iter().filter(|t| matches!(size(t), (w, h) if w > 0 && w == h)).max_by_key(|t| size(t).0).or_else(|| pictures.iter().find(|t| t["id"].as_str() == Some("avatar_uncropped")));
+    let banner = pictures.iter().filter(|t| matches!(size(t), (w, h) if h > 0 && w >= 1000 && w > 4 * h)).min_by_key(|t| size(t).0);
+    let url = |t: Option<&&Value>| t.and_then(|t| t["url"].as_str()).map(str::to_owned);
+    let tracks = entries(v)
+        .filter(|e| !gone(e) && e["duration"].as_f64().is_some_and(|d| d > 0.0))
+        .filter_map(track)
+        .map(|t| Track { artists: if t.artists.is_empty() { name.clone() } else { t.artists }, channel: link.to_owned(), ..t })
+        .collect();
+    Channel { name, link: link.to_owned(), art: url(art), banner: url(banner), followers: v["channel_follower_count"].as_u64(), tracks }
+}
+
+/// A SoundCloud profile and its latest tracks, from SoundCloud's API: who it is (by
+/// its link), then their tracks.
+fn sound_channel(link: &str) -> Result<Channel, String> {
+    let user = sound_api(&format!("resolve?url={}", crate::api::encode(link)))?;
+    let id = user["id"].as_u64().ok_or(CHANNEL_GONE)?;
+    let tracks = sound_api(&format!("users/{id}/tracks?limit={CHANNEL_SONGS}"))?;
+    let (found, answers) = sound_api_tracks(&tracks);
+    note_sound(&answers);
+    save_sound_pages();
+    Ok(sound_profile_listing(&user, found.into_iter().map(|(t, _)| t).collect(), link))
+}
+
+/// A SoundCloud profile (`user`, as the API describes one) with its tracks that can be
+/// played (see `sound_api_tracks`), each one knowing whose they are.
+fn sound_profile_listing(user: &Value, tracks: Vec<Track>, link: &str) -> Channel {
+    // Pictures come as "-large" (100 px); the same address names larger ones.
+    let art = user["avatar_url"].as_str().map(|u| u.replace("-large.", "-t500x500."));
+    let banner = user["visuals"]["visuals"][0]["visual_url"].as_str().map(str::to_owned);
+    let tracks = tracks.into_iter().map(|t| Track { channel: link.to_owned(), ..t }).collect();
+    Channel { name: text(&user["username"]), link: link.to_owned(), art, banner, followers: user["followers_count"].as_u64(), tracks }
+}
+
+/// The channels of uploads listed before their links were kept, found once each and
+/// remembered on disk, by the upload's uri.
+static CHANNELS: Mutex<Option<std::collections::HashMap<String, String>>> = Mutex::new(None);
+
+fn channels_file() -> std::path::PathBuf {
+    config::dir().join("channels.json")
+}
+
+fn channels<R>(f: impl FnOnce(&mut std::collections::HashMap<String, String>) -> R) -> R {
+    let mut all = CHANNELS.lock().unwrap();
+    f(all.get_or_insert_with(|| std::fs::read(channels_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()))
+}
+
+/// The channel of an upload (its uri), asked of YouTube's web service (one request,
+/// counted as one of its lookups) or SoundCloud's API, once ever.
+fn channel_from_upload(uri: &str) -> Result<String, String> {
+    if let Some(link) = channels(|all| all.get(uri).cloned()) {
+        return Ok(link);
+    }
+    let link = if let Some(id) = uri.strip_prefix("soundcloud:") {
+        let t = sound_api(&format!("tracks/{id}")).map_err(|e| channel_failure(&e))?;
+        t["user"]["permalink_url"].as_str().filter(|u| u.contains("//soundcloud.com/")).map(str::to_owned)
+    } else {
+        let id = uri.trim_start_matches("youtube:");
+        // (The gate's own words when YouTube is limiting noobify.)
+        crate::limits::YOUTUBE.gate().map_err(|no| no.to_string())?;
+        let v = direct("next", serde_json::json!({ "videoId": id })).ok_or_else(|| crate::said::with_details("Couldn't reach YouTube. Check that you're connected to the internet, then try again.", "no answer from its web service"))?;
+        let mut owners = Vec::new();
+        find(&v, "videoOwnerRenderer", &mut owners);
+        owners.first().and_then(|o| o["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str()).filter(|id| id.starts_with("UC")).map(|id| format!("https://www.youtube.com/channel/{id}"))
+    };
+    let link = link.ok_or(CHANNEL_GONE)?;
+    channels(|all| {
+        all.insert(uri.to_owned(), link.clone());
+        if let Ok(json) = serde_json::to_vec(&*all) {
+            let _ = crate::config::save(channels_file(), json);
+        }
+    });
+    Ok(link)
 }
 
 /// The uploader's chapter markers for a video, as (start in ms, title). Long mixes
@@ -5007,5 +5182,94 @@ pub(crate) mod gate_tests {
         assert_eq!(checks_left_at(&mut checks, hour + 2 * 3600 - 1), 0);
         assert_eq!(checks_left_at(&mut checks, hour + 2 * 3600), CHECKS_AN_HOUR);
         assert!(CHECKS_AN_HOUR * 2 < 300, "the checks alone must stay far under what YouTube lets a guest have");
+    }
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+
+    /// A channel's Videos tab as yt-dlp lists it (`-J --flat-playlist --playlist-end 30`),
+    /// cut to four uploads, with a premiere added that isn't out yet.
+    const LISTING: &str = include_str!("fixtures/youtube-channel.json");
+    const LINK: &str = "https://www.youtube.com/channel/UCq4EQ23BlIg0vRf4hG9YqZw";
+
+    #[test]
+    fn a_channel_listing_is_read() {
+        let v: Value = serde_json::from_str(LISTING).unwrap();
+        let c = channel_listing(&v, LINK);
+        assert_eq!(c.name, "zerofourtwozero");
+        assert_eq!(c.followers, Some(40000));
+        // Its square picture at its largest, and its banner at the smallest size that is
+        // still sharp across a page.
+        assert!(c.art.as_deref().is_some_and(|a| a.contains("=s900-")), "{:?}", c.art);
+        assert!(c.banner.as_deref().is_some_and(|b| b.contains("=w1060-")), "{:?}", c.banner);
+        // The premiere, with no length yet, is left out; the uploads are in order.
+        let ids: Vec<&str> = c.tracks.iter().map(|t| t.uri.as_str()).collect();
+        assert_eq!(ids, ["youtube:uHF5iVDiCNk", "youtube:nTjcMcKurNE", "youtube:73JgMomJ1Ps", "youtube:Gp9s45GgIB0"]);
+        let first = &c.tracks[0];
+        assert_eq!((first.name.as_str(), first.duration_ms), ("music saves us", 1_032_000));
+        // The listing doesn't name the channel for each upload: each one knows it anyway,
+        // so its artist link leads back here.
+        assert!(c.tracks.iter().all(|t| t.artists == "zerofourtwozero" && t.channel == LINK));
+        assert_eq!(channel_of(first).as_deref(), Some(LINK));
+    }
+
+    #[test]
+    fn an_uploads_channel_is_kept_from_its_listing() {
+        // yt-dlp's search and playlist entries name the channel by its id.
+        let entry = serde_json::json!({ "id": "_ZUwO-8DNFA", "title": "ukg into dreaming♡", "channel": "zerofourtwozero", "channel_id": "UCq4EQ23BlIg0vRf4hG9YqZw", "duration": 1722.0 });
+        assert_eq!(track(&entry).unwrap().channel, LINK);
+        // YouTube's own search names it in the uploader's link.
+        let row = serde_json::json!({ "videoId": "_ZUwO-8DNFA", "title": { "runs": [{ "text": "ukg into dreaming♡" }] }, "ownerText": { "runs": [{ "text": "zerofourtwozero", "navigationEndpoint": { "browseEndpoint": { "browseId": "UCq4EQ23BlIg0vRf4hG9YqZw" } } }] } });
+        assert_eq!(listed(&row, "ownerText").unwrap().channel, LINK);
+        // A SoundCloud track names its uploader's profile.
+        let sc = serde_json::json!({ "id": "123456", "title": "A set", "uploader": "someone", "uploader_url": "https://soundcloud.com/someone", "extractor_key": "Soundcloud", "duration": 3600.0 });
+        assert_eq!(track(&sc).unwrap().channel, "https://soundcloud.com/someone");
+    }
+
+    #[test]
+    fn a_channel_page_or_an_artist_page() {
+        let upload = Track { uri: "youtube:_ZUwO-8DNFA".into(), name: "ukg into dreaming♡".into(), artists: "zerofourtwozero".into(), channel: LINK.into(), ..Default::default() };
+        // An upload whose artist is whoever put it up: their channel.
+        assert_eq!(channel_of(&upload).as_deref(), Some(LINK));
+        // One listed before channels were kept: found by the upload itself.
+        let older = Track { channel: String::new(), ..upload.clone() };
+        assert_eq!(channel_of(&older).as_deref(), Some("youtube:_ZUwO-8DNFA"));
+        // An upload whose record is known: its artists are the record's, not the channel.
+        let known = Track { artists: "Some Artist".into(), uploader: "zerofourtwozero".into(), ..upload.clone() };
+        assert_eq!(channel_of(&known), None);
+        let credited = Track { artist_id: "deezer:248".into(), ..upload.clone() };
+        assert_eq!(channel_of(&credited), None);
+        // A record, or a Spotify song: never a channel.
+        assert_eq!(channel_of(&Track { uri: "deezer:487484152".into(), artists: "Odyssey".into(), ..Default::default() }), None);
+        assert_eq!(channel_of(&Track { uri: "spotify:track:x".into(), artists: "Odyssey".into(), artist_id: "abc".into(), ..Default::default() }), None);
+        // SoundCloud's uploads too.
+        let sc = Track { uri: "soundcloud:123".into(), artists: "someone".into(), channel: "https://soundcloud.com/someone".into(), ..Default::default() };
+        assert_eq!(channel_of(&sc).as_deref(), Some("https://soundcloud.com/someone"));
+    }
+
+    #[test]
+    fn a_channel_that_is_gone_is_told_apart() {
+        assert_eq!(channel_failure("ERROR: [youtube:tab] UCq4EQ23BlIg0vRf4hG9YqZw: This channel does not exist."), CHANNEL_GONE);
+        assert_eq!(channel_failure("ERROR: [youtube:tab] UCx: This account has been terminated for a violation of YouTube's Terms of Service."), CHANNEL_GONE);
+        assert_eq!(channel_failure("SoundCloud answered 404"), CHANNEL_GONE);
+        // Anything else is said as it was: being offline, or YouTube limiting noobify, passes.
+        let offline = "ERROR: [youtube:tab] UCx: Unable to download API page: <urlopen error [Errno 11001] getaddrinfo failed>";
+        assert_eq!(channel_failure(offline), offline);
+        let limited = crate::limits::words("YouTube", 30);
+        assert_eq!(channel_failure(&limited), limited);
+        assert!(crate::limits::is_limit_words(&limited, "YouTube") && !crate::limits::is_limit_words(offline, "YouTube"));
+    }
+
+    #[test]
+    fn a_soundcloud_profile_is_read() {
+        let user = serde_json::json!({ "id": 42, "username": "someone", "avatar_url": "https://i1.sndcdn.com/avatars-abc-large.jpg", "followers_count": 1234, "visuals": { "visuals": [{ "visual_url": "https://i1.sndcdn.com/visuals-abc-t2480x520.jpg" }] } });
+        let tracks = vec![Track { uri: "soundcloud:1".into(), name: "A set".into(), artists: "someone".into(), ..Default::default() }];
+        let c = sound_profile_listing(&user, tracks, "https://soundcloud.com/someone");
+        assert_eq!((c.name.as_str(), c.followers), ("someone", Some(1234)));
+        assert_eq!(c.art.as_deref(), Some("https://i1.sndcdn.com/avatars-abc-t500x500.jpg"));
+        assert!(c.banner.is_some());
+        assert_eq!(c.tracks[0].channel, "https://soundcloud.com/someone");
     }
 }
