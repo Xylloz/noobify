@@ -230,6 +230,9 @@ struct Flight {
     /// Where it sets off from, once it has: its sender's row in the party's view, or
     /// over the player bar's right end.
     origin: Option<Pos2>,
+    /// Where it may go: the party's view, from a row there, else the page between the
+    /// top bar and the player bar. It fades out before it reaches the top.
+    bounds: Rect,
     /// Its own sway and drift, from 0 to 1.
     seed: f32,
 }
@@ -238,6 +241,14 @@ static FLYING: Mutex<Vec<Flight>> = Mutex::new(Vec::new());
 
 /// The party's rows as last drawn: each member's id, where, and in which frame.
 static ROWS: Mutex<Vec<(String, Rect, u64)>> = Mutex::new(Vec::new());
+
+/// The party's view as last drawn (and in which frame): reactions from its rows stay in it.
+static PANEL: Mutex<Option<(Rect, u64)>> = Mutex::new(None);
+
+/// The party's view, drawn now (`rect`, what of it can be seen).
+pub fn panel(ctx: &egui::Context, rect: Rect) {
+    *PANEL.lock().unwrap() = Some((rect, ctx.cumulative_frame_nr()));
+}
 
 /// A member's row in the party's view, drawn now: their reactions set off from it.
 pub fn row(ctx: &egui::Context, id: &str, rect: Rect) {
@@ -328,9 +339,10 @@ fn fake(ctx: &egui::Context) {
     arrived(ids[n % ids.len()].clone(), [0, 0, 1, 2, 0, 5, 3, 7, 4, 6][n % 10]);
 }
 
-/// Draws the reactions on their way, over everything (`bar`: the player bar, whose
-/// right end they rise from). Asks for the next frame only while one is.
-pub fn paint(ctx: &egui::Context, bar: Rect) {
+/// Draws the reactions on their way, over the page (`page`: between the top bar and the
+/// player bar, from whose right end they rise) or the party's view. Asks for the next
+/// frame only while one is.
+pub fn paint(ctx: &egui::Context, page: Rect) {
     fake(ctx);
     let now = ctx.input(|i| i.time);
     let new: Vec<(String, usize)> = INBOX.lock().unwrap().as_mut().map(|i| std::mem::take(&mut i.waiting)).unwrap_or_default();
@@ -355,7 +367,7 @@ pub fn paint(ctx: &egui::Context, bar: Rect) {
         let at = next_of.entry(from.clone()).or_insert(now);
         let born = at.max(now);
         *at = born + 0.09;
-        flying.push(Flight { kind, from, born, origin: None, seed: seed() });
+        flying.push(Flight { kind, from, born, origin: None, bounds: page, seed: seed() });
     }
     if flying.is_empty() {
         return;
@@ -365,21 +377,28 @@ pub fn paint(ctx: &egui::Context, bar: Rect) {
     let party = crate::along::party();
     let rows = ROWS.lock().unwrap().clone();
     let frame = ctx.cumulative_frame_nr();
+    let shown_panel = PANEL.lock().unwrap().filter(|(_, at)| frame.saturating_sub(*at) <= 2).map(|(r, _)| r);
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("party-reactions")));
     for f in flying.iter_mut().filter(|f| f.born <= now) {
-        let origin = *f.origin.get_or_insert_with(|| {
+        if f.origin.is_none() {
             let jitter = vec2(-24.0 * f.seed, 6.0 * f.seed);
-            match rows.iter().find(|(id, _, at)| *id == f.from && !f.from.is_empty() && frame.saturating_sub(*at) <= 2) {
-                Some((_, r, _)) => pos2(r.right() - 36.0, r.center().y) + jitter,
-                None if still => pos2(bar.right() - 64.0 - 90.0 * f.seed, bar.top() - 24.0 - 40.0 * ((f.seed * 7.0).fract())),
-                None => pos2(bar.right() - 64.0, bar.top() + 8.0) + jitter,
-            }
-        });
+            let row = rows.iter().find(|(id, _, at)| *id == f.from && !f.from.is_empty() && frame.saturating_sub(*at) <= 2);
+            let (origin, bounds) = match (row, shown_panel) {
+                (Some((_, r, _)), Some(panel)) if panel.contains(r.center()) => (pos2(r.right() - 36.0, r.center().y) + jitter, panel),
+                _ if still => (pos2(page.right() - 64.0 - 90.0 * f.seed, page.bottom() - 24.0 - 40.0 * ((f.seed * 7.0).fract())), page),
+                _ => (pos2(page.right() - 64.0, page.bottom() - 20.0) + jitter, page),
+            };
+            (f.origin, f.bounds) = (Some(origin), bounds);
+        }
+        let (origin, bounds) = (f.origin.unwrap_or_default(), f.bounds);
         let t = ((now - f.born) / life) as f32;
         let (moved, scale, alpha) = flight_at(t, f.seed, still);
         let size = 30.0 * scale;
-        let at = origin + moved;
+        let at = within(origin, moved, size, bounds);
         let rect = Rect::from_center_size(at, vec2(size, size));
+        // Faded out as it nears the top of where it may go, and never drawn past it.
+        let alpha = alpha * ((rect.top() - bounds.top()) / 36.0).clamp(0.0, 1.0);
+        let painter = painter.with_clip_rect(bounds);
         painter.image(pics[f.kind].id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(alpha));
         // Who sent it, at the start of its way: their initial, small, at its foot.
         let sender = party.as_ref().filter(|p| f.from != p.me && !f.from.is_empty()).and_then(|p| std::iter::once(&p.host).chain(&p.members).find(|m| m.id == f.from));
@@ -399,6 +418,16 @@ pub fn paint(ctx: &egui::Context, bar: Rect) {
     } else {
         ctx.request_repaint_after(Duration::from_secs_f64(soonest - now));
     }
+}
+
+/// Where a reaction set off from `origin` is, `moved` on (see `flight_at`), at `size`,
+/// kept within `bounds`: its rise is shortened to the room there is above it (some of
+/// it, at least, to fade out in), and its sway kept off the sides.
+fn within(origin: Pos2, moved: egui::Vec2, size: f32, bounds: Rect) -> Pos2 {
+    let room = (origin.y - bounds.top() - size / 2.0).max(0.0);
+    let rise = (room / 300.0).clamp(0.25, 1.0);
+    let x = (origin.x + moved.x).clamp(bounds.left() + size / 2.0, (bounds.right() - size / 2.0).max(bounds.left() + size / 2.0));
+    pos2(x, origin.y + moved.y * rise)
 }
 
 /// The reaction picker, opened by `button`: one click sends one, and holding one down
@@ -513,5 +542,19 @@ mod tests {
         // Animations off in Windows: it stays where it is.
         let (still, _, _) = flight_at(0.5, 0.5, true);
         assert_eq!(still, egui::Vec2::ZERO);
+    }
+
+    #[test]
+    fn a_reaction_keeps_within_where_it_may_go() {
+        let bounds = Rect::from_min_max(pos2(100.0, 70.0), pos2(400.0, 600.0));
+        // Low down, with room: its whole rise, and its top end fades out at the top.
+        let (top, _, _) = flight_at(1.0, 1.0, false);
+        assert_eq!(within(pos2(300.0, 590.0), top, 30.0, bounds).y, 590.0 + top.y);
+        // Near the top: a shorter rise, ending in the fade at the top, not past it.
+        let near = within(pos2(300.0, 150.0), top, 30.0, bounds);
+        assert!(near.y > 70.0 - 15.0 && near.y < 150.0);
+        // Swaying off a side: kept in.
+        let off = within(pos2(395.0, 300.0), vec2(40.0, -50.0), 30.0, bounds);
+        assert_eq!(off.x, 385.0);
     }
 }
