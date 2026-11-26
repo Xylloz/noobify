@@ -30,6 +30,7 @@ mod session;
 mod youtube;
 mod limits;
 mod standin;
+mod jump;
 mod library;
 mod local;
 mod pin;
@@ -135,6 +136,17 @@ struct Section {
     /// hundreds, so they are looked up a stretch at a time once the row is opened.
     #[serde(default)]
     more: Vec<String>,
+    /// Each card's own kind, in a row of several kinds (Jump back in: albums, playlists
+    /// and songs); otherwise empty, and every card is of `kind`.
+    #[serde(default)]
+    kinds: Vec<Kind>,
+}
+
+impl Section {
+    /// The kind of card `i`.
+    fn kind_of(&self, i: usize) -> Kind {
+        self.kinds.get(i).copied().unwrap_or(self.kind)
+    }
 }
 
 /// How many of an artist's releases of one kind are looked up at a time.
@@ -247,7 +259,7 @@ enum Undo {
     /// The songs Clear took out of the queue, back after the song playing.
     Queue(Vec<Track>),
     /// Songs taken out of Recent, back in their places (with when they played).
-    Recent(Vec<(u64, Track)>),
+    Recent(Vec<(u64, jump::Heard)>),
 }
 
 enum Edit {
@@ -413,7 +425,7 @@ struct App {
     recent: Vec<Track>,
     /// Every song played in noobify, newest first, with when (seconds since 1970).
     /// Kept on disk, so songs from days ago can be found again.
-    history: Vec<(u64, Track)>,
+    history: Vec<(u64, jump::Heard)>,
     /// The song last written to the history.
     heard_uri: String,
     nav: Option<Nav>,
@@ -903,7 +915,7 @@ fn history_file() -> std::path::PathBuf {
 }
 
 /// What was played lately, for the Recent tab (see `note_played`).
-static HISTORY: store::Store<Vec<(u64, Track)>> = store::Store::new(history_file, "what you played lately");
+static HISTORY: store::Store<Vec<(u64, jump::Heard)>> = store::Store::new(history_file, "what you played lately");
 
 /// Goes with a page's loader, and says the page is done (as failed) if the loader goes
 /// without saying so itself: a page queued and then let go of without being loaded, or
@@ -1359,7 +1371,7 @@ fn distinct_albums(tracks: &[Track]) -> Vec<Card> {
 }
 
 fn shelf(title: &str, kind: Kind, cards: Vec<Card>) -> Section {
-    Section { title: title.into(), kind, cards, shelf: true, more: Vec::new() }
+    Section { title: title.into(), kind, cards, shelf: true, more: Vec::new(), kinds: Vec::new() }
 }
 
 /// The station that plays songs like an artist's.
@@ -2345,7 +2357,7 @@ impl App {
                     }
                     Nav::YouTube(url) if url.starts_with("crates:") => {
                         // Every crate, three ways: for this listener, by sound, by place.
-                        let grid = |title: &str, cards: Vec<Card>| Section { title: title.into(), kind: Kind::YtList, cards, shelf: false, more: Vec::new() };
+                        let grid = |title: &str, cards: Vec<Card>| Section { title: title.into(), kind: Kind::YtList, cards, shelf: false, more: Vec::new(), kinds: Vec::new() };
                         // Every crate at once with the covers found before; the rest of the
                         // covers are looked up after, and filled in as they come.
                         let (all, uncovered) = dig::cards_now(&dig::CRATES.iter().collect::<Vec<_>>());
@@ -2463,7 +2475,6 @@ impl App {
                         let mut seed_tx = Some(seed_tx);
                         // What was played in noobify itself, on either service, decides what is
                         // suggested; Spotify's own list only stands in before anything was.
-                        let played = dig::history();
                         let spotify_recent = api.recently_played().unwrap_or_default();
                         let recent_cards = distinct_albums(&spotify_recent);
                         send(Msg::Tiles(id, quick(&recent_cards)));
@@ -2478,9 +2489,20 @@ impl App {
                             let _ = tx.send(seeds.clone());
                         }
                         // Each shelf is optional: one that fails to load is simply left out.
-                        let videos: Vec<Card> = played.iter().filter(|t| youtube::is_track(&t.uri)).take(20).map(youtube::video_card).collect();
-                        if !videos.is_empty() {
-                            send(Msg::Section(id, shelf("Jump back in", Kind::YtVideo, videos)));
+                        // What was set out to play lately: each list played from once, as
+                        // itself, and the songs played on their own (see `jump`).
+                        let row: Vec<(Kind, Card)> = HISTORY.read(|history| {
+                            jump::back(history, 20, |t| youtube::is_track(&t.uri))
+                                .into_iter()
+                                .map(|e| match e {
+                                    jump::Entry::Song(t) => (Kind::YtVideo, youtube::video_card(t)),
+                                    jump::Entry::List(l) => (l.kind, l.shown()),
+                                })
+                                .collect()
+                        });
+                        if !row.is_empty() {
+                            let (kinds, cards) = row.into_iter().unzip();
+                            send(Msg::Section(id, Section { kinds, ..shelf("Jump back in", Kind::YtVideo, cards) }));
                         }
                         // First what sits right next to the artists played lately: songs by
                         // their neighbours, and those artists themselves.
@@ -3328,17 +3350,22 @@ impl App {
         }
     }
 
-    /// Notes that `track` is playing, in the history the Recent tab shows. A song
-    /// played again moves to the top instead of being listed twice.
+    /// Notes that `track` is playing, in the history the Recent tab shows, with the
+    /// list it plays from (for Home's Jump back in). A song played again moves to the
+    /// top instead of being listed twice.
     fn note_played(&mut self, track: &Track) {
         if self.heard_uri == track.uri || self.demo {
             return;
         }
         self.heard_uri = track.uri.clone();
-        let (at, track) = (now_secs(), track.clone());
+        // What a party plays is everyone's pick, not a list this listener started: its
+        // songs count one by one.
+        let party = along::following().is_some() || along::started();
+        let from = track.from.as_deref().filter(|_| !party).cloned();
+        let (at, heard) = (now_secs(), jump::Heard { track: Track { from: None, ..track.clone() }, from });
         self.change_history(move |history| {
-            history.retain(|(_, t)| t.uri != track.uri);
-            history.insert(0, (at, track.clone()));
+            history.retain(|(_, t)| t.uri != heard.uri);
+            history.insert(0, (at, heard.clone()));
             // A month of listening, or 600 songs, whichever is less.
             let oldest = at.saturating_sub(30 * 86_400);
             history.retain(|(at, _)| *at >= oldest);
@@ -3349,7 +3376,7 @@ impl App {
     /// Changes the history the Recent tab shows: on screen now, and in its file off the
     /// screen's thread. The file is changed by the same steps, not written over with
     /// the copy on screen, which is empty if the file couldn't be read at the start.
-    fn change_history(&mut self, change: impl Fn(&mut Vec<(u64, Track)>) + Send + 'static) {
+    fn change_history(&mut self, change: impl Fn(&mut Vec<(u64, jump::Heard)>) + Send + 'static) {
         change(&mut self.history);
         std::thread::spawn(move || HISTORY.edit(change));
     }
@@ -3463,7 +3490,7 @@ impl App {
         self.suggested = Some((track.uri.clone(), None));
         let Some(player) = self.player.clone() else { return };
         let (tx, ctx, track, demo) = (self.tx.clone(), ctx.clone(), track.clone(), self.demo);
-        let heard: Vec<Track> = self.history.iter().map(|(_, t)| t.clone()).chain(self.recent.iter().cloned()).collect();
+        let heard: Vec<Track> = self.history.iter().map(|(_, t)| t.track.clone()).chain(self.recent.iter().cloned()).collect();
         // Made ready while nothing else is going on; at once if For You is on screen.
         let shown = self.show_queue && !self.side_party && self.queue_tab == 1;
         let find = move || {
@@ -3537,6 +3564,29 @@ impl App {
         self.yt_saved.iter().any(|t| t.uri == uri) || (self.liked.get(uri).copied().unwrap_or(false) && !self.unliked.contains(uri))
     }
 
+    /// The list the page on screen is, when playing from it is starting that list
+    /// (see `jump`): an album, a playlist, the liked songs, a radio, an artist's page,
+    /// a YouTube playlist. Not search results, a single video and what is like it, or
+    /// the Dig's crates, whose songs each count as themselves.
+    fn page_source(&self) -> Option<jump::Source> {
+        let page = &self.page;
+        // Its cover, or the page's, or else its first song's (a radio has none of its own).
+        let art = |of: Option<&String>| of.or(page.art.as_ref()).cloned().or_else(|| page.tracks.iter().find_map(|t| t.art_big.clone().or(t.art.clone())));
+        let own = |id: &str| Card { id: id.to_owned(), name: page.title.clone(), sub: page.sub.clone(), art: art(None), ..Default::default() };
+        let with_art = |c: &Card| Card { art: art(c.art.as_ref()), ..c.clone() };
+        let (kind, card) = match self.nav.as_ref()? {
+            Nav::Album(id) => (Kind::Album, own(id)),
+            Nav::Playlist(c) => (Kind::Playlist, with_art(c)),
+            Nav::Liked => (Kind::Liked, liked_card()),
+            Nav::Artist(c) => (Kind::Artist, with_art(c)),
+            Nav::Radio(c) => (Kind::Radio, with_art(c)),
+            // (A release opened from a link is opened again by that link.)
+            Nav::YouTube(url) if (page.label == "youtube" && page.keepable) || page.label == "album" => (Kind::YtList, own(url)),
+            _ => return None,
+        };
+        Some(jump::Source { kind, card })
+    }
+
     /// The play button on a cover. A video plays alone (songs like it follow, as a
     /// radio would pick them); anything else is fetched and played from its first song.
     fn play_card(&mut self, ctx: &egui::Context, kind: Kind, c: Card) {
@@ -3567,6 +3617,9 @@ impl App {
         self.toast = Some((Instant::now(), format!("Starting {}", c.name)));
         let session_player = self.player.clone();
         let (tx, ctx, api) = (self.tx.clone(), ctx.clone(), self.api.clone());
+        // Started whole, it is the list it is (see `jump`); a crate's songs are each
+        // their own, as they are played from its page.
+        let from = (!c.id.starts_with("crate:")).then(|| jump::Source { kind, card: c.clone() });
         std::thread::spawn(move || {
             let need = || api.as_ref().ok_or("Sign in to Spotify to play this".to_owned());
             let found: Result<Vec<Track>, String> = match kind {
@@ -3597,7 +3650,10 @@ impl App {
                 },
             };
             let _ = tx.send(match found {
-                Ok(tracks) if !tracks.is_empty() => Msg::PlayAll(tracks),
+                Ok(mut tracks) if !tracks.is_empty() => {
+                    jump::tag(&mut tracks, from);
+                    Msg::PlayAll(tracks)
+                }
                 Ok(_) => Msg::Toast(format!("Nothing to play in {}", c.name)),
                 Err(e) => Msg::Toast(e),
             });
@@ -3813,7 +3869,10 @@ impl App {
         if !self.loading && !self.page.tracks.is_empty() && std::env::args().any(|a| a == "--play-page") && !PLAYED.swap(true, Ordering::Relaxed) {
             if let Some(player) = &self.player {
                 trace(&format!("play-page {}", self.page.tracks[0].name));
-                player.play_tracks(self.page.tracks.clone(), 0);
+                // (As Play on the page would: from the list the page is, if it is one.)
+                let mut songs = self.page.tracks.clone();
+                jump::tag(&mut songs, self.page_source());
+                player.play_tracks(songs, 0);
             }
             if std::env::args().any(|a| a == "--now") {
                 self.open(ctx, Nav::NowPlaying);
@@ -4085,7 +4144,9 @@ impl App {
                     // Play was pressed before all had arrived: the rest join the queue.
                     if self.playing_from == Some(id) && self.fresh.is_none() {
                         if let Some(player) = &self.player {
-                            player.enqueue_all(t.clone());
+                            let mut rest = t.clone();
+                            jump::tag(&mut rest, self.page_source());
+                            player.enqueue_listed(rest);
                         }
                     }
                     self.check_liked(ctx, &t);
@@ -4116,9 +4177,12 @@ impl App {
                     if id == current && grows(&self.page.label) {
                         // Listening from this page, it goes on in the queue too.
                         if let Some(player) = &self.player {
-                            let playing = player.state.locked().current().map(|t| t.uri.clone());
-                            if playing.is_some_and(|uri| self.page.tracks.iter().any(|t| t.uri == uri)) {
-                                player.enqueue_all(more.clone());
+                            let playing = player.state.locked().current().cloned();
+                            if let Some(playing) = playing.filter(|p| self.page.tracks.iter().any(|t| t.uri == p.uri)) {
+                                // (Part of the same list as the song playing, if that is.)
+                                let mut more = more.clone();
+                                more.iter_mut().for_each(|t| t.from = playing.from.clone());
+                                player.enqueue_listed(more);
                             }
                         }
                         self.check_liked(ctx, &more);
