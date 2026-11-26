@@ -38,6 +38,7 @@ mod library;
 mod local;
 mod pin;
 mod radio;
+mod reactions;
 mod record;
 mod scale;
 mod search;

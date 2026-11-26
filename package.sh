@@ -109,6 +109,9 @@ yt-dlp (https://github.com/yt-dlp/yt-dlp) is in the public domain (Unlicense).
 Deno (https://deno.com) is MIT licensed.
 noobify.exe contains JetBrainsMono Nerd Font (https://www.nerdfonts.com), licensed
 under the SIL Open Font License; see font-LICENSE.txt.
+The listening party's reaction emoji are from Twemoji (https://github.com/jdecked/twemoji),
+Copyright 2019 Twitter, Inc and other contributors, licensed under CC-BY 4.0
+(https://creativecommons.org/licenses/by/4.0/).
 The Skyline theme's picture is artwork by catzz.work (https://catzz.work). It belongs
 to the artist and is not covered by noobify's MIT license.
 EOF

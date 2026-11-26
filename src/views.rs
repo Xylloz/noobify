@@ -322,6 +322,7 @@ impl eframe::App for App {
         egui::Panel::top("top").exact_size(62.0).show_separator_line(false).frame(tile(false).inner_margin(egui::Margin::symmetric(12, 7))).show(ui, |ui| self.top_bar(ui));
         let bar = egui::Panel::bottom("player").exact_size(96.0).show_separator_line(false).frame(tile(false)).show(ui, |ui| self.player_bar(ui));
         lit_edge(ui, "bar", bar.response.rect.shrink(theme::GAP as f32 / 2.0), active);
+        crate::reactions::paint(&ctx, bar.response.rect);
         let window_w = ui.max_rect().width();
         // Too narrow a window for the library open beside a page: it shows folded (the
         // choice itself kept for when there's room again).
@@ -4423,7 +4424,7 @@ impl App {
             let need = |words: bool, note: bool, vol: f32| {
                 let note = youtube_words(note).map_or(0.0, |w| note_w(&w) + 4.0 + 6.0);
                 let vol = if vol > 0.0 { vol + 6.0 } else { 0.0 };
-                pill_w(&queue_words(words)) + 6.0 + pill_w(&party_words) + 6.0 + 32.0 + 4.0 + 6.0 + note + vol + 32.0 + 6.0 + 6.0 + pill_w(&lyrics_words(words)) + 4.0
+                pill_w(&queue_words(words)) + 6.0 + pill_w(&party_words) + 6.0 + if in_party { 28.0 + 6.0 } else { 0.0 } + 32.0 + 4.0 + 6.0 + note + vol + 32.0 + 6.0 + 6.0 + pill_w(&lyrics_words(words)) + 4.0
             };
             let note_words = need(true, true, 84.0) <= room;
             let words = need(true, note_words, 36.0) <= room;
@@ -4465,6 +4466,10 @@ impl App {
                         (self.show_queue, self.side_party) = (true, true);
                     }
                     self.side_visit += 1;
+                }
+                // In a party, reacting to the song (see `reactions`).
+                if in_party {
+                    crate::reactions::picker(&react_button(ui));
                 }
                 if ctl(ui, "\u{f066}", 14.0, p.dim, "Mini player: a small window that stays on top").clicked() {
                     self.set_mini(&ctx, true);
@@ -4805,6 +4810,14 @@ impl App {
                     ui.add_space(14.0);
                     ui.label(RichText::new("Everyone can add songs; the host skips, pauses and changes the order.").size(12.0).color(p.dim));
                 }
+                // Everyone's reactions, drawn here or not (they can still send theirs).
+                ui.add_space(10.0);
+                let shown = crate::reactions::shown();
+                ui.horizontal(|ui| {
+                    if switch(ui, "Show reactions", shown, "On: the hearts and emoji anyone in the party sends float up on your screen. Off: none are shown; you can still send yours.") {
+                        crate::reactions::set_shown(!shown);
+                    }
+                });
             });
             // Leaving, at the foot of the panel. The host may leave too: the party carries
             // on without them, with the one in it longest as its host (whose noobify can:
@@ -4821,9 +4834,15 @@ impl App {
                     if pill(ui, "End party", false, "Ends the party for everyone: they go back to their own music") {
                         crate::along::end_party();
                     }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| crate::reactions::picker(&react_button(ui)));
                 });
-            } else if pill(ui, "Leave party", false, "The song playing carries on as your own") {
-                crate::along::leave();
+            } else {
+                ui.horizontal(|ui| {
+                    if pill(ui, "Leave party", false, "The song playing carries on as your own") {
+                        crate::along::leave();
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| crate::reactions::picker(&react_button(ui)));
+                });
             }
         }
         if let Some(text) = said {
@@ -7198,6 +7217,21 @@ fn pressed(ui: &Ui, resp: &egui::Response) -> f32 {
     ui.ctx().animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), 0.08)
 }
 
+/// The round button that opens the reaction picker (see `reactions::picker`), lit
+/// while it is open.
+fn react_button(ui: &mut Ui) -> egui::Response {
+    let p = pal();
+    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), 0.12);
+    let down = pressed(ui, &resp);
+    let rect = snap(ui, rect).shrink2(vec2(3.0, 2.0) * down);
+    let (fill, edge, ink) = if open { (p.accent, p.accent, p.bg) } else { (p.hover.lerp_to_gamma(p.accent, 0.18 * lit), p.border.lerp_to_gamma(p.accent, lit), p.text) };
+    ui.painter().rect(rect, rect.height() / 2.0, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    icon_at(ui, rect.center(), "\u{f118}", 13.0 - 0.6 * down, ink);
+    hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), "React: send a heart or an emoji to everyone in the party. Hold one down to send a stream")
+}
+
 fn ctl(ui: &mut Ui, icon: &str, size: f32, color: Color32, hint: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
     let rect = snap(ui, rect);
@@ -7388,6 +7422,7 @@ fn invite(ctx: &egui::Context, hosting: bool) -> String {
 fn member_row(ui: &mut Ui, m: &crate::along::Member, host: bool, you: bool, removable: bool) {
     let p = pal();
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), if removable { Sense::click() } else { Sense::hover() });
+    crate::reactions::row(ui.ctx(), &m.id, rect);
     if removable {
         let menu = |ui: &mut Ui| {
             if ui.button("Remove from party").on_hover_text("They stop hearing your music. They can ask to join again").clicked() {

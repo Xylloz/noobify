@@ -1,0 +1,517 @@
+//! Reactions in a listening party: a heart or an emoji anyone in it sends, which floats
+//! up for everyone in it, as on a livestream.
+//!
+//! One goes to the room as `{"react": {"e": {"heart": 2}}}`: how many of each were sent
+//! since the last, which the room's connection says every half second at most, so a
+//! burst of clicks is one message. The relay hands it on to everyone else in the room,
+//! saying who sent it (`from`, their id in the party: see `along::public_id`), and keeps
+//! nothing of it. Both sides hold a sender to `Limit`; what is past it is dropped, and
+//! nobody is told.
+//!
+//! Only a relay that says it passes reactions on (`reacts` in what it says) is sent any:
+//! an older one would count them against what its host or listener may say. An older
+//! noobify, in a room with newer ones, pays them no mind: it acts only on what it knows
+//! of a message (the song, who is in the party, an ask), and a reaction is none of that.
+//!
+//! The pictures are Twemoji (CC-BY 4.0, see LICENSES.txt), as egui's fonts draw no
+//! emoji in colour.
+
+use eframe::egui::{self, Color32, Pos2, Rect, pos2, vec2};
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// The reactions: the word the room knows each by, and what it is called on hover.
+pub const KINDS: [(&str, &str); 8] = [("heart", "Love it"), ("fire", "Fire"), ("laugh", "Haha"), ("wow", "Wow"), ("cry", "Crying"), ("hands", "Yes!"), ("skull", "Dead"), ("notes", "Tune")];
+
+/// Each one's picture, in the order of `KINDS`: ❤️ 🔥 😂 😮 😭 🙌 💀 🎶.
+const PICTURES: [&[u8]; 8] = [
+    include_bytes!("../assets/twemoji/2764.png"),
+    include_bytes!("../assets/twemoji/1f525.png"),
+    include_bytes!("../assets/twemoji/1f602.png"),
+    include_bytes!("../assets/twemoji/1f62e.png"),
+    include_bytes!("../assets/twemoji/1f62d.png"),
+    include_bytes!("../assets/twemoji/1f64c.png"),
+    include_bytes!("../assets/twemoji/1f480.png"),
+    include_bytes!("../assets/twemoji/1f3b6.png"),
+];
+
+fn kind_of(word: &str) -> Option<usize> {
+    KINDS.iter().position(|(w, _)| *w == word)
+}
+
+/// How many reactions one sender may send: `BURST` in any second, `MOST` in any five.
+/// The relay holds everyone to the same (relay/src/index.js).
+#[derive(Default)]
+pub struct Limit {
+    sent: VecDeque<Instant>,
+}
+
+impl Limit {
+    pub const BURST: usize = 8;
+    pub const MOST: usize = 20;
+    const WINDOW: Duration = Duration::from_secs(5);
+
+    /// How many of `n` reactions may go now (each that may is counted).
+    pub fn take(&mut self, n: usize, now: Instant) -> usize {
+        while self.sent.front().is_some_and(|t| now.saturating_duration_since(*t) >= Self::WINDOW) {
+            self.sent.pop_front();
+        }
+        let last_second = self.sent.iter().filter(|t| now.saturating_duration_since(**t) < Duration::from_secs(1)).count();
+        let may = n.min(Self::BURST.saturating_sub(last_second)).min(Self::MOST.saturating_sub(self.sent.len()));
+        self.sent.extend(std::iter::repeat_n(now, may));
+        may
+    }
+}
+
+/// The reactions sent here since the room was last told, counted by kind.
+#[derive(Default)]
+struct Outbox {
+    counts: [usize; KINDS.len()],
+    since: Option<Instant>,
+}
+
+impl Outbox {
+    /// How long one waits for a connection before it isn't worth sending.
+    const STALE: Duration = Duration::from_secs(3);
+
+    fn add(&mut self, kind: usize, now: Instant) {
+        self.counts[kind] += 1;
+        self.since.get_or_insert(now);
+    }
+
+    /// What there is to tell the room, as one message, and the box emptied.
+    fn take(&mut self, now: Instant) -> Option<Value> {
+        let since = self.since.take()?;
+        let counts = std::mem::take(&mut self.counts);
+        if now.saturating_duration_since(since) > Self::STALE {
+            return None;
+        }
+        let e: serde_json::Map<String, Value> = KINDS.iter().zip(counts).filter(|(_, n)| *n > 0).map(|((w, _), n)| (w.to_string(), json!(n))).collect();
+        (!e.is_empty()).then(|| json!({"react": {"e": e}}))
+    }
+}
+
+/// Reactions heard from the room: who sent them (their id in the party, or nothing
+/// for one the relay can't name), and how many of which.
+#[derive(Debug, PartialEq)]
+struct Heard {
+    from: String,
+    counts: Vec<(usize, usize)>,
+}
+
+/// Reads a message from the room as reactions, if it is that. Kinds this noobify
+/// doesn't know (a newer one's) are passed over, and no count is more than a second's.
+fn parse(v: &Value) -> Option<Heard> {
+    let r = v.get("react")?;
+    let from = r["from"].as_str().filter(|f| f.len() <= 16 && f.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or_default().to_owned();
+    let counts: Vec<(usize, usize)> = r["e"].as_object()?.iter().filter_map(|(w, n)| Some((kind_of(w)?, (n.as_u64()? as usize).min(Limit::BURST)))).filter(|(_, n)| *n > 0).collect();
+    (!counts.is_empty()).then_some(Heard { from, counts })
+}
+
+/// Whether the relay the party is on passes reactions on.
+static PASSED_ON: AtomicBool = AtomicBool::new(false);
+
+struct Out {
+    limit: Limit,
+    outbox: Outbox,
+}
+
+static OUT: Mutex<Option<Out>> = Mutex::new(None);
+
+#[derive(Default)]
+struct Inbox {
+    /// Who sent each reaction still to be drawn, and which.
+    waiting: Vec<(String, usize)>,
+    /// Each sender held to `Limit` here too.
+    limits: HashMap<String, Limit>,
+}
+
+static INBOX: Mutex<Option<Inbox>> = Mutex::new(None);
+
+/// Reactions drawn at once at most: past it, more wait their turn or are let go.
+const MOST_FLYING: usize = 48;
+
+fn in_party() -> bool {
+    crate::along::following().is_some() || crate::along::started()
+}
+
+/// Sends a reaction to the party (and draws it here). False when it isn't sent: no
+/// party, or past `Limit`.
+pub fn send(kind: usize) -> bool {
+    if kind >= KINDS.len() || !in_party() {
+        return false;
+    }
+    let now = Instant::now();
+    let mut out = OUT.lock().unwrap();
+    let out = out.get_or_insert_with(|| Out { limit: Limit::default(), outbox: Outbox::default() });
+    if out.limit.take(1, now) == 0 {
+        return false;
+    }
+    out.outbox.add(kind, now);
+    let me = crate::along::party().map(|p| p.me).unwrap_or_default();
+    arrived(me, kind);
+    true
+}
+
+fn arrived(from: String, kind: usize) {
+    let mut inbox = INBOX.lock().unwrap();
+    let waiting = &mut inbox.get_or_insert_with(Default::default).waiting;
+    if waiting.len() < MOST_FLYING {
+        waiting.push((from, kind));
+    }
+    drop(inbox);
+    crate::remote::repaint();
+}
+
+/// What the room said, for any reactions in it (see `along`'s `heard`).
+pub fn heard(v: &Value) {
+    if v["reacts"] == true {
+        PASSED_ON.store(true, Ordering::Relaxed);
+    }
+    let Some(h) = parse(v) else { return };
+    PASSED_ON.store(true, Ordering::Relaxed);
+    let now = Instant::now();
+    let mut inbox = INBOX.lock().unwrap();
+    let inbox = inbox.get_or_insert_with(Default::default);
+    // (Ten in a party: more senders than that are from parties gone by.)
+    if inbox.limits.len() > 32 {
+        inbox.limits.clear();
+    }
+    let limit = inbox.limits.entry(h.from.clone()).or_default();
+    for (kind, n) in h.counts {
+        let n = limit.take(n, now);
+        #[cfg(feature = "e2e")]
+        if n > 0 {
+            crate::e2e::said(&format!("react heard {} x{n}", KINDS[kind].0));
+        }
+        for _ in 0..n {
+            if inbox.waiting.len() < MOST_FLYING {
+                inbox.waiting.push((h.from.clone(), kind));
+            }
+        }
+    }
+    crate::remote::repaint();
+}
+
+/// The reactions sent here since the room was last told, as a message to it (see
+/// `Outbox`); `None` when there are none, or the relay wouldn't pass them on.
+pub fn outgoing() -> Option<String> {
+    let msg = OUT.lock().unwrap().as_mut()?.outbox.take(Instant::now())?;
+    PASSED_ON.load(Ordering::Relaxed).then(|| msg.to_string())
+}
+
+// ---- Drawing them ----
+
+/// Whether reactions are drawn here ("Show reactions"; sending works either way).
+static SHOWN: OnceLock<AtomicBool> = OnceLock::new();
+
+fn shown_flag() -> &'static AtomicBool {
+    SHOWN.get_or_init(|| AtomicBool::new(crate::config::load().reactions))
+}
+
+pub fn shown() -> bool {
+    shown_flag().load(Ordering::Relaxed)
+}
+
+pub fn set_shown(on: bool) {
+    shown_flag().store(on, Ordering::Relaxed);
+    crate::config::update(|c| c.reactions = on);
+}
+
+/// One reaction on its way up.
+struct Flight {
+    kind: usize,
+    from: String,
+    /// When it sets off (a burst goes one after another), on egui's clock.
+    born: f64,
+    /// Where it sets off from, once it has: its sender's row in the party's view, or
+    /// over the player bar's right end.
+    origin: Option<Pos2>,
+    /// Its own sway and drift, from 0 to 1.
+    seed: f32,
+}
+
+static FLYING: Mutex<Vec<Flight>> = Mutex::new(Vec::new());
+
+/// The party's rows as last drawn: each member's id, where, and in which frame.
+static ROWS: Mutex<Vec<(String, Rect, u64)>> = Mutex::new(Vec::new());
+
+/// A member's row in the party's view, drawn now: their reactions set off from it.
+pub fn row(ctx: &egui::Context, id: &str, rect: Rect) {
+    let frame = ctx.cumulative_frame_nr();
+    let mut rows = ROWS.lock().unwrap();
+    rows.retain(|(i, _, f)| i != id && frame.saturating_sub(*f) <= 2);
+    rows.push((id.to_owned(), rect, frame));
+}
+
+fn seed() -> f32 {
+    static N: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+    let mut x = N.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    (x >> 40) as f32 / (1u64 << 24) as f32
+}
+
+/// Whether Windows is set to show no animations (Settings, Accessibility, Visual
+/// effects): reactions then pop up where they are, briefly, rather than float.
+fn still() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW};
+        let mut on: i32 = 1;
+        let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut on as *mut i32).cast(), 0) };
+        ok != 0 && on == 0
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+fn pictures(ctx: &egui::Context) -> &'static [egui::TextureHandle] {
+    static LOADED: OnceLock<Vec<egui::TextureHandle>> = OnceLock::new();
+    LOADED.get_or_init(|| {
+        PICTURES
+            .iter()
+            .enumerate()
+            .map(|(i, png)| {
+                let img = image::load_from_memory(png).map(|i| i.to_rgba8()).unwrap_or_else(|_| image::RgbaImage::new(1, 1));
+                let size = [img.width() as usize, img.height() as usize];
+                ctx.load_texture(format!("reaction-{i}"), egui::ColorImage::from_rgba_unmultiplied(size, &img), egui::TextureOptions::LINEAR)
+            })
+            .collect()
+    })
+}
+
+/// How a reaction is drawn `p` of the way through its flight (0 to 1): how far it has
+/// risen and swayed, its size and how much it shows. Rising slows a little towards the
+/// top; it pops in a touch over its size, and fades out over its last third.
+fn flight_at(p: f32, seed: f32, still: bool) -> (egui::Vec2, f32, f32) {
+    let fade = if p < 0.06 { p / 0.06 } else if p > 0.65 { (1.0 - p) / 0.35 } else { 1.0 };
+    let pop = if p < 0.12 {
+        let q = p / 0.12;
+        // (Ease out, a little past 1 and back.)
+        0.5 + 0.5 * (1.0 + 2.2 * (q - 1.0).powi(3) + 1.2 * (q - 1.0).powi(2))
+    } else {
+        1.0 - 0.15 * (p - 0.12) / 0.88
+    };
+    if still {
+        let fade = if p > 0.6 { (1.0 - p) / 0.4 } else { 1.0 };
+        return (egui::Vec2::ZERO, 1.0, fade.clamp(0.0, 1.0));
+    }
+    let rise = (230.0 + 70.0 * seed) * (1.0 - (1.0 - p).powf(1.4));
+    let sway = (10.0 + 8.0 * seed) * (p * std::f32::consts::TAU * (0.8 + 0.6 * seed) + seed * 6.0).sin() * (p / 0.25).min(1.0);
+    let drift = (-36.0 + 40.0 * seed) * p;
+    (vec2(sway + drift, -rise), pop, fade.clamp(0.0, 1.0))
+}
+
+/// `--fake-react` (a test run in a party): its friends react now and then, for a
+/// screenshot.
+fn fake(ctx: &egui::Context) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::offscreen() && crate::args::all().any(|a| a == "--fake-react")) {
+        return;
+    }
+    static LAST: Mutex<f64> = Mutex::new(0.0);
+    let now = ctx.input(|i| i.time);
+    let mut last = LAST.lock().unwrap();
+    if now - *last < 0.22 {
+        ctx.request_repaint_after(Duration::from_millis(50));
+        return;
+    }
+    *last = now;
+    let Some(party) = crate::along::party() else { return };
+    let ids: Vec<String> = party.members.iter().map(|m| m.id.clone()).chain([party.host.id.clone()]).collect();
+    let n = (now / 0.22) as usize;
+    arrived(ids[n % ids.len()].clone(), [0, 0, 1, 2, 0, 5, 3, 7, 4, 6][n % 10]);
+}
+
+/// Draws the reactions on their way, over everything (`bar`: the player bar, whose
+/// right end they rise from). Asks for the next frame only while one is.
+pub fn paint(ctx: &egui::Context, bar: Rect) {
+    fake(ctx);
+    let now = ctx.input(|i| i.time);
+    let new: Vec<(String, usize)> = INBOX.lock().unwrap().as_mut().map(|i| std::mem::take(&mut i.waiting)).unwrap_or_default();
+    let mut flying = FLYING.lock().unwrap();
+    if !shown() || !crate::in_view(ctx) {
+        flying.clear();
+        return;
+    }
+    let still = still();
+    let life = if still { 0.9 } else { 2.6 };
+    flying.retain(|f| now - f.born < life);
+    // A burst from one sender goes one after another, as a stream.
+    let mut next_of: HashMap<String, f64> = HashMap::new();
+    for f in flying.iter() {
+        let at = next_of.entry(f.from.clone()).or_insert(f64::MIN);
+        *at = at.max(f.born + 0.09);
+    }
+    for (from, kind) in new {
+        if flying.len() >= MOST_FLYING {
+            break;
+        }
+        let at = next_of.entry(from.clone()).or_insert(now);
+        let born = at.max(now);
+        *at = born + 0.09;
+        flying.push(Flight { kind, from, born, origin: None, seed: seed() });
+    }
+    if flying.is_empty() {
+        return;
+    }
+    let pics = pictures(ctx);
+    let p = crate::theme::pal();
+    let party = crate::along::party();
+    let rows = ROWS.lock().unwrap().clone();
+    let frame = ctx.cumulative_frame_nr();
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("party-reactions")));
+    for f in flying.iter_mut().filter(|f| f.born <= now) {
+        let origin = *f.origin.get_or_insert_with(|| {
+            let jitter = vec2(-24.0 * f.seed, 6.0 * f.seed);
+            match rows.iter().find(|(id, _, at)| *id == f.from && !f.from.is_empty() && frame.saturating_sub(*at) <= 2) {
+                Some((_, r, _)) => pos2(r.right() - 36.0, r.center().y) + jitter,
+                None if still => pos2(bar.right() - 64.0 - 90.0 * f.seed, bar.top() - 24.0 - 40.0 * ((f.seed * 7.0).fract())),
+                None => pos2(bar.right() - 64.0, bar.top() + 8.0) + jitter,
+            }
+        });
+        let t = ((now - f.born) / life) as f32;
+        let (moved, scale, alpha) = flight_at(t, f.seed, still);
+        let size = 30.0 * scale;
+        let at = origin + moved;
+        let rect = Rect::from_center_size(at, vec2(size, size));
+        painter.image(pics[f.kind].id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(alpha));
+        // Who sent it, at the start of its way: their initial, small, at its foot.
+        let sender = party.as_ref().filter(|p| f.from != p.me && !f.from.is_empty()).and_then(|p| std::iter::once(&p.host).chain(&p.members).find(|m| m.id == f.from));
+        if let Some(m) = sender
+            && t < 0.35
+            && let Some(letter) = m.name.chars().next()
+        {
+            let a = alpha * (1.0 - t / 0.35);
+            let c = rect.left_bottom() + vec2(3.0, -3.0);
+            painter.circle(c, 7.5, p.accent.gamma_multiply(a), egui::Stroke::new(1.0, p.bg.to_opaque().gamma_multiply(a)));
+            painter.text(c, egui::Align2::CENTER_CENTER, letter.to_uppercase().to_string(), egui::FontId::new(9.5, crate::theme::bold()), p.bg.to_opaque().gamma_multiply(a));
+        }
+    }
+    let soonest = flying.iter().map(|f| f.born).fold(f64::MAX, f64::min);
+    if soonest <= now {
+        ctx.request_repaint();
+    } else {
+        ctx.request_repaint_after(Duration::from_secs_f64(soonest - now));
+    }
+}
+
+/// The reaction picker, opened by `button`: one click sends one, and holding one down
+/// (or clicking it again and again) sends a stream. It stays open until clicked away.
+pub fn picker(button: &egui::Response) {
+    egui::Popup::menu(button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.horizontal(|ui| {
+            for kind in 0..KINDS.len() {
+                pick(ui, kind);
+            }
+        });
+    });
+}
+
+/// How soon a held reaction starts to stream, and how often it sends then.
+const HOLD_FROM: f64 = 0.35;
+const HOLD_EVERY: f64 = 0.15;
+
+fn pick(ui: &mut egui::Ui, kind: usize) {
+    let p = crate::theme::pal();
+    let (rect, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(KINDS[kind].1);
+    let ctx = ui.ctx().clone();
+    let lit = ctx.animate_bool_with_time(resp.id.with("lit"), resp.hovered(), 0.1);
+    let down = resp.is_pointer_button_down_on();
+    // (When it was pressed, and when it last sent, while it is held.)
+    let held = resp.id.with("held");
+    if down {
+        let now = ctx.input(|i| i.time);
+        match ctx.data(|d| d.get_temp::<(f64, f64)>(held)) {
+            None => {
+                send(kind);
+                ctx.data_mut(|d| d.insert_temp(held, (now, now)));
+            }
+            Some((from, last)) if now - from >= HOLD_FROM && now - last >= HOLD_EVERY => {
+                send(kind);
+                ctx.data_mut(|d| d.insert_temp(held, (from, now)));
+            }
+            Some(_) => {}
+        }
+        ctx.request_repaint_after(Duration::from_millis(30));
+    } else {
+        ctx.data_mut(|d| d.remove::<(f64, f64)>(held));
+    }
+    if lit > 0.0 {
+        ui.painter().rect_filled(rect, 8.0, p.hover.lerp_to_gamma(p.accent, 0.15 * lit));
+    }
+    let size = 24.0 + 4.0 * lit - if down { 3.0 } else { 0.0 };
+    let pic = &pictures(&ctx)[kind];
+    ui.painter().image(pic.id(), Rect::from_center_size(rect.center(), vec2(size, size)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sender_gets_eight_a_second_and_twenty_in_five() {
+        let mut l = Limit::default();
+        let t0 = Instant::now();
+        assert_eq!(l.take(12, t0), 8, "a burst is held to eight");
+        assert_eq!(l.take(1, t0 + Duration::from_millis(500)), 0, "nor more within the second");
+        assert_eq!(l.take(8, t0 + Duration::from_millis(1000)), 8);
+        assert_eq!(l.take(8, t0 + Duration::from_millis(2000)), 4, "twenty in five seconds");
+        assert_eq!(l.take(1, t0 + Duration::from_millis(4900)), 0);
+        assert_eq!(l.take(3, t0 + Duration::from_millis(5000)), 3, "the first eight are past");
+        assert_eq!(l.take(0, t0 + Duration::from_millis(5000)), 0);
+    }
+
+    #[test]
+    fn a_burst_goes_as_one_message_of_counts() {
+        let mut o = Outbox::default();
+        let t0 = Instant::now();
+        assert_eq!(o.take(t0), None);
+        for k in [0, 0, 0, 1, 7, 0] {
+            o.add(k, t0);
+        }
+        assert_eq!(o.take(t0), Some(json!({"react": {"e": {"heart": 4, "fire": 1, "notes": 1}}})));
+        assert_eq!(o.take(t0), None, "and the box is empty after");
+        // One the connection never got to in time isn't sent late.
+        o.add(2, t0);
+        assert_eq!(o.take(t0 + Duration::from_secs(4)), None);
+        o.add(2, t0 + Duration::from_secs(4));
+        assert_eq!(o.take(t0 + Duration::from_secs(4)), Some(json!({"react": {"e": {"laugh": 1}}})));
+    }
+
+    #[test]
+    fn reactions_are_read_from_the_room_and_all_else_is_passed_over() {
+        let h = parse(&json!({"react": {"from": "a1b2c3d4e5f6", "e": {"heart": 3, "skull": 1}}})).unwrap();
+        assert_eq!(h, Heard { from: "a1b2c3d4e5f6".into(), counts: vec![(0, 3), (6, 1)] });
+        // A newer noobify's kind, a count past a second's, a sender that isn't an id.
+        let h = parse(&json!({"react": {"from": "<b>x</b>", "e": {"sparkles": 2, "fire": 999, "wow": -1, "cry": "2"}}})).unwrap();
+        assert_eq!(h, Heard { from: String::new(), counts: vec![(1, Limit::BURST)] });
+        assert_eq!(parse(&json!({"react": {"e": {"sparkles": 2}}})), None);
+        assert_eq!(parse(&json!({"react": {"e": {"heart": 0}}})), None);
+        assert_eq!(parse(&json!({"react": "heart"})), None);
+        // What else the room says isn't a reaction.
+        for other in [json!({"now": {"track": {}}}), json!({"listeners": 2, "reacts": true}), json!({"ask": {"do": "react"}}), json!({"faces": []})] {
+            assert_eq!(parse(&other), None);
+        }
+    }
+
+    #[test]
+    fn a_reaction_pops_rises_and_fades() {
+        let (start, pop, shows) = flight_at(0.0, 0.5, false);
+        assert!(start.length() < 1.0 && pop < 0.7 && shows == 0.0);
+        let (mid, _, shows) = flight_at(0.5, 0.5, false);
+        assert!(mid.y < -150.0 && shows == 1.0);
+        let (end, _, shows) = flight_at(1.0, 0.5, false);
+        assert!(end.y < mid.y && shows == 0.0);
+        // Animations off in Windows: it stays where it is.
+        let (still, _, _) = flight_at(0.5, 0.5, true);
+        assert_eq!(still, egui::Vec2::ZERO);
+    }
+}
