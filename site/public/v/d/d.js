@@ -6,23 +6,6 @@ root.classList.add("js");
 
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 
-// The demos that can take a mount's place: each is /demos/NAME.js and .css, loaded
-// when its mount comes near. Only the demos <html data-demos="..."> names are asked
-// for, so one that isn't on the site yet costs no request and no error. A mount keeps
-// its screenshot (.demo-fallback) until its demo has drawn something of its own.
-const DEMOS = (root.dataset.demos || "").split(/\s+/).filter(Boolean);
-const loaded = new Set();
-function loadDemo(name) {
-  if (loaded.has(name) || !DEMOS.includes(name)) return;
-  loaded.add(name);
-  const css = document.createElement("link");
-  css.rel = "stylesheet";
-  css.href = `/demos/${name}.css`;
-  css.onerror = () => css.remove();
-  document.head.append(css);
-  import(`/demos/${name}.js`).catch(() => css.remove());
-}
-
 addEventListener("DOMContentLoaded", () => {
   // The bar gets its glass once the cover has moved under it.
   const bar = document.getElementById("bar");
@@ -90,34 +73,5 @@ addEventListener("DOMContentLoaded", () => {
     };
     img.addEventListener("load", () => img.classList.remove("swapping"));
     buttons.forEach((b) => b.addEventListener("click", () => show(b)));
-  }
-
-  // Demos load as their mount comes within a screen of the view.
-  const mounts = [...document.querySelectorAll("[data-demo]")].filter((m) => DEMOS.includes(m.dataset.demo));
-  for (const m of mounts) {
-    const drawn = new MutationObserver(() => {
-      if ([...m.children].some((c) => !c.classList.contains("demo-fallback"))) {
-        m.classList.add("demo-live");
-        drawn.disconnect();
-      }
-    });
-    drawn.observe(m, { childList: true });
-  }
-  if (!mounts.length) return;
-  if ("IntersectionObserver" in window) {
-    const near = new IntersectionObserver(
-      (seen) => {
-        for (const e of seen) {
-          if (e.isIntersecting) {
-            loadDemo(e.target.dataset.demo);
-            near.unobserve(e.target);
-          }
-        }
-      },
-      { rootMargin: "100% 0px" },
-    );
-    mounts.forEach((m) => near.observe(m));
-  } else {
-    mounts.forEach((m) => loadDemo(m.dataset.demo));
   }
 });
