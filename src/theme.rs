@@ -770,8 +770,34 @@ fn mapped(dirs: &[PathBuf], file: &str) -> Option<FontData> {
         // Safe enough: font files are not rewritten while in use (Windows holds
         // them open itself), and the map is only ever read.
         let map = unsafe { memmap2::Mmap::map(&f) }.ok()?;
-        Some(FontData::from_blob(std::sync::Arc::new(map), 0))
+        let tweak = centred(&map);
+        Some(FontData::from_blob(std::sync::Arc::new(map), 0).tweak(tweak))
     })
+}
+
+/// How far up to draw a font's letters for capitals to sit in the middle of their
+/// line, as a share of the font size. Every font puts its letters at its own height
+/// within the line it asks for: JetBrains Mono, which the layout was drawn around,
+/// centres its capitals; Segoe UI sits them some 6% of the size lower, so a name or a
+/// label set beside a picture or an icon read as a pixel or two low (more at a larger
+/// interface size). Taken from the font's own measurements, so any font lines up.
+fn centred(data: &[u8]) -> egui::epaint::text::FontTweak {
+    use skrifa::MetadataProvider;
+    let mut tweak = egui::epaint::text::FontTweak::default();
+    let Ok(font) = skrifa::FontRef::new(data) else { return tweak };
+    let m = font.metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
+    if let Some(cap) = m.cap_height.filter(|c| *c > 0.0) {
+        tweak.y_offset_factor = cap_offset(m.ascent, m.descent, m.leading, cap, m.units_per_em as f32);
+    }
+    tweak
+}
+
+/// `centred`'s sum: the baseline sits `ascent` below the line's top and the line is
+/// `ascent - descent + leading` tall (as egui lays it out), so the capitals' middle is
+/// `ascent - cap / 2` down and the line's middle half its height. Negative is up.
+fn cap_offset(ascent: f32, descent: f32, leading: f32, cap: f32, em: f32) -> f32 {
+    let low = (ascent - cap / 2.0) - (ascent - descent + leading) / 2.0;
+    (-low / em).clamp(-0.15, 0.15)
 }
 
 pub fn install_fonts(ctx: &egui::Context) {
@@ -808,7 +834,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     // Each family lists its fonts in order; a character missing from one is taken
     // from the next, which is how icons reach text set in Segoe UI.
     let mut text = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    fonts.font_data.insert("nerd".into(), FontData::from_static(NERD).into());
+    fonts.font_data.insert("nerd".into(), FontData::from_static(NERD).tweak(centred(NERD)).into());
     fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "nerd".into());
     text.insert(0, "nerd".into());
     let mut heavy = text.clone();
@@ -881,6 +907,17 @@ pub fn icons() -> &'static Icons {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capitals_sit_in_the_middle_of_their_line() {
+        // Segoe UI (2048 units: ascent 2210, descent 514, capitals 1434): drawn 6% up.
+        assert!((cap_offset(2210.0, -514.0, 0.0, 1434.0, 2048.0) + 0.064).abs() < 0.001);
+        // JetBrains Mono, which the layout was drawn around, is all but centred already.
+        assert!(cap_offset(1020.0, -300.0, 0.0, 730.0, 1000.0).abs() < 0.01);
+        // The icon font, built in, is read the same way and barely moves.
+        let nerd = centred(include_bytes!("../assets/JetBrainsMonoNerdFont-Regular.ttf"));
+        assert!(nerd.y_offset_factor.abs() < 0.02, "{}", nerd.y_offset_factor);
+    }
 
     #[test]
     fn saved_theme_numbers_keep_their_theme() {

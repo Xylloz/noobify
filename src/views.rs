@@ -1090,7 +1090,7 @@ impl App {
                     )
                 })
                 .inner;
-            ui.painter().text(pos2(search.rect.left() + 22.0, search.rect.center().y), Align2::CENTER_CENTER, icons().search, egui::TextStyle::Body.resolve(ui.style()), if search.has_focus() { p.text } else { p.dim });
+            icon_at(ui, pos2(search.rect.left() + 22.0, search.rect.center().y), icons().search, egui::TextStyle::Body.resolve(ui.style()).size, if search.has_focus() { p.text } else { p.dim });
             // Inside the pill's right end: a clear button, or the shortcut while it is empty.
             let end = Rect::from_center_size(pos2(search.rect.right() - 20.0, search.rect.center().y), vec2(24.0, 24.0));
             if !self.search.is_empty() {
@@ -1627,7 +1627,7 @@ impl App {
                         if hit.hovered() {
                             // A veil and a pencil say the cover can be changed.
                             ui.painter().rect_filled(rect, 4.0, Color32::from_black_alpha(110));
-                            ui.painter().text(rect.center() - vec2(0.0, 10.0), egui::Align2::CENTER_CENTER, "\u{f040}", FontId::proportional(22.0), Color32::WHITE);
+                            icon_at(ui, rect.center() - vec2(0.0, 10.0), "\u{f040}", 22.0, Color32::WHITE);
                             ui.painter().text(rect.center() + vec2(0.0, 16.0), egui::Align2::CENTER_CENTER, "Change cover", FontId::proportional(12.0), Color32::WHITE);
                         }
                         if hit.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -6388,8 +6388,7 @@ pub(crate) fn search_field(ui: &mut Ui, text: &mut String, hint: &str, width: f3
             ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(width - 52.0).margin(egui::Margin { left: 30, right: 22, top: 7, bottom: 5 }))
         })
         .inner;
-    let glass = FontId::proportional(13.0);
-    ui.painter().text(pos2(field.rect.left() + 15.0, field.rect.center().y), Align2::CENTER_CENTER, icons().search, glass, if field.has_focus() { p.text } else { p.dim });
+    icon_at(ui, pos2(field.rect.left() + 15.0, field.rect.center().y), icons().search, 13.0, if field.has_focus() { p.text } else { p.dim });
     if !text.is_empty() {
         let x = Rect::from_center_size(pos2(field.rect.right() - 13.0, field.rect.center().y), vec2(20.0, 20.0));
         if ctl_at(ui, x, &format!("{:?}-clear", field.id), "\u{f00d}", 10.0, p.dim, "Clear").clicked() {
@@ -6770,7 +6769,7 @@ fn profile_chip(ui: &mut Ui, name: &str) -> egui::Response {
     face(ui, Rect::from_center_size(pos2(rect.left() + 6.0 + 11.0, rect.center().y), vec2(22.0, 22.0)), name, crate::profile::picture().as_ref());
     let text = Rect::from_min_size(pos2(rect.left() + 36.0, rect.center().y - label.size().y / 2.0), vec2(label.size().x.min(140.0), label.size().y));
     ui.painter().with_clip_rect(text).galley(text.min, label, p.text);
-    ui.painter().text(pos2(rect.right() - 11.0, rect.center().y), Align2::CENTER_CENTER, "\u{f107}", FontId::proportional(12.0), if hot { p.text } else { p.dim });
+    icon_at(ui, pos2(rect.right() - 11.0, rect.center().y), "\u{f107}", 12.0, if hot { p.text } else { p.dim });
     resp.on_hover_text("Your stats, Settings and Spotify")
 }
 
