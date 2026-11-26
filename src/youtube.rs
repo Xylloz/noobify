@@ -3056,13 +3056,10 @@ pub fn ensure(source: Source) -> Arc<Cache> {
     // since put differently may be another song altogether, so it is matched afresh;
     // a version chosen by hand stays.
     if let Source::Match(query, secs, _) = &source {
-        // Found to be another song since (see `recheck`): fetched afresh now.
+        // Found to be another song since (see `recheck`): the new match comes in beside
+        // it and takes its place once whole, while what is here plays on.
         if path.with_extension("stale").exists() {
-            crate::trace(&format!("audio: {key} was matched to another upload since; fetched afresh"));
-            for ext in ["ok", "audio", "id", "loud", "stale"] {
-                let _ = std::fs::remove_file(path.with_extension(ext));
-            }
-            banked(|set| set.remove(&key));
+            rematch(&key, source.clone());
         }
         let asked = path.with_extension("q");
         let was = std::fs::read_to_string(&asked).ok();
@@ -3119,9 +3116,14 @@ pub fn ensure(source: Source) -> Arc<Cache> {
         // While refused the stand-in is SoundCloud's, kept only until YouTube answers
         // (decided now: the refusal may well have lapsed by the time it's here).
         let for_now = refused();
-        if empty() && stand_in(&job, &source) && for_now {
+        let stood_in = empty() && stand_in(&job, &source);
+        if stood_in && for_now {
             let _ = crate::config::save(job.path.with_extension("temp"), b"");
             temps(|t| t.insert(key.clone(), false));
+        } else if !stood_in && job.bytes.load(Ordering::Relaxed) > 0 {
+            // The song's own: a `.temp` left from a stand-in before it must never mark
+            // it as one, to be thrown away once YouTube answers.
+            unmark_stand_in(&key);
         }
         // Not asked of YouTube, and no other upload to be had (a mix, or any video
         // with no song's name to look for elsewhere): said as what it is.
@@ -3179,6 +3181,41 @@ fn recheck(key: &str, query: &str, secs: u32, now: &str) {
             }
         }
         LOOKING.lock().unwrap().retain(|k| *k != key);
+    });
+}
+
+/// Brings in the new match of a song found to be matched to another upload since (a
+/// `.stale` beside it: see `recheck`) as YouTube's copy of a stand-in comes (see
+/// `swap_in`): beside the audio here, which plays meanwhile, and put in its place in
+/// one step once whole. Nothing is thrown away first: a refusal or a lost connection
+/// halfway would otherwise leave the song with no audio at all, and a downloaded
+/// list one song short until YouTube answered again. Behind everything else.
+fn rematch(key: &str, source: Source) {
+    static COMING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let base = bank().join(key);
+    // Whole already (it came while the song played): in its place now.
+    if PLAYING.lock().unwrap().as_deref() != Some(key) && swapped(key) {
+        let _ = std::fs::remove_file(base.with_extension("stale"));
+        return;
+    }
+    if refused() || base.with_extension("swapok").exists() {
+        return;
+    }
+    {
+        let mut coming = COMING.lock().unwrap();
+        if coming.iter().any(|k| k == key) {
+            return;
+        }
+        coming.push(key.to_owned());
+    }
+    let key = key.to_owned();
+    crate::jobs::later(crate::jobs::Pri::Idle, move || {
+        crate::trace(&format!("audio: {key} was matched to another upload since; that one comes in beside it"));
+        // (Once in its place, no `.swapok` is left: the new match is the song's now.)
+        if matches!(swap_in(source), Brought::Got) && !base.with_extension("swapok").exists() {
+            let _ = std::fs::remove_file(base.with_extension("stale"));
+        }
+        COMING.lock().unwrap().retain(|k| *k != key);
     });
 }
 
@@ -3787,9 +3824,20 @@ fn drop_stand_in(source: &Source, starting: bool) {
     }
 }
 
+/// The audio for `key` is the song's own: no mark of a stand-in stays beside it.
+fn unmark_stand_in(key: &str) {
+    let _ = std::fs::remove_file(bank().join(format!("{key}.temp")));
+    temps(|t| t.remove(key));
+}
+
 /// Throws away the stand-in kept for `key` while YouTube limited noobify.
 fn forget_stand_in(key: &str) {
     let path = bank().join(format!("{key}.audio"));
+    // Only audio marked on disk as a stand-in: what is remembered may be out of date.
+    if !path.with_extension("temp").exists() {
+        temps(|t| t.remove(key));
+        return;
+    }
     // (The audio first: while it is being played it can't be, and the notes stay with it.)
     if path.exists() && std::fs::remove_file(&path).is_err() {
         return;
@@ -4345,6 +4393,63 @@ mod tests {
         for key in ["soundcloud777", "dlstandin01", "dlplaying01", "dlkeptonly1"] {
             forget_stand_in(key);
         }
+    }
+
+    /// A song's own audio is never thrown away for another: a song matched to another
+    /// upload since keeps what it has until the new match is whole (then that takes its
+    /// place in one step), and only audio marked on disk as a stand-in is let go of as
+    /// one, whatever is remembered.
+    #[cfg(windows)]
+    #[test]
+    fn a_songs_own_audio_goes_only_for_a_whole_copy() {
+        let _lock = crate::limits::tests::lock();
+        let _ = std::fs::create_dir_all(bank());
+        let key = "sp-rematchsong01";
+        let base = bank().join(key);
+        let source = Source::Match("Artist - Song".into(), 200, key.into());
+        std::fs::write(base.with_extension("audio"), "the old match").unwrap();
+        std::fs::write(base.with_extension("ok"), "").unwrap();
+        std::fs::write(base.with_extension("id"), "oldmatch001").unwrap();
+        std::fs::write(base.with_extension("q"), format!("{MATCHER} Artist - Song")).unwrap();
+        std::fs::write(base.with_extension("pick"), "newmatch001").unwrap();
+        std::fs::write(base.with_extension("stale"), "").unwrap();
+        banked(|set| set.insert(key.to_owned()));
+
+        // YouTube limiting noobify: the song plays what it has, nothing thrown away.
+        crate::limits::tests::hold(&crate::limits::YOUTUBE);
+        let cache = ensure(source.clone());
+        assert!(cache.done.load(Ordering::Relaxed));
+        assert_eq!(read(key, "audio").as_deref(), Some("the old match"));
+        assert!(read(key, "ok").is_some() && read(key, "stale").is_some() && here_now(key));
+
+        // YouTube answers but the new match is cut short: the old one stays.
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        *FAKE_DOWNLOAD.lock().unwrap() = Some("exit 1".into());
+        assert!(!matches!(swap_in(source.clone()), Brought::Got));
+        assert_eq!(read(key, "audio").as_deref(), Some("the old match"));
+        assert!(read(key, "ok").is_some() && read(key, "swap").is_none());
+
+        // It comes whole while the song plays: it waits beside it, and takes its place
+        // the next time the song starts.
+        *FAKE_DOWNLOAD.lock().unwrap() = Some("echo the new match".into());
+        *PLAYING.lock().unwrap() = Some(key.into());
+        assert!(matches!(swap_in(source.clone()), Brought::Got));
+        assert_eq!(read(key, "audio").as_deref(), Some("the old match"));
+        *PLAYING.lock().unwrap() = None;
+        *FAKE_DOWNLOAD.lock().unwrap() = None;
+        let _ = ensure(source);
+        assert_eq!(read(key, "audio").as_deref(), Some("the new match"));
+        assert!(read(key, "stale").is_none() && read(key, "swapok").is_none() && read(key, "ok").is_some() && own_audio(key));
+
+        // Remembered as a stand-in, but not marked as one on disk: the audio stays.
+        let own = "ownaudio001";
+        std::fs::write(bank().join(own).with_extension("audio"), "youtube's own").unwrap();
+        std::fs::write(bank().join(own).with_extension("ok"), "").unwrap();
+        banked(|set| set.insert(own.to_owned()));
+        temps(|t| t.insert(own.to_owned(), false));
+        tidy_stand_ins();
+        assert_eq!(read(own, "audio").as_deref(), Some("youtube's own"));
+        assert!(read(own, "ok").is_some() && own_audio(own));
     }
 
     /// A song here from SoundCloud for now is said so, counts as here, and is still to
