@@ -184,7 +184,10 @@ pub struct Config {
     pub update_auto: bool,
     /// Experimental updates: early versions (0.5.0-beta.1) as well as stable ones,
     /// whichever is newer. Turned off on an experimental version, it goes back to the
-    /// newest stable one (see `update::going_back`).
+    /// newest stable one (see `update::going_back`). On by default only for a profile
+    /// an experimental version makes first (someone who installed a beta from the site):
+    /// off there would mean "take me back to stable" before they ever chose anything.
+    /// A saved settings file always has this written, so it never changes anyone's choice.
     pub update_experimental: bool,
     /// When the update manifest was last fetched (seconds since 1970), what it said,
     /// and the version setup was last run for: still being older than that on the
@@ -203,7 +206,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.7, lyrics: true, level_volume: true, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_full: 0, media_keys: true, global_keys: true, viz_style: 0, viz_in_bar: true, bar_viz: 0, theme: 5, autoplay: true, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_focus: false, video_rev: 0, calm: false, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: false, update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: false, theater: false, video_share: 0.5, video_px: 0 }
+        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.7, lyrics: true, level_volume: true, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_full: 0, media_keys: true, global_keys: true, viz_style: 0, viz_in_bar: true, bar_viz: 0, theme: 5, autoplay: true, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_focus: false, video_rev: 0, calm: false, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), youtube_only: false, hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: false, theater: false, video_share: 0.5, video_px: 0 }
     }
 }
 
@@ -288,6 +291,19 @@ pub fn save(file: impl AsRef<std::path::Path>, contents: impl AsRef<[u8]>) -> st
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_beta_installed_fresh_keeps_to_betas_and_a_choice_made_stays() {
+        // A first run of an experimental version takes experimental updates, so it isn't
+        // offered the older stable one as the way back; a stable one doesn't.
+        let fresh = super::Config::default().update_experimental;
+        assert_eq!(fresh, crate::update::experimental(crate::update::CURRENT));
+        // Settings saved with it either way keep it, whichever version reads them.
+        for on in [false, true] {
+            let saved: super::Config = serde_json::from_str(&format!(r#"{{"update_experimental": {on}}}"#)).unwrap();
+            assert_eq!(saved.update_experimental, on);
+        }
+    }
+
     #[test]
     fn the_tour_is_for_new_listeners_only() {
         // No settings yet: a first run, which is shown it.
