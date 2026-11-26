@@ -184,7 +184,8 @@ enum Msg {
     Rice(theme::Rice),
     /// A local song as it is now (its details, cover or file changed).
     Local(Track),
-    /// Local songs dropped in, read, for this playlist (`None`: "Local files").
+    /// Local songs dropped in, read, for this list (Liked Songs or a playlist; `None`:
+    /// "Local files").
     Dropped(Option<Card>, Vec<Track>),
     Auth(Result<Arc<Auth>, String>),
     /// The copy of a page kept from last time, read from disk (see `go`).
@@ -3977,16 +3978,18 @@ impl App {
                 self.open(ctx, Nav::NowPlaying);
             }
         }
-        // For testing local files without Explorer: `--drop <files…> [--into <playlist>]`
-        // drops them in as if dragged onto that playlist (else "Local files"), then
-        // opens it.
+        // For testing local files without Explorer: `--drop <files…> [--into <list>]`
+        // drops them in as if let go over that list ("liked" or a playlist, by
+        // name or id; else over the page open), then opens where they went. (With
+        // `--drop-hover` they're only held there: see `file_drop`.)
         static DROP_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         static DROPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if std::env::args().any(|a| a == "--drop") {
+        if std::env::args().any(|a| a == "--drop") && !std::env::args().any(|a| a == "--drop-hover") {
             ctx.request_repaint_after(Duration::from_millis(200));
             if DROP_AT.get_or_init(Instant::now).elapsed() > Duration::from_secs(4) && !DROPPED.swap(true, Ordering::Relaxed) {
                 let files: Vec<std::path::PathBuf> = std::env::args().skip_while(|a| a != "--drop").skip(1).take_while(|a| !a.starts_with("--")).map(Into::into).collect();
-                let into = std::env::args().skip_while(|a| a != "--into").nth(1).and_then(|name| self.playlists.iter().find(|c| c.name == name).cloned());
+                let over = std::env::args().skip_while(|a| a != "--into").nth(1).and_then(|name| std::iter::once(liked_card()).chain(self.playlists.iter().cloned()).find(|c| c.name == name || c.id == name));
+                let into = self.drop_into(over.as_ref());
                 let songs = local::import(&files);
                 trace(&format!("drop: {} files read as {} songs", files.len(), songs.len()));
                 let first = songs.first().cloned();
