@@ -15,6 +15,12 @@
 //! only once its SHA-256 is the manifest's; restarting then runs it silently and it
 //! starts noobify again (see `[Run]` in installer.iss). A portable copy, unzipped
 //! somewhere of the user's choosing, only says that a newer version is out.
+//!
+//! An installed copy can also go back to an older version (Settings, Older versions):
+//! the past releases are read from GitHub's list of them (see `past_versions`), and
+//! the one picked is fetched and checked the same way as an update, from the manifest
+//! uploaded with it. Once it runs, updates are held there (`Config::update_hold`):
+//! newer versions are offered, not fetched, until the listener chooses to update.
 
 use crate::config;
 use eframe::egui;
@@ -86,6 +92,9 @@ pub enum State {
     /// Setup ran for this version and noobify is still the old one (setup's log
     /// says why): installed from the release page, or tried again.
     NotInstalled(Manifest),
+    /// A newer version is out, and this copy is the older one the listener went back
+    /// to: it waits for them to choose to update (see `held`).
+    Held(Manifest),
     Failed(String),
 }
 
@@ -103,9 +112,11 @@ impl State {
             State::Available(m) => format!("noobify {} is out. This copy was unzipped, not installed, so it is replaced by hand.", label(&m.version)),
             State::Downloading(m, percent) => format!("Downloading noobify {}: {percent}%", label(&m.version)),
             State::Ready(m) if going_back(&m.version) => format!("Stable noobify {} is ready. Restarting goes back to it; your library and settings are kept.", m.version),
+            State::Ready(m) if older(&m.version) => format!("noobify {} is ready. Restarting goes back to it; your library and settings are kept, and updates wait until you choose to update.", label(&m.version)),
             State::Ready(m) => format!("noobify {} is ready. Restarting installs it.", label(&m.version)),
             State::Blocked(m) => format!("noobify {} is out, but Windows' Smart App Control won't run it. It only runs apps that are signed or that it already knows, and noobify isn't signed yet. Running the installer yourself gets blocked the same way. {} keeps working as it is, and updates come through once noobify is signed.", m.version, CURRENT),
             State::NotInstalled(m) => format!("The update to noobify {} didn't finish installing, so this is still {}, which works as before. Click Try again, or install it yourself: download Noobify-{}-setup.exe from GitHub and run it. Your settings and songs are kept.", m.version, CURRENT, m.version),
+            State::Held(m) => format!("You went back to this version, so updates wait. noobify {} is available: Update installs it, and updates carry on as before.", label(&m.version)),
             State::Failed(why) => format!("The update didn't come through. {}", crate::said::short(why, "GitHub")),
         }
     }
@@ -123,6 +134,15 @@ static APPLY: AtomicBool = AtomicBool::new(false);
 static HELD: Mutex<Option<(PathBuf, std::fs::File)>> = Mutex::new(None);
 /// Whether experimental updates are on (`Config::update_experimental`), read once.
 static EXPERIMENTAL: OnceLock<AtomicBool> = OnceLock::new();
+/// The older version picked to go back to, from the moment it is picked: what is
+/// fetched and offered is that one, whatever a look for updates finds meanwhile.
+static CHOSEN: Mutex<Option<String>> = Mutex::new(None);
+/// What is known of the versions there are to go back to (see `look_for_older`).
+static OLDER: Mutex<Older> = Mutex::new(Older::Unasked);
+
+fn chosen() -> Option<String> {
+    CHOSEN.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 fn experimental_on() -> bool {
     EXPERIMENTAL.get_or_init(|| AtomicBool::new(config::load().update_experimental)).load(Ordering::Relaxed)
@@ -133,6 +153,10 @@ fn experimental_on() -> bool {
 pub fn set_experimental(on: bool) {
     config::update(|c| c.update_experimental = on);
     EXPERIMENTAL.get_or_init(|| AtomicBool::new(on)).store(on, Ordering::Relaxed);
+    // The versions to go back to include experimental ones only with this on.
+    if !matches!(older_versions(), Older::Looking) {
+        set_older(Older::Unasked);
+    }
     check_now();
 }
 
@@ -232,6 +256,24 @@ fn wanted(version: &str) -> bool {
     newer(version, CURRENT) || going_back(version)
 }
 
+/// Whether `version` is an older one than this.
+pub fn older(version: &str) -> bool {
+    newer(CURRENT, version)
+}
+
+/// Whether going back to `hold` keeps `current` from moving to `version`: only while
+/// `current` is that version, and only from newer ones. Updating by any other way
+/// (the Update button, setup run by hand) ends the hold (see `hold_over`).
+fn held(hold: &str, current: &str, version: &str) -> bool {
+    !hold.is_empty() && hold == current && newer(version, current)
+}
+
+/// Whether a hold no longer means anything: the version running isn't the one gone
+/// back to (it was updated since, or going back never installed).
+fn hold_over(hold: &str, current: &str) -> bool {
+    !hold.is_empty() && hold != current
+}
+
 /// Whether an address may be fetched: https, so nobody on the way can change what
 /// arrives. Plain http is taken from this computer only, where there is no way.
 fn trusted(url: &str) -> bool {
@@ -256,8 +298,17 @@ fn installer(version: &str) -> Option<PathBuf> {
 
 /// Starts looking for updates: a few seconds after the window opens, then once a day.
 pub fn start(window: &egui::Context) {
-    // (A test run looks only when told to, at a build pointed at this computer.)
+    // (A test run looks only when told to, at a build pointed at this computer. One
+    // given `--releases` shows what the settings say of the last look, fetching
+    // nothing.)
     if crate::offscreen() && !(std::env::args().any(|a| a == "--updates") && source().is_some_and(local)) {
+        if fixture().is_some() {
+            let _ = WINDOW.set(window.clone());
+            match config::load().update_seen {
+                Some(seen) => consider(seen),
+                None => set(State::Current),
+            }
+        }
         return;
     }
     let _ = WINDOW.set(window.clone());
@@ -293,6 +344,12 @@ fn tidy() {
     if !cfg.update_blocked.is_empty() && !wanted(&cfg.update_blocked) {
         config::update(|c| c.update_blocked.clear());
     }
+    if hold_over(&cfg.update_hold, CURRENT) {
+        if cfg.update_tried == cfg.update_hold {
+            log::warn!("update: going back to {} did not install; setup's log is {}", cfg.update_hold, setup_log().display());
+        }
+        config::update(|c| c.update_hold.clear());
+    }
     let Ok(files) = std::fs::read_dir(folder()) else { return };
     for file in files.flatten().map(|f| f.path()) {
         let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -315,6 +372,10 @@ pub fn check_now() {
 fn check() {
     let Some(url) = source() else { return };
     let Ok(_turn) = ONE_AT_A_TIME.try_lock() else { return };
+    // Going back to an older version is under way: what is offered is that.
+    if chosen().is_some() {
+        return;
+    }
     let before = state();
     set(State::Checking);
     // With experimental updates on, whichever is newer; one of the two missing is no
@@ -352,11 +413,16 @@ fn fetch(url: &str) -> Result<Manifest, String> {
 
 /// Decides what a manifest means for this copy, and acts on it.
 fn consider(manifest: Manifest) {
+    if chosen().is_some() {
+        return;
+    }
     if !wanted(&manifest.version) {
         return set(State::Current);
     }
     let cfg = config::load();
-    if !installed() {
+    if held(&cfg.update_hold, CURRENT, &manifest.version) {
+        set(State::Held(manifest));
+    } else if !installed() {
         set(State::Available(manifest));
     } else if cfg.update_blocked == manifest.version {
         set(State::Blocked(manifest));
@@ -519,7 +585,16 @@ pub fn finish() {
     // Arguments with spaces or quotes would not survive the trip through setup's
     // command line; noobify has none that matter.
     let args: Vec<String> = std::env::args().skip(1).filter(|a| a != "--apply-update" && !a.contains([' ', '"'])).collect();
-    config::update(|c| c.update_tried = manifest.version.clone());
+    // Going back holds updates at the version gone back to, for a version that knows
+    // of holds. One from before them passes over the setting, and only offers what is
+    // newer: it installs nothing unless asked.
+    let back = chosen().is_some_and(|v| v == manifest.version);
+    config::update(|c| {
+        c.update_tried = manifest.version.clone();
+        if back {
+            c.update_hold = manifest.version.clone();
+        }
+    });
     // Outside noobify's job: setup closes noobify, and must not close with it.
     let started = crate::procs::outside(
         std::process::Command::new(&file)
@@ -534,7 +609,7 @@ pub fn finish() {
     if let Err(e) = &started {
         if matches!(e.raw_os_error(), Some(4551 | 1260)) {
             log::warn!("update: Windows blocked the setup program ({e})");
-            config::update(|c| (c.update_blocked, c.update_tried) = (manifest.version.clone(), String::new()));
+            config::update(|c| (c.update_blocked, c.update_tried, c.update_hold) = (manifest.version.clone(), String::new(), String::new()));
             crate::alert(&format!(
                 "Windows' Smart App Control blocked the update to noobify {}.\n\nIt only runs apps that are signed or that it already knows, and noobify isn't signed yet. Running the installer yourself would be blocked the same way, so there's no need to download it.\n\nnoobify {} keeps working as it is and starts again when you click OK. Updates come through once noobify is signed.",
                 manifest.version, CURRENT
@@ -546,6 +621,256 @@ pub fn finish() {
     if let Err(e) = started {
         crate::report_fatal(&format!("The update could not be started ({e}).\n\nnoobify is unchanged: start it again as usual."), true);
     }
+}
+
+/// The "Update" button while held: the hold ends, and updates carry on as they would
+/// have (fetched by themselves, or offered with Download when that is off).
+pub fn resume() {
+    std::thread::spawn(|| {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        config::update(|c| c.update_hold.clear());
+        if let State::Held(manifest) = state() {
+            consider(manifest);
+        }
+    });
+}
+
+/// The oldest version there is to go back to. Each file noobify keeps has only gained
+/// fields since this one, which it passes over, so it starts with what a newer version
+/// wrote and loses only what it doesn't know of. It can't set aside a file it can't
+/// read (as `store` does now): it starts that file afresh, so this moves up whenever
+/// a kept file changes in a way older versions can't read.
+pub const FLOOR: &str = "0.4.5.1";
+
+/// A past release there is to go back to.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Past {
+    pub version: String,
+    /// When it came out, as 2026-11-25.
+    pub date: String,
+    /// The one line its notes sum it up in.
+    pub summary: String,
+    /// Its setup program, and the manifest uploaded with it.
+    setup: String,
+    manifest: String,
+    /// The setup program's SHA-256 as GitHub reckons it, when it says.
+    digest: String,
+}
+
+/// What is known of the versions to go back to.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Older {
+    Unasked,
+    Looking,
+    /// The versions, and what went wrong going back to one, if anything did.
+    Found(Vec<Past>, String),
+    Failed(String),
+}
+
+pub fn older_versions() -> Older {
+    OLDER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// What went wrong going back, said under the list of versions.
+fn trouble(why: String) {
+    let mut older = OLDER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Older::Found(_, said) = &mut *older {
+        *said = why;
+    }
+    drop(older);
+    if let Some(window) = WINDOW.get() {
+        window.request_repaint();
+    }
+}
+
+fn set_older(older: Older) {
+    *OLDER.lock().unwrap_or_else(|e| e.into_inner()) = older;
+    if let Some(window) = WINDOW.get() {
+        window.request_repaint();
+    }
+}
+
+/// `--releases <file>` (with `--offscreen`): GitHub's list of releases is read from the
+/// file instead, for a look at the settings with nothing fetched.
+fn fixture() -> Option<PathBuf> {
+    crate::offscreen().then(|| std::env::args().skip_while(|a| a != "--releases").nth(1).map(PathBuf::from)).flatten()
+}
+
+/// Where GitHub lists this build's releases: beside the manifest it looks at.
+fn releases_api() -> Option<String> {
+    let repo = source()?.strip_prefix("https://github.com/")?.strip_suffix("/releases/latest/download/latest.json")?;
+    let (owner, name) = repo.split_once('/')?;
+    let fine = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+    (fine(owner) && fine(name)).then(|| format!("https://api.github.com/repos/{owner}/{name}/releases?per_page=40"))
+}
+
+/// Whether this copy can go back to an older version: an installed one, of a build
+/// that updates from GitHub.
+pub fn can_go_back() -> bool {
+    fixture().is_some() || (installed() && releases_api().is_some())
+}
+
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    published_at: Option<String>,
+    body: Option<String>,
+    #[serde(default)]
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    browser_download_url: String,
+    digest: Option<String>,
+}
+
+/// The versions in GitHub's list of releases (`json`) that `current` can go back to,
+/// newest first: stable ones from `FLOOR` on, and experimental ones too when
+/// `experimental` is on, each with the setup program and manifest a release has.
+pub fn past_versions(json: &str, current: &str, experimental: bool) -> Result<Vec<Past>, String> {
+    let releases: Vec<Release> = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let mut past: Vec<Past> = releases
+        .into_iter()
+        .filter_map(|r| {
+            let version = r.tag_name.strip_prefix('v')?.to_owned();
+            order(&version)?;
+            let early = self::experimental(&version);
+            // (A release marked other than its version says is not one of these.)
+            if r.draft || r.prerelease != early || (early && !experimental) || !newer(current, &version) || newer(FLOOR, &version) {
+                return None;
+            }
+            let asset = |name: &str| r.assets.iter().find(|a| a.name == name && a.browser_download_url.starts_with("https://"));
+            let setup = asset(&format!("Noobify-{version}-setup.exe"))?;
+            let manifest = asset(if early { "latest-experimental.json" } else { "latest.json" })?;
+            let digest = setup.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_default();
+            let body = r.body.unwrap_or_default();
+            let summary = body.lines().skip_while(|l| l.trim() != "<!-- summary -->").nth(1).unwrap_or_default().trim().to_owned();
+            Some(Past { date: r.published_at.unwrap_or_default().chars().take(10).collect(), summary, setup: setup.browser_download_url.clone(), manifest: manifest.browser_download_url.clone(), digest: digest.to_owned(), version })
+        })
+        .collect();
+    past.sort_by(|a, b| order(&b.version).cmp(&order(&a.version)));
+    past.dedup_by(|a, b| a.version == b.version);
+    Ok(past)
+}
+
+/// GitHub's list of releases as last fetched: kept beside the downloaded updates (not
+/// among them, which are cleared out), with its ETag, so asking again whether it
+/// changed costs nothing of the hourly allowance GitHub gives each address.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Listed {
+    fetched: u64,
+    etag: String,
+    body: String,
+}
+
+fn listed_file() -> PathBuf {
+    folder().with_file_name("releases.json")
+}
+
+/// Not asked again for this long: past releases rarely change.
+const LISTED_FOR: u64 = 6 * 3600;
+
+/// The "Install an older version" button: finds the versions there are to go back to,
+/// unless they are known already or being found.
+pub fn look_for_older() {
+    if matches!(older_versions(), Older::Looking | Older::Found(..)) {
+        return;
+    }
+    set_older(Older::Looking);
+    std::thread::spawn(|| {
+        let found = releases_json().and_then(|json| past_versions(&json, CURRENT, experimental_on()));
+        set_older(match found {
+            Ok(past) => Older::Found(past, String::new()),
+            Err(e) => Older::Failed(crate::said::with_details("Couldn't get the list of older versions from GitHub. Try again in a while.", e)),
+        });
+    });
+}
+
+fn releases_json() -> Result<String, String> {
+    if let Some(file) = fixture() {
+        return std::fs::read_to_string(file).map_err(|e| e.to_string());
+    }
+    let url = releases_api().ok_or("this copy doesn't update from GitHub")?;
+    let mut kept: Listed = std::fs::read(listed_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if !kept.body.is_empty() && crate::now_secs().saturating_sub(kept.fetched) < LISTED_FOR {
+        return Ok(kept.body);
+    }
+    let mut ask = agent(&url, Duration::from_secs(15)).get(&url).header("Accept", "application/vnd.github+json").header("User-Agent", "noobify");
+    if !kept.body.is_empty() && !kept.etag.is_empty() {
+        ask = ask.header("If-None-Match", &kept.etag);
+    }
+    // (ureq takes 304 for an error unless told otherwise.)
+    let answer = ask.config().http_status_as_error(false).build().call();
+    match answer {
+        Ok(answer) if answer.status() == 304 => kept.fetched = crate::now_secs(),
+        Ok(mut answer) if answer.status().is_success() => {
+            let etag = answer.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+            let body = answer.body_mut().with_config().limit(4 << 20).read_to_string().map_err(|e| e.to_string())?;
+            kept = Listed { fetched: crate::now_secs(), etag, body };
+        }
+        // What was fetched before still lists what there is to go back to.
+        Ok(_) | Err(_) if !kept.body.is_empty() => return Ok(kept.body),
+        Ok(answer) => return Err(format!("GitHub answered {}", answer.status())),
+        Err(e) => return Err(e.to_string()),
+    }
+    if let Some(dir) = listed_file().parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(json) = serde_json::to_vec(&kept) {
+        let _ = config::save(listed_file(), json);
+    }
+    Ok(kept.body)
+}
+
+/// An "Install" button in the list of older versions: fetches that version's manifest
+/// from its release, then downloads and checks its setup program as an update's is.
+/// Restarting then installs it (see `finish`), and updates are held there.
+pub fn go_back(past: Past) {
+    if fixture().is_some() || !installed() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        trouble(String::new());
+        let manifest = match fetch(&past.manifest) {
+            Ok(m) => m,
+            Err(e) => return trouble(crate::said::with_details(&format!("Couldn't get noobify {} from GitHub. Try again in a while.", past.version), e)),
+        };
+        // The release's own manifest names this version's setup program, and the
+        // file GitHub holds is the one it names.
+        if manifest.version != past.version || manifest.url != past.setup || (!past.digest.is_empty() && !past.digest.eq_ignore_ascii_case(&manifest.sha256)) {
+            return trouble(format!("The details of noobify {} didn't add up, so it wasn't downloaded.", past.version));
+        }
+        if !manifest.signed && smart_app_control_on() {
+            return trouble(format!("Windows' Smart App Control won't run noobify {}: it isn't signed. {} keeps working as it is.", past.version, CURRENT));
+        }
+        *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(past.version.clone());
+        download(manifest);
+        // A download that didn't come through leaves nothing chosen.
+        if !matches!(state(), State::Ready(_)) {
+            *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    });
+}
+
+/// "Stay on this version", once an older one is ready: offers again what the last
+/// look for updates found.
+pub fn stay() {
+    std::thread::spawn(|| {
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        match config::load().update_seen {
+            Some(seen) => consider(seen),
+            None => set(State::Unchecked),
+        }
+    });
 }
 
 #[cfg(test)]
@@ -607,6 +932,89 @@ mod tests {
         assert!(!trusted("http://127.0.0.1.example.com/latest.json"));
         assert!(!trusted("http://localhost.example.com/latest.json"));
         assert!(!trusted("file:///C:/latest.json"));
+    }
+
+    #[test]
+    fn hotfixes_and_experimental_versions_fall_in_order() {
+        let mut versions = ["0.5.0", "0.4.5.1", "0.5.0-beta.2", "0.4.3.1", "0.5.0-beta.10", "0.4.5", "0.5.0.1", "0.5.0-beta.1", "0.4.10"];
+        versions.sort_by_key(|v| order(v).unwrap());
+        assert_eq!(versions, ["0.4.3.1", "0.4.5", "0.4.5.1", "0.4.10", "0.5.0-beta.1", "0.5.0-beta.2", "0.5.0-beta.10", "0.5.0", "0.5.0.1"]);
+        assert!(!newer("0.4.5.1", FLOOR) && !newer(FLOOR, "0.4.5.1"));
+        assert!(newer(FLOOR, "0.4.5") && newer("0.5.0-beta.1", FLOOR));
+    }
+
+    #[test]
+    fn a_hold_keeps_back_only_newer_versions_of_the_one_gone_back_to() {
+        // On 0.4.5.1, gone back to: newer ones wait, experimental or not.
+        assert!(held("0.4.5.1", "0.4.5.1", "0.5.0"));
+        assert!(held("0.4.5.1", "0.4.5.1", "0.4.5.2"));
+        assert!(held("0.5.0-beta.1", "0.5.0-beta.1", "0.5.0-beta.2"));
+        // Nothing older or the same is held back (nor wanted anyway).
+        assert!(!held("0.4.5.1", "0.4.5.1", "0.4.5.1"));
+        assert!(!held("0.4.5.1", "0.4.5.1", "0.4.5"));
+        // No hold, or a hold on another version than the one running: as usual.
+        assert!(!held("", "0.4.5.1", "0.5.0"));
+        assert!(!held("0.4.5.1", "0.5.0", "0.5.1"));
+        // Cleared by updating past it (or by going back not installing).
+        assert!(hold_over("0.4.5.1", "0.5.0"));
+        assert!(hold_over("0.4.5.1", "0.5.0-beta.2"));
+        assert!(!hold_over("0.4.5.1", "0.4.5.1"));
+        assert!(!hold_over("", "0.5.0"));
+    }
+
+    const RELEASES: &str = include_str!("fixtures/github-releases.json");
+
+    fn versions(past: &[Past]) -> Vec<&str> {
+        past.iter().map(|p| p.version.as_str()).collect()
+    }
+
+    #[test]
+    fn the_versions_to_go_back_to_come_from_githubs_list() {
+        // (Recorded once from Xylloz/noobify-releases, the notes cut short.)
+        let past = past_versions(RELEASES, "0.5.0", false).unwrap();
+        // Stable ones only, newest first, none before the floor, nor the standing
+        // "experimental" release.
+        assert_eq!(versions(&past), ["0.4.5.1"]);
+        let one = &past[0];
+        assert_eq!(one.date, "2026-11-25");
+        assert_eq!(one.summary, "A tidier player bar, a proper New playlist window, and the library's own button.");
+        assert_eq!(one.setup, "https://github.com/Xylloz/noobify-releases/releases/download/v0.4.5.1/Noobify-0.4.5.1-setup.exe");
+        assert_eq!(one.manifest, "https://github.com/Xylloz/noobify-releases/releases/download/v0.4.5.1/latest.json");
+        assert_eq!(one.digest.len(), 64);
+        // With experimental updates on, the experimental ones too, each with its own
+        // manifest.
+        let past = past_versions(RELEASES, "0.5.0", true).unwrap();
+        assert_eq!(versions(&past), ["0.5.0-beta.2", "0.5.0-beta.1", "0.4.5.1"]);
+        assert!(past[0].manifest.ends_with("/v0.5.0-beta.2/latest-experimental.json"));
+        // Only versions older than the one running.
+        assert_eq!(versions(&past_versions(RELEASES, "0.5.0-beta.2", true).unwrap()), ["0.5.0-beta.1", "0.4.5.1"]);
+        assert!(past_versions(RELEASES, "0.4.5.1", true).unwrap().is_empty());
+        assert!(past_versions(RELEASES, FLOOR, false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_release_without_its_files_or_marked_wrongly_is_not_offered() {
+        let release = |tag: &str, pre: bool, assets: &str| format!(r#"[{{"tag_name": "{tag}", "prerelease": {pre}, "published_at": null, "body": null, "assets": [{assets}]}}]"#);
+        let files = |v: &str, manifest: &str| format!(r#"{{"name": "Noobify-{v}-setup.exe", "browser_download_url": "https://example.com/s.exe", "digest": null}}, {{"name": "{manifest}", "browser_download_url": "https://example.com/m.json"}}"#);
+        assert_eq!(past_versions(&release("v0.4.6", false, &files("0.4.6", "latest.json")), "0.5.0", false).unwrap().len(), 1);
+        // No manifest, no setup program, or a download that isn't https.
+        assert!(past_versions(&release("v0.4.6", false, &files("0.4.6", "other.json")), "0.5.0", false).unwrap().is_empty());
+        assert!(past_versions(&release("v0.4.6", false, &files("0.4.7", "latest.json")), "0.5.0", false).unwrap().is_empty());
+        assert!(past_versions(&release("v0.4.6", false, &files("0.4.6", "latest.json").replace("https://example.com/s.exe", "http://example.com/s.exe")), "0.5.0", false).unwrap().is_empty());
+        // A stable version marked a pre-release, or an experimental one that isn't.
+        assert!(past_versions(&release("v0.4.6", true, &files("0.4.6", "latest.json")), "0.5.0", true).unwrap().is_empty());
+        assert!(past_versions(&release("v0.4.6-beta.1", false, &files("0.4.6-beta.1", "latest-experimental.json")), "0.5.0", true).unwrap().is_empty());
+        // A tag that isn't a version.
+        assert!(past_versions(&release("v0.4.6\\\\..\\\\x", false, &files("0.4.6", "latest.json")), "0.5.0", false).unwrap().is_empty());
+        let one = &past_versions(&release("v0.4.6", false, &files("0.4.6", "latest.json")), "0.5.0", false).unwrap()[0];
+        assert_eq!((one.date.as_str(), one.summary.as_str(), one.digest.as_str()), ("", "", ""));
+        assert!(past_versions("not json", "0.5.0", false).is_err());
+    }
+
+    #[test]
+    fn settings_from_before_holds_have_none() {
+        let old: crate::config::Config = serde_json::from_str(r#"{"update_auto": true}"#).unwrap();
+        assert!(old.update_hold.is_empty());
     }
 
     #[test]
