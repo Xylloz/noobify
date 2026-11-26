@@ -72,7 +72,7 @@
   --on-accent: #0e0e12;
   --yes: #62d6a0;
   --no: #ff8f8f;
-  --part: #9aa0b4;
+  --catch: #e8a030;
   color-scheme: dark;
 }
 
@@ -92,7 +92,7 @@
     --on-accent: #fffaf4;
     --yes: #0d7a4a;
     --no: #a33a3a;
-    --part: #6a6572;
+    --catch: #a8640c;
     color-scheme: light;
   }
 }
@@ -422,42 +422,93 @@ kbd {
 .pull { margin: 0 auto; max-width: 40rem; text-align: center; padding: 72px 0; }
 .pull p { font: 600 clamp(1.375rem, 2.6vw, 1.75rem)/1.35 var(--font-display); letter-spacing: -0.01em; text-wrap: balance; }
 
-/* Comparison. */
-.table-wrap { border-radius: var(--r-tile); border: 1px solid var(--border); overflow: hidden; background: var(--tile); }
-.compare { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.9375rem; }
-
-/* On a phone each row is a card: the question, then the four answers two by two,
-   each named. */
-@media (max-width: 759px) {
-  .compare thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
-  .compare tbody { display: block; }
-  .compare tr { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 16px; border-bottom: 1px solid var(--border); }
-  .compare tbody tr:last-child { border-bottom: 0; }
-  .compare tbody tr th { grid-column: 1 / -1; width: auto; padding: 0 0 4px; border: 0; background: none; font-size: 1rem; }
-  .compare td { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-chip); font-size: 0.875rem; }
-  .compare td::before { content: attr(data-col); font-size: 0.75rem; color: var(--dim); }
-  .compare td.us { border-color: color-mix(in srgb, var(--accent) 55%, transparent); }
-  .compare td.us::before { color: var(--accent); font-weight: 600; }
-  .compare td .v { align-items: flex-start; }
-  .compare td .v svg { margin-top: 1px; }
-}
-@media (min-width: 760px) and (max-width: 899px) { .compare { font-size: 0.875rem; } .compare th, .compare td { padding: 12px 10px; } }
-.compare th, .compare td { padding: 14px 16px; text-align: left; vertical-align: middle; border-bottom: 1px solid var(--border); }
-.compare tbody tr:last-child > * { border-bottom: 0; }
-.compare thead th { font-weight: 600; line-height: 1.3; vertical-align: top; }
+/* Comparison: Settings' rows, one question to a line, with noobify's answers in a tile
+   of their own down the middle, as a view sits in the app. Each answer is said in
+   words; the dot before it is the tag the app puts beside a setting's name (Settings,
+   cost_tag): green for yes, amber for a catch, red for no. On a phone the table keeps
+   noobify and one other, picked with the app's chips. */
+.compare { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.9375rem; line-height: 1.45; }
+.compare th, .compare td { padding: 16px 20px; text-align: left; vertical-align: top; font-weight: 400; }
+.compare thead th { padding-top: 18px; padding-bottom: 14px; vertical-align: bottom; font-weight: 600; }
 .th-sub { display: block; margin-top: 2px; font-size: 0.8125rem; font-weight: 400; color: var(--dim); }
-.compare tbody th { font-weight: 600; width: 26%; }
-.compare .us { background: color-mix(in srgb, var(--accent) 7%, transparent); }
-.compare thead .us { color: var(--accent); box-shadow: inset 0 2px 0 var(--accent); }
-.v { display: inline-flex; align-items: center; gap: 7px; color: var(--dim); }
-.v svg { flex: none; }
-.v.yes svg { color: var(--yes); }
-.v.no svg { color: var(--no); }
-.v.part svg { color: var(--part); }
-.us .v { color: var(--text); font-weight: 600; }
-.v sup { font-size: 0.65rem; line-height: 1; }
-.v sup a { color: var(--accent-2); text-decoration: none; padding: 2px; }
-.notes { margin-top: 16px; padding-left: 20px; list-style: decimal; display: grid; gap: 4px; font-size: 0.8125rem; color: var(--dim); max-width: var(--measure); }
+.us-name { display: flex; align-items: center; gap: 8px; }
+.us-name img { width: 20px; height: 20px; }
+.compare tbody th { padding-left: 0; font-weight: 600; }
+.compare tbody > tr > * { border-top: 1px solid var(--border); }
+
+/* noobify's column: one tile from its name to its last answer. */
+.compare .us { background: var(--tile); border-inline: 1px solid var(--border); }
+.compare thead .us { border-top: 1px solid var(--border); border-radius: var(--r-tile) var(--r-tile) 0 0; }
+.compare tbody tr:last-child .us { border-bottom: 1px solid var(--border); border-radius: 0 0 var(--r-tile) var(--r-tile); }
+.compare tbody .us .a { font-weight: 600; }
+
+.a { display: grid; grid-template-columns: 7px minmax(0, 1fr); column-gap: 10px; align-items: start; }
+.a i { width: 7px; height: 7px; margin-top: calc(0.725em - 3.5px); border-radius: 50%; background: var(--dot); }
+.a-good { --dot: var(--yes); }
+.a-catch { --dot: var(--catch); }
+.a-no { --dot: var(--no); }
+.compare small { display: block; margin: 6px 0 0 17px; font-size: 0.8125rem; line-height: 1.45; color: var(--dim); }
+
+.cmp-foot { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 10px 32px; margin-top: 20px; font-size: 0.8125rem; color: var(--dim); }
+.cmp-foot p { max-width: var(--measure); }
+.key { display: flex; flex-wrap: wrap; gap: 4px 18px; }
+.key .a { column-gap: 8px; }
+
+/* Which one to set beside noobify, when there's only room for two. */
+.vs { display: none; margin: 0 0 20px; padding: 0; border: 0; min-width: 0; }
+.vs legend { float: left; margin-right: 12px; padding: 0; line-height: 40px; font-size: 0.875rem; color: var(--dim); }
+.vs-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.vs input { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; pointer-events: none; }
+.vs label {
+  display: inline-flex; align-items: center; min-height: 40px; padding: 0 16px;
+  border-radius: 20px; border: 1px solid var(--border); background: var(--hover);
+  font-size: 0.875rem; cursor: pointer; transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.vs label:hover { border-color: var(--border-strong); }
+.vs input:checked + label { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+.vs input:focus-visible + label { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+
+@media (min-width: 900px) {
+  .compare { table-layout: fixed; }
+  .compare .c-feat { width: 21%; }
+  .compare .c-us { width: 25%; }
+}
+@supports selector(:has(*)) {
+  @media (max-width: 899px) {
+    .vs { display: block; }
+    .compare [data-col] { display: none; }
+    .cmp:has(#vs-spotify:checked) [data-col="spotify"],
+    .cmp:has(#vs-ytm:checked) [data-col="ytm"],
+    .cmp:has(#vs-local:checked) [data-col="local"] { display: table-cell; }
+  }
+}
+@media (min-width: 600px) and (max-width: 899px) {
+  .compare tbody th { width: 34%; }
+  .compare td { width: 33%; }
+}
+/* A phone: each question across the top of its row, the two answers under it. */
+@media (max-width: 599px) {
+  .vs legend { float: none; margin-bottom: 8px; line-height: 1.4; }
+  .vs-chips { flex-wrap: nowrap; }
+  .vs label { flex: 1 1 auto; justify-content: center; padding: 0 12px; white-space: nowrap; }
+  .compare, .compare thead, .compare tbody { display: block; }
+  .compare tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 8px; }
+  .compare thead { position: sticky; top: 60px; z-index: 1; background: var(--bg-alt); border-bottom: 1px solid var(--border); }
+  .compare thead td { display: none; }
+  .compare thead th, .compare thead .us { padding: 10px 12px; border: 0; background: none; border-radius: 0; }
+  .compare .th-sub { display: none; }
+  .compare tbody tr { padding: 16px 0; border-top: 1px solid var(--border); }
+  .compare tbody tr:first-child { border-top: 0; }
+  .compare tbody > tr > * { border-top: 0; }
+  .compare tbody th { grid-column: 1 / -1; padding: 0 0 10px; }
+  .compare tbody td { padding: 10px 12px; }
+  .compare tbody .us, .compare tbody tr:last-child .us { border: 1px solid var(--border); border-radius: var(--r-tile); }
+  @supports selector(:has(*)) {
+    .cmp:has(#vs-spotify:checked) [data-col="spotify"],
+    .cmp:has(#vs-ytm:checked) [data-col="ytm"],
+    .cmp:has(#vs-local:checked) [data-col="local"] { display: block; }
+  }
+}
 
 /* Themes: the quick switcher's rows, each with the theme's swatch. */
 .themes { display: grid; gap: 20px; }
