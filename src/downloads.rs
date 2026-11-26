@@ -1,6 +1,7 @@
 //! Songs downloaded on purpose: saved and liked songs, the songs added to playlists
 //! from YouTube, and every page downloaded with its Download button. They come into
-//! the song bank by themselves, one at a time and gently (see `gate`), behind whatever
+//! the song bank by themselves, one at a time and gently (see `gate`, and
+//! `steady::download_wait` for their pace and number an hour), behind whatever
 //! the listener is waiting for (each goes through `jobs::fetch` at `Idle`, so the
 //! queue's next songs always go first).
 //!
@@ -135,8 +136,9 @@ pub fn paused() -> bool {
 
 /// How many songs asked of YouTube in ten minutes, the listener's own included, hold
 /// downloads back. Well under where noobify's pace turns busy (30, see
-/// `youtube::pace`), so downloading never slows down the songs being played, and at
-/// most about two songs a minute come in: a 500-song playlist in a few hours.
+/// `youtube::pace`), so downloading never slows down the songs being played. (The
+/// downloads' own pace, a song every minute and a half at most and 40 an hour, is
+/// `steady`'s: a 500-song playlist in about half a day.)
 const GENTLE: usize = 20;
 
 /// What holds downloads back, if anything: `full` the drive, `limited` YouTube's
@@ -487,6 +489,18 @@ fn run() {
         };
         if limited.is_some() && youtube::from_youtube(&source) {
             LOOKED.lock().unwrap().push(key.clone());
+        } else if youtube::from_youtube(&source) {
+            // A steady pace, and only so many an hour (see `steady`): the hour's number
+            // reached is said as pacing, the gap between two is not.
+            let (wait, capped) = crate::steady::download_turn();
+            if wait > 0 {
+                if capped {
+                    line(|l| l.hold = Some(Hold::Pacing));
+                }
+                rest(Duration::from_secs(wait));
+                continue;
+            }
+            crate::steady::download_begun();
         }
         line(|l| l.now = Some(youtube::words(&source)));
         let (tx, rx) = std::sync::mpsc::channel();
