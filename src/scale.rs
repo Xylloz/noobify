@@ -70,7 +70,7 @@ pub fn start(ctx: &Context) {
 
 /// The zoom a size asks for.
 pub fn zoom(size: u8) -> f32 {
-    ZOOM[size.min(2) as usize]
+    ZOOM[size.min(2) as usize] * crate::record::pixels()
 }
 
 /// The size a shortcut leads to from `size`; `None` for other shortcuts.
@@ -89,7 +89,8 @@ pub fn stepped(size: u8, act: Act) -> Option<u8> {
 pub fn fitted(size: u8, screen: Option<Vec2>) -> f32 {
     let want = zoom(size);
     match screen {
-        Some(s) if s.x > 0.0 && s.y > 0.0 => want.min((s.x / FULL_MIN.x).min((s.y - 48.0) / FULL_MIN.y)).max(1.0),
+        // (A test run drawn at more pixels is larger than the screen on purpose.)
+        Some(s) if s.x > 0.0 && s.y > 0.0 && crate::record::pixels() == 1.0 => want.min((s.x / FULL_MIN.x).min((s.y - 48.0) / FULL_MIN.y)).max(1.0),
         _ => want,
     }
 }
