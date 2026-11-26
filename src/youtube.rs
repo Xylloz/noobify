@@ -1602,10 +1602,18 @@ fn debug_output() -> Stdio {
     if crate::args::var_os("NOOBIFY_DEBUG").is_some() { Stdio::inherit() } else { Stdio::null() }
 }
 
+/// The audio yt-dlp is asked for: the best, never a preview (a SoundCloud song whose
+/// full length is for subscribers is not played).
+const AUDIO_FORMAT: &str = "bestaudio[format_id!*=preview]/best[format_id!*=preview]";
+
 /// Runs yt-dlp (it knows how to talk to YouTube) and returns its audio output, with
-/// the pass it was asked with.
-fn download(source: &Source, strict: bool, quick: bool, id_note: Option<&std::path::Path>) -> Result<(Child, crate::limits::Pass), String> {
-    let pass = service_of(source).gate().map_err(|no| no.to_string())?;
+/// the pass it was asked with: through the gate, or the listener's own `turn` while it
+/// is shut (see `limits::Limiter::try_for_listener`).
+fn download(source: &Source, strict: bool, quick: bool, id_note: Option<&std::path::Path>, turn: Option<crate::limits::Pass>) -> Result<(Child, crate::limits::Pass), String> {
+    let pass = match turn {
+        Some(turn) => turn,
+        None => service_of(source).gate().map_err(|no| no.to_string())?,
+    };
     if !matches!(source, Source::Video(id, _) if id.starts_with("soundcloud:")) {
         asked("audio");
     }
@@ -1645,8 +1653,7 @@ fn download(source: &Source, strict: bool, quick: bool, id_note: Option<&std::pa
         // video in about 2.5 s instead of 8.5 s. `fill` falls back to the full way.
         cmd.arg("--no-js-runtimes");
     }
-    // Never a preview: a SoundCloud song whose full length is for subscribers is not played.
-    cmd.args(["-f", "bestaudio[format_id!*=preview]/best[format_id!*=preview]", "-o", "-", "--no-playlist", "--no-warnings", "--quiet"])
+    cmd.args(["-f", AUDIO_FORMAT, "-o", "-", "--no-playlist", "--no-warnings", "--quiet"])
         .args(&what)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1808,37 +1815,40 @@ pub(crate) fn retry_after<B>(answer: &ureq::http::Response<B>) -> Option<u64> {
 /// The video the probe asks about: the first ever put on YouTube, there for good.
 const PROBE_VIDEO: &str = "jNQXAC9IVRw";
 
-/// Whether YouTube answers again: one question of its player about one video, about
-/// the smallest thing noobify asks of it (no yt-dlp, no page, no audio). Sent only by
-/// the limiter, once a hold is over.
-pub(crate) fn probe(_: &crate::limits::Pass) -> crate::limits::Probe {
+/// Whether YouTube answers again: yt-dlp asked for one video's audio, as a song being
+/// played asks, without fetching any of it. (It was a bare question of YouTube's web
+/// player, which YouTube told to prove it wasn't a bot while yt-dlp, asking as it
+/// does, played as usual: holds went on for good with nothing refusing the songs.)
+/// Sent only by the limiter, once a hold is over, or by the listener's "Try now".
+pub(crate) fn probe(pass: &crate::limits::Pass) -> crate::limits::Probe {
     use crate::limits::Probe;
     if cfg!(test) {
         return Probe::NoAnswer;
     }
     asked("probe");
-    let body = serde_json::json!({ "videoId": PROBE_VIDEO, "context": { "client": { "clientName": "WEB", "clientVersion": "2.20250101.00.00", "hl": "en", "gl": "US" } } });
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build().into();
-    let Ok(mut answer) = agent.post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false").send_json(&body) else { return Probe::NoAnswer };
-    if answer.status().as_u16() == 429 {
-        return Probe::Refused(retry_after(&answer));
+    let mut cmd = yt_dlp(pass);
+    cmd.args(["--simulate", "--no-playlist", "--no-warnings", "-f", AUDIO_FORMAT, "--print", "%(id)s %(format_id)s"]).arg(watch_url(PROBE_VIDEO));
+    let Ok(out) = crate::procs::output_within(&mut cmd, Duration::from_secs(45)) else { return Probe::NoAnswer };
+    let err = String::from_utf8_lossy(&out.stderr);
+    let found = probed(out.status.success(), &String::from_utf8_lossy(&out.stdout), &err);
+    if let (Probe::Refused(_), Some(why)) = (found, err.lines().rev().find(|l| l.contains("ERROR")).and_then(refusal_of)) {
+        pass.refused_for(None, why);
     }
-    let Ok(v) = answer.body_mut().read_json::<Value>() else { return Probe::NoAnswer };
-    probed(&v)
+    found
 }
 
-/// What YouTube's player said to the probe.
-fn probed(v: &Value) -> crate::limits::Probe {
+/// What yt-dlp said to the probe: the video's audio found (it answers), refused in
+/// the ways that are the computer's ("Too Many Requests", the bot check), or anything
+/// else (it timed out, the internet is gone, yt-dlp itself is broken): no answer, which
+/// changes no wait.
+fn probed(ok: bool, out: &str, err: &str) -> crate::limits::Probe {
     use crate::limits::Probe;
-    let status = v["playabilityStatus"]["status"].as_str().unwrap_or_default();
-    let why = v["playabilityStatus"]["reason"].as_str().unwrap_or_default();
-    match status {
-        "OK" => Probe::Back,
-        _ if why.contains("not a bot") || status == "LOGIN_REQUIRED" => Probe::Refused(None),
-        "" => Probe::NoAnswer,
-        // Anything else is about the video, not this computer: YouTube is answering.
-        _ => Probe::Back,
+    let found = out.lines().filter_map(|l| l.trim().split_once(' ')).any(|(id, format)| id == PROBE_VIDEO && !format.is_empty() && format != "NA");
+    if ok && found {
+        return Probe::Back;
     }
+    let error = err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or_default();
+    if refusal_of(error).is_some() { Probe::Refused(None) } else { Probe::NoAnswer }
 }
 
 /// Whether SoundCloud answers again: one search for one track through its API.
@@ -1966,9 +1976,9 @@ pub fn refused_minutes() -> u64 {
 /// the whole computer closes the gate. (Said by what was asked before it closed, it
 /// changes nothing: see `limits`.)
 pub(crate) fn saw_error(pass: &crate::limits::Pass, id: &str, error: &str) {
-    if note_refusal(&mut GATED.lock().unwrap(), id, error, crate::now_secs()) {
+    if let Some(why) = note_refusal(&mut GATED.lock().unwrap(), id, error, crate::now_secs()) {
         crate::trace(&format!("audio: YouTube is refusing this computer ({})", asks_said()));
-        pass.refused(None);
+        pass.refused_for(None, why);
     }
 }
 
@@ -1981,20 +1991,34 @@ fn minutes_left() -> u64 {
 static GATED: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 /// Notes what a refusal from YouTube says, and whether it is the whole computer that
-/// is refused. "Confirm you're not a bot" for one video is often that video's alone:
-/// YouTube asks it of some uploads while others still play. Only "Too Many Requests",
-/// or a second video refused within ten minutes, is the computer.
-fn note_refusal(gated: &mut Vec<(String, u64)>, id: &str, error: &str, now: u64) -> bool {
+/// is refused (and how). "Confirm you're not a bot" for one video is often that video's
+/// alone: YouTube asks it of some uploads while others still play. Only "Too Many
+/// Requests", or a second video refused within ten minutes, is the computer; anything
+/// else (gone, private, an age check, a format yt-dlp couldn't get) is the video's.
+fn note_refusal(gated: &mut Vec<(String, u64)>, id: &str, error: &str, now: u64) -> Option<crate::limits::Why> {
+    use crate::limits::Why;
+    match refusal_of(error)? {
+        Why::TooMany => Some(Why::TooMany),
+        Why::Bot => {
+            gated.retain(|(other, at)| other != id && now.saturating_sub(*at) < 600);
+            let others = !gated.is_empty();
+            gated.push((id.to_owned(), now));
+            others.then_some(Why::Bot)
+        }
+    }
+}
+
+/// What in yt-dlp's error could be a refusal of this computer: "Too Many Requests", or
+/// the bot check. (Whether a bot check is the computer's is for `note_refusal`.)
+fn refusal_of(error: &str) -> Option<crate::limits::Why> {
+    use crate::limits::Why;
     if error.contains("Too Many Requests") || error.contains("HTTP Error 429") {
-        return true;
+        Some(Why::TooMany)
+    } else if error.contains("not a bot") {
+        Some(Why::Bot)
+    } else {
+        None
     }
-    if !error.contains("not a bot") {
-        return false;
-    }
-    gated.retain(|(other, at)| other != id && now.saturating_sub(*at) < 600);
-    let others = !gated.is_empty();
-    gated.push((id.to_owned(), now));
-    others
 }
 
 /// Videos YouTube said are gone: taken down, private, or never there.
@@ -3012,6 +3036,13 @@ static ACTIVE: Mutex<Vec<(String, Arc<Cache>)>> = Mutex::new(Vec::new());
 
 /// The banked audio for `source`, starting its download if it is not there yet.
 pub fn ensure(source: Source) -> Arc<Cache> {
+    ensure_for(source, false)
+}
+
+/// `ensure`, for a song the `listener` started themselves (clicked, skipped to): while
+/// YouTube limits noobify, one not here yet has a real go of its own first (see
+/// `limits::Limiter::try_for_listener`), which, if the song comes, opens the gate.
+fn ensure_for(source: Source, listener: bool) -> Arc<Cache> {
     // A local file plays where it is: never downloaded, never thrown away after.
     if let Source::File(path) = source {
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -3057,7 +3088,7 @@ pub fn ensure(source: Source) -> Arc<Cache> {
         if cache.cancel.load(Ordering::Relaxed) {
             // Let go of just now: once it has cleared out, this starts afresh.
             drop(active);
-            return ensure(source);
+            return ensure_for(source, listener);
         }
         return cache.clone();
     }
@@ -3073,10 +3104,20 @@ pub fn ensure(source: Source) -> Arc<Cache> {
     let job = cache.clone();
     std::thread::spawn(move || {
         let empty = || job.bytes.load(Ordering::Relaxed) == 0 && !job.cancel.load(Ordering::Relaxed);
+        // While YouTube limits noobify, a song the listener started has one go of its own
+        // first (the thorough way: it is the one go), and if it comes, YouTube answers.
+        let service = service_of(&source);
+        let turn = (listener && std::ptr::eq(service, &crate::limits::YOUTUBE) && held_off(&source)).then(|| service.try_for_listener()).flatten();
+        if let Some(turn) = turn {
+            fill_by(&job, &source, false, Some(turn));
+            if job.bytes.load(Ordering::Relaxed) > 0 {
+                service.listener_got_through();
+            }
+        }
         // The quick way first, then the thorough one for the few videos that need it.
         // (Nothing is asked of YouTube while it refuses this computer: straight to
         // another upload, from SoundCloud.)
-        if !held_off(&source) {
+        if empty() && !held_off(&source) {
             fill(&job, &source, true);
         }
         if empty() && !held_off(&source) && !gated(&source) {
@@ -3495,6 +3536,11 @@ const STALLED: Duration = Duration::from_millis(1500);
 pub(crate) static FAKE_DOWNLOAD: Mutex<Option<String>> = Mutex::new(None);
 
 fn fill(cache: &Cache, source: &Source, quick: bool) {
+    fill_by(cache, source, quick, None);
+}
+
+/// `fill`, asked with the listener's own `turn` (one go, see `download`) when given.
+fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limits::Pass>) {
     use std::io::Write;
     if cache.cancel.load(Ordering::Relaxed) {
         return;
@@ -3508,7 +3554,7 @@ fn fill(cache: &Cache, source: &Source, quick: bool) {
             return;
         }
         let id_note = (cache.path.extension().is_some_and(|x| x == "swap")).then(|| cache.path.with_extension("swapid"));
-        let Ok((mut child, pass)) = download(source, strict, quick, id_note.as_deref()) else { break };
+        let Ok((mut child, pass)) = download(source, strict, quick, id_note.as_deref(), turn) else { break };
         let Some(mut out) = child.stdout.take() else { break };
         // What it has to say for itself, read alongside so it never blocks on a full pipe.
         // (Waited for only a moment once it's done: anything it started may keep the
@@ -3620,7 +3666,8 @@ fn fill(cache: &Cache, source: &Source, quick: bool) {
             }
         }
         // Nothing of the right length was found: take the top result instead.
-        let retry = strict && matches!(source, Source::Match(..)) && cache.bytes.load(Ordering::Relaxed) == 0;
+        // (The listener's turn is one go.)
+        let retry = strict && matches!(source, Source::Match(..)) && cache.bytes.load(Ordering::Relaxed) == 0 && turn.is_none();
         if !retry {
             break;
         }
@@ -3906,7 +3953,9 @@ static PLAYING: Mutex<Option<String>> = Mutex::new(None);
 
 /// Plays `source`. `hold(ready_for)` says whether the start waits a while longer once
 /// the sound has been ready that long (for the song's music video: `video::may_start`).
-pub fn play(source: Source, volume: Arc<AtomicU32>, hold: impl Fn(Duration) -> bool + Send + 'static, on: impl Fn(Event) + Send + 'static) -> Playback {
+/// `listener`: they started it themselves (see `ensure_for`), rather than it coming
+/// next by itself.
+pub fn play(source: Source, listener: bool, volume: Arc<AtomicU32>, hold: impl Fn(Duration) -> bool + Send + 'static, on: impl Fn(Event) + Send + 'static) -> Playback {
     *PLAYING.lock().unwrap() = Some(key_of(&source));
     drop_stand_in(&source, true);
     let ctl = Arc::new(Ctl::default());
@@ -3939,7 +3988,7 @@ pub fn play(source: Source, volume: Arc<AtomicU32>, hold: impl Fn(Duration) -> b
         if let Source::File(path) = &source {
             crate::e2e::fetching(path, &shared.stop);
         }
-        let cache = ensure(source);
+        let cache = ensure_for(source, listener);
         if let Err(e) = stream(&cache, &shared, &volume, &hold, &on, &mut waited) {
             // (Not for a song already skipped past: a newer one is on.)
             if !shared.stop.load(Ordering::Relaxed) {
@@ -4365,17 +4414,18 @@ mod tests {
     #[test]
     fn one_video_wanting_a_sign_in_is_not_the_whole_computer_refused() {
         use super::note_refusal;
+        use crate::limits::Why;
         let bot = "ERROR: [youtube] a: Sign in to confirm you're not a bot.";
         let mut gated = Vec::new();
-        assert!(!note_refusal(&mut gated, "a", bot, 1000));
+        assert_eq!(note_refusal(&mut gated, "a", bot, 1000), None);
         // The same video again is still that video's.
-        assert!(!note_refusal(&mut gated, "a", bot, 1100));
+        assert_eq!(note_refusal(&mut gated, "a", bot, 1100), None);
         // Another video within ten minutes: the computer.
-        assert!(note_refusal(&mut gated, "b", bot, 1200));
+        assert_eq!(note_refusal(&mut gated, "b", bot, 1200), Some(Why::Bot));
         // Long after, a refusal is one video's again.
-        assert!(!note_refusal(&mut gated, "c", bot, 5000));
-        assert!(note_refusal(&mut Vec::new(), "d", "ERROR: [youtube] d: HTTP Error 429: Too Many Requests", 0));
-        assert!(!note_refusal(&mut Vec::new(), "e", "ERROR: [youtube] e: Video unavailable", 0));
+        assert_eq!(note_refusal(&mut gated, "c", bot, 5000), None);
+        assert_eq!(note_refusal(&mut Vec::new(), "d", "ERROR: [youtube] d: HTTP Error 429: Too Many Requests", 0), Some(Why::TooMany));
+        assert_eq!(note_refusal(&mut Vec::new(), "e", "ERROR: [youtube] e: Video unavailable", 0), None);
         // A playlist's placeholders for videos that are gone aren't songs.
         let j = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
         assert!(super::gone(&j(r#"{"id":"aaaaaaaaaaa","title":"[Deleted video]","channel":null,"duration":null}"#)));
@@ -4511,10 +4561,10 @@ pub(crate) mod gate_tests {
         assert!(sound_search("gate test words", 5).is_empty());
         // The song itself, as a click on it starts it (and the bank fetches it). (Not
         // `ensure` itself, which keeps what comes in the song bank of the profile.)
-        let why = download(&Source::Video("zzzzzzzzzz7".into(), Some(("Artist - Song".into(), 200))), false, true, None).err().unwrap();
+        let why = download(&Source::Video("zzzzzzzzzz7".into(), Some(("Artist - Song".into(), 200))), false, true, None, None).err().unwrap();
         assert!(why.contains("YouTube is limiting noobify"), "{why}");
-        assert!(download(&Source::Match("Artist - Song".into(), 200, "sp-gatetest".into()), true, true, None).is_err());
-        assert!(download(&Source::Video("soundcloud:123".into(), None), false, true, None).is_err());
+        assert!(download(&Source::Match("Artist - Song".into(), 200, "sp-gatetest".into()), true, true, None, None).is_err());
+        assert!(download(&Source::Video("soundcloud:123".into(), None), false, true, None, None).is_err());
         assert!(matches!(bring(Source::Match("Artist - Song".into(), 200, "sp-gatetest".into())), Brought::Waiting));
         assert_eq!(reached_of("YouTube") + reached_of("SoundCloud"), reached_before, "something reached YouTube or SoundCloud past the gate");
         assert!(limits::tests::turned("YouTube") > turned_before + 10);
@@ -4555,7 +4605,7 @@ pub(crate) mod gate_tests {
                 assert!(!line.contains(&spawned), "{at}: {line}");
                 let host = ["youtube.com/", "youtu.be/", "googlevideo.com"].iter().any(|h| line.contains(h));
                 let asks = [".post(", ".get(", "http::get", "http::post", ".call()", "send_json"].iter().any(|w| line.contains(w));
-                let gate = name == "youtube.rs" && (within == "ask_youtube" || within == "probe");
+                let gate = name == "youtube.rs" && within == "ask_youtube";
                 assert!(!(host && asks) || gate, "{at}: YouTube is asked only through `youtube::ask_youtube`, with the gate's pass: {line}");
             }
         }
@@ -4571,14 +4621,70 @@ pub(crate) mod gate_tests {
         assert!(stand_ins_to_let_go(Vec::new(), None, &[]).is_empty());
     }
 
+    /// What YouTube says to yt-dlp of this computer, as yt-dlp prints it.
+    const COMPUTER_REFUSED: [&str; 4] = [
+        "ERROR: [youtube] jNQXAC9IVRw: Sign in to confirm you\u{2019}re not a bot. Use --cookies-from-browser or --cookies for the authentication. See  https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp  for how to manually pass cookies. Also see  https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies  for tips on effectively exporting YouTube cookies",
+        "ERROR: [youtube] jNQXAC9IVRw: Sign in to confirm you're not a bot. This helps protect our community. Learn more",
+        "ERROR: [youtube] jNQXAC9IVRw: Unable to download API page: HTTP Error 429: Too Many Requests (caused by <HTTPError 429: Too Many Requests>)",
+        "ERROR: unable to download video data: HTTP Error 429: Too Many Requests",
+    ];
+
+    /// What YouTube says to yt-dlp of one video alone, or yt-dlp of itself: never this
+    /// computer refused.
+    const NOT_REFUSED: [&str; 9] = [
+        "ERROR: [youtube] aaaaaaaaaaa: Video unavailable. This video has been removed by the uploader",
+        "ERROR: [youtube] aaaaaaaaaaa: Video unavailable. This video is no longer available because the YouTube account associated with this video has been terminated.",
+        "ERROR: [youtube] aaaaaaaaaaa: Private video. Sign in if you've been granted access to this video",
+        "ERROR: [youtube] aaaaaaaaaaa: Sign in to confirm your age. This video may be inappropriate for some users. Use --cookies-from-browser or --cookies for the authentication.",
+        "ERROR: [youtube] aaaaaaaaaaa: The uploader has not made this video available in your country",
+        "ERROR: [youtube] aaaaaaaaaaa: Requested format is not available. Use --list-formats for a list of available formats",
+        "ERROR: unable to download video data: HTTP Error 403: Forbidden",
+        "ERROR: [youtube] aaaaaaaaaaa: Unable to download API page: <urlopen error [Errno 11001] getaddrinfo failed> (caused by TransportError('<urlopen error [Errno 11001] getaddrinfo failed>'))",
+        "ERROR: [youtube] aaaaaaaaaaa: This live event will begin in 3 hours.",
+    ];
+
     #[test]
-    fn the_probe_tells_back_from_still_refused() {
+    fn only_what_is_the_computers_closes_the_gate() {
+        use crate::limits::Why;
+        for (n, error) in COMPUTER_REFUSED.iter().enumerate() {
+            // (A bot check is the computer's from the second video in ten minutes.)
+            let mut gated = vec![("another".to_owned(), 0)];
+            assert!(note_refusal(&mut gated, &format!("v{n}"), error, 10).is_some(), "{error}");
+        }
+        assert_eq!(note_refusal(&mut Vec::new(), "x", COMPUTER_REFUSED[2], 0), Some(Why::TooMany));
+        for error in NOT_REFUSED {
+            // Not even from a second video, nor a tenth.
+            let mut gated = Vec::new();
+            for n in 0..10 {
+                assert_eq!(note_refusal(&mut gated, &format!("v{n}"), error, 10 + n), None, "{error}");
+            }
+        }
+        // A format of one of its clients that yt-dlp worked its way round is only a
+        // warning, and the song came: nothing is said of it at all (see `fill`, which
+        // takes only an error, and only when nothing came).
+        let warned = "WARNING: [youtube] aaaaaaaaaaa: tv client https formats require a GVS PO Token which was not provided. They will be skipped as they may yield HTTP Error 403.";
+        assert!(refusal_of(warned).is_none());
+    }
+
+    #[test]
+    fn the_probe_asks_yt_dlp_and_tells_back_from_still_refused() {
         use crate::limits::Probe;
-        let j = |s: &str| serde_json::from_str::<Value>(s).unwrap();
-        assert_eq!(probed(&j(r#"{"playabilityStatus":{"status":"OK"}}"#)), Probe::Back);
-        assert_eq!(probed(&j(r#"{"playabilityStatus":{"status":"LOGIN_REQUIRED","reason":"Sign in to confirm you're not a bot"}}"#)), Probe::Refused(None));
-        assert_eq!(probed(&j(r#"{"playabilityStatus":{"status":"ERROR","reason":"Video unavailable"}}"#)), Probe::Back);
-        assert_eq!(probed(&j(r#"{}"#)), Probe::NoAnswer);
+        // The audio found: it answers (whatever yt-dlp warned of on its way).
+        let warned = "WARNING: [youtube] jNQXAC9IVRw: web client https formats require a GVS PO Token which was not provided.\n";
+        assert_eq!(probed(true, "jNQXAC9IVRw 251\n", warned), Probe::Back);
+        assert_eq!(probed(true, "jNQXAC9IVRw 140\r\n", ""), Probe::Back);
+        // Refused in the ways that are the computer's.
+        for error in COMPUTER_REFUSED {
+            assert_eq!(probed(false, "", &format!("{warned}{error}\n")), Probe::Refused(None), "{error}");
+        }
+        // Anything else is no answer: it lengthens nothing, and is asked again soon.
+        for error in NOT_REFUSED {
+            assert_eq!(probed(false, "", error), Probe::NoAnswer, "{error}");
+        }
+        assert_eq!(probed(false, "", ""), Probe::NoAnswer);
+        // yt-dlp said nothing of the video's audio: no answer, not back.
+        assert_eq!(probed(true, "", ""), Probe::NoAnswer);
+        assert_eq!(probed(true, "jNQXAC9IVRw NA\n", ""), Probe::NoAnswer);
     }
 
     /// The checks of what a video is have an allowance of their own, an hour's at a

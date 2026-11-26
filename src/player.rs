@@ -542,6 +542,8 @@ pub struct PlayerHandle {
     pub state: Arc<Mutex<State>>,
     tx: UnboundedSender<Cmd>,
     loads: Arc<AtomicU64>,
+    /// The load the listener asked for themselves (see `load_chosen`).
+    chosen: Arc<AtomicU64>,
     mixer: Arc<dyn Mixer>,
     /// Bits of the volume as an `f32`, for YouTube playback.
     volume: Arc<AtomicU32>,
@@ -583,9 +585,11 @@ impl PlayerHandle {
             .map_err(|e| e.to_string())?;
         let volume_bits = Arc::new(AtomicU32::new(volume.to_bits()));
         let loads = Arc::new(AtomicU64::new(0));
+        let chosen = Arc::new(AtomicU64::new(0));
         let engine = Engine {
             tx: tx.clone(),
             loads: loads.clone(),
+            chosen: chosen.clone(),
             volume: volume_bits.clone(),
             yt: None,
             yt_count: 0,
@@ -603,7 +607,7 @@ impl PlayerHandle {
             waiting: None,
         };
         std::thread::spawn(move || rt.block_on(engine.run(rx)));
-        let handle = Self { state, tx, loads, mixer, volume: volume_bits };
+        let handle = Self { state, tx, loads, chosen, mixer, volume: volume_bits };
         handle.set_volume(volume);
         let _ = handle.tx.send(Cmd::Connect);
         crate::remote::serve(handle.clone());
@@ -656,7 +660,7 @@ impl PlayerHandle {
             }
         }
         drop(s);
-        load_current(&self.tx, &self.loads);
+        self.load_chosen();
     }
 
     /// For the demo's clips (`--playing`): `tracks` queued and the one at `index` shown
@@ -677,7 +681,7 @@ impl PlayerHandle {
         let mut s = self.state.locked();
         s.play_list(std::iter::once(first).chain(rest).collect(), 0);
         drop(s);
-        load_current(&self.tx, &self.loads);
+        self.load_chosen();
     }
 
     /// More of the list playing, at the end of the queue (not anyone's own queue: a list
@@ -685,7 +689,7 @@ impl PlayerHandle {
     pub fn append_list(&self, tracks: Vec<Track>) {
         let tracks: Vec<Track> = tracks.into_iter().filter(|t| !t.unloaded()).collect();
         if self.state.locked().append(tracks) {
-            load_current(&self.tx, &self.loads);
+            self.load_chosen();
         }
     }
 
@@ -694,7 +698,7 @@ impl PlayerHandle {
         if index < s.queue.len() {
             s.go_to(index);
             drop(s);
-            load_current(&self.tx, &self.loads);
+            self.load_chosen();
         }
     }
 
@@ -721,7 +725,7 @@ impl PlayerHandle {
         }
         drop(s);
         if current {
-            load_current(&self.tx, &self.loads);
+            self.load_chosen();
         }
         found
     }
@@ -771,7 +775,7 @@ impl PlayerHandle {
         let tracks: Vec<Track> = tracks.into_iter().filter(|t| !s.upcoming().iter().any(|&i| s.queue[i].uri == t.uri)).collect();
         if s.append(tracks) {
             drop(s);
-            load_current(&self.tx, &self.loads);
+            self.load_chosen();
         }
     }
 
@@ -817,7 +821,7 @@ impl PlayerHandle {
         }
         if start {
             drop(s);
-            load_current(&self.tx, &self.loads);
+            self.load_chosen();
         }
     }
 
@@ -842,7 +846,7 @@ impl PlayerHandle {
         };
         drop(s);
         if start {
-            load_current(&self.tx, &self.loads);
+            self.load_chosen();
         }
     }
 
@@ -855,7 +859,7 @@ impl PlayerHandle {
             return;
         }
         if s.ended {
-            load_current(&self.tx, &self.loads);
+            self.load_chosen();
         } else {
             let _ = self.tx.send(if s.playing { Cmd::Pause } else { Cmd::Play });
         }
@@ -866,7 +870,7 @@ impl PlayerHandle {
             return;
         }
         if self.state.locked().advance(false) {
-            load_current(&self.tx, &self.loads);
+            self.load_chosen();
         }
     }
 
@@ -886,7 +890,7 @@ impl PlayerHandle {
         }
         s.back();
         drop(s);
-        load_current(&self.tx, &self.loads);
+        self.load_chosen();
     }
 
     /// Lets the keyboard's (or headset's) media keys, and the shortcuts that work
@@ -952,6 +956,15 @@ impl PlayerHandle {
     /// when the party starts it.
     pub fn play_held(&self) {
         let _ = self.tx.send(Cmd::Play);
+    }
+
+    /// Starts the queue's current song, as the listener asked (a click, a skip, a song
+    /// put on): one not here yet may have a real go at YouTube while it limits noobify
+    /// (see `youtube::play`), which a song coming next by itself never has.
+    fn load_chosen(&self) {
+        let n = self.loads.fetch_add(1, Ordering::SeqCst) + 1;
+        self.chosen.store(n, Ordering::SeqCst);
+        let _ = self.tx.send(Cmd::LoadCurrent(n));
     }
 
     /// Which start of a song this is (see `Cmd::LoadCurrent`). A jump is made in the
@@ -1049,6 +1062,7 @@ struct Engine {
     tx: UnboundedSender<Cmd>,
     /// How many times the current song was asked for (see `Cmd::LoadCurrent`).
     loads: Arc<AtomicU64>,
+    chosen: Arc<AtomicU64>,
     volume: Arc<AtomicU32>,
     /// The YouTube video playing now, with its number.
     yt: Option<(u64, youtube::Playback)>,
@@ -1374,7 +1388,9 @@ impl Engine {
             let coming = crate::video::starting(&track, self.state.locked().voiced().is_some(), move || wake());
             let hold = move |ready_for| !crate::video::may_start(coming(), ready_for);
             let (number, tx, notify) = (self.yt_count, self.tx.clone(), self.notify.clone());
-            let playback = youtube::play(source, self.volume.clone(), hold, move |ev| {
+            // (Started by the listener themselves: see `PlayerHandle::load_chosen`.)
+            let listener = self.chosen.load(Ordering::SeqCst) == n;
+            let playback = youtube::play(source, listener, self.volume.clone(), hold, move |ev| {
                 let _ = tx.send(Cmd::Yt(number, ev));
                 notify();
             });

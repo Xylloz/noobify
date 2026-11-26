@@ -1,26 +1,47 @@
 //! The services that now and then limit noobify (YouTube, SoundCloud, Spotify's web
 //! API, Last.fm, Deezer's catalogue), each held off the same way.
 //!
-//! A refusal closes the service's gate: from then on nothing at all is asked of it, by
-//! anything (a click on a song, a search, a page, a job in the background), until one
-//! small question of noobify's own, the probe, finds it answering again. Only the probe
-//! reopens the gate, and only a refused probe makes the next wait longer: whatever the
-//! listener does while it holds, or just after, never does. (It did: the first song
-//! clicked after a five minute hold asked YouTube, was refused, and the hold went to
-//! twenty minutes, several downloads under way each counting as another refusal.)
+//! A refusal of this computer closes the service's gate: from then on nothing in the
+//! background is asked of it (a search, a page, a song fetched ahead, a download) until
+//! one small question of noobify's own, the probe, finds it answering again. The probe
+//! asks what noobify itself asks: for YouTube, yt-dlp finding one video's audio, as a
+//! song being played does. (It was a bare question of YouTube's web player, which,
+//! asked as a web page that wasn't, was told to prove it wasn't a bot while yt-dlp
+//! played as usual: the hold went to 40 minutes, again and again, and never opened.)
+//!
+//! Only a refused probe makes the next wait longer: whatever the listener does while it
+//! holds, or just after, never does. (It did: the first song clicked after a five minute
+//! hold asked YouTube, was refused, and the hold went to twenty minutes, several
+//! downloads under way each counting as another refusal.) The listener is never shut
+//! out without a try, though: a song they start themselves gets one real go (at most
+//! one a minute, see `try_for_listener`), and "Try now" sends the probe at once
+//! (`try_now`). Either one getting through opens the gate; either one refused changes
+//! nothing but what is said of it.
+//!
+//! The waits stay short: twenty minutes at most, back to the shortest once it has been
+//! open a while (`SETTLED`) or once the last refusal is long past (`FORGOTTEN`, so a
+//! hold kept from days ago doesn't go on at the longest), and a hold kept from before
+//! this start is probed soon after it (`ON_START`), not after all of the wait it had.
 
 use std::sync::Mutex;
 
 /// How long a hold lasts before the probe: short at first, as most pass within
 /// minutes, and longer for each probe in a row that is refused.
-pub const HOLDS: [u64; 5] = [120, 300, 600, 1200, 2400];
+pub const HOLDS: [u64; 4] = [120, 300, 600, 1200];
 /// Open this long after its last hold, a refusal starts again from the shortest.
 const SETTLED: u64 = 1800;
+/// A refusal this long after the last one starts from the shortest too, open or not.
+const FORGOTTEN: u64 = 7200;
+/// A hold kept from before this start is probed this soon after it.
+const ON_START: u64 = 30;
 /// A probe that got no answer at all (the internet gone) is sent again after this,
 /// with the wait as it was: no answer is not a refusal.
 const NO_ANSWER: u64 = 60;
 /// The longest a service's own "try again after" is taken at its word.
 const LONGEST: u64 = 3600;
+/// The listener's own tries while a service holds (a song they start, "Try now"): at
+/// most one this often, all of them together.
+pub const TURN: u64 = 60;
 
 /// What a probe found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +52,44 @@ pub enum Probe {
     Refused(Option<u64>),
     /// Nothing came back (offline, or it timed out): asked again shortly.
     NoAnswer,
+}
+
+/// What a service said when it refused this computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// "Too Many Requests".
+    TooMany,
+    /// YouTube's "Sign in to confirm you're not a bot".
+    Bot,
+}
+
+impl Why {
+    /// In words, after the service's name.
+    pub fn words(self) -> &'static str {
+        match self {
+            Why::TooMany => "said noobify was asking too much, too quickly",
+            Why::Bot => "asked noobify to prove it isn't a bot",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Why::TooMany => "too_many",
+            Why::Bot => "bot",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Why> {
+        [Why::TooMany, Why::Bot].into_iter().find(|w| w.key() == key)
+    }
+}
+
+/// What the listener's "Try now" found, to be said beside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Check {
+    Checking,
+    /// What the probe found, and when (unix seconds).
+    Found(Probe, u64),
 }
 
 /// One service's hold, as kept (also across restarts: closing and opening noobify
@@ -47,25 +106,47 @@ struct State {
     opened: u64,
     /// The probe is out.
     probing: bool,
+    /// What it said when it last refused this computer, and when (unix seconds).
+    why: Option<Why>,
+    refused_at: u64,
 }
 
 impl State {
     /// A refusal: by the probe, or by a request let through while the gate was open.
     /// True when that closed the gate (it was open).
-    fn refused(&mut self, by_probe: bool, retry_after: Option<u64>, now: u64) -> bool {
+    fn refused(&mut self, by_probe: bool, retry_after: Option<u64>, why: Why, now: u64) -> bool {
+        // Long after the last refusal, this one is the first of its own.
+        let forgotten = now.saturating_sub(self.refused_at) >= FORGOTTEN;
+        self.noted(why, now);
         if by_probe {
             self.probing = false;
-            self.level = (self.level + 1).min(HOLDS.len() - 1);
+            self.level = if forgotten { 0 } else { (self.level + 1).min(HOLDS.len() - 1) };
         } else if self.held {
             // Asked before the gate closed, and answered since: it says nothing new.
             return false;
-        } else if now.saturating_sub(self.opened) >= SETTLED {
+        } else if forgotten || now.saturating_sub(self.opened) >= SETTLED {
             self.level = 0;
         }
         let opened = !self.held;
         self.held = true;
         self.until = now + retry_after.map_or(HOLDS[self.level], |s| s.clamp(1, LONGEST));
         opened
+    }
+
+    /// What a refusal said, kept to be told. (A refusal of the listener's own try: the
+    /// hold stays as it was.)
+    fn noted(&mut self, why: Why, now: u64) {
+        (self.why, self.refused_at) = (Some(why), now);
+    }
+
+    /// As kept from before this start: a hold is probed soon, not after all of the wait
+    /// it had (the listener most likely started noobify again to see if it plays).
+    fn on_start(mut self, now: u64) -> State {
+        if self.held {
+            self.until = self.until.min(now + ON_START);
+        }
+        self.level = self.level.min(HOLDS.len() - 1);
+        self
     }
 
     fn back(&mut self, now: u64) {
@@ -95,7 +176,11 @@ pub struct Limiter {
     lifted: fn(),
     state: Mutex<Option<State>>,
     /// A refusal told through the probe's pass (with the wait it said, if it said).
-    told: Mutex<Option<Option<u64>>>,
+    told: Mutex<Option<(Option<u64>, Why)>>,
+    /// When the listener last had a try of their own (see `TURN`).
+    tried: Mutex<u64>,
+    /// What the listener's "Try now" found.
+    check: Mutex<Option<Check>>,
 }
 
 /// Leave to ask a service one thing (see `Limiter::gate`). Whatever it is asked is
@@ -103,19 +188,36 @@ pub struct Limiter {
 #[derive(Clone, Copy)]
 pub struct Pass {
     of: &'static Limiter,
-    probe: bool,
+    by: By,
+}
+
+/// Who a pass is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// Anything, through the open gate.
+    Gate,
+    /// The probe.
+    Probe,
+    /// The listener's own try while the gate is shut (see `try_for_listener`).
+    Listener,
 }
 
 impl Pass {
-    /// The service refused what was asked: the gate closes, if it was open. Only the
-    /// probe's refusal makes the wait longer. (The probe's is kept for what the probe
-    /// then finds: one refusal, however it is told.)
+    /// The service refused what was asked ("Too Many Requests"): see `refused_for`.
     pub fn refused(&self, retry_after: Option<u64>) {
-        if self.probe {
-            *self.of.told.lock().unwrap() = Some(retry_after);
-            return;
+        self.refused_for(retry_after, Why::TooMany);
+    }
+
+    /// The service refused this computer what was asked: the gate closes, if it was
+    /// open. Only the probe's refusal makes the wait longer. (The probe's is kept for
+    /// what the probe then finds: one refusal, however it is told. The listener's own
+    /// try changes nothing but what is said.)
+    pub fn refused_for(&self, retry_after: Option<u64>, why: Why) {
+        match self.by {
+            By::Probe => *self.of.told.lock().unwrap() = Some((retry_after, why)),
+            By::Listener => self.of.with(|s| s.noted(why, crate::now_secs())),
+            By::Gate => self.of.refused(false, retry_after, why, crate::now_secs()),
         }
-        self.of.refused(false, retry_after, crate::now_secs());
     }
 
     #[cfg(test)]
@@ -183,7 +285,7 @@ pub fn news() -> Vec<(&'static str, bool)> {
 
 impl Limiter {
     pub const fn new(name: &'static str, file: &'static str, probe: fn(&Pass) -> Probe, lifted: fn()) -> Self {
-        Self { name, file, probe, lifted, state: Mutex::new(None), told: Mutex::new(None) }
+        Self { name, file, probe, lifted, state: Mutex::new(None), told: Mutex::new(None), tried: Mutex::new(0), check: Mutex::new(None) }
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
@@ -193,7 +295,7 @@ impl Limiter {
         let out = f(state);
         let after = *state;
         drop(guard);
-        if (before.held, before.until, before.level, before.opened) != (after.held, after.until, after.level, after.opened) {
+        if (before.held, before.until, before.level, before.opened, before.why, before.refused_at) != (after.held, after.until, after.level, after.opened, after.why, after.refused_at) {
             self.write(&after);
         }
         out
@@ -209,14 +311,15 @@ impl Limiter {
         let until = v["until"].as_u64().unwrap_or(0);
         let held = v["held"].as_bool().unwrap_or(until > crate::now_secs());
         let level = v["level"].as_u64().or(v["in_a_row"].as_u64()).unwrap_or(0) as usize;
-        State { held, until, level: level.min(HOLDS.len() - 1), opened: v["opened"].as_u64().unwrap_or(0), probing: false }
+        let why = v["why"].as_str().and_then(Why::from_key);
+        State { held, until, level, opened: v["opened"].as_u64().unwrap_or(0), probing: false, why, refused_at: v["refused_at"].as_u64().unwrap_or(0) }.on_start(crate::now_secs())
     }
 
     fn write(&self, s: &State) {
         if cfg!(test) || self.file.is_empty() {
             return;
         }
-        let json = serde_json::json!({ "held": s.held, "until": s.until, "level": s.level, "opened": s.opened });
+        let json = serde_json::json!({ "held": s.held, "until": s.until, "level": s.level, "opened": s.opened, "why": s.why.map(Why::key), "refused_at": s.refused_at });
         let _ = crate::config::save(crate::config::dir().join(self.file), json.to_string());
     }
 
@@ -228,7 +331,120 @@ impl Limiter {
             tests::turned_away(self.name);
             return Err(Limited { service: self.name, minutes: self.minutes() });
         }
-        Ok(Pass { of: self, probe: false })
+        Ok(Pass { of: self, by: By::Gate })
+    }
+
+    /// While the gate is shut, leave for one real try of the listener's own: a song
+    /// they started themselves (never one fetched ahead, a download, or anything else in
+    /// the background), at most one a minute however many they start. If it comes,
+    /// tell `listener_got_through`; if it is refused, nothing grows longer.
+    pub fn try_for_listener(&'static self) -> Option<Pass> {
+        if pretended(self.name).is_some() || sealed() || !self.with(|s| s.held && !s.probing) || !self.take_turn(crate::now_secs()) {
+            return None;
+        }
+        crate::trace(&format!("limits: the listener's own try of {}", self.name));
+        Some(Pass { of: self, by: By::Listener })
+    }
+
+    /// The listener's own try got through: it answers again, as if the probe had found
+    /// it so.
+    pub fn listener_got_through(&self) {
+        if self.with(|s| s.held) {
+            self.probed(Probe::Back, Why::TooMany, true, crate::now_secs());
+        }
+    }
+
+    /// Takes the listener's turn, if a minute has gone since the last.
+    fn take_turn(&self, now: u64) -> bool {
+        let mut tried = self.tried.lock().unwrap();
+        if *tried != 0 && now < *tried + TURN {
+            return false;
+        }
+        *tried = now;
+        true
+    }
+
+    /// Seconds until the listener may try again (0: now).
+    pub fn turn_in(&self) -> u64 {
+        let tried = *self.tried.lock().unwrap();
+        if tried == 0 { 0 } else { (tried + TURN).saturating_sub(crate::now_secs()) }
+    }
+
+    /// "Try now": the probe, sent at once, on a thread of its own; what it finds is
+    /// told by `check`. At most one a minute (with the listener's songs' own tries), and
+    /// not while the probe is out. A refusal changes nothing but what is said (the
+    /// listener's doing never makes the wait longer). False when it wasn't sent.
+    pub fn try_now(&'static self) -> bool {
+        let now = crate::now_secs();
+        if !self.limited() || self.checking() || self.with(|s| s.probing) || !self.take_turn(now) {
+            return false;
+        }
+        *self.check.lock().unwrap() = Some(Check::Checking);
+        if pretended(self.name).is_some() {
+            // (Pretended: nothing is sent, and it is still limiting noobify.)
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                *self.check.lock().unwrap() = Some(Check::Found(Probe::Refused(None), crate::now_secs()));
+            });
+            return true;
+        }
+        if !self.with(|s| s.held && !s.probing && { s.probing = true; true }) {
+            *self.check.lock().unwrap() = None;
+            return false;
+        }
+        crate::trace(&format!("limits: the listener asked to check {} now", self.name));
+        std::thread::spawn(move || {
+            let (found, why) = if sealed() { (Probe::NoAnswer, Why::TooMany) } else { self.send_probe() };
+            self.probed(found, why, true, crate::now_secs());
+            *self.check.lock().unwrap() = Some(Check::Found(found, crate::now_secs()));
+        });
+        true
+    }
+
+    fn checking(&self) -> bool {
+        *self.check.lock().unwrap() == Some(Check::Checking)
+    }
+
+    /// What the last "Try now" found (or that it is out).
+    pub fn check(&self) -> Option<Check> {
+        *self.check.lock().unwrap()
+    }
+
+    /// What the service said when it last refused this computer, and when (unix
+    /// seconds). (A pretended limit says what YouTube says most, from its start.)
+    pub fn said(&self) -> Option<(Why, u64)> {
+        if let Some(from) = PRETEND.lock().unwrap().iter().find(|(n, ..)| n == self.name).map(|(_, _, from)| *from) {
+            return Some((Why::Bot, from));
+        }
+        self.with(|s| s.why.map(|why| (why, s.refused_at)))
+    }
+
+    /// What it said when it last refused this computer, and when, in words: "YouTube
+    /// asked noobify to prove it isn't a bot at 23:35".
+    pub fn said_words(&self) -> Option<String> {
+        let (why, at) = self.said()?;
+        Some(format!("{} {} {}", self.name, why.words(), crate::stats::when_said(at, crate::now_secs())))
+    }
+
+    /// What "Try now" found, in a line, while it limits noobify.
+    pub fn check_words(&self) -> Option<String> {
+        Some(match self.check()? {
+            Check::Checking => "Checking\u{2026}".to_owned(),
+            Check::Found(Probe::Back, _) => format!("{}.", back_words(self.name)),
+            Check::Found(Probe::Refused(_), _) => format!("Still limited. noobify checks again by itself in about {}.", wait(self.minutes())),
+            Check::Found(Probe::NoAnswer, _) => format!("{} didn't answer. Is this PC online?", self.name),
+        })
+    }
+
+    /// The probe, with what was told through its pass (a refusal, however it is told),
+    /// and what a refusal said ("Too Many Requests" unless told otherwise).
+    fn send_probe(&'static self) -> (Probe, Why) {
+        *self.told.lock().unwrap() = None;
+        let found = (self.probe)(&Pass { of: self, by: By::Probe });
+        match self.told.lock().unwrap().take() {
+            Some((retry_after, why)) => (Probe::Refused(retry_after), why),
+            None => (found, Why::TooMany),
+        }
     }
 
     /// Whether this service is limiting noobify: from its refusal until a probe finds
@@ -244,12 +460,13 @@ impl Limiter {
         until.saturating_sub(crate::now_secs()).div_ceil(60).max(1)
     }
 
-    fn refused(&self, by_probe: bool, retry_after: Option<u64>, now: u64) {
-        let (closed, level, until) = self.with(|s| (s.refused(by_probe, retry_after, now), s.level, s.until));
+    fn refused(&self, by_probe: bool, retry_after: Option<u64>, why: Why, now: u64) {
+        let (closed, level, until) = self.with(|s| (s.refused(by_probe, retry_after, why, now), s.level, s.until));
         if closed || by_probe {
-            crate::trace(&format!("limits: {} refused {}; asked again in {} min (hold {level})", self.name, if by_probe { "the probe" } else { "noobify" }, until.saturating_sub(now).div_ceil(60)));
+            crate::trace(&format!("limits: {} refused {} ({why:?}); asked again in {} min (hold {level})", self.name, if by_probe { "the probe" } else { "noobify" }, until.saturating_sub(now).div_ceil(60)));
         }
         if closed {
+            *self.check.lock().unwrap() = None;
             NEWS.lock().unwrap().push((self.name, true));
         }
     }
@@ -271,18 +488,14 @@ impl Limiter {
             return;
         }
         std::thread::spawn(move || {
-            *self.told.lock().unwrap() = None;
-            let found = (self.probe)(&Pass { of: self, probe: true });
-            let found = match self.told.lock().unwrap().take() {
-                Some(retry_after) => Probe::Refused(retry_after),
-                None => found,
-            };
-            self.probed(found, crate::now_secs());
+            let (found, why) = self.send_probe();
+            self.probed(found, why, false, crate::now_secs());
         });
     }
 
-    /// What the probe found.
-    fn probed(&self, found: Probe, now: u64) {
+    /// What the probe found: sent when due, or by the listener (`try_now`, or one of
+    /// their songs' own tries), whose refusal or lack of an answer changes no wait.
+    fn probed(&self, found: Probe, why: Why, by_listener: bool, now: u64) {
         match found {
             Probe::Back => {
                 self.with(|s| s.back(now));
@@ -290,7 +503,15 @@ impl Limiter {
                 NEWS.lock().unwrap().push((self.name, false));
                 (self.lifted)();
             }
-            Probe::Refused(retry_after) => self.refused(true, retry_after, now),
+            Probe::Refused(_) if by_listener => {
+                self.with(|s| {
+                    s.probing = false;
+                    s.noted(why, now);
+                });
+                crate::trace(&format!("limits: {} still refuses ({why:?}); the wait stays as it was", self.name));
+            }
+            Probe::Refused(retry_after) => self.refused(true, retry_after, why, now),
+            Probe::NoAnswer if by_listener => self.with(|s| s.probing = false),
             Probe::NoAnswer => self.with(|s| s.no_answer(now)),
         }
     }
@@ -302,7 +523,8 @@ fn nothing() {}
 /// (`--pretend-limit youtube=30,soundcloud=5`, minutes; a name alone is 30): everything
 /// behaves as in a real limit (nothing is asked of it, stand-ins, the notes), but no
 /// refusal is kept, no probe is sent, and it ends by itself when its time is up.
-static PRETEND: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+/// (Each by name, until when, and from when.)
+static PRETEND: Mutex<Vec<(String, u64, u64)>> = Mutex::new(Vec::new());
 
 /// Reads `--pretend-limit` (once, at the start).
 /// Whether this is a test run (`--offscreen`) that may not reach YouTube, SoundCloud
@@ -326,22 +548,22 @@ pub fn pretend_from_args() {
 pub fn pretend(service: &str, minutes: u64, now: u64) {
     let Some(l) = ALL.iter().find(|l| l.name.eq_ignore_ascii_case(service.trim())) else { return };
     let mut p = PRETEND.lock().unwrap();
-    p.retain(|(n, _)| n != l.name);
-    p.push((l.name.to_owned(), now + minutes.max(1) * 60));
+    p.retain(|(n, ..)| n != l.name);
+    p.push((l.name.to_owned(), now + minutes.max(1) * 60, now));
     crate::trace(&format!("limits: pretending {} limits noobify for {minutes} min", l.name));
     NEWS.lock().unwrap().push((l.name, true));
 }
 
 /// Until when a limit of `name` is pretended, if one is.
 fn pretended(name: &str) -> Option<u64> {
-    PRETEND.lock().unwrap().iter().find(|(n, _)| n == name).map(|(_, until)| *until)
+    PRETEND.lock().unwrap().iter().find(|(n, ..)| n == name).map(|(_, until, _)| *until)
 }
 
 /// Ends a pretended limit whose time is up; true when this did.
 fn pretend_over(name: &str, now: u64) -> bool {
     let mut p = PRETEND.lock().unwrap();
     let before = p.len();
-    p.retain(|(n, until)| n != name || *until > now);
+    p.retain(|(n, until, _)| n != name || *until > now);
     p.len() != before
 }
 
@@ -438,24 +660,24 @@ pub(crate) mod tests {
     fn only_the_probe_reopens_and_only_its_refusal_makes_the_wait_longer() {
         let mut s = State::default();
         // A refusal: the shortest hold.
-        assert!(s.refused(false, None, 1000));
+        assert!(s.refused(false, None, Why::TooMany, 1000));
         assert_eq!((s.held, s.until, s.level), (true, 1000 + HOLDS[0], 0));
         // Answers to what was asked before it closed (several downloads under way)
         // change nothing: not three steps longer at once.
         for at in [1001, 1002, 1050] {
-            assert!(!s.refused(false, None, at));
+            assert!(!s.refused(false, None, Why::TooMany, at));
         }
         assert_eq!((s.until, s.level), (1000 + HOLDS[0], 0));
         // The wait is over, and it is still held: only the probe opens it.
         let end = 1000 + HOLDS[0];
         assert!(s.held && s.due(end) && !s.due(end - 1));
         // The probe is refused: longer.
-        assert!(!s.refused(true, None, end));
+        assert!(!s.refused(true, None, Why::TooMany, end));
         assert_eq!((s.level, s.until), (1, end + HOLDS[1]));
         // Again: longer still, up to the longest.
         let mut at = s.until;
         for _ in 0..10 {
-            s.refused(true, None, at);
+            s.refused(true, None, Why::TooMany, at);
             at = s.until;
         }
         assert_eq!(s.level, HOLDS.len() - 1);
@@ -463,10 +685,10 @@ pub(crate) mod tests {
         // that was a request, not the probe); long after, from the shortest.
         s.back(at);
         assert!(!s.held);
-        assert!(s.refused(false, None, at + 60));
+        assert!(s.refused(false, None, Why::TooMany, at + 60));
         assert_eq!(s.until, at + 60 + HOLDS[HOLDS.len() - 1]);
         s.back(at + 100);
-        assert!(s.refused(false, None, at + 100 + SETTLED));
+        assert!(s.refused(false, None, Why::TooMany, at + 100 + SETTLED));
         assert_eq!(s.level, 0);
         // No answer to the probe (offline): asked again shortly, the wait as it was.
         let mut s = State { held: true, until: 500, probing: true, level: 2, ..Default::default() };
@@ -477,14 +699,14 @@ pub(crate) mod tests {
     #[test]
     fn a_services_own_wait_is_taken_at_its_word() {
         let mut s = State::default();
-        s.refused(false, Some(42), 100);
+        s.refused(false, Some(42), Why::TooMany, 100);
         assert_eq!(s.until, 142);
         // A refused probe still counts, with the wait it says.
-        s.refused(true, Some(7), 142);
+        s.refused(true, Some(7), Why::TooMany, 142);
         assert_eq!((s.until, s.level), (149, 1));
         // Never longer than an hour.
         let mut s = State::default();
-        s.refused(false, Some(86_400), 0);
+        s.refused(false, Some(86_400), Why::TooMany, 0);
         assert_eq!(s.until, LONGEST);
     }
 
@@ -531,5 +753,99 @@ pub(crate) mod tests {
         assert_eq!(LIFTS.load(Ordering::SeqCst), 1);
         let said = news();
         assert!(said.contains(&("Probed", true)) && said.contains(&("Probed", false)));
+    }
+
+    #[test]
+    fn the_longest_wait_is_twenty_minutes_and_an_old_level_is_forgotten() {
+        assert_eq!(*HOLDS.last().unwrap(), 1200);
+        // Held at the longest, refused last three hours ago (noobify closed since, say):
+        // the probe's refusal starts from the shortest, not longer than the longest.
+        let mut s = State { held: true, level: HOLDS.len() - 1, refused_at: 1000, until: 2000, ..Default::default() };
+        let now = 1000 + FORGOTTEN + 3600;
+        s.refused(true, None, Why::Bot, now);
+        assert_eq!((s.level, s.until, s.why, s.refused_at), (0, now + HOLDS[0], Some(Why::Bot), now));
+        // Refused again soon after: one step longer, as usual.
+        s.refused(true, None, Why::Bot, s.until);
+        assert_eq!(s.level, 1);
+        // Open again only a moment, but the last refusal long past: the shortest.
+        let mut s = State { level: 3, opened: 50_000, refused_at: 40_000, ..Default::default() };
+        assert!(s.refused(false, None, Why::TooMany, 50_100));
+        assert_eq!(s.level, 0);
+    }
+
+    #[test]
+    fn a_hold_kept_from_before_is_probed_soon_after_the_start() {
+        // As the listener's file had it: held at the longest of the old waits, the
+        // probe due long after the start.
+        let kept = State { held: true, until: 1_000_000, level: 4, opened: 10, ..Default::default() };
+        let s = kept.on_start(500_000);
+        assert_eq!((s.held, s.until, s.level), (true, 500_000 + ON_START, HOLDS.len() - 1));
+        assert!(s.due(500_000 + ON_START) && !s.due(500_000 + ON_START - 1));
+        // One already due stays due; none held stays open.
+        assert_eq!(State { held: true, until: 100, ..Default::default() }.on_start(500).until, 100);
+        assert!(!State::default().on_start(500).held);
+    }
+
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    static SAYS: Mutex<Probe> = Mutex::new(Probe::Refused(None));
+    fn asked_probe(_: &Pass) -> Probe {
+        ASKED.fetch_add(1, Ordering::SeqCst);
+        *SAYS.lock().unwrap()
+    }
+
+    fn checked(l: &Limiter) -> Check {
+        for _ in 0..300 {
+            match l.check() {
+                Some(Check::Found(..)) if !l.with(|s| s.probing) => break,
+                _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+        l.check().unwrap()
+    }
+
+    #[test]
+    fn the_listener_gets_a_try_a_minute_and_its_refusal_lengthens_nothing() {
+        static L: Limiter = Limiter::new("Listened", "", asked_probe, nothing);
+        // Open: nothing to try (the gate lets it through as it is).
+        assert!(L.try_for_listener().is_none());
+        L.gate().unwrap().refused(None);
+        let held = L.with(|s| *s);
+        // A song they started: one try, and no other for a minute, whatever starts.
+        let pass = L.try_for_listener().expect("a try");
+        assert!(L.try_for_listener().is_none() && L.turn_in() > 0);
+        // Refused: said, and nothing else changes.
+        pass.refused_for(None, Why::Bot);
+        let now = L.with(|s| *s);
+        assert_eq!((now.held, now.until, now.level), (held.held, held.until, held.level));
+        assert_eq!(L.said().map(|(why, _)| why), Some(Why::Bot));
+        assert!(L.said_words().unwrap().starts_with("Listened asked noobify to prove it isn't a bot at "));
+        // A minute on, another song gets through: open, as if the probe had found it so.
+        *L.tried.lock().unwrap() -= TURN;
+        assert!(L.try_for_listener().is_some());
+        L.listener_got_through();
+        assert!(!L.limited() && L.gate().is_ok());
+    }
+
+    #[test]
+    fn try_now_sends_the_probe_at_once_and_its_refusal_lengthens_nothing() {
+        static L: Limiter = Limiter::new("Tried", "", asked_probe, nothing);
+        let _g = lock();
+        L.gate().unwrap().refused(None);
+        let held = L.with(|s| *s);
+        *SAYS.lock().unwrap() = Probe::Refused(None);
+        assert!(L.try_now());
+        assert!(matches!(checked(&L), Check::Found(Probe::Refused(None), _)));
+        assert_eq!(ASKED.load(Ordering::SeqCst), 1);
+        let after = L.with(|s| *s);
+        assert_eq!((after.held, after.until, after.level, after.probing), (true, held.until, held.level, false));
+        assert!(L.check_words().unwrap().starts_with("Still limited."));
+        // Not again within the minute.
+        assert!(!L.try_now());
+        // A minute on, and it answers: open.
+        *L.tried.lock().unwrap() -= TURN;
+        *SAYS.lock().unwrap() = Probe::Back;
+        assert!(L.try_now());
+        checked(&L);
+        assert!(!L.limited());
     }
 }

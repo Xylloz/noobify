@@ -365,6 +365,18 @@ pub(crate) fn day_of(at: u64) -> i64 {
     (at as i64 + offset()).div_euclid(86_400)
 }
 
+/// When a moment was, as said in a sentence: "at 23:35", "yesterday at 23:35", or
+/// "3 days ago".
+pub(crate) fn when_said(at: u64, now: u64) -> String {
+    let local = (at as i64 + offset()).rem_euclid(86_400);
+    let clock = format!("{:02}:{:02}", local / 3600, local % 3600 / 60);
+    match day_of(now) - day_of(at) {
+        ..=0 => format!("at {clock}"),
+        1 => format!("yesterday at {clock}"),
+        days => format!("{days} days ago"),
+    }
+}
+
 fn hour_of(at: u64) -> usize {
     ((at as i64 + offset()).rem_euclid(86_400) / 3600) as usize
 }
