@@ -496,7 +496,7 @@ kbd {
 .privacy { display: grid; }
 .tally { display: grid; border-top: 1px solid var(--border); }
 .tally li {
-  display: grid; grid-template-columns: 2.5rem 1fr; gap: 16px; align-items: baseline; padding: 16px 0;
+  display: grid; grid-template-columns: 1.75rem 1fr; gap: 12px; align-items: baseline; padding: 16px 0;
   border-bottom: 1px solid var(--border); color: var(--dim);
 }
 .tally b { font: 600 1.75rem/1 var(--font-display); color: var(--text); font-variant-numeric: tabular-nums; }
