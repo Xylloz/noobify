@@ -34,8 +34,8 @@ Parties that change songs together, radio from anything, endless radio, a gentle
 - **Sign-ins are kept safe by Windows** in their own file, never in settings or logs.
 
 ### Changed
-- **Songs are no longer dragged onto the queue.**
-- **New library icon** in the top bar.
+- **Drag to queue**: Songs are no longer dragged onto the queue. Add them with the song menu or a right-click.
+- **Library icon**: The top bar's library button has a new icon.
 
 ### Fixed
 - **YouTube limits that kept getting longer**: While YouTube is limiting noobify, nothing at all is asked of it until one quiet check says it's over. Songs it holds back play from Spotify, SoundCloud or your own files in the meantime.
