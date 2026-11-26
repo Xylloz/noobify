@@ -121,9 +121,88 @@ pub fn wait(flow: Flow) -> (std::time::Duration, Option<&'static str>) {
     (std::time::Duration::from_secs(after), note)
 }
 
+// ---- Songs downloaded in the background.
+//
+// A downloaded playlist or Liked Songs brings its songs in by itself, for hours: each
+// asks YouTube about five times (a search on YouTube and one on YouTube Music to match
+// it, then yt-dlp's look at the video and its player before the audio itself), more
+// when the quick way fails. So they come one at a time, a steady `DOWNLOAD_GAP` apart,
+// and no more than `DOWNLOADS_PER_HOUR` in any hour, whatever else is going on: a
+// 500-song list in about half a day, never a burst. The songs the listener plays are
+// not counted here and never wait for these.
+
+/// Seconds between two songs downloaded in the background.
+pub const DOWNLOAD_GAP: u64 = 90;
+/// Songs downloaded in the background in any hour, at most.
+pub const DOWNLOADS_PER_HOUR: usize = 40;
+const HOUR: u64 = 3600;
+
+/// Given when the background downloads of the last while began (unix seconds, oldest
+/// first), how long until the next may begin at `now` (0: now), and whether it is the
+/// hour's cap that holds it (said as such), not just the gap between two.
+pub fn download_wait(begun: &VecDeque<u64>, now: u64) -> (u64, bool) {
+    let recent: Vec<u64> = begun.iter().copied().filter(|&t| t + HOUR > now).collect();
+    let gap = recent.last().map_or(0, |&last| (last + DOWNLOAD_GAP).saturating_sub(now));
+    if recent.len() >= DOWNLOADS_PER_HOUR {
+        let freed = recent[recent.len() - DOWNLOADS_PER_HOUR] + HOUR;
+        return (freed.saturating_sub(now).max(gap), true);
+    }
+    (gap, false)
+}
+
+static BEGUN: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
+
+/// How long until the next background download may begin, and whether the hour's cap
+/// holds it (see `download_wait`).
+pub fn download_turn() -> (u64, bool) {
+    download_wait(&BEGUN.lock().unwrap(), crate::now_secs())
+}
+
+/// A background download that asks YouTube begins now.
+pub fn download_begun() {
+    let now = crate::now_secs();
+    let mut begun = BEGUN.lock().unwrap();
+    begun.push_back(now);
+    while begun.front().is_some_and(|&t| t + HOUR <= now) {
+        begun.pop_front();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Downloads going on for hours: one at a time, a steady gap apart, never more
+    /// than the hour's number, and a list asked for after a quiet spell begins at once.
+    #[test]
+    fn background_downloads_come_steadily_and_never_past_the_hours_number() {
+        let mut begun = VecDeque::new();
+        let mut now = 10_000;
+        assert_eq!(download_wait(&begun, now), (0, false), "the first at once");
+        // As fast as they are let go, for five hours.
+        let mut per_hour = std::collections::HashMap::new();
+        for _ in 0..200 {
+            let (wait, _) = download_wait(&begun, now);
+            now += wait;
+            assert_eq!(download_wait(&begun, now).0, 0);
+            if let Some(&last) = begun.back() {
+                assert!(now - last >= DOWNLOAD_GAP, "{} s apart", now - last);
+            }
+            begun.push_back(now);
+            *per_hour.entry((now - 10_000) / HOUR).or_insert(0) += 1;
+            // (Each takes a little while to come.)
+            now += 7;
+        }
+        let window = |from: u64| begun.iter().filter(|&&t| t >= from && t < from + HOUR).count();
+        assert!(begun.iter().all(|&t| window(t) <= DOWNLOADS_PER_HOUR), "{per_hour:?}");
+        // The hour's number holding them back is said; the gap alone is not.
+        let full: VecDeque<u64> = (0..DOWNLOADS_PER_HOUR as u64).map(|i| 50_000 + i * 10).collect();
+        let (wait, capped) = download_wait(&full, 50_000 + 400);
+        assert!(capped && wait == HOUR - 400, "{wait}");
+        assert_eq!(download_wait(&VecDeque::from([60_000]), 60_030), (DOWNLOAD_GAP - 30, false));
+        // A quiet hour later, the next goes at once.
+        assert_eq!(download_wait(&full, 50_000 + 2 * HOUR), (0, false));
+    }
 
     #[test]
     fn a_long_run_of_batches_is_spaced_out_and_said_once() {

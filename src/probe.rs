@@ -593,3 +593,50 @@ pub fn run() {
         }
     });
 }
+
+/// Developer tool (`--bank-report <out.json>`): how each of the Liked Songs page's
+/// songs (as last seen, from the profile) stands in the song bank, asking nothing of
+/// anyone and changing nothing: the key it is downloaded under, whether its audio is
+/// here, whether the Downloads count has it "on this PC" and why not, and whether
+/// the bank's keeper knows it as liked (and would let it go if it tidied now).
+pub fn bank_report(out: &str) {
+    use serde_json::{Value, json};
+    let page = std::fs::read_to_string(config::dir().join("pages").join("liked.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
+    let tracks: Vec<crate::api::Track> = page["tracks"].as_array().into_iter().flatten().filter_map(|t| serde_json::from_value::<crate::api::Track>(t.clone()).ok()).filter(|t| !t.unloaded()).collect();
+    let bank = crate::youtube::bank_dir();
+    let cfg = config::load();
+    let songs = crate::bank::songs();
+    let limit = crate::bank::limit_for(cfg.bank_gb, songs.iter().map(|s| s.bytes).sum()).0;
+    let (going, _) = crate::bank::plan(&songs, limit, cfg.bank_full == 1, crate::now_secs());
+    let (tally, _) = crate::downloads::tally(tracks.iter());
+    let rows: Vec<Value> = tracks
+        .iter()
+        .map(|t| {
+            let key = crate::youtube::source_for(t, true).map(|s| crate::youtube::key_of(&s));
+            let has = |ext: &str| key.as_ref().is_some_and(|k| bank.join(format!("{k}.{ext}")).exists());
+            let counted = crate::youtube::is_banked(t);
+            let keeper = crate::bank::key_for(&t.uri);
+            let why = match () {
+                _ if counted => "",
+                _ if key.is_none() => "no source: nothing to download it by",
+                _ if has("audio") => "audio here but no .ok (cut short)",
+                _ => "no audio under its key",
+            };
+            json!({
+                "uri": t.uri, "name": t.name, "key": key, "audio": has("audio"), "ok": has("ok"), "counted": counted, "why": why,
+                "keeper_key": keeper, "keeper_knows_it": keeper == key,
+                "keeper_would_remove": key.as_ref().is_some_and(|k| going.contains(k)),
+            })
+        })
+        .collect();
+    let liked_going = rows.iter().filter(|r| r["keeper_would_remove"] == true).count();
+    let unknown = rows.iter().filter(|r| r["keeper_knows_it"] == false).count();
+    let report = json!({
+        "total": tally.total, "on_this_pc": tally.done, "failed": tally.failed,
+        "bank_songs": songs.len(), "keeper_would_remove": going.len(),
+        "liked_keeper_would_remove": liked_going, "liked_unknown_to_keeper": unknown,
+        "songs": rows,
+    });
+    let _ = std::fs::write(out, serde_json::to_string_pretty(&report).unwrap_or_default());
+    println!("{} of {} on this PC; the keeper would let go of {} songs, {liked_going} of them liked; {unknown} liked songs it can't name", tally.done, tally.total, going.len());
+}

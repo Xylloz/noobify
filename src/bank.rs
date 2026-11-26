@@ -7,7 +7,6 @@
 //! song is and when it came. `plan` decides from those alone, so it can be tested, and
 //! looked at against a real bank without touching it.
 
-use crate::api::Track;
 use crate::config;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -279,10 +278,10 @@ pub fn reserve() -> u64 {
 /// Whether a download stopped because the drive reached `reserve`, until shown.
 pub static STOPPED: AtomicBool = AtomicBool::new(false);
 
-/// The name a song's audio is kept under in the bank.
-fn key_for(uri: &str) -> Option<String> {
-    let track = Track { uri: uri.to_owned(), ..Default::default() };
-    crate::youtube::source_for(&track, true).map(|s| crate::youtube::key_of(&s))
+/// The name a song's audio is kept under in the bank, from its uri alone (the play
+/// log, the history and the pages kept on this PC give nothing else to go by).
+pub(crate) fn key_for(uri: &str) -> Option<String> {
+    crate::youtube::bank_key(uri)
 }
 
 /// Looks the bank over and lets go of what `plan` says, a download cut short, and the
@@ -426,5 +425,31 @@ mod tests {
         assert_eq!(total, 40 * MB);
         // Not full: nothing goes.
         assert!(plan(&songs, 200 * MB, true, NOW).0.is_empty());
+    }
+
+    /// The keeper knows songs by their uris alone (the play log, the history, the kept
+    /// pages): each must name the very file the song was downloaded to, or a liked or
+    /// played song looks like a guess nobody played, and goes after two days. Spotify's
+    /// songs once didn't (without its name a Spotify song had no source, so no key),
+    /// and a downloaded Liked Songs went two days after it came in.
+    #[test]
+    fn a_uri_alone_names_the_songs_file() {
+        let full = |uri: &str| crate::api::Track { uri: uri.into(), name: "Song".into(), artists: "Artist".into(), duration_ms: 200_000, ..Default::default() };
+        for uri in ["spotify:track:4P6B85nK5qQPYycpgNq7Jb", "deezer:27533911", "discogs:123456", "youtube:jzOVuUQxuWE", "youtube:MvS9VsSR-r4", "soundcloud:900516979", "spotify:local:Artist:Album:Song:200"] {
+            let played = crate::youtube::source_for(&full(uri), true).map(|s| crate::youtube::key_of(&s));
+            assert!(played.is_some(), "{uri}");
+            assert_eq!(key_for(uri), played, "{uri}");
+        }
+        assert_eq!(key_for("spotify:track:4P6B85nK5qQPYycpgNq7Jb").as_deref(), Some("sp-4P6B85nK5qQPYycpgNq7Jb"));
+        // (A file on this PC is never downloaded.)
+        assert_eq!(key_for("local:00000000000000aa"), None);
+    }
+
+    /// A liked Spotify song downloaded days ago and never played stays: it is saved.
+    #[test]
+    fn a_downloaded_liked_song_stays() {
+        let liked: HashSet<String> = ["spotify:track:4P6B85nK5qQPYycpgNq7Jb"].iter().filter_map(|u| key_for(u)).collect();
+        let songs = [Song { saved: liked.contains("sp-4P6B85nK5qQPYycpgNq7Jb"), ..song("sp-4P6B85nK5qQPYycpgNq7Jb", 4, 30, None, 0, false) }];
+        assert!(plan(&songs, 10_000 * MB, false, NOW).0.is_empty());
     }
 }
