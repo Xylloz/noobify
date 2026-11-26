@@ -453,6 +453,7 @@ impl eframe::App for App {
         self.keys(&ctx);
         self.save_to_ui(&ctx);
         self.dialog_ui(&ctx);
+        self.recap_ui(&ctx);
         self.file_drop(&ctx);
         self.local_edit_ui(&ctx);
         self.download_ask_ui(&ctx);
@@ -2783,7 +2784,7 @@ impl App {
     /// Going about by keys and the mouse's side buttons: back and forward, and Escape
     /// to leave a page that was opened over the music (Settings, Stats, the big player).
     fn keys(&mut self, ctx: &egui::Context) {
-        let over = self.dialog.is_some() || self.local_edit.is_some() || self.versions.is_some() || self.news.is_some() || self.save_to.is_some();
+        let over = self.dialog.is_some() || self.local_edit.is_some() || self.versions.is_some() || self.news.is_some() || self.save_to.is_some() || crate::party_log::showing().is_some();
         let typing = ctx.egui_wants_keyboard_input();
         let acts = keys::pressed(ctx);
         let (back, forward, escape) = ctx.input(|i| {
@@ -4736,6 +4737,7 @@ impl App {
             if invite_row(ui, "Invite someone") {
                 said = Some(invite(ui.ctx(), true));
             }
+            self.past_parties_ui(ui);
         } else {
             // (An older host doesn't say who is in its party: only how many.)
             let named = party.is_some();
@@ -7165,7 +7167,7 @@ fn song_line(ui: &mut Ui, t: &Track, dot: Color32, hint: Option<&str>) {
     }
 }
 
-fn pill(ui: &mut Ui, words: &str, on: bool, hint: &str) -> bool {
+pub(crate) fn pill(ui: &mut Ui, words: &str, on: bool, hint: &str) -> bool {
     let p = pal();
     let family = egui::TextStyle::Button.resolve(ui.style()).family;
     // An icon alone is a round button, the icon's ink on its centre.

@@ -70,6 +70,8 @@ mod views;
 mod settings;
 mod lastfm;
 mod stats;
+mod party_log;
+mod recap;
 mod remote;
 mod logo;
 mod update;
@@ -858,7 +860,9 @@ fn main() -> eframe::Result {
     if let Err(e) = &run {
         report_fatal(&format!("noobify could not open its window: {e}\n\nThis is often a graphics driver without OpenGL 2.0 or newer: a virtual machine, Remote Desktop, or a missing driver."), true);
     }
-    // A listening party hosted here carries on without this noobify, at once.
+    // What played in the party so far is written down, for its recap on the next start;
+    // and a listening party hosted here carries on without this noobify, at once.
+    party_log::closing();
     along::closing();
     // The window is closed and everything is saved: the moment to hand over to setup.
     update::finish();
@@ -4589,6 +4593,16 @@ impl App {
             crate::along::demo_party(coming.iter().map(|t| t.uri.clone()).collect());
             let queue = crate::args::all().skip_while(|a| a != "--party").nth(1).as_deref() == Some("queue");
             (self.show_queue, self.side_party) = (true, !queue);
+        }
+        // `--party-recap`: the recap of a made-up party, as one shows when your time in
+        // it ends; `--party-recap past` lists it in the party's view, under Past parties.
+        if crate::args::all().any(|a| a == "--party-recap") {
+            let past = crate::args::all().skip_while(|a| a != "--party-recap").nth(1).as_deref() == Some("past");
+            let songs = self.player.as_ref().map(|p| p.state.locked().queue.clone()).unwrap_or_default();
+            crate::party_log::demo_recap(&songs, !past);
+            if past {
+                (self.show_queue, self.side_party) = (true, true);
+            }
         }
         // `--fake-ask <name>` (any number of times): someone asking to listen along.
         let args: Vec<String> = crate::args::all().collect();
