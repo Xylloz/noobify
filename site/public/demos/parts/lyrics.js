@@ -87,10 +87,12 @@ export function mount(el) {
     show();
   });
 
-  // The lit line kept in the middle of the box (the box scrolls, never the page).
-  function centre(i, smooth) {
+  // The lit line kept where the first line starts, at the box's top padding, which
+  // the stylesheet sets (the box scrolls, never the page).
+  function follow(i, smooth) {
     const row = rows[Math.max(0, i)];
-    list.scrollTo({ top: row.offsetTop - list.clientHeight / 2 + row.offsetHeight / 2, behavior: smooth && !still.matches ? "smooth" : "auto" });
+    const lead = parseFloat(getComputedStyle(list).paddingTop) || 0;
+    list.scrollTo({ top: row.offsetTop - lead, behavior: smooth && !still.matches ? "smooth" : "auto" });
   }
   function show() {
     let at = -1;
@@ -103,7 +105,7 @@ export function mount(el) {
         row.classList.toggle("is-past", i < at);
         if (i !== at) for (const w of lines[i].words) w.el.style.setProperty("--p", i < at ? 1 : 0);
       });
-      centre(at, current !== -2);
+      follow(at, current !== -2);
       current = at;
     }
     if (at >= 0) {

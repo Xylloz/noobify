@@ -72,7 +72,9 @@
 /* The picture of whoever added it, on the cover's corner, as in the app's queue. */
 .nd-pa-cover .nd-pa-face { position: absolute; right: -5px; bottom: -5px; width: 20px; height: 20px; font-size: 9px; box-shadow: 0 0 0 2px var(--nd-bg); }
 .nd-pa-empty { font-size: 12px; color: var(--nd-dim); padding: 8px 4px; }
-.nd-pa-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
+/* Stretched taller than it needs, the spare room goes above the knock, which keeps to the foot. */
+.nd-party { display: flex; flex-direction: column; }
+.nd-pa-foot { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: auto; padding-top: 12px; }
 .nd-pa-join {
   font: inherit;
   font-size: 14px;

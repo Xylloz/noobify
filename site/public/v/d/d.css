@@ -158,6 +158,9 @@ body {
 
 img, video, picture { display: block; max-width: 100%; height: auto; }
 h1, h2, h3, p, ol, ul, dl, dd, figure, blockquote { margin: 0; }
+/* No word left alone on a line: headlines balanced, paragraphs evened out. */
+h1, h2, h3, summary, dt { text-wrap: balance; }
+p, dd, li, figcaption { text-wrap: pretty; }
 ol, ul { padding: 0; list-style: none; }
 a { color: inherit; }
 code, kbd { font-family: var(--mono); }
@@ -377,11 +380,13 @@ figcaption { margin-top: 12px; font-size: 0.9rem; color: var(--dim); line-height
 .tile h3 { font: 600 1.35rem/1.15 var(--sans); letter-spacing: -0.02em; }
 .tile-copy p:not(.tag):not(.onair):not(.aside) { margin-top: 8px; color: var(--dim); font-size: 0.95rem; line-height: 1.55; }
 .tag { font: 500 0.72rem/1 var(--mono); text-transform: uppercase; letter-spacing: 0.1em; color: var(--accent); margin-bottom: 10px; }
+/* A tag straight in a tile sits as close to its headline as one in .tile-copy. */
+.tile > .tag { margin-bottom: -8px; }
 .t-lib { background: linear-gradient(160deg, color-mix(in srgb, var(--violet) 12%, var(--glass)), var(--glass) 55%); }
 .t-party { background: linear-gradient(200deg, color-mix(in srgb, var(--sky) 10%, var(--glass)), var(--glass) 55%); }
 
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 14px; }
-.chips li { font: 500 0.75rem/1 var(--mono); padding: 7px 10px; border-radius: 999px; background: var(--glass-hi); border: 1px solid var(--line); color: var(--dim); }
+.chips li { text-wrap: balance; font: 500 0.75rem/1.3 var(--mono); padding: 7px 10px; border-radius: 999px; background: var(--glass-hi); border: 1px solid var(--line); color: var(--dim); }
 
 /* A crop of a screenshot: the picture scaled so the crop's width fills the frame,
    then moved by its own size to the crop's corner. */
@@ -409,7 +414,7 @@ figcaption { margin-top: 12px; font-size: 0.9rem; color: var(--dim); line-height
 .c-party { --cx: 0.52; --cy: 0.07; --cw: 0.48; --ar: 1.42; }
 .c-dig { --cx: 0.18; --cy: 0.07; --cw: 0.63; --ar: 1.95; }
 .c-search { --cx: 0.315; --cy: 0.012; --cw: 0.37; --ar: 12; }
-.c-stats { --cx: 0.19; --cy: 0.16; --cw: 0.6; --ar: 2.6; }
+.c-stats { --cx: 0.19; --cy: 0.16; --cw: 0.6; --ar: 2.4; }
 .media { border-radius: var(--r); overflow: hidden; border: 1px solid var(--line); background: #000; box-shadow: 0 16px 34px -22px var(--shade-deep); }
 .media video { width: 100%; aspect-ratio: 16 / 10; object-fit: cover; }
 
@@ -425,12 +430,15 @@ figcaption { margin-top: 12px; font-size: 0.9rem; color: var(--dim); line-height
   --demo-on-accent: var(--on-accent);
   --demo-radius: var(--r);
   --demo-font: var(--sans);
+  /* The lit lyric sits near the top of its box, not halfway down it. */
+  --demo-lyrics-height: 210px;
+  --demo-lyrics-lead: 16px;
 }
 [data-demo].demo-live > .demo-fallback { display: none; }
 
 /* Local first: where everything lives, written like a tape's J-card. */
 .jcard {
-  margin-block: auto; padding: 16px 16px 14px; border-radius: 6px;
+  margin-top: auto; padding: 16px 16px 14px; border-radius: 6px;
   background:
     linear-gradient(90deg, transparent 0 14px, var(--line) 14px 15px, transparent 15px) no-repeat,
     var(--surface);
@@ -473,10 +481,10 @@ figcaption { margin-top: 12px; font-size: 0.9rem; color: var(--dim); line-height
 }
 .onair-lamp { width: 8px; height: 8px; border-radius: 50%; background: #ff6d55; box-shadow: 0 0 10px #ff6d55; animation: onair 2.4s ease-in-out infinite; }
 @keyframes onair { 50% { opacity: 0.35; box-shadow: none; } }
-.radio-specs { display: flex; flex-wrap: wrap; gap: 24px; margin-top: 22px; }
-.radio-specs li { display: grid; gap: 4px; max-width: 13em; }
+.radio-specs { display: grid; grid-template-columns: repeat(2, minmax(0, 14em)); gap: 24px; margin-top: 22px; }
+.radio-specs li { display: grid; align-content: start; gap: 4px; }
 .radio-specs b { font: 400 2.3rem/1 var(--display); color: var(--accent); }
-.radio-specs span { font: 400 0.75rem/1.4 var(--mono); color: var(--dim); }
+.radio-specs span { font: 400 0.75rem/1.4 var(--mono); color: var(--dim); text-wrap: balance; }
 
 .dial {
   padding: 16px; border-radius: 14px;
@@ -517,7 +525,10 @@ figcaption { margin-top: 12px; font-size: 0.9rem; color: var(--dim); line-height
   background: conic-gradient(from 20deg, #2a3042, #151925, #2a3042, #151925, #2a3042);
   border: 1px solid var(--line-strong);
 }
-@media (min-width: 560px) { .dial-stations li:nth-child(n + 3) { display: block; } .dial-face { height: 160px; } }
+/* Four stations where the dial is wide enough for their names on a line or two:
+   a wide phone, and the full-width tile; beside the copy at tablet width, two. */
+@media (min-width: 560px) { .dial-face { height: 160px; } }
+@media (min-width: 560px) and (max-width: 719px), (min-width: 1080px) { .dial-stations li:nth-child(n + 3) { display: block; } }
 
 .crop-bar { border-radius: 999px; }
 .links { display: grid; gap: 6px; margin-top: 14px; }
@@ -547,7 +558,10 @@ kbd {
   .t-viz, .t-mini, .t-radio, .t-party { flex-direction: row; align-items: center; }
   .t-viz > *, .t-mini > *, .t-radio > *, .t-party > * { flex: 1 1 0; min-width: 0; }
   .t-viz .mount, .t-mini .mini-shot, .t-party .mount { margin-top: 0; }
-  .t-party { gap: 32px; align-items: flex-start; }
+  .t-party, .t-viz { gap: 32px; align-items: flex-start; }
+  /* Lyrics beside the taller tape: the panel takes the slack and its lines fill it. */
+  .t-lyrics > .mount { flex: 1 0 auto; display: flex; flex-direction: column; }
+  .t-lyrics .mount > :not(.demo-fallback) { flex: 1 0 auto; }
   .t-mini .mini-shot { align-self: center; }
   .t-radio { gap: 40px; padding: 32px; }
 }
@@ -556,16 +570,19 @@ kbd {
   .tile { padding: 26px; }
   .t-lib { grid-column: span 2; grid-row: span 2; }
   .t-lib h3 { font-size: 1.85rem; }
-  .t-lyrics { grid-column: span 1; }
-  .t-disk { grid-column: span 1; grid-row: span 2; }
-  .t-viz { grid-column: span 1; flex-direction: column; align-items: stretch; }
-  .t-viz > * { flex: 0 0 auto; }
-  .t-viz .mount { margin-top: auto; }
+  /* Beside the library: lyrics and the tape side by side, the visualiser across both
+     under them. */
+  .t-lyrics, .t-disk { grid-column: span 1; }
+  .t-viz { grid-column: span 2; }
   .t-party { grid-column: span 2; grid-row: span 2; flex-direction: column; align-items: stretch; gap: 18px; }
   .t-party > * { flex: 0 0 auto; }
   .t-party .mount { margin-top: auto; }
   .t-party .mount > :not(.demo-fallback) { flex: 1 0 auto; }
   .t-dig, .t-search, .t-stats, .t-mini, .t-foryou, .t-keys { grid-column: span 2; }
+  /* Beside the stats the mini player reads top down, its window at the foot. */
+  .t-mini { flex-direction: column; align-items: stretch; }
+  .t-mini > * { flex: 0 0 auto; }
+  .t-mini .mini-shot { margin-top: auto; align-self: flex-start; }
   .t-foryou .mini-list { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; }
   .t-foryou .mini-list div + div { padding-top: 0; border-top: 0; padding-left: 20px; border-left: 1px solid var(--line); }
   .t-radio { grid-column: span 4; padding: 40px 48px; gap: 64px; }
@@ -732,7 +749,7 @@ kbd {
 .get-logo { filter: drop-shadow(0 16px 30px rgba(155, 125, 255, 0.45)); }
 .get-card h2 { font: 400 clamp(3rem, 9vw, 5.6rem)/1 var(--display); }
 .get-card h2 em { color: var(--lamp); }
-.get-card > p { max-width: 32em; color: #d9d5ce; font-size: 1.05rem; }
+.get-card > p { max-width: 32em; color: #d9d5ce; font-size: 1.05rem; text-wrap: balance; }
 .get-card > .btn { margin-top: 8px; }
 .get-card .meta { font: 400 0.8rem/1.5 var(--mono); color: var(--dim); }
 .get-card .fine { max-width: 440px; font: 400 0.78rem/1.5 var(--mono); color: var(--dim); }
