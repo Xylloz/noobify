@@ -191,6 +191,8 @@ pub struct Meant {
     /// Spelled as the search is (letter case, accents and the like aside), not just
     /// close to it or the start of it.
     pub exact: bool,
+    /// Spotify or the catalogue know them (not only an uploads service).
+    pub on_record: bool,
 }
 
 /// Search words that say what kind of thing is wanted, not whose: a search of only
@@ -361,7 +363,7 @@ pub fn meant_artist(q: &str, spotify: &[Card], catalogue: &[Card], uploads: &[Tr
     same.sort_by_key(|n| (n.0, n.1));
     let mut card = same[0].2.clone();
     card.art = card.art.or_else(|| same.iter().find_map(|n| n.2.art.clone()));
-    Some(Meant { card, exact: how.0 == 0 })
+    Some(Meant { card, exact: how.0 == 0, on_record: matches!(same[0].0, Said::Spotify | Said::Catalogue) })
 }
 
 /// The artist's picture when no answer that named them had one: one seen already
@@ -390,12 +392,15 @@ pub fn album_exact(q: &str, album: &Card) -> bool {
 
 /// The search's top cards, the album and the artist it names: side by side when it
 /// names both, the artist first only when the search is their name spelled the same
-/// and only close to the album's title. Beside an album, an artist only close to the
-/// search is left out: one slip of the keys doesn't stand for two things ("icemans"
-/// is the album ICEMAN, not also an artist called Iceman). `true` marks the artist.
+/// and only close to the album's title. Beside an album, only an artist spelled the
+/// same whom Spotify or the catalogue know is shown: one slip of the keys doesn't
+/// stand for two things ("icemans" is the album ICEMAN, not also an artist called
+/// Iceman), and uploaders often name themselves after a record (a SoundCloud
+/// "ICEMANS"), which an album a record service knows by that name outweighs.
+/// `true` marks the artist.
 pub fn top_cards(q: &str, album: Option<&Card>, artist: Option<&Meant>) -> Vec<(bool, Card)> {
     let mut cards: Vec<(bool, Card)> = album.map(|a| (false, a.clone())).into_iter().collect();
-    if let Some(m) = artist.filter(|m| m.exact || album.is_none()) {
+    if let Some(m) = artist.filter(|m| (m.exact && m.on_record) || album.is_none()) {
         let first = album.is_some_and(|a| !album_exact(q, a));
         cards.insert(if first { 0 } else { cards.len() }, (true, m.card.clone()));
     }
@@ -612,6 +617,8 @@ pub(crate) mod tests {
             ("weezer", Answers { albums: vec![album("Weezer", "Weezer")], ..sp(&["Weezer"]) }, "artist:Weezer", "a self-titled album: the search is the artist's name"),
             ("icemans", Answers { albums: iceman(), ..sp(&["Drake"]) }, "album", "a slip from the album's title"),
             ("icemans", Answers { albums: iceman(), ..sp(&["Drake", "Iceman"]) }, "album", "one slip doesn't stand for two things: an artist only close is left out beside an album"),
+            ("icemans", Answers { albums: iceman(), uploads: vec![upload("ICEMANS", true)], ..sp(&["Drake"]) }, "album", "an uploader named after the album (seen live on SoundCloud) is left out beside it"),
+            ("icemans", sc(&["ICEMANS"]), "artist:ICEMANS", "without an album, a SoundCloud name spelled the same is the artist"),
             ("drake iceman", Answers { albums: iceman(), ..sp(&["Drake"]) }, "album", "artist and title: the album (its artist leads the Artists shelf)"),
             ("iceman", Answers { albums: iceman(), ..sp(&["Drake", "Iceman"]) }, "album+artist:Iceman", "both spelled the same: the album first"),
             ("icemen", Answers { albums: iceman(), ..sp(&["Icemen"]) }, "artist:Icemen+album", "the artist's name exactly, the album's only close: the artist first"),
