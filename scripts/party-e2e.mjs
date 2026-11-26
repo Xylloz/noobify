@@ -33,6 +33,7 @@
 import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import path from "node:path";
 
@@ -46,7 +47,7 @@ const exe = path.resolve(repo, arg("--exe", "target/e2e/release/noobify.exe"));
 const port = Number(arg("--port", "8799"));
 // Windows' own node, for the Discord stand-in (named pipes are Windows').
 const winNode = arg("--node", "/mnt/c/Program Files/nodejs/node.exe");
-const EMPTY_MS = 6000;
+const EMPTY_MS = Number(arg("--empty-ms", "6000")); // the relay's own: 75000 for the deployed one
 let site = arg("--relay", "");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const t = () => ((Date.now() - began) / 1000).toFixed(1).padStart(6);
@@ -136,7 +137,7 @@ async function startRelay() {
 const answer = (door, q, headers = {}) =>
   new Promise((ok) => {
     const u = new URL(`${site}/room/${door}?${q}`);
-    const r = http.request({ host: u.hostname, port: u.port, path: u.pathname + u.search, headers: { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "ZTJlIHRlc3Qga2V5IDEyMw==", ...headers } });
+    const r = (u.protocol === "https:" ? https : http).request({ host: u.hostname, port: u.port || undefined, path: u.pathname + u.search, headers: { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "ZTJlIHRlc3Qga2V5IDEyMw==", ...headers } });
     r.on("upgrade", (_, sock) => {
       sock.end();
       ok(101);
