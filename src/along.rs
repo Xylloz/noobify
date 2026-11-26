@@ -223,16 +223,136 @@ fn next_shared(next: &[Track]) -> Vec<Value> {
 /// by its title, artist and length alone: its file's place (the host's user name in
 /// it) never leaves here, nor its cover, which is a file here too. The file itself is
 /// never sent anywhere; listeners are told only this host can hear it.
+/// (A song this noobify plays as the same song as one of someone's own files, found
+/// here, goes by that file's name in the party: see `look_for`.)
 fn shareable(t: &Track) -> Track {
-    if crate::link::playable(&t.uri) {
+    if let Some(stands) = standing_for(&t.uri) {
+        return stands;
+    }
+    if crate::link::playable(&t.uri) || is_private(&t.uri) {
         return t.clone();
     }
     let known = |art: &Option<String>| art.clone().filter(|a| cover_from_known_place(a));
-    Track { uri: format!("{PRIVATE}{}", private_id(&t.uri)), name: t.name.clone(), artists: t.artists.clone(), album: t.album.clone(), art: known(&t.art), art_big: known(&t.art_big), duration_ms: t.duration_ms, ..Default::default() }
+    let shared = Track { uri: format!("{PRIVATE}{}", private_id(&t.uri)), name: t.name.clone(), artists: t.artists.clone(), album: t.album.clone(), art: known(&t.art), art_big: known(&t.art_big), duration_ms: t.duration_ms, ..Default::default() };
+    // Here, that name is this very file.
+    keep_found(&shared, Some(t.clone()));
+    shared
 }
 
-/// How a song only the host has is named to the room (see `shareable`).
+/// How a song of someone's own files is named to the room (see `shareable`).
 pub const PRIVATE: &str = "private:";
+
+/// Whether this is a song of someone's own files as the room names it: `PRIVATE` and
+/// its id (see `private_id`), nothing else.
+pub fn is_private(uri: &str) -> bool {
+    uri.strip_prefix(PRIVATE).is_some_and(|id| id.len() == 16 && id.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// The name the room knows the song playing here by (`uri`, as the player has it): its
+/// own, or for a file of this PC's, or a song found here for someone's file, that file's
+/// (see `shareable`).
+fn shared_uri(uri: &str) -> String {
+    if let Some(stands) = standing_for(uri) {
+        return stands.uri;
+    }
+    if crate::link::playable(uri) || is_private(uri) || uri.is_empty() {
+        return uri.to_owned();
+    }
+    format!("{PRIVATE}{}", private_id(uri))
+}
+
+// ---- Songs of someone's own files, in a party ----
+//
+// A file of anyone's own in a party (the host's, or a member's who picked it) goes by
+// its title, artist and length alone (see `shareable`): never the file, nor where it
+// is. Everyone else plays their own copy of the same song: a file of theirs that is
+// that very song (the same title and lead artist, and as long within a few seconds),
+// or else the record the catalogue knows by them, which plays the way any record does
+// (from the bank, Spotify, SoundCloud or YouTube, with the stand-ins while YouTube
+// limits this PC). Found nowhere, it isn't heard here: the party plays on, in time,
+// and the next song is heard as ever. The player looks for it as it starts the song
+// (see `PlayerHandle`'s `load`), and plays what it found in its place.
+
+/// What was found here for each song of someone's own files, the newest last: the song
+/// as the room names it, and what plays for it here (`None`: nothing), and when a
+/// "nothing" was found (looked for again after a while: the catalogue may have been
+/// out of reach).
+static FOUND: Mutex<Vec<(Track, Option<Track>, Instant)>> = Mutex::new(Vec::new());
+
+/// How long a song found nowhere is taken to be nowhere before it is looked for again.
+const NOT_FOUND_FOR: Duration = Duration::from_secs(120);
+
+fn keep_found(shared: &Track, here: Option<Track>) {
+    let mut found = FOUND.lock().unwrap();
+    if found.iter().any(|(s, h, _)| s.uri == shared.uri && h.as_ref().map(|h| &h.uri) == here.as_ref().map(|h| &h.uri)) {
+        return;
+    }
+    found.retain(|(s, ..)| s.uri != shared.uri);
+    found.push((shared.clone(), here, Instant::now()));
+    let extra = found.len().saturating_sub(300);
+    found.drain(..extra);
+}
+
+/// The song of someone's own files that the song `uri` here plays for, if it does.
+fn standing_for(uri: &str) -> Option<Track> {
+    FOUND.lock().unwrap().iter().rev().find(|(_, h, _)| h.as_ref().is_some_and(|h| h.uri == uri)).map(|(s, ..)| s.clone())
+}
+
+/// What plays here for a song of someone's own files, if it was looked for yet (and
+/// not too long ago, when it was found nowhere): `Some(None)` for nothing.
+pub fn found(t: &Track) -> Option<Option<Track>> {
+    FOUND.lock().unwrap().iter().rev().find(|(s, ..)| s.uri == t.uri).filter(|(_, h, at)| h.is_some() || at.elapsed() < NOT_FOUND_FOR).map(|(_, h, _)| h.clone())
+}
+
+/// Looks for what plays here for a song of someone's own files (see above), and keeps
+/// what it found. Blocks (it may ask the catalogue): not on the window's thread.
+pub fn look_for(t: &Track) -> Option<Track> {
+    if let Some(found) = found(t) {
+        return found;
+    }
+    let here = find_here(t, &crate::local::all(), |uri| !crate::local::missing(uri));
+    note(&match &here {
+        Some(h) if crate::local::is_local(&h.uri) => format!("{} plays here from a file of this PC's", t.name),
+        Some(h) => format!("{} plays here as {}", t.name, h.uri),
+        None => format!("{} isn't anywhere here", t.name),
+    });
+    keep_found(t, here.clone());
+    here
+}
+
+/// `look_for`'s finding, among the files of this PC's (`files`): the very file (this
+/// noobify's own song), else a file that is the same song and still `there`, else the
+/// catalogue's record.
+fn find_here(t: &Track, files: &[Track], there: impl Fn(&str) -> bool) -> Option<Track> {
+    if !is_private(&t.uri) {
+        return None;
+    }
+    if let Some(mine) = files.iter().find(|f| crate::local::is_local(&f.uri) && format!("{PRIVATE}{}", private_id(&f.uri)) == t.uri) {
+        return Some(mine.clone());
+    }
+    if let Some(copy) = files.iter().find(|f| very_song(t, f) && there(&f.uri)) {
+        return Some(copy.clone());
+    }
+    // (A test of the party asks no catalogue: it says which records there are.)
+    #[cfg(feature = "e2e")]
+    return crate::e2e::releases().into_iter().find(|r| very_song(t, r));
+    #[cfg(not(feature = "e2e"))]
+    crate::catalog::find(&t.artists, &t.name).filter(|r| very_song(t, r))
+}
+
+/// Whether `c` is the very song `want` is, strictly: the same title (case, marks and
+/// what is in brackets aside, but never another take of it: a remix, a live one), by
+/// the same lead artist, and as long within 3 s (both lengths known).
+pub fn very_song(want: &Track, c: &Track) -> bool {
+    let (a, b) = (crate::lyrics::norm(&want.name), crate::lyrics::norm(&c.name));
+    want.duration_ms > 0
+        && c.duration_ms > 0
+        && want.duration_ms.abs_diff(c.duration_ms) <= 3000
+        && !a.is_empty()
+        && a == b
+        && !crate::standin::another_take(&want.name, &c.name)
+        && crate::catalog::one_artist(&crate::catalog::by(want), &crate::catalog::by(c))
+}
 
 /// The name the room knows a file of this PC's by: the same for the same file, and
 /// nothing anyone could work back to its place. A hash of the place alone could be:
@@ -279,6 +399,7 @@ fn share(now: Option<(&Track, u32, bool)>, next: &[Track], cue: Option<Option<i6
     }
     let mut shared = SHARED.lock().unwrap();
     let said = now.map(|(track, pos, playing)| {
+        let track = shareable(track);
         let playing = cue.map_or(playing, |start| start.is_some());
         let mut start = now_ms() - pos as i64;
         if let Some(was) = shared.as_ref().filter(|was| was["track"]["uri"] == track.uri.as_str() && was["playing"] == playing) {
@@ -294,7 +415,9 @@ fn share(now: Option<(&Track, u32, bool)>, next: &[Track], cue: Option<Option<i6
         // `ctl`: this host carries out what its listeners ask (older ones don't).
         // `next`: the host's queue, which its listeners see as the room's.
         // `party`: who is in it, and whether everyone steers it (see `Party`).
-        let mut now = json!({"track": shareable(track), "start": start, "playing": playing, "ctl": true, "next": next_shared(next), "party": party_shared()});
+        // `list`: who played the list the party plays from, and by which ask (see `LIST`).
+        let list = LIST.lock().unwrap().clone();
+        let mut now = json!({"track": track, "start": start, "playing": playing, "ctl": true, "next": next_shared(next), "party": party_shared(), "list": {"by": list.0, "n": list.1}});
         if cue == Some(None) {
             now["cue"] = json!(true);
         }
@@ -368,7 +491,9 @@ const START_LEAD: i64 = 350;
 
 /// A song the host holds at its start for its party to start together.
 struct Cue {
+    /// The song as the player has it, and as the room names it (see `shared_uri`).
     uri: String,
+    shared: String,
     began: Instant,
     /// When it starts (ms since 1970, on the host's clock), once that is named.
     start: Option<i64>,
@@ -396,9 +521,10 @@ static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// while any of its listeners can start songs with it; a listener, the room's song it
 /// was told to (see `carry_out`).
 pub fn hold_start(uri: &str) -> bool {
+    let shared = shared_uri(uri);
     let hold = if following().is_some() {
         let mut next = HOLD_NEXT.lock().unwrap();
-        let hold = *next == uri;
+        let hold = !next.is_empty() && (*next == uri || *next == shared);
         if hold {
             next.clear();
         }
@@ -410,9 +536,10 @@ pub fn hold_start(uri: &str) -> bool {
             roster.iter().any(|(by, _)| synced.iter().any(|(b, _)| b == by))
         };
         // (Not the song the room has already: that one starting over.)
-        let again = SHARED.lock().unwrap().as_ref().is_some_and(|s| s["track"]["uri"] == uri);
-        let hold = synced && !again && !DEMO.load(Ordering::Relaxed) && HOST_IN.load(Ordering::Relaxed) && crate::link::playable(uri);
-        *CUE.lock().unwrap() = hold.then(|| Cue { uri: uri.to_owned(), began: Instant::now(), start: None });
+        let again = SHARED.lock().unwrap().as_ref().is_some_and(|s| s["track"]["uri"] == shared.as_str());
+        // (A file of this PC's too: everyone else plays their own copy of its song.)
+        let hold = synced && !again && !DEMO.load(Ordering::Relaxed) && HOST_IN.load(Ordering::Relaxed) && (crate::link::playable(uri) || crate::local::is_local(uri));
+        *CUE.lock().unwrap() = hold.then(|| Cue { uri: uri.to_owned(), shared, began: Instant::now(), start: None });
         hold
     };
     *HOLDING.lock().unwrap() = if hold { uri.to_owned() } else { String::new() };
@@ -432,16 +559,23 @@ pub fn primed(uri: &str) -> bool {
     held
 }
 
+/// Whether `held`, the song held here (as the player has it), is the song `uri`, as the
+/// player or the room names it (see `shared_uri`).
+fn held_is(held: &str, uri: &str) -> bool {
+    !uri.is_empty() && !held.is_empty() && (held == uri || shared_uri(held) == uri)
+}
+
 /// Whether the song is held here, ready (see `primed`).
 fn is_primed(uri: &str) -> bool {
-    !uri.is_empty() && *PRIMED.lock().unwrap() == uri
+    let primed = PRIMED.lock().unwrap().clone();
+    held_is(&primed, uri)
 }
 
 /// Starts the song held here for the party, if it still is.
 fn let_go(uri: &str) {
     {
         let mut holding = HOLDING.lock().unwrap();
-        if *holding != uri || uri.is_empty() {
+        if !held_is(&holding, uri) {
             return;
         }
         holding.clear();
@@ -462,14 +596,14 @@ fn let_go_any() {
 /// The host's part: names the held song's start once everyone has it ready (see
 /// `Cue`), and lets it go here then.
 fn start_when_ready() {
-    let Some((uri, began)) = CUE.lock().unwrap().as_ref().filter(|c| c.start.is_none()).map(|c| (c.uri.clone(), c.began)) else { return };
+    let Some((uri, shared, began)) = CUE.lock().unwrap().as_ref().filter(|c| c.start.is_none()).map(|c| (c.uri.clone(), c.shared.clone(), c.began)) else { return };
     // (The host's own player not waited for once it can't play the song.)
     let here = is_primed(&uri)
         || crate::remote::player().is_some_and(|p| {
             let s = p.state.lock().unwrap();
             s.failed && s.current().is_some_and(|t| t.uri == uri)
         });
-    let everyone = all_ready(&ROSTER.lock().unwrap(), &SYNCED.lock().unwrap(), &uri);
+    let everyone = all_ready(&ROSTER.lock().unwrap(), &SYNCED.lock().unwrap(), &shared);
     let waited = began.elapsed();
     if !(here && everyone) && waited < CUE_MOST {
         return;
@@ -479,7 +613,17 @@ fn start_when_ready() {
         Some(c) => c.start = Some(start),
         None => return,
     }
-    note(&format!("the party starts the song together, {} ms after it was chosen{}", waited.as_millis() + START_LEAD as u128, if here && everyone { "" } else { " (not waiting for everyone any longer)" }));
+    // (Who it didn't wait for any longer, by name.)
+    let late: Vec<String> = {
+        let synced = SYNCED.lock().unwrap();
+        let roster = ROSTER.lock().unwrap();
+        let mut late: Vec<String> = roster.iter().filter(|(by, _)| !all_ready(&[(by.clone(), Member::default())], &synced, &shared)).map(|(_, m)| m.name.clone()).collect();
+        if !here {
+            late.insert(0, "this noobify".into());
+        }
+        late
+    };
+    note(&format!("the party starts the song together, {} ms after it was chosen{}", waited.as_millis() + START_LEAD as u128, if here && everyone { String::new() } else { format!(" (not waiting for {} any longer)", late.join(", ")) }));
     WAKE.notify_one();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(START_LEAD as u64));
@@ -1301,7 +1445,8 @@ pub const GETTING_READY: &str = "Getting the song ready";
 /// (In these words since 0.4.5, which older noobifys say too.)
 pub const STOOD_IN: &str = "Playing from SoundCloud";
 pub const CANT: &str = "Can't play this one";
-/// A listener's word for a song from the host's own files, which only the host hears.
+/// An older listener's word for a song from the host's own files, which it couldn't
+/// hear (a song of someone's files is now played from each one's own copy, or is `CANT`).
 pub const HOST_ONLY: &str = "A song from the host's PC, which only they can hear";
 
 /// A member's state in a few more words, for when the pointer rests on them.
@@ -1310,7 +1455,7 @@ pub fn status_in_full(status: &str) -> Option<&'static str> {
         PLAYING => Some("the song is playing for them, in time with the party"),
         GETTING_READY => Some("their noobify is getting the song ready: it plays for them in a moment"),
         STOOD_IN => Some("YouTube is limiting their PC for a while, so the song plays for them from SoundCloud"),
-        CANT => Some("the song won't play on their PC (YouTube may be limiting it); they hear the next one"),
+        CANT => Some("the song won't play on their PC (no copy of it found there, or YouTube limiting it); they hear the next one"),
         _ => None,
     }
 }
@@ -1372,6 +1517,12 @@ fn public_id(by: &str) -> String {
     use sha2::Digest;
     let hash = sha2::Sha256::digest(format!("noobify member {by}").as_bytes());
     hash[..6].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Who this noobify is to the party it listens along in (see `public_id`), if it does.
+#[cfg(feature = "e2e")]
+pub fn my_public_id() -> Option<String> {
+    following().map(|f| public_id(&f.by))
 }
 
 /// The listener's name and picture, as their noobify has them (see `set_me`).
@@ -1795,6 +1946,18 @@ fn face_later(id: &str, pic: Option<&str>, hand_on: bool) {
 /// songs by. A few hundred at most.
 static ADDED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
+/// Who played the list the host's party plays from (a member's id, or the host's),
+/// and the number of the ask they played it by (the host's own: 0). A member sends
+/// more of their list only while it is still the party's (see `Listening::list_more`).
+static LIST: Mutex<(String, u64)> = Mutex::new((String::new(), 0));
+
+/// The host played a list itself, in its party: the party plays from the host's list.
+pub fn host_listed(tracks: &[Track]) {
+    *LIST.lock().unwrap() = (HOST.to_owned(), 0);
+    let mut all = ADDED.lock().unwrap();
+    all.retain(|(u, _)| !tracks.iter().any(|t| t.uri == *u));
+}
+
 fn added(uri: &str, by: &str) {
     let mut all = ADDED.lock().unwrap();
     all.retain(|(u, _)| u != uri);
@@ -1805,8 +1968,10 @@ fn added(uri: &str, by: &str) {
 
 /// Who in the party added the song `uri` to its queue: a member's id, or the host's.
 /// For the host's own queue; a listener's comes with the room's (`room_queue`).
+/// (Someone's file goes by its name in the party: see `shared_uri`.)
 pub fn added_by(uri: &str) -> String {
-    ADDED.lock().unwrap().iter().rev().find(|(u, _)| u == uri).map_or_else(|| HOST.to_owned(), |(_, by)| by.clone())
+    let shared = shared_uri(uri);
+    ADDED.lock().unwrap().iter().rev().find(|(u, _)| *u == uri || *u == shared).map_or_else(|| HOST.to_owned(), |(_, by)| by.clone())
 }
 
 /// Whether an ask is one that steers the party (rather than adding to it): only the
@@ -1986,9 +2151,31 @@ fn knock_at(door: &str, stop: &AtomicBool) -> Result<String, &'static str> {
 /// something a listener may ask.
 fn obey(ask: &Value) {
     let Some(player) = crate::remote::player() else { return };
-    // A song from a listener: only one any noobify can play, and its cover only from
-    // the places covers come from (this noobify fetches it).
-    let song = |v: &Value| heard_track(v).filter(|t| crate::link::playable(&t.uri));
+    // A song from a listener: only one any noobify can play or find (someone's file goes
+    // by its name, title and length alone: see `shareable`), and its cover only from the
+    // places covers come from (this noobify fetches it).
+    let song = |v: &Value| heard_track(v).filter(|t| crate::link::playable(&t.uri) || is_private(&t.uri));
+    // A listener's own file to play now: played only once a copy of its song is found
+    // here, to keep the party's time by (looked for first, away from the room's thread).
+    if ask["do"] == "song"
+        && let Some(t) = song(&ask["track"]).filter(|t| is_private(&t.uri))
+    {
+        match found(&t) {
+            None => {
+                let ask = ask.clone();
+                std::thread::spawn(move || {
+                    look_for(&t);
+                    obey(&ask);
+                });
+                return;
+            }
+            Some(None) => {
+                note(&format!("a listener's {} isn't played: no copy of it was found here", t.name));
+                return;
+            }
+            Some(Some(_)) => {}
+        }
+    }
     let (playing, ended, there, current) = {
         let s = player.state.lock().unwrap();
         (s.playing, s.ended, s.current().is_some(), s.current().map(|t| t.uri.clone()))
@@ -2060,6 +2247,21 @@ fn obey(ask: &Value) {
             if let Some(by) = &by {
                 added(&t.uri, by);
             }
+            // Played from a list (a newer member's always says, if only with none): the
+            // rest of it is what the party plays next, after what anyone queued
+            // themselves, as a list played here is (see `PlayerHandle::play_tracks`).
+            if let Some(list) = ask["list"].as_array() {
+                let list: Vec<Track> = list.iter().filter_map(song).take(LIST_WINDOW).collect();
+                if let Some(by) = &by {
+                    for t in &list {
+                        added(&t.uri, by);
+                    }
+                }
+                note(&format!("the party plays on from their list ({} more of it)", list.len()));
+                *LIST.lock().unwrap() = (by.clone().unwrap_or_default(), ask["seq"].as_u64().unwrap_or(0));
+                player.play_list_now(t, list);
+                return;
+            }
             if there {
                 // Played now, ahead of the host's own queue, which carries on after it.
                 player.enqueue(t, true);
@@ -2067,6 +2269,23 @@ fn obey(ask: &Value) {
             } else {
                 player.play_tracks(vec![t], 0);
             }
+        }
+        // More of the list a member played, while the party still plays from it: it
+        // goes on after the rest of it.
+        "more" => {
+            let list = LIST.lock().unwrap().clone();
+            if by.as_ref().is_none_or(|b| *b != list.0) || ask["list"].as_u64() != Some(list.1) {
+                note("more of a list the party no longer plays from isn't added");
+                return;
+            }
+            let tracks: Vec<Track> = ask["tracks"].as_array().into_iter().flatten().take(LIST_WINDOW).filter_map(song).collect();
+            if let Some(by) = &by {
+                for t in &tracks {
+                    added(&t.uri, by);
+                }
+            }
+            note(&format!("more of their list: {} songs", tracks.len()));
+            player.append_list(tracks);
         }
         "queue" => {
             let tracks: Vec<Track> = ask["tracks"].as_array().into_iter().flatten().take(MOST_ASKED).filter_map(song).take(room()).collect();
@@ -2221,11 +2440,93 @@ pub enum Ask {
     Seek(u32),
     Next,
     Prev,
-    Song(Track),
+    /// A list played from the song at `at` (a playlist, an album, a page's songs): as
+    /// alone, that song now, and the rest of the list after it.
+    Play(Vec<Track>, usize),
+    /// More of the list playing, come since it was played (see `Ask::Play`).
+    More(Vec<Track>),
     Queue(Vec<Track>, bool),
     /// The song `uri` at place `at` among the room's songs to come: taken out, or moved to `to`.
     Drop(String, usize),
     Move(String, usize, usize),
+}
+
+/// The most of a list played in a party that goes with its first song: as many as fit
+/// one message, and no more than this. The rest goes as the party gets to it (see
+/// `Listening::list_more`).
+const LIST_WINDOW: usize = 50;
+
+/// A song as it is sent to the host, small (a queue's row's worth: see `next_shared`),
+/// and only one any noobify can play or find (see `shareable`). `None` for any other.
+fn sendable(t: &Track) -> Option<Value> {
+    // (Someone's own file: one of this PC's, or one in a Spotify playlist.)
+    let file = crate::local::is_local(&t.uri) || t.uri.starts_with("spotify:local:");
+    if t.unloaded() || !(crate::link::playable(&t.uri) || is_private(&t.uri) || file) {
+        return None;
+    }
+    let t = shareable(t);
+    let v = json!({"uri": t.uri, "name": t.name, "artists": t.artists, "album": t.album, "art": t.art, "duration_ms": t.duration_ms});
+    (v.to_string().len() < 1000).then_some(v)
+}
+
+/// As many of these songs as fit one message to the relay (`most` at most), sendable
+/// (see `sendable`), and how many of them were gone through to find those.
+fn window(tracks: &[Track], most: usize) -> (Vec<Value>, usize) {
+    let (mut size, mut out, mut used) = (0, Vec::new(), 0);
+    for t in tracks {
+        if out.len() >= most {
+            break;
+        }
+        if let Some(v) = sendable(t) {
+            let len = v.to_string().len() + 1;
+            if size + len >= 6000 {
+                break;
+            }
+            size += len;
+            out.push(v);
+        }
+        used += 1;
+    }
+    (out, used)
+}
+
+/// The rest of the list this listener played in the party, not sent yet (see
+/// `Listening::list_more`): the number of the ask that played it, and its songs.
+static LIST_REST: Mutex<Option<(u64, Vec<Track>)>> = Mutex::new(None);
+
+/// Whose list the room's party plays from, as its host last said (see `LIST`).
+static ROOM_LIST: Mutex<(String, u64)> = Mutex::new((String::new(), 0));
+
+/// A song (with its list: see `Ask::Play`) the listener picked while only the host
+/// steers their party, waiting for them to say whether to leave the party to play it.
+static LEAVE_ASKED: Mutex<Option<(Vec<Track>, usize)>> = Mutex::new(None);
+
+fn offer_leave(tracks: Vec<Track>, at: usize) {
+    if tracks.get(at).is_none() {
+        return;
+    }
+    note("asking whether to leave the party to play a song");
+    *LEAVE_ASKED.lock().unwrap() = Some((tracks, at));
+    crate::remote::repaint();
+}
+
+/// The song the listener is being asked about: "Leave the party to play this?".
+pub fn leave_asked() -> Option<Track> {
+    LEAVE_ASKED.lock().unwrap().as_ref().and_then(|(tracks, at)| tracks.get(*at).cloned())
+}
+
+/// Their answer: leave the party, and play it (with its list, as alone); or stay, and
+/// it isn't played.
+pub fn answer_leave(leave_party: bool) {
+    let Some((tracks, at)) = LEAVE_ASKED.lock().unwrap().take() else { return };
+    if !leave_party {
+        note("staying in the party");
+        return;
+    }
+    leave();
+    if let Some(player) = crate::remote::player() {
+        player.play_tracks(tracks, at);
+    }
 }
 
 /// Whether this listener may steer the party it is in: skip, pause, jump, change the
@@ -2243,15 +2544,36 @@ pub fn ask(what: Ask) -> bool {
     if CARRYING.with(|c| c.get()) {
         return false;
     }
-    let Some(f) = following().filter(|f| f.ctl.load(Ordering::Relaxed)) else { return false };
-    let fits = |t: &Track| serde_json::to_string(t).map_or(0, |s| s.len()) < 2000;
-    // Only the host steers (unless they let everyone): a song to play now joins the
-    // queue, as anyone's may; skipping, pausing and jumping are the host's.
-    let what = match what {
-        Ask::Song(t) if !may_steer() => {
-            say("Added to the party's queue: only the host skips songs in this party");
-            Ask::Queue(vec![t], false)
+    let Some(f) = following() else { return false };
+    let ctl = f.ctl.load(Ordering::Relaxed);
+    // A song picked to play now is the party's next song, when this listener steers the
+    // party (one of their own files too: everyone else plays their own copy of it). When
+    // only the host does (or an older host, which takes no asks), it would be the
+    // listener's alone, out of the party: they're asked first, and nothing leaves
+    // without their yes (see `leave_asked`).
+    match what {
+        Ask::Play(tracks, at) if !ctl || !may_steer() => {
+            offer_leave(tracks, at);
+            return true;
         }
+        // (More of a list asked about: it goes with it.)
+        Ask::More(tracks) if !ctl || !may_steer() => {
+            if let Some((list, _)) = LEAVE_ASKED.lock().unwrap().as_mut() {
+                list.extend(tracks);
+            }
+            return true;
+        }
+        Ask::More(tracks) => {
+            if let Some((_, rest)) = LIST_REST.lock().unwrap().as_mut() {
+                rest.extend(tracks);
+            }
+            return true;
+        }
+        _ if !ctl => return false,
+        _ => {}
+    }
+    // Skipping, pausing and jumping are the host's, unless they let everyone.
+    let what = match what {
         Ask::Queue(tracks, true) if !may_steer() => Ask::Queue(tracks, false),
         Ask::Toggle | Ask::Seek(_) | Ask::Next | Ask::Prev | Ask::Drop(..) | Ask::Move(..) if !may_steer() => {
             say("Only the host can skip, pause or change the queue in this party");
@@ -2259,24 +2581,28 @@ pub fn ask(what: Ask) -> bool {
         }
         what => what,
     };
+    let seq = ASKED.fetch_add(1, Ordering::Relaxed);
     let mut msg = match what {
         Ask::Toggle => json!({"do": if f.playing.load(Ordering::Relaxed) { "pause" } else { "play" }}),
         Ask::Seek(ms) => json!({"do": "seek", "ms": ms}),
         Ask::Next => json!({"do": "next"}),
         Ask::Prev => json!({"do": "prev"}),
-        Ask::Song(t) if fits(&t) && crate::link::playable(&t.uri) => json!({"do": "song", "track": t}),
+        // The song, and as much of the rest of its list as goes with it (`list`: it
+        // replaces what the party plays next of the last list played, not what anyone
+        // queued themselves); the rest is kept here for later.
+        Ask::Play(tracks, at) => {
+            let Some(song) = tracks.get(at).and_then(sendable) else {
+                say("That song can't be played in the party");
+                return true;
+            };
+            let rest = tracks.get(at + 1..).unwrap_or_default();
+            let (list, used) = window(rest, LIST_WINDOW);
+            *LIST_REST.lock().unwrap() = Some((seq, rest[used..].to_vec()));
+            json!({"do": "song", "track": song, "list": list})
+        }
         Ask::Queue(tracks, next) => {
             // As many as fit in one message to the relay.
-            let mut size = 0;
-            let tracks: Vec<Track> = tracks
-                .into_iter()
-                .filter(|t| fits(t) && crate::link::playable(&t.uri))
-                .take(MOST_ASKED)
-                .take_while(|t| {
-                    size += serde_json::to_string(t).map_or(0, |s| s.len()) + 1;
-                    size < 6000
-                })
-                .collect();
+            let (tracks, _) = window(&tracks, MOST_ASKED);
             if tracks.is_empty() {
                 return true;
             }
@@ -2284,15 +2610,14 @@ pub fn ask(what: Ask) -> bool {
         }
         Ask::Drop(uri, at) => json!({"do": "drop", "uri": uri, "at": at}),
         Ask::Move(uri, at, to) => json!({"do": "move", "uri": uri, "at": at, "to": to}),
-        // A song that can't be sent: played here, which leaves the room.
-        Ask::Song(_) => return false,
+        Ask::More(_) => return true,
     };
     let song = f.song.lock().unwrap().clone();
     if !song.is_empty() {
         msg["uri"] = json!(song);
     }
     msg["by"] = json!(f.by);
-    msg["seq"] = json!(ASKED.fetch_add(1, Ordering::Relaxed));
+    msg["seq"] = json!(seq);
     note(&format!("asking the host: {}", msg["do"]));
     f.asks.send(json!({"ask": msg})).is_ok()
 }
@@ -2309,6 +2634,9 @@ pub fn leave() {
     if let Some(f) = FOLLOWING.lock().unwrap().take() {
         *ROOM_QUEUE.lock().unwrap() = None;
         *ROOM_PARTY.lock().unwrap() = None;
+        // (Nothing is asked of the party now: not whether to leave it.)
+        *LEAVE_ASKED.lock().unwrap() = None;
+        *LIST_REST.lock().unwrap() = None;
         FACES_FOR.fetch_add(1, Ordering::Relaxed);
         *FACES.lock().unwrap() = None;
         f.stop.store(true, Ordering::Relaxed);
@@ -2494,6 +2822,8 @@ struct Listening {
     host_was: Option<String>,
     /// The party's next songs, as last fetched ahead for (see `PlayerHandle::fetch_ahead`).
     readied: Vec<String>,
+    /// When more of the listener's list was last sent (see `list_more`).
+    more_at: Option<Instant>,
     /// The songs the listener asked to play, here at once, as the room hasn't yet said
     /// it plays them (see `cue_mine`): the newest last; when the first was; and the
     /// room's own song as it was then, to go back to.
@@ -2552,7 +2882,7 @@ fn hello_msg(by: &str, name: &str, status: &str, pic: Option<Option<Arc<Vec<u8>>
 
 impl Listening {
     fn new(f: Follow) -> Listening {
-        Listening { f, along: None, clock: Clock::default(), alone_since: None, host_was: None, readied: Vec::new(), cued: Vec::new(), cued_at: None, before: None }
+        Listening { f, along: None, clock: Clock::default(), alone_since: None, host_was: None, readied: Vec::new(), more_at: None, cued: Vec::new(), cued_at: None, before: None }
     }
 
     async fn run(&mut self, mut ws: Ws, asked: &mut tokio::sync::mpsc::UnboundedReceiver<Value>) -> Listened {
@@ -2669,6 +2999,15 @@ impl Listening {
         let track = heard_track(&now["track"])?;
         // (An older host shares no queue: none is shown rather than an empty one.)
         *ROOM_QUEUE.lock().unwrap() = Some(queue_heard(&now["next"])).filter(|_| now.get("next").is_some());
+        // Whose list the party plays from, and by which ask (see `LIST`): another's now,
+        // what was left of this listener's goes.
+        let list = (now["list"]["by"].as_str().unwrap_or_default().chars().take(16).collect::<String>(), now["list"]["n"].as_u64().unwrap_or(0));
+        let mine = list.0 == public_id(&f.by);
+        // (Not while a list just played isn't taken up by the host yet.)
+        if self.cued.is_empty() && now.get("list").is_some() && LIST_REST.lock().unwrap().as_ref().is_some_and(|(n, _)| !mine || *n != list.1) {
+            *LIST_REST.lock().unwrap() = None;
+        }
+        *ROOM_LIST.lock().unwrap() = list;
         // (Nor who is in the party: only how many.)
         let party = party_heard(&now["party"], f.listeners.load(Ordering::Relaxed), &public_id(&f.by));
         // Another host now: who.
@@ -2755,7 +3094,7 @@ impl Listening {
             Some("next") => room_queue().and_then(|q| q.into_iter().next()).map(|(t, _)| t),
             _ => None,
         };
-        let Some(track) = track.filter(|t| crate::link::playable(&t.uri)) else { return };
+        let Some(track) = track.filter(|t| crate::link::playable(&t.uri) || is_private(&t.uri)) else { return };
         self.cued.retain(|u| *u != track.uri);
         self.cued.push(track.uri.clone());
         self.cued_at.get_or_insert_with(Instant::now);
@@ -2763,6 +3102,29 @@ impl Listening {
         if self.before.is_none() {
             self.before = was;
         }
+    }
+
+    /// More of the list this listener played in the party, for the host, once the party
+    /// is near the end of what it was sent of it (fewer than `LIST_LOW` songs to come),
+    /// while it still plays from it (see `LIST`). A few seconds apart at most, for the
+    /// host's word of the last to come back.
+    fn list_more(&mut self) -> Option<Value> {
+        const LIST_LOW: usize = 10;
+        if self.more_at.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) || room_queue().is_none_or(|q| q.len() >= LIST_LOW) {
+            return None;
+        }
+        let mut rest = LIST_REST.lock().unwrap();
+        let (n, songs) = rest.as_mut().filter(|(n, s)| !s.is_empty() && *ROOM_LIST.lock().unwrap() == (public_id(&self.f.by), *n))?;
+        let (tracks, used) = window(songs, LIST_WINDOW);
+        songs.drain(..used);
+        let n = *n;
+        drop(rest);
+        self.more_at = Some(Instant::now());
+        if tracks.is_empty() {
+            return None;
+        }
+        note(&format!("sending more of the list: {} songs", tracks.len()));
+        Some(json!({"ask": {"do": "more", "list": n, "tracks": tracks, "by": self.f.by, "seq": ASKED.fetch_add(1, Ordering::Relaxed)}}))
     }
 
     /// Keeps the player with the room, and says hello. `Some` when the room is done with.
@@ -2785,13 +3147,23 @@ impl Listening {
             note("the room didn't play the song asked for: back to its own");
             if let Some(a) = &self.along {
                 let_go(&a.track.uri);
+                // (A file of the listener's own is played only once the host has a copy
+                // of its song to keep the party's time by: see `obey`.)
+                if is_private(&a.track.uri) {
+                    say(&format!("{} wasn't played in the party: the host has no copy of it", a.track.name));
+                }
             }
             self.along = self.before.take().map(|b| Along::new(b.track, b.start, b.playing, false));
             (self.cued, self.cued_at) = (Vec::new(), None);
         }
         if !self.carry() {
-            // The listener played something of their own.
+            // The listener paused an older host's song (see `carry_out`).
             return Some(Listened::Done);
+        }
+        if let Some(more) = self.list_more()
+            && !put(ws, Message::text(more.to_string())).await
+        {
+            return Some(Listened::Lost);
         }
         let f = &self.f;
         // Said once the host is known to take asks (an older one has nothing to do with
@@ -2848,9 +3220,6 @@ fn all_ready(roster: &[(String, Member)], synced: &[(String, String)], uri: &str
 
 /// What a listener says of how the room's song plays for them, for the party's list.
 fn status_of(a: &Along) -> String {
-    if a.cant && !crate::link::playable(&a.track.uri) {
-        return HOST_ONLY.into();
-    }
     if a.cant {
         return CANT.into();
     }
@@ -2859,7 +3228,7 @@ fn status_of(a: &Along) -> String {
     let current = s.current().cloned();
     let (loading, failed, playing) = (s.loading, s.failed, s.playing);
     drop(s);
-    let ours = a.asked.is_some() && current.as_ref().is_some_and(|t| t.uri == a.track.uri);
+    let ours = a.asked.is_some() && current.as_ref().is_some_and(|t| t.uri == a.track.uri || shared_uri(&t.uri) == a.track.uri);
     // (The room's song is over here, and the host's next on its way: nothing to say.)
     if a.asked.is_some() && current.is_none() {
         return String::new();
@@ -2880,7 +3249,18 @@ fn take_over(f: &Follow, key: &str, along: Option<&Along>) {
     OPEN.store(party.as_ref().is_none_or(|p| p.open), Ordering::Relaxed);
     // A song held here for the room to start goes on now: this noobify starts them.
     let_go_any();
-    let queue = ROOM_QUEUE.lock().unwrap().take().unwrap_or_default();
+    let mut queue = ROOM_QUEUE.lock().unwrap().take().unwrap_or_default();
+    // The party played on from this noobify's own list: what wasn't sent of it yet goes
+    // on after the rest, and the list is the host's now.
+    let list = std::mem::take(&mut *ROOM_LIST.lock().unwrap());
+    let rest = LIST_REST.lock().unwrap().take();
+    *LIST.lock().unwrap() = match rest {
+        Some((n, rest)) if list == (me.clone(), n) => {
+            queue.extend(rest.into_iter().map(|t| (t, me.clone())));
+            (HOST.to_owned(), 0)
+        }
+        _ => list,
+    };
     // Not following any more (without `leave`'s forgetting the pictures).
     if FOLLOWING.lock().unwrap().take().is_some() {
         f.stop.store(true, Ordering::Relaxed);
@@ -2910,7 +3290,9 @@ fn take_over(f: &Follow, key: &str, along: Option<&Along>) {
     STARTED.store(true, Ordering::Relaxed);
     *MY_STATUS.lock().unwrap() = String::new();
     if let Some(player) = crate::remote::player() {
-        let song = along.map(|a| a.track.uri.clone());
+        // (The party's song as it plays here: someone's file, as the copy found here.)
+        let here = player.state.lock().unwrap().current().map(|t| t.uri.clone());
+        let song = along.map(|a| here.clone().filter(|h| shared_uri(h) == a.track.uri).unwrap_or_else(|| a.track.uri.clone()));
         player.carry_on(song.as_deref(), queue.into_iter().map(|(t, _)| t).collect());
         // The song had run out here, waiting for the old host's next: this one plays it.
         let ended = player.state.lock().unwrap().ended;
@@ -2952,12 +3334,14 @@ fn carry_out(a: &mut Along, ahead: i64) -> bool {
         let s = player.state.lock().unwrap();
         (s.current().map(|t| t.uri.clone()), s.playing, s.loading, s.position_ms(), s.ended, s.failed, s.error.clone())
     };
-    let ours = current.as_deref() == Some(a.track.uri.as_str());
-    // A file of the host's own: nothing to play here. The listener waits, quiet, in the
-    // room for the host's next song (what was playing here is paused, not left on).
-    if !crate::link::playable(&a.track.uri) {
+    // (Someone's own file plays here as the same song found here: see `look_for`.)
+    let ours = current.as_deref().is_some_and(|c| c == a.track.uri || shared_uri(c) == a.track.uri);
+    // A song nobody can play (an older host's file of its own, which it names some other
+    // way): the listener waits, quiet, in the room for the host's next song (what was
+    // playing here is paused, not left on).
+    if !crate::link::playable(&a.track.uri) && !is_private(&a.track.uri) {
         if !a.cant {
-            note(&format!("{} is a file of the host's: waiting for the next song", a.track.name));
+            note(&format!("{} can't be played here: waiting for the next song", a.track.name));
             if playing {
                 player.toggle();
             }
@@ -2982,10 +3366,13 @@ fn carry_out(a: &mut Along, ahead: i64) -> bool {
         Some(at) if !ours && at.elapsed() < Duration::from_secs(20) => return true,
         // Nothing plays (the song ran out before the host's next one came): wait.
         Some(_) if current.is_none() => return true,
-        // Something else plays: the listener chose it.
+        // Something else plays, which the room didn't say to (whatever the listener
+        // picks is asked of the room, or of them, first: see `ask`): the room's song
+        // again. Nobody is ever taken out of a party for it.
         Some(_) if !ours => {
-            note("the listener played something else: leaving");
-            return false;
+            note("something else played here: back to the party's song");
+            a.asked = None;
+            return carry_out(a, ahead);
         }
         Some(_) => {}
     }
@@ -3062,6 +3449,71 @@ fn carry_out(a: &mut Along, ahead: i64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use crate::api::Track;
+
+    fn song(uri: &str, artist: &str, name: &str, secs: u32) -> Track {
+        Track { uri: uri.into(), name: name.into(), artists: artist.into(), duration_ms: secs * 1000, ..Default::default() }
+    }
+
+    #[test]
+    fn someone_s_file_is_played_only_as_the_very_same_song() {
+        use super::very_song;
+        let want = song("private:0123456789abcdef", "Burial", "Archangel", 239);
+        assert!(very_song(&want, &song("deezer:1", "Burial", "Archangel", 241)));
+        assert!(very_song(&want, &song("local:2", "burial", "ARCHANGEL", 237)));
+        // Its title in brackets aside ("Remastered") is the same song.
+        assert!(very_song(&want, &song("deezer:3", "Burial", "Archangel (Remastered)", 239)));
+        // More than 3 s longer or shorter, another artist, another title, another take,
+        // or a length not known: not it.
+        assert!(!very_song(&want, &song("deezer:4", "Burial", "Archangel", 243)));
+        assert!(!very_song(&want, &song("deezer:5", "Someone Else", "Archangel", 239)));
+        assert!(!very_song(&want, &song("deezer:6", "Burial", "Archangel Two", 239)));
+        assert!(!very_song(&want, &song("deezer:7", "Burial", "Archangel (Live)", 239)));
+        assert!(!very_song(&want, &song("deezer:8", "Burial", "Archangel", 0)));
+        // A song with others on it is its lead artist's.
+        assert!(very_song(&song("private:0123456789abcdef", "Burial, Four Tet", "Moth", 425), &song("deezer:9", "Burial", "Moth", 424)));
+    }
+
+    #[test]
+    fn a_file_goes_by_its_name_alone_and_each_finds_their_own_copy() {
+        use super::{find_here, is_private, shareable, shared_uri};
+        let file = Track { uri: "local:00000000000000aa".into(), name: "Lonely Tune".into(), artists: "Nobody Known".into(), duration_ms: 140_000, art: Some("file://C:/Users/someone/cover.jpg".into()), ..Default::default() };
+        let shared = shareable(&file);
+        // Its title, artist and length; never where it is, nor its cover there.
+        assert!(is_private(&shared.uri) && !shared.uri.contains("local:"));
+        assert_eq!((shared.name.as_str(), shared.artists.as_str(), shared.duration_ms, shared.art.as_deref()), ("Lonely Tune", "Nobody Known", 140_000, None));
+        assert_eq!(shared_uri(&file.uri), shared.uri);
+        assert!(!serde_json::to_string(&shared).unwrap().contains("someone"));
+        // The noobify it is from finds that very file; another, a file of the same song.
+        // (One without asks the catalogue, which the party's e2e test covers.)
+        let copy = song("local:00000000000000bb", "Nobody Known", "Lonely Tune", 141);
+        let other = song("local:00000000000000cc", "Nobody Known", "Another Tune", 140);
+        assert_eq!(find_here(&shared, &[other.clone(), file.clone()], |_| true).map(|t| t.uri), Some(file.uri.clone()));
+        assert_eq!(find_here(&shared, &[other.clone(), copy.clone()], |_| true).map(|t| t.uri), Some(copy.uri.clone()));
+        // A song found here for it is named to the room as that file is.
+        super::keep_found(&shared, Some(copy.clone()));
+        assert_eq!(shared_uri(&copy.uri), shared.uri);
+        assert_eq!(shareable(&copy).uri, shared.uri);
+        // Only `private:` and its id is one.
+        assert!(!is_private("private:C:/Users/x.mp3") && !is_private("private:0123") && !is_private("youtube:abc"));
+    }
+
+    #[test]
+    fn a_list_sent_to_the_host_fits_one_message() {
+        let long = "x".repeat(150);
+        let list: Vec<Track> = (0..200).map(|i| song(&format!("youtube:e2eSong{i:05}"), &long, &long, 200)).collect();
+        let (sent, used) = super::window(&list, super::LIST_WINDOW);
+        assert!(!sent.is_empty() && sent.len() < 50 && used == sent.len());
+        assert!(serde_json::to_string(&sent).unwrap().len() < 6000);
+        // Short ones: fifty at most.
+        let list: Vec<Track> = (0..200).map(|i| song(&format!("youtube:s{i}"), "A", "B", 200)).collect();
+        assert_eq!(super::window(&list, super::LIST_WINDOW).0.len(), 50);
+        // A song nobody else can find is passed over.
+        let list = vec![song("spotify:episode:x", "A", "B", 1), song("youtube:ok", "A", "B", 1)];
+        let (sent, used) = super::window(&list, 50);
+        assert_eq!((sent.len(), used, sent[0]["uri"].as_str()), (1, 2, Some("youtube:ok")));
+    }
+
     #[test]
     fn showcase_friends_say_how_it_plays_for_them() {
         assert_eq!(super::show_status("soundcloud"), super::STOOD_IN);

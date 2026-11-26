@@ -6850,7 +6850,8 @@ fn along_requests(ctx: &egui::Context, bar: Rect, page_right: f32) {
     let open: Vec<&crate::along::Request> = asks.iter().filter(|r| !shown.folded.contains(&r.seq)).collect();
     let knock = crate::along::knocking_for();
     let said = if knock.is_none() { crate::along::knock_said() } else { None };
-    if open.is_empty() && knock.is_none() && said.is_none() {
+    let leaving = crate::along::leave_asked();
+    if open.is_empty() && knock.is_none() && said.is_none() && leaving.is_none() {
         return;
     }
     let width = (page_right - bar.left() - 32.0).clamp(300.0, 470.0);
@@ -6881,6 +6882,23 @@ fn along_requests(ctx: &egui::Context, bar: Rect, page_right: f32) {
         bottom -= ASK_CARD + ASK_GAP;
         // (Gone by itself a little later.)
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    }
+    // A song picked while only the host steers the party: theirs alone, only if they
+    // say so (see `along::leave_asked`).
+    if let Some(t) = &leaving {
+        let song: String = if t.artists.is_empty() { t.name.clone() } else { format!("{} by {}", t.name, t.artists) }.chars().take(80).collect();
+        ask_card(ctx, "along-leave", pos2(cx, bottom), width, 1.0, p.accent2, 0.0, |ui, rect| {
+            let left = card_words(ui, rect, "\u{f0c0}", p.accent2, |buttons| {
+                if pill(buttons, "Stay", false, "Stay in the party; the song isn't played") {
+                    crate::along::answer_leave(false);
+                }
+                if pill(buttons, "Leave", true, "Leave the party and play it") {
+                    crate::along::answer_leave(true);
+                }
+            });
+            card_lines(ui, rect, left, "Leave the party to play this?", &song);
+        });
+        bottom -= ASK_CARD + ASK_GAP;
     }
     // Then friends' asks, the newest nearest the bar; a few at most, the rest said.
     const MOST: usize = 3;

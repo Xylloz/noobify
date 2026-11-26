@@ -332,7 +332,17 @@ const OTHER_TAKES: [&str; 28] = [
     "cover", "remix", "rework", "mashup", "bootleg", "flip", "vip", "karaoke", "instrumental", "acapella", "a cappella", "sped up", "speed up", "nightcore", "slowed", "reverb", "8d", "bass boosted", "live", "concert", "unplugged", "acoustic", "session", "demo", "extended", "tribute", "edit", "mix",
 ];
 
-/// Whether `candidate` is the very song `want` is: its title and artist, its length
+/// Whether a song titled `candidate` is another take of the one titled `want` (a cover,
+/// a remix, a live one...), which `want` itself isn't.
+pub fn another_take(want: &str, candidate: &str) -> bool {
+    let said = |text: &str, word: &str| {
+        let low = format!(" {} ", text.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect::<String>());
+        low.contains(&format!(" {word} "))
+    };
+    OTHER_TAKES.iter().any(|w| said(candidate, w) && !said(want, w))
+}
+
+/// Whether `candidate` is the very song `want` is:its title and artist, its length
 /// within a few seconds (both known), and no other take of it.
 pub fn fits(want: &Track, candidate: &Track) -> bool {
     let (artist, title, _) = crate::lyrics::wanted(want);
@@ -340,11 +350,7 @@ pub fn fits(want: &Track, candidate: &Track) -> bool {
     if secs == 0 || length == 0 || secs.abs_diff(length) > 6 {
         return false;
     }
-    let said = |text: &str, word: &str| {
-        let low = format!(" {} ", text.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect::<String>());
-        low.contains(&format!(" {word} "))
-    };
-    if OTHER_TAKES.iter().any(|w| said(&candidate.name, w) && !said(&want.name, w)) {
+    if another_take(&want.name, &candidate.name) {
         return false;
     }
     // (By any of its artists, as a list of them or as one uploader.)

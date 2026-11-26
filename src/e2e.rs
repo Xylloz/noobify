@@ -18,6 +18,13 @@
 //! `control on|off` (whether everyone steers the party hosted here). Each change of the
 //! song shown, and each start of its sound, is said with the time (`shows`, `plays`: ms
 //! since 1970, the same clock for every noobify on the PC).
+//!
+//! For songs of someone's own files and lists: `import <file>...` (files added to this
+//! noobify's songs, `|` between them); `release <artist>|<title>|<secs>|<uri>` (a record
+//! the catalogue would know, played from `<uri>`; the test's catalogue is only these);
+//! `pickfile <file>` (a file of this PC's played as a click plays it); `picklist <uri>
+//! <title>|...` (a list played from its first song); `queue <uri> <title>` (Add to
+//! queue); `stay` and `leaveparty` (the answer to "Leave the party to play this?").
 
 use crate::api::Track;
 use std::io::{Read, Seek, Write};
@@ -45,6 +52,14 @@ fn unix_ms() -> u128 {
 /// Where the test's songs are (`songs`), and how long one takes to come (`fetch`).
 static SONGS: Mutex<Option<PathBuf>> = Mutex::new(None);
 static FETCH_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The records the test's catalogue knows (`release`).
+static RELEASES: Mutex<Vec<Track>> = Mutex::new(Vec::new());
+
+/// The records the test's catalogue knows, in place of the real one.
+pub fn releases() -> Vec<Track> {
+    RELEASES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// The file a test's song (`youtube:e2e<Name>`) plays from, in place of YouTube.
 pub fn song(uri: &str) -> Option<PathBuf> {
@@ -167,6 +182,43 @@ pub fn start() {
                         player.play_tracks(vec![e2e_track(uri, name)], 0);
                         Ok(())
                     }
+                    "import" => {
+                        let tracks = crate::local::import(&rest.split('|').map(std::path::PathBuf::from).collect::<Vec<_>>());
+                        if tracks.is_empty() { Err("no songs in those files".to_owned()) } else { Ok(()) }
+                    }
+                    "release" => match rest.split('|').collect::<Vec<_>>()[..] {
+                        [artist, title, secs, uri] => {
+                            let t = Track { uri: uri.to_owned(), name: title.to_owned(), artists: artist.to_owned(), credits: vec![(artist.to_owned(), String::new())], album: "e2e".into(), album_id: "e2e".into(), duration_ms: secs.parse::<u32>().unwrap_or(0) * 1000, ..Default::default() };
+                            RELEASES.lock().unwrap_or_else(|e| e.into_inner()).push(t);
+                            Ok(())
+                        }
+                        _ => Err("release <artist>|<title>|<secs>|<uri>".to_owned()),
+                    },
+                    "pickfile" => match crate::local::import(&[PathBuf::from(rest)]).into_iter().next() {
+                        Some(t) => {
+                            said(&format!("picked {} {}", t.uri, unix_ms()));
+                            player.play_tracks(vec![t], 0);
+                            Ok(())
+                        }
+                        None => Err("no song in that file".to_owned()),
+                    },
+                    "picklist" => {
+                        let tracks: Vec<Track> = rest.split('|').filter_map(|p| p.split_once(' ')).map(|(uri, name)| e2e_track(uri, name)).collect();
+                        player.play_tracks(tracks, 0);
+                        Ok(())
+                    }
+                    "queue" => {
+                        let (uri, name) = rest.split_once(' ').unwrap_or((rest, "Queued"));
+                        player.enqueue(e2e_track(uri, name), false);
+                        Ok(())
+                    }
+                    "stay" | "leaveparty" => match crate::along::leave_asked() {
+                        Some(_) => {
+                            crate::along::answer_leave(what == "leaveparty");
+                            Ok(())
+                        }
+                        None => Err("nothing is asked".to_owned()),
+                    },
                     "control" => {
                         let on = rest == "on";
                         crate::along::set_party_open(on);
@@ -185,7 +237,7 @@ pub fn start() {
                     "ask" => {
                         let (uri, name) = rest.split_once(' ').unwrap_or((rest, "Asked"));
                         let t = e2e_track(uri, name);
-                        if crate::along::ask(crate::along::Ask::Song(t)) { Ok(()) } else { Err("not listening along".to_owned()) }
+                        if crate::along::ask(crate::along::Ask::Play(vec![t], 0)) { Ok(()) } else { Err("not listening along".to_owned()) }
                     }
                     "remove" => match crate::along::party().and_then(|p| p.members.into_iter().find(|m| m.name == rest)) {
                         Some(m) => {
@@ -243,8 +295,15 @@ fn status(player: &crate::player::PlayerHandle) -> serde_json::Value {
     let following = crate::along::following();
     let s = player.state.lock().unwrap_or_else(|e| e.into_inner());
     let current = s.current().map(|t| t.name.clone());
+    let current_uri = s.current().map(|t| t.uri.clone());
     let queue: Vec<String> = s.coming(20).into_iter().map(|t| t.uri).collect();
+    let failed = s.failed;
     drop(s);
+    // The party's songs to come as this noobify shows them, each with who added it.
+    let up_next: Vec<String> = match crate::along::room_queue() {
+        Some(room) if following.is_some() => room.into_iter().map(|(t, by)| format!("{} {by}", t.uri)).collect(),
+        _ => player.state.lock().unwrap_or_else(|e| e.into_inner()).coming(20).into_iter().map(|t| format!("{} {}", t.uri, crate::along::added_by(&t.uri))).collect(),
+    };
     let party = crate::along::party();
     serde_json::json!({
         "following": following.as_ref().map(|f| f.room.door.clone()),
@@ -255,6 +314,11 @@ fn status(player: &crate::player::PlayerHandle) -> serde_json::Value {
         "host": party.as_ref().map(|p| p.host.name.clone()),
         "members": party.map(|p| p.members.into_iter().map(|m| m.name).collect::<Vec<_>>()).unwrap_or_default(),
         "playing": current,
+        "uri": current_uri,
+        "failed": failed,
         "queue": queue,
+        "up_next": up_next,
+        "leave_asked": crate::along::leave_asked().map(|t| t.name),
+        "my_id": crate::along::my_public_id(),
     })
 }
