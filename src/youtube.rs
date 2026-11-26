@@ -1120,7 +1120,7 @@ fn music_file() -> std::path::PathBuf {
 /// Whether YouTube itself files this video under Music (lectures, gameplay, vlogs and
 /// the like are filed elsewhere).
 fn filed_as_music(id: &str) -> Option<bool> {
-    let pass = player_check()?;
+    let pass = player_check(CHECKS_KEPT_FOR_SONGS)?;
     asked("music");
     let body = serde_json::json!({ "videoId": id, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en" } } });
     let v = ask_youtube(&pass, &format!("{CHECKS_URL}?prettyPrint=false"), Some(&body), 8)?;
@@ -1154,8 +1154,9 @@ fn music_among(ids: &[String]) -> std::collections::HashSet<String> {
         return yes;
     }
     // These checks go to YouTube one video each, so they are kept few: four at a time,
-    // within the checks' own allowance (see `player_check`), the rest asked another hour.
-    let allowed = checks_left().min(ask.len());
+    // within the checks' own allowance less what is kept for the songs played (see
+    // `player_check`), the rest asked another hour.
+    let allowed = checks_left(CHECKS_KEPT_FOR_SONGS).min(ask.len());
     let mut answers: Vec<(String, Option<bool>)> = ask[allowed..].iter().map(|id| (id.clone(), None)).collect();
     for some in ask[..allowed].chunks(4) {
         answers.extend(std::thread::scope(|s| {
@@ -1604,6 +1605,13 @@ pub fn playlist_counted(url: &str) -> Vec<(Track, u64)> {
         .collect()
 }
 
+/// Playlists matching `topic`, as YouTube lists them, none checked for being music:
+/// for a picture of a kind of music (a crate's cover), which a check of each list
+/// would cost more of the hour's checks than it is worth (see `CHECKS_KEPT_FOR_SONGS`).
+pub fn playlists_listed(topic: &str) -> Vec<Card> {
+    direct_playlists(topic)
+}
+
 /// Playlists matching `topic`.
 pub fn playlists(topic: &str) -> Vec<Card> {
     let found = direct_playlists(topic);
@@ -1972,6 +1980,13 @@ pub(crate) const CHECKS_URL: &str = "https://music.youtube.com/youtubei/v1/playe
 /// and music video's, beside the songs themselves, and none of them counted by `pace`.
 const CHECKS_AN_HOUR: usize = 60;
 
+/// How many of the hour's checks only the songs played may have: what a song's own
+/// upload is, which decides whether Now Playing shows its music video. What is
+/// suggested (Home's shelves, the crates, a search's rows) checks the rest. Home built
+/// once from a fresh start wanted more than the whole hour's, and every song played
+/// after it, a party's among them, then went without its video.
+pub(crate) const CHECKS_KEPT_FOR_SONGS: usize = 20;
+
 /// The checks asked this hour (which hour, and how many), and until when YouTube
 /// Music's player is left alone after refusing them (unix seconds).
 static CHECKS: Mutex<(u64, usize, u64)> = Mutex::new((0, 0, 0));
@@ -1983,20 +1998,21 @@ fn checks_left_at(checks: &mut (u64, usize, u64), now: u64) -> usize {
     if now < checks.2 { 0 } else { CHECKS_AN_HOUR.saturating_sub(checks.1) }
 }
 
-/// How many checks may still be asked now.
-fn checks_left() -> usize {
-    if refused() { 0 } else { checks_left_at(&mut CHECKS.lock().unwrap(), crate::now_secs()) }
+/// How many checks may still be asked now, past the `kept` last of the hour's.
+fn checks_left(kept: usize) -> usize {
+    if refused() { 0 } else { checks_left_at(&mut CHECKS.lock().unwrap(), crate::now_secs()).saturating_sub(kept) }
 }
 
 /// Leave to ask YouTube Music's player what one video is: through the gate, within
 /// the hour's allowance, and not for an hour after it refused one ("confirm you're not
 /// a bot"). That refusal is the player's alone: it doesn't close YouTube's gate, which
 /// it did, and the probe, asking a player too, then kept it closed (the hold went to
-/// 40 minutes while the songs themselves would have come as usual).
-pub(crate) fn player_check() -> Option<crate::limits::Pass> {
+/// 40 minutes while the songs themselves would have come as usual). Not when no more
+/// than `kept` of the hour's are left (see `CHECKS_KEPT_FOR_SONGS`).
+pub(crate) fn player_check(kept: usize) -> Option<crate::limits::Pass> {
     let pass = crate::limits::YOUTUBE.gate().ok()?;
     let mut checks = CHECKS.lock().unwrap();
-    if checks_left_at(&mut checks, crate::now_secs()) == 0 {
+    if checks_left_at(&mut checks, crate::now_secs()) <= kept {
         return None;
     }
     checks.1 += 1;
@@ -3052,7 +3068,7 @@ fn ask_songs(query: &str) -> Vec<Track> {
     if !unknown.is_empty() && !refused() && pace() == Pace::Calm {
         crate::jobs::later(crate::jobs::Pri::Idle, move || {
             for some in unknown.chunks(4) {
-                std::thread::scope(|s| some.iter().for_each(|id| drop(s.spawn(move || crate::video::kind(id)))));
+                std::thread::scope(|s| some.iter().for_each(|id| drop(s.spawn(move || crate::video::listed_kind(id)))));
             }
         });
     }

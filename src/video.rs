@@ -98,10 +98,20 @@ pub fn known_kind(id: &str) -> Option<Kind> {
 /// What this upload is, asking YouTube when it is not known yet. `None` when it could
 /// not be asked.
 pub fn kind(id: &str) -> Option<Kind> {
+    kind_within(id, 0)
+}
+
+/// `kind`, for an upload only listed (a search's row), not played: not asked from the
+/// last of the hour's checks, which are the songs' (see `CHECKS_KEPT_FOR_SONGS`).
+pub fn listed_kind(id: &str) -> Option<Kind> {
+    kind_within(id, crate::youtube::CHECKS_KEPT_FOR_SONGS)
+}
+
+fn kind_within(id: &str, kept: usize) -> Option<Kind> {
     if let Some(known) = known_kind(id) {
         return Some(known);
     }
-    let pass = crate::youtube::player_check()?;
+    let pass = crate::youtube::player_check(kept)?;
     crate::youtube::asked("kind");
     let body = serde_json::json!({ "videoId": id, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en" } } });
     let v = crate::youtube::ask_youtube(&pass, &format!("{}?prettyPrint=false", crate::youtube::CHECKS_URL), Some(&body), 8)?;

@@ -806,7 +806,7 @@ pub fn covered(crates: Vec<&'static Crate>) -> Vec<Card> {
             let jobs: Vec<_> = some
                 .iter()
                 .map(|cr| (known.get(cr.name).and_then(|url| sharp(url)), cr))
-                .map(|(have, cr)| s.spawn(move || have.or_else(|| crate::youtube::playlists(cr.query).iter().find_map(|p| sharp(p.art.as_deref()?)))))
+                .map(|(have, cr)| s.spawn(move || have.or_else(|| crate::youtube::playlists_listed(cr.query).iter().find_map(|p| sharp(p.art.as_deref()?)))))
                 .collect();
             jobs.into_iter().map(|j| j.join().ok().flatten()).collect::<Vec<_>>()
         }));
