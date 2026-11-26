@@ -447,6 +447,24 @@ check(!(await open("as=listener&token=" + TOKEN)) && status === 410 && !kept.has
 // LIFETIME. A host alone in its room is in it: the room stays open as long as it does,
 // music or none (waiting on an invite, say).
 const knockStatus = async () => (await open("as=knock", { "X-Noobify-Name": "K" }), status);
+// UNREACHABLE: a host that says it hears knocks, and doesn't say so of one (frozen, its
+// power gone, its connection not yet seen to be), has the knock told it can't be
+// reached; one that hears it has it wait for its answer. An older host isn't asked.
+await fresh();
+const uh = await open("as=host", { ...NEW, "X-Noobify-Acks": "1" });
+const uk = await open("as=knock", { "X-Noobify-Name": "Frozen" });
+check(last(uh, "knock").knock.ack === true, "unreachable: a host that hears knocks is asked to say so");
+await later(16_000);
+check(last(uk, "unreachable")?.unreachable && last(uk, "gone")?.gone && uk.readyState === 3, "unreachable: a knock its host didn't hear is told the host can't be reached (an older noobify, that its host left)");
+const uk2 = await open("as=knock", { "X-Noobify-Name": "Heard" });
+await say(uh, { heard: last(uh, "knock").knock.id });
+await later(30_000);
+check(uk2.readyState === 1 && !last(uk2, "gone"), "unreachable: a knock heard waits for its answer");
+await fresh();
+const uo = await open("as=host", NEW);
+const ok2 = await open("as=knock", { "X-Noobify-Name": "Old" });
+await later(30_000);
+check(last(uo, "knock").knock.ack === undefined && ok2.readyState === 1, "unreachable: an older host isn't asked, and its knocks wait as before");
 // A knock where no host has opened a room is told so, apart from one whose host is away.
 await fresh();
 check((await knockStatus()) === 404 && why === "no party", "a knock at a room no host opened is told there's no party there");
