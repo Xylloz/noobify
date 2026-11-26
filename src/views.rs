@@ -1599,11 +1599,12 @@ impl App {
         // Album pages share one cover, so per-row thumbnails would only repeat it.
         let thumbs = !matches!(self.nav, Some(Nav::Album(_)));
 
-        // For looking further down a page than a window is tall: `--scroll 900`.
+        // For looking further down a page than a window is tall: `--scroll 900`, or
+        // `--scroll end` (kept to as the page grows).
         static SCROLL: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
-        let down = *SCROLL.get_or_init(|| std::env::args().skip_while(|a| a != "--scroll").nth(1).and_then(|n| n.parse().ok()));
+        let down = *SCROLL.get_or_init(|| std::env::args().skip_while(|a| a != "--scroll").nth(1).and_then(|n| if n == "end" { Some(f32::INFINITY) } else { n.parse().ok() }));
         let area = egui::ScrollArea::vertical().id_salt(("page", self.visit)).auto_shrink([false, false]);
-        down.map_or(area.clone(), |y| area.vertical_scroll_offset(y)).show(ui, |ui| {
+        down.filter(|y| y.is_finite()).map_or(area.clone(), |y| area.vertical_scroll_offset(y)).show(ui, |ui| {
             // (Inside the header's row a layout has no right edge of its own.)
             let page_right = ui.max_rect().right();
             // Header: cover, caption, title and the play controls.
@@ -2031,6 +2032,8 @@ impl App {
                     });
                 }
             }
+            // (Where it is said: a radio scrolled past it says it at its end too.)
+            let toast_at = ui.cursor().top();
             if let Some((at, text)) = &self.toast {
                 if at.elapsed().as_secs() < 8 {
                     // (Wrapped: a long note set on one line made the page wider than the window.)
@@ -2169,7 +2172,7 @@ impl App {
                 let near_end = playing_uri.as_ref().is_some_and(|uri| self.page.tracks.iter().rev().take(3).any(|t| t.uri == *uri));
                 let asked = ui
                     .horizontal(|ui| {
-                        if self.dig_more {
+                        if self.growing {
                             ui.spinner();
                             ui.label(RichText::new("Digging further…").color(p.dim));
                             false
@@ -2178,14 +2181,62 @@ impl App {
                         }
                     })
                     .inner;
-                if !self.dig_more && (asked || (near_end && !self.dig_dry)) {
-                    self.dig_more = true;
+                if !self.growing && (asked || (near_end && !self.dry)) {
+                    self.growing = true;
                     let (tx, ctx, id) = (self.tx.clone(), ui.ctx().clone(), self.page_id());
                     let have: Vec<String> = self.page.tracks.iter().map(|t| t.uri.clone()).collect();
                     std::thread::spawn(move || {
-                        let _ = tx.send(crate::Msg::Dug(id, crate::dig::stream(&config::load().dig, &have)));
+                        let _ = tx.send(crate::Msg::Grew(id, crate::dig::stream(&config::load().dig, &have), None));
                         ctx.request_repaint();
                     });
+                }
+                ui.add_space(22.0);
+            }
+            if self.page.label == "radio" && !self.loading && self.page.tracks.len() > 1 {
+                // A radio goes on as far as it's scrolled, and as far as it's listened
+                // to: the next batch comes once its end is near, or once the song
+                // playing is among its last three. (Not while filtered: a filter that
+                // keeps few songs would keep its end near, batch after batch.)
+                let near = ui.min_rect().bottom() - ui.clip_rect().bottom() < ROW_H * 8.0 && self.filter.is_empty() && !view.only.any();
+                let near_end = playing_uri.as_ref().is_some_and(|uri| self.page.tracks.iter().rev().take(3).any(|t| t.uri == *uri));
+                // For trying it offscreen: `--batches 3` asks for three at most by itself.
+                static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+                static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                let most = *MOST.get_or_init(|| std::env::args().skip_while(|a| a != "--batches").nth(1).and_then(|n| n.parse().ok()).unwrap_or(usize::MAX));
+                let mut asked = false;
+                if self.growing {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.spinner();
+                        ui.label(RichText::new("Finding more like these…").size(12.0).color(p.dim));
+                    });
+                } else if self.dry {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(RichText::new("That's all for this station").color(p.dim));
+                        asked = ui.button("Try again").clicked();
+                    });
+                } else if (near || near_end) && ASKED.load(std::sync::atomic::Ordering::Relaxed) < most {
+                    ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    asked = true;
+                }
+                if asked {
+                    self.dry = false;
+                    self.more_radio(ui.ctx());
+                }
+                // What a batch had to say (that YouTube's songs stop), where it is
+                // looked at: down here, once the page's top is scrolled away.
+                if let Some((at, text)) = self.toast.as_ref().filter(|(at, _)| at.elapsed().as_secs() < 8 && toast_at < ui.clip_rect().top()) {
+                    // Fading out over its last two seconds.
+                    let fade = (8.0 - at.elapsed().as_secs_f32()).clamp(0.0, 2.0) / 2.0;
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.add(Label::new(RichText::new(text).color(p.accent2.gamma_multiply(fade))).wrap());
+                    });
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                 }
                 ui.add_space(22.0);
             }
@@ -2274,6 +2325,10 @@ impl App {
             }
             if is_home && self.loading && self.page.sections.is_empty() {
                 ui.label(RichText::new("Loading your music…").color(p.dim));
+            }
+            // (`--scroll end` keeps to the page's end as it grows.)
+            if down == Some(f32::INFINITY) {
+                ui.scroll_to_cursor(Some(Align::BOTTOM));
             }
         });
 
