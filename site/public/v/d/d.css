@@ -563,29 +563,28 @@ kbd {
 .p-foot code { justify-self: start; padding: 3px 8px; border-radius: var(--r-ctl); background: var(--hover); color: var(--text); font-size: 0.8125rem; }
 @media (min-width: 900px) { .trio { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 
-/* FAQ. */
-.faq-grid { display: grid; }
-@media (min-width: 1000px) {
-  .faq-grid { grid-template-columns: 5fr 7fr; gap: 56px; align-items: start; }
-  .faq-grid .sec-head { margin-bottom: 0; }
-}
-.faq details { border-bottom: 1px solid var(--border); }
-.faq details:first-child { border-top: 1px solid var(--border); }
+/* FAQ: two tiles of questions, a hairline between each as the app's lists have, the
+   app's chevron at the right turning up when one is open. Each is a <details>, so it
+   opens with Enter or Space and is found by the browser's find. */
+.faq { display: grid; gap: calc(var(--gap) * 2); align-items: start; }
+.faq-col { display: block; }
+.faq details + details { border-top: 1px solid var(--border); }
 .faq summary {
   display: flex; justify-content: space-between; align-items: center; gap: 16px;
-  min-height: 56px; padding: 14px 0; cursor: pointer; list-style: none;
-  font-weight: 600; font-size: 1.0625rem; line-height: 1.35;
+  min-height: 60px; padding: 16px var(--pad); cursor: pointer; list-style: none;
+  font-weight: 600; font-size: 1rem; line-height: 1.4;
+  transition: background-color 0.15s ease;
 }
 .faq summary::-webkit-details-marker { display: none; }
-/* The app's chevron: pointing down, turned up when open. */
-.faq summary::after {
-  content: ""; flex: none; width: 8px; height: 8px; margin-right: 4px;
-  border: solid var(--dim); border-width: 0 1.5px 1.5px 0;
-  transform: translateY(-2px) rotate(45deg); transition: transform 0.2s ease;
-}
-.faq summary:hover { color: var(--accent); }
-.faq details[open] summary::after { transform: translateY(2px) rotate(-135deg); }
-.faq details p { padding: 0 0 20px; color: var(--dim); max-width: var(--measure); }
+.faq summary:hover { background: var(--hover); }
+.faq summary:focus-visible { outline-offset: -2px; border-radius: 0; }
+.faq details:first-child summary:focus-visible { border-radius: var(--r-tile) var(--r-tile) 0 0; }
+.faq details:last-child:not([open]) summary:focus-visible { border-radius: 0 0 var(--r-tile) var(--r-tile); }
+.faq summary svg { flex: none; color: var(--dim); transition: transform 0.2s ease; }
+.faq details[open] summary svg { transform: rotate(180deg); color: var(--accent); }
+.faq details p { padding: 0 var(--pad) 20px; max-width: var(--measure); color: var(--dim); font-size: 0.9375rem; }
+.faq details p b { color: var(--text); }
+@media (min-width: 900px) { .faq { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 
 /* The last call: the city again, in a window of its own. */
 .get { padding: 24px 0 96px; }
@@ -625,5 +624,5 @@ kbd {
 }
 @media (prefers-reduced-motion: reduce) {
   .lamp { animation: none; }
-  .btn, .swatches button, .theme-frame img { transition: none; }
+  .btn, .swatches button, .theme-frame img, .vs label, .faq summary, .faq summary svg { transition: none; }
 }

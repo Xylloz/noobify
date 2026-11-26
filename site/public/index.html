@@ -30,6 +30,7 @@
 
 <svg width="0" height="0" class="defs" aria-hidden="true" focusable="false">
   <defs>
+    <symbol id="i-chev" viewBox="0 0 16 16"><path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="m4 6 4 4 4-4"/></symbol>
     <symbol id="i-win" viewBox="0 0 24 24"><path fill="currentColor" d="M3 5.5 10.5 4.4v7.1H3zm0 13L10.5 19.6v-7.1H3zm8.4 1.2L21 21v-8.5h-9.6zm0-15.4v7.2H21V3z"/></symbol>
   </defs>
 </svg>
@@ -493,44 +494,48 @@
 </section>
 
 <section class="sec" id="faq" aria-labelledby="faq-h">
-  <div class="wrap faq-grid">
+  <div class="wrap">
     <header class="sec-head reveal">
       <h2 id="faq-h">Questions</h2>
       <p>Something else? <a class="link" href="https://github.com/Xylloz/noobify-releases/issues">Ask on GitHub</a>.</p>
     </header>
-    <div class="faq reveal">
-      <details>
-        <summary>Is it free?</summary>
-        <p>Yes, completely. No ads, no paid tier, no account.</p>
-      </details>
-      <details>
-        <summary>Can I use it just for my own music files?</summary>
-        <p>Yes. Pick "Continue without Spotify", drop your MP3, FLAC, WAV and other files onto a playlist, and noobify is a local music player with nothing to sign in to. YouTube and SoundCloud wait in the same search for when you want them.</p>
-      </details>
-      <details>
-        <summary>Does it work offline?</summary>
-        <p>Your own files always do. Every song you play from YouTube or SoundCloud is kept on your disk too, and the ones you like or save stay for good. Download a playlist to be sure it's all there, or to get songs out as MP3 or WAV.</p>
-      </details>
-      <details>
-        <summary>Do I need Spotify?</summary>
-        <p>No. Without it you have YouTube, SoundCloud and your own files. If you do sign in, your playlists, liked songs and albums come over, and a free Spotify account plays whatever you pick, in any order.</p>
-      </details>
-      <details>
-        <summary>Is it safe to install?</summary>
-        <p>The installer comes from noobify's <a class="link" href="https://github.com/Xylloz/noobify-releases/releases">GitHub releases</a>. Updates are verified before they're installed, and noobify never asks for admin rights. It isn't code signed yet, so Windows may say "Windows protected your PC": click <b>More info</b>, then <b>Run anyway</b>.</p>
-      </details>
-      <details>
-        <summary>Is it Windows only?</summary>
-        <p>Yes. noobify is made for Windows. The Clear theme needs Windows 11.</p>
-      </details>
-      <details>
-        <summary>What data do you keep?</summary>
-        <p>Nothing about you. Everything noobify knows, from your playlists to every play behind your stats, is in plain files in your own folder (<code>%APPDATA%\noobify</code>). During a listening party the relay passes on the song and each member's name and picture, and the room is gone once the last person leaves. <a class="link" href="/privacy">The privacy page</a> has the details.</p>
-      </details>
-      <details>
-        <summary>Do my friends need anything to join a party?</summary>
-        <p>Just noobify. The invite link offers it to anyone who doesn't have it yet. No accounts and no Premium.</p>
-      </details>
+    <div class="faq">
+      <div class="tile faq-col reveal">
+        <details>
+          <summary>Is it free?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
+          <p>Yes, completely. No ads, no paid tier, no account.</p>
+        </details>
+        <details>
+          <summary>Can I use it just for my own music files?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
+          <p>Yes. Pick <b>Continue without Spotify</b>, drop your MP3, FLAC, WAV and other files onto a playlist, and noobify is a local music player with nothing to sign in to. They play from where they are; nothing is copied. YouTube and SoundCloud wait in the same search for when you want them.</p>
+        </details>
+        <details>
+          <summary>Does it work offline?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
+          <p>Your own files always do. Songs you play from YouTube or SoundCloud are kept on your disk too, and the ones you like or save stay for good. Download a playlist to be sure it's all there, or to get songs out as MP3 or WAV.</p>
+        </details>
+        <details>
+          <summary>Do I need Spotify?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
+          <p>No. Without it you have YouTube, SoundCloud and your own files. If you do sign in, your playlists, liked songs and albums come over, and a free Spotify account plays whatever you pick, in any order.</p>
+        </details>
+      </div>
+      <div class="tile faq-col reveal">
+        <details>
+          <summary>Is it safe to install?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
+          <p>The installer comes from noobify's <a class="link" href="https://github.com/Xylloz/noobify-releases/releases">GitHub releases</a>. Every update is checked before it's installed, and noobify never asks for admin rights. It isn't code signed yet, so Windows may say "Windows protected your PC": click <b>More info</b>, then <b>Run anyway</b>.</p>
+        </details>
+        <details>
+          <summary>Is it Windows only?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
+          <p>Yes: Windows 10 or 11, 64-bit. The Clear theme needs Windows 11.</p>
+        </details>
+        <details>
+          <summary>What data do you keep?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
+          <p>Nothing about you. Everything noobify knows, from your playlists to every play behind your stats, is in plain files in its own folder (<code>%APPDATA%\noobify</code>). During a listening party the relay passes on the song and each member's name and picture, and the room is gone once the last person leaves. <a class="link" href="/privacy">The privacy page</a> has the details.</p>
+        </details>
+        <details>
+          <summary>Do my friends need anything to join a party?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
+          <p>Just noobify. The invite link offers it to anyone who doesn't have it yet. No accounts and no Premium.</p>
+        </details>
+      </div>
     </div>
   </div>
 </section>
