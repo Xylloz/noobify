@@ -340,6 +340,26 @@ for (let i = 0; i < 20; i++) await say(ra, { react: { e: { heart: 1 } } });
 await say(ra, { ask: { do: "next" } });
 check(last(hr, "ask")?.ask?.do === "next" && !ra.got.some((m) => m.slow), "reactions: a stream of them doesn't use up what a listener may ask");
 check([...kept.keys()].join() === keptBefore, "reactions: the room keeps nothing of them");
+// The song each was sent on goes with it, as it came; one that isn't a song is dropped,
+// the reaction still handed on; an older noobify's, with none, goes as before.
+skew += 6000;
+await say(ra, { react: { e: { heart: 2 }, song: "youtube:dQw4w9WgXcQ" } });
+const sung = last(rb, "react")?.react;
+check(sung?.song === "youtube:dQw4w9WgXcQ" && sung.e.heart === 2 && sung.from === raId && last(hr, "react")?.react?.song === "youtube:dQw4w9WgXcQ", "reactions: with the song they were sent on");
+await say(hr, { react: { e: { fire: 1 }, song: "spotify:track:abc" } });
+check(last(ra, "react")?.react?.song === "spotify:track:abc" && last(rc, "react")?.react?.from === "host", "reactions: the host's with theirs");
+for (const odd of [7, "", "x".repeat(513), { a: 1 }, ["a"]]) {
+  await say(ra, { react: { e: { wow: 1 }, song: odd } });
+  const got = last(rb, "react")?.react;
+  check(got?.e?.wow === 1 && !("song" in got), `reactions: a song that isn't one (${JSON.stringify(odd).slice(0, 12)}) is left off, the reaction handed on`);
+  skew += 1000;
+}
+skew += 6000;
+await say(ra, { react: { e: { cry: 1 } } });
+check(last(rb, "react")?.react?.e?.cry === 1 && !("song" in last(rb, "react").react), "reactions: one with no song goes without, as before");
+await say(ra, { react: { e: { heart: 1 }, song: "x".repeat(512) } });
+check(last(rb, "react")?.react?.song?.length === 512, "reactions: a song as long as may be");
+check(Object.keys(last(rb, "react").react).sort().join() === "e,from,song", "reactions: and nothing else of what was sent");
 
 // Too big: closed. A 0.4.5 listener's hello with its largest picture isn't.
 await fresh();

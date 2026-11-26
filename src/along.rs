@@ -1193,11 +1193,11 @@ impl Hosting {
             }
             Some(_) => {}
         }
-        // Reactions sent here, a half second's in one (see `reactions`).
-        if let Some(text) = crate::reactions::outgoing()
-            && !put(ws, Message::text(text)).await
-        {
-            return Some(Hosted::Lost);
+        // Reactions sent here, a half second's in one for each song (see `reactions`).
+        for text in crate::reactions::outgoing() {
+            if !put(ws, Message::text(text)).await {
+                return Some(Hosted::Lost);
+            }
         }
         let now = Instant::now();
         // Who would carry the party on, should this noobify go: said when that changes.
@@ -3567,10 +3567,10 @@ impl Listening {
         if !heard.live.keep(ws).await {
             return Some(Listened::Lost);
         }
-        if let Some(text) = crate::reactions::outgoing()
-            && !put(ws, Message::text(text)).await
-        {
-            return Some(Listened::Lost);
+        for text in crate::reactions::outgoing() {
+            if !put(ws, Message::text(text)).await {
+                return Some(Listened::Lost);
+            }
         }
         if self.alone_since.is_some_and(|at| at.elapsed() > Duration::from_secs(120)) {
             say("Your friend left the listening party, so listening along ended");

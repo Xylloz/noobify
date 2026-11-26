@@ -74,8 +74,9 @@ pub struct Stretch {
     pub last: u64,
     pub plays: Vec<Play>,
     /// The reactions seen in it (sent by anyone, this noobify too), counted by who sent
-    /// them, which, and the song they landed on: one entry for each, not one for each
-    /// sent, and `MOST_REACTED` entries at most.
+    /// them, which, and the song they landed on (the one they were sent on: see
+    /// `Log::react_at`): one entry for each, not one for each sent, and `MOST_REACTED`
+    /// entries at most.
     pub reactions: Vec<Reacted>,
     /// Whether its reactions were kept: a recap from before they were has none, which
     /// isn't the same as nobody reacting.
@@ -185,7 +186,7 @@ pub enum Step {
 pub struct Log {
     pub now: Option<Stretch>,
     pub past: Vec<Recap>,
-    /// Reactions seen before the stretch or its song was noted (that is at the next
+    /// Reactions seen before the stretch or their song was noted (that is at the next
     /// look, up to a second on): kept for it, by when they came (ms since 1970).
     #[serde(skip)]
     early: Vec<Early>,
@@ -198,10 +199,13 @@ struct Early {
     emoji: String,
     n: u32,
     at: u64,
+    /// The song it was sent on (`None`: an older noobify's, for whatever song plays).
+    song: Option<String>,
 }
 
-/// How long a reaction waits for its stretch's song: past it, it came before this
-/// noobify was in the party (or as it left), and is for no song of its stretch.
+/// How long a reaction waits for its stretch, or the song it was sent on, to be noted:
+/// past it, it came before this noobify was in the party (or as it left), and is for no
+/// song of its stretch.
 const EARLY_WAIT: u64 = 5000;
 
 impl Log {
@@ -287,33 +291,52 @@ impl Log {
         Self::kept(now, play, from, emoji, n)
     }
 
-    /// `react`, at `at`; one that came before the stretch or its song was noted waits
-    /// for them (see `early`). Whether the stretch changed.
-    pub fn react_at(&mut self, from: &str, emoji: &str, n: u32, at: u64) -> bool {
-        if self.now.as_ref().is_some_and(|now| !now.plays.is_empty()) {
-            return self.react(from, emoji, n);
+    /// `n` reactions `emoji` from `from`, seen at `at`, sent on `song` (the key of the
+    /// song the sender heard as they sent them): on the latest play of that song in this
+    /// stretch, wherever this noobify has got to since. One whose song isn't noted (yet)
+    /// waits for it (see `early`), and is let go if it never is: it was sent before this
+    /// noobify was in the party. Without a song (an older noobify's), on the song playing
+    /// here, as `react`, waiting only for a stretch with a song in it. Whether the
+    /// stretch changed.
+    pub fn react_at(&mut self, from: &str, emoji: &str, n: u32, at: u64, song: Option<&str>) -> bool {
+        let landed = match song {
+            Some(key) => self.react_on(from, emoji, n, key),
+            None => self.now.as_ref().is_some_and(|now| !now.plays.is_empty()).then(|| self.react(from, emoji, n)),
+        };
+        if let Some(changed) = landed {
+            return changed;
         }
         if self.early.len() < 64 {
-            self.early.push(Early { from: from.to_owned(), emoji: emoji.to_owned(), n, at });
+            self.early.push(Early { from: from.to_owned(), emoji: emoji.to_owned(), n, at, song: song.map(str::to_owned) });
         }
         false
     }
 
-    /// The reactions waiting (see `early`) go to the song now noted, if one is and they
-    /// came no longer than `EARLY_WAIT` before; the rest are let go once too old.
-    /// Whether the stretch changed.
+    /// `n` reactions on the latest play of the song `key` in the stretch; `None` when
+    /// it has none (yet), else whether they were kept.
+    fn react_on(&mut self, from: &str, emoji: &str, n: u32, key: &str) -> Option<bool> {
+        let now = self.now.as_mut()?;
+        let play = now.plays.iter().rposition(|p| p.key == key)?;
+        Some(Self::kept(now, play, from, emoji, n))
+    }
+
+    /// The reactions waiting (see `early`) go where `react_at` would put them now, if
+    /// they came no longer than `EARLY_WAIT` before; the rest wait on, and are let go
+    /// once too old. Whether the stretch changed.
     fn take_early(&mut self, at: u64) -> bool {
-        let ready = self.now.as_ref().is_some_and(|now| !now.plays.is_empty());
         let early = std::mem::take(&mut self.early);
         let mut changed = false;
         for e in early {
             if at.saturating_sub(e.at) > EARLY_WAIT {
                 continue;
             }
-            if ready {
-                changed |= self.react(&e.from, &e.emoji, e.n);
-            } else {
-                self.early.push(e);
+            let landed = match &e.song {
+                Some(key) => self.react_on(&e.from, &e.emoji, e.n, key),
+                None => self.now.as_ref().is_some_and(|now| !now.plays.is_empty()).then(|| self.react(&e.from, &e.emoji, e.n)),
+            };
+            match landed {
+                Some(c) => changed |= c,
+                None => self.early.push(e),
             }
         }
         changed
@@ -740,17 +763,31 @@ pub fn tick() {
 }
 
 /// `n` reactions of kind `kind` (see `reactions::KINDS`) from `from` (their id in the
-/// party), seen here now: kept with the song playing, and written down at the next look.
-pub fn reacted(from: &str, kind: usize, n: usize) {
+/// party), seen here now, sent on `song` (see `song_key`; `None` from an older noobify):
+/// kept with that song (see `Log::react_at`), and written down at the next look.
+pub fn reacted(from: &str, kind: usize, n: usize, song: Option<&str>) {
     let Some((emoji, _)) = crate::reactions::KINDS.get(kind) else { return };
     if n == 0 || crate::along::is_demo() {
         return;
     }
     with_log(|k| {
-        if k.log.react_at(from, emoji, n.min(u32::MAX as usize) as u32, now_ms()) {
+        if k.log.react_at(from, emoji, n.min(u32::MAX as usize) as u32, now_ms(), song) {
             k.dirty = true;
         }
     });
+}
+
+/// The song playing here now, as the party's log names it (`Play::key`, as `seen` has
+/// it): what a reaction sent now is sent on. `None` when nothing plays.
+pub fn song_key() -> Option<String> {
+    let player = crate::remote::player()?;
+    let here = crate::lock(&player.state).current().cloned()?;
+    Some(key_of(&crate::along::room_song(&here))).filter(|k| !k.is_empty())
+}
+
+/// A song's key in the log, from the song as the room names it (`along::room_song`).
+fn key_of(room_song: &Track) -> String {
+    room_song.uri.clone()
 }
 
 /// What this noobify sees of its party now (`None`: not in one).
@@ -789,7 +826,7 @@ fn seen() -> Option<Seen> {
         // A file of someone's: what stands for it here, if anything was found; a song
         // still under the room's name for it is unheard here.
         let mix = if along::is_private(&t.uri) { along::found(&t).flatten() } else { Some(t.clone()) };
-        Song { key: room_song.uri.clone(), by: along::picked_by(&t.uri), track: room_song, mix }
+        Song { key: key_of(&room_song), by: along::picked_by(&t.uri), track: room_song, mix }
     });
     Some(s)
 }
@@ -1087,8 +1124,8 @@ mod tests {
     fn a_reaction_before_the_song_is_noted_waits_for_it_and_an_old_one_is_let_go() {
         let mut log = Log::default();
         // Not in a stretch yet (it is noted at the next look): kept waiting.
-        assert!(!log.react_at("bo1", "heart", 2, 10_000));
-        assert!(!log.react_at("bo1", "heart", 1, 10_500));
+        assert!(!log.react_at("bo1", "heart", 2, 10_000, None));
+        assert!(!log.react_at("bo1", "heart", 1, 10_500, None));
         // Still nothing to put them on: they wait on.
         assert!(!log.take_early(11_000));
         log.now = Some(stretch(&[("a", "host", 60)]));
@@ -1097,13 +1134,115 @@ mod tests {
         assert_eq!(now.reactions.iter().map(|r| (r.play, r.from.as_str(), r.n)).collect::<Vec<_>>(), [(0, "bo1", 3)]);
         assert!(log.early.is_empty());
         // Once the song is noted, one goes straight to it.
-        assert!(log.react_at("cy1", "fire", 1, 12_000));
+        assert!(log.react_at("cy1", "fire", 1, 12_000, None));
         // One that waited too long came before this noobify was in it: let go.
         let mut log = Log::default();
-        log.react_at("bo1", "heart", 1, 10_000);
+        log.react_at("bo1", "heart", 1, 10_000, None);
         log.now = Some(stretch(&[("a", "host", 60)]));
         assert!(!log.take_early(10_000 + EARLY_WAIT + 1));
         assert!(log.now.as_ref().unwrap().reactions.is_empty() && log.early.is_empty());
+    }
+
+    /// Each reaction kept, by the key of the song it landed on, who sent it and which.
+    fn landed(log: &Log) -> Vec<(String, String, String, u32)> {
+        let now = log.now.as_ref().unwrap();
+        let mut out: Vec<_> = now.reactions.iter().map(|r| (now.plays[r.play].key.clone(), r.from.clone(), r.emoji.clone(), r.n)).collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_reaction_sent_on_a_song_lands_on_it_after_the_next_is_noted() {
+        let mut log = Log::default();
+        let mut at = 100_000;
+        play(&mut log, &mut at, "r", &[(song("a1", "host"), 3), (song("b2", "host"), 1)]);
+        // Sent as A ended, here only after B is noted: on A, at once.
+        assert!(log.react_at("bo1", "heart", 2, at, Some("youtube:a1")));
+        // An older noobify's, with no song, goes on what plays now, as it always did.
+        assert!(log.react_at("cy1", "fire", 1, at, None));
+        assert_eq!(landed(&log), [("youtube:a1".into(), "bo1".into(), "heart".into(), 2), ("youtube:b2".into(), "cy1".into(), "fire".into(), 1)]);
+        assert!(log.early.is_empty());
+    }
+
+    #[test]
+    fn a_reaction_sent_on_a_song_not_yet_noted_here_waits_for_it() {
+        let mut log = Log::default();
+        let mut at = 100_000;
+        play(&mut log, &mut at, "r", &[(song("a1", "host"), 3)]);
+        // The sender is on B already; here A still plays.
+        assert!(!log.react_at("bo1", "wow", 3, at, Some("youtube:b2")));
+        assert!(!log.take_early(at + 300));
+        assert!(log.now.as_ref().unwrap().reactions.is_empty(), "not on A meanwhile");
+        // B is noted at the next look: it lands there.
+        log.step(Some(&seen("r", 2, Some(song("b2", "host")))), at + 900);
+        assert!(log.take_early(at + 900));
+        assert_eq!(landed(&log), [("youtube:b2".into(), "bo1".into(), "wow".into(), 3)]);
+        assert!(log.early.is_empty());
+        // So too before the stretch itself is noted.
+        let mut log = Log::default();
+        assert!(!log.react_at("bo1", "heart", 1, 50_000, Some("youtube:a1")));
+        log.step(Some(&seen("r", 2, Some(song("a1", "host")))), 50_400);
+        assert!(log.take_early(50_400));
+        assert_eq!(landed(&log), [("youtube:a1".into(), "bo1".into(), "heart".into(), 1)]);
+    }
+
+    #[test]
+    fn a_reaction_on_a_song_played_again_lands_on_its_latest_play() {
+        let mut log = Log::default();
+        let mut at = 0;
+        play(&mut log, &mut at, "r", &[(song("a1", "host"), 3), (song("b2", "host"), 3), (song("a1", "bo1"), 3), (song("c3", "host"), 1)]);
+        assert!(log.react_at("bo1", "heart", 1, at, Some("youtube:a1")));
+        let now = log.now.as_ref().unwrap();
+        assert_eq!(now.reactions.iter().map(|r| r.play).collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn a_reaction_on_a_song_from_before_this_noobify_came_is_let_go() {
+        let mut log = Log::default();
+        let mut at = 0;
+        play(&mut log, &mut at, "r", &[(song("b2", "host"), 3)]);
+        // Sent on A, which ended before this noobify was in the party.
+        let sent = at;
+        assert!(!log.react_at("bo1", "heart", 2, sent, Some("youtube:a1")));
+        play(&mut log, &mut at, "r", &[(song("b2", "host"), 5)]);
+        assert!(!log.take_early(sent + EARLY_WAIT));
+        assert_eq!(log.early.len(), 1, "waits while it may yet be noted");
+        assert!(!log.take_early(sent + EARLY_WAIT + 1));
+        assert!(log.early.is_empty(), "then let go");
+        // Never on another song meanwhile.
+        assert!(log.now.as_ref().unwrap().reactions.is_empty());
+    }
+
+    #[test]
+    fn the_senders_recap_and_a_friends_agree_across_a_song_change() {
+        // The sender notes B at 3 s; a friend, a little behind, at 3.8 s. Reactions sent
+        // on A just before the change, and on B just after, reach the friend 300 ms on.
+        let (mut sender, mut friend) = (Log::default(), Log::default());
+        let start = 1_000_000;
+        let taps = [(2_900, "youtube:a1", "heart"), (2_950, "youtube:a1", "fire"), (3_050, "youtube:b2", "heart"), (3_100, "youtube:b2", "heart")];
+        for t in (0..6_000).step_by(100) {
+            let at = start + t;
+            let on = |lag: u64| if t >= 3_000 + lag { song("b2", "host") } else { song("a1", "host") };
+            if t % 1000 == 0 {
+                sender.step(Some(&seen("r", 2, Some(on(0)))), at);
+                sender.take_early(at);
+            }
+            if (t + 200) % 1000 == 0 {
+                friend.step(Some(&seen("r", 2, Some(on(800)))), at);
+                friend.take_early(at);
+            }
+            for (tap, key, emoji) in taps {
+                if t == tap / 100 * 100 {
+                    sender.react_at("me1", emoji, 1, at, Some(key));
+                }
+                if t == (tap + 300) / 100 * 100 {
+                    friend.react_at("me1", emoji, 1, at, Some(key));
+                }
+            }
+        }
+        assert_eq!(landed(&sender), landed(&friend));
+        assert_eq!(landed(&sender), [("youtube:a1".into(), "me1".into(), "fire".into(), 1), ("youtube:a1".into(), "me1".into(), "heart".into(), 1), ("youtube:b2".into(), "me1".into(), "heart".into(), 2)]);
+        assert!(sender.early.is_empty() && friend.early.is_empty());
     }
 
     #[test]

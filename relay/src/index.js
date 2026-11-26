@@ -108,6 +108,9 @@ const REACT_BURST = 8;
 const REACT_MOST = 20;
 const REACT_MS = 5_000;
 const REACT_WORD = /^[a-z]{1,12}$/;
+// The song a reaction was sent on (`song`: as noobify's party recap names it), handed
+// on with it as it came if it is text this long at most; else the reaction goes without.
+const REACT_SONG_MOST = 512;
 
 // Who a listener is to the others in the party: a hash of the id they ask by (see
 // `publicId`), which can't be used to speak as them. The host is "host".
@@ -669,7 +672,8 @@ export class Room {
   // Reactions from one in the party (`ws`), on to everyone else in it, said to be from
   // who sent them: "host", or the listener's id in the party (as noobify reckons it from
   // the one they ask by, which nobody else sees). As many as `REACT_BURST` and
-  // `REACT_MOST` let through; the rest are dropped.
+  // `REACT_MOST` let through; the rest are dropped. With the song they were sent on,
+  // when they say one (see `REACT_SONG_MOST`).
   async passReact(ws, seen, react) {
     const e = react.e;
     if (!e || typeof e !== "object" || Array.isArray(e)) {
@@ -693,7 +697,8 @@ export class Room {
       return;
     }
     const from = seen.role === "host" ? "host" : BY.test(seen.by || "") ? await publicId(seen.by) : null;
-    const msg = JSON.stringify({ react: { ...(from ? { from } : {}), e: out } });
+    const song = typeof react.song === "string" && react.song.length > 0 && react.song.length <= REACT_SONG_MOST ? react.song : null;
+    const msg = JSON.stringify({ react: { ...(from ? { from } : {}), e: out, ...(song ? { song } : {}) } });
     for (const s of this.state.getWebSockets("host").concat(this.state.getWebSockets("listener"))) {
       if (s === ws) continue;
       try {

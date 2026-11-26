@@ -1,11 +1,15 @@
 //! Reactions in a listening party: a heart or an emoji anyone in it sends, which floats
 //! up for everyone in it, as on a livestream.
 //!
-//! One goes to the room as `{"react": {"e": {"heart": 2}}}`: how many of each were sent
-//! since the last, which the room's connection says every half second at most, so a
-//! burst of clicks is one message. The relay hands it on to everyone else in the room,
-//! saying who sent it (`from`, their id in the party: see `along::public_id`), and keeps
-//! nothing of it. Both sides hold a sender to `Limit`; what is past it is dropped, and
+//! One goes to the room as `{"react": {"e": {"heart": 2}, "song": "youtube:…"}}`: how
+//! many of each were sent since the last, which the room's connection says every half
+//! second at most, so a burst of clicks is one message, and the song the sender was
+//! hearing when they sent them (as the party's recap names it: see `party_log::song_key`;
+//! none when nothing played). A burst that spans a song change is one message for each
+//! song. The relay hands it on to everyone else in the room, saying who sent it (`from`,
+//! their id in the party: see `along::public_id`), and keeps nothing of it. Everyone,
+//! the sender too, keeps them for the recap with that song (`party_log::reacted`); an
+//! older noobify's, with no song, go with whatever plays when they come. Both sides hold a sender to `Limit`; what is past it is dropped, and
 //! nobody is told.
 //!
 //! Only a relay that says it passes reactions on (`reacts` in what it says) is sent any:
@@ -66,40 +70,63 @@ impl Limit {
     }
 }
 
-/// The reactions sent here since the room was last told, counted by kind.
+/// The reactions sent here since the room was last told, counted by kind, for each song
+/// they were sent on (in turn: a song change starts another).
 #[derive(Default)]
 struct Outbox {
-    counts: [usize; KINDS.len()],
+    groups: Vec<(Option<String>, [usize; KINDS.len()])>,
     since: Option<Instant>,
 }
+
+/// The longest song key a reaction carries (the relay holds it to the same): a longer
+/// one goes without, as an older noobify's would.
+pub const MOST_KEY: usize = 512;
 
 impl Outbox {
     /// How long one waits for a connection before it isn't worth sending.
     const STALE: Duration = Duration::from_secs(3);
 
-    fn add(&mut self, kind: usize, now: Instant) {
-        self.counts[kind] += 1;
+    /// One of `kind`, sent on `song`.
+    fn add(&mut self, kind: usize, song: Option<String>, now: Instant) {
+        match self.groups.last_mut().filter(|(s, _)| *s == song) {
+            Some((_, counts)) => counts[kind] += 1,
+            None => {
+                let mut counts = [0; KINDS.len()];
+                counts[kind] = 1;
+                self.groups.push((song, counts));
+            }
+        }
         self.since.get_or_insert(now);
     }
 
-    /// What there is to tell the room, as one message, and the box emptied.
-    fn take(&mut self, now: Instant) -> Option<Value> {
-        let since = self.since.take()?;
-        let counts = std::mem::take(&mut self.counts);
+    /// What there is to tell the room, as one message for each song, and the box emptied.
+    fn take(&mut self, now: Instant) -> Vec<Value> {
+        let groups = std::mem::take(&mut self.groups);
+        let Some(since) = self.since.take() else { return Vec::new() };
         if now.saturating_duration_since(since) > Self::STALE {
-            return None;
+            return Vec::new();
         }
-        let e: serde_json::Map<String, Value> = KINDS.iter().zip(counts).filter(|(_, n)| *n > 0).map(|((w, _), n)| (w.to_string(), json!(n))).collect();
-        (!e.is_empty()).then(|| json!({"react": {"e": e}}))
+        groups
+            .into_iter()
+            .filter_map(|(song, counts)| {
+                let e: serde_json::Map<String, Value> = KINDS.iter().zip(counts).filter(|(_, n)| *n > 0).map(|((w, _), n)| (w.to_string(), json!(n))).collect();
+                (!e.is_empty()).then(|| match song {
+                    Some(song) => json!({"react": {"e": e, "song": song}}),
+                    None => json!({"react": {"e": e}}),
+                })
+            })
+            .collect()
     }
 }
 
 /// Reactions heard from the room: who sent them (their id in the party, or nothing
-/// for one the relay can't name), and how many of which.
+/// for one the relay can't name), how many of which, and the song they were sent on
+/// (`None` from an older noobify, or through an older relay).
 #[derive(Debug, PartialEq)]
 struct Heard {
     from: String,
     counts: Vec<(usize, usize)>,
+    song: Option<String>,
 }
 
 /// Reads a message from the room as reactions, if it is that. Kinds this noobify
@@ -108,7 +135,8 @@ fn parse(v: &Value) -> Option<Heard> {
     let r = v.get("react")?;
     let from = r["from"].as_str().filter(|f| f.len() <= 16 && f.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or_default().to_owned();
     let counts: Vec<(usize, usize)> = r["e"].as_object()?.iter().filter_map(|(w, n)| Some((kind_of(w)?, (n.as_u64()? as usize).min(Limit::BURST)))).filter(|(_, n)| *n > 0).collect();
-    (!counts.is_empty()).then_some(Heard { from, counts })
+    let song = r["song"].as_str().filter(|s| !s.is_empty() && s.len() <= MOST_KEY).map(str::to_owned);
+    (!counts.is_empty()).then_some(Heard { from, counts, song })
 }
 
 /// Whether the relay the party is on passes reactions on.
@@ -150,11 +178,13 @@ pub fn send(kind: usize) -> bool {
     if out.limit.take(1, now) == 0 {
         return false;
     }
-    out.outbox.add(kind, now);
+    // The song it is sent on: the one playing here now, whatever the recap has noted.
+    let song = crate::party_log::song_key().filter(|k| k.len() <= MOST_KEY);
+    out.outbox.add(kind, song.clone(), now);
     drop(kept);
     let me = crate::along::party().map(|p| p.me).unwrap_or_default();
-    // (Kept for the party's recap, as everyone's are: see `party_log`.)
-    crate::party_log::reacted(&me, kind, 1);
+    // (Kept for the party's recap with that song, as everyone else keeps it: see `party_log`.)
+    crate::party_log::reacted(&me, kind, 1, song.as_deref());
     arrived(me, kind);
     true
 }
@@ -200,16 +230,20 @@ pub fn heard(v: &Value) {
     }
     drop(held);
     for (kind, n) in kept {
-        crate::party_log::reacted(&h.from, kind, n);
+        crate::party_log::reacted(&h.from, kind, n, h.song.as_deref());
     }
     crate::remote::repaint();
 }
 
-/// The reactions sent here since the room was last told, as a message to it (see
-/// `Outbox`); `None` when there are none, or the relay wouldn't pass them on.
-pub fn outgoing() -> Option<String> {
-    let msg = OUT.lock().unwrap().as_mut()?.outbox.take(Instant::now())?;
-    PASSED_ON.load(Ordering::Relaxed).then(|| msg.to_string())
+/// The reactions sent here since the room was last told, as messages to it, one for
+/// each song they were sent on (see `Outbox`); none when there are none, or the relay
+/// wouldn't pass them on.
+pub fn outgoing() -> Vec<String> {
+    let msgs = OUT.lock().unwrap().as_mut().map(|o| o.outbox.take(Instant::now())).unwrap_or_default();
+    if !PASSED_ON.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    msgs.iter().map(Value::to_string).collect()
 }
 
 // ---- Drawing them ----
@@ -607,26 +641,75 @@ mod tests {
     fn a_burst_goes_as_one_message_of_counts() {
         let mut o = Outbox::default();
         let t0 = Instant::now();
-        assert_eq!(o.take(t0), None);
+        let a = || Some("youtube:a1".to_owned());
+        assert_eq!(o.take(t0), Vec::<Value>::new());
         for k in [0, 0, 0, 1, 7, 0] {
-            o.add(k, t0);
+            o.add(k, a(), t0);
         }
-        assert_eq!(o.take(t0), Some(json!({"react": {"e": {"heart": 4, "fire": 1, "notes": 1}}})));
-        assert_eq!(o.take(t0), None, "and the box is empty after");
+        assert_eq!(o.take(t0), [json!({"react": {"e": {"heart": 4, "fire": 1, "notes": 1}, "song": "youtube:a1"}})]);
+        assert_eq!(o.take(t0), Vec::<Value>::new(), "and the box is empty after");
         // One the connection never got to in time isn't sent late.
-        o.add(2, t0);
-        assert_eq!(o.take(t0 + Duration::from_secs(4)), None);
-        o.add(2, t0 + Duration::from_secs(4));
-        assert_eq!(o.take(t0 + Duration::from_secs(4)), Some(json!({"react": {"e": {"laugh": 1}}})));
+        o.add(2, a(), t0);
+        assert_eq!(o.take(t0 + Duration::from_secs(4)), Vec::<Value>::new());
+        o.add(2, a(), t0 + Duration::from_secs(4));
+        assert_eq!(o.take(t0 + Duration::from_secs(4)), [json!({"react": {"e": {"laugh": 1}, "song": "youtube:a1"}})]);
+        // Sent with nothing playing: no song, as an older noobify's.
+        o.add(0, None, t0);
+        assert_eq!(o.take(t0), [json!({"react": {"e": {"heart": 1}}})]);
+    }
+
+    #[test]
+    fn a_burst_across_a_song_change_goes_as_one_message_for_each_song() {
+        let mut o = Outbox::default();
+        let t0 = Instant::now();
+        let (a, b) = (|| Some("youtube:a1".to_owned()), || Some("youtube:b2".to_owned()));
+        for (k, song) in [(0, a()), (0, a()), (1, a()), (0, b()), (2, b()), (0, b())] {
+            o.add(k, song, t0);
+        }
+        assert_eq!(
+            o.take(t0 + Duration::from_millis(400)),
+            [json!({"react": {"e": {"heart": 2, "fire": 1}, "song": "youtube:a1"}}), json!({"react": {"e": {"heart": 2, "laugh": 1}, "song": "youtube:b2"}})]
+        );
+        // And each is read back with its song.
+        let heard: Vec<_> = [json!({"react": {"from": "abc", "e": {"heart": 2, "fire": 1}, "song": "youtube:a1"}}), json!({"react": {"from": "abc", "e": {"heart": 2}, "song": "youtube:b2"}})].iter().map(|v| parse(v).unwrap().song).collect();
+        assert_eq!(heard, [Some("youtube:a1".to_owned()), Some("youtube:b2".to_owned())]);
+    }
+
+    #[test]
+    fn the_limit_holds_a_sender_however_their_reactions_are_split_by_song() {
+        // Sending: each tap is held to `Limit` before it goes in the box, whatever song.
+        let t0 = Instant::now();
+        let mut l = Limit::default();
+        let mut o = Outbox::default();
+        for i in 0..12 {
+            let song = Some(if i < 5 { "youtube:a1" } else { "youtube:b2" }.to_owned());
+            if l.take(1, t0) == 1 {
+                o.add(0, song, t0);
+            }
+        }
+        let sent: u64 = o.take(t0).iter().map(|m| m["react"]["e"]["heart"].as_u64().unwrap()).sum();
+        assert_eq!(sent, Limit::BURST as u64);
+        // Hearing: one sender's messages, split by song, share their one `Limit`.
+        let mut theirs = Limit::default();
+        let a = parse(&json!({"react": {"from": "abc", "e": {"heart": 6}, "song": "youtube:a1"}})).unwrap();
+        let b = parse(&json!({"react": {"from": "abc", "e": {"heart": 6}, "song": "youtube:b2"}})).unwrap();
+        assert_eq!((theirs.take(a.counts[0].1, t0), theirs.take(b.counts[0].1, t0)), (6, 2));
     }
 
     #[test]
     fn reactions_are_read_from_the_room_and_all_else_is_passed_over() {
+        let h = parse(&json!({"react": {"from": "a1b2c3d4e5f6", "e": {"heart": 3, "skull": 1}, "song": "spotify:track:x"}})).unwrap();
+        assert_eq!(h, Heard { from: "a1b2c3d4e5f6".into(), counts: vec![(0, 3), (6, 1)], song: Some("spotify:track:x".into()) });
+        // An older noobify's, or through an older relay: no song.
         let h = parse(&json!({"react": {"from": "a1b2c3d4e5f6", "e": {"heart": 3, "skull": 1}}})).unwrap();
-        assert_eq!(h, Heard { from: "a1b2c3d4e5f6".into(), counts: vec![(0, 3), (6, 1)] });
-        // A newer noobify's kind, a count past a second's, a sender that isn't an id.
-        let h = parse(&json!({"react": {"from": "<b>x</b>", "e": {"sparkles": 2, "fire": 999, "wow": -1, "cry": "2"}}})).unwrap();
-        assert_eq!(h, Heard { from: String::new(), counts: vec![(1, Limit::BURST)] });
+        assert_eq!(h, Heard { from: "a1b2c3d4e5f6".into(), counts: vec![(0, 3), (6, 1)], song: None });
+        // A newer noobify's kind, a count past a second's, a sender that isn't an id, a
+        // song that isn't one.
+        let h = parse(&json!({"react": {"from": "<b>x</b>", "e": {"sparkles": 2, "fire": 999, "wow": -1, "cry": "2"}, "song": 7}})).unwrap();
+        assert_eq!(h, Heard { from: String::new(), counts: vec![(1, Limit::BURST)], song: None });
+        for odd in [json!(""), json!("x".repeat(MOST_KEY + 1))] {
+            assert_eq!(parse(&json!({"react": {"e": {"heart": 1}, "song": odd}})).unwrap().song, None);
+        }
         assert_eq!(parse(&json!({"react": {"e": {"sparkles": 2}}})), None);
         assert_eq!(parse(&json!({"react": {"e": {"heart": 0}}})), None);
         assert_eq!(parse(&json!({"react": "heart"})), None);
@@ -634,6 +717,33 @@ mod tests {
         for other in [json!({"now": {"track": {}}}), json!({"listeners": 2, "reacts": true}), json!({"ask": {"do": "react"}}), json!({"faces": []})] {
             assert_eq!(parse(&other), None);
         }
+    }
+
+    /// v0.5.0-beta.8's `parse` (src/reactions.rs there), word for word but for its name
+    /// and its `Heard { from, counts }` given as a pair: what an older noobify makes of a
+    /// reaction. (It reads `from` and `e` and nothing else of it.)
+    fn parse_beta8(v: &Value) -> Option<(String, Vec<(usize, usize)>)> {
+        let r = v.get("react")?;
+        let from = r["from"].as_str().filter(|f| f.len() <= 16 && f.chars().all(|c| c.is_ascii_alphanumeric())).unwrap_or_default().to_owned();
+        let counts: Vec<(usize, usize)> = r["e"].as_object()?.iter().filter_map(|(w, n)| Some((kind_of(w)?, (n.as_u64()? as usize).min(Limit::BURST)))).filter(|(_, n)| *n > 0).collect();
+        (!counts.is_empty()).then_some((from, counts))
+    }
+
+    #[test]
+    fn an_older_noobify_reads_a_reaction_with_its_song_as_it_did_without() {
+        let mut o = Outbox::default();
+        let t0 = Instant::now();
+        o.add(0, Some("youtube:a1".into()), t0);
+        o.add(5, Some("youtube:a1".into()), t0);
+        let mut sent = o.take(t0).remove(0);
+        // As the relay hands it on, saying who it is from.
+        sent["react"]["from"] = json!("a1b2c3d4e5f6");
+        let mut without = sent.clone();
+        without["react"].as_object_mut().unwrap().remove("song");
+        assert_eq!(parse_beta8(&sent), Some(("a1b2c3d4e5f6".into(), vec![(5, 1), (0, 1)])));
+        assert_eq!(parse_beta8(&sent), parse_beta8(&without));
+        // And an older one's, with none, here.
+        assert_eq!(parse(&without).unwrap().song, None);
     }
 
     #[test]
