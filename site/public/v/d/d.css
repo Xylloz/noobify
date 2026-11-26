@@ -622,16 +622,26 @@ kbd {
   .get-card { grid-template-columns: minmax(0, 1fr) minmax(0, 30rem); gap: 56px; padding: 64px; }
 }
 
-/* Footer. */
-.foot { padding: 48px 0 40px; border-top: 1px solid var(--border); font-size: 0.9375rem; }
-.foot-in { display: grid; gap: 24px; }
-.foot-brand p { margin-top: 6px; color: var(--dim); }
-.foot-links { display: flex; flex-wrap: wrap; gap: 0 22px; }
-.foot-links a { display: inline-flex; align-items: center; min-height: 44px; text-decoration: none; }
-.foot-links a:hover { color: var(--accent); }
-.colophon { margin-top: 32px; display: grid; gap: 8px; font-size: 0.8125rem; color: var(--dim); }
-.colophon p { max-width: var(--measure); }
-@media (min-width: 800px) { .foot-in { grid-template-columns: 1fr auto; align-items: center; } }
+/* Footer: the name and what it is, then the links in two short columns headed as
+   Settings heads its sections, then the credits under a hairline. */
+.foot { padding: 56px 0 40px; border-top: 1px solid var(--border); background: var(--bg-alt); font-size: 0.9375rem; }
+.foot-in { display: grid; gap: 32px; }
+.foot-brand p { margin-top: 4px; color: var(--dim); }
+.foot-brand .brand { min-height: 36px; }
+.foot-nav { display: grid; grid-template-columns: repeat(2, max-content); gap: 48px; }
+.foot-nav .tag { margin-bottom: 4px; }
+.foot-nav a { display: inline-flex; align-items: center; min-height: 36px; text-decoration: none; color: var(--text); }
+.foot-nav a:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; }
+.colophon {
+  display: grid; gap: 8px; margin-top: 40px; padding-top: 20px; border-top: 1px solid var(--border);
+  font-size: 0.8125rem; line-height: 1.55; color: var(--dim);
+}
+.colophon p { max-width: 80ch; }
+@media (max-width: 899px) { .foot-nav a { min-height: 44px; } }
+@media (min-width: 720px) {
+  .foot-in { grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
+  .foot-nav { gap: 72px; }
+}
 
 /* Coming in as they're reached. Only with scripts on and motion allowed. */
 @media (prefers-reduced-motion: no-preference) {
