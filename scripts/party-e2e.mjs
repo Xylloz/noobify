@@ -142,6 +142,20 @@ const answer = (door, q, headers = {}) =>
   });
 const knockAt = (door) => answer(door, "as=knock", { "X-Noobify-Name": "e2e" });
 
+// How much CPU (percent of one core, since `since` was read) and memory (MB) each of
+// `who` takes now.
+function usage(who, since) {
+  const ids = who.map((n) => n.pid).join(",");
+  const out = execFileSync("powershell.exe", ["-NoProfile", "-Command", `Get-Process -Id ${ids} | ForEach-Object { \"$($_.Id) $($_.TotalProcessorTime.TotalSeconds) $($_.WorkingSet64)\" }`]).toString();
+  const at = Date.now();
+  return who.map((n, i) => {
+    const [, secs, bytes] = out.split("\n").map((l) => l.trim().split(" ")).find(([id]) => Number(id) === n.pid) || [];
+    const was = since?.[i];
+    const cpu = was ? Math.round(((Number(secs) - was.secs) / ((at - was.at) / 1000)) * 100) : 0;
+    return { name: n.name, secs: Number(secs), at, cpu, mb: Math.round(Number(bytes) / 1048576) };
+  });
+}
+
 // ---- The noobifys ----
 function windowsTemp() {
   const win = execFileSync("powershell.exe", ["-NoProfile", "-Command", "[IO.Path]::GetTempPath()"]).toString().trim();
@@ -186,13 +200,17 @@ function silence(file, secs, tags) {
 
 let lastLaunch = 0;
 class Noobify {
-  constructor(name) {
+  // `fresh`: a noobify as someone just onboarded has it, with no name of its own;
+  // `args`: more for its command line.
+  constructor(name, { fresh = false, args = [] } = {}) {
     this.name = name;
+    this.fresh = fresh;
+    this.args = args;
     this.win = `${base.win}\\${name}`;
     this.wsl = `${base.wsl}/${name}`;
     fs.mkdirSync(`${this.wsl}/noobify`, { recursive: true });
     // Silent, nothing on Discord, no tour, no updates, no radio once the queue is done.
-    const config = { discord: false, discord_rev: 1, tour_seen: true, volume: 0.0, youtube_only: true, profile_name: name, update_auto: false, autoplay: false };
+    const config = { discord: false, discord_rev: 1, tour_seen: true, volume: 0.0, youtube_only: true, profile_name: fresh ? undefined : name, update_auto: false, autoplay: false };
     fs.writeFileSync(`${this.wsl}/noobify/config.json`, JSON.stringify(config));
     this.in = `${this.wsl}/noobify/e2e-in.txt`;
     this.out = `${this.wsl}/noobify/e2e-out.txt`;
@@ -205,11 +223,11 @@ class Noobify {
     await sleep(Math.max(0, lastLaunch + 4000 - Date.now()));
     lastLaunch = Date.now();
     const q = (s) => `'${s.replace(/'/g, "''")}'`;
-    const ps = `$env:APPDATA=${q(this.win)}; $env:LOCALAPPDATA=${q(this.win)}; $env:NOOBIFY_RELAY=${q(site)}; (Start-Process -FilePath ${q(execFileSync("wslpath", ["-w", exe]).toString().trim())} -ArgumentList '--offscreen' -PassThru).Id`;
+    const ps = `$env:APPDATA=${q(this.win)}; $env:LOCALAPPDATA=${q(this.win)}; $env:NOOBIFY_RELAY=${q(site)}; (Start-Process -FilePath ${q(execFileSync("wslpath", ["-w", exe]).toString().trim())} -ArgumentList ${q(["--offscreen", ...this.args].join(" "))} -PassThru).Id`;
     this.pid = Number(execFileSync("powershell.exe", ["-NoProfile", "-Command", ps]).toString().trim());
     running.push(this.pid);
     await this.saw(/ready$/, 30_000);
-    this.say(`name ${this.name}`);
+    if (!this.fresh) this.say(`name ${this.name}`);
   }
 
   say(line) {
@@ -600,7 +618,66 @@ try {
     await sleep(EMPTY_MS + 2000);
     check((await knockAt(third)) === 410, "then the room is closed");
   });
+  // A host with nothing playing starts a party with "Invite someone", and someone just
+  // onboarded follows the link's door in. Over the knock, how much CPU and memory each
+  // takes (the asks card up, the ask answered): nothing spins, nothing keeps growing.
+  const ivy = new Noobify("Ivy");
+  const newbie = new Noobify("Newbie", { fresh: true });
+  all.push(ivy, newbie);
+  await step("invite", async () => {
+    await ivy.start();
+    await newbie.start();
+    ivy.say("invite");
+    const link = (await ivy.saw(/invite (\S+)$/))[1];
+    const invited = new URL(link).searchParams.get("d");
+    check(/\/play\?d=/.test(link) && invited === (await ivy.status()).door, "a host with nothing playing has an invite link to its party's page, at its room's door");
+    await ivy.saw(/along: sharing in the room/);
+    const before = usage([ivy, newbie]);
+    newbie.say(`knock ${invited}`);
+    await newbie.saw(/along: knocked; waiting to be let in/);
+    await ivy.saw(/along: a friend knocked/);
+    // (The ask waits on the host a while, its card up.)
+    await sleep(6000);
+    const asked = usage([ivy, newbie], before);
+    ivy.say("accept");
+    await newbie.saw(/along: listening along/);
+    await sleep(6000);
+    const after = usage([ivy, newbie], asked);
+    for (const [when, u] of [["waiting", asked], ["let in", after]]) log(`${when}: ${u.map((x) => `${x.name} ${x.cpu}% of a core, ${x.mb} MB`).join("; ")}`);
+    check(newbie.lines().every((l) => !/knock said/.test(l)), "someone just onboarded follows the invite's door into the party");
+    check([...asked, ...after].every((x) => x.cpu < 50) && after.every((x, i) => x.mb < asked[i].mb + 64), "nobody spins a core or keeps growing over a knock and its answer");
+  });
+
+  // A host YouTube holds back (its song waiting on the limit) invites all the same.
+  const yuki = new Noobify("Yuki", { args: ["--pretend-limit", "youtube=30"] });
+  const nova = new Noobify("Nova", { fresh: true });
+  all.push(yuki, nova);
+  await step("held", async () => {
+    await yuki.start();
+    await nova.start();
+    yuki.say(`songs ${base.win}\\songs`);
+    yuki.say("fetch 20000");
+    yuki.say("pick youtube:e2eSix Six");
+    await sleep(1000);
+    yuki.say("invite");
+    const invited = new URL((await yuki.saw(/invite (\S+)$/))[1]).searchParams.get("d");
+    nova.say(`knock ${invited}`);
+    await yuki.saw(/along: a friend knocked/);
+    yuki.say("accept");
+    await nova.saw(/along: listening along/);
+    check(true, "a host held back by YouTube invites, and the one invited gets in");
+    // Its noobify gone (killed: no word to the relay), a knock is told so as it is.
+    nova.say("leave");
+    yuki.kill();
+    await sleep(1000);
+    nova.say(`knock ${invited}`);
+    const said = (await nova.saw(/knock said (.*)$/))[1];
+    check(/isn't reachable/.test(said) && !/sharing/.test(said), "a knock at a host gone without a word is told its noobify isn't reachable");
+  });
   ari.say("quit");
+  newbie.say("quit");
+  nova.say("quit");
+  ivy.say("quit");
   await sleep(1500);
 } catch (e) {
   if (!failed) console.error(t(), "FAIL", e.message);
