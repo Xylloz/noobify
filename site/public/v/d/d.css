@@ -346,15 +346,7 @@ figcaption { margin-top: 12px; font-size: 0.875rem; color: var(--dim); line-heig
 }
 /* Each crop as parts of the 1600x1000 screenshot: the app's middle tile whole across,
    from just above its top edge, so the crop starts at an edge of the app's own. */
-.c-lib { --cx: 0.175; --cy: 0.062; --cw: 0.644; --ar: 1030 / 698; }
 .c-stats { --cx: 0.175; --cy: 0.062; --cw: 0.644; --ar: 1030 / 492; }
-
-/* The clips' shapes here: the party without the sliver of the library at its left,
-   the Dig without the list's first line under its buttons, so each starts and ends
-   at an edge of the app's. The box keeps its shape; the film is fitted to it. */
-.tile .clip-party { --ar: 1308 / 864; }
-.tile .clip-party img, .tile .clip-party video { object-position: right top; }
-.tile .clip-dig { --ar: 888 / 768; }
 
 /* Figures as the Stats page sets them: a small dim label over a bold value. */
 .facts { display: grid; gap: 1px; align-self: end; background: var(--border); border-top: 1px solid var(--border); }
@@ -391,26 +383,30 @@ kbd {
   .r-pair > .tile { grid-row: span 2; grid-template-rows: subgrid; gap: 0; }
   .r-media > .tile > .clip, .r-media > .tile > .crop { align-self: start; }
   /* Widths in proportion to the pictures' shapes, so their heights match. */
-  .r-pair:has(.t-dig) { --cols: minmax(0, 1.156fr) minmax(0, 1.007fr); }
+  .r-pair:has(.t-lib) { --cols: minmax(0, 1.778fr) minmax(0, 1.475fr); }
+  .r-pair:has(.t-dig) { --cols: minmax(0, 1.778fr) minmax(0, 1.007fr); }
   .r-pair:has(.t-viz) { --cols: minmax(0, 2.192fr) minmax(0, 2.093fr); }
 
   /* A tile across the row: its words beside what it shows. */
   .r-one > .tile { grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); grid-template-rows: auto; }
   .r-one > .tile > .tile-copy { align-self: center; padding: 32px; }
   .r-one > .t-party > .clip { border-width: 0 0 0 1px; }
-  .t-radio > .facts { align-self: stretch; border-top: 0; border-left: 1px solid var(--border); }
-  .t-radio > .facts div { align-content: center; }
+  .t-radio > .facts { grid-template-columns: 1fr 1fr; }
 }
 @media (min-width: 720px) and (max-width: 1079px) {
-  /* The party's clip needs the width: under its words. */
-  .r-one > .t-party { grid-template-columns: minmax(0, 1fr); }
-  .r-one > .t-party > .tile-copy { align-self: start; padding: var(--pad) var(--pad) 20px; }
+  /* The party's and the radio's clips need the width: under their words. */
+  .r-one > .t-party, .r-one > .t-radio { grid-template-columns: minmax(0, 1fr); }
+  .r-one > .t-party > .tile-copy, .r-one > .t-radio > .tile-copy { align-self: start; padding: var(--pad) var(--pad) 20px; }
   .r-one > .t-party > .clip { border-width: 1px 0 0; }
 }
 @media (min-width: 1080px) {
   .r-one > .t-party { grid-template-columns: minmax(0, 1fr) minmax(0, 1.7fr); }
   .r-one > .tile > .tile-copy { padding: 40px; }
-  .t-radio > .facts { grid-template-columns: 1fr 1fr; }
+  /* The radio: its words over its figures, the clip beside both. */
+  .r-one > .t-radio { grid-template-columns: minmax(0, 1fr) minmax(0, 1.7fr); grid-template-rows: 1fr auto; }
+  .t-radio > .tile-copy { grid-area: 1 / 1; }
+  .t-radio > .facts { grid-area: 2 / 1; }
+  .t-radio > .clip { grid-area: 1 / 2 / 3 / 3; align-self: center; border-width: 0 0 0 1px; }
 }
 
 /* The little things: a spec sheet, headed as Settings heads a section. */

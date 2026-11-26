@@ -6,10 +6,14 @@
 //
 // <div class="clip clip-NAME" data-clip="NAME"><picture>…</picture><video muted loop
 // playsinline preload="none"></video></div>, with /img/clips/NAME-dark|light.webm|mp4.
+// On a phone it is NAME-dark|light-m instead: the same take cropped to what the clip
+// is about, as are its poster's sources for (max-width: 599px). The video's file is
+// chosen here before anything is fetched, so only the one wanted comes.
 (() => {
   const root = document.documentElement;
   const still = matchMedia("(prefers-reduced-motion: reduce)");
   const day = matchMedia("(prefers-color-scheme: light)");
+  const phone = matchMedia("(max-width: 599px)");
   // A theme the page was painted in (the home page's picker) wins over the system's.
   const tone = () => (root.dataset.theme ? (root.dataset.theme === "light" ? "light" : "dark") : day.matches ? "light" : "dark");
 
@@ -18,7 +22,7 @@
   // The clip's video in the colours wanted, from where it had got to.
   function load(c) {
     // (A clip can keep to one, data-tone="dark" or "light", as the gallery's do.)
-    const want = c.el.dataset.tone || tone();
+    const want = (c.el.dataset.tone || tone()) + (phone.matches ? "-m" : "");
     if (c.tone === want) return;
     const at = c.tone ? c.video.currentTime : 0;
     c.tone = want;
@@ -34,10 +38,15 @@
   }
 
   // The poster's light sources go by the system's colours, unless the page was painted.
+  // (A phone's light source is "(prefers-color-scheme: light) and (max-width: 599px)",
+  // and a phone's dark one "(max-width: 599px)": that one is left as it is.)
   function poster(c) {
     const painted = root.dataset.theme;
+    const light = "(prefers-color-scheme: light)";
     for (const s of c.el.querySelectorAll("picture source[data-day]")) {
-      s.media = painted ? (tone() === "light" ? "all" : "not all") : s.dataset.day;
+      const said = s.dataset.day;
+      if (!said.includes(light)) continue;
+      s.media = !painted ? said : tone() === "light" ? said.replace(light, "all") : "not all";
     }
   }
 
@@ -97,6 +106,7 @@
     const all = () => clips.forEach(update);
     still.addEventListener("change", all);
     day.addEventListener("change", all);
+    phone.addEventListener("change", all);
     new MutationObserver(all).observe(root, { attributes: true, attributeFilter: ["data-theme"] });
   }
 
