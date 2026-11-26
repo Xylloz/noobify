@@ -1604,16 +1604,19 @@ fn debug_output() -> Stdio {
 
 /// Runs yt-dlp (it knows how to talk to YouTube) and returns its audio output, with
 /// the pass it was asked with.
-fn download(source: &Source, strict: bool, quick: bool) -> Result<(Child, crate::limits::Pass), String> {
+fn download(source: &Source, strict: bool, quick: bool, id_note: Option<&std::path::Path>) -> Result<(Child, crate::limits::Pass), String> {
     let pass = service_of(source).gate().map_err(|no| no.to_string())?;
     if !matches!(source, Source::Video(id, _) if id.starts_with("soundcloud:")) {
         asked("audio");
     }
     let base = bank().join(key_of(source));
+    // (Which upload it settled on is noted beside the song, or, for the copy that will
+    // take a stand-in's place, beside that copy: see `swap_in`.)
+    let id_note = id_note.map_or_else(|| base.with_extension("id"), std::path::Path::to_path_buf);
     let chosen = std::fs::read_to_string(base.with_extension("pick")).ok().and_then(|s| s.lines().last().map(|l| l.trim().to_owned())).filter(|id| !id.is_empty());
     // Note which video an automatic match settled on, so "try another" can skip it.
     let note = |mut args: Vec<String>| {
-        args.extend(["--no-simulate".into(), "--print-to-file".into(), "%(id)s".into(), base.with_extension("id").to_string_lossy().into_owned()]);
+        args.extend(["--no-simulate".into(), "--print-to-file".into(), "%(id)s".into(), id_note.to_string_lossy().into_owned()]);
         args
     };
     let what: Vec<String> = match source {
@@ -1626,7 +1629,7 @@ fn download(source: &Source, strict: bool, quick: bool) -> Result<(Child, crate:
         // second time round takes the next best.
         Source::Match(query, secs, key) => match ranked(query, *secs, key, !strict).into_iter().nth(if strict { 0 } else { 1 }) {
             Some(id) => {
-                let _ = crate::config::save(base.with_extension("id"), &id);
+                let _ = crate::config::save(&id_note, &id);
                 vec![watch_url(&id)]
             }
             None => note(vec![format!("ytsearch1:{query}")]),
@@ -1861,6 +1864,7 @@ pub(crate) fn lifted() {
     crate::standin::lifted();
     STAND_IN_FOR.lock().unwrap().clear();
     tidy_stand_ins();
+    crate::downloads::lifted();
 }
 
 /// Every request made of YouTube in the last hour, with what it was for. Said in the
@@ -2076,6 +2080,10 @@ fn reason(said: &str) -> String {
 }
 
 fn bank() -> std::path::PathBuf {
+    // (The tests' own, never the profile's: they bring songs in.)
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("noobify-test-bank-{}", std::process::id()));
+    }
     config::dir().join("songbank")
 }
 
@@ -2085,7 +2093,9 @@ pub(crate) fn bank_dir() -> std::path::PathBuf {
 
 /// Songs being fetched or played from the bank right now, which must stay.
 pub(crate) fn busy() -> Vec<String> {
-    ACTIVE.lock().unwrap().iter().map(|(k, _)| k.clone()).collect()
+    let mut busy: Vec<String> = ACTIVE.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
+    busy.extend(SWAPPING.lock().unwrap().clone());
+    busy
 }
 
 /// A song taken out of the bank (see `bank::tidy`).
@@ -2163,23 +2173,46 @@ fn banked<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
 }
 
 /// The songs whose audio here is SoundCloud's standing in while YouTube refused this
-/// computer (a `.temp` beside it), by key. Kept in memory: asked of every list row.
-static TEMPS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+/// computer (a `.temp` beside it), by key, and whether it is kept until YouTube's own
+/// copy has come to take its place (a downloaded song's: the `.temp` says "kept").
+/// Kept in memory: asked of every list row.
+static TEMPS: Mutex<Option<std::collections::HashMap<String, bool>>> = Mutex::new(None);
 
-fn temps<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
+/// What a kept stand-in's `.temp` says.
+const KEPT: &str = "kept";
+
+fn temps<R>(f: impl FnOnce(&mut std::collections::HashMap<String, bool>) -> R) -> R {
     let mut guard = TEMPS.lock().unwrap();
     let set = guard.get_or_insert_with(|| {
         let files = std::fs::read_dir(bank()).into_iter().flatten().flatten();
-        files.filter(|e| e.path().extension().is_some_and(|x| x == "temp")).filter_map(|e| Some(e.path().file_stem()?.to_str()?.to_owned())).collect()
+        files.filter(|e| e.path().extension().is_some_and(|x| x == "temp")).filter_map(|e| Some((e.path().file_stem()?.to_str()?.to_owned(), std::fs::read_to_string(e.path()).is_ok_and(|s| s.trim() == KEPT)))).collect()
     });
     f(set)
 }
 
-/// Whether the audio here for `key` is the song's own, as far as fetching goes: a
-/// stand-in from SoundCloud counts only while YouTube still refuses, so once it
-/// answers, saved songs, downloads and the songs to come are fetched from it again.
+/// Whether the audio here for `key` is the song's own (not a stand-in).
 fn own_audio(key: &str) -> bool {
-    banked(|set| set.contains(key)) && (refused() || !temps(|t| t.contains(key)))
+    banked(|set| set.contains(key)) && !temps(|t| t.contains_key(key))
+}
+
+/// Whether there is audio here for `key` that plays: the song's own, or a stand-in.
+fn here_now(key: &str) -> bool {
+    banked(|set| set.contains(key))
+}
+
+/// Marks the stand-in here for `key` as kept until YouTube's copy takes its place: a
+/// song wanted on this PC (see `downloads`), which a stand-in found for playing it is
+/// too once it is.
+pub(crate) fn keep_stand_in(key: &str) {
+    if temps(|t| t.get(key).is_some_and(|kept| !*kept)) && crate::config::save(bank().join(format!("{key}.temp")), KEPT).is_ok() {
+        temps(|t| t.insert(key.to_owned(), true));
+    }
+}
+
+/// Whether the audio here for this song is a stand-in (SoundCloud's, while YouTube
+/// limited noobify), by key.
+pub(crate) fn is_stand_in(key: &str) -> bool {
+    here_now(key) && temps(|t| t.contains_key(key))
 }
 
 fn clean(key: &str) -> String {
@@ -2241,13 +2274,23 @@ pub fn is_banked(track: &Track) -> bool {
     if crate::e2e::song(&track.uri).is_some() {
         return true;
     }
+    source_for(track, true).is_some_and(|s| here_now(&key_of(&s)))
+}
+
+/// True when the song's own audio is here: not missing, and not a stand-in waiting for
+/// YouTube's copy. What a download still has to bring in.
+pub fn is_own(track: &Track) -> bool {
+    if crate::local::is_local(&track.uri) {
+        return is_banked(track);
+    }
     source_for(track, true).is_some_and(|s| own_audio(&key_of(&s)))
 }
 
-/// Whether the track's audio in the bank is SoundCloud's, standing in while YouTube
-/// limits noobify (from what is in memory: cheap enough for every row of a list).
+/// Whether the track's audio in the bank is SoundCloud's, standing in for YouTube's
+/// (from what is in memory: cheap enough for every row of a list). Said until YouTube's
+/// own copy has taken its place.
 pub fn banked_stand_in(track: &Track) -> bool {
-    refused() && source_for(track, true).is_some_and(|s| temps(|t| t.contains(&key_of(&s))))
+    source_for(track, true).is_some_and(|s| is_stand_in(&key_of(&s)))
 }
 
 /// The saved audio file for a track, once it is completely in the bank.
@@ -3050,7 +3093,7 @@ pub fn ensure(source: Source) -> Arc<Cache> {
         let for_now = refused();
         if empty() && stand_in(&job, &source) && for_now {
             let _ = crate::config::save(job.path.with_extension("temp"), b"");
-            temps(|t| t.insert(key.clone()));
+            temps(|t| t.insert(key.clone(), false));
         }
         // Not asked of YouTube, and no other upload to be had (a mix, or any video
         // with no song's name to look for elsewhere): said as what it is.
@@ -3171,7 +3214,7 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
         Source::Match(query, secs, key) => (if refused() { Vec::new() } else { ranked(query, *secs, key, true).into_iter().take(2).collect() }, query, *secs),
         _ => return false,
     };
-    if tried.first().is_some_and(|id| id.starts_with("soundcloud:")) && matches!(source, Source::Video(..)) {
+    if job.cancel.load(Ordering::Relaxed) || tried.first().is_some_and(|id| id.starts_with("soundcloud:")) && matches!(source, Source::Video(..)) {
         return false;
     }
     // Another YouTube upload of the song first, then SoundCloud's when those won't
@@ -3187,7 +3230,10 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
         found.or_else(|| {
             // ("artist - title", as `source_for` put it: a video's title may name its artist again.)
             let (artist, name) = query.split_once(" - ").unwrap_or(("", query));
-            let song = Track { uri: "youtube:".into(), name: name.to_owned(), artists: artist.to_owned(), duration_ms: secs * 1000, ..Default::default() };
+            // (A match's words are the record's own; a video's title may still say
+            // "Artist - Song (Official Video)", read as a video's is.)
+            let uri = if matches!(source, Source::Match(..)) { "" } else { "youtube:" };
+            let song = Track { uri: uri.into(), name: name.to_owned(), artists: artist.to_owned(), duration_ms: secs * 1000, ..Default::default() };
             crate::standin::sound_stand_in(&song)
         })
         .into_iter()
@@ -3235,7 +3281,7 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
 
 /// Whether this song's audio is all in the bank already.
 fn in_bank(source: &Source) -> bool {
-    bank().join(key_of(source)).with_extension("ok").exists() && own_audio(&key_of(source))
+    bank().join(key_of(source)).with_extension("ok").exists() && here_now(&key_of(source))
 }
 
 /// Every song asked of YouTube, for the tests.
@@ -3313,13 +3359,24 @@ const LONGEST: Duration = Duration::from_secs(20 * 60);
 
 /// Fetches one song wanted in the bank, from YouTube or, when YouTube's uploads won't
 /// give it, another upload or SoundCloud's (see `ensure`), and says how that went.
+///
+/// While YouTube limits noobify nothing is asked of it: a song that would come from it
+/// is had from SoundCloud only where its upload there is plainly the release itself
+/// (see `standin::same_release`), kept as a stand-in until YouTube's copy takes its
+/// place (`swap_in`); else it waits. A download under way when the limit starts is let
+/// go of, what had come thrown away, and nothing noted against the song.
 pub fn bring(source: Source) -> Brought {
-    // A stand-in kept while YouTube refused: let go of, so YouTube's comes instead.
-    drop_stand_in(&source, false);
+    let key = key_of(&source);
+    if is_stand_in(&key) {
+        keep_stand_in(&key);
+        return if refused() { Brought::Here } else { swap_in(source) };
+    }
     if is_here(&source) {
         return Brought::Here;
     }
-    if held_off(&source) {
+    let youtube = from_youtube(&source);
+    let limited = youtube && refused();
+    if limited && !can_stand_in(&source) || held_off(&source) && !limited {
         return Brought::Waiting;
     }
     // Never fills the drive: a download stops at what's left for everything else.
@@ -3327,7 +3384,6 @@ pub fn bring(source: Source) -> Brought {
         crate::bank::STOPPED.store(true, Ordering::Relaxed);
         return Brought::Waiting;
     }
-    let key = key_of(&source);
     let cache = ensure(source);
     let begun = std::time::Instant::now();
     while !cache.done.load(Ordering::Relaxed) {
@@ -3336,6 +3392,13 @@ pub fn bring(source: Source) -> Brought {
         if crate::downloads::paused() {
             let_go(cache);
             return Brought::Stopped;
+        }
+        // YouTube started limiting noobify meanwhile: let go of the same way, and the
+        // song waits, as it is no fault of its own.
+        if youtube && !limited && refused() {
+            crate::trace(&format!("audio: {key} let go of; YouTube is limiting noobify"));
+            let_go(cache);
+            return Brought::Waiting;
         }
         if begun.elapsed() > LONGEST {
             crate::trace(&format!("audio: {key} took over {} min to come; let go of", LONGEST.as_secs() / 60));
@@ -3348,6 +3411,10 @@ pub fn bring(source: Source) -> Brought {
     if own_audio(&key) {
         return Brought::Got;
     }
+    if is_stand_in(&key) {
+        keep_stand_in(&key);
+        return Brought::Got;
+    }
     if cache.cancel.load(Ordering::Relaxed) {
         return Brought::Stopped;
     }
@@ -3357,6 +3424,23 @@ pub fn bring(source: Source) -> Brought {
     }
     let why = cache.why.lock().unwrap().clone();
     Brought::Failed(if why.is_empty() { "Nothing came from YouTube for this song".to_owned() } else { why })
+}
+
+/// Whether a song's audio is asked of YouTube (not SoundCloud's own track).
+pub(crate) fn from_youtube(source: &Source) -> bool {
+    !matches!(source, Source::File(_)) && std::ptr::eq(service_of(source), &crate::limits::YOUTUBE)
+}
+
+/// Whether a song can have a stand-in looked for on SoundCloud while YouTube limits
+/// noobify: it says which song it is, and SoundCloud is answering.
+pub(crate) fn can_stand_in(source: &Source) -> bool {
+    let named = match source {
+        Source::Video(id, Some(_)) => !id.starts_with("soundcloud:"),
+        // (One whose version was picked by hand is the listener's: nothing stands in.)
+        Source::Match(_, _, key) => !bank().join(clean(key)).with_extension("pick").exists(),
+        _ => false,
+    };
+    named && !crate::limits::SOUNDCLOUD.limited()
 }
 
 /// Whether this song's own audio is in the bank, and isn't marked to be matched
@@ -3423,7 +3507,8 @@ fn fill(cache: &Cache, source: &Source, quick: bool) {
         if cache.cancel.load(Ordering::Relaxed) {
             return;
         }
-        let Ok((mut child, pass)) = download(source, strict, quick) else { break };
+        let id_note = (cache.path.extension().is_some_and(|x| x == "swap")).then(|| cache.path.with_extension("swapid"));
+        let Ok((mut child, pass)) = download(source, strict, quick, id_note.as_deref()) else { break };
         let Some(mut out) = child.stdout.take() else { break };
         // What it has to say for itself, read alongside so it never blocks on a full pipe.
         // (Waited for only a moment once it's done: anything it started may keep the
@@ -3662,10 +3747,16 @@ fn decoder(path: &std::path::Path, from_ms: u32, following: bool, rate: u32) -> 
 fn drop_stand_in(source: &Source, starting: bool) {
     let key = key_of(source);
     let playing = !starting && PLAYING.lock().unwrap().as_deref() == Some(key.as_str());
-    if refused() || playing || !temps(|t| t.contains(&key)) || ACTIVE.lock().unwrap().iter().any(|(k, _)| *k == key) {
+    let Some(kept) = temps(|t| t.get(&key).copied()) else { return };
+    if refused() || playing || ACTIVE.lock().unwrap().iter().any(|(k, _)| *k == key) {
         return;
     }
-    forget_stand_in(&key);
+    // A kept one stays until YouTube's copy is here (see `swap_in`): then that plays.
+    if kept {
+        swapped(&key);
+    } else {
+        forget_stand_in(&key);
+    }
 }
 
 /// Throws away the stand-in kept for `key` while YouTube limited noobify.
@@ -3675,7 +3766,7 @@ fn forget_stand_in(key: &str) {
     if path.exists() && std::fs::remove_file(&path).is_err() {
         return;
     }
-    for ext in ["ok", "id", "loud", "temp"] {
+    for ext in ["ok", "id", "loud", "temp", "swap", "swapid", "swapok"] {
         let _ = std::fs::remove_file(path.with_extension(ext));
     }
     banked(|set| set.remove(key));
@@ -3690,9 +3781,117 @@ pub(crate) fn tidy_stand_ins() {
         return;
     }
     let playing = PLAYING.lock().unwrap().clone();
-    for key in stand_ins_to_let_go(temps(|t| t.iter().cloned().collect()), playing.as_deref(), &busy()) {
+    let (kept, not): (Vec<(String, bool)>, Vec<(String, bool)>) = temps(|t| t.iter().map(|(k, kept)| (k.clone(), *kept)).collect::<Vec<_>>()).into_iter().partition(|(_, kept)| *kept);
+    for key in stand_ins_to_let_go(not.into_iter().map(|(k, _)| k).collect(), playing.as_deref(), &busy()) {
         forget_stand_in(&key);
     }
+    // (Kept ones whose YouTube copy came while they played take it now.)
+    for key in stand_ins_to_let_go(kept.into_iter().map(|(k, _)| k).collect(), playing.as_deref(), &busy()) {
+        swapped(&key);
+    }
+}
+
+/// The copy of a song coming in from YouTube to take its stand-in's place (see
+/// `swap_in`), by key: one at a time, as the downloads come.
+static SWAPPING: Mutex<Option<String>> = Mutex::new(None);
+
+/// Puts YouTube's copy of a song in its stand-in's place, if it has all come and the
+/// stand-in isn't being played: the audio in one step (a rename over it), then its
+/// notes, and the stand-in's go. True once the song is YouTube's again.
+fn swapped(key: &str) -> bool {
+    if !swap_files(&bank(), key) {
+        return false;
+    }
+    temps(|t| t.remove(key));
+    banked(|set| set.insert(key.to_owned()));
+    // (The tests' audio is a line of text: nothing to measure.)
+    if !cfg!(test) {
+        measure(&bank().join(format!("{key}.audio")));
+    }
+    crate::trace(&format!("audio: YouTube's copy of {key} took its stand-in's place"));
+    true
+}
+
+/// The files of a swap (see `swapped`): YouTube's copy (`.swap`, whole once `.swapok`
+/// is beside it, with the upload it came from in `.swapid`) in place of the stand-in's
+/// audio, and the stand-in's notes gone. False, and nothing changed, while the copy
+/// isn't whole or the stand-in's audio is open (a song playing it).
+fn swap_files(dir: &std::path::Path, key: &str) -> bool {
+    let base = dir.join(key);
+    let (copy, whole) = (base.with_extension("swap"), base.with_extension("swapok"));
+    if !whole.exists() || !copy.exists() {
+        return false;
+    }
+    // (Over the stand-in in one step: what is here is always a whole song.)
+    if std::fs::rename(&copy, base.with_extension("audio")).is_err() {
+        return false;
+    }
+    let _ = std::fs::remove_file(base.with_extension("loud"));
+    if std::fs::rename(base.with_extension("swapid"), base.with_extension("id")).is_err() {
+        let _ = std::fs::remove_file(base.with_extension("id"));
+    }
+    let _ = crate::config::save(base.with_extension("ok"), b"");
+    for ext in ["swapok", "temp"] {
+        let _ = std::fs::remove_file(base.with_extension(ext));
+    }
+    true
+}
+
+/// Brings in YouTube's own copy of a song that is here as a stand-in, once YouTube
+/// answers again: quietly, beside the stand-in (which plays meanwhile), through the gate
+/// as any download, and put in its place once whole (`swapped`), or, while the
+/// stand-in is being played, the next time the song starts.
+pub fn swap_in(source: Source) -> Brought {
+    let key = key_of(&source);
+    if refused() {
+        return Brought::Waiting;
+    }
+    let base = bank().join(&key);
+    if !base.with_extension("swapok").exists() {
+        *SWAPPING.lock().unwrap() = Some(key.clone());
+        let job = Cache { path: base.with_extension("swap"), bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false) };
+        let over = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            // Paused, or YouTube limiting noobify meanwhile: let go of at once.
+            scope.spawn(|| {
+                while !over.load(Ordering::Relaxed) {
+                    if crate::downloads::paused() || refused() {
+                        job.cancel.store(true, Ordering::Relaxed);
+                        if let Some(child) = job.proc.lock().unwrap().as_mut() {
+                            crate::procs::kill(child);
+                        }
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            });
+            for quick in [true, false] {
+                if job.bytes.load(Ordering::Relaxed) == 0 && !job.cancel.load(Ordering::Relaxed) && !gated(&source) {
+                    fill(&job, &source, quick);
+                }
+            }
+            over.store(true, Ordering::Relaxed);
+        });
+        *SWAPPING.lock().unwrap() = None;
+        let (bytes, whole) = (job.bytes.load(Ordering::Relaxed), job.whole.load(Ordering::Relaxed));
+        if bytes == 0 || !whole || job.cancel.load(Ordering::Relaxed) {
+            // Nothing kept of a copy that didn't come whole; the stand-in plays on.
+            for ext in ["swap", "swapid"] {
+                let _ = std::fs::remove_file(base.with_extension(ext));
+            }
+            if job.cancel.load(Ordering::Relaxed) || refused() || !crate::downloads::online() || bytes > 0 {
+                return Brought::Waiting;
+            }
+            let why = job.why.lock().unwrap().clone();
+            return Brought::Failed(if why.is_empty() { "Nothing came from YouTube for this song".to_owned() } else { why });
+        }
+        let _ = crate::config::save(base.with_extension("swapok"), b"");
+    }
+    // (Not the song playing: it takes YouTube's the next time it starts.)
+    if PLAYING.lock().unwrap().as_deref() != Some(key.as_str()) {
+        swapped(&key);
+    }
+    Brought::Got
 }
 
 /// Of the stand-ins kept, those nothing plays or fetches now.
@@ -4029,6 +4228,113 @@ mod tests {
         let _ = std::fs::remove_file(&dropped.path);
     }
 
+    fn read(key: &str, ext: &str) -> Option<String> {
+        std::fs::read_to_string(bank().join(key).with_extension(ext)).ok().map(|s| s.trim().to_owned())
+    }
+
+    /// A stand-in from SoundCloud, as one found while YouTube limited noobify is kept.
+    fn stand_in_here(key: &str, kept: bool) {
+        let _ = std::fs::create_dir_all(bank());
+        let base = bank().join(key);
+        std::fs::write(base.with_extension("audio"), "soundcloud's audio").unwrap();
+        std::fs::write(base.with_extension("ok"), "").unwrap();
+        std::fs::write(base.with_extension("id"), "soundcloud:42").unwrap();
+        std::fs::write(base.with_extension("temp"), if kept { KEPT } else { "" }).unwrap();
+        banked(|set| set.insert(key.to_owned()));
+        temps(|t| t.insert(key.to_owned(), kept));
+    }
+
+    // (One test, as the fake download and YouTube's gate are shared by all of them.)
+    #[cfg(windows)]
+    #[test]
+    fn while_youtube_limits_noobify_only_its_downloads_wait_and_its_copies_come_after() {
+        let _lock = crate::limits::tests::lock();
+        let song = |id: &str| Source::Video(id.into(), Some(("Artist - Song".into(), 200)));
+
+        // A download under way when YouTube starts limiting noobify: let go of, nothing
+        // kept of what had come, and waiting (nothing noted against the song).
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        *FAKE_DOWNLOAD.lock().unwrap() = Some(format!("echo some audio & {HANGS}"));
+        let coming = std::thread::spawn(move || bring(song("dlcutshort1")));
+        let begun = std::time::Instant::now();
+        while read("dlcutshort1", "audio").is_none_or(|a| a.is_empty()) && begun.elapsed() < STOPPED_BY {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        crate::limits::tests::hold(&crate::limits::YOUTUBE);
+        assert!(matches!(coming.join().unwrap(), Brought::Waiting));
+        assert!(begun.elapsed() < STOPPED_BY);
+        while running("dlcutshort1").is_some() && begun.elapsed() < STOPPED_BY {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(read("dlcutshort1", "audio").is_none() && read("dlcutshort1", "ok").is_none(), "a part kept");
+
+        // Still limited: a YouTube song is not asked for (one that doesn't say which
+        // song it is can't even have a stand-in looked for), a SoundCloud song comes.
+        let asked = ASKED.lock().unwrap().len();
+        assert!(matches!(bring(Source::Video("dlnowords01".into(), None)), Brought::Waiting));
+        assert_eq!(ASKED.lock().unwrap().len(), asked, "YouTube was asked while it limited noobify");
+        *FAKE_DOWNLOAD.lock().unwrap() = Some("echo soundcloud's own song".into());
+        assert!(matches!(bring(Source::Video("soundcloud:777".into(), None)), Brought::Got));
+        assert_eq!(read("soundcloud777", "audio").as_deref(), Some("soundcloud's own song"));
+        // A stand-in here is the song for now: nothing to do.
+        stand_in_here("dlstandin01", false);
+        assert!(matches!(bring(song("dlstandin01")), Brought::Here));
+        // ...and, wanted on this PC, it is kept until YouTube's copy takes its place.
+        assert_eq!(read("dlstandin01", "temp").as_deref(), Some(KEPT));
+
+        // YouTube answers: its copy comes beside the stand-in, and takes its place.
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        *FAKE_DOWNLOAD.lock().unwrap() = Some("echo youtube's audio".into());
+        assert!(matches!(bring(song("dlstandin01")), Brought::Got));
+        assert_eq!(read("dlstandin01", "audio").as_deref(), Some("youtube's audio"));
+        assert!(read("dlstandin01", "temp").is_none() && read("dlstandin01", "swap").is_none() && read("dlstandin01", "swapok").is_none());
+        assert_ne!(read("dlstandin01", "id").as_deref(), Some("soundcloud:42"));
+        assert!(own_audio("dlstandin01") && !is_stand_in("dlstandin01"));
+
+        // One playing its stand-in keeps it to the end: the copy waits beside it, and
+        // takes its place the next time the song starts.
+        stand_in_here("dlplaying01", true);
+        *PLAYING.lock().unwrap() = Some("dlplaying01".into());
+        assert!(matches!(bring(song("dlplaying01")), Brought::Got));
+        assert_eq!(read("dlplaying01", "audio").as_deref(), Some("soundcloud's audio"));
+        tidy_stand_ins();
+        assert_eq!(read("dlplaying01", "audio").as_deref(), Some("soundcloud's audio"));
+        assert!(read("dlplaying01", "swapok").is_some());
+        drop_stand_in(&song("dlplaying01"), true);
+        assert_eq!(read("dlplaying01", "audio").as_deref(), Some("youtube's audio"));
+        assert!(!is_stand_in("dlplaying01") && read("dlplaying01", "temp").is_none());
+        *PLAYING.lock().unwrap() = None;
+
+        // A stand-in found only for playing (not wanted on this PC) is let go of once
+        // YouTube answers; a kept one is not, while its copy hasn't come.
+        stand_in_here("dlplayonly1", false);
+        stand_in_here("dlkeptonly1", true);
+        tidy_stand_ins();
+        assert!(read("dlplayonly1", "audio").is_none() && !here_now("dlplayonly1"));
+        assert_eq!(read("dlkeptonly1", "audio").as_deref(), Some("soundcloud's audio"));
+        assert!(is_stand_in("dlkeptonly1"));
+        *FAKE_DOWNLOAD.lock().unwrap() = None;
+        for key in ["soundcloud777", "dlstandin01", "dlplaying01", "dlkeptonly1"] {
+            forget_stand_in(key);
+        }
+    }
+
+    /// A song here from SoundCloud for now is said so, counts as here, and is still to
+    /// be brought in as far as a download goes.
+    #[test]
+    fn a_stand_in_is_marked_and_counted() {
+        let key = "mkstandin01";
+        stand_in_here(key, false);
+        let t = Track { uri: format!("youtube:{key}"), name: "Artist - Song".into(), artists: "Artist".into(), duration_ms: 200_000, ..Default::default() };
+        assert!(banked_stand_in(&t) && is_banked(&t) && !is_own(&t));
+        let (tally, failed) = crate::downloads::tally([&t]);
+        assert_eq!((tally.done, tally.stand_ins, tally.failed, failed.len()), (1, 1, 0, 0));
+        keep_stand_in(key);
+        assert_eq!(read(key, "temp").as_deref(), Some(KEPT));
+        forget_stand_in(key);
+        assert!(!banked_stand_in(&t) && !is_banked(&t));
+    }
+
     /// No internet is told from a song YouTube won't give: the first waits, and isn't
     /// noted against the song (see `downloads`).
     #[test]
@@ -4205,10 +4511,10 @@ pub(crate) mod gate_tests {
         assert!(sound_search("gate test words", 5).is_empty());
         // The song itself, as a click on it starts it (and the bank fetches it). (Not
         // `ensure` itself, which keeps what comes in the song bank of the profile.)
-        let why = download(&Source::Video("zzzzzzzzzz7".into(), Some(("Artist - Song".into(), 200))), false, true).err().unwrap();
+        let why = download(&Source::Video("zzzzzzzzzz7".into(), Some(("Artist - Song".into(), 200))), false, true, None).err().unwrap();
         assert!(why.contains("YouTube is limiting noobify"), "{why}");
-        assert!(download(&Source::Match("Artist - Song".into(), 200, "sp-gatetest".into()), true, true).is_err());
-        assert!(download(&Source::Video("soundcloud:123".into(), None), false, true).is_err());
+        assert!(download(&Source::Match("Artist - Song".into(), 200, "sp-gatetest".into()), true, true, None).is_err());
+        assert!(download(&Source::Video("soundcloud:123".into(), None), false, true, None).is_err());
         assert!(matches!(bring(Source::Match("Artist - Song".into(), 200, "sp-gatetest".into())), Brought::Waiting));
         assert_eq!(reached_of("YouTube") + reached_of("SoundCloud"), reached_before, "something reached YouTube or SoundCloud past the gate");
         assert!(limits::tests::turned("YouTube") > turned_before + 10);

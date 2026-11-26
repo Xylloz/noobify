@@ -33,7 +33,7 @@ const ROOM: f64 = 0.9;
 /// to be matched afresh). A version picked by hand (".pick") is the listener's choice
 /// and stays, as does the note on why a song couldn't be downloaded (".fail"), which
 /// has no audio beside it by its nature.
-const BESIDES: [&str; 10] = ["ok", "loud", "id", "q", "info", "chapters", "map", "video", "stale", "temp"];
+const BESIDES: [&str; 13] = ["ok", "loud", "id", "q", "info", "chapters", "map", "video", "stale", "temp", "swap", "swapid", "swapok"];
 
 /// One song in the bank, as `plan` sees it.
 #[derive(Clone, Debug, PartialEq)]
