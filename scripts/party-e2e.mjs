@@ -151,11 +151,13 @@ const answer = (door, q, headers = {}) =>
   });
 const knockAt = (door) => answer(door, "as=knock", { "X-Noobify-Name": "e2e" });
 
-// How much CPU (percent of one core, since `since` was read) and memory (MB) each of
+// How much CPU (percent of one core, since `since` was read) and memory (MB, its own
+// committed memory: the working set also counts mapped files, the exe and fonts, that
+// Windows or a virus scanner reads in from outside) each of
 // `who` takes now.
 function usage(who, since) {
   const ids = who.map((n) => n.pid).join(",");
-  const out = execFileSync("powershell.exe", ["-NoProfile", "-Command", `Get-Process -Id ${ids} | ForEach-Object { \"$($_.Id) $($_.TotalProcessorTime.TotalSeconds) $($_.WorkingSet64)\" }`]).toString();
+  const out = execFileSync("powershell.exe", ["-NoProfile", "-Command", `Get-Process -Id ${ids} | ForEach-Object { \"$($_.Id) $($_.TotalProcessorTime.TotalSeconds) $($_.PrivateMemorySize64)\" }`]).toString();
   const at = Date.now();
   return who.map((n, i) => {
     const [, secs, bytes] = out.split("\n").map((l) => l.trim().split(" ")).find(([id]) => Number(id) === n.pid) || [];
