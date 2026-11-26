@@ -687,6 +687,157 @@ pub fn voice(track: &Track) -> Option<(String, u32)> {
     plays_own_sound(track, &picture, choice(track)).then(|| (picture.id.clone(), picture.len_ms))
 }
 
+/// The music video a song shows, from what is on this PC alone: the song's own
+/// upload, when YouTube has said it is a music video, or what is noted beside its
+/// audio. Never asks YouTube, and never waits for the song's audio to arrive (as
+/// `find_picture` does, to line a video up): so `None` also when it isn't known yet.
+pub fn known_picture(track: &Track) -> Option<Picture> {
+    if let crate::youtube::Source::Video(id, _) = crate::youtube::source_for(track, true)? {
+        match known_kind(&id)? {
+            Kind::Video => return Some(Picture::own(&id)),
+            Kind::Record => {}
+            Kind::Other => return None,
+        }
+    }
+    let from = crate::youtube::matched_id(track)?;
+    let note = std::fs::read_to_string(crate::youtube::video_note(track)?).ok();
+    match note.and_then(|note| noted(&note, &from)) {
+        Some(known) => known,
+        None if from.len() == 11 && known_kind(&from) == Some(Kind::Video) => Some(Picture::own(&from)),
+        None => None,
+    }
+}
+
+/// Whether the music video is on screen as songs start: Now Playing is open with its
+/// Video switch on, and the window is as the setting asks ("When focused": focused).
+/// Only then are videos fetched ahead and waited for (see `starting`): with videos
+/// off, or out of sight, nothing is fetched, and a song starts as soon as its sound.
+static WATCHING: AtomicBool = AtomicBool::new(false);
+
+pub fn set_watching(on: bool) {
+    if WATCHING.swap(on, Ordering::Relaxed) && !on {
+        READY.lock().unwrap().take();
+    }
+}
+
+/// How long a song's start waits for its video's first pictures once its sound is
+/// ready (at once, for a song in the bank): past this the song starts, and the picture
+/// comes in over the cover when it is here.
+pub const WAIT: Duration = Duration::from_millis(1500);
+
+/// Where a song's video stands as the song is about to start.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Coming {
+    /// No video to wait for: the song has none known, or videos aren't being shown.
+    Nothing,
+    /// On its way.
+    Arriving,
+    /// Its first pictures are here.
+    Here,
+    /// It couldn't be had (or was let go of).
+    Failed,
+}
+
+/// Whether a song whose sound has been ready for `ready_for` may start: at once,
+/// unless its video is still on its way, and then once `WAIT` has passed.
+pub fn may_start(coming: Coming, ready_for: Duration) -> bool {
+    coming != Coming::Arriving || ready_for >= WAIT
+}
+
+/// A video opened before it is shown: for the song starting, its fetch and first
+/// pictures part of the song's start, or for the song after the one playing, near its
+/// end. The page takes it when it shows that video (`Video::take_or_open`). One at a
+/// time: another wanted lets this one go.
+struct Ready {
+    uri: String,
+    id: String,
+    video: Video,
+}
+
+static READY: Mutex<Option<Ready>> = Mutex::new(None);
+
+/// Every video open (on the page or ready), by id: a song starting holds for the one
+/// already fetching for it rather than fetching it twice.
+static OPEN: Mutex<Vec<(String, std::sync::Weak<Shared>)>> = Mutex::new(Vec::new());
+
+fn coming_of(s: &Shared) -> Coming {
+    if s.failed.load(Ordering::Relaxed) || s.stop.load(Ordering::Relaxed) {
+        Coming::Failed
+    } else if s.seen.load(Ordering::Relaxed) || !s.frames.lock().unwrap().is_empty() {
+        Coming::Here
+    } else {
+        Coming::Arriving
+    }
+}
+
+/// Where in the video a song starting from its beginning is: the record's place in it
+/// (as nudged), or the video's own start under its own sound.
+fn start_in(track: &Track, picture: &Picture, voiced: bool) -> u32 {
+    if picture.own || voiced { 0 } else { (picture.at(0) as i64 - choice(track).nudge_ms as i64).max(0) as u32 }
+}
+
+/// Puts the video of `track`, which is starting now, on its way with its sound, when
+/// videos are being shown and the video is known (`known_picture`): the one fetched
+/// ahead for it, one already open, or a new one. `voiced`: the song plays the video's
+/// own sound. Says where the video stands, for the sound to wait on (`may_start`).
+pub fn starting(track: &Track, voiced: bool, wake: impl Fn() + Send + Sync + 'static) -> impl Fn() -> Coming + Send + 'static {
+    let mut ready = READY.lock().unwrap();
+    // (One fetched ahead for another song: not coming now.)
+    let stale = ready.take_if(|r| r.uri != track.uri);
+    let picture = Some(()).filter(|_| WATCHING.load(Ordering::Relaxed) && !crate::youtube::holding_extras()).and_then(|_| known_picture(track));
+    let shared = picture.map(|picture| {
+        if let Some(r) = ready.as_ref().filter(|r| r.id == picture.id) {
+            return r.video.shared.clone();
+        }
+        let open = OPEN.lock().unwrap().iter().filter(|(id, _)| *id == picture.id).find_map(|(_, s)| s.upgrade()).filter(|s| !s.stop.load(Ordering::Relaxed));
+        open.unwrap_or_else(|| {
+            let video = Video::open(&picture.id, start_in(track, &picture, voiced), watched() as f32, wake);
+            let shared = video.shared.clone();
+            *ready = Some(Ready { uri: track.uri.clone(), id: picture.id.clone(), video });
+            shared
+        })
+    });
+    drop((ready, stale));
+    move || shared.as_deref().map_or(Coming::Nothing, coming_of)
+}
+
+/// How near its end (ms) the song playing is when the next one's video is fetched.
+const AHEAD_MS: u32 = 20_000;
+
+/// Whether, `pos_ms` into a song `len_ms` long, the next song's video is fetched now:
+/// in the song's last `AHEAD_MS`, once it has played a while (a song skipped through
+/// isn't worth the request), and only for a song whose length is known.
+pub fn fetch_ahead(pos_ms: u32, len_ms: u32) -> bool {
+    len_ms > 0 && pos_ms >= 10_000 && len_ms.saturating_sub(pos_ms) <= AHEAD_MS
+}
+
+/// Fetches the video of `next`, the song after the one playing, so it starts with its
+/// picture (see `starting`): once a song, when videos are being shown, while noobify
+/// asks YouTube at its usual pace (never while it is near its limit, nor refused),
+/// and only for a video already known. The request goes through the YouTube gate as
+/// any video's does.
+pub fn ahead(next: &Track, wake: impl Fn() + Send + Sync + 'static) {
+    static ASKED: Mutex<String> = Mutex::new(String::new());
+    {
+        let mut asked = ASKED.lock().unwrap();
+        if *asked == next.uri || !WATCHING.load(Ordering::Relaxed) || crate::youtube::pace() != crate::youtube::Pace::Calm || crate::youtube::holding_extras() {
+            return;
+        }
+        asked.clone_from(&next.uri);
+    }
+    let next = next.clone();
+    std::thread::spawn(move || {
+        let Some(picture) = known_picture(&next) else { return };
+        let at = start_in(&next, &picture, voice(&next).is_some());
+        let mut ready = READY.lock().unwrap();
+        if ready.as_ref().is_some_and(|r| r.uri == next.uri) {
+            return;
+        }
+        crate::trace(&format!("video: fetching {} ahead, for the next song", picture.id));
+        *ready = Some(Ready { uri: next.uri.clone(), id: picture.id.clone(), video: Video::open(&picture.id, at, watched() as f32, wake) });
+    });
+}
+
 /// The official music video to show for a song and where the song lies in it, or
 /// `None` when there is none (see the top of this file). A song that is itself the
 /// video's upload has it by nature. Takes a few seconds the first time a song is
@@ -819,14 +970,52 @@ fn watched() -> u32 {
 /// the move to full screen passes through sizes on the way, each not worth a request.
 const SETTLE: Duration = Duration::from_millis(1500);
 
+/// How long a decoder is taken to need for its first picture until one has said (ms):
+/// ffmpeg starting, finding its place, and unpacking from the picture before it.
+const STARTUP_MS: u32 = 600;
+
+/// How far behind the sound (ms) the first picture after a start may be: a frame or so.
+const IN_STEP_MS: u32 = 120;
+
+/// Whether a picture due `late_ms` behind the sound is shown as the first after a
+/// decoder's start, pictures having been due for `waited`: only one in step, unless the
+/// decoder hasn't caught up in two seconds (a PC too slow for this video), which then
+/// shows what it has rather than nothing.
+fn in_step(late_ms: u32, waited: Duration) -> bool {
+    late_ms <= IN_STEP_MS || waited >= Duration::from_secs(2)
+}
+
+/// Where a decoder starting now starts, in ms into the video: where the picture is
+/// wanted (`wanted_ms`), or with the sound playing (`heard_ms`, where it is now), as
+/// far ahead of the sound as decoders take to give their first picture, so its first
+/// picture comes as the sound gets there.
+fn start_at(wanted_ms: u32, heard_ms: Option<u32>, startup_ms: u32) -> u32 {
+    match heard_ms {
+        Some(heard) => wanted_ms.max(heard) + startup_ms.clamp(100, 1500) + 60,
+        None => wanted_ms,
+    }
+}
+
 struct Shared {
     /// Pictures decoded ahead of the sound, oldest first.
     frames: Mutex<VecDeque<Frame>>,
     /// Where the decoder should (re)start from, when `restart` is set.
     from_ms: AtomicU32,
     restart: AtomicBool,
-    /// Where the sound is, as last told by the screen.
+    /// Where the sound is, as last told by the screen, and when; whether it was moving
+    /// (playing) then.
     now_ms: AtomicU32,
+    told: Mutex<Instant>,
+    moving: AtomicBool,
+    /// How long decoders take from their start to their first picture (ms), lately: a
+    /// decoder started while the sound plays starts that far ahead of it (`start_at`).
+    startup_ms: AtomicU32,
+    /// The first picture after a (re)start is shown only once one is in step with the
+    /// sound (`in_step`): whether one has been, and since when pictures have been due.
+    synced: AtomicBool,
+    due_since: Mutex<Option<Instant>>,
+    /// When the first picture was put on screen (it fades in over the still).
+    first_seen: Mutex<Option<Instant>>,
     /// How far the decoder has got.
     decoded_ms: AtomicU32,
     /// When the picture last put on screen belongs (or where the listener jumped to).
@@ -858,6 +1047,12 @@ impl Shared {
             from_ms: AtomicU32::new(pos_ms),
             restart: AtomicBool::new(false),
             now_ms: AtomicU32::new(pos_ms),
+            told: Mutex::new(Instant::now()),
+            moving: AtomicBool::new(false),
+            startup_ms: AtomicU32::new(STARTUP_MS),
+            synced: AtomicBool::new(false),
+            due_since: Mutex::new(None),
+            first_seen: Mutex::new(None),
             decoded_ms: AtomicU32::new(pos_ms),
             shown_ms: AtomicU32::new(pos_ms),
             want_px: AtomicU32::new(px as u32),
@@ -900,6 +1095,10 @@ impl Video {
     /// picture drawn `px` pixels tall.
     pub fn open(id: &str, pos_ms: u32, px: f32, wake: impl Fn() + Send + 'static) -> Self {
         let shared = Shared::new(pos_ms, px);
+        let mut open = OPEN.lock().unwrap();
+        open.retain(|(_, s)| s.strong_count() > 0);
+        open.push((id.to_owned(), Arc::downgrade(&shared)));
+        drop(open);
         let (job, id) = (shared.clone(), id.to_owned());
         std::thread::spawn(move || {
             if work(&job, &id, &wake).is_none() && !job.stop.load(Ordering::Relaxed) {
@@ -911,8 +1110,27 @@ impl Video {
         Self { shared }
     }
 
+    /// The video `id` of the song `uri`, from `pos_ms`: the one opened ahead for it
+    /// (see `starting`), its first pictures likely here already, or else a new one.
+    pub fn take_or_open(uri: &str, id: &str, pos_ms: u32, px: f32, wake: impl Fn() + Send + 'static) -> Self {
+        let ready = READY.lock().unwrap().take_if(|r| r.uri == uri && r.id == id);
+        match ready {
+            Some(r) => {
+                crate::trace(&format!("video: {id} was on its way already"));
+                r.video
+            }
+            None => Self::open(id, pos_ms, px, wake),
+        }
+    }
+
     pub fn failed(&self) -> bool {
         self.shared.failed.load(Ordering::Relaxed)
+    }
+
+    /// How far the picture has faded in over the still (0 to 1): a quarter of a second
+    /// from its first picture on.
+    pub fn shown(&self) -> f32 {
+        self.shared.first_seen.lock().unwrap().map_or(0.0, |at| (at.elapsed().as_secs_f32() / 0.25).min(1.0))
     }
 
     /// Notes the picture is drawn `px` pixels tall (on the page or full screen): drawn
@@ -936,7 +1154,10 @@ impl Video {
     /// elsewhere in the song and sends the decoder after them.
     pub fn frame(&self, pos_ms: u32) -> Option<([usize; 2], Vec<u8>)> {
         let s = &self.shared;
-        let jumped = s.now_ms.swap(pos_ms, Ordering::Relaxed).abs_diff(pos_ms) > 1000;
+        let last = s.now_ms.swap(pos_ms, Ordering::Relaxed);
+        let jumped = last.abs_diff(pos_ms) > 1000;
+        s.moving.store(pos_ms > last && !jumped, Ordering::Relaxed);
+        *s.told.lock().unwrap() = Instant::now();
         let mut frames = s.frames.lock().unwrap();
         let ahead = frames.front().is_some_and(|(at, ..)| *at > pos_ms + 1500);
         let behind = s.decoded_ms.load(Ordering::Relaxed) + 3000 < pos_ms;
@@ -944,6 +1165,8 @@ impl Video {
         // stopped, and only a jump brings it back.)
         if (ahead || behind || jumped) && !s.restart.load(Ordering::Relaxed) {
             frames.clear();
+            s.synced.store(false, Ordering::Relaxed);
+            *s.due_since.lock().unwrap() = None;
             s.from_ms.store(pos_ms, Ordering::Relaxed);
             s.decoded_ms.store(pos_ms, Ordering::Relaxed);
             // A jump gives the decoder a moment before the still stands in; a decoder
@@ -958,9 +1181,23 @@ impl Video {
         while frames.front().is_some_and(|(at, ..)| *at <= pos_ms) {
             due = frames.pop_front();
         }
+        // The first picture after a start waits until one is in step with the sound: a
+        // decoder started behind it catches up (a dozen times faster than playing), and
+        // the pictures it passes on the way were the picture racing to catch up.
+        if !s.synced.load(Ordering::Relaxed) {
+            let (at, ..) = due.as_ref()?;
+            let since = *s.due_since.lock().unwrap().get_or_insert_with(Instant::now);
+            if !in_step(pos_ms - at, since.elapsed()) {
+                return None;
+            }
+            s.synced.store(true, Ordering::Relaxed);
+        }
         due.map(|(at, size, pixels)| {
             s.shown_ms.store(at, Ordering::Relaxed);
-            s.seen.store(true, Ordering::Relaxed);
+            if !s.seen.swap(true, Ordering::Relaxed) {
+                *s.first_seen.lock().unwrap() = Some(Instant::now());
+                crate::trace(&format!("video: first picture on screen, {at} ms into the video with the sound at {pos_ms}"));
+            }
             (size, pixels)
         })
     }
@@ -1025,7 +1262,8 @@ fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Option<Fetch> {
     let pass = crate::limits::YOUTUBE.gate().ok()?;
     crate::youtube::asked("video");
     use std::io::BufRead;
-    let path = folder().join(format!("{id}-{tier}.video"));
+    static FETCHES: AtomicU32 = AtomicU32::new(0);
+    let path = folder().join(format!("{id}-{tier}-{}.video", FETCHES.fetch_add(1, Ordering::Relaxed)));
     let vp9 = if tier > 1080 { format!("bv*[height<={tier}][height>1080][vcodec^=vp9]/") } else { String::new() };
     let format = format!("{vp9}bv*[height<={tier}][vcodec^=avc1]/bv*[height<={tier}][vcodec!^=av01]/b[height<={tier}]");
     // In order from the start (yt-dlp fetches it in fast pieces, where reading
@@ -1125,8 +1363,10 @@ fn maybe_upgrade(s: &Arc<Shared>, id: &str, now: &Fetch) {
 /// running wherever the listener is: reading the file as it grows, so the picture
 /// shows within a second or two rather than once all of it has arrived.
 fn work(s: &Arc<Shared>, id: &str, wake: &dyn Fn()) -> Option<()> {
-    // Anything left behind by an earlier run goes first; one video is kept at a time.
-    let _ = std::fs::remove_dir_all(folder());
+    // Anything left behind by an earlier run goes first. (Each video's own file goes
+    // with it: two can be here at once, the one showing and the next song's.)
+    static TIDIED: std::sync::Once = std::sync::Once::new();
+    TIDIED.call_once(|| drop(std::fs::remove_dir_all(folder())));
     if crate::youtube::refused() {
         return None;
     }
@@ -1165,7 +1405,11 @@ fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()
         let fps = if fps > 40.0 && out_h > 720 { fps / 2.0 } else { fps };
         let size = [out_w, out_h];
         s.restart.store(false, Ordering::Relaxed);
-        let from = s.from_ms.load(Ordering::Relaxed);
+        // With the sound playing, a little ahead of it (see `start_at`).
+        let told = s.told.lock().unwrap().elapsed();
+        let heard = (s.moving.load(Ordering::Relaxed) && told < Duration::from_millis(500)).then(|| s.now_ms.load(Ordering::Relaxed) + told.as_millis() as u32);
+        let from = start_at(s.from_ms.load(Ordering::Relaxed), heard, s.startup_ms.load(Ordering::Relaxed));
+        let begun = Instant::now();
         let growing = !now.done();
         crate::trace(&format!("video: decoding {}x{} at {out_w}x{out_h}, {fps} a second, from {from} ms{}", now.w, now.h, if growing { " as it arrives" } else { "" }));
         let mut ffmpeg = crate::youtube::tool("ffmpeg");
@@ -1214,6 +1458,12 @@ fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()
                 }
                 let at = from + (count as f32 * 1000.0 / fps) as u32;
                 count += 1;
+                if count == 1 {
+                    // (Taken with the ones before: a start that waited for a part on its way
+                    // says little about the next.)
+                    let took = begun.elapsed().as_millis() as u32;
+                    let _ = s.startup_ms.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |was| Some((was + took) / 2));
+                }
                 // A few pictures ahead of the sound is enough; wait for room.
                 while !cut.load(Ordering::Relaxed) {
                     let mut frames = s.frames.lock().unwrap();
@@ -1667,6 +1917,58 @@ mod tests {
         assert!(plays_own_sound(&track, &clean, Choice { sound: Sound::Video, ..Choice::default() }));
         // A song that is the video's own upload plays nothing else.
         assert!(!plays_own_sound(&track, &Picture::own("vid"), Choice { sound: Sound::Video, ..Choice::default() }));
+    }
+
+    /// A song with its video shown starts once its sound is ready and its video's first
+    /// pictures are here; a video still on its way holds it `WAIT` at most, and a song
+    /// with none, or whose video failed, isn't held at all.
+    #[test]
+    fn a_song_waits_a_moment_at_most_for_its_video() {
+        let ms = Duration::from_millis;
+        for coming in [Coming::Nothing, Coming::Here, Coming::Failed] {
+            assert!(may_start(coming, Duration::ZERO), "{coming:?}");
+        }
+        assert!(!may_start(Coming::Arriving, Duration::ZERO));
+        assert!(!may_start(Coming::Arriving, ms(1499)));
+        assert!(may_start(Coming::Arriving, WAIT));
+        assert!(may_start(Coming::Arriving, ms(5000)));
+    }
+
+    /// The next song's video is fetched in the last 20 s of a song that has played a
+    /// while, never for a song of unknown length or one only just started.
+    #[test]
+    fn the_next_video_is_fetched_near_the_end() {
+        assert!(!fetch_ahead(60_000, 240_000));
+        assert!(!fetch_ahead(219_000, 240_000));
+        assert!(fetch_ahead(220_000, 240_000));
+        assert!(fetch_ahead(239_900, 240_000));
+        assert!(fetch_ahead(250_000, 240_000));
+        assert!(!fetch_ahead(5_000, 15_000), "a short song only just started");
+        assert!(fetch_ahead(10_000, 15_000));
+        assert!(!fetch_ahead(100_000, 0), "its length not known");
+    }
+
+    /// A decoder started while the sound plays starts ahead of it by its start-up time,
+    /// so its first picture is in step; with the sound still, where it is wanted.
+    #[test]
+    fn a_decoder_starts_where_the_sound_will_be() {
+        assert_eq!(start_at(5000, None, 600), 5000);
+        assert_eq!(start_at(3000, Some(3400), 600), 3400 + 660);
+        // (Jumped to: from there, ahead as much.)
+        assert_eq!(start_at(90_000, Some(89_990), 400), 90_000 + 460);
+        // A start-up measured absurdly is kept within reason.
+        assert_eq!(start_at(0, Some(1000), 0), 1000 + 160);
+        assert_eq!(start_at(0, Some(1000), 60_000), 1000 + 1560);
+    }
+
+    /// The first picture after a start is shown once one is in step, not while the
+    /// decoder races up to the sound; on a PC too slow to catch up, after two seconds.
+    #[test]
+    fn the_first_picture_waits_to_be_in_step() {
+        assert!(in_step(0, Duration::ZERO));
+        assert!(in_step(IN_STEP_MS, Duration::ZERO));
+        assert!(!in_step(864, Duration::from_millis(300)));
+        assert!(in_step(864, Duration::from_secs(2)));
     }
 
     #[test]

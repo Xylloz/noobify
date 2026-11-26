@@ -5,7 +5,7 @@
 use crate::Locked;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,6 +24,10 @@ struct Shared {
     broken: AtomicBool,
     /// Bits of an `f32` between 0 and 1.
     volume: Arc<AtomicU32>,
+    /// Frames the device asked for while playing and the queue had none, once sound
+    /// had begun: the sound broke up (`dry_ms`).
+    dry: AtomicU64,
+    begun: AtomicBool,
 }
 
 pub struct Output {
@@ -40,7 +44,7 @@ impl Output {
         let device = cpal::default_host().default_output_device().ok_or("No audio output device")?;
         let config = device.default_output_config().map_err(|e| e.to_string())?;
         let (rate, channels) = (config.sample_rate().0, config.channels() as usize);
-        let shared = Arc::new(Shared { queue: Mutex::new(VecDeque::new()), paused: AtomicBool::new(false), broken: AtomicBool::new(false), volume });
+        let shared = Arc::new(Shared { queue: Mutex::new(VecDeque::new()), paused: AtomicBool::new(false), broken: AtomicBool::new(false), volume, dry: AtomicU64::new(0), begun: AtomicBool::new(false) });
         let (fill, fail) = (shared.clone(), shared.clone());
         let on_error = move |_| fail.broken.store(true, Ordering::Relaxed);
         // One callback for every sample format: it produces floats, `convert` fits them.
@@ -68,11 +72,13 @@ impl Output {
                     let target = if shared.paused.load(Ordering::Relaxed) || crate::offscreen() { 0.0 } else { crate::player::loudness(v) };
                     eq.sync(rate);
                     let mut queue = shared.queue.locked();
+                    let (mut dry, begun) = (0, shared.begun.load(Ordering::Relaxed));
                     for frame in out.chunks_mut(channels) {
                         gain += (target - gain) * 0.002;
                         let (l, r) = if shared.paused.load(Ordering::Relaxed) && gain < 0.0005 {
                             (0.0, 0.0) // paused and faded out: hold the queue as it is
                         } else {
+                            dry += (begun && queue.is_empty() && !shared.paused.load(Ordering::Relaxed)) as u64;
                             let (l, r) = eq.run(queue.pop_front().unwrap_or(0.0), queue.pop_front().unwrap_or(0.0));
                             heard.push((l + r) * 0.5); // for the visualiser, before the volume
                             (l * gain, r * gain)
@@ -88,6 +94,9 @@ impl Output {
                         }
                     }
                     drop(queue);
+                    if dry > 0 {
+                        shared.dry.fetch_add(dry, Ordering::Relaxed);
+                    }
                     if !heard.is_empty() {
                         crate::viz::tap(&heard, rate);
                         heard.clear();
@@ -121,6 +130,7 @@ impl Output {
                 let mut queue = self.shared.queue.locked();
                 if queue.len() < self.room {
                     queue.extend(samples.iter().copied());
+                    self.shared.begun.store(true, Ordering::Relaxed);
                     return true;
                 }
             }
@@ -136,9 +146,17 @@ impl Output {
         (self.shared.queue.locked().len() / 2) as u64
     }
 
-    /// Drops what is queued, so a seek or skip is heard at once.
+    /// Drops what is queued, so a seek or skip is heard at once. (The silence until
+    /// the sound from there comes is not the sound breaking up.)
     pub fn clear(&self) {
         self.shared.queue.locked().clear();
+        self.shared.begun.store(false, Ordering::Relaxed);
+    }
+
+    /// How long, in all, the sound has broken up since the speakers opened (ms): the
+    /// device asked for more while nothing was queued, as when what feeds it stalled.
+    pub fn dry_ms(&self) -> u64 {
+        self.shared.dry.load(Ordering::Relaxed) * 1000 / self.rate as u64
     }
 
     pub fn pause(&self, on: bool) {

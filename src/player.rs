@@ -1208,8 +1208,13 @@ impl Engine {
                 p.stop();
             }
             self.yt_count += 1;
+            // Its music video, when shown, is on its way with the sound, which waits a
+            // moment for its first pictures (see `video::starting`).
+            let wake = self.notify.clone();
+            let coming = crate::video::starting(&track, self.state.locked().voiced().is_some(), move || wake());
+            let hold = move |ready_for| !crate::video::may_start(coming(), ready_for);
             let (number, tx, notify) = (self.yt_count, self.tx.clone(), self.notify.clone());
-            let playback = youtube::play(source, self.volume.clone(), move |ev| {
+            let playback = youtube::play(source, self.volume.clone(), hold, move |ev| {
                 let _ = tx.send(Cmd::Yt(number, ev));
                 notify();
             });

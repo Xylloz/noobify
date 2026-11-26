@@ -3609,7 +3609,9 @@ fn stand_ins_to_let_go(mut kept: Vec<String>, playing: Option<&str>, busy: &[Str
 /// The song playing, by key (see `drop_stand_in`).
 static PLAYING: Mutex<Option<String>> = Mutex::new(None);
 
-pub fn play(source: Source, volume: Arc<AtomicU32>, on: impl Fn(Event) + Send + 'static) -> Playback {
+/// Plays `source`. `hold(ready_for)` says whether the start waits a while longer once
+/// the sound has been ready that long (for the song's music video: `video::may_start`).
+pub fn play(source: Source, volume: Arc<AtomicU32>, hold: impl Fn(Duration) -> bool + Send + 'static, on: impl Fn(Event) + Send + 'static) -> Playback {
     *PLAYING.lock().unwrap() = Some(key_of(&source));
     drop_stand_in(&source, true);
     let ctl = Arc::new(Ctl::default());
@@ -3639,7 +3641,7 @@ pub fn play(source: Source, volume: Arc<AtomicU32>, on: impl Fn(Event) + Send + 
             }
         }
         let cache = ensure(source);
-        if let Err(e) = stream(&cache, &shared, &volume, &on, &mut waited) {
+        if let Err(e) = stream(&cache, &shared, &volume, &hold, &on, &mut waited) {
             // (Not for a song already skipped past: a newer one is on.)
             if !shared.stop.load(Ordering::Relaxed) {
                 on(Event::Failed(e));
@@ -3650,7 +3652,7 @@ pub fn play(source: Source, volume: Arc<AtomicU32>, on: impl Fn(Event) + Send + 
     Playback(ctl)
 }
 
-fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event), waited: &mut crate::jobs::Waited) -> Result<(), String> {
+fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Duration) -> bool, on: &dyn Fn(Event), waited: &mut crate::jobs::Waited) -> Result<(), String> {
     const FRAMES: usize = 2048;
     let stopped = || ctl.stop.load(Ordering::Relaxed);
     let done = || cache.done.load(Ordering::Relaxed);
@@ -3666,6 +3668,18 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event),
         let why = cache.why.lock().unwrap().clone();
         return Err(if why.is_empty() { "Could not play this video".into() } else { why });
     }
+    // The song's music video, when it is shown, is part of its start: the sound waits
+    // for its first pictures, a moment at most.
+    let ready = std::time::Instant::now();
+    if hold(Duration::ZERO) {
+        while hold(ready.elapsed()) {
+            if stopped() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        crate::trace(&format!("audio: waited {} ms for the music video's first pictures", ready.elapsed().as_millis()));
+    }
     // One song owns the speakers at a time: a new one waits here until the last has
     // gone quiet and let go, so two never sound over each other.
     static OUTPUT: Mutex<()> = Mutex::new(());
@@ -3675,7 +3689,7 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event),
     }
     let mut out = crate::output::Output::open(volume.clone())?;
     crate::trace(&format!("speakers open at {} Hz", out.rate));
-    let mut from_ms = 0u32;
+    let (mut from_ms, mut dry_told) = (0u32, 0u64);
     loop {
         let following = !done();
         let rate = out.rate as u64;
@@ -3732,6 +3746,12 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event),
                     on(Event::Playing(pos));
                 }
             }
+            // The sound broke up (what feeds it stalled): said, with where.
+            let dry = out.dry_ms();
+            if dry > dry_told + 5 {
+                crate::trace(&format!("audio: broke up for {} ms at {pos} ms", dry - dry_told));
+                dry_told = dry;
+            }
             if stopped() {
                 break None;
             }
@@ -3740,6 +3760,7 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, on: &dyn Fn(Event),
                 break Some(ms);
             }
             if out.broken() {
+                dry_told = 0;
                 // The speakers changed (unplugged, or another device chosen): open
                 // the new ones and carry on from the same spot at their rate.
                 out = crate::output::Output::open(volume.clone())?;
