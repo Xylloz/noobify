@@ -236,23 +236,6 @@ impl State {
         self.auto.contains(uri)
     }
 
-    /// Puts a song among those to come, as the listener's own, ahead of the first to
-    /// come that is `before` (a song's uri), or after them all: where it was dragged to
-    /// on the queue. The player's own picks make way, as for any song queued.
-    fn queue_before(&mut self, track: Track, before: Option<&str>) -> bool {
-        self.drop_auto();
-        if self.index.is_none() {
-            return self.queue_mine(track);
-        }
-        let coming = self.upcoming();
-        let to = before.and_then(|uri| coming.iter().position(|&i| self.queue[i].uri == uri)).unwrap_or(coming.len());
-        // In after the listener's own songs, then moved to its place.
-        let from = self.mine_ahead();
-        self.queue_mine(track);
-        self.move_upcoming(from, to);
-        false
-    }
-
     /// Whether everything still to come was queued by the player itself.
     pub fn auto_only(&self) -> bool {
         let coming = self.upcoming();
@@ -684,18 +667,6 @@ impl PlayerHandle {
     /// counted from the next song), as dragged in the queue.
     pub fn move_upcoming(&self, from: usize, to: usize) {
         self.state.locked().move_upcoming(from, to);
-    }
-
-    /// A song dragged onto the queue: ahead of the song to come `before` (its uri), or
-    /// after them all. (In a party, it joins the party's queue, as any song queued.)
-    pub fn enqueue_at(&self, track: Track, before: Option<&str>) {
-        if track.unloaded() || crate::along::ask(crate::along::Ask::Queue(vec![track.clone()], false)) {
-            return;
-        }
-        let start = self.state.locked().queue_before(track, before);
-        if start {
-            load_current(&self.tx, &self.loads);
-        }
     }
 
     /// Adds several songs to the end of the queue.
@@ -1995,36 +1966,6 @@ mod tests {
             want.insert(3, moved);
             assert_eq!(names(&s), want, "shuffle {shuffle}");
             assert_eq!(s.current().unwrap().uri, "t0");
-        }
-    }
-
-    #[test]
-    fn a_song_dragged_onto_the_queue_goes_where_it_was_let_go() {
-        let song = |uri: &str| Track { uri: uri.into(), ..Default::default() };
-        for shuffle in [false, true] {
-            let mut s = state(5);
-            s.set_shuffle(shuffle);
-            let names = |s: &State| s.upcoming().iter().map(|&i| s.queue[i].uri.clone()).collect::<Vec<_>>();
-            s.queue_mine(song("a"));
-            let before = names(&s);
-            // Ahead of the third to come.
-            s.queue_before(song("x"), Some(before[2].as_str()));
-            let mut want = before.clone();
-            want.insert(2, "x".into());
-            assert_eq!(names(&s), want, "shuffle {shuffle}");
-            // Ahead of the first, and after them all.
-            s.queue_before(song("y"), Some(want[0].as_str()));
-            want.insert(0, "y".into());
-            s.queue_before(song("z"), None);
-            want.push("z".into());
-            assert_eq!(names(&s), want, "shuffle {shuffle}");
-            assert_eq!(s.current().unwrap().uri, "t0");
-            // The player's own picks make way, as for any song queued.
-            let mut s = state(3);
-            s.set_shuffle(shuffle);
-            s.auto = ["t1".to_owned(), "t2".to_owned()].into_iter().collect();
-            s.queue_before(song("x"), Some("t2"));
-            assert_eq!(names(&s), ["x"], "shuffle {shuffle}");
         }
     }
 

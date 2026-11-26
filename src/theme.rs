@@ -869,7 +869,7 @@ pub fn icons() -> &'static Icons {
         volume: "\u{f028}",
         back: "\u{f053}",
         playlist: "\u{f0ca}",
-        library: "\u{f02d}",
+        library: "\u{f0333}",
         forward: "\u{f054}",
         user: "\u{f007}",
         volume_off: "\u{f026}",

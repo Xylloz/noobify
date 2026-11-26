@@ -561,12 +561,6 @@ struct App {
     queue_under_party: bool,
     /// The queue song being dragged to a new place: its place among those to come.
     queue_drag: Option<usize>,
-    /// A song being dragged from a list towards the queue, and where it would go if let
-    /// go now (found by the queue as it is drawn, each frame anew; see `carry_ui`).
-    /// (With how the side panel was, when it was opened on the queue for it: if the song
-    /// isn't let go there, it goes back to that.)
-    song_drag: Option<(Track, Option<(bool, bool)>)>,
-    song_drop: Option<views::Landing>,
     /// The library row being dragged to a place among the pins (see `pinned`).
     lib_drag: Option<pinned::Pin>,
     /// A playlist's name being changed where it is, at the top of its page: the visit
@@ -1554,8 +1548,6 @@ impl App {
             side_party: false,
             queue_under_party: false,
             queue_drag: None,
-            song_drag: None,
-            song_drop: None,
             lib_drag: None,
             title_edit: None,
             // The oldest section starts shut: what was just played is what is looked for.
