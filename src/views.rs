@@ -4473,7 +4473,13 @@ impl App {
         // The transport controls own the middle (107 either side of centre); each side
         // block gets what is left of its half and sizes itself to that.
         let side = (full.width() / 2.0 - 107.0 - 10.0).max(120.0);
-        let left_w = side.min(326.0);
+        // Wide, the song's block takes what the seek bar can spare, by the bar's width
+        // alone (never by the song, so it doesn't jump from one song to the next): 368
+        // costs the seek bar nothing, as the right-hand group is wider still and the
+        // seek bar, centred, is held to the room on that side; past that the block grows
+        // only as the seek bar reaches its longest (640: 320 a side, then its time (47
+        // for "3:35") and 8 clear of the block, hence half the bar less 375), up to 420.
+        let wide_w = (full.width() / 2.0 - 375.0).clamp(368.0, 420.0);
         // The right-hand group has only what the transport controls leave of the
         // bar's right half (they reach 107 past its centre, repeat's "1" a little
         // more), and gives up its lesser parts, as measured in the font in use,
@@ -4503,9 +4509,11 @@ impl App {
         // into a shorter row above it.
         let cx = full.center().x;
         let times_w = ui.painter().layout_no_wrap(time(dur), FontId::monospace(12.0), p.text).size().x + 12.0 + 10.0;
-        let seek_room = |right_left: f32| 2.0 * ((cx - (full.left() + left_w + 8.0)).min(right_left - 8.0 - cx) - times_w);
+        let seek_room = |left_w: f32, right_left: f32| 2.0 * ((cx - (full.left() + left_w + 8.0)).min(right_left - 8.0 - cx) - times_w);
         let right_need = need(words, note_words, if vol_w >= 36.0 { vol_w } else { 0.0 });
-        let compact = full.width() < 1160.0 || seek_room(full.right() - right_need) < 240.0;
+        let compact = full.width() < 1160.0 || seek_room(wide_w, full.right() - right_need) < 240.0;
+        // Compact, on its own row, it has what is left of its half, up to 326.
+        let left_w = if compact { side.min(326.0) } else { wide_w };
         let (row, art) = if compact { (full.with_max_y(full.top() + 40.0), 40.0) } else { (full, 58.0) };
         let mut right_left = full.right() - right_need;
         // Save and download follow the title; download goes when room is very short.
@@ -4782,7 +4790,7 @@ impl App {
         // Seek bar with the elapsed and total time either side.
         // Wide: between the side blocks as drawn, its times clear of both. Compact: the
         // whole line.
-        let width = if compact { full.width() - 2.0 * 52.0 } else { seek_room(right_left).clamp(160.0, 640.0) };
+        let width = if compact { full.width() - 2.0 * 52.0 } else { seek_room(left_w, right_left).clamp(160.0, 640.0) };
         let track = Rect::from_center_size(pos2(cx, full.bottom() - 9.0), vec2(width, 16.0));
         let seek = ui.interact(track, ui.scope_id().with("seek"), Sense::click_and_drag());
         let frac = self.seeking.unwrap_or(if dur == 0 { 0.0 } else { pos as f32 / dur as f32 });
