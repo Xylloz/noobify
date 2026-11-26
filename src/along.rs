@@ -27,6 +27,11 @@
 //! the same room, so invites still work. A host that only dropped takes its room back
 //! when it returns, and the one standing in listens along again (`Moved::Back`); only
 //! Leave gives it away. Only "End party" ends it for everyone.
+//!
+//! A room is over the moment its party is: ended, or left by the last one in it (Leave,
+//! or noobify closed, which says goodbye to the room on its way out: see `closing`).
+//! Only a connection that drops is waited for by the relay, a minute or so, when there
+//! is nobody else in the room. See relay/src/index.js.
 
 use crate::api::Track;
 use futures_util::{SinkExt, StreamExt};
@@ -73,6 +78,8 @@ fn note(what: &str) {
     if TESTING.load(Ordering::Relaxed) {
         eprintln!("along: {what}");
     }
+    #[cfg(feature = "e2e")]
+    crate::e2e::said(&format!("along: {what}"));
 }
 
 static TESTING: AtomicBool = AtomicBool::new(false);
@@ -330,6 +337,10 @@ pub fn start() {
 /// Whether a thread holds this noobify's room as its host (see `host`).
 static HOSTING: AtomicBool = AtomicBool::new(false);
 
+/// Whether this noobify is connected to its room as its host now, to tell the relay
+/// what becomes of it (see `close_room`).
+static HOST_IN: AtomicBool = AtomicBool::new(false);
+
 /// Starts the thread that holds the room, unless one does. As it ends, having found
 /// nothing shared, it looks once more: a song shared just then found it still running,
 /// and started none, so nobody would hold the room.
@@ -586,7 +597,9 @@ fn host() {
             match connect(&url, &[("x-noobify-key", key), ("x-noobify-members", "1".into())]).await {
                 Ok(ws) => {
                     note("sharing in the room");
+                    HOST_IN.store(true, Ordering::Relaxed);
                     let done = Hosting::new().run(ws).await;
+                    HOST_IN.store(false, Ordering::Relaxed);
                     LISTENERS.store(0, Ordering::Relaxed);
                     // Knocks at a room the host isn't in can't be answered.
                     REQUESTS.lock().unwrap().retain(|r| r.discord);
@@ -773,6 +786,9 @@ impl Hosting {
                 let _ = ws.close(None).await;
                 HANDED.store(true, Ordering::Relaxed);
                 crate::discord::wake();
+                // (A new room only while something is still to be shared: not after a
+                // party that was all there was, which would open one just to close it.)
+                share_playing();
                 return Some(Hosted::Over);
             }
             Some(_) => {}
@@ -906,13 +922,22 @@ pub fn end_party() {
     if following().is_some() {
         return;
     }
-    if LISTENERS.load(Ordering::Relaxed) > 0 {
+    close_room();
+    crate::remote::repaint();
+}
+
+/// This noobify's room is done with (its party ended, or left with nobody in it): the
+/// relay is told, which closes it at once rather than waiting for a host that might
+/// only have dropped; and a new room takes its place here. Away from the room just now,
+/// there is nothing to tell: the relay closes it in a moment of its own accord.
+fn close_room() {
+    if HOST_IN.load(Ordering::Relaxed) {
         OUTBOX.lock().unwrap().push(json!({"end": true}));
     } else {
-        // Started, and nobody came: there is no one to tell.
+        *OWN.lock().unwrap() = None;
+        LISTENERS.store(0, Ordering::Relaxed);
         party_over();
     }
-    crate::remote::repaint();
 }
 
 /// Whether this noobify has told the relay it is leaving its party (or ending it), for
@@ -935,27 +960,42 @@ pub fn hand_over() {
     if following().is_some() {
         return;
     }
-    if LISTENERS.load(Ordering::Relaxed) > 0 {
+    if LISTENERS.load(Ordering::Relaxed) > 0 && HOST_IN.load(Ordering::Relaxed) {
         OUTBOX.lock().unwrap().push(json!({"hand": true}));
     } else {
-        party_over();
+        // Nobody to carry it on: the last one in it leaves, and it is over.
+        close_room();
     }
     crate::remote::repaint();
 }
 
-/// noobify is closing: a party it hosts is handed on at once, rather than after the
-/// relay's wait for a host that only dropped. Waits a moment for that to be said.
+/// noobify is closing: it says goodbye to the room it is in, rather than leave the
+/// relay to wait for a connection that only dropped. A party it hosts is handed on at
+/// once (or, with nobody in it, closed); one it listens along in is left. Waits a
+/// moment for that to be said.
 pub fn closing() {
-    if hosting() == 0 || DEMO.load(Ordering::Relaxed) {
+    if DEMO.load(Ordering::Relaxed) {
         return;
     }
-    HANDED.store(false, Ordering::Relaxed);
-    hand_over();
+    let said: &AtomicBool = if following().is_some() {
+        leave();
+        &LISTENING_GONE
+    } else if HOST_IN.load(Ordering::Relaxed) {
+        HANDED.store(false, Ordering::Relaxed);
+        hand_over();
+        &HANDED
+    } else {
+        return;
+    };
     let began = Instant::now();
-    while !HANDED.load(Ordering::Relaxed) && began.elapsed() < Duration::from_millis(1500) {
+    while !said.load(Ordering::Relaxed) && began.elapsed() < Duration::from_millis(1500) {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// Whether this noobify, listening along, has closed its connection to the room (or has
+/// none), for `closing` to wait on.
+static LISTENING_GONE: AtomicBool = AtomicBool::new(true);
 
 /// The ids those next in line for host ask by, in the order they came: the members
 /// whose noobify can carry a party on, and whom the relay knows by that id.
@@ -2093,7 +2133,10 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
                     }
                     note(if been_in { "back in the room" } else { "listening along" });
                     been_in = true;
-                    if room.run(ws, &mut asked).await == Listened::Done || f.stop.load(Ordering::Relaxed) {
+                    LISTENING_GONE.store(false, Ordering::Relaxed);
+                    let done = room.run(ws, &mut asked).await;
+                    LISTENING_GONE.store(true, Ordering::Relaxed);
+                    if done == Listened::Done || f.stop.load(Ordering::Relaxed) {
                         return;
                     }
                     note("lost the room: connecting again");
@@ -2101,10 +2144,12 @@ fn listen(f: Follow, mut asked: tokio::sync::mpsc::UnboundedReceiver<Value>) {
                 }
                 Err(_) if f.stop.load(Ordering::Relaxed) => break,
                 Err(Some(410)) => {
+                    note("the room is closed");
                     say("Your friend ended the listening party");
                     break;
                 }
                 Err(Some(403)) => {
+                    note("not let into the room");
                     say("Couldn't get into your friend's listening party");
                     break;
                 }
@@ -2265,11 +2310,13 @@ impl Listening {
             return Some(Listened::Done);
         }
         if v["ended"] == true {
+            note("the party ended");
             say("Your friend ended the listening party");
             leave();
             return Some(Listened::Done);
         }
         if v["removed"] == true {
+            note("the host took this noobify out of the party");
             say("The host took you out of their listening party");
             leave();
             return Some(Listened::Done);
