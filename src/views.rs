@@ -226,6 +226,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let _timed = crate::record::FrameTimer::start();
         let ctx = ui.ctx().clone();
         crate::record::frame(&ctx);
         self.poll(&ctx);
@@ -639,12 +640,23 @@ impl App {
         let Some(viz) = &mut self.viz else { return };
         let (bars, peaks) = viz.bars(BANDS, ctx.input(|i| i.stable_dt).min(0.1), playing);
         let mut bars = bars.to_vec();
+        let mut peaks = peaks;
         let mut kick = None;
-        if self.demo && crate::showcase() {
+        let still = crate::record::viz_still();
+        if self.demo && (crate::showcase() || still.is_some()) {
             // Screenshots are silent: music made up.
             let k;
-            (bars, k) = made_up_music(ctx.input(|i| i.time) as f32, BANDS, 1.0);
+            (bars, k) = made_up_music(still.unwrap_or(ctx.input(|i| i.time) as f32), BANDS, 1.0);
             kick = Some(k);
+            // Held still (`--viz-still`), with peaks from the moments just before it.
+            if let Some(t) = still {
+                peaks = bars.clone();
+                for back in 1..12 {
+                    for (peak, was) in peaks.iter_mut().zip(made_up_music(t - back as f32 * 0.05, BANDS, 1.0).0) {
+                        *peak = peak.max(was - back as f32 * 0.01);
+                    }
+                }
+            }
         }
         let bass = bars.iter().take(8).sum::<f32>() / 8.0;
         // The song's vibe hears it too, to breathe with it.
