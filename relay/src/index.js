@@ -182,6 +182,11 @@ function said(request, url, header, query) {
   return url.searchParams.get(query) || "";
 }
 
+// A knock turned away, saying why in a header as well as its status (see `fetch`).
+function refused(status, why) {
+  return new Response(why + "\n", { status, headers: { "X-Noobify-Why": why } });
+}
+
 // A random token or key, as a URL takes it.
 // Who a listener is to the rest of the party, from the id they ask by: as noobify reckons
 // it (`along::public_id`), and no use for asking as them.
@@ -331,15 +336,22 @@ export class Room {
       if (!name) {
         return new Response("a knock says who\n", { status: 400 });
       }
-      if (!(await this.state.storage.get("key")) || this.state.getWebSockets("host").length === 0) {
-        return new Response("not sharing\n", { status: 404 });
+      // No party here (`X-Noobify-Why` says which, for noobify to tell the listener; older
+      // ones read only the status): a room no host has opened (a link to an older party,
+      // long forgotten, or one never opened), or one whose host's noobify isn't in it just
+      // now (it dropped, and is on its way back, or not).
+      if (!(await this.state.storage.get("key"))) {
+        return refused(404, "no party");
+      }
+      if (this.state.getWebSockets("host").length === 0) {
+        return refused(404, "host away");
       }
       this.expireKnocks(Date.now());
       if (this.state.getWebSockets("knock").length >= MOST_KNOCKS || this.state.getWebSockets("listener").length >= MOST_LISTENERS) {
-        return new Response("room is full\n", { status: 429 });
+        return refused(429, "full");
       }
       if (!(await this.allowed("KNOCKS", request))) {
-        return new Response("too many knocks\n", { status: 429 });
+        return refused(429, "too many knocks");
       }
       const id = crypto.randomUUID().slice(0, 12);
       this.state.acceptWebSocket(server, ["knock"]);

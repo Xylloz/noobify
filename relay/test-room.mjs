@@ -41,6 +41,7 @@ globalThis.WebSocketPair = class {
 globalThis.Response = class {
   constructor(body, init = {}) {
     this.status = init.status || 200;
+    this.headers = new Map(Object.entries(init.headers || {}));
     this.webSocket = init.webSocket;
   }
 };
@@ -75,10 +76,13 @@ const check = (ok, what) => { if (!ok) { console.error("FAIL", what); process.ex
 // A connection: older noobifys say everything in the address (`q`); newer ones in
 // headers (`h`).
 let status = 0;
+// Why a knock was turned away, as the relay says it (`X-Noobify-Why`).
+let why = null;
 const open = async (q, h = {}) => {
   const before = sockets.length;
   const r = await room.fetch(new Request(`https://relay/room/x?${q}`, { headers: { "CF-Connecting-IP": "203.0.113.9", ...h } }));
   status = r.status;
+  why = r.headers?.get("X-Noobify-Why") ?? null;
   return r.status === 101 ? sockets[before].ws : null;
 };
 const say = (ws, msg) => room.webSocketMessage(ws, JSON.stringify(msg));
@@ -406,7 +410,7 @@ check(fk.readyState === 3 && last(fk, "gone") && last(ih, "gone")?.gone, "flood:
 limits = { KNOCKS: 3 };
 const knocks = [];
 for (let i = 0; i < 5; i++) knocks.push(await open("as=knock", { "X-Noobify-Name": "K" + i }));
-check(knocks.filter(Boolean).length === 3 && status === 429, "flood: one address may knock only so often");
+check(knocks.filter(Boolean).length === 3 && status === 429 && why === "too many knocks", "flood: one address may knock only so often, and is told so");
 await fresh();
 limits = { OPENS: 2 };
 const rooms = [];
@@ -443,6 +447,9 @@ check(!(await open("as=listener&token=" + TOKEN)) && status === 410 && !kept.has
 // LIFETIME. A host alone in its room is in it: the room stays open as long as it does,
 // music or none (waiting on an invite, say).
 const knockStatus = async () => (await open("as=knock", { "X-Noobify-Name": "K" }), status);
+// A knock where no host has opened a room is told so, apart from one whose host is away.
+await fresh();
+check((await knockStatus()) === 404 && why === "no party", "a knock at a room no host opened is told there's no party there");
 await fresh();
 let lh = await open("as=host", NEW);
 await later(30 * 60_000);
@@ -461,7 +468,7 @@ const lk = await open("as=knock", { "X-Noobify-Name": "A" });
 await say(lh, { let: last(lh, "knock").knock.id });
 const lTok = last(lk, "token").token;
 await drop(lh);
-check(!kept.get("ended") && (await knockStatus()) === 404, "lifetime: a host alone that dropped is waited for");
+check(!kept.get("ended") && (await knockStatus()) === 404 && why === "host away", "lifetime: a host alone that dropped is waited for, and a knock meanwhile told its host is away");
 await later(60_000);
 check(!kept.get("ended") && alarm > Date.now() && alarm <= Date.now() + 30_000, "lifetime: a minute or so");
 lh = await open("as=host", NEW);
