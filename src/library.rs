@@ -202,12 +202,25 @@ pub fn follow(artist: &Card, on: bool) {
     });
 }
 
-/// Makes a playlist, empty for now.
+/// Makes a playlist, empty for now. Its id is the time in ms, or the first one after
+/// it not taken nor given before: two made in the same ms (the "Local files" one made
+/// as songs are dropped while another is made) would otherwise be one, and one made
+/// just after another was deleted could take its id, and with it what was the other's.
 pub fn create(name: &str) -> Card {
+    static LAST: std::sync::Mutex<u128> = std::sync::Mutex::new(0);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let card = Card { id: format!("own:{now}"), name: name.to_owned(), ..Default::default() };
-    change(|own| own.lists.insert(0, (card.id.clone(), card.name.clone())));
-    card
+    let mut last = crate::lock(&LAST);
+    let mut ms = now.max(*last + 1);
+    let mut id = format!("own:{ms}");
+    change(|own| {
+        while own.lists.iter().any(|l| l.0 == id) {
+            ms += 1;
+            id = format!("own:{ms}");
+        }
+        own.lists.insert(0, (id.clone(), name.to_owned()));
+    });
+    *last = ms;
+    Card { id, name: name.to_owned(), ..Default::default() }
 }
 
 pub fn rename(id: &str, name: &str) {
@@ -220,7 +233,12 @@ pub fn rename(id: &str, name: &str) {
 /// Deletes a playlist made here, songs and all. (A cover picked for it stays until
 /// the next start, so that undoing brings it back too; see `tidy_covers`.)
 pub fn delete(id: &str) {
-    change(|own| own.lists.retain(|l| l.0 != id));
+    change(|own| {
+        own.lists.retain(|l| l.0 != id);
+        if own.catch_all.as_deref() == Some(id) {
+            own.catch_all = None;
+        }
+    });
     youtube::edit_extras(id, Vec::clear);
 }
 
@@ -443,11 +461,22 @@ mod tests {
     }
 
     #[test]
+    fn playlists_made_in_the_same_moment_are_each_their_own() {
+        crate::store::test_profile();
+        let mut made: Vec<String> = (0..5).map(|i| super::create(&format!("At once {i}")).id).collect();
+        // Nor is a deleted one's id given again.
+        super::delete(&made[4]);
+        made.push(super::create("After").id);
+        assert!(made.iter().enumerate().all(|(i, id)| !made[..i].contains(id)), "{made:?}");
+        for id in &made {
+            super::delete(id);
+        }
+    }
+
+    #[test]
     fn a_song_put_in_a_playlist_is_its_newest() {
         crate::store::test_profile();
-        // (An id of its own: one made by `create` in the same millisecond as another
-        // test's would be that one.)
-        let list = "own:9000000000001".to_owned();
+        let list = super::create("Newest first").id;
         let song = |uri: &str, added_at: u64| crate::api::Track { uri: uri.into(), name: uri.into(), added_at, ..Default::default() };
         super::add(&list, vec![song("youtube:aaaaaaaaaaa", 0)]);
         // (That one put in a while ago.)

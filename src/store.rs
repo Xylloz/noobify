@@ -142,6 +142,29 @@ pub fn said() -> Option<String> {
     (!trouble.0.is_empty()).then(|| trouble.0.remove(0))
 }
 
+/// The folder this test run keeps its files in, empty when the run starts. Named by
+/// the process and the moment it started, not the process alone: Windows hands the
+/// same process ids out again, and a folder an earlier run left under the same id
+/// gave a test that run's songs. Runs over a day old are cleared away.
+#[cfg(test)]
+pub fn test_run() -> PathBuf {
+    static RUN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    RUN.get_or_init(|| {
+        let all = std::env::temp_dir().join("noobify-tests");
+        let day = std::time::Duration::from_secs(24 * 3600);
+        for e in std::fs::read_dir(&all).into_iter().flatten().flatten() {
+            if e.metadata().and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age > day)) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+        let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let run = all.join(format!("{}-{started}", std::process::id()));
+        std::fs::create_dir_all(&run).unwrap();
+        run
+    })
+    .clone()
+}
+
 /// The profile tests run in: one folder for the whole run, never the real one. Every
 /// test that reads or writes the profile's files shares it (one moving the profile to
 /// a folder of its own while another was at work would move the other's files away).
@@ -149,7 +172,7 @@ pub fn said() -> Option<String> {
 pub fn test_profile() -> PathBuf {
     static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     HOME.get_or_init(|| {
-        let home = std::env::temp_dir().join(format!("noobify-test-profile-{}", std::process::id()));
+        let home = test_run().join("profile");
         unsafe { std::env::set_var("APPDATA", &home) };
         home
     })
@@ -162,7 +185,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn folder() -> PathBuf {
-        std::env::temp_dir().join(format!("noobify-test-store-{}", std::process::id()))
+        test_run().join("store")
     }
 
     #[test]

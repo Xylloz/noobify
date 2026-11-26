@@ -543,9 +543,11 @@ try {
     check(s.members.join() === "Bea", "the party is the host and the other friend");
     // Each keeps their own record of the party (src/party_log.rs): Ari's ended as she
     // went, so a song played after isn't in her recap or its mix; Bea's has it.
+    // (When, by the noobifys' clock, which is Windows': WSL's, this script's, can be
+    // seconds off it.)
     await sleep(2000);
-    const out = Date.now();
     host.say("pick youtube:e2eSix Six");
+    const out = Number((await host.saw(/picked youtube:e2eSix (\d+)/))[1]);
     await bea.saw(/plays youtube:e2eSix/, 15_000);
     await sleep(1500);
     const read = (who, file) => JSON.parse(fs.readFileSync(`${who.wsl}/noobify/${file}`, "utf8"));

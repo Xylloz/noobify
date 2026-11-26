@@ -1406,7 +1406,7 @@ pub fn playlists(topic: &str) -> Vec<Card> {
     if !found.is_empty() {
         return music_lists(found);
     }
-    asked("page");
+    // (Counted by `dump`, once it is really asked: not here as well, nor when it isn't.)
     // `sp=EgIQAw==` is YouTube's "playlists only" search filter.
     let url = format!("https://www.youtube.com/results?search_query={}&sp=EgIQAw%253D%253D", encode(topic));
     let Ok(v) = dump(&["--playlist-end", "12", &url]) else { return Vec::new() };
@@ -2105,10 +2105,11 @@ fn reason(said: &str) -> String {
 
 fn bank() -> std::path::PathBuf {
     // (The tests' own, never the profile's: they bring songs in.)
-    if cfg!(test) {
-        return std::env::temp_dir().join(format!("noobify-test-bank-{}", std::process::id()));
-    }
-    config::dir().join("songbank")
+    #[cfg(test)]
+    let bank = crate::store::test_run().join("bank");
+    #[cfg(not(test))]
+    let bank = config::dir().join("songbank");
+    bank
 }
 
 pub(crate) fn bank_dir() -> std::path::PathBuf {
