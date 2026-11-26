@@ -6,6 +6,25 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0-beta.5
+
+Join requests you can't miss, a better Choose a version, and dropped files that land where you drop them.
+
+### New
+- **Join requests**: When someone asks to join your party and the party panel isn't showing, a card says so and the taskbar button flashes.
+
+### Improved
+- **Choose a version**: Lists the song's versions from everywhere search looks, matched to the real release, and leaves out YouTube while it's limiting noobify.
+- **Listen along links**: Clicking Listen along on a friend's link joins their party straight away, without another prompt.
+- **Dropped files**: A file dropped on Liked Songs or one of your playlists lands there as the newest entry, and the target lights up while you hover over it.
+- **Recently played**: Your library moves a list up only when a song starts playing from it, not when you open it.
+- **Long waits**: A long limit is told in hours instead of hundreds of minutes.
+
+### Fixed
+- **Player bar**: The buttons on the right no longer overlap at narrow sizes.
+- **Song title menu**: The right-click menu and the full-name card on the player bar's title open where they fit, instead of off the window.
+- **Now Playing**: The album under the cover is centred from the first frame, and the cover keeps its size when the tempo arrives.
+
 ## 0.5.0-beta.4
 
 Fixes for listen-along links and the seek bar.
