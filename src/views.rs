@@ -291,7 +291,7 @@ impl eframe::App for App {
         if folders != self.folders_seen {
             self.folders_seen = folders;
             self.playlists = crate::library::playlists(&self.spotify_lists);
-            if let Some(id) = self.page.playlist_id.clone().filter(|id| crate::library::catch_all_id().as_deref() == Some(id.as_str())) {
+            if let Some(id) = self.page.playlist_id.clone().filter(|id| crate::folders::fills(id)) {
                 self.page.tracks = crate::youtube::extras(&id);
             }
             for t in crate::folders::take_changed() {
@@ -2087,7 +2087,7 @@ impl App {
                 let empty = match (self.page.label, &self.nav) {
                     (_, Some(Nav::Liked)) => Some("Nothing liked yet. The heart beside a song puts it here."),
                     // (Not while the music folders are being read into it.)
-                    ("playlist", _) if crate::folders::status().busy && self.page.playlist_id.is_some() && self.page.playlist_id == crate::library::catch_all_id() => None,
+                    ("playlist", _) if crate::folders::status().busy && self.page.playlist_id.as_deref().is_some_and(crate::folders::fills) => None,
                     ("playlist", _) => Some("This playlist is empty. Add songs from their menu (right-click or ⋯), or all of an album or a search at once from its Add to playlist button."),
                     _ => None,
                 };
@@ -2173,7 +2173,7 @@ impl App {
             }
             // "Local files" while the music folders are read: how far along.
             let reading = crate::folders::status();
-            if reading.busy && reading.to_read > 0 && self.page.playlist_id.is_some() && self.page.playlist_id == crate::library::catch_all_id() {
+            if reading.busy && reading.to_read > 0 && self.page.playlist_id.as_deref().is_some_and(crate::folders::fills) {
                 ui.add_space(6.0);
                 let width = ui.available_width().min(320.0);
                 ui.horizontal(|ui| {
@@ -3610,20 +3610,22 @@ impl App {
             let screen = ctx.content_rect();
             painter.rect_filled(screen, 0.0, Color32::from_black_alpha(110));
             // The list they'd go into, lit where it's held over.
-            if let Some((rect, _)) = over.as_ref().filter(|_| into.is_some() && music > 0) {
+            if let Some((rect, _)) = over.as_ref().filter(|_| into.is_some() && music > 0 && hovered.iter().any(|f| !f.is_dir())) {
                 painter.rect_filled(rect.shrink(1.0), 6.0, p.accent.gamma_multiply(0.18));
                 painter.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
             }
+            let dirs = hovered.iter().filter(|f| f.is_dir()).count();
+            let files = music - dirs.min(music);
             let words = if music == 0 {
                 "None of these are music files noobify plays (MP3, WAV, FLAC, M4A, OGG, Opus\u{2026})".to_owned()
             } else {
-                let dirs = hovered.iter().filter(|f| f.is_dir()).count();
-                let what = if dirs > 0 { "this music".to_owned() } else if music == 1 { "1 song".to_owned() } else { format!("{music} songs") };
-                match dirs {
-                    // (Folders let go of here become music folders: see below.)
-                    1 if into.is_none() => format!("Drop to keep this folder's music in \u{201c}{name}\u{201d}"),
-                    _ if into.is_none() => format!("Drop to keep these folders' music in \u{201c}{name}\u{201d}"),
-                    _ => format!("Drop to add {what} to \u{201c}{name}\u{201d}"),
+                // (Folders let go of anywhere become music folders: see below.)
+                let what = if files == 1 { "1 song".to_owned() } else { format!("{files} songs") };
+                match (dirs, files) {
+                    (1, 0) => "Drop to keep this folder's music in a playlist of its own".to_owned(),
+                    (_, 0) => "Drop to keep each folder's music in a playlist of its own".to_owned(),
+                    (0, _) => format!("Drop to add {what} to \u{201c}{name}\u{201d}"),
+                    _ => format!("Drop: the folders get playlists of their own, {what} go to \u{201c}{name}\u{201d}"),
                 }
             };
             let galley = painter.layout_no_wrap(words, egui::FontId::proportional(16.0), p.text);
@@ -3631,8 +3633,8 @@ impl App {
             painter.rect_filled(pill, pill.height() / 2.0, p.tile);
             painter.rect_stroke(pill, pill.height() / 2.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
             painter.galley(pill.center() - galley.size() / 2.0, galley, p.text);
-            if into.is_none() && music > 0 && hovered.iter().any(|f| f.is_dir()) {
-                let tip = painter.layout_no_wrap("Kept in step: songs added to the folder later come in too. Manage your music folders in Settings".to_owned(), egui::FontId::proportional(12.0), p.dim);
+            if music > 0 && dirs > 0 {
+                let tip = painter.layout_no_wrap(format!("Kept in step, and in \u{201c}{}\u{201d} too: songs added to the folder later come in. Manage your music folders in Settings", crate::library::CATCH_ALL), egui::FontId::proportional(12.0), p.dim);
                 painter.galley(pos2(screen.center().x - tip.size().x / 2.0, pill.bottom() + 8.0), tip, p.dim);
             } else if into.is_none() && music > 0 {
                 let why = match &over {
@@ -3647,18 +3649,18 @@ impl App {
         if dropped.is_empty() {
             return;
         }
-        // Folders let go of with no list of the listener's under them become music
-        // folders: gone through whole, however big, and kept in step with them, their
-        // songs in "Local files" all the same. Files go in as they always have.
-        let (folders, dropped): (Vec<_>, Vec<_>) = if into.is_none() { dropped.into_iter().partition(|p| p.is_dir()) } else { (Vec::new(), dropped) };
+        // Folders let go of anywhere become music folders: gone through whole, however
+        // big, and kept in step with them, each in a playlist of its own and in "Local
+        // files". Files go in as they always have.
+        let (folders, dropped) = crate::folders::split_drop(dropped);
         if !folders.is_empty() {
             let added = folders.iter().filter(|d| crate::folders::add(d)).count();
             let name = |d: &std::path::PathBuf| d.file_name().map_or_else(|| d.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
             let said = match (folders.len(), added) {
-                (1, 1) => format!("\u{201c}{}\u{201d} is one of your music folders now: its songs come into \u{201c}{}\u{201d} and stay in step with it", name(&folders[0]), crate::library::CATCH_ALL),
+                (1, 1) => format!("\u{201c}{}\u{201d} is one of your music folders now: its songs get a playlist of their own and stay in step with it", name(&folders[0])),
                 (1, _) => format!("\u{201c}{}\u{201d} is one of your music folders already", name(&folders[0])),
                 (_, 0) => "Those are your music folders already".to_owned(),
-                (_, n) => format!("{n} folders added to your music folders: their songs come into \u{201c}{}\u{201d} and stay in step with them", crate::library::CATCH_ALL),
+                (_, n) => format!("{n} folders added to your music folders: each gets a playlist of its own, kept in step with it"),
             };
             self.toast = Some((std::time::Instant::now(), said));
             if dropped.is_empty() {

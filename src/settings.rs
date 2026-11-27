@@ -234,9 +234,9 @@ impl App {
         heading(ui, "MUSIC FOLDERS");
         let status = crate::folders::status();
         let about = if status.busy && status.to_read > 0 {
-            format!("Reading tags: {} of {}. Their songs are in \u{201c}{}\u{201d}, and stay in step as files are added, changed or deleted.", crate::catalog::grouped(status.read as u64), crate::catalog::grouped(status.to_read as u64), crate::library::CATCH_ALL)
+            format!("Reading tags: {} of {}. Each folder has a playlist of its own, and its songs are in \u{201c}{}\u{201d} too.", crate::catalog::grouped(status.read as u64), crate::catalog::grouped(status.to_read as u64), crate::library::CATCH_ALL)
         } else {
-            format!("Their songs are in \u{201c}{}\u{201d}, and stay in step as files are added, changed or deleted. Folders dropped on the window are added here too.", crate::library::CATCH_ALL)
+            format!("Each has a playlist of its own, and its songs are in \u{201c}{}\u{201d} too, kept in step as files are added, changed or deleted. Folders dropped on the window are added here too.", crate::library::CATCH_ALL)
         };
         let name = if cfg.folders.is_empty() { "No folders yet" } else { "Music on this PC" };
         row(ui, name, &about, |ui| {
@@ -261,7 +261,7 @@ impl App {
             row(ui, folder, &about, |ui| {
                 if chip(ui, "Remove", false) {
                     crate::folders::remove(folder);
-                    self.toast = Some((std::time::Instant::now(), "Folder removed from noobify. Its files are where they were".into()));
+                    self.toast = Some((std::time::Instant::now(), "Folder removed from noobify, and its songs from your playlists. Its files are where they were".into()));
                 }
                 if there && chip(ui, "Open", false) {
                     reveal(std::path::Path::new(folder));

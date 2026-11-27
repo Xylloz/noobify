@@ -4373,10 +4373,17 @@ impl App {
                 let files: Vec<std::path::PathBuf> = crate::args::all().skip_while(|a| a != "--drop").skip(1).take_while(|a| !a.starts_with("--")).map(Into::into).collect();
                 let over = crate::args::all().skip_while(|a| a != "--into").nth(1).and_then(|name| std::iter::once(liked_card()).chain(self.playlists.iter().cloned()).find(|c| c.name == name || c.id == name));
                 let into = self.drop_into(over.as_ref());
+                // (Folders as a drop takes them: kept, each in a playlist of its own.)
+                let (folders, files) = folders::split_drop(files);
+                for f in &folders {
+                    folders::add(f);
+                }
                 let songs = local::import(&files);
                 trace(&format!("drop: {} files read as {} songs", files.len(), songs.len()));
                 let first = songs.first().cloned();
-                self.dropped(ctx, into, songs);
+                if !(files.is_empty() && !folders.is_empty()) {
+                    self.dropped(ctx, into, songs);
+                }
                 if let Some(t) = first.filter(|_| crate::args::all().any(|a| a == "--edit")) {
                     self.local_do(ctx, t, views::LocalDo::Edit);
                 }
