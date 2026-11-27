@@ -272,10 +272,11 @@ pub fn prune_kept() {
 }
 
 /// An answer that took a while to get, kept on disk for `hours`. Empty answers are not
-/// kept, so a failed lookup is tried again.
+/// kept, so a failed lookup is tried again. Offline (see `net`), an older one is
+/// given rather than none, and asked for anew once back online.
 pub(crate) fn kept<T: serde::Serialize + serde::de::DeserializeOwned>(name: &str, hours: u64, empty: impl Fn(&T) -> bool, make: impl FnOnce() -> T) -> T {
     if let Some((when, known)) = std::fs::read(kept_file(name)).ok().and_then(|b| serde_json::from_slice::<(u64, T)>(&b).ok()) {
-        if crate::now_secs() < when + hours * 3600 {
+        if crate::now_secs() < when + hours * 3600 || !crate::net::up() {
             return known;
         }
     }
@@ -1836,7 +1837,17 @@ pub enum Event {
     Paused(u32),
     Ended,
     Failed(String),
+    /// What came of the song before this PC went offline has played; the rest waits
+    /// for the internet. The music moves on (no song's failure, nor its end).
+    Cut,
 }
+
+/// How long the music stays quiet after what came of a song cut off by going offline,
+/// before moving on.
+#[cfg(not(test))]
+const OFFLINE_QUIET: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const OFFLINE_QUIET: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 struct Ctl {
@@ -1970,6 +1981,9 @@ pub struct Cache {
     /// The audio came to its end, as against stopping partway (the download stalled
     /// or failed): only a whole song is kept in the bank.
     whole: AtomicBool,
+    /// Nothing came because this PC couldn't reach the internet: "couldn't tell", never
+    /// the song's failure (see `net`).
+    offline: AtomicBool,
 }
 
 impl Cache {
@@ -3526,7 +3540,7 @@ fn ensure_for(source: Source, listener: bool) -> Arc<Cache> {
     if let Source::File(path) = source {
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let why = if size == 0 { "This file isn't where it was any more. Right-click the song and pick Locate file… to point noobify at it".to_owned() } else { String::new() };
-        return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Mutex::new(why), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(true) });
+        return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Mutex::new(why), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(true), offline: Default::default() });
     }
     let key = key_of(&source);
     let path = bank().join(format!("{key}.audio"));
@@ -3572,11 +3586,11 @@ fn ensure_for(source: Source, listener: bool) -> Arc<Cache> {
     if complete.exists() {
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if size > 0 {
-            return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(true) });
+            return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(true), offline: Default::default() });
         }
     }
     let _ = std::fs::create_dir_all(bank());
-    let cache = Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false) });
+    let cache = Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default() });
     active.push((key.clone(), cache.clone()));
     let job = cache.clone();
     crate::pool::spawn(move || {
@@ -3977,7 +3991,7 @@ pub fn bring(source: Source) -> Brought {
         return Brought::Stopped;
     }
     // (Decided now: YouTube may have started refusing, or the internet gone, partway.)
-    if refused() || !crate::downloads::online() {
+    if refused() || !crate::net::up() || cache.offline.load(Ordering::Relaxed) {
         return Brought::Waiting;
     }
     let why = cache.why.lock().unwrap().clone();
@@ -4022,18 +4036,9 @@ pub(crate) fn words(source: &Source) -> String {
     }
 }
 
-/// When a download last found the internet gone (unix seconds).
-static OFFLINE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Whether a download found the internet gone within the last minute.
-pub(crate) fn lately_offline() -> bool {
-    crate::now_secs() < OFFLINE_AT.load(Ordering::Relaxed) + 60
-}
-
 /// Whether what yt-dlp said means this PC couldn't reach the internet at all.
 fn offline_error(said: &str) -> bool {
-    let s = said.to_lowercase();
-    ["getaddrinfo failed", "failed to resolve", "name or service not known", "temporary failure in name resolution", "network is unreachable", "no route to host", "errno 11001", "errno 11002"].iter().any(|w| s.contains(w))
+    crate::net::offline_words(said)
 }
 
 /// How long yt-dlp has to send the first of a song before it is stopped and the next
@@ -4071,7 +4076,20 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limi
             return;
         }
         let id_note = (cache.path.extension().is_some_and(|x| x == "swap")).then(|| cache.path.with_extension("swapid"));
-        let Ok((mut child, pass)) = download(source, strict, quick, id_note.as_deref(), turn) else { break };
+        let (mut child, pass) = match download(source, strict, quick, id_note.as_deref(), turn) {
+            Ok(got) => got,
+            Err(why) => {
+                // (Offline, said so: the song isn't at fault, see `net`.)
+                if !crate::net::up() {
+                    cache.offline.store(true, Ordering::Relaxed);
+                    let mut was = cache.why.lock().unwrap();
+                    if was.is_empty() {
+                        *was = why;
+                    }
+                }
+                break;
+            }
+        };
         let Some(mut out) = child.stdout.take() else { break };
         // What it has to say for itself, read alongside so it never blocks on a full pipe.
         // (Waited for only a moment once it's done: anything it started may keep the
@@ -4108,6 +4126,15 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limi
                     }
                     if since.elapsed() > if now == 0 { first } else { STALLED } {
                         crate::trace(&format!("audio: yt-dlp sent nothing for {} s; stopped", since.elapsed().as_secs()));
+                        cut.store(true, Ordering::Relaxed);
+                        stop();
+                        return;
+                    }
+                    // This PC went offline (see `net`): nothing more is coming. What came
+                    // plays, and the rest waits for the internet: no song's failure.
+                    if !crate::net::up() && since.elapsed() > Duration::from_secs(2) {
+                        crate::trace("audio: offline; the download waits for the internet");
+                        cache.offline.store(true, Ordering::Relaxed);
                         cut.store(true, Ordering::Relaxed);
                         stop();
                         return;
@@ -4174,7 +4201,8 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limi
                     }
                 }
                 if offline_error(error) {
-                    OFFLINE_AT.store(crate::now_secs(), Ordering::Relaxed);
+                    cache.offline.store(true, Ordering::Relaxed);
+                    crate::net::failed(service_of(source).name, crate::net::Failure::Unreachable);
                 }
                 *cache.why.lock().unwrap() = reason(error);
             }
@@ -4467,7 +4495,7 @@ pub fn swap_in(source: Source) -> Brought {
             }
             swapping.push((key.clone(), stop.clone()));
         }
-        let job = Cache { path: base.with_extension("swap"), bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false) };
+        let job = Cache { path: base.with_extension("swap"), bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default() };
         let over = AtomicBool::new(false);
         crate::pool::scope(|scope| {
             // Paused, YouTube limiting noobify meanwhile, or another version chosen:
@@ -4498,7 +4526,7 @@ pub fn swap_in(source: Source) -> Brought {
             for ext in ["swap", "swapid"] {
                 let _ = std::fs::remove_file(base.with_extension(ext));
             }
-            if job.cancel.load(Ordering::Relaxed) || refused() || !crate::downloads::online() || bytes > 0 {
+            if job.cancel.load(Ordering::Relaxed) || refused() || !crate::net::up() || job.offline.load(Ordering::Relaxed) || bytes > 0 {
                 return Brought::Waiting;
             }
             let why = job.why.lock().unwrap().clone();
@@ -4755,6 +4783,24 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
                 // The end of what came, not of the song: said, rather than moving on as
                 // if it had played through. (It isn't kept: played again, it comes whole.)
                 if !cache.whole.load(Ordering::Relaxed) {
+                    // Offline (see `net`): what came has played, the rest waits for the
+                    // internet. After a moment's quiet the music moves on to a song
+                    // that plays without it.
+                    if cache.offline.load(Ordering::Relaxed) || !crate::net::up() {
+                        crate::trace("audio: offline, and what came of this song has played: on in 10 s");
+                        let until = std::time::Instant::now() + OFFLINE_QUIET;
+                        while std::time::Instant::now() < until && !stopped() && ctl.seek.lock().unwrap().is_none() {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        if stopped() {
+                            break None;
+                        }
+                        if let Some(ms) = ctl.seek.lock().unwrap().take() {
+                            break Some(ms);
+                        }
+                        on(Event::Cut);
+                        break None;
+                    }
                     return Err("The download of this song broke off partway. Play it again to get all of it".into());
                 }
                 on(Event::Ended);
@@ -4802,7 +4848,7 @@ mod tests {
     /// A download as `fill` is given it, into a file of its own.
     fn job(name: &str) -> Cache {
         let path = std::env::temp_dir().join(format!("noobify-test-{name}-{}.audio", std::process::id()));
-        Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false) }
+        Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default() }
     }
 
     /// Runs `fill` with `fake` for yt-dlp; how long it took.

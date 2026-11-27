@@ -341,7 +341,8 @@ pub fn start(window: &egui::Context) {
             consider(seen);
         }
         loop {
-            if crate::now_secs().saturating_sub(config::load().update_checked) >= DAY {
+            // (Offline, or working offline, not looked for: looked for once back.)
+            if crate::net::up() && crate::now_secs().saturating_sub(config::load().update_checked) >= DAY {
                 check();
             }
             std::thread::sleep(HOUR);

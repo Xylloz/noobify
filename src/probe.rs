@@ -168,6 +168,7 @@ pub fn run() {
             crate::youtube::Event::Paused(ms) => println!("EVENT paused at {ms}"),
             crate::youtube::Event::Ended => println!("EVENT ended"),
             crate::youtube::Event::Failed(e) => println!("EVENT failed: {e}"),
+            crate::youtube::Event::Cut => println!("EVENT cut (offline)"),
         });
         std::thread::sleep(std::time::Duration::from_secs(9));
         println!("device says sound is heard {} ms after it is handed over", crate::output::DEVICE_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed));

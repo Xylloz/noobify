@@ -1019,7 +1019,42 @@ try {
     await tia.saw(/along: listening along/);
     check((await tia.status()).following === rexDoor && (await rex.status()).started, "Hand over and join: their party carries on with its next host, and they knock at the other");
   });
-  for (const n of [ari, newbie, nova, ivy, lou, dee, dax, rex, mel, sol, tia]) n.say("quit");
+  // ---- A host gone offline ----
+  // Oli hosts, Pip listens; Oli's PC goes offline for 40 s (pretended: nothing real is
+  // unplugged). Oli plays on what it has and doesn't try the room while offline; Pip
+  // stays in the party, which goes on with Pip as host once the relay's grace is out.
+  // Back, and held 10 s, Oli tries the room again (once, not on a timer meanwhile).
+  const oli = new Noobify("Oli");
+  const pip = new Noobify("Pip");
+  all.push(oli, pip);
+  await step("offline", async () => {
+    await oli.start();
+    await pip.start();
+    for (const n of [oli, pip]) n.say(`songs ${base.win}\\songs`);
+    oli.say("pick youtube:e2eSeven Seven");
+    oli.say("invite");
+    const own = doorOf((await oli.saw(/invite (\S+)$/))[1]);
+    await oli.saw(/along: sharing in the room/);
+    await knockIn(pip, oli, own);
+    await pip.saw(/plays youtube:e2eSeven/, 15_000);
+    const from = oli.lines().length;
+    const went = Date.now();
+    oli.say("offline 40");
+    await oli.saw(/along: this PC is offline: the room waits until it is back/, 30_000);
+    await oli.saw(/along: this PC is offline: the room is tried again once it is back/, 10_000);
+    const during = await oli.status();
+    check(during.uri === "youtube:e2eSeven" && !during.failed, `the host gone offline plays on what it has (${during.uri}, failed ${during.failed})`);
+    check((await pip.status()).following === own, "its friend stays in the party meanwhile");
+    const back = (await oli.saw(/along: (sharing in the room|the party has another host now)/, 75_000))[1];
+    const took = (Date.now() - went) / 1000;
+    const tries = oli.lines().slice(from).filter((l) => /along: (sharing in the room|the party has another host now|this PC is offline: the room is tried again)/.test(l)).length;
+    log(`offline: back to the room after ${took.toFixed(1)} s (${back})`);
+    check(took >= 50 && tries === 2, `the host tries the room again only once back and held, not while offline (${took.toFixed(1)} s, ${tries} notes)`);
+    const p = await until(pip, (s) => s.started || s.following === own, 10_000);
+    const o = await oli.status();
+    check((p.started && o.following === null) || (p.following === own && o.door === own), `the party is whole again: ${p.started ? "Pip hosts it" : "Oli hosts it again, Pip in it"}`);
+  });
+  for (const n of [ari, newbie, nova, ivy, lou, dee, dax, rex, mel, sol, tia, oli, pip]) n.say("quit");
   await sleep(1500);
 } catch (e) {
   if (!failed) console.error(t(), "FAIL", e.message);

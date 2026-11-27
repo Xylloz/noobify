@@ -19,7 +19,8 @@
 //! For a party's timing: `songs <dir>` (songs anyone in the party can play,
 //! `youtube:e2e<Name>` playing `<dir>\<Name>.wav`, as if fetched); `fetch <ms>` (how long
 //! fetching one takes here); `pick <uri> <title>` (a song played as a click plays it);
-//! `control on|off` (whether everyone steers the party hosted here). Each change of the
+//! `control on|off` (whether everyone steers the party hosted here); `offline <secs>`
+//! (this PC pretends to be offline from now, see `net::pretend_for`). Each change of the
 //! song shown, and each start of its sound, is said with the time (`shows`, `plays`: ms
 //! since 1970, the same clock for every noobify on the PC).
 //!
@@ -190,6 +191,14 @@ pub fn start() {
                         *SONGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(PathBuf::from(rest));
                         Ok(())
                     }
+                    // The PC offline from now for this many seconds (see `net::pretend_for`).
+                    "offline" => match rest.parse() {
+                        Ok(secs) => {
+                            crate::net::pretend_for(secs);
+                            Ok(())
+                        }
+                        Err(_) => Err("offline <secs>".to_owned()),
+                    },
                     "fetch" => match rest.parse() {
                         Ok(ms) => {
                             FETCH_MS.store(ms, Ordering::Relaxed);

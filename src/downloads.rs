@@ -234,6 +234,7 @@ pub fn button(kept: bool, t: Tally, hold: Option<Hold>) -> Button {
 pub fn hold_said(hold: Hold, reserve: &str) -> String {
     match hold {
         Hold::Full => format!("Stopped to leave {reserve} free on your drive. Free up some space and the rest come in by themselves."),
+        Hold::Offline if crate::net::working_offline() => "Paused while working offline. Resumes by itself once you turn Work offline off in Settings.".to_owned(),
         Hold::Offline => "Waiting for the internet. Resumes by itself once this PC is back online.".to_owned(),
         Hold::Limited(minutes) => format!("Paused while YouTube is limiting noobify. Resumes by itself in about {}. Nothing is lost.", crate::limits::wait(minutes)),
         Hold::Pacing => "Taking a short breather so YouTube never minds. The next song comes in a moment.".to_owned(),
@@ -418,21 +419,6 @@ fn may_go(youtube: bool, held: Option<Hold>, stand_in: bool, can_stand_in: bool,
     }
 }
 
-/// Whether this PC can reach the internet: the name of YouTube's site can be looked up
-/// (asking only the PC's own name server, not YouTube), and no download has lately
-/// found the internet gone. Kept half a minute.
-pub fn online() -> bool {
-    use std::net::ToSocketAddrs;
-    static LAST: Mutex<Option<(bool, std::time::Instant)>> = Mutex::new(None);
-    if let Some((was, at)) = *LAST.lock().unwrap() {
-        if at.elapsed() < Duration::from_secs(30) {
-            return was;
-        }
-    }
-    let now = !youtube::lately_offline() && ("www.youtube.com", 443).to_socket_addrs().is_ok_and(|mut a| a.next().is_some());
-    *LAST.lock().unwrap() = Some((now, std::time::Instant::now()));
-    now
-}
 
 /// After a song has come in (or couldn't), before the next is asked for.
 #[cfg(not(test))]
@@ -496,7 +482,7 @@ fn run() {
         // (Only looked up when there is something to say it for.)
         let wanted = line(|l| !l.songs.is_empty());
         // What holds every download back, and what holds back only YouTube's.
-        let hold = if paused() { Some(Hold::Paused) } else if wanted { gate(full, None, online(), 0) } else { None };
+        let hold = if paused() { Some(Hold::Paused) } else if wanted { gate(full, None, crate::net::may(crate::net::Turn::Downloads), 0) } else { None };
         let held = if wanted { gate(false, limited, true, youtube::asks_of(&["page", "audio", "video"], Duration::from_secs(600))) } else { None };
         // (Said once as the drive fills, not at every look.)
         if hold == Some(Hold::Full) && line(|l| l.hold) != Some(Hold::Full) {

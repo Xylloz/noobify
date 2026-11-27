@@ -809,6 +809,16 @@ impl State {
 
     /// Moves to the next track. `auto` is true when the current track ended by itself.
     fn advance(&mut self, auto: bool) -> bool {
+        self.advance_from(auto, true)
+    }
+
+    /// `advance`, past a song cut off by going offline (see `youtube::Event::Cut`):
+    /// neither heard out nor skipped, and not played again under Repeat one.
+    fn advance_past_cut(&mut self) -> bool {
+        self.advance_from(false, false)
+    }
+
+    fn advance_from(&mut self, auto: bool, heard: bool) -> bool {
         let Some(cur) = self.index else { return false };
         if auto && self.repeat == Repeat::Track {
             self.select(cur);
@@ -817,7 +827,7 @@ impl State {
         // Skipping a song soon after it starts says something about it; so does
         // hearing it to the end.
         let at = self.position_ms();
-        if let Some(t) = self.queue.get(cur).filter(|_| auto || (1500..30_000).contains(&at)).cloned() {
+        if let Some(t) = self.queue.get(cur).filter(|_| heard && (auto || (1500..30_000).contains(&at))).cloned() {
             crate::pool::spawn(move || crate::dig::heard_out(&t, !auto));
         }
         // While YouTube refuses this computer, songs that would have to come from it
@@ -825,10 +835,12 @@ impl State {
         // from SoundCloud or Spotify). If none would, the next song is tried anyway.
         // The walk is undone whole (where the shuffle is, and its order, which a lap
         // under Repeat deals afresh) unless it finds one, so the songs to come stay
-        // as they were and the next is tried just as without a refusal.
+        // as they were and the next is tried just as without a refusal. Offline (see
+        // `net`), the same: songs that need the internet are passed over for those on
+        // this PC (`playable_now`).
         let mut next = None;
         self.lapped = false;
-        if youtube::refused() {
+        if youtube::refused() || !crate::net::up() {
             let before = (self.at, self.order.clone());
             let mut walked = self.step();
             for _ in 0..self.queue.len() {
@@ -848,6 +860,11 @@ impl State {
                 self.index = Some(cur);
                 (self.at, self.order) = before;
                 self.lapped = false;
+                // (Past a song cut off offline, none is tried that would need the
+                // internet: it would only be cut off in turn, and the next after it.)
+                if !heard && !crate::net::up() {
+                    return false;
+                }
             }
         }
         let next = next.or_else(|| self.step());
@@ -912,7 +929,12 @@ pub fn spotify_streaming() -> bool {
 
 /// Whether a song plays without asking YouTube (see `State::ready`): from this PC, the
 /// bank, SoundCloud, Spotify, or (while YouTube limits noobify) a stand-in.
+/// Offline (see `net`), only what is on this PC: its own files, the bank, and a file
+/// of its own standing in; SoundCloud's and Spotify's streams wait for the internet.
 pub fn playable_now(t: &Track) -> bool {
+    if !crate::net::up() {
+        return youtube::is_banked(t) || matches!(crate::standin::ready(t), Some(crate::standin::StandIn::Local(_)));
+    }
     t.uri.starts_with("soundcloud:") || (crate::local::is_local(&t.uri) && !crate::local::missing(&t.uri)) || (t.uri.starts_with("spotify:track:") && SPOTIFY_STREAMS.load(Ordering::Relaxed)) || youtube::is_banked(t) || (youtube::chose_sound(t) && !crate::limits::SOUNDCLOUD.limited()) || crate::standin::ready(t).is_some()
 }
 
@@ -975,8 +997,10 @@ fn alone() -> bool {
 /// the gated one its own picks come from (see `own_picks_from`) and the catalogue's,
 /// whose neighbours every batch has (see `dig::radio`). Shut, a batch that came empty
 /// couldn't be asked.
+/// Offline (see `net`), shut too: a batch from this PC that came empty is asked of the
+/// services once back.
 fn picks_open(seed: &str) -> bool {
-    own_picks_from(seed).is_none_or(|own| !own.limited()) && !crate::limits::DEEZER.limited()
+    crate::net::may(crate::net::Turn::Autoplay) && own_picks_from(seed).is_none_or(|own| !own.limited()) && !crate::limits::DEEZER.limited()
 }
 
 /// The gated service a batch for `seed` asks for its own picks, as `Engine::ask_picks`
@@ -999,6 +1023,30 @@ fn own_picks_from(seed: &str) -> Option<&'static crate::limits::Limiter> {
 fn clock_ms() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Each time this PC is back online (see `net`), the player's turns: first of all, the
+/// song that stopped for want of the internet goes on (and stand-ins found meanwhile,
+/// this PC's files alone, are let go of); then Spotify's session is opened again.
+fn back_online(state: Arc<Mutex<State>>, tx: UnboundedSender<Cmd>, loads: Arc<AtomicU64>, no_spotify: bool) {
+    use crate::net::Turn;
+    crate::pool::spawn(move || {
+        let mut seen = crate::net::returns();
+        while !tx.is_closed() {
+            crate::net::wait_back(Turn::Playing, &mut seen);
+            crate::standin::back_online();
+            let stopped = {
+                let s = state.locked();
+                !s.playing && !s.loading && s.failed && s.error.as_deref().is_some_and(|e| e.starts_with(crate::net::OFFLINE))
+            };
+            if stopped {
+                load_current(&tx, &loads);
+            }
+            if !no_spotify && crate::net::wait_turn(Turn::Spotify, std::time::Duration::from_secs(60)) {
+                let _ = tx.send(Cmd::Connect);
+            }
+        }
+    });
 }
 
 /// Asks the engine to start the current song (see `Cmd::LoadCurrent`).
@@ -1037,7 +1085,7 @@ pub struct PlayerHandle {
 
 impl PlayerHandle {
     /// Starts the engine thread and begins connecting to Spotify.
-    pub fn start(offline: bool, api: Option<Api>, notify: Notify, volume: f32) -> Result<Self, String> {
+    pub fn start(no_spotify: bool, api: Option<Api>, notify: Notify, volume: f32) -> Result<Self, String> {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(1, |d| d.as_nanos() as u64 | 1);
@@ -1091,7 +1139,7 @@ impl PlayerHandle {
             refused: false,
             state: state.clone(),
             mixer: mixer.clone(),
-            offline,
+            no_spotify,
             notify,
             session: None,
             player: None,
@@ -1101,6 +1149,7 @@ impl PlayerHandle {
             waiting: None,
         };
         crate::pool::spawn(move || rt.block_on(engine.run(rx)));
+        back_online(state.clone(), tx.clone(), loads.clone(), no_spotify);
         let handle = Self { state, tx, loads, chosen, mixer, volume: volume_bits };
         handle.set_volume(volume);
         let _ = handle.tx.send(Cmd::Connect);
@@ -1619,8 +1668,8 @@ struct Engine {
     refused: bool,
     state: Arc<Mutex<State>>,
     mixer: Arc<dyn Mixer>,
-    /// Demo mode: never contact Spotify.
-    offline: bool,
+    /// No Spotify account (or the demo): Spotify is never contacted.
+    no_spotify: bool,
     notify: Notify,
     session: Option<Session>,
     player: Option<Arc<Player>>,
@@ -1676,13 +1725,21 @@ impl Engine {
         if let (true, Some(p)) = (alive, &self.player) {
             return Ok(p.clone());
         }
-        if self.offline {
+        if self.no_spotify {
             return Err("Spotify is not connected".into());
+        }
+        // Offline, Spotify isn't tried (nor waited on): it is connected again once back.
+        if !crate::net::allows("spotify.com") {
+            return Err(crate::net::OFFLINE.into());
         }
         // (Asking for the token may go to Spotify for a fresh one, which must not hold up the others at work here.)
         let api = self.api.clone();
         let token = tokio::task::spawn_blocking(move || api.ok_or("Spotify is not connected".to_owned()).and_then(|api| api.token())).await.map_err(|e| e.to_string())?;
-        let session = crate::session::open(token).await?;
+        let session = crate::session::open(token).await.inspect_err(|e| {
+            if crate::net::offline_words(e) {
+                crate::net::failed("spotify.com", crate::net::Failure::Unreachable);
+            }
+        })?;
         let player = match &self.player {
             Some(p) if !p.is_invalid() => {
                 p.set_session(session.clone());
@@ -1713,7 +1770,7 @@ impl Engine {
     async fn command(&mut self, cmd: Cmd) {
         match cmd {
             // (Without a Spotify account there is nothing to connect to, and no fault in that.)
-            Cmd::Connect if self.offline => {}
+            Cmd::Connect if self.no_spotify => {}
             // Connecting ahead, so the first song starts sooner. Nothing is playing yet,
             // so a failure here is no song's: the sidebar says when Spotify can't be
             // reached, and the first song played connects (and says why not) itself.
@@ -1904,7 +1961,7 @@ impl Engine {
         });
         // Spotify songs also go to YouTube once Spotify has refused this app the audio.
         // A song whose music video is shown with its own sound plays that.
-        let voice = crate::video::voice(&track);
+        let voice = crate::video::voice(&track).filter(|(id, _)| crate::net::up() || youtube::is_here(&youtube::Source::Video(id.clone(), None)));
         self.state.locked().voice = voice.as_ref().map(|(id, ms)| (track.uri.clone(), id.clone(), *ms));
         let mut source = match voice {
             Some((id, ms)) => {
@@ -1985,7 +2042,8 @@ impl Engine {
     /// What this track plays now: its music video's own sound while that is what goes
     /// with the video shown (see `video::voice`), or else its own (`youtube_source`).
     fn source_now(&self, track: &Track) -> Option<youtube::Source> {
-        match crate::video::voice(track) {
+        // (Offline, only a video's sound that is here: else the song's own.)
+        match crate::video::voice(track).filter(|(id, _)| crate::net::up() || youtube::is_here(&youtube::Source::Video(id.clone(), None))) {
             Some((id, _)) => Some(youtube::Source::Video(id, None)),
             None => self.youtube_source(track),
         }
@@ -1995,7 +2053,10 @@ impl Engine {
     /// streaming. Spotify songs go to YouTube once Spotify has refused this app the audio.
     fn youtube_source(&self, track: &Track) -> Option<youtube::Source> {
         SPOTIFY_STREAMS.store(self.session.is_some() && !self.refused && !self.free(), Ordering::Relaxed);
-        youtube::source_for(track, self.refused || self.free())
+        // (Offline, a Spotify song whose YouTube copy is in the bank plays that: Spotify
+        // can't stream it now.)
+        let offline_copy = !crate::net::up() && track.uri.starts_with("spotify:track:") && youtube::is_banked(track);
+        youtube::source_for(track, self.refused || self.free() || offline_copy)
     }
 
     /// Whether the account is a free one: Spotify streams its audio to Premium only, so
@@ -2076,6 +2137,21 @@ impl Engine {
                     s.set_pos(0);
                 }
             }
+            // (Offline, a song that couldn't start, needing the internet, is passed over
+            // the same way: no fault of its own.)
+            youtube::Event::Cut => {
+                if s.advance_past_cut() {
+                    load_current(&self.tx, &self.loads);
+                } else {
+                    (s.playing, s.loading, s.error, s.failed, s.slow) = (false, false, Some(format!("{}: the rest of this song comes once it is back online", crate::net::OFFLINE)), true, None);
+                    self.waiting = None;
+                    drop(s);
+                    self.yt = None;
+                }
+            }
+            youtube::Event::Failed(_) if !crate::net::up() && s.advance_past_cut() => {
+                load_current(&self.tx, &self.loads);
+            }
             youtube::Event::Failed(e) => {
                 (s.playing, s.loading, s.error, s.failed, s.slow) = (false, false, Some(e), true, None);
                 self.waiting = None;
@@ -2109,11 +2185,16 @@ impl Engine {
         // Spotify's station for its own songs; it can answer with nothing, and a song
         // of the listener's own has none, so the catalogue's neighbours carry on either
         // way (see `dig::radio`).
-        let spotify = if cur.uri.starts_with("spotify:track:") { self.radio(&cur.uri).await.unwrap_or_default() } else { Vec::new() };
+        // Offline (see `net`), songs on this PC alone, like this one (`dig::from_this_pc`).
+        let offline = !crate::net::may(crate::net::Turn::Autoplay);
+        let spotify = if cur.uri.starts_with("spotify:track:") && !offline { self.radio(&cur.uri).await.unwrap_or_default() } else { Vec::new() };
         // YouTube's answer takes a few seconds; the player must stay responsive.
         let (state, notify, tx) = (self.state.clone(), self.notify.clone(), self.tx.clone());
         crate::pool::spawn(move || {
             let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if offline {
+                    return crate::dig::from_this_pc(&cur);
+                }
                 let similar = if youtube::is_track(&cur.uri) { crate::dig::similar(&cur) } else { spotify };
                 crate::dig::radio(&cur, similar)
             }))
@@ -2913,6 +2994,18 @@ mod tests {
     /// A skip at the very start of a song (paused, so not counted as heard or skipped).
     fn skip(s: &mut State) -> bool {
         s.advance(false)
+    }
+
+    #[test]
+    fn offline_a_cut_song_moves_on_only_to_one_that_plays_without_the_internet() {
+        crate::net::offline_here();
+        let mut s = state(4);
+        // Nothing here plays offline: past a cut, nothing is tried, and the place stays.
+        assert!(!s.advance_past_cut());
+        assert_eq!(s.index, Some(0));
+        // The listener's own Next still goes on to the next song, which is tried.
+        assert!(s.advance(false));
+        assert_eq!(s.index, Some(1));
     }
 
     #[test]

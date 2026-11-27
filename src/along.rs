@@ -732,16 +732,36 @@ async fn connect(url: &str, said: &[(&'static str, String)]) -> Result<Ws, Optio
 /// `X-Noobify-Why` says (empty from a relay that says nothing of it).
 async fn connect_why(url: &str, said: &[(&'static str, String)]) -> Result<Ws, Option<(u16, String)>> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    // Offline (see `net`), the relay isn't tried: it couldn't be reached. (Whatever its
+    // address: a relay on this PC is a test's, standing in for the real one.)
+    if !crate::net::up() {
+        return Err(None);
+    }
     let Ok(mut request) = url.into_client_request() else { return Err(None) };
     for (name, value) in said {
         let Ok(value) = value.parse() else { return Err(None) };
         request.headers_mut().insert(*name, value);
     }
+    let host = request.uri().host().unwrap_or_default().to_owned();
     match tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(request)).await {
-        Ok(Ok((ws, _))) => Ok(ws),
+        Ok(Ok((ws, _))) => {
+            crate::net::reached(&host);
+            Ok(ws)
+        }
         Ok(Err(tokio_tungstenite::tungstenite::Error::Http(r))) => {
             let why = r.headers().get("x-noobify-why").and_then(|v| v.to_str().ok()).unwrap_or_default();
             Err(Some((r.status().as_u16(), why.to_owned())))
+        }
+        // (Couldn't reach it at all: one more sign of a PC gone offline.)
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Io(e))) => {
+            if let Some(how) = crate::net::io_failure(&e) {
+                crate::net::failed(&host, how);
+            }
+            Err(None)
+        }
+        Err(_) => {
+            crate::net::failed(&host, crate::net::Failure::Unreachable);
+            Err(None)
         }
         _ => Err(None),
     }
@@ -799,6 +819,11 @@ impl Live {
 
     /// Pings the relay when it is time to; false when the connection is gone.
     async fn keep(&mut self, ws: &mut Ws) -> bool {
+        // Offline (see `net`): gone, whatever it hasn't noticed yet.
+        if !crate::net::up() {
+            note("this PC is offline: the room waits until it is back");
+            return false;
+        }
         match self.check(Instant::now()) {
             Pulse::Fine => true,
             Pulse::Ping => put(ws, Message::Ping(Default::default())).await,
@@ -999,6 +1024,16 @@ fn host() {
                     continue;
                 }
                 Err(_) => {}
+            }
+            // Offline, the room is tried again once this PC is back (see `net`), not on a
+            // timer that would find it still gone. (In steps, to stop when the party does.)
+            if !crate::net::may(crate::net::Turn::Party) {
+                note("this PC is offline: the room is tried again once it is back");
+                while !crate::net::may(crate::net::Turn::Party) && holds_room() {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                retry = Retry::default();
+                continue;
             }
             // (A host never gives up: its listeners wait for it.)
             tokio::time::sleep(retry.after(began.elapsed(), Instant::now()).unwrap_or(Duration::from_secs(30))).await;

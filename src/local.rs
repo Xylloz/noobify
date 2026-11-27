@@ -391,7 +391,20 @@ pub fn find_covers(uris: &[String]) -> Vec<Track> {
         if e.looked || e.cover.is_some() || e.art.is_some() || e.artist.is_empty() || e.title.is_empty() {
             continue;
         }
-        let art = crate::catalog::find(&e.artist, &e.title).and_then(|t| t.art_big.or(t.art)).or_else(|| itunes_cover(&e.artist, &e.title));
+        // Looked for only once both answered: a cover found, or truly none to find.
+        // A question unanswered (offline, say) is "couldn't tell", looked for again later.
+        let catalog = crate::catalog::find_answered(&e.artist, &e.title);
+        let (art, looked) = match catalog.clone().flatten().and_then(|t| t.art_big.or(t.art)) {
+            Some(art) => (Some(art), true),
+            None => match itunes_cover(&e.artist, &e.title) {
+                Ok(Some(art)) => (Some(art), true),
+                Ok(None) => (None, catalog.is_some()),
+                Err(()) => (None, false),
+            },
+        };
+        if !looked {
+            continue;
+        }
         let e = change(|all| {
             let e = all.get_mut(uri)?;
             e.looked = true;
@@ -409,11 +422,13 @@ pub fn find_covers(uris: &[String]) -> Vec<Track> {
 
 /// A cover from Apple's public music search, for songs the open catalogue lacks (it
 /// has no Burial, say). Only one whose title and artist match: never a near guess.
-fn itunes_cover(artist: &str, title: &str) -> Option<String> {
+/// Err when it couldn't be asked or didn't answer.
+fn itunes_cover(artist: &str, title: &str) -> Result<Option<String>, ()> {
     let term: String = format!("{artist} {title}").bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
-    let found: serde_json::Value = crate::http::get(&format!("https://itunes.apple.com/search?term={term}&entity=song&limit=10")).header("User-Agent", "noobify (desktop music player)").call().ok()?.body_mut().read_json().ok()?;
+    let found: serde_json::Value = crate::http::get(&format!("https://itunes.apple.com/search?term={term}&entity=song&limit=10")).header("User-Agent", "noobify (desktop music player)").call().map_err(|_| ())?.body_mut().read_json().map_err(|_| ())?;
     let (want_artist, want_title) = (crate::lyrics::norm(artist), crate::lyrics::norm(title));
-    found["results"].as_array()?.iter().find(|r| crate::lyrics::norm(r["trackName"].as_str().unwrap_or_default()) == want_title && crate::lyrics::norm(r["artistName"].as_str().unwrap_or_default()) == want_artist).and_then(|r| r["artworkUrl100"].as_str()).map(|u| u.replace("100x100bb", "600x600bb"))
+    let Some(results) = found["results"].as_array() else { return Err(()) };
+    Ok(results.iter().find(|r| crate::lyrics::norm(r["trackName"].as_str().unwrap_or_default()) == want_title && crate::lyrics::norm(r["artistName"].as_str().unwrap_or_default()) == want_artist).and_then(|r| r["artworkUrl100"].as_str()).map(|u| u.replace("100x100bb", "600x600bb")))
 }
 
 /// Goes through what's in `dir`, `depth` levels down, while `f` says to go on.

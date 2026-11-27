@@ -161,9 +161,10 @@ pub fn set_spotify(api: Option<crate::api::Api>) {
 }
 
 /// Whether this song would have to come from YouTube: not on this PC, not in the
-/// song bank, and not its own service's to stream.
+/// song bank, and not its own service's to stream (offline, nothing streams).
 pub fn needs_one(t: &Track) -> bool {
-    !t.unloaded() && !t.uri.starts_with("soundcloud:") && !crate::local::is_local(&t.uri) && !crate::player::spotify_streams(t) && !crate::youtube::is_banked(t) && !crate::youtube::chose_sound(t) && crate::youtube::source_for(t, true).is_some()
+    let streams = crate::net::up() && (t.uri.starts_with("soundcloud:") || crate::player::spotify_streams(t) || crate::youtube::chose_sound(t));
+    !t.unloaded() && !streams && !crate::local::is_local(&t.uri) && !crate::youtube::is_banked(t) && crate::youtube::source_for(t, true).is_some()
 }
 
 /// The demo's (`--demo`): stand-ins as if found, and nothing looked up.
@@ -184,9 +185,16 @@ pub fn demo(tracks: &[Track]) {
     }
 }
 
-/// Wants stand-ins for these songs (those that need one), while YouTube limits noobify.
+/// Whether stand-ins are wanted now: while YouTube limits noobify, and while this PC is
+/// offline (see `net`), when only a file of its own can stand in.
+fn looked_for() -> bool {
+    crate::youtube::refused() || !crate::net::up()
+}
+
+/// Wants stand-ins for these songs (those that need one), while YouTube limits noobify
+/// or this PC is offline.
 pub fn want(tier: Tier, tracks: &[Track]) {
-    if !crate::youtube::refused() {
+    if !looked_for() {
         return;
     }
     if DEMO.load(std::sync::atomic::Ordering::Relaxed) {
@@ -198,9 +206,13 @@ pub fn want(tier: Tier, tracks: &[Track]) {
 
 /// The stand-in that would play for this song now, if there is one: only while
 /// YouTube limits noobify, and from Spotify only while it streams to this account.
+/// Offline, only a file on this PC: Spotify's and SoundCloud's need the internet.
 pub fn ready(t: &Track) -> Option<StandIn> {
-    if !crate::youtube::refused() {
+    if !looked_for() {
         return None;
+    }
+    if !crate::net::up() {
+        return PLANNER.found(&t.uri).filter(|s| matches!(s, StandIn::Local(_)));
     }
     PLANNER.found(&t.uri).filter(|s| !matches!(s, StandIn::Spotify(_)) || crate::player::spotify_streaming() || DEMO.load(std::sync::atomic::Ordering::Relaxed))
 }
@@ -236,13 +248,23 @@ pub(crate) fn lifted() {
     PLANNER.forget(keep.as_deref());
 }
 
+/// This PC is back online: what was looked for while it wasn't (this PC's files alone)
+/// is let go of, as the other services couldn't be asked; looked for again if wanted.
+pub(crate) fn back_online() {
+    lifted();
+}
+
 fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         for _ in 0..WORKERS {
             crate::pool::spawn(|| {
                 loop {
-                    if !crate::youtube::refused() || !PLANNER.step(&[("Spotify", &spotify), ("SoundCloud", &soundcloud), ("this PC", &local)]) {
+                    // (Offline, only this PC's files are looked through: what the others
+                    // would have said is asked once back, see `back_online`.)
+                    let online: &[Service] = &[("Spotify", &spotify), ("SoundCloud", &soundcloud), ("this PC", &local)];
+                    let offline: &[Service] = &[("this PC", &local)];
+                    if !looked_for() || !PLANNER.step(if crate::net::up() { online } else { offline }) {
                         PLANNER.wait();
                     }
                 }
