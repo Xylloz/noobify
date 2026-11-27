@@ -121,7 +121,7 @@ fn words(v: &Value) -> Option<String> {
 
 /// An artist's name as people write it: Discogs marks a name it spells differently
 /// with "*" and tells namesakes apart with a number ("Starlight (12)").
-fn plain(name: &str) -> String {
+pub(crate) fn plain(name: &str) -> String {
     let name = name.trim().trim_end_matches('*');
     match name.rsplit_once(" (") {
         Some((before, number)) if number.len() > 1 && number.ends_with(')') && number[..number.len() - 1].chars().all(|c| c.is_ascii_digit()) => before.trim_end_matches('*').to_owned(),
@@ -291,7 +291,7 @@ fn years(eras: u8, this_year: u32) -> Vec<u32> {
     all
 }
 
-fn encode(q: &str) -> String {
+pub(crate) fn encode(q: &str) -> String {
     q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
@@ -332,17 +332,42 @@ fn pause(asked: &[u64], now: u64, most: usize) -> u64 {
     (recent[recent.len() - most] + 60_000).saturating_sub(now)
 }
 
+/// When each question to Discogs went in the last minute (ms since 1970), whoever
+/// asked it: the dig, a release opened, or the songs' genres (see `genres`). All of
+/// them share Discogs' one allowance.
+static ASKED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+/// How many dig draws are under way: while one is, the background asks nothing.
+static DIGGING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// When Discogs last asked for a pause (ms since 1970; 0: never this run).
+static REFUSED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// How long (ms) the background asks nothing after Discogs asked for a pause.
+pub(crate) const REFUSED_REST: u64 = 10 * 60_000;
+
+fn ms_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The questions a minute kept to: a little under the 60 Discogs allows with a token,
+/// and the 25 without.
+fn most(with_token: bool) -> usize {
+    if with_token { 55 } else { 20 }
+}
+
+/// The most one dig draw asks: its search (twice, when a remembered page is gone)
+/// and the releases it looks inside. The background leaves the minute this much room.
+fn dig_room(with_token: bool) -> usize {
+    looks(with_token, true).max(looks(with_token, false)) + 2
+}
+
 /// Waits for a turn to ask Discogs, which allows 60 questions a minute with a token
 /// and 25 without; a little under that is kept to.
 fn wait_turn(with_token: bool) {
-    static ASKED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
-    let ms = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
     loop {
         let wait = {
             let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
-            let now = ms();
+            let now = ms_now();
             asked.retain(|at| at + 60_000 > now);
-            let wait = pause(&asked, now, if with_token { 55 } else { 20 });
+            let wait = pause(&asked, now, most(with_token));
             if wait == 0 {
                 asked.push(now);
             }
@@ -355,10 +380,45 @@ fn wait_turn(with_token: bool) {
     }
 }
 
+/// Whether a question asked in the background (that nobody is waiting on) may go now:
+/// never while a dig draw is under way, nor for a while after Discogs asked for a
+/// pause, and only while the minute so far leaves a whole draw's room (`room`) under
+/// the most (`most`), so a dig started next is never kept waiting by it.
+fn spare(asked: &[u64], now: u64, most: usize, room: usize, digging: bool, refused_at: u64) -> bool {
+    if digging || (refused_at > 0 && now < refused_at + REFUSED_REST) {
+        return false;
+    }
+    asked.iter().filter(|at| *at + 60_000 > now).count() + room < most
+}
+
+/// Takes a turn for a question in the background when there is one to spare now (see
+/// `spare`), without waiting: `false` when there isn't, and nothing is taken.
+pub(crate) fn spare_turn(with_token: bool) -> bool {
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    let now = ms_now();
+    asked.retain(|at| at + 60_000 > now);
+    let digging = DIGGING.load(std::sync::atomic::Ordering::Relaxed) > 0;
+    let ok = spare(&asked, now, most(with_token), dig_room(with_token), digging, REFUSED_AT.load(std::sync::atomic::Ordering::Relaxed));
+    if ok {
+        asked.push(now);
+    }
+    ok
+}
+
+/// A question asked with a turn already taken (see `spare_turn`).
+pub(crate) fn ask_taken(path: &str, token: &str) -> Result<Value, String> {
+    asked(path, token)
+}
+
 /// One answer from Discogs, or in a few words why there is none. The token goes in a
 /// header and nowhere else: not into what is kept on disk, and not into an error.
 fn ask(path: &str, token: &str) -> Result<Value, String> {
     wait_turn(!token.is_empty());
+    asked(path, token)
+}
+
+/// `ask`, its turn already taken.
+fn asked(path: &str, token: &str) -> Result<Value, String> {
     let mut asking = crate::http::get(&format!("https://api.discogs.com/{path}")).header("User-Agent", concat!("noobify/", env!("NOOBIFY_VERSION")));
     if !token.is_empty() {
         asking = asking.header("Authorization", &format!("Discogs token={token}"));
@@ -366,7 +426,10 @@ fn ask(path: &str, token: &str) -> Result<Value, String> {
     match asking.call() {
         Ok(mut answer) => answer.body_mut().read_json().map_err(|_| "Discogs gave an answer that could not be read.".to_owned()),
         Err(ureq::Error::StatusCode(401 | 403)) => Err("Discogs did not take that token. Check it in Settings.".to_owned()),
-        Err(ureq::Error::StatusCode(429)) => Err("Discogs asks for a pause: too many questions in a minute. Try again shortly.".to_owned()),
+        Err(ureq::Error::StatusCode(429)) => Err({
+            REFUSED_AT.store(ms_now(), std::sync::atomic::Ordering::Relaxed);
+            "Discogs asks for a pause: too many questions in a minute. Try again shortly.".to_owned()
+        }),
         Err(_) => Err("Discogs is not answering.".to_owned()),
     }
 }
@@ -448,6 +511,15 @@ fn looks(with_token: bool, rare: bool) -> usize {
 /// wanted, a dozen or so of its releases by lot, and two songs by lot from each;
 /// none of `have`. With a token in Settings it is asked as that account.
 pub fn dig(have: &[String]) -> Vec<Track> {
+    // (The background's questions wait while this draw is under way: see `spare`.)
+    struct Digging;
+    impl Drop for Digging {
+        fn drop(&mut self) {
+            DIGGING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    DIGGING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _digging = Digging;
     let cfg = crate::config::load();
     let token = cfg.discogs_token.trim();
     let drawn = draw(&cfg.discogs, token, have);
@@ -684,6 +756,26 @@ mod tests {
         // Ones older than a minute do not count.
         assert_eq!(pause(&[1_000, 2_000, 2_500], 61_500, 3), 0);
         assert_eq!(pause(&[1_000, 2_000, 2_500, 50_000], 61_500, 3), 500);
+    }
+
+    #[test]
+    fn the_background_asks_only_with_a_draws_room_to_spare() {
+        let (most, room) = (most(false), dig_room(false));
+        // A draw fits in the minute with room for the background's few.
+        assert!(room < most && room >= looks(false, true) + 1);
+        let minute: Vec<u64> = (0..(most - room - 1) as u64).map(|i| 100_000 + i).collect();
+        assert!(spare(&minute, 120_000, most, room, false, 0), "one more fits");
+        let full: Vec<u64> = (0..(most - room) as u64).map(|i| 100_000 + i).collect();
+        assert!(!spare(&full, 120_000, most, room, false, 0), "the rest of the minute is the dig's");
+        // A minute later those don't count.
+        assert!(spare(&full, 161_000, most, room, false, 0));
+        // Never while a draw is under way, whatever the minute holds.
+        assert!(!spare(&[], 120_000, most, room, true, 0));
+        // Nor for ten minutes after Discogs asked for a pause.
+        assert!(!spare(&[], 120_000, most, room, false, 119_000));
+        assert!(spare(&[], 119_000 + REFUSED_REST, most, room, false, 119_000));
+        // With a token there is more to spare, and the same room kept.
+        assert!(super::most(true) - dig_room(true) > most - room);
     }
 
     #[test]

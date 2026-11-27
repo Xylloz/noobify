@@ -61,6 +61,7 @@ mod captions;
 mod closing;
 mod dig;
 mod discogs;
+mod genres;
 mod eq;
 mod video;
 mod details;
