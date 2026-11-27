@@ -348,10 +348,12 @@ impl App {
                     Liked::Some if tour.tried => aside(ui, "Here it comes: songs like the ones you like, none you've liked already. Press play when it's ready, or carry on with the tour.", p.accent2),
                     Liked::Some => {
                         say(ui, "Try it on your liked songs, for a radio picked from your own music.");
-                        // offline: greyed while offline (`net::up()` false, or
-                        // `config.work_offline`), with "Radio needs the internet" on hover:
-                        // a radio is found online.
-                        if crate::views::chip(ui, "Try it on your Liked Songs", true)
+                        // Greyed while offline, or working offline (`net::up()` is false
+                        // for both): a radio is found online.
+                        let online = crate::net::up();
+                        let tried = ui.add_enabled_ui(online, |ui| crate::views::chip(ui, "Try it on your Liked Songs", true));
+                        let tried = tried.response.on_disabled_hover_text("Radio needs the internet").enabled() && tried.inner;
+                        if tried
                             && let Some(radio) = crate::list_radio(crate::Kind::Liked, &crate::liked_card(), None)
                         {
                             // The tour stays on this step, undimmed, as the radio comes in
