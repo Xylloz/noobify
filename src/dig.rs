@@ -1858,7 +1858,12 @@ pub(crate) mod counts {
             // Only the scene's row of songs near the top: the crate's comes when scrolled.
             assert!(total(&unscrolled) <= 32, "{unscrolled:?}");
             assert!(total(&scrolled) <= 15, "{scrolled:?}");
-            assert!(total(&dig) <= 5 * 13, "{dig:?}");
+            // The Dig's five crates are drawn at random, and how many of a crate's
+            // playlists need browsing to be checked differs: so not a total, but what
+            // five crates can ask at most, one playlist search, two searches and at most
+            // a search's 14 playlists browsed each.
+            let of = |part: &str| dig.iter().filter(|(k, _)| k.ends_with(part)).map(|(_, n)| n).sum::<usize>();
+            assert!(of(".lists") <= 5 && of(".search") <= 5 * 2 && of(".browse") <= 5 * 14 && total(&dig) == of(".lists") + of(".search") + of(".browse"), "{dig:?}");
             // What was asked is kept a day: nothing is asked again.
             assert_eq!(total(&again), 0, "{again:?}");
             assert_eq!(total(&hour), 0, "{hour:?}");
