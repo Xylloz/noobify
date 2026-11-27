@@ -717,7 +717,8 @@ impl App {
 
     /// The visualiser across the app (`Config::viz_wide`): Now Playing's own, as it is
     /// drawn there, opened out across the whole window behind the pages
-    /// (`wide_strength` strong) while a song plays and the window can be seen.
+    /// (`theme::WIDE_STRENGTH` strong, the tiles over it as solid as their words need)
+    /// while a song plays and the window can be seen.
     ///
     /// There is only this one, drawn from one scene, wherever it is. As Now Playing
     /// opens it closes in from the window onto Now Playing's own place, growing to
@@ -733,9 +734,10 @@ impl App {
         let on = self.viz_wide && self.viz_style != crate::scenes::OFF && playing && crate::in_view(&ctx);
         // How far it is in behind the pages: it fades as the song stops.
         let shown = ctx.animate_bool_with_time(egui::Id::unique("viz-across-the-app"), on, WIDE_EASE);
-        // The tiles let it through as it comes in behind them (only Midnight's change).
+        // The tiles turn as solid as their words need over it as it comes in behind
+        // them, and back to themselves on Now Playing, where it is not behind them.
         if depth == Depth::Behind {
-            theme::lit_tiles(shown);
+            theme::lit_tiles(shown * (1.0 - self.viz_forward(&ctx)));
         }
         if !self.viz_wide || self.viz_style == crate::scenes::OFF {
             return;
@@ -780,7 +782,7 @@ impl App {
             None => (area, 0.0),
         };
         let rect = Rect::from_min_max(area.min.lerp(np.min, k), area.max.lerp(np.max, k));
-        let behind = wide_strength() * shown;
+        let behind = theme::WIDE_STRENGTH * shown;
         (rect, behind + (np_strength - behind) * k)
     }
 
@@ -6168,16 +6170,6 @@ fn now_cover() -> f32 {
     if pal().black() { 0.0 } else { 0.42 }
 }
 
-/// How strongly the visualiser across the app shows behind the pages, as an opacity
-/// (Now Playing's own is 1), where the theme's words allow (see `wide_strength`).
-const WIDE_STRENGTH: f32 = 0.65;
-
-/// How strongly the visualiser across the app shows behind the pages on this theme
-/// now: `WIDE_STRENGTH`, or less where the words on the tiles over it would read less
-/// well than they must (see `theme::Palette::wide_strength`).
-fn wide_strength() -> f32 {
-    theme::pal().wide_strength(theme::viz_ground(0.0, false), WIDE_STRENGTH)
-}
 
 /// How long the visualiser across the app takes between the pages and Now Playing,
 /// and to fade in or out behind the pages (seconds).

@@ -56,11 +56,59 @@ pub fn lit_tiles(k: f32) {
     LIT.store(k.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
 }
 
-/// The fill of a tile now: `tile`, turning to `lit_tile` as the visualiser across the
-/// app comes in behind it. Exactly `tile` while it is not shown.
+/// The fill of a tile now: `tile`, turning to the lit tile (see `Palette::wide_tile`)
+/// as the visualiser across the app comes in behind it. Exactly `tile` while it is
+/// not shown.
 pub fn tile_fill(p: &Palette) -> Color32 {
     let k = f32::from_bits(LIT.load(Ordering::Relaxed));
-    if k <= 0.0 { p.tile } else { p.tile.lerp_to_gamma(p.lit_tile, k) }
+    if k <= 0.0 { p.tile } else { p.tile.lerp_to_gamma(lit_tile_now(p), k) }
+}
+
+/// How strongly the visualiser across the app is drawn behind the pages, as an
+/// opacity (Now Playing's own is 1). The tiles over it are made as solid as their
+/// words need (see `Palette::wide_tile`).
+pub const WIDE_STRENGTH: f32 = 0.65;
+
+/// Whether what is behind the tiles can be anything: a wallpaper, a picture with
+/// bright and dark parts its average hides, or (Clear) whatever is behind the window.
+static ANY_GROUND: AtomicBool = AtomicBool::new(true);
+
+/// The lit tile for `p` now, over what is behind its tiles (any ground, where that
+/// can be anything): worked out once per palette and ground.
+fn lit_tile_now(p: &Palette) -> Color32 {
+    static KEPT: RwLock<Option<(Palette, bool, Color32, Color32)>> = RwLock::new(None);
+    let any = ANY_GROUND.load(Ordering::Relaxed);
+    let ground = behind_tiles(p);
+    if let Some((kp, ka, kg, tile)) = *KEPT.read().unwrap()
+        && kp == *p
+        && ka == any
+        && kg == ground
+    {
+        return tile;
+    }
+    let mut grounds = vec![ground];
+    if any {
+        grounds.extend(any_grounds(p));
+    }
+    let tile = p.wide_tile(&grounds, WIDE_STRENGTH);
+    *KEPT.write().unwrap() = Some((*p, any, ground, tile));
+    tile
+}
+
+/// What the tiles of `p` can lie over when it could be anything: every grey and a
+/// spread of colours dark to light, as the theme lays them behind its tiles (a
+/// picture dimmed as `backdrop_of` dims it; Clear's tint over whatever is behind the
+/// window).
+fn any_grounds(p: &Palette) -> Vec<Color32> {
+    let mut pictures: Vec<Color32> = (0..=255).step_by(15).map(|v| Color32::from_gray(v as u8)).collect();
+    pictures.push(Color32::WHITE);
+    for h in (0..360).step_by(30) {
+        for l in [0.2, 0.45, 0.7, 0.9] {
+            pictures.push(rgb(hsl(h as f32, 0.7, l)));
+        }
+    }
+    let solid = |c: Color32| Color32::from_rgb(c.r(), c.g(), c.b());
+    pictures.into_iter().map(|c| solid(if p.base.a() < 255 { over(p.base, c) } else { over(c.gamma_multiply(0.74), p.bg) })).collect()
 }
 
 pub fn hsl(h: f32, s: f32, l: f32) -> [u8; 3] {
@@ -347,40 +395,44 @@ impl Palette {
         self.bg.r() as u32 + self.bg.g() as u32 + self.bg.b() as u32 > 384
     }
 
-    /// How strongly (as an opacity, 0 to 1) the visualiser across the app is drawn
-    /// behind the pages on this theme, over `ground` (what is behind the tiles, see
-    /// `viz_ground`): `most`, or less where that would leave the words on a lit tile
-    /// over it less readable than `WIDE_WORDS` and the quiet words than `WIDE_QUIET`
-    /// (or, where the tile over `ground` alone keeps less, less than it does).
-    ///
-    /// It is measured at its worst: a solid mark in white or black, the brightest and
-    /// darkest a look can draw (a pale or a dark cover's colours, its highlights), lit
-    /// up behind every word. So it holds whatever the song's colours are.
-    pub fn wide_strength(&self, ground: Color32, most: f32) -> f32 {
+    /// Each tile's fill while the visualiser across the app is drawn behind it at
+    /// `strength` over any of `grounds` (what is behind the tiles, see `viz_ground`):
+    /// `lit_tile`, made more solid where it must be, as little as keeps its words
+    /// readable (see `reads_over`). The same tile, its colour kept, only less see-through.
+    pub fn wide_tile(&self, grounds: &[Color32], strength: f32) -> Color32 {
+        let [r, g, b, a] = self.lit_tile.to_srgba_unmultiplied();
+        let fill = |alpha: u8| Color32::from_rgba_unmultiplied(r, g, b, alpha);
+        let reads = |tile: Color32| grounds.iter().all(|&ground| self.reads_over(tile, ground, strength));
+        if reads(self.lit_tile) {
+            return self.lit_tile;
+        }
+        let (mut low, mut high) = (a, 255u8);
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if reads(fill(mid)) { high = mid } else { low = mid }
+        }
+        fill(high)
+    }
+
+    /// Whether the words on a `tile` over `ground` stay readable with the visualiser
+    /// across the app behind it at `strength`: the words `WIDE_WORDS` and the quiet words
+    /// `WIDE_QUIET` (or, where the theme's own tile over `ground` keeps less, as much
+    /// as it does). Measured at its worst: a solid mark in white or black, the
+    /// brightest and darkest a look can draw (a pale or a dark cover's colours, its
+    /// highlights), lit up behind every word, so it holds whatever the song is.
+    pub fn reads_over(&self, tile: Color32, ground: Color32, strength: f32) -> bool {
         let ground = Color32::from_rgb(ground.r(), ground.g(), ground.b());
-        let alone = over(self.lit_tile, ground);
+        let alone = over(self.tile, ground);
         let (words, quiet) = (contrast(self.text, alone).min(WIDE_WORDS), contrast(self.dim, alone).min(WIDE_QUIET));
-        let reads = |s: f32| {
-            [Color32::WHITE, Color32::BLACK].into_iter().all(|c| {
-                let under = over(self.lit_tile, over(c.gamma_multiply(s), ground));
-                contrast(self.text, under) >= words && contrast(self.dim, under) >= quiet
-            })
-        };
-        let most = most.clamp(0.0, 1.0);
-        if reads(most) {
-            return most;
-        }
-        let (mut low, mut high) = (0.0, most);
-        for _ in 0..16 {
-            let mid = (low + high) / 2.0;
-            if reads(mid) { low = mid } else { high = mid }
-        }
-        low
+        [Color32::WHITE, Color32::BLACK].into_iter().all(|c| {
+            let under = over(tile, over(c.gamma_multiply(strength), ground));
+            contrast(self.text, under) >= words && contrast(self.dim, under) >= quiet
+        })
     }
 }
 
 /// The least contrast the words on a tile keep over the visualiser across the app
-/// behind it (see `Palette::wide_strength`): crisp for the words, and the usual floor
+/// behind it (see `Palette::reads_over`): crisp for the words, and the usual floor
 /// for small text for the quiet ones.
 pub const WIDE_WORDS: f32 = 10.0;
 pub const WIDE_QUIET: f32 = 4.5;
@@ -586,18 +638,21 @@ pub fn note_cover(img: Option<&ColorImage>) {
 /// a look drawn inside a tile, the tile's fill over that.
 pub fn viz_ground(cover: f32, in_tile: bool) -> Color32 {
     let p = pal();
-    // (Clear's window is see-through: what is behind it can't be known, so its solid
-    // background stands for it.)
-    let mut ground = if p.base.a() == 255 { p.base } else { p.bg };
-    if let Some(picture) = *PICTURE.read().unwrap() {
-        ground = picture;
-    }
+    let mut ground = behind_tiles(&p);
     if let Some(art) = *COVER.read().unwrap()
         && cover > 0.0
     {
         ground = over(art.gamma_multiply(cover), ground);
     }
     if in_tile { over(tile_fill(&p), ground) } else { ground }
+}
+
+/// What is behind the tiles of `p` on the pages, as one colour: its background or its
+/// picture. (Clear's window is see-through: what is behind it can't be known, so its
+/// solid background stands for it.)
+fn behind_tiles(p: &Palette) -> Color32 {
+    let ground = if p.base.a() == 255 { p.base } else { p.bg };
+    PICTURE.read().unwrap().unwrap_or(ground)
 }
 
 /// Three colours that stand for a theme in the quick switcher: background and the
@@ -675,6 +730,7 @@ pub fn compute() -> Rice {
     let t = if unavailable(theme).is_some() { &THEMES[0] } else { self::theme(theme) };
     // Every theme but Desktop is laid over the window rather than lined up with the desktop.
     WALLPAPER.store(t.ground == Ground::Wallpaper, Ordering::Relaxed);
+    ANY_GROUND.store(matches!(t.ground, Ground::Wallpaper | Ground::Image(_) | Ground::Glass), Ordering::Relaxed);
     let palette = t.palette.unwrap_or_else(Palette::neutral);
     match t.ground {
         // (The glass is Windows' own, put up by `apply` once these colours are on.)
@@ -1205,12 +1261,17 @@ mod tests {
         }
         let n = Palette::neutral();
         assert_eq!(n.lit_tile, n.tile);
-        // Off, a tile is exactly the theme's; fully in, Midnight's is the lit one.
+        // Off, a tile is exactly the theme's; fully in, the lit one, the same colour
+        // and as solid as its words need.
         lit_tiles(0.0);
         assert_eq!(tile_fill(&MIDNIGHT), MIDNIGHT.tile);
-        lit_tiles(1.0);
-        assert_eq!(tile_fill(&MIDNIGHT), MIDNIGHT.lit_tile);
         assert_eq!(tile_fill(&DARK), DARK.tile);
+        lit_tiles(1.0);
+        for p in [MIDNIGHT, DARK, LIGHT] {
+            let lit = tile_fill(&p);
+            assert_eq!(lit, lit_tile_now(&p));
+            assert!(lit.a() >= p.lit_tile.a());
+        }
         lit_tiles(0.0);
     }
 
@@ -1346,33 +1407,38 @@ mod tests {
         assert_eq!(ink.edge(blue), None);
     }
 
-    /// What is behind the tiles in each theme, with the palette whose tiles and words
-    /// lie over it: its background, its glow's average, its own picture's average;
-    /// for Desktop the neutral palette over a spread of wallpapers, dark to light,
-    /// as its backdrop dims them.
-    fn wide_grounds() -> Vec<(String, Palette, Color32)> {
+    /// Each theme as its tiles are lit behind the pages: its palette, what can be
+    /// behind its tiles, and its lit tile over those (as `lit_tile_now` works it out).
+    /// For the themes whose ground can be anything, every ground (see `any_grounds`)
+    /// and, for Desktop, palettes picked up from a spread of wallpapers.
+    fn lit_themes() -> Vec<(String, Palette, Vec<Color32>, Color32)> {
         let mut out = Vec::new();
         for t in &THEMES {
-            let p = t.palette.unwrap_or_else(Palette::neutral);
+            let any = matches!(t.ground, Ground::Wallpaper | Ground::Image(_) | Ground::Glass);
+            let mut palettes = vec![(t.name.to_string(), t.palette.unwrap_or_else(Palette::neutral), None)];
             match t.ground {
-                Ground::Gradient => out.push((format!("{} glow", t.name), p, average(&glow(p)).unwrap())),
+                Ground::Gradient => palettes[0].2 = Some(average(&glow(palettes[0].1)).unwrap()),
                 Ground::Image(bytes) => {
                     let rice = from_picture(image::load_from_memory(bytes).unwrap().to_rgb8());
-                    out.push((format!("{} picture", t.name), rice.palette, average(rice.backdrop.as_ref().unwrap()).unwrap()));
+                    palettes = vec![(t.name.to_string(), rice.palette, Some(average(rice.backdrop.as_ref().unwrap()).unwrap()))];
                 }
                 Ground::Wallpaper => {
-                    for v in (0..=255).step_by(15) {
-                        out.push((format!("{} wallpaper {v}", t.name), p, over(Color32::from_gray(v as u8).gamma_multiply(0.74), p.bg)));
-                    }
-                    for h in (0..360).step_by(30) {
-                        for l in [0.2, 0.45, 0.7] {
-                            out.push((format!("{} wallpaper {h}/{l}", t.name), p, over(rgb(hsl(h as f32, 0.6, l)).gamma_multiply(0.74), p.bg)));
+                    for h in (0..360).step_by(60) {
+                        for tint in [0.1, 0.45] {
+                            palettes.push((format!("{} {h}/{tint}", t.name), Palette::build((h as f32, tint), ((h + 150) as f32, 0.8), ((h + 200) as f32, 0.6)), None));
                         }
                     }
                 }
                 Ground::Colour | Ground::Glass => {}
             }
-            out.push((format!("{} bg", t.name), p, p.bg));
+            for (name, p, picture) in palettes {
+                let mut grounds = vec![picture.unwrap_or(if p.base.a() == 255 { p.base } else { p.bg })];
+                if any {
+                    grounds.extend(any_grounds(&p));
+                }
+                let tile = p.wide_tile(&grounds, WIDE_STRENGTH);
+                out.push((name, p, grounds, tile));
+            }
         }
         out
     }
@@ -1380,77 +1446,75 @@ mod tests {
     #[test]
     fn every_themes_words_stay_clear_over_the_visualiser_across_the_app() {
         // Every colour a look can draw (any song's, the theme's own, their highlights
-        // and edges), as a solid mark at the strength it is drawn behind the pages,
-        // under a lit tile: the words on it keep 10:1 and the quiet words 4.5:1, or
-        // where the tile alone keeps less, all it does.
-        for (name, p, ground) in wide_grounds() {
-            let s = p.wide_strength(ground, 0.65);
-            let alone = over(p.lit_tile, ground);
-            let (words, quiet) = (contrast(p.text, alone).min(WIDE_WORDS), contrast(p.dim, alone).min(WIDE_QUIET));
-            // The look's colours as Now Playing's ink takes them, on its tile.
-            let ink = VizInk::on(alone);
-            let mut drawn = vec![ink.glint()];
-            for c in worst_colours(ground) {
-                let c = ink.color(c);
-                drawn.extend([c, ink.toward_glint(c, 0.55), ink.toward_glint(c, 1.0)]);
-                drawn.extend(ink.edge(c));
-            }
-            for c in drawn {
-                let under = over(p.lit_tile, over(c.gamma_multiply(s), ground));
-                assert!(contrast(p.text, under) >= words - 0.01, "{name} at {s:.3}: words {:.2}:1 over {c:?}", contrast(p.text, under));
-                assert!(contrast(p.dim, under) >= quiet - 0.01, "{name} at {s:.3}: quiet words {:.2}:1 over {c:?}", contrast(p.dim, under));
+        // and edges), as a solid mark at the full strength it is drawn behind the
+        // pages, under a lit tile: the words on it keep 10:1 and the quiet words
+        // 4.5:1, or where the theme's own tile keeps less, all it does.
+        for (name, p, grounds, tile) in lit_themes() {
+            for ground in grounds {
+                let alone = over(p.tile, ground);
+                let (words, quiet) = (contrast(p.text, alone).min(WIDE_WORDS), contrast(p.dim, alone).min(WIDE_QUIET));
+                let ink = VizInk::on(over(tile, ground));
+                let mut drawn = vec![ink.glint(), Color32::WHITE, Color32::BLACK];
+                for c in worst_colours(ground) {
+                    let c = ink.color(c);
+                    drawn.extend([c, ink.toward_glint(c, 0.55), ink.toward_glint(c, 1.0)]);
+                    drawn.extend(ink.edge(c));
+                }
+                for c in drawn {
+                    let under = over(tile, over(c.gamma_multiply(WIDE_STRENGTH), ground));
+                    assert!(contrast(p.text, under) >= words - 0.01, "{name} on {ground:?}: words {:.2}:1 over {c:?}", contrast(p.text, under));
+                    assert!(contrast(p.dim, under) >= quiet - 0.01, "{name} on {ground:?}: quiet words {:.2}:1 over {c:?}", contrast(p.dim, under));
+                }
             }
         }
     }
 
     #[test]
-    fn across_the_app_it_is_drawn_as_strongly_as_the_words_allow() {
-        // 0.65 where the words read over it at that, else no weaker than they need.
-        let breaks = |p: &Palette, ground: Color32, s: f32| {
-            let alone = over(p.lit_tile, ground);
-            let (words, quiet) = (contrast(p.text, alone).min(WIDE_WORDS), contrast(p.dim, alone).min(WIDE_QUIET));
-            [Color32::WHITE, Color32::BLACK].into_iter().any(|c| {
-                let under = over(p.lit_tile, over(c.gamma_multiply(s), ground));
-                contrast(p.text, under) < words || contrast(p.dim, under) < quiet
-            })
-        };
-        for (name, p, ground) in wide_grounds() {
-            let s = p.wide_strength(ground, 0.65);
-            eprintln!("{name}: {s:.3}");
-            assert!((0.0..=0.65).contains(&s), "{name}: {s}");
-            assert!(s >= 0.65 || breaks(&p, ground, s + 0.01), "{name}: {s} could be stronger");
+    fn lit_tiles_are_the_same_tiles_only_as_solid_as_their_words_need() {
+        for (name, p, grounds, tile) in lit_themes() {
+            eprintln!("{name}: tile {} of 255, lit {}", p.tile.a(), tile.a());
+            // The same colour, only less see-through, and never more see-through than
+            // the theme's lit tile (Midnight's lets the look through its black).
+            let [r, g, b, _] = tile.to_srgba_unmultiplied();
+            let [lr, lg, lb, _] = p.lit_tile.to_srgba_unmultiplied();
+            assert!([r.abs_diff(lr), g.abs_diff(lg), b.abs_diff(lb)].iter().all(|d| *d <= 2), "{name}: {tile:?}");
+            assert!(tile.a() >= p.lit_tile.a(), "{name}");
+            // One step less solid and some word would read less well than it must.
+            if tile.a() > p.lit_tile.a() {
+                let less = Color32::from_rgba_unmultiplied(r, g, b, tile.a() - 1);
+                assert!(grounds.iter().any(|&gr| !p.reads_over(less, gr, WIDE_STRENGTH)), "{name}: {} would do", tile.a() - 1);
+            }
         }
-        // Light's nearly solid paper tiles take it at full strength, on its paper and
-        // its glow; Midnight's black tiles at most of it.
-        assert_eq!(LIGHT.wide_strength(LIGHT.bg, 0.65), 0.65);
-        assert_eq!(LIGHT.wide_strength(average(&glow(LIGHT)).unwrap(), 0.65), 0.65);
-        assert!(MIDNIGHT.wide_strength(MIDNIGHT.bg, 0.65) > 0.5);
-        // Never stronger than asked.
-        assert_eq!(LIGHT.wide_strength(LIGHT.bg, 0.3), 0.3);
+        // Light's nearly solid paper tiles need no more; Midnight's lit black still
+        // lets the look through.
+        let light = lit_themes().into_iter().find(|t| t.0 == "Light").unwrap();
+        assert_eq!(light.3, LIGHT.lit_tile);
+        let midnight = lit_themes().into_iter().find(|t| t.0 == "Midnight").unwrap();
+        assert!(midnight.3.a() < 255);
     }
 
     #[test]
     fn midnight_words_stay_clear_over_the_songs_colours_too() {
-        // Midnight's lit tiles let the most through of the solid ones: a white cover's
-        // colours at full strength behind them would wash out its quiet words, so it
-        // is drawn a little weaker there, and they keep 4.5:1.
+        // A white cover's colours at full strength behind Midnight's lit tiles would
+        // wash out its quiet words; its lit tile is just more solid, and they keep 4.5:1.
         let p = MIDNIGHT;
-        assert!(contrast(p.dim, over(p.lit_tile, over(Color32::WHITE.gamma_multiply(0.65), p.bg))) < WIDE_QUIET);
-        let s = p.wide_strength(p.bg, 0.65);
-        assert!(s < 0.65);
+        assert!(contrast(p.dim, over(p.lit_tile, over(Color32::WHITE.gamma_multiply(WIDE_STRENGTH), p.bg))) < WIDE_QUIET);
+        let tile = p.wide_tile(&[p.bg], WIDE_STRENGTH);
         for c in worst_colours(p.bg) {
-            let under = over(p.lit_tile, over(c.gamma_multiply(s), p.bg));
+            let under = over(tile, over(c.gamma_multiply(WIDE_STRENGTH), p.bg));
             assert!(contrast(p.dim, under) >= 4.5, "{c:?}: {:.2}:1", contrast(p.dim, under));
             assert!(contrast(p.text, under) >= 10.0);
         }
     }
 
     #[test]
-    fn on_now_playing_the_visualiser_is_stronger_than_behind_the_pages() {
-        // Behind the pages it is always weaker than Now Playing's own (drawn whole),
-        // so opening Now Playing it grows into it.
-        for (name, p, ground) in wide_grounds() {
-            assert!(p.wide_strength(ground, 0.65) < 1.0, "{name}");
+    fn behind_the_pages_the_visualiser_is_drawn_at_full_strength_in_every_theme() {
+        // 0.65 everywhere, weaker than Now Playing's own (drawn whole), so opening Now
+        // Playing it grows into it; with the toggle off the tiles are the theme's own.
+        assert_eq!(WIDE_STRENGTH, 0.65);
+        lit_tiles(0.0);
+        for (name, p, _, _) in lit_themes() {
+            assert_eq!(tile_fill(&p), p.tile, "{name}");
         }
     }
 
