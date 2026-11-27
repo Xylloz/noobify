@@ -3466,6 +3466,10 @@ impl App {
         // Changed in the list as kept, not written over with the copy on screen: that
         // one is empty if the list couldn't be read when noobify started.
         self.yt_saved = youtube::set_saved(&track, on && !on_spotify);
+        // A song of the party liked while in it: for its recap's "Saved by".
+        if on {
+            crate::party_log::like_here(&track);
+        }
         if on_spotify {
             if on { self.unliked.remove(&track.uri) } else { self.unliked.insert(track.uri.clone()) };
             library::set_unliked(&track.uri, !on);

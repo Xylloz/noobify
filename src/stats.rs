@@ -423,6 +423,16 @@ pub(crate) fn short_day(day: i64, today: i64) -> String {
     if y == this { format!("{} {d}", MONTHS[m as usize - 1]) } else { format!("{} {d}, {y}", MONTHS[m as usize - 1]) }
 }
 
+/// "Fri Nov 26", with the year when it is not this one.
+pub(crate) fn weekday_day(day: i64, today: i64) -> String {
+    format!("{} {}", WEEKDAYS[weekday(day)], short_day(day, today))
+}
+
+/// The time of day a moment (s since 1970) was, here: "22:14", or "10:14 PM".
+pub(crate) fn time_of_day(at: u64) -> String {
+    time_name((at as i64 + offset()).rem_euclid(86_400))
+}
+
 /// "Today", "Yesterday" or "Sat, Oct 11".
 fn day_title(day: i64, today: i64) -> String {
     match today - day {

@@ -348,8 +348,9 @@ export class Room {
       await this.schedule();
       // Who is listening, for a host coming back to its room: anyone who left while it
       // was away is no longer in its list.
-      // (`reacts`: this relay hands reactions on; noobify sends none to one that doesn't.)
-      server.send(JSON.stringify({ listeners: this.listeners(), here: this.here(), reacts: true }));
+      // (`reacts`, `likes`: this relay hands reactions and likes on; noobify sends none to
+      // one that doesn't say so.)
+      server.send(JSON.stringify({ listeners: this.listeners(), here: this.here(), reacts: true, likes: true }));
     } else if (role === "listener") {
       // A token handed to a knock let in, or the room's own (an older host's). A room
       // with neither lets nobody in: there is no room yet (or no more), and the oldest
@@ -379,7 +380,7 @@ export class Room {
       server.serializeAttachment({ role: "listener", tok: token, since: (was && was.since) || Date.now(), ...(BY.test(by) ? { by } : {}), ...(was && typeof was.rank === "number" ? { rank: was.rank } : {}) });
       const now = await this.current();
       if (now) {
-        server.send(JSON.stringify({ now, listeners: this.listeners(), asks: true, reacts: true }));
+        server.send(JSON.stringify({ now, listeners: this.listeners(), asks: true, reacts: true, likes: true }));
       }
     } else if (role === "knock") {
       const name = NAME(said(request, url, "X-Noobify-Name", "name"));
@@ -440,6 +441,10 @@ export class Room {
     // (Apart from what a host or listener may say otherwise: see `REACT_MOST`.)
     if (said && said.react && typeof said.react === "object") {
       await this.passReact(ws, seen, said.react);
+      return;
+    }
+    if (said && said.liked && typeof said.liked === "object") {
+      await this.passLike(ws, seen, said.liked);
       return;
     }
     const at = Date.now();
@@ -562,7 +567,7 @@ export class Room {
       this.stored = true;
       this.state.storage.put("now", said.now);
     }
-    const out = JSON.stringify({ now: said.now, listeners: this.listeners(), asks: true, reacts: true });
+    const out = JSON.stringify({ now: said.now, listeners: this.listeners(), asks: true, reacts: true, likes: true });
     for (const l of this.state.getWebSockets("listener")) {
       try {
         l.send(out);
@@ -711,6 +716,31 @@ export class Room {
     const from = seen.role === "host" ? "host" : BY.test(seen.by || "") ? await publicId(seen.by) : null;
     const song = typeof react.song === "string" && react.song.length > 0 && react.song.length <= REACT_SONG_MOST ? react.song : null;
     const msg = JSON.stringify({ react: { ...(from ? { from } : {}), e: out, ...(song ? { song } : {}) } });
+    for (const s of this.state.getWebSockets("host").concat(this.state.getWebSockets("listener"))) {
+      if (s === ws) continue;
+      try {
+        s.send(msg);
+      } catch {}
+    }
+  }
+
+  // A like (a song of the party saved to someone's library as it played), on to everyone
+  // else in it as a reaction is: said to be from who liked it, with the song (`song`, as
+  // noobify's party recap names it), nothing of it kept. Each counts as one of that
+  // sender's reactions (`REACT_MOST`); past it, dropped. An older noobify pays it no mind.
+  async passLike(ws, seen, liked) {
+    const song = typeof liked.song === "string" && liked.song.length > 0 && liked.song.length <= REACT_SONG_MOST ? liked.song : null;
+    if (!song) {
+      return;
+    }
+    const at = Date.now();
+    const lately = (this.reacted.get(ws) || []).filter(([t]) => at - t < REACT_MS);
+    if (lately.reduce((sum, [, n]) => sum + n, 0) >= REACT_MOST) {
+      return;
+    }
+    this.reacted.set(ws, lately.concat([[at, 1]]));
+    const from = seen.role === "host" ? "host" : BY.test(seen.by || "") ? await publicId(seen.by) : null;
+    const msg = JSON.stringify({ liked: { ...(from ? { from } : {}), song } });
     for (const s of this.state.getWebSockets("host").concat(this.state.getWebSockets("listener"))) {
       if (s === ws) continue;
       try {

@@ -389,6 +389,34 @@ await say(ra, { react: { e: { heart: 1 }, song: "x".repeat(512) } });
 check(last(rb, "react")?.react?.song?.length === 512, "reactions: a song as long as may be");
 check(Object.keys(last(rb, "react").react).sort().join() === "e,from,song", "reactions: and nothing else of what was sent");
 
+// LIKES: a song of the party saved to someone's library goes on to everyone else in it as
+// a reaction does, from their id in the party, with the song; nothing of it kept. A relay
+// that hands them on says so.
+check(hr.got[0]?.likes === true, "likes: a relay that hands them on says so");
+skew += 6000;
+const keptBeforeLikes = [...kept.keys()].join();
+await say(ra, { liked: { song: "youtube:dQw4w9WgXcQ" } });
+const liked = last(rb, "liked")?.liked;
+check(liked?.from === raId && liked.song === "youtube:dQw4w9WgXcQ" && last(hr, "liked")?.liked?.from === raId && last(rc, "liked")?.liked?.song === "youtube:dQw4w9WgXcQ", "likes: a listener's reach everyone else, from their id in the party, an older noobify too");
+check(!ra.got.some((m) => m.liked) && !JSON.stringify(rb.got.filter((m) => m.liked)).includes("reactor00001"), "likes: not back to who liked it, and never with the id they ask by");
+await say(hr, { liked: { song: "spotify:track:abc" } });
+check(last(ra, "liked")?.liked?.from === "host" && last(rb, "liked")?.liked?.song === "spotify:track:abc", "likes: the host's, from the host");
+check(Object.keys(last(rb, "liked").liked).sort().join() === "from,song", "likes: and nothing else of what was sent");
+const likesBefore = rb.got.filter((m) => m.liked).length;
+for (const odd of [7, "", "x".repeat(513), { a: 1 }, ["a"], undefined]) {
+  await say(ra, { liked: { song: odd } });
+}
+await say(ra, { liked: "youtube:abc" });
+check(rb.got.filter((m) => m.liked).length === likesBefore, "likes: one with no song, or a song that isn't one, goes nowhere");
+// Counted with the sender's reactions: twenty in five seconds at most, then dropped,
+// nobody told, and what they may ask untouched.
+skew += 6000;
+for (let i = 0; i < 25; i++) await say(ra, { liked: { song: "youtube:s" + i } });
+check(rb.got.filter((m) => m.liked).length === likesBefore + 20 && !ra.got.some((m) => m.slow), "likes: twenty in five seconds at most, nobody told");
+await say(ra, { ask: { do: "next" } });
+check(last(hr, "ask")?.ask?.do === "next", "likes: and they don't use up what a listener may ask");
+check([...kept.keys()].join() === keptBeforeLikes, "likes: the room keeps nothing of them");
+
 // Too big: closed. A 0.4.5 listener's hello with its largest picture isn't.
 await fresh();
 const h8 = await open(`as=host&key=${KEY}&token=${TOKEN}`);

@@ -1,13 +1,15 @@
 //! The recap of a listening party, shown as this noobify's time in it ends (see
 //! `party_log`), and again from "Past parties" in the party's view: a party's own
-//! Wrapped. Its card (the part that copies as a picture) has who was there, how long,
-//! the figures, the DJ and everyone's picks, the party's anthem and its moments; under
-//! it, every song in the order it played, and the party's mix, which opens as a list
-//! of its own to play, download or save.
+//! Wrapped. Its card (the part that copies as a picture) has who was there and when,
+//! the figures, the night in chapters (where its sound changed, from its songs' genres)
+//! over a bar of its time, everyone's time in it, picks and reactions, the sound of the
+//! night, its favourites and the songs it opened and closed with (see
+//! `Stretch::night`); under it, every song in the order it played, and the party's mix,
+//! which opens as a list of its own to play, download or save.
 //!
 //! Everything on it is of this PC alone: the recap is kept here and nowhere else.
 
-use crate::party_log::{self, Person, Recap, Stretch};
+use crate::party_log::{self, Night, Person, Recap, Stretch};
 use crate::theme::{self, pal};
 use crate::views::{cover, face, font_in, icon_at, pill, text_in};
 use crate::{App, Kind, Nav, Page};
@@ -283,6 +285,7 @@ impl App {
         let width = (screen.width() - 32.0).clamp(300.0, WIDEST);
         let tall = (screen.height() - 48.0).max(260.0);
         let saved = r.saved || self.playlists.iter().any(|c| c.name == r.mix_name());
+        let night = night_of(&r);
         let link = party_log::link(id);
         let copying_id = egui::Id::unique("party-recap-copying");
         let copying: bool = ctx.data(|d| d.get_temp(copying_id)).unwrap_or(false);
@@ -310,7 +313,7 @@ impl App {
             area.show(ui, |ui| {
                 ui.spacing_mut().scroll.floating_allocated_width = gutter;
                 ui.set_width(width);
-                let card = Card { r: &r, width, capture: false };
+                let card = Card { r: &r, night: &night, width, capture: false };
                 if let Some(d) = card.show(ui) {
                     did = Some(d);
                 }
@@ -417,7 +420,7 @@ fn card_job(ctx: &egui::Context, r: &Recap, width: f32) -> Job {
     ui.set_width(width);
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
     let back = ui.painter().add(egui::Shape::Noop);
-    Card { r, width, capture: true }.show(&mut ui);
+    Card { r, night: &night_of(r), width, capture: true }.show(&mut ui);
     let card = ui.min_rect();
     ui.painter().set(back, egui::Shape::rect_filled(card, 16.0, pal().bg.to_opaque()));
     drop(ui);
@@ -529,9 +532,62 @@ fn give_picture(ctx: &egui::Context, image: egui::ColorImage) -> String {
 /// The recap's card: the part that is copied as a picture.
 struct Card<'a> {
     r: &'a Recap,
+    night: &'a Night,
     width: f32,
     /// Drawn for its picture: no buttons on it.
     capture: bool,
+}
+
+/// What the recap tells of a party's night (see `Stretch::night`), made again every few
+/// seconds while it shows: its songs' genres are found in the background, and may come
+/// in meanwhile.
+fn night_of(r: &Recap) -> Arc<Night> {
+    static MADE: Mutex<Option<(u64, std::time::Instant, Arc<Night>)>> = Mutex::new(None);
+    let mut made = MADE.lock().unwrap();
+    if let Some((id, at, night)) = made.as_ref()
+        && *id == r.id()
+        && at.elapsed() < std::time::Duration::from_secs(5)
+    {
+        return night.clone();
+    }
+    let night = Arc::new(r.stretch.night(&r.genres()));
+    *made = Some((r.id(), std::time::Instant::now(), night.clone()));
+    night
+}
+
+/// The colour of chapter `i` of the night, on its bar: one of four, readable on every
+/// theme.
+fn chapter_colour(i: usize) -> Color32 {
+    const HUES: [f32; 4] = [214.0, 146.0, 32.0, 282.0];
+    let h = HUES[i % HUES.len()];
+    let [r, g, b] = if pal().light() { theme::hsl(h, 0.55, 0.47) } else { theme::hsl(h, 0.6, 0.62) };
+    Color32::from_rgb(r, g, b)
+}
+
+/// A time of day, from ms since 1970.
+fn clock(ms: u64) -> String {
+    crate::stats::time_of_day(ms / 1000)
+}
+
+/// A part of the card under its own heading, with room above it.
+fn section(ui: &mut Ui, text: &str) {
+    ui.add_space(22.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    font_in(ui, Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - 8.0)), text, FontId::new(14.5, theme::bold()), pal().text.gamma_multiply(0.86));
+}
+
+/// A tile's fill, as the figures have.
+fn tile(ui: &Ui, rect: Rect, hovered: bool) {
+    ui.painter().rect_filled(rect, 12.0, pal().hover.gamma_multiply(if hovered { 0.9 } else { 0.6 }));
+}
+
+/// A small crown, its foot on `foot` (the top of the host's picture).
+fn crown(ui: &Ui, foot: egui::Pos2, w: f32) {
+    let h = w * 0.62;
+    let (l, r, b, t) = (foot.x - w / 2.0, foot.x + w / 2.0, foot.y, foot.y - h);
+    let points = vec![pos2(l, b), pos2(l, t + h * 0.15), pos2(l + w * 0.27, t + h * 0.55), pos2(foot.x, t), pos2(r - w * 0.27, t + h * 0.55), pos2(r, t + h * 0.15), pos2(r, b)];
+    let gold = Color32::from_rgb(246, 190, 60);
+    ui.painter().add(egui::Shape::convex_polygon(points, gold, Stroke::new(1.5, pal().bg.to_opaque())));
 }
 
 impl Card<'_> {
@@ -559,11 +615,14 @@ impl Card<'_> {
             }
             ui.add_space(20.0);
             self.figures(ui);
-            if let Some(d) = self.dj_and_anthem(ui) {
+            self.the_night(ui);
+            self.who_was_there(ui);
+            self.sound(ui);
+            if let Some(d) = self.favourites(ui) {
                 did = Some(d);
             }
-            self.moments(ui);
-            ui.add_space(14.0);
+            self.ends(ui);
+            ui.add_space(16.0);
             // Whose it is, for a picture passed around.
             let (foot, _) = ui.allocate_exact_size(vec2(inner, 16.0), Sense::hover());
             let day = crate::stats::short_day(crate::stats::day_of(s.start / 1000), -1);
@@ -580,8 +639,8 @@ impl Card<'_> {
         did
     }
 
-    /// The title, the host and the day, the people and how long they were together.
-    /// True when its close button was pressed.
+    /// The title, the host, the day and the time; the people, the host crowned, and how
+    /// long they were together. True when its close button was pressed.
     fn hero(&self, ui: &mut Ui) -> bool {
         let p = pal();
         let s = &self.r.stretch;
@@ -598,296 +657,522 @@ impl Card<'_> {
             icon_at(ui, x.center(), "\u{f00d}", 14.0, if resp.hovered() { p.text } else { p.dim });
             closed = resp.clicked();
         }
-        // Whose party, and when.
-        let host = if s.hosted || s.me == crate::along::HOST || (!s.host_id.is_empty() && s.host_id == s.me) { "you".to_owned() } else if s.host.is_empty() { "a friend".to_owned() } else { s.host.clone() };
-        let day = crate::stats::short_day(crate::stats::day_of(s.start / 1000), crate::stats::day_of(crate::now_secs()));
+        // Whose party, and when: the only place the recap says its times.
+        let we_hosted = s.hosted || s.me == crate::along::HOST || (!s.host_id.is_empty() && s.host_id == s.me);
+        let host = if we_hosted { "you".to_owned() } else if s.host.is_empty() { "a friend".to_owned() } else { s.host.clone() };
+        let day = crate::stats::weekday_day(crate::stats::day_of(s.start / 1000), crate::stats::day_of(crate::now_secs()));
         let named = self.r.name.as_ref().filter(|n| !n.trim().is_empty()).map(|n| format!("\u{201c}{}\u{201d} \u{b7} ", n.trim())).unwrap_or_default();
         let (sub, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
-        text_in(ui, sub, &format!("{named}Hosted by {host} \u{b7} {day}"), 13.5, p.dim);
+        text_in(ui, sub, &format!("{named}Hosted by {host} \u{b7} {day} \u{b7} {} \u{2192} {}", clock(s.start), clock(s.end())), 13.5, p.dim);
         ui.add_space(16.0);
 
         // The people, side by side, and how long they were together.
         let everyone = s.everyone();
-        let (row, _) = ui.allocate_exact_size(vec2(w, 46.0), Sense::hover());
+        let host_id = if we_hosted { s.me.clone() } else if s.host_id.is_empty() { crate::along::HOST.to_owned() } else { s.host_id.clone() };
+        let (row, _) = ui.allocate_exact_size(vec2(w, 50.0), Sense::hover());
         let side = 42.0;
         let step = 32.0;
         let room = ((w * 0.55 - side) / step).floor().max(1.0) as usize + 1;
         let more = everyone.len() + s.unnamed;
         let shown = if more > room { room - 1 } else { more.min(everyone.len()) };
         let mut x = row.left();
+        let y = row.center().y + 3.0;
+        let mut crowned = None;
         for who in everyone.iter().take(shown) {
-            let at = Rect::from_min_size(pos2(x, row.center().y - side / 2.0), vec2(side, side));
+            let at = Rect::from_min_size(pos2(x, y - side / 2.0), vec2(side, side));
             ui.painter().circle_filled(at.center(), side / 2.0 + 2.5, p.bg.to_opaque());
             mark(ui, at, s, who);
-            ui.interact(at, ui.scope_id().with(("face", &who.id)), Sense::hover()).on_hover_text(&who.name);
+            let hint = if who.id == host_id { format!("{} \u{b7} host", who.name) } else { who.name.clone() };
+            ui.interact(at, ui.scope_id().with(("face", &who.id)), Sense::hover()).on_hover_text(hint);
+            if who.id == host_id {
+                crowned = Some(at);
+            }
             x += step;
         }
         if more > shown {
-            let at = Rect::from_min_size(pos2(x, row.center().y - side / 2.0), vec2(side, side));
+            let at = Rect::from_min_size(pos2(x, y - side / 2.0), vec2(side, side));
             ui.painter().circle_filled(at.center(), side / 2.0 + 2.5, p.bg.to_opaque());
             ui.painter().circle_filled(at.center(), side / 2.0, p.hover.to_opaque());
             ui.painter().text(at.center(), Align2::CENTER_CENTER, format!("+{}", more - shown), FontId::new(14.0, theme::bold()), p.text);
             x += step;
         }
-        let words = Rect::from_min_max(pos2(x + side - step + 14.0, row.top()), row.max);
-        font_in(ui, words.with_max_y(row.center().y + 1.0), &format!("{} together", crate::stats::length(s.length())), FontId::new(17.0, theme::bold()), p.text);
+        if let Some(at) = crowned {
+            crown(ui, pos2(at.center().x, at.top() + 3.0), 15.0);
+        }
+        let words = Rect::from_min_max(pos2(x + side - step + 14.0, row.top() + 3.0), row.max);
+        font_in(ui, words.with_max_y(words.center().y + 1.0), &format!("{} together", crate::stats::length(s.length())), FontId::new(17.0, theme::bold()), p.text);
         let with = match party_log::with_names(&s.others()) {
             Some(names) => format!("You, {names}"),
             None => "Just you".to_owned(),
         };
-        text_in(ui, words.with_min_y(row.center().y + 2.0), &with, 12.5, p.dim);
+        text_in(ui, words.with_min_y(words.center().y + 2.0), &with, 12.5, p.dim);
         closed
     }
 
-    /// The party in four figures, as tiles (the stats card's).
+    /// The party in figures, as tiles (the stats card's): only those with something in
+    /// them.
     fn figures(&self, ui: &mut Ui) {
         let p = pal();
         let s = &self.r.stretch;
         let n = s.plays.len();
         let people = s.people_count();
-        let mut figures = vec![
-            ("\u{f017}", "Together", crate::stats::length(s.length())),
-            ("\u{f001}", if n == 1 { "Song" } else { "Songs" }, n.to_string()),
-            ("\u{f0c0}", if people == 1 { "Person" } else { "People" }, people.to_string()),
-        ];
+        let mut figures = Vec::new();
+        if n > 0 {
+            figures.push(("\u{f001}", if n == 1 { "Song" } else { "Songs" }, n.to_string()));
+        }
+        figures.push(("\u{f0c0}", if people == 1 { "Person" } else { "People" }, people.to_string()));
         // (A recap kept before reactions were has no count of them: not a zero.)
-        if s.reacts_kept {
-            figures.push(("\u{f118}", "Reactions", s.reactions_total().to_string()));
+        let reactions = s.reactions_total();
+        if s.reacts_kept && reactions > 0 {
+            figures.push(("\u{f118}", if reactions == 1 { "Reaction" } else { "Reactions" }, reactions.to_string()));
+        }
+        let chapters = self.night.chapters.len();
+        if chapters > 0 {
+            figures.push(("\u{f03a}", if chapters == 1 { "Chapter" } else { "Chapters" }, chapters.to_string()));
         }
         let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::hover());
         let gap = 10.0;
-        // Each as wide as its figure needs, what is left shared out evenly: a length
-        // ("1 h 23 min") needs more than a count.
         let big = FontId::new(19.0, theme::bold());
-        let needs: Vec<f32> = figures.iter().map(|(_, label, value)| (width_of(ui, value, &big)).max(width_of(ui, label, &FontId::proportional(11.5)) + 16.0) + 24.0).collect();
-        let room = row.width() - gap * (figures.len() - 1) as f32;
-        let spare = (room - needs.iter().sum::<f32>()) / figures.len() as f32;
-        let widths: Vec<f32> = if spare >= 0.0 { needs.iter().map(|n| n + spare).collect() } else { vec![room / figures.len() as f32; figures.len()] };
-        let mut x = row.left();
+        let tw = (row.width() - gap * (figures.len() - 1) as f32) / figures.len() as f32;
         for (i, (icon, label, value)) in figures.iter().enumerate() {
-            let tile = Rect::from_min_size(pos2(x, row.top()), vec2(widths[i], row.height()));
-            x += widths[i] + gap;
-            ui.painter().rect_filled(tile, 12.0, p.hover.gamma_multiply(0.6));
-            let inner = tile.shrink2(vec2(12.0, 10.0));
+            let t = Rect::from_min_size(pos2(row.left() + i as f32 * (tw + gap), row.top()), vec2(tw, row.height()));
+            tile(ui, t, false);
+            let inner = t.shrink2(vec2(12.0, 10.0));
             icon_at(ui, pos2(inner.left() + 5.0, inner.top() + 6.0), icon, 10.5, p.accent);
             text_in(ui, Rect::from_min_max(pos2(inner.left() + 16.0, inner.top() - 1.0), pos2(inner.right(), inner.top() + 13.0)), label, 11.5, p.dim);
             font_in(ui, Rect::from_min_max(pos2(inner.left(), inner.top() + 17.0), inner.max), value, big.clone(), p.text);
         }
     }
 
-    /// The DJ and everyone's picks beside the party's anthem (one under the other when
-    /// the card is narrow).
-    fn dj_and_anthem(&self, ui: &mut Ui) -> Option<Did> {
+    /// The night in its chapters (where its sound changed), each a card, over a bar of
+    /// its time coloured by chapter, its peak moment marked.
+    fn the_night(&self, ui: &mut Ui) {
+        let p = pal();
+        let s = &self.r.stretch;
+        let chapters = &self.night.chapters;
+        let Some((first, last)) = chapters.first().zip(chapters.last()) else { return };
+        section(ui, "The night");
         let w = ui.available_width();
-        let side = w >= 540.0;
-        let col = if side { (w - 18.0) / 2.0 } else { w };
-        let mut did = None;
-        let top = ui.cursor().min;
-        let left = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(top, vec2(col, 2000.0))).layout(egui::Layout::top_down(egui::Align::Min)));
-        let mut left = left;
-        left.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        self.dj(&mut left);
-        let left_h = left.min_rect().height();
-        let at = if side { pos2(top.x + col + 18.0, top.y) } else { pos2(top.x, top.y + left_h + 6.0) };
-        let mut right = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(at, vec2(col, 2000.0))).layout(egui::Layout::top_down(egui::Align::Min)));
-        right.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        if self.anthem(&mut right) {
-            did = self.r.stretch.anthem().map(|a| Did::Play(a.play));
+        let (t0, t1) = (first.start, last.end.max(first.start + 1));
+        let span = (t1 - t0) as f32;
+        let k = chapters.len();
+        let gap = 10.0;
+        // (One chapter, or no room: each a row of its own, its reactions beside its covers.)
+        let side = k > 1 && w >= 440.0;
+        let tall = 158.0;
+        // Side by side, each as wide as its share of the night (so its edges sit over
+        // the bar's), but none narrower than its words need.
+        let widths: Vec<f32> = if side {
+            let room = w - gap * (k - 1) as f32;
+            // (Its times, the widest of its lines, whole: "10:05 PM – 11:43 PM" is long.)
+            let times = chapters.iter().map(|c| width_of(ui, &format!("{} \u{2013} {}", clock(c.start), clock(c.end)), &FontId::monospace(11.5))).fold(0.0f32, f32::max);
+            let least = (room / k as f32).min((times + 14.0 + 24.0).max(128.0));
+            let mut widths: Vec<f32> = chapters.iter().map(|c| room * (c.end - c.start) as f32 / span).collect();
+            for _ in 0..k {
+                let short: f32 = widths.iter().filter(|w| **w < least).map(|w| least - w).sum();
+                if short <= 0.5 {
+                    break;
+                }
+                let spare: f32 = widths.iter().filter(|w| **w > least).map(|w| w - least).sum();
+                let keep = ((spare - short) / spare.max(1.0)).max(0.0);
+                widths = widths.iter().map(|w| if *w <= least { least } else { least + (w - least) * keep }).collect();
+            }
+            widths
+        } else {
+            vec![w; k]
+        };
+        let (area, _) = ui.allocate_exact_size(vec2(w, if side { tall } else { k as f32 * (tall - 34.0 + gap) - gap }), Sense::hover());
+        let mut x = area.left();
+        for (i, c) in chapters.iter().enumerate() {
+            let card = if side { Rect::from_min_size(pos2(x, area.top()), vec2(widths[i], tall)) } else { Rect::from_min_size(pos2(area.left(), area.top() + i as f32 * (tall - 34.0 + gap)), vec2(w, tall - 34.0)) };
+            x += widths[i] + gap;
+            tile(ui, card, false);
+            let inner = card.shrink2(vec2(12.0, 11.0));
+            ui.painter().circle_filled(pos2(inner.left() + 4.0, inner.top() + 8.0), 4.0, chapter_colour(i));
+            font_in(ui, Rect::from_min_max(pos2(inner.left() + 14.0, inner.top()), pos2(inner.right(), inner.top() + 16.0)), &format!("{} \u{2013} {}", clock(c.start), clock(c.end)), FontId::monospace(11.5), p.dim);
+            let name = match &c.style {
+                Some(style) => style.clone(),
+                None => "One sound all night".to_owned(),
+            };
+            font_in(ui, Rect::from_min_max(pos2(inner.left(), inner.top() + 20.0), pos2(inner.right(), inner.top() + 40.0)), &name, FontId::new(15.0, theme::bold()), p.text);
+            let songs = plural((c.to - c.from) as u64, "song", "songs");
+            let sub_at = Rect::from_min_max(pos2(inner.left(), inner.top() + 42.0), pos2(inner.right(), inner.top() + 58.0));
+            if c.peak {
+                let peak = "the peak";
+                let pw = width_of(ui, peak, &FontId::new(11.5, theme::bold()));
+                let sw = width_of(ui, &format!("{songs} \u{b7} "), &FontId::proportional(12.0));
+                text_in(ui, sub_at, &format!("{songs} \u{b7} "), 12.0, p.dim);
+                if sw + pw <= sub_at.width() {
+                    font_in(ui, Rect::from_min_max(pos2(sub_at.left() + sw, sub_at.top()), sub_at.max), peak, FontId::new(11.5, theme::bold()), p.accent);
+                }
+            } else {
+                text_in(ui, sub_at, &songs, 12.0, p.dim);
+            }
+            // Its covers: the songs it reacted to most, else the first it played.
+            let mut picks: Vec<usize> = (c.from..c.to).collect();
+            picks.sort_by_key(|&i| std::cmp::Reverse(s.reactions.iter().filter(|r| r.play == i).map(|r| r.n as u64).sum::<u64>()));
+            let mut keys: Vec<&str> = Vec::new();
+            let shown: Vec<usize> = picks.into_iter().filter(|&i| !keys.contains(&s.plays[i].key.as_str()) && { keys.push(&s.plays[i].key); true }).take(3).collect();
+            let side_c = 38.0;
+            let fit = (((inner.width() + 6.0) / (side_c + 6.0)).floor() as usize).max(1);
+            for (j, &i) in shown.iter().take(fit).enumerate() {
+                let at = Rect::from_min_size(pos2(inner.left() + j as f32 * (side_c + 6.0), inner.top() + 64.0), vec2(side_c, side_c));
+                cover(ui, at, art_of(&s.plays[i]).as_deref(), 6.0, &s.plays[i].track.name, Kind::Album);
+            }
+            if c.reactions > 0 && side {
+                let line = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 18.0), inner.max);
+                let mut lx = line.left();
+                if let Some(e) = &c.emoji {
+                    crate::reactions::draw(ui, Rect::from_min_size(pos2(lx, line.center().y - 8.0), vec2(16.0, 16.0)), e);
+                    lx += 21.0;
+                }
+                let count = c.reactions.to_string();
+                let bold = FontId::new(13.0, theme::bold());
+                font_in(ui, Rect::from_min_max(pos2(lx, line.top()), line.max), &count, bold.clone(), p.accent);
+                lx += width_of(ui, &count, &bold) + 5.0;
+                text_in(ui, Rect::from_min_max(pos2(lx, line.top()), line.max), if c.reactions == 1 { "reaction" } else { "reactions" }, 12.0, p.dim);
+            } else if c.reactions > 0 {
+                // (Stacked: beside its covers.)
+                let line = Rect::from_min_max(pos2(inner.left() + 3.0 * (side_c + 6.0) + 8.0, inner.top() + 64.0), pos2(inner.right(), inner.top() + 64.0 + side_c));
+                if let Some(e) = &c.emoji {
+                    crate::reactions::draw(ui, Rect::from_min_size(pos2(line.left(), line.center().y - 8.0), vec2(16.0, 16.0)), e);
+                }
+                text_in(ui, Rect::from_min_max(pos2(line.left() + 21.0, line.top()), line.max), &plural(c.reactions, "reaction", "reactions"), 12.0, p.dim);
+            }
         }
-        let right_h = right.min_rect().height();
-        let tall = if side { left_h.max(right_h) } else { left_h + 6.0 + right_h };
-        ui.allocate_exact_size(vec2(w, tall), Sense::hover());
+
+        // The bar: the night's time, a colour for each chapter, and its peak moment.
+        let at_x = |bar: Rect, t: u64| bar.left() + bar.width() * (t.clamp(t0, t1) - t0) as f32 / span;
+        let peak = self.night.peak.filter(|(at, _)| (t0..=t1).contains(at));
+        ui.add_space(if peak.is_some() { 6.0 } else { 12.0 });
+        if let Some((at, n)) = peak {
+            let (row, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());
+            let px = at_x(row, at);
+            crate::reactions::draw(ui, Rect::from_center_size(pos2(px, row.center().y - 1.0), vec2(18.0, 18.0)), "fire");
+            ui.painter().vline(px, row.bottom() - 3.0..=row.bottom() + 2.0, Stroke::new(1.5, p.text.gamma_multiply(0.6)));
+            let words = format!("{} \u{b7} {n} in 2 min", clock(at));
+            let font = FontId::monospace(11.0);
+            let ww = width_of(ui, &words, &font);
+            let (lx, align) = if px + 14.0 + ww <= row.right() { (px + 14.0, Align2::LEFT_CENTER) } else { (px - 14.0, Align2::RIGHT_CENTER) };
+            ui.painter().text(pos2(lx, row.center().y), align, words, font, p.text);
+        }
+        let (bar, _) = ui.allocate_exact_size(vec2(w, 8.0), Sense::hover());
+        for (i, c) in chapters.iter().enumerate() {
+            let (l, r) = (at_x(bar, c.start), at_x(bar, c.end));
+            let seg = Rect::from_min_max(pos2(l + if i > 0 { 1.5 } else { 0.0 }, bar.top()), pos2(r - if i + 1 < k { 1.5 } else { 0.0 }, bar.bottom()));
+            let round = egui::CornerRadius { nw: if i == 0 { 4 } else { 0 }, sw: if i == 0 { 4 } else { 0 }, ne: if i + 1 == k { 4 } else { 0 }, se: if i + 1 == k { 4 } else { 0 } };
+            ui.painter().rect_filled(seg, round, chapter_colour(i));
+        }
+        // Its times: where it began, where each chapter did, where it ended; each under
+        // its divider, those that would run into another left out.
+        let (ticks, _) = ui.allocate_exact_size(vec2(w, 18.0), Sense::hover());
+        let font = FontId::monospace(10.5);
+        let end_text = clock(t1);
+        let end_w = width_of(ui, &end_text, &font);
+        ui.painter().text(pos2(ticks.left(), ticks.center().y + 1.0), Align2::LEFT_CENTER, clock(t0), font.clone(), p.dim);
+        let mut free = ticks.left() + width_of(ui, &clock(t0), &font) + 10.0;
+        for c in chapters.iter().skip(1) {
+            let tx = at_x(ticks, c.start);
+            let text = clock(c.start);
+            let tw = width_of(ui, &text, &font);
+            if tx - tw / 2.0 >= free && tx + tw / 2.0 + 10.0 <= ticks.right() - end_w {
+                ui.painter().text(pos2(tx, ticks.center().y + 1.0), Align2::CENTER_CENTER, text, font.clone(), p.dim);
+                free = tx + tw / 2.0 + 10.0;
+            }
+        }
+        ui.painter().text(pos2(ticks.right(), ticks.center().y + 1.0), Align2::RIGHT_CENTER, end_text, font, p.dim);
+    }
+
+    /// Everyone in it, the longest there first: their time in it, picks and reactions,
+    /// the reaction they sent most and their pick that got the most. Columns with
+    /// nothing in them are left out.
+    fn who_was_there(&self, ui: &mut Ui) {
+        let p = pal();
+        let s = &self.r.stretch;
+        let rows = &self.night.rows;
+        if rows.is_empty() {
+            return;
+        }
+        section(ui, "Who was there");
+        let w = ui.available_width();
+        let timed = rows.iter().any(|r| r.time_in.is_some());
+        let reacted = s.reacts_kept && rows.iter().any(|r| r.reacts > 0);
+        let pleased = reacted && rows.iter().any(|r| r.pleaser.is_some()) && w >= 480.0;
+        let row_h = 36.0;
+        let (panel, _) = ui.allocate_exact_size(vec2(w, 12.0 + 24.0 + rows.len() as f32 * row_h + 8.0), Sense::hover());
+        tile(ui, panel, false);
+        let inner = panel.shrink2(vec2(14.0, 0.0));
+        // The columns, from the left: who, then each figure right-aligned to its own edge.
+        let time_w = if timed { 82.0 } else { 0.0 };
+        let (picks_w, reacts_w, go_w) = (48.0, if reacted { 56.0 } else { 0.0 }, if reacted { 52.0 } else { 0.0 });
+        let pleaser_w = if pleased { (inner.width() * 0.36).max(150.0) } else { 0.0 };
+        let name_w = inner.width() - time_w - picks_w - reacts_w - go_w - pleaser_w;
+        let time_r = inner.left() + name_w + time_w;
+        let picks_r = time_r + picks_w;
+        let reacts_r = picks_r + reacts_w;
+        let go_c = reacts_r + go_w / 2.0;
+        let pleaser_l = reacts_r + go_w + 6.0;
+        let head_y = panel.top() + 12.0 + 12.0;
+        let head = FontId::proportional(11.5);
+        let say = |x: f32, align: Align2, text: &str| {
+            ui.painter().text(pos2(x, head_y), align, text, head.clone(), p.dim);
+        };
+        if timed {
+            say(time_r, Align2::RIGHT_CENTER, "Time in");
+        }
+        say(picks_r, Align2::RIGHT_CENTER, "Picks");
+        if reacted {
+            say(reacts_r, Align2::RIGHT_CENTER, "Reacts");
+            say(go_c, Align2::CENTER_CENTER, "Go-to");
+        }
+        if pleased {
+            say(pleaser_l, Align2::LEFT_CENTER, "Crowd pleaser");
+        }
+        let figure = FontId::monospace(12.5);
+        for (i, row) in rows.iter().enumerate() {
+            let y = panel.top() + 12.0 + 24.0 + i as f32 * row_h + row_h / 2.0;
+            let at = Rect::from_center_size(pos2(inner.left() + 12.0, y), vec2(24.0, 24.0));
+            mark(ui, at, s, &row.who);
+            text_in(ui, Rect::from_min_max(pos2(at.right() + 9.0, y - 9.0), pos2(inner.left() + name_w - 10.0, y + 9.0)), &row.who.name, 13.5, p.text);
+            if timed {
+                let time = row.time_in.map_or_else(|| "\u{2013}".to_owned(), crate::stats::length);
+                ui.painter().text(pos2(time_r, y), Align2::RIGHT_CENTER, time, figure.clone(), p.text);
+            }
+            ui.painter().text(pos2(picks_r, y), Align2::RIGHT_CENTER, row.picks.to_string(), figure.clone(), p.text);
+            if reacted {
+                ui.painter().text(pos2(reacts_r, y), Align2::RIGHT_CENTER, row.reacts.to_string(), figure.clone(), p.text);
+                if let Some(e) = &row.go_to {
+                    crate::reactions::draw(ui, Rect::from_center_size(pos2(go_c, y), vec2(18.0, 18.0)), e);
+                }
+            }
+            if pleased && let Some((play, emoji, n)) = &row.pleaser {
+                let play = &s.plays[*play];
+                let art = Rect::from_min_size(pos2(pleaser_l, y - 11.0), vec2(22.0, 22.0));
+                cover(ui, art, art_of(play).as_deref(), 4.0, &play.track.name, Kind::Album);
+                let count = n.to_string();
+                let count_w = width_of(ui, &count, &figure);
+                let right = inner.right();
+                ui.painter().text(pos2(right, y), Align2::RIGHT_CENTER, &count, figure.clone(), p.text);
+                crate::reactions::draw(ui, Rect::from_center_size(pos2(right - count_w - 11.0, y), vec2(15.0, 15.0)), emoji);
+                text_in(ui, Rect::from_min_max(pos2(art.right() + 8.0, y - 9.0), pos2(right - count_w - 24.0, y + 9.0)), &play.track.name, 12.5, p.text);
+            }
+        }
+    }
+
+    /// The artists played most, and the styles: a plain list with bars, those told only
+    /// from the artist marked; how many songs had none; the broad genres.
+    fn sound(&self, ui: &mut Ui) {
+        let p = pal();
+        let s = &self.r.stretch;
+        let sound = &self.night.sound;
+        if sound.artists.is_empty() && sound.styles.is_empty() {
+            return;
+        }
+        section(ui, "Sound of the night");
+        let w = ui.available_width();
+        let both = !sound.artists.is_empty() && !sound.styles.is_empty();
+        let side = both && w >= 500.0;
+        let gap = 12.0;
+        let col = if side { (w - gap) / 2.0 } else { w };
+        let weak = sound.styles.iter().any(|(_, _, weak)| *weak);
+        let notes: Vec<String> = [
+            weak.then(|| "\u{2248} guessed from the artist".to_owned()),
+            (sound.unknown > 0).then(|| format!("No style found for {}", plural(sound.unknown as u64, "song", "songs"))),
+            (!sound.genres.is_empty()).then(|| sound.genres.iter().map(|(g, share)| format!("{g} {}%", (share * 100.0).round())).collect::<Vec<_>>().join(" \u{b7} ")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let artists_h = if sound.artists.is_empty() { 0.0 } else { 40.0 + sound.artists.len() as f32 * 30.0 + 6.0 };
+        let styles_h = if sound.styles.is_empty() { 0.0 } else { 40.0 + sound.styles.len() as f32 * 26.0 + 6.0 + notes.len() as f32 * 18.0 + 4.0 };
+        let tall = if side { artists_h.max(styles_h) } else { artists_h + styles_h + if both { gap } else { 0.0 } };
+        let (area, _) = ui.allocate_exact_size(vec2(w, tall), Sense::hover());
+        let (a_rect, s_rect) = if side {
+            (Rect::from_min_size(area.min, vec2(col, tall)), Rect::from_min_size(pos2(area.left() + col + gap, area.top()), vec2(col, tall)))
+        } else {
+            (Rect::from_min_size(area.min, vec2(w, artists_h)), Rect::from_min_size(pos2(area.left(), area.top() + artists_h + if both { gap } else { 0.0 }), vec2(w, styles_h)))
+        };
+        if !sound.artists.is_empty() {
+            tile(ui, a_rect, false);
+            let inner = a_rect.shrink2(vec2(14.0, 12.0));
+            text_in(ui, Rect::from_min_size(inner.min, vec2(inner.width(), 18.0)), "Top artists", 12.0, p.dim);
+            for (i, (artist, n)) in sound.artists.iter().enumerate() {
+                let y = inner.top() + 28.0 + i as f32 * 30.0 + 15.0;
+                ui.painter().text(pos2(inner.left() + 4.0, y), Align2::CENTER_CENTER, (i + 1).to_string(), FontId::monospace(11.5), p.dim);
+                let lead = |pl: &&party_log::Play| crate::stats::first_artist(&pl.track).eq_ignore_ascii_case(artist);
+                let art = crate::stats::known_face(artist).or_else(|| demo_portrait(s, artist)).or_else(|| s.plays.iter().filter(lead).find_map(art_of));
+                let at = Rect::from_center_size(pos2(inner.left() + 30.0, y), vec2(24.0, 24.0));
+                cover(ui, at, art.as_deref(), 12.0, artist, Kind::Artist);
+                let count = n.to_string();
+                ui.painter().text(pos2(inner.right(), y), Align2::RIGHT_CENTER, &count, FontId::monospace(12.5), p.accent);
+                text_in(ui, Rect::from_min_max(pos2(at.right() + 10.0, y - 9.0), pos2(inner.right() - 26.0, y + 9.0)), artist, 13.5, p.text);
+            }
+        }
+        if !sound.styles.is_empty() {
+            tile(ui, s_rect, false);
+            let inner = s_rect.shrink2(vec2(14.0, 12.0));
+            text_in(ui, Rect::from_min_size(inner.min, vec2(inner.width(), 18.0)), "Styles", 12.0, p.dim);
+            let font = FontId::proportional(13.0);
+            let names: Vec<String> = sound.styles.iter().map(|(n, _, weak)| if *weak { format!("\u{2248} {n}") } else { n.clone() }).collect();
+            let name_w = names.iter().map(|n| width_of(ui, n, &font)).fold(0.0f32, f32::max).min(inner.width() * 0.6) + 12.0;
+            let top = sound.styles.first().map_or(1.0, |s| s.1.max(0.01));
+            for (i, ((_, share, weak), name)) in sound.styles.iter().zip(&names).enumerate() {
+                let y = inner.top() + 28.0 + i as f32 * 26.0 + 13.0;
+                text_in(ui, Rect::from_min_max(pos2(inner.left(), y - 9.0), pos2(inner.left() + name_w - 8.0, y + 9.0)), name, 13.0, if *weak { p.dim } else { p.text });
+                let pct = format!("{}%", (share * 100.0).round());
+                let track = Rect::from_min_max(pos2(inner.left() + name_w, y - 3.0), pos2(inner.right() - 40.0, y + 3.0));
+                ui.painter().rect_filled(track, 3.0, p.hover);
+                let fill = Rect::from_min_size(track.min, vec2((track.width() * share / top).max(6.0), track.height()));
+                ui.painter().rect_filled(fill, 3.0, if *weak { p.accent.gamma_multiply(0.5) } else { p.accent });
+                ui.painter().text(pos2(inner.right(), y), Align2::RIGHT_CENTER, pct, FontId::monospace(11.5), p.dim);
+            }
+            let mut y = inner.top() + 28.0 + sound.styles.len() as f32 * 26.0 + 8.0;
+            for note in &notes {
+                // (The broad genres' line keeps those that fit, whole.)
+                let mut note = note.as_str();
+                while width_of(ui, note, &FontId::proportional(11.5)) > inner.width()
+                    && let Some(cut) = note.rfind(" \u{b7} ")
+                {
+                    note = &note[..cut];
+                }
+                text_in(ui, Rect::from_min_max(pos2(inner.left(), y), pos2(inner.right(), y + 16.0)), note, 11.5, p.dim);
+                y += 18.0;
+            }
+        }
+    }
+
+    /// The song most loved, the one played again, and those saved: each only when there
+    /// is one. A click plays it.
+    fn favourites(&self, ui: &mut Ui) -> Option<Did> {
+        let p = pal();
+        let s = &self.r.stretch;
+        let f = &self.night.favourites;
+        enum Sub {
+            Text(Option<String>, String),
+            Faces(Vec<Person>),
+        }
+        let mut tiles: Vec<(String, usize, Sub)> = Vec::new();
+        if let Some((play, n, emoji, from)) = &f.loved {
+            let by = if *from > 1 { format!(" from {from} people") } else { String::new() };
+            tiles.push(("Most loved".to_owned(), *play, Sub::Text(emoji.clone(), format!("{}{by}", plural(*n, "reaction", "reactions")))));
+        }
+        if let Some((play, times, by)) = &f.again {
+            let times = match times {
+                2 => "Played twice".to_owned(),
+                3 => "Played three times".to_owned(),
+                n => format!("Played {n} times"),
+            };
+            let names: Vec<Person> = by.iter().map(|w| Person { id: w.id.clone(), name: called(w) }).collect();
+            let sub = if names.is_empty() { times } else { format!("{times} \u{b7} picked by {}", and_names(&names)) };
+            tiles.push(("Played again".to_owned(), *play, Sub::Text(None, sub)));
+        }
+        if let Some((play, who)) = f.saved.first() {
+            let what = match who.as_slice() {
+                [one] => format!("Saved by {}", called(one)),
+                _ => format!("Saved by {} of you", who.len()),
+            };
+            tiles.push((what, *play, Sub::Faces(who.clone())));
+        }
+        if tiles.is_empty() {
+            return None;
+        }
+        section(ui, "Favourites");
+        let w = ui.available_width();
+        let gap = 10.0;
+        let n = tiles.len();
+        // Side by side while each has room for its words; else one under another.
+        let side = (w - gap * (n - 1) as f32) / n as f32 >= 250.0;
+        let tall = 84.0;
+        let tw = if side { (w - gap * (n - 1) as f32) / n as f32 } else { w };
+        let (area, _) = ui.allocate_exact_size(vec2(w, if side { tall } else { n as f32 * (tall + gap) - gap }), Sense::hover());
+        let mut did = None;
+        for (i, (what, play_at, sub)) in tiles.iter().enumerate() {
+            let rect = if side { Rect::from_min_size(pos2(area.left() + i as f32 * (tw + gap), area.top()), vec2(tw, tall)) } else { Rect::from_min_size(pos2(area.left(), area.top() + i as f32 * (tall + gap)), vec2(w, tall)) };
+            let play = &s.plays[*play_at];
+            let playable = play.mix.is_some() && !self.capture;
+            let resp = ui.interact(rect, ui.scope_id().with(("favourite", i)), if playable { Sense::click() } else { Sense::hover() });
+            let resp = if playable { resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Play it") } else { resp };
+            tile(ui, rect, resp.hovered() && playable);
+            let inner = rect.shrink(12.0);
+            let side_c = inner.height();
+            let art = Rect::from_min_size(inner.min, vec2(side_c, side_c));
+            cover(ui, art, art_of(play).as_deref(), 8.0, &play.track.name, Kind::Album);
+            let words = Rect::from_min_max(pos2(art.right() + 11.0, inner.top()), inner.max);
+            text_in(ui, Rect::from_min_size(words.min, vec2(words.width(), 16.0)), what, 11.5, p.dim);
+            crate::views::title_in(ui, Rect::from_min_max(pos2(words.left(), words.top() + 18.0), pos2(words.right(), words.top() + 38.0)), &play.track.name, FontId::new(14.5, theme::bold()), p.text);
+            let line = Rect::from_min_max(pos2(words.left(), words.top() + 42.0), pos2(words.right(), words.top() + 60.0));
+            match sub {
+                Sub::Text(emoji, text) => {
+                    let mut lx = line.left();
+                    if let Some(e) = emoji {
+                        crate::reactions::draw(ui, Rect::from_min_size(pos2(lx, line.center().y - 8.0), vec2(16.0, 16.0)), e);
+                        lx += 20.0;
+                    }
+                    text_in(ui, Rect::from_min_max(pos2(lx, line.top()), line.max), text, 12.0, p.dim);
+                }
+                Sub::Faces(who) => {
+                    let side_f = 20.0;
+                    for (k, person) in who.iter().take(6).enumerate() {
+                        let at = Rect::from_min_size(pos2(line.left() + k as f32 * 14.0, line.center().y - side_f / 2.0), vec2(side_f, side_f));
+                        ui.painter().circle_filled(at.center(), side_f / 2.0 + 1.5, p.bg.to_opaque());
+                        mark(ui, at, s, person);
+                    }
+                    let names: Vec<Person> = who.iter().map(|w| Person { id: w.id.clone(), name: called(w) }).collect();
+                    ui.interact(line, ui.scope_id().with(("saved-by", i)), Sense::hover()).on_hover_text(format!("Saved by {}", and_names(&names)));
+                }
+            }
+            if resp.clicked() && playable {
+                did = Some(Did::Play(*play_at));
+            }
+        }
+        // The other songs saved, each with how many saved it.
+        let also: Vec<&(usize, Vec<Person>)> = f.saved.iter().skip(1).take(if w >= 440.0 { 3 } else { 2 }).collect();
+        if !also.is_empty() {
+            ui.add_space(gap);
+            let (row, _) = ui.allocate_exact_size(vec2(w, 44.0), Sense::hover());
+            ui.painter().rect_filled(row, 12.0, p.hover.gamma_multiply(0.35));
+            let inner = row.shrink2(vec2(14.0, 0.0));
+            let label = "Also saved";
+            text_in(ui, Rect::from_min_max(inner.min, pos2(inner.left() + 80.0, inner.bottom())), label, 12.0, p.dim);
+            let left = inner.left() + width_of(ui, label, &FontId::proportional(12.0)) + 18.0;
+            let iw = (inner.right() - left) / also.len() as f32;
+            for (k, (play, who)) in also.iter().enumerate() {
+                let play = &s.plays[*play];
+                let x = left + k as f32 * iw;
+                let art = Rect::from_min_size(pos2(x, row.center().y - 12.0), vec2(24.0, 24.0));
+                cover(ui, art, art_of(play).as_deref(), 4.0, &play.track.name, Kind::Album);
+                let by = format!("by {}", who.len());
+                let by_w = width_of(ui, &by, &FontId::proportional(11.5));
+                let words = Rect::from_min_max(pos2(art.right() + 8.0, row.top()), pos2(x + iw - 12.0, row.bottom()));
+                let name_w = width_of(ui, &play.track.name, &FontId::new(12.5, theme::bold())).min(words.width() - by_w - 6.0).max(0.0);
+                font_in(ui, Rect::from_min_size(words.min, vec2(name_w, words.height())), &play.track.name, FontId::new(12.5, theme::bold()), p.text);
+                text_in(ui, Rect::from_min_max(pos2(words.left() + name_w + 6.0, words.top()), words.max), &by, 11.5, p.dim);
+            }
+        }
         did
     }
 
-    /// Who picked the most, then everyone's picks as bars.
-    fn dj(&self, ui: &mut Ui) {
+    /// The songs it opened and closed with, each on one line, with when.
+    fn ends(&self, ui: &mut Ui) {
         let p = pal();
         let s = &self.r.stretch;
+        let Some((first, last)) = s.plays.first().zip(s.plays.last()) else { return };
+        ui.add_space(12.0);
         let w = ui.available_width();
-        label(ui, "The DJ");
-        let total = s.plays.len();
-        let (row, _) = ui.allocate_exact_size(vec2(w, 60.0), Sense::hover());
-        match s.dj() {
-            Some((djs, n)) => {
-                let side = 52.0;
-                let mut x = row.left();
-                for who in djs.iter().take(3) {
-                    let at = Rect::from_min_size(pos2(x, row.center().y - side / 2.0), vec2(side, side));
-                    ui.painter().circle_filled(at.center(), side / 2.0 + 3.0, p.bg.to_opaque());
-                    ui.painter().circle_stroke(at.center(), side / 2.0 + 1.5, Stroke::new(2.0, p.accent));
-                    mark(ui, at, s, who);
-                    x += side * 0.62;
-                }
-                // Headphones on the DJ.
-                let badge = pos2(x + side * 0.38 - 8.0, row.center().y + side / 2.0 - 8.0);
-                ui.painter().circle_filled(badge, 11.0, p.accent);
-                icon_at(ui, badge, "\u{f025}", 11.0, p.bg.to_opaque());
-                let words = Rect::from_min_max(pos2(x + side * 0.38 + 14.0, row.top()), row.max);
-                // Those tied, by first names when all of theirs is more than fits.
-                let font = FontId::new(18.0, theme::bold());
-                let mut name = if djs.len() == 1 { djs[0].name.clone() } else { and_names(&djs) };
-                if djs.len() > 1 && width_of(ui, &name, &font) > words.width() {
-                    let first: Vec<Person> = djs.iter().map(|w| Person { id: w.id.clone(), name: w.name.split_whitespace().next().unwrap_or(&w.name).to_owned() }).collect();
-                    name = and_names(&first);
-                    // (Too many even so: the bars below say who.)
-                    if width_of(ui, &name, &font) > words.width() {
-                        name = format!("A {}-way tie", djs.len());
-                    }
-                }
-                font_in(ui, words.with_max_y(row.center().y + 1.0), &name, font, p.text);
-                let share = (n as f32 * 100.0 / total.max(1) as f32).round();
-                let sub = if djs.len() == 1 { format!("{} of {} \u{b7} {share}%", plural(n as u64, "pick", "picks"), plural(total as u64, "song", "songs")) } else { format!("Tied at {} each", plural(n as u64, "pick", "picks")) };
-                text_in(ui, words.with_min_y(row.center().y + 2.0), &sub, 12.5, p.dim);
+        let (row, _) = ui.allocate_exact_size(vec2(w, 56.0), Sense::hover());
+        ui.painter().rect_filled(row, 12.0, p.hover.gamma_multiply(0.35));
+        let halves: Vec<(&str, &party_log::Play)> = if s.plays.len() == 1 { vec![("The only song", first)] } else { vec![("Opened with", first), ("Closed with", last)] };
+        let hw = row.width() / halves.len() as f32;
+        for (i, (what, play)) in halves.iter().enumerate() {
+            let half = Rect::from_min_size(row.min + vec2(i as f32 * hw, 0.0), vec2(hw, row.height())).shrink2(vec2(12.0, 9.0));
+            if i > 0 {
+                ui.painter().vline(half.left() - 12.0, half.y_range(), Stroke::new(1.0, p.border));
             }
-            None => {
-                text_in(ui, row, "Nobody picked a song here", 13.0, p.dim);
-            }
-        }
-        ui.add_space(8.0);
-        // Everyone, as bars: the most the longest, those who picked none too.
-        let mut picks = s.pickers();
-        for who in s.everyone() {
-            if !picks.iter().any(|t| t.who.name == who.name) {
-                picks.push(party_log::Tally { who, n: 0 });
-            }
-        }
-        let top = picks.first().map_or(1, |t| t.n.max(1)) as f32;
-        for t in &picks {
-            let (row, _) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
-            let at = Rect::from_center_size(pos2(row.left() + 10.0, row.center().y), vec2(20.0, 20.0));
-            mark(ui, at, s, &t.who);
-            let name_w = (w * 0.34).min(120.0);
-            text_in(ui, Rect::from_min_max(pos2(at.right() + 8.0, row.top()), pos2(at.right() + 8.0 + name_w, row.bottom())), &t.who.name, 12.5, p.text);
-            let track = Rect::from_min_max(pos2(at.right() + 14.0 + name_w, row.center().y - 3.5), pos2(row.right() - 26.0, row.center().y + 3.5));
-            ui.painter().rect_filled(track, 3.5, p.hover);
-            if t.n > 0 {
-                let fill = Rect::from_min_size(track.min, vec2((track.width() * t.n as f32 / top).max(7.0), track.height()));
-                ui.painter().rect_filled(fill, 3.5, if t.who.name == "You" { p.accent2 } else { p.accent });
-            }
-            ui.painter().text(pos2(row.right(), row.center().y), Align2::RIGHT_CENTER, t.n.to_string(), FontId::monospace(12.0), p.dim);
-        }
-    }
-
-    /// The song of the party, on a tile. True when it was clicked (to play it).
-    fn anthem(&self, ui: &mut Ui) -> bool {
-        let p = pal();
-        let s = &self.r.stretch;
-        let w = ui.available_width();
-        let Some(a) = s.anthem() else {
-            label(ui, "Party anthem");
-            let (row, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
-            text_in(ui, row, "No songs played while you were in it", 13.0, p.dim);
-            return false;
-        };
-        let play = &s.plays[a.play];
-        // With no reactions, it is the song heard longest, and says so.
-        let reacted = a.reactions > 0;
-        label(ui, if reacted { "Party anthem" } else { "Played longest" });
-        let tall = (w * 0.5).clamp(150.0, 210.0);
-        let (tile, resp) = ui.allocate_exact_size(vec2(w, tall), if self.capture || play.mix.is_none() { Sense::hover() } else { Sense::click() });
-        let resp = if play.mix.is_some() && !self.capture { resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Play it") } else { resp };
-        ui.painter().rect_filled(tile, 14.0, p.hover.gamma_multiply(if resp.hovered() { 0.9 } else { 0.6 }));
-        let inner = tile.shrink(12.0);
-        let side = (inner.height() - 44.0).min(inner.width() * 0.5);
-        let art = Rect::from_min_size(inner.min, vec2(side, side));
-        cover(ui, art, art_of(play).as_deref(), 10.0, &play.track.name, Kind::Album);
-        // Its emoji and how many, or how long it was heard, beside the cover.
-        let beside = Rect::from_min_max(pos2(art.right() + 12.0, art.top()), pos2(inner.right(), art.bottom()));
-        if reacted {
-            let big = (beside.width() * 0.62).min(side * 0.56).min(56.0);
-            let at = Rect::from_center_size(pos2(beside.center().x, beside.center().y - 12.0), vec2(big, big));
-            if let Some(e) = &a.emoji {
-                crate::reactions::draw(ui, at, e);
-            }
-            ui.painter().text(pos2(beside.center().x, at.bottom() + 12.0), Align2::CENTER_CENTER, format!("\u{d7}{}", a.reactions), FontId::new(17.0, theme::bold()), p.text);
-            ui.painter().text(pos2(beside.center().x, at.bottom() + 30.0), Align2::CENTER_CENTER, if a.reactions == 1 { "reaction" } else { "reactions" }, FontId::proportional(11.0), p.dim);
-        } else {
-            icon_at(ui, pos2(beside.center().x, beside.center().y - 14.0), "\u{f017}", 22.0, p.accent);
-            ui.painter().text(pos2(beside.center().x, beside.center().y + 14.0), Align2::CENTER_CENTER, crate::stats::length(a.heard), FontId::new(15.0, theme::bold()), p.text);
-            ui.painter().text(pos2(beside.center().x, beside.center().y + 31.0), Align2::CENTER_CENTER, "heard", FontId::proportional(11.0), p.dim);
-        }
-        let words = Rect::from_min_max(pos2(inner.left(), art.bottom() + 6.0), inner.max);
-        font_in(ui, words.with_max_y(words.top() + 20.0), &play.track.name, FontId::new(14.5, theme::bold()), p.text);
-        let who = Person { id: play.by.clone(), name: s.name_of(&play.by) };
-        let sub = if play.track.artists.is_empty() { format!("picked by {}", called(&who)) } else { format!("{} \u{b7} picked by {}", play.track.artists, called(&who)) };
-        text_in(ui, Rect::from_min_max(pos2(words.left(), words.top() + 20.0), words.max), &sub, 12.0, p.dim);
-        resp.clicked()
-    }
-
-    /// The party's moments: the emoji of the night, who reacted most, its top artist;
-    /// and the songs it opened and closed with.
-    fn moments(&self, ui: &mut Ui) {
-        let p = pal();
-        let s = &self.r.stretch;
-        let w = ui.available_width();
-        // Each: what it is, a picture, the thing, and a count.
-        enum Pic {
-            Emoji(String),
-            Person(Person),
-            Art(Option<String>, String),
-        }
-        let mut tiles: Vec<(&str, Pic, String, String)> = Vec::new();
-        if let Some((emoji, n)) = s.emoji_of_the_night() {
-            tiles.push(("Emoji of the night", Pic::Emoji(emoji.clone()), crate::reactions::called(&emoji).to_owned(), format!("\u{d7}{n}")));
-        }
-        if let Some((who, n)) = s.top_reactors() {
-            let name = if who.len() == 1 { who[0].name.clone() } else { and_names(&who) };
-            let count = if who.len() == 1 { plural(n as u64, "reaction", "reactions") } else { format!("{n} each") };
-            tiles.push(("Reacted the most", Pic::Person(who[0].clone()), name, count));
-        }
-        if let Some((artist, n)) = s.top_artist() {
-            // Their picture when Stats has it already; else a cover of theirs.
-            let lead = |p: &&party_log::Play| crate::stats::first_artist(&p.track).eq_ignore_ascii_case(&artist);
-            let art = crate::stats::known_face(&artist).or_else(|| demo_portrait(s, &artist)).or_else(|| s.plays.iter().filter(lead).find_map(art_of));
-            tiles.push(("Top artist", Pic::Art(art, artist.clone()), artist.clone(), plural(n as u64, "song", "songs")));
-        }
-        let strip = s.plays.first().zip(s.plays.last());
-        if tiles.is_empty() && strip.is_none() {
-            return;
-        }
-        ui.add_space(18.0);
-        label(ui, "Moments");
-        if !tiles.is_empty() {
-            let gap = 10.0;
-            let tw = (w - gap * (tiles.len() - 1) as f32) / tiles.len() as f32;
-            let (row, _) = ui.allocate_exact_size(vec2(w, 100.0), Sense::hover());
-            for (i, (what, pic, thing, count)) in tiles.iter().enumerate() {
-                let tile = Rect::from_min_size(row.min + vec2(i as f32 * (tw + gap), 0.0), vec2(tw, row.height()));
-                ui.painter().rect_filled(tile, 12.0, p.hover.gamma_multiply(0.6));
-                let inner = tile.shrink(12.0);
-                let side = 38.0;
-                let at = Rect::from_min_size(inner.min, vec2(side, side));
-                match pic {
-                    Pic::Emoji(e) => crate::reactions::draw(ui, at.shrink(1.0), e),
-                    Pic::Person(who) => mark(ui, at, s, who),
-                    Pic::Art(art, seed) => cover(ui, at, art.as_deref(), side / 2.0, seed, Kind::Artist),
-                }
-                let count_w = width_of(ui, count, &FontId::new(14.0, theme::bold()));
-                ui.painter().text(pos2(inner.right(), at.center().y), Align2::RIGHT_CENTER, count, FontId::new(14.0, theme::bold()), p.accent);
-                let _ = count_w;
-                text_in(ui, Rect::from_min_max(pos2(inner.left(), inner.bottom() - 34.0), pos2(inner.right(), inner.bottom() - 18.0)), what, 11.0, p.dim);
-                font_in(ui, Rect::from_min_max(pos2(inner.left(), inner.bottom() - 17.0), inner.max), thing, FontId::new(13.5, theme::bold()), p.text);
-            }
-        }
-        // How it began and ended: one small strip, not the headline.
-        if let Some((first, last)) = strip {
-            ui.add_space(10.0);
-            let (row, _) = ui.allocate_exact_size(vec2(w, 50.0), Sense::hover());
-            ui.painter().rect_filled(row, 12.0, p.hover.gamma_multiply(0.35));
-            let halves: Vec<(&str, &party_log::Play)> = if s.plays.len() == 1 { vec![("The only song", first)] } else { vec![("Opened with", first), ("Closed with", last)] };
-            let hw = row.width() / halves.len() as f32;
-            for (i, (what, play)) in halves.iter().enumerate() {
-                let half = Rect::from_min_size(row.min + vec2(i as f32 * hw, 0.0), vec2(hw, row.height())).shrink2(vec2(10.0, 8.0));
-                if i > 0 {
-                    ui.painter().vline(half.left() - 10.0, half.y_range(), Stroke::new(1.0, p.border));
-                }
-                let art = Rect::from_min_size(half.min, vec2(half.height(), half.height()));
-                cover(ui, art, art_of(play).as_deref(), 5.0, &play.track.name, Kind::Album);
-                let words = Rect::from_min_max(pos2(art.right() + 9.0, half.top()), half.max);
-                text_in(ui, words.with_max_y(words.center().y), what, 11.0, p.dim);
-                font_in(ui, words.with_min_y(words.center().y), &play.track.name, FontId::new(12.5, theme::bold()), p.text);
-            }
+            let art = Rect::from_min_size(half.min, vec2(half.height(), half.height()));
+            cover(ui, art, art_of(play).as_deref(), 5.0, &play.track.name, Kind::Album);
+            let words = Rect::from_min_max(pos2(art.right() + 10.0, half.top()), half.max);
+            text_in(ui, words.with_max_y(words.center().y - 1.0), &format!("{what} \u{b7} {}", clock(play.at)), 11.0, p.dim);
+            crate::views::title_in(ui, words.with_min_y(words.center().y + 1.0), &play.track.name, FontId::new(13.0, theme::bold()), p.text);
         }
     }
 }

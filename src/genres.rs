@@ -76,15 +76,15 @@ pub struct Genres {
     pub basis: Basis,
 }
 
-// (Read by the recap, which is being redesigned: until it is, only the tests do.)
-#[allow(dead_code)]
 impl Genres {
     /// Told from the artist rather than the song: to be said less surely, if at all.
     pub fn weak(&self) -> bool {
         self.basis == Basis::Artist
     }
 
-    /// The names to show: the styles, or the genres when there are none.
+    /// The names to show: the styles, or the genres when there are none. (What the
+    /// tests read a guess by.)
+    #[cfg(test)]
     pub fn names(&self) -> Vec<&str> {
         let list = if self.styles.is_empty() { &self.genres } else { &self.styles };
         list.iter().map(|(n, _)| n.as_str()).collect()
@@ -453,8 +453,6 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     f(crate::lock(&STATE).get_or_insert_with(State::default))
 }
 
-// (The recap's, once it shows genres.)
-#[allow(dead_code)]
 /// A song's genres, from what is kept here: never asks anything, so a recap can call
 /// it for every song it shows. `None` while they aren't known (or can't be told).
 pub fn of(track: &Track) -> Option<Genres> {
