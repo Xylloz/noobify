@@ -438,6 +438,12 @@ export class Room {
     if (seen.role === "knock") {
       return; // a knock only waits
     }
+    // One the host put out: what they sent as they were let go, still on its way, goes
+    // nowhere. (Handed on, it reached the host after it was told they left: a hello put
+    // them back in the party.)
+    if (seen.removed) {
+      return;
+    }
     // (Apart from what a host or listener may say otherwise: see `REACT_MOST`.)
     if (said && said.react && typeof said.react === "object") {
       await this.passReact(ws, seen, said.react);
