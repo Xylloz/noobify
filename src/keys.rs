@@ -82,7 +82,7 @@ pub const ALL: [Shortcut; 27] = [
     s(Act::Louder, Key::ArrowUp, Held::Nothing, "↑", "Volume up", PLAYBACK, false),
     s(Act::Quieter, Key::ArrowDown, Held::Nothing, "↓", "Volume down", PLAYBACK, false),
     s(Act::Mute, Key::M, Held::Nothing, "M", "Mute or unmute", PLAYBACK, false),
-    s(Act::Shuffle, Key::S, Held::Ctrl, "Ctrl+S", "Shuffle on or off", PLAYBACK, false),
+    s(Act::Shuffle, Key::S, Held::Ctrl, "Ctrl+S", "Shuffle, smart shuffle or off", PLAYBACK, false),
     s(Act::Repeat, Key::R, Held::Ctrl, "Ctrl+R", "Repeat: off, all, this song", PLAYBACK, false),
     s(Act::Like, Key::L, Held::Nothing, "L", "Save the song, or unsave it", PLAYBACK, false),
     s(Act::Home, Key::H, Held::Nothing, "H", "Home", GOING, false),

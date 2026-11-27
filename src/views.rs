@@ -4413,9 +4413,9 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let p = pal();
-        let (cur, playing, loading, pos, shuffle, repeat, error, slow, length) = {
+        let (cur, playing, loading, pos, (shuffle, smart), repeat, error, slow, length) = {
             let s = player.state.locked();
-            (s.current().cloned(), s.playing, s.loading, s.position_ms(), s.shuffle(), s.repeat, s.error.clone().filter(|_| !self.demo), s.slow.clone().filter(|_| s.loading), s.length_ms())
+            (s.current().cloned(), s.playing, s.loading, s.position_ms(), (s.shuffle(), s.smart()), s.repeat, s.error.clone().filter(|_| !self.demo), s.slow.clone().filter(|_| s.loading), s.length_ms())
         };
         if playing {
             // Animate smoothly while the window can be seen; tick once a second otherwise.
@@ -4452,19 +4452,12 @@ impl App {
                     config::update(|c| c.volume = v);
                 }
                 Hot::Mute => self.toggle_mute(&player),
-                Hot::Shuffle => {
-                    let mut s = player.state.locked();
-                    let on = !s.shuffle();
-                    s.set_shuffle(on);
-                }
-                Hot::Repeat => {
-                    let mut s = player.state.locked();
-                    s.repeat = match s.repeat {
-                        Repeat::Off => Repeat::All,
-                        Repeat::All => Repeat::Track,
-                        Repeat::Track => Repeat::Off,
-                    };
-                }
+                Hot::Shuffle => player.cycle_shuffle(),
+                Hot::Repeat => player.set_repeat(match repeat {
+                    Repeat::Off => Repeat::All,
+                    Repeat::All => Repeat::Track,
+                    Repeat::Track => Repeat::Off,
+                }),
                 Hot::Like => {
                     if let Some(t) = cur.clone() {
                         let liked = self.is_liked(&t.uri);
@@ -4767,8 +4760,19 @@ impl App {
         let dot = |ui: &Ui, dx: f32, color: Color32| {
             ui.painter().circle_filled(pos2(cx + dx, y + 14.0), 1.6, color);
         };
-        if ctl_at(ui, at(-92.0, 30.0), "shuffle", icons().shuffle, 14.0, if shuffle { p.accent } else { p.dim }, &keys::hint("Shuffle", Hot::Shuffle)).clicked() {
-            player.state.locked().set_shuffle(!shuffle);
+        // Off, shuffle, smart shuffle (shuffle with songs like the list mixed in), off:
+        // smart shuffle wears a sparkle.
+        let said = match (shuffle, smart) {
+            (false, _) => "Shuffle is off. Click for shuffle",
+            (true, false) => "Shuffle is on. Click for smart shuffle",
+            (true, true) => "Smart shuffle is on: songs like this list mixed in. Click to turn shuffle off",
+        };
+        let rect = at(-92.0, 30.0);
+        if ctl_at(ui, rect, "shuffle", icons().shuffle, 14.0, if shuffle { p.accent } else { p.dim }, &keys::hint(said, Hot::Shuffle)).clicked() {
+            player.cycle_shuffle();
+        }
+        if smart {
+            icon_at(ui, rect.center() + vec2(9.0, -8.0), SPARKLE, 9.0, p.accent);
         }
         if shuffle {
             dot(ui, -92.0, p.accent);
@@ -4792,7 +4796,7 @@ impl App {
             Repeat::Track => (p.accent, "Repeat: this song only", Repeat::Off),
         };
         if ctl_at(ui, at(92.0, 30.0), "repeat", icons().repeat, 14.0, color, &keys::hint(hint, Hot::Repeat)).clicked() {
-            player.state.locked().repeat = then;
+            player.set_repeat(then);
         }
         if repeat != Repeat::Off {
             dot(ui, 92.0, p.accent);
@@ -5355,12 +5359,12 @@ impl App {
         let area = egui::ScrollArea::vertical().id_salt(("queue", self.side_visit)).auto_shrink([false, false]).show_rows(ui, 50.0, upcoming, |ui, rows| {
             // Copy just the visible slice so the engine is not blocked while painting.
             let first = rows.start;
-            let visible: Vec<(usize, usize, Track, bool)> = {
+            let visible: Vec<(usize, usize, Track, bool, bool)> = {
                 let s = player.state.locked();
-                rows.filter_map(|r| coming.get(r).and_then(|&i| s.queue.get(i).map(|t| (r, i, t.clone(), s.picked(&t.uri))))).collect()
+                rows.filter_map(|r| coming.get(r).and_then(|&i| s.queue.get(i).map(|t| (r, i, t.clone(), s.picked(&t.uri), s.suggested(&t.uri))))).collect()
             };
             let mut rects = Vec::new();
-            for (r, i, t, picked) in visible {
+            for (r, i, t, picked, suggested) in visible {
                 // The picked-up highlight goes behind the row, not over its cover and words.
                 let under = ui.painter().add(egui::Shape::Noop);
                 // Held and moved, the row is picked up. The handle lies under the row
@@ -5378,6 +5382,9 @@ impl App {
                 rects.push((r, row.rect));
                 if let Some(party) = &party {
                     added_mark(ui, row.rect, &crate::along::added_by(&t.uri), party);
+                }
+                if suggested {
+                    suggested_mark(ui, row.rect);
                 }
                 if let Some(a) = did.act(&t, liked, &place) {
                     pick = Some(a);
@@ -8161,6 +8168,19 @@ fn invite_row(ui: &mut Ui, words: &str) -> bool {
     icon_at(ui, c, "+", 16.0, ink);
     ui.painter().text(pos2(c.x + 26.0, rect.center().y), Align2::LEFT_CENTER, words, FontId::proportional(14.0), ink);
     resp.on_hover_text("Copies a link to send a friend (on Discord, or anywhere): it shows what the party plays now, and opens noobify to join it").clicked()
+}
+
+/// Smart shuffle's mark: on its button, and on each song it mixed into the queue.
+pub(crate) const SPARKLE: &str = "\u{f0674}";
+
+/// A song smart shuffle mixed into the queue: a sparkle on its cover in its row
+/// (`row`), saying so on hover.
+fn suggested_mark(ui: &Ui, row: Rect) {
+    let p = pal();
+    let mark = Rect::from_center_size(row.min + vec2(5.0 + 40.0 - 2.0, 5.0 + 2.0), vec2(16.0, 16.0));
+    ui.painter().circle_filled(mark.center(), 9.0, p.tile);
+    icon_at(ui, mark.center(), SPARKLE, 11.0, p.accent);
+    ui.interact(mark, ui.scope_id().with(("suggested", row.min.y as i32)), Sense::hover()).on_hover_text("Suggested by smart shuffle");
 }
 
 /// Who added a song to the party's queue: their mark on the song's cover in its row
