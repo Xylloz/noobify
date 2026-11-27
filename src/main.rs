@@ -4625,6 +4625,18 @@ impl App {
                     None => p.play_tracks(Self::demo_tracks(), if show_set().is_some() { 0 } else { 2 }),
                 },
             }
+            // `--shuffle on` / `--shuffle smart`: the demo's list shuffled, or smart
+            // shuffled with made-up suggestions mixed in (nothing is asked for).
+            match crate::args::all().skip_while(|a| a != "--shuffle").nth(1).as_deref() {
+                Some("on") => p.demo_shuffle(false, Vec::new()),
+                Some("smart") => {
+                    let names = ["Harbour Lights", "Velvet Static", "Northbound", "Paper Moons", "Afterglow Drive", "Soft Machines"];
+                    let acts = ["Sundial Choir", "Neon Pines", "The Wireframes"];
+                    let like = names.iter().enumerate().map(|(i, n)| Track { uri: format!("spotify:track:suggest{i}"), name: (*n).into(), artists: acts[i % acts.len()].into(), album: (*n).into(), duration_ms: 200_000 + i as u32 * 9_000, ..Default::default() }).collect();
+                    p.demo_shuffle(true, like);
+                }
+                _ => {}
+            }
             let repaint = ctx.clone();
             p.media_keys(move || repaint.request_repaint());
             self.player = Some(p);
