@@ -71,6 +71,12 @@ pub struct State {
     /// What shuffle's deal knows of the queue's songs, by uri (see `shuffle::deal`):
     /// gathered before the state is locked, as a list is played or shuffle turned on.
     hints: std::collections::HashMap<String, crate::shuffle::Hint>,
+    /// Songs that play once, by uri, not each time Repeat goes round: the ones the
+    /// listener queued (Add to queue, Play next), autoplay's and smart shuffle's.
+    /// Repeat loops what plays from the list (see `drop_once`).
+    once: std::collections::HashSet<String>,
+    /// The last `step` went round to the start again (under Repeat: all).
+    lapped: bool,
 }
 
 /// Smart shuffle's bookkeeping (see `State::smart_fill`).
@@ -276,6 +282,7 @@ impl State {
     fn suggest_at(&mut self, at: usize, t: Track) {
         let pos = (self.order[at - 1] + 1).min(self.queue.len());
         self.smart.songs.insert(t.uri.clone());
+        self.once.insert(t.uri.clone());
         self.queue.insert(pos, t);
         for h in self.order.iter_mut().filter(|h| **h >= pos) {
             *h += 1;
@@ -391,6 +398,8 @@ impl State {
         self.mine = queue[index + 1..index + 1 + n].iter().map(|t| t.uri.clone()).collect();
         self.queue = queue;
         self.fresh_run();
+        // (What anyone queued themselves still plays once.)
+        self.once.extend(self.mine.iter().cloned());
         self.select(index);
         if self.shuffle {
             // (Shuffled, the songs queued still come first, in their order.)
@@ -465,6 +474,7 @@ impl State {
         self.picks.new_run();
         let on = self.smart.on;
         self.smart = Smart { on, ..Default::default() };
+        self.once.clear();
     }
 
     /// Takes one upcoming song out of the queue. One autoplay picked isn't picked
@@ -542,6 +552,7 @@ impl State {
         }
         // (Each counts as itself, not as the list that ran out: see `jump`.)
         self.auto.extend(add.iter().map(|t| t.uri.clone()));
+        self.once.extend(add.iter().map(|t| t.uri.clone()));
         self.append(add);
     }
 
@@ -698,15 +709,46 @@ impl State {
     }
 
     /// The index that would follow the current one in plain (unshuffled) order.
+    /// Round again under Repeat: all, it starts with the list's first song (songs that
+    /// play once don't come round again).
     fn linear_next(&self) -> Option<usize> {
         let next = self.index? + 1;
         if next < self.queue.len() {
             Some(next)
         } else if self.repeat == Repeat::All && !self.queue.is_empty() {
-            Some(0)
+            Some((0..self.queue.len()).find(|&i| self.loops(i)).unwrap_or(0))
         } else {
             None
         }
+    }
+
+    /// Whether queue entry `i` comes round again under Repeat: all: a song of the list,
+    /// not one that plays once (unless the queue is nothing else: then all of it does).
+    fn loops(&self, i: usize) -> bool {
+        self.queue.get(i).is_some_and(|t| !self.once.contains(&t.uri)) || !self.queue.iter().any(|t| !self.once.contains(&t.uri))
+    }
+
+    /// Gone round under Repeat: all: the songs that play once are heard (every one is
+    /// behind, at the end of a round) and leave the queue, so the next round, and what
+    /// is shown to come, is the list's alone. `keep` is the song to start; its place
+    /// after is given.
+    fn drop_once(&mut self, keep: usize) -> usize {
+        if !self.queue.iter().any(|t| !self.once.contains(&t.uri)) {
+            return keep;
+        }
+        let mut keep = keep;
+        let gone: Vec<usize> = (0..self.queue.len()).rev().filter(|&i| i != keep && self.once.contains(&self.queue[i].uri)).collect();
+        for i in gone {
+            let uri = self.queue[i].uri.clone();
+            self.take_out(i);
+            if i < keep {
+                keep -= 1;
+            }
+            self.once.remove(&uri);
+            self.auto.remove(&uri);
+            self.smart.songs.remove(&uri);
+        }
+        keep
     }
 
     /// The next `count` tracks in the order they will play.
@@ -716,7 +758,13 @@ impl State {
         let order: Vec<usize> = if self.shuffle {
             self.upcoming().into_iter().take(count).collect()
         } else {
-            (1..=count).map(|n| cur + n).map(|i| if self.repeat == Repeat::All && len > 0 { i % len } else { i }).filter(|i| *i < len && *i != cur).collect()
+            // Then, under Repeat: all, round after round of the list's songs.
+            let mut order: Vec<usize> = (cur + 1..len).take(count).collect();
+            let lap: Vec<usize> = (0..len).filter(|&i| i != cur && self.loops(i)).collect();
+            while self.repeat == Repeat::All && !lap.is_empty() && order.len() < count {
+                order.extend(lap.iter().take(count - order.len()));
+            }
+            order
         };
         order.into_iter().map(|i| self.queue[i].clone()).collect()
     }
@@ -752,6 +800,7 @@ impl State {
         // under Repeat deals afresh) unless it finds one, so the songs to come stay
         // as they were and the next is tried just as without a refusal.
         let mut next = None;
+        self.lapped = false;
         if youtube::refused() {
             let before = (self.at, self.order.clone());
             let mut walked = self.step();
@@ -771,11 +820,13 @@ impl State {
             if next.is_none() {
                 self.index = Some(cur);
                 (self.at, self.order) = before;
+                self.lapped = false;
             }
         }
         let next = next.or_else(|| self.step());
         match next {
             Some(i) => {
+                let i = if std::mem::take(&mut self.lapped) { self.drop_once(i) } else { i };
                 self.select(i);
                 true
             }
@@ -801,19 +852,20 @@ impl State {
                 if self.order.len() > 1 {
                     self.order.rotate_left(1);
                 }
-                // Smart shuffle's suggestions all played: the new round is the list's,
-                // with new ones mixed in as it goes.
-                if self.smart.on && self.order.iter().any(|&i| !self.smart.songs.contains(&self.queue[i].uri)) {
-                    let songs = &self.smart.songs;
-                    let queue = &self.queue;
-                    self.order.retain(|&i| !songs.contains(&queue[i].uri));
-                }
+                // The new round is the list's: what plays once was heard (see
+                // `drop_once`); smart shuffle mixes new suggestions in as it goes.
+                let loops: Vec<bool> = self.order.iter().map(|&i| self.loops(i)).collect();
+                let mut keep = loops.iter();
+                self.order.retain(|_| *keep.next().unwrap_or(&true));
+                self.lapped = true;
                 Some(self.order[0])
             } else {
                 None
             }
         } else {
-            self.linear_next()
+            let next = self.linear_next();
+            self.lapped |= next.is_some_and(|i| self.index.is_some_and(|cur| i <= cur));
+            next
         }
     }
 }
@@ -976,6 +1028,8 @@ impl PlayerHandle {
             voice: None,
             smart: Default::default(),
             hints: Default::default(),
+            once: Default::default(),
+            lapped: false,
         }));
         let mixer = mixer::find(None).ok_or("No audio mixer available")?(MixerConfig { volume_ctrl: librespot_playback::config::VolumeCtrl::Linear, ..MixerConfig::default() })
             .map_err(|e| e.to_string())?;
@@ -1223,7 +1277,7 @@ impl PlayerHandle {
         if tracks.is_empty() || crate::along::ask(crate::along::Ask::Queue(tracks.clone(), false)) {
             return;
         }
-        self.queue_all_mine(tracks);
+        self.queue_all_mine(tracks, true);
     }
 
     /// Adds the rest of a list that is playing to the end of the queue (songs that
@@ -1238,14 +1292,19 @@ impl PlayerHandle {
             self.append_list(tracks);
             return;
         }
-        self.queue_all_mine(tracks);
+        self.queue_all_mine(tracks, false);
     }
 
-    fn queue_all_mine(&self, tracks: Vec<Track>) {
+    /// `once`: queued by the listener (Add to queue), not the list going on: played
+    /// once, not each time Repeat goes round.
+    fn queue_all_mine(&self, tracks: Vec<Track>, once: bool) {
         let mut s = self.state.locked();
         s.drop_auto();
         let mut start = false;
         for t in tracks {
+            if once {
+                s.once.insert(t.uri.clone());
+            }
             start |= s.queue_mine(t);
         }
         if start {
@@ -1264,6 +1323,8 @@ impl PlayerHandle {
         s.drop_auto();
         // Play next goes before the listener's own queue; Add to queue after it, and
         // either way ahead of the rest of the playlist or page that was started.
+        // (Played once: Repeat doesn't bring it round again.)
+        s.once.insert(track.uri.clone());
         let start = if next {
             // (Their own too: what's added after it goes after it.)
             let uri = track.uri.clone();
@@ -2618,6 +2679,8 @@ mod tests {
             voice: None,
             smart: Default::default(),
             hints: Default::default(),
+            once: Default::default(),
+            lapped: false,
         }
     }
 
@@ -2844,6 +2907,113 @@ mod tests {
         assert_ne!(s.index, last);
         assert_eq!(s.upcoming().len(), 4);
     }
+
+    /// Plays `n` songs on, each ended by itself: the songs heard, in turn. Before each,
+    /// what was shown next is checked to be what plays.
+    fn heard(s: &mut State, n: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        for _ in 0..n {
+            let shown = s.coming(1).pop().map(|t| t.uri);
+            assert!(s.advance(true));
+            let now = s.current().unwrap().uri.clone();
+            // (Repeat one shows what would follow it, as it always has.)
+            if let Some(shown) = shown.filter(|_| s.repeat != Repeat::Track) {
+                assert_eq!(shown, now, "shown next, then played");
+            }
+            out.push(now);
+        }
+        out
+    }
+
+    /// The listener queues a song (as `PlayerHandle::enqueue` does).
+    fn add_to_queue(s: &mut State, uri: &str) {
+        s.once.insert(uri.into());
+        s.drop_auto();
+        s.queue_mine(song(uri));
+    }
+
+    #[test]
+    fn repeat_all_goes_round_the_list_and_queued_songs_play_once() {
+        for shuffle in [false, true] {
+            let mut s = state(4);
+            s.repeat = Repeat::All;
+            s.set_shuffle(shuffle);
+            add_to_queue(&mut s, "mine");
+            s.insert_next(song("next"));
+            s.once.insert("next".into());
+            let played = heard(&mut s, 15);
+            assert_eq!(played.iter().filter(|u| *u == "mine").count(), 1, "shuffle {shuffle}: {played:?}");
+            assert_eq!(played.iter().filter(|u| *u == "next").count(), 1, "shuffle {shuffle}: {played:?}");
+            // Round after round, the list's songs alone, every one each round.
+            // (The first round: the song playing, the two queued and three more.)
+            let tail = &played[5..13];
+            for t in ["t0", "t1", "t2", "t3"] {
+                assert_eq!(tail.iter().filter(|u| *u == t).count(), 2, "shuffle {shuffle}: {played:?}");
+            }
+            // What's shown to come is the list's too.
+            assert!(s.coming(10).iter().all(|t| t.uri.starts_with('t')), "shuffle {shuffle}");
+            assert_eq!(s.queue.len(), 4);
+        }
+    }
+
+    #[test]
+    fn repeat_all_doesnt_bring_autoplays_songs_round_again() {
+        let mut s = state(2);
+        let un = |_: &Track| false;
+        heard(&mut s, 1);
+        s.picks.keep_first(vec![song("p1"), song("p2")]);
+        s.fill_picks(true, &un);
+        assert_eq!(up_next(&s), ["p1", "p2"]);
+        // Repeat turned on afterwards: they play out, then the list goes round alone.
+        s.repeat = Repeat::All;
+        let played = heard(&mut s, 7);
+        assert_eq!(played, ["p1", "p2", "t0", "t1", "t0", "t1", "t0"]);
+    }
+
+    #[test]
+    fn a_queue_of_nothing_but_queued_songs_still_goes_round() {
+        let mut s = state(0);
+        s.index = None;
+        s.repeat = Repeat::All;
+        add_to_queue(&mut s, "a");
+        add_to_queue(&mut s, "b");
+        assert_eq!(heard(&mut s, 3), ["b", "a", "b"]);
+    }
+
+    #[test]
+    fn smart_shuffles_suggestions_are_fresh_each_round() {
+        let mut s = state(8);
+        s.repeat = Repeat::All;
+        s.picks.keep_first((0..40).map(|i| song(&format!("x{i}"))).collect());
+        s.set_smart(true, &|_| false);
+        let mut played = Vec::new();
+        for _ in 0..30 {
+            played.extend(heard(&mut s, 1));
+            // (As each song starts: more mixed in from those waiting.)
+            s.smart_fill(&|_| false);
+        }
+        let mut suggested: Vec<&String> = played.iter().filter(|u| u.starts_with('x')).collect();
+        let n = suggested.len();
+        assert!(n >= 5, "{played:?}");
+        suggested.sort();
+        suggested.dedup();
+        assert_eq!(suggested.len(), n, "none heard twice: {played:?}");
+        // The list's songs go round evenly.
+        for i in 0..8 {
+            let c = played.iter().filter(|u| **u == format!("t{i}")).count();
+            assert!((2..=4).contains(&c), "t{i} {c}: {played:?}");
+        }
+    }
+
+    #[test]
+    fn repeat_one_is_as_it_was() {
+        let mut s = state(3);
+        s.repeat = Repeat::Track;
+        add_to_queue(&mut s, "mine");
+        assert_eq!(heard(&mut s, 3), ["t0", "t0", "t0"]);
+        assert!(skip(&mut s));
+        assert_eq!(s.current().unwrap().uri, "mine");
+    }
 }
 
 /// Autoplay's steady ten (see `autoplay`), driven song by song with a clock and
@@ -2909,6 +3079,8 @@ mod steady_ten {
                 voice: None,
                 smart: Default::default(),
                 hints: Default::default(),
+                once: Default::default(),
+                lapped: false,
             };
             Sim { s, way, on: true, now: 0, flying: Vec::new(), latency, asks: Vec::new(), made: 0, unwanted: HashSet::new(), script: Vec::new(), gated: false }
         }
