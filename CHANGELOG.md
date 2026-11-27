@@ -6,6 +6,22 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0-beta.10
+
+Smart shuffle, a better shuffle, and repeat that works the way you'd expect.
+
+### New
+- **Smart shuffle**: The shuffle button now goes off, shuffle, smart shuffle. Smart shuffle mixes songs like the playlist into your shuffle, about one every three or four songs, marked with a sparkle in Next up so you can see them coming. Like one to keep it in Liked Songs, or remove it from the queue.
+
+### Improved
+- **Shuffle**: Shuffle keeps the same artist from playing twice in a row where it can, plays songs you often skip later, and brings up songs you haven't heard in a while sooner. Every song still plays once per pass.
+- **Repeat**: Repeat all loops only the playlist. Songs you added to the queue, autoplay's picks and smart shuffle's suggestions play once. Previous on the first song goes back to the playlist's last.
+- **Shuffle and repeat are remembered**: noobify starts with shuffle and repeat as you left them.
+- **New look for new listeners**: noobify now starts on the Clear theme. Your theme stays as it is.
+- **Welcome tour**: Listeners updating from 0.5.0-beta.8 or earlier get the welcome tour once. You can skip it at any step.
+- **Party recap**: Copy image no longer makes the card jump, and the card's frame fits it with the scroll bar inside.
+- **Memory**: noobify no longer slowly grows in memory over a long session.
+
 ## 0.5.0-beta.9
 
 Party recaps as cards, artists in search, a queue that never runs dry, and noobify going easier on YouTube.
