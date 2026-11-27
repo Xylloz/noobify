@@ -291,6 +291,12 @@ impl App {
         });
     }
 
+    /// Whether the first screen is at its folder step.
+    #[cfg(feature = "e2e")]
+    pub(crate) fn welcome_folders(&self) -> bool {
+        self.welcome.folders.is_some()
+    }
+
     /// The three ways in.
     fn ways(&mut self, ui: &mut Ui, small: bool) {
         let p = pal();
@@ -356,6 +362,17 @@ impl App {
         if let Some(n) = &self.notice {
             ui.add_space(12.0);
             ui.vertical_centered(|ui| ui.label(RichText::new(crate::said::short(n, "Spotify")).font(font(12.5)).color(theme::danger())));
+        }
+        // (A test's click, off-screen: the way it names, as if clicked.)
+        #[cfg(feature = "e2e")]
+        crate::e2e::shown("welcome", if offline && !self.signing_in { "offline-first" } else { "three-ways" });
+        #[cfg(feature = "e2e")]
+        if picked.is_none() {
+            picked = match crate::e2e::asked("welcome").as_deref() {
+                Some("without") if !offline => Some(Picked::Without),
+                Some("offline") => Some(Picked::Offline),
+                _ => None,
+            };
         }
         // Another way taken while the sign-in waits drops it first.
         if self.signing_in && matches!(picked, Some(Picked::Without | Picked::Offline | Picked::Cancel)) {
@@ -495,6 +512,10 @@ impl App {
         });
         ui.add_space(12.0);
         ui.label(RichText::new("MP3, FLAC, WAV, M4A, OGG, Opus and more. Drop a folder on the window any time to add it.").font(font(12.0)).color(p.dim));
+        #[cfg(feature = "e2e")]
+        if go.is_none() {
+            go = crate::e2e::asked("folders").map(|which| which == "start");
+        }
         if back_click.clicked() {
             take_offline_step(OfflineStep::Back);
             self.welcome.folders = None;

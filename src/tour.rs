@@ -233,6 +233,8 @@ impl App {
     /// have marked where their parts are by now.
     pub(crate) fn tour_ui(&mut self, ctx: &egui::Context) {
         let Some(mut tour) = self.tour.take() else { return };
+        #[cfg(feature = "e2e")]
+        crate::e2e::shown("tour", &format!("step {}", STEPS[tour.at].0));
         let room = ctx.content_rect();
         let holes: Vec<Rect> = STEPS[tour.at].1.iter().filter_map(|name| marked(ctx, name)).map(|r| r.expand(HOLE)).collect();
         if !tour.tried {
@@ -353,6 +355,8 @@ impl App {
             RADIO => {
                 say(ui, "Start a radio from anything: a song, an artist, an album, any playlist, or Liked Songs. It plays music like it, and keeps going as long as you listen.");
                 say(ui, "To start one, right-click a song, artist, album or playlist and choose its radio. On an album or playlist page, it's also in the ··· menu.");
+                #[cfg(feature = "e2e")]
+                crate::e2e::shown("tour", &format!("radio {:?}{}{}", self.liked(), if tour.tried { " tried" } else { "" }, if crate::net::up() { "" } else { " try-greyed" }));
                 match self.liked() {
                     Liked::Some if tour.tried => aside(ui, "Here it comes: songs like the ones you like, none you've liked already. Press play when it's ready, or carry on with the tour.", p.accent2),
                     Liked::Some => {
@@ -362,6 +366,9 @@ impl App {
                         let online = crate::net::up();
                         let tried = ui.add_enabled_ui(online, |ui| crate::views::chip(ui, "Try it on your Liked Songs", true));
                         let tried = tried.response.on_disabled_hover_text("Radio needs the internet").enabled() && tried.inner;
+                        // (A test's click, off-screen: taken only as the chip would be.)
+                        #[cfg(feature = "e2e")]
+                        let tried = tried || (online && crate::e2e::asked("tour").is_some_and(|w| w == "try"));
                         if tried
                             && let Some(radio) = crate::list_radio(crate::Kind::Liked, &crate::liked_card(), None)
                         {
