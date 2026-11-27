@@ -538,7 +538,7 @@ pub fn start() {
     if !READY {
         return;
     }
-    std::thread::spawn(|| {
+    crate::pool::spawn(|| {
         // The name and the rest settle first.
         std::thread::sleep(Duration::from_secs(60));
         loop {
@@ -616,7 +616,7 @@ pub fn open(link: &str) {
         Some(Heard::Code { code, state }) => match take_state(&mut crate::lock(&PENDING), &state, Instant::now()) {
             Ok(()) => {
                 set_status(Status::Working);
-                std::thread::spawn(move || finish(&code));
+                crate::pool::spawn(move || finish(&code));
             }
             Err(why) => set_status(Status::Failed(why)),
         },
@@ -672,7 +672,7 @@ pub fn disconnect() {
     forget(&t.refresh);
     *crate::lock(&PENDING) = None;
     set_status(Status::Idle);
-    std::thread::spawn(move || {
+    crate::pool::spawn(move || {
         let _one = crate::lock(&WORK);
         let site = crate::along::site();
         // (Refreshed for it, the newer token is the one to give back.)

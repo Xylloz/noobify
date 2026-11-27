@@ -185,7 +185,7 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), heard
         return Vec::new();
     }
     // The upload the song is heard from and Spotify's own words, asked at once.
-    let ((upload, heard_secs), own) = std::thread::scope(|s| {
+    let ((upload, heard_secs), own) = crate::pool::scope(|s| {
         let own = s.spawn(|| spotify(t).filter(|l| l.iter().any(|l| !l.1.is_empty())));
         (heard_from(t), own.join().ok().flatten())
     });
@@ -220,7 +220,7 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), heard
     // timed against those instead of trusting the record's clock.
     let mut captions = None;
     if let Some(id) = upload.as_deref() {
-        let (caps, mut found) = std::thread::scope(|s| {
+        let (caps, mut found) = crate::pool::scope(|s| {
             let caps = s.spawn(|| crate::captions::fetch(id));
             let found = list(format!("search?track_name={}&artist_name={}", encode(&title), encode(&artist)));
             (caps.join().ok().flatten(), found)

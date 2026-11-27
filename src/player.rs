@@ -532,7 +532,7 @@ impl State {
         // hearing it to the end.
         let at = self.position_ms();
         if let Some(t) = self.queue.get(cur).filter(|_| auto || (1500..30_000).contains(&at)).cloned() {
-            std::thread::spawn(move || crate::dig::heard_out(&t, !auto));
+            crate::pool::spawn(move || crate::dig::heard_out(&t, !auto));
         }
         // While YouTube refuses this computer, songs that would have to come from it
         // are passed over for the next one that plays without it (on this PC, or
@@ -782,7 +782,7 @@ impl PlayerHandle {
             spotify_heard: (0, None),
             waiting: None,
         };
-        std::thread::spawn(move || rt.block_on(engine.run(rx)));
+        crate::pool::spawn(move || rt.block_on(engine.run(rx)));
         let handle = Self { state, tx, loads, chosen, mixer, volume: volume_bits };
         handle.set_volume(volume);
         let _ = handle.tx.send(Cmd::Connect);
@@ -1069,7 +1069,7 @@ impl PlayerHandle {
         }
         static STARTED: std::sync::Once = std::sync::Once::new();
         STARTED.call_once(|| {
-            std::thread::spawn(hotkeys);
+            crate::pool::spawn(hotkeys);
         });
     }
 
@@ -1362,7 +1362,7 @@ impl Engine {
                     self.state.locked().loading = true;
                 }
                 let (tx, loads, state, notify) = (self.tx.clone(), self.loads.clone(), self.state.clone(), self.notify.clone());
-                std::thread::spawn(move || {
+                crate::pool::spawn(move || {
                     if let Err(e) = youtube::use_version(&track, want) {
                         state.locked().error = Some(e);
                     }
@@ -1478,7 +1478,7 @@ impl Engine {
             match crate::along::found(&track) {
                 None => {
                     let (tx, loads) = (self.tx.clone(), self.loads.clone());
-                    std::thread::spawn(move || {
+                    crate::pool::spawn(move || {
                         crate::along::look_for(&track);
                         if loads.load(Ordering::SeqCst) == n {
                             let _ = tx.send(Cmd::LoadCurrent(n));
@@ -1635,7 +1635,7 @@ impl Engine {
                 // itself says how long it is, as soon as enough of it is here.
                 if let Some(track) = s.current().filter(|t| t.duration_ms == 0).cloned() {
                     let (state, notify) = (self.state.clone(), self.notify.clone());
-                    std::thread::spawn(move || {
+                    crate::pool::spawn(move || {
                         for _ in 0..8 {
                             if let Some(ms) = youtube::length_of(&track) {
                                 let mut s = state.locked();
@@ -1653,7 +1653,7 @@ impl Engine {
                 // a link to their page) and its album known; the uploader is kept.
                 if let Some(track) = s.current().filter(|t| t.album_id.is_empty() && youtube::is_track(&t.uri)).cloned() {
                     let (state, notify) = (self.state.clone(), self.notify.clone());
-                    std::thread::spawn(move || {
+                    crate::pool::spawn(move || {
                         let (artist, title, sure) = crate::lyrics::wanted(&track);
                         // Uploads are titled either way round.
                         let Some(found) = Some(()).filter(|_| sure).and_then(|_| crate::catalog::find(&artist, &title).or_else(|| crate::catalog::find(&title, &artist))) else { return };
@@ -1727,7 +1727,7 @@ impl Engine {
         let spotify = if cur.uri.starts_with("spotify:track:") { self.radio(&cur.uri).await.unwrap_or_default() } else { Vec::new() };
         // YouTube's answer takes a few seconds; the player must stay responsive.
         let (state, notify, tx) = (self.state.clone(), self.notify.clone(), self.tx.clone());
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let similar = if youtube::is_track(&cur.uri) { crate::dig::similar(&cur) } else { spotify };
                 crate::dig::radio(&cur, similar)
@@ -2164,7 +2164,7 @@ fn keep_known(found: Vec<(String, Track)>) {
     // moment to write, and lookups must not wait on it.
     static WRITING: AtomicBool = AtomicBool::new(false);
     if !WRITING.swap(true, Ordering::SeqCst) {
-        std::thread::spawn(|| {
+        crate::pool::spawn(|| {
             std::thread::sleep(std::time::Duration::from_secs(10));
             WRITING.store(false, Ordering::SeqCst);
             let copy = with_known(|known| known.clone());

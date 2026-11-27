@@ -96,7 +96,7 @@ pub fn start() {
     if crate::args::all().any(|a| a == "--discord") {
         wake();
     }
-    std::thread::spawn(|| {
+    crate::pool::spawn(|| {
         let mut pipe: Option<Pipe> = None;
         let mut next_try = Instant::now();
         // What Discord was last told, or nothing yet on this connection.
@@ -553,7 +553,7 @@ fn join(secret: &str) {
     let track = crate::api::Track { uri: uri.to_owned(), name: name.to_owned(), artists: artists.to_owned(), duration_ms: dur.parse().unwrap_or(0), ..Default::default() };
     log::info!("discord: listening along to {} by {}", track.name, track.artists);
     let uri = uri.to_owned();
-    std::thread::spawn(move || {
+    crate::pool::spawn(move || {
         player.play_tracks(vec![track], 0);
         // Once it plays, to where the friend is now.
         let began = Instant::now();

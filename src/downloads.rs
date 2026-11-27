@@ -451,7 +451,7 @@ const RESTING: Duration = Duration::from_secs(300);
 fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        std::thread::spawn(run);
+        crate::pool::spawn(run);
     });
 }
 

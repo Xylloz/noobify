@@ -588,7 +588,7 @@ pub fn missing(uri: &str) -> bool {
         if sought.get(uri).is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(60)) {
             sought.insert(uri.to_owned(), std::time::Instant::now());
             let uri = uri.to_owned();
-            std::thread::spawn(move || {
+            crate::pool::spawn(move || {
                 if find(&uri, first).is_some() {
                     forget_missing(&uri);
                 }

@@ -142,7 +142,7 @@ fn backdrop(ctx: &egui::Context, r: &Recap) -> Option<egui::TextureHandle> {
             }
         }
         let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let image = collage(&covers, p.bg, p.light());
             if let Some((_, s)) = MADE.lock().unwrap().iter_mut().find(|(k, _)| *k == key) {
                 *s = State::Made(image);

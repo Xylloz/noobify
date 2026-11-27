@@ -353,7 +353,7 @@ fn some_at_a_time<T: Send>(jobs: Vec<Box<dyn FnOnce() -> T + Send + '_>>) -> Vec
     let mut jobs = jobs.into_iter().peekable();
     while jobs.peek().is_some() {
         let batch: Vec<_> = jobs.by_ref().take(8).collect();
-        std::thread::scope(|s| {
+        crate::pool::scope(|s| {
             let running: Vec<_> = batch.into_iter().map(|job| s.spawn(job)).collect();
             out.extend(running.into_iter().filter_map(|j| j.join().ok()));
         });
@@ -385,7 +385,7 @@ fn playable(src: &impl Sources, asks: &Asks, artist: &str, title: &str) -> Optio
 /// to make playable.
 fn gather(src: &impl Sources, seed: &Track, station: &(dyn Fn() -> Vec<Track> + Sync), asks: &Asks, turn: usize, picks: usize) -> Found {
     let (artist, title, _) = crate::lyrics::wanted(seed);
-    let (listeners, after, catalogue, (own, adjacent), spotify) = std::thread::scope(|s| {
+    let (listeners, after, catalogue, (own, adjacent), spotify) = crate::pool::scope(|s| {
         let listeners = s.spawn(|| {
             let pairs = src.similar_tracks(&artist, &title);
             let mut pairs: Vec<(String, String)> = if pairs.is_empty() {
@@ -531,7 +531,7 @@ fn list_station(src: &impl Sources, songs: &[Track], plays: &HashMap<String, u32
     let mut found = Found::default();
     // Two seeds at a time, each at most eight lookups at once.
     for pair in list_seeds(songs, plays, LIST_SEEDS).chunks(2) {
-        let arounds: Vec<Found> = std::thread::scope(|s| {
+        let arounds: Vec<Found> = crate::pool::scope(|s| {
             let jobs: Vec<_> = pair.iter().map(|seed| s.spawn(|| gather(src, seed, &|| station(&seed.uri), &asks, turn, LIST_PICKS))).collect();
             jobs.into_iter().filter_map(|j| j.join().ok()).collect()
         });

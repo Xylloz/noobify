@@ -102,7 +102,7 @@ static TESTING: AtomicBool = AtomicBool::new(false);
 pub fn from_args() {
     if let Some(id) = crate::args::all().skip_while(|a| a != "--share").nth(1).filter(|_| crate::offscreen()) {
         TESTING.store(true, Ordering::Relaxed);
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let player = loop {
                 match crate::remote::player() {
                     Some(p) => break p,
@@ -134,7 +134,7 @@ pub fn from_args() {
     let Some(door) = args.next().filter(|_| crate::offscreen()) else { return };
     let token = args.next().filter(|t| !t.starts_with("--")).unwrap_or_default();
     TESTING.store(true, Ordering::Relaxed);
-    std::thread::spawn(move || {
+    crate::pool::spawn(move || {
         while crate::remote::player().is_none() {
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -653,7 +653,7 @@ fn start_when_ready() {
     };
     note(&format!("the party starts the song together, {} ms after it was chosen{}", waited.as_millis() + START_LEAD as u128, if here && everyone { String::new() } else { format!(" (not waiting for {} any longer)", late.join(", ")) }));
     WAKE.notify_one();
-    std::thread::spawn(move || {
+    crate::pool::spawn(move || {
         std::thread::sleep(Duration::from_millis(START_LEAD as u64));
         let_go(&uri);
     });
@@ -666,7 +666,7 @@ pub fn start() {
     STARTED_SHARING.call_once(|| {
         // (A panic in one round doesn't end them all: this is what holds the room again
         // once the thread holding it is gone, see `keep_hosting`.)
-        std::thread::spawn(|| loop {
+        crate::pool::spawn(|| loop {
             std::thread::sleep(Duration::from_secs(1));
             let _ = std::panic::catch_unwind(|| {
                 share_playing();
@@ -691,7 +691,7 @@ fn keep_hosting() {
     if cfg!(test) || DEMO.load(Ordering::Relaxed) || HOSTING.swap(true, Ordering::AcqRel) {
         return;
     }
-    std::thread::spawn(|| {
+    crate::pool::spawn(|| {
         // Should this thread fall over, the next share starts another: one that never
         // let go of `HOSTING` would leave the room unheld for good, every knock at its
         // door turned away.
@@ -2257,7 +2257,7 @@ fn face_later(id: &str, pic: Option<&str>, hand_on: bool) {
     static JOBS: std::sync::OnceLock<std::sync::mpsc::SyncSender<Job>> = std::sync::OnceLock::new();
     let jobs = JOBS.get_or_init(|| {
         let (jobs, todo) = std::sync::mpsc::sync_channel::<Job>(2 * (MOST_IN_A_PARTY + 1));
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             for (id, pic, hand_on, party) in todo {
                 let pic = pic.as_deref().and_then(unbase64).and_then(|b| crate::profile::shrunk(&b, 128));
                 if FACES_FOR.load(Ordering::Relaxed) != party {
@@ -2446,7 +2446,7 @@ pub fn knock(door: &str, song: &str, pass: &str) {
     }
     let door = door.to_owned();
     let pass = if fits_pass(pass) { pass.to_owned() } else { String::new() };
-    std::thread::spawn(move || {
+    crate::pool::spawn(move || {
         let said = knock_at(&door, &pass, &stop);
         let mut k = KNOCKING.lock().unwrap();
         if k.as_ref().is_some_and(|(d, ..)| *d == door) {
@@ -2586,7 +2586,7 @@ fn obey(ask: &Value) {
         match found(&t) {
             None => {
                 let ask = ask.clone();
-                std::thread::spawn(move || {
+                crate::pool::spawn(move || {
                     look_for(&t);
                     obey(&ask);
                 });
@@ -3084,6 +3084,7 @@ pub fn follow(room: Room) {
     *FOLLOWING.lock().unwrap() = Some(f.clone());
     // Nothing of its own is shared while it follows.
     *SHARED.lock().unwrap() = None;
+    // (A thread of its own, not a kept one: `CARRYING` marks it for good.)
     std::thread::spawn(move || listen(f, asked));
 }
 

@@ -248,7 +248,7 @@ impl App {
     /// that went. The file dialog waits on a thread of its own.
     pub(crate) fn pick_picture(&self, ctx: &egui::Context, pick: bool) {
         let (tx, wake) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let path = if pick {
                 let Some(path) = rfd::FileDialog::new().set_title("Pick a picture of you").add_filter("Pictures", &["jpg", "jpeg", "png", "gif", "webp"]).pick_file() else { return };
                 Some(path)
@@ -690,7 +690,7 @@ impl App {
             }
             ui.add_space(10.0);
             if chip(ui, "Clear all but saved", false) {
-                std::thread::spawn(crate::bank::clear_unsaved);
+                crate::pool::spawn(crate::bank::clear_unsaved);
                 cleared = Some("Cleared all but your saved and liked songs");
             }
         });
@@ -710,7 +710,7 @@ impl App {
         row(ui, "Downloads", &format!("Songs you download go to {}.", folder.display()), |ui| {
             if chip(ui, "Change", false) {
                 let (start, ctx) = (folder.clone(), ctx.clone());
-                std::thread::spawn(move || {
+                crate::pool::spawn(move || {
                     if let Some(picked) = rfd::FileDialog::new().set_directory(&start).pick_folder() {
                         config::update(|c| c.download_dir = picked.display().to_string());
                         ctx.request_repaint();
@@ -913,7 +913,7 @@ impl App {
                 // Last.fm's page opens in the browser; the account is picked up
                 // here as soon as noobify is approved on it.
                 let (tx, wake) = (self.tx.clone(), ctx.clone());
-                std::thread::spawn(move || {
+                crate::pool::spawn(move || {
                     let said = match crate::lastfm::start_connect() {
                         Err(e) => e,
                         Ok((page, token)) => {

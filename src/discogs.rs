@@ -472,7 +472,7 @@ fn draw(w: &Wanted, token: &str, have: &[String]) -> Result<Vec<Track>, String> 
     let rare = w.rarity > 0;
     let hits = chosen(found.hits, under, looks(!token.is_empty(), rare), chance());
     // Each release with whether it names a video for one of its songs.
-    let looked: Vec<(bool, Vec<Track>)> = std::thread::scope(|s| {
+    let looked: Vec<(bool, Vec<Track>)> = crate::pool::scope(|s| {
         let inside = |hit: &Hit| {
             let r = looked_up(hit.id, token)?;
             let sure = sure(hit.id, &r);

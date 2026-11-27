@@ -940,7 +940,7 @@ pub fn ahead(next: &Track, wake: impl Fn() + Send + Sync + 'static) {
         asked.clone_from(&next.uri);
     }
     let next = next.clone();
-    std::thread::spawn(move || {
+    crate::pool::spawn(move || {
         let Some(picture) = known_picture(&next) else { return };
         let at = start_in(&next, &picture, voice(&next).is_some());
         let mut ready = READY.lock().unwrap();
@@ -1484,7 +1484,7 @@ impl Video {
         open.push((id.to_owned(), Arc::downgrade(&shared)));
         drop(open);
         let (job, id) = (shared.clone(), id.to_owned());
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             if work(&job, &id, &wake).is_none() && !job.stop.load(Ordering::Relaxed) {
                 job.failed.store(true, Ordering::Relaxed);
                 crate::trace("video: could not be shown");
@@ -1668,7 +1668,7 @@ fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Option<Fetch> {
     // on after `FIRST_WORD`, or as soon as the video is stopped.
     let (said, heard) = std::sync::mpsc::channel();
     if let Some(out) = child.stdout.take() {
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let mut first = String::new();
             let read = std::io::BufReader::new(out).read_line(&mut first);
             let _ = said.send(read.ok().filter(|n| *n > 0).map(|_| first));
@@ -1698,7 +1698,7 @@ fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Option<Fetch> {
     }
     let (done, ok, cancel) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
     let (d, o, c, job, file) = (done.clone(), ok.clone(), cancel.clone(), s.clone(), path.clone());
-    std::thread::spawn(move || {
+    crate::pool::spawn(move || {
         let good = loop {
             // (Stopped too once YouTube starts limiting noobify: a picture is an extra,
             // and nothing at all is asked of YouTube then, not even what was under way.)
@@ -1734,7 +1734,7 @@ fn maybe_upgrade(s: &Arc<Shared>, id: &str, now: &Fetch) {
     }
     s.upgraded.store(true, Ordering::Relaxed);
     let (job, id, (cur_tier, cur_h)) = (s.clone(), id.to_owned(), (now.tier, now.h));
-    std::thread::spawn(move || {
+    crate::pool::spawn(move || {
         match fetch(&job, &id, tier) {
             Some(f) if f.h > cur_h => *job.better.lock().unwrap() = Some(f),
             // The video comes no sharper: not asked again.
@@ -1825,7 +1825,7 @@ fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()
         let grow = || s.want_px.load(Ordering::Relaxed) as f32 > out_h as f32 * 1.15 && (out_h as f32) < now.h - 1.0;
         let (child, over, cut) = (Mutex::new(child), AtomicBool::new(false), AtomicBool::new(false));
         let mut count = 0u32;
-        std::thread::scope(|scope| {
+        crate::pool::scope(|scope| {
             scope.spawn(|| {
                 while !over.load(Ordering::Relaxed) {
                     if stopped() || s.restart.load(Ordering::Relaxed) || swap() || grow() {
@@ -2203,7 +2203,7 @@ mod tests {
         let (done, ok, cancel) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         // About 2.5 MB a second: the whole minute takes around nine seconds.
         let (d, o, path, bytes) = (done.clone(), ok.clone(), file.clone(), whole.len());
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             use std::io::Write;
             let mut out = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
             for piece in whole.chunks(128 * 1024) {
@@ -2220,7 +2220,7 @@ mod tests {
         let video = Video { shared: s.clone() };
         let (ended_tx, ended) = std::sync::mpsc::channel();
         let job = s.clone();
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let _ = ended_tx.send(play(&job, "test", arriving, &|| {}));
         });
         let written = || std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0) as f32 / bytes as f32;

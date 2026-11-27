@@ -85,7 +85,7 @@ pub fn fetching(path: &Path, stop: &AtomicBool) {
 
 /// Says when the song shown changes, and when its sound starts.
 fn watch(player: crate::player::PlayerHandle) {
-    std::thread::spawn(move || {
+    crate::pool::spawn(move || {
         let (mut shown, mut played, mut knock) = (None, None, None);
         loop {
             std::thread::sleep(Duration::from_millis(5));
@@ -116,7 +116,7 @@ pub fn start() {
     if !crate::offscreen() {
         return;
     }
-    std::thread::spawn(|| {
+    crate::pool::spawn(|| {
         let player = loop {
             match crate::remote::player() {
                 Some(p) => break p,

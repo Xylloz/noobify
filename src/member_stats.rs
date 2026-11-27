@@ -301,7 +301,7 @@ pub fn heard(v: &Value, from: &str) {
             }
             let from = from.to_owned();
             // (Reading the listening log takes a moment: not on the room's thread.)
-            std::thread::spawn(move || {
+            crate::pool::spawn(move || {
                 crate::along::pass(&from, answer());
             });
         }
@@ -357,12 +357,12 @@ fn poll(me: &str) -> Option<Duration> {
         a.poll(Instant::now(), |id| {
             if id == me {
                 let id = id.to_owned();
-                std::thread::spawn(move || heard(&answer(), &id));
+                crate::pool::spawn(move || heard(&answer(), &id));
                 return true;
             }
             if crate::along::demo() {
                 let id = id.to_owned();
-                std::thread::spawn(move || {
+                crate::pool::spawn(move || {
                     std::thread::sleep(Duration::from_millis(700));
                     // (Taken as it is, not read as a word from the room would be: its
                     // covers are the demo's pictures on this PC, which that drops.)
@@ -467,7 +467,7 @@ pub fn e2e_ask(name: &str, again: bool) -> Result<(), String> {
         a.open(&m.id, &m.name, Instant::now());
     });
     // (Kept going until it went: the 10 s between asks.)
-    std::thread::spawn(move || {
+    crate::pool::spawn(move || {
         while let Some(wait) = poll(&party.me) {
             std::thread::sleep(wait);
         }

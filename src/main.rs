@@ -28,6 +28,7 @@ mod mem;
 mod keys;
 mod panel;
 mod player;
+mod pool;
 mod probe;
 mod secrets;
 mod session;
@@ -885,7 +886,7 @@ fn main() -> eframe::Result {
     wallpaper::BEAT.store(settings.wallpaper_beat, std::sync::atomic::Ordering::Relaxed);
     output::EXTRA_DELAY_MS.store(settings.sound_delay, std::sync::atomic::Ordering::Relaxed);
     youtube::keep_current();
-    std::thread::spawn(|| {
+    crate::pool::spawn(|| {
         youtube::prune_kept();
         // Lyrics of songs not played in six months (each read marks its file used).
         let half_year = std::time::Duration::from_secs(182 * 86_400);
@@ -1007,7 +1008,7 @@ fn lastfm_similar(track: &Track) -> Vec<Track> {
     if wanted.is_empty() {
         wanted = lastfm::similar_artists(&artist, 6);
     }
-    std::thread::scope(|s| {
+    crate::pool::scope(|s| {
         let jobs: Vec<_> = wanted.iter().take(8).map(|q| s.spawn(move || youtube::search_counted(q).into_iter().next().map(|(t, _)| t))).collect();
         jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
     })
@@ -1032,7 +1033,7 @@ fn discover(track: &Track, player: &PlayerHandle, heard: &[Track]) -> Vec<Track>
     // Two ways out from this song at once: what plays after it, and songs by the
     // artists that sit next to this one.
     let turn = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as usize);
-    let (mut near, dug) = std::thread::scope(|s| {
+    let (mut near, dug) = crate::pool::scope(|s| {
         let dug = s.spawn(|| catalog::around(track, turn).1);
         let also = s.spawn(|| lastfm_similar(track));
         let mut near = similar(track);
@@ -1049,7 +1050,7 @@ fn discover(track: &Track, player: &PlayerHandle, heard: &[Track]) -> Vec<Track>
     // different pair each time, so "refresh" really finds a different batch.
     let fresh: Vec<&Track> = near.iter().filter(|t| !known_artists.contains(&lead_artist(t))).collect();
     let seeds: Vec<Track> = (0..fresh.len().min(2)).map(|i| fresh[(turn + i * fresh.len() / 2) % fresh.len()].clone()).collect();
-    let far: Vec<Vec<Track>> = std::thread::scope(|s| {
+    let far: Vec<Vec<Track>> = crate::pool::scope(|s| {
         let jobs: Vec<_> = seeds.iter().map(|seed| s.spawn(|| similar(seed))).collect();
         jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
     });
@@ -1126,7 +1127,7 @@ fn short_spotify(text: &str) -> bool {
 
 /// Where a short share link leads (its first redirect), without following it further.
 fn follow_short(url: &str) -> Option<String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false).timeout_global(Some(Duration::from_secs(8))).build().into();
+    let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false).timeout_global(Some(Duration::from_secs(8))).build());
     let answer = agent.get(url).call().ok()?;
     answer.headers().get("location")?.to_str().ok().map(str::to_owned)
 }
@@ -1250,7 +1251,7 @@ fn keep_page(file: std::path::PathBuf, page: Page) {
     if config::load().kept_pages.contains(&key) {
         fetch_missing(&page.tracks, jobs::Pri::Idle);
     }
-    std::thread::spawn(move || {
+    crate::pool::spawn(move || {
         if let Ok(json) = serde_json::to_string(&page) {
             let _ = std::fs::create_dir_all(config::dir().join("pages"));
             let _ = crate::config::save(file, json);
@@ -1602,7 +1603,7 @@ impl App {
                 youtube::preload(jobs::Pri::Idle, saved.iter().filter_map(|t| youtube::source_for(t, true)).collect());
                 // Downloads not finished last time (noobify closed, or the drive was
                 // full) go on, from each page's last copy.
-                std::thread::spawn(|| {
+                crate::pool::spawn(|| {
                     for key in config::load().kept_pages {
                         let page = snapshot_path(&key).and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| serde_json::from_str::<Page>(&s).ok());
                         if let Some(page) = page {
@@ -1677,7 +1678,7 @@ impl App {
             user: String::new(),
             playlists: {
                 // Covers and pins of playlists deleted last time go (they stay a while for undo).
-                std::thread::spawn(|| {
+                crate::pool::spawn(|| {
                     library::tidy_covers(&[]);
                     pinned::tidy();
                 });
@@ -1789,7 +1790,7 @@ impl App {
     /// Re-derives the theme whenever the desktop wallpaper changes.
     fn watch_wallpaper(&self, ctx: &egui::Context) {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let mut seen = None;
             loop {
                 let path = theme::wallpaper_path();
@@ -1816,7 +1817,7 @@ impl App {
         self.signed_in(ctx, auth.clone());
         self.artists = library::artists(&self.artists);
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let send = |m: Msg| {
                 let _ = tx.send(m);
                 ctx.request_repaint();
@@ -1852,7 +1853,7 @@ impl App {
         (self.sign_in_began, self.sign_in_cancelled) = (refresh.is_none().then(Instant::now), false);
         self.notice = None;
         let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.client_id.trim().to_owned());
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let result = match refresh {
                 Some(r) => Auth::resume(&id, &r).map_err(|e| said::with_details("Your Spotify sign-in expired. Sign in again to bring your library back.", e)),
                 None => Auth::login(&id),
@@ -1867,7 +1868,7 @@ impl App {
         (self.signing_in, self.sign_in_began, self.sign_in_cancelled) = (false, None, true);
         self.notice = why.map(str::to_owned);
         let id = self.client_id.trim().to_owned();
-        std::thread::spawn(move || crate::auth::cancel_login(&id));
+        crate::pool::spawn(move || crate::auth::cancel_login(&id));
     }
 
     fn signed_in(&mut self, ctx: &egui::Context, auth: Arc<Auth>) {
@@ -1943,7 +1944,7 @@ impl App {
         let Some(player) = self.player.clone() else { return };
         self.library_error = None;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let send = |m: Msg| {
                 let _ = tx.send(m);
                 ctx.request_repaint();
@@ -2105,7 +2106,7 @@ impl App {
         let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.page_id());
         let have = self.page.tracks.clone();
         let (player, spotify) = (self.player.clone(), !self.no_spotify);
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             // Spotify's station for a song of its own, as the radio's first songs had.
             let station = |uri: &str| -> Vec<Track> {
                 if !spotify || !uri.starts_with("spotify:") {
@@ -2129,7 +2130,7 @@ impl App {
         let ids: Vec<String> = section.more.drain(..section.more.len().min(RELEASES_AT_ONCE)).collect();
         self.releases_loading = true;
         let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.page_id());
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             // (A panic says so too: the row would otherwise wait on it for good.)
             let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| player.albums(&ids))).unwrap_or_else(|panic| Err(PageDone::why(panic.as_ref())));
             let _ = tx.send(Msg::Releases(id, found));
@@ -2262,7 +2263,7 @@ impl App {
                 }
             } else {
                 let (tx, ctx) = (self.tx.clone(), ctx.clone());
-                std::thread::spawn(move || {
+                crate::pool::spawn(move || {
                     if let Some(page) = read() {
                         let _ = tx.send(Msg::Kept(id, page));
                         ctx.request_repaint();
@@ -2704,9 +2705,9 @@ impl App {
                         send(Msg::Page(id, Page { title: "Home".into(), tiles: quick(&[]), ..Default::default() }));
                         // YouTube's picks take a few seconds, so they are fetched alongside.
                         let (seed_tx, seed_rx) = channel::<Vec<Track>>();
-                        let from_youtube = std::thread::spawn(move || youtube::home_shelves(&seed_rx.recv().unwrap_or_default()));
-                        let mut from_crates = Some(std::thread::spawn(dig::home));
-                        let trending = std::thread::spawn(dig::trending);
+                        let from_youtube = crate::pool::spawn(move || youtube::home_shelves(&seed_rx.recv().unwrap_or_default()));
+                        let mut from_crates = Some(crate::pool::spawn(dig::home));
+                        let trending = crate::pool::spawn(dig::trending);
                         let mut seed_tx = Some(seed_tx);
                         // What was played in noobify itself, on either service, decides what is
                         // suggested; Spotify's own list only stands in before anything was.
@@ -2718,7 +2719,7 @@ impl App {
                         let seeds = dig::seeds(12, &spotify_recent);
                         let near = {
                             let seeds = seeds.clone();
-                            std::thread::spawn(move || dig::near(&seeds))
+                            crate::pool::spawn(move || dig::near(&seeds))
                         };
                         if let Some(tx) = seed_tx.take() {
                             let _ = tx.send(seeds.clone());
@@ -3187,7 +3188,7 @@ impl App {
         };
         match pri {
             None => {
-                std::thread::spawn(run);
+                crate::pool::spawn(run);
                 None
             }
             Some(pri) => Some(Hurry { ticket: jobs::queued(pri, run), waited: held }),
@@ -3208,7 +3209,7 @@ impl App {
     fn background(&self, ctx: &egui::Context, work: impl FnOnce(&Api, &dyn Fn(Msg)) + Send + 'static) {
         let Some(api) = self.api.clone() else { return };
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             work(&api, &|m| {
                 let _ = tx.send(m);
                 ctx.request_repaint();
@@ -3409,7 +3410,7 @@ impl App {
             return;
         }
         let (tx, ctx, mut track, player) = (self.tx.clone(), ctx.clone(), track.clone(), self.player.clone().filter(|_| self.api.is_some()));
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             // Every song's words are kept on disk once found (a few KB each), so they
             // show at once whenever it plays again and nothing is asked twice. A song
             // with none is noted for a week, so an instrumental isn't asked each play.
@@ -3511,7 +3512,7 @@ impl App {
             self.chapters = Some((track.uri.clone(), list));
         } else if youtube::is_video(&track.uri) || youtube::is_sound(&track.uri) {
             let (tx, ctx, uri) = (self.tx.clone(), ctx.clone(), track.uri.clone());
-            std::thread::spawn(move || {
+            crate::pool::spawn(move || {
                 let list = youtube::chapters(uri.trim_start_matches("youtube:"));
                 let _ = tx.send(Msg::Chapters(uri, list));
                 ctx.request_repaint();
@@ -3531,7 +3532,7 @@ impl App {
         let checks = || youtube::checks_left_for(youtube::Spend::Playing(&track.uri)) > 0;
         let start = || {
             let (tx, ctx, track) = (self.tx.clone(), ctx.clone(), track.clone());
-            std::thread::spawn(move || {
+            crate::pool::spawn(move || {
                 let _ = tx.send(Msg::VideoKind(track.uri.clone(), video::picture_for(&track, youtube::Spend::Playing(&track.uri))));
                 ctx.request_repaint();
             });
@@ -3573,7 +3574,7 @@ impl App {
     /// the copy on screen, which is empty if the file couldn't be read at the start.
     fn change_history(&mut self, change: impl Fn(&mut Vec<(u64, jump::Heard)>) + Send + 'static) {
         change(&mut self.history);
-        std::thread::spawn(move || HISTORY.edit(change));
+        crate::pool::spawn(move || HISTORY.edit(change));
     }
 
     /// Takes these songs out of Recent (by uri), with Undo.
@@ -3617,7 +3618,7 @@ impl App {
         // A song that came without a cover (one a friend's Join handed over carries only
         // its name) has it looked up by artist and title.
         let lookup = urls.is_empty().then(|| (track.artists.clone(), track.name.clone()));
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             if let Some((artist, name)) = lookup {
                 if let Some(found) = crate::catalog::find(&artist, &name) {
                     urls.extend([found.art_big, found.art].into_iter().flatten());
@@ -3653,13 +3654,13 @@ impl App {
         }
         for job in 0..2 {
             let (tx, ctx, track) = (self.tx.clone(), ctx.clone(), track.clone());
-            std::thread::spawn(move || {
+            crate::pool::spawn(move || {
                 let msg = if job == 0 {
                     let found = details::tempo_and_key(&track);
                     if let Some((bpm, _)) = &found {
                         // The map takes a moment longer: the tempo is told first.
                         let (ctx, track, bpm) = (ctx.clone(), track.clone(), *bpm);
-                        std::thread::spawn(move || {
+                        crate::pool::spawn(move || {
                             if let Some(map) = details::song_map(&track, bpm) {
                                 vibe::map(&track.uri, map);
                                 ctx.request_repaint();
@@ -3722,7 +3723,7 @@ impl App {
             ctx.request_repaint();
         };
         if shown || anew {
-            std::thread::spawn(find);
+            crate::pool::spawn(find);
         } else {
             jobs::later(jobs::Pri::Idle, find);
         }
@@ -3807,7 +3808,7 @@ impl App {
     fn play_card(&mut self, ctx: &egui::Context, kind: Kind, c: Card) {
         if kind == Kind::YtVideo && youtube::is_record(&c.id) {
             let (tx, ctx) = (self.tx.clone(), ctx.clone());
-            std::thread::spawn(move || {
+            crate::pool::spawn(move || {
                 let _ = tx.send(match if discogs::is_found(&c.id) { discogs::song(&c.id) } else { catalog::song(&c.id) } {
                     Some(song) => Msg::PlayAll(vec![song]),
                     None => Msg::Toast(format!("Could not find {}", c.name)),
@@ -3832,7 +3833,7 @@ impl App {
         // Started whole, it is the list it is (see `jump`); a crate's songs are each
         // their own, as they are played from its page.
         let from = (!c.id.starts_with("crate:")).then(|| jump::Source { kind, card: c.clone() });
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let found = card_songs(kind, &c, session_player.as_ref(), api.as_ref());
             let _ = tx.send(match found {
                 Ok(mut tracks) if !tracks.is_empty() => {
@@ -3854,7 +3855,7 @@ impl App {
         let what = ["MP3", "WAV", "the original audio"][kind.min(2) as usize];
         self.toast = Some((Instant::now(), format!("Getting {} · choose where to save it", track.name)));
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let say = |text: String| {
                 let _ = tx.send(Msg::Toast(text));
                 ctx.request_repaint();
@@ -3901,7 +3902,7 @@ impl App {
     fn find_album(&mut self, ctx: &egui::Context, track: Track) {
         self.toast = Some((Instant::now(), format!("Looking for the album of {}", track.name)));
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let (artist, title, _) = lyrics::wanted(&track);
             let found = catalog::find(&artist, &title).or_else(|| catalog::find(&title, &artist)).filter(|t| !t.album_id.is_empty());
             let _ = tx.send(match found {
@@ -3939,7 +3940,7 @@ impl App {
             }
             Edit::Cover(id, pick) => {
                 let (tx, wake) = (self.tx.clone(), ctx.clone());
-                std::thread::spawn(move || {
+                crate::pool::spawn(move || {
                     let path = if pick {
                         let Some(path) = rfd::FileDialog::new().set_title("Pick a picture for the playlist's cover").add_filter("Pictures", &["jpg", "jpeg", "png", "gif", "webp"]).pick_file() else { return };
                         Some(path)
@@ -3954,7 +3955,7 @@ impl App {
             }
             Edit::SongCover(id, t) => {
                 let (tx, wake) = (self.tx.clone(), ctx.clone());
-                std::thread::spawn(move || {
+                crate::pool::spawn(move || {
                     let said = t
                         .art_big
                         .as_deref()

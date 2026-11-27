@@ -44,7 +44,7 @@ pub fn keep_current() {
     if recent {
         return;
     }
-    std::thread::spawn(move || {
+    crate::pool::spawn(move || {
         let mut cmd = tool("yt-dlp");
         // Within a limit, generous for a slow connection: an update that hangs (a
         // download that stopped sending) is ended rather than left holding yt-dlp for
@@ -398,7 +398,7 @@ fn sound_key(fresh: bool) -> Option<String> {
     if cfg!(test) {
         return None;
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build().into();
+    let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build());
     let page = agent.get("https://soundcloud.com/").header("User-Agent", BROWSER).call().ok()?.body_mut().read_to_string().ok()?;
     // The key is in one of the site's own scripts, usually the last.
     let scripts: Vec<&str> = page.split("src=\"").skip(1).filter_map(|s| s.split('"').next()).filter(|u| u.starts_with("https://a-v2.sndcdn.com/assets/") && u.ends_with(".js")).collect();
@@ -432,7 +432,7 @@ fn sound_api_search(query: &str, count: usize) -> Option<Vec<(Track, u64)>> {
 /// couldn't be reached.
 fn sound_api(path: &str) -> Result<Value, String> {
     let pass = crate::limits::SOUNDCLOUD.gate().map_err(|no| no.to_string())?;
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false).build().into();
+    let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false).build());
     let sep = if path.contains('?') { '&' } else { '?' };
     let url = |key: &str| format!("https://api-v2.soundcloud.com/{path}{sep}client_id={key}");
     let offline = |raw: &dyn std::fmt::Display| crate::said::with_details("Couldn't reach SoundCloud. Check that you're connected to the internet, then try again.", raw);
@@ -498,7 +498,7 @@ fn sound_api_tracks(v: &Value) -> (Vec<(Track, u64)>, Vec<(String, bool)>) {
 fn sound_details(pages: &[String]) -> Vec<Track> {
     let Ok(pass) = crate::limits::SOUNDCLOUD.gate() else { return Vec::new() };
     let share = pages.len().div_ceil(6).max(1);
-    let found: Vec<Track> = std::thread::scope(|s| {
+    let found: Vec<Track> = crate::pool::scope(|s| {
         let jobs: Vec<_> = pages
             .chunks(share)
             .map(|some| {
@@ -542,7 +542,7 @@ pub fn sound_playable(tracks: Vec<Track>) -> Vec<Track> {
     // (While SoundCloud limits noobify, what isn't known yet is taken as it is.)
     if let (false, Ok(pass)) = (ask.is_empty(), crate::limits::SOUNDCLOUD.gate()) {
         let share = ask.len().div_ceil(6).max(1);
-        let fine: Vec<String> = std::thread::scope(|s| {
+        let fine: Vec<String> = crate::pool::scope(|s| {
             let jobs: Vec<_> = ask
                 .chunks(share)
                 .map(|some| {
@@ -761,7 +761,7 @@ pub fn open(url: &str) -> Result<Lookup, String> {
     let long;
     let url = if url.contains("on.soundcloud.com/") {
         crate::limits::SOUNDCLOUD.gate().map_err(|no| no.to_string())?;
-        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build().into();
+        let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build());
         use ureq::ResponseExt;
         long = agent.get(url).call().map_err(|_| "That SoundCloud link couldn't be opened".to_owned())?.get_uri().to_string();
         long.split('?').next().unwrap_or(&long)
@@ -1069,7 +1069,7 @@ fn fill_lengths(tracks: &mut [Track]) {
         .map(|chunk| {
             asked("lengths");
             let urls: Vec<String> = chunk.iter().map(|id| watch_url(id)).collect();
-            std::thread::spawn(move || {
+            crate::pool::spawn(move || {
                 let out = crate::procs::output_within(yt_dlp(&pass).args(["--no-warnings", "--ignore-errors", "--skip-download", "--print", "%(id)s %(duration)s"]).args(urls), Duration::from_secs(60));
                 String::from_utf8_lossy(&out.map(|o| o.stdout).unwrap_or_default()).into_owned()
             })
@@ -1202,7 +1202,7 @@ fn music_among_with(ids: &[String], left: usize, ask_one: impl Fn(&str) -> Optio
     yes.extend(ask[allowed..].iter().cloned());
     let mut answers: Vec<(String, Option<bool>)> = Vec::new();
     for some in ask[..allowed].chunks(4) {
-        let said = std::thread::scope(|s| {
+        let said = crate::pool::scope(|s| {
             let ask_one = &ask_one;
             let jobs: Vec<_> = some.iter().map(|id| s.spawn(move || (id.clone(), ask_one(id)))).collect();
             jobs.into_iter().filter_map(|j| j.join().ok()).collect::<Vec<_>>()
@@ -1248,7 +1248,7 @@ pub fn music_only(tracks: Vec<Track>) -> Vec<Track> {
 /// These playlists without the ones that are not music. A playlist is judged by the
 /// video on its cover; one with a cover of its own, by its first video.
 fn music_lists(lists: Vec<Card>) -> Vec<Card> {
-    let firsts: Vec<Option<String>> = std::thread::scope(|s| {
+    let firsts: Vec<Option<String>> = crate::pool::scope(|s| {
         let jobs: Vec<_> = lists
             .iter()
             .map(|l| {
@@ -1341,7 +1341,7 @@ pub fn trending(subjects: &[String], terms: &[&str], heard: &[Track]) -> Trendin
     }
     // (Mixes and sets are Home's own shelf, from the artists played: see `long_mixes`.)
     let regional = crate::dig::regional_ok();
-    let answers: Vec<Vec<Track>> = std::thread::scope(|s| {
+    let answers: Vec<Vec<Track>> = crate::pool::scope(|s| {
         let jobs: Vec<_> = asks
             .iter()
             .map(|(shelf, query, filter, about)| {
@@ -1405,7 +1405,7 @@ pub fn trending(subjects: &[String], terms: &[&str], heard: &[Track]) -> Trendin
         }
         music_only(out).into_iter().take(24).collect()
     };
-    std::thread::scope(|s| {
+    crate::pool::scope(|s| {
         let (songs, flips) = (s.spawn(|| shelf(0)), s.spawn(|| shelf(1)));
         let songs = songs.join().unwrap_or_default();
         let flips: Vec<Track> = flips.join().unwrap_or_default().into_iter().filter(|t| !songs.iter().any(|k| k.uri == t.uri)).collect();
@@ -1526,7 +1526,7 @@ pub fn home_shelves(seeds: &[Track]) -> HomeShelves {
         }
         out
     };
-    std::thread::scope(|s| {
+    crate::pool::scope(|s| {
         let mixes: Vec<_> = seeds.iter().take(5).map(|seed| s.spawn(|| music_only(video_of(seed).map(|id| mix(&id)).unwrap_or_default()))).collect();
         let long: Vec<_> = subjects.iter().take(5).map(|about| s.spawn(move || long_mixes(about))).collect();
         let lists: Vec<_> = subjects.iter().map(|about| s.spawn(move || playlists(about))).collect();
@@ -1995,7 +1995,7 @@ pub(crate) fn ask_youtube(pass: &crate::limits::Pass, url: &str, body: Option<&V
         gate_tests::reached(pass.service());
         return None;
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(secs))).http_status_as_error(false).build().into();
+    let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(secs))).http_status_as_error(false).build());
     let mut answer = match body {
         Some(body) => agent.post(url).send_json(body),
         None => agent.get(url).call(),
@@ -2198,7 +2198,7 @@ pub(crate) fn sound_probe(_: &crate::limits::Pass) -> crate::limits::Probe {
         return Probe::NoAnswer;
     }
     let Some(key) = sound_key(false) else { return Probe::NoAnswer };
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false).build().into();
+    let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false).build());
     match agent.get(&format!("https://api-v2.soundcloud.com/search/tracks?q=music&limit=1&client_id={key}")).header("User-Agent", BROWSER).call() {
         Ok(r) if r.status().as_u16() == 429 => Probe::Refused(retry_after(&r)),
         // (A key it has since changed is read again by the next search.)
@@ -3190,7 +3190,7 @@ fn ask_songs(query: &str) -> Vec<Track> {
     // artist, the box typed into again). Only the first page; more is asked for live.
     let key = format!("songs {}", query.trim().to_lowercase());
     let found = kept(&key, 72, Vec::is_empty, || {
-        std::thread::scope(|s| {
+        crate::pool::scope(|s| {
             s.spawn(|| music_videos(query));
             search(query)
         })
@@ -3201,7 +3201,7 @@ fn ask_songs(query: &str) -> Vec<Track> {
     if !unknown.is_empty() && !refused() && pace() == Pace::Calm {
         crate::jobs::later(crate::jobs::Pri::Idle, move || {
             for some in unknown.chunks(4) {
-                std::thread::scope(|s| some.iter().for_each(|id| drop(s.spawn(move || crate::video::kind(id, Spend::Listed)))));
+                crate::pool::scope(|s| some.iter().for_each(|id| drop(s.spawn(move || crate::video::kind(id, Spend::Listed)))));
             }
         });
     }
@@ -3234,7 +3234,7 @@ pub(crate) fn official_videos(artist: &str, title: &str, secs: u32, spend: Spend
     let (uploads, listed) = SEARCHED.or_ask(
         &query,
         || {
-            std::thread::scope(|s| {
+            crate::pool::scope(|s| {
                 let listed = s.spawn(|| music_videos(&query));
                 (search_counted(&format!("{query} official video")), listed.join().ok().flatten())
             })
@@ -3288,7 +3288,7 @@ pub(crate) fn official_videos(artist: &str, title: &str, secs: u32, spend: Spend
 /// `spend`'s share. For the song playing they may take the last of the hour's, within
 /// its `CHECKS_A_SONG` (before, six candidates a song took six of those, any song).
 fn ask_candidate_kinds(ids: &[&String], spend: Spend) {
-    std::thread::scope(|s| ids.iter().for_each(|id| drop(s.spawn(move || crate::video::kind(id, spend)))));
+    crate::pool::scope(|s| ids.iter().for_each(|id| drop(s.spawn(move || crate::video::kind(id, spend)))));
 }
 
 /// What YouTube says the upload a YouTube song plays from is. When it will not say
@@ -3317,7 +3317,7 @@ pub(crate) fn kind_of(track: &Track, spend: Spend) -> Option<crate::video::Kind>
         SEARCHED.or_ask(
             &id,
             || {
-                std::thread::scope(|s| {
+                crate::pool::scope(|s| {
                     let listed = s.spawn(|| music_videos(&query));
                     releases(&query);
                     listed.join().ok().flatten().is_some().then_some(())
@@ -3451,7 +3451,7 @@ fn searched(query: &str, secs: u32) -> Vec<String> {
     kept(&format!("match2 {query} {secs}"), 720, |ids: &Vec<String>| ids.is_empty(), || {
         let (artist, title) = query.split_once(" - ").unwrap_or(("", query));
         // The uploads on YouTube and the records on YouTube Music, asked at once.
-        let (found, records) = std::thread::scope(|s| {
+        let (found, records) = crate::pool::scope(|s| {
             let records = s.spawn(|| releases(query));
             (candidates(query), records.join().unwrap_or_default())
         });
@@ -3565,7 +3565,7 @@ fn ensure_for(source: Source, listener: bool) -> Arc<Cache> {
     let cache = Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false) });
     active.push((key.clone(), cache.clone()));
     let job = cache.clone();
-    std::thread::spawn(move || {
+    crate::pool::spawn(move || {
         let empty = || job.bytes.load(Ordering::Relaxed) == 0 && !job.cancel.load(Ordering::Relaxed);
         // While YouTube limits noobify, a song the listener started has one go of its own
         // first (the thorough way: it is the one go), and if it comes, YouTube answers.
@@ -4064,7 +4064,7 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limi
         // pipe open after it has gone.)
         let said = child.stderr.take().map(|mut err| {
             let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
+            crate::pool::spawn(move || {
                 // (Not always UTF-8: Windows consoles have their own encodings.)
                 let mut text = Vec::new();
                 let _ = err.read_to_end(&mut text);
@@ -4079,7 +4079,7 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limi
             }
         };
         let (over, cut) = (AtomicBool::new(false), AtomicBool::new(false));
-        let ended = std::thread::scope(|scope| {
+        let ended = crate::pool::scope(|scope| {
             // Stands guard: a yt-dlp that sends nothing in time, or stops sending partway,
             // is stopped, rather than waited on for good (YouTube now and then holds a
             // download open without sending anything).
@@ -4291,7 +4291,7 @@ fn decoder(path: &std::path::Path, from_ms: u32, following: bool, rate: u32) -> 
         let db = gain(path).unwrap_or_else(|| {
             if path.with_extension("ok").exists() {
                 let path = path.to_owned();
-                std::thread::spawn(move || measure(&path));
+                crate::pool::spawn(move || measure(&path));
             }
             -2.0
         });
@@ -4455,7 +4455,7 @@ pub fn swap_in(source: Source) -> Brought {
         }
         let job = Cache { path: base.with_extension("swap"), bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false) };
         let over = AtomicBool::new(false);
-        std::thread::scope(|scope| {
+        crate::pool::scope(|scope| {
             // Paused, YouTube limiting noobify meanwhile, or another version chosen:
             // let go of at once.
             scope.spawn(|| {
@@ -4540,7 +4540,7 @@ pub fn play(source: Source, listener: bool, volume: Arc<AtomicU32>, hold: impl F
     // one not in the bank yet is asked of YouTube only once they stop on it.
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let skipping = LAST.lock().unwrap().replace(std::time::Instant::now()).is_some_and(|t| t.elapsed() < Duration::from_millis(800));
-    std::thread::spawn(move || {
+    crate::pool::spawn(move || {
         // Everything queued waits until this song has started.
         let mut waited = crate::jobs::waited();
         // A song not on this PC is asked of YouTube once the listener stays on it: at
@@ -4640,7 +4640,7 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
                 self.0.store(true, Ordering::Relaxed);
             }
         }
-        let next = std::thread::scope(|scope| -> Result<Option<u32>, String> {
+        let next = crate::pool::scope(|scope| -> Result<Option<u32>, String> {
         let _over = Over(&over);
         if following {
             scope.spawn(|| {
@@ -4837,7 +4837,7 @@ mod tests {
         let dropped = Arc::new(job("dropped"));
         *FAKE_DOWNLOAD.lock().unwrap() = Some(HANGS.into());
         let running = dropped.clone();
-        let filling = std::thread::spawn(move || fill(&running, &Source::Video("test".into(), None), true));
+        let filling = crate::pool::spawn(move || fill(&running, &Source::Video("test".into(), None), true));
         // (Let go of once it is under way, however long starting it takes here.)
         let begun = std::time::Instant::now();
         while dropped.proc.lock().unwrap().is_none() && begun.elapsed() < STOPPED_BY {
@@ -4881,7 +4881,7 @@ mod tests {
         // kept of what had come, and waiting (nothing noted against the song).
         crate::limits::tests::open(&crate::limits::YOUTUBE);
         *FAKE_DOWNLOAD.lock().unwrap() = Some(format!("echo some audio & {HANGS}"));
-        let coming = std::thread::spawn(move || bring(song("dlcutshort1")));
+        let coming = crate::pool::spawn(move || bring(song("dlcutshort1")));
         let begun = std::time::Instant::now();
         while read("dlcutshort1", "audio").is_none_or(|a| a.is_empty()) && begun.elapsed() < STOPPED_BY {
             std::thread::sleep(Duration::from_millis(20));

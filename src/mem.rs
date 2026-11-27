@@ -1,7 +1,7 @@
 //! Where memory goes. With `--trace`, every few seconds a line in trace.log: the
 //! process's private memory, the heap (when built with the `memprobe` feature, which
 //! counts every allocation), the textures (font atlas, pictures) and what egui's
-//! loaders hold (picture files, decoded pixels).
+//! loaders hold (picture files, decoded pixels), and how many threads `pool` keeps.
 
 use std::time::Duration;
 
@@ -85,7 +85,7 @@ pub fn report(ctx: &eframe::egui::Context) {
     }
     let ctx = ctx.clone();
     STARTED.call_once(move || {
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             loop {
                 line(&ctx);
                 std::thread::sleep(Duration::from_secs(5));
@@ -130,7 +130,7 @@ fn line(ctx: &eframe::egui::Context) {
     let causes: Vec<String> = causes.iter().take(3).map(|(n, k)| format!("{k}x{n}")).collect();
     crate::trace(&format!("repaints by {}", causes.join(" ")));
     crate::trace(&format!(
-        "mem fps {:.0} private {:.0} heaps {:.0} heap {:.0} | textures: font {:.1}, {count} pictures {:.1} ({made} made; largest {}) | loaders: files {:.1}, decoded {:.1}",
+        "mem fps {:.0} private {:.0} heaps {:.0} heap {:.0} | textures: font {:.1}, {count} pictures {:.1} ({made} made; largest {}) | loaders: files {:.1}, decoded {:.1} | {} kept threads",
         fps,
         mb(private_bytes()),
         mb(heaps_committed()),
@@ -139,7 +139,8 @@ fn line(ctx: &eframe::egui::Context) {
         mb(pictures),
         big.join(" "),
         mb(bytes),
-        mb(images)
+        mb(images),
+        crate::pool::made()
     ));
     crate::trace(&crate::art::waits());
     crate::trace(&crate::youtube::asks_said());

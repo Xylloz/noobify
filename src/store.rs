@@ -195,7 +195,7 @@ mod tests {
         }
         static KEPT: Store<BTreeMap<String, u32>> = Store::new(file, "the test file");
         let _ = std::fs::remove_file(file());
-        std::thread::scope(|s| {
+        crate::pool::scope(|s| {
             for i in 0..8 {
                 s.spawn(move || {
                     for j in 0..25 {

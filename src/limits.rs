@@ -390,7 +390,7 @@ impl Limiter {
         *self.check.lock().unwrap() = Some(Check::Checking);
         if pretended(self.name).is_some() {
             // (Pretended: nothing is sent, and it is still limiting noobify.)
-            std::thread::spawn(move || {
+            crate::pool::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(1500));
                 *self.check.lock().unwrap() = Some(Check::Found(Probe::Refused(None), crate::now_secs()));
             });
@@ -401,7 +401,7 @@ impl Limiter {
             return false;
         }
         crate::trace(&format!("limits: the listener asked to check {} now", self.name));
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let (found, why) = if sealed() { (Probe::NoAnswer, Why::TooMany) } else { self.send_probe() };
             self.probed(found, why, true, crate::now_secs());
             *self.check.lock().unwrap() = Some(Check::Found(found, crate::now_secs()));
@@ -495,7 +495,7 @@ impl Limiter {
         if !self.with(|s| s.due(now) && { s.probing = true; true }) {
             return;
         }
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let (found, why) = self.send_probe();
             self.probed(found, why, false, crate::now_secs());
         });
@@ -585,7 +585,7 @@ pub static ALL: [&Limiter; 5] = [&YOUTUBE, &SOUNDCLOUD, &SPOTIFY, &LASTFM, &DEEZ
 
 /// Starts the keeper that sends each service's probe when it is due.
 pub fn start() {
-    std::thread::spawn(|| {
+    crate::pool::spawn(|| {
         loop {
             for limiter in ALL {
                 limiter.tick();

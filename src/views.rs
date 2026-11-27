@@ -1448,7 +1448,7 @@ impl App {
         if !self.sc_asked {
             self.sc_asked = true;
             let (tx, wake) = (self.tx.clone(), ctx.clone());
-            std::thread::spawn(move || {
+            crate::pool::spawn(move || {
                 let _ = tx.send(crate::Msg::SoundCloud(crate::youtube::sound_account()));
                 wake.request_repaint();
             });
@@ -2327,7 +2327,7 @@ impl App {
                         if near {
                             self.searching_more = Some(id);
                             let (q, tx, ctx) = (q.clone(), self.tx.clone(), ui.ctx().clone());
-                            std::thread::spawn(move || {
+                            crate::pool::spawn(move || {
                                 let more = crate::youtube::search_more(&q);
                                 let _ = tx.send(crate::Msg::Tracks(id, more));
                                 let _ = tx.send(crate::Msg::MoreDone(id));
@@ -2377,7 +2377,7 @@ impl App {
                     if let Some(words) = slower {
                         self.toast = Some((std::time::Instant::now(), words.to_owned()));
                     }
-                    std::thread::spawn(move || {
+                    crate::pool::spawn(move || {
                         std::thread::sleep(wait);
                         let _ = tx.send(crate::Msg::Grew(id, crate::dig::stream(&config::load().dig, &have), None));
                         ctx.request_repaint();
@@ -2693,7 +2693,7 @@ impl App {
         d.turn += 1;
         d.found = None;
         let (tx, wake, song, turn, api) = (self.tx.clone(), ctx.clone(), d.track.clone(), d.turn, self.api.clone());
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let found = crate::versions::look(std::sync::Arc::new(crate::search::Web(api)), &song, query, crate::versions::files_here);
             let _ = tx.send(crate::Msg::Versions(song.uri.clone(), turn, found));
             wake.request_repaint();
@@ -3522,7 +3522,7 @@ impl App {
             }
             LocalDo::Cover | LocalDo::NoCover | LocalDo::Locate => {
                 // (The pickers wait on the listener: off the UI thread.)
-                std::thread::spawn(move || {
+                crate::pool::spawn(move || {
                     let done = match what {
                         LocalDo::Cover => {
                             let Some(pic) = rfd::FileDialog::new().set_title(format!("Pick a cover for \"{}\"", t.name)).add_filter("Pictures", &["jpg", "jpeg", "png", "gif", "webp"]).pick_file() else { return };
@@ -3640,7 +3640,7 @@ impl App {
         }
         // Tags are read off the UI thread (a folder can hold hundreds).
         let (tx, wake) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let songs = crate::local::import(&dropped);
             let _ = tx.send(crate::Msg::Dropped(into, songs));
             wake.request_repaint();
@@ -3657,7 +3657,7 @@ impl App {
         // Covers for those without one, looked up after (one question each).
         let uris: Vec<String> = songs.iter().filter(|t| t.art.is_none()).map(|t| t.uri.clone()).collect();
         let (tx, wake) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             for t in crate::local::find_covers(&uris) {
                 let _ = tx.send(crate::Msg::Local(t));
                 wake.request_repaint();
@@ -3738,7 +3738,7 @@ impl App {
                 self.local_changed(ctx, t.clone());
                 // Named anew: a cover is looked for again by the new name.
                 let (tx, wake) = (self.tx.clone(), ctx.clone());
-                std::thread::spawn(move || {
+                crate::pool::spawn(move || {
                     for f in crate::local::find_covers(std::slice::from_ref(&t.uri)) {
                         let _ = tx.send(crate::Msg::Local(f));
                     }
@@ -4852,7 +4852,7 @@ impl App {
         config::update(|c| c.theme = theme);
         self.art_for.clear(); // the cover backdrop is mixed with the theme's colours
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let _ = tx.send(crate::Msg::Rice(theme::compute()));
             ctx.request_repaint();
         });

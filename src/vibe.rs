@@ -597,7 +597,7 @@ pub fn song(track: &crate::api::Track) {
         });
     let uri = track.uri.clone();
     if artist.len() > 1 {
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             let found = crate::dig::artist_families(&artist);
             update(&uri, |s| {
                 for (f, a) in s.family.iter_mut().zip(found) {

@@ -188,7 +188,7 @@ fn drive_size(_: &std::path::Path) -> Option<u64> {
 /// Starts the keeper: it tidies now, after songs come in (once things are quiet for a
 /// little), and every half hour.
 pub fn start() {
-    std::thread::spawn(|| {
+    crate::pool::spawn(|| {
         let mut last = Instant::now();
         crate::jobs::wait_turn(crate::jobs::Pri::Idle);
         tidy();

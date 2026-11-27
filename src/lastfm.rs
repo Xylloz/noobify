@@ -199,7 +199,7 @@ fn write(method: &str, said: Vec<(&'static str, String)>) {
 /// Tells Last.fm what has just started. Returns at once.
 pub fn now_playing(t: &Track) {
     if let Some(said) = about(t) {
-        std::thread::spawn(move || write("track.updateNowPlaying", said));
+        crate::pool::spawn(move || write("track.updateNowPlaying", said));
     }
 }
 
@@ -208,7 +208,7 @@ pub fn now_playing(t: &Track) {
 pub fn scrobble(t: &Track, began: u64) {
     if let Some(mut said) = about(t) {
         said.push(("timestamp", began.to_string()));
-        std::thread::spawn(move || write("track.scrobble", said));
+        crate::pool::spawn(move || write("track.scrobble", said));
     }
 }
 

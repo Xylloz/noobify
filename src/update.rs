@@ -285,7 +285,7 @@ fn local(url: &str) -> bool {
 }
 
 fn agent(url: &str, patience: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_global(Some(patience)).https_only(!local(url)).build().into()
+    crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(patience)).https_only(!local(url)).build())
 }
 
 /// The file a version's setup program is saved as. None for a version that is not
@@ -316,7 +316,7 @@ pub fn start(window: &egui::Context) {
         return;
     }
     set(State::Unchecked);
-    std::thread::spawn(|| {
+    crate::pool::spawn(|| {
         tidy();
         std::thread::sleep(Duration::from_secs(if crate::offscreen() { 1 } else { 5 }));
         // What the last look found still holds until the next one: a download that
@@ -363,7 +363,7 @@ fn tidy() {
 
 /// The "Check for updates" button: looks now, and tries again what failed before.
 pub fn check_now() {
-    std::thread::spawn(|| {
+    crate::pool::spawn(|| {
         config::update(|c| c.update_tried.clear());
         check();
     });
@@ -443,7 +443,7 @@ fn consider(manifest: Manifest) {
 
 /// The "Download" button, for when "Update automatically" is off.
 pub fn download_now() {
-    std::thread::spawn(|| {
+    crate::pool::spawn(|| {
         let Ok(_turn) = ONE_AT_A_TIME.try_lock() else { return };
         if let State::Available(manifest) = state() {
             download(manifest);
@@ -537,7 +537,7 @@ fn open_held(file: &Path) -> std::io::Result<std::fs::File> {
 /// Installs the update that is ready: verifies the setup program one last time, then
 /// closes the window. `finish` runs setup once noobify has put its things away.
 pub fn restart() {
-    std::thread::spawn(|| {
+    crate::pool::spawn(|| {
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let State::Ready(manifest) = state() else { return };
         let Some(file) = installer(&manifest.version) else { return };
@@ -626,7 +626,7 @@ pub fn finish() {
 /// The "Update" button while held: the hold ends, and updates carry on as they would
 /// have (fetched by themselves, or offered with Download when that is off).
 pub fn resume() {
-    std::thread::spawn(|| {
+    crate::pool::spawn(|| {
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         config::update(|c| c.update_hold.clear());
         if let State::Held(manifest) = state() {
@@ -800,7 +800,7 @@ pub fn look_for_older() {
         return;
     }
     set_older(Older::Looking);
-    std::thread::spawn(|| {
+    crate::pool::spawn(|| {
         let found = releases_json().and_then(|json| past_versions(&json, CURRENT, experimental_on()));
         set_older(match found {
             Ok(past) => Older::Found(past),
@@ -852,7 +852,7 @@ pub fn go_back(past: Past) {
     if fixture().is_some() || !installed() {
         return;
     }
-    std::thread::spawn(move || back_to(&past));
+    crate::pool::spawn(move || back_to(&past));
 }
 
 /// Try again, after going back to `version` didn't happen: finds it among the
@@ -861,7 +861,7 @@ pub fn retry_back(version: String) {
     if fixture().is_some() || !installed() {
         return;
     }
-    std::thread::spawn(move || {
+    crate::pool::spawn(move || {
         let found = releases_json().and_then(|json| past_versions(&json, CURRENT, experimental_on()));
         match found {
             Ok(past) => {
@@ -930,7 +930,7 @@ pub fn going_back_to(version: &str) -> String {
 /// "Stay on this version", once an older one is ready: offers again what the last
 /// look for updates found.
 pub fn stay() {
-    std::thread::spawn(|| {
+    crate::pool::spawn(|| {
         let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
         match config::load().update_seen {

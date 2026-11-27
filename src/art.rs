@@ -209,7 +209,7 @@ fn fetch(url: &str) -> Result<Arc<[u8]>, String> {
     let _ = crate::config::save(file, &bytes);
     if SAVED_SINCE.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed) > 20_000_000 {
         SAVED_SINCE.store(0, std::sync::atomic::Ordering::Relaxed);
-        std::thread::spawn(tidy_disk);
+        crate::pool::spawn(tidy_disk);
     }
     Ok(bytes.into())
 }
@@ -224,7 +224,7 @@ impl Loader {
         let saved_queue = Arc::new(Mutex::new(saved_queue));
         for n in 0..8 {
             let (queue, entries) = (if n < 6 { queue.clone() } else { saved_queue.clone() }, entries.clone());
-            std::thread::spawn(move || {
+            crate::pool::spawn(move || {
                 loop {
                     let Ok((url, ctx)) = queue.locked().recv() else { break };
                     let entry = match fetch(plain(&url).0) {
@@ -239,7 +239,7 @@ impl Loader {
                 }
             });
         }
-        std::thread::spawn(tidy_disk);
+        crate::pool::spawn(tidy_disk);
         Self { entries, jobs, saved }
     }
 }
@@ -323,7 +323,7 @@ impl Shrink {
         // Decoding is work for the CPU alone: a few at a time, off the window's thread.
         for _ in 0..3 {
             let (queue, pictures) = (queue.clone(), pictures.clone());
-            std::thread::spawn(move || {
+            crate::pool::spawn(move || {
                 loop {
                     let Ok((uri, bytes, px, ctx)) = queue.locked().recv() else { break };
                     // (A cover is read only once its header says it is a picture of a size

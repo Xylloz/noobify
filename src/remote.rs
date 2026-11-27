@@ -153,7 +153,7 @@ pub fn serve(player: PlayerHandle) {
     }
     crate::discord::start();
     crate::discord_link::start();
-    std::thread::spawn(move || {
+    crate::pool::spawn(move || {
         // A noobify that was just closed can still hold the port for a moment (a quick
         // restart): keep trying, or this one would run without a feed for good.
         let listener = loop {
@@ -167,8 +167,8 @@ pub fn serve(player: PlayerHandle) {
         };
         for stream in listener.incoming().flatten() {
             let Ok(reader) = stream.try_clone() else { continue };
-            std::thread::spawn(move || read(reader));
-            std::thread::spawn(move || write(stream));
+            crate::pool::spawn(move || read(reader));
+            crate::pool::spawn(move || write(stream));
         }
     });
 }

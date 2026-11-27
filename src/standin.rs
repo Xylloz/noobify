@@ -240,7 +240,7 @@ fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         for _ in 0..WORKERS {
-            std::thread::spawn(|| {
+            crate::pool::spawn(|| {
                 loop {
                     if !crate::youtube::refused() || !PLANNER.step(&[("Spotify", &spotify), ("SoundCloud", &soundcloud), ("this PC", &local)]) {
                         PLANNER.wait();

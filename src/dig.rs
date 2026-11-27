@@ -312,7 +312,7 @@ pub fn trending() -> crate::youtube::Trending {
     // in one to YouTube's two.
     const FLIP: [&str; 6] = ["mashup", "remix", "edit", "flip", "bootleg", "blend"];
     let ok = |t: &Track, plays: u64| plays >= 2_000 && !unwanted(t) && !played.iter().any(|h| h.uri == t.uri);
-    let (mut found, flips) = std::thread::scope(|s| {
+    let (mut found, flips) = crate::pool::scope(|s| {
         let flips: Vec<_> = subjects.iter().take(3).map(|about| s.spawn(move || (about.to_lowercase(), crate::youtube::sound_search(&format!("{about} remix"), 12)))).collect();
         let found = crate::youtube::trending(&subjects, &terms, &played);
         (found, flips.into_iter().filter_map(|j| j.join().ok()).collect::<Vec<_>>())
@@ -649,7 +649,7 @@ fn listened() -> [f32; 7] {
     let artists: Vec<String> = heard.iter().map(|(a, _)| a.clone()).collect();
     // Titles that name a kind of music: of songs heard for a minute or more lately.
     let titles: Vec<String> = crate::stats::load().iter().rev().filter(|p| p.ms >= 60_000).take(80).map(|p| p.name.to_lowercase()).collect();
-    let filed: Vec<String> = std::thread::scope(|s| {
+    let filed: Vec<String> = crate::pool::scope(|s| {
         let jobs: Vec<_> = artists.iter().map(|artist| s.spawn(move || crate::youtube::playlists(artist).iter().map(|p| p.name.to_lowercase()).chain([artist.to_lowercase()]).collect::<Vec<_>>().join(" | "))).collect();
         jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
     });
@@ -696,7 +696,7 @@ pub fn places() -> [f32; 10] {
     let file = crate::config::dir().join("places.json");
     let known = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, u8, [f32; 10])>(&b).ok()).filter(|k| k.1 == 2).map(|(on, _, w)| (on, w));
     if known.is_none_or(|(on, _)| on != day()) && !ASKING.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             // The artists really listened to (see `heard_artists`), and only names the
             // catalogue knows as artists: an upload's title is often something else.
             let artists: Vec<String> = heard_artists(30).into_iter().filter_map(|(a, _)| crate::catalog::lead(&a, "").map(|c| c.name)).take(14).collect();
@@ -802,7 +802,7 @@ pub fn covered(crates: Vec<&'static Crate>) -> Vec<Card> {
     // A few at a time: asking for a hundred at once gets some of them refused.
     let mut covers: Vec<Option<String>> = Vec::new();
     for some in crates.chunks(6) {
-        covers.extend(std::thread::scope(|s| {
+        covers.extend(crate::pool::scope(|s| {
             let jobs: Vec<_> = some
                 .iter()
                 .map(|cr| (known.get(cr.name).and_then(|url| sharp(url)), cr))
@@ -893,7 +893,7 @@ pub fn gems_at(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool
     // main source; which two of them changes by the day), and plain searches.
     let lists = crate::youtube::playlists(cr.query);
     let chosen: Vec<&Card> = (0..2).filter_map(|k| lists.get((day() as usize + k * 3) % lists.len().clamp(1, 6))).collect();
-    let (found, sounds): (Vec<(Track, u64)>, Vec<(Track, u64)>) = std::thread::scope(|s| {
+    let (found, sounds): (Vec<(Track, u64)>, Vec<(Track, u64)>) = crate::pool::scope(|s| {
         let sounds = s.spawn(|| crate::youtube::sound_search(cr.query, 20));
         let searches: Vec<_> = asks.iter().map(|q| s.spawn(move || look(q).into_iter().take(16).collect::<Vec<_>>())).collect();
         let from_lists: Vec<_> = chosen.iter().map(|list| s.spawn(move || crate::youtube::playlist_counted(&list.id))).collect();
@@ -1078,17 +1078,17 @@ pub fn near(seeds: &[Track]) -> (Vec<(String, Vec<Card>)>, Vec<Card>) {
             names.push((name, song));
         }
     }
-    let found: Vec<Option<(Card, Vec<Card>)>> = std::thread::scope(|s| {
+    let found: Vec<Option<(Card, Vec<Card>)>> = crate::pool::scope(|s| {
         let jobs: Vec<_> = names.iter().map(|(name, song)| s.spawn(move || crate::catalog::lead(name, song).map(|a| { let near = crate::catalog::related(&a.id); (a, near) }))).collect();
         jobs.into_iter().map(|j| j.join().ok().flatten()).collect()
     });
     let found: Vec<(Card, Vec<Card>)> = found.into_iter().flatten().filter(|(_, near)| near.len() >= 4).collect();
     let played: Vec<String> = found.iter().map(|(a, _)| a.id.clone()).collect();
     // Songs for the three played most lately: two each from eight neighbours.
-    let shelves: Vec<(String, Vec<Card>)> = std::thread::scope(|s| {
+    let shelves: Vec<(String, Vec<Card>)> = crate::pool::scope(|s| {
         let jobs: Vec<_> = found.iter().take(3).map(|(artist, near)| {
             s.spawn(move || {
-                let songs: Vec<Vec<Track>> = std::thread::scope(|s| {
+                let songs: Vec<Vec<Track>> = crate::pool::scope(|s| {
                     let jobs: Vec<_> = near.iter().take(8).map(|c| s.spawn(move || crate::catalog::top(&c.id, 10).into_iter().skip(1 + turn % 4).take(2).collect::<Vec<_>>())).collect();
                     jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
                 });
@@ -1124,13 +1124,13 @@ pub fn home() -> Home {
     let (crates, scenes) = (for_you(8, false), for_you(8, true));
     // The first crate and the first scene with enough songs lead; two of each are tried.
     let songs_of = |some: &[&'static Crate], title: fn(&Crate) -> String| -> Option<(String, Vec<Track>)> {
-        let filled: Vec<Vec<Track>> = std::thread::scope(|s| {
+        let filled: Vec<Vec<Track>> = crate::pool::scope(|s| {
             let jobs: Vec<_> = some.iter().take(2).map(|cr| s.spawn(move || gems(cr, 16))).collect();
             jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
         });
         some.iter().zip(filled).find(|(_, songs)| songs.len() >= 5).map(|(cr, songs)| (title(cr), songs))
     };
-    std::thread::scope(|s| {
+    crate::pool::scope(|s| {
         let old = s.spawn(|| songs_of(&crates, |cr| format!("From the crates: {} ({})", cr.name, cr.place)));
         let new = s.spawn(|| songs_of(&scenes, |cr| format!("Right now: {} ({})", cr.name, cr.place)));
         let (old_cards, new_cards) = (s.spawn(|| covered(crates.clone())), s.spawn(|| covered(scenes.clone())));
@@ -1310,7 +1310,7 @@ fn from_crates(filter: &Filter, have: &[String], each: &mut dyn FnMut(Vec<Track>
         }
         each(out);
     };
-    std::thread::scope(|s| {
+    crate::pool::scope(|s| {
         let (tx, rx) = std::sync::mpsc::channel();
         for cr in &drawn {
             let tx = tx.clone();

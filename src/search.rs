@@ -6,7 +6,6 @@
 use crate::api::{Card, SearchResults, Track};
 use crate::{catalog, lyrics, youtube};
 use std::sync::Arc;
-use std::thread::JoinHandle;
 
 /// Where a search's answers come from. `Web` asks the real ones; the tests' stand-ins
 /// count what is asked.
@@ -76,11 +75,11 @@ pub struct Songs {
 /// is asked of it otherwise). Gives the songs as soon as all but SoundCloud have
 /// answered, and SoundCloud's still on their way: its search takes 3 to 5 seconds,
 /// and finding which of its songs anyone may play about 4 more.
-pub fn songs(src: Arc<dyn Sources>, q: &str, youtube: bool) -> Result<(Songs, JoinHandle<Vec<Track>>), String> {
+pub fn songs(src: Arc<dyn Sources>, q: &str, youtube: bool) -> Result<(Songs, crate::pool::Handle<Vec<Track>>), String> {
     // The records themselves lead (they know their album and artist), then YouTube's uploads.
     let ask = |f: fn(&dyn Sources, &str) -> Vec<Track>| {
         let (src, q) = (src.clone(), q.to_owned());
-        std::thread::spawn(move || f(&*src, &q))
+        crate::pool::spawn(move || f(&*src, &q))
     };
     let videos = youtube.then(|| ask(|s, q| s.youtube(q)));
     let sounds = ask(|s, q| s.soundcloud(q));
@@ -89,7 +88,7 @@ pub fn songs(src: Arc<dyn Sources>, q: &str, youtube: bool) -> Result<(Songs, Jo
     // records still lead and not whatever upload YouTube puts first.
     let records = {
         let (src, q) = (src.clone(), q.to_owned());
-        std::thread::spawn(move || src.catalogue(&q))
+        crate::pool::spawn(move || src.catalogue(&q))
     };
     let spotify = src.spotify(q);
     let from_catalogue = !matches!(spotify, Some(Ok(_)));

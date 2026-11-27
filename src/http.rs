@@ -4,8 +4,11 @@
 //! for the rest of the session: a cover worker that stops drawing covers, a search
 //! whose spinner never ends. Every request here gives up in time instead.
 
+use std::net::ToSocketAddrs;
 use std::sync::OnceLock;
 use std::time::Duration;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 /// How long a connection may take to open.
 const CONNECT: Duration = Duration::from_secs(8);
@@ -17,7 +20,13 @@ const WHOLE: Duration = Duration::from_secs(20);
 /// the same site twice doesn't connect twice.
 pub fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| ureq::Agent::config_builder().timeout_connect(Some(CONNECT)).timeout_global(Some(WHOLE)).build().into())
+    AGENT.get_or_init(|| agent_with(ureq::Agent::config_builder().timeout_connect(Some(CONNECT)).timeout_global(Some(WHOLE)).build()))
+}
+
+/// A client of these settings. Every client is made here, for how it looks names up
+/// (see `Lookup`).
+pub fn agent_with(config: ureq::config::Config) -> ureq::Agent {
+    ureq::Agent::with_parts(config, DefaultConnector::new(), Lookup)
 }
 
 pub fn get(url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
@@ -26,4 +35,55 @@ pub fn get(url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
 
 pub fn post(url: &str) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
     agent().post(url)
+}
+
+/// Finds a site's addresses as ureq itself does, giving up when the request's time is
+/// up, but on a kept thread (see `pool`): ureq's own starts a new thread for every
+/// lookup with a time limit, which every request here has, and each thread that comes
+/// and goes leaves memory behind.
+#[derive(Debug)]
+struct Lookup;
+
+impl Resolver for Lookup {
+    fn resolve(&self, uri: &ureq::http::Uri, config: &ureq::config::Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let bad = || ureq::Error::BadUri(uri.to_string());
+        let addr = DefaultResolver::host_and_port(uri.scheme().ok_or_else(bad)?, uri.authority().ok_or_else(bad)?).ok_or_else(bad)?;
+        let found: Vec<std::net::SocketAddr> = if timeout.after.is_not_happening() {
+            addr.to_socket_addrs()?.collect()
+        } else {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            crate::pool::spawn(move || tx.send(addr.to_socket_addrs().map(Iterator::collect)).ok());
+            match rx.recv_timeout(*timeout.after) {
+                Ok(found) => found?,
+                Err(_) => return Err(ureq::Error::Timeout(timeout.reason)),
+            }
+        };
+        let mut out = self.empty();
+        for addr in config.ip_family().keep_wanted(found.into_iter()).take(16) {
+            out.push(addr);
+        }
+        if out.is_empty() { Err(ureq::Error::HostNotFound) } else { Ok(out) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Names looked up again and again, as every request does: found as ureq finds
+    /// them, without a new thread each time.
+    #[test]
+    fn lookups_run_on_kept_threads() {
+        let uri: ureq::http::Uri = "http://localhost:9/".parse().unwrap();
+        let timeout = NextTimeout { after: ureq::unversioned::transport::time::Duration::from_secs(5), reason: ureq::Timeout::Resolve, per_read: None, per_write: None };
+        let config = ureq::config::Config::default();
+        let found = Lookup.resolve(&uri, &config, timeout).unwrap();
+        assert!(!found.is_empty() && found.iter().all(|a| a.port() == 9 && a.ip().is_loopback()));
+        let before = crate::pool::made();
+        for _ in 0..100 {
+            Lookup.resolve(&uri, &config, timeout).unwrap();
+        }
+        // (Other tests use the pool meanwhile: the bound leaves them room.)
+        assert!(crate::pool::made() - before < 50, "{} threads for 100 lookups", crate::pool::made() - before);
+    }
 }

@@ -427,7 +427,7 @@ pub fn album_songs(id: &str) -> Vec<Track> {
 /// What the catalogue has for a search: songs, albums and artists.
 pub fn search(query: &str) -> (Vec<Track>, Vec<Card>, Vec<Card>) {
     let q = encode(query);
-    std::thread::scope(|s| {
+    crate::pool::scope(|s| {
         let songs = s.spawn(|| answering(query, list(&get(&format!("search?q={q}&limit=25"))).filter_map(|v| Some((track(v, None)?, v["rank"].as_u64().unwrap_or(0)))).collect()));
         let albums = s.spawn(|| list(&get(&format!("search/album?q={q}&limit=8"))).filter_map(|v| album_card(v, "")).collect::<Vec<_>>());
         let artists = s.spawn(|| list(&get(&format!("search/artist?q={q}&limit=6"))).filter_map(artist_card).collect::<Vec<_>>());
@@ -462,7 +462,7 @@ pub fn around(cur: &Track, turn: usize) -> (Vec<Track>, Vec<Track>) {
     let near = related(&who);
     let from = if near.is_empty() { 0 } else { (turn % 4) * 2 % near.len() };
     let chosen: Vec<&Card> = (0..near.len().min(6)).map(|k| &near[(from + k) % near.len()]).collect();
-    std::thread::scope(|s| {
+    crate::pool::scope(|s| {
         let own = s.spawn(|| {
             let mut own: Vec<Track> = known.as_ref().and_then(|t| album(&t.album_id)).map(|a| a.1).unwrap_or_default();
             // From where the song sits on the album onwards, then round to the start.

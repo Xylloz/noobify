@@ -175,7 +175,7 @@ fn writers(dir: std::path::PathBuf, ctx: egui::Context) -> std::sync::mpsc::Send
     let rx = std::sync::Arc::new(Mutex::new(rx));
     for _ in 0..3 {
         let (rx, dir, ctx) = (rx.clone(), dir.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        crate::pool::spawn(move || {
             loop {
                 let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
                 let Ok((n, image)) = next else { break };

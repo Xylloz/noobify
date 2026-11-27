@@ -50,10 +50,10 @@ fn start() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         for _ in 0..2 {
-            std::thread::spawn(|| work(&SOON));
+            crate::pool::spawn(|| work(&SOON));
         }
-        std::thread::spawn(|| work(&IDLE));
-        std::thread::spawn(|| work(&SONGS));
+        crate::pool::spawn(|| work(&IDLE));
+        crate::pool::spawn(|| work(&SONGS));
     });
 }
 
@@ -110,7 +110,7 @@ impl Ticket {
     /// The listener now waits for it: it starts at once, unless it already has.
     pub fn now(&self) {
         if let Some(job) = self.0.lock().unwrap().take() {
-            std::thread::spawn(job);
+            crate::pool::spawn(job);
         }
     }
 }

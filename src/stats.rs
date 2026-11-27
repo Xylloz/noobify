@@ -1227,7 +1227,7 @@ impl App {
             if !self.demo && !self.stats_looking {
                 self.stats_looking = true;
                 let (tx, wake, plays) = (self.tx.clone(), ui.ctx().clone(), plays.clone());
-                std::thread::spawn(move || {
+                crate::pool::spawn(move || {
                     let _ = tx.send(crate::Msg::StatsLooks(look_up(&plays)));
                     wake.request_repaint();
                 });
@@ -1545,7 +1545,7 @@ impl App {
         if import && !self.demo {
             // Spotify's own record of past years, from its "Download your data" export.
             let (tx, wake) = (self.tx.clone(), ui.ctx().clone());
-            std::thread::spawn(move || {
+            crate::pool::spawn(move || {
                 let Some(dir) = rfd::FileDialog::new().set_title("Pick the unzipped folder of Spotify's data export").pick_folder() else { return };
                 let said = match import_spotify(&dir) {
                     Ok((0, 0)) => "No songs were found in those files".to_owned(),
