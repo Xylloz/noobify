@@ -18,16 +18,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The steps in order: each one's name, and the parts of the window it lights (by the
 /// names views `mark` them with). The card goes beside the first that is on screen.
-const STEPS: [(&str, &[&str]); 8] = [
+const STEPS: [(&str, &[&str]); 9] = [
     ("You", &["account"]),
     ("Your music", &["library"]),
     ("Make it yours", &["theme", "now-playing"]),
     ("Finding music", &["dig", "for-you"]),
+    // Next to finding music, as the other way to it: from something of one's own.
+    // Liked Songs is at the top of the library.
+    ("Radio", &["library"]),
     ("Together", &["party"]),
     ("Stats", &["account"]),
     ("Good to know", &[]),
     ("Ready", &[]),
 ];
+
+/// The radio step, where Liked Songs' radio can be tried.
+const RADIO: usize = 4;
 
 /// How far the light reaches past a part, and how round its corners are.
 const HOLE: f32 = 6.0;
@@ -69,6 +75,9 @@ pub struct Tour {
     name: Option<String>,
     /// How big the card came out last frame, to place it before it is drawn.
     card: Vec2,
+    /// Liked Songs' radio was opened from the radio step, which is still showing: the
+    /// window is left undimmed, for the radio coming in behind.
+    tried: bool,
 }
 
 /// What a step's buttons asked for.
@@ -89,7 +98,7 @@ impl Tour {
             None if !seen && !test_run => 0,
             None => return None,
         };
-        Some(Tour { at, name: None, card: vec2(WIDTH, 220.0) })
+        Some(Tour { at, name: None, card: vec2(WIDTH, 220.0), tried: false })
     }
 
     /// On to the next step. False when that was the last, and the tour is done.
@@ -107,6 +116,7 @@ impl Tour {
 
     /// Takes a move; false when the tour is over.
     fn take(&mut self, m: Move) -> bool {
+        self.tried = false;
         match m {
             Move::Back => {
                 self.back();
@@ -129,6 +139,33 @@ fn place(card: Vec2, room: Rect, target: Option<Rect>) -> Pos2 {
     let y = (t.center().y - card.y / 2.0).clamp(room.top(), (room.bottom() - card.y).max(room.top()));
     let tries = [pos2(x, t.bottom()), pos2(x, t.top() - card.y), pos2(t.right(), y), pos2(t.left() - card.x, y)];
     tries.into_iter().find(|at| room.contains_rect(Rect::from_min_size(*at, card))).unwrap_or(middle)
+}
+
+/// What Liked Songs has for its radio, as the radio step tells it.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Liked {
+    /// Songs a radio can start from: it can be tried.
+    Some,
+    /// None yet, and Spotify's liked songs are still on the way.
+    Coming,
+    /// None.
+    None,
+}
+
+impl Liked {
+    /// `here`: songs liked here (or files put in) a radio could start from. `spotify`:
+    /// how many are liked on Spotify, once read (`None` before, or without Spotify).
+    /// `coming`: the library is still being brought in. Spotify's list of liked songs
+    /// is read whole, early on, before what each song is called: from then on there is
+    /// something to try, as the radio looks up the newest of them itself.
+    fn of(here: bool, spotify: Option<usize>, coming: bool) -> Liked {
+        match spotify {
+            _ if here => Liked::Some,
+            Some(n) if n > 0 => Liked::Some,
+            None if coming => Liked::Coming,
+            _ => Liked::None,
+        }
+    }
 }
 
 /// How far the library is in.
@@ -174,6 +211,14 @@ impl App {
         }
     }
 
+    fn liked(&self) -> Liked {
+        if self.demo {
+            return Liked::Some;
+        }
+        let spotify = (!self.no_spotify).then(crate::shelf::liked_count).flatten();
+        Liked::of(crate::youtube::saved_usable(), spotify, !self.no_spotify && !matches!(self.coming(), Coming::Here))
+    }
+
     fn coming(&self) -> Coming {
         if self.no_spotify || self.demo || self.library_error.is_some() {
             return Coming::Here;
@@ -190,7 +235,9 @@ impl App {
         let Some(mut tour) = self.tour.take() else { return };
         let room = ctx.content_rect();
         let holes: Vec<Rect> = STEPS[tour.at].1.iter().filter_map(|name| marked(ctx, name)).map(|r| r.expand(HOLE)).collect();
-        dim(ctx, room, &holes);
+        if !tour.tried {
+            dim(ctx, room, &holes);
+        }
         let width = (room.width() - 2.0 * MARGIN).min(WIDTH);
         let at = place(vec2(width, tour.card.y), room, holes.first().copied());
         let p = pal();
@@ -215,7 +262,7 @@ impl App {
             Some(_) if step == 0 => self.keep_name(&mut tour),
             _ => {}
         }
-        if matches!(self.coming(), Coming::Started | Coming::Songs(..)) {
+        if matches!(self.coming(), Coming::Started | Coming::Songs(..)) || tour.at == RADIO && self.liked() == Liked::Coming {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
         self.tour = Some(tour);
@@ -294,7 +341,31 @@ impl App {
                 say(ui, "Dig is an endless shuffle through crates of lesser-known music, for finds you won't hear anywhere else.");
                 say(ui, "For popular picks near what you play, open For You beside the queue. And when the queue runs out, songs like the last one carry on by themselves.");
             }
-            4 => {
+            RADIO => {
+                say(ui, "Start a radio from anything: a song, an artist, an album, any playlist, or Liked Songs. It plays music like it, and keeps going as long as you listen.");
+                say(ui, "Right-click it and choose \"Go to … radio\". A playlist's or an album's page has it in its ··· menu too.");
+                match self.liked() {
+                    Liked::Some if tour.tried => aside(ui, "Here it comes: songs like the ones you like, none you've liked already. Press play when it's ready, or carry on with the tour.", p.accent2),
+                    Liked::Some => {
+                        say(ui, "Try it on your liked songs, for a radio picked from your own music.");
+                        // offline: greyed while offline (`net::up()` false, or
+                        // `config.work_offline`), with "Radio needs the internet" on hover:
+                        // a radio is found online.
+                        if crate::views::chip(ui, "Try it on your Liked Songs", true)
+                            && let Some(radio) = crate::list_radio(crate::Kind::Liked, &crate::liked_card(), None)
+                        {
+                            // The tour stays on this step, undimmed, as the radio comes in
+                            // behind it; Next goes on when they're ready.
+                            self.open(ui.ctx(), crate::Nav::Radio(radio));
+                            tour.tried = true;
+                        }
+                        ui.add_space(6.0);
+                    }
+                    Liked::Coming => aside(ui, "Your liked songs are still coming in. Once they're here, right-click Liked Songs for a radio made from them.", p.dim),
+                    Liked::None => aside(ui, "Once you like some songs (the heart beside one), Liked Songs' radio is made from them.", p.dim),
+                }
+            }
+            5 => {
                 say(ui, "Listen along with friends, in time, and share one queue: the party button starts a listening party or joins a friend's. No accounts needed.");
                 if crate::discord::available() {
                     let on = config::load().discord;
@@ -308,10 +379,10 @@ impl App {
                     ui.add_space(6.0);
                 }
             }
-            5 => {
+            6 => {
                 say(ui, "Your listening stats are under your name: what you play most, and when. They're worked out here and stay on this PC.");
             }
-            6 => {
+            7 => {
                 // The keys as they are now: the listener's own, if they picked any.
                 let cfg = config::load();
                 let key = |act| cfg.anywhere_keys.combo(act).name();
@@ -438,6 +509,27 @@ mod tests {
         assert!(!t.take(Move::Next));
         let mut t = Tour::wanted(false, Some(3), false).unwrap();
         assert!(!t.take(Move::Skip));
+    }
+
+    #[test]
+    fn liked_songs_radio_is_offered_once_there_is_something_to_start_from() {
+        // Songs liked here (or files put in), or Spotify's list read with songs in it,
+        // even while what each is called still comes in: it can be tried.
+        assert_eq!(Liked::of(true, None, false), Liked::Some);
+        assert_eq!(Liked::of(false, Some(3), true), Liked::Some);
+        assert_eq!(Liked::of(true, Some(0), true), Liked::Some);
+        // Spotify's not read yet, while the library comes in: not said to be empty.
+        assert_eq!(Liked::of(false, None, true), Liked::Coming);
+        // Nothing anywhere: told, not tried on an empty list.
+        assert_eq!(Liked::of(false, Some(0), true), Liked::None);
+        assert_eq!(Liked::of(false, Some(0), false), Liked::None);
+        assert_eq!(Liked::of(false, None, false), Liked::None);
+        // Trying it stays on the step until the tour moves.
+        let mut t = Tour::wanted(true, Some(RADIO + 1), false).unwrap();
+        assert_eq!(STEPS[t.at].0, "Radio");
+        t.tried = true;
+        assert!(t.take(Move::Next));
+        assert!(!t.tried);
     }
 
     #[test]
