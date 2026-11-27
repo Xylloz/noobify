@@ -995,6 +995,22 @@ pub fn chapters(id: &str) -> Vec<(u32, String)> {
     list
 }
 
+/// The chapters `chapters` found for a video (or a SoundCloud mix) before, read from
+/// where it keeps them and never asked for: `None` while none were looked for here.
+/// Nothing is asked of YouTube or SoundCloud, and no check is spent.
+pub fn chapters_kept(id: &str) -> Option<Vec<(u32, String)>> {
+    let id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
+    std::fs::read_to_string(bank().join(format!("{id}.chapters"))).ok().and_then(|s| serde_json::from_str(&s).ok())
+}
+
+/// Keeps chapters for a video as `chapters` would have, for a test.
+#[cfg(test)]
+pub fn keep_chapters(id: &str, list: &[(u32, String)]) {
+    let id: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
+    std::fs::create_dir_all(bank()).unwrap();
+    std::fs::write(bank().join(format!("{id}.chapters")), serde_json::to_string(list).unwrap()).unwrap();
+}
+
 /// A tracklist in a description: lines with a time in them ("00:00 Artist - Song",
 /// "[1:02:03] Song", "3. Song 12:40"), as (start in ms, the rest of the line). Only
 /// when there are at least three, in order, within the mix's length (`length_ms`, 0
