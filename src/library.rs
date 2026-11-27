@@ -78,6 +78,19 @@ pub fn catch_all() -> Option<Card> {
     playlists(&[]).into_iter().find(|c| c.id == id)
 }
 
+/// `catch_all`, made if there's none: one step, so the folder scan and the first
+/// screen, at it at once, don't make two.
+pub fn catch_all_or_make() -> Card {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    catch_all().unwrap_or_else(make_catch_all)
+}
+
+/// The id of `catch_all`, without making its card (for asking every frame).
+pub fn catch_all_id() -> Option<String> {
+    OWN.read(|own| own.catch_all.clone().filter(|id| own.lists.iter().any(|l| l.0 == *id)).or_else(|| own.lists.iter().find(|l| l.1 == CATCH_ALL).map(|l| l.0.clone())))
+}
+
 /// What the playlist for dropped songs is called when it's made.
 pub const CATCH_ALL: &str = "Local files";
 

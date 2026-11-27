@@ -319,6 +319,15 @@ impl App {
                     aside(ui, "Meanwhile, your Spotify library is coming in.", p.dim);
                 }
             }
+            // Offline, nothing here needs the internet: the music on this PC.
+            1 if !spotify && config::load().work_offline => {
+                say(ui, &format!("Working offline, your library is the music on this PC. The folders you picked come into \u{201c}{}\u{201d}, and stay in step as files are added, changed or deleted.", crate::library::CATCH_ALL));
+                say(ui, "Add or remove folders in Settings, or drop one on the window. Playlists you make here can hold any of it.");
+                let reading = crate::folders::status();
+                if reading.busy && reading.to_read > 0 {
+                    aside(ui, &format!("Reading your music: {} of {} songs", crate::catalog::grouped(reading.read as u64), crate::catalog::grouped(reading.to_read as u64)), p.accent2);
+                }
+            }
             1 => {
                 if spotify {
                     say(ui, "Your liked songs and playlists come in from Spotify, in Spotify's order, and are kept on this PC so they open at once.");

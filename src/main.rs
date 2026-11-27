@@ -39,6 +39,8 @@ mod standin;
 mod jump;
 mod library;
 mod local;
+mod folders;
+mod welcome;
 mod pin;
 mod radio;
 mod reactions;
@@ -398,6 +400,10 @@ struct App {
     sign_in_cancelled: bool,
     /// Running as a YouTube player only, without a Spotify account.
     no_spotify: bool,
+    /// The first screen's own state (see `welcome`).
+    welcome: welcome::Welcome,
+    /// The music folders' changes last shown (see `folders::revision`).
+    folders_seen: u64,
     /// The upload whose record was last looked up (see `want_record`).
     record_of: String,
     notice: Option<String>,
@@ -1933,6 +1939,8 @@ impl App {
             sign_in_began: None,
             sign_in_cancelled: false,
             no_spotify: false,
+            welcome: Default::default(),
+            folders_seen: 0,
             record_of: String::new(),
             notice: None,
             library_error: None,
@@ -2126,6 +2134,15 @@ impl App {
         app.wait_back(ctx);
         if !app.demo {
             app.dig_from_disk();
+            // `--add-folder <folder>` (as often as wanted), in a test run: kept as a
+            // music folder, as one picked is, with no dialog.
+            let mut line = crate::args::all().peekable();
+            while let Some(a) = line.next() {
+                if a == "--add-folder" && crate::offscreen() && let Some(dir) = line.next() {
+                    folders::add(std::path::Path::new(&dir));
+                }
+            }
+            folders::start(ctx.clone());
         }
         if app.demo {
             app.start_demo(ctx);
@@ -2242,6 +2259,10 @@ impl App {
     pub(crate) fn cancel_sign_in(&mut self, why: Option<&str>) {
         (self.signing_in, self.sign_in_began, self.sign_in_cancelled) = (false, None, true);
         self.notice = why.map(str::to_owned);
+        // (A pretended one has no listener waiting: nothing to call.)
+        if welcome::pretend_sign_in() {
+            return;
+        }
         let id = self.client_id.trim().to_owned();
         crate::pool::spawn(move || crate::auth::cancel_login(&id));
     }
@@ -4400,10 +4421,17 @@ impl App {
                 let files: Vec<std::path::PathBuf> = crate::args::all().skip_while(|a| a != "--drop").skip(1).take_while(|a| !a.starts_with("--")).map(Into::into).collect();
                 let over = crate::args::all().skip_while(|a| a != "--into").nth(1).and_then(|name| std::iter::once(liked_card()).chain(self.playlists.iter().cloned()).find(|c| c.name == name || c.id == name));
                 let into = self.drop_into(over.as_ref());
+                // (Folders as a drop takes them: kept, each in a playlist of its own.)
+                let (folders, files) = folders::split_drop(files);
+                for f in &folders {
+                    folders::add(f);
+                }
                 let songs = local::import(&files);
                 trace(&format!("drop: {} files read as {} songs", files.len(), songs.len()));
                 let first = songs.first().cloned();
-                self.dropped(ctx, into, songs);
+                if !(files.is_empty() && !folders.is_empty()) {
+                    self.dropped(ctx, into, songs);
+                }
                 if let Some(t) = first.filter(|_| crate::args::all().any(|a| a == "--edit")) {
                     self.local_do(ctx, t, views::LocalDo::Edit);
                 }
@@ -4472,6 +4500,8 @@ impl App {
                     theme::note_backdrop(rice.backdrop.as_ref());
                     self.backdrop = rice.backdrop.map(|img| ctx.load_texture("backdrop", img, egui::TextureOptions::LINEAR));
                 }
+                // Approved just as it was dropped for another way in: let go of.
+                Msg::Auth(Ok(_)) if !self.signing_in => self.sign_in_cancelled = false,
                 Msg::Auth(Ok(auth)) => {
                     self.signing_in = false;
                     let id = self.client_id.trim().to_owned();

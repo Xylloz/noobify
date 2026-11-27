@@ -227,6 +227,50 @@ fn vibe_swatches(ui: &mut Ui) -> Option<&'static str> {
     picked
 }
 
+impl App {
+    /// The music folders: each with how many songs it holds, and a way to forget it;
+    /// and one to add. Forgetting one never touches its files.
+    fn music_folders(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
+        heading(ui, "MUSIC FOLDERS");
+        let status = crate::folders::status();
+        let about = if status.busy && status.to_read > 0 {
+            format!("Reading tags: {} of {}. Each folder has a playlist of its own, and its songs are in \u{201c}{}\u{201d} too.", crate::catalog::grouped(status.read as u64), crate::catalog::grouped(status.to_read as u64), crate::library::CATCH_ALL)
+        } else {
+            format!("Each has a playlist of its own, and its songs are in \u{201c}{}\u{201d} too, kept in step as files are added, changed or deleted. Folders dropped on the window are added here too.", crate::library::CATCH_ALL)
+        };
+        let name = if cfg.folders.is_empty() { "No folders yet" } else { "Music on this PC" };
+        row(ui, name, &about, |ui| {
+            if chip(ui, "Add folder", false) {
+                let ctx = ctx.clone();
+                crate::pool::spawn(move || {
+                    if let Some(dir) = rfd::FileDialog::new().set_title("Pick a folder with music in it").pick_folder() {
+                        crate::folders::add(&dir);
+                        ctx.request_repaint();
+                    }
+                });
+            }
+        });
+        for folder in &cfg.folders {
+            let songs = match status.counts.get(folder) {
+                Some(1) => "1 song".to_owned(),
+                Some(n) => format!("{} songs", crate::catalog::grouped(*n as u64)),
+                None => "Not read yet".to_owned(),
+            };
+            let there = std::path::Path::new(folder).is_dir();
+            let about = if there { songs } else { format!("{songs}. Not there just now (a drive unplugged?): its songs stay until it's back.") };
+            row(ui, folder, &about, |ui| {
+                if chip(ui, "Remove", false) {
+                    crate::folders::remove(folder);
+                    self.toast = Some((std::time::Instant::now(), "Folder removed from noobify, and its songs from your playlists. Its files are where they were".into()));
+                }
+                if there && chip(ui, "Open", false) {
+                    reveal(std::path::Path::new(folder));
+                }
+            });
+        }
+    }
+}
+
 /// Opens a folder in the file manager.
 fn reveal(folder: &std::path::Path) {
     let _ = std::fs::create_dir_all(folder);
@@ -751,6 +795,8 @@ impl App {
         }
         self.lastfm_rows(ui, ctx, &cfg, false);
 
+        self.music_folders(ui, ctx, &cfg);
+
         heading(ui, "STORAGE");
         let held = crate::bank::held();
         let size = |bytes: u64| if bytes < 1_000_000_000 { format!("{} MB", bytes / 1_000_000) } else { format!("{:.1} GB", bytes as f64 / 1e9) };
@@ -1034,6 +1080,13 @@ impl App {
 
 /// "Work offline": noobify kept off the internet, whatever the network does (see `net`).
 /// Turned on during a listening party, it asks first: the party can't go on without it.
+/// Turns "Work offline" on or off: kept, and acted on at once. (This switch and the
+/// first screen's "Use it offline" both go through here, so they never disagree.)
+pub(crate) fn set_work_offline(on: bool) {
+    config::update(|c| c.work_offline = on);
+    crate::net::work_offline(on);
+}
+
 fn work_offline_row(ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
     let asking_id = egui::Id::unique("settings-work-offline-asking");
     let mut asking: bool = ctx.data(|d| d.get_temp(asking_id)).unwrap_or(false);
@@ -1073,8 +1126,7 @@ fn work_offline_row(ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
     }
     if let Some(on) = set {
         asking = false;
-        config::update(|c| c.work_offline = on);
-        crate::net::work_offline(on);
+        set_work_offline(on);
     }
     ctx.data_mut(|d| d.insert_temp(asking_id, asking && in_party));
 }

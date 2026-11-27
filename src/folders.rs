@@ -1,0 +1,956 @@
+//! Music folders: folders picked (on the first screen, in Settings, or dropped on the
+//! window) whose music is kept in the library and in step with them. Each has a
+//! playlist of its own, named after it (and renamed as the listener likes); its songs
+//! are in "Local files" too, the playlist dropped songs with nowhere else to go have
+//! always gone into, so everything from this PC is in one place.
+//!
+//! Each is gone through whole, however deep and however many files, off the window's
+//! thread. What was found is remembered (`folders.json`: each file's size, when it was
+//! last changed and its song), so going through them again reads only what is new or
+//! changed: a start with nothing changed opens no file at all.
+//! - A new file comes in (read as a dropped one is: see `local`).
+//! - One renamed or moved within them is the same song (`local` knows it by content).
+//! - One changed in place (its tags edited) is read again, and stays the same song.
+//! - One gone leaves the lists, but only those a folder brought it to: songs put in
+//!   by hand stay, and a folder never takes out what it didn't put in. A folder
+//!   whose drive isn't there just now (a USB drive) keeps its songs.
+//! - Taken out of a list by hand, a song isn't put back while its file stays; a
+//!   folder's playlist deleted by hand isn't made again.
+//!
+//! Removing a folder forgets it: its songs leave its playlist and "Local files", and
+//! its playlist goes too unless songs of the listener's own were put in it (then it
+//! stays, as a playlist like any other). The files themselves are never touched:
+//! nothing here writes to a music folder.
+//!
+//! Windows says when something changes in a folder (`FindFirstChangeNotification`, a
+//! handle per folder, waited on by one small thread each); a burst of changes is
+//! gone through once, two seconds after the last.
+
+use crate::api::Track;
+use crate::local::{self, Entry};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+/// A file found in a folder, as it was when last read.
+#[derive(Clone, Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct Known {
+    pub size: u64,
+    /// When it was last changed, in ms since 1970.
+    pub modified: u64,
+    pub uri: String,
+}
+
+/// What the folders were found holding, kept between runs.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct Seen {
+    /// Each music file in them, by path.
+    pub files: HashMap<String, Known>,
+    /// The songs the folders put in the list (only these are ever taken out by them).
+    pub brought: HashSet<String>,
+    /// The list they were put in, to notice it was deleted (and made again).
+    pub list: String,
+    /// Each folder's own playlist, by the folder (see `key`).
+    pub own: HashMap<String, OwnList>,
+}
+
+/// A folder's own playlist, and what the folder put in it.
+#[derive(Clone, Default, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct OwnList {
+    /// Its id; empty until it's made (when the folder first has a song).
+    pub list: String,
+    pub brought: HashSet<String>,
+    /// Deleted by hand: not made again while the folder is kept.
+    pub deleted: bool,
+}
+
+/// How a folder is known in `Seen::own` (Windows paths don't mind case).
+fn key(folder: &str) -> String {
+    folder.trim_end_matches(['\\', '/']).to_lowercase()
+}
+
+/// What a folder's own playlist is called when it's made: the folder's name, and the
+/// nearest folder above it by another name beside it when another folder kept has
+/// that name too ("Music (Backup)", not "Music (music)").
+pub(crate) fn list_name(folder: &Path, all: &[PathBuf]) -> String {
+    let name = |p: &Path| match p.file_name() {
+        Some(n) => n.to_string_lossy().into_owned(),
+        // A drive's root.
+        None => format!("Drive {}", p.to_string_lossy().trim_end_matches(['\\', '/'])),
+    };
+    let own = name(folder);
+    let twin = all.iter().any(|o| !same_folder(&o.to_string_lossy(), &folder.to_string_lossy()) && name(o).eq_ignore_ascii_case(&own));
+    if !twin {
+        return own;
+    }
+    match folder.ancestors().skip(1).map(name).find(|n| !n.eq_ignore_ascii_case(&own)) {
+        Some(above) => format!("{own} ({above})"),
+        None => own,
+    }
+}
+
+/// Whether `id` is a list the folders fill ("Local files" or a folder's own).
+pub fn fills(id: &str) -> bool {
+    crate::library::catch_all_id().as_deref() == Some(id) || SEEN.read(|s| s.own.values().any(|o| o.list == id))
+}
+
+fn store() -> PathBuf {
+    if cfg!(test) { std::env::temp_dir().join("nb-folders-test-home").join("folders.json") } else { crate::config::dir().join("folders.json") }
+}
+
+static SEEN: crate::store::Store<Seen> = crate::store::Store::new(store, "your music folders");
+
+/// How the folders are coming along, for the screens that show it.
+#[derive(Clone, Default)]
+pub struct Status {
+    /// Going through them now.
+    pub busy: bool,
+    /// Files read so far, of those to read, this time through.
+    pub read: usize,
+    pub to_read: usize,
+    /// How many music files each folder holds (by the folder as kept), once counted.
+    pub counts: HashMap<String, usize>,
+}
+
+static STATUS: Mutex<Option<Status>> = Mutex::new(None);
+/// Goes up each time the list changed, for the window to show it.
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
+pub fn status() -> Status {
+    STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
+fn set_status(f: impl FnOnce(&mut Status)) {
+    f(STATUS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Status::default));
+}
+
+/// Goes up each time the folders changed what's in the library.
+pub fn revision() -> u64 {
+    REVISION.load(Ordering::Relaxed)
+}
+
+/// The folders kept in step, as picked.
+pub fn all() -> Vec<String> {
+    crate::config::load().folders
+}
+
+/// Keeps `dir`'s music in the library from now on. Gives false when it was kept already.
+pub fn add(dir: &Path) -> bool {
+    let name = dir.to_string_lossy().trim_end_matches(['\\', '/']).to_owned();
+    let name = if name.ends_with(':') { format!("{name}\\") } else { name };
+    let mut added = false;
+    crate::config::update(|c| {
+        if !c.folders.iter().any(|f| same_folder(f, &name)) {
+            c.folders.push(name.clone());
+            added = true;
+        }
+    });
+    if added {
+        wake(Wake::Now);
+    }
+    added
+}
+
+/// Forgets `dir`: its songs leave "Local files". Its files are left as they are.
+pub fn remove(dir: &str) {
+    crate::config::update(|c| c.folders.retain(|f| !same_folder(f, dir)));
+    set_status(|s| {
+        s.counts.remove(dir);
+    });
+    wake(Wake::Now);
+}
+
+/// Things dropped on the window, wherever: (the folders, kept from now on, each with
+/// its own playlist; the files, added to the list they were let go over).
+pub fn split_drop(dropped: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    dropped.into_iter().partition(|p| p.is_dir())
+}
+
+/// Whether two paths name one folder (Windows paths don't mind case).
+fn same_folder(a: &str, b: &str) -> bool {
+    a.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(b.trim_end_matches(['\\', '/']))
+}
+
+/// Milliseconds since 1970 of a file's last change.
+fn ms(m: &std::fs::Metadata) -> u64 {
+    m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// The music files under `dir`, however deep, with their size and last change; each
+/// handed to `f`. Hidden and system folders are passed over, as is `skip` (where
+/// downloads go: those songs are in the library already, as the songs they are).
+fn files_under(dir: &Path, skip: Option<&Path>, f: &mut dyn FnMut(PathBuf, u64, u64)) {
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(d) = dirs.pop() {
+        let Ok(read) = std::fs::read_dir(&d) else { continue };
+        for item in read.flatten() {
+            let Ok(kind) = item.file_type() else { continue };
+            let p = item.path();
+            // (A link to a folder isn't followed: it could lead round in a circle.)
+            if kind.is_dir() {
+                let name = item.file_name().to_string_lossy().into_owned();
+                if !local::passed_over(&name) && skip.is_none_or(|s| !same_folder(&p.to_string_lossy(), &s.to_string_lossy())) {
+                    dirs.push(p);
+                }
+            } else if kind.is_file() && local::takes(&p) {
+                let Ok(m) = item.metadata() else { continue };
+                f(p, m.len(), ms(&m));
+            }
+        }
+    }
+}
+
+/// How many music files there are under `dir`, however deep.
+pub fn count(dir: &Path) -> usize {
+    let mut n = 0;
+    files_under(dir, None, &mut |_, _, _| n += 1);
+    n
+}
+
+/// What one time through the folders found.
+#[derive(Default)]
+pub(crate) struct Outcome {
+    /// For each list, songs it no longer holds by the folders: those it had brought,
+    /// whose files are gone from them.
+    pub gone: Vec<Vec<String>>,
+    /// Songs read again because their files changed (their tags, most likely).
+    pub changed: Vec<Track>,
+    /// How many music files each folder holds.
+    pub counts: HashMap<String, usize>,
+}
+
+/// One file to read, and what was known of it.
+struct ToRead {
+    path: PathBuf,
+    size: u64,
+    modified: u64,
+    /// The song it was at this path, when it was one already.
+    was: Option<String>,
+}
+
+/// A list kept in step with the folders: "Local files" (all of them) or a folder's own.
+pub(crate) struct Target {
+    /// The folder whose songs it holds; `None`, all of them.
+    pub under: Option<PathBuf>,
+    /// The songs in it now.
+    pub listed: HashSet<String>,
+    /// The songs the folders put in it (only these are ever taken out by them).
+    pub brought: HashSet<String>,
+}
+
+impl Target {
+    fn holds(&self, path: &str) -> bool {
+        self.under.as_ref().is_none_or(|u| Path::new(path).starts_with(u))
+    }
+}
+
+/// Goes through `roots`, as `seen` last found them. Songs new to a list in `lists`
+/// are handed to `add` (with the list's place) a batch at a time as they are read,
+/// and noted as brought; `seen` is left as the folders are now. `pace` slows the
+/// reading (for watching it fill in, in a test run). `progress` hears (read, to read).
+pub(crate) fn go_through(roots: &[PathBuf], skip: Option<&Path>, seen: &mut Seen, lists: &mut [Target], pace: Option<Duration>, progress: &(dyn Fn(usize, usize) + Sync), add: &mut dyn FnMut(usize, Vec<Track>)) -> Outcome {
+    let mut out = Outcome::default();
+    // What is in the folders now. A folder that isn't there just now (its drive
+    // unplugged) keeps what it held, as it was.
+    let mut now: HashMap<String, Known> = HashMap::new();
+    let mut to_read: Vec<ToRead> = Vec::new();
+    let mut queued: HashSet<String> = HashSet::new();
+    let mut here: Vec<(String, String)> = Vec::new();
+    for root in roots {
+        let key = root.to_string_lossy().into_owned();
+        if !root.is_dir() {
+            let kept: Vec<(String, Known)> = seen.files.iter().filter(|(p, _)| Path::new(p).starts_with(root)).map(|(p, k)| (p.clone(), k.clone())).collect();
+            out.counts.insert(key, kept.len());
+            now.extend(kept);
+            continue;
+        }
+        let mut n = 0;
+        files_under(root, skip, &mut |path, size, modified| {
+            n += 1;
+            let name = path.to_string_lossy().into_owned();
+            if now.contains_key(&name) || !queued.insert(name.clone()) {
+                return;
+            }
+            match seen.files.get(&name) {
+                // Unchanged, and still known: nothing to read.
+                Some(k) if k.size == size && k.modified == modified && local::entry(&k.uri).is_some() => {
+                    queued.remove(&name);
+                    here.push((name.clone(), k.uri.clone()));
+                    now.insert(name, k.clone());
+                }
+                was => to_read.push(ToRead { path, size, modified, was: was.map(|k| k.uri.clone()).filter(|u| local::entry(u).is_some()) }),
+            }
+        });
+        out.counts.insert(key, n);
+    }
+    let total = to_read.len();
+    progress(0, total);
+    // Songs to put in each list: those under its folder it hasn't, which the folders
+    // didn't bring it before (one taken out by hand stays out).
+    let hand = |lists: &mut [Target], songs: &[(String, String, Entry)], add: &mut dyn FnMut(usize, Vec<Track>)| {
+        for (n, list) in lists.iter_mut().enumerate() {
+            let mut new = Vec::new();
+            for (path, uri, e) in songs {
+                if !list.holds(path) || list.listed.contains(uri) || !list.brought.insert(uri.clone()) {
+                    continue;
+                }
+                new.push(local::track(uri, e));
+            }
+            if !new.is_empty() {
+                add(n, new);
+            }
+        }
+    };
+    let known_now: Vec<(String, String, Entry)> = here.iter().filter_map(|(path, uri)| Some((path.clone(), uri.clone(), local::entry(uri)?))).collect();
+    hand(lists, &known_now, add);
+    // The rest read a batch at a time, a few at once, each batch noted and handed on:
+    // small batches while there are few (the list fills in as it's watched), bigger
+    // ones for thousands (each batch saves what's known).
+    let size = (total / 40).clamp(8, 256);
+    let read_so_far = std::sync::atomic::AtomicUsize::new(0);
+    let mut done = 0;
+    for batch in to_read.chunks(size) {
+        let per = batch.len().div_ceil(4).max(1);
+        let read: Vec<(String, Known, Entry, bool)> = crate::pool::scope(|s| {
+            let counter = &read_so_far;
+            let jobs: Vec<_> = batch.chunks(per).map(|part| s.spawn(move || part.iter().filter_map(|f| {
+                if let Some(pace) = pace {
+                    std::thread::sleep(pace);
+                }
+                let one = read_one(f);
+                progress(counter.fetch_add(1, Ordering::Relaxed) + 1, total);
+                one
+            }).collect::<Vec<_>>())).collect();
+            jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
+        });
+        let mut songs = Vec::new();
+        for (path, known, e, changed) in read {
+            if changed {
+                out.changed.push(local::track(&known.uri, &e));
+            }
+            songs.push((path.clone(), known.uri.clone(), e));
+            now.insert(path, known);
+        }
+        local::put(songs.iter().map(|(_, uri, e)| (uri.clone(), e.clone())).collect());
+        done += batch.len();
+        progress(done, total);
+        hand(lists, &songs, add);
+    }
+    // Gone from each list: brought by the folders, and in none of its folders now.
+    for list in lists.iter_mut() {
+        let in_folders: HashSet<&String> = now.iter().filter(|(p, _)| list.holds(p)).map(|(_, k)| &k.uri).collect();
+        let gone: Vec<String> = list.brought.iter().filter(|u| !in_folders.contains(u)).cloned().collect();
+        for u in &gone {
+            list.brought.remove(u);
+        }
+        out.gone.push(gone);
+    }
+    seen.files = now;
+    out
+}
+
+/// Reads one new or changed file: (its path, what is known of it now, its song, and
+/// whether it is a song already known that changed).
+fn read_one(f: &ToRead) -> Option<(String, Known, Entry, bool)> {
+    let name = f.path.to_string_lossy().into_owned();
+    let known = |uri: &str| Known { size: f.size, modified: f.modified, uri: uri.to_owned() };
+    // Changed where it is (its tags edited): the same song, read again.
+    if let Some(uri) = &f.was {
+        let old = local::entry(uri)?;
+        let e = reread(&f.path, uri, f.size, &old);
+        return Some((name, known(uri), e, true));
+    }
+    let (uri, size) = local::id_of(&f.path)?;
+    let e = match local::entry(&uri) {
+        // Known already (moved or renamed here, or dropped in before): where it is now.
+        Some(mut e) => {
+            e.path = name.clone();
+            e.size = size;
+            local::note_id(&mut e, &f.path);
+            e
+        }
+        None => local::read(&f.path, &uri, size),
+    };
+    Some((name, known(&uri), e, false))
+}
+
+/// A known song's file read again after it changed. A cover found online stays while
+/// the title and artist do; a cover kept from the file gives way to the new one.
+fn reread(path: &Path, uri: &str, size: u64, old: &Entry) -> Entry {
+    let mut e = local::read(path, uri, size);
+    match &e.cover {
+        Some(_) => {
+            if let Some(c) = old.cover.as_ref().filter(|c| Some(*c) != e.cover.as_ref()) {
+                let _ = std::fs::remove_file(c);
+            }
+        }
+        None => e.cover = old.cover.clone(),
+    }
+    if e.title == old.title && e.artist == old.artist {
+        (e.art, e.looked) = (old.art.clone(), old.looked);
+    }
+    e
+}
+
+/// What wakes the folders' thread.
+enum Wake {
+    /// The folders were changed here: go through them at once.
+    Now,
+    /// Something in one changed on disk: go through them once it settles.
+    Changed,
+}
+
+static WAKE: Mutex<Option<std::sync::mpsc::Sender<Wake>>> = Mutex::new(None);
+
+fn wake(why: Wake) {
+    if let Some(tx) = WAKE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = tx.send(why);
+    }
+}
+
+/// How long to wait after the last change on disk before going through the folders.
+const SETTLE: Duration = Duration::from_secs(2);
+
+/// Starts keeping the folders in step: goes through them now, and whenever they change.
+pub fn start(ctx: eframe::egui::Context) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *WAKE.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        let _ = std::thread::Builder::new().name("folders".into()).spawn(move || {
+            let mut watching: Vec<String> = Vec::new();
+            loop {
+                let roots = all();
+                if roots != watching {
+                    watch(&roots);
+                    watching = roots;
+                }
+                once(&ctx);
+                // Wait to be woken; a change on disk waits for the rest of its burst.
+                match rx.recv() {
+                    Ok(Wake::Now) => {}
+                    Ok(Wake::Changed) => loop {
+                        match rx.recv_timeout(SETTLE) {
+                            Ok(Wake::Now) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                            Ok(Wake::Changed) => continue,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                        }
+                    },
+                    Err(_) => return,
+                }
+            }
+        });
+    });
+}
+
+/// The pace a test run reads files at (`--scan-pace <ms>`), to watch the list fill in.
+fn pace() -> Option<Duration> {
+    crate::args::all().skip_while(|a| a != "--scan-pace").nth(1).and_then(|ms| ms.parse().ok()).filter(|_| crate::offscreen()).map(Duration::from_millis)
+}
+
+/// Goes through the folders once, putting what's new in "Local files" and in each
+/// folder's own playlist as it's read.
+fn once(ctx: &eframe::egui::Context) {
+    let roots: Vec<PathBuf> = all().into_iter().map(PathBuf::from).collect();
+    let mut seen = SEEN.read(Seen::clone);
+    if roots.is_empty() && seen.brought.is_empty() && seen.files.is_empty() && seen.own.is_empty() {
+        set_status(|s| *s = Status::default());
+        return;
+    }
+    set_status(|s| (s.busy, s.read, s.to_read) = (true, 0, 0));
+    ctx.request_repaint();
+    let mut lists = let_go(&mut seen, &roots);
+    let mut targets: Vec<Target> = lists.iter_mut().map(|(under, id, brought)| {
+        let listed = id.as_ref().map(|id| crate::youtube::extras(id).into_iter().map(|t| t.uri).collect()).unwrap_or_default();
+        Target { under: under.clone(), listed, brought: std::mem::take(brought) }
+    }).collect();
+    let skip = crate::youtube::exports();
+    let progress = |read, to_read| {
+        set_status(|s| (s.read, s.to_read) = (read, to_read));
+        ctx.request_repaint();
+    };
+    let started = std::time::Instant::now();
+    let out = go_through(&roots, Some(&skip), &mut seen, &mut targets, pace(), &progress, &mut |n, songs| {
+        let (under, id, _) = &mut lists[n];
+        let id = match (under, id) {
+            (_, Some(id)) => id.clone(),
+            // "Local files", made again if it was deleted.
+            (None, id) => id.insert(crate::library::catch_all_or_make().id).clone(),
+            (Some(folder), id) => id.insert(crate::library::create(&list_name(folder, &roots)).id).clone(),
+        };
+        crate::library::add(&id, songs);
+        REVISION.fetch_add(1, Ordering::Relaxed);
+        ctx.request_repaint();
+    });
+    for (((under, id, _), target), gone) in lists.into_iter().zip(targets).zip(&out.gone) {
+        if let Some(id) = &id {
+            for uri in gone {
+                crate::library::remove(id, uri);
+            }
+        }
+        match under {
+            None => (seen.list, seen.brought) = (id.unwrap_or_default(), target.brought),
+            Some(folder) => {
+                let own = seen.own.entry(key(&folder.to_string_lossy())).or_default();
+                (own.list, own.brought) = (id.unwrap_or_default(), target.brought);
+            }
+        }
+    }
+    for t in &out.changed {
+        local::spread(t);
+    }
+    SEEN.edit(|s| *s = seen);
+    let gone: usize = out.gone.first().map_or(0, Vec::len);
+    crate::trace(&format!("music folders: {} read, {} changed, {} gone, in {} ms", status().to_read, out.changed.len(), gone, started.elapsed().as_millis()));
+    set_status(|s| {
+        s.busy = false;
+        s.counts = out.counts;
+    });
+    CHANGED.lock().unwrap_or_else(|e| e.into_inner()).extend(out.changed);
+    REVISION.fetch_add(1, Ordering::Relaxed);
+    ctx.request_repaint();
+}
+
+/// The lists to keep in step this time through, as (the folder whose songs it holds,
+/// or `None` for all of them in "Local files"; its id, when it's there; what the
+/// folders brought it). Folders no longer kept are let go of first: what they brought
+/// leaves their own playlist, which goes too when that leaves it empty. A list
+/// deleted by hand starts again ("Local files") or stays deleted (a folder's own).
+fn let_go(seen: &mut Seen, roots: &[PathBuf]) -> Vec<(Option<PathBuf>, Option<String>, HashSet<String>)> {
+    let own_ids: HashSet<String> = crate::library::own_ids().into_iter().collect();
+    let kept: HashSet<String> = roots.iter().map(|r| key(&r.to_string_lossy())).collect();
+    for (_, own) in seen.own.extract_if(|k, _| !kept.contains(k)) {
+        if !own_ids.contains(&own.list) {
+            continue;
+        }
+        for uri in &own.brought {
+            crate::library::remove(&own.list, uri);
+        }
+        if crate::youtube::extras(&own.list).is_empty() {
+            crate::library::delete(&own.list);
+        }
+    }
+    let catch = crate::library::catch_all_id();
+    if catch.as_deref() != Some(seen.list.as_str()) {
+        seen.brought.clear();
+    }
+    let mut lists = vec![(None, catch, std::mem::take(&mut seen.brought))];
+    for root in roots {
+        let own = seen.own.entry(key(&root.to_string_lossy())).or_default();
+        if !own.list.is_empty() && !own_ids.contains(&own.list) {
+            own.deleted = true;
+        }
+        if own.deleted {
+            continue;
+        }
+        let id = Some(own.list.clone()).filter(|id| !id.is_empty());
+        lists.push((Some(root.clone()), id, std::mem::take(&mut own.brought)));
+    }
+    lists
+}
+
+/// Songs read again since the window last asked, for it to show them as they are now.
+static CHANGED: Mutex<Vec<Track>> = Mutex::new(Vec::new());
+
+pub fn take_changed() -> Vec<Track> {
+    std::mem::take(&mut *CHANGED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Which watching the threads are for: each ends once it no longer matches.
+static WATCHING: AtomicU64 = AtomicU64::new(0);
+
+/// Asks Windows to say when anything in `roots` changes, a thread a folder (ending
+/// those watching folders no longer kept).
+fn watch(roots: &[String]) {
+    let round = WATCHING.fetch_add(1, Ordering::Relaxed) + 1;
+    if cfg!(test) {
+        return;
+    }
+    for root in roots {
+        let root = root.clone();
+        let _ = std::thread::Builder::new().name("folder-watch".into()).spawn(move || watch_one(&root, round));
+    }
+}
+
+#[cfg(windows)]
+fn watch_one(root: &str, round: u64) {
+    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    let wide: Vec<u16> = root.encode_utf16().chain([0]).collect();
+    let mut missing = false;
+    while WATCHING.load(Ordering::Relaxed) == round {
+        let h = unsafe { FindFirstChangeNotificationW(wide.as_ptr(), 1, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE) };
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            // Not there just now (a drive unplugged): looked for again now and then,
+            // and gone through when it's back.
+            missing = true;
+            for _ in 0..30 {
+                if WATCHING.load(Ordering::Relaxed) != round {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            continue;
+        }
+        if std::mem::take(&mut missing) {
+            wake(Wake::Changed);
+        }
+        while WATCHING.load(Ordering::Relaxed) == round {
+            if unsafe { WaitForSingleObject(h, 1000) } == WAIT_OBJECT_0 {
+                wake(Wake::Changed);
+                if unsafe { FindNextChangeNotification(h) } == 0 {
+                    break;
+                }
+            }
+        }
+        unsafe { FindCloseChangeNotification(h) };
+    }
+}
+
+#[cfg(not(windows))]
+fn watch_one(_root: &str, _round: u64) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A WAV of a moment's silence, tagged with a title and artist (RIFF INFO), and a
+    /// few bytes of its own so no two are one song.
+    fn wav(title: &str, artist: &str, own: &str) -> Vec<u8> {
+        let mut info = b"INFO".to_vec();
+        for (id, text) in [(b"INAM", title), (b"IART", artist)] {
+            let mut v = text.as_bytes().to_vec();
+            v.push(0);
+            if v.len() % 2 == 1 {
+                v.push(0);
+            }
+            info.extend_from_slice(id);
+            info.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            info.extend_from_slice(&v);
+        }
+        let mut data = vec![0u8; 800];
+        data.extend_from_slice(own.as_bytes());
+        if data.len() % 2 == 1 {
+            data.push(0);
+        }
+        let mut body = b"WAVEfmt ".to_vec();
+        body.extend_from_slice(&16u32.to_le_bytes());
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&8000u32.to_le_bytes());
+        body.extend_from_slice(&8000u32.to_le_bytes());
+        body.extend_from_slice(&1u16.to_le_bytes());
+        body.extend_from_slice(&8u16.to_le_bytes());
+        body.extend_from_slice(b"data");
+        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        body.extend_from_slice(&data);
+        body.extend_from_slice(b"LIST");
+        body.extend_from_slice(&(info.len() as u32).to_le_bytes());
+        body.extend_from_slice(&info);
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&body);
+        wav
+    }
+
+    /// The lists as a test keeps them ("Local files", and each folder's own), and what
+    /// going through the folders did to them.
+    struct Run {
+        seen: Seen,
+        list: Vec<Track>,
+        brought: HashSet<String>,
+        own: HashMap<PathBuf, (Vec<Track>, HashSet<String>)>,
+    }
+
+    impl Run {
+        fn new() -> Self {
+            Run { seen: Seen::default(), list: Vec::new(), brought: HashSet::new(), own: HashMap::new() }
+        }
+
+        fn go(&mut self, roots: &[PathBuf]) -> Outcome {
+            let uris = |l: &[Track]| l.iter().map(|t| t.uri.clone()).collect::<HashSet<String>>();
+            let mut targets = vec![Target { under: None, listed: uris(&self.list), brought: std::mem::take(&mut self.brought) }];
+            for root in roots {
+                let (list, brought) = self.own.entry(root.clone()).or_default();
+                targets.push(Target { under: Some(root.clone()), listed: uris(list), brought: std::mem::take(brought) });
+            }
+            let mut added: Vec<Vec<Track>> = vec![Vec::new(); targets.len()];
+            let out = go_through(roots, None, &mut self.seen, &mut targets, None, &|_, _| {}, &mut |n, songs| added[n].extend(songs));
+            for ((target, added), gone) in targets.into_iter().zip(added).zip(&out.gone) {
+                let (list, brought) = match &target.under {
+                    None => (&mut self.list, &mut self.brought),
+                    Some(root) => {
+                        let (l, b) = self.own.get_mut(root).unwrap();
+                        (l, b)
+                    }
+                };
+                list.extend(added);
+                list.retain(|t| !gone.contains(&t.uri));
+                for c in &out.changed {
+                    for t in list.iter_mut().filter(|t| t.uri == c.uri) {
+                        *t = c.clone();
+                    }
+                }
+                *brought = target.brought;
+            }
+            out
+        }
+
+        fn names(&self) -> Vec<String> {
+            sorted(&self.list)
+        }
+
+        fn own_names(&self, root: &Path) -> Vec<String> {
+            self.own.get(root).map(|(l, _)| sorted(l)).unwrap_or_default()
+        }
+    }
+
+    fn sorted(list: &[Track]) -> Vec<String> {
+        let mut n: Vec<String> = list.iter().map(|t| t.name.clone()).collect();
+        n.sort();
+        n
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nb-folders-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_folder_is_kept_in_step_as_files_come_change_move_and_go() {
+        let dir = temp("step");
+        let tag = std::process::id().to_string();
+        std::fs::create_dir_all(dir.join("Album")).unwrap();
+        std::fs::write(dir.join("Album/one.wav"), wav("One", "Someone", &format!("one{tag}"))).unwrap();
+        std::fs::write(dir.join("two.wav"), wav("Two", "Someone", &format!("two{tag}"))).unwrap();
+        std::fs::write(dir.join("notes.txt"), "not music").unwrap();
+        let mut run = Run::new();
+        let out = run.go(std::slice::from_ref(&dir));
+        assert_eq!(run.names(), ["One", "Two"]);
+        assert_eq!(out.counts.get(&dir.to_string_lossy().into_owned()), Some(&2));
+        // Again, nothing changed: nothing read, nothing added or taken out.
+        let out = run.go(std::slice::from_ref(&dir));
+        assert!(out.gone.iter().all(Vec::is_empty) && out.changed.is_empty());
+        assert_eq!(run.list.len(), 2);
+        // A new file comes in.
+        std::fs::write(dir.join("Album/three.wav"), wav("Three", "Someone", &format!("three{tag}"))).unwrap();
+        run.go(std::slice::from_ref(&dir));
+        assert_eq!(run.names(), ["One", "Three", "Two"]);
+        // Renamed and moved to another folder in it: the same song, not a new one.
+        let uri = run.list.iter().find(|t| t.name == "Two").unwrap().uri.clone();
+        std::fs::create_dir_all(dir.join("Moved")).unwrap();
+        std::fs::rename(dir.join("two.wav"), dir.join("Moved/2 - renamed.wav")).unwrap();
+        let out = run.go(std::slice::from_ref(&dir));
+        assert!(out.gone.iter().all(Vec::is_empty));
+        assert_eq!(run.names(), ["One", "Three", "Two"]);
+        assert!(local::entry(&uri).unwrap().path.ends_with("2 - renamed.wav"));
+        // Its tags edited: read again, the same song by its new name.
+        let one = run.list.iter().find(|t| t.name == "One").unwrap().uri.clone();
+        std::fs::write(dir.join("Album/one.wav"), wav("One (Remastered)", "Someone Else", &format!("one{tag}"))).unwrap();
+        let out = run.go(std::slice::from_ref(&dir));
+        assert_eq!(out.changed.len(), 1);
+        assert_eq!(out.changed[0].uri, one);
+        assert_eq!(run.names(), ["One (Remastered)", "Three", "Two"]);
+        assert_eq!(local::entry(&one).unwrap().artist, "Someone Else");
+        // Deleted: it leaves the list.
+        std::fs::remove_file(dir.join("Album/three.wav")).unwrap();
+        let out = run.go(std::slice::from_ref(&dir));
+        assert_eq!(out.gone[0].len(), 1);
+        assert_eq!(run.names(), ["One (Remastered)", "Two"]);
+        // Taken out of the list by hand: not put back while its file stays.
+        run.list.retain(|t| t.uri != one);
+        run.go(std::slice::from_ref(&dir));
+        assert_eq!(run.names(), ["Two"]);
+        // The folder forgotten: what it brought leaves; its files are all still there.
+        let out = run.go(&[]);
+        assert!(out.gone[0].contains(&uri));
+        assert!(run.list.is_empty());
+        assert!(dir.join("Album/one.wav").is_file() && dir.join("Moved/2 - renamed.wav").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn songs_dropped_by_hand_are_never_taken_out_by_a_folder() {
+        let dir = temp("hand");
+        let file = dir.join("dropped.wav");
+        std::fs::write(&file, wav("Dropped", "Someone", &format!("hand{}", std::process::id()))).unwrap();
+        // Dropped in before the folder was kept: already in the list.
+        let dropped = local::import(std::slice::from_ref(&file));
+        let mut run = Run::new();
+        run.list = dropped.clone();
+        run.go(std::slice::from_ref(&dir));
+        assert_eq!(run.list.len(), 1, "not added twice");
+        // (The folder's own playlist has it: the folder put it there.)
+        assert_eq!(run.own_names(&dir), ["Dropped"]);
+        // Its file gone from the folder: it stays in "Local files" (shown as missing, as
+        // dropped songs are), and leaves the folder's own playlist.
+        std::fs::remove_file(&file).unwrap();
+        let out = run.go(std::slice::from_ref(&dir));
+        assert!(out.gone[0].is_empty());
+        assert_eq!(run.list.len(), 1);
+        assert!(run.own_names(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_file_is_found_however_deep_and_however_many() {
+        let dir = temp("deep");
+        // Twelve folders down (dropping went three).
+        let mut deep = dir.clone();
+        for i in 0..12 {
+            deep = deep.join(format!("level{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("deep.wav"), wav("Deep", "Someone", &format!("deep{}", std::process::id()))).unwrap();
+        // More than the 2,000 dropping stopped at (files of their own, untagged).
+        let many = dir.join("many");
+        std::fs::create_dir_all(&many).unwrap();
+        for i in 0..2100 {
+            std::fs::write(many.join(format!("Artist - Song {i}.mp3")), format!("not really music {i} {}", std::process::id())).unwrap();
+        }
+        // Hidden and system folders are passed over.
+        std::fs::create_dir_all(dir.join(".hidden")).unwrap();
+        std::fs::write(dir.join(".hidden/x.mp3"), "hidden").unwrap();
+        let mut run = Run::new();
+        let out = run.go(std::slice::from_ref(&dir));
+        assert_eq!(out.counts.get(&dir.to_string_lossy().into_owned()), Some(&2101));
+        assert_eq!(run.list.len(), 2101);
+        assert!(run.list.iter().any(|t| t.name == "Deep"));
+        assert_eq!(count(&dir), 2101);
+        local::forget(&run.list.iter().map(|t| t.uri.clone()).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_that_is_not_there_just_now_keeps_its_songs() {
+        let dir = temp("usb");
+        let drive = dir.join("stick");
+        std::fs::create_dir_all(&drive).unwrap();
+        std::fs::write(drive.join("a.wav"), wav("On the stick", "Someone", &format!("usb{}", std::process::id()))).unwrap();
+        let mut run = Run::new();
+        run.go(std::slice::from_ref(&drive));
+        assert_eq!(run.list.len(), 1);
+        // Unplugged: gone as a folder, its song stays.
+        std::fs::rename(&drive, dir.join("away")).unwrap();
+        let out = run.go(std::slice::from_ref(&drive));
+        assert!(out.gone.iter().all(Vec::is_empty));
+        assert_eq!(run.list.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_folder_has_its_own_playlist_and_local_files_holds_them_all() {
+        let dir = temp("own");
+        let tag = std::process::id().to_string();
+        let (a, b) = (dir.join("Rock"), dir.join("Jazz"));
+        let inner = a.join("Live");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("r1.wav"), wav("Rock One", "Band", &format!("r1{tag}"))).unwrap();
+        std::fs::write(inner.join("r2.wav"), wav("Rock Live", "Band", &format!("r2{tag}"))).unwrap();
+        std::fs::write(b.join("j1.wav"), wav("Jazz One", "Trio", &format!("j1{tag}"))).unwrap();
+        let roots = [a.clone(), b.clone(), inner.clone()];
+        let mut run = Run::new();
+        run.go(&roots);
+        assert_eq!(run.names(), ["Jazz One", "Rock Live", "Rock One"]);
+        assert_eq!(run.own_names(&a), ["Rock Live", "Rock One"]);
+        assert_eq!(run.own_names(&b), ["Jazz One"]);
+        // A folder kept inside another: in both playlists.
+        assert_eq!(run.own_names(&inner), ["Rock Live"]);
+        // Taken out of a folder's playlist by hand: not put back, still in Local files.
+        run.own.get_mut(&a).unwrap().0.retain(|t| t.name != "Rock One");
+        run.go(&roots);
+        assert_eq!(run.own_names(&a), ["Rock Live"]);
+        assert_eq!(run.names(), ["Jazz One", "Rock Live", "Rock One"]);
+        // A file deleted: out of its folder's playlist and Local files, not the others'.
+        std::fs::remove_file(b.join("j1.wav")).unwrap();
+        let out = run.go(&roots);
+        assert_eq!((out.gone[0].len(), out.gone[1].len(), out.gone[2].len()), (1, 0, 1));
+        assert!(run.own_names(&b).is_empty());
+        assert_eq!(run.names(), ["Rock Live", "Rock One"]);
+        // A new file: into its folder's playlist and Local files.
+        std::fs::write(b.join("j2.wav"), wav("Jazz Two", "Trio", &format!("j2{tag}"))).unwrap();
+        run.go(&roots);
+        assert_eq!(run.own_names(&b), ["Jazz Two"]);
+        assert_eq!(run.own_names(&a), ["Rock Live"]);
+        assert_eq!(run.names(), ["Jazz Two", "Rock Live", "Rock One"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folders_of_one_name_get_playlists_of_different_names() {
+        let (c, d) = (PathBuf::from(r"C:\Users\me\Music"), PathBuf::from(r"D:\Backup\Music"));
+        let flac = PathBuf::from(r"E:\FLAC");
+        let all = [c.clone(), d.clone(), flac.clone()];
+        assert_eq!(list_name(&flac, &all), "FLAC");
+        assert_eq!(list_name(&c, &all), "Music (me)");
+        assert_eq!(list_name(&d, &all), "Music (Backup)");
+        // A folder above of the same name says nothing: the next one up.
+        let nested = [PathBuf::from(r"C:\Songs\music\Music"), PathBuf::from(r"C:\Songs\music\Backup\Music")];
+        assert_eq!(list_name(&nested[0], &nested), "Music (Songs)");
+        // Kept twice over is still one folder: no twin.
+        assert_eq!(list_name(&c, &[c.clone(), PathBuf::from(r"c:\users\me\music")]), "Music");
+        if cfg!(windows) {
+            assert_eq!(list_name(Path::new("E:\\"), &[]), "Drive E:");
+        }
+    }
+
+    #[test]
+    fn a_folder_let_go_takes_its_songs_out_and_its_playlist_goes_unless_the_listener_added_to_it() {
+        crate::store::test_profile();
+        let song = |n: &str| Track { uri: format!("local:letgo-{n}-{}", std::process::id()), name: n.into(), ..Default::default() };
+        let (only, mixed, renamed, gone) = (crate::library::create("Only"), crate::library::create("Mixed"), crate::library::create("Renamed"), crate::library::create("Deleted"));
+        crate::library::add(&only.id, vec![song("a")]);
+        crate::library::add(&mixed.id, vec![song("b"), song("mine")]);
+        crate::library::add(&renamed.id, vec![song("c")]);
+        let own = |list: &str, brought: &[Track]| OwnList { list: list.into(), brought: brought.iter().map(|t| t.uri.clone()).collect(), deleted: false };
+        let mut seen = Seen::default();
+        seen.own.insert(key(r"C:\Only"), own(&only.id, &[song("a")]));
+        seen.own.insert(key(r"C:\Mixed"), own(&mixed.id, &[song("b")]));
+        seen.own.insert(key(r"C:\Renamed"), own(&renamed.id, &[song("c")]));
+        seen.own.insert(key(r"C:\Deleted"), own(&gone.id, &[]));
+        // Renamed by hand: the same list, kept in step all the same.
+        crate::library::rename(&renamed.id, "My own name");
+        // Deleted by hand: not made again while its folder is kept.
+        crate::library::delete(&gone.id);
+        let lists = let_go(&mut seen, &[PathBuf::from(r"C:\Renamed"), PathBuf::from(r"C:\Deleted")]);
+        let ids: Vec<Option<String>> = lists.iter().filter(|l| l.0.is_some()).map(|l| l.1.clone()).collect();
+        assert_eq!(ids, [Some(renamed.id.clone())]);
+        assert!(seen.own[&key(r"C:\Deleted")].deleted);
+        let names: HashMap<String, String> = crate::library::playlists(&[]).into_iter().map(|c| (c.id, c.name)).collect();
+        assert_eq!(names.get(&renamed.id).map(String::as_str), Some("My own name"));
+        // Let go of: the list that only held its folder's songs is gone; the one the
+        // listener added to stays, with only their song.
+        assert!(!names.contains_key(&only.id));
+        let left: Vec<String> = crate::youtube::extras(&mixed.id).into_iter().map(|t| t.name).collect();
+        assert_eq!(left, ["mine"]);
+        assert!(!seen.own.contains_key(&key(r"C:\Only")) && !seen.own.contains_key(&key(r"C:\Mixed")));
+        crate::library::delete(&mixed.id);
+        crate::library::delete(&renamed.id);
+    }
+
+    #[test]
+    fn a_dropped_folder_is_kept_and_dropped_files_are_added() {
+        let dir = temp("drop");
+        std::fs::create_dir_all(dir.join("Album")).unwrap();
+        std::fs::write(dir.join("song.mp3"), "x").unwrap();
+        let (folders, files) = split_drop(vec![dir.join("song.mp3"), dir.join("Album")]);
+        assert_eq!(folders, [dir.join("Album")]);
+        assert_eq!(files, [dir.join("song.mp3")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kept_folders_are_named_once() {
+        assert!(same_folder(r"C:\Music\", r"c:\music"));
+        assert!(!same_folder(r"C:\Music", r"C:\Music2"));
+    }
+}
