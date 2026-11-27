@@ -349,9 +349,17 @@ impl State {
     /// Back one song: the one heard before this, in the order they played.
     fn back(&mut self) {
         let Some(cur) = self.index else { return };
+        // On the first song under Repeat: all, back round to the list's last (shuffled,
+        // the last of this round's order).
+        let round = self.repeat == Repeat::All;
         let i = if self.shuffle {
-            self.at = self.at.saturating_sub(1);
+            match self.order.iter().rposition(|&i| self.loops(i)) {
+                Some(last) if round && self.at == 0 && last > 0 => self.at = last,
+                _ => self.at = self.at.saturating_sub(1),
+            }
             self.order.get(self.at).copied().unwrap_or(cur)
+        } else if round && cur == 0 {
+            (0..self.queue.len()).rev().find(|&i| self.loops(i)).unwrap_or(0)
         } else {
             cur.saturating_sub(1)
         };
@@ -3013,6 +3021,31 @@ mod tests {
         assert_eq!(heard(&mut s, 3), ["t0", "t0", "t0"]);
         assert!(skip(&mut s));
         assert_eq!(s.current().unwrap().uri, "mine");
+    }
+
+    #[test]
+    fn back_on_the_first_song_under_repeat_all_goes_to_the_last() {
+        let mut s = state(5);
+        s.back();
+        assert_eq!(s.index, Some(0), "repeat off: as it was");
+        s.repeat = Repeat::All;
+        s.back();
+        assert_eq!(s.index, Some(4));
+        // Shuffled: the last of this round's order, and Next from there goes round.
+        let mut s = state(5);
+        s.repeat = Repeat::All;
+        s.set_shuffle(true);
+        let last = *s.order.last().unwrap();
+        s.back();
+        assert_eq!(s.index, Some(last));
+        assert!(s.upcoming().is_empty());
+        assert!(skip(&mut s));
+        assert_eq!(s.upcoming().len(), 4);
+        // Shuffled, repeat off: as it was.
+        let mut s = state(5);
+        s.set_shuffle(true);
+        s.back();
+        assert_eq!(s.index, Some(0));
     }
 }
 
