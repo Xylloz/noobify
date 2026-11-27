@@ -348,9 +348,10 @@ impl App {
         }
         ui.add_space(4.0);
 
-        // The same look, faint, behind every page; with no look there is nothing to draw.
+        // Now Playing's own visualiser, carried behind every page; with no look there is
+        // nothing to draw.
         let look = self.viz_style != OFF;
-        let about = if look { "The same look, faint, behind every page while a song plays." } else { "Pick a look above to draw it behind every page too." };
+        let about = if look { "Now Playing's visualiser, carried behind every page while a song plays." } else { "Pick a look above to draw it behind every page too." };
         let mut flip = false;
         line(ui, false, "Visualiser across the app", Some(Cost::Low), about, |ui| {
             ui.add_enabled_ui(look, |ui| flip = switch(ui, look && self.viz_wide));

@@ -717,7 +717,7 @@ impl App {
 
     /// The visualiser across the app (`Config::viz_wide`): Now Playing's own, as it is
     /// drawn there, opened out across the whole window behind the pages
-    /// (`WIDE_STRENGTH` strong) while a song plays and the window can be seen.
+    /// (`wide_strength` strong) while a song plays and the window can be seen.
     ///
     /// There is only this one, drawn from one scene, wherever it is. As Now Playing
     /// opens it closes in from the window onto Now Playing's own place, growing to
@@ -780,7 +780,8 @@ impl App {
             None => (area, 0.0),
         };
         let rect = Rect::from_min_max(area.min.lerp(np.min, k), area.max.lerp(np.max, k));
-        (rect, WIDE_STRENGTH * shown + (np_strength - WIDE_STRENGTH * shown) * k)
+        let behind = wide_strength() * shown;
+        (rect, behind + (np_strength - behind) * k)
     }
 
     /// Draws Now Playing's visualiser (the chosen look, in its colours) in `area`, as
@@ -6168,8 +6169,15 @@ fn now_cover() -> f32 {
 }
 
 /// How strongly the visualiser across the app shows behind the pages, as an opacity
-/// (Now Playing's own is 1).
+/// (Now Playing's own is 1), where the theme's words allow (see `wide_strength`).
 const WIDE_STRENGTH: f32 = 0.65;
+
+/// How strongly the visualiser across the app shows behind the pages on this theme
+/// now: `WIDE_STRENGTH`, or less where the words on the tiles over it would read less
+/// well than they must (see `theme::Palette::wide_strength`).
+fn wide_strength() -> f32 {
+    theme::pal().wide_strength(theme::viz_ground(0.0, false), WIDE_STRENGTH)
+}
 
 /// How long the visualiser across the app takes between the pages and Now Playing,
 /// and to fade in or out behind the pages (seconds).
