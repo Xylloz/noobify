@@ -388,8 +388,10 @@ mod tests {
             std::fs::write(&file, serde_json::json!({ "tracks": [{ "uri": uri }] }).to_string()).unwrap();
             want.push(uri);
         }
+        let before = config::load().kept_pages;
         config::update(|c| c.kept_pages = keys.iter().map(|k| k.to_string()).collect());
         let uris = saved_uris();
+        config::update(|c| c.kept_pages = before);
         for (key, uri) in keys.iter().zip(&want) {
             assert!(uris.contains(uri), "{key}: its songs would be let go");
         }

@@ -2,3 +2,7 @@
 # Visual C++ Redistributable installed.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# WSL: at most four compile jobs at once, so a build can't take the PC down.
+[build]
+jobs = 4

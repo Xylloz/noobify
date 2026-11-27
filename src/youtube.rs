@@ -3956,13 +3956,17 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
     false
 }
 
-/// Whether this song's audio is all in the bank already.
 /// Whether playing `source` asks YouTube, and so may wait on noobify's pace: never for
-/// a file on this PC or a song already in the bank.
+/// a file on this PC, a SoundCloud upload or a song already in the bank.
 fn asks_youtube(source: &Source) -> bool {
-    !matches!(source, Source::File(_)) && !in_bank(source)
+    match source {
+        Source::File(_) => false,
+        Source::Video(id, _) if is_sound(id) => false,
+        _ => !in_bank(source),
+    }
 }
 
+/// Whether this song's audio is all in the bank already.
 fn in_bank(source: &Source) -> bool {
     bank().join(key_of(source)).with_extension("ok").exists() && here_now(&key_of(source))
 }
@@ -5791,6 +5795,8 @@ mod channel_tests {
         assert!(!asks_youtube(&Source::File("C:/Music/song.flac".into())));
         assert!(!asks_youtube(&Source::File("D:/rips/track 01.mp3".into())));
         assert!(asks_youtube(&Source::Video("dQw4w9WgXcQ".into(), None)));
+        // A SoundCloud upload is fetched from SoundCloud, so YouTube's pace isn't its own.
+        assert!(!asks_youtube(&Source::Video("soundcloud:12345".into(), None)));
     }
 
     /// A channel's Videos tab as yt-dlp lists it (`-J --flat-playlist --playlist-end 30`),
