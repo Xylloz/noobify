@@ -339,4 +339,15 @@ mod tests {
         let untitled = Track { uri: "youtube:aaaaaaaaaaa".into(), duration_ms: 180_000, ..Default::default() };
         assert!(super::fetch_heard(&untitled, &none).timed_to_upload);
     }
+
+    /// LRCLIB unreachable (offline) is "couldn't tell": no words found, and unsure, so
+    /// the song is never noted as having none (it was, for a week).
+    #[test]
+    fn lyrics_that_couldnt_be_asked_for_are_unsure() {
+        crate::net::offline_here();
+        let none = |_: &Track| None;
+        let song = Track { uri: "soundcloud:123".into(), name: "Archangel".into(), artists: "Burial".into(), duration_ms: 240_000, ..Default::default() };
+        let found = super::fetch_heard(&song, &none);
+        assert!(found.lines.is_empty() && found.unsure);
+    }
 }

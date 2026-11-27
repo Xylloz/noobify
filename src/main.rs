@@ -2109,6 +2109,12 @@ impl App {
             loop {
                 match auth.token() {
                     Ok(_) => return send(Msg::Renewed(Ok(()))),
+                    // Offline, nothing is retried (it couldn't be asked): renewed once
+                    // this PC is back (see `net`), the Offline chip saying why meanwhile.
+                    Err(_) if !crate::net::up() => {
+                        while !crate::net::wait_up(Duration::from_secs(3600)) {}
+                        wait = 2;
+                    }
                     Err(e) if crate::auth::refused(&e) => return send(Msg::Renewed(Err(e))),
                     Err(e) => {
                         send(Msg::Reconnecting(e));

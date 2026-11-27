@@ -66,6 +66,9 @@ pub enum Failure {
     Captive,
 }
 
+/// Why something wasn't asked, said the same everywhere.
+pub const OFFLINE: &str = "This PC is offline";
+
 /// Two failures on two sites within this (ms) and the PC is taken as offline.
 pub const PAIR: u64 = 15_000;
 /// Online this long without a failure, what waited is let go (ms).
@@ -244,7 +247,22 @@ pub fn state() -> State {
 /// Whether a request to `host` may go out: this PC's own always; the internet only while
 /// `up`, and never from a sealed run.
 pub fn allows(host: &str) -> bool {
+    #[cfg(test)]
+    if OFFLINE_HERE.get() {
+        return loopback(host);
+    }
     loopback(host) || (up() && !sealed())
+}
+
+// A test acting out being offline on its own thread only (see `offline_here`): the
+// state of the run is shared by every test at once.
+#[cfg(test)]
+thread_local!(static OFFLINE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// This test thread's requests are refused as if offline.
+#[cfg(test)]
+pub fn offline_here() {
+    OFFLINE_HERE.set(true);
 }
 
 /// Whether `host` (a name or an address, with or without its port) is this PC.
@@ -376,6 +394,42 @@ pub fn working_offline() -> bool {
     WORKING_OFFLINE.load(Ordering::Relaxed)
 }
 
+// ---- noobify's own check, while offline.
+
+/// What Windows itself asks to tell whether the PC is online (its "network connectivity
+/// status indicator"): never YouTube, Spotify, SoundCloud or the relay.
+pub const PROBE_URL: &str = "http://www.msftconnecttest.com/connecttest.txt";
+/// What it answers when the internet is really there.
+const PROBE_SAYS: &str = "Microsoft Connect Test";
+
+/// What the check found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Probed {
+    Online,
+    /// Something else answered: a network wanting a sign-in.
+    Captive,
+    NoAnswer,
+}
+
+/// What an answer to the check says: the page as it should be, or something else's
+/// (a sign-in page, a redirect to one).
+pub fn judge(answer: Option<(u16, &str)>) -> Probed {
+    match answer {
+        None => Probed::NoAnswer,
+        Some((200, body)) if body.trim() == PROBE_SAYS => Probed::Online,
+        Some(_) => Probed::Captive,
+    }
+}
+
+/// Asks Windows' test page once.
+fn probe() -> Probed {
+    let answer = crate::http::probe_agent().get(PROBE_URL).call().ok().and_then(|mut r| {
+        let status = r.status().as_u16();
+        r.body_mut().with_config().limit(64 * 1024).read_to_string().ok().map(|body| (status, body))
+    });
+    judge(answer.as_ref().map(|(s, b)| (*s, b.as_str())))
+}
+
 // ---- Pretending (developer builds): `--pretend-offline` with a timetable of seconds
 // from the start, offline within each range ("0-30,90-": the first half minute, and
 // from a minute and a half on), or `captive` (a sign-in wanted, all along); alone,
@@ -440,6 +494,21 @@ pub fn start(work_offline_on: bool) {
             }
             was_pretended = pretend;
             refresh(e);
+            // (Never from a test run, while working offline, or while pretending.)
+            let may_probe = !sealed() && !cfg!(test) && !working_offline() && pretend.is_none();
+            if may_probe && with(|m| m.probe_due(now)) {
+                crate::pool::spawn(|| {
+                    let found = probe();
+                    crate::trace(&format!("net: checked {PROBE_URL}: {found:?}"));
+                    let now = now_ms();
+                    let e = with(|m| match found {
+                        Probed::Online => m.reached(now),
+                        Probed::Captive => m.captive(now),
+                        Probed::NoAnswer => m.no_answer(now),
+                    });
+                    refresh(e);
+                });
+            }
             std::thread::sleep(Duration::from_millis(500));
         }
     });
@@ -520,6 +589,42 @@ mod tests {
         m.reached(at + 10_000);
         m.hint(at + 10_000);
         assert!(!m.probe_due(at + 10_000 + PROBE_MOST));
+    }
+
+    /// Being offline is kept to where requests start: every web client is made in
+    /// `http` (whose lookups refuse the internet while offline), and the relay is
+    /// connected to in one place (`along::connect_why`, which asks first). A client made
+    /// anywhere else would go round them.
+    #[test]
+    fn every_request_starts_where_offline_is_kept_to() {
+        for entry in std::fs::read_dir("src").unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            // (Not this file: its words for what to look for would be found.)
+            if path.extension().is_none_or(|e| e != "rs") || name == "net.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let code: String = text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+            if name != "http.rs" {
+                for made in ["with_parts(", "ureq::get(", "ureq::post(", "ureq::put(", "ureq::agent(", "new_with_defaults(", "new_with_config("] {
+                    assert!(!code.contains(made), "{name} makes a web client of its own ({made}): make it with http::agent_with");
+                }
+                for line in code.lines().filter(|l| l.contains("config_builder()")) {
+                    assert!(line.contains("http::agent_with("), "{name}: a client's settings not handed to http::agent_with: {line}");
+                }
+            }
+            let connects = code.matches("connect_async").count() + code.matches("tungstenite::connect(").count() + code.matches("client_async").count();
+            assert_eq!(connects, usize::from(name == "along.rs"), "{name}: the relay connected to outside along::connect_why");
+        }
+    }
+
+    #[test]
+    fn the_check_believes_only_windows_own_answer() {
+        assert_eq!(judge(Some((200, "Microsoft Connect Test"))), Probed::Online);
+        assert_eq!(judge(Some((200, "<html>Sign in to Hotel Wi-Fi</html>"))), Probed::Captive);
+        assert_eq!(judge(Some((302, ""))), Probed::Captive);
+        assert_eq!(judge(None), Probed::NoAnswer);
     }
 
     #[test]

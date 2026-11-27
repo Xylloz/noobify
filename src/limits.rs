@@ -231,10 +231,16 @@ impl Pass {
 pub struct Limited {
     pub service: &'static str,
     pub minutes: u64,
+    /// Not the service's doing: this PC is offline (see `net`). Nothing is held
+    /// against the service for it, and it is said as offline, not as a limit.
+    pub offline: bool,
 }
 
 impl std::fmt::Display for Limited {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.offline {
+            return write!(f, "{}: {} is asked again once it is back online", crate::net::OFFLINE, self.service);
+        }
         f.write_str(&words(self.service, self.minutes))
     }
 }
@@ -331,11 +337,16 @@ impl Limiter {
 
     /// Leave to ask this service one thing; while it limits noobify, why not, and
     /// nothing is sent. Every request of a service goes through here.
+    /// Offline (see `net`), nothing is sent either, and it is no refusal: the hold
+    /// stays as it was.
     pub fn gate(&'static self) -> Result<Pass, Limited> {
+        if !crate::net::up() {
+            return Err(Limited { service: self.name, minutes: 0, offline: true });
+        }
         if self.limited() || sealed() {
             #[cfg(test)]
             tests::turned_away(self.name);
-            return Err(Limited { service: self.name, minutes: self.minutes() });
+            return Err(Limited { service: self.name, minutes: self.minutes(), offline: false });
         }
         // (With `--trace`, each request is said, to count what a run asked.)
         crate::trace(&format!("limits: asking {}", self.name));
@@ -347,7 +358,7 @@ impl Limiter {
     /// the background), at most one a minute however many they start. If it comes,
     /// tell `listener_got_through`; if it is refused, nothing grows longer.
     pub fn try_for_listener(&'static self) -> Option<Pass> {
-        if pretended(self.name).is_some() || sealed() || !self.with(|s| s.held && !s.probing) || !self.take_turn(crate::now_secs()) {
+        if pretended(self.name).is_some() || sealed() || !crate::net::up() || !self.with(|s| s.held && !s.probing) || !self.take_turn(crate::now_secs()) {
             return None;
         }
         crate::trace(&format!("limits: the listener's own try of {}", self.name));
@@ -384,7 +395,7 @@ impl Limiter {
     /// listener's doing never makes the wait longer). False when it wasn't sent.
     pub fn try_now(&'static self) -> bool {
         let now = crate::now_secs();
-        if !self.limited() || self.checking() || self.with(|s| s.probing) || !self.take_turn(now) {
+        if !self.limited() || !crate::net::up() || self.checking() || self.with(|s| s.probing) || !self.take_turn(now) {
             return false;
         }
         *self.check.lock().unwrap() = Some(Check::Checking);
@@ -492,7 +503,8 @@ impl Limiter {
         if pretended(self.name).is_some() {
             return;
         }
-        if !self.with(|s| s.due(now) && { s.probing = true; true }) {
+        // (Offline, no probe is sent: it would find nothing, and the wait goes on as it was.)
+        if !crate::net::up() || !self.with(|s| s.due(now) && { s.probing = true; true }) {
             return;
         }
         crate::pool::spawn(move || {

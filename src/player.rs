@@ -1037,7 +1037,7 @@ pub struct PlayerHandle {
 
 impl PlayerHandle {
     /// Starts the engine thread and begins connecting to Spotify.
-    pub fn start(offline: bool, api: Option<Api>, notify: Notify, volume: f32) -> Result<Self, String> {
+    pub fn start(no_spotify: bool, api: Option<Api>, notify: Notify, volume: f32) -> Result<Self, String> {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(1, |d| d.as_nanos() as u64 | 1);
@@ -1091,7 +1091,7 @@ impl PlayerHandle {
             refused: false,
             state: state.clone(),
             mixer: mixer.clone(),
-            offline,
+            no_spotify,
             notify,
             session: None,
             player: None,
@@ -1619,8 +1619,8 @@ struct Engine {
     refused: bool,
     state: Arc<Mutex<State>>,
     mixer: Arc<dyn Mixer>,
-    /// Demo mode: never contact Spotify.
-    offline: bool,
+    /// No Spotify account (or the demo): Spotify is never contacted.
+    no_spotify: bool,
     notify: Notify,
     session: Option<Session>,
     player: Option<Arc<Player>>,
@@ -1676,13 +1676,21 @@ impl Engine {
         if let (true, Some(p)) = (alive, &self.player) {
             return Ok(p.clone());
         }
-        if self.offline {
+        if self.no_spotify {
             return Err("Spotify is not connected".into());
+        }
+        // Offline, Spotify isn't tried (nor waited on): it is connected again once back.
+        if !crate::net::allows("spotify.com") {
+            return Err(crate::net::OFFLINE.into());
         }
         // (Asking for the token may go to Spotify for a fresh one, which must not hold up the others at work here.)
         let api = self.api.clone();
         let token = tokio::task::spawn_blocking(move || api.ok_or("Spotify is not connected".to_owned()).and_then(|api| api.token())).await.map_err(|e| e.to_string())?;
-        let session = crate::session::open(token).await?;
+        let session = crate::session::open(token).await.inspect_err(|e| {
+            if crate::net::offline_words(e) {
+                crate::net::failed("spotify.com", crate::net::Failure::Unreachable);
+            }
+        })?;
         let player = match &self.player {
             Some(p) if !p.is_invalid() => {
                 p.set_session(session.clone());
@@ -1713,7 +1721,7 @@ impl Engine {
     async fn command(&mut self, cmd: Cmd) {
         match cmd {
             // (Without a Spotify account there is nothing to connect to, and no fault in that.)
-            Cmd::Connect if self.offline => {}
+            Cmd::Connect if self.no_spotify => {}
             // Connecting ahead, so the first song starts sooner. Nothing is playing yet,
             // so a failure here is no song's: the sidebar says when Spotify can't be
             // reached, and the first song played connects (and says why not) itself.
