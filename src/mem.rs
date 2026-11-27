@@ -1,5 +1,5 @@
 //! Where memory goes. With `--trace`, every few seconds a line in trace.log: the
-//! process's private memory, the heap (when built with the `memprobe` feature, which
+//! process's memory in RAM (as Task Manager shows it) and its private memory, the heap (when built with the `memprobe` feature, which
 //! counts every allocation), the textures (font atlas, pictures) and what egui's
 //! loaders hold (picture files, decoded pixels), and how many threads `pool` keeps.
 
@@ -39,6 +39,25 @@ pub(crate) fn private_bytes() -> usize {
         c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
         if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut _, c.cb) != 0 {
             return c.PrivateUsage;
+        }
+    }
+    0
+}
+
+/// The memory noobify has in RAM that is its own: its private working set, the figure
+/// Task Manager shows in its Memory column. (Not `private_bytes`, which also counts
+/// what is committed but sits in no RAM at all, the graphics driver's reserves most of
+/// all, and comes out several times higher.) 0 where Windows can't say (before
+/// Windows 10 1809).
+pub(crate) fn in_ram_bytes() -> usize {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX2};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut c: PROCESS_MEMORY_COUNTERS_EX2 = std::mem::zeroed();
+        c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut _, c.cb) != 0 {
+            return c.PrivateWorkingSetSize;
         }
     }
     0
@@ -130,8 +149,9 @@ fn line(ctx: &eframe::egui::Context) {
     let causes: Vec<String> = causes.iter().take(3).map(|(n, k)| format!("{k}x{n}")).collect();
     crate::trace(&format!("repaints by {}", causes.join(" ")));
     crate::trace(&format!(
-        "mem fps {:.0} private {:.0} heaps {:.0} heap {:.0} | textures: font {:.1}, {count} pictures {:.1} ({made} made; largest {}) | loaders: files {:.1}, decoded {:.1} | {} kept threads",
+        "mem fps {:.0} in RAM {:.0} private {:.0} heaps {:.0} heap {:.0} | textures: font {:.1}, {count} pictures {:.1} ({made} made; largest {}) | loaders: files {:.1}, decoded {:.1} | {} kept threads",
         fps,
+        mb(in_ram_bytes()),
         mb(private_bytes()),
         mb(heaps_committed()),
         mb(heap),
@@ -144,4 +164,16 @@ fn line(ctx: &eframe::egui::Context) {
     ));
     crate::trace(&crate::art::waits());
     crate::trace(&crate::youtube::asks_said());
+}
+
+#[cfg(test)]
+mod tests {
+    /// What Settings shows is the memory in RAM, which is there to be read and never
+    /// more than all that is committed (what it showed before, several times higher).
+    #[test]
+    fn the_memory_shown_is_what_is_in_ram() {
+        let in_ram = super::in_ram_bytes();
+        assert!(in_ram > 0, "Windows says how much is in RAM");
+        assert!(in_ram <= super::private_bytes(), "{in_ram} in RAM, more than the {} committed", super::private_bytes());
+    }
 }

@@ -295,7 +295,8 @@ impl App {
         let p = theme::pal();
         heading(ui, "PERFORMANCE");
         ui.add_space(2.0);
-        let used = crate::mem::private_bytes() as f64 / 1048576.0;
+        // As Task Manager counts it (its Memory column), so the two agree.
+        let used = crate::mem::in_ram_bytes() as f64 / 1048576.0;
         let now = if used > 0.0 { format!("noobify is using {used:.0} MB of memory right now. ") } else { String::new() };
         // Live: the page is drawn again every second while this is on screen (it
         // only redrew when something else changed, so the number sat still).
