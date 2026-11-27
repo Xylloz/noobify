@@ -15,6 +15,7 @@
 //! recaps are kept too (`parties.json`), for the party's view to show again.
 
 use crate::api::Track;
+use crate::genres::Genres;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -93,7 +94,22 @@ pub struct Stretch {
     /// The others' pictures as last seen in it (small JPEGs, as text: see
     /// `along::base64`), by their id in it, for its recap once the party is gone.
     pub faces: Vec<(String, String)>,
+    /// How long each one was in it (ms), by their id in it, this noobify too: all the
+    /// time they were seen in it, however often they left and came back. Empty in a
+    /// recap kept before it was counted.
+    pub time_in: Vec<(String, u64)>,
+    /// The songs liked in it while they played or after (saved to someone's library):
+    /// (the song's key, see `Play::key`; who liked it, by their id in it), each once.
+    pub likes: Vec<(String, String)>,
+    /// When its reactions came: (the `BEAT` since `start` they came in, how many).
+    pub beats: Vec<(u32, u32)>,
 }
+
+/// How long (ms) each of `Stretch::beats` is.
+pub const BEAT: u64 = 10_000;
+/// The most likes and beats a stretch keeps.
+const MOST_LIKES: usize = 500;
+const MOST_BEATS: usize = 2000;
 
 /// Reactions of one kind one person sent while one song played.
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
@@ -118,26 +134,6 @@ pub const MOST_REACTED: usize = 3000;
 pub struct Person {
     pub id: String,
     pub name: String,
-}
-
-/// A count of someone's (picks, reactions), the most first.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Tally {
-    pub who: Person,
-    pub n: usize,
-}
-
-/// The song of the party: the one most reacted to, or, with no reactions, the one
-/// heard longest.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Anthem {
-    /// Which of `Stretch::plays` (its first play, when it played more than once).
-    pub play: usize,
-    /// The reactions it got in all, and its most sent emoji.
-    pub reactions: u32,
-    pub emoji: Option<String>,
-    /// How long it was heard in all (ms).
-    pub heard: u64,
 }
 
 /// A stretch that ended: what the recap card shows.
@@ -276,6 +272,19 @@ impl Log {
                 }
             }
         }
+        // Everyone in it now was in it since the last look, this noobify too.
+        if dt > 0 {
+            let mut here: Vec<&str> = s.people.iter().map(|(i, _)| i.as_str()).collect();
+            if !s.me.is_empty() && !here.contains(&s.me.as_str()) {
+                here.push(&s.me);
+            }
+            for id in here {
+                match now.time_in.iter_mut().find(|(i, _)| i == id) {
+                    Some(t) => t.1 += dt,
+                    None => now.time_in.push((id.to_owned(), dt)),
+                }
+            }
+        }
         // (Their pictures are kept for the recap: the party's go with it.)
         for (id, pic) in &s.faces {
             let text = crate::along::base64(pic);
@@ -328,6 +337,9 @@ impl Log {
             None => self.now.as_ref().is_some_and(|now| !now.plays.is_empty()).then(|| self.react(from, emoji, n)),
         };
         if let Some(changed) = landed {
+            if changed {
+                self.beat(at, n);
+            }
             return changed;
         }
         if self.early.len() < 64 {
@@ -359,11 +371,38 @@ impl Log {
                 None => self.now.as_ref().is_some_and(|now| !now.plays.is_empty()).then(|| self.react(&e.from, &e.emoji, e.n)),
             };
             match landed {
-                Some(c) => changed |= c,
+                Some(c) => {
+                    if c {
+                        self.beat(e.at, e.n);
+                    }
+                    changed |= c;
+                }
                 None => self.early.push(e),
             }
         }
         changed
+    }
+
+    /// `n` reactions kept, that came at `at`: counted in their beat (see `Stretch::beats`).
+    fn beat(&mut self, at: u64, n: u32) {
+        let Some(now) = self.now.as_mut() else { return };
+        let slot = (at.saturating_sub(now.start) / BEAT).min(u32::MAX as u64) as u32;
+        match now.beats.iter().position(|(b, _)| *b == slot) {
+            Some(i) => now.beats[i].1 = now.beats[i].1.saturating_add(n),
+            None if now.beats.len() < MOST_BEATS => now.beats.push((slot, n)),
+            None => {}
+        }
+    }
+
+    /// `from` (their id in the party) liked the song `key` (see `Play::key`): kept when
+    /// it played in the stretch, once for each one. Whether the stretch changed.
+    pub fn like(&mut self, from: &str, key: &str) -> bool {
+        let Some(now) = self.now.as_mut() else { return false };
+        if from.is_empty() || !now.plays.iter().any(|p| p.key == key) || now.likes.len() >= MOST_LIKES || now.likes.iter().any(|(k, f)| k == key && f == from) {
+            return false;
+        }
+        now.likes.push((key.to_owned(), from.to_owned()));
+        true
     }
 
     fn kept(now: &mut Stretch, play: usize, from: &str, emoji: &str, n: u32) -> bool {
@@ -395,6 +434,19 @@ impl Stretch {
         }
         if self.host_id == was {
             self.host_id = is.to_owned();
+        }
+        for (key, from) in std::mem::take(&mut self.likes) {
+            let from = if from == was { is.to_owned() } else { from };
+            if !self.likes.iter().any(|(k, f)| *k == key && *f == from) {
+                self.likes.push((key, from));
+            }
+        }
+        if let Some(at) = self.time_in.iter().position(|(i, _)| i == was) {
+            let (_, ms) = self.time_in.remove(at);
+            match self.time_in.iter_mut().find(|(i, _)| i == is) {
+                Some(t) => t.1 += ms,
+                None => self.time_in.push((is.to_owned(), ms)),
+            }
         }
         for list in [&mut self.people, &mut self.faces] {
             if list.iter().any(|(i, _)| i == is) {
@@ -463,41 +515,6 @@ impl Stretch {
         all
     }
 
-    /// Counts by person (`(their id, how many)`, as often as each comes), told apart by
-    /// name (one id can change hands): the most first, then in the order they first came.
-    fn tally<'a>(&self, items: impl Iterator<Item = (&'a str, usize)>) -> Vec<Tally> {
-        let mut all: Vec<Tally> = Vec::new();
-        for (id, n) in items {
-            let name = self.name_of(id);
-            match all.iter_mut().find(|t| t.who.name == name) {
-                Some(t) => t.n += n,
-                None => all.push(Tally { who: Person { id: id.to_owned(), name }, n }),
-            }
-        }
-        all.sort_by(|a, b| b.n.cmp(&a.n));
-        all
-    }
-
-    /// How many songs each one picked (see `tally`).
-    pub fn pickers(&self) -> Vec<Tally> {
-        self.tally(self.plays.iter().map(|p| (p.by.as_str(), 1)))
-    }
-
-    /// How many reactions each one sent (see `tally`).
-    pub fn reactors(&self) -> Vec<Tally> {
-        self.tally(self.reactions.iter().map(|r| (r.from.as_str(), r.n as usize)))
-    }
-
-    /// The party's DJ: who picked the most, with how many. Tied, they share it.
-    pub fn dj(&self) -> Option<(Vec<Person>, usize)> {
-        first_place(self.pickers())
-    }
-
-    /// Who reacted the most, with how many. Tied, they share it.
-    pub fn top_reactors(&self) -> Option<(Vec<Person>, usize)> {
-        first_place(self.reactors())
-    }
-
     /// How many reactions there were in all.
     pub fn reactions_total(&self) -> u64 {
         self.reactions.iter().map(|r| r.n as u64).sum()
@@ -518,71 +535,14 @@ impl Stretch {
         all
     }
 
-    /// The emoji of the night: the one sent most, with how many; on a tie, the one sent
-    /// first.
-    pub fn emoji_of_the_night(&self) -> Option<(String, u64)> {
-        self.emoji_counts(|_| true).into_iter().next()
-    }
-
     /// The reactions a play got, by emoji, the most first.
     pub fn reactions_on(&self, play: usize) -> Vec<(String, u64)> {
         self.emoji_counts(|p| p == play)
     }
 
-    /// The party's anthem: the song most reacted to; with no reactions at all, the one
-    /// heard longest. A song played twice counts as one; on a tie, the one played first.
-    pub fn anthem(&self) -> Option<Anthem> {
-        let mut songs: Vec<Anthem> = Vec::new();
-        let mut of_play: Vec<usize> = Vec::with_capacity(self.plays.len());
-        for (i, p) in self.plays.iter().enumerate() {
-            let at = match songs.iter().position(|a| self.plays[a.play].key == p.key) {
-                Some(at) => at,
-                None => {
-                    songs.push(Anthem { play: i, reactions: 0, emoji: None, heard: 0 });
-                    songs.len() - 1
-                }
-            };
-            songs[at].heard += p.heard;
-            of_play.push(at);
-        }
-        for r in &self.reactions {
-            if let Some(&at) = of_play.get(r.play) {
-                songs[at].reactions = songs[at].reactions.saturating_add(r.n);
-            }
-        }
-        let reacted = songs.iter().any(|a| a.reactions > 0);
-        let score = |a: &Anthem| if reacted { a.reactions as u64 } else { a.heard };
-        let best = songs.iter().map(score).max()?;
-        let mut anthem = songs.iter().find(|a| score(a) == best)?.clone();
-        if reacted {
-            let key = &self.plays[anthem.play].key;
-            anthem.emoji = self.emoji_counts(|p| self.plays.get(p).is_some_and(|p| p.key == *key)).into_iter().next().map(|(e, _)| e);
-        }
-        Some(anthem)
-    }
-
     /// Someone's picture as it was last seen in the party, if they had one.
     pub fn face(&self, id: &str) -> Option<Vec<u8>> {
         self.faces.iter().find(|(i, _)| i == id).and_then(|(_, text)| crate::along::unbase64(text))
-    }
-
-    /// The artist most played in it, by its songs' lead artists, with how many of
-    /// theirs played; the first to get there on a tie.
-    pub fn top_artist(&self) -> Option<(String, usize)> {
-        let mut count: Vec<(String, usize)> = Vec::new();
-        for p in &self.plays {
-            let lead = crate::stats::first_artist(&p.track);
-            let lead = lead.as_str();
-            if lead.is_empty() {
-                continue;
-            }
-            match count.iter_mut().find(|(a, _)| a.eq_ignore_ascii_case(lead)) {
-                Some(a) => a.1 += 1,
-                None => count.push((lead.to_owned(), 1)),
-            }
-        }
-        let most = count.iter().map(|(_, n)| *n).max()?;
-        count.into_iter().find(|(_, n)| *n == most)
     }
 
     /// The party's mix: the songs in the order they played, each once, but for those
@@ -639,13 +599,6 @@ pub fn with_names(names: &[String]) -> Option<String> {
         [a, b, c] => format!("{a}, {b} and {c}"),
         [a, b, rest @ ..] => format!("{a}, {b} and {} others", rest.len()),
     })
-}
-
-/// Who is first in `tally` (the most first) and with how many: everyone tied for it,
-/// as people share a first place; nobody when none has any.
-fn first_place(tally: Vec<Tally>) -> Option<(Vec<Person>, usize)> {
-    let most = tally.first().map(|t| t.n).filter(|n| *n > 0)?;
-    Some((tally.into_iter().take_while(|t| t.n == most).map(|t| t.who).collect(), most))
 }
 
 fn now_ms() -> u64 {
@@ -838,6 +791,44 @@ pub fn reacted(from: &str, kind: usize, n: usize, song: Option<&str>) {
     });
 }
 
+/// `from` (their id in the party) liked the song `key` (see `Play::key`), seen here now
+/// (see `reactions::heard`): kept for the recap's "Saved by", and written down at the
+/// next look.
+pub fn liked(from: &str, key: &str) {
+    if from.is_empty() || crate::along::is_demo() {
+        return;
+    }
+    keep_like(&crate::along::who_of(from), key);
+}
+
+/// A like kept, from `who` (who they are in the party, see `Stretch::people`).
+fn keep_like(who: &str, key: &str) {
+    with_log(|k| {
+        if k.log.like(who, key) {
+            k.dirty = true;
+        }
+    });
+}
+
+/// `track` was liked here. While in a party, and the song played in it while this
+/// noobify was there, it is kept for the recap, and the others in the party are told
+/// (see `reactions::like`), for theirs: nothing else liked is said to anyone.
+pub fn like_here(track: &Track) {
+    if crate::along::is_demo() {
+        return;
+    }
+    if crate::along::following().is_none() && !crate::along::started() {
+        return;
+    }
+    let key = key_of(&crate::along::room_song(track));
+    let played = with_log(|k| k.log.now.as_ref().is_some_and(|n| n.plays.iter().any(|p| p.key == key)));
+    if key.is_empty() || !played {
+        return;
+    }
+    keep_like(&crate::along::my_who(), &key);
+    crate::reactions::like(&key);
+}
+
 /// The song playing here now, as the party's log names it (`Play::key`, as `seen` has
 /// it): what a reaction sent now is sent on. `None` when nothing plays.
 pub fn song_key() -> Option<String> {
@@ -946,9 +937,10 @@ pub fn saved(id: u64) {
 }
 
 /// `--party-recap [rich|small|old|crowd] [past|mix]`: a recap to look at, of a made-up
-/// party, shown (and kept only in memory). `rich`: six people, 24 songs and reactions;
-/// `small`: two minutes, one song, nobody reacting; `old`: one kept before reactions
-/// were (and pictures); `crowd`: ten people with long names, songs without covers, you
+/// party, shown (and kept only in memory). `rich`: six people, over two hours and 30
+/// songs in three sounds, reactions, likes and a song played twice; `small`: two people,
+/// 25 minutes, six songs; `old`: one kept before reactions were (and pictures, and how
+/// long each was in it); `crowd`: ten people with long names, songs without covers, you
 /// alone at the end. `past` keeps it among the past ones without showing it.
 pub fn demo_recap(songs: &[Track], how: &str, show: bool) {
     let recap = demo(songs, how, now_ms());
@@ -964,12 +956,75 @@ pub fn demo_recap(songs: &[Track], how: &str, show: bool) {
     });
 }
 
+/// The made-up recap's sounds, by the lead artist of the showcase's songs (see
+/// `show_set`): (artist, style, broad genre). Made up for the picture, as the rest is.
+const DEMO_SOUNDS: [(&str, &str, &str); 20] = [
+    ("frank ocean", "Neo Soul", "Funk / Soul"),
+    ("sza", "Neo Soul", "Funk / Soul"),
+    ("daniel caesar", "Neo Soul", "Funk / Soul"),
+    ("steve lacy", "Neo Soul", "Funk / Soul"),
+    ("brent faiyaz", "Neo Soul", "Funk / Soul"),
+    ("tame impala", "Psychedelic Rock", "Rock"),
+    ("travis scott", "Trap", "Hip Hop"),
+    ("playboi carti", "Trap", "Hip Hop"),
+    ("lil uzi vert", "Trap", "Hip Hop"),
+    ("ken carson", "Trap", "Hip Hop"),
+    ("metro boomin", "Trap", "Hip Hop"),
+    ("21 savage", "Trap", "Hip Hop"),
+    ("destroy lonely", "Trap", "Hip Hop"),
+    ("don toliver", "Trap", "Hip Hop"),
+    ("kendrick lamar", "Conscious", "Hip Hop"),
+    ("jid", "Conscious", "Hip Hop"),
+    ("denzel curry", "Conscious", "Hip Hop"),
+    ("baby keem", "Conscious", "Hip Hop"),
+    ("mac miller", "Conscious", "Hip Hop"),
+    ("tyler, the creator", "Conscious", "Hip Hop"),
+];
+
+/// The made-up recap's three sounds, in the order the night has them, and what a song
+/// with no artist of `DEMO_SOUNDS` (the demo's own songs) is in each.
+const DEMO_PHASES: [&str; 3] = ["Neo Soul", "Trap", "Conscious"];
+
+fn demo_sound(t: &Track) -> Option<(&'static str, &'static str)> {
+    let lead = crate::stats::first_artist(t).to_lowercase();
+    DEMO_SOUNDS.iter().find(|(a, ..)| *a == lead).map(|(_, s, g)| (*s, *g))
+}
+
+/// The made-up recap's genres, as `Recap::genres` has a real one's: the showcase's songs
+/// by `DEMO_SOUNDS`, the demo's own by where in the night they played; a few with none,
+/// one only by its broad genre and one told from its artist.
+fn demo_genres(s: &Stretch) -> Vec<Option<Genres>> {
+    let n = s.plays.len().max(1);
+    s.plays
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if i % 9 == 4 {
+                return None;
+            }
+            let (style, genre) = demo_sound(&p.track).unwrap_or_else(|| {
+                let phase = (i * 3 / n).min(2);
+                (DEMO_PHASES[phase], if phase == 0 { "Funk / Soul" } else { "Hip Hop" })
+            });
+            let weak = style == "Psychedelic Rock" || i % 11 == 7;
+            Some(if i % 13 == 6 {
+                Genres { styles: Vec::new(), genres: vec![(genre.to_owned(), 1.0)], basis: crate::genres::Basis::Release }
+            } else if weak {
+                Genres { styles: vec![(style.to_owned(), 0.6), ("Alternative Rock".to_owned(), 0.25)], genres: vec![(genre.to_owned(), 0.7), ("Rock".to_owned(), 0.3)], basis: crate::genres::Basis::Artist }
+            } else {
+                Genres { styles: vec![(style.to_owned(), 1.0)], genres: Vec::new(), basis: crate::genres::Basis::Release }
+            })
+        })
+        .collect()
+}
+
 /// The made-up recap `demo_recap` shows, ending at `end`.
 pub(crate) fn demo(songs: &[Track], how: &str, end: u64) -> Recap {
     // (The showcase's friends and pictures, when a test run has them: see `show_set`.)
     let shown: Vec<(String, Option<Vec<u8>>)> = crate::show_set().map(|s| s.party.iter().map(|f| (f.name.clone(), crate::show_bytes(&f.picture).and_then(|b| crate::profile::shrunk(&b, u32::MAX)))).collect()).unwrap_or_default();
     let names: Vec<String> = match how {
         "crowd" => ["Maximilian Alexander-Featherstone", "Anastasia Wolkonsky-Bergström", "Jules", "Bartholomew \"Bart\" Okonkwo-Lindqvist", "Theo", "Priyanka Ramaswamy-Delacroix", "Sam", "Christopher-Jean Montgomery III", "Ines"].map(str::to_owned).to_vec(),
+        "small" => vec![shown.first().map_or_else(|| "Mara".to_owned(), |(n, _)| n.clone())],
         _ if shown.len() >= 5 => shown.iter().map(|(n, _)| n.clone()).collect(),
         _ => ["Mara", "Jules", "Theo", "Priya", "Sam"].map(str::to_owned).to_vec(),
     };
@@ -977,49 +1032,542 @@ pub(crate) fn demo(songs: &[Track], how: &str, end: u64) -> Recap {
     let mut people: Vec<(String, String)> = ids.iter().cloned().zip(names.iter().cloned()).collect();
     people.insert(1, ("me".to_owned(), "You".to_owned()));
     let faces = if how == "old" { Vec::new() } else { ids.iter().zip(&shown).filter_map(|(id, (_, pic))| Some((id.clone(), crate::along::base64(pic.as_ref()?)))).collect() };
-    // Who picked each song, and how long it was heard (s).
-    let (by, heard): (Vec<&str>, Vec<u64>) = match how {
-        "small" => (vec!["host"], vec![110]),
-        "old" => (vec!["host", "f1", "me", "host", "f2", "host", "f1", "host"], vec![200; 8]),
-        "crowd" => ((0..14).map(|i| ["host", "f1", "f2", "me", "f3", "f4", "f5", "f6", "f7", "f8"][i % 10]).collect(), (0..14).map(|i| if i == 5 { 20 } else { 180 }).collect()),
+    let count = songs.len().max(1);
+    let song = |i: usize| songs.get(i % count).cloned().unwrap_or_else(|| Track { uri: format!("youtube:demo{i}"), name: format!("Song {i}"), artists: "Someone".into(), ..Default::default() });
+    // Which song each play is, who picked it, and how long it was heard (s).
+    let (order, by, heard): (Vec<usize>, Vec<&str>, Vec<u64>) = match how {
+        "small" => ((0..6).collect(), vec!["host", "me", "host", "me", "host", "me"], vec![250, 236, 262, 241, 228, 214]),
+        "old" => ((0..8).collect(), vec!["host", "f1", "me", "host", "f2", "host", "f1", "host"], vec![200; 8]),
+        "crowd" => ((0..14).collect(), (0..14).map(|i| ["host", "f1", "f2", "me", "f3", "f4", "f5", "f6", "f7", "f8"][i % 10]).collect(), (0..14).map(|i| if i == 5 { 20 } else { 180 }).collect()),
         _ => {
-            let by = ["host", "f1", "me", "host", "f2", "f3", "host", "f1", "f4", "me", "host", "f2", "f1", "host", "f3", "me", "f4", "host", "f1", "f2", "host", "me", "f3", "host"];
-            (by.to_vec(), (0..24).map(|i| if i == 6 || i == 15 { 24 } else { 150 + (i as u64 * 37) % 90 }).collect())
+            // The night in three sounds, by the showcase's songs when there are some of
+            // each (else the demo's own, in turn), a song of the third heard early, and
+            // one of the second's played again at the end.
+            let pool = |style: &str| (0..songs.len()).filter(|&i| demo_sound(&songs[i]).is_some_and(|(s, _)| s == style)).collect::<Vec<_>>();
+            let pools: Vec<Vec<usize>> = DEMO_PHASES.iter().map(|s| pool(s)).collect();
+            let order: Vec<usize> = if pools[0].len() >= 5 && pools[1].len() >= 12 && pools[2].len() >= 6 {
+                let mut o: Vec<usize> = pools[0].iter().take(8).copied().collect();
+                let trap: Vec<usize> = pools[1].iter().take(12).copied().collect();
+                o.extend(&trap[..6]);
+                o.push(pools[2][0]);
+                o.extend(&trap[6..]);
+                o.extend(pools[2].iter().skip(1).take(8));
+                o.push(trap[trap.len() - 2]);
+                o
+            } else {
+                (0..30).collect()
+            };
+            let pickers = ["host", "f1", "me", "f3", "host", "f2", "f1", "me", "host", "f4", "f1", "f3"];
+            let by: Vec<&str> = (0..order.len()).map(|i| if i + 1 == order.len() { "f4" } else { pickers[i % pickers.len()] }).collect();
+            let heard = (0..order.len()).map(|i| if i == 10 || i == 21 { 24 } else { 190 + (i as u64 * 37) % 80 }).collect();
+            (order, by, heard)
         }
     };
-    let length: u64 = if how == "small" { 120_000 } else { heard.iter().sum::<u64>() * 1000 + 60_000 };
+    let length: u64 = heard.iter().sum::<u64>() * 1000 + heard.len() as u64 * 2000 + 60_000;
     let start = end - length;
     let mut at = start + 5_000;
-    let count = songs.len().max(1);
-    let plays = by.iter().zip(&heard).enumerate().map(|(i, (by, secs))| {
-        let mut t = songs.get(i % count).cloned().unwrap_or_else(|| Track { uri: format!("youtube:demo{i}"), name: format!("Song {i}"), artists: "Someone".into(), ..Default::default() });
-        if how == "crowd" {
-            t.art = None;
-        }
-        let mix = (i != 4).then(|| t.clone());
-        let p = Play { key: format!("{}#{}", t.uri, i % count), track: t, mix, by: (*by).to_owned(), at, heard: secs * 1000 };
-        at += secs * 1000 + 2000;
-        p
-    }).collect();
+    let plays: Vec<Play> = order
+        .iter()
+        .zip(by.iter().zip(&heard))
+        .enumerate()
+        .map(|(i, (&k, (by, secs)))| {
+            let mut t = song(k);
+            if how == "crowd" {
+                t.art = None;
+            }
+            let mix = (i != 4).then(|| t.clone());
+            let p = Play { key: format!("{}#{}", t.uri, k % count), track: t, mix, by: (*by).to_owned(), at, heard: secs * 1000 };
+            at += secs * 1000 + 2000;
+            p
+        })
+        .collect();
     let mut reactions = Vec::new();
-    if how == "rich" || how.is_empty() {
-        // A night of reactions: fire for the ninth song most of all.
-        let words = ["fire", "heart", "laugh", "hands", "skull", "wow", "notes", "cry"];
-        for play in 0..by.len() {
-            for (k, from) in ["host", "me", "f1", "f2", "f3", "f4"].iter().enumerate() {
-                let roll = (play * 7 + k * 13) % 11;
-                if roll < 4 {
-                    let emoji = words[(play + k * 3 + roll) % if play % 3 == 0 { 3 } else { 8 }];
-                    let n = 1 + ((play + k) % 3) as u32 + if *from == "f1" { 2 } else { 0 };
-                    reactions.push(Reacted { play, from: (*from).to_owned(), emoji: emoji.to_owned(), n });
+    let mut beats: Vec<(u32, u32)> = Vec::new();
+    let mut beat = |at: u64, n: u32| {
+        let slot = ((at - start) / BEAT) as u32;
+        match beats.iter_mut().find(|(b, _)| *b == slot) {
+            Some(b) => b.1 += n,
+            None => beats.push((slot, n)),
+        }
+    };
+    let mut likes: Vec<(String, String)> = Vec::new();
+    let mut time_in: Vec<(String, u64)> = Vec::new();
+    match how {
+        "small" => {
+            for (play, from, emoji, n) in [(1, "host", "heart", 2), (3, "host", "fire", 3), (3, "me", "fire", 1), (4, "me", "laugh", 1)] {
+                reactions.push(Reacted { play, from: from.into(), emoji: emoji.into(), n });
+                beat(plays[play].at + 60_000, n);
+            }
+            time_in = vec![("host".into(), length), ("me".into(), length - 20_000)];
+        }
+        "old" => {}
+        _ => {
+            // A night of reactions, more of them in its middle; fire for the song played
+            // twice most of all, in a burst.
+            let words = ["fire", "heart", "laugh", "hands", "skull", "wow", "notes", "cry"];
+            let n_plays = plays.len();
+            for play in (0..n_plays).filter(|_| how != "crowd") {
+                let loud = (n_plays / 4..n_plays * 3 / 5).contains(&play);
+                for (k, from) in ["host", "me", "f1", "f2", "f3", "f4"].iter().enumerate() {
+                    let roll = (play * 7 + k * 13) % 11;
+                    if roll < if loud { 6 } else { 3 } {
+                        let emoji = words[(play + k * 3 + roll) % if play % 3 == 0 { 3 } else { 8 }];
+                        let n = 1 + ((play + k) % 3) as u32 + if *from == "f1" { 2 } else { 0 } + if loud { 2 } else { 0 };
+                        reactions.push(Reacted { play, from: (*from).to_owned(), emoji: emoji.to_owned(), n });
+                        beat(plays[play].at + (k as u64 * 31_000) % plays[play].heard.max(1), n);
+                    }
+                }
+            }
+            if how != "crowd" && n_plays > 12 {
+                let anthem = 12;
+                for (from, n) in [("f2", 14u32), ("me", 6), ("f3", 5), ("host", 4)] {
+                    reactions.push(Reacted { play: anthem, from: from.into(), emoji: "fire".into(), n });
+                    beat(plays[anthem].at + 70_000, n);
+                }
+                for (key, who) in [(anthem, ["me", "f1", "f3", "host"].as_slice()), (3, &["f2", "f4", "me"]), (n_plays - 4, &["f1", "f2"]), (8, &["host"])] {
+                    for w in who {
+                        likes.push((plays[key].key.clone(), (*w).to_owned()));
+                    }
+                }
+            }
+            // Some came late, one left early, one went and came back: all their time
+            // in it, counted.
+            let minute = 60_000;
+            time_in = ids.iter().enumerate().map(|(i, id)| (id.clone(), length.saturating_sub([0, 3, 22, 41, 58, 9, 14, 30, 6][i % 9] * minute))).collect();
+            time_in.push(("me".to_owned(), length - minute));
+        }
+    }
+    let stretch = Stretch { room: "noobify-demo".into(), me: "me".into(), hosted: false, host: names[0].clone(), host_id: String::new(), people, unnamed: 0, start, last: end, plays, reactions, reacts_kept: how != "old", faces, time_in, likes, beats };
+    Recap { stretch, name: None, saved: false }
+}
+
+// ---- What the recap tells of the night ----
+
+/// A chapter of the night is at least about this long, and this many songs: shorter, a
+/// change of sound is a moment of the one around it, not a chapter of its own.
+pub const CHAPTER_MS: u64 = 18 * 60_000;
+pub const CHAPTER_SONGS: usize = 4;
+/// The most chapters a night is told in.
+pub const MOST_CHAPTERS: usize = 4;
+/// How many songs either side of one its sound is judged with.
+const AROUND: usize = 2;
+
+/// Plays `from..to` of a stretch, of one sound: its style (`None`: not known).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Span {
+    pub from: usize,
+    pub to: usize,
+    pub style: Option<String>,
+}
+
+/// The name most of `names` have, the first to get there on a tie, unless `keep` is
+/// among those tied (the sound so far holds until another has more).
+fn most_of<'a>(names: impl Iterator<Item = &'a str>, keep: Option<&str>) -> Option<String> {
+    let mut count: Vec<(&str, usize)> = Vec::new();
+    for n in names {
+        match count.iter_mut().find(|(c, _)| *c == n) {
+            Some(c) => c.1 += 1,
+            None => count.push((n, 1)),
+        }
+    }
+    let most = count.iter().map(|(_, n)| *n).max()?;
+    if let Some(k) = keep.filter(|k| count.iter().any(|(c, n)| c == k && *n == most)) {
+        return Some(k.to_owned());
+    }
+    count.into_iter().find(|(_, n)| *n == most).map(|(c, _)| c.to_owned())
+}
+
+/// The night split where its sound changed and held: each play's sound is the style
+/// most of the songs around it have (`AROUND` either side; on a tie, the sound so far),
+/// and a run of one sound is a chapter once it is `CHAPTER_SONGS` songs and `CHAPTER_MS`
+/// long. A shorter one goes into the longer chapter beside it, and so does the shortest
+/// while there are more than `MOST_CHAPTERS`; each is then named by the style most of
+/// its own songs have, and two of one name side by side are one. With too few songs of
+/// a known style (under four, or under half of them), it is one chapter of no style.
+///
+/// `bounds`: when each play began, then when the last ended (ms); `styles`: each play's
+/// main style, when known.
+pub fn chapters(bounds: &[u64], styles: &[Option<String>]) -> Vec<Span> {
+    let n = styles.len();
+    if n == 0 || bounds.len() != n + 1 {
+        return Vec::new();
+    }
+    let known = styles.iter().flatten().count();
+    if known < CHAPTER_SONGS || known * 2 < n {
+        return vec![Span { from: 0, to: n, style: None }];
+    }
+    let mut sound: Vec<Option<String>> = Vec::with_capacity(n);
+    for i in 0..n {
+        let around = &styles[i.saturating_sub(AROUND)..(i + AROUND + 1).min(n)];
+        let before = sound.last().cloned().flatten();
+        sound.push(most_of(around.iter().flatten().map(String::as_str), before.as_deref()).or(before));
+    }
+    // (None known before the first that is: of its sound.)
+    let first = sound.iter().flatten().next().cloned();
+    for s in sound.iter_mut().take_while(|s| s.is_none()) {
+        s.clone_from(&first);
+    }
+    let mut spans: Vec<Span> = Vec::new();
+    for (i, s) in sound.into_iter().enumerate() {
+        match spans.last_mut().filter(|sp| sp.style == s) {
+            Some(sp) => sp.to = i + 1,
+            None => spans.push(Span { from: i, to: i + 1, style: s }),
+        }
+    }
+    let size = |sp: &Span| (sp.to - sp.from, bounds[sp.to].saturating_sub(bounds[sp.from]));
+    let whole = |sp: &Span| sp.to - sp.from >= CHAPTER_SONGS && bounds[sp.to].saturating_sub(bounds[sp.from]) >= CHAPTER_MS;
+    while spans.len() > 1 {
+        let smallest = |only_short: bool| spans.iter().enumerate().filter(|(_, sp)| !only_short || !whole(sp)).min_by_key(|(_, sp)| size(sp)).map(|(i, _)| i);
+        let Some(i) = smallest(true).or_else(|| (spans.len() > MOST_CHAPTERS).then(|| smallest(false)).flatten()) else { break };
+        let into = if i == 0 {
+            1
+        } else if i + 1 == spans.len() || size(&spans[i - 1]) >= size(&spans[i + 1]) {
+            i - 1
+        } else {
+            i + 1
+        };
+        let (a, b) = (i.min(into), i.max(into));
+        let keep = spans[into].style.clone();
+        let (from, to) = (spans[a].from, spans[b].to);
+        spans.remove(b);
+        spans[a] = Span { from, to, style: most_of(styles[from..to].iter().flatten().map(String::as_str), keep.as_deref()).or(keep) };
+        // Side by side and of one name: one.
+        let mut k = 1;
+        while k < spans.len() {
+            if spans[k].style == spans[k - 1].style {
+                spans[k - 1].to = spans[k].to;
+                spans.remove(k);
+            } else {
+                k += 1;
+            }
+        }
+    }
+    spans
+}
+
+/// One chapter of the night as the recap shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chapter {
+    /// Its plays, `from..to` of `Stretch::plays`.
+    pub from: usize,
+    pub to: usize,
+    /// When it began and ended (ms since 1970).
+    pub start: u64,
+    pub end: u64,
+    pub style: Option<String>,
+    /// The reactions in it, and the most sent of them.
+    pub reactions: u64,
+    pub emoji: Option<String>,
+    /// The one with the most reactions a minute (of two or more chapters).
+    pub peak: bool,
+}
+
+/// One person in the recap's "Who was there".
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub who: Person,
+    /// All their time in it (ms); `None` in a recap kept before it was counted.
+    pub time_in: Option<u64>,
+    pub picks: usize,
+    pub reacts: u64,
+    /// The reaction they sent most.
+    pub go_to: Option<String>,
+    /// Their pick that got the most reactions: (its play, its most sent reaction, how
+    /// many it got in all).
+    pub pleaser: Option<(usize, String, u64)>,
+}
+
+/// The sound of the night.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sound {
+    /// The lead artists played most, with how many of their songs: five at most.
+    pub artists: Vec<(String, usize)>,
+    /// The styles, with their share of the songs that have one, and whether that was
+    /// told only from the artists (`Genres::weak`); the largest first, six at most.
+    pub styles: Vec<(String, f32, bool)>,
+    /// The broad genres, with their share of the songs that have one: three at most.
+    pub genres: Vec<(String, f32)>,
+    /// How many songs had no style found.
+    pub unknown: usize,
+}
+
+/// The favourites of the night.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Favourites {
+    /// The song most reacted to: (its first play, how many reactions, the most sent,
+    /// from how many people).
+    pub loved: Option<(usize, u64, Option<String>, usize)>,
+    /// The song played most often, more than once: (its first play, how often, who
+    /// picked it).
+    pub again: Option<(usize, usize, Vec<Person>)>,
+    /// The songs liked in it, the most liked first: (its first play, who liked it).
+    pub saved: Vec<(usize, Vec<Person>)>,
+}
+
+/// What the recap tells of the night, from its stretch and its songs' genres.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Night {
+    pub chapters: Vec<Chapter>,
+    /// The most reactions in two minutes: when they began (ms since 1970), and how many.
+    pub peak: Option<(u64, u64)>,
+    pub rows: Vec<Row>,
+    pub sound: Sound,
+    pub favourites: Favourites,
+}
+
+/// The fewest reactions in two minutes that are a peak.
+const PEAK_LEAST: u64 = 3;
+
+impl Stretch {
+    /// When it ended: when this noobify was last seen in it, or its last song ended.
+    pub fn end(&self) -> u64 {
+        self.plays.last().map_or(self.last, |p| self.last.max(p.at + p.heard)).max(self.start)
+    }
+
+    /// What the recap tells of it, `genres` being its plays' (see `Recap::genres`).
+    pub fn night(&self, genres: &[Option<Genres>]) -> Night {
+        let mut chapters = self.chapters(genres);
+        let sound = self.sound(genres);
+        // One chapter is the night's sound: named as the sound of the night's first style.
+        if let [one] = chapters.as_mut_slice()
+            && one.style.is_some()
+            && let Some((top, ..)) = sound.styles.first()
+        {
+            one.style = Some(top.clone());
+        }
+        Night { chapters, peak: self.peak(), rows: self.rows(), sound, favourites: self.favourites() }
+    }
+
+    fn chapters(&self, genres: &[Option<Genres>]) -> Vec<Chapter> {
+        let n = self.plays.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let end = self.end();
+        let mut bounds: Vec<u64> = self.plays.iter().map(|p| p.at).collect();
+        bounds[0] = bounds[0].min(self.start);
+        bounds.push(end);
+        let styles: Vec<Option<String>> = (0..n).map(|i| genres.get(i).cloned().flatten().and_then(|g| g.styles.first().map(|(s, _)| s.clone()))).collect();
+        let mut out: Vec<Chapter> = chapters(&bounds, &styles)
+            .into_iter()
+            .map(|sp| {
+                let in_it = |p: usize| (sp.from..sp.to).contains(&p);
+                let reactions = self.reactions.iter().filter(|r| in_it(r.play)).map(|r| r.n as u64).sum();
+                let emoji = self.emoji_counts(in_it).into_iter().next().map(|(e, _)| e);
+                Chapter { from: sp.from, to: sp.to, start: bounds[sp.from], end: bounds[sp.to], style: sp.style, reactions, emoji, peak: false }
+            })
+            .collect();
+        if out.len() > 1 {
+            let rate = |c: &Chapter| c.reactions as f64 / ((c.end.saturating_sub(c.start)) as f64 / 60_000.0).max(1.0);
+            if let Some(best) = out.iter().enumerate().filter(|(_, c)| c.reactions > 0).max_by(|a, b| rate(a.1).total_cmp(&rate(b.1)).then(b.0.cmp(&a.0))).map(|(i, _)| i) {
+                out[best].peak = true;
+            }
+        }
+        out
+    }
+
+    /// The most reactions in any two minutes (see `beats`), when there were at least
+    /// `PEAK_LEAST`: from the first beat of them.
+    fn peak(&self) -> Option<(u64, u64)> {
+        let span = (120_000 / BEAT) as u32;
+        let mut best: Option<(u32, u64)> = None;
+        for &(at, _) in &self.beats {
+            let n: u64 = self.beats.iter().filter(|(b, _)| (at..at + span).contains(b)).map(|(_, n)| *n as u64).sum();
+            if best.is_none_or(|(b, m)| n > m || (n == m && at < b)) {
+                best = Some((at, n));
+            }
+        }
+        best.filter(|(_, n)| *n >= PEAK_LEAST).map(|(at, n)| (self.start + at as u64 * BEAT, n))
+    }
+
+    /// Everyone in it, by who they are ("You" once), with their time in it, picks and
+    /// reactions: the longest in it first.
+    fn rows(&self) -> Vec<Row> {
+        let mut ids: Vec<String> = Vec::new();
+        let named = self.people.iter().map(|(i, _)| i.as_str());
+        let picked = self.plays.iter().map(|p| p.by.as_str());
+        for id in std::iter::once(self.me.as_str()).chain(named).chain(picked) {
+            if !id.is_empty() && !ids.iter().any(|i| i == id) && (id == self.me || self.name_of(id) != "You") {
+                ids.push(id.to_owned());
+            }
+        }
+        let counted = !self.time_in.is_empty();
+        let mut rows: Vec<Row> = ids
+            .into_iter()
+            .map(|id| {
+                let mine = |p: usize| self.plays.get(p).is_some_and(|p| p.by == id);
+                let go_to = {
+                    let mut count: Vec<(&str, u64)> = Vec::new();
+                    for r in self.reactions.iter().filter(|r| r.from == id) {
+                        match count.iter_mut().find(|(e, _)| *e == r.emoji) {
+                            Some(c) => c.1 += r.n as u64,
+                            None => count.push((&r.emoji, r.n as u64)),
+                        }
+                    }
+                    let most = count.iter().map(|(_, n)| *n).max().filter(|n| *n > 0);
+                    most.and_then(|m| count.iter().find(|(_, n)| *n == m)).map(|(e, _)| (*e).to_owned())
+                };
+                // Their pick that got the most, a song played twice counted as one.
+                let mut pleaser: Option<(usize, String, u64)> = None;
+                for (i, p) in self.plays.iter().enumerate().filter(|(i, _)| mine(*i)) {
+                    if pleaser.as_ref().is_some_and(|(q, ..)| self.plays[*q].key == p.key) {
+                        continue;
+                    }
+                    let same = |q: usize| mine(q) && self.plays[q].key == p.key;
+                    let counts = self.emoji_counts(same);
+                    let total: u64 = counts.iter().map(|(_, n)| n).sum();
+                    if total > 0 && pleaser.as_ref().is_none_or(|(.., n)| total > *n) {
+                        pleaser = Some((i, counts[0].0.clone(), total));
+                    }
+                }
+                Row {
+                    who: Person { id: id.clone(), name: self.name_of(&id) },
+                    time_in: counted.then(|| self.time_in.iter().find(|(i, _)| *i == id).map_or(0, |(_, ms)| *ms)).filter(|ms| *ms > 0),
+                    picks: self.plays.iter().filter(|p| p.by == id).count(),
+                    reacts: self.reactions.iter().filter(|r| r.from == id).map(|r| r.n as u64).sum(),
+                    go_to,
+                    pleaser,
+                }
+            })
+            .collect();
+        rows.sort_by(|a, b| b.time_in.unwrap_or(0).cmp(&a.time_in.unwrap_or(0)).then(b.picks.cmp(&a.picks)).then(b.reacts.cmp(&a.reacts)));
+        rows
+    }
+
+    fn sound(&self, genres: &[Option<Genres>]) -> Sound {
+        let mut artists: Vec<(String, usize)> = Vec::new();
+        for p in &self.plays {
+            let lead = crate::stats::first_artist(&p.track);
+            if lead.is_empty() {
+                continue;
+            }
+            match artists.iter_mut().find(|(a, _)| a.eq_ignore_ascii_case(&lead)) {
+                Some(a) => a.1 += 1,
+                None => artists.push((lead, 1)),
+            }
+        }
+        artists.sort_by(|a, b| b.1.cmp(&a.1));
+        artists.truncate(5);
+        // Each song's styles (and broad genres) shared out by their weight in it.
+        let mut styles: Vec<(String, f32, bool)> = Vec::new();
+        let mut broad: Vec<(String, f32)> = Vec::new();
+        let (mut with_style, mut with_genre) = (0usize, 0usize);
+        let mut unknown: Vec<&str> = Vec::new();
+        for (i, p) in self.plays.iter().enumerate() {
+            let g = genres.get(i).cloned().flatten();
+            let Some(g) = g.filter(|g| !g.styles.is_empty() || !g.genres.is_empty()) else {
+                if !unknown.contains(&p.key.as_str()) {
+                    unknown.push(&p.key);
+                }
+                continue;
+            };
+            let total: f32 = g.styles.iter().map(|(_, w)| w).sum();
+            if total > 0.0 {
+                with_style += 1;
+                for (name, w) in &g.styles {
+                    match styles.iter_mut().find(|(s, ..)| s == name) {
+                        Some(s) => {
+                            s.1 += w / total;
+                            s.2 &= g.weak();
+                        }
+                        None => styles.push((name.clone(), w / total, g.weak())),
+                    }
+                }
+            }
+            let total: f32 = g.genres.iter().map(|(_, w)| w).sum();
+            if total > 0.0 {
+                with_genre += 1;
+                for (name, w) in &g.genres {
+                    match broad.iter_mut().find(|(s, _)| s == name) {
+                        Some(s) => s.1 += w / total,
+                        None => broad.push((name.clone(), w / total)),
+                    }
                 }
             }
         }
-        reactions.push(Reacted { play: 8, from: "f2".into(), emoji: "fire".into(), n: 14 });
-        reactions.push(Reacted { play: 8, from: "me".into(), emoji: "fire".into(), n: 6 });
+        // (A song whose only names are broad genres has no style either.)
+        let no_style = self.plays.iter().enumerate().filter(|(i, _)| genres.get(*i).cloned().flatten().is_some_and(|g| g.styles.is_empty() && !g.genres.is_empty())).map(|(_, p)| p.key.as_str());
+        for key in no_style {
+            if !unknown.contains(&key) {
+                unknown.push(key);
+            }
+        }
+        // (One played again has a style if any play of it had.)
+        let styled = |key: &str| self.plays.iter().enumerate().any(|(i, p)| p.key == key && genres.get(i).cloned().flatten().is_some_and(|g| !g.styles.is_empty()));
+        unknown.retain(|key| !styled(key));
+        for s in &mut styles {
+            s.1 /= with_style.max(1) as f32;
+        }
+        for g in &mut broad {
+            g.1 /= with_genre.max(1) as f32;
+        }
+        styles.sort_by(|a, b| b.1.total_cmp(&a.1));
+        styles.truncate(6);
+        broad.sort_by(|a, b| b.1.total_cmp(&a.1));
+        broad.truncate(3);
+        Sound { artists, styles, genres: broad, unknown: unknown.len() }
     }
-    let stretch = Stretch { room: "noobify-demo".into(), me: "me".into(), hosted: false, host: names[0].clone(), host_id: String::new(), people, unnamed: 0, start, last: end, plays, reactions, reacts_kept: how != "old", faces };
-    Recap { stretch, name: None, saved: false }
+
+    fn favourites(&self) -> Favourites {
+        // Each song once, by its first play.
+        let mut songs: Vec<usize> = Vec::new();
+        for (i, p) in self.plays.iter().enumerate() {
+            if !songs.iter().any(|&s| self.plays[s].key == p.key) {
+                songs.push(i);
+            }
+        }
+        let of = |s: usize| self.plays.iter().enumerate().filter(move |(_, p)| p.key == self.plays[s].key).map(|(i, _)| i);
+        let person = |id: &str| Person { id: id.to_owned(), name: self.name_of(id) };
+        let mut loved: Option<(usize, u64, Option<String>, usize)> = None;
+        for &s in &songs {
+            let plays: Vec<usize> = of(s).collect();
+            let counts = self.emoji_counts(|p| plays.contains(&p));
+            let total: u64 = counts.iter().map(|(_, n)| n).sum();
+            if total > 0 && loved.as_ref().is_none_or(|(_, n, ..)| total > *n) {
+                let mut from: Vec<&str> = self.reactions.iter().filter(|r| plays.contains(&r.play) && !r.from.is_empty()).map(|r| r.from.as_str()).collect();
+                from.sort_unstable();
+                from.dedup();
+                loved = Some((s, total, counts.first().map(|(e, _)| e.clone()), from.len()));
+            }
+        }
+        let mut again: Option<(usize, usize, Vec<Person>)> = None;
+        for &s in &songs {
+            let times = of(s).count();
+            if times > 1 && again.as_ref().is_none_or(|(_, t, _)| times > *t) {
+                let mut by: Vec<Person> = Vec::new();
+                for i in of(s) {
+                    let p = person(&self.plays[i].by);
+                    if !self.plays[i].by.is_empty() && !by.contains(&p) {
+                        by.push(p);
+                    }
+                }
+                again = Some((s, times, by));
+            }
+        }
+        let mut saved: Vec<(usize, Vec<Person>)> = Vec::new();
+        for (key, from) in &self.likes {
+            let Some(&s) = songs.iter().find(|&&s| self.plays[s].key == *key) else { continue };
+            let p = person(from);
+            match saved.iter_mut().find(|(t, _)| *t == s) {
+                Some((_, who)) if !who.contains(&p) => who.push(p),
+                Some(_) => {}
+                None => saved.push((s, vec![p])),
+            }
+        }
+        saved.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+        Favourites { loved, again, saved }
+    }
+}
+
+impl Recap {
+    /// Its songs' genres, as kept here (see `genres::of`: nothing is asked for them),
+    /// by the room's name for each, else what played here for it.
+    pub fn genres(&self) -> Vec<Option<Genres>> {
+        if self.stretch.room == "noobify-demo" {
+            return demo_genres(&self.stretch);
+        }
+        self.stretch.plays.iter().map(|p| crate::genres::of(&p.track).or_else(|| p.mix.as_ref().and_then(crate::genres::of))).collect()
+    }
 }
 
 #[cfg(test)]
@@ -1077,7 +1625,7 @@ mod tests {
         let r = &log.past[0];
         assert_eq!(r.stretch.plays.len(), 2);
         assert_eq!(r.stretch.name_of("me1"), "You");
-        assert_eq!(r.stretch.top_artist(), Some(("Artist a".to_owned(), 1)));
+        assert_eq!(r.stretch.night(&[]).sound.artists, [("Artist a".to_owned(), 1), ("Artist b".to_owned(), 1)]);
         assert!(r.mix_name().starts_with("Party with Ana and Bo \u{b7} "));
     }
 
@@ -1183,8 +1731,9 @@ mod tests {
         assert_eq!(n(&["Ana", "Bo", "Cy", "Di", "Ed"]).unwrap(), "Ana, Bo and 3 others");
     }
 
+    /// Who picked songs, and how many, as the recap's "Who was there" has them.
     fn picks(s: &Stretch) -> Vec<(String, usize)> {
-        s.pickers().into_iter().map(|t| (t.who.name, t.n)).collect()
+        s.night(&[]).rows.into_iter().filter(|r| r.picks > 0).map(|r| (r.who.name, r.picks)).collect()
     }
 
     fn names(people: &[Person]) -> Vec<&str> {
@@ -1328,60 +1877,203 @@ mod tests {
     }
 
     #[test]
-    fn the_dj_picked_the_most_and_a_tie_is_shared() {
+    fn who_was_there_is_everyone_by_who_they_are_with_their_picks_and_reactions() {
         let s = stretch(&[("a", "host", 60), ("b", "bo1", 60), ("c", "host", 60), ("d", "me1", 60), ("e", "bo1", 60)]);
-        let (djs, n) = s.dj().unwrap();
-        assert_eq!((names(&djs), n), (vec!["Ana", "Bo"], 2));
         assert_eq!(picks(&s), [("Ana".to_owned(), 2), ("Bo".to_owned(), 2), ("You".to_owned(), 1)]);
-        let s = stretch(&[("a", "me1", 60), ("b", "me1", 60), ("c", "host", 60)]);
-        let (djs, n) = s.dj().unwrap();
-        assert_eq!((names(&djs), n), (vec!["You"], 2));
-        assert_eq!(stretch(&[]).dj(), None);
+        // Everyone, you once, those who picked nothing too.
+        let rows = s.night(&[]).rows;
+        assert_eq!(rows.iter().map(|r| r.who.name.as_str()).collect::<Vec<_>>(), ["Ana", "Bo", "You", "Cy"]);
+        assert!(rows.iter().all(|r| r.time_in.is_none() && r.reacts == 0 && r.go_to.is_none() && r.pleaser.is_none()));
         // Everyone, the host first and you among them, picks or not.
         assert_eq!(names(&s.everyone()), ["Ana", "You", "Bo", "Cy"]);
+        // Two people of one name are two rows: they are kept by who they are.
+        let mut twins = stretch(&[("a", "host", 60), ("b", "cy1", 60)]);
+        twins.people.push(("cy2".into(), "Cy".into()));
+        twins.plays[0].by = "cy2".into();
+        assert_eq!(picks(&twins), [("Cy".to_owned(), 1), ("Cy".to_owned(), 1)]);
     }
 
     #[test]
-    fn the_anthem_is_the_song_most_reacted_to_else_the_one_heard_longest() {
+    fn each_ones_go_to_reaction_and_crowd_pleaser_are_their_own() {
+        let mut s = stretch(&[("a", "host", 60), ("b", "bo1", 60), ("a", "bo1", 60), ("c", "bo1", 60)]);
+        react(&mut s, 0, "bo1", "skull", 3);
+        react(&mut s, 0, "me1", "heart", 2);
+        react(&mut s, 1, "me1", "heart", 1);
+        react(&mut s, 1, "cy1", "fire", 4);
+        react(&mut s, 2, "host", "laugh", 2);
+        react(&mut s, 3, "host", "wow", 1);
+        react(&mut s, 3, "", "notes", 9);
+        let rows = s.night(&[]).rows;
+        let row = |name: &str| rows.iter().find(|r| r.who.name == name).unwrap().clone();
+        assert_eq!((row("You").reacts, row("You").go_to), (3, Some("heart".into())));
+        assert_eq!((row("Bo").reacts, row("Bo").go_to), (3, Some("skull".into())));
+        // Bo's picks: "b" got 5 (fire most), "c" 10, "a" (played again, by Bo once) 2.
+        assert_eq!(row("Bo").pleaser, Some((3, "notes".into(), 10)));
+        // Ana's "a": only the reactions on her play of it.
+        assert_eq!(row("Ana").pleaser, Some((0, "skull".into(), 5)));
+        assert_eq!(row("Cy").pleaser, None);
+        // Someone the relay couldn't name is nobody's row.
+        assert!(rows.iter().all(|r| !r.who.id.is_empty()));
+        assert_eq!(s.reactions_total(), 22);
+        assert_eq!(s.reactions_on(1), [("fire".to_owned(), 4), ("heart".to_owned(), 1)]);
+    }
+
+    #[test]
+    fn the_favourites_are_the_most_loved_the_played_again_and_the_saved() {
         let mut s = stretch(&[("a", "host", 200), ("b", "bo1", 100), ("a", "me1", 50), ("c", "cy1", 300)]);
-        // Nobody reacted: the one heard longest, a song played twice as one.
-        assert_eq!(s.anthem(), Some(Anthem { play: 3, reactions: 0, emoji: None, heard: 300_000 }));
-        let mut again = s.clone();
-        again.plays[2].heard = 120_000;
-        assert_eq!(again.anthem().map(|a| (a.play, a.heard)), Some((0, 320_000)));
-        // Reactions: the song with the most, wherever they landed on it, and its emoji.
+        let f = s.night(&[]).favourites;
+        assert_eq!((f.loved, f.saved.len()), (None, 0));
+        // Played again: by both who picked it.
+        let (play, times, by) = f.again.unwrap();
+        assert_eq!((play, times, names(&by)), (0, 2, vec!["Ana", "You"]));
+        // Most loved: the song with the most, wherever they landed on it; its emoji and
+        // how many sent them.
         react(&mut s, 0, "bo1", "heart", 2);
         react(&mut s, 2, "cy1", "fire", 3);
         react(&mut s, 2, "bo1", "fire", 1);
         react(&mut s, 1, "host", "laugh", 5);
-        assert_eq!(s.anthem(), Some(Anthem { play: 0, reactions: 6, emoji: Some("fire".into()), heard: 250_000 }));
+        assert_eq!(s.night(&[]).favourites.loved, Some((0, 6, Some("fire".into()), 2)));
         // A tie goes to the song played first.
         react(&mut s, 1, "host", "wow", 1);
-        assert_eq!(s.anthem().map(|a| (a.play, a.emoji)), Some((0, Some("fire".into()))));
-        assert_eq!(stretch(&[]).anthem(), None);
+        assert_eq!(s.night(&[]).favourites.loved.map(|l| l.0), Some(0));
+        // Saved: the most liked first, each with who liked it.
+        s.likes = vec![("c".into(), "bo1".into()), ("a".into(), "me1".into()), ("a".into(), "cy1".into()), ("gone".into(), "bo1".into())];
+        let saved = s.night(&[]).favourites.saved;
+        assert_eq!(saved.iter().map(|(p, who)| (*p, names(who))).collect::<Vec<_>>(), [(0, vec!["You", "Cy"]), (3, vec!["Bo"])]);
+        let empty = stretch(&[]).night(&[]);
+        assert_eq!((empty.favourites, empty.chapters.len(), empty.rows.len()), (Favourites::default(), 0, 4));
+    }
+
+    fn styled(names: &[&str]) -> Vec<Option<String>> {
+        names.iter().map(|n| (!n.is_empty()).then(|| (*n).to_owned())).collect()
+    }
+
+    /// `n` plays, each `min` minutes, from 0: when each began, then when the last ended.
+    fn every(n: usize, min: u64) -> Vec<u64> {
+        (0..=n as u64).map(|i| i * min * 60_000).collect()
+    }
+
+    fn spans(c: &[Span]) -> Vec<(usize, usize, Option<&str>)> {
+        c.iter().map(|s| (s.from, s.to, s.style.as_deref())).collect()
     }
 
     #[test]
-    fn the_emoji_of_the_night_and_who_reacted_most() {
-        let mut s = stretch(&[("a", "host", 60), ("b", "bo1", 60)]);
-        assert_eq!((s.emoji_of_the_night(), s.top_reactors(), s.reactions_total()), (None, None, 0));
-        react(&mut s, 0, "bo1", "skull", 3);
-        react(&mut s, 0, "me1", "heart", 2);
-        react(&mut s, 1, "me1", "heart", 1);
-        react(&mut s, 1, "cy1", "fire", 1);
-        // Skulls and hearts tie at three: the one sent first.
-        assert_eq!(s.emoji_of_the_night(), Some(("skull".to_owned(), 3)));
-        // You and Bo tie at three: you share it.
-        let (who, n) = s.top_reactors().unwrap();
-        assert_eq!((names(&who), n), (vec!["Bo", "You"], 3));
-        react(&mut s, 1, "me1", "fire", 1);
-        let (who, n) = s.top_reactors().unwrap();
-        assert_eq!((names(&who), n), (vec!["You"], 4));
-        assert_eq!(s.reactions_total(), 8);
-        assert_eq!(s.reactions_on(1), [("fire".to_owned(), 2), ("heart".to_owned(), 1)]);
-        // Someone the relay couldn't name counts, as someone.
-        react(&mut s, 1, "", "notes", 9);
-        assert_eq!(names(&s.top_reactors().unwrap().0), ["Someone"]);
+    fn a_steady_night_is_one_chapter_of_its_style() {
+        let s = styled(&["House"; 30]);
+        assert_eq!(spans(&chapters(&every(30, 4), &s)), [(0, 30, Some("House"))]);
+        // A song or two of another sound (and some of none) along the way: still one.
+        let s = styled(&["House", "House", "Techno", "House", "", "House", "House", "Trap", "Trap", "House", "House", "House", "", "House", "House", "Disco", "House", "House"]);
+        assert_eq!(spans(&chapters(&every(s.len(), 4), &s)), [(0, 18, Some("House"))]);
+        assert!(chapters(&[0], &[]).is_empty());
+    }
+
+    #[test]
+    fn two_clear_halves_are_two_chapters_split_where_it_changed() {
+        let mut s = styled(&["Deep House"; 10]);
+        s.extend(styled(&["Trap"; 10]));
+        assert_eq!(spans(&chapters(&every(20, 4), &s)), [(0, 10, Some("Deep House")), (10, 20, Some("Trap"))]);
+        // A change that doesn't hold long enough (three songs, or under 20 minutes) is a
+        // moment of the chapter it is in, never "A → B".
+        let mut s = styled(&["Deep House"; 10]);
+        s.extend(styled(&["Trap"; 3]));
+        s.extend(styled(&["Deep House"; 10]));
+        assert_eq!(spans(&chapters(&every(23, 4), &s)), [(0, 23, Some("Deep House"))]);
+        let mut s = styled(&["Deep House"; 10]);
+        s.extend(styled(&["Trap"; 6]));
+        assert_eq!(spans(&chapters(&every(16, 2), &s)), [(0, 16, Some("Deep House"))], "six songs in twelve minutes");
+        // Four sounds at most, however many the night had.
+        let s: Vec<Option<String>> = (0..60).map(|i| Some(format!("Style {}", i / 6))).collect();
+        let c = chapters(&every(60, 5), &s);
+        assert_eq!(c.len(), MOST_CHAPTERS);
+        assert!(c.windows(2).all(|w| w[0].to == w[1].from && w[0].style != w[1].style) && c[0].from == 0 && c[3].to == 60);
+    }
+
+    #[test]
+    fn a_noisy_night_is_one_chapter() {
+        let s: Vec<Option<String>> = (0..24).map(|i| Some(["Trap", "House", "Jazz"][i % 3].to_owned())).collect();
+        assert_eq!(chapters(&every(24, 4), &s).len(), 1);
+        let s: Vec<Option<String>> = (0..24).map(|i| Some(if i % 2 == 0 { "Trap" } else { "House" }.to_owned())).collect();
+        assert_eq!(chapters(&every(24, 4), &s).len(), 1);
+    }
+
+    #[test]
+    fn with_few_genres_known_the_night_is_one_sound() {
+        // Three of twelve songs with a style: one chapter, of no style.
+        let s = styled(&["Trap", "", "", "", "House", "", "", "", "Jazz", "", "", ""]);
+        assert_eq!(spans(&chapters(&every(12, 5), &s)), [(0, 12, None)]);
+        assert_eq!(spans(&chapters(&every(3, 5), &styled(&["Trap"; 3]))), [(0, 3, None)]);
+        // Half known is enough.
+        let s = styled(&["Trap", "", "Trap", "", "Trap", "", "Trap", ""]);
+        assert_eq!(spans(&chapters(&every(8, 5), &s)), [(0, 8, Some("Trap"))]);
+    }
+
+    fn g(style: &str, weak: bool) -> Option<Genres> {
+        Some(Genres { styles: vec![(style.into(), 1.0)], genres: vec![], basis: if weak { crate::genres::Basis::Artist } else { crate::genres::Basis::Release } })
+    }
+
+    #[test]
+    fn the_night_marks_its_peak_chapter_and_moment_from_data_alone() {
+        let mut s = stretch(&[]);
+        for i in 0..16u64 {
+            s.plays.push(Play { key: format!("k{i}"), by: "host".into(), at: i * 300_000, heard: 290_000, ..Default::default() });
+        }
+        s.start = 0;
+        s.last = 16 * 300_000;
+        let genres: Vec<Option<Genres>> = (0..16).map(|i| g(if i < 8 { "Neo Soul" } else { "Trap" }, false)).collect();
+        // No reactions: no peak.
+        let n = s.night(&genres);
+        assert_eq!(n.chapters.iter().map(|c| (c.from, c.to, c.style.clone(), c.peak)).collect::<Vec<_>>(), [(0, 8, Some("Neo Soul".into()), false), (8, 16, Some("Trap".into()), false)]);
+        assert_eq!((n.chapters[0].start, n.chapters[0].end, n.chapters[1].end), (0, 8 * 300_000, 16 * 300_000));
+        assert_eq!(n.peak, None);
+        react(&mut s, 2, "bo1", "heart", 5);
+        react(&mut s, 9, "bo1", "fire", 3);
+        react(&mut s, 10, "cy1", "fire", 3);
+        let n = s.night(&genres);
+        assert_eq!(n.chapters.iter().map(|c| (c.reactions, c.emoji.clone(), c.peak)).collect::<Vec<_>>(), [(5, Some("heart".into()), false), (6, Some("fire".into()), true)]);
+        // The peak moment: the most in any two minutes, as the beats have them.
+        s.beats = vec![(3, 2), (30, 1), (31, 3), (40, 2), (42, 1)];
+        assert_eq!(s.night(&genres).peak, Some((30 * BEAT, 6)));
+        s.beats = vec![(3, 2)];
+        assert_eq!(s.night(&genres).peak, None, "two reactions are no peak");
+    }
+
+    #[test]
+    fn the_sound_of_the_night_marks_guesses_and_counts_what_has_none() {
+        let mut s = stretch(&[("a", "host", 60), ("b", "bo1", 60), ("c", "host", 60), ("d", "me1", 60), ("e", "bo1", 60), ("a", "me1", 60)]);
+        for (i, artist) in ["X", "Y", "X", "Z", "Y", "X"].iter().enumerate() {
+            s.plays[i].track.artists = (*artist).into();
+        }
+        let broad = Some(Genres { styles: vec![], genres: vec![("Electronic".into(), 1.0)], basis: crate::genres::Basis::Release });
+        let both = Some(Genres { styles: vec![("House".into(), 0.6), ("Techno".into(), 0.4)], genres: vec![("Electronic".into(), 0.5), ("Pop".into(), 0.5)], basis: crate::genres::Basis::Artist });
+        let genres = vec![g("House", false), both, broad, None, g("Techno", true), None];
+        let sound = s.night(&genres).sound;
+        assert_eq!(sound.artists, [("X".to_owned(), 3), ("Y".to_owned(), 2), ("Z".to_owned(), 1)]);
+        // House: 1 + 0.6 of three songs with styles, not only guessed; Techno: only guessed.
+        let styles: Vec<(String, u32, bool)> = sound.styles.iter().map(|(n, s, w)| (n.clone(), (s * 100.0).round() as u32, *w)).collect();
+        assert_eq!(styles, [("House".to_owned(), 53, false), ("Techno".to_owned(), 47, true)]);
+        assert_eq!(sound.genres.iter().map(|(n, s)| (n.as_str(), (s * 100.0).round() as u32)).collect::<Vec<_>>(), [("Electronic", 75), ("Pop", 25)]);
+        // "c" (only a broad genre) and "d" have no style; "a" played again has one.
+        assert_eq!(sound.unknown, 2);
+    }
+
+    #[test]
+    fn a_small_party_has_only_what_it_had() {
+        let songs: Vec<Track> = (0..30).map(|i| Track { uri: format!("youtube:s{i}"), name: format!("Song {i}"), artists: format!("Artist {}", i % 3), ..Default::default() }).collect();
+        let r = demo(&songs, "small", 10_000_000);
+        let s = &r.stretch;
+        assert_eq!((s.plays.len(), s.people_count()), (6, 2));
+        assert!((24..=26).contains(&(s.length() / 60_000)));
+        let n = s.night(&r.genres());
+        // One chapter, of its one sound; nothing played twice, nothing saved, no peak.
+        assert_eq!(n.chapters.len(), 1);
+        assert_eq!(n.favourites.again, None);
+        assert!(n.favourites.saved.is_empty());
+        assert_eq!(n.peak, Some((n.peak.unwrap().0, 4)));
+        assert_eq!(n.rows.iter().map(|r| r.who.name.as_str()).collect::<Vec<_>>(), ["Mara", "You"]);
+        // An old recap: no time in it, no reactions, no likes; those are left out, not 0.
+        let old = demo(&songs, "old", 10_000_000);
+        let n = old.stretch.night(&[]);
+        assert!(n.rows.iter().all(|r| r.time_in.is_none()) && n.peak.is_none() && n.favourites.loved.is_none() && n.favourites.saved.is_empty());
     }
 
     #[test]
@@ -1445,25 +2137,77 @@ mod tests {
         assert_eq!(log.past.len(), 2);
         let r = &log.past[1];
         assert!(r.saved && !r.stretch.reacts_kept && r.stretch.reactions.is_empty() && r.stretch.faces.is_empty());
-        // Its anthem is the song heard longest; nothing of reactions.
-        assert_eq!(r.stretch.anthem().map(|a| (a.play, a.reactions)), Some((0, 0)));
-        assert_eq!((r.stretch.emoji_of_the_night(), r.stretch.top_reactors()), (None, None));
-        assert_eq!(names(&r.stretch.dj().unwrap().0), ["Ana", "You"]);
+        // Nothing of reactions, time in it or likes: left out, not counted as none.
+        let n = r.stretch.night(&[]);
+        assert!(r.stretch.time_in.is_empty() && r.stretch.likes.is_empty() && r.stretch.beats.is_empty());
+        assert!(n.peak.is_none() && n.favourites.loved.is_none() && n.rows.iter().all(|r| r.time_in.is_none()));
+        assert_eq!(picks(&r.stretch), [("You".to_owned(), 1), ("Ana".to_owned(), 1)]);
+        assert_eq!(n.chapters.iter().map(|c| (c.from, c.to, c.style.clone())).collect::<Vec<_>>(), [(0, 2, None)]);
         // The one left in the middle of a party: an empty recap, not a broken one.
         let r = &log.past[0].stretch;
-        assert!(r.plays.is_empty() && r.anthem().is_none() && r.dj().is_none());
+        let n = r.night(&[]);
+        assert!(r.plays.is_empty() && n.chapters.is_empty() && n.favourites == Favourites::default());
         assert_eq!(names(&r.everyone()), ["You"]);
+    }
+
+    #[test]
+    fn each_ones_time_in_the_party_is_their_total_however_often_they_left() {
+        let mut log = Log::default();
+        let mut at = 0;
+        play(&mut log, &mut at, "r", &[(song("a1", "host"), 60)]);
+        // Bo leaves for a minute and comes back; no count of it is kept.
+        let mut away = seen("r", 1, Some(song("a1", "host")));
+        away.people.retain(|(id, _)| id != "bo1");
+        for _ in 0..60 {
+            log.step(Some(&away), at);
+            at += 1000;
+        }
+        play(&mut log, &mut at, "r", &[(song("b2", "bo1"), 30)]);
+        // A sleep counts for no more than a step.
+        at += 3_600_000;
+        play(&mut log, &mut at, "r", &[(song("b2", "bo1"), 1)]);
+        let now = log.now.as_ref().unwrap();
+        let ms = |id: &str| now.time_in.iter().find(|(i, _)| i == id).map(|(_, ms)| *ms);
+        assert_eq!((ms("host"), ms("me1"), ms("bo1")), (Some(149_000 + LONGEST_STEP), Some(149_000 + LONGEST_STEP), Some(89_000 + LONGEST_STEP)));
+        // One who turns out to be another is one total.
+        let mut s = now.clone();
+        s.rename("bo1", "host");
+        assert_eq!(s.time_in, [("host".to_owned(), 238_000 + 2 * LONGEST_STEP), ("me1".to_owned(), 149_000 + LONGEST_STEP)]);
+        let rows = s.night(&[]).rows;
+        assert_eq!(rows.iter().map(|r| (r.who.name.as_str(), r.time_in)).collect::<Vec<_>>()[0], ("Ana", Some(238_000 + 2 * LONGEST_STEP)));
+    }
+
+    #[test]
+    fn likes_in_the_party_are_kept_once_each_for_its_songs() {
+        let mut log = Log::default();
+        assert!(!log.like("bo1", "youtube:a1"), "no stretch yet");
+        let mut at = 0;
+        play(&mut log, &mut at, "r", &[(song("a1", "host"), 30), (song("b2", "bo1"), 30)]);
+        assert!(log.like("bo1", "youtube:a1") && log.like("me1", "youtube:a1") && log.like("bo1", "youtube:b2"));
+        assert!(!log.like("bo1", "youtube:a1"), "once each");
+        assert!(!log.like("bo1", "youtube:zz"), "a song not in it");
+        assert!(!log.like("", "youtube:a1"), "nobody");
+        // One who turns out to be another likes it once.
+        let mut s = log.now.clone().unwrap();
+        s.rename("me1", "bo1");
+        assert_eq!(s.likes, [("youtube:a1".to_owned(), "bo1".to_owned()), ("youtube:b2".to_owned(), "bo1".to_owned())]);
+        // They go with the stretch to its recap, written down and read back.
+        log.step(None, at);
+        let back: Vec<Recap> = serde_json::from_slice(&serde_json::to_vec(&log.past).unwrap()).unwrap();
+        let saved = back[0].stretch.night(&[]).favourites.saved;
+        assert_eq!(saved.iter().map(|(p, who)| (*p, names(who))).collect::<Vec<_>>(), [(0, vec!["Bo", "You"]), (1, vec!["Bo"])]);
     }
 
     #[test]
     fn the_made_up_recaps_hold_together() {
         let songs: Vec<Track> = (0..30).map(|i| Track { uri: format!("youtube:s{i}"), name: format!("Song {i}"), artists: format!("Artist {}", i % 3), ..Default::default() }).collect();
         let rich = demo(&songs, "rich", 10_000_000);
-        assert_eq!((rich.stretch.plays.len(), rich.stretch.people_count()), (24, 6));
-        assert_eq!(rich.stretch.emoji_of_the_night().map(|e| e.0), Some("fire".to_owned()));
-        assert_eq!(rich.stretch.anthem().map(|a| a.play), Some(8));
+        assert_eq!((rich.stretch.plays.len(), rich.stretch.people_count()), (30, 6));
+        let night = rich.stretch.night(&rich.genres());
+        assert!(night.chapters.len() >= 2 && night.peak.is_some() && !night.favourites.saved.is_empty());
+        assert!(night.rows.iter().all(|r| r.time_in.is_some()));
         let small = demo(&songs, "small", 10_000_000);
-        assert_eq!((small.stretch.plays.len(), small.stretch.length(), small.stretch.reactions_total()), (1, 120_000, 0));
+        assert_eq!(small.stretch.plays.len(), 6);
         assert!(!demo(&songs, "old", 10_000_000).stretch.reacts_kept);
         assert_eq!(demo(&songs, "crowd", 10_000_000).stretch.people_count(), 10);
     }

@@ -309,6 +309,17 @@ pub fn start() {
                         Some(_) => Err("the reaction wasn't sent".to_owned()),
                         None => Err(format!("no reaction {rest}")),
                     },
+                    // The song playing liked, as from its heart (see `App::set_liked`).
+                    "like" => {
+                        let here = crate::lock(&player.state).current().cloned();
+                        match here {
+                            Some(t) => {
+                                crate::party_log::like_here(&t);
+                                Ok(())
+                            }
+                            None => Err("nothing plays".to_owned()),
+                        }
+                    }
                     "status" => {
                         said(&format!("status {}", status(&player)));
                         Ok(())

@@ -17,6 +17,13 @@
 //! noobify, in a room with newer ones, pays them no mind: it acts only on what it knows
 //! of a message (the song, who is in the party, an ask), and a reaction is none of that.
 //!
+//! A song of the party liked here (saved to the library: see `party_log::like_here`)
+//! goes the same way, as `{"liked": {"song": "youtube:…"}}`, handed on by the relay
+//! to everyone else with who liked it (`from`), counted with that one's reactions and
+//! kept nowhere; each keeps it for the recap's "Saved by" (`party_log::liked`). Only a
+//! relay that says it passes likes on (`likes`) is sent any. An older noobify pays them
+//! no mind, as it does reactions.
+//!
 //! The pictures are Twemoji (CC-BY 4.0, see LICENSES.txt), as egui's fonts draw no
 //! emoji in colour.
 
@@ -141,6 +148,30 @@ fn parse(v: &Value) -> Option<Heard> {
 
 /// Whether the relay the party is on passes reactions on.
 static PASSED_ON: AtomicBool = AtomicBool::new(false);
+/// Whether it passes likes on, and the likes made here waiting to go (their songs' keys).
+static LIKES_PASSED_ON: AtomicBool = AtomicBool::new(false);
+static LIKES_OUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Reads a message from the room as a like: who liked it (as `parse` reads it) and the
+/// song.
+fn parse_like(v: &Value) -> Option<(String, String)> {
+    let l = v.get("liked")?;
+    let from = l["from"].as_str().filter(|f| !f.is_empty() && f.len() <= 16 && f.chars().all(|c| c.is_ascii_alphanumeric()))?.to_owned();
+    let song = l["song"].as_str().filter(|s| !s.is_empty() && s.len() <= MOST_KEY)?.to_owned();
+    Some((from, song))
+}
+
+/// A song of the party (by its key, see `party_log::song_key`) liked here: told to the
+/// room with the next reactions (see `outgoing`), while in a party.
+pub fn like(key: &str) {
+    if !in_party() || key.is_empty() || key.len() > MOST_KEY {
+        return;
+    }
+    let mut out = LIKES_OUT.lock().unwrap();
+    if out.len() < Limit::MOST && !out.iter().any(|k| k == key) {
+        out.push(key.to_owned());
+    }
+}
 
 struct Out {
     limit: Limit,
@@ -204,6 +235,15 @@ pub fn heard(v: &Value) {
     if v["reacts"] == true {
         PASSED_ON.store(true, Ordering::Relaxed);
     }
+    if v["likes"] == true {
+        LIKES_PASSED_ON.store(true, Ordering::Relaxed);
+    }
+    if let Some((from, song)) = parse_like(v) {
+        #[cfg(feature = "e2e")]
+        crate::e2e::said("liked heard");
+        crate::party_log::liked(&from, &song);
+        return;
+    }
     let Some(h) = parse(v) else { return };
     PASSED_ON.store(true, Ordering::Relaxed);
     let now = Instant::now();
@@ -236,14 +276,19 @@ pub fn heard(v: &Value) {
 }
 
 /// The reactions sent here since the room was last told, as messages to it, one for
-/// each song they were sent on (see `Outbox`); none when there are none, or the relay
-/// wouldn't pass them on.
+/// each song they were sent on (see `Outbox`), and the likes made here (see `like`);
+/// none when there are none, or the relay wouldn't pass them on.
 pub fn outgoing() -> Vec<String> {
     let msgs = OUT.lock().unwrap().as_mut().map(|o| o.outbox.take(Instant::now())).unwrap_or_default();
-    if !PASSED_ON.load(Ordering::Relaxed) {
-        return Vec::new();
+    let likes = std::mem::take(&mut *LIKES_OUT.lock().unwrap());
+    let mut out: Vec<String> = Vec::new();
+    if PASSED_ON.load(Ordering::Relaxed) {
+        out.extend(msgs.iter().map(Value::to_string));
     }
-    msgs.iter().map(Value::to_string).collect()
+    if LIKES_PASSED_ON.load(Ordering::Relaxed) {
+        out.extend(likes.iter().map(|song| json!({"liked": {"song": song}}).to_string()));
+    }
+    out
 }
 
 // ---- Drawing them ----
@@ -744,6 +789,19 @@ mod tests {
         assert_eq!(parse_beta8(&sent), parse_beta8(&without));
         // And an older one's, with none, here.
         assert_eq!(parse(&without).unwrap().song, None);
+    }
+
+    #[test]
+    fn a_like_is_read_from_the_room_and_an_older_noobify_passes_it_over() {
+        let msg = json!({"liked": {"from": "a1b2c3d4e5f6", "song": "youtube:a1"}});
+        assert_eq!(parse_like(&msg), Some(("a1b2c3d4e5f6".into(), "youtube:a1".into())));
+        // Not a reaction, here or to an older noobify.
+        assert_eq!(parse(&msg), None);
+        assert_eq!(parse_beta8(&msg), None);
+        // From nobody, or of no song: nothing.
+        for odd in [json!({"liked": {"song": "youtube:a1"}}), json!({"liked": {"from": "<b>", "song": "youtube:a1"}}), json!({"liked": {"from": "a1b2c3d4e5f6", "song": ""}}), json!({"liked": {"from": "a1b2c3d4e5f6", "song": "x".repeat(MOST_KEY + 1)}}), json!({"liked": "youtube:a1"}), json!({"react": {"e": {"heart": 1}}})] {
+            assert_eq!(parse_like(&odd), None, "{odd}");
+        }
     }
 
     #[test]
