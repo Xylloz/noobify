@@ -793,7 +793,9 @@ impl App {
         let on = self.viz_wide && self.viz_style != crate::scenes::OFF && playing && crate::in_view(&ctx);
         let forward = ctx.animate_bool_with_time(egui::Id::unique("proto-forward"), now_playing, PROTO_EASE);
         let p = pal();
-        let faint = p.lit_strength(theme::viz_ground(0.0, false));
+        // How strongly it shows behind the pages: `--viz-proposal a:0.6` asks for 0.6,
+        // else as strongly as the visualiser across the app is drawn today.
+        let faint = viz_proposal_strength().unwrap_or_else(|| p.lit_strength(theme::viz_ground(0.0, false)));
         if which == 'b' {
             // Behind the tiles only, on every page, fading out as Now Playing opens.
             if on_page {
@@ -6249,6 +6251,13 @@ fn now_cover() -> f32 {
 fn viz_proposal() -> Option<char> {
     static WHICH: std::sync::OnceLock<Option<char>> = std::sync::OnceLock::new();
     *WHICH.get_or_init(|| crate::args::all().skip_while(|a| a != "--viz-proposal").nth(1).and_then(|w| w.chars().next()).filter(|c| matches!(c, 'a' | 'b' | 'c')))
+}
+
+/// PROTOTYPE: how strongly the proposal shows behind the pages, if asked
+/// (`--viz-proposal a:0.6`, 0 to 1).
+fn viz_proposal_strength() -> Option<f32> {
+    static STRENGTH: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *STRENGTH.get_or_init(|| crate::args::all().skip_while(|a| a != "--viz-proposal").nth(1).and_then(|w| w.split_once(':')?.1.parse().ok()).filter(|s: &f32| (0.0..=1.0).contains(s)))
 }
 
 /// How long the prototypes ease between the pages and Now Playing (seconds).

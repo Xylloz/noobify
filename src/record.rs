@@ -26,6 +26,11 @@
 //! at that second, its peaks with it, so pictures of the visualisers taken in
 //! different runs show the same moment.
 //!
+//! `--record-alpha` keeps the window's see-through parts (Clear's glass) in the
+//! frames: RGBA PNGs whose colours are premultiplied by their alpha, as the window
+//! hands them to Windows, to be laid over a backdrop (e.g. ffmpeg's overlay with
+//! `alpha=premultiplied`). Without it a frame is opaque, over black.
+//!
 //! `--frame-times <file>` writes how long the app's own work on each frame takes (its
 //! `ui`, not the drawing that follows), averaged, to `file` every 120 frames.
 //!
@@ -192,10 +197,15 @@ fn write_png(path: &std::path::Path, image: &egui::ColorImage) -> image::ImageRe
     use image::ImageEncoder;
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
     let [w, h] = image.size;
+    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let encoder = PngEncoder::new_with_quality(file, CompressionType::Fast, FilterType::Sub);
+    if crate::args::all().any(|a| a == "--record-alpha") {
+        let rgba: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_array()).collect();
+        return encoder.write_image(&rgba, w as u32, h as u32, image::ExtendedColorType::Rgba8);
+    }
     // Opaque: the frame is the window as it would be seen.
     let rgb: Vec<u8> = image.pixels.iter().flat_map(|c| [c.r(), c.g(), c.b()]).collect();
-    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
-    PngEncoder::new_with_quality(file, CompressionType::Fast, FilterType::Sub).write_image(&rgb, w as u32, h as u32, image::ExtendedColorType::Rgb8)
+    encoder.write_image(&rgb, w as u32, h as u32, image::ExtendedColorType::Rgb8)
 }
 
 /// What each `--type` says: the second, and the words, the soonest first.
