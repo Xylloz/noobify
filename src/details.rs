@@ -125,8 +125,11 @@ fn encode(q: &str) -> String {
     q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
+// Through the one pace every MusicBrainz question keeps (at most one a second, as
+// MusicBrainz asks), with the same name, beside the artist pages' (see `brainz`).
 fn musicbrainz(path: &str) -> Option<Value> {
-    let mut r = crate::http::get(&format!("https://musicbrainz.org/ws/2/{path}")).header("User-Agent", "noobify/0.1 (desktop music player)").call().ok()?;
+    crate::brainz::pace();
+    let mut r = crate::http::get(&format!("https://musicbrainz.org/ws/2/{path}")).header("User-Agent", crate::brainz::AGENT).call().ok()?;
     r.body_mut().read_json().ok()
 }
 

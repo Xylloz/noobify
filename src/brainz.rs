@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 /// Who is asking, as MusicBrainz wants it said: the app, its version and where to find
 /// out about it.
-const AGENT: &str = concat!("noobify/", env!("NOOBIFY_VERSION"), " ( https://noobify.xyz )");
+pub(crate) const AGENT: &str = concat!("noobify/", env!("NOOBIFY_VERSION"), " ( https://noobify.xyz )");
 
 /// When MusicBrainz was last asked anything, by anyone here.
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
