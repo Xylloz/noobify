@@ -149,9 +149,8 @@ impl Scene {
     pub fn draw(&mut self, ui: &Ui, area: Rect, which: u8, bars: &[f32], peaks: &[f32], beat: f32, color: impl Fn(f32) -> Color32, viz: &VizInk) {
         let now = ui.input(|i| i.time);
         // The easing was worked out at 60 frames a second: `per` is how many of those
-        // this frame stands for. Drawn a second time in one frame (Now Playing's and
-        // the one across the app, as one hands over to the other) it eases no further.
-        let per = if now == self.drawn { 0.0 } else { (((now - self.drawn) * 60.0) as f32).clamp(1.0, 4.0) };
+        // this frame stands for.
+        let per = (((now - self.drawn) * 60.0) as f32).clamp(1.0, 4.0);
         self.drawn = now;
         let eased = |share: f32| 1.0 - (1.0 - share).powf(per);
         self.beat += (beat - self.beat) * eased(0.35);
@@ -206,24 +205,39 @@ impl Scene {
         };
         const ROW: f32 = 7.0;
         const LINE: f32 = 2.0;
+        // Every column's cells stand on the same rows, so each row's two shades (its
+        // top and its foot) are worked out once, not once a column.
+        let rows = (wall / ROW).ceil() as usize + 1;
+        let feet: Vec<Color32> = (0..rows).map(|k| shade(k as f32 * ROW / wall)).collect();
+        let tops: Vec<Color32> = (0..rows).map(|k| shade((k as f32 * ROW + ROW - LINE) / wall)).collect();
+        // (Columns the strip shows none of, where it is cut short, are left out.)
+        let seen = painter.clip_rect();
+        let (hot, shine) = (ink.hot(0.95), ink.paint(0.3));
         let mut mesh = Mesh::default();
         for n in 0..all {
             let x = area.left() + n as f32 * (width + gap);
+            if x > seen.right() || x + width < seen.left() {
+                continue;
+            }
             let lit = (fine[band(n)] * wall).max(2.0);
             // Cells of light, a dark line between each row.
             let mut y = floor;
+            let mut k = 0;
             while y > floor - lit {
-                let top = (y - ROW + LINE).max(floor - lit);
-                let up = (floor - top) / wall;
-                quad(&mut mesh, Rect::from_min_max(pos2(x, top), pos2(x + width, y)), shade(up), shade((floor - y) / wall));
+                let full = y - ROW + LINE;
+                let top = full.max(floor - lit);
+                let foot = feet.get(k).copied().unwrap_or_else(|| shade((floor - y) / wall));
+                let head = if top == full { tops.get(k).copied() } else { None }.unwrap_or_else(|| shade((floor - top) / wall));
+                quad(&mut mesh, Rect::from_min_max(pos2(x, top), pos2(x + width, y)), head, foot);
                 y -= ROW;
+                k += 1;
             }
             // The peak, held a moment above the light.
             let cap = floor - caps[band(n)] * wall - 4.0;
-            quad(&mut mesh, Rect::from_min_size(pos2(x, cap), vec2(width, 2.0)), ink.hot(0.95), ink.hot(0.95));
+            quad(&mut mesh, Rect::from_min_size(pos2(x, cap), vec2(width, 2.0)), hot, hot);
             // The floor shines back a little of it.
             let mirror = (fine[band(n)] * (area.bottom() - floor) * 1.6).min(area.bottom() - floor - 1.0).max(0.0);
-            quad(&mut mesh, Rect::from_min_size(pos2(x, floor + 1.0), vec2(width, mirror)), ink.paint(0.3), Color32::TRANSPARENT);
+            quad(&mut mesh, Rect::from_min_size(pos2(x, floor + 1.0), vec2(width, mirror)), shine, Color32::TRANSPARENT);
         }
         painter.add(Shape::mesh(mesh));
         // A colour too close to its ground to read on its own: each column edged.
