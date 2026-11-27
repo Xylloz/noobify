@@ -3956,6 +3956,16 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
     false
 }
 
+/// Whether playing `source` asks YouTube, and so may wait on noobify's pace: never for
+/// a file on this PC, a SoundCloud upload or a song already in the bank.
+fn asks_youtube(source: &Source) -> bool {
+    match source {
+        Source::File(_) => false,
+        Source::Video(id, _) if is_sound(id) => false,
+        _ => !in_bank(source),
+    }
+}
+
 /// Whether this song's audio is all in the bank already.
 fn in_bank(source: &Source) -> bool {
     bank().join(key_of(source)).with_extension("ok").exists() && here_now(&key_of(source))
@@ -3987,13 +3997,16 @@ pub fn ahead(now: Option<&Source>, sources: Vec<Source>) {
             // stand-in is got ready instead (see `ensure`), which the pace, YouTube's,
             // has no say in. (Held back on it, the next song had none ready, and started
             // late or not at all.)
+            // (A file on this PC, or a song already in the bank, asks YouTube nothing:
+            // its pace has no say in them.)
+            let asks = asks_youtube(&source);
             for _ in 0..40 {
-                if pace() == Pace::Calm || held_off(&source) || !wanted() {
+                if !asks || pace() == Pace::Calm || held_off(&source) || !wanted() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
-            if !wanted() || (pace() == Pace::Hot && !held_off(&source)) {
+            if !wanted() || (asks && pace() == Pace::Hot && !held_off(&source)) {
                 return;
             }
             // A stand-in kept while YouTube refused: YouTube's is fetched in its place.
@@ -4715,7 +4728,7 @@ pub fn play(source: Source, listener: bool, volume: Arc<AtomicU32>, hold: impl F
             Pace::Busy => 30,
             Pace::Hot => 60,
         };
-        if settle > 0 && !in_bank(&source) {
+        if settle > 0 && asks_youtube(&source) {
             for _ in 0..settle {
                 std::thread::sleep(Duration::from_millis(50));
                 if shared.stop.load(Ordering::Relaxed) {
@@ -5775,6 +5788,16 @@ pub(crate) mod gate_tests {
 #[cfg(test)]
 mod channel_tests {
     use super::*;
+
+    /// A song on this PC plays at once, however fast noobify has been asking YouTube.
+    #[test]
+    fn a_local_file_never_waits_on_youtubes_pace() {
+        assert!(!asks_youtube(&Source::File("C:/Music/song.flac".into())));
+        assert!(!asks_youtube(&Source::File("D:/rips/track 01.mp3".into())));
+        assert!(asks_youtube(&Source::Video("dQw4w9WgXcQ".into(), None)));
+        // A SoundCloud upload is fetched from SoundCloud, so YouTube's pace isn't its own.
+        assert!(!asks_youtube(&Source::Video("soundcloud:12345".into(), None)));
+    }
 
     /// A channel's Videos tab as yt-dlp lists it (`-J --flat-playlist --playlist-end 30`),
     /// cut to four uploads, with a premiere added that isn't out yet.
