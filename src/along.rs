@@ -1937,7 +1937,7 @@ pub fn set_party_open(open: bool) {
 // The invite link this noobify hands out for its own party (`invite_link`) carries a
 // pass besides the room's door: random, made here, and kept only in memory and only for
 // the party's life (a new room has a new one). A knock that brings it (the link opened,
-// or Discord's Join, whose secret carries it: see `join_secret`) is let in at once while
+// or an older noobify's Discord Join, whose secret carries it: see `read_join_secret`) is let in at once while
 // the party's settings say so ("Who your invite link lets in") (`STRAIGHT_IN`, the default), with nobody
 // asked; set to ask first, it is asked about as any other. A knock without it (a door
 // read off someone's public status, an older noobify's) is always asked about. The relay
@@ -2017,17 +2017,8 @@ fn same_secret(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
-/// Discord's Join for this noobify's own party (see `discord`): its door and pass,
-/// `<door>.<pass>`, nothing else. `None` outside a party it hosts.
-pub fn join_secret() -> Option<String> {
-    if !started() {
-        return None;
-    }
-    let pass = invite_pass()?;
-    Some(secret_for(&own_room().0.door, &pass))
-}
-
-/// A Join secret: the door and the pass, and nothing else.
+/// A Join secret, as an older noobify's status carries one: the door and the pass.
+#[cfg(test)]
 fn secret_for(door: &str, pass: &str) -> String {
     format!("{door}.{pass}")
 }
