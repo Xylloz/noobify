@@ -131,7 +131,7 @@ async function startRelay() {
 
 // ---- The music ----
 function windowsTemp() {
-  const win = execFileSync("powershell.exe", ["-NoProfile", "-Command", "[IO.Path]::GetTempPath()"]).toString().trim();
+  const win = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", "[IO.Path]::GetTempPath()"]).toString().trim();
   return { win, wsl: execFileSync("wslpath", ["-u", win]).toString().trim() };
 }
 
@@ -156,8 +156,9 @@ class Noobify {
     this.win = `${base.win}\\${name}`;
     this.wsl = `${base.wsl}/${name}`;
     fs.mkdirSync(`${this.wsl}/noobify`, { recursive: true });
-    // Silent, nothing on Discord, no tour, no updates, no radio once the queue is done.
-    const quiet = { discord: false, discord_rev: 1, volume: 0.0, update_auto: false, autoplay: false };
+    // Silent, nothing on Discord, no keys taken from the desktop, no tour, no updates,
+    // no radio once the queue is done.
+    const quiet = { discord: false, discord_rev: 1, volume: 0.0, update_auto: false, autoplay: false, media_keys: false, global_keys: false };
     const config = fresh ? { ...quiet, ...extra } : { ...quiet, tour_seen: true, youtube_only: true, profile_name: name, ...extra };
     fs.writeFileSync(this.config, JSON.stringify(config));
     this.in = `${this.wsl}/noobify/e2e-in.txt`;
@@ -182,7 +183,7 @@ class Noobify {
     const q = (s) => `'${s.replace(/'/g, "''")}'`;
     const relay = site ? `$env:NOOBIFY_RELAY=${q(site)}; ` : "";
     const ps = `$env:APPDATA=${q(this.win)}; $env:LOCALAPPDATA=${q(this.win)}; ${relay}(Start-Process -FilePath ${q(execFileSync("wslpath", ["-w", exe]).toString().trim())} -ArgumentList ${q(["--offscreen", "--trace", ...args].join(" "))} -PassThru).Id`;
-    this.pid = Number(execFileSync("powershell.exe", ["-NoProfile", "-Command", ps]).toString().trim());
+    this.pid = Number(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps]).toString().trim());
     running.push(this.pid);
     await this.saw(/ready$/, 30_000);
   }

@@ -154,14 +154,25 @@ pub fn start() {
     ONCE.call_once(|| {
         crate::pool::spawn(run);
     });
+    // (From `remote::serve`, the player just there: said at once, before anything it
+    // starts says a word, such as going back into a party after an update.)
+    if crate::remote::player().is_some() {
+        ready();
+    }
+}
+
+/// Says "ready" to the test, once.
+fn ready() {
+    static READY: std::sync::Once = std::sync::Once::new();
+    READY.call_once(|| said("ready"));
 }
 
 fn run() {
     {
         while crate::remote::player().is_none() && !SHOWN.lock().unwrap_or_else(|e| e.into_inner()).contains_key("screen") {
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(20));
         }
-        said("ready");
+        ready();
         let mut watching = false;
         let path = crate::config::dir().join("e2e-in.txt");
         let mut read = 0u64;
