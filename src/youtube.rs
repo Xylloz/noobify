@@ -1118,12 +1118,18 @@ fn music_file() -> std::path::PathBuf {
 }
 
 /// Whether YouTube itself files this video under Music (lectures, gameplay, vlogs and
-/// the like are filed elsewhere).
-fn filed_as_music(id: &str) -> Option<bool> {
+/// the like are filed elsewhere). `None` when no check could be had to ask it (the
+/// allowance spent by others meanwhile, or YouTube holding noobify back): unasked.
+fn filed_as_music(id: &str) -> Option<Option<bool>> {
     let pass = player_check(CHECKS_KEPT_FOR_SONGS)?;
+    Some(filed_with(&pass, id))
+}
+
+/// `filed_as_music`, with a check in hand.
+fn filed_with(pass: &crate::limits::Pass, id: &str) -> Option<bool> {
     asked("music");
     let body = serde_json::json!({ "videoId": id, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en" } } });
-    let v = ask_youtube(&pass, &format!("{CHECKS_URL}?prettyPrint=false"), Some(&body), 8)?;
+    let v = ask_youtube(pass, &format!("{CHECKS_URL}?prettyPrint=false"), Some(&body), 8)?;
     // The same answer says what kind of upload it is, which `video::kind` would
     // otherwise ask again for a song played from it. (Without the video's details it
     // is a refusal, which says nothing.)
@@ -1165,7 +1171,7 @@ fn music_among(ids: &[String]) -> std::collections::HashSet<String> {
 }
 
 /// `music_among`, with `left` checks to spend and `ask` to spend them.
-fn music_among_with(ids: &[String], left: usize, ask_one: impl Fn(&str) -> Option<bool> + Sync) -> std::collections::HashSet<String> {
+fn music_among_with(ids: &[String], left: usize, ask_one: impl Fn(&str) -> Option<Option<bool>> + Sync) -> std::collections::HashSet<String> {
     let (mut yes, mut ask) = (std::collections::HashSet::new(), Vec::new());
     {
         let mut all = MUSIC.lock().unwrap();
@@ -1196,11 +1202,19 @@ fn music_among_with(ids: &[String], left: usize, ask_one: impl Fn(&str) -> Optio
     yes.extend(ask[allowed..].iter().cloned());
     let mut answers: Vec<(String, Option<bool>)> = Vec::new();
     for some in ask[..allowed].chunks(4) {
-        answers.extend(std::thread::scope(|s| {
+        let said = std::thread::scope(|s| {
             let ask_one = &ask_one;
             let jobs: Vec<_> = some.iter().map(|id| s.spawn(move || (id.clone(), ask_one(id)))).collect();
             jobs.into_iter().filter_map(|j| j.join().ok()).collect::<Vec<_>>()
-        }));
+        });
+        // One no check could be had for (spent by another list meanwhile, or YouTube
+        // holding back) went unasked: shown, as those past the allowance.
+        for (id, answer) in said {
+            match answer {
+                Some(answer) => answers.push((id, answer)),
+                None => drop(yes.insert(id)),
+            }
+        }
     }
     // A video asked about that cannot be checked is left out, unless none of them could
     // be (no connection to the service that says): then nothing is thrown away.
@@ -5269,15 +5283,26 @@ pub(crate) mod gate_tests {
         let _lock = limits::tests::lock();
         let ids: Vec<String> = ["shortchk001", "shortchk002", "shortchk003", "shortchk004", "shortchk005"].iter().map(|s| s.to_string()).collect();
         let said = |id: &str| match id {
-            "shortchk001" => Some(true),
-            "shortchk002" => Some(false),
-            "shortchk003" => None,
+            "shortchk001" => Some(Some(true)),
+            "shortchk002" => Some(Some(false)),
+            "shortchk003" => Some(None),
             _ => panic!("{id} asked past the checks left"),
         };
         let shown = music_among_with(&ids, 3, said);
         let mut shown: Vec<_> = shown.into_iter().collect();
         shown.sort();
         assert_eq!(shown, ["shortchk001", "shortchk004", "shortchk005"]);
+        // Checks that run out while asking (another list spent them meanwhile) leave
+        // what they didn't reach shown too.
+        let ids: Vec<String> = ["shortchk011", "shortchk012", "shortchk013"].iter().map(|s| s.to_string()).collect();
+        let said = |id: &str| match id {
+            "shortchk011" => Some(Some(false)),
+            "shortchk012" => Some(None),
+            _ => None,
+        };
+        let mut shown: Vec<_> = music_among_with(&ids, 3, said).into_iter().collect();
+        shown.sort();
+        assert_eq!(shown, ["shortchk013"]);
     }
 
     /// The checks kept for the song playing (the last twenty of the hour's) go to it
