@@ -108,6 +108,74 @@ fn from_youtube(t: &Track) -> bool {
     t.uri.starts_with("youtube:")
 }
 
+/// Where a song on a station plays from, as a list's radio weighs it: a YouTube upload,
+/// a SoundCloud one, or a record (the catalogue's, Spotify's, or a file here).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    YouTube,
+    SoundCloud,
+    Record,
+}
+
+impl Kind {
+    const ALL: [Kind; 3] = [Kind::YouTube, Kind::SoundCloud, Kind::Record];
+
+    fn of(t: &Track) -> Kind {
+        if from_youtube(t) {
+            Kind::YouTube
+        } else if crate::youtube::is_sound(&t.uri) {
+            Kind::SoundCloud
+        } else {
+            Kind::Record
+        }
+    }
+
+    fn upload(self) -> bool {
+        self != Kind::Record
+    }
+}
+
+/// What a list's songs play from, as shares of it (by `Kind`): its radio keeps to the
+/// same. A list of YouTube's uploads (leaks, say, on no service) gets a radio of
+/// uploads, not records it never had; a list half records half videos, about half of
+/// each. A list of records only has none (`lean_of`): its radio goes as it always has.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Lean([f32; 3]);
+
+/// A list's `Lean`, or none when none of it is an upload.
+fn lean_of(songs: &[Track]) -> Option<Lean> {
+    let songs: Vec<&Track> = songs.iter().filter(|t| !t.uri.is_empty()).collect();
+    let mut n = [0usize; 3];
+    for t in &songs {
+        n[Kind::of(t) as usize] += 1;
+    }
+    if n[Kind::YouTube as usize] + n[Kind::SoundCloud as usize] == 0 {
+        return None;
+    }
+    Some(Lean(n.map(|k| k as f32 / songs.len() as f32)))
+}
+
+impl Lean {
+    /// The kinds to take the next song from, most wanted first: the one furthest behind
+    /// its share of the `placed` so far (`taken` of each), then, when none of that is
+    /// left to take, the nearest to what the list is. A list mostly of uploads goes on
+    /// with the other platform's uploads before records; one mostly of records, the other
+    /// way round.
+    fn order(&self, taken: &[usize; 3], placed: usize) -> [Kind; 3] {
+        let share = |k: Kind| self.0[k as usize];
+        let behind = |k: Kind| share(k) * (placed + 1) as f32 - taken[k as usize] as f32;
+        let uploads = share(Kind::YouTube) + share(Kind::SoundCloud);
+        let near = |k: Kind| if k.upload() { uploads } else { share(Kind::Record) };
+        let mut kinds = Kind::ALL;
+        kinds.sort_by(|a, b| {
+            // Only those with a share are behind: the rest wait as fallbacks.
+            let wanted = |k: Kind| if share(k) > 0.0 { behind(k) } else { f32::MIN };
+            wanted(*b).total_cmp(&wanted(*a)).then(near(*b).total_cmp(&near(*a))).then(share(*b).total_cmp(&share(*a)))
+        });
+        kinds
+    }
+}
+
 /// The station: the seed first, then the sources taking turns, one song each, so no
 /// one source decides it. No artist twice within `STRETCH` songs; the seed's artist
 /// only on every `own_every`th song, `own_most` times at most; no song twice (by its
@@ -115,7 +183,7 @@ fn from_youtube(t: &Track) -> bool {
 /// `youtube_most` of YouTube's songs.
 fn mix(seed: &Track, found: Found, own: (usize, usize), youtube_most: usize) -> Vec<Track> {
     let mut out = vec![seed.clone()];
-    out.extend(mix_onto(&out, &who(seed), &[], found, own, LENGTH - 1, youtube_most));
+    out.extend(mix_onto(&out, &who(seed), &[], found, own, LENGTH - 1, youtube_most, None));
     out
 }
 
@@ -124,8 +192,9 @@ fn mix(seed: &Track, found: Found, own: (usize, usize), youtube_most: usize) -> 
 /// within `STRETCH` of its last songs, nothing it has already nor any of `not` (a
 /// list's own songs, for its radio), the `lead` artist (the seed's, a list's own if it
 /// has one, or none) spaced as through the rest. At most `youtube_most` of them
-/// YouTube's (see `allowance`).
-fn mix_onto(before: &[Track], lead: &[String], not: &[Track], found: Found, (own_every, own_most): (usize, usize), count: usize, youtube_most: usize) -> Vec<Track> {
+/// YouTube's (see `allowance`). With a `lean` (a list's radio, see `Lean`), each song is
+/// from the platform furthest behind the list's share of it, the rest as before.
+fn mix_onto(before: &[Track], lead: &[String], not: &[Track], found: Found, (own_every, own_most): (usize, usize), count: usize, youtube_most: usize, lean: Option<Lean>) -> Vec<Track> {
     let first = lead;
     let mut out: Vec<Track> = before.to_vec();
     let mut songs: HashSet<String> = before.iter().chain(not).map(song_of).collect();
@@ -133,13 +202,21 @@ fn mix_onto(before: &[Track], lead: &[String], not: &[Track], found: Found, (own
     let mut lists: Vec<Vec<Track>> = found.similar.into_iter().filter(|l| !l.is_empty()).collect();
     let mut own = found.own;
     let (mut turn, mut owned, mut youtube) = (0, 0, 0);
-    // Takes the first song of `list` that fits now, leaving those whose artist was
-    // heard too lately for later; songs already in go for good, and so do YouTube's
-    // once its share is used.
-    let take = |list: &mut Vec<Track>, out: &[Track], songs: &HashSet<String>, uris: &HashSet<String>, theirs: bool, youtube_ok: bool| -> Option<Track> {
+    // Of each kind taken so far, for a `lean`: the station's songs before these count.
+    let mut taken = [0usize; 3];
+    for t in before {
+        taken[Kind::of(t) as usize] += 1;
+    }
+    // Takes the first song of `list` that fits now (of `kind`, if one is wanted),
+    // leaving those whose artist was heard too lately for later; songs already in go
+    // for good, and so do YouTube's once its share is used.
+    let take = |list: &mut Vec<Track>, out: &[Track], songs: &HashSet<String>, uris: &HashSet<String>, theirs: bool, youtube_ok: bool, kind: Option<Kind>| -> Option<Track> {
         list.retain(|t| !t.uri.is_empty() && !uris.contains(&t.uri) && !songs.contains(&song_of(t)) && (youtube_ok || !from_youtube(t)));
         let lately: Vec<Vec<String>> = out.iter().rev().take(STRETCH).map(who).collect();
         let at = list.iter().position(|t| {
+            if kind.is_some_and(|k| Kind::of(t) != k) {
+                return false;
+            }
             let by = who(t);
             if same(&by, first) { theirs } else { !theirs && !lately.iter().any(|l| same(l, &by)) }
         })?;
@@ -148,29 +225,43 @@ fn mix_onto(before: &[Track], lead: &[String], not: &[Track], found: Found, (own
     while out.len() - before.len() < count {
         let theirs = own_every > 0 && !out.is_empty() && out.len() % own_every == 0 && owned < own_most;
         let youtube_ok = youtube < youtube_most;
+        // Without a lean, any kind at once, as it always was; with one, the kinds in
+        // the order it wants them, each tried in full before the next.
+        let kinds: Vec<Option<Kind>> = match &lean {
+            None => vec![None],
+            Some(l) => l.order(&taken, out.len()).into_iter().map(Some).collect(),
+        };
         let mut picked = None;
-        if theirs {
-            picked = take(&mut own, &out, &songs, &uris, true, youtube_ok);
-            for list in lists.iter_mut() {
-                if picked.is_some() {
-                    break;
+        for &kind in &kinds {
+            if theirs {
+                picked = take(&mut own, &out, &songs, &uris, true, youtube_ok, kind);
+                for list in lists.iter_mut() {
+                    if picked.is_some() {
+                        break;
+                    }
+                    picked = take(list, &out, &songs, &uris, true, youtube_ok, kind);
                 }
-                picked = take(list, &out, &songs, &uris, true, youtube_ok);
             }
-        }
-        if picked.is_none() {
-            for k in 0..lists.len() {
-                let i = (turn + k) % lists.len();
-                if let Some(t) = take(&mut lists[i], &out, &songs, &uris, false, youtube_ok) {
-                    turn = i + 1;
-                    picked = Some(t);
-                    break;
+            if picked.is_none() {
+                for k in 0..lists.len() {
+                    let i = (turn + k) % lists.len();
+                    if let Some(t) = take(&mut lists[i], &out, &songs, &uris, false, youtube_ok, kind) {
+                        turn = i + 1;
+                        picked = Some(t);
+                        break;
+                    }
                 }
+            }
+            if picked.is_some() {
+                break;
             }
         }
         // Nothing else fits: the artist's own, whatever the spacing, rather than an end.
-        if picked.is_none() && owned < own_most {
-            picked = take(&mut own, &out, &songs, &uris, true, youtube_ok);
+        for &kind in &kinds {
+            if picked.is_some() || owned >= own_most {
+                break;
+            }
+            picked = take(&mut own, &out, &songs, &uris, true, youtube_ok, kind);
         }
         let Some(t) = picked else { break };
         if same(&who(&t), first) {
@@ -179,6 +270,7 @@ fn mix_onto(before: &[Track], lead: &[String], not: &[Track], found: Found, (own
         if from_youtube(&t) {
             youtube += 1;
         }
+        taken[Kind::of(&t) as usize] += 1;
         songs.insert(song_of(&t));
         uris.insert(t.uri.clone());
         out.push(t);
@@ -616,7 +708,7 @@ fn list_station(src: &impl Sources, songs: &[Track], plays: &HashMap<String, u32
         }
     }
     let own = if lead.is_empty() { (0, 0) } else { LIST_OWN };
-    mix_onto(&[], &lead, songs, found, own, LENGTH, most)
+    mix_onto(&[], &lead, songs, found, own, LENGTH, most, lean_of(songs))
 }
 
 /// A station's further batches so far, this session.
@@ -654,6 +746,9 @@ struct Rules<'a> {
     /// Where it began, best first, for the batches to keep near: a list's seeds (see
     /// `list_seeds`). For a song's or an artist's radio, its own first songs.
     home: Vec<Track>,
+    /// What a list's songs play from, for its radio to keep to (see `Lean`); none for a
+    /// song's or an artist's radio, or a list of records.
+    lean: Option<Lean>,
 }
 
 /// The songs a further batch is found around: one of those furthest out on the
@@ -687,8 +782,8 @@ pub fn more(c: &Card, have: &[Track], station: &(dyn Fn(&str) -> Vec<Track> + Sy
     let list = list_songs(c).unwrap_or_default();
     let lead = || have.first().map(who).unwrap_or_default();
     let (key, rules) = match seed_of(c) {
-        Seed::Artist(id, _) => (format!("artist {id}"), Rules { lead: lead(), own: ARTIST_OWN, not: &[], home: Vec::new() }),
-        Seed::Song(t) => (format!("song {}", t.uri), Rules { lead: lead(), own: SONG_OWN, not: &[], home: Vec::new() }),
+        Seed::Artist(id, _) => (format!("artist {id}"), Rules { lead: lead(), own: ARTIST_OWN, not: &[], home: Vec::new(), lean: None }),
+        Seed::Song(t) => (format!("song {}", t.uri), Rules { lead: lead(), own: SONG_OWN, not: &[], home: Vec::new(), lean: None }),
         Seed::List(..) => (c.id.clone(), list_rules(&list, &played())),
     };
     // A long run of batches (scrolling on and on, here and on the Dig) asks YouTube
@@ -706,7 +801,7 @@ pub fn more(c: &Card, have: &[Track], station: &(dyn Fn(&str) -> Vec<Track> + Sy
 fn list_rules<'a>(songs: &'a [Track], plays: &HashMap<String, u32>) -> Rules<'a> {
     let lead = lead_of(songs);
     let own = if lead.is_empty() { (0, 0) } else { LIST_OWN };
-    Rules { lead, own, not: songs, home: list_seeds(songs, plays, 16) }
+    Rules { lead, own, not: songs, home: list_seeds(songs, plays, 16), lean: lean_of(songs) }
 }
 
 /// What a further batch may have of YouTube.
@@ -755,7 +850,7 @@ fn further(src: &impl Sources, going: &mut Going, have: &[Track], rules: &Rules,
     // Its own artist as often as through the rest of the station.
     let (own_every, own_most) = rules.own;
     let own = (own_every, (own_most * BATCH).div_ceil(LENGTH));
-    Batch { songs: mix_onto(have, &rules.lead, rules.not, found, own, BATCH, youtube_most), note }
+    Batch { songs: mix_onto(have, &rules.lead, rules.not, found, own, BATCH, youtube_most, rules.lean), note }
 }
 
 #[cfg(test)]
@@ -933,7 +1028,7 @@ mod tests {
         let first = have.len();
         let mut going = Going::default();
         let mut batches = Vec::new();
-        let rules = Rules { lead: who(&seed), own: SONG_OWN, not: &[], home: Vec::new() };
+        let rules = Rules { lead: who(&seed), own: SONG_OWN, not: &[], home: Vec::new(), lean: None };
         for a in paces {
             let before = src.youtube.load(Ordering::Relaxed);
             let a = Allow { pace: a.pace, spaced: a.spaced, limited: a.limited, slower: a.slower.clone() };
@@ -1124,7 +1219,7 @@ mod tests {
         let mut video = album[2].clone();
         video.uri = "youtube:albumtrack2".into();
         let found = Found { similar: vec![theirs(0), near, vec![video]], own: theirs(100) };
-        let out = mix_onto(&[], &lead, &album, found, LIST_OWN, LENGTH, usize::MAX);
+        let out = mix_onto(&[], &lead, &album, found, LIST_OWN, LENGTH, usize::MAX, None);
         assert_eq!(out.len(), LENGTH);
         let share = out.iter().filter(|t| t.artists == "Albumy").count();
         assert!((3..=LIST_OWN.1).contains(&share), "{share} of {LENGTH} by the album's artist");
@@ -1161,6 +1256,118 @@ mod tests {
         assert_eq!(seeds.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["First", "Second"]);
         let out = list_station(&src, &two, &HashMap::new(), &none, allowance(Pace::Calm, true), 0);
         assert!(out.len() >= 10 && !out.iter().any(|t| two.iter().any(|l| l.uri == t.uri)));
+    }
+
+    /// A list of twenty songs by twenty artists, each `kinds[i % kinds.len()]` (a uri
+    /// prefix): all of one platform, or a mix.
+    fn list_of(kinds: &[&str]) -> Vec<Track> {
+        (0..20).map(|i| of(format!("{}:listed{i}", kinds[i % kinds.len()]), format!("Listed {i}"), format!("Lister{i:02}z"))).collect()
+    }
+
+    /// How many of a station's first 40 play from YouTube, SoundCloud and records.
+    fn mix_of(out: &[Track]) -> [usize; 3] {
+        let mut n = [0; 3];
+        for t in out.iter().take(40) {
+            n[Kind::of(t) as usize] += 1;
+        }
+        n
+    }
+
+    /// The first 40 of a list's radio by platform (YouTube, SoundCloud, records), and
+    /// what it asked of YouTube.
+    fn list_mix(kinds: &[&str], pace: Pace) -> ([usize; 3], usize) {
+        let src = Fake::default();
+        let out = list_station(&src, &list_of(kinds), &HashMap::new(), &none, allowance(pace, true), 0);
+        assert!(out.len() >= 40, "{}", out.len());
+        let asked = src.youtube.load(Ordering::Relaxed);
+        assert!(asked <= allowance(pace, true).0, "{asked} asked");
+        (mix_of(&out), asked)
+    }
+
+    #[test]
+    fn a_lists_radio_plays_from_where_its_songs_do() {
+        // Only YouTube's uploads (leaks, on no service): the first 40 are uploads, with
+        // YouTube's first and records only where nothing else is left.
+        let (youtube, asked) = list_mix(&["youtube"], Pace::Calm);
+        println!("all YouTube: {youtube:?} of 40 (YouTube, SoundCloud, records), {asked} asked of YouTube");
+        assert!(youtube[0] >= 30 && youtube[0] + youtube[1] >= 36, "{youtube:?}");
+        // All SoundCloud: SoundCloud's, then YouTube's.
+        let (sound, _) = list_mix(&["soundcloud"], Pace::Calm);
+        println!("all SoundCloud: {sound:?}");
+        assert!(sound[1] >= 30 && sound[0] + sound[1] >= 36, "{sound:?}");
+        // Half videos, half records: about half of each.
+        let (half, _) = list_mix(&["youtube", "deezer"], Pace::Calm);
+        println!("half YouTube, half records: {half:?}");
+        assert!((17..=23).contains(&half[0]) && (17..=23).contains(&half[2]), "{half:?}");
+        // A quarter videos.
+        let (quarter, _) = list_mix(&["youtube", "deezer", "deezer", "deezer"], Pace::Calm);
+        println!("a quarter YouTube: {quarter:?}");
+        assert!((8..=13).contains(&quarter[0]), "{quarter:?}");
+        // Records only (Spotify's, the catalogue's): no lean, the radio as it always was.
+        let spotify = list_of(&["spotify:track"]);
+        assert_eq!(lean_of(&spotify), None);
+        let (records, _) = list_mix(&["spotify:track"], Pace::Calm);
+        println!("all Spotify: {records:?}");
+    }
+
+    #[test]
+    fn a_lists_lean_asks_youtube_no_more_than_before() {
+        // What is asked is found the same way, lean or not: only the order differs.
+        for kinds in [&["youtube"][..], &["soundcloud"], &["youtube", "deezer"]] {
+            let list = list_of(kinds);
+            let src = Fake::default();
+            let leaning = list_station(&src, &list, &HashMap::new(), &none, allowance(Pace::Calm, true), 0);
+            let asked = src.youtube.load(Ordering::Relaxed);
+            // The same station put in order with no lean, as before.
+            let src = Fake::default();
+            let lead = lead_of(&list);
+            let asks = Asks::new(allowance(Pace::Calm, true).0);
+            let mut found = Found::default();
+            for seed in list_seeds(&list, &HashMap::new(), LIST_SEEDS) {
+                found.similar.extend(gather(&src, &seed, &|| Vec::new(), &asks, 0, LIST_PICKS).similar);
+            }
+            let before = mix_onto(&[], &lead, &list, found, (0, 0), LENGTH, usize::MAX, None);
+            assert_eq!(asked, src.youtube.load(Ordering::Relaxed), "{kinds:?}");
+            println!("{kinds:?}: before {:?}, now {:?}", mix_of(&before), mix_of(&leaning));
+        }
+    }
+
+    #[test]
+    fn a_youtube_lists_radio_keeps_to_youtubes_pace_and_falls_back_to_soundcloud_first() {
+        // Busy: no more of YouTube's songs than the pace allows; SoundCloud's come before
+        // records once they run out.
+        let (busy, asked) = list_mix(&["youtube"], Pace::Busy);
+        println!("all YouTube, busy: {busy:?}, {asked} asked");
+        assert!(busy[0] <= allowance(Pace::Busy, true).1, "{busy:?}");
+        // Hot: none of YouTube's, nothing asked of it, and still a station.
+        let (hot, asked) = list_mix(&["youtube"], Pace::Hot);
+        println!("all YouTube, hot: {hot:?}, {asked} asked");
+        assert_eq!((hot[0], asked), (0, 0));
+        // The fallback order itself.
+        let lean = lean_of(&list_of(&["youtube"])).unwrap();
+        assert_eq!(lean.order(&[0, 0, 0], 0), [Kind::YouTube, Kind::SoundCloud, Kind::Record]);
+        let lean = lean_of(&list_of(&["youtube", "deezer", "deezer", "deezer"])).unwrap();
+        assert_eq!(lean.order(&[0, 0, 0], 0), [Kind::Record, Kind::YouTube, Kind::SoundCloud]);
+        // A quarter YouTube with none yet by the fourth song: YouTube's turn.
+        assert_eq!(lean.order(&[0, 0, 3], 3)[0], Kind::YouTube);
+    }
+
+    #[test]
+    fn a_youtube_lists_own_artist_comes_as_uploads_not_records() {
+        // Leaks: one artist's songs, uploaded by many channels. The catalogue has that
+        // artist's records, the uploads go on with more of theirs.
+        let leaks: Vec<Track> = (0..10).map(|i| Track { uri: format!("youtube:leak{i}"), name: format!("Leaky - Unreleased {i}"), artists: format!("chan{i}"), ..Default::default() }).collect();
+        let lead = lead_of(&leaks);
+        assert!(!lead.is_empty());
+        let records: Vec<Track> = (0..20).map(|i| of(format!("deezer:r{i}"), format!("Record {i}"), "Leaky".into())).collect();
+        let uploads: Vec<Track> = (0..20).map(|i| Track { uri: format!("youtube:more{i}"), name: format!("Leaky - Snippet {i}"), artists: format!("fan{i}"), ..Default::default() }).collect();
+        let near: Vec<Track> = (0..60).map(|i| of(format!("youtube:n{i}"), format!("Near {i}"), art(i))).collect();
+        let station: Vec<Track> = (0..60).map(|i| of(format!("deezer:s{i}"), format!("Hit {i}"), art(i + 7))).collect();
+        let found = Found { similar: vec![station, uploads, near], own: records };
+        let out = mix_onto(&[], &lead, &leaks, found, LIST_OWN, LENGTH, usize::MAX, lean_of(&leaks));
+        let theirs: Vec<&Track> = out.iter().filter(|t| same(&who(t), &lead)).collect();
+        assert!(!theirs.is_empty() && theirs.iter().all(|t| from_youtube(t)), "{:?}", theirs.iter().map(|t| &t.uri).collect::<Vec<_>>());
+        assert_eq!(mix_of(&out)[2], 0, "no records while uploads are left");
     }
 
     #[test]
