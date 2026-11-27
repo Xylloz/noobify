@@ -244,7 +244,8 @@ pub fn artist_families(artist: &str) -> [f32; 7] {
     if let Some(found) = KNOWN.lock().unwrap().get_or_insert_with(read).get(&key) {
         return *found;
     }
-    let filed: String = crate::youtube::playlists(artist).iter().map(|p| p.name.to_lowercase()).collect::<Vec<_>>().join(" | ");
+    // (Only the lists' names are read: none of them is shown, so none is checked.)
+    let filed: String = crate::youtube::playlists_listed(artist).iter().map(|p| p.name.to_lowercase()).collect::<Vec<_>>().join(" | ");
     if filed.is_empty() {
         return [0.0; 7]; // not found, or not reachable now: asked again next time
     }
@@ -318,9 +319,9 @@ pub fn trending() -> crate::youtube::Trending {
         (found, flips.into_iter().filter_map(|j| j.join().ok()).collect::<Vec<_>>())
     });
     // The artists and the kinds of music take turns.
-    let in_turn = |lists: Vec<Vec<Track>>| -> Vec<Card> {
+    let in_turn = |lists: Vec<Vec<Track>>| -> Vec<crate::youtube::Unsure> {
         let longest = lists.iter().map(Vec::len).max().unwrap_or(0);
-        (0..longest).flat_map(|i| lists.iter().filter_map(move |l| l.get(i))).map(crate::youtube::video_card).collect()
+        (0..longest).flat_map(|i| lists.iter().filter_map(move |l| l.get(i))).map(crate::youtube::unsure_song).collect()
     };
     let in_turn = |lists: Vec<Vec<Track>>| in_turn(lists.into_iter().map(crate::youtube::sound_playable).collect());
     let flips = in_turn(flips.into_iter().map(|(about, list)| {
@@ -329,7 +330,7 @@ pub fn trending() -> crate::youtube::Trending {
             ok(t, *plays) && (90_000..=600_000).contains(&t.duration_ms) && FLIP.iter().any(|w| title.contains(w)) && (crate::youtube::credits(&title, &about) || crate::youtube::credits(&t.artists.to_lowercase(), &about))
         }).map(|(t, _)| t).take(4).collect()
     }).collect());
-    let same = |a: &Card, b: &Card| crate::lyrics::norm(&a.name) == crate::lyrics::norm(&b.name);
+    let same = |a: &crate::youtube::Unsure, b: &crate::youtube::Unsure| crate::lyrics::norm(&a.0.name) == crate::lyrics::norm(&b.0.name);
     found.flips = crate::youtube::blend(std::mem::take(&mut found.flips), flips, same);
     found
 }
@@ -650,7 +651,8 @@ fn listened() -> [f32; 7] {
     // Titles that name a kind of music: of songs heard for a minute or more lately.
     let titles: Vec<String> = crate::stats::load().iter().rev().filter(|p| p.ms >= 60_000).take(80).map(|p| p.name.to_lowercase()).collect();
     let filed: Vec<String> = std::thread::scope(|s| {
-        let jobs: Vec<_> = artists.iter().map(|artist| s.spawn(move || crate::youtube::playlists(artist).iter().map(|p| p.name.to_lowercase()).chain([artist.to_lowercase()]).collect::<Vec<_>>().join(" | "))).collect();
+        // (Only the lists' names are read: none of them is shown, so none is checked.)
+        let jobs: Vec<_> = artists.iter().map(|artist| s.spawn(move || crate::youtube::playlists_listed(artist).iter().map(|p| p.name.to_lowercase()).chain([artist.to_lowercase()]).collect::<Vec<_>>().join(" | "))).collect();
         jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
     });
     let mut weights = [0.0f32; 7];
@@ -872,6 +874,12 @@ pub fn gems(cr: &Crate, max: usize) -> Vec<Track> {
     gems_at(cr, max, 0, u64::MAX, false)
 }
 
+/// `gems`, none of them checked for being music yet: for a shelf, which checks its
+/// cards once it is in sight (see `youtube::music_first`).
+pub fn gems_listed(cr: &Crate, max: usize) -> Vec<Track> {
+    gather(cr, max, 0, u64::MAX, false, false)
+}
+
 /// The same from another corner of the crate: `turn` is added to the day wherever the
 /// day decides what is looked at and in which order, so each turn gives other songs;
 /// and nothing with more than `most_plays` plays is taken. `digging`: for the Dig
@@ -879,6 +887,11 @@ pub fn gems(cr: &Crate, max: usize) -> Vec<Track> {
 /// songs lead firmly (a scene of today's too, which otherwise goes by YouTube's order),
 /// and a scene of today is also asked for its underground every other day.
 pub fn gems_at(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool) -> Vec<Track> {
+    gather(cr, max, salt, most_plays, digging, true)
+}
+
+/// `gems_at`, its YouTube songs `checked` for being music or not.
+fn gather(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool, checked: bool) -> Vec<Track> {
     let day = || day() + salt;
     // Different corners of the crate on different days.
     // (Asking for "45 rpm" or "b-side" was tried and pulls in records from anywhere.)
@@ -890,8 +903,9 @@ pub fn gems_at(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool
     let asks = [cr.query.to_owned(), if cr.now { format!("{} {now_ask}", cr.query) } else { format!("{}{}", cr.query, ANGLES[turn]) }];
     let look = if cr.now { crate::youtube::search_recent } else { crate::youtube::search_counted };
     // Two places to look: playlists that people who know the scene put together (the
-    // main source; which two of them changes by the day), and plain searches.
-    let lists = crate::youtube::playlists(cr.query);
+    // main source; which two of them changes by the day), and plain searches. (The
+    // lists are not checked for being music: each song taken from them is.)
+    let lists = crate::youtube::playlists_listed(cr.query);
     let chosen: Vec<&Card> = (0..2).filter_map(|k| lists.get((day() as usize + k * 3) % lists.len().clamp(1, 6))).collect();
     let (found, sounds): (Vec<(Track, u64)>, Vec<(Track, u64)>) = std::thread::scope(|s| {
         let sounds = s.spawn(|| crate::youtube::sound_search(cr.query, 20));
@@ -908,7 +922,7 @@ pub fn gems_at(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool
         (false, false) => 0.6,
         (false, true) => 0.0,
     };
-    let picked = pick_at(found, max, lean, salt);
+    let picked = pick_at(found, max, lean, salt, checked);
     // From SoundCloud too, one to YouTube's two: single songs that have been listened
     // to, one per uploader, starting somewhere else in the answers each day.
     let heard = history();
@@ -943,8 +957,9 @@ pub fn gems_at(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool
 /// they just do not lead. An artist with several songs among them is represented by
 /// the one ranked highest, so with a lean, by a lesser-known song of theirs rather
 /// than the hit YouTube lists first.
-/// The shuffle is the one of `turn` days from now.
-fn pick_at(found: Vec<(Track, u64)>, max: usize, lean: f32, turn: u64) -> Vec<Track> {
+/// The shuffle is the one of `turn` days from now. Only music, when `checked`; else
+/// the first `max` in that order, for a shelf to check (see `gems_listed`).
+fn pick_at(found: Vec<(Track, u64)>, max: usize, lean: f32, turn: u64, checked: bool) -> Vec<Track> {
     let day = || day() + turn;
     let heard: Vec<(String, String)> = history().into_iter().map(|t| (t.uri, t.artists.to_lowercase())).collect();
     let mut ranked: Vec<(f32, Track)> = Vec::new();
@@ -983,6 +998,9 @@ fn pick_at(found: Vec<(Track, u64)>, max: usize, lean: f32, turn: u64) -> Vec<Tr
     // Only music: checked a batch at a time, down the order, until there is enough.
     let mut picked: Vec<Track> = Vec::new();
     let ranked: Vec<Track> = ranked.into_iter().map(|(_, t)| t).collect();
+    if !checked {
+        return ranked.into_iter().take(max).collect();
+    }
     for batch in ranked.chunks(max.max(8)) {
         if picked.len() >= max {
             break;
@@ -1115,7 +1133,8 @@ pub struct Home {
     /// Crates of old records to dig through, and scenes of today.
     pub crates: Vec<Card>,
     pub scenes: Vec<Card>,
-    /// The songs of one crate and of one scene, each under its shelf title.
+    /// The songs of one crate and of one scene, each under its shelf title: none checked
+    /// for being music yet, which each is once its shelf is in sight.
     pub from_crate: Option<(String, Vec<Track>)>,
     pub from_scene: Option<(String, Vec<Track>)>,
 }
@@ -1125,7 +1144,7 @@ pub fn home() -> Home {
     // The first crate and the first scene with enough songs lead; two of each are tried.
     let songs_of = |some: &[&'static Crate], title: fn(&Crate) -> String| -> Option<(String, Vec<Track>)> {
         let filled: Vec<Vec<Track>> = std::thread::scope(|s| {
-            let jobs: Vec<_> = some.iter().take(2).map(|cr| s.spawn(move || gems(cr, 16))).collect();
+            let jobs: Vec<_> = some.iter().take(2).map(|cr| s.spawn(move || gems_listed(cr, 16))).collect();
             jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
         });
         some.iter().zip(filled).find(|(_, songs)| songs.len() >= 5).map(|(cr, songs)| (title(cr), songs))

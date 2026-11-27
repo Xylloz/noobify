@@ -112,7 +112,7 @@ fn stress_mixes() {
     for topic in topics.split('|') {
         let cards = crate::youtube::long_mixes(topic);
         println!("{topic}: {}", cards.len());
-        for c in cards.iter().take(8) {
+        for (c, _) in cards.iter().take(8) {
             println!("    {} | {}", c.name.chars().take(70).collect::<String>(), c.sub);
         }
     }

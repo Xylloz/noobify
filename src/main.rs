@@ -162,6 +162,26 @@ struct Section {
     /// and songs); otherwise empty, and every card is of `kind`.
     #[serde(default)]
     kinds: Vec<Kind>,
+    /// Cards that belong here once YouTube has said their video is music, in order,
+    /// each with that video: checked only as far as is shown, once the row is in sight
+    /// or opened in full (see `youtube::check_unsure`), and moved to `cards` then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unsure: Vec<youtube::Unsure>,
+    #[serde(skip)]
+    check: Check,
+}
+
+/// Where the check of a row's `unsure` cards is.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+enum Check {
+    /// Not asked yet.
+    #[default]
+    Not,
+    /// Being asked, one job at a time.
+    Asking,
+    /// Came back short (the hour's checks spent, or YouTube not answering): not asked
+    /// again while the page is open.
+    Held,
 }
 
 impl Section {
@@ -238,6 +258,10 @@ enum Msg {
     Covers(u64, Vec<Card>),
     /// The next stretch of the releases a row was opened on.
     Releases(u64, Result<Vec<Card>, String>),
+    /// A row's cards checked (see `Section::unsure`): the row (by its place on the
+    /// page, and its title), the cards found to be music, those still unchecked, and
+    /// whether it came back short.
+    Checked(u64, (usize, String), Vec<Card>, Vec<youtube::Unsure>, bool),
     Done(u64, Result<(), String>),
     Liked(Vec<(String, bool)>),
     /// The lyrics found for a song, and whether to keep them (`Found::timed_to_upload`).
@@ -1503,7 +1527,14 @@ fn distinct_albums(tracks: &[Track]) -> Vec<Card> {
 }
 
 fn shelf(title: &str, kind: Kind, cards: Vec<Card>) -> Section {
-    Section { title: title.into(), kind, cards, shelf: true, more: Vec::new(), kinds: Vec::new() }
+    Section { title: title.into(), kind, cards, shelf: true, more: Vec::new(), kinds: Vec::new(), unsure: Vec::new(), check: Check::Not }
+}
+
+/// A row of YouTube's cards that are each shown once known to be music: those known
+/// now, the rest checked once the row is in sight (see `Section::unsure`).
+fn music_shelf(title: &str, kind: Kind, items: Vec<youtube::Unsure>) -> Section {
+    let (cards, unsure) = youtube::music_first(items);
+    Section { unsure, ..shelf(title, kind, cards) }
 }
 
 /// The station that plays songs like an artist's.
@@ -2137,6 +2168,24 @@ impl App {
         });
     }
 
+    /// Checks the next of row `i`'s cards that are shown only once known to be music,
+    /// until `want` more are (see `Section::unsure`): one job at a time for the row,
+    /// when things are quiet, never from the frame itself.
+    fn check_row(&mut self, ctx: &egui::Context, i: usize, want: usize) {
+        let id = self.page_id();
+        let Some(s) = self.page.sections.get_mut(i).filter(|s| s.check == Check::Not && !s.unsure.is_empty()) else { return };
+        s.check = Check::Asking;
+        let unsure = std::mem::take(&mut s.unsure);
+        trace(&format!("checking {want} of {} in row {i} ({})", unsure.len(), s.title));
+        let (tx, ctx, row) = (self.tx.clone(), ctx.clone(), (i, s.title.clone()));
+        jobs::later(jobs::Pri::Idle, move || {
+            let (found, rest) = youtube::check_unsure(unsure, want);
+            let short = found.len() < want && !rest.is_empty();
+            let _ = tx.send(Msg::Checked(id, row, found, rest, short));
+            ctx.request_repaint();
+        });
+    }
+
     /// Follows an artist, or stops. Like the rest of the library this is kept here:
     /// nothing changes on Spotify, and one followed there is only hidden.
     fn follow(&mut self, artist: Card, on: bool) {
@@ -2188,7 +2237,8 @@ impl App {
         // Pages that need no network.
         match &nav {
             Nav::Shelf(s) => {
-                self.page = Page { title: s.title.clone(), sections: vec![Section { title: String::new(), shelf: false, ..s.clone() }], ..Default::default() };
+                // (Its cards still to be checked are, as it is scrolled: see `Check`.)
+                self.page = Page { title: s.title.clone(), sections: vec![Section { title: String::new(), shelf: false, check: Check::Not, ..s.clone() }], ..Default::default() };
                 // Unless the row has more behind it than it has shown.
                 self.more_releases(ctx);
                 return;
@@ -2578,7 +2628,7 @@ impl App {
                     }
                     Nav::YouTube(url) if url.starts_with("crates:") => {
                         // Every crate, three ways: for this listener, by sound, by place.
-                        let grid = |title: &str, cards: Vec<Card>| Section { title: title.into(), kind: Kind::YtList, cards, shelf: false, more: Vec::new(), kinds: Vec::new() };
+                        let grid = |title: &str, cards: Vec<Card>| Section { shelf: false, ..shelf(title, Kind::YtList, cards) };
                         // Every crate at once with the covers found before; the rest of the
                         // covers are looked up after, and filled in as they come.
                         let (all, uncovered) = dig::cards_now(&dig::CRATES.iter().collect::<Vec<_>>());
@@ -2632,7 +2682,7 @@ impl App {
                         send(Msg::Page(id, page));
                         for (title, kind, cards) in [("Playlists from this crate", Kind::YtList, youtube::playlists(cr.query)), ("Long sets and albums", Kind::YtVideo, youtube::long_mixes(cr.query))] {
                             if !cards.is_empty() && alive() {
-                                send(Msg::Section(id, shelf(title, kind, cards)));
+                                send(Msg::Section(id, music_shelf(title, kind, cards)));
                             }
                         }
                         Ok(())
@@ -2687,7 +2737,7 @@ impl App {
                         }
                         for (title, kind, cards) in [("Long mixes", Kind::YtVideo, youtube::long_mixes(&topic)), ("Playlists", Kind::YtList, youtube::playlists(&topic))] {
                             if !cards.is_empty() && alive() {
-                                send(Msg::Section(id, shelf(title, kind, cards)));
+                                send(Msg::Section(id, music_shelf(title, kind, cards)));
                             }
                         }
                         Ok(())
@@ -2750,25 +2800,25 @@ impl App {
                         }
                         let mut yt = from_youtube.join().unwrap_or_default();
                         if !yt.finds.is_empty() {
-                            send(Msg::Section(id, shelf("New finds from what you played", Kind::YtVideo, std::mem::take(&mut yt.finds))));
+                            send(Msg::Section(id, music_shelf("New finds from what you played", Kind::YtVideo, std::mem::take(&mut yt.finds))));
                         }
                         // What is being played a lot right now, around what was played here.
                         let mut trending = trending.join().unwrap_or_default();
                         if !trending.songs.is_empty() {
-                            send(Msg::Section(id, shelf("Popular this month around what you play", Kind::YtVideo, std::mem::take(&mut trending.songs))));
+                            send(Msg::Section(id, music_shelf("Popular this month around what you play", Kind::YtVideo, std::mem::take(&mut trending.songs))));
                         }
                         // A couple of them make no shelf.
                         if trending.flips.len() >= 5 {
-                            send(Msg::Section(id, shelf("Mashups, edits and remixes", Kind::YtVideo, std::mem::take(&mut trending.flips))));
+                            send(Msg::Section(id, music_shelf("Mashups, edits and remixes", Kind::YtVideo, std::mem::take(&mut trending.flips))));
                         }
                         if !yt.long.is_empty() {
-                            send(Msg::Section(id, shelf("Mixes and sets", Kind::YtVideo, std::mem::take(&mut yt.long))));
+                            send(Msg::Section(id, music_shelf("Mixes and sets", Kind::YtVideo, std::mem::take(&mut yt.long))));
                         }
                         if !yt.playlists.is_empty() {
-                            send(Msg::Section(id, shelf("Playlists around what you played", Kind::YtList, std::mem::take(&mut yt.playlists))));
+                            send(Msg::Section(id, music_shelf("Playlists around what you played", Kind::YtList, std::mem::take(&mut yt.playlists))));
                         }
                         if let Some((name, cards)) = yt.saved.take() {
-                            send(Msg::Section(id, shelf(&format!("Because you saved {name}"), Kind::YtVideo, cards)));
+                            send(Msg::Section(id, music_shelf(&format!("Because you saved {name}"), Kind::YtVideo, cards)));
                         }
                         // Last of all here, for digging: scenes of today and crates of old records, near the listener's
                         // taste and further out, each with the songs of one of them.
@@ -2778,7 +2828,7 @@ impl App {
                                 send(Msg::Section(id, shelf("Scenes right now", Kind::YtList, std::mem::take(&mut dug.scenes))));
                             }
                             if let Some((title, songs)) = dug.from_scene.take() {
-                                send(Msg::Section(id, shelf(&title, Kind::YtVideo, songs.iter().map(youtube::video_card).collect())));
+                                send(Msg::Section(id, music_shelf(&title, Kind::YtVideo, songs.iter().map(youtube::unsure_song).collect())));
                             }
                         }
                         if let Some(dug) = dug.as_mut() {
@@ -2786,7 +2836,7 @@ impl App {
                                 send(Msg::Section(id, shelf("Crates: dig somewhere new", Kind::YtList, std::mem::take(&mut dug.crates))));
                             }
                             if let Some((title, songs)) = dug.from_crate.take() {
-                                send(Msg::Section(id, shelf(&title, Kind::YtVideo, songs.iter().map(youtube::video_card).collect())));
+                                send(Msg::Section(id, music_shelf(&title, Kind::YtVideo, songs.iter().map(youtube::unsure_song).collect())));
                             }
                         }
                         // Spotify's side comes after: what was played there, and its radio for
@@ -4390,6 +4440,14 @@ impl App {
                         if let Some(art) = found.iter().find(|f| f.id == card.id).and_then(|f| f.art.clone()) {
                             card.art = Some(art);
                         }
+                    }
+                }
+                Msg::Checked(id, (i, title), found, rest, short) if id == current => {
+                    // (Not into another row, should the page have been made again meanwhile.)
+                    if let Some(s) = self.page.sections.get_mut(i).filter(|s| s.title == title && s.check == Check::Asking) {
+                        s.cards.extend(found);
+                        s.unsure = rest;
+                        s.check = if short { Check::Held } else { Check::Not };
                     }
                 }
                 Msg::Releases(id, found) if id == current => {
