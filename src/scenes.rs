@@ -35,7 +35,7 @@ pub fn place(style: u8) -> usize {
 const BANDS: usize = 32;
 
 /// What a scene remembers from one frame to the next.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Scene {
     /// The beat, eased so the light swells and settles rather than flickering.
     beat: f32,
@@ -51,6 +51,7 @@ pub struct Scene {
     seed: u64,
 }
 
+#[derive(Clone)]
 struct Spark {
     x: f32,
     y: f32,
