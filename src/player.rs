@@ -1000,7 +1000,7 @@ fn alone() -> bool {
 /// Offline (see `net`), shut too: a batch from this PC that came empty is asked of the
 /// services once back.
 fn picks_open(seed: &str) -> bool {
-    crate::net::up() && own_picks_from(seed).is_none_or(|own| !own.limited()) && !crate::limits::DEEZER.limited()
+    crate::net::may(crate::net::Turn::Autoplay) && own_picks_from(seed).is_none_or(|own| !own.limited()) && !crate::limits::DEEZER.limited()
 }
 
 /// The gated service a batch for `seed` asks for its own picks, as `Engine::ask_picks`
@@ -1023,6 +1023,30 @@ fn own_picks_from(seed: &str) -> Option<&'static crate::limits::Limiter> {
 fn clock_ms() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Each time this PC is back online (see `net`), the player's turns: first of all, the
+/// song that stopped for want of the internet goes on (and stand-ins found meanwhile,
+/// this PC's files alone, are let go of); then Spotify's session is opened again.
+fn back_online(state: Arc<Mutex<State>>, tx: UnboundedSender<Cmd>, loads: Arc<AtomicU64>, no_spotify: bool) {
+    use crate::net::Turn;
+    crate::pool::spawn(move || {
+        let mut seen = crate::net::returns();
+        while !tx.is_closed() {
+            crate::net::wait_back(Turn::Playing, &mut seen);
+            crate::standin::back_online();
+            let stopped = {
+                let s = state.locked();
+                !s.playing && !s.loading && s.failed && s.error.as_deref().is_some_and(|e| e.starts_with(crate::net::OFFLINE))
+            };
+            if stopped {
+                load_current(&tx, &loads);
+            }
+            if !no_spotify && crate::net::wait_turn(Turn::Spotify, std::time::Duration::from_secs(60)) {
+                let _ = tx.send(Cmd::Connect);
+            }
+        }
+    });
 }
 
 /// Asks the engine to start the current song (see `Cmd::LoadCurrent`).
@@ -1125,6 +1149,7 @@ impl PlayerHandle {
             waiting: None,
         };
         crate::pool::spawn(move || rt.block_on(engine.run(rx)));
+        back_online(state.clone(), tx.clone(), loads.clone(), no_spotify);
         let handle = Self { state, tx, loads, chosen, mixer, volume: volume_bits };
         handle.set_volume(volume);
         let _ = handle.tx.send(Cmd::Connect);
@@ -2161,7 +2186,7 @@ impl Engine {
         // of the listener's own has none, so the catalogue's neighbours carry on either
         // way (see `dig::radio`).
         // Offline (see `net`), songs on this PC alone, like this one (`dig::from_this_pc`).
-        let offline = !crate::net::up();
+        let offline = !crate::net::may(crate::net::Turn::Autoplay);
         let spotify = if cur.uri.starts_with("spotify:track:") && !offline { self.radio(&cur.uri).await.unwrap_or_default() } else { Vec::new() };
         // YouTube's answer takes a few seconds; the player must stay responsive.
         let (state, notify, tx) = (self.state.clone(), self.notify.clone(), self.tx.clone());

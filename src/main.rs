@@ -226,6 +226,9 @@ struct Page {
 
 enum Msg {
     Rice(theme::Rice),
+    /// Back online and held a while: what of the window waited takes its turn (see
+    /// `net::Turn`).
+    Back(net::Turn),
     /// A local song as it is now (its details, cover or file changed).
     Local(Track),
     /// Local songs dropped in, read, for this list (Liked Songs or a playlist; `None`:
@@ -459,6 +462,9 @@ struct App {
     forward: Vec<Nav>,
     page: Page,
     page_error: Option<String>,
+    /// The page on screen was (or is still being) got while offline: got again once
+    /// back (see `Msg::Back`).
+    page_offline: bool,
     loading: bool,
     /// Identifies the newest page load; older workers see it change and stop.
     load_id: Arc<AtomicU64>,
@@ -1902,6 +1908,7 @@ impl App {
                 limits::pretend_from_args();
                 limits::start();
                 net::start(false);
+                lastfm::start();
                 youtube::set_levelling(config::load().level_volume);
                 youtube::preload(jobs::Pri::Idle, saved.iter().filter_map(|t| youtube::source_for(t, true)).collect());
                 // Downloads not finished last time (noobify closed, or the drive was
@@ -2008,6 +2015,7 @@ impl App {
             forward: Vec::new(),
             page: Page::default(),
             page_error: None,
+            page_offline: false,
             loading: false,
             load_id: Arc::new(AtomicU64::new(0)),
             ready: std::collections::HashMap::new(),
@@ -2073,6 +2081,7 @@ impl App {
             config::update(|c| c.seen_version = update::CURRENT.to_owned());
         }
         app.watch_wallpaper(ctx);
+        app.wait_back(ctx);
         if !app.demo {
             app.dig_from_disk();
         }
@@ -2084,6 +2093,25 @@ impl App {
             app.resume(ctx, &cfg.refresh_token);
         }
         app
+    }
+
+    /// Each time this PC is back online (see `net`), the window's turns: the page on
+    /// screen, then the lyrics shown.
+    fn wait_back(&self, ctx: &egui::Context) {
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        crate::pool::spawn(move || {
+            let mut seen = net::returns();
+            loop {
+                net::wait_back(net::Turn::Page, &mut seen);
+                if tx.send(Msg::Back(net::Turn::Page)).is_err() {
+                    break;
+                }
+                if net::wait_turn(net::Turn::Lyrics, Duration::from_secs(60)) && tx.send(Msg::Back(net::Turn::Lyrics)).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
+        });
     }
 
     /// Re-derives the theme whenever the desktop wallpaper changes.
@@ -2128,7 +2156,7 @@ impl App {
                     // Offline, nothing is retried (it couldn't be asked): renewed once
                     // this PC is back (see `net`), the Offline chip saying why meanwhile.
                     Err(_) if !crate::net::up() => {
-                        while !crate::net::wait_up(Duration::from_secs(3600)) {}
+                        while !crate::net::wait_turn(crate::net::Turn::Spotify, Duration::from_secs(3600)) {}
                         wait = 2;
                     }
                     Err(e) if crate::auth::refused(&e) => return send(Msg::Renewed(Err(e))),
@@ -2500,6 +2528,7 @@ impl App {
         self.page = Page::default();
         self.fresh = None;
         self.page_error = None;
+        self.page_offline = !net::up();
         self.filter.clear();
         self.chips_open = false;
         self.loading = false;
@@ -4451,7 +4480,22 @@ impl App {
                     }
                 }
                 Msg::Recent(tracks) => self.recent = tracks,
+                // Back online: the page got while offline is got again, whole; then the
+                // lyrics that couldn't be asked are.
+                Msg::Back(net::Turn::Page) => {
+                    if let Some(nav) = self.nav.clone().filter(|_| self.page_offline || self.page_error.is_some()) {
+                        self.go(ctx, nav);
+                    }
+                }
+                Msg::Back(net::Turn::Lyrics) => {
+                    // (None found offline wasn't kept as none: asked anew when next shown.)
+                    if let Some((uri, _)) = self.lyrics.take_if(|(_, lines)| lines.as_ref().is_some_and(|l| l.is_empty())) {
+                        LYRICS_LATELY.locked().get_or_insert_with(Default::default).remove(&uri);
+                    }
+                }
+                Msg::Back(_) => {}
                 Msg::Page(id, page) if id == current => {
+                    self.page_offline |= !net::up();
                     self.check_liked(ctx, &page.tracks);
                     *self.fresh.as_mut().unwrap_or(&mut self.page) = page;
                 }
@@ -4662,7 +4706,10 @@ impl App {
                         // The saved copy stays up if the fresh one could not be fetched,
                         // and says so.
                         // (Offline, the chip says why: nothing more is said.)
-                        (Some(_), Err(_)) if !net::up() => continue,
+                        (Some(_), Err(_)) if !net::up() => {
+                            self.page_offline = true;
+                            continue;
+                        }
                         (Some(_), Err(e)) => {
                             self.say(said::short(&said::with_details("Couldn't check Spotify for changes, so this is the copy from last time. Try the refresh button in a moment.", e), "Spotify"), None);
                             continue;

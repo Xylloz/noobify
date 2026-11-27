@@ -196,24 +196,146 @@ fn write(method: &str, said: Vec<(&'static str, String)>) {
     }
 }
 
-/// Tells Last.fm what has just started. Returns at once.
+/// Tells Last.fm what has just started. Returns at once. (Offline, not told: it would
+/// be over by the time it could be.)
 pub fn now_playing(t: &Track) {
+    if !crate::net::up() {
+        return;
+    }
     if let Some(said) = about(t) {
         crate::pool::spawn(move || write("track.updateNowPlaying", said));
     }
 }
 
 /// Records a song as listened to; `began` is when it started (seconds since 1970).
-/// Returns at once.
+/// Returns at once. Each is kept on this PC (`scrobbles.json`) until Last.fm has it, so
+/// one made offline, or while working offline, or that didn't get through, is sent once
+/// it can be (see `flush`).
 pub fn scrobble(t: &Track, began: u64) {
-    if let Some(mut said) = about(t) {
-        said.push(("timestamp", began.to_string()));
-        crate::pool::spawn(move || write("track.scrobble", said));
+    if about(t).is_none() {
+        return;
     }
+    let (artist, track, _) = crate::lyrics::wanted(t);
+    let album = (!t.album.is_empty() && (!crate::youtube::is_track(&t.uri) || crate::youtube::is_record(&t.uri))).then(|| t.album.clone());
+    let kept = Kept { artist, track, album, duration: (t.duration_ms > 0).then_some(u64::from(t.duration_ms / 1000)), timestamp: began };
+    if KEPT.edit(|all| all.push(kept)).is_none() {
+        crate::trace("lastfm: the scrobbles waiting couldn't be read; this one isn't kept");
+        return;
+    }
+    crate::pool::spawn(flush);
+}
+
+/// A scrobble kept on this PC until Last.fm has it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Kept {
+    artist: String,
+    track: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    album: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration: Option<u64>,
+    /// When it began, in seconds since 1970.
+    timestamp: u64,
+}
+
+fn kept_file() -> std::path::PathBuf {
+    config::dir().join("scrobbles.json")
+}
+
+static KEPT: crate::store::Store<Vec<Kept>> = crate::store::Store::new(kept_file, "the scrobbles waiting for Last.fm");
+
+/// Scrobbles sent in one call: the most Last.fm takes.
+const AT_ONCE: usize = 50;
+/// The oldest scrobble Last.fm takes (s): older ones are let go of.
+const OLDEST: u64 = 14 * 86_400;
+
+/// Whether a scrobble that began at `timestamp` is still taken at `now`.
+fn still_taken(timestamp: u64, now: u64) -> bool {
+    now < timestamp + OLDEST
+}
+
+/// One call's worth of scrobbles, as Last.fm wants them: each numbered.
+fn numbered(batch: &[Kept], session: &str) -> Vec<(String, String)> {
+    let mut all = vec![("sk".to_owned(), session.to_owned())];
+    for (i, k) in batch.iter().enumerate() {
+        all.push((format!("artist[{i}]"), k.artist.clone()));
+        all.push((format!("track[{i}]"), k.track.clone()));
+        all.push((format!("timestamp[{i}]"), k.timestamp.to_string()));
+        if let Some(album) = &k.album {
+            all.push((format!("album[{i}]"), album.clone()));
+        }
+        if let Some(secs) = k.duration {
+            all.push((format!("duration[{i}]"), secs.to_string()));
+        }
+    }
+    all
+}
+
+/// Sends the scrobbles waiting, `AT_ONCE` a call, oldest first, while this PC is
+/// online (and, back from offline, once it is the scrobbles' turn: see `net::Turn`).
+/// Each sent is let go of once Last.fm answered (it may ignore some, which it would
+/// again); one that didn't get through waits for the next time. One at a time.
+fn flush() {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_one) = ONE.try_lock() else { return };
+    loop {
+        let c = config::load();
+        if !crate::net::may(crate::net::Turn::Scrobbles) || c.lastfm_session.is_empty() {
+            return;
+        }
+        let now = crate::now_secs();
+        let batch = KEPT
+            .edit_if(|all| {
+                let before = all.len();
+                all.retain(|k| still_taken(k.timestamp, now));
+                (all.iter().take(AT_ONCE).cloned().collect::<Vec<_>>(), all.len() != before)
+            })
+            .unwrap_or_default();
+        if batch.is_empty() {
+            return;
+        }
+        let said = numbered(&batch, &c.lastfm_session);
+        let said: Vec<(&str, &str)> = said.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        match call("track.scrobble", &said, true, true) {
+            Ok(_) => {
+                crate::trace(&format!("lastfm: {} scrobbled", batch.len()));
+                KEPT.edit(|all| all.retain(|k| !batch.contains(k)));
+            }
+            Err(e) => {
+                crate::trace(&format!("lastfm: {} scrobbles wait: {e}", batch.len()));
+                return;
+            }
+        }
+    }
+}
+
+/// Sends what waited from last time, and each time this PC is back online.
+pub fn start() {
+    crate::pool::spawn(|| {
+        flush();
+        let mut seen = crate::net::returns();
+        loop {
+            crate::net::wait_back(crate::net::Turn::Scrobbles, &mut seen);
+            flush();
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn scrobbles_go_numbered_and_only_while_last_fm_takes_them() {
+        let k = |t: u64, album: Option<&str>| Kept { artist: "Kanye West".into(), track: "Runaway".into(), album: album.map(Into::into), duration: Some(547), timestamp: t };
+        let said = numbered(&[k(100, Some("MBDTF")), k(200, None)], "key");
+        let has = |name: &str, value: &str| said.iter().any(|(n, v)| n == name && v == value);
+        assert!(has("sk", "key") && has("artist[0]", "Kanye West") && has("timestamp[1]", "200") && has("album[0]", "MBDTF") && has("duration[1]", "547"));
+        assert!(!said.iter().any(|(n, _)| n == "album[1]"));
+        assert!(still_taken(100, 100 + OLDEST - 1));
+        assert!(!still_taken(100, 100 + OLDEST));
+    }
+
     #[test]
     fn md5_matches_known_digests() {
         assert_eq!(super::md5(b""), "d41d8cd98f00b204e9800998ecf8427e");

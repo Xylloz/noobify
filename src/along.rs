@@ -1027,9 +1027,9 @@ fn host() {
             }
             // Offline, the room is tried again once this PC is back (see `net`), not on a
             // timer that would find it still gone. (In steps, to stop when the party does.)
-            if !crate::net::up() {
+            if !crate::net::may(crate::net::Turn::Party) {
                 note("this PC is offline: the room is tried again once it is back");
-                while !crate::net::up() && holds_room() {
+                while !crate::net::may(crate::net::Turn::Party) && holds_room() {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
                 retry = Retry::default();

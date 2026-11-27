@@ -481,7 +481,7 @@ fn run() {
         // (Only looked up when there is something to say it for.)
         let wanted = line(|l| !l.songs.is_empty());
         // What holds every download back, and what holds back only YouTube's.
-        let hold = if paused() { Some(Hold::Paused) } else if wanted { gate(full, None, crate::net::up(), 0) } else { None };
+        let hold = if paused() { Some(Hold::Paused) } else if wanted { gate(full, None, crate::net::may(crate::net::Turn::Downloads), 0) } else { None };
         let held = if wanted { gate(false, limited, true, youtube::asks_of(&["page", "audio", "video"], Duration::from_secs(600))) } else { None };
         // (Said once as the drive fills, not at every look.)
         if hold == Some(Hold::Full) && line(|l| l.hold) != Some(Hold::Full) {

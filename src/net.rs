@@ -273,11 +273,9 @@ impl Machine {
 static NOW: AtomicU8 = AtomicU8::new(0);
 static WORKING_OFFLINE: AtomicBool = AtomicBool::new(false);
 static MACHINE: Mutex<Option<Machine>> = Mutex::new(None);
-/// Rung at every change, for what waits on the internet (`wait_up`).
+/// Rung at every change, for what waits on the internet (`wait_turn`).
 static CHANGED: Condvar = Condvar::new();
 static CHANGED_LOCK: Mutex<u64> = Mutex::new(0);
-/// What changed since the window last asked (`news`).
-static NEWS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 
 /// ms since this run began: the machine's clock.
 fn now_ms() -> u64 {
@@ -364,43 +362,100 @@ fn refresh(event: Option<Event>) {
         pretended(now_ms()).unwrap_or(real)
     };
     let was = State::from_code(NOW.swap(state.code(), Ordering::Relaxed));
-    let mut news = Vec::new();
+    let mut told = was != state;
     if was != state {
         crate::trace(&format!("net: {was:?} -> {state:?}"));
         if was == State::Up {
-            news.push(Event::Gone);
+            *LET_GO.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
     // (Back is told once it has held, whichever way it came back.)
     if event == Some(Event::Back) && state == State::Up {
-        news.push(Event::Back);
+        crate::trace("net: back, and held: what waited goes, in turn");
+        *LET_GO.lock().unwrap_or_else(|e| e.into_inner()) = Some(now_ms());
+        RETURNS.fetch_add(1, Ordering::Relaxed);
+        told = true;
     }
-    if was != state || !news.is_empty() {
-        NEWS.lock().unwrap_or_else(|e| e.into_inner()).extend(news);
+    if told {
         *CHANGED_LOCK.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         CHANGED.notify_all();
         crate::remote::repaint();
     }
 }
 
-/// What changed since this was last asked: for the window, and for letting go of what
-/// waited, in order (see `main`).
-pub fn news() -> Vec<Event> {
-    std::mem::take(&mut *NEWS.lock().unwrap_or_else(|e| e.into_inner()))
+/// What waits for the internet, in the order it is let go once back and held a while
+/// (`SETTLE`), a `TURN` apart: the song playing or next first, as it is what is heard;
+/// then Spotify's sign-in, renewed before the party that may stream from it; downloads;
+/// Up next's songs; the page on screen; Last.fm's scrobbles; lyrics and covers.
+/// (YouTube's own checks keep their own schedule: none are made up for.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    Playing,
+    Spotify,
+    Party,
+    Downloads,
+    Autoplay,
+    Page,
+    Scrobbles,
+    Lyrics,
 }
 
-/// Waits until requests may go out again (`up`), at most `most`. Whether they may.
-pub fn wait_up(most: Duration) -> bool {
+/// Between one turn and the next (ms).
+pub const TURN: u64 = 1_000;
+
+/// When what waited was let go last (ms on the run's clock: 0, from the start, when the
+/// run began online); None from going offline until back and held.
+static LET_GO: Mutex<Option<u64>> = Mutex::new(Some(0));
+/// How many times what waited was let go, for what acts once each time (`wait_back`).
+static RETURNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `turn` comes, what waited being let go at `let_go` (see `LET_GO`).
+fn turn_come(let_go: Option<u64>, turn: Turn, now: u64) -> bool {
+    // (0: online from the start, when nothing waited. Never a return: one holds `SETTLE` first.)
+    let_go.is_some_and(|at| at == 0 || now >= at + turn as u64 * TURN)
+}
+
+/// Whether what waits its `turn` for the internet may go now: online, and (after being
+/// offline) back for a while and its turn come.
+pub fn may(turn: Turn) -> bool {
+    up() && turn_come(*LET_GO.lock().unwrap_or_else(|e| e.into_inner()), turn, now_ms())
+}
+
+/// Waits until `turn` may go (`may`), at most `most`. Whether it may.
+pub fn wait_turn(turn: Turn, most: Duration) -> bool {
     let until = std::time::Instant::now() + most;
     let mut seen = CHANGED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    while !up() {
+    while !may(turn) {
         let left = until.saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             return false;
         }
-        seen = CHANGED.wait_timeout(seen, left.min(Duration::from_secs(1))).unwrap_or_else(|e| e.into_inner()).0;
+        // (Turns come by the clock, not by a change: looked at every quarter second.)
+        seen = CHANGED.wait_timeout(seen, left.min(Duration::from_millis(250))).unwrap_or_else(|e| e.into_inner()).0;
     }
     true
+}
+
+/// How many times what waited was let go so far (see `wait_back`).
+pub fn returns() -> u64 {
+    RETURNS.load(Ordering::Relaxed)
+}
+
+/// Waits for the next return after the one `seen` (from `returns`), then for `turn`:
+/// for what is done once each time this PC is back. Keeps `seen` up to date.
+pub fn wait_back(turn: Turn, seen: &mut u64) {
+    loop {
+        let now = returns();
+        if now > *seen && wait_turn(turn, Duration::from_secs(60)) {
+            *seen = returns();
+            return;
+        }
+        let mut lock = CHANGED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if returns() == *seen {
+            lock = CHANGED.wait_timeout(lock, Duration::from_secs(5)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        drop(lock);
+    }
 }
 
 /// A request to `host` failed as `how`. (Nothing is learned in a test run: its
@@ -766,6 +821,22 @@ mod tests {
             let connects = code.matches("connect_async").count() + code.matches("tungstenite::connect(").count() + code.matches("client_async").count();
             assert_eq!(connects, usize::from(name == "along.rs"), "{name}: the relay connected to outside along::connect_why");
         }
+    }
+
+    #[test]
+    fn what_waited_goes_in_turn_the_song_first() {
+        // Online from the start: nothing waits.
+        assert!(turn_come(Some(0), Turn::Lyrics, 0));
+        // Offline: nothing goes.
+        assert!(!turn_come(None, Turn::Playing, u64::MAX));
+        // Back and held at 50 s: the song at once, Spotify before the party, lyrics last.
+        let at = 50_000;
+        assert!(turn_come(Some(at), Turn::Playing, at));
+        assert!(!turn_come(Some(at), Turn::Spotify, at));
+        assert!(turn_come(Some(at), Turn::Spotify, at + TURN) && !turn_come(Some(at), Turn::Party, at + TURN));
+        assert!(turn_come(Some(at), Turn::Party, at + 2 * TURN));
+        assert!(!turn_come(Some(at), Turn::Lyrics, at + 6 * TURN));
+        assert!(turn_come(Some(at), Turn::Lyrics, at + 7 * TURN));
     }
 
     #[test]
