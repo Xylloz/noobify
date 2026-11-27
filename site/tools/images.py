@@ -91,9 +91,11 @@ if os.path.exists(poster):
         subprocess.run(common + ["-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", "-b:v", "0", "-crf", "38", "-row-mt", "1", os.path.join(img_dir, "stage.webm")], check=True)
 
 
-def logo(size, a=(155, 125, 255), b=(120, 200, 255), ink=(14, 14, 18)):
-    """src/logo.rs's drawing, in its own colours (logo::ACCENT, ACCENT2 and INK)."""
-    sub, radius = 4, 0.27
+def logo(size, a=(155, 125, 255), b=(120, 200, 255), ink=(14, 14, 18), bleed=False):
+    """src/logo.rs's drawing, in its own colours (logo::ACCENT, ACCENT2 and INK).
+    `bleed`: the square to its edges, for a phone that rounds icons itself (an iPhone
+    fills see-through corners black; Android's maskable icons are cut to its shape)."""
+    sub, radius = 4, (0.0 if bleed else 0.27)
     out = Image.new("RGBA", (size, size))
     px = out.load()
 
@@ -126,41 +128,47 @@ def logo(size, a=(155, 125, 255), b=(120, 200, 255), ink=(14, 14, 18)):
     return out
 
 
-logo(180).save(os.path.join(public, "apple-touch-icon.png"), optimize=True)
+logo(180, bleed=True).convert("RGB").save(os.path.join(public, "apple-touch-icon.png"), optimize=True)
 logo(192).save(os.path.join(public, "icon-192.png"), optimize=True)
 logo(512).save(os.path.join(public, "icon-512.png"), optimize=True)
+logo(512, bleed=True).convert("RGB").save(os.path.join(public, "icon-maskable-512.png"), optimize=True)
 logo(64).save(os.path.join(public, "favicon.ico"), sizes=[(16, 16), (32, 32), (48, 48), (64, 64)])
 
 # The social preview, 1200x630: the logo, the name and the line, over the app in
 # Skyline, everyone's first theme, under a violet and sky glow with a lamplit point.
+# All of it centred: many phone apps crop a card to the square in its middle
+# (x 285 to 915), and that square still holds the mark, the name and every word.
 hero = os.path.join(shots, "now-skyline.png")
 if os.path.exists(hero):
     W, H = 1200, 630
     og = Image.new("RGB", (W, H), (11, 12, 18))
     shot = Image.open(hero).convert("RGB")
-    shot = shot.resize((900, round(shot.height * 900 / shot.width)), Image.LANCZOS)
+    shot = shot.resize((960, round(shot.height * 960 / shot.width)), Image.LANCZOS)
     glow = Image.new("RGB", (W, H), (11, 12, 18))
     d = ImageDraw.Draw(glow)
     for r, c in [(560, (30, 26, 64)), (420, (46, 36, 104)), (280, (60, 52, 140))]:
-        d.ellipse([W - 360 - r, H - r // 2, W - 360 + r, H + r], fill=c)
+        d.ellipse([W // 2 - r, H - r // 2, W // 2 + r, H + r], fill=c)
     for r, c in [(320, (20, 44, 70)), (180, (30, 70, 104))]:
-        d.ellipse([W - 40 - r, 120 - r // 2, W - 40 + r, 120 + r], fill=c)
-    d.ellipse([W - 170, 210, W - 90, 290], fill=(120, 92, 60))
+        d.ellipse([W - 120 - r, 60 - r // 2, W - 120 + r, 60 + r], fill=c)
+    d.ellipse([110, 40, 190, 120], fill=(120, 92, 60))
     glow = glow.filter(ImageFilter.GaussianBlur(60))
     og = Image.blend(og, glow, 0.9)
     mask = Image.new("L", shot.size, 0)
     ImageDraw.Draw(mask).rounded_rectangle([0, 0, shot.width - 1, shot.height - 1], 18, fill=255)
-    og.paste(shot, (W - 900 + 140, 250), mask)
-    mark = logo(84)
-    og.paste(mark, (64, 64), mark)
+    og.paste(shot, ((W - shot.width) // 2, 318), mask)
     big = ImageFont.truetype(FONT, 64)
-    mid = ImageFont.truetype(FONT, 30)
+    mid = ImageFont.truetype(FONT, 26)
     d = ImageDraw.Draw(og)
+    mark = logo(76)
+    name = d.textlength("noobify", font=big)
+    left = (W - (76 + 20 + name)) // 2
+    og.paste(mark, (int(left), 52), mark)
     # The name as the app's top bar writes it: "ify" in lamplight.
-    d.text((168, 70), "noob", font=big, fill=(236, 238, 246))
-    d.text((168 + d.textlength("noob", font=big), 70), "ify", font=big, fill=(236, 184, 112))
-    d.text((66, 172), "Your music on your disk, plus Spotify,", font=mid, fill=(184, 192, 214))
-    d.text((66, 212), "YouTube and SoundCloud. No account.", font=mid, fill=(184, 192, 214))
+    x = left + 96
+    d.text((x, 54), "noob", font=big, fill=(236, 238, 246))
+    d.text((x + d.textlength("noob", font=big), 54), "ify", font=big, fill=(236, 184, 112))
+    for i, line in enumerate(["Your music on your disk, plus", "Spotify, YouTube and SoundCloud.", "No account."]):
+        d.text(((W - d.textlength(line, font=mid)) / 2, 160 + i * 38), line, font=mid, fill=(184, 192, 214))
     og.save(os.path.join(img_dir, "og.png"), optimize=True)
     og.save(os.path.join(img_dir, "og.jpg"), quality=86)
 print("done")

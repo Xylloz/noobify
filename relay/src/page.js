@@ -141,7 +141,7 @@ async function songPage(url, shared, live) {
 <meta property="og:description" content="${party ? "In a listening party on noobify. Ask to join." : along ? "Listening now on noobify. Ask to listen along." : blurb}">
 <meta property="og:image" content="${escape(art)}">
 <meta name="theme-color" content="#0d0c12">
-<link rel="icon" href="${LOGO}">
+<link rel="icon" href="https://noobify.xyz/favicon.svg" type="image/svg+xml"><link rel="icon" href="${LOGO}" sizes="512x512"><link rel="apple-touch-icon" href="https://noobify.xyz/apple-touch-icon.png">
 <style>
 ${style(art)}
 </style></head><body>
@@ -248,7 +248,7 @@ export async function partyPage(url, door, live) {
 <meta name="theme-color" content="#0d0c12" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#f4f2f9" media="(prefers-color-scheme: light)">
 <meta name="color-scheme" content="dark light">
-<link rel="icon" href="${LOGO}">
+<link rel="icon" href="https://noobify.xyz/favicon.svg" type="image/svg+xml"><link rel="icon" href="${LOGO}" sizes="512x512"><link rel="apple-touch-icon" href="https://noobify.xyz/apple-touch-icon.png">
 <style>
 ${style(art)}
 .who{color:var(--dim);font-size:14px;margin:6px 0 0;overflow-wrap:anywhere}
