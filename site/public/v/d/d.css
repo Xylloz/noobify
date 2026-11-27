@@ -676,9 +676,9 @@ kbd {
 
 /* "Send it to my PC" (see /js/send.js): only on a phone, and only once the script is
    there to answer it; everywhere else the download link is the button. The note it
-   leaves ("Link copied") is said under the buttons, or under the bar. */
+   leaves ("Link copied") is said under the buttons. (Once on a screen: the cover's,
+   and the last section's far below it; the bar has none.) */
 .send, .why { display: none; }
-.bar .sent { position: absolute; top: 64px; right: var(--gutter); max-width: calc(100% - 2 * var(--gutter)); }
 .get-main > .sent { margin-top: 0; }
 
 /* ------------------------------------------------------------------------------------
@@ -699,7 +699,6 @@ kbd {
   .can-send .cta .send { flex: 1 1 100%; }
   .can-send .cta .dl, .can-send .cta .btn-quiet { flex: 1 1 auto; padding-inline: 14px; }
   .sent:not(:empty) { margin-top: 12px; font-size: 0.9375rem; color: var(--text); }
-  .bar .sent:not(:empty) { margin: 0; padding: 10px 14px; border-radius: var(--r-chip); background: var(--tile); border: 1px solid var(--border-strong); color: var(--text); }
 
   /* The cover: the city kept, but darker behind the words, so the small dim lines
      over the bright sky stay readable. */
