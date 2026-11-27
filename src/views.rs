@@ -1657,6 +1657,8 @@ impl App {
         let mut warm = None;
         // The pointer on the way to the Dig (see `rest_on_dig`).
         let mut rest_dig = false;
+        let mut want_rows: Vec<u8> = Vec::new();
+        let mut want_covers: Vec<String> = Vec::new();
         let mut act = None;
         let needle = self.filter.trim().to_lowercase();
         if !needle.is_empty() && (self.lowered.0 != self.page.tracks.len() || self.lowered.1 != self.visit) {
@@ -2470,6 +2472,10 @@ impl App {
                 ui.add_space(22.0);
             }
             let passed = if is_home { crate::dig::passed() } else { Vec::new() };
+            // Home's rows still to load, and crates' covers still to find, that are within
+            // a screen of the view (see `want_row` and `want_covers`).
+            let near = |ui: &Ui, top: f32| top < ui.clip_rect().bottom() + ui.clip_rect().height();
+            let crates_page = self.page.label == "crates";
             for s in &self.page.sections {
                 // Stretch the cards so each row exactly fills the width.
                 let width = ui.available_width();
@@ -2494,10 +2500,25 @@ impl App {
                     });
                     ui.add_space(6.0);
                 }
+                if s.waiting && near(ui, ui.cursor().top()) {
+                    want_rows.push(s.row);
+                }
+                if s.waiting && cards.is_empty() {
+                    // Its room is kept while it loads, so nothing below it moves.
+                    let (rect, _) = ui.allocate_exact_size(vec2(width, card_w.floor() + 46.0), Sense::hover());
+                    egui::Spinner::new().paint_at(ui, Rect::from_center_size(rect.center(), vec2(20.0, 20.0)));
+                    ui.add_space(24.0);
+                    continue;
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(CARD_GAP, CARD_GAP);
                     for &(kind, c) in cards {
                         let (clicked, resp, to_artist) = card(ui, c, kind, card_w.floor());
+                        if crates_page && c.art.is_none() && near(ui, resp.rect.top()) {
+                            if let Some(name) = c.id.strip_prefix("crate:") {
+                                want_covers.push(name.to_owned());
+                            }
+                        }
                         match (clicked, to_artist) {
                             (_, Some(nav)) => act = Some(Act::Open(nav)),
                             (Some(true), _) => act = Some(Act::PlayCard(kind, c.clone())),
@@ -2587,6 +2608,12 @@ impl App {
         }
         if rest_dig {
             self.rest_on_dig(&ctx);
+        }
+        for row in want_rows {
+            self.want_row(&ctx, row);
+        }
+        if !want_covers.is_empty() {
+            self.want_covers(&ctx, want_covers);
         }
         let list = || -> Vec<Track> { shown.iter().map(|&j| self.page.tracks[j].clone()).collect() };
         // Played while the list is still arriving (whole, in its own order): the rest

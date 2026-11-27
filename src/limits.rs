@@ -645,7 +645,8 @@ fn want(service: &'static str) {
 }
 
 /// How many requests of `service` this thread's run (see `Tag::run`) wanted, by label.
-#[cfg(any(test, feature = "dev"))]
+/// (A dev run says each with `--trace`.)
+#[cfg(test)]
 pub fn wanted(service: &str) -> Vec<(String, usize)> {
     let run = tag().run;
     let mut found: Vec<(String, usize)> = WANTED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(r, s, ..)| *r == run && *s == service).map(|(_, _, l, n)| (l.clone(), *n)).collect();
