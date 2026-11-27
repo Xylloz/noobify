@@ -122,7 +122,7 @@ async function songPage(url, shared, live) {
     : "";
   // (Never the setup itself: the landing page first, where it says what noobify is
   // and how to install it, and its Download is.)
-  const download = new URL("/#download", url).href;
+  const download = new URL("/", url).href; // the landing page's first screen, not its download heading
   const blurb = party
     ? "Join a listening party on noobify, the free music player for Windows."
     : along
@@ -227,7 +227,7 @@ export async function partyPage(url, door, live) {
   const about = `${whose}${size ? ` \u00b7 ${size} of 10 in it` : ""}`;
   // (Never the setup itself: the landing page first, where it says what noobify is
   // and how to install it, and its Download is.)
-  const download = new URL("/#download", url).href;
+  const download = new URL("/", url).href; // the landing page's first screen, not its download heading
   const unfurl = ended
     ? "This listening party on noobify has ended."
     : `${whose} on noobify${size ? ` (${size}/10)` : ""}. Open the link to join${song ? " and hear it now" : ""}.`;

@@ -38,7 +38,7 @@ const links = (html) => [...html.matchAll(/href="([^"]*)"/g)].map((m) => m[1].re
   for (const where of ["https://soundcloud.com/search/sounds?q=", "https://www.deezer.com/search/", "https://music.apple.com/search?term="]) {
     check(all.some((l) => l.startsWith(where)), `and on ${where.split("/")[2]}`);
   }
-  check(all.includes(`${site}/#download`) && !all.includes(`${site}/download`), "noobify can be had from it: by the landing page, never the setup straight away");
+  check(all.includes(`${site}/`) && !all.some((l) => l.includes("#download") || l.startsWith(`${site}/download`)), "noobify can be had from it: by the landing page, never the setup straight away");
   check(!all.some((l) => l.startsWith("noobify://along")), "and nobody's party is offered");
   const csp = answer.headers.get("content-security-policy");
   const nonce = csp.match(/'nonce-([^']+)'/)?.[1];
@@ -134,7 +134,7 @@ for (const u of ["", "discogs:9", "local:abc", "file:C:/Users/me/x.mp3", "javasc
   try { new Function(script); } catch { parses = false; }
   check(parses, "party: its script is one the browser can run");
   check(html.includes("/^noobify:\\/\\/along\\?d=[A-Za-z0-9_-]{16,40}(&k=[A-Za-z0-9_-]{16,64})?$/.test(href)"), "party: only ever noobify's own link to a party");
-  check(all.includes(`${site}/#download`) && !all.includes(`${site}/download`) && html.includes("New to noobify?") && all.includes(GET), "party: and noobify for anyone without it");
+  check(all.includes(`${site}/`) && !all.some((l) => l.includes("#download") || l.startsWith(`${site}/download`)) && html.includes("New to noobify?") && all.includes(GET), "party: and noobify for anyone without it");
   const csp = answer.headers.get("content-security-policy");
   const nonce = csp.match(/'nonce-([^']+)'/)?.[1];
   check(nonce && html.includes(`<script nonce="${nonce}">`) && (html.match(/<script/g) || []).length === 1 && !/\son[a-z]+=/i.test(html), "party: one script, by its nonce, and no handlers in the page");
