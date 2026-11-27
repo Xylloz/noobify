@@ -4413,6 +4413,9 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         let p = pal();
+        // A guest of a listening party: its host controls repeat. (Asked before the
+        // player's state is locked: see `along::share_playing`.)
+        let guest = crate::along::following().is_some();
         let (cur, playing, loading, pos, (shuffle, smart), repeat, error, slow, length) = {
             let s = player.state.locked();
             (s.current().cloned(), s.playing, s.loading, s.position_ms(), (s.shuffle(), s.smart()), s.repeat, s.error.clone().filter(|_| !self.demo), s.slow.clone().filter(|_| s.loading), s.length_ms())
@@ -4453,11 +4456,11 @@ impl App {
                 }
                 Hot::Mute => self.toggle_mute(&player),
                 Hot::Shuffle => player.cycle_shuffle(),
-                Hot::Repeat => player.set_repeat(match repeat {
-                    Repeat::Off => Repeat::All,
-                    Repeat::All => Repeat::Track,
-                    Repeat::Track => Repeat::Off,
-                }),
+                Hot::Repeat => {
+                    if let Some(then) = repeat_after(repeat, guest) {
+                        player.set_repeat(then);
+                    }
+                }
                 Hot::Like => {
                     if let Some(t) = cur.clone() {
                         let liked = self.is_liked(&t.uri);
@@ -4790,18 +4793,29 @@ impl App {
         if ctl_at(ui, at(48.0, 32.0), "next", icons().next, 16.0, p.text, &keys::hint("Next", Hot::Next)).clicked() {
             skip(true);
         }
-        let (color, hint, then) = match repeat {
-            Repeat::Off => (p.dim, "Repeat: off", Repeat::All),
-            Repeat::All => (p.accent, "Repeat: all", Repeat::Track),
-            Repeat::Track => (p.accent, "Repeat: this song only", Repeat::Off),
+        let (color, hint) = match repeat {
+            Repeat::Off => (p.dim, "Repeat: off"),
+            Repeat::All => (p.accent, "Repeat: all"),
+            Repeat::Track => (p.accent, "Repeat: this song only"),
         };
-        if ctl_at(ui, at(92.0, 30.0), "repeat", icons().repeat, 14.0, color, &keys::hint(hint, Hot::Repeat)).clicked() {
-            player.set_repeat(then);
+        match repeat_after(repeat, guest) {
+            // Greyed out, and nothing on a click: the guest's own repeat is kept for after.
+            None => {
+                let rect = at(92.0, 30.0);
+                let resp = ui.interact(rect, ui.scope_id().with("repeat"), Sense::hover());
+                icon_at(ui, rect.center(), icons().repeat, 14.0, p.dim.gamma_multiply(0.45));
+                hover(resp, "The host controls repeat in this party");
+            }
+            Some(then) => {
+                if ctl_at(ui, at(92.0, 30.0), "repeat", icons().repeat, 14.0, color, &keys::hint(hint, Hot::Repeat)).clicked() {
+                    player.set_repeat(then);
+                }
+            }
         }
-        if repeat != Repeat::Off {
+        if repeat != Repeat::Off && !guest {
             dot(ui, 92.0, p.accent);
         }
-        if repeat == Repeat::Track {
+        if repeat == Repeat::Track && !guest {
             ui.painter().text(pos2(cx + 103.0, y - 8.0), Align2::CENTER_CENTER, "1", FontId::proportional(10.0), p.accent);
         }
 
@@ -7957,6 +7971,17 @@ fn a_held_nudge_waits_then_quickens() {
     assert_eq!(hold.steps(99.0), 0);
 }
 
+/// What the repeat button and its key turn repeat to from `repeat`: off, all, this
+/// song, round again. Nothing for a guest of a listening party, whose host controls
+/// repeat: their own stays as it was, and works again once they leave.
+fn repeat_after(repeat: Repeat, guest: bool) -> Option<Repeat> {
+    (!guest).then_some(match repeat {
+        Repeat::Off => Repeat::All,
+        Repeat::All => Repeat::Track,
+        Repeat::Track => Repeat::Off,
+    })
+}
+
 pub(crate) fn ctl_at(ui: &Ui, rect: Rect, id: &str, icon: &str, size: f32, color: Color32, hint: &str) -> egui::Response {
     let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click());
     paint_ctl(ui, rect, &resp, icon, size, color);
@@ -8808,4 +8833,15 @@ mod fit_title_tests {
             assert_eq!(fit(title, *room), *shown, "{title:?} in {room}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_party_guest_cannot_change_repeat_and_the_host_and_solo_still_can() {
+    for repeat in [Repeat::Off, Repeat::All, Repeat::Track] {
+        assert!(repeat_after(repeat, true).is_none());
+    }
+    assert!(repeat_after(Repeat::Off, false) == Some(Repeat::All));
+    assert!(repeat_after(Repeat::All, false) == Some(Repeat::Track));
+    assert!(repeat_after(Repeat::Track, false) == Some(Repeat::Off));
 }
