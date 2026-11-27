@@ -120,7 +120,9 @@ async function songPage(url, shared, live) {
         .map(([name, link, itself]) => `<a class="svc${itself ? " itself" : ""}" href="${escape(link)}" rel="noopener" title="${itself ? `This song on ${name}` : `Search ${name} for it`}">${name}${itself ? "" : '<span class="find">search</span>'}</a>`)
         .join("")}</div>`
     : "";
-  const download = new URL("/download", url).href;
+  // (Never the setup itself: the landing page first, where it says what noobify is
+  // and how to install it, and its Download is.)
+  const download = new URL("/#download", url).href;
   const blurb = party
     ? "Join a listening party on noobify, the free music player for Windows."
     : along
@@ -223,7 +225,9 @@ export async function partyPage(url, door, live) {
       ? "Party over"
       : "Listening party";
   const about = `${whose}${size ? ` \u00b7 ${size} of 10 in it` : ""}`;
-  const download = new URL("/download", url).href;
+  // (Never the setup itself: the landing page first, where it says what noobify is
+  // and how to install it, and its Download is.)
+  const download = new URL("/#download", url).href;
   const unfurl = ended
     ? "This listening party on noobify has ended."
     : `${whose} on noobify${size ? ` (${size}/10)` : ""}. Open the link to join${song ? " and hear it now" : ""}.`;
@@ -370,7 +374,7 @@ const newcomer = (download) => `<section class="new winonly">
 <li>Listen along with friends on Discord, in sync</li>
 <li>Lyrics, music videos, and songs saved for offline</li>
 </ul>
-<a class="btn main" href="${escape(download)}">Download for Windows</a>
+<a class="btn main" href="${escape(download)}">Get noobify for Windows</a>
 <div class="small"><a href="${GET}">What it is and how to install it</a></div>
 </section>`;
 
