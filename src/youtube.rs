@@ -3133,11 +3133,19 @@ pub(crate) fn official_videos(artist: &str, title: &str, secs: u32) -> Option<Ve
     found.sort_by(|a, b| b.0.total_cmp(&a.0));
     // Most are known from the listing; the first few of the rest are asked about.
     let asked: Vec<&String> = found.iter().map(|f| &f.1).filter(|id| crate::video::known_kind(id).is_none()).take(6).collect();
-    std::thread::scope(|s| asked.iter().for_each(|id| drop(s.spawn(|| crate::video::kind(id)))));
+    ask_candidate_kinds(&asked);
     let unsaid = asked.iter().any(|id| crate::video::known_kind(id).is_none());
     found.retain(|(_, id, _)| crate::video::known_kind(id) == Some(crate::video::Kind::Video));
     // (With none found and some not answered for, there may yet be one.)
     (!found.is_empty() || !unsaid).then(|| found.into_iter().map(|(_, id, secs)| (id, secs)).collect())
+}
+
+/// Asks what these uploads are, at once: candidates for a song's music video, none of
+/// them the song played. So they are asked from the checks what is suggested may use,
+/// never from the last of the hour's, which are the songs' own (see
+/// `CHECKS_KEPT_FOR_SONGS`): six candidates a song took six of those.
+fn ask_candidate_kinds(ids: &[&String]) {
+    std::thread::scope(|s| ids.iter().for_each(|id| drop(s.spawn(|| crate::video::listed_kind(id)))));
 }
 
 /// What YouTube says the upload a YouTube song plays from is. When it will not say
@@ -5059,6 +5067,31 @@ pub(crate) mod gate_tests {
 
     fn reached_of(service: &str) -> usize {
         REACHED.lock().unwrap().iter().filter(|s| **s == service).count()
+    }
+
+    /// The checks kept for the songs played go only to a played song's own upload:
+    /// the candidates for its music video (other uploads) never touch them, however
+    /// many there are, while the song's own upload still may.
+    #[test]
+    fn candidates_for_a_video_leave_the_songs_checks_alone() {
+        let _lock = limits::tests::lock();
+        limits::tests::open(&limits::YOUTUBE);
+        let kept = CHECKS.with(|checks, _| checks.clone());
+        // Only the songs' share is left.
+        let now = crate::now_secs();
+        CHECKS.with(|checks, _| {
+            *checks = crate::limits::Hour::default();
+            (0..CHECKS_AN_HOUR - CHECKS_KEPT_FOR_SONGS).for_each(|_| checks.add(now));
+        });
+        let used = || CHECKS.with(|checks, _| checks.count());
+        let candidates: Vec<String> = (0..6).map(|i| format!("candidat{i:03}")).collect();
+        ask_candidate_kinds(&candidates.iter().collect::<Vec<_>>());
+        // (Before, each was `video::kind`, which spent six of the songs' twenty.)
+        assert_eq!(used(), CHECKS_AN_HOUR - CHECKS_KEPT_FOR_SONGS, "a candidate took one of the songs' checks");
+        // The played song's own upload may.
+        assert!(crate::video::kind("ownupload01").is_none());
+        assert_eq!(used(), CHECKS_AN_HOUR - CHECKS_KEPT_FOR_SONGS + 1);
+        CHECKS.with(|checks, _| *checks = kept);
     }
 
     /// While YouTube (and SoundCloud) limit noobify, nothing anyone can do asks either:
