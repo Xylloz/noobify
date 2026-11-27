@@ -3663,14 +3663,16 @@ impl App {
             trace(&format!("lyrics: {} lines from {}, {} words heard", found.lines.len(), found.source, found.heard.len()));
             // Kept once timed to the upload that plays (fetched before it was known, they
             // are fetched again). Not kept while YouTube refuses: its captions, which time
-            // the words one by one, were not asked.
-            if found.timed_to_upload && !youtube::holding_extras() {
+            // the words one by one, were not asked. Never kept when a question went
+            // unanswered: "couldn't tell" isn't "no words" (asked again later).
+            let keep = found.timed_to_upload && !found.unsure;
+            if keep && !youtube::holding_extras() {
                 if let Ok(json) = serde_json::to_vec(&(now_secs(), &found.lines, &found.heard)) {
                     let _ = std::fs::create_dir_all(config::dir().join("lyrics"));
                     let _ = config::save(&file, json);
                 }
             }
-            let _ = tx.send(Msg::Lyrics(track.uri.clone(), found.lines, found.heard, found.timed_to_upload));
+            let _ = tx.send(Msg::Lyrics(track.uri.clone(), found.lines, found.heard, keep));
             ctx.request_repaint();
         });
     }

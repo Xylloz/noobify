@@ -303,14 +303,24 @@ pub fn album(id: &str) -> Option<(Card, Vec<Track>)> {
 /// The catalogue's record of a song known by artist and title: which album it is on,
 /// its cover and its length.
 pub fn find(artist: &str, title: &str) -> Option<Track> {
+    find_answered(artist, title).flatten()
+}
+
+/// `find`, telling "the catalogue has no such song" (`Some(None)`) from "it couldn't
+/// be asked or didn't answer" (`None`: offline, or Deezer holding noobify off), which
+/// is never to be taken as not found.
+pub fn find_answered(artist: &str, title: &str) -> Option<Option<Track>> {
     let (want_artist, want_title) = (crate::lyrics::norm(artist), crate::lyrics::norm(title));
     if want_artist.is_empty() || want_title.is_empty() {
-        return None;
+        return Some(None);
     }
     let found = get(&format!("search?q={}&limit=8", encode(&format!("{artist} {title}"))));
+    if found.is_null() || found.get("error").is_some() {
+        return None;
+    }
     let fits = |a: &str, b: &str| a == b || (a.len() > 3 && b.len() > 3 && (a.contains(b) || b.contains(a)));
     let songs: Vec<Track> = list(&found).filter_map(|v| track(v, None)).filter(|t| fits(&crate::lyrics::norm(&t.name), &want_title)).collect();
-    by_credit(artist, songs)
+    Some(by_credit(artist, songs))
 }
 
 /// The first of `songs` credited to `credit` read whole, else to the lead artist of

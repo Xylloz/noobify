@@ -10,9 +10,15 @@ fn encode(q: &str) -> String {
     q.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
-fn get(path: &str) -> Option<Value> {
-    let mut r = crate::http::get(&format!("https://lrclib.net/api/{path}")).header("User-Agent", "noobify (desktop music player)").call().ok()?;
-    r.body_mut().read_json().ok()
+/// One answer of LRCLIB's: None when it has no entry there (404). Err when it couldn't
+/// be asked or didn't answer (this PC offline, say): nothing is learned, and the song's
+/// answer is then "couldn't tell" (see `Found::unsure`), never kept as "no words".
+fn get(path: &str) -> Result<Option<Value>, ()> {
+    match crate::http::get(&format!("https://lrclib.net/api/{path}")).header("User-Agent", "noobify (desktop music player)").call() {
+        Ok(mut r) => r.body_mut().read_json().map(Some).map_err(|_| ()),
+        Err(ureq::Error::StatusCode(404)) => Ok(None),
+        Err(_) => Err(()),
+    }
 }
 
 /// The lyrics in `v`. `timed` keeps the timestamps; without it only the words are
@@ -101,6 +107,9 @@ pub struct Found {
     /// Whether the upload the song plays from was known: its captions time the words.
     /// Fetched before it was, they are for showing now, not for keeping.
     pub timed_to_upload: bool,
+    /// A question went unanswered (LRCLIB couldn't be reached): what was found is for
+    /// showing now, and none found means "couldn't tell", not "no words". Never kept.
+    pub unsure: bool,
 }
 
 /// Whether the upload a song will be heard from is known yet (always, for a song
@@ -114,7 +123,9 @@ pub fn upload_known(t: &Track) -> bool {
 /// can be asked.
 pub fn fetch_heard(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync)) -> Found {
     let mut found = Found::default();
-    found.lines = find(t, spotify, &mut found.heard, &mut found.source, &mut found.timed_to_upload);
+    let unsure = std::sync::atomic::AtomicBool::new(false);
+    found.lines = find(t, spotify, &mut found.heard, &mut found.source, &mut found.timed_to_upload, &unsure);
+    found.unsure = unsure.into_inner();
     found
 }
 
@@ -170,7 +181,7 @@ pub fn sung(line: &str, start: u32, end: Option<u32>, pos: u32, heard: &[(u32, S
     }).count())
 }
 
-fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), heard: &mut Vec<(u32, String)>, source: &mut &'static str, known: &mut bool) -> Vec<Line> {
+fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), heard: &mut Vec<(u32, String)>, source: &mut &'static str, known: &mut bool, unsure: &std::sync::atomic::AtomicBool) -> Vec<Line> {
     let secs = (t.duration_ms / 1000) as f64;
     // Songs that have no words to look for have none whichever upload plays: known as
     // final (and noted), else the song was asked about again every second it played.
@@ -213,6 +224,13 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), heard
         Some((timed as i64 * 1000 + same_title as i64 * 100 + same_artist as i64 * 50 - off as i64, timed))
     };
     let best = |found: Vec<Value>| found.into_iter().filter_map(|v| rank(&v).map(|r| (r, v))).max_by_key(|(r, _)| r.0).and_then(|((_, timed), v)| parse(&v, timed));
+    // (Any question unanswered makes the whole answer unsure: see `Found::unsure`.)
+    let get = |path: &str| {
+        get(path).unwrap_or_else(|()| {
+            unsure.store(true, std::sync::atomic::Ordering::Relaxed);
+            None
+        })
+    };
     let list = |path: String| get(&path).and_then(|v| v.as_array().cloned()).unwrap_or_default();
 
     // A video is rarely cut like the record: a skit first, a longer ending. Its own
