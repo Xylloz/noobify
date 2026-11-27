@@ -74,14 +74,26 @@ pub fn deal(hints: &[Hint], cur: Option<usize>, now: u64, random: &mut dyn FnMut
         // that leaves the rest still able to keep apart (no artist with more than half
         // of what is left); failing that, the first of another artist; else the first.
         let n = left.len() - 1;
+        // (The two artists with the most songs left, once a step: each candidate is
+        // then checked at once, not against every artist, so a long list with one
+        // artist through much of it still deals in a blink.)
+        let (mut top, mut most, mut second) = ("", 0, 0);
+        for (a, c) in &count {
+            if *c > most {
+                (top, most, second) = (*a, *c, most);
+            } else if *c > second {
+                second = *c;
+            }
+        }
         let fits = |artist: &str| {
-            count.iter().all(|(a, c)| {
-                let c = if *a == artist { c - 1 } else { *c };
-                c <= (n + (*a != artist) as usize) / 2
-            })
+            let own = count.get(artist).copied().unwrap_or(0).saturating_sub(1);
+            let others = if artist == top { second } else { most };
+            own <= n / 2 && others <= (n + 1) / 2
         };
         let other = |&&i: &&usize| prev != Some(hints[i].artist.as_str()) || hints[i].artist.is_empty();
-        let pick = left.iter().position(|i| other(&i) && fits(&hints[*i].artist)).or_else(|| left.iter().position(|i| other(&i))).unwrap_or(0);
+        // (When one artist has too many left for any song to fit, none is looked for.)
+        let any_fits = most <= (n + 1) / 2 || (most.saturating_sub(1) <= n / 2 && second <= (n + 1) / 2);
+        let pick = left.iter().position(|i| any_fits && other(&i) && fits(&hints[*i].artist)).or_else(|| left.iter().position(|i| other(&i))).unwrap_or(0);
         let i = left.remove(pick);
         let artist = hints[i].artist.as_str();
         if let Some(c) = count.get_mut(artist) {
@@ -120,6 +132,17 @@ mod tests {
         let mut seen = order.to_vec();
         seen.sort_unstable();
         seen == (0..n).collect::<Vec<_>>()
+    }
+
+    #[test]
+    fn a_long_list_mostly_one_artist_deals_at_once() {
+        // 6,000 songs, most by one artist, the rest by 2,000 others (checking every
+        // artist for every song passed over, each step, made this far too slow).
+        let hints: Vec<Hint> = (0..6_000).map(|i| if i % 5 < 3 { by("one") } else { by(&format!("a{}", i % 2_000)) }).collect();
+        let start = std::time::Instant::now();
+        let order = deal(&hints, Some(0), NOW, &mut dice(7));
+        assert!(is_permutation(&order, hints.len()));
+        assert!(start.elapsed() < std::time::Duration::from_secs(3), "{:?}", start.elapsed());
     }
 
     #[test]
