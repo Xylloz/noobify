@@ -449,6 +449,12 @@ check(oldl, "an older knock let into a newer host's room comes in as it always d
 await say(nhost, { remove: "newone000001" });
 check(last(nl, "removed")?.removed === true && nl.readyState === 3 && last(nhost, "left")?.left === "newone000001", "revoked: one the host puts out is told, let go, and said to have left");
 check(!(await open("as=listener", { "X-Noobify-Token": mine, "X-Noobify-By": "newone000001" })) && status === 403, "revoked: and can't come back on their token");
+// What they sent as they were let go, reaching the relay after: handed on, it reached
+// the host after it was told they left, and a hello put them back in its party.
+nhost.got.length = 0;
+await say(nl, { ask: { do: "hello", by: "newone000001", name: "Zoë", st: "playing" } });
+await say(nl, { ask: { do: "next", by: "newone000001", seq: 9 } });
+check(!last(nhost, "ask"), "revoked: nothing they sent as they were let go goes on to the host");
 check(!(await open("as=listener", { "X-Noobify-Token": mine, "X-Noobify-By": "someone00002" })), "revoked: not even as someone else");
 // Put out in an older host's room, where the room's own token can't be taken back
 // from one alone: kept out by who they are, a blocked one too.

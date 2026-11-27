@@ -1171,7 +1171,11 @@ impl Hosting {
         if let Some(from) = v["from"].as_str().filter(|_| v["pass"].is_object()) {
             crate::member_stats::heard(&v["pass"], from);
         }
-        if v["ask"]["do"] == "hello" && newer(&mut self.seqs, &v["ask"]) {
+        // (Nothing of one blocked in this party is heard: a hello they sent as they were
+        // put out, still on its way, would put them back in it. See `BLOCKED_IDS`.)
+        if from_blocked(&v["ask"]) {
+            note("a word from someone blocked in this party: paid no mind");
+        } else if v["ask"]["do"] == "hello" && newer(&mut self.seqs, &v["ask"]) {
             let by = v["ask"]["by"].as_str().unwrap_or_default();
             // A listener's first hello on a connection carries their picture (or none):
             // the relay knows that connection by it, and their place in line is said
@@ -1389,6 +1393,19 @@ static BLOCKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// by one is asked about, though it brings the invite link's pass.
 static PUT_OUT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Those the host blocked in this party, by their id in it (as `remove` has them): what
+/// they said is paid no mind from then on. The relay may hand on an ask of theirs after
+/// it said they left (sent as they were put out), or before it hears of the block at all;
+/// a hello among them would put them back in the party (see `hello`). (Their id is their
+/// noobify's own for the party, which the relay keeps out from then on too.)
+static BLOCKED_IDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Whether a listener's ask (as the relay hands it on, `by` the id they ask by) is from
+/// someone blocked in this party.
+fn from_blocked(ask: &Value) -> bool {
+    ask["by"].as_str().is_some_and(|by| BLOCKED_IDS.lock().unwrap().contains(&public_id(by)))
+}
+
 /// The host puts the member `id` (their id in the party) out of it: the relay takes back
 /// the token they came in with and lets them go, and they are told. `block`: knocks by
 /// their name are turned down for the rest of the party too.
@@ -1402,6 +1419,7 @@ pub fn remove(id: &str, block: bool) {
     drop(roster);
     if block {
         BLOCKED.lock().unwrap().push(m.name.to_lowercase());
+        BLOCKED_IDS.lock().unwrap().push(id.to_owned());
     } else {
         PUT_OUT.lock().unwrap().push(m.name.to_lowercase());
     }
@@ -2382,6 +2400,7 @@ fn party_over() {
     ROSTER.lock().unwrap().clear();
     ADDED.lock().unwrap().clear();
     BLOCKED.lock().unwrap().clear();
+    BLOCKED_IDS.lock().unwrap().clear();
     PUT_OUT.lock().unwrap().clear();
     REMOVING.lock().unwrap().clear();
     ADDS.lock().unwrap().clear();
@@ -4620,6 +4639,26 @@ mod tests {
         assert!(super::OUTBOX.lock().unwrap().iter().any(|m| m["remove"] == old && m["block"] == true));
         assert!(super::always_goes(&json!({"remove": old})));
         assert!(!super::ROSTER.lock().unwrap().iter().any(|(b, _)| b == old));
+        // Blocked, their words still on the way never put them back: a hello sent as they
+        // were put out, handed on before the relay heard of the block, or after it said
+        // they left (as an e2e run saw, 1.6 s on); with their picture, as a first hello
+        // on a connection has it; or from the same noobify on another connection.
+        let seq = std::cell::Cell::new(100);
+        let late = |extra: serde_json::Value| {
+            seq.set(seq.get() + 1);
+            let mut ask = json!({"do": "hello", "by": old, "name": "Old", "seq": seq.get()});
+            ask.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            json!({"ask": ask}).to_string()
+        };
+        let in_it = || super::ROSTER.lock().unwrap().iter().any(|(b, m)| b == old || m.id == super::public_id(old));
+        hosting.heard(&late(json!({"st": super::PLAYING})));
+        assert!(!in_it(), "a hello on its way as they were blocked");
+        hosting.heard(&json!({"left": old}).to_string());
+        hosting.heard(&late(json!({"pic": null})));
+        assert!(!in_it(), "a hello the relay hands on after it said they left");
+        hosting.heard(&late(json!({"lead": true, "sync": true, "ready": "youtube:x"})));
+        assert!(!in_it() && !super::SYNCED.lock().unwrap().iter().any(|(b, _)| b == old), "nor counted as one to start songs with");
+        assert!(super::from_blocked(&json!({"do": "song", "by": old})) && !super::from_blocked(&json!({"do": "song", "by": c})), "nor is anything else they ask done");
         // Blocked: a knock by their name (whatever is hidden in it) is turned down unasked.
         hosting.heard(&json!({"knock": {"id": "k1", "name": "OLD\u{202e}"}}).to_string());
         assert!(super::OUTBOX.lock().unwrap().iter().any(|m| m["no"] == "k1"));
