@@ -2009,12 +2009,65 @@ pub(crate) const CHECKS_URL: &str = "https://music.youtube.com/youtubei/v1/playe
 /// and music video's, beside the songs themselves, and none of them counted by `pace`.
 const CHECKS_AN_HOUR: usize = 60;
 
-/// How many of the hour's checks only the songs played may have: what a song's own
-/// upload is, which decides whether Now Playing shows its music video. What is
-/// suggested (Home's shelves, the crates, a search's rows) checks the rest. Home built
-/// once from a fresh start wanted more than the whole hour's, and every song played
-/// after it, a party's among them, then went without its video.
+/// How many of the hour's checks only the song playing may have (see `Spend`): what
+/// its own upload is, which decides whether Now Playing shows its music video, and
+/// what the candidates for its video are. What is suggested (Home's shelves, the
+/// crates, a search's rows) checks the rest. Home built once from a fresh start wanted
+/// more than the whole hour's, and every song played after it, a party's among them,
+/// then went without its video.
 pub(crate) const CHECKS_KEPT_FOR_SONGS: usize = 20;
+
+/// How many checks one song playing may take an hour, retries included, from the
+/// first forty or the last `CHECKS_KEPT_FOR_SONGS`: no one song drains either. Most
+/// songs need one: what their own upload is. A song whose upload is the label's audio
+/// (and every Spotify or catalogue song, by the upload its audio came from) needs that
+/// one and its video's candidates, of which `video::find_picture` tries the likeliest
+/// three: four. Past it the song asks nothing more that hour: its video is "not known
+/// yet", looked for again once it may ask (never settled as none for it). So the
+/// twenty kept serve five songs an hour at the very worst, and twenty needing one.
+pub(crate) const CHECKS_A_SONG: usize = 4;
+
+/// Whose share of the hour's checks a question about a video takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Spend<'a> {
+    /// For anything but the song playing (a shelf's or a search's rows, a song to
+    /// come): never the last `CHECKS_KEPT_FOR_SONGS` of the hour's.
+    Listed,
+    /// For the song playing now (its uri): its own upload and its video's candidates,
+    /// which may take the last ones, `CHECKS_A_SONG` an hour at most.
+    Playing(&'a str),
+}
+
+/// The checks each song playing took (its uri, when), for `CHECKS_A_SONG`.
+static SONG_CHECKS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+/// Leave to ask YouTube Music's player what one video is, from `spend`'s share (see
+/// `Spend`, and `player_check`).
+pub(crate) fn player_check_for(spend: Spend) -> Option<crate::limits::Pass> {
+    let Spend::Playing(uri) = spend else { return player_check(CHECKS_KEPT_FOR_SONGS) };
+    // (Held while the check is taken: candidates are asked about at once.)
+    let mut taken = SONG_CHECKS.lock().unwrap();
+    let now = crate::now_secs();
+    taken.retain(|(_, at)| *at + 3600 > now);
+    if taken.iter().filter(|(u, _)| u == uri).count() >= CHECKS_A_SONG {
+        return None;
+    }
+    let pass = player_check(0)?;
+    taken.push((uri.to_owned(), now));
+    Some(pass)
+}
+
+/// How many checks `spend` may still take now.
+pub(crate) fn checks_left_for(spend: Spend) -> usize {
+    match spend {
+        Spend::Playing(uri) => {
+            let now = crate::now_secs();
+            let mine = SONG_CHECKS.lock().unwrap().iter().filter(|(u, at)| u == uri && *at + 3600 > now).count();
+            checks_left(0).min(CHECKS_A_SONG.saturating_sub(mine))
+        }
+        Spend::Listed => checks_left(CHECKS_KEPT_FOR_SONGS),
+    }
+}
 
 /// The checks asked in the last 60 minutes (when each), and until when YouTube Music's
 /// player is left alone after refusing them (unix seconds). Kept in the profile, so
@@ -3101,7 +3154,7 @@ fn ask_songs(query: &str) -> Vec<Track> {
     if !unknown.is_empty() && !refused() && pace() == Pace::Calm {
         crate::jobs::later(crate::jobs::Pri::Idle, move || {
             for some in unknown.chunks(4) {
-                std::thread::scope(|s| some.iter().for_each(|id| drop(s.spawn(move || crate::video::listed_kind(id)))));
+                std::thread::scope(|s| some.iter().for_each(|id| drop(s.spawn(move || crate::video::kind(id, Spend::Listed)))));
             }
         });
     }
@@ -3113,7 +3166,9 @@ fn ask_songs(query: &str) -> Vec<Track> {
 /// Only what YouTube itself marks as an official music video counts, and it has to
 /// name the artist and the title as `fit_of` asks of any upload (its length is left
 /// out of that: a video is often cut longer than the record). `None` when YouTube
-/// could not be asked, which is not the same as there being none.
+/// could not be asked, which is not the same as there being none. With them, whether
+/// every candidate asked about was answered for: if not, finding none of these is no
+/// "none" (one unanswered may be the video).
 ///
 /// The likeliest is the most watched (of a song's official uploads, its music video
 /// is the one people watch; a vertical cut or a "making of" trails far behind), on
@@ -3122,7 +3177,7 @@ fn ask_songs(query: &str) -> Vec<Track> {
 /// or an extended cut goes behind the video proper. One titled as the audio, the
 /// lyrics or a visualiser is the record with a still or words over it: those come
 /// after every real video, for a song that has nothing else.
-pub(crate) fn official_videos(artist: &str, title: &str, secs: u32) -> Option<Vec<(String, u32)>> {
+pub(crate) fn official_videos(artist: &str, title: &str, secs: u32, spend: Spend) -> Option<(Vec<(String, u32)>, bool)> {
     let query = format!("{artist} - {title}");
     // YouTube's own search knows each upload's full title ("... (Official Video)");
     // YouTube Music's knows what each one is. Asked at once.
@@ -3162,26 +3217,25 @@ pub(crate) fn official_videos(artist: &str, title: &str, secs: u32) -> Option<Ve
     found.sort_by(|a, b| b.0.total_cmp(&a.0));
     // Most are known from the listing; the first few of the rest are asked about.
     let asked: Vec<&String> = found.iter().map(|f| &f.1).filter(|id| crate::video::known_kind(id).is_none()).take(6).collect();
-    ask_candidate_kinds(&asked);
+    ask_candidate_kinds(&asked, spend);
     let unsaid = asked.iter().any(|id| crate::video::known_kind(id).is_none());
     found.retain(|(_, id, _)| crate::video::known_kind(id) == Some(crate::video::Kind::Video));
     // (With none found and some not answered for, there may yet be one.)
-    (!found.is_empty() || !unsaid).then(|| found.into_iter().map(|(_, id, secs)| (id, secs)).collect())
+    (!found.is_empty() || !unsaid).then(|| (found.into_iter().map(|(_, id, secs)| (id, secs)).collect(), !unsaid))
 }
 
-/// Asks what these uploads are, at once: candidates for a song's music video, none of
-/// them the song played. So they are asked from the checks what is suggested may use,
-/// never from the last of the hour's, which are the songs' own (see
-/// `CHECKS_KEPT_FOR_SONGS`): six candidates a song took six of those.
-fn ask_candidate_kinds(ids: &[&String]) {
-    std::thread::scope(|s| ids.iter().for_each(|id| drop(s.spawn(|| crate::video::listed_kind(id)))));
+/// Asks what these uploads are, at once: candidates for a song's music video, from
+/// `spend`'s share. For the song playing they may take the last of the hour's, within
+/// its `CHECKS_A_SONG` (before, six candidates a song took six of those, any song).
+fn ask_candidate_kinds(ids: &[&String], spend: Spend) {
+    std::thread::scope(|s| ids.iter().for_each(|id| drop(s.spawn(move || crate::video::kind(id, spend)))));
 }
 
 /// What YouTube says the upload a YouTube song plays from is. When it will not say
 /// that of the one upload (it refuses those questions for hours at a time, while its
 /// searches go on answering), a search for the song is asked instead: the song is
 /// nearly always in its own listing, where every row says what it is.
-pub(crate) fn kind_of(track: &Track) -> Option<crate::video::Kind> {
+pub(crate) fn kind_of(track: &Track, spend: Spend) -> Option<crate::video::Kind> {
     // For testing a song whose first ask fails (as when YouTube refuses it):
     // `--fail-kind-once` makes the first ask of the run come back unanswered, asking
     // nothing.
@@ -3194,7 +3248,7 @@ pub(crate) fn kind_of(track: &Track) -> Option<crate::video::Kind> {
         }
     }
     let id = video_id(track);
-    crate::video::kind(&id).or_else(|| {
+    crate::video::kind(&id, spend).or_else(|| {
         let query = format!("{} {}", track.artists, track.name);
         std::thread::scope(|s| {
             s.spawn(|| music_videos(&query));
@@ -5165,28 +5219,51 @@ pub(crate) mod gate_tests {
         CHECKS.with(|checks, _| *checks = kept);
     }
 
-    /// The checks kept for the songs played go only to a played song's own upload:
-    /// the candidates for its music video (other uploads) never touch them, however
-    /// many there are, while the song's own upload still may.
+    /// The checks kept for the song playing (the last twenty of the hour's) go to it
+    /// alone: anything else (a song to come, a shelf's rows) asks from the first forty
+    /// only. A song takes `CHECKS_A_SONG` an hour at most from either, retries
+    /// included, and past them leaves the rest to the next.
     #[test]
-    fn candidates_for_a_video_leave_the_songs_checks_alone() {
+    fn the_kept_checks_go_to_the_song_playing_four_a_song() {
         let _lock = limits::tests::lock();
         limits::tests::open(&limits::YOUTUBE);
         let kept = CHECKS.with(|checks, _| checks.clone());
-        // Only the songs' share is left.
         let now = crate::now_secs();
+        // Only the songs' twenty are left.
         CHECKS.with(|checks, _| {
             *checks = crate::limits::Hour::default();
             (0..CHECKS_AN_HOUR - CHECKS_KEPT_FOR_SONGS).for_each(|_| checks.add(now));
         });
         let used = || CHECKS.with(|checks, _| checks.count());
-        let candidates: Vec<String> = (0..6).map(|i| format!("candidat{i:03}")).collect();
-        ask_candidate_kinds(&candidates.iter().collect::<Vec<_>>());
-        // (Before, each was `video::kind`, which spent six of the songs' twenty.)
-        assert_eq!(used(), CHECKS_AN_HOUR - CHECKS_KEPT_FOR_SONGS, "a candidate took one of the songs' checks");
-        // The played song's own upload may.
-        assert!(crate::video::kind("ownupload01").is_none());
-        assert_eq!(used(), CHECKS_AN_HOUR - CHECKS_KEPT_FOR_SONGS + 1);
+        let at_first = used();
+        // Not the song playing (a song to come, a shelf's rows): not one of them.
+        let ids: Vec<String> = (0..6).map(|i| format!("listedkd{i:03}")).collect();
+        ask_candidate_kinds(&ids.iter().collect::<Vec<_>>(), Spend::Listed);
+        assert!(crate::video::kind("listedown01", Spend::Listed).is_none());
+        assert_eq!(used(), at_first, "only the song playing may take the kept checks");
+        assert_eq!(checks_left_for(Spend::Listed), 0);
+        // The song playing: its own upload, then its video's candidates, four in all.
+        let song = "spotify:track:keptcheckssong1";
+        assert!(crate::video::kind("keptown0001", Spend::Playing(song)).is_none());
+        let candidates: Vec<String> = (0..6).map(|i| format!("keptcand{i:03}")).collect();
+        ask_candidate_kinds(&candidates.iter().collect::<Vec<_>>(), Spend::Playing(song));
+        assert_eq!(used(), at_first + CHECKS_A_SONG, "the song's four, not seven");
+        // Its retries count toward the same four: none left for it.
+        assert_eq!(checks_left_for(Spend::Playing(song)), 0);
+        assert!(crate::video::kind("keptown0002", Spend::Playing(song)).is_none());
+        assert!(crate::video::kind("keptcand005", Spend::Playing(song)).is_none());
+        assert_eq!(used(), at_first + CHECKS_A_SONG);
+        // The next song still has its own.
+        let next = "youtube:keptcheckssong2";
+        assert_eq!(checks_left_for(Spend::Playing(next)), CHECKS_A_SONG);
+        assert_eq!(checks_left(0), CHECKS_KEPT_FOR_SONGS - CHECKS_A_SONG);
+        assert!(crate::video::kind("keptnext001", Spend::Playing(next)).is_none());
+        assert_eq!(used(), at_first + CHECKS_A_SONG + 1);
+        // Nor from the first forty, free again: its four count wherever they came from.
+        CHECKS.with(|checks, _| *checks = crate::limits::Hour::default());
+        assert!(crate::video::kind("keptown0003", Spend::Playing(song)).is_none());
+        assert_eq!(used(), 0);
+        assert_eq!(checks_left_for(Spend::Playing(next)), CHECKS_A_SONG - 1);
         CHECKS.with(|checks, _| *checks = kept);
     }
 
@@ -5212,10 +5289,10 @@ pub(crate) mod gate_tests {
         assert!(chapters("zzzzzzzzzz4").is_empty());
         assert!(music_videos("gate test words").is_none_or(|v| v.is_empty()));
         assert!(search_songs("gate test words").is_empty());
-        assert!(official_videos("Gate Artist", "Gate Song", 200).is_none_or(|v| v.is_empty()));
+        assert!(official_videos("Gate Artist", "Gate Song", 200, Spend::Playing("youtube:gatetest")).is_none_or(|(v, _)| v.is_empty()));
         assert!(music_only(vec![song.clone()]).len() <= 1);
         assert!(crate::captions::fetch("zzzzzzzzzz5").is_none());
-        assert!(crate::video::kind("zzzzzzzzzz6").is_none());
+        assert!(crate::video::kind("zzzzzzzzzz6", Spend::Playing("youtube:zzzzzzzzzz6")).is_none());
         assert!(sound_search("gate test words", 5).is_empty());
         // The song itself, as a click on it starts it (and the bank fetches it). (Not
         // `ensure` itself, which keeps what comes in the song bank of the profile.)

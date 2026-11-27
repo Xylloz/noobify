@@ -34,6 +34,7 @@
 //! song's audio in the bank and asked once.
 
 use std::collections::{HashMap, VecDeque};
+use crate::youtube::Spend;
 use std::io::Read;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -95,23 +96,13 @@ pub fn known_kind(id: &str) -> Option<Kind> {
     kinds(|all| all.get(id).copied())
 }
 
-/// What this upload is, asking YouTube when it is not known yet. `None` when it could
-/// not be asked.
-pub fn kind(id: &str) -> Option<Kind> {
-    kind_within(id, 0)
-}
-
-/// `kind`, for an upload only listed (a search's row), not played: not asked from the
-/// last of the hour's checks, which are the songs' (see `CHECKS_KEPT_FOR_SONGS`).
-pub fn listed_kind(id: &str) -> Option<Kind> {
-    kind_within(id, crate::youtube::CHECKS_KEPT_FOR_SONGS)
-}
-
-fn kind_within(id: &str, kept: usize) -> Option<Kind> {
+/// What this upload is, asking YouTube when it is not known yet, from `spend`'s share
+/// of the hour's checks (see `youtube::Spend`). `None` when it could not be asked.
+pub fn kind(id: &str, spend: Spend) -> Option<Kind> {
     if let Some(known) = known_kind(id) {
         return Some(known);
     }
-    let pass = crate::youtube::player_check(kept)?;
+    let pass = crate::youtube::player_check_for(spend)?;
     crate::youtube::asked("kind");
     let body = serde_json::json!({ "videoId": id, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en" } } });
     let v = crate::youtube::ask_youtube(&pass, &format!("{}?prettyPrint=false", crate::youtube::CHECKS_URL), Some(&body), 8)?;
@@ -141,8 +132,8 @@ pub fn known_video(track: &Track) -> Option<bool> {
 
 /// Whether YouTube lists this video as an official music video, as opposed to a
 /// still cover ("art track") or someone's upload. `None` when it could not be asked.
-pub fn is_music_video(id: &str) -> Option<bool> {
-    kind(id).map(|kind| kind == Kind::Video)
+pub fn is_music_video(id: &str, spend: Spend) -> Option<bool> {
+    kind(id, spend).map(|kind| kind == Kind::Video)
 }
 
 /// The picture for a song: which video, and where the song lies in it. Each piece is
@@ -1067,12 +1058,14 @@ impl Retries {
 /// top of this file). A song that is itself the video's upload has it by nature. Takes
 /// a few seconds the first time a song is asked about, and is read from a note after
 /// that.
-pub fn picture_for(track: &Track) -> Found {
-    find_picture(track, &mut |line| crate::trace(&format!("video: {line}")))
+/// What is asked takes `spend`'s share of the hour's checks: the song playing's, for
+/// the song playing (see `youtube::Spend`).
+pub fn picture_for(track: &Track, spend: Spend) -> Found {
+    find_picture(track, spend, &mut |line| crate::trace(&format!("video: {line}")))
 }
 
 /// `picture_for`, telling `say` how it went.
-pub fn find_picture(track: &Track, say: &mut dyn FnMut(String)) -> Found {
+pub fn find_picture(track: &Track, spend: Spend, say: &mut dyn FnMut(String)) -> Found {
     // Every step below asks YouTube something; while it refuses this computer, asking
     // only keeps that going.
     if crate::youtube::holding_extras() {
@@ -1086,9 +1079,13 @@ pub fn find_picture(track: &Track, say: &mut dyn FnMut(String)) -> Found {
     };
     let (artist, title) = match &source {
         crate::youtube::Source::Video(id, _) => {
-            let said = if id.starts_with("soundcloud:") { Some(Kind::Other) } else { crate::youtube::kind_of(track) };
+            let said = if id.starts_with("soundcloud:") { Some(Kind::Other) } else { crate::youtube::kind_of(track, spend) };
             if said.is_none() {
-                say(format!("YouTube would not say what {id} is"));
+                if crate::youtube::checks_left_for(spend) == 0 {
+                    say(format!("what {id} is is not known, and no check is left for it now"));
+                } else {
+                    say(format!("YouTube would not say what {id} is"));
+                }
             }
             if let Some(settled) = by_kind(id, said) {
                 return settled;
@@ -1120,17 +1117,18 @@ pub fn find_picture(track: &Track, say: &mut dyn FnMut(String)) -> Found {
         return tried(known, true);
     }
     // No label's audio was found and the song plays from the video itself.
-    if from.len() == 11 && kind(&from) == Some(Kind::Video) {
+    if from.len() == 11 && kind(&from, spend) == Some(Kind::Video) {
         return Found::Video(Picture::own(&from));
     }
     let song_ms = Some(track.duration_ms).filter(|ms| *ms > 0).or_else(|| crate::youtube::length_of(track)).unwrap_or(0);
-    let Some(found) = crate::youtube::official_videos(&artist, &title, song_ms / 1000) else {
+    let Some((found, complete)) = crate::youtube::official_videos(&artist, &title, song_ms / 1000, spend) else {
         say(format!("YouTube could not be asked for the video of {title}"));
         return Found::Unsure;
     };
     say(format!("{} official video(s) for {artist} - {title}: {found:?}", found.len()));
     let song = crate::youtube::decode_mono(&audio, 0, 1200, RATE);
-    let (mut picture, mut sure) = (None, true);
+    // (With a candidate unanswered for, none of these lining up is no "none".)
+    let (mut picture, mut sure) = (None, complete);
     // (Three at most, the likeliest first: each is a request of YouTube.)
     for (id, secs) in found.iter().filter(|(id, secs)| *id != from && *secs <= 1200).take(3) {
         if crate::youtube::refused() {

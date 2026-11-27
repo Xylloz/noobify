@@ -228,7 +228,7 @@ pub fn run() {
     if let Some(id) = crate::args::all().skip_while(|a| a != "--video-test").nth(1) {
         // Plays a music video against a pretend clock (from one minute in, jumping to
         // two and a half minutes half-way) and reports how the pictures kept up.
-        println!("official music video: {:?}", crate::video::is_music_video(&id));
+        println!("official music video: {:?}", crate::video::is_music_video(&id, crate::youtube::Spend::Playing(&format!("youtube:{id}"))));
         let begun = std::time::Instant::now();
         let video = crate::video::Video::open(&id, 60_000, 540.0, || {});
         let (mut shown, mut first, mut late) = (0, None, 0u32);
@@ -333,7 +333,7 @@ pub fn run() {
             println!("  {} {:>4}s {} | {} [{kind:?}]", if crate::youtube::same_recording(&track, t) { "folded" } else { "kept  " }, t.duration_ms / 1000, t.name, t.artists);
         }
         let begun = std::time::Instant::now();
-        let picture = crate::video::find_picture(&track, &mut |line| println!("video: {line}"));
+        let picture = crate::video::find_picture(&track, crate::youtube::Spend::Playing(&track.uri), &mut |line| println!("video: {line}"));
         println!("audio from {:?}; picture: {picture:?} ({:.1}s)", crate::youtube::matched_id(&track), begun.elapsed().as_secs_f32());
         return;
     }

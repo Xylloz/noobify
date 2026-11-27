@@ -3538,7 +3538,7 @@ impl App {
             video::Look::Ask => {
                 let (tx, ctx, track) = (self.tx.clone(), ctx.clone(), track.clone());
                 std::thread::spawn(move || {
-                    let _ = tx.send(Msg::VideoKind(track.uri.clone(), video::picture_for(&track)));
+                    let _ = tx.send(Msg::VideoKind(track.uri.clone(), video::picture_for(&track, youtube::Spend::Playing(&track.uri))));
                     ctx.request_repaint();
                 });
                 None
