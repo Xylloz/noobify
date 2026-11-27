@@ -301,7 +301,9 @@ enum Said {
 ///   Spotify or the catalogue put first in its answer, and five letters or more: a
 ///   record service knows who a first name means, an uploader's name may be anything.
 ///
-/// Closer beats surer: spelled the same from YouTube beats a slip from Spotify.
+/// Spelled the same from YouTube beats a slip from Spotify. But the start of the name
+/// of a record service's first answer beats a name spelled the same that it (or an
+/// uploader) answered lower: "kanye" is Kanye West, not an artist called Kanye.
 /// Nicknames the services don't answer with, and a name in another script than they
 /// spell it in ("방탄소년단" for BTS), aren't matched.
 pub fn meant_artist(q: &str, spotify: &[Card], catalogue: &[Card], uploads: &[Track]) -> Option<Meant> {
@@ -338,21 +340,27 @@ pub fn meant_artist(q: &str, spotify: &[Card], catalogue: &[Card], uploads: &[Tr
         let sub = if said == Said::SoundCloud { "SoundCloud" } else { "YouTube" };
         named.push((said, i, Card { id: link, name: channel_name(&name).to_owned(), sub: sub.into(), ..Default::default() }));
     }
-    // How closely each is meant: 0 spelled the same, 1 a slip, 2 the start of the name.
+    // How surely each is meant, the surest first:
+    // 0 spelled the same, and a record service's first answer;
+    // 1 the start of the name of a record service's first answer: the service put the
+    //   artist people mean by it first ("kanye" for Kanye West), above a lesser-known
+    //   artist who happens to be called just that, which it answers lower down;
+    // 2 spelled the same, anywhere else;
+    // 3 a slip of the keys.
     let close = |said: Said, at: usize, name: &str| -> Option<u8> {
         let key = name_key(name);
         if key.is_empty() {
             return None;
         }
+        let first = at == 0 && matches!(said, Said::Spotify | Said::Catalogue);
         if key == want {
-            return Some(0);
-        }
-        if length >= 4 && catalog::near(&want, &key) {
-            return Some(1);
+            return Some(if first { 0 } else { 2 });
         }
         let theirs = name_words(name);
-        let first = at == 0 && matches!(said, Said::Spotify | Said::Catalogue);
-        (first && length >= 5 && words.len() < theirs.len() && theirs.starts_with(&words)).then_some(2)
+        if first && length >= 5 && words.len() < theirs.len() && theirs.starts_with(&words) {
+            return Some(1);
+        }
+        (length >= 4 && catalog::near(&want, &key)).then_some(3)
     };
     let (how, best) = named.iter().filter_map(|n| Some(((close(n.0, n.1, &n.2.name)?, n.0, n.1), n))).min_by_key(|(how, _)| *how)?;
     // One card for one name: the surest service's (their page there), with the first
@@ -362,7 +370,7 @@ pub fn meant_artist(q: &str, spotify: &[Card], catalogue: &[Card], uploads: &[Tr
     same.sort_by_key(|n| (n.0, n.1));
     let mut card = same[0].2.clone();
     card.art = card.art.or_else(|| same.iter().find_map(|n| n.2.art.clone()));
-    Some(Meant { card, exact: how.0 == 0, on_record: matches!(same[0].0, Said::Spotify | Said::Catalogue) })
+    Some(Meant { card, exact: matches!(how.0, 0 | 2), on_record: matches!(same[0].0, Said::Spotify | Said::Catalogue) })
 }
 
 /// The artist's picture when no answer that named them had one: one seen already
@@ -601,6 +609,9 @@ pub(crate) mod tests {
             ("drake", sp(&["Drake Bell"]), "artist:Drake Bell", "the start of the name the service answered first"),
             ("kanye", sp(&["Kanye West"]), "artist:Kanye West", "the start of the name the service answered first"),
             ("kanye", sp(&["Ye", "Kanye West"]), "none", "the start of a name only counts for the service's first answer"),
+            ("kanye", sp(&["Kanye West", "Kanye"]), "artist:Kanye West", "the service's first answer beats someone it answered lower who is called just that"),
+            ("kanye", Answers { uploads: vec![upload("Kanye", false)], ..sp(&["Kanye West"]) }, "artist:Kanye West", "and beats an uploader called just that"),
+            ("kanye", Answers { catalogue: vec![artist("Kanye")], ..sp(&["Kanye West"]) }, "artist:Kanye", "a record service answering the name itself first is believed"),
             ("kanye", yt(&["Kanye West"]), "none", "an uploader's name must be typed whole"),
             ("ye", sp(&["Kanye West"]), "none", "a nickname the service doesn't answer with"),
             ("ye", sp(&["Ye"]), "artist:Ye", "two letters, spelled the same"),
