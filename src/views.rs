@@ -62,6 +62,9 @@ enum Act {
     Follow(Card, bool),
     /// Look up the next stretch of the releases in the open row.
     MoreReleases,
+    /// Check row `.0`'s next cards that are shown only once known to be music, until
+    /// `.1` more are (see `Section::unsure`).
+    CheckRow(usize, usize),
     /// Something done to a song from a file on this computer (see `local`).
     Local(Track, LocalDo),
     /// Show the page's list this way (sorted, kept to, tight: see `arrange`).
@@ -2434,23 +2437,31 @@ impl App {
                 ui.add_space(22.0);
             }
             let passed = if is_home { crate::dig::passed() } else { Vec::new() };
-            for s in &self.page.sections {
+            for (row, s) in self.page.sections.iter().enumerate() {
                 // Stretch the cards so each row exactly fills the width.
                 let width = ui.available_width();
                 let fit = (((width + CARD_GAP) / (CARD_MIN + CARD_GAP)).floor() as usize).max(1);
                 let card_w = (width - (fit - 1) as f32 * CARD_GAP) / fit as f32;
                 // Without what the listener turned down.
                 let wanted: Vec<(Kind, &Card)> = s.cards.iter().enumerate().map(|(i, c)| (s.kind_of(i), c)).filter(|(kind, c)| !crate::dig::turned_down(&passed, &c.id, if *kind == Kind::Artist { &c.name } else { &c.sub })).collect();
-                if wanted.is_empty() && !s.cards.is_empty() {
+                // (A row whose cards are all still to be checked shows, holding their
+                // places, until the check says none of them are music.)
+                let waiting = if s.check == crate::Check::Held { 0 } else { s.unsure.len() };
+                if wanted.is_empty() && (!s.cards.is_empty() || waiting == 0) {
                     continue;
                 }
                 let cards = if s.shelf { &wanted[..fit.min(wanted.len())] } else { &wanted[..] };
+                // Cards still to be checked hold their places in a shelf's row, so it
+                // doesn't jump when they come; they are checked once the row is near.
+                let held = if s.shelf { fit.saturating_sub(cards.len()).min(waiting) } else { 0 };
+                let top = ui.cursor().top();
                 if !s.title.is_empty() {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&s.title).size(19.0).strong().family(theme::bold()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            // (Or more than it holds: releases still known only by id.)
-                            let more = s.shelf && (wanted.len() > cards.len() || !s.more.is_empty());
+                            // (Or more than it holds: releases still known only by id, or
+                            // cards still to be checked.)
+                            let more = s.shelf && (wanted.len() > cards.len() || !s.more.is_empty() || !s.unsure.is_empty());
                             if more && ui.add(Label::new(RichText::new("Show all").size(12.0).monospace().color(p.dim)).sense(Sense::click())).clicked() {
                                 act = Some(Act::Open(Nav::Shelf(s.clone())));
                             }
@@ -2519,7 +2530,21 @@ impl App {
                             }
                         });
                     }
+                    for _ in 0..held {
+                        held_card(ui, card_w.floor());
+                    }
                 });
+                // Checked as far as is shown, once in sight. (Never over what the
+                // listener just did: then it is the next frame's.)
+                if let Some(want) = to_check(s, cards.len(), fit, top, ui.cursor().top(), ui.clip_rect()).filter(|_| act.is_none()) {
+                    act = Some(Act::CheckRow(row, want));
+                }
+                if !s.shelf && s.check == crate::Check::Asking {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Checking more…").color(p.dim));
+                    });
+                }
                 ui.add_space(24.0);
             }
             // A row of releases opened in full: the rest of them, a stretch at a time.
@@ -2619,6 +2644,7 @@ impl App {
             }
             Some(Act::Follow(artist, on)) => self.follow(artist, on),
             Some(Act::MoreReleases) => self.more_releases(&ctx),
+            Some(Act::CheckRow(i, want)) => self.check_row(&ctx, i, want),
             Some(song) => self.song_act(&ctx, song),
             None => {}
         }
@@ -8658,6 +8684,30 @@ fn playlist_choices(ui: &mut Ui, playlists: &[Card], name: &str, songs: impl Fn(
 /// A card: its cover, name and subtitle. Gives `Some(true)` when its play button was
 /// clicked, `Some(false)` when the card was, and the page of an artist named in the
 /// subtitle when that was.
+/// How many more of a row's cards still to be checked to have checked now, if any (see
+/// `Section::unsure`): for a shelf short of a full row, once the row (from `top` on the
+/// page) is in sight or within half a screen of it; for a row opened in full, three
+/// rows more once its end (`end`) is within a screen. Asked once: not while a check is
+/// under way, nor after one came back short.
+fn to_check(s: &crate::Section, shown: usize, fit: usize, top: f32, end: f32, view: Rect) -> Option<usize> {
+    if s.unsure.is_empty() || s.check != crate::Check::Not {
+        return None;
+    }
+    if s.shelf {
+        (shown < fit && top < view.bottom() + view.height() / 2.0).then(|| fit - shown)
+    } else {
+        (end < view.bottom() + view.height()).then(|| fit * 3)
+    }
+}
+
+/// A card's place, held while what goes there is checked: its cover's square, faint.
+fn held_card(ui: &mut Ui, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, width + 46.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(width, width)), 4.0, pal().hover);
+    }
+}
+
 fn card(ui: &mut Ui, c: &Card, kind: Kind, width: f32) -> (Option<bool>, egui::Response, Option<Nav>) {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, width + 46.0), Sense::click());
     let rect = snap(ui, rect);
@@ -8787,5 +8837,53 @@ mod fit_title_tests {
         for (title, room, shown) in table {
             assert_eq!(fit(title, *room), *shown, "{title:?} in {room}");
         }
+    }
+}
+
+#[cfg(test)]
+mod check_row_tests {
+    use super::to_check;
+    use crate::{Check, Kind, Section, shelf};
+    use eframe::egui::{Rect, pos2};
+
+    fn row(waiting: usize) -> Section {
+        let unsure = (0..waiting).map(|i| (crate::api::Card { name: format!("song {i}"), ..Default::default() }, format!("song{i:07}"))).collect();
+        Section { unsure, ..shelf("New finds", Kind::YtVideo, Vec::new()) }
+    }
+
+    /// The page's window: 800 high, scrolled `down`.
+    fn view(down: f32) -> Rect {
+        Rect::from_min_max(pos2(0.0, down), pos2(1300.0, down + 800.0))
+    }
+
+    /// A shelf's cards still to be checked are checked only once its row comes near,
+    /// only as many as fill the row, and once: not again while that is under way, nor
+    /// after it came back short.
+    #[test]
+    fn a_shelf_is_checked_once_in_sight() {
+        let mut s = row(20);
+        // Far down the page: nothing asked.
+        assert_eq!(to_check(&s, 0, 4, 3000.0, 3300.0, view(0.0)), None);
+        // Scrolled to within half a screen: the row's four.
+        assert_eq!(to_check(&s, 0, 4, 3000.0, 3300.0, view(1900.0)), Some(4));
+        // Two known already: two more.
+        assert_eq!(to_check(&s, 2, 4, 100.0, 400.0, view(0.0)), Some(2));
+        // A full row asks nothing, however much waits.
+        assert_eq!(to_check(&s, 4, 4, 100.0, 400.0, view(0.0)), None);
+        s.check = Check::Asking;
+        assert_eq!(to_check(&s, 0, 4, 100.0, 400.0, view(0.0)), None);
+        s.check = Check::Held;
+        assert_eq!(to_check(&s, 0, 4, 100.0, 400.0, view(0.0)), None);
+        // Nothing waiting: nothing to ask.
+        assert_eq!(to_check(&row(0), 0, 4, 100.0, 400.0, view(0.0)), None);
+    }
+
+    /// A row opened in full ("Show all", a crate) checks three rows more each time its
+    /// end comes within a screen.
+    #[test]
+    fn a_row_opened_in_full_checks_as_it_is_scrolled() {
+        let s = Section { shelf: false, ..row(30) };
+        assert_eq!(to_check(&s, 8, 4, 100.0, 1700.0, view(0.0)), None);
+        assert_eq!(to_check(&s, 8, 4, 100.0, 1700.0, view(500.0)), Some(12));
     }
 }

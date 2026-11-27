@@ -1109,77 +1109,174 @@ fn mix_now(id: &str) -> Vec<Track> {
 
 /// The part of a video title worth searching for: no "(Official Video)" and the like.
 // ---- Music only: nothing that is not music is ever suggested.
+//
+// What YouTube files a video under (music, or a lecture, gameplay, a trailer, a vlog)
+// is asked of YouTube Music's player, one video a question, out of the hour's checks
+// (see `player_check`). Every answer is kept for good (music.json), and so is what a
+// free sign proves, so a video is never asked about again. The only signs taken are
+// the very answer a check gives, met somewhere it costs nothing:
+//
+// - A row of YouTube Music's own listings (its searches: `music_search`) says what the
+//   video is filed as there (`musicVideoType`), in the words of the check's answer.
+// - The question `video::kind` asks of a played song's upload (is it a music video)
+//   is the same question of the same player, and its answer says this too; so does
+//   what `video::kind` already knows of an upload: an official video or an art track
+//   is music.
+//
+// YouTube's own web listings (searches, mixes, playlists), where Home's shelves come
+// from, carry nothing that is always right, and so prove nothing here:
+// - the note beside an official artist channel's name: those channels put up tour
+//   diaries, interviews, trailers and 24/7 streams as well ("Where's Jai - Aus/NZ
+//   Tour (Brisbane)", from such a channel, was in one Home's searches);
+// - a channel named "<artist> - Topic": YouTube's own channels of a label's records are
+//   named so, but a listing shows nothing else of them (no handle, no badge, which
+//   other channels lack as well), and any channel can take the name;
+// - "VEVO" in a channel's name, for the same reason;
+// - words in a title ("(Official Video)"): reactions, covers and lessons use them.
 
-/// What YouTube files each video under, as far as it has been asked: music or not.
+/// What YouTube files each video under, as far as it has said: music or not.
 static MUSIC: Mutex<Option<std::collections::HashMap<String, bool>>> = Mutex::new(None);
 
 fn music_file() -> std::path::PathBuf {
     config::dir().join("music.json")
 }
 
-/// Whether YouTube itself files this video under Music (lectures, gameplay, vlogs and
-/// the like are filed elsewhere).
-fn filed_as_music(id: &str) -> Option<bool> {
-    let pass = player_check(CHECKS_KEPT_FOR_SONGS)?;
-    asked("music");
-    let body = serde_json::json!({ "videoId": id, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en" } } });
-    let v = ask_youtube(&pass, &format!("{CHECKS_URL}?prettyPrint=false"), Some(&body), 8)?;
-    if v["videoDetails"]["musicVideoType"].is_string() {
+fn music_map<R>(f: impl FnOnce(&mut std::collections::HashMap<String, bool>) -> R) -> R {
+    let mut all = MUSIC.lock().unwrap();
+    f(all.get_or_insert_with(|| std::fs::read(music_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()))
+}
+
+/// Puts what is now known of these videos in `all`; whether that changed anything.
+fn noted(all: &mut std::collections::HashMap<String, bool>, found: impl IntoIterator<Item = (String, bool)>) -> bool {
+    found.into_iter().fold(false, |changed, (id, is)| all.insert(id, is) != Some(is) || changed)
+}
+
+/// Remembers what YouTube said these videos are filed as, for good.
+pub(crate) fn note_music(found: impl IntoIterator<Item = (String, bool)>) {
+    let json = music_map(|all| noted(all, found).then(|| serde_json::to_vec(all).ok()).flatten());
+    if let Some(json) = json {
+        let _ = crate::config::save(music_file(), json);
+    }
+}
+
+/// What one of YouTube Music's answers says a video is: by what it files it as there
+/// (`musicVideoType`: a label's record, an official video, someone's upload of music;
+/// a podcast's episode is not music), and without that, by the category its uploader
+/// put it in. `None` when the answer says neither.
+fn filed_said(kind: Option<&str>, category: Option<&str>) -> Option<bool> {
+    match kind {
+        Some("MUSIC_VIDEO_TYPE_PODCAST_EPISODE") => Some(false),
+        Some(kind) if kind.starts_with("MUSIC_VIDEO_TYPE_") => Some(true),
+        _ => category.map(|c| c == "Music"),
+    }
+}
+
+/// What YouTube Music's player says of a video in its answer to any question about it.
+pub(crate) fn player_said(v: &Value) -> Option<bool> {
+    filed_said(v["videoDetails"]["musicVideoType"].as_str(), v["microformat"]["microformatDataRenderer"]["category"].as_str())
+}
+
+/// The videos one of YouTube Music's listings shows to be music: each row says what it
+/// is filed as. (A row that says nothing shows nothing.)
+fn music_rows(v: &Value) -> Vec<String> {
+    let mut rows = Vec::new();
+    find(v, "musicResponsiveListItemRenderer", &mut rows);
+    rows.into_iter()
+        .filter_map(|row| {
+            let id = row["playlistItemData"]["videoId"].as_str().filter(|id| id.len() == 11)?;
+            let mut said = Vec::new();
+            find(row, "musicVideoType", &mut said);
+            filed_said(said.first()?.as_str(), None)?.then(|| id.to_owned())
+        })
+        .collect()
+}
+
+/// What is known of a video without asking anything: music or not, or `None`.
+fn known_music(id: &str) -> Option<bool> {
+    // (Everything on SoundCloud is sound; there is nothing to ask.)
+    if id.starts_with("soundcloud:") {
         return Some(true);
     }
-    Some(v["microformat"]["microformatDataRenderer"]["category"].as_str()? == "Music")
+    known_from(music_map(|all| all.get(id).copied()), || crate::video::known_kind(id))
+}
+
+/// What is known of a video from what YouTube said of it here (`said`), or else from
+/// what kind of upload it said it was: an official video or a label's record is music.
+fn known_from(said: Option<bool>, kind: impl FnOnce() -> Option<crate::video::Kind>) -> Option<bool> {
+    said.or_else(|| matches!(kind(), Some(crate::video::Kind::Video | crate::video::Kind::Record)).then_some(true))
+}
+
+/// How a check of one video went.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Filed {
+    /// YouTube said: music or not.
+    Said(bool),
+    /// It was asked and gave no answer.
+    Unanswered,
+    /// It was not asked: none of the hour's checks were left for it, or YouTube is
+    /// limiting noobify.
+    Unasked,
+}
+
+/// Whether YouTube itself files this video under Music, asked of YouTube Music's player.
+fn filed_as_music(id: &str) -> Filed {
+    let Some(pass) = player_check(CHECKS_KEPT_FOR_SONGS) else { return Filed::Unasked };
+    asked("music");
+    let body = serde_json::json!({ "videoId": id, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en" } } });
+    let Some(v) = ask_youtube(&pass, &format!("{CHECKS_URL}?prettyPrint=false"), Some(&body), 8) else { return Filed::Unanswered };
+    // The answer also says what kind of upload it is, which `video::kind` would
+    // otherwise ask again for a song played from it. (Without the video's details it
+    // is a refusal, which says nothing.)
+    if let Some(details) = v["videoDetails"].as_object() {
+        let kind = details.get("musicVideoType").and_then(Value::as_str).map_or(crate::video::Kind::Other, crate::video::Kind::named);
+        crate::video::note_kinds([(id.to_owned(), kind)]);
+    }
+    player_said(&v).map_or(Filed::Unanswered, Filed::Said)
+}
+
+/// Asks about these videos at once, one question each, and remembers each answer.
+fn ask_filed(ids: &[String]) -> Vec<(String, Filed)> {
+    let answers: Vec<(String, Filed)> = std::thread::scope(|s| {
+        let jobs: Vec<_> = ids.iter().map(|id| s.spawn(move || (id.clone(), filed_as_music(id)))).collect();
+        jobs.into_iter().filter_map(|j| j.join().ok()).collect()
+    });
+    note_music(answers.iter().filter_map(|(id, a)| match a {
+        Filed::Said(is) => Some((id.clone(), *is)),
+        _ => None,
+    }));
+    answers
 }
 
 /// Which of these videos are music. Each video is asked about once, ever.
 fn music_among(ids: &[String]) -> std::collections::HashSet<String> {
-    let (mut yes, mut ask) = (std::collections::HashSet::new(), Vec::new());
-    {
-        let mut all = MUSIC.lock().unwrap();
-        let all = all.get_or_insert_with(|| std::fs::read(music_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
-        for id in ids {
-            // (Everything on SoundCloud is sound; there is nothing to ask.)
-            if id.starts_with("soundcloud:") {
-                yes.insert(id.clone());
-                continue;
-            }
-            match all.get(id) {
-                Some(true) => drop(yes.insert(id.clone())),
-                Some(false) => {}
-                None if !ask.contains(id) => ask.push(id.clone()),
-                None => {}
-            }
+    among(ids, known_music, checks_left(CHECKS_KEPT_FOR_SONGS), ask_filed)
+}
+
+/// `music_among`, with what is known, how many may be asked about and the asking given.
+fn among(ids: &[String], known: impl Fn(&str) -> Option<bool>, allowed: usize, ask: impl Fn(&[String]) -> Vec<(String, Filed)>) -> std::collections::HashSet<String> {
+    let (mut yes, mut unknown) = (std::collections::HashSet::new(), Vec::new());
+    for id in ids {
+        match known(id) {
+            Some(true) => drop(yes.insert(id.clone())),
+            Some(false) => {}
+            None if !unknown.contains(id) => unknown.push(id.clone()),
+            None => {}
         }
-    }
-    if ask.is_empty() {
-        return yes;
     }
     // These checks go to YouTube one video each, so they are kept few: four at a time,
     // within the checks' own allowance less what is kept for the songs played (see
     // `player_check`), the rest asked another hour.
-    let allowed = checks_left(CHECKS_KEPT_FOR_SONGS).min(ask.len());
-    let mut answers: Vec<(String, Option<bool>)> = ask[allowed..].iter().map(|id| (id.clone(), None)).collect();
-    for some in ask[..allowed].chunks(4) {
-        answers.extend(std::thread::scope(|s| {
-            let jobs: Vec<_> = some.iter().map(|id| s.spawn(move || (id.clone(), filed_as_music(id)))).collect();
-            jobs.into_iter().filter_map(|j| j.join().ok()).collect::<Vec<_>>()
-        }));
+    let answers: Vec<(String, Filed)> = unknown[..allowed.min(unknown.len())].chunks(4).flat_map(&ask).collect();
+    // A video not asked about (the hour's checks spent, or YouTube limiting noobify)
+    // is left out, and so is one asked about without an answer: what is suggested is
+    // never unchecked. Unless every one asked went unanswered: then the service that
+    // says is out of reach, and nothing is thrown away for it.
+    let down = answers.iter().any(|(_, a)| *a == Filed::Unanswered) && answers.iter().all(|(_, a)| matches!(a, Filed::Unanswered | Filed::Unasked));
+    if down {
+        yes.extend(unknown);
+        return yes;
     }
-    // A video that cannot be checked is left out, unless none of them could be (no
-    // connection to the service that says): then nothing is thrown away.
-    let down = answers.iter().all(|(_, a)| a.is_none());
-    let mut all = MUSIC.lock().unwrap();
-    let all = all.get_or_insert_with(Default::default);
-    for (id, answer) in answers {
-        if let Some(is) = answer {
-            all.insert(id.clone(), is);
-        }
-        if answer.unwrap_or(down) {
-            yes.insert(id);
-        }
-    }
-    if let Ok(json) = serde_json::to_vec(&*all) {
-        let _ = crate::config::save(music_file(), json);
-    }
+    yes.extend(answers.into_iter().filter(|(_, a)| *a == Filed::Said(true)).map(|(id, _)| id));
     yes
 }
 
@@ -1187,15 +1284,84 @@ fn video_id(t: &Track) -> String {
     t.uri.trim_start_matches("youtube:").to_owned()
 }
 
-/// These videos without the ones that are not music.
+/// These videos without the ones that are not music, every one not known yet checked
+/// now: for a list opened or played (a crate's songs, a playlist, a radio's batch).
 pub fn music_only(tracks: Vec<Track>) -> Vec<Track> {
     let music = music_among(&tracks.iter().map(video_id).collect::<Vec<_>>());
     tracks.into_iter().filter(|t| music.contains(&video_id(t))).collect()
 }
 
-/// These playlists without the ones that are not music. A playlist is judged by the
-/// video on its cover; one with a cover of its own, by its first video.
-fn music_lists(lists: Vec<Card>) -> Vec<Card> {
+/// A card for a shelf that is shown only once its video is known to be music, with the
+/// video that says: its own, or the one on a playlist's cover (see `list_candidates`).
+pub type Unsure = (Card, String);
+
+/// A song as a shelf's card, to be checked.
+pub fn unsure_song(t: &Track) -> Unsure {
+    (video_card(t), video_id(t))
+}
+
+/// A shelf's cards as far as is known now, asking nothing: those known to be music (in
+/// order), and those not known yet (in order), for `check_unsure` once the shelf is in
+/// sight. What is known not to be music is left out.
+pub fn music_first(items: Vec<Unsure>) -> (Vec<Card>, Vec<Unsure>) {
+    split_known(items, known_music)
+}
+
+fn split_known(items: Vec<Unsure>, known: impl Fn(&str) -> Option<bool>) -> (Vec<Card>, Vec<Unsure>) {
+    let (mut yes, mut unsure) = (Vec::new(), Vec::new());
+    for (card, id) in items {
+        match known(&id) {
+            Some(true) => yes.push(card),
+            Some(false) => {}
+            None => unsure.push((card, id)),
+        }
+    }
+    (yes, unsure)
+}
+
+/// Checks the first of a shelf's unchecked cards, in order, until `want` of them are
+/// known to be music: the cards found to be (those that became known meanwhile
+/// among them, at no cost), and the rest, still unchecked, in order. Stops short when
+/// the hour's checks (less those kept for songs) are spent or a check goes
+/// unanswered; the rest wait for another time.
+pub fn check_unsure(items: Vec<Unsure>, want: usize) -> (Vec<Card>, Vec<Unsure>) {
+    check_with(items, want, known_music, || checks_left(CHECKS_KEPT_FOR_SONGS), ask_filed)
+}
+
+fn check_with(items: Vec<Unsure>, want: usize, known: impl Fn(&str) -> Option<bool>, left: impl Fn() -> usize, ask: impl Fn(&[String]) -> Vec<(String, Filed)>) -> (Vec<Card>, Vec<Unsure>) {
+    let (mut found, mut rest) = split_known(items, &known);
+    let mut kept: Vec<Unsure> = Vec::new();
+    // A few at a time, never more than could still be wanted.
+    while found.len() < want && !rest.is_empty() {
+        let n = (want - found.len()).min(4).min(left()).min(rest.len());
+        if n == 0 {
+            break;
+        }
+        let some: Vec<Unsure> = rest.drain(..n).collect();
+        let answers = ask(&some.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>());
+        let mut stuck = false;
+        for (card, id) in some {
+            match answers.iter().find(|(a, _)| *a == id).map_or(Filed::Unasked, |(_, f)| *f) {
+                Filed::Said(true) => found.push(card),
+                Filed::Said(false) => {}
+                _ => {
+                    stuck = true;
+                    kept.push((card, id));
+                }
+            }
+        }
+        if stuck {
+            break;
+        }
+    }
+    kept.extend(rest);
+    (found, kept)
+}
+
+/// Playlists as shelf cards to check, each judged by the video on its cover, or one with
+/// a cover of its own by its first video (looked up now: a list, not a check). One
+/// with neither is left out.
+fn list_candidates(lists: Vec<Card>) -> Vec<Unsure> {
     let firsts: Vec<Option<String>> = std::thread::scope(|s| {
         let jobs: Vec<_> = lists
             .iter()
@@ -1208,8 +1374,7 @@ fn music_lists(lists: Vec<Card>) -> Vec<Card> {
             .collect();
         jobs.into_iter().map(|j| j.join().ok().flatten()).collect()
     });
-    let music = music_among(&firsts.iter().flatten().cloned().collect::<Vec<_>>());
-    lists.into_iter().zip(firsts).filter(|(_, first)| first.as_ref().is_some_and(|f| music.contains(f))).map(|(l, _)| l).collect()
+    lists.into_iter().zip(firsts).filter_map(|(l, first)| Some((l, first?))).collect()
 }
 
 fn long_card(t: &Track) -> Card {
@@ -1218,13 +1383,14 @@ fn long_card(t: &Track) -> Card {
     Card { id: watch_url(&id), name: t.name.clone(), sub: format!("{length} · {}", t.artists), art: thumb(&id), date: String::new(), by: Vec::new(), added: 0 }
 }
 
-/// What is being played a lot right now, around what the listener plays.
+/// What is being played a lot right now, around what the listener plays: shelves'
+/// cards, each shown once it is known to be music (see `music_first`).
 #[derive(Default)]
 pub struct Trending {
     /// Songs put up this month that are getting the most plays.
-    pub songs: Vec<Card>,
+    pub songs: Vec<Unsure>,
     /// Mashups, edits, remixes and flips.
-    pub flips: Vec<Card>,
+    pub flips: Vec<Unsure>,
 }
 
 /// Whether `text` credits the artist `name` (both lower case): the name as whole
@@ -1351,13 +1517,14 @@ pub fn trending(subjects: &[String], terms: &[&str], heard: &[Track]) -> Trendin
                 }
             }
         }
-        music_only(out).into_iter().take(24).collect()
+        out.truncate(24);
+        out
     };
     std::thread::scope(|s| {
         let (songs, flips) = (s.spawn(|| shelf(0)), s.spawn(|| shelf(1)));
         let songs = songs.join().unwrap_or_default();
         let flips: Vec<Track> = flips.join().unwrap_or_default().into_iter().filter(|t| !songs.iter().any(|k| k.uri == t.uri)).collect();
-        Trending { songs: songs.iter().map(video_card).collect(), flips: flips.iter().map(video_card).collect() }
+        Trending { songs: songs.iter().map(unsure_song).collect(), flips: flips.iter().map(unsure_song).collect() }
     })
 }
 
@@ -1373,9 +1540,9 @@ fn encode(q: &str) -> String {
 /// DJ sets and mixes of their songs. Each has to be YouTube's Music, name the topic,
 /// read as a mix or a set, and have been played: a search for "<artist> mix" also
 /// answers with long videos about anything (a boat refit, a rollercoaster), AI-made
-/// mixes and endless regional mashups. When YouTube cannot say which are music, none
-/// are shown rather than all.
-pub fn long_mixes(topic: &str) -> Vec<Card> {
+/// mixes and endless regional mashups. As a shelf's cards, each shown once YouTube has
+/// said it is music (see `music_first`).
+pub fn long_mixes(topic: &str) -> Vec<Unsure> {
     // YouTube's search filter: videos only, over 20 minutes.
     const LONG: &str = "EgQQARgC";
     let about = topic.to_lowercase();
@@ -1392,7 +1559,7 @@ pub fn long_mixes(topic: &str) -> Vec<Card> {
         })
         .map(|(t, _)| t)
         .collect();
-    music_only(found).iter().map(long_card).collect()
+    found.iter().map(|t| (long_card(t), video_id(t))).collect()
 }
 
 /// Whether a long video's title (lower case) says it is a mix or a set of songs, and
@@ -1418,16 +1585,17 @@ pub fn video_card(t: &Track) -> Card {
     Card { id: watch_url(id), name: t.name.clone(), sub: t.artists.clone(), art: thumb(id), date: String::new(), by: Vec::new(), added: 0 }
 }
 
-/// What YouTube adds to Home.
+/// What YouTube adds to Home: shelves' cards, each shown once it is known to be music
+/// (see `music_first`).
 #[derive(Default)]
 pub struct HomeShelves {
     /// Songs around what was played lately, by artists the listener was not just playing.
-    pub finds: Vec<Card>,
+    pub finds: Vec<Unsure>,
     /// DJ sets and long mixes around the artist played last.
-    pub long: Vec<Card>,
-    pub playlists: Vec<Card>,
+    pub long: Vec<Unsure>,
+    pub playlists: Vec<Unsure>,
     /// More like the video saved last: its title, and the songs.
-    pub saved: Option<(String, Vec<Card>)>,
+    pub saved: Option<(String, Vec<Unsure>)>,
 }
 
 /// Builds Home's YouTube shelves from the songs played lately (`seeds`, newest first,
@@ -1463,22 +1631,23 @@ pub fn home_shelves(seeds: &[Track]) -> HomeShelves {
     }
     // A few from each subject in turn, without the same cover twice (the same album
     // is often put up as several playlists).
-    let in_turn = |found: Vec<Vec<Card>>, each: usize| -> Vec<Card> {
-        let mut out: Vec<Card> = Vec::new();
+    let in_turn = |found: Vec<Vec<Unsure>>, each: usize| -> Vec<Unsure> {
+        let mut out: Vec<Unsure> = Vec::new();
         for i in 0..each {
-            for c in found.iter().filter_map(|f| f.get(i)) {
-                if !out.iter().any(|k| k.id == c.id || (c.art.is_some() && k.art == c.art) || k.name.eq_ignore_ascii_case(&c.name)) {
-                    out.push(c.clone());
+            for (c, by) in found.iter().filter_map(|f| f.get(i)) {
+                if !out.iter().any(|(k, _)| k.id == c.id || (c.art.is_some() && k.art == c.art) || k.name.eq_ignore_ascii_case(&c.name)) {
+                    out.push((c.clone(), by.clone()));
                 }
             }
         }
         out
     };
     std::thread::scope(|s| {
-        let mixes: Vec<_> = seeds.iter().take(5).map(|seed| s.spawn(|| music_only(video_of(seed).map(|id| mix(&id)).unwrap_or_default()))).collect();
+        // (None of it checked here: each card is, once its shelf is in sight.)
+        let mixes: Vec<_> = seeds.iter().take(5).map(|seed| s.spawn(|| video_of(seed).map(|id| mix(&id)).unwrap_or_default())).collect();
         let long: Vec<_> = subjects.iter().take(5).map(|about| s.spawn(move || long_mixes(about))).collect();
         let lists: Vec<_> = subjects.iter().map(|about| s.spawn(move || playlists(about))).collect();
-        let more = s.spawn(|| saved.last().map(|last| (last.name.clone(), music_only(mix(last.uri.trim_start_matches("youtube:"))))));
+        let more = s.spawn(|| saved.last().map(|last| (last.name.clone(), mix(last.uri.trim_start_matches("youtube:")))));
         let mixes: Vec<Vec<Track>> = mixes.into_iter().map(|j| j.join().unwrap_or_default()).collect();
         // The mixes take turns; one song per artist, and none by artists just played.
         let mut artists = std::collections::HashSet::new();
@@ -1486,12 +1655,12 @@ pub fn home_shelves(seeds: &[Track]) -> HomeShelves {
         for i in 0..mixes.iter().map(Vec::len).max().unwrap_or(0) {
             for t in mixes.iter().filter_map(|m| m.get(i)) {
                 if !is_saved(t) && !known(t) && artists.insert(lead(t)) && finds.len() < 24 {
-                    finds.push(video_card(t));
+                    finds.push(unsure_song(t));
                 }
             }
         }
         let saved_shelf = more.join().ok().flatten().map(|(name, songs)| {
-            let cards: Vec<Card> = songs.iter().filter(|t| !is_saved(t) && !finds.iter().any(|f| f.id == video_card(t).id)).take(20).map(video_card).collect();
+            let cards: Vec<Unsure> = songs.iter().filter(|t| !is_saved(t) && !finds.iter().any(|(f, _)| f.id == video_card(t).id)).take(20).map(unsure_song).collect();
             (topic_of(&name), cards)
         });
         let long = in_turn(long.into_iter().map(|j| j.join().unwrap_or_default()).collect(), 4);
@@ -1606,30 +1775,36 @@ pub fn playlist_counted(url: &str) -> Vec<(Track, u64)> {
 }
 
 /// Playlists matching `topic`, as YouTube lists them, none checked for being music:
-/// for a picture of a kind of music (a crate's cover), which a check of each list
-/// would cost more of the hour's checks than it is worth (see `CHECKS_KEPT_FOR_SONGS`).
+/// for what is not shown as a list, such as a picture of a kind of music (a crate's
+/// cover), the names people file an artist under, or where to take a crate's songs
+/// from (each of which is checked), which a check of each list would cost more of the
+/// hour's checks than it is worth (see `CHECKS_KEPT_FOR_SONGS`).
 pub fn playlists_listed(topic: &str) -> Vec<Card> {
     direct_playlists(topic)
 }
 
-/// Playlists matching `topic`.
-pub fn playlists(topic: &str) -> Vec<Card> {
+/// Playlists matching `topic`, as a shelf's cards, each shown once the video it is
+/// judged by is known to be music (see `list_candidates`).
+pub fn playlists(topic: &str) -> Vec<Unsure> {
     let found = direct_playlists(topic);
     if !found.is_empty() {
-        return music_lists(found);
+        return list_candidates(found);
     }
     // (Counted by `dump`, once it is really asked: not here as well, nor when it isn't.)
     // `sp=EgIQAw==` is YouTube's "playlists only" search filter.
     let url = format!("https://www.youtube.com/results?search_query={}&sp=EgIQAw%253D%253D", encode(topic));
     let Ok(v) = dump("search", &["--playlist-end", "12", &url]) else { return Vec::new() };
-    entries(&v)
-        .filter_map(|e| {
-            let url = e["url"].as_str().filter(|u| u.contains("list="))?;
-            let art = e["thumbnails"].as_array().and_then(|t| t.last()).and_then(|t| t["url"].as_str()).map(str::to_owned);
-            let by = channel(e);
-            Some(Card { id: url.to_owned(), name: text(&e["title"]), sub: if by.is_empty() { "Playlist".into() } else { by }, art, date: String::new(), by: Vec::new(), added: 0 })
-        })
-        .collect()
+    // (Judged as those from YouTube directly are: this way once came with none checked.)
+    list_candidates(
+        entries(&v)
+            .filter_map(|e| {
+                let url = e["url"].as_str().filter(|u| u.contains("list="))?;
+                let art = e["thumbnails"].as_array().and_then(|t| t.last()).and_then(|t| t["url"].as_str()).map(str::to_owned);
+                let by = channel(e);
+                Some(Card { id: url.to_owned(), name: text(&e["title"]), sub: if by.is_empty() { "Playlist".into() } else { by }, art, date: String::new(), by: Vec::new(), added: 0 })
+            })
+            .collect(),
+    )
 }
 
 // ---- Saved videos: kept next to the rest of Noobify's settings.
@@ -2970,7 +3145,11 @@ fn music_search(query: &str, params: &str) -> Option<Value> {
     let pass = crate::limits::YOUTUBE.gate().ok()?;
     asked("search");
     let body = serde_json::json!({ "query": query, "params": params, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en", "gl": "US" } } });
-    ask_youtube(&pass, "https://music.youtube.com/youtubei/v1/search?prettyPrint=false", Some(&body), 6)
+    let v = ask_youtube(&pass, "https://music.youtube.com/youtubei/v1/search?prettyPrint=false", Some(&body), 6)?;
+    // Each row says what YouTube Music files its video as: remembered, so a shelf never
+    // spends a check on it (see `music_rows`).
+    note_music(music_rows(&v).into_iter().map(|id| (id, true)));
+    Some(v)
 }
 
 /// All the text in column `n` of a row of YouTube Music's listings.
@@ -5317,5 +5496,240 @@ mod channel_tests {
         assert_eq!(c.art.as_deref(), Some("https://i1.sndcdn.com/avatars-abc-t500x500.jpg"));
         assert!(c.banner.is_some());
         assert_eq!(c.tracks[0].channel, "https://soundcloud.com/someone");
+    }
+}
+
+#[cfg(test)]
+mod music_tests {
+    use super::*;
+    use crate::video::Kind;
+    use serde_json::json;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    /// A row of YouTube Music's search, as its answers have them: what the video is
+    /// filed as sits under the row's play button.
+    fn music_row(id: &str, title: &str, by: &str, kind: Option<&str>) -> Value {
+        let mut watch = json!({ "videoId": id });
+        if let Some(kind) = kind {
+            watch["watchEndpointMusicSupportedConfigs"] = json!({ "watchEndpointMusicConfig": { "musicVideoType": kind } });
+        }
+        json!({ "musicResponsiveListItemRenderer": {
+            "flexColumns": [
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": title }] } } },
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": by }, { "text": " • " }, { "text": "1.2M views" }, { "text": " • " }, { "text": "3:12" }] } } }
+            ],
+            "overlay": { "musicItemThumbnailOverlayRenderer": { "content": { "musicPlayButtonRenderer": { "playNavigationEndpoint": { "watchEndpoint": watch } } } } },
+            "playlistItemData": { "videoId": id }
+        } })
+    }
+
+    fn music_search_answer(rows: Vec<Value>) -> Value {
+        json!({ "contents": { "tabbedSearchResultsRenderer": { "tabs": [{ "tabRenderer": { "content": { "sectionListRenderer": { "contents": [{ "musicShelfRenderer": { "contents": rows } }] } } } }] } } })
+    }
+
+    /// Rows of YouTube's web search as a run of Home was answered them (trimmed to what
+    /// is read), and two made up as anyone could.
+    fn web_search_answer() -> Value {
+        let rows: Vec<Value> = [
+            // A label's record on YouTube's own channel of the artist's.
+            r#"{"videoId": "BB8vFASBqqA", "title": {"runs": [{"text": "I Don't Like"}]}, "ownerText": {"runs": [{"navigationEndpoint": {"browseEndpoint": {"browseId": "UCWVGS6GtLJEFTb8_ed6SsMA", "canonicalBaseUrl": "/channel/UCWVGS6GtLJEFTb8_ed6SsMA"}}, "text": "Shin Joong Hyun - Topic"}]}, "lengthText": {"simpleText": "3:12"}, "viewCountText": {"simpleText": "3,965 views"}}"#,
+            // A tour diary on an official artist channel (the note beside its name).
+            r#"{"videoId": "9q375agSbgw", "title": {"runs": [{"text": "Where's Jai - Aus/NZ Tour (Brisbane)"}]}, "ownerText": {"runs": [{"navigationEndpoint": {"browseEndpoint": {"browseId": "UC6law3JLzMsrbzp6cJhmcEg", "canonicalBaseUrl": "/channel/UC6law3JLzMsrbzp6cJhmcEg"}}, "text": "Where's Jai"}]}, "ownerBadges": [{"metadataBadgeRenderer": {"icon": {"iconType": "AUDIO_BADGE"}, "style": "BADGE_STYLE_TYPE_VERIFIED_ARTIST", "tooltip": "Official Artist Channel"}}], "lengthText": {"simpleText": "1:12"}, "viewCountText": {"simpleText": "71 views"}}"#,
+            // Anyone's channel can be called this.
+            r#"{"videoId": "faketopic01", "title": {"runs": [{"text": "My reaction to Shin Joong Hyun (Official Video)"}]}, "ownerText": {"runs": [{"navigationEndpoint": {"browseEndpoint": {"browseId": "UCfakefakefakefakefake01", "canonicalBaseUrl": "/channel/UCfakefakefakefakefake01"}}, "text": "Shin Joong Hyun - Topic"}]}, "lengthText": {"simpleText": "12:40"}, "viewCountText": {"simpleText": "412 views"}}"#,
+            r#"{"videoId": "fakevevo001", "title": {"runs": [{"text": "Drake - Rich Flex (Official Video) reaction"}]}, "ownerText": {"runs": [{"navigationEndpoint": {"browseEndpoint": {"browseId": "UCfakefakefakefakefake02", "canonicalBaseUrl": "/@drakevevofan"}}, "text": "DrakeVEVO"}]}, "lengthText": {"simpleText": "9:02"}, "viewCountText": {"simpleText": "1,204 views"}}"#,
+        ]
+        .iter()
+        .map(|r| json!({ "videoRenderer": serde_json::from_str::<Value>(r).unwrap() }))
+        .collect();
+        json!({ "contents": { "twoColumnSearchResultsRenderer": { "primaryContents": { "sectionListRenderer": { "contents": [{ "itemSectionRenderer": { "contents": rows } }] } } } } })
+    }
+
+    fn card(id: &str) -> Unsure {
+        (Card { id: watch_url(id), name: id.into(), ..Default::default() }, id.to_owned())
+    }
+
+    fn names(cards: &[Card]) -> Vec<String> {
+        cards.iter().map(|c| c.name.clone()).collect()
+    }
+
+    fn ids(rest: &[Unsure]) -> Vec<String> {
+        rest.iter().map(|(_, id)| id.clone()).collect()
+    }
+
+    /// YouTube Music's own listing says what each video is filed as, in the words of a
+    /// check's answer: a label's record, an official video, an official source and
+    /// someone's upload it carries as music are music; a podcast's episode, or a row
+    /// that says nothing (whatever its channel is called), proves nothing.
+    #[test]
+    fn youtube_musics_rows_prove_what_they_are_filed_as() {
+        let v = music_search_answer(vec![
+            music_row("recordaaaaa", "IRIS OUT", "Kenshi Yonezu", Some("MUSIC_VIDEO_TYPE_ATV")),
+            music_row("officialvid", "IRIS OUT", "Kenshi Yonezu", Some("MUSIC_VIDEO_TYPE_OMV")),
+            music_row("sourceaaaaa", "IRIS OUT (Live)", "Kenshi Yonezu", Some("MUSIC_VIDEO_TYPE_OFFICIAL_SOURCE_MUSIC")),
+            music_row("fanupload01", "IRIS OUT cover", "Jamong", Some("MUSIC_VIDEO_TYPE_UGC")),
+            music_row("podcastep01", "Episode 12", "Some Show", Some("MUSIC_VIDEO_TYPE_PODCAST_EPISODE")),
+            music_row("namedtopic1", "I Don't Like", "Shin Joong Hyun - Topic", None),
+            music_row("namedvevo01", "Rich Flex", "DrakeVEVO", None),
+        ]);
+        assert_eq!(music_rows(&v), ["recordaaaaa", "officialvid", "sourceaaaaa", "fanupload01"]);
+    }
+
+    /// YouTube's web listings, where Home's shelves come from, prove nothing: not a
+    /// channel named "- Topic" (anyone's can be), not "VEVO" in a name, not the note of
+    /// an official artist channel (whose tour diary this is), not "(Official Video)".
+    #[test]
+    fn web_listings_prove_nothing() {
+        let v = web_search_answer();
+        assert_eq!(search_page(&v).len(), 4, "the listing reads as usual");
+        assert!(music_rows(&v).is_empty());
+        // Nothing is known of them from it, so each waits for its check.
+        let (known, unsure) = split_known(search_page(&v).iter().map(unsure_song).collect(), |_| None);
+        assert!(known.is_empty());
+        assert_eq!(ids(&unsure), ["BB8vFASBqqA", "9q375agSbgw", "faketopic01", "fakevevo001"]);
+    }
+
+    /// What YouTube Music's player answers for a video, whichever question it was asked
+    /// (`video::kind`'s or a shelf's check), says whether it is music.
+    #[test]
+    fn a_players_answer_says_music_or_not() {
+        let said = |kind: Option<&str>, category: Option<&str>| {
+            let mut v = json!({ "playabilityStatus": { "status": "OK" }, "videoDetails": { "videoId": "aaaaaaaaaaa" } });
+            if let Some(kind) = kind {
+                v["videoDetails"]["musicVideoType"] = json!(kind);
+            }
+            if let Some(category) = category {
+                v["microformat"] = json!({ "microformatDataRenderer": { "category": category } });
+            }
+            player_said(&v)
+        };
+        assert_eq!(said(Some("MUSIC_VIDEO_TYPE_OMV"), Some("Music")), Some(true));
+        // (Filed as music by YouTube Music, whatever its uploader's category.)
+        assert_eq!(said(Some("MUSIC_VIDEO_TYPE_UGC"), Some("Film & Animation")), Some(true));
+        assert_eq!(said(None, Some("Music")), Some(true));
+        assert_eq!(said(None, Some("Entertainment")), Some(false));
+        assert_eq!(said(Some("MUSIC_VIDEO_TYPE_PODCAST_EPISODE"), Some("Music")), Some(false));
+        // A refusal ("confirm you're not a bot") says nothing.
+        assert_eq!(player_said(&json!({ "playabilityStatus": { "status": "LOGIN_REQUIRED", "reason": "Sign in to confirm you're not a bot" } })), None);
+    }
+
+    /// What a sign proves goes in the same map as the checks' answers, and is known
+    /// from then on without asking; what `video::kind` knows counts too.
+    #[test]
+    fn signs_are_kept_with_the_checks_answers() {
+        let mut all: HashMap<String, bool> = HashMap::new();
+        assert!(noted(&mut all, [("checkedno01".to_owned(), false)]));
+        let v = music_search_answer(vec![music_row("recordaaaaa", "IRIS OUT", "Kenshi Yonezu", Some("MUSIC_VIDEO_TYPE_ATV")), music_row("fanupload01", "IRIS OUT cover", "Jamong", Some("MUSIC_VIDEO_TYPE_UGC"))]);
+        assert!(noted(&mut all, music_rows(&v).into_iter().map(|id| (id, true))));
+        // (Seen again, it changes nothing, and nothing need be written.)
+        assert!(!noted(&mut all, [("recordaaaaa".to_owned(), true)]));
+        let known = |id: &str| known_from(all.get(id).copied(), || None);
+        let (cards, unsure) = split_known(vec![card("recordaaaaa"), card("checkedno01"), card("fanupload01"), card("unknown0001")], known);
+        assert_eq!(names(&cards), ["recordaaaaa", "fanupload01"]);
+        assert_eq!(ids(&unsure), ["unknown0001"]);
+        // An official video or a label's record `video::kind` knows of is music; any
+        // other upload it knows of is still to be asked; what was said here comes first.
+        assert_eq!(known_from(None, || Some(Kind::Video)), Some(true));
+        assert_eq!(known_from(None, || Some(Kind::Record)), Some(true));
+        assert_eq!(known_from(None, || Some(Kind::Other)), None);
+        assert_eq!(known_from(Some(false), || Some(Kind::Video)), Some(false));
+    }
+
+    /// A pretend player: what each video is (music, unless said otherwise), and every
+    /// question it was asked.
+    struct Player {
+        music: HashMap<&'static str, Filed>,
+        asked: RefCell<Vec<String>>,
+    }
+
+    impl Player {
+        fn new(music: &[(&'static str, Filed)]) -> Self {
+            Player { music: music.iter().copied().collect(), asked: RefCell::new(Vec::new()) }
+        }
+        fn ask(&self, ids: &[String]) -> Vec<(String, Filed)> {
+            self.asked.borrow_mut().extend(ids.iter().cloned());
+            ids.iter().map(|id| (id.clone(), self.music.get(id.as_str()).copied().unwrap_or(Filed::Said(true)))).collect()
+        }
+    }
+
+    /// A shelf checks only as far as it shows: down its cards in order until its row is
+    /// full, a few at a time and never more than it still wants; the rest are not
+    /// asked about, and wait in order.
+    #[test]
+    fn a_shelf_checks_only_what_it_shows() {
+        let player = Player::new(&[("trailer0001", Filed::Said(false))]);
+        let items = ["trailer0001", "song0000001", "knownsong01", "song0000002", "song0000003", "song0000004", "song0000005"].map(card).to_vec();
+        let known = |id: &str| (id == "knownsong01").then_some(true);
+        let (found, rest) = check_with(items, 3, known, || 40, |ids| player.ask(ids));
+        // The known one counts at no cost; then two asked (two wanted), one of them not
+        // music, so one more.
+        assert_eq!(names(&found), ["knownsong01", "song0000001", "song0000002"]);
+        assert_eq!(*player.asked.borrow(), ["trailer0001", "song0000001", "song0000002"]);
+        assert_eq!(ids(&rest), ["song0000003", "song0000004", "song0000005"]);
+        // Nothing wanted, nothing asked.
+        let player = Player::new(&[]);
+        let (found, rest) = check_with(vec![card("song0000001")], 0, |_| None, || 40, |ids| player.ask(ids));
+        assert!(found.is_empty() && player.asked.borrow().is_empty());
+        assert_eq!(ids(&rest), ["song0000001"]);
+    }
+
+    /// With the hour's checks spent (less those kept for songs), or a check unanswered,
+    /// a shelf stops: what it could not check stays unchecked, in order, and unshown.
+    #[test]
+    fn a_shelf_stops_when_it_cannot_ask() {
+        let player = Player::new(&[]);
+        let (found, rest) = check_with(["song0000001", "song0000002"].map(card).to_vec(), 4, |_| None, || 0, |ids| player.ask(ids));
+        assert!(found.is_empty() && player.asked.borrow().is_empty());
+        assert_eq!(ids(&rest), ["song0000001", "song0000002"]);
+        // One check left: one asked.
+        let left = RefCell::new(1usize);
+        let player = Player::new(&[]);
+        let (found, rest) = check_with(["song0000001", "song0000002", "song0000003"].map(card).to_vec(), 3, |_| None, || *left.borrow(), |ids| {
+            *left.borrow_mut() -= ids.len();
+            player.ask(ids)
+        });
+        assert_eq!(names(&found), ["song0000001"]);
+        assert_eq!(ids(&rest), ["song0000002", "song0000003"]);
+        // Unanswered: kept for another time, ahead of the rest.
+        let player = Player::new(&[("song0000002", Filed::Unanswered)]);
+        let (found, rest) = check_with(["song0000001", "song0000002", "song0000003", "song0000004", "song0000005"].map(card).to_vec(), 4, |_| None, || 40, |ids| player.ask(ids));
+        assert_eq!(names(&found), ["song0000001", "song0000003", "song0000004"]);
+        assert_eq!(ids(&rest), ["song0000002", "song0000005"]);
+    }
+
+    /// A list opened or played (a crate's songs, a radio's batch, a playlist) is checked
+    /// whole, as before; what could not be asked is left out, so nothing unchecked is
+    /// suggested; only when every question asked went unanswered (the service that
+    /// says is out of reach) is nothing thrown away for it.
+    #[test]
+    fn a_list_is_checked_whole_and_nothing_unchecked_passes() {
+        let sorted = |set: std::collections::HashSet<String>| {
+            let mut v: Vec<String> = set.into_iter().collect();
+            v.sort();
+            v
+        };
+        let known = |id: &str| match id {
+            "knownyes001" => Some(true),
+            "knownno0001" => Some(false),
+            "soundcloud:1" => Some(true),
+            _ => None,
+        };
+        let all: Vec<String> = ["knownyes001", "knownno0001", "trailer0001", "song0000001", "song0000002", "soundcloud:1"].map(String::from).to_vec();
+        let player = Player::new(&[("trailer0001", Filed::Said(false))]);
+        assert_eq!(sorted(among(&all, known, 40, |ids| player.ask(ids))), ["knownyes001", "song0000001", "song0000002", "soundcloud:1"]);
+        assert_eq!(*player.asked.borrow(), ["trailer0001", "song0000001", "song0000002"]);
+        // Only as many asked as the hour allows; the rest left out, not let through.
+        let player = Player::new(&[]);
+        assert_eq!(sorted(among(&all, known, 1, |ids| player.ask(ids))), ["knownyes001", "soundcloud:1", "trailer0001"]);
+        let player = Player::new(&[]);
+        assert_eq!(sorted(among(&all, known, 0, |ids| player.ask(ids))), ["knownyes001", "soundcloud:1"]);
+        assert!(player.asked.borrow().is_empty());
+        // Refused leave when asked (another job took the last checks): left out too.
+        let player = Player::new(&[("trailer0001", Filed::Unasked), ("song0000001", Filed::Unasked), ("song0000002", Filed::Unasked)]);
+        assert_eq!(sorted(among(&all, known, 40, |ids| player.ask(ids))), ["knownyes001", "soundcloud:1"]);
+        // No answer to any question asked: out of reach, nothing thrown away for it.
+        let player = Player::new(&[("trailer0001", Filed::Unanswered), ("song0000001", Filed::Unanswered), ("song0000002", Filed::Unanswered)]);
+        assert_eq!(sorted(among(&all, known, 40, |ids| player.ask(ids))), ["knownyes001", "song0000001", "song0000002", "soundcloud:1", "trailer0001"]);
     }
 }

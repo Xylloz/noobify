@@ -120,6 +120,11 @@ fn kind_within(id: &str, kept: usize) -> Option<Kind> {
     let details = v["videoDetails"].as_object()?;
     let kind = details.get("musicVideoType").and_then(|said| said.as_str()).map_or(Kind::Other, Kind::named);
     note_kinds([(id.to_owned(), kind)]);
+    // (The same answer says whether the upload is music, which a shelf would otherwise
+    // spend a check of its own on: see `youtube::note_music`.)
+    if let Some(is) = crate::youtube::player_said(&v) {
+        crate::youtube::note_music([(id.to_owned(), is)]);
+    }
     Some(kind)
 }
 

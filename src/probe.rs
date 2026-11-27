@@ -391,14 +391,14 @@ pub fn run() {
         let yt = crate::youtube::home_shelves(&seeds);
         println!("youtube shelves in {:.1}s, about {:?}", begun.elapsed().as_secs_f32(), seeds.iter().find_map(crate::dig::subject));
         for (title, cards) in [("finds", &yt.finds), ("long", &yt.long), ("playlists", &yt.playlists)] {
-            println!("{title}: {}", cards.iter().take(8).map(|c| c.name.chars().take(40).collect::<String>()).collect::<Vec<_>>().join(" | "));
+            println!("{title}: {}", cards.iter().take(8).map(|(c, _)| c.name.chars().take(40).collect::<String>()).collect::<Vec<_>>().join(" | "));
         }
         let begun = std::time::Instant::now();
         let trending = crate::dig::trending();
         println!("terms {:?}; trending in {:.1}s", crate::dig::terms(), begun.elapsed().as_secs_f32());
         for (title, cards) in [("popular this month", &trending.songs), ("mashups, edits, remixes", &trending.flips)] {
             println!("{title}: {}", cards.len());
-            for c in cards.iter().take(9) {
+            for (c, _) in cards.iter().take(9) {
                 println!("      {} | {}", c.name.chars().take(64).collect::<String>(), c.sub);
             }
         }
@@ -416,7 +416,7 @@ pub fn run() {
         let begun = std::time::Instant::now();
         let h = crate::youtube::home_shelves(&seeds);
         println!("took {:.1}s", begun.elapsed().as_secs_f32());
-        let show = |title: &str, cards: &[crate::api::Card]| println!("{title}: {} — {:?}", cards.len(), cards.iter().take(6).map(|c| format!("{} / {}", c.name, c.sub)).collect::<Vec<_>>());
+        let show = |title: &str, cards: &[crate::youtube::Unsure]| println!("{title}: {} — {:?}", cards.len(), cards.iter().take(6).map(|(c, _)| format!("{} / {}", c.name, c.sub)).collect::<Vec<_>>());
         show("finds", &h.finds);
         show("long", &h.long);
         show("playlists", &h.playlists);
@@ -494,9 +494,9 @@ pub fn run() {
                 let mix = youtube::mix(&id);
                 println!("mix: {} tracks, e.g. {:?}", mix.len(), mix.iter().skip(1).take(3).map(|t| format!("{} / {} / {}ms", t.name, t.artists, t.duration_ms)).collect::<Vec<_>>());
                 let long = youtube::long_mixes(&topic);
-                println!("long mixes: {} e.g. {:?}", long.len(), long.iter().take(3).map(|c| format!("{} / {}", c.name, c.sub)).collect::<Vec<_>>());
+                println!("long mixes: {} e.g. {:?}", long.len(), long.iter().take(3).map(|(c, _)| format!("{} / {}", c.name, c.sub)).collect::<Vec<_>>());
                 let lists = youtube::playlists(&topic);
-                println!("playlists: {} e.g. {:?}", lists.len(), lists.iter().take(3).map(|c| format!("{} / {} / {} / art={}", c.name, c.sub, c.id, c.art.is_some())).collect::<Vec<_>>());
+                println!("playlists: {} e.g. {:?}", lists.len(), lists.iter().take(3).map(|(c, _)| format!("{} / {} / {} / art={}", c.name, c.sub, c.id, c.art.is_some())).collect::<Vec<_>>());
             }
         }
         return;
