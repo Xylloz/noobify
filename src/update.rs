@@ -223,6 +223,10 @@ pub fn installed() -> bool {
 
 /// Downloaded setup programs, and the log of the last one run.
 fn folder() -> PathBuf {
+    // (A test's is in its own profile, never the PC's: see `config::dir`.)
+    #[cfg(test)]
+    return config::dir().join("updates");
+    #[cfg(not(test))]
     std::env::var_os("LOCALAPPDATA").map_or_else(config::dir, |local| PathBuf::from(local).join("noobify")).join("updates")
 }
 

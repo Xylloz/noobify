@@ -229,6 +229,18 @@ fn yes() -> bool {
 
 /// Folder holding everything Noobify remembers.
 pub fn dir() -> PathBuf {
+    // A test never sees the listener's own profile, whichever test asks first and
+    // whether or not it thought to ask for the test one: before, only tests that
+    // called `store::test_profile` themselves were kept off it, and any that ran
+    // ahead of the first of those read (and could write) the real settings folder.
+    #[cfg(test)]
+    return crate::store::test_profile().join("noobify");
+    #[cfg(not(test))]
+    profile_dir()
+}
+
+#[cfg(not(test))]
+fn profile_dir() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("XDG_CONFIG_HOME"))
         .map(PathBuf::from)
@@ -304,6 +316,15 @@ pub fn save(file: impl AsRef<std::path::Path>, contents: impl AsRef<[u8]>) -> st
 
 #[cfg(test)]
 mod tests {
+    /// Whatever `APPDATA` says, a test's settings folder is the test run's own.
+    #[test]
+    fn a_test_never_sees_the_real_profile() {
+        let dir = super::dir();
+        assert!(dir.starts_with(crate::store::test_run()), "{}", dir.display());
+        assert!(crate::secrets::file().starts_with(crate::store::test_run()));
+        assert!(crate::update::setup_log().starts_with(crate::store::test_run()));
+    }
+
     #[test]
     fn a_beta_installed_fresh_keeps_to_betas_and_a_choice_made_stays() {
         // A first run of an experimental version takes experimental updates, so it isn't
