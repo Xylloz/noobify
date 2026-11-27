@@ -4453,14 +4453,11 @@ impl App {
                 }
                 Hot::Mute => self.toggle_mute(&player),
                 Hot::Shuffle => player.cycle_shuffle(),
-                Hot::Repeat => {
-                    let mut s = player.state.locked();
-                    s.repeat = match s.repeat {
-                        Repeat::Off => Repeat::All,
-                        Repeat::All => Repeat::Track,
-                        Repeat::Track => Repeat::Off,
-                    };
-                }
+                Hot::Repeat => player.set_repeat(match repeat {
+                    Repeat::Off => Repeat::All,
+                    Repeat::All => Repeat::Track,
+                    Repeat::Track => Repeat::Off,
+                }),
                 Hot::Like => {
                     if let Some(t) = cur.clone() {
                         let liked = self.is_liked(&t.uri);
@@ -4799,7 +4796,7 @@ impl App {
             Repeat::Track => (p.accent, "Repeat: this song only", Repeat::Off),
         };
         if ctl_at(ui, at(92.0, 30.0), "repeat", icons().repeat, 14.0, color, &keys::hint(hint, Hot::Repeat)).clicked() {
-            player.state.locked().repeat = then;
+            player.set_repeat(then);
         }
         if repeat != Repeat::Off {
             dot(ui, 92.0, p.accent);

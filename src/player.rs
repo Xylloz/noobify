@@ -151,6 +151,25 @@ impl State {
         self.shuffle
     }
 
+    /// Shuffle (0 off, 1 shuffle, 2 smart shuffle) and repeat (0 off, 1 all, 2 this
+    /// song only), as the settings keep them.
+    pub fn modes(&self) -> (u8, u8) {
+        let shuffle = if self.smart() { 2 } else { self.shuffle as u8 };
+        (shuffle, match self.repeat { Repeat::Off => 0, Repeat::All => 1, Repeat::Track => 2 })
+    }
+
+    /// Shuffle and repeat as the settings kept them (see `modes`), before anything
+    /// plays. Anything unknown is off.
+    pub fn restore_modes(&mut self, shuffle: u8, repeat: u8) {
+        self.shuffle = matches!(shuffle, 1 | 2);
+        self.smart.on = shuffle == 2;
+        self.repeat = match repeat {
+            1 => Repeat::All,
+            2 => Repeat::Track,
+            _ => Repeat::Off,
+        };
+    }
+
     /// Whether smart shuffle is on: shuffle, with songs like the list mixed in.
     pub fn smart(&self) -> bool {
         self.shuffle && self.smart.on
@@ -1039,6 +1058,9 @@ impl PlayerHandle {
             once: Default::default(),
             lapped: false,
         }));
+        // Shuffle and repeat as they were left.
+        let cfg = crate::config::load();
+        state.locked().restore_modes(cfg.shuffle, cfg.repeat);
         let mixer = mixer::find(None).ok_or("No audio mixer available")?(MixerConfig { volume_ctrl: librespot_playback::config::VolumeCtrl::Linear, ..MixerConfig::default() })
             .map_err(|e| e.to_string())?;
         let (tx, rx) = unbounded_channel();
@@ -1093,6 +1115,7 @@ impl PlayerHandle {
         let refused = youtube::refused();
         drop(s);
         let start = if refused { (0..tracks.len()).map(|n| (pick + n) % tracks.len()).find(|&i| playable_now(&tracks[i])).unwrap_or(pick) } else { pick };
+        self.remember();
         self.play_tracks(tracks, start);
     }
 
@@ -1245,6 +1268,23 @@ impl PlayerHandle {
             s.hints = hints;
         }
         s.cycle_shuffle(&crate::dig::unwanted);
+        drop(s);
+        self.remember();
+    }
+
+    /// Repeat set (the repeat button and its key), and kept for next time.
+    pub fn set_repeat(&self, repeat: Repeat) {
+        self.state.locked().repeat = repeat;
+        self.remember();
+    }
+
+    /// Keeps shuffle and repeat as they are now in the settings, for the next start.
+    fn remember(&self) {
+        let (shuffle, repeat) = self.state.locked().modes();
+        let cfg = crate::config::load();
+        if (cfg.shuffle, cfg.repeat) != (shuffle, repeat) {
+            crate::config::update(|c| (c.shuffle, c.repeat) = (shuffle, repeat));
+        }
     }
 
     /// Drops everything after the current song (see `State::clear_upcoming`). Gives
@@ -3021,6 +3061,29 @@ mod tests {
         assert_eq!(heard(&mut s, 3), ["t0", "t0", "t0"]);
         assert!(skip(&mut s));
         assert_eq!(s.current().unwrap().uri, "mine");
+    }
+
+    #[test]
+    fn shuffle_and_repeat_modes_go_to_the_settings_and_back() {
+        for (shuffle, repeat) in [(0, 0), (1, 0), (2, 1), (1, 2), (0, 1)] {
+            let mut s = state(3);
+            s.restore_modes(shuffle, repeat);
+            assert_eq!(s.modes(), (shuffle, repeat));
+        }
+        let mut s = state(3);
+        s.restore_modes(2, 0);
+        assert!(s.shuffle() && s.smart());
+        // Unknown numbers (a newer noobify's) are off.
+        s.restore_modes(9, 9);
+        assert_eq!(s.modes(), (0, 0));
+        // The button's way round is what is kept.
+        let un = |_: &Track| false;
+        let mut s = state(3);
+        let seen: Vec<u8> = (0..3).map(|_| {
+            s.cycle_shuffle(&un);
+            s.modes().0
+        }).collect();
+        assert_eq!(seen, [1, 2, 0]);
     }
 
     #[test]
