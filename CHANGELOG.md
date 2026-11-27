@@ -6,6 +6,38 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0-beta.12
+
+Play offline, a new first screen with your music folders, the visualiser opened out behind every page, and a tour that shows you radio.
+
+### New
+- **Offline mode**: When the internet goes, songs on this PC and downloaded songs keep playing, and the rest are greyed and passed over. Autoplay carries on from your own music, search shows what's on this PC, and Last.fm scrobbles wait and are sent later. Back online, everything picks up again in turn.
+- **Work offline**: A switch in Settings, under Playback, to stay offline on purpose, even with the internet on.
+- **A new first screen**: One card with three ways in: sign in with Spotify, continue without it, or use noobify offline. It offers your music folders to bring in, and works with no internet at all.
+- **Music folders**: Folders you pick, or drop onto noobify, are kept in step: new songs in them appear by themselves. Each folder also gets a playlist of its own. Manage them in Settings, under Music folders.
+- **Radio in the tour**: The tour shows how to start a radio from anything, and lets you try one on your Liked Songs.
+- **Good to know**: A last tour step with the handy things: choosing another version of a song, Not interested, your shortcuts and smart shuffle.
+
+### Improved
+- **Visualiser across the app**: The visualiser behind your pages is now Now Playing's own, opened out across the window. Going to and from Now Playing, it stays on screen and visibly grows or settles, instead of vanishing.
+- **Party recap when you're alone**: A party you host gets a recap even if nobody joined, of what played.
+- **Radio from an empty list**: A list with no songs to start from says so plainly, instead of an error, and doesn't offer a radio.
+- **Download button**: A list that isn't downloaded now just says Download, instead of counting songs that were only played or fetched ahead. A list of your own music files says On this PC.
+
+### Changed
+- **Shortcuts that work from any app**: They're now Ctrl+Alt+F6 (play/pause), F7/F9 (previous/next) and F10/F11 (volume), so they no longer clash with Windows Magnifier, VS Code or AltGr keyboards. Pick your own in Settings, under Shortcuts. Keys you already picked stay.
+- **Going back to an older version**: Starts with 0.5.0, the first stable version, as the ones before it weren't. Until then, Settings doesn't offer older versions, and turning Experimental updates off keeps the version you have until 0.5.0 is out.
+- **Your Discord status while hosting a party**: Friends see the Listen along and Join party buttons again, as they do outside a party. Discord's own Join button is gone: it did nothing for a friend without noobify. The button opens the party's page, where you're asked about them; your invite link still lets people straight in.
+- **Search's filters**: All, YouTube, SoundCloud and Spotify are now buttons above the songs, each with how many it found, so they're easy to spot.
+
+### Fixed
+- **Radio from a YouTube playlist**: A radio started from a list of YouTube uploads (or SoundCloud tracks) now plays mostly the same kind, instead of mixing in records early. A mixed list gets a mix in the same proportion.
+- **Tyler, The Creator**: Artists with a comma in their name are one artist in your stats, not cut short. Stats already kept are mended.
+- **Signed out of Spotify**: Spotify songs in your library play again from their saved copy or YouTube, instead of saying Spotify isn't connected.
+- **Searching "kanye"**: Finds Kanye West first.
+- **Liked Songs' radio**: Right after bringing in Spotify, Liked Songs' radio and play button include your Spotify liked songs.
+- **Lyrics and covers**: A lookup that couldn't get an answer is tried again later, instead of being remembered as "none".
+
 ## 0.5.0-beta.11
 
 A new party recap told in chapters, artists that are one page wherever they post, and parties that survive an update.
