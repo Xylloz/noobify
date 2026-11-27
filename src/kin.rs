@@ -46,7 +46,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Where an account is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Platform {
     Spotify,
     /// The open catalogue (Deezer).
@@ -57,7 +57,7 @@ pub enum Platform {
 }
 
 /// What an account is, as its service says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     /// An artist's entry on a service that files releases by artist: Spotify's, the
     /// catalogue's, Discogs'. About one artist, as far as that service can tell.
@@ -73,7 +73,7 @@ pub enum Kind {
 }
 
 /// One account of an artist's, as found.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Account {
     /// Its id, unique across services: "spotify:artist:…", "deezer:…", "discogs:artist:…",
     /// a channel's or profile's link by its id (never by its handle or name, which change).

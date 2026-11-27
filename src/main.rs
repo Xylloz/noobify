@@ -57,9 +57,11 @@ mod shelf;
 mod shuffle;
 mod news;
 mod catalog;
-// The matcher of one artist's accounts, not yet used by any page (beta.11, phase 1).
+// The matcher of one artist's accounts (some of it, Discogs', not used yet).
 #[allow(dead_code)]
 mod kin;
+mod kinship;
+mod brainz;
 mod art;
 mod output;
 mod captions;
@@ -103,6 +105,8 @@ use std::time::{Duration, Instant};
 pub(crate) const PLAYLIST_GONE: &str = "Spotify won't share this playlist's songs: its owner deleted it or made it private.";
 
 const HOME_TTL: Duration = Duration::from_secs(300);
+/// The demo's artist of several accounts (see `App::demo_kin`).
+const DEMO_KIN: &str = "demo:kin";
 
 #[derive(Clone)]
 enum Nav {
@@ -213,6 +217,10 @@ struct Page {
     /// its page was opened from (a link, or one of its uploads): what following it keeps.
     #[serde(default)]
     link: String,
+    /// On an artist's page, their other accounts it was put together from (see
+    /// `assemble`), in the header's order: empty for a page of one account.
+    #[serde(default)]
+    kin: Vec<kinship::Member>,
 }
 
 enum Msg {
@@ -1101,15 +1109,6 @@ pub(crate) fn artist_page(t: &Track) -> Nav {
     Nav::Artist(Card { id: t.artist_id.clone(), name, sub: "Artist".into(), ..Default::default() })
 }
 
-/// What a channel's page becomes once the catalogue has been asked for an artist of
-/// that name (`found`): that artist's page when there is one, else the channel's own.
-fn channel_or_artist(c: Card, found: Option<Card>) -> Nav {
-    match found {
-        Some(artist) => Nav::Artist(artist),
-        None => Nav::Channel(c),
-    }
-}
-
 /// The artist called `name` (only exactly that, letter case and accents aside): on
 /// Spotify when signed in to it, else in the open catalogue.
 fn artist_named(api: &api::Api, spotify: bool, name: &str) -> Option<Card> {
@@ -1123,6 +1122,283 @@ fn artist_named(api: &api::Api, spotify: bool, name: &str) -> Option<Card> {
         }
     }
     catalog::artist(name)
+}
+
+/// Where a page's loader sends what it finds: to the screen, or into a page put
+/// together here (see `mirror`).
+type Put<'a> = &'a mut dyn FnMut(Msg);
+
+/// Takes in what a loader sends, as the page on screen would.
+fn mirror(page: &mut Page, m: &Msg) {
+    match m {
+        Msg::Page(_, p) => *page = p.clone(),
+        Msg::Tracks(_, t) => page.tracks.extend(t.iter().cloned()),
+        Msg::Section(_, s) => page.sections.push(s.clone()),
+        _ => {}
+    }
+}
+
+/// The catalogue's page of an artist.
+fn catalogue_artist(c: &Card, id: u64, put: Put, alive: &dyn Fn() -> bool) -> Result<(), String> {
+    put(Msg::Page(id, Page { label: "artist", title: c.name.clone(), art: c.art.clone(), ..Default::default() }));
+    // The card that led here may carry a small picture or none (a song's artist link is
+    // only a name): the page is filled in from the artist's own entry.
+    let (name, art, followers) = catalog::about(&c.id).unwrap_or((c.name.clone(), None, None));
+    let art = art.or(c.art.clone());
+    put(Msg::Page(id, Page { label: "artist", title: name.clone(), art: art.clone(), tracks: catalog::top(&c.id, 10), ..Default::default() }));
+    let [albums, singles, compilations] = catalog::discography(&c.id);
+    // The same line as every artist page has.
+    let since = first_year(&albums.iter().chain(&singles).chain(&compilations).collect::<Vec<_>>());
+    let facts = artist_facts(since, [albums.len(), singles.len(), compilations.len(), 0], followers);
+    put(Msg::Page(id, Page { label: "artist", title: name.clone(), sub: facts, art: art.clone(), tracks: catalog::top(&c.id, 10), ..Default::default() }));
+    let station = vec![artist_radio(&c.id, &name, art)];
+    let rows = [("Albums", Kind::Album, albums), ("Singles and EPs", Kind::Album, singles), ("Compilations", Kind::Album, compilations), ("Radio", Kind::Radio, station), ("Fans also like", Kind::Artist, catalog::related(&c.id))];
+    for (title, kind, cards) in rows {
+        if !cards.is_empty() && alive() {
+            put(Msg::Section(id, shelf(title, kind, cards)));
+        }
+    }
+    Ok(())
+}
+
+/// Spotify's page of an artist. The whole page comes through the playback session; the
+/// Web API stopped giving most of it to apps like this one.
+fn spotify_artist(c: &Card, id: u64, player: Option<&PlayerHandle>, api: &Api, put: Put, alive: &dyn Fn() -> bool) -> Result<(), String> {
+    put(Msg::Page(id, Page { label: "artist", title: c.name.clone(), art: c.art.clone(), ..Default::default() }));
+    let (player, artist) = match player.map(|p| (p, p.artist(&c.id))) {
+        Some((player, Ok(artist))) => (player, artist),
+        // Without a session, the little the Web API still has.
+        _ => {
+            put(Msg::Tracks(id, api.artist_top_tracks(&c.id).unwrap_or_default()));
+            put(Msg::Section(id, shelf("Albums and singles", Kind::Album, api.artist_albums(&c.id)?)));
+            return Ok(());
+        }
+    };
+    // The card that led here may carry a small picture or none (a song's artist link is
+    // only a name): the page shows the artist's own picture at its largest, and the name
+    // as Spotify spells it. (What Spotify's entry lacks, some artists' best known songs
+    // or their albums, comes from the catalogue's entry of the same artist once the two
+    // are known to be one: see `assemble`.)
+    let name = if artist.name.is_empty() { c.name.clone() } else { artist.name.clone() };
+    let art = artist.portrait.clone().or(c.art.clone());
+    let counts = [artist.groups[0].len(), artist.groups[1].len(), artist.groups[2].len(), artist.groups[3].len()];
+    put(Msg::Page(id, Page { label: "artist", title: name.clone(), sub: artist_facts(artist.since, counts, None), art: art.clone(), tracks: artist.top.clone(), ..Default::default() }));
+    // A row of each kind of release, as Spotify files them (a mixtape is among the
+    // albums there). Only a row's worth is looked up now; the rest wait, by id, for
+    // "Show all".
+    for (title, ids) in ["Albums", "Singles and EPs", "Compilations", "Appears on"].into_iter().zip(&artist.groups) {
+        if ids.is_empty() || !alive() {
+            continue;
+        }
+        let (first, rest) = ids.split_at(ids.len().min(12));
+        let cards = player.albums(first)?;
+        put(Msg::Section(id, Section { more: rest.to_vec(), ..shelf(title, Kind::Album, cards) }));
+    }
+    // Stations: the artist's, and one from each of the best known songs.
+    let stations: Vec<Card> = [artist_radio(&c.id, &name, art)].into_iter().chain(artist.top.iter().take(5).map(radio_card)).collect();
+    put(Msg::Section(id, shelf("Radio", Kind::Radio, stations)));
+    let related = player.similar(&c.id, artist.related).unwrap_or_default();
+    if !related.is_empty() && alive() {
+        put(Msg::Section(id, shelf("Fans also like", Kind::Artist, related)));
+    }
+    Ok(())
+}
+
+/// A YouTube channel's or SoundCloud profile's page, laid out as an artist's: their
+/// picture, name and banner, and their latest uploads as the songs. `kept_only`: only
+/// as it was kept when last listed, asking nothing (as part of an artist's page).
+fn channel_artist(c: &Card, id: u64, kept_only: bool, put: Put) -> Result<(), String> {
+    put(Msg::Page(id, Page { label: "channel", title: c.name.clone(), ..Default::default() }));
+    let found = if kept_only { youtube::channel_kept(&c.id).ok_or("Not listed here before")? } else { youtube::channel_page(&c.id)? };
+    let (service, follow) = if found.link.contains("//soundcloud.com/") { ("SoundCloud", "follower") } else { ("YouTube channel", "subscriber") };
+    let sub = match found.followers {
+        Some(n) => format!("{service} \u{b7} {} {follow}{}", catalog::grouped(n), if n == 1 { "" } else { "s" }),
+        None => service.to_owned(),
+    };
+    let title = if found.name.is_empty() { c.name.clone() } else { found.name };
+    put(Msg::Page(id, Page { label: "channel", title, sub, art: found.art, banner: found.banner, tracks: found.tracks, link: found.link, ..Default::default() }));
+    Ok(())
+}
+
+/// What an artist's page shows of one of their accounts other than the one it was
+/// opened by: its own page, loaded as it would be (a channel's only as kept).
+fn member_page(m: &kinship::Member, player: Option<&PlayerHandle>, api: &Api, alive: &dyn Fn() -> bool) -> Page {
+    let mut page = Page::default();
+    let card = Card { id: m.page.clone(), name: m.name.clone(), art: m.art.clone(), ..Default::default() };
+    let mut put = |msg: Msg| mirror(&mut page, &msg);
+    let done = match m.rank {
+        0 => spotify_artist(&card, 0, player, api, &mut put, alive),
+        1 => catalogue_artist(&card, 0, &mut put, alive),
+        3..=6 => channel_artist(&card, 0, true, &mut put),
+        _ => Ok(()),
+    };
+    if let Err(e) = done {
+        trace(&format!("kin: {} not shown: {e}", m.id));
+        // (A part that didn't load adds nothing, not even its first guess at a header.)
+        return Page::default();
+    }
+    page
+}
+
+/// The rows of an artist's page that are their releases.
+const RELEASE_ROWS: [&str; 5] = ["Albums", "Singles and EPs", "Compilations", "Appears on", "Albums and singles"];
+/// How many songs an artist's page lists as their best known.
+const POPULAR: usize = 10;
+
+/// The page of one artist's accounts (`parts`: each with its page as loaded, in the
+/// header's order, see `kinship::rank`), opened by the account `me`.
+/// - The header is the first account's that has one: Spotify's, then the catalogue's,
+///   an official channel's, a Topic channel's, any other channel's.
+/// - It is an artist's page when any account is an artist's entry (Spotify's, the
+///   catalogue's): no banner, no "Channel". Otherwise it is the channel's, as ever.
+/// - Popular: the best known songs of the first entry that has any, topped up with
+///   the Topic channel's songs not among them (each song once, see `youtube::same_song`).
+/// - Then the releases (the catalogue's albums when Spotify's entry has none), the
+///   channels' uploads ("Videos"), the SoundCloud profile's ("On SoundCloud"), the
+///   radio and those fans also like.
+fn assemble(me: &str, parts: Vec<(kinship::Member, Page)>) -> Page {
+    let own = parts.iter().find(|(m, _)| m.id == me).map(|(_, p)| p.clone()).unwrap_or_default();
+    let loaded = |p: &Page| !p.title.is_empty();
+    let profiles: Vec<&(kinship::Member, Page)> = parts.iter().filter(|(m, p)| m.profile() && loaded(p)).collect();
+    let artist = !profiles.is_empty();
+    let head = parts.iter().find(|(_, p)| loaded(p)).map(|(_, p)| p).unwrap_or(&own);
+    let base = if artist { profiles.iter().map(|(_, p)| &p.tracks).find(|t| !t.is_empty()).cloned().unwrap_or_default() } else { own.tracks.clone() };
+    let topic: Vec<Track> = if artist { parts.iter().filter(|(m, _)| m.rank == 4).flat_map(|(_, p)| p.tracks.iter().cloned()).collect() } else { Vec::new() };
+    let mut tracks: Vec<Track> = Vec::new();
+    for (extra, t) in base.into_iter().map(|t| (false, t)).chain(topic.into_iter().map(|t| (true, t))) {
+        if extra && tracks.len() >= POPULAR {
+            break;
+        }
+        if !tracks.iter().any(|o| o.uri == t.uri || youtube::same_song(o, &t)) {
+            tracks.push(t);
+        }
+    }
+    let mut sections: Vec<Section> = Vec::new();
+    if let Some((m, p)) = profiles.first() {
+        let releases: Vec<Section> = p.sections.iter().filter(|s| RELEASE_ROWS.contains(&s.title.as_str())).cloned().collect();
+        if m.rank == 0 && !releases.iter().any(|s| s.title == "Albums") {
+            let theirs = profiles.iter().filter(|(m, _)| m.rank == 1).flat_map(|(_, p)| &p.sections).find(|s| s.title == "Albums");
+            sections.extend(theirs.cloned());
+        }
+        sections.extend(releases);
+    }
+    // The uploads of the other accounts, each once and none of the songs above.
+    let uploads = |ranks: &[u8]| -> Vec<Card> {
+        let mut cards: Vec<Card> = Vec::new();
+        for t in parts.iter().filter(|(m, _)| ranks.contains(&m.rank) && (artist || m.id != me)).flat_map(|(_, p)| &p.tracks) {
+            let card = youtube::video_card(t);
+            if !tracks.iter().any(|o| o.uri == t.uri) && !cards.iter().any(|c| c.id == card.id) {
+                cards.push(card);
+            }
+        }
+        cards
+    };
+    for (title, cards) in [("Videos", uploads(&[3, 5])), ("On SoundCloud", uploads(&[6]))] {
+        if !cards.is_empty() {
+            sections.push(shelf(title, Kind::YtVideo, cards));
+        }
+    }
+    let first = profiles.first().map(|(_, p)| p).unwrap_or(&own);
+    for title in ["Radio", "Fans also like"] {
+        sections.extend(first.sections.iter().find(|s| s.title == title).cloned());
+    }
+    // The line under the name: the entry's, with how many follow them from the
+    // catalogue's when Spotify's doesn't say.
+    let mut sub = first.sub.clone();
+    if artist && !sub.contains("follower") {
+        if let Some(f) = profiles.iter().find_map(|(_, p)| p.sub.split(" \u{b7} ").find(|f| f.contains("follower"))) {
+            sub = if sub.is_empty() { f.to_owned() } else { format!("{sub} \u{b7} {f}") };
+        }
+    }
+    Page {
+        label: if artist { "artist" } else { own.label },
+        title: head.title.trim_end_matches(" - Topic").to_owned(),
+        sub: if artist { sub } else { own.sub.clone() },
+        art: head.art.clone().or_else(|| parts.iter().find_map(|(_, p)| p.art.clone())),
+        banner: if artist { None } else { own.banner.clone() },
+        link: own.link.clone(),
+        tracks,
+        sections,
+        kin: parts.iter().filter(|(m, _)| m.id != me).map(|(m, _)| m.clone()).collect(),
+        ..Default::default()
+    }
+}
+
+/// The pages of each of `group`'s accounts, the one on screen (`shown`, of `me`) as it is.
+fn parts_of(me: &str, shown: &Page, group: &[kinship::Member], player: Option<&PlayerHandle>, api: &Api, alive: &dyn Fn() -> bool) -> Vec<(kinship::Member, Page)> {
+    group.iter().map(|m| (m.clone(), if m.id == me { shown.clone() } else { member_page(m, player, api, alive) })).collect()
+}
+
+/// An artist's page (`Nav::Artist`, `Nav::Channel`), in steps, none holding the one
+/// before back:
+/// 1. the account it was opened by, exactly as ever;
+/// 2. when that account is known to be one artist with others (see `kinship`), the
+///    page of all of them (`assemble`);
+/// 3. for a page opened (`on_screen`, not one got ready ahead): what is told by its
+///    songs and by those of the account of its name its page always looked for (the
+///    catalogue's, or for a channel Spotify's or the catalogue's), weighed by `kin`:
+///    nothing is put together on a name;
+/// 4. after the page is done, only when who it is is still unclear: MusicBrainz, its
+///    answer kept, and the page sent again (by `late`, while still the one asked for)
+///    if that changed who it is.
+#[allow(clippy::too_many_arguments)]
+fn one_artist(nav: &Nav, id: u64, on_screen: bool, player: Option<PlayerHandle>, api: Api, spotify: bool, send: &dyn Fn(Msg), alive: &dyn Fn() -> bool, late: impl Fn(Msg) + Send + 'static) -> Result<(), String> {
+    let (Nav::Artist(c) | Nav::Channel(c)) = nav else { return Ok(()) };
+    let mut shown = Page::default();
+    {
+        let mut put = |m: Msg| {
+            mirror(&mut shown, &m);
+            send(m)
+        };
+        match nav {
+            Nav::Channel(_) => channel_artist(c, id, false, &mut put)?,
+            _ if catalog::is_found(&c.id) => catalogue_artist(c, id, &mut put, alive)?,
+            _ => spotify_artist(c, id, player.as_ref(), &api, &mut put, alive)?,
+        }
+    }
+    // The account, by its id: a channel by its own link, once its page has said it.
+    let page = if matches!(nav, Nav::Channel(_)) { shown.link.clone() } else { c.id.clone() };
+    if page.is_empty() || !alive() {
+        return Ok(());
+    }
+    let me = kinship::kin_id(&page);
+    let name = if shown.title.is_empty() { c.name.clone() } else { shown.title.clone() };
+    kinship::note(kinship::seen(&page, &name, shown.art.clone(), &shown.tracks, now_secs()));
+    let mut group = kinship::group(&me);
+    if group.len() > 1 && alive() {
+        send(Msg::Page(id, assemble(&me, parts_of(&me, &shown, &group, player.as_ref(), &api, alive))));
+    }
+    if !on_screen {
+        return Ok(());
+    }
+    let found = match nav {
+        Nav::Channel(_) => artist_named(&api, spotify, name.trim_end_matches(" - Topic")),
+        _ if !catalog::is_found(&c.id) => catalog::artist(&name),
+        _ => None,
+    };
+    if let Some(f) = found.filter(|f| kinship::kin_id(&f.id) != me && !kinship::knows(&kinship::kin_id(&f.id))) {
+        let songs = if catalog::is_found(&f.id) { catalog::top(&f.id, 10) } else { player.as_ref().and_then(|p| p.artist(&f.id).ok()).map(|a| a.top).unwrap_or_default() };
+        kinship::note(kinship::seen(&f.id, &f.name, f.art.clone(), &songs, now_secs()));
+    }
+    let now = kinship::group(&me);
+    if now != group && alive() {
+        send(Msg::Page(id, assemble(&me, parts_of(&me, &shown, &now, player.as_ref(), &api, alive))));
+        group = now;
+    }
+    if kinship::unclear(&me) {
+        crate::pool::spawn(move || {
+            let Some(at) = kinship::resource(&me) else { return };
+            match brainz::artists_at(&at) {
+                Ok(artists) => kinship::heard(&me, artists),
+                Err(e) => return trace(&format!("kin: MusicBrainz couldn't tell about {me}: {e}")),
+            }
+            let now = kinship::group(&me);
+            if now != group {
+                late(Msg::Page(id, assemble(&me, parts_of(&me, &shown, &now, player.as_ref(), &api, &|| true))));
+            }
+        });
+    }
+    Ok(())
 }
 
 /// The page a link put in the search box stands for: a Spotify playlist, album, artist
@@ -2146,6 +2422,23 @@ impl App {
     /// Follows an artist, or stops. Like the rest of the library this is kept here:
     /// nothing changes on Spotify, and one followed there is only hidden.
     fn follow(&mut self, artist: Card, on: bool) {
+        // An artist of several accounts: stopping stops following each one followed
+        // (see `kinship`), whichever it was; following follows the one on screen.
+        if !on {
+            let pages = kinship::pages_of(&artist.id);
+            let followed = kinship::followed_of(&pages, &self.artists);
+            if followed.len() > 1 || followed.first().is_some_and(|f| f.id != artist.id) {
+                for one in followed {
+                    self.follow_one(one, false);
+                }
+                self.say(format!("No longer following {}", artist.name), None);
+                return;
+            }
+        }
+        self.follow_one(artist, on);
+    }
+
+    fn follow_one(&mut self, artist: Card, on: bool) {
         let here = library::artists(&[]).iter().any(|a| a.id == artist.id);
         library::follow(&artist, on);
         if on {
@@ -2459,6 +2752,8 @@ impl App {
         let (playlists, player) = (self.playlists.clone(), self.player.clone());
         let session_player = player.clone();
         let spotify = !self.no_spotify;
+        // (Only a page opened, not one got ready ahead, looks further for who its artist is.)
+        let on_screen = pri.is_none();
         let radio = move |uri: &str| player.as_ref().ok_or("Audio is unavailable".to_owned()).and_then(|p| p.radio(uri));
         let mut finished = PageDone(Some((tx.clone(), ctx.clone(), id)));
         let run = move || {
@@ -2485,18 +2780,6 @@ impl App {
                 // found by it, on Spotify when signed in, else in the open catalogue.
                 let nav = match nav {
                     Nav::Artist(c) if c.id.is_empty() => Nav::Artist(artist_named(&api, spotify, &c.name).ok_or(format!("No page was found for {}", c.name))?),
-                    // An upload's artist who put it up: the catalogue's page of an artist
-                    // of that name when there is one (the richer page), in its place. Not
-                    // for a channel followed here: it is what was followed, and opens as it.
-                    Nav::Channel(c) if !library::follows(&c.id) => match channel_or_artist(c.clone(), artist_named(&api, spotify, &c.name)) {
-                        Nav::Artist(found) => {
-                            if alive() {
-                                send(Msg::Go(Nav::Artist(found)));
-                            }
-                            return Ok(());
-                        }
-                        channel => channel,
-                    },
                     nav => nav,
                 };
                 match nav {
@@ -2662,20 +2945,6 @@ impl App {
                         let sub = if year.is_empty() { card.sub } else { format!("{} · {year}", card.sub) };
                         youtube::warm(&tracks);
                         send(Msg::Page(id, Page { label: "album", title: card.name, sub, art: card.art, tracks, ..Default::default() }));
-                        Ok(())
-                    }
-                    Nav::Channel(c) => {
-                        // Laid out as an artist's page: their picture, name and banner,
-                        // and their latest uploads as the songs.
-                        send(Msg::Page(id, Page { label: "channel", title: c.name.clone(), ..Default::default() }));
-                        let found = youtube::channel_page(&c.id)?;
-                        let (service, follow) = if found.link.contains("//soundcloud.com/") { ("SoundCloud", "follower") } else { ("YouTube channel", "subscriber") };
-                        let sub = match found.followers {
-                            Some(n) => format!("{service} \u{b7} {} {follow}{}", catalog::grouped(n), if n == 1 { "" } else { "s" }),
-                            None => service.to_owned(),
-                        };
-                        let title = if found.name.is_empty() { c.name.clone() } else { found.name };
-                        send(Msg::Page(id, Page { label: "channel", title, sub, art: found.art, banner: found.banner, tracks: found.tracks, link: found.link, ..Default::default() }));
                         Ok(())
                     }
                     Nav::YouTube(url) if short_spotify(&url) => {
@@ -3021,28 +3290,6 @@ impl App {
                         send(Msg::Page(id, Page { label: "album", title: card.name, sub, art: card.art, tracks, ..Default::default() }));
                         Ok(())
                     }
-                    Nav::Artist(c) if catalog::is_found(&c.id) => {
-                        send(Msg::Page(id, Page { label: "artist", title: c.name.clone(), art: c.art.clone(), ..Default::default() }));
-                        // The card that led here may carry a small picture or none (a
-                        // song's artist link is only a name): the page is filled in from
-                        // the artist's own entry.
-                        let (name, art, followers) = catalog::about(&c.id).unwrap_or((c.name.clone(), None, None));
-                        let art = art.or(c.art.clone());
-                        send(Msg::Page(id, Page { label: "artist", title: name.clone(), art: art.clone(), tracks: catalog::top(&c.id, 10), ..Default::default() }));
-                        let [albums, singles, compilations] = catalog::discography(&c.id);
-                        // The same line as every artist page has.
-                        let since = first_year(&albums.iter().chain(&singles).chain(&compilations).collect::<Vec<_>>());
-                        let facts = artist_facts(since, [albums.len(), singles.len(), compilations.len(), 0], followers);
-                        send(Msg::Page(id, Page { label: "artist", title: name.clone(), sub: facts, art: art.clone(), tracks: catalog::top(&c.id, 10), ..Default::default() }));
-                        let station = vec![artist_radio(&c.id, &name, art)];
-                        let rows = [("Albums", Kind::Album, albums), ("Singles and EPs", Kind::Album, singles), ("Compilations", Kind::Album, compilations), ("Radio", Kind::Radio, station), ("Fans also like", Kind::Artist, catalog::related(&c.id))];
-                        for (title, kind, cards) in rows {
-                            if !cards.is_empty() && alive() {
-                                send(Msg::Section(id, shelf(title, kind, cards)));
-                            }
-                        }
-                        Ok(())
-                    }
                     Nav::Album(album) => {
                         // A pasted link to a song: the album it is on.
                         let album = match album.strip_prefix("track:") {
@@ -3065,63 +3312,17 @@ impl App {
                         send(Msg::Page(id, page));
                         Ok(())
                     }
-                    Nav::Artist(c) => {
-                        send(Msg::Page(id, Page { label: "artist", title: c.name.clone(), art: c.art.clone(), ..Default::default() }));
-                        // The whole page comes through the playback session; the Web API
-                        // stopped giving most of it to apps like this one.
-                        let (player, artist) = match session_player.as_ref().map(|p| (p, p.artist(&c.id))) {
-                            Some((player, Ok(artist))) => (player, artist),
-                            // Without a session, the little the Web API still has.
-                            _ => {
-                                send(Msg::Tracks(id, api.artist_top_tracks(&c.id).unwrap_or_default()));
-                                send(Msg::Section(id, shelf("Albums and singles", Kind::Album, api.artist_albums(&c.id)?)));
-                                return Ok(());
+                    nav @ (Nav::Artist(_) | Nav::Channel(_)) => {
+                        let late = {
+                            let (tx, ctx, live) = (tx.clone(), ctx.clone(), live.clone());
+                            move |m: Msg| {
+                                if live.load(Ordering::Relaxed) == id {
+                                    let _ = tx.send(m);
+                                    ctx.request_repaint();
+                                }
                             }
                         };
-                        // The card that led here may carry a small picture or none (a
-                        // song's artist link is only a name): the page shows the artist's
-                        // own picture at its largest, and the name as Spotify spells it.
-                        let name = if artist.name.is_empty() { c.name.clone() } else { artist.name.clone() };
-                        let art = artist.portrait.clone().or(c.art.clone());
-                        // Spotify's entry for some artists comes without their best known
-                        // songs, their albums or when they began (with the singles and the
-                        // rest there). The catalogue's entry for the same artist fills in
-                        // what is missing, so every artist's page is whole, and it says how
-                        // many follow them, which Spotify's doesn't.
-                        let found = catalog::artist(&name);
-                        let (top, followers) = match &found {
-                            Some(f) => (if artist.top.is_empty() { catalog::top(&f.id, 10) } else { artist.top.clone() }, catalog::about(&f.id).and_then(|a| a.2)),
-                            None => (artist.top.clone(), None),
-                        };
-                        let their_albums = match &found {
-                            Some(f) if artist.groups[0].is_empty() => catalog::discography(&f.id)[0].clone(),
-                            _ => Vec::new(),
-                        };
-                        let since = artist.since.or_else(|| first_year(&their_albums.iter().collect::<Vec<_>>()));
-                        let counts = [artist.groups[0].len().max(their_albums.len()), artist.groups[1].len(), artist.groups[2].len(), artist.groups[3].len()];
-                        send(Msg::Page(id, Page { label: "artist", title: name.clone(), sub: artist_facts(since, counts, followers), art: art.clone(), tracks: top.clone(), ..Default::default() }));
-                        if !their_albums.is_empty() && alive() {
-                            send(Msg::Section(id, shelf("Albums", Kind::Album, their_albums)));
-                        }
-                        // A row of each kind of release, as Spotify files them (a mixtape
-                        // is among the albums there). Only a row's worth is looked up now;
-                        // the rest wait, by id, for "Show all".
-                        for (title, ids) in ["Albums", "Singles and EPs", "Compilations", "Appears on"].into_iter().zip(&artist.groups) {
-                            if ids.is_empty() || !alive() {
-                                continue;
-                            }
-                            let (first, rest) = ids.split_at(ids.len().min(12));
-                            let cards = player.albums(first)?;
-                            send(Msg::Section(id, Section { more: rest.to_vec(), ..shelf(title, Kind::Album, cards) }));
-                        }
-                        // Stations: the artist's, and one from each of the best known songs.
-                        let stations: Vec<Card> = [artist_radio(&c.id, &name, art)].into_iter().chain(top.iter().take(5).map(radio_card)).collect();
-                        send(Msg::Section(id, shelf("Radio", Kind::Radio, stations)));
-                        let related = player.similar(&c.id, artist.related).unwrap_or_default();
-                        if !related.is_empty() && alive() {
-                            send(Msg::Section(id, shelf("Fans also like", Kind::Artist, related)));
-                        }
-                        Ok(())
+                        one_artist(&nav, id, on_screen, session_player.clone(), api.clone(), spotify, &send, &alive, late)
                     }
                     Nav::Search(q) => {
                         // Everything is asked at the same time (see `search`).
@@ -4564,6 +4765,12 @@ impl App {
                 }
                 None => Page { label: "album", title: id.clone(), sub: "Vela · 2024".into(), tracks: tracks[..12].to_vec(), ..Default::default() },
             },
+            Nav::Artist(c) if c.id == DEMO_KIN => self.demo_kin(c),
+            // A channel on its own (`--page channel`), as a YouTube channel's page is.
+            Nav::Channel(c) => {
+                let uploads = tracks.iter().take(12).enumerate().map(|(i, t)| Track { uri: format!("youtube:demo{i:07}"), name: format!("{} - {} (Official Video)", c.name, t.name), artists: c.name.clone(), album: "YouTube".into(), ..t.clone() }).collect();
+                Page { label: "channel", title: c.name.clone(), sub: "YouTube channel \u{b7} 48,210 subscribers".into(), art: Self::demo_art(3), banner: Self::demo_art(5), link: c.id.clone(), tracks: uploads, ..Default::default() }
+            }
             Nav::Artist(c) => Page {
                 label: "artist",
                 title: c.name.clone(),
@@ -4601,6 +4808,36 @@ impl App {
             Nav::YouTube(url) if url == "crates:dig" => Page { label: "dig", title: "Dig".into(), sub: "An endless shuffle through 12 crates. It keeps going as you listen.".into(), tracks, ..Default::default() },
             _ => Page::default(),
         }
+    }
+
+    /// The demo's artist of several accounts (`--page merged`), put together as a real
+    /// one is (`assemble`): Spotify's page, a Topic channel's songs, a channel's videos
+    /// and a SoundCloud profile's tracks, made up and asking nothing.
+    fn demo_kin(&self, c: &Card) -> Page {
+        let tracks = Self::demo_tracks();
+        let name = c.name.clone();
+        let spotify = self.demo_page(&Nav::Artist(Card { id: "demo".into(), ..c.clone() }));
+        let upload = |i: usize, t: &Track, title: String, by: String| Track { uri: format!("youtube:kin{i:08}"), name: title, artists: by, album: "YouTube".into(), credits: Vec::new(), artist_id: String::new(), ..t.clone() };
+        let topic_songs = tracks.iter().skip(8).take(4).enumerate().map(|(i, t)| upload(i, t, t.name.clone(), format!("{name} - Topic"))).collect();
+        let videos = tracks.iter().take(6).enumerate().map(|(i, t)| upload(20 + i, t, format!("{name} - {} (Official Video)", t.name), name.clone())).collect();
+        let sounds = tracks.iter().skip(12).take(4).enumerate().map(|(i, t)| Track { uri: format!("https://soundcloud.com/demo/{i}"), album: "SoundCloud".into(), ..t.clone() }).collect();
+        let channel = |title: String, sub: &str, tracks: Vec<Track>| Page { label: "channel", title, sub: sub.into(), art: Self::demo_art(4), banner: Self::demo_art(6), tracks, ..Default::default() };
+        let member = |id: &str, page: &str, rank: u8, why: &str| kinship::Member { id: id.into(), page: page.into(), name: name.clone(), art: None, rank, why: why.into() };
+        let me = kinship::kin_id(&c.id);
+        let mut parts = vec![
+            (member(&me, &c.id, 0, ""), spotify),
+            (member("https://www.youtube.com/channel/UCdemotopic", "https://www.youtube.com/channel/UCdemotopic", 4, "8 of the same songs"), channel(format!("{name} - Topic"), "YouTube channel", topic_songs)),
+            (member("https://www.youtube.com/channel/UCdemo", "https://www.youtube.com/channel/UCdemo", 5, "Linked on MusicBrainz"), channel(name.clone(), "YouTube channel \u{b7} 48,210 subscribers", videos)),
+            (member("https://soundcloud.com/demo", "https://soundcloud.com/demo", 6, "Linked on MusicBrainz"), channel(name.clone(), "SoundCloud", sounds)),
+        ];
+        // Known as real accounts are (in the profile it runs in), and kept apart once
+        // said not to be the same artist, as a real page would be.
+        for (m, p) in &parts {
+            kinship::note(kinship::seen(&m.page, &p.title, None, &p.tracks, now_secs()));
+        }
+        let splits = kinship::splits();
+        parts.retain(|(m, _)| m.id == me || !splits.apart(&me, &m.id));
+        assemble(&me, parts)
     }
 
     fn start_demo(&mut self, ctx: &egui::Context) {
@@ -4673,6 +4910,9 @@ impl App {
         match crate::args::all().skip_while(|a| a != "--page").nth(1).as_deref() {
             Some("album") => self.open(ctx, Nav::Album("demo".into())),
             Some("artist") => self.open(ctx, Nav::Artist(Self::demo_cards("Artist").remove(0))),
+            // An artist put together from several accounts, and a channel on its own.
+            Some("merged") => self.open(ctx, Nav::Artist(Card { id: DEMO_KIN.into(), ..Self::demo_cards("Artist").remove(0) })),
+            Some("channel") => self.open(ctx, Nav::Channel(Card { id: "https://www.youtube.com/channel/UCdemochannel".into(), name: "Low Tide Tapes".into(), sub: "Channel".into(), ..Default::default() })),
             Some("liked") => self.open(ctx, Nav::Liked),
             Some("dig") => self.open(ctx, Nav::YouTube("crates:dig".into())),
             Some("playlist") => {
@@ -4858,7 +5098,7 @@ mod link_tests {
 
 #[cfg(test)]
 mod artist_link_tests {
-    use super::{Card, Nav, Track, artist_page, channel_or_artist, keeps, page_key};
+    use super::{Card, Nav, Track, artist_page, keeps, page_key};
 
     #[test]
     fn an_uploads_artist_who_put_it_up_opens_their_channel() {
@@ -4869,11 +5109,6 @@ mod artist_link_tests {
         assert_eq!((c.id.as_str(), c.name.as_str()), (link, "zerofourtwozero"));
         // Kept as other pages are, by where the channel is.
         assert!(keeps(&Nav::Channel(c.clone())) && page_key(&Nav::Channel(c.clone())).is_some_and(|k| k.starts_with("channel-")));
-        // The catalogue's artist of that name is preferred, when there is one; else the
-        // channel's own page, never "No page was found".
-        let found = Card { id: "deezer:1".into(), name: "zerofourtwozero".into(), ..Default::default() };
-        assert!(matches!(channel_or_artist(c.clone(), Some(found)), Nav::Artist(a) if a.id == "deezer:1"));
-        assert!(matches!(channel_or_artist(c.clone(), None), Nav::Channel(ch) if ch.id == link));
         // A song with an artist of its own opens theirs, by id or by name, as before.
         let song = Track { uri: "spotify:track:x".into(), artists: "Odyssey, Someone".into(), artist_id: "abc".into(), ..Default::default() };
         assert!(matches!(artist_page(&song), Nav::Artist(a) if a.id == "abc" && a.name == "Odyssey"));
@@ -4895,6 +5130,103 @@ mod artist_link_tests {
         // A Spotify artist's, as before.
         assert_eq!(super::artist_radio("4QQgXkCYTt3BlENzhyNETg", "Earth, Wind & Fire", None).id, "spotify:artist:4QQgXkCYTt3BlENzhyNETg");
     }
+}
+
+#[cfg(test)]
+mod kin_pages {
+    use super::{Card, Kind, Page, Section, Track, assemble, shelf};
+    use crate::kinship::{self, Book, Member};
+
+    const CHANNEL: &str = "https://www.youtube.com/channel/UCbloom";
+    const SPOTIFY: &str = "4Z8W4fKeB5YxbusRsdQVPb";
+
+    fn rec(name: &str, ms: u32) -> Track {
+        Track { uri: format!("spotify:track:{name}"), name: name.into(), artists: "Bloom".into(), credits: vec![("Bloom".into(), SPOTIFY.into())], duration_ms: ms, ..Default::default() }
+    }
+    fn upload(id: &str, name: &str, channel: &str, ms: u32) -> Track {
+        Track { uri: format!("youtube:{id:_<11}"), name: name.into(), artists: channel.into(), duration_ms: ms, ..Default::default() }
+    }
+    fn member(id: &str, rank: u8) -> Member {
+        Member { id: kinship::kin_id(id), page: id.into(), name: "Bloom".into(), rank, ..Default::default() }
+    }
+    fn page(label: &'static str, title: &str, sub: &str, tracks: Vec<Track>, rows: &[&str]) -> Page {
+        let sections: Vec<Section> = rows.iter().map(|r| shelf(r, Kind::Album, vec![Card { id: format!("{title} {r}"), ..Default::default() }])).collect();
+        Page { label, title: title.into(), sub: sub.into(), art: Some(format!("{title}.jpg")), tracks, sections, ..Default::default() }
+    }
+    fn titles(p: &Page) -> Vec<&str> {
+        p.sections.iter().map(|s| s.title.as_str()).collect()
+    }
+
+    /// Opened by a channel, the page is the artist's: Spotify's header, no banner,
+    /// Popular from Spotify topped up with the Topic channel's other songs, then the
+    /// releases, the channels' uploads, SoundCloud's, the radio, fans also like.
+    #[test]
+    fn one_artists_page_is_put_together_in_order_each_song_once() {
+        let spotify = page("artist", "Bloom", "Since 2014 \u{b7} 3 albums", vec![rec("Glass River", 200_000), rec("Northbound", 180_000)], &["Albums", "Singles and EPs", "Radio", "Fans also like"]);
+        let deezer = page("artist", "BLOOM", "Since 2014 \u{b7} 1,200 followers", vec![rec("Paper Moons", 1)], &["Albums", "Radio"]);
+        let topic = page("channel", "Bloom - Topic", "YouTube channel", vec![upload("t1", "Northbound", "Bloom - Topic", 181_000), upload("t2", "Hollow Bells", "Bloom - Topic", 1)], &[]);
+        let mut channel = page("channel", "Bloom Official", "YouTube channel \u{b7} 90 subscribers", vec![upload("v1", "Bloom - Glass River (Official Video)", "Bloom Official", 1), upload("t2", "Hollow Bells", "Bloom - Topic", 1)], &[]);
+        (channel.banner, channel.link) = (Some("banner.jpg".into()), CHANNEL.into());
+        let sound = page("channel", "bloom", "SoundCloud", vec![Track { uri: "soundcloud:1".into(), name: "Demo".into(), ..Default::default() }], &[]);
+        let parts = vec![(member(SPOTIFY, 0), spotify), (member("deezer:7", 1), deezer), (member("https://www.youtube.com/channel/UCt", 4), topic), (member(CHANNEL, 5), channel), (member("https://soundcloud.com/bloom", 6), sound)];
+        let p = assemble(CHANNEL, parts.clone());
+        assert_eq!((p.label, p.title.as_str(), p.art.as_deref(), p.banner.as_deref()), ("artist", "Bloom", Some("Bloom.jpg"), None));
+        assert_eq!(p.sub, "Since 2014 \u{b7} 3 albums \u{b7} 1,200 followers");
+        // Topic's "Northbound" is Spotify's: once.
+        assert_eq!(p.tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Glass River", "Northbound", "Hollow Bells"]);
+        assert_eq!(titles(&p), ["Albums", "Singles and EPs", "Videos", "On SoundCloud", "Radio", "Fans also like"]);
+        // The channel's video, not the Topic upload already among the songs.
+        assert_eq!(p.sections[2].cards.len(), 1);
+        // Followed and opened by the channel's own link still; the rest listed for the menu.
+        assert_eq!(p.link, CHANNEL);
+        assert_eq!(p.kin.iter().map(|m| m.rank).collect::<Vec<_>>(), [0, 1, 4, 6]);
+
+        // Spotify's entry without albums or best known songs: the catalogue's.
+        let mut bare = parts.clone();
+        bare[0].1.tracks.clear();
+        bare[0].1.sections.retain(|s| s.title != "Albums");
+        let p = assemble(&kinship::kin_id(SPOTIFY), bare);
+        assert_eq!(p.tracks[0].name, "Paper Moons");
+        assert_eq!(p.sections[0].cards[0].id, "BLOOM Albums");
+        assert_eq!(p.sections[1].title, "Singles and EPs");
+    }
+
+    /// Without an artist's entry among them, a channel's page stays a channel's: its
+    /// banner, its label, its uploads as the songs; the other channel's go under Videos.
+    #[test]
+    fn channels_alone_keep_the_channel_look() {
+        let mut own = page("channel", "Bloom - Topic", "YouTube channel", vec![upload("t1", "Northbound", "Bloom - Topic", 1)], &[]);
+        own.banner = Some("banner.jpg".into());
+        let other = page("channel", "Bloom Official", "YouTube channel", vec![upload("v1", "Bloom - Live", "Bloom Official", 1)], &[]);
+        let topic = "https://www.youtube.com/channel/UCt";
+        let p = assemble(topic, vec![(member(topic, 4), own), (member(CHANNEL, 5), other)]);
+        assert_eq!((p.label, p.banner.as_deref(), p.title.as_str()), ("channel", Some("banner.jpg"), "Bloom"));
+        assert_eq!(p.tracks.len(), 1);
+        assert_eq!(titles(&p), ["Videos"]);
+    }
+
+    /// The name merges are gone: a channel and an artist called the same, with nothing
+    /// else in common, are two pages, the channel's as it always was; a Spotify artist's
+    /// page takes nothing from the catalogue's namesake.
+    #[test]
+    fn a_same_named_artist_is_never_put_in_a_channels_place() {
+        let mut book = Book::default();
+        book.note(kinship::seen(CHANNEL, "Bloom", None, &[upload("v1", "Midnight Drive", "Bloom", 1)], 1));
+        book.note(kinship::seen("deezer:7", "Bloom", None, &[rec("Glass River", 1), rec("Northbound", 2)], 1));
+        book.note(kinship::seen(SPOTIFY, "Bloom", None, &[rec("Static Hearts", 1)], 1));
+        let none = kin::Splits::default();
+        assert_eq!(book.group(CHANNEL, &none).len(), 1);
+        assert_eq!(book.group(&kinship::kin_id(SPOTIFY), &none).len(), 1);
+        // Even with a song in common (a plain channel's songs alone never merge).
+        book.note(kinship::seen(CHANNEL, "Bloom", None, &[upload("v1", "Glass River", "Bloom", 1), upload("v2", "Northbound", "Bloom", 2), upload("v3", "Static Hearts", "Bloom", 1)], 2));
+        assert_eq!(book.group(CHANNEL, &none).len(), 1);
+        // So the page is the channel's alone, as before.
+        let own = Page { banner: Some("b.jpg".into()), link: CHANNEL.into(), ..page("channel", "Bloom", "YouTube channel", vec![upload("v1", "Glass River", "Bloom", 1)], &[]) };
+        let p = assemble(CHANNEL, vec![(member(CHANNEL, 5), own)]);
+        assert_eq!((p.label, p.banner.as_deref(), p.kin.len()), ("channel", Some("b.jpg"), 0));
+    }
+
+    use crate::kin;
 }
 
 #[cfg(test)]
