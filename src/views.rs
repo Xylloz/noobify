@@ -319,7 +319,7 @@ impl eframe::App for App {
             self.paint_ambient(ui);
         }
         let window = ui.max_rect().expand(half);
-        self.paint_wide_viz(ui, window);
+        self.paint_wide_viz(ui, window, false);
         let active = self.player.as_ref().is_some_and(|p| p.state.locked().playing);
         // The bar's controls stand 34 points tall; with the usual margins they would
         // overflow its 62 and the panel would cut off the tile's bottom edge.
@@ -443,14 +443,15 @@ impl eframe::App for App {
         // start, and the next song's is fetched near the end of this one.
         crate::video::set_watching(matches!(self.nav, Some(Nav::NowPlaying)) && self.video_on && crate::lively(ui.ctx(), self.video_focus));
         let page = egui::CentralPanel::default().frame(tile(false)).show(ui, |ui| {
-            self.page_room = Some(ui.available_rect_before_wrap());
+            // On Now Playing the visualiser across the app is drawn here, on the
+            // page's tile under what is on it (see `paint_wide_viz`).
+            self.paint_wide_viz(ui, window, true);
             match self.nav {
                 Some(Nav::NowPlaying) => self.now_playing_ui(ui),
                 Some(Nav::Settings) => self.settings_ui(ui),
                 Some(Nav::Stats) => self.stats_ui(ui),
                 _ => self.page_ui(ui),
             }
-            self.paint_viz_handover(ui);
         });
         // Files dropped on the page of a list go into that list (see `file_drop`).
         if let Some(list) = self.open_list() {
@@ -705,80 +706,62 @@ impl App {
         ui.painter().add(egui::Shape::mesh(mesh));
     }
 
-    /// How far the visualiser across the app has receded from Now Playing's: 0 on Now
-    /// Playing, rising to 1 over a moment once another page is open (and back again
-    /// going to Now Playing).
-    fn viz_receding(&self, ctx: &egui::Context) -> f32 {
-        ctx.animate_bool_with_time(egui::Id::unique("viz-receding"), !matches!(self.nav, Some(Nav::NowPlaying)), 0.4)
-    }
-
-    /// The visualiser across the app (`Config::viz_wide`): Now Playing's own, receded
-    /// into the background of the other pages while a song plays and the window can be
-    /// seen. It is the same look, drawn by the same code from the same sound, in the
-    /// song's colours, and where Now Playing has it: along the bottom of the page's
-    /// tile, as wide and as tall, in Now Playing's own colours. Only it is behind the
-    /// tiles, faded: as strong as leaves the quiet words on them 4.5:1 over its
-    /// strongest colour (see `Palette::lit_opacity`), dimmed and never recoloured.
+    /// The visualiser across the app (`Config::viz_wide`): the chosen look over the
+    /// lower part of `area` (the window), in the theme's two accents, while a song
+    /// plays and the window can be seen. It fades in and out, and costs nothing while
+    /// it is not shown. There is only this one: drawn once a frame, by one scene.
     ///
-    /// Leaving Now Playing, Now Playing's own is drawn on over the new page and fades
-    /// as this one shows through behind it (`paint_viz_handover`); coming back, this
-    /// one fades out as Now Playing's own comes in over it. The same scene draws all
-    /// of them, so the look does not jump either way. It costs nothing while it is not
-    /// shown.
-    fn paint_wide_viz(&mut self, ui: &mut Ui, area: Rect) {
-        let playing = self.demo || self.player.as_ref().is_some_and(|p| p.state.locked().playing);
-        let want = self.viz_wide && self.viz_style != crate::scenes::OFF && playing && crate::in_view(ui.ctx());
-        let shown = ui.ctx().animate_bool_with_time(egui::Id::unique("viz-across-the-app"), want, 0.35);
-        let receding = self.viz_receding(ui.ctx());
+    /// On every page but Now Playing it is drawn faint behind every tile (`on_page`
+    /// false, before the tiles). On Now Playing it is the same one, stronger: drawn on
+    /// the page's own tile (`on_page` true, first thing in it, so the cover and the
+    /// words are drawn over it), in place of Now Playing's own, as strong as leaves
+    /// the words over it readable (see `Palette::now_strength`). Its place, colours
+    /// and scene don't change between the two; only how strongly it shows, eased.
+    fn paint_wide_viz(&mut self, ui: &mut Ui, area: Rect, on_page: bool) {
         let now_playing = matches!(self.nav, Some(Nav::NowPlaying));
-        // On Now Playing only while its own comes in.
-        let here = if now_playing { shown * receding } else { shown };
-        // The tiles let it through as it comes in (only Midnight's change for it).
-        theme::lit_tiles(here);
-        self.viz_shown = shown;
-        let Some(room) = self.page_room.filter(|_| here > 0.0) else { return };
-        // Drawn behind the tiles, straight on the theme's own backdrop.
-        let p = pal();
-        let ground = theme::viz_ground(0.0, false);
-        let ink = now_ink();
-        // The strongest it draws now: the song's colours across the look, and the
-        // highlights they lean to (no look leans further than half way).
-        let drawn: Vec<Color32> = (0..=8).map(|i| ink.color(spectrum_color(i as f32 / 8.0))).flat_map(|c| [c, ink.toward_glint(c, 0.55)]).collect();
-        let mut soft = ui.new_child(egui::UiBuilder::new().max_rect(area));
-        soft.multiply_opacity(here * p.lit_opacity(ground, &drawn));
-        let strip = snap(ui, self.wide_viz_strip(room, receding));
-        draw_look(&mut self.scene, &soft, strip, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
-    }
-
-    /// Where the visualiser across the app is drawn in `room` (the room inside the
-    /// page's tile) as it has receded `receding` from Now Playing: as Now Playing lays
-    /// its own out there, moved there from where Now Playing last drew it (the page's
-    /// tile is wider on Now Playing, its library a rail), so it settles into place
-    /// rather than jumping to it, and on the way back moves into Now Playing's.
-    fn wide_viz_strip(&self, room: Rect, receding: f32) -> Rect {
-        let full = now_full(room);
-        let tall = if self.now_viz_h > 0.0 { self.now_viz_h } else { now_viz_height(full.height(), true) };
-        let target = now_viz_area(full, tall);
-        let Some(from) = self.now_viz_at else { return target };
-        let k = egui::emath::easing::cubic_in_out(receding.clamp(0.0, 1.0));
-        Rect::from_min_max(from.min.lerp(target.min, k), from.max.lerp(target.max, k))
-    }
-
-    /// Leaving Now Playing for another page, its visualiser as it was there, over the
-    /// new page, fading out as the one across the app shows through behind it: one
-    /// visualiser settling back behind the page, never gone for a frame.
-    fn paint_viz_handover(&mut self, ui: &mut Ui) {
-        if !self.viz_wide || matches!(self.nav, Some(Nav::NowPlaying)) {
+        if on_page != now_playing {
             return;
         }
-        let receding = self.viz_receding(ui.ctx());
-        let k = self.viz_shown * (1.0 - receding);
-        let Some(room) = self.page_room.filter(|_| k > 0.0) else { return };
-        let area = snap(ui, self.wide_viz_strip(room, receding));
-        let ink = now_ink();
-        let mut lit = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
-        lit.multiply_opacity(k);
-        draw_look(&mut self.scene, &lit, area, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
+        let playing = self.demo || self.player.as_ref().is_some_and(|p| p.state.locked().playing);
+        // (On Now Playing, not while a video takes the page: its own steps aside then too.)
+        let want = self.viz_wide && self.viz_style != crate::scenes::OFF && playing && crate::in_view(ui.ctx()) && !(now_playing && self.theater_lit);
+        let shown = ui.ctx().animate_bool_with_time(egui::Id::unique("viz-across-the-app"), want, 0.35);
+        // How far it has come forward for Now Playing.
+        let forward = ui.ctx().animate_bool_with_time(egui::Id::unique("viz-across-the-app-forward"), now_playing, 0.35);
+        // The tiles let it through as it comes in behind them (only Midnight's change
+        // for it); on Now Playing it is drawn on the tile, which stays as it is.
+        if !on_page {
+            theme::lit_tiles(shown);
+        }
+        if shown <= 0.0 {
+            return;
+        }
+        let p = pal();
+        // What it is drawn on: the theme's own backdrop behind the tiles, or on Now
+        // Playing the page's tile over the backdrop and the cover.
+        let ground = if on_page { theme::viz_ground(self.cover_shown(), true) } else { theme::viz_ground(0.0, false) };
+        let ink = theme::VizInk::on(ground).at_most(p.lit_ceiling());
+        // In the theme's own two accents rather than the song's vibe: it is part of the
+        // app around the page, not of the song's page. Except on Midnight, whose black
+        // has no colour of its own to set it in: there it is the song's.
+        let accents = |k: f32| mix(p.accent, p.accent2, k.clamp(0.0, 1.0));
+        let black = p.black();
+        let colors = |k: f32| if black { spectrum_color(k) } else { accents(k) };
+        let faint = p.lit_strength(theme::viz_ground(0.0, false));
+        let strength = if on_page {
+            // As faint as it showed through the tile behind the other pages, rising to
+            // Now Playing's strength.
+            let through = faint * (1.0 - theme::tile_fill(&p).a() as f32 / 255.0);
+            let drawn: Vec<Color32> = (0..=8).map(|i| ink.color(colors(i as f32 / 8.0))).flat_map(|c| [c, ink.toward_glint(c, 0.55)]).collect();
+            let strong = p.now_strength(ground, &drawn).max(through);
+            through + (strong - through) * forward
+        } else {
+            faint
+        };
+        let mut soft = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        soft.multiply_opacity(shown * strength);
+        let strip = area.with_min_y(area.top() + area.height() * 0.35);
+        draw_look(&mut self.scene, &soft, strip, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, colors, &ink);
     }
 
     /// The settings' preview of the visualiser's look: a strip as wide as the row,
@@ -4330,16 +4313,13 @@ impl App {
             }
         }
 
-        if viz_h > 0.0 {
-            self.now_viz_h = viz_h;
+        // With the visualiser across the app, that one is Now Playing's, drawn stronger
+        // under the page (see `paint_wide_viz`); its room here is kept, so nothing moves.
+        if viz_h > 0.0 && !self.viz_wide {
             let area = snap(ui, now_viz_area(full, viz_h));
-            self.now_viz_at = Some(area);
-            // On the page's tile, over the backdrop and the cover. Coming in, it rises
-            // out of the one across the app as that sinks back (see `paint_wide_viz`).
+            // On the page's tile, over the backdrop and the cover.
             let ink = now_ink();
-            let mut lit = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
-            lit.multiply_opacity(if self.viz_wide { 1.0 - self.viz_receding(&ctx) } else { 1.0 });
-            draw_look(&mut self.scene, &lit, area, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
+            draw_look(&mut self.scene, ui, area, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
         }
     }
 
