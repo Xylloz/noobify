@@ -1181,7 +1181,11 @@ fn updates(ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
     }
     if state != State::Off && update::has_experimental() {
         let about = if update::experimental(update::CURRENT) {
-            "Early versions with new features, before everyone gets them: they can have bugs. Off: goes back to the newest stable version, keeping your library and settings."
+            if update::past_floor() {
+                "Early versions with new features, before everyone gets them: they can have bugs. Off: goes back to the newest stable version, keeping your library and settings."
+            } else {
+                "Early versions with new features, before everyone gets them: they can have bugs. Off: this version stays until stable 0.5.0 is out, then updates to it."
+            }
         } else {
             "Early versions with new features, before everyone gets them: they can have bugs. You can go back to the stable version any time by turning this off."
         };

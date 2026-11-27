@@ -144,8 +144,13 @@ if [ -n "$check" ]; then
     exit 0
 fi
 
+# The same setup program again, under the name updates download (the manifest names
+# it): GitHub's count of the setup program is then of people downloading noobify, not
+# of copies updating. Nothing else tells them apart; noobify sends nothing more.
+update="dist/Noobify-$version-update.exe"
+cp "$setup" "$update"
 sum="$(sha256sum "$setup" | cut -d' ' -f1)"
-NOOBIFY_VERSION="$version" NOOBIFY_SETUP="$(basename "$setup")" NOOBIFY_SUM="$sum" "$python" - > "$manifest" <<'EOF'
+NOOBIFY_VERSION="$version" NOOBIFY_SETUP="$(basename "$update")" NOOBIFY_SUM="$sum" "$python" - > "$manifest" <<'EOF'
 import json, os
 env = os.environ
 manifest = {
@@ -163,12 +168,14 @@ print(json.dumps(manifest, indent=2))
 EOF
 
 echo
-echo "noobify $version is built. Upload these three, $(basename "$manifest") last:"
+echo "noobify $version is built. Upload these four, $(basename "$manifest") last:"
 echo "  $setup"
+echo "  $update"
 echo "  $zip"
 echo "  $manifest"
 echo "so that they are served as:"
 echo "  ${NOOBIFY_DOWNLOAD_BASE%/}/$(basename "$setup")"
+echo "  ${NOOBIFY_DOWNLOAD_BASE%/}/$(basename "$update")"
 if [ -n "$experimental" ]; then
     echo "  $site/download/experimental/latest-experimental.json"
 else
@@ -182,7 +189,7 @@ cat "$notes"
 
 if [ -n "$publish" ]; then
     if [ -n "$experimental" ]; then
-        gh release create "v$version" "$setup" "$zip" "$manifest" --repo "$NOOBIFY_RELEASE_REPO" --title "noobify $version (experimental)" --notes-file "$notes" --prerelease --latest=false
+        gh release create "v$version" "$setup" "$update" "$zip" "$manifest" --repo "$NOOBIFY_RELEASE_REPO" --title "noobify $version (experimental)" --notes-file "$notes" --prerelease --latest=false
         # Where copies with experimental updates on look: one standing release, whose
         # manifest each experimental version replaces.
         gh release view experimental --repo "$NOOBIFY_RELEASE_REPO" >/dev/null 2>&1 ||
@@ -190,7 +197,7 @@ if [ -n "$publish" ]; then
                 --notes "Where noobify copies with Settings > Experimental updates on look for the newest experimental version. The versions themselves are the releases marked experimental."
         gh release upload experimental "$manifest" --repo "$NOOBIFY_RELEASE_REPO" --clobber
     else
-        gh release create "v$version" "$setup" "$zip" "$manifest" --repo "$NOOBIFY_RELEASE_REPO" --title "noobify $version" --notes-file "$notes"
+        gh release create "v$version" "$setup" "$update" "$zip" "$manifest" --repo "$NOOBIFY_RELEASE_REPO" --title "noobify $version" --notes-file "$notes"
     fi
     # The source is marked at what was published.
     git tag "v$version" 2>/dev/null || echo "(the tag v$version already exists)"

@@ -263,7 +263,7 @@ fn newer(version: &str, than: &str) -> bool {
 /// Whether `version` is the stable one this experimental copy goes back to, now that
 /// experimental updates are off: whatever the newest stable one is, though older.
 pub fn going_back(version: &str) -> bool {
-    experimental(CURRENT) && !experimental(version) && order(version).is_some() && version != CURRENT && !experimental_on()
+    experimental(CURRENT) && !experimental(version) && order(version).is_some() && version != CURRENT && !experimental_on() && !newer(FLOOR, version)
 }
 
 /// Whether this copy should move to `version`: a newer one, or the way back.
@@ -651,12 +651,20 @@ pub fn resume() {
     });
 }
 
-/// The oldest version there is to go back to. Each file noobify keeps has only gained
+/// The oldest version there is to go back to: 0.5.0, the first stable one, as those
+/// before it weren't (nor are its betas). Until a copy is at least this, there is
+/// nothing to go back to (`past_floor`), and an experimental one turned off stays as
+/// it is until a stable one this new is out. Each file noobify keeps has only gained
 /// fields since this one, which it passes over, so it starts with what a newer version
 /// wrote and loses only what it doesn't know of. It can't set aside a file it can't
 /// read (as `store` does now): it starts that file afresh, so this moves up whenever
 /// a kept file changes in a way older versions can't read.
-pub const FLOOR: &str = "0.4.5.1";
+pub const FLOOR: &str = "0.5.0";
+
+/// Whether this copy is `FLOOR` or later, so there can be older versions to go back to.
+pub fn past_floor() -> bool {
+    !newer(FLOOR, CURRENT)
+}
 
 /// A past release there is to go back to.
 #[derive(Clone, PartialEq, Debug)]
@@ -737,9 +745,9 @@ fn releases_api() -> Option<String> {
 }
 
 /// Whether this copy can go back to an older version: an installed one, of a build
-/// that updates from GitHub.
+/// that updates from GitHub, from `FLOOR` on.
 pub fn can_go_back() -> bool {
-    fixture().is_some() || (installed() && releases_api().is_some())
+    fixture().is_some() || (past_floor() && installed() && releases_api().is_some())
 }
 
 #[derive(Deserialize)]
@@ -778,7 +786,9 @@ pub fn past_versions(json: &str, current: &str, experimental: bool) -> Result<Ve
                 return None;
             }
             let asset = |name: &str| r.assets.iter().find(|a| a.name == name && a.browser_download_url.starts_with("https://"));
-            let setup = asset(&format!("Noobify-{version}-setup.exe"))?;
+            // The copy updates download (and the release's manifest names), from 0.5.0-beta.12
+            // on; before, the setup program itself.
+            let setup = asset(&format!("Noobify-{version}-update.exe")).or_else(|| asset(&format!("Noobify-{version}-setup.exe")))?;
             let manifest = asset(if early { "latest-experimental.json" } else { "latest.json" })?;
             let digest = setup.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_default();
             let body = r.body.unwrap_or_default();
@@ -1022,8 +1032,8 @@ mod tests {
         let mut versions = ["0.5.0", "0.4.5.1", "0.5.0-beta.2", "0.4.3.1", "0.5.0-beta.10", "0.4.5", "0.5.0.1", "0.5.0-beta.1", "0.4.10"];
         versions.sort_by_key(|v| order(v).unwrap());
         assert_eq!(versions, ["0.4.3.1", "0.4.5", "0.4.5.1", "0.4.10", "0.5.0-beta.1", "0.5.0-beta.2", "0.5.0-beta.10", "0.5.0", "0.5.0.1"]);
-        assert!(!newer("0.4.5.1", FLOOR) && !newer(FLOOR, "0.4.5.1"));
-        assert!(newer(FLOOR, "0.4.5") && newer("0.5.0-beta.1", FLOOR));
+        assert!(!newer("0.5.0", FLOOR) && !newer(FLOOR, "0.5.0"));
+        assert!(newer(FLOOR, "0.4.5.1") && newer(FLOOR, "0.5.0-beta.12") && newer("0.5.0.1", FLOOR));
     }
 
     #[test]
@@ -1047,31 +1057,13 @@ mod tests {
 
     const RELEASES: &str = include_str!("fixtures/github-releases.json");
 
-    fn versions(past: &[Past]) -> Vec<&str> {
-        past.iter().map(|p| p.version.as_str()).collect()
-    }
-
     #[test]
     fn the_versions_to_go_back_to_come_from_githubs_list() {
-        // (Recorded once from Xylloz/noobify-releases, the notes cut short.)
-        let past = past_versions(RELEASES, "0.5.0", false).unwrap();
-        // Stable ones only, newest first, none before the floor, nor the standing
-        // "experimental" release.
-        assert_eq!(versions(&past), ["0.4.5.1"]);
-        let one = &past[0];
-        assert_eq!(one.date, "2026-11-25");
-        assert_eq!(one.summary, "A tidier player bar, a proper New playlist window, and the library's own button.");
-        assert_eq!(one.setup, "https://github.com/Xylloz/noobify-releases/releases/download/v0.4.5.1/Noobify-0.4.5.1-setup.exe");
-        assert_eq!(one.manifest, "https://github.com/Xylloz/noobify-releases/releases/download/v0.4.5.1/latest.json");
-        assert_eq!(one.digest.len(), 64);
-        // With experimental updates on, the experimental ones too, each with its own
-        // manifest.
-        let past = past_versions(RELEASES, "0.5.0", true).unwrap();
-        assert_eq!(versions(&past), ["0.5.0-beta.2", "0.5.0-beta.1", "0.4.5.1"]);
-        assert!(past[0].manifest.ends_with("/v0.5.0-beta.2/latest-experimental.json"));
-        // Only versions older than the one running.
-        assert_eq!(versions(&past_versions(RELEASES, "0.5.0-beta.2", true).unwrap()), ["0.5.0-beta.1", "0.4.5.1"]);
-        assert!(past_versions(RELEASES, "0.4.5.1", true).unwrap().is_empty());
+        // (Recorded once from Xylloz/noobify-releases, the notes cut short.) Every one
+        // of them is from before 0.5.0, the first stable version: none is offered, even
+        // to a copy past it, with experimental updates on or off.
+        assert!(past_versions(RELEASES, "0.5.2", false).unwrap().is_empty());
+        assert!(past_versions(RELEASES, "0.5.2", true).unwrap().is_empty());
         assert!(past_versions(RELEASES, FLOOR, false).unwrap().is_empty());
     }
 
@@ -1079,19 +1071,26 @@ mod tests {
     fn a_release_without_its_files_or_marked_wrongly_is_not_offered() {
         let release = |tag: &str, pre: bool, assets: &str| format!(r#"[{{"tag_name": "{tag}", "prerelease": {pre}, "published_at": null, "body": null, "assets": [{assets}]}}]"#);
         let files = |v: &str, manifest: &str| format!(r#"{{"name": "Noobify-{v}-setup.exe", "browser_download_url": "https://example.com/s.exe", "digest": null}}, {{"name": "{manifest}", "browser_download_url": "https://example.com/m.json"}}"#);
-        assert_eq!(past_versions(&release("v0.4.6", false, &files("0.4.6", "latest.json")), "0.5.0", false).unwrap().len(), 1);
+        assert_eq!(past_versions(&release("v0.5.1", false, &files("0.5.1", "latest.json")), "0.5.2", false).unwrap().len(), 1);
+        // Older than 0.5.0: never.
+        assert!(past_versions(&release("v0.4.6", false, &files("0.4.6", "latest.json")), "0.5.2", false).unwrap().is_empty());
+        assert!(past_versions(&release("v0.5.0-beta.12", true, &files("0.5.0-beta.12", "latest-experimental.json")), "0.5.2", true).unwrap().is_empty());
         // No manifest, no setup program, or a download that isn't https.
-        assert!(past_versions(&release("v0.4.6", false, &files("0.4.6", "other.json")), "0.5.0", false).unwrap().is_empty());
-        assert!(past_versions(&release("v0.4.6", false, &files("0.4.7", "latest.json")), "0.5.0", false).unwrap().is_empty());
-        assert!(past_versions(&release("v0.4.6", false, &files("0.4.6", "latest.json").replace("https://example.com/s.exe", "http://example.com/s.exe")), "0.5.0", false).unwrap().is_empty());
+        assert!(past_versions(&release("v0.5.1", false, &files("0.5.1", "other.json")), "0.5.2", false).unwrap().is_empty());
+        assert!(past_versions(&release("v0.5.1", false, &files("0.5.3", "latest.json")), "0.5.2", false).unwrap().is_empty());
+        assert!(past_versions(&release("v0.5.1", false, &files("0.5.1", "latest.json").replace("https://example.com/s.exe", "http://example.com/s.exe")), "0.5.2", false).unwrap().is_empty());
         // A stable version marked a pre-release, or an experimental one that isn't.
-        assert!(past_versions(&release("v0.4.6", true, &files("0.4.6", "latest.json")), "0.5.0", true).unwrap().is_empty());
-        assert!(past_versions(&release("v0.4.6-beta.1", false, &files("0.4.6-beta.1", "latest-experimental.json")), "0.5.0", true).unwrap().is_empty());
+        assert!(past_versions(&release("v0.5.1", true, &files("0.5.1", "latest.json")), "0.5.2", true).unwrap().is_empty());
+        assert!(past_versions(&release("v0.5.2-beta.1", false, &files("0.5.2-beta.1", "latest-experimental.json")), "0.5.2", true).unwrap().is_empty());
         // A tag that isn't a version.
-        assert!(past_versions(&release("v0.4.6\\\\..\\\\x", false, &files("0.4.6", "latest.json")), "0.5.0", false).unwrap().is_empty());
-        let one = &past_versions(&release("v0.4.6", false, &files("0.4.6", "latest.json")), "0.5.0", false).unwrap()[0];
+        assert!(past_versions(&release("v0.5.1\\\\..\\\\x", false, &files("0.5.1", "latest.json")), "0.5.2", false).unwrap().is_empty());
+        let one = &past_versions(&release("v0.5.1", false, &files("0.5.1", "latest.json")), "0.5.2", false).unwrap()[0];
         assert_eq!((one.date.as_str(), one.summary.as_str(), one.digest.as_str()), ("", "", ""));
-        assert!(past_versions("not json", "0.5.0", false).is_err());
+        assert_eq!(one.setup, "https://example.com/s.exe");
+        // The copy updates download, as its manifest names it, where the release has one.
+        let both = files("0.5.1", "latest.json") + r#", {"name": "Noobify-0.5.1-update.exe", "browser_download_url": "https://example.com/u.exe", "digest": null}"#;
+        assert_eq!(past_versions(&release("v0.5.1", false, &both), "0.5.2", false).unwrap()[0].setup, "https://example.com/u.exe");
+        assert!(past_versions("not json", "0.5.2", false).is_err());
     }
 
     #[test]
