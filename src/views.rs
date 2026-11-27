@@ -729,6 +729,9 @@ impl App {
     /// the words over it readable (see `Palette::now_strength`). Its place, colours
     /// and scene don't change between the two; only how strongly it shows, eased.
     fn paint_wide_viz(&mut self, ui: &mut Ui, area: Rect, on_page: bool) {
+        if let Some(which) = viz_proposal() {
+            return self.paint_proposal(ui, area, on_page, which);
+        }
         let now_playing = matches!(self.nav, Some(Nav::NowPlaying));
         if on_page != now_playing {
             return;
@@ -773,6 +776,93 @@ impl App {
         soft.multiply_opacity(shown * strength);
         let strip = area.with_min_y(area.top() + area.height() * 0.35);
         draw_look(&mut self.scene, &soft, strip, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, colors, &ink);
+    }
+
+    /// PROTOTYPE for filming only (`--viz-proposal a|b|c`, dev builds): three ideas
+    /// for the visualiser behind the pages, for the listener to pick one.
+    /// - a: Now Playing's own, stretched across the whole window, faint; easing into
+    ///   Now Playing's own place and strength as it opens, and back as it closes.
+    /// - b: the old glow (as at 5c49246) behind the pages; Now Playing shows its own,
+    ///   the two cross-faded.
+    /// - c: Now Playing's own over the lower part of the window, fading upward;
+    ///   growing into Now Playing's own as it opens.
+    fn paint_proposal(&mut self, ui: &mut Ui, area: Rect, on_page: bool, which: char) {
+        let now_playing = matches!(self.nav, Some(Nav::NowPlaying));
+        let ctx = ui.ctx().clone();
+        let playing = self.demo || self.player.as_ref().is_some_and(|p| p.state.locked().playing);
+        let on = self.viz_wide && self.viz_style != crate::scenes::OFF && playing && crate::in_view(&ctx);
+        let forward = ctx.animate_bool_with_time(egui::Id::unique("proto-forward"), now_playing, PROTO_EASE);
+        let p = pal();
+        let faint = p.lit_strength(theme::viz_ground(0.0, false));
+        if which == 'b' {
+            // Behind the tiles only, on every page, fading out as Now Playing opens.
+            if on_page {
+                return;
+            }
+            let shown = ctx.animate_bool_with_time(egui::Id::unique("viz-across-the-app"), on && !now_playing, PROTO_EASE);
+            theme::lit_tiles(shown);
+            if shown <= 0.0 {
+                return;
+            }
+            let ink = theme::VizInk::on(theme::viz_ground(0.0, false)).at_most(p.lit_ceiling());
+            let accents = |k: f32| mix(p.accent, p.accent2, k.clamp(0.0, 1.0));
+            let black = p.black();
+            let colors = |k: f32| if black { spectrum_color(k) } else { accents(k) };
+            let mut soft = ui.new_child(egui::UiBuilder::new().max_rect(area));
+            soft.multiply_opacity(shown * faint);
+            let strip = area.with_min_y(area.top() + area.height() * 0.35);
+            draw_look(&mut self.scene_wide, &soft, strip, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, colors, &ink);
+            return;
+        }
+        if on_page != now_playing {
+            return;
+        }
+        let shown = ctx.animate_bool_with_time(egui::Id::unique("proto-shown"), on && !(now_playing && self.theater_lit), PROTO_EASE);
+        if !on_page {
+            theme::lit_tiles(shown);
+        }
+        // Fully forward, Now Playing's own code draws it, exactly as it is.
+        if shown <= 0.0 || (now_playing && forward >= 1.0) {
+            return;
+        }
+        let rest = if which == 'a' { area } else { area.with_min_y(area.top() + area.height() * 0.35) };
+        let np = self.proto_np_at.unwrap_or_else(|| {
+            let full = now_full(ui.max_rect());
+            now_viz_area(full, now_viz_height(full.height(), true))
+        });
+        let k = egui::emath::easing::cubic_in_out(forward.clamp(0.0, 1.0));
+        let rect = snap(ui, Rect::from_min_max(rest.min.lerp(np.min, k), rest.max.lerp(np.max, k)));
+        let strength = shown * (faint + (1.0 - faint) * k);
+        let ink = now_ink();
+        // c: the upper part of its band fades out upward, less so as it comes forward.
+        let fade = if which == 'c' { 1.0 - k } else { 0.0 };
+        if fade <= 0.0 {
+            let mut lit = ui.new_child(egui::UiBuilder::new().max_rect(area));
+            lit.multiply_opacity(strength);
+            draw_look(&mut self.scene, &lit, rect, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
+            return;
+        }
+        // Drawn in thin slices, each clipped to its own and as strong as its height
+        // in the band leaves it; each from the scene as it was before this frame.
+        const SLICES: usize = 16;
+        let before = self.scene.clone();
+        for i in 0..SLICES {
+            let top = rect.top() + rect.height() * i as f32 / SLICES as f32;
+            let bottom = rect.top() + rect.height() * (i + 1) as f32 / SLICES as f32;
+            let at = (i as f32 + 0.5) / SLICES as f32;
+            let ramp = (at / 0.65).clamp(0.0, 1.0);
+            let ramp = ramp * ramp * (3.0 - 2.0 * ramp);
+            let alpha = 1.0 - fade * (1.0 - ramp);
+            let mut lit = ui.new_child(egui::UiBuilder::new().max_rect(area));
+            let clip = lit.clip_rect().intersect(Rect::from_min_max(pos2(area.left(), if i == 0 { area.top() } else { top }), pos2(area.right(), bottom)));
+            lit.set_clip_rect(clip);
+            lit.multiply_opacity(strength * alpha);
+            if i == 0 {
+                draw_look(&mut self.scene, &lit, rect, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
+            } else {
+                draw_look(&mut before.clone(), &lit, rect, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
+            }
+        }
     }
 
     /// The settings' preview of the visualiser's look: a strip as wide as the row,
@@ -4396,11 +4486,24 @@ impl App {
 
         // With the visualiser across the app, that one is Now Playing's, drawn stronger
         // under the page (see `paint_wide_viz`); its room here is kept, so nothing moves.
-        if viz_h > 0.0 && !self.viz_wide {
+        // (Prototype, `--viz-proposal`: whether Now Playing's own is drawn, and how
+        // strongly, while the background eases into it or cross-fades with it.)
+        let forward = ui.ctx().animate_bool_with_time(egui::Id::unique("proto-forward"), true, PROTO_EASE);
+        let (own, k) = match viz_proposal() {
+            None => (!self.viz_wide, 1.0),
+            Some('b') => (true, if self.viz_wide { forward } else { 1.0 }),
+            Some(_) => (!self.viz_wide || forward >= 1.0, 1.0),
+        };
+        if viz_h > 0.0 {
+            self.proto_np_at = Some(snap(ui, now_viz_area(full, viz_h)));
+        }
+        if viz_h > 0.0 && own {
             let area = snap(ui, now_viz_area(full, viz_h));
             // On the page's tile, over the backdrop and the cover.
             let ink = now_ink();
-            draw_look(&mut self.scene, ui, area, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
+            let mut lit = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+            lit.multiply_opacity(k);
+            draw_look(&mut self.scene, &lit, area, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
         }
     }
 
@@ -6138,6 +6241,16 @@ fn dialog_frame() -> egui::Frame {
 fn now_cover() -> f32 {
     if pal().black() { 0.0 } else { 0.42 }
 }
+
+/// PROTOTYPE (`--viz-proposal a|b|c`, dev builds only): which idea for the
+/// visualiser behind the pages to show (see `App::paint_proposal`).
+fn viz_proposal() -> Option<char> {
+    static WHICH: std::sync::OnceLock<Option<char>> = std::sync::OnceLock::new();
+    *WHICH.get_or_init(|| crate::args::all().skip_while(|a| a != "--viz-proposal").nth(1).and_then(|w| w.chars().next()).filter(|c| matches!(c, 'a' | 'b' | 'c')))
+}
+
+/// How long the prototypes ease between the pages and Now Playing (seconds).
+const PROTO_EASE: f32 = 0.6;
 
 /// How Now Playing's visualiser draws, on Now Playing's ground: the one across the
 /// app draws the same, so its colours are Now Playing's wherever it is.

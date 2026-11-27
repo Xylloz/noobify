@@ -592,6 +592,10 @@ struct App {
     /// What the big visualiser's scenes remember between frames: Now Playing's, or
     /// the visualiser across the app's in its place (see `paint_wide_viz`).
     scene: scenes::Scene,
+    /// Prototype (`--viz-proposal b`): the old glow's own scene, drawn beside Now Playing's.
+    scene_wide: scenes::Scene,
+    /// Prototype (`--viz-proposal a|c`): where Now Playing last drew its visualiser.
+    proto_np_at: Option<egui::Rect>,
     /// The visualiser across the app (`Config::viz_wide`).
     viz_wide: bool,
     /// The settings' preview of the visualiser, with a scene of its own so no other
@@ -2019,6 +2023,8 @@ impl App {
             beat: 0.0,
             scene: Default::default(),
             scene_preview: Default::default(),
+            scene_wide: Default::default(),
+            proto_np_at: None,
             viz_wide: config::load().viz_wide,
             viz_previewed: false,
             api: None,
