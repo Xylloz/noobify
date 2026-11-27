@@ -274,13 +274,54 @@ pub fn prune_kept() {
 /// An answer that took a while to get, kept on disk for `hours`. Empty answers are not
 /// kept, so a failed lookup is tried again. Offline (see `net`), an older one is
 /// given rather than none, and asked for anew once back online.
+/// The same question asked twice at once (a crate's cover and its songs both start
+/// from its playlists) is asked once: the second waits for the first's answer.
 pub(crate) fn kept<T: serde::Serialize + serde::de::DeserializeOwned>(name: &str, hours: u64, empty: impl Fn(&T) -> bool, make: impl FnOnce() -> T) -> T {
-    if let Some((when, known)) = std::fs::read(kept_file(name)).ok().and_then(|b| serde_json::from_slice::<(u64, T)>(&b).ok()) {
-        if crate::now_secs() < when + hours * 3600 || !crate::net::up() {
-            return known;
-        }
+    let known = || -> Option<T> {
+        let (when, known) = std::fs::read(kept_file(name)).ok().and_then(|b| serde_json::from_slice::<(u64, T)>(&b).ok())?;
+        (crate::now_secs() < when + hours * 3600 || !crate::net::up()).then_some(known)
+    };
+    if let Some(known) = known() {
+        return known;
+    }
+    let _one = Asking::one(kept_file(name));
+    if let Some(known) = known() {
+        return known;
     }
     kept_anew(name, empty, make)
+}
+
+/// The kept answers being asked for now, by file (see `kept`).
+static ASKING: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+static ASKED_NOW: std::sync::Condvar = std::sync::Condvar::new();
+
+struct Asking(std::path::PathBuf);
+
+impl Asking {
+    /// Waits while another thread asks for `file`'s answer, then holds it until dropped.
+    /// (Twenty seconds at most: a slow answer, or one kept answer asked inside the making
+    /// of another, never holds anything up for good; it is then asked twice, as before.)
+    fn one(file: std::path::PathBuf) -> Asking {
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let mut asking = ASKING.lock().unwrap_or_else(|e| e.into_inner());
+        while asking.contains(&file) {
+            let Some(left) = until.checked_duration_since(std::time::Instant::now()) else { break };
+            asking = ASKED_NOW.wait_timeout(asking, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        asking.push(file.clone());
+        Asking(file)
+    }
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        let mut asking = ASKING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = asking.iter().position(|f| *f == self.0) {
+            asking.remove(at);
+        }
+        drop(asking);
+        ASKED_NOW.notify_all();
+    }
 }
 
 fn kept_file(name: &str) -> std::path::PathBuf {
@@ -1288,7 +1329,7 @@ fn music_lists(lists: Vec<Card>) -> Vec<Card> {
             .map(|l| {
                 s.spawn(move || {
                     let cover = l.art.as_deref().and_then(|a| a.split("/vi/").nth(1)).and_then(|a| a.split('/').next()).filter(|id| id.len() == 11).map(str::to_owned);
-                    cover.or_else(|| crate::limits::part("browse", || playlist_counted(&l.id)).first().map(|(t, _)| video_id(t)))
+                    cover.or_else(|| crate::limits::part("browse", || playlist_kept(&l.id)).first().map(|(t, _)| video_id(t)))
                 })
             })
             .collect();
@@ -1539,7 +1580,10 @@ fn home_shelves_now(seeds: &[Track]) -> HomeShelves {
         if is_video(&t.uri) {
             return Some(t.uri.trim_start_matches("youtube:").to_owned());
         }
-        Some(direct_search(&format!("{} {}", t.artists, t.name)).first()?.uri.trim_start_matches("youtube:").to_owned())
+        // (Kept three days, as searches are: the same songs are played again and again.)
+        let words = format!("{} {}", t.artists, t.name);
+        let id = kept(&format!("video of {}", words.trim().to_lowercase()), 72, String::is_empty, || direct_search(&words).first().map(|t| t.uri.trim_start_matches("youtube:").to_owned()).unwrap_or_default());
+        Some(id).filter(|id| !id.is_empty())
     };
     // For a video the uploader is often not the artist; the title says who is.
     // (A mix channel's name is no subject at all; `subject` says what such a video is.)
@@ -1648,8 +1692,16 @@ fn lockup_text(v: &Value, row: usize, part: usize) -> &str {
     v["metadata"]["lockupMetadataViewModel"]["metadata"]["contentMetadataViewModel"]["metadataRows"][row]["metadataParts"][part]["text"]["content"].as_str().unwrap_or_default()
 }
 
-/// Playlists matching `topic`, straight from YouTube.
+/// Playlists matching `topic`, as YouTube lists them: its raw answer, before the
+/// music filter, kept a day (Home's crates and scenes, their covers and the shelves
+/// of the artists played ask the same few topics over and over). Kept by the words,
+/// lower case. Nothing is kept of a request refused or unanswered (see `kept`), and
+/// the music filter runs on what is kept exactly as on a fresh answer.
 fn direct_playlists(topic: &str) -> Vec<Card> {
+    kept(&format!("lists-{}", topic.trim().to_lowercase()), 24, Vec::is_empty, || direct_playlists_now(topic))
+}
+
+fn direct_playlists_now(topic: &str) -> Vec<Card> {
     // `EgIQAw==` is YouTube's "playlists only" filter.
     let Some(v) = direct("search", serde_json::json!({ "query": topic, "params": "EgIQAw%3D%3D" })) else { return Vec::new() };
     let mut found = Vec::new();
@@ -1667,7 +1719,15 @@ fn direct_playlists(topic: &str) -> Vec<Card> {
         .collect()
 }
 
-/// The songs in a playlist (the first hundred) with how many times each has been played.
+/// `playlist_counted`, kept a day: for the playlists Home, the crates and the music
+/// filter look into, never for a playlist the listener opens (that is always asked
+/// anew, see `playlist_counted`).
+pub fn playlist_kept(url: &str) -> Vec<(Track, u64)> {
+    kept(&format!("list-{url}"), 24, Vec::is_empty, || playlist_counted(url))
+}
+
+/// The songs in a playlist (the first hundred) with how many times each has been played,
+/// asked now.
 pub fn playlist_counted(url: &str) -> Vec<(Track, u64)> {
     let Some(id) = url.split("list=").nth(1) else { return Vec::new() };
     let Some(v) = direct("browse", serde_json::json!({ "browseId": format!("VL{id}") })) else { return Vec::new() };

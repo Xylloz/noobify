@@ -928,7 +928,7 @@ fn gems_now(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool) -
     let (found, sounds): (Vec<(Track, u64)>, Vec<(Track, u64)>) = crate::pool::scope(|s| {
         let sounds = s.spawn(|| part("sound", || crate::youtube::sound_search(cr.query, 20)));
         let searches: Vec<_> = asks.iter().map(|q| s.spawn(move || part("search", || look(q).into_iter().take(16).collect::<Vec<_>>()))).collect();
-        let from_lists: Vec<_> = chosen.iter().map(|list| s.spawn(move || part("browse", || crate::youtube::playlist_counted(&list.id)))).collect();
+        let from_lists: Vec<_> = chosen.iter().map(|list| s.spawn(move || part("browse", || crate::youtube::playlist_kept(&list.id)))).collect();
         // Only the top of each search: further down YouTube drifts off the subject.
         (from_lists.into_iter().chain(searches).flat_map(|j| j.join().unwrap_or_default()).collect(), sounds.join().unwrap_or_default())
     });
@@ -1675,6 +1675,8 @@ pub(crate) mod counts {
     /// 67 for Home and about 60 more for the Dig made ahead; a start again within the
     /// day 40 for Home; an hour of listening (15 songs, Home made again for each)
     /// about 600; the Crates page every cover it hadn't, 155.
+    /// With playlist searches and browses kept a day (and asked once when two ask at
+    /// once): 58 for a fresh Home, none for Home again or the hour.
     #[test]
     fn what_home_the_crates_and_the_dig_ask_of_youtube() {
         with_fixtures(|| {
@@ -1687,10 +1689,14 @@ pub(crate) mod counts {
             let (hour, _) = counted(run, "home", || (0..15).for_each(|_| home_opens()));
             let (crates, _) = counted(new_run(), "crates", || covered(CRATES.iter().collect()));
             println!("fresh {} {fresh:?}\nagain {} {again:?}\nhour {} {hour:?}\ndig {} {dig:?}\ncrates {} {crates:?}", total(&fresh), total(&again), total(&hour), total(&dig), total(&crates));
-            assert_eq!(total(&fresh), 67, "{fresh:?}");
+            // (Which of a crate's playlists are browsed for its songs changes with the
+            // day, and some of them were browsed for the music filter already: a few
+            // either way.)
+            assert!(total(&fresh) <= 60, "{fresh:?}");
             assert!(total(&dig) <= 5 * 13, "{dig:?}");
-            assert_eq!(total(&again), 40, "{again:?}");
-            assert_eq!(total(&hour), 15 * 40, "{hour:?}");
+            // What was asked is kept a day: nothing is asked again.
+            assert_eq!(total(&again), 0, "{again:?}");
+            assert_eq!(total(&hour), 0, "{hour:?}");
             assert_eq!(total(&crates), 155, "{crates:?}");
         });
     }
