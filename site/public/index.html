@@ -33,6 +33,7 @@
 <link rel="stylesheet" href="/v/d/d.css">
 <script src="/v/d/d.js"></script>
 <script src="/js/clips.js" defer></script>
+<script src="/js/send.js" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -40,6 +41,7 @@
 <svg width="0" height="0" class="defs" aria-hidden="true" focusable="false">
   <defs>
     <symbol id="i-chev" viewBox="0 0 16 16"><path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" d="m4 6 4 4 4-4"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M3 5.5h18v10.5H3zM9 20h6M12 16v4"/></symbol>
     <symbol id="i-win" viewBox="0 0 24 24"><path fill="currentColor" d="M3 5.5 10.5 4.4v7.1H3zm0 13L10.5 19.6v-7.1H3zm8.4 1.2L21 21v-8.5h-9.6zm0-15.4v7.2H21V3z"/></symbol>
   </defs>
 </svg>
@@ -54,7 +56,9 @@
       <a href="#privacy">Privacy</a>
       <a href="#faq">FAQ</a>
     </nav>
-    <a class="btn btn-sm" href="/download">Download</a>
+    <a class="btn btn-sm dl" href="/download">Download</a>
+    <button type="button" class="btn btn-sm send" data-send>Send it to my PC</button>
+    <p class="sent" role="status"></p>
   </div>
 </header>
 
@@ -76,9 +80,11 @@
     <h1 id="cover-h">All your music, one quiet player.</h1>
     <p class="lede">The files on your PC, plus Spotify, YouTube and SoundCloud, in one library, one queue and one search. It all lives on your disk and plays offline. No account, no cloud, no tracking.</p>
     <div class="cta">
-      <a class="btn btn-lg" href="/download"><svg aria-hidden="true" width="18" height="18"><use href="#i-win"/></svg>Download for Windows</a>
+      <button type="button" class="btn btn-lg send" data-send><svg aria-hidden="true" width="18" height="18"><use href="#i-send"/></svg>Send it to my PC</button>
+      <a class="btn btn-lg dl" href="/download"><svg aria-hidden="true" width="18" height="18"><use href="#i-win"/></svg>Download for Windows</a>
       <a class="btn btn-quiet" href="https://github.com/Xylloz/noobify-releases/releases">What's new</a>
     </div>
+    <p class="sent" role="status"></p>
     <ul class="cover-notes" aria-label="In short">
       <li>Free, no ads</li>
       <li>No account, ever</li>
@@ -455,6 +461,9 @@
             <td data-col="ytm"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>A Google account</span></td>
             <td data-col="local"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>None</span></td>
           </tr>
+          <tr class="why">
+            <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>Only Spotify songs need one: your own, and a free one works.</p></details></td>
+          </tr>
           <tr>
             <th scope="row">Ads</th>
             <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>None</span></td>
@@ -482,6 +491,9 @@
             <td data-col="spotify"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>Premium only</span></td>
             <td data-col="ytm"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>Premium only</span></td>
             <td data-col="local"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Your files</span></td>
+          </tr>
+          <tr class="why">
+            <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>Your files, and the YouTube and SoundCloud songs you've played, kept on your disk.</p></details></td>
           </tr>
           <tr>
             <th scope="row">Listen together</th>
@@ -649,9 +661,11 @@
         <h2 id="get-h">Get noobify</h2>
         <p>Free for Windows. Open the installer, press play, and it keeps itself up to date from then on.</p>
         <div class="cta">
-          <a class="btn btn-lg" href="/download"><svg width="18" height="18" aria-hidden="true"><use href="#i-win"/></svg>Download for Windows</a>
+          <button type="button" class="btn btn-lg send" data-send><svg aria-hidden="true" width="18" height="18"><use href="#i-send"/></svg>Send it to my PC</button>
+          <a class="btn btn-lg dl" href="/download"><svg width="18" height="18" aria-hidden="true"><use href="#i-win"/></svg>Download for Windows</a>
           <a class="btn btn-quiet btn-lg" href="https://github.com/Xylloz/noobify-releases/releases">What's new</a>
         </div>
+        <p class="sent" role="status"></p>
       </div>
       <dl class="get-spec">
         <div><dt>Runs on</dt><dd>Windows 10 or 11, 64-bit</dd></div>

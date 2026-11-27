@@ -674,6 +674,187 @@ kbd {
   .colophon { font-size: 0.875rem; }
 }
 
+/* "Send it to my PC" (see /js/send.js): only on a phone, and only once the script is
+   there to answer it; everywhere else the download link is the button. The note it
+   leaves ("Link copied") is said under the buttons, or under the bar. */
+.send, .why { display: none; }
+.bar .sent { position: absolute; top: 64px; right: var(--gutter); max-width: calc(100% - 2 * var(--gutter)); }
+.get-main > .sent { margin-top: 0; }
+
+/* ------------------------------------------------------------------------------------
+   A phone, drawn for one: under 600 px every section is laid out for a thumb and a
+   narrow screen, not the desktop's grid squeezed into one column. Nothing here
+   reaches a wider screen. */
+@media (max-width: 599px) {
+  .sec { padding: 56px 0; }
+  .sec-head { margin-bottom: 28px; }
+  .pull { padding: 48px 0; }
+
+  /* The bar and the buttons: noobify can't be installed on a phone, so the first
+     offer is to send the page to a PC; the download stays, a step quieter. */
+  .can-send .send { display: inline-flex; }
+  .can-send .bar .dl { display: none; }
+  .can-send .cta .dl { background: var(--hover); color: var(--text); border-color: var(--border); }
+  .can-send .cta .dl:hover { border-color: var(--border-strong); }
+  .can-send .cta .send { flex: 1 1 100%; }
+  .can-send .cta .dl, .can-send .cta .btn-quiet { flex: 1 1 auto; padding-inline: 14px; }
+  .sent:not(:empty) { margin-top: 12px; font-size: 0.9375rem; color: var(--text); }
+  .bar .sent:not(:empty) { margin: 0; padding: 10px 14px; border-radius: var(--r-chip); background: var(--tile); border: 1px solid var(--border-strong); color: var(--text); }
+
+  /* The cover: the city kept, but darker behind the words, so the small dim lines
+     over the bright sky stay readable. */
+  .cover { padding-bottom: 136px; }
+  .cover-shade {
+    background:
+      linear-gradient(180deg, rgba(8, 10, 18, 0.62) 0%, rgba(8, 10, 18, 0.3) 30%),
+      linear-gradient(0deg, #0b0d15 0%, rgba(11, 13, 21, 0.9) 40%, rgba(11, 13, 21, 0.55) 75%, rgba(11, 13, 21, 0.4) 100%);
+  }
+  .cover .kicker { color: #c9ccd6; }
+  .cover h1 { font-size: clamp(2.25rem, 10.5vw, 2.75rem); }
+  .lede { margin-top: 16px; }
+  .cta { margin-top: 24px; gap: 8px; }
+  .cover-notes { margin-top: 18px; color: #c9ccd6; }
+
+  /* Features: one feature to a card, its film first and across the card's whole width
+     (the clips are the desktop's frame, landscape), then its words, close under it. */
+  .bento, .row { gap: 12px; }
+  .r-media > .tile > .clip, .r-one > .tile > .clip, .t-stats > .crop { order: -1; border-width: 0 0 1px; border-top: 0; border-bottom: 1px solid var(--border); }
+  .tile-copy { padding: 16px 16px 18px; }
+  .tile h3 { font-size: 1.125rem; }
+  .tile-copy > p { margin-top: 4px; }
+  .tag { margin-bottom: 6px; }
+  .rows, .files { padding: 0 16px 16px; }
+  .rows > div, .rows > li { padding: 10px 0; }
+  .mini-shot { margin: 0 16px 16px; }
+  /* The shortcuts as four keys in a square, not a table to read down. */
+  .rows.keys { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .rows.keys > li {
+    display: grid; align-content: start; gap: 6px; padding: 10px 12px;
+    border: 1px solid var(--border); border-radius: var(--r-chip); background: var(--hover);
+  }
+  .keys .k { min-width: 0; flex-wrap: wrap; }
+  .keys li > span:last-child { font-size: 0.9375rem; line-height: 1.3; }
+
+  /* The little things: short cards, two to a row, the name over its line. */
+  .spec { margin-top: 40px; }
+  .spec-h { margin-bottom: 12px; }
+  .spec-list { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .spec-list div { padding: 12px; border: 1px solid var(--border); border-radius: var(--r-tile); background: var(--tile); }
+  .spec-list dt { font-size: 0.9375rem; line-height: 1.3; }
+  .spec-list dd { font-size: 0.875rem; line-height: 1.45; margin-top: 2px; }
+
+  /* How it compares: a matrix to take in at a glance. A row to each question, the
+     question then noobify's answer then the other's, each a mark (a tick, a dash for a
+     catch, a cross) and a few words; the longer word on noobify's answer folded under
+     its row. The pick of the other one stays at the top of the screen while the
+     matrix is read, and the two names under it. */
+  .cmp { --vs-h: 88px; }
+  .vs {
+    position: sticky; top: 60px; z-index: 2; height: var(--vs-h); margin: 0 calc(-1 * var(--gutter)) 0;
+    padding: 8px var(--gutter) 0; background: var(--bg-alt);
+  }
+  .vs legend { float: left; width: 100%; margin: 0 0 6px; line-height: 20px; font-size: 0.875rem; }
+  .vs-chips { clear: both; gap: 6px; }
+  .vs label { flex: 1 1 auto; min-height: 44px; padding: 0 8px; }
+  .compare { font-size: 0.875rem; line-height: 1.4; }
+  .compare tr { grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 0; }
+  .compare thead {
+    top: calc(60px + var(--vs-h)); z-index: 1;
+    margin: 0 calc(-1 * var(--gutter)); padding: 0 var(--gutter);
+  }
+  .compare thead td { display: block; }
+  .compare thead th, .compare thead .us { padding: 10px 8px 8px; font-size: 0.9375rem; }
+  .compare thead .us { padding-left: 8px; }
+  .us-name { gap: 6px; }
+  .compare tbody tr { padding: 0; border-top: 0; }
+  .compare tbody tr + tr:not(.why) { border-top: 1px solid var(--border); }
+  .compare tbody th { grid-column: auto; padding: 12px 10px 12px 0; font-size: 0.9375rem; line-height: 1.35; }
+  .compare tbody td { padding: 12px 6px; }
+  /* noobify's column one tile from its name down, as on a wide screen. */
+  .compare tbody .us, .compare tbody tr:last-child .us, .compare tr.why td { border: 0; border-radius: 0; background: var(--tile); }
+  .compare thead .us { background: var(--tile); border-radius: var(--r-tile) var(--r-tile) 0 0; }
+  .compare tbody tr:last-child .us { border-radius: 0 0 var(--r-tile) var(--r-tile); }
+  .compare tbody td.us { padding-inline: 8px; }
+  .compare tbody .us .a { font-weight: 600; }
+  .compare small { display: none; }
+  .compare .a { grid-template-columns: 16px minmax(0, 1fr); column-gap: 6px; }
+  .compare tr.why { display: grid; }
+  .compare tr.why td { grid-column: 2; padding: 0 8px 10px; }
+  .why summary {
+    display: inline-flex; align-items: center; gap: 6px; min-height: 44px; margin-top: -8px;
+    cursor: pointer; list-style: none; font-size: 0.875rem; color: var(--accent-2);
+  }
+  .why summary::-webkit-details-marker { display: none; }
+  .why summary svg { flex: none; transition: transform 0.2s ease; }
+  .why details[open] summary svg { transform: rotate(180deg); }
+  .why details p { padding: 0 0 4px; color: var(--dim); font-size: 0.875rem; }
+  .cmp-foot { margin-top: 16px; flex-direction: column-reverse; gap: 12px; }
+
+  /* The marks, drawn: a tick on green, a dash on amber, a cross on red, so they differ
+     in shape as well as colour. */
+  .compare .a i, .key .a i {
+    position: relative; width: 16px; height: 16px; margin-top: 2px; border-radius: 50%;
+    --ink: var(--on-accent);
+  }
+  .compare .a i::before, .compare .a i::after, .key .a i::before, .key .a i::after {
+    content: ""; position: absolute; left: 50%; top: 50%;
+  }
+  .a-catch i::before, .a-no i::before, .a-no i::after { background: var(--ink); }
+  .a-good i::before { width: 5px; height: 8px; border: solid var(--ink); border-width: 0 2px 2px 0; transform: translate(-50%, -62%) rotate(45deg); }
+  .a-catch i::before { width: 8px; height: 2px; transform: translate(-50%, -50%); }
+  .a-no i::before, .a-no i::after { width: 9px; height: 2px; transform: translate(-50%, -50%) rotate(45deg); }
+  .a-no i::after { transform: translate(-50%, -50%) rotate(-45deg); }
+  .key .a { grid-template-columns: 16px auto; align-items: center; }
+  .key .a i { margin-top: 0; }
+
+  /* Themes: the seven as chips that wrap, name and swatch; what each is like is in
+     the caption under the window. */
+  .swatches { display: flex; flex-wrap: wrap; gap: 6px; }
+  .swatches button { grid-template-columns: 22px auto; column-gap: 8px; min-height: 44px; padding: 6px 14px 6px 8px; border-radius: 22px; }
+  .swatches i { width: 22px; height: 22px; }
+  .sw-d { display: none; }
+
+  /* Privacy: each tile a short head, then its lines run in, the name leading. */
+  .p-tile .tile-copy { padding-bottom: 10px; }
+  .p-tile .rows > div { padding: 10px 0; }
+  .p-tile .rows dt, .p-tile .rows dd { display: inline; }
+  .p-tile .rows dt::after { content: ":"; }
+  .p-tile .rows dd { margin: 0 0 0 4px; }
+  .p-foot { padding: 12px 16px 14px; }
+  .trio { gap: 12px; }
+
+  /* FAQ: the two tiles read as one list. */
+  .faq { gap: 0; }
+  .faq-col:first-child { border-bottom: 0; border-radius: var(--r-tile) var(--r-tile) 0 0; }
+  .faq-col + .faq-col { border-radius: 0 0 var(--r-tile) var(--r-tile); }
+  .faq summary { min-height: 56px; padding: 14px 16px; }
+  .faq details p { padding: 0 16px 18px; }
+
+  /* The last call: its figures two to a row. */
+  .get { padding-bottom: 72px; }
+  .get-card { gap: 24px; padding: 28px 16px 16px; }
+  .get-logo { width: 40px; height: 40px; }
+  .get-main h2 { margin-top: 14px; }
+  .get-spec { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .get-spec div { padding: 12px 14px; }
+}
+@media (max-width: 359px) {
+  .spec-list { grid-template-columns: minmax(0, 1fr); }
+  .get-spec { grid-template-columns: minmax(0, 1fr); }
+  .vs label { padding: 0 6px; font-size: 0.8125rem; }
+  .compare thead th, .compare thead .us { padding-inline: 6px; font-size: 0.875rem; }
+  .us-name img { width: 16px; height: 16px; }
+  .compare tbody td.us, .compare tr.why td { padding-inline: 6px; }
+  /* Too narrow for three across: each question over its two answers. */
+  .compare tr { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .compare thead td { display: none; }
+  .compare tbody th { grid-column: 1 / -1; padding: 12px 0 6px; }
+  .compare tbody td { padding-block: 8px 12px; }
+  .compare tr.why td { grid-column: 1; }
+}
+@media (max-width: 599px) { .compare th, .compare td { overflow-wrap: break-word; } }
+@media (prefers-reduced-motion: reduce) { .why summary svg { transition: none; } }
+
 /* Coming in as they're reached. Only with scripts on and motion allowed. */
 @media (prefers-reduced-motion: no-preference) {
   .js .reveal { opacity: 0; transform: translateY(12px); transition: opacity 0.6s ease, transform 0.6s cubic-bezier(0.2, 0.7, 0.2, 1); }
