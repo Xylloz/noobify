@@ -2068,16 +2068,27 @@ static SONG_CHECKS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 /// `Spend`, and `player_check`).
 pub(crate) fn player_check_for(spend: Spend) -> Option<crate::limits::Pass> {
     let Spend::Playing(uri) = spend else { return player_check(CHECKS_KEPT_FOR_SONGS) };
-    // (Held while the check is taken: candidates are asked about at once.)
-    let mut taken = SONG_CHECKS.lock().unwrap();
+    // The song's place is taken first (candidates are asked about at once), and the
+    // lock let go before the hour's check, which may write its file: nothing that only
+    // looks (`checks_left_for`, as the screen is drawn) waits on the disk.
     let now = crate::now_secs();
-    taken.retain(|(_, at)| *at + 3600 > now);
-    if taken.iter().filter(|(u, _)| u == uri).count() >= CHECKS_A_SONG {
-        return None;
+    {
+        let mut taken = SONG_CHECKS.lock().unwrap();
+        taken.retain(|(_, at)| *at + 3600 > now);
+        if taken.iter().filter(|(u, _)| u == uri).count() >= CHECKS_A_SONG {
+            return None;
+        }
+        taken.push((uri.to_owned(), now));
     }
-    let pass = player_check(0)?;
-    taken.push((uri.to_owned(), now));
-    Some(pass)
+    let pass = player_check(0);
+    if pass.is_none() {
+        // No check after all: the place goes back.
+        let mut taken = SONG_CHECKS.lock().unwrap();
+        if let Some(i) = taken.iter().rposition(|(u, at)| u == uri && *at == now) {
+            taken.remove(i);
+        }
+    }
+    pass
 }
 
 /// How many checks `spend` may still take now.
@@ -3260,10 +3271,14 @@ pub(crate) fn official_videos(artist: &str, title: &str, secs: u32, spend: Spend
         }
     }
     found.sort_by(|a, b| b.0.total_cmp(&a.0));
-    // Most are known from the listing; the first few of the rest are asked about.
-    let asked: Vec<&String> = found.iter().map(|f| &f.1).filter(|id| crate::video::known_kind(id).is_none()).take(6).collect();
-    ask_candidate_kinds(&asked, spend);
-    let unsaid = asked.iter().any(|id| crate::video::known_kind(id).is_none());
+    // Most are known from the listing; the likeliest few of the rest are asked about,
+    // as many as `spend` may still ask (asked at once, more than that would leave which
+    // got a check to chance, the likeliest perhaps not).
+    let unknown: Vec<&String> = found.iter().map(|f| &f.1).filter(|id| crate::video::known_kind(id).is_none()).take(6).collect();
+    ask_candidate_kinds(&unknown[..unknown.len().min(checks_left_for(spend))], spend);
+    // (Unsaid: one of them still not known, asked in vain or not asked for want of
+    // checks. Not settled as none, then.)
+    let unsaid = unknown.iter().any(|id| crate::video::known_kind(id).is_none());
     found.retain(|(_, id, _)| crate::video::known_kind(id) == Some(crate::video::Kind::Video));
     // (With none found and some not answered for, there may yet be one.)
     (!found.is_empty() || !unsaid).then(|| (found.into_iter().map(|(_, id, secs)| (id, secs)).collect(), !unsaid))
