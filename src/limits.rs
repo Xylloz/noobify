@@ -634,6 +634,11 @@ const RETRY_WRITE: u64 = 60;
 pub struct Hour {
     pub times: std::collections::VecDeque<u64>,
     pub hold: u64,
+    /// Which of `times` were taken for one song (its uri, when; oldest first), for an
+    /// allowance that also caps each song's share (YouTube's checks: see
+    /// `youtube::CHECKS_A_SONG`). Kept in the same file, so a restart gives no song a
+    /// fresh share either.
+    pub songs: Vec<(String, u64)>,
     /// Asked since the file was last written.
     unsaved: usize,
     /// The hold changed since: written at once.
@@ -654,6 +659,11 @@ impl Hour {
         while self.times.len() > cap {
             self.times.pop_front();
         }
+        self.songs.retain(|&(_, t)| t <= now && t + HOUR > now);
+        self.songs.sort_by_key(|&(_, t)| t);
+        if self.songs.len() > cap {
+            self.songs.drain(..self.songs.len() - cap);
+        }
         self.hold = self.hold.min(now + HOUR);
     }
 
@@ -666,6 +676,17 @@ impl Hour {
     pub fn add(&mut self, now: u64) {
         self.times.push_back(now);
         self.unsaved += 1;
+    }
+
+    /// One asked at `now` for the song `uri` (see `songs`).
+    pub fn add_for(&mut self, uri: &str, now: u64) {
+        self.add(now);
+        self.songs.push((uri.to_owned(), now));
+    }
+
+    /// How many of the hour's were asked for the song `uri` (once `settle`d).
+    pub fn count_for(&self, uri: &str) -> usize {
+        self.songs.iter().filter(|(u, _)| u == uri).count()
     }
 
     /// Left alone until `until`.
@@ -685,7 +706,11 @@ impl Hour {
 
     /// What to write, taken as written (see `written`).
     fn take_write(&mut self) -> (serde_json::Value, usize, bool) {
-        let taken = (serde_json::json!({ "times": self.times, "hold": self.hold }), self.unsaved, self.hold_unsaved);
+        let mut json = serde_json::json!({ "times": self.times, "hold": self.hold });
+        if !self.songs.is_empty() {
+            json["songs"] = serde_json::json!(self.songs);
+        }
+        let taken = (json, self.unsaved, self.hold_unsaved);
         (self.unsaved, self.hold_unsaved, self.writing) = (0, false, true);
         taken
     }
@@ -710,7 +735,8 @@ impl Hour {
             _ => serde_json::Value::Null,
         };
         let times = v["times"].as_array().map(|a| a.iter().filter_map(|t| t.as_u64()).collect()).unwrap_or_default();
-        let mut hour = Hour { times, hold: v["hold"].as_u64().unwrap_or(0), ..Default::default() };
+        let songs = v["songs"].as_array().map(|a| a.iter().filter_map(|e| Some((e[0].as_str()?.to_owned(), e[1].as_u64()?))).collect()).unwrap_or_default();
+        let mut hour = Hour { times, hold: v["hold"].as_u64().unwrap_or(0), songs, ..Default::default() };
         hour.settle(now, cap);
         hour
     }
@@ -1105,6 +1131,29 @@ pub(crate) mod tests {
         // An hour on, nothing of it.
         let later = Hour::read(&file.0, T + 3600 + 4, 60);
         assert_eq!(later.count(), 0);
+    }
+
+    /// What each song took is kept across a restart too, and an hour on is gone.
+    #[test]
+    fn a_songs_share_is_kept_across_a_restart() {
+        let file = HourFile::new("songs");
+        let mut hour = Hour::default();
+        hour.add(T);
+        hour.add_for("youtube:a", T + 1);
+        hour.add_for("youtube:a", T + 1200);
+        hour.add_for("spotify:track:b", T + 1300);
+        assert!(hour.due(T + 1300));
+        hour.write(&file.0);
+        let back = Hour::read(&file.0, T + 1400, 60);
+        assert_eq!((back.count(), back.count_for("youtube:a"), back.count_for("spotify:track:b")), (4, 2, 1));
+        assert_eq!(back.songs, hour.songs);
+        // The first of the song's is an hour old: only the second still counts.
+        let later = Hour::read(&file.0, T + 1 + 3600, 60);
+        assert_eq!((later.count(), later.count_for("youtube:a"), later.count_for("spotify:track:b")), (2, 1, 1));
+        // A file of an hour without songs (as before) reads as none taken.
+        std::fs::write(&file.0, r#"{"times":[3600000],"hold":0}"#).unwrap();
+        let old = Hour::read(&file.0, T + 10, 60);
+        assert_eq!((old.count(), old.songs.len()), (1, 0));
     }
 
     /// Every ask is written (a close forgets none), and a hold; asks that come while a

@@ -2061,44 +2061,31 @@ pub enum Spend<'a> {
     Playing(&'a str),
 }
 
-/// The checks each song playing took (its uri, when), for `CHECKS_A_SONG`.
-static SONG_CHECKS: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
-
 /// Leave to ask YouTube Music's player what one video is, from `spend`'s share (see
-/// `Spend`, and `player_check`).
+/// `Spend`, and `player_check`). What each song playing took is kept with the hour's
+/// checks (`limits::Hour::songs`), in the same file: a restart gives no song a fresh
+/// `CHECKS_A_SONG`.
 pub(crate) fn player_check_for(spend: Spend) -> Option<crate::limits::Pass> {
     let Spend::Playing(uri) = spend else { return player_check(CHECKS_KEPT_FOR_SONGS) };
-    // The song's place is taken first (candidates are asked about at once), and the
-    // lock let go before the hour's check, which may write its file: nothing that only
-    // looks (`checks_left_for`, as the screen is drawn) waits on the disk.
-    let now = crate::now_secs();
-    {
-        let mut taken = SONG_CHECKS.lock().unwrap();
-        taken.retain(|(_, at)| *at + 3600 > now);
-        if taken.iter().filter(|(u, _)| u == uri).count() >= CHECKS_A_SONG {
-            return None;
-        }
-        taken.push((uri.to_owned(), now));
+    let pass = crate::limits::YOUTUBE.gate().ok()?;
+    CHECKS.with(|checks, now| take_song_check(checks, now, uri)).then_some(pass)
+}
+
+/// Takes one check at `now` for the song playing `uri`, from any of the hour's, unless
+/// it took its `CHECKS_A_SONG` already.
+fn take_song_check(checks: &mut crate::limits::Hour, now: u64, uri: &str) -> bool {
+    if checks.count_for(uri) >= CHECKS_A_SONG || checks_left_at(checks, now) == 0 {
+        return false;
     }
-    let pass = player_check(0);
-    if pass.is_none() {
-        // No check after all: the place goes back.
-        let mut taken = SONG_CHECKS.lock().unwrap();
-        if let Some(i) = taken.iter().rposition(|(u, at)| u == uri && *at == now) {
-            taken.remove(i);
-        }
-    }
-    pass
+    checks.add_for(uri, now);
+    true
 }
 
 /// How many checks `spend` may still take now.
 pub(crate) fn checks_left_for(spend: Spend) -> usize {
     match spend {
-        Spend::Playing(uri) => {
-            let now = crate::now_secs();
-            let mine = SONG_CHECKS.lock().unwrap().iter().filter(|(u, at)| u == uri && *at + 3600 > now).count();
-            checks_left(0).min(CHECKS_A_SONG.saturating_sub(mine))
-        }
+        Spend::Playing(_) if refused() => 0,
+        Spend::Playing(uri) => CHECKS.with(|checks, now| checks_left_at(checks, now).min(CHECKS_A_SONG.saturating_sub(checks.count_for(uri)))),
         Spend::Listed => checks_left(CHECKS_KEPT_FOR_SONGS),
     }
 }
@@ -5361,11 +5348,37 @@ pub(crate) mod gate_tests {
         assert!(crate::video::kind("keptnext001", Spend::Playing(next)).is_none());
         assert_eq!(used(), at_first + CHECKS_A_SONG + 1);
         // Nor from the first forty, free again: its four count wherever they came from.
-        CHECKS.with(|checks, _| *checks = crate::limits::Hour::default());
+        CHECKS.with(|checks, _| checks.times.clear());
         assert!(crate::video::kind("keptown0003", Spend::Playing(song)).is_none());
         assert_eq!(used(), 0);
         assert_eq!(checks_left_for(Spend::Playing(next)), CHECKS_A_SONG - 1);
         CHECKS.with(|checks, _| *checks = kept);
+    }
+
+    /// A song's share is the hour's own: read back from the hour's file after a restart,
+    /// a song that took its four takes none, and an hour on it has them again.
+    #[test]
+    fn a_songs_four_checks_hold_across_a_restart() {
+        let dir = std::env::temp_dir().join(format!("noobify-test-song-checks-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("youtube-checks.json");
+        let (song, other, now) = ("youtube:restartsong1", "spotify:track:restartsong2", 1_000 * 3600);
+        let mut hour = crate::limits::Hour::default();
+        for _ in 0..CHECKS_A_SONG {
+            assert!(take_song_check(&mut hour, now, song));
+        }
+        assert!(!take_song_check(&mut hour, now, song), "its four are taken");
+        hour.write(&file);
+        // Opened again ten minutes on: still taken, while another song has its own.
+        let mut back = crate::limits::Hour::read(&file, now + 600, CHECKS_AN_HOUR);
+        assert_eq!(back.count(), CHECKS_A_SONG);
+        assert!(!take_song_check(&mut back, now + 600, song));
+        assert!(take_song_check(&mut back, now + 600, other));
+        // An hour on, the song's are gone from the file as read.
+        let mut later = crate::limits::Hour::read(&file, now + 3600, CHECKS_AN_HOUR);
+        assert_eq!(later.count_for(song), 0);
+        assert!(take_song_check(&mut later, now + 3600, song));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// While YouTube (and SoundCloud) limit noobify, nothing anyone can do asks either:
