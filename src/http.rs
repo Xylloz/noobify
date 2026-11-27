@@ -88,11 +88,6 @@ pub fn offline() -> ureq::Error {
     ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::NotConnected, crate::net::OFFLINE))
 }
 
-/// Whether a request failed because it was refused while offline (see `Lookup`).
-pub fn was_offline(e: &ureq::Error) -> bool {
-    matches!(e, ureq::Error::Io(e) if e.kind() == std::io::ErrorKind::NotConnected && e.to_string() == crate::net::OFFLINE)
-}
-
 impl Resolver for Lookup {
     fn resolve(&self, uri: &ureq::http::Uri, config: &ureq::config::Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
         let bad = || ureq::Error::BadUri(uri.to_string());
