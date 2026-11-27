@@ -6,6 +6,31 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0-beta.9
+
+Party recaps as cards, artists in search, a queue that never runs dry, and noobify going easier on YouTube.
+
+### New
+- **Party recap card**: The recap is now a full card like your listening stats: who came, the DJ who picked the most, the party's anthem, its best moments and every song played, with the reactions each one got.
+- **Artists in search**: Searching an artist's name brings up their card at the top, the way searching an album brings up the album, wherever their music comes from.
+
+### Improved
+- **Autoplay**: Next up always shows about ten songs picked for you, with one more added as each starts, instead of ten draining away before the next ten appear. It asks YouTube no more often than before.
+- **Visualiser**: The visualiser behind every page is now the same one as Now Playing's, in the same colours and shape, so moving between them is seamless.
+- **Song titles**: Titles have more room in the player bar on wider windows. When one still doesn't fit, upload labels like "(Official Music Video)" go first, and it ends at a whole word.
+- **Download buttons**: Every playlist's Download button shows where its songs stand, as Liked Songs' does.
+- **Closing popups**: Choose a version, What's new, Downloads and the download question close with a click outside or Escape, and that click doesn't also press what's underneath. Edit details only closes this way before you've changed anything.
+- **Music video timing**: The timing strip says "auto" when it's as noobify lined it up. Hold − or + to keep nudging, or Shift-click for bigger steps. Nudges are kept in your profile and go no further than 3 seconds.
+- **Player bar**: The controls on the right sit centred on the bar, and the seek bar fits neatly between both sides.
+- **End party**: Ending a party with others in it asks first.
+- **Reactions in recaps**: A reaction counts for the song its sender was hearing when they sent it, so everyone's recap agrees.
+- **Gentler on YouTube**: Some of each hour's YouTube checks are kept for the song you're playing, so its music video still loads after a lot of browsing, and answers noobify already has are reused instead of asked again. The hourly limits now hold across restarts. Home, crates, radio and search show the same songs as before.
+
+### Fixed
+- **Missing music videos**: A music video that couldn't be looked up during a busy moment, such as a party or a long radio session, is now looked up again later instead of being treated as having none for the rest of the session.
+- **Reactions just after joining**: Reactions sent right as you joined a party or as a song began are no longer left out of the recap.
+- **Dig**: The Dig kept from your last session opens with its tabs and filters as you left them.
+
 ## 0.5.0-beta.8
 
 A cleaner party panel, reactions that float up properly for everyone, and pages for YouTube channels.
