@@ -120,6 +120,9 @@ fn kind_within(id: &str, kept: usize) -> Option<Kind> {
     let details = v["videoDetails"].as_object()?;
     let kind = details.get("musicVideoType").and_then(|said| said.as_str()).map_or(Kind::Other, Kind::named);
     note_kinds([(id.to_owned(), kind)]);
+    // (The same answer says what the music check would of the upload: see
+    // `youtube::player_answered`.)
+    crate::youtube::player_answered(id, &v);
     Some(kind)
 }
 

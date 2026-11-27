@@ -1124,10 +1124,39 @@ fn filed_as_music(id: &str) -> Option<bool> {
     asked("music");
     let body = serde_json::json!({ "videoId": id, "context": { "client": { "clientName": "WEB_REMIX", "clientVersion": "1.20250101.01.00", "hl": "en" } } });
     let v = ask_youtube(&pass, &format!("{CHECKS_URL}?prettyPrint=false"), Some(&body), 8)?;
+    // The same answer says what kind of upload it is, which `video::kind` would
+    // otherwise ask again for a song played from it. (Without the video's details it
+    // is a refusal, which says nothing.)
+    if let Some(details) = v["videoDetails"].as_object() {
+        let kind = details.get("musicVideoType").and_then(Value::as_str).map_or(crate::video::Kind::Other, crate::video::Kind::named);
+        crate::video::note_kinds([(id.to_owned(), kind)]);
+    }
+    filed_said(&v)
+}
+
+/// What an answer of YouTube Music's player says of a video: music when it files it
+/// as any kind of music video (`musicVideoType`), else whether its uploader put it in
+/// Music. `None` when it says neither (a refusal). The music check's own verdict,
+/// whoever asked the player.
+fn filed_said(v: &Value) -> Option<bool> {
     if v["videoDetails"]["musicVideoType"].is_string() {
         return Some(true);
     }
     Some(v["microformat"]["microformatDataRenderer"]["category"].as_str()? == "Music")
+}
+
+/// An answer of YouTube Music's player about `id` that was asked for something else
+/// (what kind of upload a played song is: `video::kind`) says what the music check
+/// would: its verdict is kept, so the check is never asked of that video.
+pub(crate) fn player_answered(id: &str, v: &Value) {
+    let Some(is) = filed_said(v) else { return };
+    let mut all = MUSIC.lock().unwrap();
+    let all = all.get_or_insert_with(|| std::fs::read(music_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
+    if all.insert(id.to_owned(), is) != Some(is) && !cfg!(test) {
+        if let Ok(json) = serde_json::to_vec(&*all) {
+            let _ = crate::config::save(music_file(), json);
+        }
+    }
 }
 
 /// Which of these videos are music. Each video is asked about once, ever.
@@ -5067,6 +5096,48 @@ pub(crate) mod gate_tests {
 
     fn reached_of(service: &str) -> usize {
         REACHED.lock().unwrap().iter().filter(|s| **s == service).count()
+    }
+
+    /// The music check's verdict is beta.8's, word for word, and the player answer
+    /// `video::kind` already has gives the very same verdict: kept, it changes no
+    /// entry, only saves the check. A refusal says nothing either way.
+    #[test]
+    fn a_player_answer_in_hand_gives_the_checks_own_verdict() {
+        let beta8 = |v: &Value| -> Option<bool> {
+            if v["videoDetails"]["musicVideoType"].is_string() {
+                return Some(true);
+            }
+            Some(v["microformat"]["microformatDataRenderer"]["category"].as_str()? == "Music")
+        };
+        let answers = [
+            serde_json::json!({ "videoDetails": { "musicVideoType": "MUSIC_VIDEO_TYPE_OMV" } }),
+            serde_json::json!({ "videoDetails": { "musicVideoType": "MUSIC_VIDEO_TYPE_PODCAST_EPISODE" } }),
+            serde_json::json!({ "videoDetails": {}, "microformat": { "microformatDataRenderer": { "category": "Music" } } }),
+            serde_json::json!({ "videoDetails": {}, "microformat": { "microformatDataRenderer": { "category": "Gaming" } } }),
+            serde_json::json!({ "playabilityStatus": { "status": "LOGIN_REQUIRED", "reason": "Sign in to confirm you're not a bot" } }),
+        ];
+        for v in &answers {
+            assert_eq!(filed_said(v), beta8(v), "{v}");
+        }
+        // Kept from an answer in hand: the filter then decides as the check would have,
+        // asking nothing.
+        let _lock = limits::tests::lock();
+        limits::tests::open(&limits::YOUTUBE);
+        player_answered("inhandyes01", &answers[2]);
+        player_answered("inhandno001", &answers[3]);
+        player_answered("inhandnone1", &answers[4]);
+        let kept = CHECKS.with(|checks, _| checks.clone());
+        let now = crate::now_secs();
+        CHECKS.with(|checks, _| {
+            *checks = crate::limits::Hour::default();
+            (0..CHECKS_AN_HOUR).for_each(|_| checks.add(now));
+        });
+        let ids = ["inhandyes01", "inhandno001", "inhandnone1"].map(String::from);
+        let mut yes: Vec<String> = music_among(&ids).into_iter().collect();
+        yes.sort();
+        // (The refusal's video is unknown: with no checks left it passes, as in beta.8.)
+        assert_eq!(yes, ["inhandnone1", "inhandyes01"]);
+        CHECKS.with(|checks, _| *checks = kept);
     }
 
     /// With the suggestions' checks spent (only the songs' twenty left) or every one of
