@@ -166,6 +166,13 @@ pub struct Tally {
     /// Of those here, the ones from SoundCloud for now (stand-ins, waiting for
     /// YouTube's own copy to take their place).
     pub stand_ins: usize,
+    /// Of those here, the listener's own music files (here by their nature, not
+    /// downloaded).
+    pub local: usize,
+    /// Of those here and not local files, the ones downloaded on purpose (saved, liked,
+    /// or on a page kept on this PC): counted only by pages that ask (`App::page_tally`
+    /// does, for a list of local files), as finding them out reads the pages kept.
+    pub kept: usize,
 }
 
 impl Tally {
@@ -215,6 +222,10 @@ pub enum Button {
     /// page look as if it were downloading, one song at a time, as it was listened to.
     /// (Each row's dot still says a song is here.)
     Plain,
+    /// Not kept, but its songs are the listener's own music files (and maybe songs
+    /// already downloaded on purpose): "On this PC", as downloading means nothing for
+    /// them. Songs only played or fetched ahead don't count: their list shows `Plain`.
+    Here,
     /// Kept on this PC (downloaded on purpose): Liked Songs' own badge (see `badge`).
     Kept(String, Standing),
 }
@@ -225,6 +236,9 @@ pub fn button(kept: bool, t: Tally, hold: Option<Hold>) -> Button {
     if kept {
         let (words, standing) = badge(t, hold);
         return Button::Kept(words, standing);
+    }
+    if t.local > 0 && t.local + t.kept >= t.total {
+        return Button::Here;
     }
     Button::Plain
 }
@@ -278,6 +292,7 @@ pub fn tally<'a>(tracks: impl IntoIterator<Item = &'a Track>) -> (Tally, Vec<(Tr
         t.total += 1;
         if youtube::is_banked(track) {
             t.done += 1;
+            t.local += usize::from(crate::local::is_local(&track.uri));
             t.stand_ins += usize::from(youtube::banked_stand_in(track));
             continue;
         }
@@ -604,7 +619,7 @@ mod tests {
 
     #[test]
     fn the_badge_says_how_far_it_has_come_in_a_few_words() {
-        let t = |done, failed, total| Tally { done, failed, total, stand_ins: 0 };
+        let t = |done, failed, total| Tally { done, failed, total, ..Default::default() };
         assert_eq!(badge(t(500, 0, 500), None), ("On this PC".to_owned(), Standing::Done));
         assert_eq!(badge(t(0, 0, 0), None).1, Standing::Done);
         assert_eq!(badge(t(458, 3, 500), None), ("458 of 500 on this PC".to_owned(), Standing::Coming));
@@ -625,7 +640,7 @@ mod tests {
     /// of list.
     #[test]
     fn every_lists_button_says_where_its_songs_stand() {
-        let t = |done, failed, total| Tally { done, failed, total, stand_ins: 0 };
+        let t = |done, failed, total| Tally { done, failed, total, ..Default::default() };
         // Not kept.
         assert_eq!(button(false, t(0, 0, 12), None), Button::Plain);
         assert_eq!(button(false, t(0, 3, 12), Some(Hold::Limited(38))), Button::Plain, "nothing here, nothing to say");
@@ -642,6 +657,23 @@ mod tests {
         assert_eq!(button(true, t(3, 0, 6), None), Button::Kept("3 of 6 on this PC".to_owned(), Standing::Coming));
         assert_eq!(button(true, t(3, 0, 6), Some(Hold::Limited(38))), Button::Kept("3 of 6 on this PC".to_owned(), Standing::Held));
         assert_eq!(button(true, t(6, 0, 6), None), Button::Kept("On this PC".to_owned(), Standing::Done));
+    }
+
+    /// A list of the listener's own music files is on this PC by its nature: it says so
+    /// rather than offering to download it, also with songs downloaded on purpose among
+    /// them. Songs only cached (played, fetched ahead) still leave a plain Download.
+    #[test]
+    fn a_list_of_local_files_says_on_this_pc() {
+        let t = |done, total, local, kept| Tally { done, total, local, kept, ..Default::default() };
+        assert_eq!(button(false, t(8, 8, 8, 0), None), Button::Here, "only local files");
+        assert_eq!(button(false, t(8, 8, 5, 3), None), Button::Here, "local files and kept songs");
+        assert_eq!(button(false, t(8, 8, 5, 2), None), Button::Plain, "a streamed song only cached");
+        assert_eq!(button(false, t(7, 8, 5, 2), None), Button::Plain, "a streamed song not here");
+        assert_eq!(button(false, t(7, 8, 7, 0), None), Button::Plain, "a local file gone missing isn't counted as here");
+        assert_eq!(button(false, t(6, 6, 0, 0), None), Button::Plain, "streamed songs all cached");
+        assert_eq!(button(false, t(0, 0, 0, 0), None), Button::Plain);
+        // A kept list keeps Liked Songs' badge.
+        assert_eq!(button(true, t(8, 8, 8, 0), None), Button::Kept("On this PC".to_owned(), Standing::Done));
     }
 
     #[test]

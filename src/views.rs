@@ -3114,7 +3114,13 @@ impl App {
         match &*c {
             Some((k, n, f, at, tally, failed, bytes)) if *k == name && *n == total && *f == first && at.elapsed() < Duration::from_secs(2) => (*tally, failed.clone(), *bytes),
             _ => {
-                let (tally, failed) = crate::downloads::tally(tracks());
+                let (mut tally, failed) = crate::downloads::tally(tracks());
+                // A list of local files with other songs all here: are those kept on
+                // purpose (the button then says "On this PC"), or only played?
+                if tally.local > 0 && tally.done == tally.total && tally.local < tally.total {
+                    let saved = crate::bank::saved_keys();
+                    tally.kept = tracks().filter(|t| !crate::local::is_local(&t.uri)).filter(|t| crate::bank::key_for(&t.uri).is_some_and(|k| saved.contains(&k))).count();
+                }
                 let bytes: u64 = tracks().filter(|t| !crate::youtube::is_banked(t)).map(|t| crate::bank::song_bytes(t.duration_ms)).sum();
                 *c = Some((name, total, first, std::time::Instant::now(), tally, failed.clone(), bytes));
                 (tally, failed, bytes)
@@ -3142,6 +3148,14 @@ impl App {
                     format!("Keep these songs on this PC so they play instantly, even offline: about {}", gb(bytes))
                 };
                 outline_pill(ui, "\u{f019}", "Download", p.dim, &hint)
+            }
+            Button::Here => {
+                let hint = if tally.local >= tally.total {
+                    "These are your own music files, already on this PC: they play instantly, even offline."
+                } else {
+                    "Your own music files and songs you've kept, all on this PC: they play instantly, even offline."
+                };
+                status_pill(ui, tally, None, "On this PC", hint)
             }
             Button::Kept(words, standing) => {
                 if tally.done < tally.total {
