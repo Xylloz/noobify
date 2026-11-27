@@ -259,17 +259,19 @@ enum Did {
     CopyLink,
 }
 
-/// What a frame of the copying is: the card drawn whole for its picture, then the
-/// picture taken out of the frame, and put on the clipboard.
-#[derive(Clone, Copy, PartialEq)]
-enum Copying {
-    /// Its first frame, in which a window new to egui is only measured, unseen.
-    Sizing,
-    Drawing,
-    Waiting,
+/// The card's picture in the making: the card's shapes, tessellated, for the next
+/// painting to draw into a framebuffer of their own, which nobody sees (`take`).
+struct Job {
+    primitives: Vec<egui::ClippedPrimitive>,
+    /// In pixels.
+    size: [u32; 2],
+    pixels_per_point: f32,
 }
 
-static TAKEN: Mutex<Option<egui::ColorImage>> = Mutex::new(None);
+/// The picture asked for, until a painting takes it.
+static JOB: Mutex<Option<Job>> = Mutex::new(None);
+/// The picture made (or why it couldn't be), until the recap hands it on.
+static TAKEN: Mutex<Option<Result<egui::ColorImage, String>>> = Mutex::new(None);
 
 impl App {
     /// The recap, over the window dimmed, while there is one to show.
@@ -283,7 +285,7 @@ impl App {
         let saved = r.saved || self.playlists.iter().any(|c| c.name == r.mix_name());
         let link = party_log::link(id);
         let copying_id = egui::Id::unique("party-recap-copying");
-        let copying: Option<Copying> = ctx.data(|d| d.get_temp(copying_id));
+        let copying: bool = ctx.data(|d| d.get_temp(copying_id)).unwrap_or(false);
         let mut did: Option<Did> = None;
 
         let frame = egui::Frame::new()
@@ -330,39 +332,32 @@ impl App {
                 }
             }
         });
-        if modal.should_close() && copying.is_none() {
+        if modal.should_close() && !copying {
             did = Some(Did::Close);
         }
 
-        // The card's picture: drawn whole over everything for one frame (shrunk to fit
-        // the window, if it must be), and that frame's pixels where it is, copied.
-        match copying {
-            Some(Copying::Sizing) => {
-                self.draw_card_for_picture(ctx, &r, width.max(520.0));
-                ctx.data_mut(|d| d.insert_temp(copying_id, Copying::Drawing));
-                ctx.request_repaint();
-            }
-            Some(Copying::Drawing) => {
-                let rect = self.draw_card_for_picture(ctx, &r, width.max(520.0));
-                ctx.data_mut(|d| d.insert_temp(copying_id, Copying::Waiting));
-                let ppp = ctx.pixels_per_point();
-                ctx.request_screenshot(move |image| {
-                    *TAKEN.lock().unwrap() = Some(cut(&image, rect, ppp));
-                });
-                ctx.request_repaint();
-            }
-            Some(Copying::Waiting) => {
-                // (The frame eframe takes is the one after the asking: the card stays
-                // on it until the picture comes.)
-                self.draw_card_for_picture(ctx, &r, width.max(520.0));
-                if let Some(image) = TAKEN.lock().unwrap().take() {
-                    ctx.data_mut(|d| d.remove::<Copying>(copying_id));
-                    self.toast = Some((std::time::Instant::now(), give_picture(ctx, image)));
-                } else {
+        // The card's picture: drawn by the painting, off the screen, and handed on
+        // once made. Nothing of it is drawn on the window.
+        if copying {
+            match TAKEN.lock().unwrap().take() {
+                Some(made) => {
+                    ctx.data_mut(|d| d.remove::<bool>(copying_id));
+                    let said = match made {
+                        Ok(image) => give_picture(ctx, image),
+                        Err(e) => {
+                            log::warn!("the recap's picture: {e}");
+                            "Couldn't make the recap's picture".to_owned()
+                        }
+                    };
+                    self.toast = Some((std::time::Instant::now(), said));
+                }
+                None => {
+                    // (Asked of every painting until one takes it: a frame can be
+                    // left unpainted, or its pass discarded.)
+                    ask_painting(ctx, modal.response.layer_id, screen);
                     ctx.request_repaint();
                 }
             }
-            None => {}
         }
 
         match did {
@@ -372,8 +367,10 @@ impl App {
                 party_log::show(None);
                 self.open(ctx, Nav::YouTube(mix_link(id)));
             }
-            Some(Did::CopyImage) if copying.is_none() => {
-                ctx.data_mut(|d| d.insert_temp(copying_id, Copying::Sizing));
+            Some(Did::CopyImage) if !copying => {
+                *TAKEN.lock().unwrap() = None;
+                *JOB.lock().unwrap() = Some(card_job(ctx, &r, width.max(520.0)));
+                ctx.data_mut(|d| d.insert_temp(copying_id, true));
                 ctx.request_repaint();
             }
             Some(Did::CopyLink) => {
@@ -404,53 +401,109 @@ impl App {
         }
     }
 
-    /// The card alone, over everything, where the recap's is (shrunk to fit the window
-    /// when it is taller): for one frame, to be taken as a picture. Where it is drawn.
-    fn draw_card_for_picture(&self, ctx: &egui::Context, r: &Recap, width: f32) -> Rect {
-        let id = egui::Id::unique("party-recap-picture");
-        let screen = ctx.content_rect();
-        let tall: f32 = ctx.data(|d| d.get_temp(id.with("tall"))).unwrap_or(screen.height());
-        let scale = ((screen.height() - 16.0) / tall).min((screen.width() - 16.0) / width).min(1.0);
-        let at = pos2(screen.center().x - width * scale / 2.0, (screen.center().y - tall * scale / 2.0).max(screen.top() + 8.0));
-        let shown = egui::Area::new(id).order(egui::Order::Tooltip).fade_in(false).interactable(false).constrain(false).fixed_pos(pos2(at.x / scale, at.y / scale)).show(ctx, |ui| {
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            let back = ui.painter().add(egui::Shape::Noop);
-            Card { r, width, capture: true }.show(ui);
-            let rect = ui.min_rect();
-            ui.painter().set(back, egui::Shape::rect_filled(rect, 16.0, pal().bg.to_opaque()));
-            rect
-        });
-        ctx.set_transform_layer(shown.response.layer_id, egui::emath::TSTransform::from_scaling(scale));
-        let rect = shown.inner;
-        ctx.data_mut(|d| d.insert_temp(id.with("tall"), rect.height()));
-        Rect::from_min_size(pos2(rect.left() * scale, rect.top() * scale), rect.size() * scale)
-    }
 }
 
-/// The pixels of `rect` (in points) out of a frame's picture, its corners rounded off.
-fn cut(frame: &egui::ColorImage, rect: Rect, ppp: f32) -> egui::ColorImage {
-    let x0 = ((rect.left() * ppp).round().max(0.0) as usize).min(frame.size[0]);
-    let y0 = ((rect.top() * ppp).round().max(0.0) as usize).min(frame.size[1]);
-    let x1 = ((rect.right() * ppp).round().max(0.0) as usize).clamp(x0, frame.size[0]);
-    let y1 = ((rect.bottom() * ppp).round().max(0.0) as usize).clamp(y0, frame.size[1]);
-    let (w, h) = (x1 - x0, y1 - y0);
-    let round = 16.0 * ppp * rect.width() / rect.width().max(1.0);
-    let mut pixels = Vec::with_capacity(w * h);
-    for y in 0..h {
-        for x in 0..w {
-            let c = frame.pixels[(y0 + y) * frame.size[0] + x0 + x];
-            // Outside a rounded corner: nothing.
-            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let cx = if fx < round { round } else if fx > w as f32 - round { w as f32 - round } else { fx };
-            let cy = if fy < round { round } else if fy > h as f32 - round { h as f32 - round } else { fy };
-            let out = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt() - round;
-            let a = (0.5 - out).clamp(0.0, 1.0);
-            let [r, g, b, _] = c.to_array();
-            pixels.push(Color32::from_rgba_unmultiplied(r, g, b, (a * 255.0) as u8));
-        }
+/// The card laid out whole, at `width`, where nothing is drawn of it: on a layer of its
+/// own whose shapes are taken out before the frame ends, tessellated for its picture.
+fn card_job(ctx: &egui::Context, r: &Recap, width: f32) -> Job {
+    let id = egui::Id::unique("party-recap-picture");
+    let layer = egui::LayerId::new(egui::Order::Background, id);
+    let room = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 1.0e6));
+    let mut ui = Ui::new(ctx.clone(), id, egui::UiBuilder::new().layer_id(layer).max_rect(room));
+    ui.set_width(width);
+    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+    let back = ui.painter().add(egui::Shape::Noop);
+    Card { r, width, capture: true }.show(&mut ui);
+    let card = ui.min_rect();
+    ui.painter().set(back, egui::Shape::rect_filled(card, 16.0, pal().bg.to_opaque()));
+    drop(ui);
+    let shapes: Vec<egui::epaint::ClippedShape> = ctx
+        .graphics_mut(|g| std::mem::take(g.entry(layer)))
+        .all_entries()
+        .map(|s| egui::epaint::ClippedShape { clip_rect: s.clip_rect.intersect(card), ..s.clone() })
+        .collect();
+    let pixels_per_point = ctx.pixels_per_point();
+    let size = [(card.right() * pixels_per_point).round() as u32, (card.bottom() * pixels_per_point).round() as u32];
+    Job { primitives: ctx.tessellate(shapes, pixels_per_point), size, pixels_per_point }
+}
+
+/// Asks this frame's painting to make the picture waiting in `JOB`: a callback on the
+/// recap's own layer, a point big, that draws nothing on the window.
+fn ask_painting(ctx: &egui::Context, layer: egui::LayerId, screen: Rect) {
+    if JOB.lock().unwrap().is_none() {
+        return;
     }
-    egui::ColorImage::new([w, h], pixels)
+    let waker = ctx.clone();
+    let callback = eframe::egui_glow::CallbackFn::new(move |_, painter| {
+        let Some(job) = JOB.lock().unwrap().take() else { return };
+        *TAKEN.lock().unwrap() = Some(take(painter, &job));
+        waker.request_repaint();
+    });
+    let rect = Rect::from_min_size(screen.min, vec2(1.0, 1.0));
+    ctx.layer_painter(layer).add(egui::PaintCallback { rect, callback: Arc::new(callback) });
+}
+
+/// Draws a job's card into a framebuffer of its own (see-through around its rounded
+/// corners) and reads it back. It is drawn by a painter of its own, lent the window's
+/// painter's textures (the fonts, the covers, the faces), so it comes out as the window
+/// draws it; the window's framebuffer is bound again after.
+fn take(main: &eframe::egui_glow::Painter, job: &Job) -> Result<egui::ColorImage, String> {
+    use eframe::glow::{self, HasContext};
+    use std::mem::ManuallyDrop;
+    thread_local! {
+        // (Kept for the run and never destroyed: the textures it is lent are the window's.)
+        static OURS: std::cell::RefCell<Option<ManuallyDrop<eframe::egui_glow::Painter>>> = const { std::cell::RefCell::new(None) };
+    }
+    let [w, h] = job.size;
+    if w == 0 || h == 0 || w.max(h) as usize > main.max_texture_side() {
+        return Err(format!("a {w}x{h} picture is more than this GPU draws"));
+    }
+    let gl = main.gl();
+    OURS.with_borrow_mut(|ours| {
+        if ours.is_none() {
+            *ours = Some(ManuallyDrop::new(eframe::egui_glow::Painter::new(gl.clone(), "", None, true).map_err(|e| e.to_string())?));
+        }
+        let ours = ours.as_mut().unwrap();
+        for p in &job.primitives {
+            if let egui::epaint::Primitive::Mesh(mesh) = &p.primitive
+                && let Some(native) = main.texture(mesh.texture_id)
+                && ours.texture(mesh.texture_id) != Some(native)
+            {
+                ours.replace_native_texture(mesh.texture_id, native);
+            }
+        }
+        unsafe {
+            let target = gl.create_texture()?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(target));
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w as i32, h as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            let fbo = match gl.create_framebuffer() {
+                Ok(f) => f,
+                Err(e) => {
+                    gl.delete_texture(target);
+                    return Err(e);
+                }
+            };
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(target), 0);
+            let made = if gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE {
+                gl.disable(glow::SCISSOR_TEST);
+                gl.viewport(0, 0, w as i32, h as i32);
+                gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                ours.paint_primitives(job.size, job.pixels_per_point, &job.primitives);
+                Ok(ours.read_screen_rgba(job.size))
+            } else {
+                Err("its framebuffer couldn't be made".to_owned())
+            };
+            gl.bind_framebuffer(glow::FRAMEBUFFER, main.intermediate_fbo());
+            gl.delete_framebuffer(fbo);
+            gl.delete_texture(target);
+            made
+        }
+    })
 }
 
 /// The card's picture goes on the clipboard; or, in a test run (which never touches
@@ -1039,5 +1092,32 @@ impl App {
                 party_log::show(Some(r.id()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_cards_picture_is_laid_out_whole_and_nothing_of_it_is_drawn() {
+    // A window shorter than the card: its picture is still all of it, at full size,
+    // and the frame it is made in draws nothing more than it would have.
+    let ctx = egui::Context::default();
+    theme::install_fonts(&ctx);
+    let r = party_log::demo(&[], "rich", 1_700_000_000_000);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 300.0));
+    for frame in 0..3 {
+        let input = egui::RawInput { screen_rect: Some(screen), time: Some(frame as f64 * 0.1), ..Default::default() };
+        let mut job = None;
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.label("the window");
+            job = Some(card_job(ui.ctx(), &r, 520.0));
+        });
+        out.textures_delta.clear();
+        let job = job.unwrap();
+        let ppp = out.pixels_per_point;
+        assert_eq!(job.size[0], (520.0 * ppp).round() as u32);
+        assert!(job.size[1] as f32 > 2.0 * screen.height() * ppp, "the card {:?} isn't whole", job.size);
+        assert!(!job.primitives.is_empty());
+        let drawn: Vec<Rect> = out.shapes.iter().map(|s| s.shape.visual_bounding_rect()).collect();
+        assert!(drawn.iter().all(|b| b.width() < 200.0 && b.height() < 40.0), "something of the card reached the window: {drawn:?}");
     }
 }

@@ -883,7 +883,7 @@ pub fn demo_recap(songs: &[Track], how: &str, show: bool) {
 }
 
 /// The made-up recap `demo_recap` shows, ending at `end`.
-fn demo(songs: &[Track], how: &str, end: u64) -> Recap {
+pub(crate) fn demo(songs: &[Track], how: &str, end: u64) -> Recap {
     // (The showcase's friends and pictures, when a test run has them: see `show_set`.)
     let shown: Vec<(String, Option<Vec<u8>>)> = crate::show_set().map(|s| s.party.iter().map(|f| (f.name.clone(), crate::show_bytes(&f.picture).and_then(|b| crate::profile::shrunk(&b, u32::MAX)))).collect()).unwrap_or_default();
     let names: Vec<String> = match how {
