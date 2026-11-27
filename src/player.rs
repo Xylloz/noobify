@@ -914,6 +914,15 @@ impl State {
     }
 }
 
+/// Whether Spotify songs take their audio from the bank or YouTube (matched by artist
+/// and title) rather than from Spotify: always without a Spotify account (signed out, or
+/// the demo), where Spotify is never contacted, so a song saved here or found on YouTube
+/// plays as it would for an account Spotify won't stream to (`refused`: refused this
+/// app, or a free account); and offline, for a song whose copy is here.
+fn spotify_songs_elsewhere(no_spotify: bool, refused: bool, offline_copy: bool) -> bool {
+    no_spotify || refused || offline_copy
+}
+
 /// Whether Spotify streams to this account (Premium, and not refused this app).
 static SPOTIFY_STREAMS: AtomicBool = AtomicBool::new(false);
 
@@ -2056,7 +2065,7 @@ impl Engine {
         // (Offline, a Spotify song whose YouTube copy is in the bank plays that: Spotify
         // can't stream it now.)
         let offline_copy = !crate::net::up() && track.uri.starts_with("spotify:track:") && youtube::is_banked(track);
-        youtube::source_for(track, self.refused || self.free() || offline_copy)
+        youtube::source_for(track, spotify_songs_elsewhere(self.no_spotify, self.refused || self.free(), offline_copy))
     }
 
     /// Whether the account is a free one: Spotify streams its audio to Premium only, so
@@ -2845,6 +2854,25 @@ mod tests {
 
     fn song(uri: &str) -> Track {
         Track { uri: uri.into(), ..Default::default() }
+    }
+
+    /// Signed out (or in the demo), a Spotify song comes from its copy in the bank or
+    /// YouTube, matched by artist and title under the key it is saved by, exactly as for
+    /// an account Spotify won't stream to; it never goes to Spotify, which would only
+    /// say it isn't connected. Signed in to Premium, Spotify streams it. A song Spotify
+    /// couldn't describe has nothing to match it by, and still needs Spotify.
+    #[test]
+    fn signed_out_a_spotify_song_plays_from_its_saved_copy_or_youtube() {
+        let track = Track { uri: "spotify:track:4uLU6hMCjMI75M1A2tKUQC".into(), name: "Song".into(), artists: "Artist".into(), duration_ms: 200_000, ..Default::default() };
+        let signed_out = youtube::source_for(&track, spotify_songs_elsewhere(true, false, false));
+        let refused = youtube::source_for(&track, spotify_songs_elsewhere(false, true, false));
+        assert!(matches!(&signed_out, Some(youtube::Source::Match(q, 200, _)) if q == "Artist - Song"), "signed out: matched on YouTube");
+        assert_eq!(signed_out.as_ref().map(youtube::key_of), refused.as_ref().map(youtube::key_of), "as for an account Spotify won't stream to");
+        assert_eq!(signed_out.as_ref().map(youtube::key_of), youtube::bank_key(&track.uri), "under the key its saved copy has");
+        assert!(youtube::source_for(&track, spotify_songs_elsewhere(false, false, false)).is_none(), "Premium: Spotify streams it");
+        assert!(youtube::source_for(&track, spotify_songs_elsewhere(false, false, true)).is_some(), "offline with a copy here");
+        let unnamed = Track { uri: track.uri.clone(), ..Default::default() };
+        assert!(youtube::source_for(&unnamed, spotify_songs_elsewhere(true, false, false)).is_none(), "nothing to match it by");
     }
 
     fn up_next(s: &State) -> Vec<String> {
