@@ -599,7 +599,7 @@ impl Card<'_> {
             closed = resp.clicked();
         }
         // Whose party, and when.
-        let host = if s.hosted || s.me == crate::along::HOST { "you".to_owned() } else if s.host.is_empty() { "a friend".to_owned() } else { s.host.clone() };
+        let host = if s.hosted || s.me == crate::along::HOST || (!s.host_id.is_empty() && s.host_id == s.me) { "you".to_owned() } else if s.host.is_empty() { "a friend".to_owned() } else { s.host.clone() };
         let day = crate::stats::short_day(crate::stats::day_of(s.start / 1000), crate::stats::day_of(crate::now_secs()));
         let named = self.r.name.as_ref().filter(|n| !n.trim().is_empty()).map(|n| format!("\u{201c}{}\u{201d} \u{b7} ", n.trim())).unwrap_or_default();
         let (sub, _) = ui.allocate_exact_size(vec2(w, 22.0), Sense::hover());

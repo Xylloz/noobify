@@ -540,7 +540,7 @@ fn join(secret: &str) {
     }
     if let Some((door, token)) = secret.strip_prefix("3\t").and_then(|r| r.split_once('\t')) {
         log::info!("discord: listening along");
-        crate::along::follow(crate::along::Room { door: door.trim().to_owned(), token: token.trim().to_owned() });
+        crate::along::join_room(crate::along::Room { door: door.trim().to_owned(), token: token.trim().to_owned() });
         return;
     }
     if secret.starts_with("2\t") {

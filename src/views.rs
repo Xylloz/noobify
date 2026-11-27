@@ -7271,7 +7271,8 @@ fn along_requests(ctx: &egui::Context, bar: Rect, page_right: f32) {
     let knock = crate::along::knocking_for();
     let said = if knock.is_none() { crate::along::knock_said() } else { None };
     let leaving = crate::along::leave_asked();
-    if open.is_empty() && knock.is_none() && said.is_none() && leaving.is_none() {
+    let joining = crate::along::join_asked();
+    if open.is_empty() && knock.is_none() && said.is_none() && leaving.is_none() && joining.is_none() {
         return;
     }
     let width = (page_right - bar.left() - 32.0).clamp(300.0, 470.0);
@@ -7302,6 +7303,25 @@ fn along_requests(ctx: &egui::Context, bar: Rect, page_right: f32) {
         bottom -= ASK_CARD + ASK_GAP;
         // (Gone by itself a little later.)
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    }
+    // Into someone else's party, from one's own with others in it: only if the host
+    // says so (see `along::join_asked`).
+    if let Some((heir, song)) = &joining {
+        let heir: String = heir.chars().take(32).collect();
+        let title = if heir.is_empty() { "End your party and join your friend's?".to_owned() } else { format!("Hand your party to {heir} and join your friend's?") };
+        let sub = if !song.is_empty() { format!("The party playing {song}") } else if heir.is_empty() { "Your party ends for everyone in it".to_owned() } else { "Your party carries on without you".to_owned() };
+        ask_card(ctx, "along-join", pos2(cx, bottom), width, 1.0, p.accent2, 0.0, |ui, rect| {
+            let left = card_words(ui, rect, "\u{f0c0}", p.accent2, |buttons| {
+                if pill(buttons, "Cancel", false, "Stay in your party") {
+                    crate::along::answer_join(false);
+                }
+                if pill(buttons, if heir.is_empty() { "End and join" } else { "Hand over and join" }, true, "Leave your party to its next host and ask to join theirs") {
+                    crate::along::answer_join(true);
+                }
+            });
+            card_lines(ui, rect, left, &title, &sub);
+        });
+        bottom -= ASK_CARD + ASK_GAP;
     }
     // A song picked while only the host steers the party: theirs alone, only if they
     // say so (see `along::leave_asked`).
@@ -8187,12 +8207,14 @@ fn suggested_mark(ui: &Ui, row: Rect) {
 /// (`row`), and their name on hover.
 fn added_mark(ui: &Ui, row: Rect, by: &str, party: &crate::along::Party) {
     let p = pal();
-    let who = if by == party.host.id { Some(&party.host) } else { party.members.iter().find(|m| m.id == by) };
+    // (By the id they go by now, or by who they are in the party: one whose songs were
+    // queued as its host before it handed the party on, see `along::take_over`.)
+    let who = if by == party.host.id { Some(&party.host) } else { std::iter::once(&party.host).chain(&party.members).find(|m| m.id == by || (!m.who.is_empty() && m.who == by)) };
     let name = who.map_or("Someone", |m| m.name.as_str());
-    let words = if by == party.me { "Added by you".to_owned() } else if who.is_some() { format!("Added by {name}") } else { "Added by someone no longer here".to_owned() };
+    let words = if by == party.me || who.is_some_and(|m| m.id == party.me) { "Added by you".to_owned() } else if who.is_some() { format!("Added by {name}") } else { "Added by someone no longer here".to_owned() };
     let mark = Rect::from_center_size(row.min + vec2(5.0 + 40.0 - 2.0, 5.0 + 40.0 - 2.0), vec2(18.0, 18.0));
     ui.painter().circle_filled(mark.center(), 10.5, p.tile);
-    face(ui, mark, name, crate::along::face(by).as_ref());
+    face(ui, mark, name, crate::along::face(who.map_or(by, |m| m.id.as_str())).as_ref());
     ui.interact(mark, ui.scope_id().with(("added-by", row.min.y as i32)), Sense::hover()).on_hover_text(words);
 }
 

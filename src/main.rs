@@ -41,6 +41,7 @@ mod local;
 mod pin;
 mod radio;
 mod reactions;
+mod rejoin;
 mod record;
 mod scale;
 mod search;
@@ -904,6 +905,9 @@ fn main() -> eframe::Result {
     });
     // A video left behind by a run that was cut short.
     let _ = std::fs::remove_dir_all(config::dir().join("video"));
+    // Back from an update in a listening party: back into it (before the party's recap
+    // is read, which waits for that).
+    along::rejoin_read();
     let run = eframe::run_native("noobify", options, Box::new(|cc| Ok(Box::new(App::new(cc)))));
     if let Err(e) = &run {
         report_fatal(&format!("noobify could not open its window: {e}\n\nThis is often a graphics driver without OpenGL 2.0 or newer: a virtual machine, Remote Desktop, or a missing driver."), true);
