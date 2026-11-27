@@ -589,13 +589,17 @@ struct App {
     pulse: f32,
     /// The visualiser's beat, from 1 as a kick lands down to 0.
     beat: f32,
-    /// What the big visualiser's scenes remember between frames: Now Playing's, or
-    /// the visualiser across the app's in its place (see `paint_wide_viz`).
+    /// What the big visualiser's scenes remember between frames: Now Playing's, which
+    /// the visualiser across the app is too, wherever it is (see `paint_wide_viz`).
     scene: scenes::Scene,
-    /// Prototype (`--viz-proposal b`): the old glow's own scene, drawn beside Now Playing's.
-    scene_wide: scenes::Scene,
-    /// Prototype (`--viz-proposal a|c`): where Now Playing last drew its visualiser.
-    proto_np_at: Option<egui::Rect>,
+    /// `scene` as it was before this frame's first drawing of it, and that frame: the
+    /// visualiser across the app drawn at two depths at once draws both from the same
+    /// moment (see `views::draw_now_viz`).
+    scene_before: scenes::Scene,
+    scene_frame: Option<u64>,
+    /// Where Now Playing last drew its visualiser (None while it drew none), for the
+    /// visualiser across the app to come in onto and open out from.
+    np_viz_at: Option<egui::Rect>,
     /// The visualiser across the app (`Config::viz_wide`).
     viz_wide: bool,
     /// The settings' preview of the visualiser, with a scene of its own so no other
@@ -2023,8 +2027,9 @@ impl App {
             beat: 0.0,
             scene: Default::default(),
             scene_preview: Default::default(),
-            scene_wide: Default::default(),
-            proto_np_at: None,
+            scene_before: Default::default(),
+            scene_frame: None,
+            np_viz_at: None,
             viz_wide: config::load().viz_wide,
             viz_previewed: false,
             api: None,

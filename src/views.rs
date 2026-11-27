@@ -330,7 +330,7 @@ impl eframe::App for App {
             self.paint_ambient(ui);
         }
         let window = ui.max_rect().expand(half);
-        self.paint_wide_viz(ui, window, false);
+        self.paint_wide_viz(ui, window, Depth::Behind);
         let active = self.player.as_ref().is_some_and(|p| p.state.locked().playing);
         // The bar's controls stand 34 points tall; with the usual margins they would
         // overflow its 62 and the panel would cut off the tile's bottom edge.
@@ -453,17 +453,15 @@ impl eframe::App for App {
         // And while it is on screen as songs start, each song's video is part of its
         // start, and the next song's is fetched near the end of this one.
         crate::video::set_watching(matches!(self.nav, Some(Nav::NowPlaying)) && self.video_on && crate::lively(ui.ctx(), self.video_focus));
-        let page = egui::CentralPanel::default().frame(tile(false)).show(ui, |ui| {
-            // On Now Playing the visualiser across the app is drawn here, on the
-            // page's tile under what is on it (see `paint_wide_viz`).
-            self.paint_wide_viz(ui, window, true);
-            match self.nav {
-                Some(Nav::NowPlaying) => self.now_playing_ui(ui),
-                Some(Nav::Settings) => self.settings_ui(ui),
-                Some(Nav::Stats) => self.stats_ui(ui),
-                _ => self.page_ui(ui),
-            }
+        let page = egui::CentralPanel::default().frame(tile(false)).show(ui, |ui| match self.nav {
+            Some(Nav::NowPlaying) => self.now_playing_ui(ui),
+            Some(Nav::Settings) => self.settings_ui(ui),
+            Some(Nav::Stats) => self.stats_ui(ui),
+            _ => self.page_ui(ui),
         });
+        // The visualiser across the app on its way between the pages and Now Playing,
+        // over them all, so it is seen the whole way (see `paint_wide_viz`).
+        self.paint_wide_viz(ui, window, Depth::Front);
         // Files dropped on the page of a list go into that list (see `file_drop`).
         if let Some(list) = self.open_list() {
             drop_target(ui, page.response.rect, &list);
@@ -717,158 +715,89 @@ impl App {
         ui.painter().add(egui::Shape::mesh(mesh));
     }
 
-    /// The visualiser across the app (`Config::viz_wide`): the chosen look over the
-    /// lower part of `area` (the window), in the theme's two accents, while a song
-    /// plays and the window can be seen. It fades in and out, and costs nothing while
-    /// it is not shown. There is only this one: drawn once a frame, by one scene.
+    /// The visualiser across the app (`Config::viz_wide`): Now Playing's own, as it is
+    /// drawn there, opened out across the whole window behind the pages
+    /// (`WIDE_STRENGTH` strong) while a song plays and the window can be seen.
     ///
-    /// On every page but Now Playing it is drawn faint behind every tile (`on_page`
-    /// false, before the tiles). On Now Playing it is the same one, stronger: drawn on
-    /// the page's own tile (`on_page` true, first thing in it, so the cover and the
-    /// words are drawn over it), in place of Now Playing's own, as strong as leaves
-    /// the words over it readable (see `Palette::now_strength`). Its place, colours
-    /// and scene don't change between the two; only how strongly it shows, eased.
-    fn paint_wide_viz(&mut self, ui: &mut Ui, area: Rect, on_page: bool) {
-        if let Some(which) = viz_proposal() {
-            return self.paint_proposal(ui, area, on_page, which);
-        }
-        let now_playing = matches!(self.nav, Some(Nav::NowPlaying));
-        if on_page != now_playing {
-            return;
-        }
-        let playing = self.demo || self.player.as_ref().is_some_and(|p| p.state.locked().playing);
-        // (On Now Playing, not while a video takes the page: its own steps aside then too.)
-        let want = self.viz_wide && self.viz_style != crate::scenes::OFF && playing && crate::in_view(ui.ctx()) && !(now_playing && self.theater_lit);
-        let shown = ui.ctx().animate_bool_with_time(egui::Id::unique("viz-across-the-app"), want, 0.35);
-        // How far it has come forward for Now Playing.
-        let forward = ui.ctx().animate_bool_with_time(egui::Id::unique("viz-across-the-app-forward"), now_playing, 0.35);
-        // The tiles let it through as it comes in behind them (only Midnight's change
-        // for it); on Now Playing it is drawn on the tile, which stays as it is.
-        if !on_page {
-            theme::lit_tiles(shown);
-        }
-        if shown <= 0.0 {
-            return;
-        }
-        let p = pal();
-        // What it is drawn on: the theme's own backdrop behind the tiles, or on Now
-        // Playing the page's tile over the backdrop and the cover.
-        let ground = if on_page { theme::viz_ground(self.cover_shown(), true) } else { theme::viz_ground(0.0, false) };
-        let ink = theme::VizInk::on(ground).at_most(p.lit_ceiling());
-        // In the theme's own two accents rather than the song's vibe: it is part of the
-        // app around the page, not of the song's page. Except on Midnight, whose black
-        // has no colour of its own to set it in: there it is the song's.
-        let accents = |k: f32| mix(p.accent, p.accent2, k.clamp(0.0, 1.0));
-        let black = p.black();
-        let colors = |k: f32| if black { spectrum_color(k) } else { accents(k) };
-        let faint = p.lit_strength(theme::viz_ground(0.0, false));
-        let strength = if on_page {
-            // As faint as it showed through the tile behind the other pages, rising to
-            // Now Playing's strength.
-            let through = faint * (1.0 - theme::tile_fill(&p).a() as f32 / 255.0);
-            let drawn: Vec<Color32> = (0..=8).map(|i| ink.color(colors(i as f32 / 8.0))).flat_map(|c| [c, ink.toward_glint(c, 0.55)]).collect();
-            let strong = p.now_strength(ground, &drawn).max(through);
-            through + (strong - through) * forward
-        } else {
-            faint
-        };
-        let mut soft = ui.new_child(egui::UiBuilder::new().max_rect(area));
-        soft.multiply_opacity(shown * strength);
-        let strip = area.with_min_y(area.top() + area.height() * 0.35);
-        draw_look(&mut self.scene, &soft, strip, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, colors, &ink);
-    }
-
-    /// PROTOTYPE for filming only (`--viz-proposal a|b|c`, dev builds): three ideas
-    /// for the visualiser behind the pages, for the listener to pick one.
-    /// - a: Now Playing's own, stretched across the whole window, faint; easing into
-    ///   Now Playing's own place and strength as it opens, and back as it closes.
-    /// - b: the old glow (as at 5c49246) behind the pages; Now Playing shows its own,
-    ///   the two cross-faded.
-    /// - c: Now Playing's own over the lower part of the window, fading upward;
-    ///   growing into Now Playing's own as it opens.
-    fn paint_proposal(&mut self, ui: &mut Ui, area: Rect, on_page: bool, which: char) {
-        let now_playing = matches!(self.nav, Some(Nav::NowPlaying));
+    /// There is only this one, drawn from one scene, wherever it is. As Now Playing
+    /// opens it closes in from the window onto Now Playing's own place, growing to
+    /// Now Playing's strength, and Now Playing then draws it as its own; as Now
+    /// Playing closes it opens back out. On the way it is drawn over the pages
+    /// (`Depth::Front`, after them), as Now Playing draws its own over its page, so
+    /// nothing on a page hides it at any moment; it sinks behind the tiles
+    /// (`Depth::Behind`, drawn before them) over the last of its way out, and rises
+    /// from there over the first of its way in (see `wide_viz_depths`).
+    fn paint_wide_viz(&mut self, ui: &mut Ui, area: Rect, depth: Depth) {
         let ctx = ui.ctx().clone();
         let playing = self.demo || self.player.as_ref().is_some_and(|p| p.state.locked().playing);
         let on = self.viz_wide && self.viz_style != crate::scenes::OFF && playing && crate::in_view(&ctx);
-        let forward = ctx.animate_bool_with_time(egui::Id::unique("proto-forward"), now_playing, PROTO_EASE);
-        let p = pal();
-        // How strongly it shows behind the pages: `--viz-proposal a:0.6` asks for 0.6,
-        // else as strongly as the visualiser across the app is drawn today.
-        let faint = viz_proposal_strength().unwrap_or_else(|| p.lit_strength(theme::viz_ground(0.0, false)));
-        if which == 'b' {
-            // Behind the tiles only, on every page, fading out as Now Playing opens.
-            if on_page {
-                return;
-            }
-            let shown = ctx.animate_bool_with_time(egui::Id::unique("viz-across-the-app"), on && !now_playing, PROTO_EASE);
-            theme::lit_tiles(shown);
-            if shown <= 0.0 {
-                return;
-            }
-            let ink = theme::VizInk::on(theme::viz_ground(0.0, false)).at_most(p.lit_ceiling());
-            let accents = |k: f32| mix(p.accent, p.accent2, k.clamp(0.0, 1.0));
-            let black = p.black();
-            let colors = |k: f32| if black { spectrum_color(k) } else { accents(k) };
-            let mut soft = ui.new_child(egui::UiBuilder::new().max_rect(area));
-            soft.multiply_opacity(shown * faint);
-            let strip = area.with_min_y(area.top() + area.height() * 0.35);
-            draw_look(&mut self.scene_wide, &soft, strip, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, colors, &ink);
-            return;
-        }
-        // Drawn on the page's tile while it is (or is still partly) Now Playing's, so
-        // it is seen easing down after Now Playing closes too; behind the tiles after.
-        if on_page != (now_playing || forward > 0.0) {
-            return;
-        }
-        let shown = ctx.animate_bool_with_time(egui::Id::unique("proto-shown"), on && !(now_playing && self.theater_lit), PROTO_EASE);
-        if !on_page {
+        // How far it is in behind the pages: it fades as the song stops.
+        let shown = ctx.animate_bool_with_time(egui::Id::unique("viz-across-the-app"), on, WIDE_EASE);
+        // The tiles let it through as it comes in behind them (only Midnight's change).
+        if depth == Depth::Behind {
             theme::lit_tiles(shown);
         }
-        // Fully forward, Now Playing's own code draws it, exactly as it is.
-        if shown <= 0.0 || (now_playing && forward >= 1.0) {
+        if !self.viz_wide || self.viz_style == crate::scenes::OFF {
             return;
         }
-        let rest = if which == 'a' { area } else { area.with_min_y(area.top() + area.height() * 0.35) };
-        let np = self.proto_np_at.unwrap_or_else(|| {
-            let full = now_full(ui.max_rect());
-            now_viz_area(full, now_viz_height(full.height(), true))
-        });
-        let k = egui::emath::easing::cubic_in_out(forward.clamp(0.0, 1.0));
-        let rect = snap(ui, Rect::from_min_max(rest.min.lerp(np.min, k), rest.max.lerp(np.max, k)));
-        let strength = shown * (faint + (1.0 - faint) * k);
-        let ink = now_ink();
-        // c: the upper part of its band fades out upward, less so as it comes forward.
-        let fade = if which == 'c' { 1.0 - k } else { 0.0 };
-        if fade <= 0.0 {
-            let mut lit = ui.new_child(egui::UiBuilder::new().max_rect(area));
-            lit.multiply_opacity(strength);
-            draw_look(&mut self.scene, &lit, rect, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
+        let now_playing = matches!(self.nav, Some(Nav::NowPlaying));
+        let forward = self.viz_forward(&ctx);
+        // In its place on Now Playing it is Now Playing's own (see `now_playing_ui`).
+        if now_playing && forward >= 1.0 {
             return;
         }
-        // Drawn in thin slices, each clipped to its own and as strong as its height
-        // in the band leaves it; each from the scene as it was before this frame.
-        const SLICES: usize = 16;
-        let before = self.scene.clone();
-        for i in 0..SLICES {
-            let top = rect.top() + rect.height() * i as f32 / SLICES as f32;
-            let bottom = rect.top() + rect.height() * (i + 1) as f32 / SLICES as f32;
-            let at = (i as f32 + 0.5) / SLICES as f32;
-            let ramp = (at / 0.65).clamp(0.0, 1.0);
-            let ramp = ramp * ramp * (3.0 - 2.0 * ramp);
-            let alpha = 1.0 - fade * (1.0 - ramp);
-            let mut lit = ui.new_child(egui::UiBuilder::new().max_rect(area));
-            let clip = lit.clip_rect().intersect(Rect::from_min_max(pos2(area.left(), if i == 0 { area.top() } else { top }), pos2(area.right(), bottom)));
-            lit.set_clip_rect(clip);
-            lit.multiply_opacity(strength * alpha);
-            if i == 0 {
-                draw_look(&mut self.scene, &lit, rect, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
-            } else {
-                draw_look(&mut before.clone(), &lit, rect, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
-            }
+        let (behind, front) = wide_viz_depths(forward);
+        let weight = if depth == Depth::Behind { behind } else { front };
+        if weight <= 0.0 {
+            return;
         }
+        let (rect, strength) = self.wide_viz_at(area, shown, forward);
+        if strength <= 0.0 {
+            return;
+        }
+        let mut lit = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        lit.set_clip_rect(area);
+        lit.multiply_opacity(strength * weight);
+        self.draw_now_viz(&lit, snap(ui, rect));
     }
 
+    /// How far the visualiser across the app has come in onto Now Playing's place:
+    /// 0 behind the pages, 1 Now Playing's own, eased over `WIDE_EASE` either way
+    /// (and turning back from wherever it is, if Now Playing opens or closes again).
+    fn viz_forward(&self, ctx: &egui::Context) -> f32 {
+        ctx.animate_bool_with_time(egui::Id::unique("viz-across-the-app-forward"), matches!(self.nav, Some(Nav::NowPlaying)), WIDE_EASE)
+    }
+
+    /// Where the visualiser across the app is (`area`, the window, behind the pages)
+    /// and how strongly it shows, `forward` of the way to Now Playing's own: its place
+    /// and strength eased between the two. Behind the pages it is as strong as
+    /// `shown` leaves it; on Now Playing as Now Playing draws it, which is not at all
+    /// while a video takes the page.
+    fn wide_viz_at(&self, area: Rect, shown: f32, forward: f32) -> (Rect, f32) {
+        let k = egui::emath::easing::cubic_in_out(forward.clamp(0.0, 1.0));
+        let (np, np_strength) = match self.np_viz_at {
+            Some(at) => (at, 1.0),
+            None => (area, 0.0),
+        };
+        let rect = Rect::from_min_max(area.min.lerp(np.min, k), area.max.lerp(np.max, k));
+        (rect, WIDE_STRENGTH * shown + (np_strength - WIDE_STRENGTH * shown) * k)
+    }
+
+    /// Draws Now Playing's visualiser (the chosen look, in its colours) in `area`, as
+    /// strong as `ui` is. The scene moves on once a frame: drawn again in the same
+    /// frame (the one visualiser at two depths as it moves between them), it is drawn
+    /// from where the scene was before this frame's first, so each draws the same.
+    fn draw_now_viz(&mut self, ui: &Ui, area: Rect) {
+        let frame = ui.ctx().cumulative_frame_nr();
+        let ink = now_ink();
+        if self.scene_frame != Some(frame) {
+            self.scene_frame = Some(frame);
+            self.scene_before = self.scene.clone();
+            draw_look(&mut self.scene, ui, area, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
+        } else {
+            draw_look(&mut self.scene_before.clone(), ui, area, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
+        }
+    }
     /// The settings' preview of the visualiser's look: a strip as wide as the row,
     /// moving with the song playing or, with none, with made-up music that only stirs
     /// it. Off shows as a dim strip that says so. True when its "Open Now Playing" was
@@ -4488,26 +4417,18 @@ impl App {
             }
         }
 
-        // With the visualiser across the app, that one is Now Playing's, drawn stronger
-        // under the page (see `paint_wide_viz`); its room here is kept, so nothing moves.
-        // (Prototype, `--viz-proposal`: whether Now Playing's own is drawn, and how
-        // strongly, while the background eases into it or cross-fades with it.)
-        let forward = ui.ctx().animate_bool_with_time(egui::Id::unique("proto-forward"), true, PROTO_EASE);
-        let (own, k) = match viz_proposal() {
-            None => (!self.viz_wide, 1.0),
-            Some('b') => (true, if self.viz_wide { forward } else { 1.0 }),
-            Some(_) => (!self.viz_wide || forward >= 1.0, 1.0),
-        };
-        if viz_h > 0.0 {
-            self.proto_np_at = Some(snap(ui, now_viz_area(full, viz_h)));
-        }
-        if viz_h > 0.0 && own {
-            let area = snap(ui, now_viz_area(full, viz_h));
-            // On the page's tile, over the backdrop and the cover.
+        // Its visualiser, on the page's tile over the backdrop and the cover, last, in
+        // the room kept for it. With the visualiser across the app it is that one: on
+        // its way in it is drawn over the page (see `paint_wide_viz`), as this is, and
+        // once in its place it is Now Playing's own, drawn here as without.
+        let area = (viz_h > 0.0).then(|| snap(ui, now_viz_area(full, viz_h)));
+        self.np_viz_at = area;
+        let Some(area) = area else { return };
+        if !self.viz_wide {
             let ink = now_ink();
-            let mut lit = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
-            lit.multiply_opacity(k);
-            draw_look(&mut self.scene, &lit, area, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
+            draw_look(&mut self.scene, ui, area, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, spectrum_color, &ink);
+        } else if self.viz_forward(ui.ctx()) >= 1.0 {
+            self.draw_now_viz(ui, area);
         }
     }
 
@@ -6246,22 +6167,33 @@ fn now_cover() -> f32 {
     if pal().black() { 0.0 } else { 0.42 }
 }
 
-/// PROTOTYPE (`--viz-proposal a|b|c`, dev builds only): which idea for the
-/// visualiser behind the pages to show (see `App::paint_proposal`).
-fn viz_proposal() -> Option<char> {
-    static WHICH: std::sync::OnceLock<Option<char>> = std::sync::OnceLock::new();
-    *WHICH.get_or_init(|| crate::args::all().skip_while(|a| a != "--viz-proposal").nth(1).and_then(|w| w.chars().next()).filter(|c| matches!(c, 'a' | 'b' | 'c')))
+/// How strongly the visualiser across the app shows behind the pages, as an opacity
+/// (Now Playing's own is 1).
+const WIDE_STRENGTH: f32 = 0.65;
+
+/// How long the visualiser across the app takes between the pages and Now Playing,
+/// and to fade in or out behind the pages (seconds).
+const WIDE_EASE: f32 = 0.6;
+
+/// Where the visualiser across the app is drawn in a frame: behind the tiles, before
+/// them, or over the pages, after them (see `App::paint_wide_viz`).
+#[derive(PartialEq, Clone, Copy)]
+enum Depth {
+    Behind,
+    Front,
 }
 
-/// PROTOTYPE: how strongly the proposal shows behind the pages, if asked
-/// (`--viz-proposal a:0.6`, 0 to 1).
-fn viz_proposal_strength() -> Option<f32> {
-    static STRENGTH: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
-    *STRENGTH.get_or_init(|| crate::args::all().skip_while(|a| a != "--viz-proposal").nth(1).and_then(|w| w.split_once(':')?.1.parse().ok()).filter(|s: &f32| (0.0..=1.0).contains(s)))
+/// How much of the visualiser across the app is drawn behind the tiles and how much
+/// over the pages, `forward` of the way to Now Playing (see `App::viz_forward`): over
+/// them on its way, so the pages put up nothing in front of it, sinking behind them
+/// over the last of its way back (and rising from there on its way in). Together
+/// they are always the whole of it.
+fn wide_viz_depths(forward: f32) -> (f32, f32) {
+    const SINK: f32 = 0.35;
+    let t = (forward / SINK).clamp(0.0, 1.0);
+    let front = t * t * (3.0 - 2.0 * t);
+    (1.0 - front, front)
 }
-
-/// How long the prototypes ease between the pages and Now Playing (seconds).
-const PROTO_EASE: f32 = 0.6;
 
 /// How Now Playing's visualiser draws, on Now Playing's ground: the one across the
 /// app draws the same, so its colours are Now Playing's wherever it is.
@@ -9155,5 +9087,18 @@ impl App {
             }
         }
         seen
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_visualiser_across_the_app_is_whole_at_every_step_between_its_depths() {
+    // Behind the tiles at rest on the pages, over them the moment it leaves, and never
+    // less than the whole of it between the two.
+    assert_eq!(wide_viz_depths(0.0), (1.0, 0.0));
+    assert_eq!(wide_viz_depths(1.0), (0.0, 1.0));
+    for i in 0..=100 {
+        let (behind, front) = wide_viz_depths(i as f32 / 100.0);
+        assert!((behind + front - 1.0).abs() < 1e-6 && behind >= 0.0 && front >= 0.0, "{i}");
     }
 }
