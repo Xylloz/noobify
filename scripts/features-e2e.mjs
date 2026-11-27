@@ -306,14 +306,15 @@ part("welcome", async () => {
   check(!s.work_offline && s.net === "Up" && wren.settings().youtube_only === true && !wren.settings().work_offline, "Continue without Spotify reaches the app, online, without Spotify from then on");
   await wren.quit();
 
-  // "Use it offline": Work offline on, the folder step (the test's folders offered: one
+  // "Use it offline": the folder step (the test's folders offered: one
   // called Downloads unticked), Start listening, and in, on "Local files" as it fills.
   const olive = new Noobify("Olive", { fresh: true, args: ["--suggest-folders", `${music.a.dir};${music.downloads}`] });
   await olive.start();
   await olive.until((s) => s.shown.screen === "welcome", "shows the first screen");
   olive.say("click welcome offline");
   s = await olive.until((s) => s.shown.screen === "welcome-folders", "shows the folder step");
-  check(s.work_offline && s.net === "WorkingOffline", "Use it offline turns Work offline on, and asks where the music is");
+  // (Work offline is set once the folder step is done, not at the pick: see welcome.rs.)
+  check(!olive.settings().work_offline, "Use it offline asks where the music is, and Work offline waits for that step");
   olive.say("click folders start");
   s = await olive.until((s) => s.shown.screen === "app" && same(listOf(s, "Local files"), music.a.songs), "goes in with the folder's songs", 30_000);
   check(same(s.music_folders, [music.a.dir]), `Start listening keeps the ticked folder only, not Downloads (${s.music_folders})`);
