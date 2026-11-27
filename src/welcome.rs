@@ -376,7 +376,9 @@ impl App {
             }
             Some(Picked::Without) => self.start_without_spotify(&ctx),
             Some(Picked::Offline) => {
-                crate::settings::set_work_offline(true);
+                // (Kept off the internet from here; "Work offline" itself is set
+                // once the folder step is done: see `offline_step`.)
+                take_offline_step(OfflineStep::Shown);
                 self.notice = None;
                 self.welcome.folders = Some(Folders::new());
             }
@@ -494,7 +496,7 @@ impl App {
         ui.add_space(12.0);
         ui.label(RichText::new("MP3, FLAC, WAV, M4A, OGG, Opus and more. Drop a folder on the window any time to add it.").font(font(12.0)).color(p.dim));
         if back_click.clicked() {
-            crate::settings::set_work_offline(false);
+            take_offline_step(OfflineStep::Back);
             self.welcome.folders = None;
             return;
         }
@@ -518,7 +520,7 @@ impl App {
     /// On, offline: as without Spotify (the offline mode keeps it off the internet),
     /// opening on "Local files" as the folders fill it, when there are any.
     fn start_offline(&mut self, ctx: &egui::Context, folders: bool) {
-        crate::settings::set_work_offline(true);
+        take_offline_step(OfflineStep::Done);
         self.start_without_spotify(ctx);
         if folders {
             let list = crate::library::catch_all_or_make();
@@ -529,8 +531,57 @@ impl App {
     }
 }
 
+/// Where the folder step ("Use it offline") is, for what it does to Work offline.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum OfflineStep {
+    /// "Use it offline" picked: the folder step shows.
+    Shown,
+    /// Back, to the three ways in.
+    Back,
+    /// "Start listening" or "Later": noobify starts, offline.
+    Done,
+}
+
+/// What a step does: (whether noobify keeps off the internet from now, and what
+/// "Work offline" in Settings is set to, if it is set at all). The setting is the
+/// listener's only once the step is done; until then noobify just keeps off the
+/// internet, and Back is as Settings had it. Set at the pick, a noobify closed on the
+/// folder step started next time with Work offline on and the first screen's other two
+/// ways in on offer: "Sign in with Spotify" then failed as offline, the internet there.
+fn offline_step(step: OfflineStep, setting: bool) -> (bool, Option<bool>) {
+    match step {
+        OfflineStep::Shown => (true, None),
+        OfflineStep::Back => (setting, None),
+        OfflineStep::Done => (true, Some(true)),
+    }
+}
+
+fn take_offline_step(step: OfflineStep) {
+    match offline_step(step, config::load().work_offline) {
+        (_, Some(set)) => crate::settings::set_work_offline(set),
+        (off, None) => crate::net::work_offline(off),
+    }
+}
+
 /// `--pretend-sign-in`, in a test run: "Sign in with Spotify" only waits, asking
 /// nothing of Spotify or the browser, for looking at the screen while it waits.
 pub fn pretend_sign_in() -> bool {
     crate::offscreen() && crate::args::all().any(|a| a == "--pretend-sign-in")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Picking "Use it offline" keeps noobify off the internet at once, but Work
+    /// offline is the listener's setting only once the folder step is done: closed on
+    /// that step, or left by Back, Settings is as it was.
+    #[test]
+    fn work_offline_is_set_only_once_the_folder_step_is_done() {
+        for setting in [false, true] {
+            assert_eq!(offline_step(OfflineStep::Shown, setting), (true, None), "off the internet, nothing set");
+            assert_eq!(offline_step(OfflineStep::Back, setting), (setting, None), "as Settings had it");
+            assert_eq!(offline_step(OfflineStep::Done, setting), (true, Some(true)));
+        }
+    }
 }

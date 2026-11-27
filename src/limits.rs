@@ -343,7 +343,7 @@ impl Limiter {
         if !crate::net::up() {
             return Err(Limited { service: self.name, minutes: 0, offline: true });
         }
-        if self.limited() || sealed() {
+        if self.limited() || sealed() || budget_spent(self.name) {
             #[cfg(test)]
             tests::turned_away(self.name);
             return Err(Limited { service: self.name, minutes: self.minutes(), offline: false });
@@ -579,6 +579,51 @@ fn pretend_over(name: &str, now: u64) -> bool {
     let before = p.len();
     p.retain(|(n, until, _)| n != name || *until > now);
     p.len() != before
+}
+
+/// How many requests of one service a test run let onto the internet (`--offscreen
+/// --net`) may make when it doesn't say (`--net-budget <n>`): what the agents' rules
+/// allow of YouTube in an hour.
+pub const NET_BUDGET: usize = 30;
+
+/// The budget a command line asks for: `--net-budget <n>`, else `NET_BUDGET`.
+fn budget_of(args: &[String]) -> usize {
+    args.iter().position(|a| a == "--net-budget").and_then(|i| args.get(i + 1)).and_then(|n| n.parse().ok()).unwrap_or(NET_BUDGET)
+}
+
+/// Whether `asked` requests so far have used a budget of `budget` up: the next is refused.
+fn spent(asked: usize, budget: usize) -> bool {
+    asked >= budget
+}
+
+/// Whether this run has asked `service` as much as a test run may (`--net-budget`):
+/// from then on its gate is shut, as in a sealed run. Only test runs on the internet
+/// have a budget: the listener's noobify has none, and a sealed run asks nothing. A
+/// brief's "at most 30 requests" was twice spent several times over by noobify's own
+/// start (Home alone asks over a hundred things), which no agent counting its own
+/// requests could see coming: kept here, where every request starts, it can't be.
+/// (Counts requests let through the gate: pictures fetched from a service are not.)
+fn budget_spent(service: &'static str) -> bool {
+    if cfg!(test) || !crate::offscreen() || sealed() {
+        return false;
+    }
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static ASKED: Mutex<Vec<(&'static str, usize)>> = Mutex::new(Vec::new());
+    let budget = *BUDGET.get_or_init(|| budget_of(&crate::args::all().collect::<Vec<_>>()));
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    let at = asked.iter().position(|(name, _)| *name == service).unwrap_or_else(|| {
+        asked.push((service, 0));
+        asked.len() - 1
+    });
+    if spent(asked[at].1, budget) {
+        if asked[at].1 == budget {
+            asked[at].1 += 1;
+            crate::trace(&format!("limits: this run's budget of {budget} requests of {service} is spent (--net-budget): refused from here"));
+        }
+        return true;
+    }
+    asked[at].1 += 1;
+    false
 }
 
 pub static YOUTUBE: Limiter = Limiter::new("YouTube", "youtube-limited.json", crate::youtube::probe, crate::youtube::lifted);
@@ -1269,5 +1314,20 @@ pub(crate) mod tests {
         assert_eq!((hour.times[0], hour.times[59]), (T - 3000 + 440, T - 3000 + 499));
         hour.write(&file.0);
         assert!(std::fs::metadata(&file.0).unwrap().len() < 1024);
+    }
+
+    /// A test run on the internet has a budget of requests for each service: 30 when
+    /// it names none, and the request after the last allowed is refused.
+    #[test]
+    fn a_test_run_on_the_internet_has_a_budget_of_requests() {
+        let line = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(budget_of(&line(&["noobify.exe", "--offscreen", "--net"])), NET_BUDGET);
+        assert_eq!(budget_of(&line(&["noobify.exe", "--offscreen", "--net", "--net-budget", "12"])), 12);
+        assert_eq!(budget_of(&line(&["noobify.exe", "--net-budget", "many"])), NET_BUDGET, "not a number: the usual one");
+        assert_eq!(budget_of(&line(&["noobify.exe", "--net-budget"])), NET_BUDGET);
+        assert!(!spent(0, 30) && !spent(29, 30) && spent(30, 30) && spent(31, 30));
+        assert!(spent(0, 0), "a budget of none lets nothing out");
+        // (The tests themselves are sealed another way, and have none.)
+        assert!(!budget_spent("YouTube"));
     }
 }
