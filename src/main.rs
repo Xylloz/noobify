@@ -3528,22 +3528,19 @@ impl App {
     /// times, further apart each time (see `video::Retries`); never while YouTube
     /// refuses this computer, as asking keeps the refusal going.
     fn has_video(&mut self, ctx: &egui::Context, track: &Track) -> Option<video::Picture> {
-        match self.video_kind.look(&track.uri, Instant::now(), youtube::holding_extras()) {
-            video::Look::Known(picture) => picture,
-            video::Look::Wait(Some(after)) => {
-                ctx.request_repaint_after(after);
-                None
-            }
-            video::Look::Wait(None) => None,
-            video::Look::Ask => {
-                let (tx, ctx, track) = (self.tx.clone(), ctx.clone(), track.clone());
-                std::thread::spawn(move || {
-                    let _ = tx.send(Msg::VideoKind(track.uri.clone(), video::picture_for(&track, youtube::Spend::Playing(&track.uri))));
-                    ctx.request_repaint();
-                });
-                None
-            }
+        let checks = || youtube::checks_left_for(youtube::Spend::Playing(&track.uri)) > 0;
+        let start = || {
+            let (tx, ctx, track) = (self.tx.clone(), ctx.clone(), track.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(Msg::VideoKind(track.uri.clone(), video::picture_for(&track, youtube::Spend::Playing(&track.uri))));
+                ctx.request_repaint();
+            });
+        };
+        let (picture, again) = self.video_kind.want(&track.uri, Instant::now(), youtube::holding_extras(), checks, start);
+        if let Some(after) = again {
+            ctx.request_repaint_after(after);
         }
+        picture
     }
 
     /// Notes that `track` is playing, in the history the Recent tab shows, with the
@@ -4269,8 +4266,10 @@ impl App {
                 Msg::VideoKind(uri, found) => {
                     // (One that couldn't tell, YouTube refusing meanwhile among them, is
                     // asked again later.)
-                    if found == video::Found::Unsure {
-                        trace(&format!("video: not known yet for {uri}, asked again later"));
+                    match found {
+                        video::Found::Unsure => trace(&format!("video: not known yet for {uri}, asked again later")),
+                        video::Found::Checks => trace(&format!("video: no check left for {uri} now, asked once there is")),
+                        _ => {}
                     }
                     self.video_kind.answered(&uri, found, Instant::now(), youtube::holding_extras());
                 }

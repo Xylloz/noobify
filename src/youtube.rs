@@ -2385,6 +2385,19 @@ fn held_off(source: &Source) -> bool {
     service_of(source).limited()
 }
 
+/// Whether yt-dlp's `error` about a video says it is gone for this computer whenever
+/// asked: private, taken down, blocked in this country, behind an age check (noobify
+/// never signs in) or for the channel's members. Not a refusal of the computer, nor
+/// "unavailable, try again later", which is YouTube being busy.
+pub(crate) fn gone_for_good(error: &str) -> bool {
+    let s = error.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| s.contains(w));
+    if refusal_of(error).is_some() || offline_error(error) || has(&["try again later", "not a bot", "timed out", "temporarily"]) {
+        return false;
+    }
+    has(&["private video", "video unavailable", "has been removed", "removed by the uploader", "terminated", "no longer available", "in your country", "confirm your age", "age-restricted", "inappropriate for some users", "members-only", "join this channel"])
+}
+
 /// yt-dlp's error in words for the listener.
 fn reason(said: &str) -> String {
     let s = said.to_lowercase();
@@ -3181,10 +3194,19 @@ pub(crate) fn official_videos(artist: &str, title: &str, secs: u32, spend: Spend
     let query = format!("{artist} - {title}");
     // YouTube's own search knows each upload's full title ("... (Official Video)");
     // YouTube Music's knows what each one is. Asked at once.
-    let (uploads, listed) = std::thread::scope(|s| {
-        let listed = s.spawn(|| music_videos(&query));
-        (search_counted(&format!("{query} official video")), listed.join().ok().flatten())
-    });
+    // (Once a session, when both answered: a song's video looked for again asks only
+    // what is still unknown, see `video::Retries`.)
+    static SEARCHED: crate::video::Memo<(Vec<(Track, u64)>, Option<Vec<(Track, u64, crate::video::Kind)>>)> = crate::video::Memo::new();
+    let (uploads, listed) = SEARCHED.or_ask(
+        &query,
+        || {
+            std::thread::scope(|s| {
+                let listed = s.spawn(|| music_videos(&query));
+                (search_counted(&format!("{query} official video")), listed.join().ok().flatten())
+            })
+        },
+        |(uploads, listed)| !uploads.is_empty() && listed.is_some(),
+    );
     if uploads.is_empty() && listed.is_none() {
         return None;
     }
@@ -3249,11 +3271,22 @@ pub(crate) fn kind_of(track: &Track, spend: Spend) -> Option<crate::video::Kind>
     }
     let id = video_id(track);
     crate::video::kind(&id, spend).or_else(|| {
+        // (Once a session a song, when it answered: the same search says the same
+        // again, and a song's video looked for again while the player won't say
+        // repeated it every time.)
+        static SEARCHED: crate::video::Memo<Option<()>> = crate::video::Memo::new();
         let query = format!("{} {}", track.artists, track.name);
-        std::thread::scope(|s| {
-            s.spawn(|| music_videos(&query));
-            releases(&query);
-        });
+        SEARCHED.or_ask(
+            &id,
+            || {
+                std::thread::scope(|s| {
+                    let listed = s.spawn(|| music_videos(&query));
+                    releases(&query);
+                    listed.join().ok().flatten().is_some().then_some(())
+                })
+            },
+            Option::is_some,
+        );
         crate::video::known_kind(&id)
     })
 }
