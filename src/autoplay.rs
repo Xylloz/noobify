@@ -16,6 +16,12 @@
 //! that brings nothing new makes the wait twice as long each time (`gap`), and the song
 //! it was for is not asked about again meanwhile, even with nothing left to play.
 //!
+//! A batch that came back empty because the service could not be asked (it is
+//! limiting noobify: its gate is shut) is not "nothing new": nothing was asked. It is
+//! asked again once the gate opens, still `GAP_MS` after the last ask and one at a
+//! time (see `retry`), and the wait doesn't grow for it. Else, with nothing queued,
+//! the music stopped after that song for good.
+//!
 //! What waits here goes when the listener starts something else (a list, an album, a
 //! song of their own picking: see `new_run`) or clears the queue, so the next songs
 //! picked follow what plays now, and a batch still coming for what was playing before
@@ -42,6 +48,16 @@ pub struct Ask {
     pub seed: Track,
 }
 
+/// What to do about a batch that couldn't be asked (see `Picks::retry`).
+pub enum Retry {
+    /// Ask it now.
+    Ask(Ask),
+    /// Not yet: the gate is shut, another is on its way, or the last was too lately.
+    Wait,
+    /// Not wanted any more.
+    Gone,
+}
+
 /// See the module's notes.
 #[derive(Default)]
 pub struct Picks {
@@ -60,6 +76,9 @@ pub struct Picks {
     /// Batches in a row that brought nothing new, and the song the last was for.
     empty: u32,
     empty_seed: Option<String>,
+    /// A batch that couldn't be asked (the service's gate shut): asked again once it
+    /// opens (see `retry`).
+    gated: Option<Ask>,
     /// The songs started this session, newest last (`RECENT` of them), and the ones
     /// picked that the listener took out of the queue.
     recent: VecDeque<String>,
@@ -140,6 +159,10 @@ impl Picks {
             self.waiting = true;
             return false;
         }
+        // (One that couldn't be asked is asked again by `retry`, once it can be.)
+        if self.gated.as_ref().is_some_and(|g| g.seed.uri == seed) {
+            return false;
+        }
         let Some(last) = self.last_ask else { return true };
         // With nothing left the music would stop: asked at once, as always, unless a
         // batch for this very song just brought nothing.
@@ -152,7 +175,51 @@ impl Picks {
     /// A batch for `seed` is asked for, at `now`.
     pub fn asked(&mut self, seed: Track, now: u64) -> Ask {
         (self.asking, self.waiting, self.last_ask) = (true, false, Some(now));
+        // (A newer ask stands for one that couldn't be asked.)
+        self.gated = None;
         Ask { run: self.run, seed }
+    }
+
+    /// The batch asked for came back empty because the service couldn't be asked (its
+    /// gate shut): nothing was asked, so it isn't a batch with nothing new. It waits
+    /// for `retry`. As `answered`: whether it is for the run now, and whether a song
+    /// started meanwhile wanted a batch of its own.
+    pub fn couldnt_ask(&mut self, ask: &Ask) -> (bool, bool) {
+        self.asking = false;
+        let waiting = std::mem::take(&mut self.waiting);
+        if ask.run != self.run {
+            return (false, waiting);
+        }
+        self.gated = Some(ask.clone());
+        (true, waiting)
+    }
+
+    /// The batch that couldn't be asked, asked again: once `open` (the service's gate
+    /// is open again), nothing else is on its way, and `GAP_MS` has gone since the last
+    /// ask (`now` in ms).
+    pub fn retry(&mut self, open: bool, now: u64) -> Retry {
+        match &self.gated {
+            None => Retry::Gone,
+            Some(g) if g.run != self.run => {
+                self.gated = None;
+                Retry::Gone
+            }
+            Some(_) if !open || self.asking || self.last_ask.is_some_and(|last| now.saturating_sub(last) < GAP_MS) => Retry::Wait,
+            Some(g) => {
+                let seed = g.seed.clone();
+                Retry::Ask(self.asked(seed, now))
+            }
+        }
+    }
+
+    /// Whether a batch that couldn't be asked waits to be asked again.
+    pub fn held_back(&self) -> bool {
+        self.gated.is_some()
+    }
+
+    /// Forgets a batch that couldn't be asked: it isn't wanted any more.
+    pub fn let_go(&mut self) {
+        self.gated = None;
     }
 
     /// The batch asked for came with `found`. The songs `ok` lets through, not heard
@@ -226,6 +293,37 @@ mod tests {
         let ask = p.asked(song("a"), 0);
         p.answered(&ask, vec![song("y")], |_| true);
         assert_eq!(p.gap(), GAP_MS);
+    }
+
+    /// A batch that came back empty because the gate was shut is no batch with nothing
+    /// new: the wait doesn't grow, and it is asked again once the gate opens, no
+    /// sooner than two minutes after the last ask and never while another is on its way.
+    #[test]
+    fn a_batch_that_couldnt_be_asked_is_asked_again_once_the_gate_opens() {
+        let mut p = Picks::default();
+        let ask = p.asked(song("a"), 0);
+        assert_eq!(p.couldnt_ask(&ask), (true, false));
+        assert_eq!((p.empty, p.gap()), (0, GAP_MS), "not counted as nothing new");
+        // (Before, with nothing left, this song was never asked about again.)
+        assert!(!p.may_ask("a", true, 1_000), "it waits for the gate instead");
+        assert!(matches!(p.retry(false, 10 * GAP_MS), Retry::Wait), "gate shut");
+        assert!(matches!(p.retry(true, GAP_MS - 1), Retry::Wait), "two minutes apart still");
+        let Retry::Ask(again) = p.retry(true, GAP_MS) else { panic!("asked once open") };
+        assert_eq!(again.seed.uri, "a");
+        assert!(matches!(p.retry(true, 10 * GAP_MS), Retry::Gone), "one at a time, once");
+        p.answered(&again, vec![song("x")], |_| true);
+        assert_eq!(p.reserved(), 1);
+        // Asked and nothing new: the backoff, as before.
+        let ask = p.asked(song("b"), 3 * GAP_MS);
+        p.answered(&ask, vec![], |_| true);
+        assert_eq!(p.empty, 1);
+        assert!(matches!(p.retry(true, 10 * GAP_MS), Retry::Gone));
+        // The listener started something else meanwhile: let go.
+        let ask = p.asked(song("c"), 20 * GAP_MS);
+        p.couldnt_ask(&ask);
+        p.new_run();
+        assert!(matches!(p.retry(true, 30 * GAP_MS), Retry::Gone));
+        assert!(!p.held_back());
     }
 
     #[test]

@@ -396,9 +396,12 @@ impl State {
     /// it (as `autoplay_start`). A batch for what played before the listener started
     /// something else is let go; then, if a song started meanwhile wanted one, it is
     /// the batch to ask for now.
-    pub fn autoplay_answer(&mut self, ask: &crate::autoplay::Ask, found: Vec<Track>, on: bool, now: u64, unwanted: &dyn Fn(&Track) -> bool) -> Option<crate::autoplay::Ask> {
+    /// `gated`: the service the batch is asked of was limiting noobify (its gate shut),
+    /// so an empty batch is one that couldn't be asked, asked again by
+    /// `autoplay_retry` once it can be, not one with nothing new.
+    pub fn autoplay_answer(&mut self, ask: &crate::autoplay::Ask, found: Vec<Track>, gated: bool, on: bool, now: u64, unwanted: &dyn Fn(&Track) -> bool) -> Option<crate::autoplay::Ask> {
         let have: std::collections::HashSet<String> = self.queue.iter().map(|t| t.uri.clone()).collect();
-        let (now_run, waiting) = self.picks.answered(ask, found, |t| !have.contains(&t.uri) && !unwanted(t));
+        let (now_run, waiting) = if gated && found.is_empty() { self.picks.couldnt_ask(ask) } else { self.picks.answered(ask, found, |t| !have.contains(&t.uri) && !unwanted(t)) };
         if now_run {
             self.fill_picks(on, unwanted);
             None
@@ -407,6 +410,22 @@ impl State {
         } else {
             None
         }
+    }
+
+    /// A batch that couldn't be asked (see `autoplay_answer`), asked again once `open`
+    /// (its service's gate), within autoplay's spacing: the one to ask now, if any. It
+    /// is let go once it isn't wanted any more (autoplay off, a repeat, songs of the
+    /// listener's own queued, or enough to come).
+    pub fn autoplay_retry(&mut self, on: bool, open: bool, now: u64) -> crate::autoplay::Retry {
+        use crate::autoplay::Retry;
+        if !self.picks.held_back() {
+            return Retry::Gone;
+        }
+        if !on || self.repeat != Repeat::Off || !self.only_picks_ahead() || self.upcoming().len() >= crate::autoplay::SHOWN || self.picks.reserved() > 0 {
+            self.picks.let_go();
+            return Retry::Gone;
+        }
+        self.picks.retry(open, now)
     }
 
     /// Takes a song that isn't playing out of the queue; the rest keep their order.
@@ -647,6 +666,22 @@ pub type Notify = Arc<dyn Fn() + Send + Sync>;
 /// friend's next song comes instead). Never asked with the player's state locked.
 fn autoplay_on() -> bool {
     crate::config::load().autoplay && crate::along::following().is_none()
+}
+
+/// Whether the services a batch of autoplay's songs for `seed` is asked of are open:
+/// its own (YouTube's mix, SoundCloud's related tracks, Spotify's station) and the
+/// catalogue's, whose neighbours every batch has (see `dig::radio`). Shut, a batch
+/// that came empty couldn't be asked.
+fn picks_open(seed: &str) -> bool {
+    use crate::limits::{DEEZER, SOUNDCLOUD, SPOTIFY, YOUTUBE};
+    let own = if youtube::is_sound(seed) {
+        &SOUNDCLOUD
+    } else if seed.starts_with("spotify:") {
+        &SPOTIFY
+    } else {
+        &YOUTUBE
+    };
+    !own.limited() && !DEEZER.limited()
 }
 
 /// Autoplay's clock (see `autoplay`): ms since the first time it was read.
@@ -1701,15 +1736,33 @@ impl Engine {
             // (Asked before the player's state is locked: see `along::share_playing`.)
             let on = autoplay_on();
             let came = found.len();
-            let (again, said) = {
+            let gated = !picks_open(&ask.seed.uri);
+            let (again, said, held) = {
                 let mut s = state.locked();
-                let again = s.autoplay_answer(&ask, found, on, clock_ms(), &crate::dig::unwanted);
-                (again, s.autoplay_said())
+                let again = s.autoplay_answer(&ask, found, gated, on, clock_ms(), &crate::dig::unwanted);
+                (again, s.autoplay_said(), s.picks.held_back())
             };
-            crate::trace(&format!("autoplay: {came} songs came for {}; {said}", ask.seed.uri));
+            crate::trace(&format!("autoplay: {came} songs came for {}{}; {said}", ask.seed.uri, if gated && came == 0 { " (couldn't ask: limited)" } else { "" }));
             notify();
             if let Some(again) = again {
                 let _ = tx.send(Cmd::Picks(again));
+            }
+            if !held {
+                return;
+            }
+            // Couldn't be asked: asked again once it can be, unless it isn't wanted by then.
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let (on, open) = (autoplay_on(), picks_open(&ask.seed.uri));
+                match state.locked().autoplay_retry(on, open, clock_ms()) {
+                    crate::autoplay::Retry::Wait => continue,
+                    crate::autoplay::Retry::Gone => break,
+                    crate::autoplay::Retry::Ask(again) => {
+                        crate::trace(&format!("autoplay: asking again for {}, which couldn't be asked", again.seed.uri));
+                        let _ = tx.send(Cmd::Picks(again));
+                        break;
+                    }
+                }
             }
         });
     }
@@ -2554,6 +2607,8 @@ mod steady_ten {
         /// The answers to give, in turn; once used up, twelve new songs each (as many
         /// as `dig::radio` gives at most).
         script: Vec<Vec<Track>>,
+        /// The service's gate is shut: answers come empty, couldn't be asked.
+        gated: bool,
     }
 
     fn song(uri: &str) -> Track {
@@ -2583,7 +2638,7 @@ mod steady_ten {
                 mine: Default::default(),
                 voice: None,
             };
-            Sim { s, way, on: true, now: 0, flying: Vec::new(), latency, asks: Vec::new(), made: 0, unwanted: HashSet::new(), script: Vec::new() }
+            Sim { s, way, on: true, now: 0, flying: Vec::new(), latency, asks: Vec::new(), made: 0, unwanted: HashSet::new(), script: Vec::new(), gated: false }
         }
 
         /// The first song starts (as `Cmd::LoadCurrent` does).
@@ -2616,6 +2671,9 @@ mod steady_ten {
         }
 
         fn batch(&mut self) -> Vec<Track> {
+            if self.gated {
+                return Vec::new();
+            }
             if !self.script.is_empty() {
                 return self.script.remove(0);
             }
@@ -2652,7 +2710,7 @@ mod steady_ten {
                 }
                 Way::Steady => {
                     let un = &self.unwanted;
-                    if let Some(again) = self.s.autoplay_answer(&ask, found, self.on, self.now, &|t| un.contains(&t.uri)) {
+                    if let Some(again) = self.s.autoplay_answer(&ask, found, self.gated, self.on, self.now, &|t| un.contains(&t.uri)) {
                         self.ask(again);
                     }
                 }
@@ -3027,5 +3085,37 @@ mod steady_ten {
             sim.started();
         }
         assert!(sim.asks.len() <= 6, "{} asks", sim.asks.len());
+    }
+
+    /// The first song's batch comes back empty because YouTube's gate is shut: with
+    /// nothing queued, the music would stop after it. It is asked again once the gate
+    /// opens (two minutes after the last ask at the soonest), and Next up fills.
+    /// Before, it counted as "nothing new" for that song, never asked again.
+    #[test]
+    fn a_batch_that_couldnt_be_asked_is_asked_again_once_the_gate_opens() {
+        use crate::autoplay::Retry;
+        let mut sim = Sim::new(Way::Steady, 1_000);
+        sim.gated = true;
+        let mut sim = sim.begin();
+        sim.tick(2_000);
+        assert_eq!((sim.asks.len(), sim.shown()), (1, 0));
+        // Still shut: it waits, and the song starting again asks nothing.
+        assert!(matches!(sim.s.autoplay_retry(true, false, 10 * GAP_MS), Retry::Wait));
+        // Open, but within two minutes of the last ask: not yet.
+        sim.gated = false;
+        assert!(matches!(sim.s.autoplay_retry(true, true, GAP_MS - 1), Retry::Wait));
+        let Retry::Ask(again) = sim.s.autoplay_retry(true, true, GAP_MS) else { panic!("asked again once open") };
+        assert!(matches!(sim.s.autoplay_retry(true, true, GAP_MS + 1), Retry::Gone), "one at a time");
+        sim.now = GAP_MS;
+        sim.ask(again);
+        sim.tick(GAP_MS + 2_000);
+        assert_eq!(sim.shown(), SHOWN, "Next up filled");
+        // Autoplay turned off meanwhile: let go.
+        let mut sim = Sim::new(Way::Steady, 1_000);
+        sim.gated = true;
+        let mut sim = sim.begin();
+        sim.tick(2_000);
+        assert!(matches!(sim.s.autoplay_retry(false, true, 10 * GAP_MS), Retry::Gone));
+        assert!(matches!(sim.s.autoplay_retry(true, true, 10 * GAP_MS), Retry::Gone));
     }
 }
