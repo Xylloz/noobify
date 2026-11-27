@@ -304,7 +304,11 @@ impl App {
                 Some(y) => area.vertical_scroll_offset(y),
                 None => area,
             };
+            // Its scroll bar floats over the card's own right padding, inside it: a
+            // gutter beside the card would widen the frame past it, two outlines apart.
+            let gutter = std::mem::replace(&mut ui.spacing_mut().scroll.floating_allocated_width, 0.0);
             area.show(ui, |ui| {
+                ui.spacing_mut().scroll.floating_allocated_width = gutter;
                 ui.set_width(width);
                 let card = Card { r: &r, width, capture: false };
                 if let Some(d) = card.show(ui) {
