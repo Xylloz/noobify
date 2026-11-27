@@ -2566,8 +2566,12 @@ static HOTKEY_PLAYER: Mutex<Option<(PlayerHandle, Box<dyn Fn() + Send>)>> = Mute
 /// The thread holding the keys, to tell when Settings change.
 #[cfg(windows)]
 static HOTKEY_THREAD: AtomicU32 = AtomicU32::new(0);
-/// The shortcuts that work anywhere which another program already holds, as shown.
-pub static TAKEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+/// The shortcuts that work anywhere whose keys another program already holds; None
+/// while the keys are being taken again after a change.
+pub static TAKEN: Mutex<Option<Vec<crate::keys::Anywhere>>> = Mutex::new(Some(Vec::new()));
+/// Settings are waiting for new keys: the shortcuts that work anywhere are let go
+/// meanwhile, so the keys pressed reach the window.
+static HELD_BACK: AtomicBool = AtomicBool::new(false);
 /// A shortcut outside noobify changed the volume, for the window to take up.
 pub static VOLUME_NUDGED: AtomicBool = AtomicBool::new(false);
 
@@ -2606,6 +2610,14 @@ pub fn loudness(v: f32) -> f32 {
 /// Settings changed which keys noobify holds: take them again, at once.
 pub fn hotkeys_changed() {
     KEYS_GEN.fetch_add(1, Ordering::Relaxed);
+    *TAKEN.lock().unwrap() = None;
+    retake();
+}
+
+/// Let go of the shortcuts that work anywhere while Settings wait for new keys, and
+/// take them again after.
+pub fn hold_back(on: bool) {
+    HELD_BACK.store(on, Ordering::Relaxed);
     retake();
 }
 
@@ -2625,7 +2637,7 @@ fn retake() {
 fn hotkeys() {
     use crate::keys::{Anywhere, GLOBAL};
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, WM_APP, WM_HOTKEY};
     const MEDIA: [u16; 4] = [VK_MEDIA_PLAY_PAUSE, VK_MEDIA_NEXT_TRACK, VK_MEDIA_PREV_TRACK, VK_MEDIA_STOP];
     // Hot keys belong to the thread that registers them, which then waits for them.
@@ -2639,16 +2651,20 @@ fn hotkeys() {
                 RegisterHotKey(std::ptr::null_mut(), n as i32 + 1, 0, *key as u32);
             }
         }
+        if HELD_BACK.load(Ordering::Relaxed) {
+            return; // what is taken stays as it was found last
+        }
         let mut taken = Vec::new();
         if cfg.global_keys {
             for (n, g) in GLOBAL.iter().enumerate() {
-                let mods = MOD_CONTROL | MOD_ALT | if g.repeat { 0 } else { MOD_NOREPEAT };
-                if RegisterHotKey(std::ptr::null_mut(), (MEDIA.len() + n) as i32 + 1, mods, g.vk as u32) == 0 {
-                    taken.push(g.keys);
+                let keys = cfg.anywhere_keys.combo(g.act);
+                let mods = keys.mods() | if g.repeat { 0 } else { MOD_NOREPEAT };
+                if RegisterHotKey(std::ptr::null_mut(), (MEDIA.len() + n) as i32 + 1, mods, keys.vk as u32) == 0 {
+                    taken.push(g.act);
                 }
             }
         }
-        *TAKEN.lock().unwrap() = taken;
+        *TAKEN.lock().unwrap() = Some(taken);
     };
     unsafe {
         let mut msg: MSG = std::mem::zeroed();

@@ -1,7 +1,7 @@
 //! The settings page: every choice in one place, one line each.
 
 use crate::views::chip;
-use crate::{App, config, dig, theme, update, youtube};
+use crate::{App, config, dig, keys, theme, update, youtube};
 use eframe::egui::{self, Align, Layout, RichText, Sense, Ui, pos2, vec2};
 use std::sync::atomic::Ordering;
 
@@ -382,6 +382,96 @@ impl App {
         }
     }
 
+    /// The shortcuts that work anywhere, one row each: click one, press new keys (Esc
+    /// keeps the old ones). Keys that can't work are refused with why; keys another
+    /// app holds are said to be taken.
+    fn anywhere_keys(&mut self, ui: &mut Ui, cfg: &config::Config) {
+        let p = theme::pal();
+        let ctx = ui.ctx().clone();
+        // What a refused try was, kept until the next try.
+        let note_id = egui::Id::NULL.with("anywhere keys refused");
+        let mut note: Option<(keys::Anywhere, String)> = ui.data(|d| d.get_temp(note_id));
+        let listening = keys::listening();
+        match (listening, keys::caught()) {
+            (Some(_), Some(keys::Caught::Cancel)) => {
+                keys::stop_listening();
+                note = None;
+            }
+            (Some(act), Some(keys::Caught::Keys(combo))) => match keys::refuse(&cfg.anywhere_keys, act, combo) {
+                Some(why) => note = Some((act, why)), // still waiting: try other keys
+                None => {
+                    keys::stop_listening();
+                    note = None;
+                    config::update(|c| c.anywhere_keys.set(act, combo));
+                    crate::player::hotkeys_changed();
+                }
+            },
+            _ => {}
+        }
+        let taken = crate::player::TAKEN.lock().unwrap().clone();
+        if taken.is_none() {
+            // Being taken again on the keys' own thread: look in a moment.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        // Read again: keys just picked show at once.
+        let chosen = if listening.is_some() { config::load().anywhere_keys } else { cfg.anywhere_keys.clone() };
+        let listening = keys::listening();
+        let mut clicked = None;
+        ui.indent("anywhere keys", |ui| {
+            for g in &keys::GLOBAL {
+                let waiting = listening == Some(g.act);
+                let about = match &note {
+                    Some((act, why)) if *act == g.act && waiting => why.clone(),
+                    _ if waiting => "Press the new keys, holding two of Ctrl, Alt and Shift. Esc keeps these.".to_owned(),
+                    _ if taken.as_ref().is_some_and(|t| t.contains(&g.act)) => "Taken by another app, so it does nothing here. Click to pick other keys.".to_owned(),
+                    _ => String::new(),
+                };
+                row(ui, g.what, &about, |ui| {
+                    let label = if waiting { "Press keys…".to_owned() } else { chosen.combo(g.act).name() };
+                    if chip(ui, &label, waiting) {
+                        clicked = Some(g.act);
+                    }
+                });
+            }
+            if !chosen.all_default() {
+                ui.horizontal(|ui| {
+                    if chip(ui, "Reset to defaults", false) {
+                        keys::stop_listening();
+                        note = None;
+                        config::update(|c| c.anywhere_keys = Default::default());
+                        crate::player::hotkeys_changed();
+                    }
+                    let defaults: Vec<String> = keys::GLOBAL.iter().map(|g| g.default.name()).collect();
+                    ui.label(RichText::new(format!("The defaults: {}", defaults.join(", "))).size(11.5).color(p.dim));
+                });
+            }
+        });
+        match clicked {
+            // A second click on the one waiting stops waiting.
+            Some(act) if listening == Some(act) => keys::stop_listening(),
+            Some(act) => {
+                note = None;
+                keys::listen(act, ctx.cumulative_frame_nr());
+            }
+            // A click anywhere else stops waiting too.
+            None if listening.is_some() && ui.input(|i| i.pointer.any_click()) => keys::stop_listening(),
+            None => {
+                if let Some(act) = listening {
+                    keys::listen(act, ctx.cumulative_frame_nr());
+                }
+            }
+        }
+        if keys::listening().is_none() {
+            note = None;
+        }
+        ui.data_mut(|d| match note {
+            Some(n) => {
+                d.insert_temp(note_id, n);
+            }
+            None => d.remove::<(keys::Anywhere, String)>(note_id),
+        });
+    }
+
     fn unfold(&mut self, which: Unfolded) {
         self.unfolded = if self.unfolded == which { Unfolded::None } else { which };
     }
@@ -415,15 +505,17 @@ impl App {
         self.equaliser_row(ui);
 
         heading(ui, "SHORTCUTS");
-        row(ui, "Work from anywhere", "Ctrl+Alt with Space or the arrows plays, skips and sets the volume, from any app.", |ui| {
+        row(ui, "Work from anywhere", "Play, skip and set the volume from any app or game. Click a shortcut below to pick your own keys.", |ui| {
             if switch(ui, cfg.global_keys) {
+                keys::stop_listening();
                 config::update(|c| c.global_keys = !cfg.global_keys);
                 crate::player::hotkeys_changed();
             }
         });
-        let taken = crate::player::TAKEN.lock().unwrap().clone();
-        if cfg.global_keys && !taken.is_empty() {
-            ui.label(RichText::new(format!("Another app already uses {}, so noobify can't.", taken.join(", "))).size(12.0).color(theme::pal().dim));
+        if cfg.global_keys {
+            self.anywhere_keys(ui, &cfg);
+        } else {
+            keys::stop_listening();
         }
         row(ui, "Media keys", "Your keyboard's or headset's play and skip keys, and Windows' media panel.", |ui| {
             if switch(ui, cfg.media_keys) {
