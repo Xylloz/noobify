@@ -6,6 +6,17 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0-beta.13
+
+Home asks YouTube far less, so it stays quick and leaves room for your radio and videos.
+
+### Improved
+- **Home**: Its rows ask YouTube a fraction as often. What it found is kept for a day, it looks into one crate and one scene at a time, and it's refreshed at most every half hour while you're on it, not every few minutes in the background. Covers fill in as they're found, and the rows further down load as you scroll near them.
+- **Crates**: The crates page looks up covers only for the cards you can see, and a crate with no cover isn't asked about again for a week.
+
+### Changed
+- **The Dig**: It gets ready when you point at it or open it, not at every start.
+
 ## 0.5.0-beta.12
 
 Play offline, a new first screen with your music folders, the visualiser opened out behind every page, and a tour that shows you radio.
