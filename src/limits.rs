@@ -538,7 +538,7 @@ static PRETEND: Mutex<Vec<(String, u64, u64)>> = Mutex::new(Vec::new());
 /// Whether this is a test run (`--offscreen`) that may not reach YouTube, SoundCloud
 /// and the rest: none may unless started with `--net`, so tests and screenshots never
 /// spend the PC's standing with them (one refused test run limits the player too).
-fn sealed() -> bool {
+pub(crate) fn sealed() -> bool {
     static SEALED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SEALED.get_or_init(|| crate::offscreen() && !crate::args::all().any(|a| a == "--net"))
 }

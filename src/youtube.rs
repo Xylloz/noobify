@@ -871,6 +871,17 @@ pub fn channel_face(link: &str) -> Option<String> {
     page.art
 }
 
+/// A channel's or profile's page as kept from when it was last listed (see
+/// `channel_page`), however long ago: what an artist's page shows of an account of
+/// theirs without asking YouTube or SoundCloud anything. None when it never was.
+pub fn channel_kept(link: &str) -> Option<Channel> {
+    if !link.starts_with("https://") {
+        return None;
+    }
+    let (_, page): (u64, Channel) = serde_json::from_slice(&std::fs::read(kept_file(&format!("channel {link}"))).ok()?).ok()?;
+    (!page.tracks.is_empty()).then_some(page)
+}
+
 /// What a failed listing of a channel says, for the page: `CHANNEL_GONE` for one that
 /// isn't there, else what went wrong as it was said.
 fn channel_failure(raw: &str) -> String {
