@@ -129,6 +129,21 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 static WINDOW: OnceLock<egui::Context> = OnceLock::new();
 /// Set by `restart`: once the window has closed, `finish` runs the setup program.
 static APPLY: AtomicBool = AtomicBool::new(false);
+
+/// Whether noobify is closing to be updated (or to go back to another version): it is
+/// started again in a moment, as the other version (see `rejoin`).
+pub fn applying() -> bool {
+    APPLY.load(Ordering::SeqCst) || PRETEND_APPLY.load(Ordering::SeqCst)
+}
+
+/// A test run closing as if for an update, without one (e2e's `updatequit`).
+static PRETEND_APPLY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "e2e")]
+pub fn pretend_applying() {
+    PRETEND_APPLY.store(true, Ordering::SeqCst);
+}
+
 /// The verified setup program, held open from the moment it is checked until noobify
 /// is gone, so nothing can swap the file between the check and the run.
 static HELD: Mutex<Option<(PathBuf, std::fs::File)>> = Mutex::new(None);

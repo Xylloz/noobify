@@ -254,6 +254,23 @@ class Noobify {
     if (!this.fresh) this.say(`name ${this.name}`);
   }
 
+  // Closed as for an update (`updatequit`), and started again on the same profile as
+  // another version would be (`--e2e-version`), as the update does. Where its lines
+  // from then on begin, to look through.
+  async updated() {
+    this.say("updatequit");
+    for (let i = 0; i < 60 && !this.gone(); i++) await sleep(250);
+    if (!this.gone()) throw new Error(`${this.name} didn't close for its update`);
+    running.splice(running.indexOf(this.pid), 1);
+    fs.writeFileSync(this.in, "");
+    // (The last of `lines()` is what follows the last line: none yet.)
+    this.read = Math.max(0, this.lines().length - 1);
+    const from = this.read;
+    this.args = [...this.args.filter((a, i, all) => a !== "--e2e-version" && all[i - 1] !== "--e2e-version"), "--e2e-version", "9.9.9-e2e"];
+    await this.start();
+    return from;
+  }
+
   say(line) {
     fs.appendFileSync(this.in, line + "\n");
   }
@@ -887,7 +904,105 @@ try {
   });
   deeDiscord.quit();
   daxDiscord.quit();
-  for (const n of [ari, newbie, nova, ivy, lou, dee, dax]) n.say("quit");
+
+  // ---- Back in the party after an update ----
+  // Closed as for an update and started again as another version (see `updated`):
+  // members are back in on their own token, a host with others in its party hands it on
+  // and is back in it as a member, one person all through; a host alone ends its party.
+  const rex = new Noobify("Rex");
+  const mel = new Noobify("Mel");
+  const sol = new Noobify("Sol");
+  const tia = new Noobify("Tia");
+  all.push(rex, mel, sol, tia);
+  const knockIn = async (who, host, door) => {
+    who.say(`knock ${door}`);
+    await host.saw(/along: a friend knocked$/);
+    host.say("accept");
+    await who.saw(/along: listening along/);
+  };
+  const said = (who, from, what) => who.lines().slice(from).some((l) => what.test(l));
+  const names = (list) => [...(list || [])].sort().join();
+  let rexDoor;
+  await step("rejoin", async () => {
+    await rex.start();
+    await mel.start();
+    rex.say(`party ${songs.join("|")}`);
+    await rex.saw(/along: sharing in the room/);
+    rexDoor = (await rex.status()).door;
+    await knockIn(mel, rex, rexDoor);
+    await waitFor(async () => (await rex.status()).members.join() === "Mel", "Mel in Rex's party");
+    const knocks = rex.lines().filter((l) => /along: a friend knocked/.test(l)).length;
+    const from = await mel.updated();
+    await mel.saw(/along: listening along/);
+    check(said(mel, from, /along: updated from .*: going back into the party/) && (await mel.status()).following === rexDoor, "a member back from an update is back in the party");
+    check(!fs.existsSync(`${mel.wsl}/noobify/rejoin.bin`), "and what it went back by is gone, used once");
+    await waitFor(async () => (await rex.status()).members.join() === "Mel", "Mel back in Rex's list");
+    await sleep(3000);
+    check(rex.lines().filter((l) => /along: a friend knocked/.test(l)).length === knocks && (await rex.status()).members.join() === "Mel", "with no knock, and the host's list doesn't grow");
+  });
+
+  await step("rejoinhost", async () => {
+    const from = await rex.updated();
+    await mel.saw(/along: the host left: this noobify hosts the party now/);
+    await rex.saw(/along: listening along/);
+    check(said(rex, from, /along: updated from .*: going back into the party/) && (await rex.status()).following === rexDoor, "a host with a listener, back from an update, is in its party as a member");
+    await waitFor(async () => (await mel.status()).members.join() === "Rex", "Rex in Mel's party");
+    await sleep(3000);
+    const [r, m] = [(await rex.status()).recap, (await mel.status()).recap];
+    check(names(r.now?.people) === "Mel,You" && names(m.now?.people) === "Rex,You" && r.recaps === 0 && m.recaps === 0, `and both have the party as one stretch of two people (Rex: ${names(r.now?.people)}; Mel: ${names(m.now?.people)})`);
+  });
+
+  let solDoor;
+  await step("lonehost", async () => {
+    await sol.start();
+    sol.say(`party ${songs.join("|")}`);
+    await sol.saw(/along: sharing in the room/);
+    solDoor = (await sol.status()).door;
+    const from = await sol.updated();
+    check((await knockAt(solDoor)) === 410 && !said(sol, from, /going back into the party/) && (await sol.status()).following === null, "a host alone closing for an update ends its party, and isn't back in it");
+  });
+
+  await step("joinalone", async () => {
+    sol.say(`party ${songs.join("|")}`);
+    await sol.saw(/along: sharing in the room/);
+    const own = (await sol.status()).door;
+    sol.say(`knock ${rexDoor}`);
+    await sol.saw(/along: into another party: this one, with nobody else in it, ends/);
+    await mel.saw(/along: a friend knocked$/);
+    mel.say("accept");
+    await sol.saw(/along: listening along/);
+    check((await knockAt(own)) === 410 && (await sol.status()).following === rexDoor, "a host alone going into another party ends theirs, and knocks");
+  });
+
+  await step("joinhosting", async () => {
+    await tia.start();
+    tia.say(`party ${songs.join("|")}`);
+    await tia.saw(/along: sharing in the room/);
+    const own = (await tia.status()).door;
+    rex.say("leave");
+    await waitFor(async () => (await rex.status()).following === null, "Rex leaves Mel's party");
+    await sleep(1500);
+    await knockIn(rex, tia, own);
+    await waitFor(async () => (await tia.status()).members.join() === "Rex", "Rex in Tia's party");
+    tia.say(`knock ${rexDoor}`);
+    await tia.saw(/along: into another party: asking the host first/);
+    const asked = await tia.status();
+    check(asked.join_asked === "Rex" && !asked.knocking, "a host with a listener going into another party is asked first, with who would host theirs");
+    tia.say("joinanswer no");
+    await tia.saw(/along: staying in this party/);
+    await sleep(1500);
+    const kept = await tia.status();
+    check(kept.join_asked === null && !kept.knocking && kept.door === own && kept.members.join() === "Rex" && (await rex.status()).following === own, "Cancel keeps their party as it was");
+    tia.say(`knock ${rexDoor}`);
+    await tia.saw(/along: into another party: asking the host first/);
+    tia.say("joinanswer yes");
+    await rex.saw(/along: the host left: this noobify hosts the party now/);
+    await mel.saw(/along: a friend knocked$/);
+    mel.say("accept");
+    await tia.saw(/along: listening along/);
+    check((await tia.status()).following === rexDoor && (await rex.status()).started, "Hand over and join: their party carries on with its next host, and they knock at the other");
+  });
+  for (const n of [ari, newbie, nova, ivy, lou, dee, dax, rex, mel, sol, tia]) n.say("quit");
   await sleep(1500);
 } catch (e) {
   if (!failed) console.error(t(), "FAIL", e.message);

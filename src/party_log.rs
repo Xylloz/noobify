@@ -64,8 +64,17 @@ pub struct Stretch {
     pub hosted: bool,
     /// The host's name, as last seen.
     pub host: String,
+    /// Who the host was, as last seen (empty in a recap kept before people were kept by
+    /// who they are: its host is `along::HOST`).
+    pub host_id: String,
     /// Everyone named in it at any time, by their id in it, with the name they last had,
     /// in the order they were first seen.
+    ///
+    /// Ids, here and in plays, reactions and pictures, are who each one is in the party
+    /// (`along::who_of`), the same whatever its role or connection: the host that hands
+    /// it on and comes back as a member is one person, and so is this noobify. (Recaps
+    /// kept before, and people on older noobifys, go by their id in the party then:
+    /// `along::HOST` for its host.)
     pub people: Vec<(String, String)>,
     /// The most there were at once that weren't named (older noobifys).
     pub unnamed: usize,
@@ -149,6 +158,8 @@ pub struct Seen {
     pub me: String,
     pub hosting: bool,
     pub host: String,
+    /// Who the host is (see `Stretch::people`).
+    pub host_id: String,
     pub people: Vec<(String, String)>,
     pub unnamed: usize,
     /// The others' pictures, by their id in it, as this noobify has them now.
@@ -238,8 +249,21 @@ impl Log {
         let now = self.now.as_mut().expect("a stretch");
         let dt = at.saturating_sub(now.last).min(LONGEST_STEP);
         now.last = at;
+        // This noobify is one person all through: should it go by another id now (a
+        // stretch begun by a noobify before this one kept people by who they are), what
+        // was its is still its.
+        if !now.me.is_empty() && !s.me.is_empty() && now.me != s.me {
+            let (was, is) = (std::mem::take(&mut now.me), s.me.clone());
+            now.rename(&was, &is);
+        }
         now.me.clone_from(&s.me);
-        now.host.clone_from(&s.host);
+        // (Not known yet, back in a party a moment ago: as last seen meanwhile.)
+        if !s.host.is_empty() {
+            now.host.clone_from(&s.host);
+        }
+        if !s.host_id.is_empty() {
+            now.host_id.clone_from(&s.host_id);
+        }
         now.unnamed = now.unnamed.max(s.unnamed);
         for (id, name) in &s.people {
             match now.people.iter_mut().find(|(i, _)| i == id) {
@@ -361,6 +385,31 @@ impl Log {
 }
 
 impl Stretch {
+    /// Someone kept as `was` is `is`, everywhere in it.
+    fn rename(&mut self, was: &str, is: &str) {
+        for p in self.plays.iter_mut().filter(|p| p.by == was) {
+            p.by = is.to_owned();
+        }
+        for r in self.reactions.iter_mut().filter(|r| r.from == was) {
+            r.from = is.to_owned();
+        }
+        if self.host_id == was {
+            self.host_id = is.to_owned();
+        }
+        for list in [&mut self.people, &mut self.faces] {
+            if list.iter().any(|(i, _)| i == is) {
+                list.retain(|(i, _)| i != was);
+            } else if let Some(p) = list.iter_mut().find(|(i, _)| i == was) {
+                p.0 = is.to_owned();
+            }
+        }
+    }
+
+    /// The host's id in it (see `host_id`).
+    fn host_key(&self) -> &str {
+        if self.host_id.is_empty() { crate::along::HOST } else { &self.host_id }
+    }
+
     /// The name of someone in it, by their id: "You" for this noobify.
     pub fn name_of(&self, id: &str) -> String {
         if id == self.me {
@@ -374,8 +423,8 @@ impl Stretch {
 
     /// Everyone else in it, by name: the host first.
     pub fn others(&self) -> Vec<String> {
-        let host = self.people.iter().filter(|(i, _)| i == crate::along::HOST);
-        let rest = self.people.iter().filter(|(i, _)| i != crate::along::HOST);
+        let host = self.people.iter().filter(|(i, _)| i == self.host_key());
+        let rest = self.people.iter().filter(|(i, _)| i != self.host_key());
         let mut names: Vec<String> = Vec::new();
         for (_, name) in host.chain(rest).filter(|(i, _)| *i != self.me) {
             if !names.contains(name) {
@@ -399,8 +448,8 @@ impl Stretch {
     /// Everyone in it, each once: the host first, then in the order they were first
     /// seen, this noobify ("You") among them.
     pub fn everyone(&self) -> Vec<Person> {
-        let host = self.people.iter().filter(|(i, _)| i == crate::along::HOST);
-        let rest = self.people.iter().filter(|(i, _)| i != crate::along::HOST);
+        let host = self.people.iter().filter(|(i, _)| i == self.host_key());
+        let rest = self.people.iter().filter(|(i, _)| i != self.host_key());
         let mut all: Vec<Person> = Vec::new();
         for (id, _) in host.chain(rest) {
             let name = self.name_of(id);
@@ -616,11 +665,17 @@ fn past_file(dir: &Path) -> PathBuf {
 impl Log {
     /// The log as kept in `dir`. A stretch left there (noobify closed in a party, or
     /// crashed) ended when it was last written down: its recap is the newest, and
-    /// `true` says so, to show it.
-    pub fn read(dir: &Path) -> (Log, bool) {
+    /// `true` says so, to show it. `hold`: noobify was started again to go back into
+    /// that party (an update, see `along::rejoin`): the stretch goes on meanwhile, not
+    /// ended (and ends at the next look should that not come about).
+    pub fn read(dir: &Path, hold: bool) -> (Log, bool) {
         let past = std::fs::read(past_file(dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let mut log = Log { now: None, past, early: Vec::new() };
         let left: Option<Stretch> = std::fs::read(now_file(dir)).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        if hold {
+            log.now = left;
+            return (log, false);
+        }
         let ended = left.is_some();
         if let Some(left) = left {
             log.now = Some(left);
@@ -681,7 +736,7 @@ static ENDED: AtomicBool = AtomicBool::new(false);
 fn with_log<R>(f: impl FnOnce(&mut Kept) -> R) -> R {
     let mut kept = KEPT_LOG.lock().unwrap();
     let kept = kept.get_or_insert_with(|| {
-        let (log, ended) = if cfg!(test) { (Log::default(), false) } else { Log::read(&crate::config::dir()) };
+        let (log, ended) = if cfg!(test) { (Log::default(), false) } else { Log::read(&crate::config::dir(), crate::along::rejoined()) };
         let showing = ended.then(|| log.past.first().map(Recap::id)).flatten();
         Kept { log, written: 0, showing, link: None, last_link: None, others: false, memory_only: cfg!(test), dirty: false }
     });
@@ -707,6 +762,10 @@ pub fn tick() {
         return;
     }
     let seen = seen();
+    // On the way back into the party (see `along::rejoin`): its stretch waits, not ended.
+    if seen.is_none() && crate::along::rejoining() {
+        return;
+    }
     let link = seen.as_ref().filter(|s| s.others > 0).and_then(|_| crate::discord::invite_link());
     let at = now_ms();
     let dir = crate::config::dir();
@@ -770,8 +829,10 @@ pub fn reacted(from: &str, kind: usize, n: usize, song: Option<&str>) {
     if n == 0 || crate::along::is_demo() {
         return;
     }
+    // (Kept by who they are in the party, as everyone in it is: see `Stretch::people`.)
+    let from = if from.is_empty() { String::new() } else { crate::along::who_of(from) };
     with_log(|k| {
-        if k.log.react_at(from, emoji, n.min(u32::MAX as usize) as u32, now_ms(), song) {
+        if k.log.react_at(&from, emoji, n.min(u32::MAX as usize) as u32, now_ms(), song) {
             k.dirty = true;
         }
     });
@@ -800,21 +861,25 @@ fn seen() -> Option<Seen> {
     let room = along::party_id(&along::room().door);
     let others = along::party_size().saturating_sub(1);
     let mut s = Seen { room, others, hosting: !following, ..Default::default() };
+    // Everyone by who they are in the party (see `Stretch::people`), this noobify too.
+    s.me = along::my_who();
     match along::party() {
         Some(p) => {
-            s.me = p.me.clone();
             s.host = p.host.name.clone();
-            s.people = std::iter::once(&p.host).chain(&p.members).filter(|m| !m.name.is_empty()).map(|m| (m.id.clone(), m.name.clone())).collect();
-            s.faces = std::iter::once(&p.host).chain(&p.members).filter(|m| m.id != p.me).filter_map(|m| Some((m.id.clone(), along::face(&m.id)?))).collect();
+            s.host_id = along::who_of(&p.host.id);
+            s.people = std::iter::once(&p.host).chain(&p.members).filter(|m| !m.name.is_empty()).map(|m| (along::who_of(&m.id), m.name.clone())).collect();
+            s.faces = std::iter::once(&p.host).chain(&p.members).filter(|m| m.id != p.me).filter_map(|m| Some((along::who_of(&m.id), along::face(&m.id)?))).collect();
             s.unnamed = p.unnamed;
         }
-        // (An older host says nothing of who is in its party.)
-        None => {
-            s.me = "me".into();
+        // (An older host says nothing of who is in its party. Nor has the room said
+        // anything yet, on the way back into it: who is in it is as last seen.)
+        None if others > 0 => {
             s.host = "Your friend".into();
+            s.host_id = along::HOST.into();
             s.people = vec![(along::HOST.into(), s.host.clone())];
             s.unnamed = others.saturating_sub(1);
         }
+        None => {}
     }
     let player = crate::remote::player()?;
     let st = crate::lock(&player.state);
@@ -826,9 +891,26 @@ fn seen() -> Option<Seen> {
         // A file of someone's: what stands for it here, if anything was found; a song
         // still under the room's name for it is unheard here.
         let mix = if along::is_private(&t.uri) { along::found(&t).flatten() } else { Some(t.clone()) };
-        Song { key: key_of(&room_song), by: along::picked_by(&t.uri), track: room_song, mix }
+        Song { key: key_of(&room_song), by: along::who_of(&along::picked_by(&t.uri)), track: room_song, mix }
     });
     Some(s)
+}
+
+/// For a test run: the stretch going on, and the newest recap, as who is in them (their
+/// names, "You" for this noobify), how many plays each has, and whether the newest
+/// recap offers its party's link.
+#[cfg(feature = "e2e")]
+pub fn e2e_status() -> serde_json::Value {
+    with_log(|k| {
+        let of = |s: &Stretch| serde_json::json!({ "people": s.everyone().into_iter().map(|p| p.name).collect::<Vec<_>>(), "plays": s.plays.len(), "host": s.host_key() == s.me || s.hosted });
+        let last = k.log.past.first();
+        serde_json::json!({
+            "now": k.log.now.as_ref().map(of),
+            "last": last.map(|r| of(&r.stretch)),
+            "recaps": k.log.past.len(),
+            "last_link": last.is_some_and(|r| k.link.as_ref().is_some_and(|(i, _)| *i == r.id())),
+        })
+    })
 }
 
 /// The recaps kept, the newest first.
@@ -936,7 +1018,7 @@ pub(crate) fn demo(songs: &[Track], how: &str, end: u64) -> Recap {
         reactions.push(Reacted { play: 8, from: "f2".into(), emoji: "fire".into(), n: 14 });
         reactions.push(Reacted { play: 8, from: "me".into(), emoji: "fire".into(), n: 6 });
     }
-    let stretch = Stretch { room: "noobify-demo".into(), me: "me".into(), hosted: false, host: names[0].clone(), people, unnamed: 0, start, last: end, plays, reactions, reacts_kept: how != "old", faces };
+    let stretch = Stretch { room: "noobify-demo".into(), me: "me".into(), hosted: false, host: names[0].clone(), host_id: String::new(), people, unnamed: 0, start, last: end, plays, reactions, reacts_kept: how != "old", faces };
     Recap { stretch, name: None, saved: false }
 }
 
@@ -951,7 +1033,7 @@ mod tests {
 
     fn seen(room: &str, others: usize, song: Option<Song>) -> Seen {
         let people = vec![("host".to_owned(), "Ana".to_owned()), ("me1".to_owned(), "Me".to_owned()), ("bo1".to_owned(), "Bo".to_owned())];
-        Seen { room: room.into(), me: "me1".into(), hosting: false, host: "Ana".into(), people, unnamed: 0, faces: Vec::new(), others, song, playing: true }
+        Seen { room: room.into(), me: "me1".into(), hosting: false, host: "Ana".into(), host_id: String::new(), people, unnamed: 0, faces: Vec::new(), others, song, playing: true }
     }
 
     /// Plays `songs` one after another for `secs` each, a look every second from `at`.
@@ -1065,7 +1147,7 @@ mod tests {
         log.write_past(&dir);
         log.write_now(&dir);
         // noobify closed (or crashed) mid-party.
-        let (read, ended) = Log::read(&dir);
+        let (read, ended) = Log::read(&dir, false);
         assert!(ended && read.now.is_none());
         assert_eq!(read.past.len(), 2);
         let r = &read.past[0];
@@ -1076,7 +1158,7 @@ mod tests {
         assert_eq!(r.stretch.plays[1].by, "me1");
         assert_eq!(r.stretch.mix().0.len(), 2);
         // Read again, nothing is left over: no recap to show.
-        let (again, ended) = Log::read(&dir);
+        let (again, ended) = Log::read(&dir, false);
         assert!(!ended && again.past.len() == 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1357,7 +1439,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("parties.json"), old).unwrap();
         std::fs::write(dir.join("party-now.json"), now).unwrap();
-        let (log, ended) = Log::read(&dir);
+        let (log, ended) = Log::read(&dir, false);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(ended);
         assert_eq!(log.past.len(), 2);
@@ -1384,5 +1466,75 @@ mod tests {
         assert_eq!((small.stretch.plays.len(), small.stretch.length(), small.stretch.reactions_total()), (1, 120_000, 0));
         assert!(!demo(&songs, "old", 10_000_000).stretch.reacts_kept);
         assert_eq!(demo(&songs, "crowd", 10_000_000).stretch.people_count(), 10);
+    }
+
+    /// What a noobify sees of its party, by who everyone is (see `Stretch::people`).
+    fn seen_as(me: &str, hosting: bool, host: (&str, &str), people: &[(&str, &str)], song: Song) -> Seen {
+        let people = people.iter().map(|(i, n)| (i.to_string(), n.to_string())).collect();
+        Seen { room: "r".into(), me: me.into(), hosting, host: host.1.into(), host_id: host.0.into(), people, others: 1, song: Some(song), playing: true, ..Default::default() }
+    }
+
+    #[test]
+    fn a_party_handed_on_counts_its_people_once_and_you_are_one_of_them() {
+        let mut log = Log::default();
+        let mut at = 1_000_000;
+        // This noobify hosts Bo...
+        for _ in 0..30 {
+            log.step(Some(&seen_as("you123456789", true, ("you123456789", "Me"), &[("you123456789", "Me"), ("bob123456789", "Bo")], song("a1", "you123456789"))), at);
+            at += 1000;
+        }
+        // ...hands the party to Bo (an update), and is back in it as a member.
+        for _ in 0..30 {
+            log.step(Some(&seen_as("you123456789", false, ("bob123456789", "Bo"), &[("bob123456789", "Bo"), ("you123456789", "Me")], song("b2", "bob123456789"))), at);
+            at += 1000;
+        }
+        assert_eq!(log.step(None, at), Step::Ended);
+        let r = &log.past[0].stretch;
+        assert_eq!(r.people_count(), 2, "two people, whatever their roles");
+        assert_eq!(r.others(), ["Bo"]);
+        let mut p = picks(r);
+        p.sort();
+        assert_eq!(p, [("Bo".to_owned(), 1), ("You".to_owned(), 1)]);
+        assert!(r.hosted, "this noobify hosted it, first");
+    }
+
+    #[test]
+    fn you_are_one_person_all_through_a_stretch_begun_by_ids_of_before() {
+        let mut log = Log::default();
+        let mut at = 1_000_000;
+        // Begun as a noobify before kept it, by the ids of the party then...
+        for _ in 0..20 {
+            log.step(Some(&seen("r", 2, Some(song("a1", "me1")))), at);
+            at += 1000;
+        }
+        // ...and on by who everyone is.
+        for _ in 0..20 {
+            log.step(Some(&seen_as("you123456789", false, ("ana123456789", "Ana"), &[("ana123456789", "Ana"), ("you123456789", "Me")], song("b2", "you123456789"))), at);
+            at += 1000;
+        }
+        log.step(None, at);
+        let r = &log.past[0].stretch;
+        assert_eq!(picks(r), [("You".to_owned(), 2)]);
+        assert!(r.people.iter().all(|(i, _)| i != "me1"));
+        assert_eq!(r.everyone().iter().filter(|p| p.name == "You").count(), 1);
+    }
+
+    #[test]
+    fn a_stretch_waits_for_noobify_going_back_into_its_party() {
+        let mut log = Log::default();
+        log.step(Some(&seen("r", 2, Some(song("a1", "host")))), 1_000_000);
+        log.step(Some(&seen("r", 2, Some(song("a1", "host")))), 1_001_000);
+        let dir = std::env::temp_dir().join(format!("noobify-party-log-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        log.write_now(&dir);
+        // Back after an update: the stretch goes on, no recap.
+        let (held, ended) = Log::read(&dir, true);
+        assert!(!ended && held.past.is_empty());
+        assert_eq!(held.now.as_ref().map(|n| n.start), Some(1_000_000));
+        // Otherwise it ended when it was last written down.
+        let (read, ended) = Log::read(&dir, false);
+        assert!(ended && read.now.is_none() && read.past.len() == 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

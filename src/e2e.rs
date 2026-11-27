@@ -317,6 +317,22 @@ pub fn start() {
                         crate::remote::close();
                         Ok(())
                     }
+                    // Closing as an update closes noobify (see `rejoin`), with no update.
+                    "updatequit" => {
+                        crate::update::pretend_applying();
+                        crate::remote::close();
+                        Ok(())
+                    }
+                    // The host's say on going into another party from their own (see
+                    // `along::join_asked`): `yes` or `no`.
+                    "joinanswer" => {
+                        if crate::along::join_asked().is_none() {
+                            Err("nothing asked".to_owned())
+                        } else {
+                            crate::along::answer_join(rest == "yes");
+                            Ok(())
+                        }
+                    }
                     // A member's stats card opened, as from their row (afresh: `statsagain`),
                     // said as `stats <name> card <top artist>|not-shared|unreached`; and
                     // whether this noobify shares its own.
@@ -376,5 +392,10 @@ fn status(player: &crate::player::PlayerHandle) -> serde_json::Value {
         // Who asks to join, as the host's asks card shows them (from Discord or a knock).
         "asking": crate::along::requests().into_iter().map(|r| r.name).collect::<Vec<_>>(),
         "my_id": crate::along::my_public_id(),
+        "who": crate::along::my_who(),
+        "join_asked": crate::along::join_asked().map(|(heir, _)| heir),
+        "knocking": crate::along::knocking_for().is_some(),
+        "rejoining": crate::along::rejoining(),
+        "recap": crate::party_log::e2e_status(),
     })
 }
