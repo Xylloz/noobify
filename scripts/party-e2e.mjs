@@ -315,7 +315,12 @@ class Noobify {
   }
 
   dump() {
-    console.error(`---- ${this.name} said:\n` + this.lines().slice(-40).join("\n"));
+    // Whether it was still running (a hang) or not (a crash), and what crash.log says.
+    let crash = "";
+    try {
+      crash = fs.readFileSync(`${this.wsl}/noobify/crash.log`, "utf8").trim();
+    } catch {}
+    console.error(`---- ${this.name} said (${this.gone() ? "no longer running" : "still running"}):\n` + this.lines().slice(-40).join("\n") + (crash ? `\n---- ${this.name}'s crash.log:\n${crash}` : ""));
   }
 }
 
@@ -801,6 +806,8 @@ try {
     await leaves(lou);
     // The host has the link ask first.
     ivy.say("linkjoins ask");
+    // (Taken in by Ivy before Lou knocks: they read their asks each on their own.)
+    await ivy.saw(/> linkjoins ask$/);
     lou.say(`open ${opens}`);
     await ivy.saw(/along: a friend knocked$/);
     await asks(ivy, "Lou");
