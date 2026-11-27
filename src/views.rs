@@ -280,10 +280,24 @@ impl eframe::App for App {
         self.follow_wallpaper(&ctx);
         self.paint_backdrop(ui);
         if self.api.is_none() && !self.demo {
+            // (The first screen in the theme's own colours too, not the first frame's.)
+            theme::tick(&ctx);
             return self.login_ui(ui);
         }
         crate::art::trim(&ctx);
         crate::mem::report(&ctx);
+        // The music folders brought songs in, took some out or read some again: shown.
+        let folders = crate::folders::revision();
+        if folders != self.folders_seen {
+            self.folders_seen = folders;
+            self.playlists = crate::library::playlists(&self.spotify_lists);
+            if let Some(id) = self.page.playlist_id.clone().filter(|id| crate::library::catch_all_id().as_deref() == Some(id.as_str())) {
+                self.page.tracks = crate::youtube::extras(&id);
+            }
+            for t in crate::folders::take_changed() {
+                self.local_changed(&ctx, t);
+            }
+        }
         // The volume shortcuts that work anywhere set the player's volume: show and keep it.
         if crate::player::VOLUME_NUDGED.swap(false, std::sync::atomic::Ordering::Relaxed)
             && let Some(v) = self.player.as_ref().map(|p| p.volume())
@@ -1021,79 +1035,6 @@ impl App {
         if restore {
             self.set_mini(&ctx, false);
         }
-    }
-
-    fn login_ui(&mut self, ui: &mut Ui) {
-        let p = pal();
-        egui::CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
-            let strip = Rect::from_min_size(ui.max_rect().min, vec2(ui.max_rect().width(), 44.0));
-            title_drag(ui, strip);
-            let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(strip.shrink(8.0)).layout(Layout::right_to_left(Align::Center)));
-            window_buttons(&mut corner);
-            // Everything on one solid card: whatever the wallpaper behind (a bright or
-            // moving one), the words stay readable.
-            let width = (ui.max_rect().width() - 32.0).min(440.0);
-            let top = (ui.max_rect().height() * 0.12).max(52.0);
-            let card = Rect::from_min_size(pos2(ui.max_rect().center().x - width / 2.0, ui.max_rect().top() + top), vec2(width, 0.0));
-            let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(card.min, vec2(width, ui.max_rect().bottom() - card.top() - 16.0))));
-            Frame::new()
-                .fill(p.bg.gamma_multiply(1.0).to_opaque())
-                .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(16.0)
-                .shadow(egui::Shadow { offset: [0, 8], blur: 32, spread: 0, color: Color32::from_black_alpha(110) })
-                .inner_margin(egui::Margin::symmetric(28, 30))
-                .show(&mut inside, |ui| {
-                    ui.set_width(width - 56.0);
-                    ui.vertical_centered(|ui| {
-                        let (mark, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
-                        paint_logo(ui, mark);
-                        ui.add_space(10.0);
-                        ui.label(wordmark(34.0));
-                        ui.label(RichText::new("Music, minus the bloat").color(p.dim));
-                        ui.add_space(24.0);
-                        let full = ui.available_width();
-                        let wide = |words: &str, fill: Color32, text: Color32| egui::Button::new(RichText::new(words).size(15.0).color(text)).fill(fill).corner_radius(10.0).min_size(vec2(full, 42.0));
-                        if self.signing_in {
-                            ui.spinner();
-                            ui.add_space(10.0);
-                            ui.label(RichText::new("Waiting for Spotify").size(15.0).color(p.text));
-                            ui.add_space(4.0);
-                            ui.label(RichText::new("Approve noobify in the browser tab that opened. Changed your mind? Cancel and continue without Spotify.").size(12.5).color(p.dim));
-                            ui.add_space(16.0);
-                            // A sign-in left in the browser is given up on by itself, too.
-                            let stale = self.sign_in_began.is_some_and(|at| at.elapsed() > std::time::Duration::from_secs(300));
-                            if ui.add(wide("Cancel", p.hover, p.text)).clicked() {
-                                self.cancel_sign_in(None);
-                            } else if stale {
-                                self.cancel_sign_in(Some("Spotify sign-in timed out. Try again when you're ready."));
-                            }
-                            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
-                            return;
-                        }
-                        if ui.add(wide("Sign in with Spotify", p.accent, Color32::WHITE)).clicked() {
-                            // As Spotify's own player, with nothing to set up; or through the
-                            // listener's own developer app, when Settings names one.
-                            let own = config::load().own_app_id;
-                            self.client_id = if crate::auth::is_client_id(&own) { own } else { crate::auth::player_id() };
-                            let ctx = ui.ctx().clone();
-                            self.sign_in(&ctx, None);
-                        }
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("Brings in your library, playlists and search. The music itself plays from YouTube and SoundCloud.").size(12.5).color(p.dim));
-                        ui.add_space(18.0);
-                        if ui.add(wide("Continue without Spotify", p.hover, p.text)).clicked() {
-                            let ctx = ui.ctx().clone();
-                            self.start_without_spotify(&ctx);
-                        }
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("Search, play, save, crates and downloads from YouTube and SoundCloud. Connect Spotify any time from the account menu.").size(12.5).color(p.dim));
-                        if let Some(n) = &self.notice {
-                            ui.add_space(14.0);
-                            ui.colored_label(theme::danger(), crate::said::short(n, "Spotify"));
-                        }
-                    });
-                });
-        });
     }
 
     /// Brand, back/forward, Home, search and the account menu.
@@ -2145,6 +2086,8 @@ impl App {
             if self.page.tracks.is_empty() && !self.loading && self.page_error.is_none() {
                 let empty = match (self.page.label, &self.nav) {
                     (_, Some(Nav::Liked)) => Some("Nothing liked yet. The heart beside a song puts it here."),
+                    // (Not while the music folders are being read into it.)
+                    ("playlist", _) if crate::folders::status().busy && self.page.playlist_id.is_some() && self.page.playlist_id == crate::library::catch_all_id() => None,
                     ("playlist", _) => Some("This playlist is empty. Add songs from their menu (right-click or ⋯), or all of an album or a search at once from its Add to playlist button."),
                     _ => None,
                 };
@@ -2227,6 +2170,23 @@ impl App {
                     ui.spinner();
                     ui.label(RichText::new(what).size(12.0).color(p.dim));
                 });
+            }
+            // "Local files" while the music folders are read: how far along.
+            let reading = crate::folders::status();
+            if reading.busy && reading.to_read > 0 && self.page.playlist_id.is_some() && self.page.playlist_id == crate::library::catch_all_id() {
+                ui.add_space(6.0);
+                let width = ui.available_width().min(320.0);
+                ui.horizontal(|ui| {
+                    ui.set_width(width);
+                    ui.label(RichText::new("Reading tags").size(12.5).color(p.text));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(format!("{} / {}", count(reading.read), count(reading.to_read))).size(11.5).monospace().color(p.dim));
+                    });
+                });
+                let (bar, _) = ui.allocate_exact_size(vec2(width, 4.0), Sense::hover());
+                ui.painter().rect_filled(bar, 2.0, p.hover);
+                let done = Rect::from_min_size(bar.min, vec2(bar.width() * reading.read as f32 / reading.to_read as f32, bar.height()));
+                ui.painter().rect_filled(done, 2.0, p.accent2);
             }
             if self.page.label == "playlist" {
                 // What the list shows differently from Spotify, and songs Spotify would
@@ -3657,15 +3617,24 @@ impl App {
             let words = if music == 0 {
                 "None of these are music files noobify plays (MP3, WAV, FLAC, M4A, OGG, Opus\u{2026})".to_owned()
             } else {
-                let what = if hovered.iter().any(|f| f.is_dir()) { "this music".to_owned() } else if music == 1 { "1 song".to_owned() } else { format!("{music} songs") };
-                format!("Drop to add {what} to \u{201c}{name}\u{201d}")
+                let dirs = hovered.iter().filter(|f| f.is_dir()).count();
+                let what = if dirs > 0 { "this music".to_owned() } else if music == 1 { "1 song".to_owned() } else { format!("{music} songs") };
+                match dirs {
+                    // (Folders let go of here become music folders: see below.)
+                    1 if into.is_none() => format!("Drop to keep this folder's music in \u{201c}{name}\u{201d}"),
+                    _ if into.is_none() => format!("Drop to keep these folders' music in \u{201c}{name}\u{201d}"),
+                    _ => format!("Drop to add {what} to \u{201c}{name}\u{201d}"),
+                }
             };
             let galley = painter.layout_no_wrap(words, egui::FontId::proportional(16.0), p.text);
             let pill = Rect::from_center_size(pos2(screen.center().x, screen.bottom() - 120.0), galley.size() + vec2(36.0, 20.0));
             painter.rect_filled(pill, pill.height() / 2.0, p.tile);
             painter.rect_stroke(pill, pill.height() / 2.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
             painter.galley(pill.center() - galley.size() / 2.0, galley, p.text);
-            if into.is_none() && music > 0 {
+            if into.is_none() && music > 0 && hovered.iter().any(|f| f.is_dir()) {
+                let tip = painter.layout_no_wrap("Kept in step: songs added to the folder later come in too. Manage your music folders in Settings".to_owned(), egui::FontId::proportional(12.0), p.dim);
+                painter.galley(pos2(screen.center().x - tip.size().x / 2.0, pill.bottom() + 8.0), tip, p.dim);
+            } else if into.is_none() && music > 0 {
                 let why = match &over {
                     Some((_, c)) => format!("\u{201c}{}\u{201d} isn't yours to add to: hold over Liked Songs or one of your playlists", c.name),
                     None => "Hold over Liked Songs or one of your playlists to add them there".to_owned(),
@@ -3677,6 +3646,24 @@ impl App {
         }
         if dropped.is_empty() {
             return;
+        }
+        // Folders let go of with no list of the listener's under them become music
+        // folders: gone through whole, however big, and kept in step with them, their
+        // songs in "Local files" all the same. Files go in as they always have.
+        let (folders, dropped): (Vec<_>, Vec<_>) = if into.is_none() { dropped.into_iter().partition(|p| p.is_dir()) } else { (Vec::new(), dropped) };
+        if !folders.is_empty() {
+            let added = folders.iter().filter(|d| crate::folders::add(d)).count();
+            let name = |d: &std::path::PathBuf| d.file_name().map_or_else(|| d.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+            let said = match (folders.len(), added) {
+                (1, 1) => format!("\u{201c}{}\u{201d} is one of your music folders now: its songs come into \u{201c}{}\u{201d} and stay in step with it", name(&folders[0]), crate::library::CATCH_ALL),
+                (1, _) => format!("\u{201c}{}\u{201d} is one of your music folders already", name(&folders[0])),
+                (_, 0) => "Those are your music folders already".to_owned(),
+                (_, n) => format!("{n} folders added to your music folders: their songs come into \u{201c}{}\u{201d} and stay in step with them", crate::library::CATCH_ALL),
+            };
+            self.toast = Some((std::time::Instant::now(), said));
+            if dropped.is_empty() {
+                return;
+            }
         }
         // Tags are read off the UI thread (a folder can hold hundreds).
         let (tx, wake) = (self.tx.clone(), ctx.clone());
@@ -5813,7 +5800,7 @@ fn snap(ui: &Ui, rect: Rect) -> Rect {
 }
 
 /// The logo mark (see `theme::logo`), drawn once per size and palette and then reused.
-fn paint_logo(ui: &Ui, rect: Rect) {
+pub(crate) fn paint_logo(ui: &Ui, rect: Rect) {
     let p = pal();
     let rect = snap(ui, rect);
     let size = (rect.width() * ui.ctx().pixels_per_point()).round().max(8.0) as usize;
@@ -5834,7 +5821,7 @@ fn paint_logo(ui: &Ui, rect: Rect) {
 }
 
 /// The name, set in two tones.
-fn wordmark(size: f32) -> egui::text::LayoutJob {
+pub(crate) fn wordmark(size: f32) -> egui::text::LayoutJob {
     let p = pal();
     let mut job = egui::text::LayoutJob::default();
     for (part, color) in [("noob", p.text), ("ify", p.accent)] {
@@ -6648,7 +6635,7 @@ fn update_notice(ui: &mut Ui) -> Option<bool> {
 
 /// Home, back and forward in one rounded group. Returns which was clicked (0, 1, 2).
 /// Makes `rect` behave like a window title bar: drag to move, double-click to maximise.
-fn title_drag(ui: &mut Ui, rect: Rect) {
+pub(crate) fn title_drag(ui: &mut Ui, rect: Rect) {
     // (A window pinned in place stays put.)
     if crate::pin::locked() {
         return;
@@ -6663,7 +6650,7 @@ fn title_drag(ui: &mut Ui, rect: Rect) {
 }
 
 /// Minimise, maximise and close, for a right-to-left row.
-fn window_buttons(ui: &mut Ui) {
+pub(crate) fn window_buttons(ui: &mut Ui) {
     let p = pal();
     let maxed = ui.input(|i| i.viewport().maximized.unwrap_or(false));
     ui.spacing_mut().item_spacing.x = 2.0;

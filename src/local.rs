@@ -91,7 +91,7 @@ pub fn entry(uri: &str) -> Option<Entry> {
 
 /// The id of the file at `path`: its size and its first 64 KB, so two copies of one
 /// file are one song, and a moved one is known again.
-fn id_of(path: &Path) -> Option<(String, u64)> {
+pub(crate) fn id_of(path: &Path) -> Option<(String, u64)> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).ok()?;
     let size = f.metadata().ok()?.len();
@@ -123,7 +123,7 @@ fn hex(id: &[u8; 16]) -> String {
 }
 
 /// Notes the drive and id of the song's file as it is now, at `path`.
-fn note_id(e: &mut Entry, path: &Path) {
+pub(crate) fn note_id(e: &mut Entry, path: &Path) {
     if let Some((volume, id)) = file_id(path) {
         e.volume = volume;
         e.file_id = hex(&id);
@@ -282,7 +282,7 @@ pub fn import(paths: &[PathBuf]) -> Vec<Track> {
 
 /// What the file's tags say, with its name standing in for what they don't
 /// ("Artist - Title.mp3" gives both).
-fn read(path: &Path, uri: &str, size: u64) -> Entry {
+pub(crate) fn read(path: &Path, uri: &str, size: u64) -> Entry {
     use lofty::prelude::*;
     let stem = path.file_stem().map(|s| s.to_string_lossy().trim().to_owned()).unwrap_or_default();
     let (stem_artist, stem_title) = match stem.split_once(" - ") {
@@ -372,7 +372,7 @@ pub fn edit(uri: &str, title: &str, artist: &str, album: &str) -> Option<Track> 
 }
 
 /// Puts the song as it is now in every playlist holding it.
-fn spread(t: &Track) {
+pub(crate) fn spread(t: &Track) {
     crate::youtube::edit_every_extra(|x| {
         if x.uri == t.uri {
             *x = t.clone();
@@ -431,6 +431,30 @@ fn itunes_cover(artist: &str, title: &str) -> Result<Option<String>, ()> {
     Ok(results.iter().find(|r| crate::lyrics::norm(r["trackName"].as_str().unwrap_or_default()) == want_title && crate::lyrics::norm(r["artistName"].as_str().unwrap_or_default()) == want_artist).and_then(|r| r["artworkUrl100"].as_str()).map(|u| u.replace("100x100bb", "600x600bb")))
 }
 
+/// Whether a folder of this name is passed over when looking for music: hidden and
+/// system folders hold no one's.
+pub(crate) fn passed_over(name: &str) -> bool {
+    name.starts_with('.') || name.starts_with('$') || name.eq_ignore_ascii_case("node_modules") || name.eq_ignore_ascii_case("AppData")
+}
+
+/// Notes these songs as they are now, all in one go (a folder's worth at once).
+pub(crate) fn put(songs: Vec<(String, Entry)>) {
+    if songs.is_empty() {
+        return;
+    }
+    change(|all| {
+        for (uri, e) in songs {
+            all.insert(uri, e);
+        }
+    });
+}
+
+/// Forgets these songs (a test's own, once it's done).
+#[cfg(test)]
+pub(crate) fn forget(uris: &[String]) {
+    change(|all| uris.iter().for_each(|u| drop(all.remove(u))));
+}
+
 /// Goes through what's in `dir`, `depth` levels down, while `f` says to go on.
 fn walk(dir: &Path, depth: u32, f: &mut dyn FnMut(&Path) -> bool) -> bool {
     let Ok(read) = std::fs::read_dir(dir) else { return true };
@@ -446,9 +470,8 @@ fn walk(dir: &Path, depth: u32, f: &mut dyn FnMut(&Path) -> bool) -> bool {
     }
     if depth > 0 {
         for d in dirs {
-            // (Hidden and system folders hold no one's music.)
             let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if name.starts_with('.') || name.starts_with('$') || name.eq_ignore_ascii_case("node_modules") || name.eq_ignore_ascii_case("AppData") {
+            if passed_over(&name) {
                 continue;
             }
             if !walk(&d, depth - 1, f) {
@@ -545,7 +568,7 @@ fn look_for(uri: &str, e: &Entry) -> Option<PathBuf> {
 
 /// Where Windows keeps this person's Music folder (it may have been moved to another
 /// drive, or into OneDrive).
-fn music_folder() -> Option<PathBuf> {
+pub(crate) fn music_folder() -> Option<PathBuf> {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
     let key: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders".encode_utf16().chain([0]).collect();
     let name: Vec<u16> = "My Music".encode_utf16().chain([0]).collect();
