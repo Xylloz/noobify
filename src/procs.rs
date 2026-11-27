@@ -53,20 +53,35 @@ pub fn outside(cmd: &mut Command) -> std::io::Result<Child> {
 /// working, and holding open the pipe its output comes through, so whatever reads it
 /// waits on, as if nothing had been ended.
 pub fn kill(child: &mut Child) {
+    // The helper first, so it starts nothing more; then what it had started, and what
+    // those had, until none is left. (Ended the other way round, one it was starting
+    // just then was missed, and held the pipe open for as long as it ran. Its own id is
+    // not given to another process while `child` holds it, so what it started is still
+    // known by it once it has ended. Ending is only begun by `kill`: it is waited for,
+    // so nothing more is started after the look at what it started.)
+    if child.kill().is_ok() {
+        let _ = child.wait();
+    }
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
-        // (The ones it started first, while it is still there to be their parent.)
-        for pid in descendants(child.id()) {
-            let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if !process.is_null() {
-                TerminateProcess(process, 1);
-                CloseHandle(process);
+        let mut ended: Vec<u32> = Vec::new();
+        loop {
+            let left: Vec<u32> = descendants(child.id()).into_iter().filter(|pid| !ended.contains(pid)).collect();
+            if left.is_empty() {
+                break;
+            }
+            for pid in left {
+                let process = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if !process.is_null() {
+                    TerminateProcess(process, 1);
+                    CloseHandle(process);
+                }
+                ended.push(pid);
             }
         }
     }
-    let _ = child.kill();
 }
 
 /// Every process started by `root`, and by those, and so on.
@@ -176,6 +191,22 @@ mod tests {
         let begun = Instant::now();
         let _ = pipe.read_to_end(&mut Vec::new());
         assert!(begun.elapsed() < Duration::from_secs(3), "the pipe stayed open {:?}", begun.elapsed());
+    }
+
+    /// Ended just as it starts what it runs (a moment later each time, to come upon
+    /// that moment): what it was starting is ended too, never left holding the pipe.
+    #[test]
+    fn ending_a_helper_as_it_starts_ends_what_it_was_starting() {
+        use std::io::Read;
+        for wait in 0..40 {
+            let mut child = holding().stdout(Stdio::piped()).spawn().unwrap();
+            let mut pipe = child.stdout.take().unwrap();
+            std::thread::sleep(Duration::from_millis(wait));
+            kill(&mut child);
+            let begun = Instant::now();
+            let _ = pipe.read_to_end(&mut Vec::new());
+            assert!(begun.elapsed() < Duration::from_secs(3), "the pipe stayed open {:?} (ended {wait} ms in)", begun.elapsed());
+        }
     }
 
     #[test]

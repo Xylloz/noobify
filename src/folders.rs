@@ -176,6 +176,89 @@ fn same_folder(a: &str, b: &str) -> bool {
     a.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(b.trim_end_matches(['\\', '/']))
 }
 
+/// A folder's path as a list of them shows it in `width` (`measure` giving the width
+/// text is drawn at): whole when it fits, else with folders in the middle left out
+/// ("C:\…\Rock\Music"), never its drive and its own name. The folders where it parts
+/// from any `others` of the same name are kept too, so two "Music" folders never look
+/// alike however long their paths ("C:\…\Old\…\Music" beside "C:\…\New\…\Music").
+/// Only when even its drive and name don't fit is it cut by letters, in the middle.
+pub fn shown_path(path: &str, others: &[&str], width: f32, measure: impl Fn(&str) -> f32) -> String {
+    if measure(path) <= width {
+        return path.to_owned();
+    }
+    let (root, parts) = path_parts(path);
+    let Some(last) = parts.len().checked_sub(1) else { return cut_middle(path, width, &measure) };
+    // Where it parts from each other folder of its name (`None`: already at the drive).
+    let name = &parts[last];
+    let mut keep: Vec<usize> = Vec::new();
+    for other in others {
+        let (o_root, o_parts) = path_parts(other);
+        if o_parts.last().is_none_or(|n| !n.eq_ignore_ascii_case(name)) || !o_root.eq_ignore_ascii_case(&root) {
+            continue;
+        }
+        if let Some(i) = parts.iter().zip(&o_parts).position(|(a, b)| !a.eq_ignore_ascii_case(b)) {
+            keep.push(i);
+        }
+    }
+    // As many of its last folders as fit, beside those that must stay.
+    for tail in (1..=last).rev() {
+        let shown: Vec<Option<&str>> = (0..parts.len()).map(|i| (i + tail > last || keep.contains(&i)).then_some(parts[i].as_str())).collect();
+        let mut out = root.clone();
+        let mut gap = false;
+        let mut first = true;
+        for part in shown {
+            match part {
+                Some(p) => {
+                    if !first {
+                        out.push('\\');
+                    }
+                    out.push_str(p);
+                    (first, gap) = (false, false);
+                }
+                None if !gap => {
+                    if !first {
+                        out.push('\\');
+                    }
+                    out.push('…');
+                    (first, gap) = (false, true);
+                }
+                None => {}
+            }
+        }
+        if measure(&out) <= width {
+            return out;
+        }
+    }
+    cut_middle(path, width, &measure)
+}
+
+/// A path's drive (or network share), with its separator, and its folders.
+fn path_parts(path: &str) -> (String, Vec<String>) {
+    let bytes = path.as_bytes();
+    let unc = path.starts_with("\\\\") || path.starts_with("//");
+    let parts: Vec<String> = path.split(['\\', '/']).filter(|p| !p.is_empty()).map(str::to_owned).collect();
+    if unc && parts.len() >= 2 {
+        return (format!("\\\\{}\\{}\\", parts[0], parts[1]), parts[2..].to_vec());
+    }
+    if bytes.len() >= 2 && bytes[1] == b':' && !parts.is_empty() {
+        return (format!("{}\\", parts[0]), parts[1..].to_vec());
+    }
+    (String::new(), parts)
+}
+
+/// Text cut in the middle by letters to fit `width`, its start and end kept.
+fn cut_middle(text: &str, width: f32, measure: &impl Fn(&str) -> f32) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    for keep in (2..chars.len()).rev() {
+        let head = keep / 2;
+        let out: String = chars[..head].iter().chain(std::iter::once(&'…')).chain(&chars[chars.len() - (keep - head)..]).collect();
+        if measure(&out) <= width {
+            return out;
+        }
+    }
+    "…".to_owned()
+}
+
 /// Milliseconds since 1970 of a file's last change.
 fn ms(m: &std::fs::Metadata) -> u64 {
     m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
@@ -946,6 +1029,33 @@ mod tests {
         assert_eq!(folders, [dir.join("Album")]);
         assert_eq!(files, [dir.join("song.mp3")]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two music folders of one name, on the first screen: a path too long for its row
+    /// leaves out folders in the middle, never its drive, its name or where it parts
+    /// from the other, so the two never look alike.
+    #[test]
+    fn two_folders_of_one_name_never_look_alike() {
+        let measure = |s: &str| s.chars().count() as f32;
+        // Fits: whole.
+        assert_eq!(shown_path(r"D:\Music", &[], 40.0, measure), r"D:\Music");
+        // Too long: its last folders, after its drive.
+        let long = r"C:\Users\someone\OneDrive - Personal\Documents\Collection\Music";
+        assert_eq!(shown_path(long, &[], 31.0, measure), r"C:\…\Documents\Collection\Music");
+        assert_eq!(shown_path(long, &[], 12.0, measure), r"C:\…\Music");
+        // Two of one name parting far from their end: where they part stays.
+        let (old, new) = (r"C:\Users\someone\Archive\Old\Collection\Sorted\Music", r"C:\Users\someone\Archive\New\Collection\Sorted\Music");
+        let (a, b) = (shown_path(old, &[new], 26.0, measure), shown_path(new, &[old], 26.0, measure));
+        assert_eq!(a, r"C:\…\Old\…\Sorted\Music");
+        assert_eq!(b, r"C:\…\New\…\Sorted\Music");
+        assert!(measure(&a) <= 26.0);
+        // On other drives, the drive tells them apart already.
+        assert_eq!(shown_path(r"E:\Backup\Old\Collection\Sorted\Music", &[old], 20.0, measure), r"E:\…\Sorted\Music");
+        // A network share keeps its server and share.
+        assert_eq!(shown_path(r"\\nas\media\Audio\Lossless\Music", &[], 20.0, measure), r"\\nas\media\…\Music");
+        // Not even its drive and name fit: cut by letters, in the middle, within the room.
+        let cut = shown_path(r"C:\A very long folder name indeed", &[], 14.0, measure);
+        assert!(measure(&cut) <= 14.0 && cut.starts_with("C:") && cut.ends_with("ed") && cut.contains('…'), "{cut}");
     }
 
     #[test]

@@ -415,9 +415,11 @@ impl App {
         let below = 40.0 + 8.0 + if small { 14.0 } else { 18.0 } + 42.0 + 12.0 + 34.0;
         let room = (bottom - ui.cursor().top() - below).max(ROW);
         let counts = f.counts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // (Every path, for telling folders of one name apart: see `folders::shown_path`.)
+        let paths: Vec<String> = f.picks.iter().map(|p| p.path.to_string_lossy().into_owned()).collect();
         egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
-            for pick in f.picks.iter_mut() {
+            for (i, pick) in f.picks.iter_mut().enumerate() {
                 let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
                 if resp.clicked() {
                     pick.on = !pick.on;
@@ -448,7 +450,11 @@ impl App {
                 let words = Rect::from_min_max(pos2(x, rect.top()), pos2(count_x - 10.0, rect.bottom()));
                 let name = pick.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| pick.path.to_string_lossy().into_owned());
                 crate::views::text_in(ui, Rect::from_min_size(pos2(words.left(), rect.center().y - 17.0), vec2(words.width(), 18.0)), &name, 14.0, p.text);
-                crate::views::text_in(ui, Rect::from_min_size(pos2(words.left(), rect.center().y + 1.0), vec2(words.width(), 16.0)), &pick.path.to_string_lossy(), 11.5, p.dim);
+                // The path, shortened in the middle when it is too long, so folders of
+                // one name stay told apart.
+                let others: Vec<&str> = paths.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, p)| p.as_str()).collect();
+                let path = crate::folders::shown_path(&paths[i], &others, words.width(), |s| painter.layout_no_wrap(s.to_owned(), font(11.5), p.dim).size().x);
+                crate::views::text_in(ui, Rect::from_min_size(pos2(words.left(), rect.center().y + 1.0), vec2(words.width(), 16.0)), &path, 11.5, p.dim);
             }
         });
         ui.add_space(8.0);

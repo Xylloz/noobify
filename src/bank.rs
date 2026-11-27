@@ -223,7 +223,7 @@ pub fn songs() -> Vec<Song> {
         let e = plays.entry(key).or_default();
         e.0 = e.0.max(at);
     }
-    let saved: HashSet<String> = saved_uris().iter().filter_map(|u| key_for(u)).collect();
+    let saved = saved_keys();
     let mut songs = Vec::new();
     for e in std::fs::read_dir(crate::youtube::bank_dir()).into_iter().flatten().flatten() {
         let path = e.path();
@@ -237,6 +237,11 @@ pub fn songs() -> Vec<Song> {
         songs.push(Song { saved: saved.contains(&key), key, bytes: meta.len(), got, last, plays, stand_in });
     }
     songs
+}
+
+/// The bank keys of the songs downloaded on purpose (see `saved_uris`).
+pub fn saved_keys() -> HashSet<String> {
+    saved_uris().iter().filter_map(|u| key_for(u)).collect()
 }
 
 /// Saved songs, Spotify's liked ones as last seen on the Liked Songs page, and the
