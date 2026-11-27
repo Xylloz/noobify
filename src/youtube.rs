@@ -3993,13 +3993,16 @@ pub fn ahead(now: Option<&Source>, sources: Vec<Source>) {
             // stand-in is got ready instead (see `ensure`), which the pace, YouTube's,
             // has no say in. (Held back on it, the next song had none ready, and started
             // late or not at all.)
+            // (A file on this PC, or a song already in the bank, asks YouTube nothing:
+            // its pace has no say in them.)
+            let asks = asks_youtube(&source);
             for _ in 0..40 {
-                if pace() == Pace::Calm || held_off(&source) || !wanted() {
+                if !asks || pace() == Pace::Calm || held_off(&source) || !wanted() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
-            if !wanted() || (pace() == Pace::Hot && !held_off(&source)) {
+            if !wanted() || (asks && pace() == Pace::Hot && !held_off(&source)) {
                 return;
             }
             // A stand-in kept while YouTube refused: YouTube's is fetched in its place.
