@@ -18,13 +18,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The steps in order: each one's name, and the parts of the window it lights (by the
 /// names views `mark` them with). The card goes beside the first that is on screen.
-const STEPS: [(&str, &[&str]); 7] = [
+const STEPS: [(&str, &[&str]); 8] = [
     ("You", &["account"]),
     ("Your music", &["library"]),
     ("Make it yours", &["theme", "now-playing"]),
     ("Finding music", &["dig", "for-you"]),
     ("Together", &["party"]),
     ("Stats", &["account"]),
+    ("Good to know", &[]),
     ("Ready", &[]),
 ];
 
@@ -309,6 +310,20 @@ impl App {
             }
             5 => {
                 say(ui, "Your listening stats are under your name: what you play most, and when. They're worked out here and stay on this PC.");
+            }
+            6 => {
+                // The keys as they are now: the listener's own, if they picked any.
+                let cfg = config::load();
+                let key = |act| cfg.anywhere_keys.combo(act).name();
+                use crate::keys::Anywhere::{Louder, Next, PlayPause, Prev, Quieter};
+                say(ui, "Wrong song, or a live or sped-up upload? Right-click it and choose \"Wrong version? Choose another\".");
+                say(ui, "\"Not interested\", in the same menu, keeps a song, an artist or a crate out of what's suggested to you.");
+                if !cfg.global_keys {
+                    say(ui, "Keys that work from any app are off. Turn them on in Settings, under Shortcuts.");
+                } else {
+                    say(ui, &format!("From any app: {} plays or pauses, {} and {} skip back and on, {} and {} turn noobify down and up. Change them in Settings, under Shortcuts.", key(PlayPause), key(Prev), key(Next), key(Quieter), key(Louder)));
+                }
+                say(ui, "Ctrl+S twice turns on smart shuffle: your list shuffled, with songs like it mixed in. Ctrl+/ shows every shortcut.");
             }
             _ => {
                 match coming {
