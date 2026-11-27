@@ -1179,6 +1179,7 @@ pub fn near(seeds: &[Track]) -> (Vec<(String, Vec<Card>)>, Vec<Card>) {
 }
 
 /// What digging adds to Home.
+#[derive(Default, Clone)]
 pub struct Home {
     /// Crates of old records to dig through, and scenes of today.
     pub crates: Vec<Card>,
@@ -1186,6 +1187,70 @@ pub struct Home {
     /// The songs of one crate and of one scene, each under its shelf title.
     pub from_crate: Option<(String, Vec<Track>)>,
     pub from_scene: Option<(String, Vec<Track>)>,
+}
+
+/// How often at most Home's rows that ask YouTube (the crates and scenes, what is
+/// popular, the shelves from the artists played) are made again: half an hour. Its
+/// rows made from what is on this PC are made again for every song, as before.
+pub const HOME_ASKS_EVERY: u64 = 30 * 60;
+
+/// One of Home's rows that ask YouTube, as last made (see `HOME_ASKS_EVERY`).
+pub struct Asked<T> {
+    /// When it was last made, and what it was.
+    last: std::sync::Mutex<Option<(u64, std::sync::Arc<T>)>>,
+    /// Held while it is made: a second Home load waits for the first's rows rather
+    /// than asking for them beside it.
+    making: std::sync::Mutex<()>,
+}
+
+impl<T> Asked<T> {
+    pub const fn new() -> Self {
+        Self { last: std::sync::Mutex::new(None), making: std::sync::Mutex::new(()) }
+    }
+
+    /// The rows: as last made, if that was within `HOME_ASKS_EVERY`; made now (`make`)
+    /// if `may_ask` (Home is being opened, or is the page showing in a window that can
+    /// be seen); else as last made, however long ago, or none. Rows that came back
+    /// empty (offline, say) are made again at the next load that may ask.
+    pub fn get(&self, may_ask: bool, empty: impl Fn(&T) -> bool, make: impl FnOnce() -> T) -> Option<std::sync::Arc<T>> {
+        self.get_at(crate::now_secs(), may_ask, empty, make)
+    }
+
+    fn get_at(&self, now: u64, may_ask: bool, empty: impl Fn(&T) -> bool, make: impl FnOnce() -> T) -> Option<std::sync::Arc<T>> {
+        let _one = self.making.lock().unwrap_or_else(|e| e.into_inner());
+        let last = self.last.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match last {
+            Some((at, rows)) if now < at + HOME_ASKS_EVERY && !empty(&rows) => Some(rows),
+            _ if may_ask => {
+                let rows = std::sync::Arc::new(make());
+                *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, rows.clone()));
+                Some(rows)
+            }
+            last => last.map(|(_, rows)| rows),
+        }
+    }
+
+    /// Whether the rows were made (or tried) within `HOME_ASKS_EVERY`.
+    pub fn fresh(&self) -> bool {
+        self.last.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(at, _)| crate::now_secs() < at + HOME_ASKS_EVERY)
+    }
+
+    /// Whether they were ever made in this run.
+    pub fn made(&self) -> bool {
+        self.last.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+}
+
+/// Whether Home is the page showing, in a window that can be seen (not minimised, not
+/// the mini player): only then, or when it is being opened, may its rows ask YouTube.
+static HOME_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_home_shown(shown: bool) {
+    HOME_SHOWN.store(shown, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn home_shown() -> bool {
+    HOME_SHOWN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub fn home() -> Home {
@@ -1757,6 +1822,45 @@ pub(crate) mod counts {
             assert!(!first.1.is_empty());
             assert_eq!(uris(&first.1), uris(&again.1));
             assert_eq!(first.2.iter().map(|c| c.art.clone()).collect::<Vec<_>>(), again.2.iter().map(|c| c.art.clone()).collect::<Vec<_>>());
+        });
+    }
+
+    /// An hour of listening with Home not showing (minimised, the mini player, another
+    /// page): a song every four minutes makes Home again from what is on this PC, but
+    /// its rows that ask YouTube stand as made when Home was opened. Showing, they are
+    /// made again once the half hour is up, not for every song.
+    #[test]
+    fn an_hour_of_listening_asks_youtube_nothing_for_home_unless_it_shows() {
+        with_fixtures(|| {
+            let run = new_run();
+            let rows: Asked<()> = Asked::new();
+            let start = crate::now_secs();
+            let (opened, _) = counted(run, "home", || rows.get_at(start, true, |_| false, home_opens));
+            assert!(total(&opened) > 0);
+            let mut made = 0;
+            let (hour, _) = counted(new_run(), "home", || {
+                for song in 1..=15 {
+                    rows.get_at(start + song * 240, false, |_| false, || {
+                        made += 1;
+                        home_opens()
+                    });
+                }
+            });
+            assert_eq!((made, total(&hour)), (0, 0), "{hour:?}");
+            // Showing the whole hour: made again once, when the half hour was up.
+            let mut made = Vec::new();
+            for song in 1..=15 {
+                rows.get_at(start + song * 240, true, |_| false, || made.push(song));
+            }
+            assert_eq!(made, [8]);
+            // Rows that came back empty (offline) are made again at the next chance.
+            let empty: Asked<()> = Asked::new();
+            let mut tries = 0;
+            for song in 0..3 {
+                empty.get_at(start + song * 240, true, |_| true, || tries += 1);
+            }
+            assert_eq!(tries, 3);
+            assert!(empty.get_at(start, false, |_| true, || unreachable!()).is_some());
         });
     }
 }

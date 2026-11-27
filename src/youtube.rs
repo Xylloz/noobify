@@ -1346,7 +1346,7 @@ fn long_card(t: &Track) -> Card {
 }
 
 /// What is being played a lot right now, around what the listener plays.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Trending {
     /// Songs put up this month that are getting the most plays.
     pub songs: Vec<Card>,
@@ -1546,7 +1546,7 @@ pub fn video_card(t: &Track) -> Card {
 }
 
 /// What YouTube adds to Home.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct HomeShelves {
     /// Songs around what was played lately, by artists the listener was not just playing.
     pub finds: Vec<Card>,

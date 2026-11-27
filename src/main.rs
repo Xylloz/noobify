@@ -1576,6 +1576,18 @@ fn card_songs(kind: Kind, c: &Card, session_player: Option<&PlayerHandle>, api: 
     }
 }
 
+/// Home's rows that ask YouTube, as last made (see `dig::Asked`): the shelves from the
+/// artists played, what is popular around them, and the crates and scenes.
+static HOME_SHELVES: dig::Asked<youtube::HomeShelves> = dig::Asked::new();
+static HOME_TRENDING: dig::Asked<youtube::Trending> = dig::Asked::new();
+static HOME_DUG: dig::Asked<dig::Home> = dig::Asked::new();
+
+/// Whether all of Home's rows that ask YouTube were made in the last half hour: else a
+/// copy of Home kept in memory is not shown as it is, Home is made again.
+fn home_rows_fresh() -> bool {
+    HOME_SHELVES.fresh() && HOME_TRENDING.fresh() && HOME_DUG.fresh()
+}
+
 /// The file for the page known as `key` (see `page_key`).
 fn snapshot_path(key: &str) -> Option<std::path::PathBuf> {
     let safe: String = key.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
@@ -2618,6 +2630,8 @@ impl App {
         self.popular_all = false;
         self.releases_loading = false;
         self.playing_from = None;
+        // (Home's rows that ask YouTube may be made again while it is being opened.)
+        dig::set_home_shown(matches!(nav, Nav::Home) && !self.mini && in_view(ctx));
 
         // Pages that need no network.
         match &nav {
@@ -2642,6 +2656,8 @@ impl App {
             let dig = is_dig(&key);
             let page = match self.ready.get(&key) {
                 Some((at, _)) if at.elapsed() >= fresh_for(&key) => None,
+                // Made while Home could not ask YouTube (minimised, say), or long ago.
+                Some(_) if key == "home" && !home_rows_fresh() => None,
                 Some(_) if dig => self.ready.remove(&key).map(|(_, page)| page),
                 found => found.map(|(_, page)| page.clone()),
             };
@@ -2743,12 +2759,16 @@ impl App {
 
     /// Gets a page ready in the background, so it opens at once when clicked. `again`:
     /// even if a fresh copy is there (Home, once the song changes what it shows).
-    fn warm_page(&mut self, ctx: &egui::Context, nav: Nav, again: bool, pri: jobs::Pri) {
-        let (Some(api), Some(key)) = (self.api.clone(), page_key(&nav).filter(|_| keeps(&nav))) else { return };
+    /// Whether a load was started.
+    fn warm_page(&mut self, ctx: &egui::Context, nav: Nav, again: bool, pri: jobs::Pri) -> bool {
+        let (Some(api), Some(key)) = (self.api.clone(), page_key(&nav).filter(|_| keeps(&nav))) else { return false };
         let fresh = self.ready.get(&key).is_some_and(|(at, _)| at.elapsed() < fresh_for(&key));
+        // One load of a page at a time: not beside the same page loading on screen (it
+        // would ask YouTube for everything a second time).
+        let on_screen = self.loading && self.nav.as_ref().and_then(page_key).is_some_and(|k| k == key);
         // A few at a time, so hovering along a row does not start a crowd of loads.
-        if self.demo || (fresh && !again) || self.ahead.values().any(|(k, _)| *k == key) || self.ahead.len() >= 3 {
-            return;
+        if self.demo || (fresh && !again) || on_screen || self.ahead.values().any(|(k, _)| *k == key) || self.ahead.len() >= 3 {
+            return false;
         }
         // Their own ids, apart from the page on screen (which `load_id` counts).
         let id = (1 << 62) + self.ahead.keys().max().map_or(0, |n| n - (1 << 62)) + 1;
@@ -2757,6 +2777,7 @@ impl App {
         if let Some(hurry) = self.fetch(ctx, api, nav, id, Arc::new(AtomicU64::new(id)), Some(pri)) {
             self.hurry.insert(id, hurry);
         }
+        true
     }
 
     /// The pointer resting on an artist or album: after a moment, their page is got ready.
@@ -2841,14 +2862,18 @@ impl App {
     }
 
     /// Home is made from what you play: once a song has been listened into, Home is
-    /// made again in the background, at most every couple of minutes.
+    /// made again in the background, at most every couple of minutes. Only its rows
+    /// made from what is on this PC: those that ask YouTube stand as last made, unless
+    /// Home is showing and they are half an hour old (see `dig::HOME_ASKS_EVERY`).
+    /// (Not beside a load of Home already going: tried again next frame.)
     fn want_home(&mut self, ctx: &egui::Context, t: &Track) {
         if self.home_for == t.uri || self.home_redone.is_some_and(|at| at.elapsed() < Duration::from_secs(120)) {
             return;
         }
-        self.home_for = t.uri.clone();
-        self.home_redone = Some(Instant::now());
-        self.warm_page(ctx, Nav::Home, true, jobs::Pri::Idle);
+        if self.warm_page(ctx, Nav::Home, true, jobs::Pri::Idle) {
+            self.home_for = t.uri.clone();
+            self.home_redone = Some(Instant::now());
+        }
     }
 
     /// Once typing pauses, the words are searched for on YouTube and in the open
@@ -3133,10 +3158,18 @@ impl App {
                         };
                         send(Msg::Page(id, Page { title: "Home".into(), tiles: quick(&[]), ..Default::default() }));
                         // YouTube's picks take a few seconds, so they are fetched alongside.
+                        // They are made again at most every half hour, and only while Home
+                        // is being opened or is the page showing (see `dig::HOME_ASKS_EVERY`);
+                        // otherwise the rows last made stand. The rest of Home is made from
+                        // what is on this PC, every time.
+                        let may_ask = |made: bool| dig::home_shown() || (on_screen && !made);
                         let (seed_tx, seed_rx) = channel::<Vec<Track>>();
-                        let from_youtube = crate::pool::spawn(move || youtube::home_shelves(&seed_rx.recv().unwrap_or_default()));
-                        let mut from_crates = Some(crate::pool::spawn(dig::home));
-                        let trending = crate::pool::spawn(dig::trending);
+                        let ask = may_ask(HOME_SHELVES.made());
+                        let from_youtube = crate::pool::spawn(move || HOME_SHELVES.get(ask, |y| y.finds.is_empty() && y.long.is_empty() && y.playlists.is_empty() && y.saved.is_none(), || youtube::home_shelves(&seed_rx.recv().unwrap_or_default())));
+                        let ask = may_ask(HOME_DUG.made());
+                        let mut from_crates = Some(crate::pool::spawn(move || HOME_DUG.get(ask, |d| d.from_crate.is_none() && d.from_scene.is_none(), dig::home)));
+                        let ask = may_ask(HOME_TRENDING.made());
+                        let trending = crate::pool::spawn(move || HOME_TRENDING.get(ask, |t| t.songs.is_empty() && t.flips.is_empty(), dig::trending));
                         let mut seed_tx = Some(seed_tx);
                         // What was played in noobify itself, on either service, decides what is
                         // suggested; Spotify's own list only stands in before anything was.
@@ -3178,12 +3211,12 @@ impl App {
                         if artists.len() >= 4 {
                             send(Msg::Section(id, shelf("Artists near what you play", Kind::Artist, artists)));
                         }
-                        let mut yt = from_youtube.join().unwrap_or_default();
+                        let mut yt = from_youtube.join().ok().flatten().map(|y| (*y).clone()).unwrap_or_default();
                         if !yt.finds.is_empty() {
                             send(Msg::Section(id, shelf("New finds from what you played", Kind::YtVideo, std::mem::take(&mut yt.finds))));
                         }
                         // What is being played a lot right now, around what was played here.
-                        let mut trending = trending.join().unwrap_or_default();
+                        let mut trending = trending.join().ok().flatten().map(|t| (*t).clone()).unwrap_or_default();
                         if !trending.songs.is_empty() {
                             send(Msg::Section(id, shelf("Popular this month around what you play", Kind::YtVideo, std::mem::take(&mut trending.songs))));
                         }
@@ -3202,7 +3235,7 @@ impl App {
                         }
                         // Last of all here, for digging: scenes of today and crates of old records, near the listener's
                         // taste and further out, each with the songs of one of them.
-                        let mut dug = from_crates.take().and_then(|h| h.join().ok());
+                        let mut dug = from_crates.take().and_then(|h| h.join().ok().flatten()).map(|d| (*d).clone());
                         if let Some(dug) = dug.as_mut() {
                             if !dug.scenes.is_empty() {
                                 send(Msg::Section(id, shelf("Scenes right now", Kind::YtList, std::mem::take(&mut dug.scenes))));

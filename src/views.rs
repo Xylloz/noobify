@@ -258,7 +258,9 @@ impl eframe::App for App {
         // costs a dozen requests to YouTube, and asking that much of it for a tab
         // that may never be opened got this computer refused. Found once, a song's
         // suggestions are kept for days, so it opens at once the next time.)
-        // Home too, once the song has really been listened to.
+        // Home too, once the song has really been listened to. (Its rows that ask
+        // YouTube may be made again only while it is showing, see `dig::home_shown`.)
+        crate::dig::set_home_shown(matches!(self.nav, Some(Nav::Home)) && !self.mini && crate::in_view(&ctx));
         if let Some(t) = playing_now.as_ref().filter(|_| at >= 20_000) {
             self.want_home(&ctx, t);
         }
