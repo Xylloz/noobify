@@ -340,7 +340,7 @@ pub(crate) fn demo() -> Vec<Play> {
 // ── Days and dates ──────────────────────────────────────────────────────────
 
 /// How far this computer's clock is from UTC, in seconds, as it is now.
-fn offset() -> i64 {
+pub(crate) fn offset() -> i64 {
     static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *OFFSET.get_or_init(|| {
         #[cfg(windows)]

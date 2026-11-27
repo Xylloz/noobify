@@ -622,8 +622,10 @@ mod tests {
 
     #[test]
     fn a_card_has_three_of_each_top_and_only_what_is_shown() {
-        let now = crate::now_secs();
-        let today = crate::stats::day_of(now);
+        // Midday today, local time: the plays (the hour before) all fall on today
+        // whenever the test runs, just after midnight too.
+        let today = crate::stats::day_of(crate::now_secs());
+        let now = (today * 86_400 - crate::stats::offset() + 43_200) as u64;
         let list = Showcase { id: "own:1".into(), name: "Late night".into(), art: Some("file:///C:/covers/late.jpg".into()) };
         let card = summary(&plays(now), today, |_| true, Some(&list));
         assert_eq!(card.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Ana", "Bo", "Cy"]);
