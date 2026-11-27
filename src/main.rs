@@ -55,6 +55,9 @@ mod shelf;
 mod shuffle;
 mod news;
 mod catalog;
+// The matcher of one artist's accounts, not yet used by any page (beta.11, phase 1).
+#[allow(dead_code)]
+mod kin;
 mod art;
 mod output;
 mod captions;
