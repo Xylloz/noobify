@@ -4068,6 +4068,22 @@ const STALLED: Duration = Duration::from_millis(1500);
 #[cfg(test)]
 pub(crate) static FAKE_DOWNLOAD: Mutex<Option<String>> = Mutex::new(None);
 
+/// In tests, the guard's waits (`FIRST_BYTES`, `STALLED`) for the fake download, in
+/// place of the usual: a test that is about the guard not stopping a download gives it
+/// longer than a busy PC can take to start one, so its answer never hangs on how long
+/// that took (see `fill`'s tests).
+#[cfg(test)]
+static GUARD_WAITS: Mutex<Option<(Duration, Duration)>> = Mutex::new(None);
+
+/// How long the guard waits for the first bytes, and for more once some came.
+fn guard_waits(quick: bool) -> (Duration, Duration) {
+    #[cfg(test)]
+    if let Some(waits) = *GUARD_WAITS.lock().unwrap() {
+        return waits;
+    }
+    (FIRST_BYTES[usize::from(!quick)], STALLED)
+}
+
 fn fill(cache: &Cache, source: &Source, quick: bool) {
     fill_by(cache, source, quick, None);
 }
@@ -4127,7 +4143,7 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limi
             // is stopped, rather than waited on for good (YouTube now and then holds a
             // download open without sending anything).
             scope.spawn(|| {
-                let first = FIRST_BYTES[usize::from(!quick)];
+                let (first, stalled) = guard_waits(quick);
                 let (mut seen, mut since) = (cache.bytes.load(Ordering::Relaxed), std::time::Instant::now());
                 while !over.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(200));
@@ -4135,7 +4151,7 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limi
                     if now != seen {
                         (seen, since) = (now, std::time::Instant::now());
                     }
-                    if since.elapsed() > if now == 0 { first } else { STALLED } {
+                    if since.elapsed() > if now == 0 { first } else { stalled } {
                         crate::trace(&format!("audio: yt-dlp sent nothing for {} s; stopped", since.elapsed().as_secs()));
                         cut.store(true, Ordering::Relaxed);
                         stop();
@@ -4862,11 +4878,14 @@ mod tests {
         Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default() }
     }
 
-    /// Runs `fill` with `fake` for yt-dlp; how long it took.
-    fn fill_with(cache: &Cache, fake: &str) -> Duration {
+    /// Runs `fill` with `fake` for yt-dlp, its guard waiting `waits` (for the first
+    /// bytes, and for more) or else as usual; how long it took.
+    fn fill_with(cache: &Cache, fake: &str, waits: Option<(Duration, Duration)>) -> Duration {
         *FAKE_DOWNLOAD.lock().unwrap() = Some(fake.to_owned());
+        *GUARD_WAITS.lock().unwrap() = waits;
         let begun = std::time::Instant::now();
         fill(cache, &Source::Video("test".into(), None), true);
+        *GUARD_WAITS.lock().unwrap() = None;
         let _ = std::fs::remove_file(&cache.path);
         begun.elapsed()
     }
@@ -4881,6 +4900,12 @@ mod tests {
     /// half on its own now and then takes several.)
     #[cfg(windows)]
     const STOPPED_BY: Duration = Duration::from_secs(30);
+    /// The guard's wait where it must not be what stops a download: as long as the
+    /// test gives it, so only a download not stopped otherwise ever meets it (starting
+    /// the fake one, or ending it, takes seconds now and then on a busy PC, longer
+    /// than the guard's usual wait in a test).
+    #[cfg(windows)]
+    const UNHURRIED: Duration = STOPPED_BY;
 
     // (One test, as the fake download is shared by all of them.)
     #[cfg(windows)]
@@ -4890,23 +4915,25 @@ mod tests {
         let _lock = crate::limits::tests::lock();
         // Sends nothing: stopped, saying why, rather than waited on for good.
         let silent = job("silent");
-        let took = fill_with(&silent, HANGS);
+        let took = fill_with(&silent, HANGS, None);
         assert!(took < STOPPED_BY, "took {took:?}");
         assert_eq!((silent.bytes.load(Ordering::Relaxed), silent.whole.load(Ordering::Relaxed)), (0, false));
         assert_eq!(*silent.why.lock().unwrap(), "YouTube didn't send this song in time");
         // Sends a little, then stalls: stopped, and what came is not the whole song.
+        // (However long its first bytes take to come.)
         let stalled = job("stalled");
-        let took = fill_with(&stalled, &format!("echo some audio & {HANGS}"));
+        let took = fill_with(&stalled, &format!("echo some audio & {HANGS}"), Some((UNHURRIED, STALLED)));
         assert!(took < STOPPED_BY, "took {took:?}");
         assert!(stalled.bytes.load(Ordering::Relaxed) > 0 && !stalled.whole.load(Ordering::Relaxed));
         // Sends it all and finishes: whole.
         let whole = job("whole");
-        fill_with(&whole, "echo all of the audio");
+        fill_with(&whole, "echo all of the audio", Some((UNHURRIED, UNHURRIED)));
         assert!(whole.bytes.load(Ordering::Relaxed) > 0 && whole.whole.load(Ordering::Relaxed));
         // Let go of while it says nothing: stopped then, by being let go of, not later
         // by the guard once it has waited its time for the first bytes.
         let dropped = Arc::new(job("dropped"));
         *FAKE_DOWNLOAD.lock().unwrap() = Some(HANGS.into());
+        *GUARD_WAITS.lock().unwrap() = Some((UNHURRIED, UNHURRIED));
         let running = dropped.clone();
         let filling = crate::pool::spawn(move || fill(&running, &Source::Video("test".into(), None), true));
         // (Let go of once it is under way, however long starting it takes here.)
@@ -4922,6 +4949,7 @@ mod tests {
         assert!(begun.elapsed() < STOPPED_BY, "took {:?}", begun.elapsed());
         assert_eq!(*dropped.why.lock().unwrap(), "", "stopped by the guard, not by being let go of");
         *FAKE_DOWNLOAD.lock().unwrap() = None;
+        *GUARD_WAITS.lock().unwrap() = None;
         let _ = std::fs::remove_file(&dropped.path);
     }
 

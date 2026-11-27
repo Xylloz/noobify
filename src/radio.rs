@@ -388,7 +388,12 @@ impl Asks {
     }
 
     fn take(&self) -> bool {
-        self.0.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
+        self.take_n(1)
+    }
+
+    /// `n` at once, or none if fewer are left.
+    fn take_n(&self, n: usize) -> bool {
+        self.0.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(n)).is_ok()
     }
 
     fn left(&self) -> usize {
@@ -410,15 +415,12 @@ fn some_at_a_time<T: Send>(jobs: Vec<Box<dyn FnOnce() -> T + Send + '_>>) -> Vec
     out
 }
 
-/// A song known by artist and title, made playable: the catalogue's record of it, or
-/// else its upload on YouTube while the station may still ask YouTube, or else on
+/// A song known by artist and title and not in the catalogue, made playable: its
+/// upload on YouTube when the station may ask YouTube for it (`ask`), or else on
 /// SoundCloud (by the same artist, so a search's nearest miss does not pass for it).
-fn playable(src: &impl Sources, asks: &Asks, artist: &str, title: &str) -> Option<Track> {
+fn uploaded(src: &impl Sources, ask: bool, artist: &str, title: &str) -> Option<Track> {
     let query = format!("{artist} {title}");
-    if let Some(t) = src.record(artist, title) {
-        return Some(t);
-    }
-    if asks.take() {
+    if ask {
         return src.search(&query).into_iter().next();
     }
     let want = crate::catalog::readings(artist);
@@ -434,6 +436,14 @@ fn playable(src: &impl Sources, asks: &Asks, artist: &str, title: &str) -> Optio
 /// to make playable.
 fn gather(src: &impl Sources, seed: &Track, station: &(dyn Fn() -> Vec<Track> + Sync), asks: &Asks, turn: usize, picks: usize) -> Found {
     let (artist, title, _) = crate::lyrics::wanted(seed);
+    // YouTube's asks go out in a set order, never to whichever lookup gets there first
+    // (which made the same answers give a different station from run to run): what
+    // YouTube plays after the seed first, then Last.fm's picks the catalogue lacks, in
+    // their order. A song from elsewhere takes two (its upload, then what plays after
+    // it) or none, as the one alone would find nothing to play.
+    let sound = crate::youtube::is_sound(&seed.uri);
+    let video = crate::youtube::is_video(&seed.uri);
+    let after_asked = sound || asks.take_n(if video { 1 } else { 2 });
     let (listeners, after, catalogue, (own, adjacent), spotify) = crate::pool::scope(|s| {
         let listeners = s.spawn(|| {
             let pairs = src.similar_tracks(&artist, &title);
@@ -444,25 +454,40 @@ fn gather(src: &impl Sources, seed: &Track, station: &(dyn Fn() -> Vec<Track> + 
                 pairs
             };
             pairs.truncate(picks);
+            // The catalogue's records first, side by side; then YouTube's asks for
+            // those it hasn't, in order; then their uploads, side by side.
+            let jobs: Vec<Box<dyn FnOnce() -> (usize, Option<Track>) + Send>> = pairs
+                .iter()
+                .enumerate()
+                .map(|(i, (a, t))| -> Box<dyn FnOnce() -> (usize, Option<Track>) + Send> { Box::new(move || (i, if t.is_empty() { src.best_of(a) } else { src.record(a, t) })) })
+                .collect();
+            let mut found: Vec<Option<Track>> = vec![None; pairs.len()];
+            for (i, t) in some_at_a_time(jobs) {
+                found[i] = t;
+            }
             let jobs: Vec<Box<dyn FnOnce() -> Option<Track> + Send>> = pairs
                 .into_iter()
-                .map(|(a, t)| -> Box<dyn FnOnce() -> Option<Track> + Send> { Box::new(move || if t.is_empty() { src.best_of(&a) } else { playable(src, asks, &a, &t) }) })
+                .zip(found)
+                .map(|((a, t), found)| -> Box<dyn FnOnce() -> Option<Track> + Send> {
+                    if found.is_some() || t.is_empty() {
+                        return Box::new(move || found);
+                    }
+                    let ask = asks.take();
+                    Box::new(move || uploaded(src, ask, &a, &t))
+                })
                 .collect();
             some_at_a_time(jobs).into_iter().flatten().collect::<Vec<Track>>()
         });
         let after = s.spawn(|| {
-            if crate::youtube::is_sound(&seed.uri) {
-                return src.after(seed);
-            }
-            if crate::youtube::is_video(&seed.uri) {
-                return if asks.take() { src.after(seed) } else { Vec::new() };
-            }
-            // A song from elsewhere: what YouTube plays after its upload.
-            if !asks.take() {
+            if !after_asked {
                 return Vec::new();
             }
+            if sound || video {
+                return src.after(seed);
+            }
+            // A song from elsewhere: what YouTube plays after its upload.
             let upload = src.search(&format!("{artist} {title}")).into_iter().find(|t| same(&who(t), &who(seed)));
-            upload.filter(|_| asks.take()).map(|t| src.after(&t)).unwrap_or_default()
+            upload.map(|t| src.after(&t)).unwrap_or_default()
         });
         let catalogue = s.spawn(|| src.station_of(seed));
         let around = s.spawn(|| src.around(seed, turn));
