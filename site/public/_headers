@@ -9,6 +9,13 @@
 /img/*
   Cache-Control: public, max-age=2592000
 
+# The clips are refilmed under the same names: kept, but asked after each time (an
+# unchanged one comes back as a 304, nothing sent), so a new take is seen at once and
+# never an old film in a new page's box.
+/img/clips/*
+  ! Cache-Control
+  Cache-Control: public, no-cache
+
 /fonts/*
   Cache-Control: public, max-age=31536000, immutable
 

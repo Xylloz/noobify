@@ -17,6 +17,10 @@
   // A theme the page was painted in (the home page's picker) wins over the system's.
   const tone = () => (root.dataset.theme ? (root.dataset.theme === "light" ? "light" : "dark") : day.matches ? "light" : "dark");
 
+  // Which take the clips are: raised whenever they are refilmed (with the ?v= of the
+  // posters in the pages), so a browser holding an older take asks for the new one.
+  const TAKE = "2";
+
   const clips = [];
 
   // The clip's video in the colours wanted, from where it had got to.
@@ -31,7 +35,7 @@
       ...[
         ["webm", "video/webm"],
         ["mp4", "video/mp4"],
-      ].map(([ext, type]) => Object.assign(document.createElement("source"), { src: `${base}.${ext}`, type })),
+      ].map(([ext, type]) => Object.assign(document.createElement("source"), { src: `${base}.${ext}?v=${TAKE}`, type })),
     );
     c.video.load();
     if (at) c.video.addEventListener("loadedmetadata", () => (c.video.currentTime = at), { once: true });
