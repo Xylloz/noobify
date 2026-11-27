@@ -118,6 +118,9 @@ impl Ticket {
 /// `later`, with a ticket for hurrying it.
 pub fn queued(pri: Pri, job: impl FnOnce() + Send + 'static) -> Ticket {
     start();
+    // (What the work is for goes with it, see `limits::Tag`.)
+    let tag = crate::limits::tag();
+    let job = move || crate::limits::with_tag(tag, job);
     let cell: std::sync::Arc<Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>> = std::sync::Arc::new(Mutex::new(Some(Box::new(job))));
     let mine = cell.clone();
     let queue = if pri == Pri::Soon { &SOON } else { &IDLE };

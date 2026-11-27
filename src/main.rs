@@ -2862,7 +2862,7 @@ impl App {
         }
         jobs::later(jobs::Pri::Soon, {
             let words = words.clone();
-            move || drop(youtube::search_songs(&words))
+            move || crate::limits::area("search", || drop(youtube::search_songs(&words)))
         });
         if self.no_spotify || self.api.as_ref().is_some_and(|a| !a.connected()) {
             jobs::later(jobs::Pri::Soon, move || drop(catalog::search(&words)));
@@ -2886,6 +2886,15 @@ impl App {
         let on_screen = pri.is_none();
         let radio = move |uri: &str| player.as_ref().ok_or("Audio is unavailable".to_owned()).and_then(|p| p.radio(uri));
         let mut finished = PageDone(Some((tx.clone(), ctx.clone(), id)));
+        // What the page's requests are for, for counting them (see `limits::wanted`).
+        let area = match &nav {
+            Nav::Home => "home",
+            Nav::YouTube(u) if u == "crates:dig" => if on_screen { "dig" } else { "dig.ahead" },
+            Nav::YouTube(u) if u.starts_with("crate") => "crates",
+            Nav::Radio(_) => "radio",
+            Nav::Search(_) => "search",
+            _ => "page",
+        };
         let run = move || {
             let send = |m: Msg| {
                 // Something to show: queued work need hold back no longer.
@@ -3539,6 +3548,7 @@ impl App {
             send(Msg::Done(id, result));
             finished.said();
         };
+        let run = move || crate::limits::area(area, run);
         match pri {
             None => {
                 crate::pool::spawn(run);

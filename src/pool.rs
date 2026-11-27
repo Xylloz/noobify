@@ -109,8 +109,10 @@ where
     T: Send + 'static,
 {
     let (tx, rx) = mpsc::sync_channel(1);
+    // (What the work is for goes with it, see `limits::Tag`.)
+    let tag = crate::limits::tag();
     run(Box::new(move || {
-        let _ = tx.send(catch_unwind(AssertUnwindSafe(f)));
+        let _ = tx.send(catch_unwind(AssertUnwindSafe(|| crate::limits::with_tag(tag, f))));
     }));
     Handle(rx)
 }
@@ -156,8 +158,9 @@ impl<'scope> Scope<'scope, '_> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.data.left.lock().unwrap_or_else(|e| e.into_inner()).0 += 1;
         let data = self.data.clone();
+        let tag = crate::limits::tag();
         let job: Box<dyn FnOnce() + Send + 'scope> = Box::new(move || {
-            let got = catch_unwind(AssertUnwindSafe(f));
+            let got = catch_unwind(AssertUnwindSafe(|| crate::limits::with_tag(tag, f)));
             // A panic is counted before it can be joined: `join` takes it off again, and
             // counted after, a quick join took it off a count it wasn't on yet.
             if got.is_err() {

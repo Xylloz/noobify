@@ -340,6 +340,9 @@ impl Limiter {
     /// Offline (see `net`), nothing is sent either, and it is no refusal: the hold
     /// stays as it was.
     pub fn gate(&'static self) -> Result<Pass, Limited> {
+        // Counted before anything can turn it away: a sealed run then counts what it
+        // would have asked (see `wanted`).
+        want(self.name);
         if !crate::net::up() {
             return Err(Limited { service: self.name, minutes: 0, offline: true });
         }
@@ -547,6 +550,107 @@ fn nothing() {}
 static PRETEND: Mutex<Vec<(String, u64, u64)>> = Mutex::new(Vec::new());
 
 use crate::net::sealed;
+
+/// What a piece of work asking a service is for, carried along to the threads and
+/// queued jobs it starts (see `pool` and `jobs`): the part of noobify (`area`: Home, the
+/// Dig made ahead, the crates, a radio, a search) and what in it (`what`: a crate's
+/// cover, a crate's songs…). Only for counting what is asked (see `wanted`); nothing
+/// is decided by it.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Tag {
+    pub area: &'static str,
+    pub what: &'static str,
+    /// Which part of `what` ("search", "lists", "browse").
+    pub part: &'static str,
+    /// A YouTube player check (see `youtube::player_check`): counted apart from the
+    /// lookups, as they have their own allowance.
+    pub check: bool,
+    /// A test's own run, so tests beside it count (and keep answers) apart.
+    pub run: u64,
+}
+
+impl Tag {
+    /// "home.cover", "dig.ahead.gems.search"; "other…" for work no one labelled.
+    pub fn label(&self) -> String {
+        let area = if self.area.is_empty() { "other" } else { self.area };
+        let mut l = [area, self.what, self.part].iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(".");
+        if self.check {
+            l.push_str(" (check)");
+        }
+        l
+    }
+}
+
+thread_local!(static TAG: std::cell::Cell<Tag> = const { std::cell::Cell::new(Tag { area: "", what: "", part: "", check: false, run: 0 }) });
+
+/// This thread's tag.
+pub fn tag() -> Tag {
+    TAG.get()
+}
+
+/// Runs `f` under `tag`, then puts back the one before.
+pub fn with_tag<R>(tag: Tag, f: impl FnOnce() -> R) -> R {
+    struct Back(Tag);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            TAG.set(self.0);
+        }
+    }
+    let _back = Back(TAG.replace(tag));
+    f()
+}
+
+/// Runs `f` as work for `area` ("home", "dig.ahead", "crates"…).
+pub fn area<R>(area: &'static str, f: impl FnOnce() -> R) -> R {
+    with_tag(Tag { area, what: "", part: "", ..tag() }, f)
+}
+
+/// Runs `f` as `what` of the area it is in ("cover", "gems"…).
+pub fn labelled<R>(what: &'static str, f: impl FnOnce() -> R) -> R {
+    with_tag(Tag { what, part: "", ..tag() }, f)
+}
+
+/// Runs `f` as one part of what it is labelled ("search", "lists", "browse").
+pub fn part<R>(part: &'static str, f: impl FnOnce() -> R) -> R {
+    with_tag(Tag { part, ..tag() }, f)
+}
+
+/// Runs `f` as a YouTube player check.
+pub fn checking<R>(f: impl FnOnce() -> R) -> R {
+    with_tag(Tag { check: true, ..tag() }, f)
+}
+
+/// Requests wanted of each service so far, by label: every one that came to a gate,
+/// let through or not (by the test's run in the tests). Kept in dev builds and the
+/// tests only; a public build counts nothing. Pictures (`i.ytimg.com`) never come to a
+/// gate, so this is not all the traffic, only the requests a service limits.
+#[cfg(any(test, feature = "dev"))]
+static WANTED: Mutex<Vec<(u64, &'static str, String, usize)>> = Mutex::new(Vec::new());
+
+fn want(service: &'static str) {
+    #[cfg(any(test, feature = "dev"))]
+    {
+        let tag = tag();
+        let label = tag.label();
+        crate::trace(&format!("limits: wanted {service} {label}"));
+        let mut all = WANTED.lock().unwrap_or_else(|e| e.into_inner());
+        match all.iter_mut().find(|(run, s, l, _)| *run == tag.run && *s == service && *l == label) {
+            Some(found) => found.3 += 1,
+            None => all.push((tag.run, service, label, 1)),
+        }
+    }
+    #[cfg(not(any(test, feature = "dev")))]
+    let _ = service;
+}
+
+/// How many requests of `service` this thread's run (see `Tag::run`) wanted, by label.
+#[cfg(any(test, feature = "dev"))]
+pub fn wanted(service: &str) -> Vec<(String, usize)> {
+    let run = tag().run;
+    let mut found: Vec<(String, usize)> = WANTED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(r, s, ..)| *r == run && *s == service).map(|(_, _, l, n)| (l.clone(), *n)).collect();
+    found.sort();
+    found
+}
 
 /// Reads `--pretend-limit` (once, at the start).
 pub fn pretend_from_args() {

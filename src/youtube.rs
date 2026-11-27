@@ -284,6 +284,12 @@ pub(crate) fn kept<T: serde::Serialize + serde::de::DeserializeOwned>(name: &str
 }
 
 fn kept_file(name: &str) -> std::path::PathBuf {
+    // (A test's own run keeps its answers apart from every other's.)
+    #[cfg(test)]
+    let name = &match crate::limits::tag().run {
+        0 => name.to_owned(),
+        run => format!("{run}|{name}"),
+    };
     let mut hash = 0xcbf29ce484222325u64;
     name.bytes().for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
     config::dir().join("pages").join(format!("sc-{hash:016x}.json"))
@@ -1282,7 +1288,7 @@ fn music_lists(lists: Vec<Card>) -> Vec<Card> {
             .map(|l| {
                 s.spawn(move || {
                     let cover = l.art.as_deref().and_then(|a| a.split("/vi/").nth(1)).and_then(|a| a.split('/').next()).filter(|id| id.len() == 11).map(str::to_owned);
-                    cover.or_else(|| playlist_counted(&l.id).first().map(|(t, _)| video_id(t)))
+                    cover.or_else(|| crate::limits::part("browse", || playlist_counted(&l.id)).first().map(|(t, _)| video_id(t)))
                 })
             })
             .collect();
@@ -1513,6 +1519,10 @@ pub struct HomeShelves {
 /// Builds Home's YouTube shelves from the songs played lately (`seeds`, newest first,
 /// from either service) and the videos saved here. Everything is asked for at once.
 pub fn home_shelves(seeds: &[Track]) -> HomeShelves {
+    crate::limits::labelled("shelves", || home_shelves_now(seeds))
+}
+
+fn home_shelves_now(seeds: &[Track]) -> HomeShelves {
     let saved = saved();
     let lead = |t: &Track| t.artists.split([',', '&']).next().unwrap_or_default().trim().to_lowercase();
     let heard: std::collections::HashSet<String> = seeds.iter().chain(&saved).map(lead).collect();
@@ -2041,10 +2051,23 @@ pub(crate) fn yt_dlp(pass: &crate::limits::Pass) -> Command {
 /// its picture servers aside, which are not what it limits). A refusal closes the
 /// gate: "Too Many Requests", or a player's "confirm you're not a bot" (which, for one
 /// video alone, is that video's: see `note_refusal`). None when it couldn't be asked.
+/// What a test's own run (see `limits::Tag::run`) is answered by, in place of YouTube:
+/// the address and what was sent, to the answer. Every other test still gets none.
+#[cfg(test)]
+pub(crate) static ANSWERS: Mutex<Option<fn(&str, Option<&Value>) -> Option<Value>>> = Mutex::new(None);
+
 pub(crate) fn ask_youtube(pass: &crate::limits::Pass, url: &str, body: Option<&Value>, secs: u64) -> Option<Value> {
     if cfg!(test) {
         #[cfg(test)]
-        gate_tests::reached(pass.service());
+        {
+            gate_tests::reached(pass.service());
+            // A test's own run may be answered from its fixtures (see `ANSWERS`).
+            if crate::limits::tag().run != 0 {
+                if let Some(answer) = *ANSWERS.lock().unwrap() {
+                    return answer(url, body);
+                }
+            }
+        }
         return None;
     }
     let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(secs))).http_status_as_error(false).build());
@@ -2119,7 +2142,7 @@ pub enum Spend<'a> {
 /// `CHECKS_A_SONG`.
 pub(crate) fn player_check_for(spend: Spend) -> Option<crate::limits::Pass> {
     let Spend::Playing(uri) = spend else { return player_check(CHECKS_KEPT_FOR_SONGS) };
-    let pass = crate::limits::YOUTUBE.gate().ok()?;
+    let pass = crate::limits::checking(|| crate::limits::YOUTUBE.gate()).ok()?;
     CHECKS.with(|checks, now| take_song_check(checks, now, uri)).then_some(pass)
 }
 
@@ -2173,8 +2196,17 @@ fn checks_left(kept: usize) -> usize {
 /// 40 minutes while the songs themselves would have come as usual). Not when no more
 /// than `kept` of the hour's are left (see `CHECKS_KEPT_FOR_SONGS`).
 pub(crate) fn player_check(kept: usize) -> Option<crate::limits::Pass> {
-    let pass = crate::limits::YOUTUBE.gate().ok()?;
+    let pass = crate::limits::checking(|| crate::limits::YOUTUBE.gate()).ok()?;
     CHECKS.with(|checks, now| take_check(checks, now, kept)).then_some(pass)
+}
+
+/// Runs `f` with the hour's player checks all there, then puts back the hour as it was.
+#[cfg(test)]
+pub(crate) fn with_fresh_checks<R>(f: impl FnOnce() -> R) -> R {
+    let kept = CHECKS.with(|checks, _| std::mem::take(checks));
+    let got = f();
+    CHECKS.with(|checks, _| *checks = kept);
+    got
 }
 
 fn checks_refused() {
