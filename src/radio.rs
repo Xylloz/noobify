@@ -221,15 +221,64 @@ fn lists() -> &'static Mutex<HashMap<String, Vec<Track>>> {
 /// when at hand.
 pub fn list_card(kind: &str, id: &str, name: &str, art: Option<String>, songs: Option<&[Track]>) -> Card {
     let card = Card { id: format!("radio:{kind}:{id}"), name: format!("{name} Radio"), sub: name.to_owned(), art, date: String::new(), by: Vec::new(), added: 0 };
-    if let Some(songs) = songs.filter(|s| !s.is_empty()) {
+    if let Some(songs) = songs {
         keep_list(&card, songs.to_vec());
     }
     card
 }
 
-/// A list's songs, for its radio card, once fetched.
+/// Whether a song can be what a radio is found around: it is known by its artist and
+/// its title. (A file with no tags says neither, nor does Spotify's "Local file".)
+pub fn usable(t: &Track) -> bool {
+    !t.uri.is_empty() && !t.name.trim().is_empty() && who(t).iter().any(|a| !a.is_empty())
+}
+
+/// Why a list's radio has nothing to start from.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Bare {
+    /// No songs in it (yet).
+    Empty,
+    /// Songs, but none known by artist and title.
+    Unknown,
+    /// Its songs are still coming in (Liked Songs while the library is brought in).
+    Coming,
+}
+
+/// What a list's radio can start from: `None` when one of `songs` will do (one is
+/// enough), else why not. `coming`: more of the list is on the way.
+pub fn bare(songs: &[Track], coming: bool) -> Option<Bare> {
+    if songs.iter().any(usable) {
+        None
+    } else if coming {
+        Some(Bare::Coming)
+    } else if songs.is_empty() {
+        Some(Bare::Empty)
+    } else {
+        Some(Bare::Unknown)
+    }
+}
+
+impl Bare {
+    /// What the radio page says, in two lines: what's so, and what to do about it.
+    /// `name`: the list's.
+    pub fn words(self, name: &str) -> (String, String) {
+        match self {
+            Bare::Empty => (format!("{name} has no songs yet."), "Its radio is found around the songs in it: put a few in and come back.".to_owned()),
+            Bare::Unknown => (format!("None of the songs in {name} say who they're by."), "Its radio is found around songs known by their artist and title. Fill those in (Edit details, in a file's menu), or try another list's radio.".to_owned()),
+            Bare::Coming => (format!("{name} is still coming in."), "Its radio is found around the songs in it, so it can start once the first of them are here. Try again in a moment.".to_owned()),
+        }
+    }
+}
+
+/// A list's songs, for its radio card, once fetched. Only a list a radio can start
+/// from is kept: one empty, or not in yet, is fetched again when its radio is opened.
 pub fn keep_list(c: &Card, songs: Vec<Track>) {
-    lists().lock().unwrap().insert(c.id.clone(), songs);
+    let mut lists = lists().lock().unwrap();
+    if bare(&songs, false).is_none() {
+        lists.insert(c.id.clone(), songs);
+    } else {
+        lists.remove(&c.id);
+    }
 }
 
 /// A list's songs, if known.
@@ -492,7 +541,7 @@ fn lead_of(songs: &[Track]) -> Vec<String> {
 /// so they come from all through it, from each the one played most here (the first of
 /// those, if none was), by an artist not picked yet while there is one.
 fn list_seeds(songs: &[Track], plays: &HashMap<String, u32>, n: usize) -> Vec<Track> {
-    let usable: Vec<&Track> = songs.iter().filter(|t| !t.uri.is_empty() && !t.name.is_empty()).collect();
+    let usable: Vec<&Track> = songs.iter().filter(|t| usable(t)).collect();
     let n = n.min(usable.len());
     let played = |t: &Track| plays.get(&song_of(t)).copied().unwrap_or(0);
     let mut out: Vec<&Track> = Vec::new();
@@ -1056,6 +1105,37 @@ mod tests {
         assert!((3..=LIST_OWN.1).contains(&share), "{share} of {LENGTH} by the album's artist");
         assert!(out.first().is_some_and(|t| t.artists != "Albumy"), "it starts with a neighbour");
         assert!(!out.iter().any(|t| t.name == "Track 2"));
+    }
+
+    #[test]
+    fn a_list_with_nothing_to_go_on_says_why_and_one_song_is_enough() {
+        let src = Fake::default();
+        // Nothing in it, or nothing known by artist and title: why, and no radio from nothing.
+        assert_eq!(bare(&[], false), Some(Bare::Empty));
+        let untagged = Track { uri: "file:///C:/Music/track01.mp3".into(), name: "track01".into(), ..Default::default() };
+        let local = Track { uri: "spotify:local::::".into(), name: "Local file".into(), ..Default::default() };
+        let nameless = of("deezer:x".into(), String::new(), "Someone".into());
+        assert!(!usable(&untagged) && !usable(&local) && !usable(&nameless));
+        assert_eq!(bare(&[untagged.clone(), local.clone()], false), Some(Bare::Unknown));
+        assert!(list_seeds(&[untagged.clone(), local.clone()], &HashMap::new(), LIST_SEEDS).is_empty());
+        // Still coming in: not said to be empty too early.
+        assert_eq!(bare(&[], true), Some(Bare::Coming));
+        assert_eq!(bare(&[untagged.clone()], true), Some(Bare::Coming));
+        let (said, _) = Bare::Empty.words("Road trip");
+        assert!(said.contains("Road trip"));
+        // One song, or two, known by artist and title: a radio, and none of the list's own.
+        let one = vec![of("deezer:only".into(), "Only Song".into(), "Solo".into())];
+        assert_eq!(bare(&one, true), None);
+        let out = list_station(&src, &one, &HashMap::new(), &none, allowance(Pace::Calm, true), 0);
+        assert!(out.len() >= 10, "{}", out.len());
+        assert!(!out.iter().any(|t| t.uri == one[0].uri || t.name == "Only Song"));
+        // The usable among the rest are what it's found around.
+        let two = vec![untagged, of("deezer:a".into(), "First".into(), "Duo".into()), local, of("deezer:b".into(), "Second".into(), "Pair".into())];
+        assert_eq!(bare(&two, false), None);
+        let seeds = list_seeds(&two, &HashMap::new(), LIST_SEEDS);
+        assert_eq!(seeds.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["First", "Second"]);
+        let out = list_station(&src, &two, &HashMap::new(), &none, allowance(Pace::Calm, true), 0);
+        assert!(out.len() >= 10 && !out.iter().any(|t| two.iter().any(|l| l.uri == t.uri)));
     }
 
     #[test]

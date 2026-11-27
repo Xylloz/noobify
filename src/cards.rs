@@ -90,12 +90,15 @@ pub struct Place {
     pub own: bool,
     /// In the library's list, pinned or not.
     pub pinned: Option<bool>,
+    /// Known to hold no song a radio could start from (see `App::radio_bare`): no
+    /// radio is offered, as a song's menu leaves out what doesn't apply.
+    pub bare: bool,
 }
 
 /// A card's menu, in its one order: its radio, then what makes it one's own (its
 /// name, its cover), then its place in the library.
 pub fn menu(kind: Kind, place: &Place) -> Vec<CardAction> {
-    let mut out: Vec<CardAction> = RadioOf::of(kind).map(Radio).into_iter().collect();
+    let mut out: Vec<CardAction> = RadioOf::of(kind).filter(|_| !place.bare).map(Radio).into_iter().collect();
     if place.own {
         out.extend([Rename, ChangeCover]);
     }
@@ -131,9 +134,12 @@ mod tests {
         assert_eq!(menu(Kind::YtList, &Place::default()), [Radio(RadioOf::Playlist)]);
         assert_eq!(menu(Kind::Liked, &Place { pinned: Some(false), ..Default::default() }), [Radio(RadioOf::Playlist), Pin]);
         // In the library: one made here, and one of Spotify's.
-        assert_eq!(menu(Kind::Playlist, &Place { own: true, pinned: Some(true) }), [Radio(RadioOf::Playlist), Rename, ChangeCover, Unpin, Delete]);
-        assert_eq!(menu(Kind::Playlist, &Place { own: false, pinned: Some(false) }), [Radio(RadioOf::Playlist), Pin, RemoveFromLibrary]);
-        assert_eq!(menu(Kind::YtList, &Place { own: false, pinned: Some(false) }), [Radio(RadioOf::Playlist), Pin]);
+        assert_eq!(menu(Kind::Playlist, &Place { own: true, pinned: Some(true), bare: false }), [Radio(RadioOf::Playlist), Rename, ChangeCover, Unpin, Delete]);
+        assert_eq!(menu(Kind::Playlist, &Place { own: false, pinned: Some(false), bare: false }), [Radio(RadioOf::Playlist), Pin, RemoveFromLibrary]);
+        assert_eq!(menu(Kind::YtList, &Place { own: false, pinned: Some(false), bare: false }), [Radio(RadioOf::Playlist), Pin]);
+        // A list known to have nothing a radio could start from offers none.
+        assert_eq!(menu(Kind::Playlist, &Place { own: true, pinned: Some(false), bare: true }), [Rename, ChangeCover, Pin, Delete]);
+        assert!(menu(Kind::Liked, &Place { bare: true, ..Default::default() }).is_empty());
         // A video's card and a radio's own have no radio of their own.
         assert!(menu(Kind::YtVideo, &Place::default()).is_empty() && menu(Kind::Radio, &Place::default()).is_empty());
     }

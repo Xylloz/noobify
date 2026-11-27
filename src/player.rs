@@ -2486,6 +2486,12 @@ pub(crate) async fn tracks_or_gaps(session: &Session, uris: &[SpotifyUri]) -> Ve
 /// the playback session room for the music itself.
 static LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(16);
 
+/// Of these songs, the Spotify ones looked up before, as they were, in order; the
+/// others left out. Asks nothing.
+pub(crate) fn known_tracks(uris: &[String]) -> Vec<Track> {
+    with_known(|known| uris.iter().filter_map(|u| known.get(u).cloned()).collect())
+}
+
 /// Of these songs, the Spotify ones not looked up yet, each once.
 pub(crate) fn unknown(uris: &[String]) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();

@@ -1729,6 +1729,11 @@ pub fn saved() -> Vec<Track> {
     SAVED.read(Vec::clone)
 }
 
+/// Whether any song liked here could start a radio (see `radio::usable`).
+pub fn saved_usable() -> bool {
+    SAVED.read(|s| s.iter().any(crate::radio::usable))
+}
+
 /// When each song in `saved` (newest first) was liked here, in unix seconds, so the
 /// Liked Songs page can put them among Spotify's liked songs by date. Kept beside the
 /// list since this, in `liked-times.json`. A song liked before has no time of its own:
@@ -1800,6 +1805,12 @@ pub fn edit_every_extra(mut change: impl FnMut(&mut Track)) {
 /// The YouTube songs added to the playlist `id`, oldest first.
 pub fn extras(id: &str) -> Vec<Track> {
     EXTRAS.read(|all| all.get(id).cloned().unwrap_or_default())
+}
+
+/// Whether any song added to the playlist `id` here could start a radio (see
+/// `radio::usable`).
+pub fn extras_usable(id: &str) -> bool {
+    EXTRAS.read(|all| all.get(id).is_some_and(|list| list.iter().any(crate::radio::usable)))
 }
 
 /// The playlists `uri` was added to here, by id.

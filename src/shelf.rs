@@ -488,6 +488,11 @@ pub fn forget_liked() {
     *LIKED.locked() = None;
 }
 
+/// How many songs are liked on Spotify, as last read (`None`: not read yet this run).
+pub fn liked_count() -> Option<usize> {
+    LIKED.locked().as_ref().map(|l| l.1.len())
+}
+
 /// `liked_shared` with when each was liked.
 pub fn liked_timed_shared(player: &crate::player::PlayerHandle) -> Result<std::sync::Arc<Vec<(String, u64)>>, String> {
     liked_shared(player)?;

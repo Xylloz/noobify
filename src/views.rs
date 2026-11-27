@@ -1468,6 +1468,8 @@ impl App {
         let mut pinned_rows: Vec<(Rect, Pin)> = Vec::new();
         let pointer = ctx.pointer_interact_pos();
         let mut drop_at = None;
+        // (For which lists have a radio to offer: see `App::radio_bare`.)
+        let (demo, no_spotify) = (self.demo, self.no_spotify);
         let area = egui::ScrollArea::vertical().id_salt("library").auto_shrink([false, false]).scroll_bar_visibility(bar).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             if wanted(Kind::Playlist) {
@@ -1476,14 +1478,18 @@ impl App {
                 if liked.clicked() {
                     open = Some(Nav::Liked);
                 }
-                liked.context_menu(|ui| {
-                    for a in crate::cards::menu(Kind::Liked, &crate::cards::Place::default()) {
-                        if crate::cards::item(ui, a).clicked() {
-                            open = crate::list_radio(Kind::Liked, &liked_card(), None).map(Nav::Radio);
-                            ui.close();
+                // (Its only line is its radio: nothing liked yet, no menu.)
+                let menu = crate::cards::menu(Kind::Liked, &crate::cards::Place { bare: crate::radio_bare(Kind::Liked, &liked_card(), demo, no_spotify), ..Default::default() });
+                if !menu.is_empty() {
+                    liked.context_menu(|ui| {
+                        for a in menu {
+                            if crate::cards::item(ui, a).clicked() {
+                                open = crate::list_radio(Kind::Liked, &liked_card(), None).map(Nav::Radio);
+                                ui.close();
+                            }
                         }
-                    }
-                });
+                    });
+                }
             }
             for (i, (kind, key, c)) in listed.into_iter().enumerate() {
                 let is_pinned = i < pins;
@@ -1513,7 +1519,7 @@ impl App {
                     // A playlist made here can be renamed and given a cover from here too;
                     // one made here is deleted, one of Spotify's only leaves this list.
                     use crate::cards::CardAction as Do;
-                    let place = crate::cards::Place { own: kind == Kind::Playlist && crate::library::is_own(&c.id), pinned: Some(is_pinned) };
+                    let place = crate::cards::Place { own: kind == Kind::Playlist && crate::library::is_own(&c.id), pinned: Some(is_pinned), bare: crate::radio_bare(kind, c, demo, no_spotify) };
                     for a in crate::cards::menu(kind, &place) {
                         if !crate::cards::item(ui, a).clicked() {
                             continue;
@@ -1648,7 +1654,8 @@ impl App {
     /// Songs, a crate, a YouTube or SoundCloud playlist): the kind of list, and the
     /// radio's card (see `radio::list_card`).
     fn page_radio(&self) -> Option<(Kind, Card)> {
-        if self.page.tracks.is_empty() {
+        // (None while none of its songs could start one: see `radio::bare`.)
+        if !self.page.tracks.iter().any(crate::radio::usable) {
             return None;
         }
         let id = |id: &str| Card { id: id.to_owned(), ..Default::default() };
@@ -1986,8 +1993,11 @@ impl App {
                                     if let Some((kind, card)) = &radio {
                                         let of = crate::cards::RadioOf::of(*kind).unwrap_or(crate::cards::RadioOf::Playlist);
                                         if crate::cards::item(ui, crate::cards::CardAction::Radio(of)).clicked() {
-                                            // Found around the songs as the page has them.
-                                            crate::radio::keep_list(card, self.page.tracks.clone());
+                                            // Found around the songs as the page has them, once
+                                            // all are in: else fetched whole as it opens.
+                                            if !self.loading {
+                                                crate::radio::keep_list(card, self.page.tracks.clone());
+                                            }
                                             act = Some(Act::Open(Nav::Radio(card.clone())));
                                             ui.close();
                                         }
@@ -2170,6 +2180,17 @@ impl App {
                         ui.label(RichText::new("Finding songs like this…").size(15.0));
                     });
                     ui.label(RichText::new("Similar songs and artists, from everywhere noobify finds music. They appear here in a few seconds.").color(p.dim));
+                } else if let Some((said, advice)) = self.page.note.split_once('\n') {
+                    // A list's radio with nothing to start from: why (see `radio::Bare`),
+                    // and a way to look again only when more of it is on the way.
+                    ui.label(RichText::new(said).size(15.0));
+                    ui.label(RichText::new(advice).color(p.dim));
+                    if advice == crate::radio::Bare::Coming.words("").1 {
+                        ui.add_space(6.0);
+                        if ui.button("Try again").clicked() {
+                            act = self.nav.clone().map(Act::Reload);
+                        }
+                    }
                 } else {
                     ui.label(RichText::new("No songs like this came up.").size(15.0));
                     ui.label(RichText::new("Nowhere answered with any just now, or the song is not known there. Try again in a moment.").color(p.dim));
@@ -2501,7 +2522,7 @@ impl App {
                         // Its radio, wherever it is; on Home, what it says shapes what
                         // Home, the crates and Up next put forward. (Nothing to turn down in
                         // the listener's own lists, Jump back in's included, or a radio.)
-                        let radio = crate::cards::menu(kind, &crate::cards::Place::default());
+                        let radio = crate::cards::menu(kind, &crate::cards::Place { bare: self.radio_bare(kind, c), ..Default::default() });
                         let own = kind == Kind::Liked || kind == Kind::Playlist && s.kind != Kind::Playlist;
                         let pass = is_home && s.kind != Kind::Liked && !own && kind != Kind::Radio;
                         if c.id.starts_with("crates:") || (radio.is_empty() && !pass) {
