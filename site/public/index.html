@@ -337,22 +337,27 @@
         </article>
       </div>
 
-      <!-- Draft: the music video clip. One run on a home connection, the song never
-           played before in that profile; the number is that run's, from the
-           double-click to the first frame of the video on screen. -->
+      <!-- The music video clip, in Theater mode: two runs on a home connection (dark,
+           then light an hour later), the song never played before in that profile. Each
+           caption is its own run's number, from the double-click to the first frame of
+           the video on screen; the wait before it plays at 4x, marked so. -->
       <div class="row r-one">
         <article class="tile t-video reveal">
           <div class="tile-copy">
             <p class="tag">Music videos</p>
             <h3>The video finds you.</h3>
-            <p>Play a song and noobify looks for its official music video by itself, checks it against the record and lines it up, the lyrics beside it and the visualiser underneath. In the clip it's on screen 7.3 seconds after the double-click, on a home connection, the first time the song is ever played.</p>
+            <p>Play a song and noobify looks for its official music video by itself, checks it against the record and lines it up with what you're hearing. Theater mode gives it the room, the lyrics beside it; switch Theater off and the visualiser comes back underneath. In the clip it's on screen 10 to 12 seconds after the double-click (each take shows its own time), the first time the song is ever played, on a home connection.</p>
           </div>
-          <div class="clip clip-video" data-clip="video" data-tone="dark">
+          <div class="clip clip-video" data-clip="video">
             <picture>
-              <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/video-dark-m.avif?v=4">
-              <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/video-dark-m.webp?v=4">
-              <source type="image/avif" srcset="/img/clips/video-dark.avif?v=4">
-              <img src="/img/clips/video-dark.webp?v=4" width="1024" height="576" loading="lazy" decoding="async" alt="Feel Good Inc. by Gorillaz double-clicked in Liked Songs: Now Playing opens with its synced lyrics over the visualiser, and 7.3 seconds later its official music video, found on YouTube and lined up with the song, plays beside the title.">
+              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/avif" srcset="/img/clips/video-light-m.avif?v=5">
+              <source media="(prefers-color-scheme: light) and (max-width: 599px)" type="image/webp" srcset="/img/clips/video-light-m.webp?v=5">
+              <source media="(prefers-color-scheme: light)" type="image/avif" srcset="/img/clips/video-light.avif?v=5">
+              <source media="(prefers-color-scheme: light)" type="image/webp" srcset="/img/clips/video-light.webp?v=5">
+              <source media="(max-width: 599px)" type="image/avif" srcset="/img/clips/video-dark-m.avif?v=5">
+              <source media="(max-width: 599px)" type="image/webp" srcset="/img/clips/video-dark-m.webp?v=5">
+              <source type="image/avif" srcset="/img/clips/video-dark.avif?v=5">
+              <img src="/img/clips/video-dark.webp?v=5" width="1024" height="576" loading="lazy" decoding="async" alt="Feel Good Inc. by Gorillaz double-clicked in Liked Songs, never played before: Now Playing opens with its synced lyrics, and 10 to 12 seconds later its official music video, found on YouTube and lined up with the song, fills Theater mode beside the lyrics; with Theater switched off the video sits beside the lyrics over the visualiser.">
             </picture>
             <video muted loop playsinline preload="none" aria-hidden="true" tabindex="-1"></video>
           </div>

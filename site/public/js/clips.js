@@ -19,7 +19,7 @@
 
   // Which take the clips are: raised whenever they are refilmed (with the ?v= of the
   // posters in the pages), so a browser holding an older take asks for the new one.
-  const TAKE = "5";
+  const TAKE = "6";
 
   const clips = [];
 

@@ -344,6 +344,10 @@ for t in FAVOURITES:
     key = 'dz-' + t['uri'].split(':')[-1]
     tone(f'{bank}/{key}.audio', t['duration_ms'] / 1000, r.choice([196, 220, 246.9, 174.6, 261.6]), ['-c:a', 'libopus', '-b:a', '24k', '-f', 'webm'])
     open(f'{bank}/{key}.ok', 'w').close()
+    # As matched by this noobify's matcher (youtube::MATCHER, "m2"), so a run doesn't
+    # search YouTube again for each one as it comes up in the queue (see `recheck`).
+    artist = ', '.join(c[0] for c in t['credits'][:3]) or t['artists']
+    open(f'{bank}/{key}.q', 'w', encoding='utf-8').write(f"m2 {artist} - {t['name']}")
     banked.append(t['name'])
 for m in [LOFI, LOFI5]:
     key = m['uri'].replace('youtube:', '')
