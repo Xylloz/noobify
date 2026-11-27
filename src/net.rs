@@ -310,7 +310,7 @@ pub fn chip() -> Option<(&'static str, &'static str)> {
     match state() {
         State::Up => None,
         State::Down => Some(("Offline", "This PC is offline. Songs on this PC and downloaded songs play; the rest are passed over until it's back online.")),
-        State::Captive => Some(("Offline \u{b7} sign in to the network", "This network wants you to sign in (in a browser) before it lets anything through. Songs on this PC and downloaded songs play meanwhile.")),
+        State::Captive => Some(("Network sign-in", "This network wants you to sign in (in a browser) before it lets anything through. Songs on this PC and downloaded songs play meanwhile.")),
         State::WorkingOffline => Some(("Working offline", "Working offline: only songs on this PC and downloaded songs play. Click to change it in Settings.")),
     }
 }
