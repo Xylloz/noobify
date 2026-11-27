@@ -4121,6 +4121,7 @@ impl App {
                             ctx.request_repaint();
                         }
                         egui::Image::from_texture(&*tex).tint(Color32::WHITE.gamma_multiply(fade)).corner_radius(6.0).paint_at(ui, art);
+                        crate::speed::draw_video();
                     }
                     _ => still(ui),
                 }
@@ -9014,11 +9015,14 @@ impl App {
             seen.song = s.current().map(|t| t.uri.clone());
             seen.sounding = s.playing && !s.loading;
             seen.picked = s.queue.iter().filter(|t| s.picked(&t.uri)).count();
+            let pos = s.position_ms();
+            seen.chapter = self.chapters.as_ref().filter(|(uri, list)| seen.song.as_ref() == Some(uri) && !list.is_empty()).and_then(|(_, list)| list.iter().rposition(|(ms, _)| *ms <= pos));
             if self.queue_tab == 1 && self.show_queue {
                 let suggested = self.suggested.as_ref().filter(|(uri, _)| seen.song.as_ref() == Some(uri)).and_then(|(_, list)| list.as_ref());
                 seen.foryou = suggested.map_or(0, Vec::len);
             }
         }
+        seen.video = crate::speed::video_drawn();
         seen
     }
 }
