@@ -203,6 +203,10 @@ struct Page {
     /// A channel's banner, the wide picture across the top of its page.
     #[serde(default)]
     banner: Option<String>,
+    /// A channel's own link (a YouTube channel's or a SoundCloud profile's), wherever
+    /// its page was opened from (a link, or one of its uploads): what following it keeps.
+    #[serde(default)]
+    link: String,
 }
 
 enum Msg {
@@ -1515,7 +1519,8 @@ fn shelf(title: &str, kind: Kind, cards: Vec<Card>) -> Section {
 
 /// The station that plays songs like an artist's.
 fn artist_radio(id: &str, name: &str, art: Option<String>) -> Card {
-    let uri = if catalog::is_found(id) { id.to_owned() } else { format!("spotify:artist:{id}") };
+    // (A YouTube channel or SoundCloud profile is known by its link.)
+    let uri = if catalog::is_found(id) || id.starts_with("https://") { id.to_owned() } else { format!("spotify:artist:{id}") };
     Card { id: uri, name: format!("{name} Radio"), sub: name.to_owned(), art, date: String::new(), by: vec![(name.to_owned(), id.to_owned())], added: 0 }
 }
 
@@ -2487,8 +2492,9 @@ impl App {
                 let nav = match nav {
                     Nav::Artist(c) if c.id.is_empty() => Nav::Artist(artist_named(&api, spotify, &c.name).ok_or(format!("No page was found for {}", c.name))?),
                     // An upload's artist who put it up: the catalogue's page of an artist
-                    // of that name when there is one (the richer page), in its place.
-                    Nav::Channel(c) => match channel_or_artist(c.clone(), artist_named(&api, spotify, &c.name)) {
+                    // of that name when there is one (the richer page), in its place. Not
+                    // for a channel followed here: it is what was followed, and opens as it.
+                    Nav::Channel(c) if !library::follows(&c.id) => match channel_or_artist(c.clone(), artist_named(&api, spotify, &c.name)) {
                         Nav::Artist(found) => {
                             if alive() {
                                 send(Msg::Go(Nav::Artist(found)));
@@ -2528,6 +2534,10 @@ impl App {
                                     theirs
                                 } else if catalog::is_found(&artist) {
                                     catalog::top(&artist, 10)
+                                } else if artist.starts_with("https://") {
+                                    // A channel's or SoundCloud profile's: its latest uploads,
+                                    // the music among them.
+                                    youtube::music_only(youtube::channel_page(&artist).map(|c| c.tracks).unwrap_or_default())
                                 } else {
                                     catalog::artist(&name).map(|a| catalog::top(&a.id, 10)).unwrap_or_default()
                                 };
@@ -2671,7 +2681,7 @@ impl App {
                             None => service.to_owned(),
                         };
                         let title = if found.name.is_empty() { c.name.clone() } else { found.name };
-                        send(Msg::Page(id, Page { label: "channel", title, sub, art: found.art, banner: found.banner, tracks: found.tracks, ..Default::default() }));
+                        send(Msg::Page(id, Page { label: "channel", title, sub, art: found.art, banner: found.banner, tracks: found.tracks, link: found.link, ..Default::default() }));
                         Ok(())
                     }
                     Nav::YouTube(url) if short_spotify(&url) => {
@@ -4875,6 +4885,21 @@ mod artist_link_tests {
         assert!(matches!(artist_page(&song), Nav::Artist(a) if a.id == "abc" && a.name == "Odyssey"));
         let known = Track { artists: "Juice WRLD".into(), uploader: "Lyrical Lemonade".into(), ..upload };
         assert!(matches!(artist_page(&known), Nav::Artist(a) if a.id.is_empty() && a.name == "Juice WRLD"));
+    }
+
+    /// A channel or SoundCloud profile followed is listed as an artist and opens its
+    /// own page from the library; its radio is an artist's, seeded by its link.
+    #[test]
+    fn a_followed_channel_opens_its_page_and_has_an_artist_radio() {
+        for link in ["https://www.youtube.com/@zerofourtwozero", "https://soundcloud.com/someone"] {
+            let card = Card { id: link.into(), name: "zerofourtwozero".into(), sub: "YouTube channel".into(), ..Default::default() };
+            assert!(matches!(super::nav_for(super::Kind::Artist, &card), Nav::Channel(c) if c.id == link));
+            let station = super::artist_radio(link, "zerofourtwozero", None);
+            assert_eq!(station.id, link);
+            assert!(matches!(crate::radio::seed_of(&station), crate::radio::Seed::Artist(id, name) if id == link && name == "zerofourtwozero"));
+        }
+        // A Spotify artist's, as before.
+        assert_eq!(super::artist_radio("4QQgXkCYTt3BlENzhyNETg", "Earth, Wind & Fire", None).id, "spotify:artist:4QQgXkCYTt3BlENzhyNETg");
     }
 }
 

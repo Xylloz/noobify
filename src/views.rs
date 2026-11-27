@@ -1493,6 +1493,7 @@ impl App {
                 let is_pinned = i < pins;
                 let here = match (&self.nav, kind) {
                     (Some(Nav::Playlist(x)), Kind::Playlist) | (Some(Nav::Artist(x)), Kind::Artist) => x.id == c.id,
+                    (Some(Nav::Channel(_)), Kind::Artist) => self.page.link == c.id,
                     (Some(Nav::Album(id)), Kind::Album) | (Some(Nav::YouTube(id)), Kind::YtList) => *id == c.id,
                     _ => false,
                 };
@@ -1603,6 +1604,10 @@ impl App {
         if let Some(c) = hide {
             if crate::library::is_own(&c.id) {
                 self.edit(&ctx, Edit::Delete(c.id.clone()));
+            } else if crate::library::follows(&c.id) {
+                // Followed here (a channel among them): no longer followed, rather than
+                // hidden, which kept it in the library's file and back at the next start.
+                self.follow(c, false);
             } else {
                 self.hide_from_library(&c);
             }
@@ -1638,6 +1643,7 @@ impl App {
             Nav::YouTube(id) if has(&self.sc_cards, id) => Some(Pin::new(Shelf::Playlist, id)),
             Nav::Album(id) if has(&self.albums, id) => Some(Pin::new(Shelf::Album, id)),
             Nav::Artist(c) if has(&self.artists, &c.id) => Some(Pin::new(Shelf::Artist, &c.id)),
+            Nav::Channel(_) if has(&self.artists, &self.page.link) => Some(Pin::new(Shelf::Artist, &self.page.link)),
             _ => None,
         }
     }
@@ -1913,10 +1919,18 @@ impl App {
                                 _ => false,
                             };
                             let n = self.page.tracks.len();
-                            if let Some(id) = &artist {
+                            // A YouTube channel or SoundCloud profile is followed as an artist
+                            // is, by its own link (once its page has said it), whoever put
+                            // its uploads up.
+                            let followable = match &self.nav {
+                                Some(Nav::Artist(c)) => Some((c.id.clone(), "Artist")),
+                                Some(Nav::Channel(_)) if self.page.link.starts_with("https://") => Some((self.page.link.clone(), if self.page.link.contains("//soundcloud.com/") { "SoundCloud" } else { "YouTube channel" })),
+                                _ => None,
+                            };
+                            if let Some((id, sub)) = &followable {
                                 // The artist as the page has them, picture and all, is what
                                 // the library keeps and what the station is named for.
-                                let me = Card { id: id.clone(), name: self.page.title.clone(), sub: "Artist".into(), art: self.page.art.clone(), date: String::new(), by: Vec::new(), added: 0 };
+                                let me = Card { id: id.clone(), name: self.page.title.clone(), sub: (*sub).into(), art: self.page.art.clone(), date: String::new(), by: Vec::new(), added: 0 };
                                 let following = self.artists.iter().any(|a| a.id == *id);
                                 if chip(ui, if following { "Following" } else { "Follow" }, following) {
                                     act = Some(Act::Follow(me.clone(), !following));

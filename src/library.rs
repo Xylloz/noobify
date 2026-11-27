@@ -192,7 +192,14 @@ pub fn artists(from_spotify: &[Card]) -> Vec<Card> {
     all
 }
 
-/// Follows an artist here, or stops following one that was.
+/// Whether the artist (or channel, or SoundCloud profile) with this id is followed here.
+pub fn follows(id: &str) -> bool {
+    OWN.read(|own| own.artists.iter().any(|a| a.id == id))
+}
+
+/// Follows an artist here, or stops following one that was: a Spotify artist, one of
+/// the catalogue's, or a YouTube channel or SoundCloud profile (by its link). Kept in
+/// library.json only; nothing is sent anywhere.
 pub fn follow(artist: &Card, on: bool) {
     change(|own| {
         own.artists.retain(|a| a.id != artist.id);
