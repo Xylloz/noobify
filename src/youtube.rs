@@ -5069,6 +5069,31 @@ pub(crate) mod gate_tests {
         REACHED.lock().unwrap().iter().filter(|s| **s == service).count()
     }
 
+    /// With the suggestions' checks spent (only the songs' twenty left) or every one of
+    /// the hour's spent, the music filter asks nothing and lets every video not known
+    /// through, as in beta.8: no entry of Home, a crate, a playlist, a radio or a
+    /// search is cut for want of a check. (They all go through `music_among`.)
+    #[test]
+    fn with_the_checks_spent_nothing_unchecked_is_cut() {
+        let _lock = limits::tests::lock();
+        limits::tests::open(&limits::YOUTUBE);
+        let kept = CHECKS.with(|checks, _| checks.clone());
+        let now = crate::now_secs();
+        let tracks: Vec<Track> = ["spentchk001", "spentchk002", "spentchk003"].iter().map(|id| Track { uri: format!("youtube:{id}"), ..Default::default() }).collect();
+        for used in [CHECKS_AN_HOUR - CHECKS_KEPT_FOR_SONGS, CHECKS_AN_HOUR] {
+            CHECKS.with(|checks, _| {
+                *checks = crate::limits::Hour::default();
+                (0..used).for_each(|_| checks.add(now));
+            });
+            let reached = reached_of("YouTube");
+            assert_eq!(music_only(tracks.clone()).len(), 3, "{used} checks used: entries were cut");
+            assert_eq!(music_among(&["spentchk004".to_owned()]).len(), 1);
+            assert_eq!(reached_of("YouTube"), reached, "nothing asked");
+            assert_eq!(CHECKS.with(|checks, _| checks.count()), used);
+        }
+        CHECKS.with(|checks, _| *checks = kept);
+    }
+
     /// The checks kept for the songs played go only to a played song's own upload:
     /// the candidates for its music video (other uploads) never touch them, however
     /// many there are, while the song's own upload still may.
