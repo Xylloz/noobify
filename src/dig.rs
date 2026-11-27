@@ -289,7 +289,11 @@ pub fn subject(t: &Track) -> Option<String> {
 
 /// The kinds of music to look for news of, the listener's own first.
 pub fn terms() -> Vec<&'static str> {
-    let taste = taste();
+    terms_of(taste())
+}
+
+/// `terms` for a taste.
+fn terms_of(taste: [f32; 7]) -> Vec<&'static str> {
     let mut families: Vec<usize> = (0..7).filter(|f| taste[*f] >= 0.2).collect();
     families.sort_by(|a, b| taste[*b].total_cmp(&taste[*a]));
     if families.is_empty() {
@@ -300,6 +304,10 @@ pub fn terms() -> Vec<&'static str> {
 
 /// What is trending around what was played here lately.
 pub fn trending() -> crate::youtube::Trending {
+    crate::limits::labelled("trending", trending_now)
+}
+
+fn trending_now() -> crate::youtube::Trending {
     let played = history();
     let mut subjects: Vec<String> = Vec::new();
     for s in played.iter().filter_map(subject) {
@@ -785,6 +793,11 @@ pub fn for_you(count: usize, now: bool) -> Vec<&'static Crate> {
 
 /// Where the covers found for crates are remembered.
 fn covers_file() -> std::path::PathBuf {
+    // (A test's own run keeps its covers apart from every other's.)
+    #[cfg(test)]
+    if crate::limits::tag().run != 0 {
+        return crate::config::dir().join(format!("crate-covers-{}.json", crate::limits::tag().run));
+    }
     crate::config::dir().join("crate-covers.json")
 }
 
@@ -797,41 +810,89 @@ fn sharp(url: &str) -> Option<String> {
     Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"))
 }
 
-/// These crates as cards straight away, with the covers already found before: no
-/// network, so a page of crates can show at once. Also the crates still without one.
-pub fn cards_now(crates: &[&'static Crate]) -> (Vec<Card>, Vec<&'static Crate>) {
-    let known: std::collections::HashMap<String, String> = std::fs::read(covers_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let cover = |cr: &Crate| known.get(cr.name).and_then(|url| sharp(url));
-    let cards = crates.iter().map(|cr| card(cr, cover(cr))).collect();
-    (cards, crates.iter().filter(|cr| cover(cr).is_none()).copied().collect())
+/// Where crates whose playlists had no picture for a cover are remembered, with when:
+/// each is asked again only after `MISS_KEPT`, not on every Home and Crates page.
+fn misses_file() -> std::path::PathBuf {
+    covers_file().with_file_name(covers_file().file_name().unwrap_or_default().to_string_lossy().replace("crate-covers", "crate-covers-missed"))
 }
 
-/// These crates as cards, each with its cover, looking up the ones not found before.
-pub fn covered(crates: Vec<&'static Crate>) -> Vec<Card> {
+/// How long a crate found without a cover goes without being asked again: a week.
+const MISS_KEPT: u64 = 7 * 86_400;
+
+fn misses() -> std::collections::HashMap<String, u64> {
+    std::fs::read(misses_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Whether a crate was found without a cover in the last week.
+fn missed(misses: &std::collections::HashMap<String, u64>, cr: &Crate, now: u64) -> bool {
+    misses.get(cr.name).is_some_and(|at| now < at + MISS_KEPT)
+}
+
+/// These crates as cards straight away, with the covers already found before: no
+/// network, so a page of crates can show at once. Also the crates still without one
+/// that are worth asking for (not found without one in the last week).
+pub fn cards_now(crates: &[&'static Crate]) -> (Vec<Card>, Vec<&'static Crate>) {
     let known: std::collections::HashMap<String, String> = std::fs::read(covers_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let (misses, now) = (misses(), crate::now_secs());
+    let cover = |cr: &Crate| known.get(cr.name).and_then(|url| sharp(url));
+    let cards = crates.iter().map(|cr| card(cr, cover(cr))).collect();
+    (cards, crates.iter().filter(|cr| cover(cr).is_none() && !missed(&misses, cr, now)).copied().collect())
+}
+
+/// These crates as cards, each with its cover, looking up the ones not found before
+/// (and not found without one in the last week).
+pub fn covered(crates: Vec<&'static Crate>) -> Vec<Card> {
+    crate::limits::labelled("cover", || covered_now(crates))
+}
+
+fn covered_now(crates: Vec<&'static Crate>) -> Vec<Card> {
+    let known: std::collections::HashMap<String, String> = std::fs::read(covers_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let (was_missed, now) = (misses(), crate::now_secs());
     // A few at a time: asking for a hundred at once gets some of them refused.
-    let mut covers: Vec<Option<String>> = Vec::new();
+    // Each: its cover, and whether it was looked for and YouTube listed playlists with
+    // no picture to take (a miss; a refusal or no answer at all is none).
+    let mut covers: Vec<(Option<String>, bool)> = Vec::new();
     for some in crates.chunks(6) {
         covers.extend(crate::pool::scope(|s| {
             let jobs: Vec<_> = some
                 .iter()
                 .map(|cr| (known.get(cr.name).and_then(|url| sharp(url)), cr))
-                .map(|(have, cr)| s.spawn(move || have.or_else(|| crate::youtube::playlists_listed(cr.query).iter().find_map(|p| sharp(p.art.as_deref()?)))))
+                .map(|(have, cr)| {
+                    let skip = have.is_some() || missed(&was_missed, cr, now);
+                    s.spawn(move || {
+                        if skip {
+                            return (have, false);
+                        }
+                        let lists = crate::youtube::playlists_listed(cr.query);
+                        let found = lists.iter().find_map(|p| sharp(p.art.as_deref()?));
+                        let miss = found.is_none() && !lists.is_empty();
+                        (found, miss)
+                    })
+                })
                 .collect();
-            jobs.into_iter().map(|j| j.join().ok().flatten()).collect::<Vec<_>>()
+            jobs.into_iter().map(|j| j.join().unwrap_or((None, false))).collect::<Vec<_>>()
         }));
     }
-    if crates.iter().zip(&covers).any(|(cr, cover)| cover.is_some() && known.get(cr.name) != cover.as_ref()) {
-        // Read again before writing: other regions are being looked up at the same time.
-        static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // Read again before writing: other regions are being looked up at the same time.
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if crates.iter().zip(&covers).any(|(cr, (cover, _))| cover.is_some() && known.get(cr.name) != cover.as_ref()) {
         let _one = WRITING.lock();
         let mut all: std::collections::HashMap<String, String> = std::fs::read(covers_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        all.extend(crates.iter().zip(&covers).filter_map(|(cr, cover)| Some((cr.name.to_owned(), cover.clone()?))));
+        all.extend(crates.iter().zip(&covers).filter_map(|(cr, (cover, _))| Some((cr.name.to_owned(), cover.clone()?))));
         if let Ok(json) = serde_json::to_vec(&all) {
             let _ = crate::config::save(covers_file(), json);
         }
     }
-    crates.into_iter().zip(covers).map(|(cr, cover)| card(cr, cover)).collect()
+    if covers.iter().any(|(_, miss)| *miss) {
+        let _one = WRITING.lock();
+        let mut all = misses();
+        all.retain(|_, at| now < *at + MISS_KEPT);
+        all.extend(crates.iter().zip(&covers).filter(|(_, (_, miss))| *miss).map(|(cr, _)| (cr.name.to_owned(), now)));
+        if let Ok(json) = serde_json::to_vec(&all) {
+            let _ = crate::config::save(misses_file(), json);
+        }
+    }
+    crates.into_iter().zip(covers).map(|(cr, (cover, _))| card(cr, cover)).collect()
 }
 
 /// The entry that opens the list of every crate.
@@ -889,6 +950,11 @@ pub fn gems(cr: &Crate, max: usize) -> Vec<Track> {
 /// songs lead firmly (a scene of today's too, which otherwise goes by YouTube's order),
 /// and a scene of today is also asked for its underground every other day.
 pub fn gems_at(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool) -> Vec<Track> {
+    crate::limits::labelled("gems", || gems_now(cr, max, salt, most_plays, digging))
+}
+
+fn gems_now(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool) -> Vec<Track> {
+    use crate::limits::part;
     let day = || day() + salt;
     // Different corners of the crate on different days.
     // (Asking for "45 rpm" or "b-side" was tried and pulls in records from anywhere.)
@@ -901,12 +967,12 @@ pub fn gems_at(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool
     let look = if cr.now { crate::youtube::search_recent } else { crate::youtube::search_counted };
     // Two places to look: playlists that people who know the scene put together (the
     // main source; which two of them changes by the day), and plain searches.
-    let lists = crate::youtube::playlists(cr.query);
+    let lists = part("lists", || crate::youtube::playlists(cr.query));
     let chosen: Vec<&Card> = (0..2).filter_map(|k| lists.get((day() as usize + k * 3) % lists.len().clamp(1, 6))).collect();
     let (found, sounds): (Vec<(Track, u64)>, Vec<(Track, u64)>) = crate::pool::scope(|s| {
-        let sounds = s.spawn(|| crate::youtube::sound_search(cr.query, 20));
-        let searches: Vec<_> = asks.iter().map(|q| s.spawn(move || look(q).into_iter().take(16).collect::<Vec<_>>())).collect();
-        let from_lists: Vec<_> = chosen.iter().map(|list| s.spawn(move || crate::youtube::playlist_counted(&list.id))).collect();
+        let sounds = s.spawn(|| part("sound", || crate::youtube::sound_search(cr.query, 20)));
+        let searches: Vec<_> = asks.iter().map(|q| s.spawn(move || part("search", || look(q).into_iter().take(16).collect::<Vec<_>>()))).collect();
+        let from_lists: Vec<_> = chosen.iter().map(|list| s.spawn(move || part("browse", || crate::youtube::playlist_kept(&list.id)))).collect();
         // Only the top of each search: further down YouTube drifts off the subject.
         (from_lists.into_iter().chain(searches).flat_map(|j| j.join().unwrap_or_default()).collect(), sounds.join().unwrap_or_default())
     });
@@ -939,7 +1005,7 @@ pub fn gems_at(cr: &Crate, max: usize, salt: u64, most_plays: u64, digging: bool
         sounds.rotate_left(turn);
     }
     sounds.truncate(max / 3 + 2);
-    let mut sounds = crate::youtube::sound_playable(sounds);
+    let mut sounds = part("sound", || crate::youtube::sound_playable(sounds));
     sounds.truncate(max / 3);
     let mut all = crate::youtube::blend(picked, sounds, crate::youtube::same_song);
     all.truncate(max);
@@ -1157,6 +1223,7 @@ pub fn near(seeds: &[Track]) -> (Vec<(String, Vec<Card>)>, Vec<Card>) {
 }
 
 /// What digging adds to Home.
+#[derive(Default, Clone)]
 pub struct Home {
     /// Crates of old records to dig through, and scenes of today.
     pub crates: Vec<Card>,
@@ -1166,23 +1233,119 @@ pub struct Home {
     pub from_scene: Option<(String, Vec<Track>)>,
 }
 
+/// How often at most Home's rows that ask YouTube (the crates and scenes, what is
+/// popular, the shelves from the artists played) are made again: half an hour. Its
+/// rows made from what is on this PC are made again for every song, as before.
+pub const HOME_ASKS_EVERY: u64 = 30 * 60;
+
+/// One of Home's rows that ask YouTube, as last made (see `HOME_ASKS_EVERY`).
+pub struct Asked<T> {
+    /// When it was last made, and what it was.
+    last: std::sync::Mutex<Option<(u64, std::sync::Arc<T>)>>,
+    /// Held while it is made: a second Home load waits for the first's rows rather
+    /// than asking for them beside it.
+    making: std::sync::Mutex<()>,
+}
+
+impl<T> Asked<T> {
+    pub const fn new() -> Self {
+        Self { last: std::sync::Mutex::new(None), making: std::sync::Mutex::new(()) }
+    }
+
+    /// The rows: as last made, if that was within `HOME_ASKS_EVERY`; made now (`make`)
+    /// if `may_ask` (Home is being opened, or is the page showing in a window that can
+    /// be seen); else as last made, however long ago, or none. Rows that came back
+    /// empty (offline, say) are made again at the next load that may ask.
+    pub fn get(&self, may_ask: bool, empty: impl Fn(&T) -> bool, make: impl FnOnce() -> T) -> Option<std::sync::Arc<T>> {
+        self.get_at(crate::now_secs(), may_ask, empty, make)
+    }
+
+    fn get_at(&self, now: u64, may_ask: bool, empty: impl Fn(&T) -> bool, make: impl FnOnce() -> T) -> Option<std::sync::Arc<T>> {
+        let _one = self.making.lock().unwrap_or_else(|e| e.into_inner());
+        let last = self.last.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match last {
+            Some((at, rows)) if now < at + HOME_ASKS_EVERY && !empty(&rows) => Some(rows),
+            _ if may_ask => {
+                let rows = std::sync::Arc::new(make());
+                *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, rows.clone()));
+                Some(rows)
+            }
+            last => last.map(|(_, rows)| rows),
+        }
+    }
+
+    /// Whether the rows were made (or tried) within `HOME_ASKS_EVERY`.
+    pub fn fresh(&self) -> bool {
+        self.last.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|(at, _)| crate::now_secs() < at + HOME_ASKS_EVERY)
+    }
+
+    /// The rows as last made, however long ago.
+    pub fn last(&self) -> Option<std::sync::Arc<T>> {
+        self.last.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, rows)| rows.clone())
+    }
+
+    /// Whether they were ever made in this run.
+    pub fn made(&self) -> bool {
+        self.last.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+}
+
+/// Whether Home is the page showing, in a window that can be seen (not minimised, not
+/// the mini player): only then, or when it is being opened, may its rows ask YouTube.
+static HOME_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_home_shown(shown: bool) {
+    HOME_SHOWN.store(shown, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn home_shown() -> bool {
+    HOME_SHOWN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn home() -> Home {
-    let (crates, scenes) = (for_you(8, false), for_you(8, true));
-    // The first crate and the first scene with enough songs lead; two of each are tried.
-    let songs_of = |some: &[&'static Crate], title: fn(&Crate) -> String| -> Option<(String, Vec<Track>)> {
-        let filled: Vec<Vec<Track>> = crate::pool::scope(|s| {
-            let jobs: Vec<_> = some.iter().take(2).map(|cr| s.spawn(move || gems(cr, 16))).collect();
-            jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
-        });
-        some.iter().zip(filled).find(|(_, songs)| songs.len() >= 5).map(|(cr, songs)| (title(cr), songs))
-    };
     crate::pool::scope(|s| {
-        let old = s.spawn(|| songs_of(&crates, |cr| format!("From the crates: {} ({})", cr.name, cr.place)));
-        let new = s.spawn(|| songs_of(&scenes, |cr| format!("Right now: {} ({})", cr.name, cr.place)));
-        let (old_cards, new_cards) = (s.spawn(|| covered(crates.clone())), s.spawn(|| covered(scenes.clone())));
-        let mut crate_cards = old_cards.join().unwrap_or_default();
-        crate_cards.push(Card { name: "Every crate".into(), ..all_card() });
-        Home { crates: crate_cards, scenes: new_cards.join().unwrap_or_default(), from_crate: old.join().ok().flatten(), from_scene: new.join().ok().flatten() }
+        let old = s.spawn(|| home_row(false));
+        let new = s.spawn(|| home_row(true));
+        let (old_cards, new_cards) = (s.spawn(|| home_cards(false)), s.spawn(|| home_cards(true)));
+        Home { crates: old_cards.join().unwrap_or_default(), scenes: new_cards.join().unwrap_or_default(), from_crate: old.join().ok().flatten(), from_scene: new.join().ok().flatten() }
+    })
+}
+
+/// The crates (`now`: the scenes of today) Home puts forward.
+pub fn home_crates(now: bool) -> Vec<&'static Crate> {
+    for_you(8, now)
+}
+
+/// Home's row of crates (`now`: of scenes) as cards, with their covers; the crates end
+/// with the card that opens every crate.
+pub fn home_cards(now: bool) -> Vec<Card> {
+    let mut cards = covered(home_crates(now));
+    if !now {
+        cards.push(Card { name: "Every crate".into(), ..all_card() });
+    }
+    cards
+}
+
+/// What `home_cards` shows before any cover is looked up (see `cards_now`).
+pub fn home_cards_now(now: bool) -> Vec<Card> {
+    let mut cards = cards_now(&home_crates(now)).0;
+    if !now {
+        cards.push(Card { name: "Every crate".into(), ..all_card() });
+    }
+    cards
+}
+
+/// The title of Home's row of songs from a crate (`now`: from a scene).
+pub fn home_row_title(cr: &Crate) -> String {
+    if cr.now { format!("Right now: {} ({})", cr.name, cr.place) } else { format!("From the crates: {} ({})", cr.name, cr.place) }
+}
+
+/// The songs of the first crate (`now`: scene) Home puts forward, under their shelf
+/// title; the second is tried, after, only when the first has fewer than 5.
+pub fn home_row(now: bool) -> Option<(String, Vec<Track>)> {
+    home_crates(now).into_iter().take(2).find_map(|cr| {
+        let songs = gems(cr, 16);
+        (songs.len() >= 5).then(|| (home_row_title(cr), songs))
     })
 }
 
@@ -1506,5 +1669,270 @@ mod tests {
         assert!(!jazz.crates().is_empty() && jazz.crates().iter().all(|c| c.family == 1));
         let now = Filter { mode: 2, ..Default::default() };
         assert!(now.crates().iter().all(|c| c.now));
+    }
+}
+
+/// What Home, the crates and the Dig ask of YouTube, counted where every request starts
+/// (`limits::Limiter::gate`, before anything can turn it away), with YouTube answered
+/// from fixtures. Counts the web service's lookups and yt-dlp's, not the player checks
+/// of the music filter (their own allowance, counted apart) nor pictures from
+/// `i.ytimg.com`, which never come to a gate: this is not all of the traffic.
+#[cfg(test)]
+pub(crate) mod counts {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn hash(s: &str) -> u64 {
+        let mut h = 0xcbf29ce484222325u64;
+        s.bytes().for_each(|b| h = (h ^ b as u64).wrapping_mul(0x100000001b3));
+        h
+    }
+
+    /// An 11-character video id for the `n`th answer to `what`.
+    fn video(what: &str, n: usize) -> String {
+        format!("{:011x}", hash(&format!("{what}#{n}")))[..11].to_owned()
+    }
+
+    fn rows(cells: &[&str]) -> Value {
+        json!({ "metadataRows": cells.iter().map(|c| json!({ "metadataParts": [{ "text": { "content": c } }] })).collect::<Vec<_>>() })
+    }
+
+    /// YouTube, as the fixtures have it. A playlist search: 14 lists, every other one
+    /// with a cover of its own (no video's picture), so the music filter browses it for
+    /// its first video. A video search: 20 songs by 20 artists. A playlist: 30 songs.
+    /// The player: a video whose id ends in d, e or f is not music, the rest are.
+    pub(crate) fn fixture(url: &str, body: Option<&Value>) -> Option<Value> {
+        let body = body?;
+        if url.starts_with(crate::youtube::CHECKS_URL) {
+            let id = body["videoId"].as_str()?;
+            let music = !id.ends_with(['d', 'e', 'f']);
+            return Some(json!({ "videoDetails": {}, "microformat": { "microformatDataRenderer": { "category": if music { "Music" } else { "Gaming" } } } }));
+        }
+        if url.contains("/search") {
+            let q = body["query"].as_str()?;
+            let params = body["params"].as_str().unwrap_or_default();
+            if params == "EgIQAw%3D%3D" {
+                // (One topic in five: no list with a video's picture, so no crate cover.)
+                let bare = hash(q) % 5 == 0;
+                let lists: Vec<Value> = (0..14)
+                    .map(|i| {
+                        let art = if i % 2 == 0 && !bare { format!("https://i.ytimg.com/vi/{}/hqdefault.jpg?sqp=x", video(q, i)) } else { format!("https://yt3.ggpht.com/own-cover-{i}") };
+                        json!({ "lockupViewModel": {
+                            "contentId": format!("PL{:016x}", hash(&format!("{q}#{i}"))),
+                            "metadata": { "lockupMetadataViewModel": { "title": { "content": format!("{q} list {i}") }, "metadata": { "contentMetadataViewModel": rows(&[&format!("Curator {i}")]) } } },
+                            "contentImage": { "collectionThumbnailViewModel": { "primaryThumbnail": { "thumbnailViewModel": { "image": { "sources": [{ "url": art }] } } } } }
+                        } })
+                    })
+                    .collect();
+                return Some(json!({ "contents": lists }));
+            }
+            let what = format!("{q}|{params}");
+            let videos: Vec<Value> = (0..20)
+                .map(|i| {
+                    json!({ "videoRenderer": {
+                        "videoId": video(&what, i),
+                        "title": { "simpleText": format!("{q} song {i}") },
+                        "ownerText": { "runs": [{ "text": format!("Artist {} {i}", hash(&what) % 1000) }] },
+                        "lengthText": { "simpleText": "3:30" },
+                        "viewCountText": { "simpleText": format!("{} views", 1_000 + i * 7_919) }
+                    } })
+                })
+                .collect();
+            return Some(json!({ "contents": videos }));
+        }
+        if url.contains("/browse") {
+            let list = body["browseId"].as_str()?;
+            let songs: Vec<Value> = (0..30)
+                .map(|i| {
+                    json!({ "lockupViewModel": {
+                        "contentId": video(list, i),
+                        "metadata": { "lockupMetadataViewModel": { "title": { "content": format!("{list} song {i}") }, "metadata": { "contentMetadataViewModel": rows(&[&format!("Band {} {i}", hash(list) % 1000), &format!("{}K views", 2 + i)]) } } },
+                        "contentImage": { "overlay": { "thumbnailBadgeViewModel": { "text": "4:05" } } }
+                    } })
+                })
+                .collect();
+            return Some(json!({ "contents": songs }));
+        }
+        None
+    }
+
+    /// A run of its own (see `limits::Tag::run`): nothing it keeps is seen by another.
+    pub(crate) fn new_run() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        (nanos & 0xffff_ffff_0000) | NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Runs `f` as `run`, in `area`, answered by the fixtures; YouTube's lookups it
+    /// wanted, by label (player checks left out), and what it gave.
+    pub(crate) fn counted<R>(run: u64, area: &'static str, f: impl FnOnce() -> R) -> (Vec<(String, usize)>, R) {
+        let tag = crate::limits::Tag { run, ..Default::default() };
+        crate::limits::with_tag(tag, || {
+            let before = crate::limits::wanted("YouTube");
+            let got = crate::limits::area(area, f);
+            let after = crate::limits::wanted("YouTube");
+            let counts = after
+                .into_iter()
+                .filter(|(l, _)| !l.ends_with("(check)"))
+                .map(|(l, n)| {
+                    let was = before.iter().find(|(b, _)| *b == l).map_or(0, |(_, n)| *n);
+                    (l, n - was)
+                })
+                .filter(|(_, n)| *n > 0)
+                .collect();
+            (counts, got)
+        })
+    }
+
+    pub(crate) fn total(counts: &[(String, usize)]) -> usize {
+        counts.iter().map(|(_, n)| n).sum()
+    }
+
+    /// The shared gates as these counts need them, for the length of `f`: YouTube open
+    /// and answered by the fixtures, SoundCloud shut (nothing may leave the test), and
+    /// the hour's player checks all there.
+    pub(crate) fn with_fixtures<R>(f: impl FnOnce() -> R) -> R {
+        let _lock = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        crate::limits::tests::hold(&crate::limits::SOUNDCLOUD);
+        *crate::youtube::ANSWERS.lock().unwrap() = Some(fixture);
+        let got = crate::youtube::with_fresh_checks(f);
+        *crate::youtube::ANSWERS.lock().unwrap() = None;
+        crate::limits::tests::open(&crate::limits::SOUNDCLOUD);
+        got
+    }
+
+    /// What Home asks of YouTube as it opens on a profile with nothing played: the
+    /// crates' and scenes' covers, what is popular around the kinds of music a new
+    /// listener is given, the shelves from the artists played (none), and its rows of
+    /// songs from a crate and a scene when they are within a screen of the view
+    /// (`rows`: how many of the two are).
+    fn home_opens_with(rows: usize) {
+        crate::pool::scope(|s| {
+            s.spawn(|| (home_cards(false), home_cards(true)));
+            s.spawn(|| crate::limits::labelled("trending", || crate::youtube::trending(&[], &terms_of([0.0; 7]), &[])));
+            s.spawn(|| crate::youtube::home_shelves(&[]));
+            for now in [true, false].into_iter().take(rows) {
+                s.spawn(move || home_row(now));
+            }
+        });
+    }
+
+    /// Home opened on a fresh profile in a window where both rows of songs are near
+    /// the top: everything of Home's is asked for.
+    fn home_opens() {
+        home_opens_with(2)
+    }
+
+    /// The counts, each a run as the listener would see it, YouTube answered by the
+    /// fixtures. Before beta.13 (as counted here at its start): a fresh start asked
+    /// 67 for Home and about 60 more for the Dig made ahead (127); a start again within
+    /// the day 40 for Home (and the Dig again); an hour of listening (15 songs, Home made
+    /// again for each) about 600; the Crates page every cover it hadn't, 155, and as
+    /// many again on every visit for those YouTube had no picture for.
+    /// Now: playlist searches and browses are kept a day, one crate and one scene are
+    /// looked into rather than two of each, the Dig is made ahead only when the pointer
+    /// rests on the way to it, Home's rows of songs load when scrolled near, and a
+    /// crate found without a cover is asked again only after a week.
+    #[test]
+    fn what_home_the_crates_and_the_dig_ask_of_youtube() {
+        with_fixtures(|| {
+            let run = new_run();
+            let (fresh, _) = counted(run, "home", home_opens);
+            let (again, _) = counted(run, "home", home_opens);
+            let below = new_run();
+            let (unscrolled, _) = counted(below, "home", || home_opens_with(1));
+            let (scrolled, _) = counted(below, "home", || home_opens_with(2));
+            let (dig, _) = counted(new_run(), "dig.ahead", || from_crates(&Filter::default(), &[], &mut |_| {}));
+            // An hour of songs, Home not showing, its rows made again for every song if
+            // they were allowed to (they are not, see the test after).
+            let (hour, _) = counted(run, "home", || (0..15).for_each(|_| home_opens()));
+            let screen = new_run();
+            let (crates, _) = counted(screen, "crates", || covered(CRATES.iter().take(24).collect()));
+            let (crates_again, _) = counted(screen, "crates", || covered(CRATES.iter().take(24).collect()));
+            println!("fresh {} {fresh:?}\nunscrolled {} {unscrolled:?}\nscrolled {} {scrolled:?}\nagain {} {again:?}\nhour {} {hour:?}\ndig {} {dig:?}\ncrates {} {crates:?}\ncrates again {} {crates_again:?}", total(&fresh), total(&unscrolled), total(&scrolled), total(&again), total(&hour), total(&dig), total(&crates), total(&crates_again));
+            // (Which of a crate's playlists are browsed for its songs changes with the
+            // day, and some of them were browsed for the music filter already: a few
+            // either way.)
+            assert!(total(&fresh) <= 45, "{fresh:?}");
+            // Only the scene's row of songs near the top: the crate's comes when scrolled.
+            assert!(total(&unscrolled) <= 32, "{unscrolled:?}");
+            assert!(total(&scrolled) <= 15, "{scrolled:?}");
+            assert!(total(&dig) <= 5 * 13, "{dig:?}");
+            // What was asked is kept a day: nothing is asked again.
+            assert_eq!(total(&again), 0, "{again:?}");
+            assert_eq!(total(&hour), 0, "{hour:?}");
+            // A page of crates' covers: one search each, then none (found, or missed).
+            assert_eq!(total(&crates), 24, "{crates:?}");
+            assert_eq!(total(&crates_again), 0, "{crates_again:?}");
+        });
+    }
+
+    /// What the music filter lets through is the same whoever asks and however often:
+    /// a crate's playlists are those whose cover (or, with a cover of their own, first)
+    /// video YouTube files as music, as in beta.8; and a crate's songs and cards come
+    /// out the same asked again (from what was kept) as asked the first time.
+    #[test]
+    fn the_lists_and_songs_shown_are_the_fixtures_music_asked_once_or_again() {
+        with_fixtures(|| {
+            let run = new_run();
+            let cr = &CRATES[3];
+            let (_, first) = counted(run, "home", || (crate::youtube::playlists(cr.query), gems(cr, 16), covered(vec![cr])));
+            let (_, again) = counted(run, "home", || (crate::youtube::playlists(cr.query), gems(cr, 16), covered(vec![cr])));
+            let music = |id: &str| !id.ends_with(['d', 'e', 'f']);
+            let wanted: Vec<String> = (0..14)
+                .filter(|&i| {
+                    let list = format!("PL{:016x}", hash(&format!("{}#{i}", cr.query)));
+                    music(&if i % 2 == 0 { video(cr.query, i) } else { video(&format!("VL{list}"), 0) })
+                })
+                .map(|i| format!("{} list {i}", cr.query))
+                .collect();
+            let names = |lists: &[crate::api::Card]| lists.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+            assert_eq!(names(&first.0), wanted);
+            assert_eq!(names(&again.0), wanted);
+            let uris = |songs: &[Track]| songs.iter().map(|t| t.uri.clone()).collect::<Vec<_>>();
+            assert!(!first.1.is_empty());
+            assert_eq!(uris(&first.1), uris(&again.1));
+            assert_eq!(first.2.iter().map(|c| c.art.clone()).collect::<Vec<_>>(), again.2.iter().map(|c| c.art.clone()).collect::<Vec<_>>());
+        });
+    }
+
+    /// An hour of listening with Home not showing (minimised, the mini player, another
+    /// page): a song every four minutes makes Home again from what is on this PC, but
+    /// its rows that ask YouTube stand as made when Home was opened. Showing, they are
+    /// made again once the half hour is up, not for every song.
+    #[test]
+    fn an_hour_of_listening_asks_youtube_nothing_for_home_unless_it_shows() {
+        with_fixtures(|| {
+            let run = new_run();
+            let rows: Asked<()> = Asked::new();
+            let start = crate::now_secs();
+            let (opened, _) = counted(run, "home", || rows.get_at(start, true, |_| false, home_opens));
+            assert!(total(&opened) > 0);
+            let mut made = 0;
+            let (hour, _) = counted(new_run(), "home", || {
+                for song in 1..=15 {
+                    rows.get_at(start + song * 240, false, |_| false, || {
+                        made += 1;
+                        home_opens()
+                    });
+                }
+            });
+            assert_eq!((made, total(&hour)), (0, 0), "{hour:?}");
+            // Showing the whole hour: made again once, when the half hour was up.
+            let mut made = Vec::new();
+            for song in 1..=15 {
+                rows.get_at(start + song * 240, true, |_| false, || made.push(song));
+            }
+            assert_eq!(made, [8]);
+            // Rows that came back empty (offline) are made again at the next chance.
+            let empty: Asked<()> = Asked::new();
+            let mut tries = 0;
+            for song in 0..3 {
+                empty.get_at(start + song * 240, true, |_| true, || tries += 1);
+            }
+            assert_eq!(tries, 3);
+            assert!(empty.get_at(start, false, |_| true, || unreachable!()).is_some());
+        });
     }
 }

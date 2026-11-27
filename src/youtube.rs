@@ -274,16 +274,63 @@ pub fn prune_kept() {
 /// An answer that took a while to get, kept on disk for `hours`. Empty answers are not
 /// kept, so a failed lookup is tried again. Offline (see `net`), an older one is
 /// given rather than none, and asked for anew once back online.
+/// The same question asked twice at once (a crate's cover and its songs both start
+/// from its playlists) is asked once: the second waits for the first's answer.
 pub(crate) fn kept<T: serde::Serialize + serde::de::DeserializeOwned>(name: &str, hours: u64, empty: impl Fn(&T) -> bool, make: impl FnOnce() -> T) -> T {
-    if let Some((when, known)) = std::fs::read(kept_file(name)).ok().and_then(|b| serde_json::from_slice::<(u64, T)>(&b).ok()) {
-        if crate::now_secs() < when + hours * 3600 || !crate::net::up() {
-            return known;
-        }
+    let known = || -> Option<T> {
+        let (when, known) = std::fs::read(kept_file(name)).ok().and_then(|b| serde_json::from_slice::<(u64, T)>(&b).ok())?;
+        (crate::now_secs() < when + hours * 3600 || !crate::net::up()).then_some(known)
+    };
+    if let Some(known) = known() {
+        return known;
+    }
+    let _one = Asking::one(kept_file(name));
+    if let Some(known) = known() {
+        return known;
     }
     kept_anew(name, empty, make)
 }
 
+/// The kept answers being asked for now, by file (see `kept`).
+static ASKING: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+static ASKED_NOW: std::sync::Condvar = std::sync::Condvar::new();
+
+struct Asking(std::path::PathBuf);
+
+impl Asking {
+    /// Waits while another thread asks for `file`'s answer, then holds it until dropped.
+    /// (Twenty seconds at most: a slow answer, or one kept answer asked inside the making
+    /// of another, never holds anything up for good; it is then asked twice, as before.)
+    fn one(file: std::path::PathBuf) -> Asking {
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let mut asking = ASKING.lock().unwrap_or_else(|e| e.into_inner());
+        while asking.contains(&file) {
+            let Some(left) = until.checked_duration_since(std::time::Instant::now()) else { break };
+            asking = ASKED_NOW.wait_timeout(asking, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        asking.push(file.clone());
+        Asking(file)
+    }
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        let mut asking = ASKING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = asking.iter().position(|f| *f == self.0) {
+            asking.remove(at);
+        }
+        drop(asking);
+        ASKED_NOW.notify_all();
+    }
+}
+
 fn kept_file(name: &str) -> std::path::PathBuf {
+    // (A test's own run keeps its answers apart from every other's.)
+    #[cfg(test)]
+    let name = &match crate::limits::tag().run {
+        0 => name.to_owned(),
+        run => format!("{run}|{name}"),
+    };
     let mut hash = 0xcbf29ce484222325u64;
     name.bytes().for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
     config::dir().join("pages").join(format!("sc-{hash:016x}.json"))
@@ -1282,7 +1329,7 @@ fn music_lists(lists: Vec<Card>) -> Vec<Card> {
             .map(|l| {
                 s.spawn(move || {
                     let cover = l.art.as_deref().and_then(|a| a.split("/vi/").nth(1)).and_then(|a| a.split('/').next()).filter(|id| id.len() == 11).map(str::to_owned);
-                    cover.or_else(|| playlist_counted(&l.id).first().map(|(t, _)| video_id(t)))
+                    cover.or_else(|| crate::limits::part("browse", || playlist_kept(&l.id)).first().map(|(t, _)| video_id(t)))
                 })
             })
             .collect();
@@ -1299,7 +1346,7 @@ fn long_card(t: &Track) -> Card {
 }
 
 /// What is being played a lot right now, around what the listener plays.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Trending {
     /// Songs put up this month that are getting the most plays.
     pub songs: Vec<Card>,
@@ -1499,7 +1546,7 @@ pub fn video_card(t: &Track) -> Card {
 }
 
 /// What YouTube adds to Home.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct HomeShelves {
     /// Songs around what was played lately, by artists the listener was not just playing.
     pub finds: Vec<Card>,
@@ -1513,6 +1560,10 @@ pub struct HomeShelves {
 /// Builds Home's YouTube shelves from the songs played lately (`seeds`, newest first,
 /// from either service) and the videos saved here. Everything is asked for at once.
 pub fn home_shelves(seeds: &[Track]) -> HomeShelves {
+    crate::limits::labelled("shelves", || home_shelves_now(seeds))
+}
+
+fn home_shelves_now(seeds: &[Track]) -> HomeShelves {
     let saved = saved();
     let lead = |t: &Track| t.artists.split([',', '&']).next().unwrap_or_default().trim().to_lowercase();
     let heard: std::collections::HashSet<String> = seeds.iter().chain(&saved).map(lead).collect();
@@ -1529,7 +1580,10 @@ pub fn home_shelves(seeds: &[Track]) -> HomeShelves {
         if is_video(&t.uri) {
             return Some(t.uri.trim_start_matches("youtube:").to_owned());
         }
-        Some(direct_search(&format!("{} {}", t.artists, t.name)).first()?.uri.trim_start_matches("youtube:").to_owned())
+        // (Kept three days, as searches are: the same songs are played again and again.)
+        let words = format!("{} {}", t.artists, t.name);
+        let id = kept(&format!("video of {}", words.trim().to_lowercase()), 72, String::is_empty, || direct_search(&words).first().map(|t| t.uri.trim_start_matches("youtube:").to_owned()).unwrap_or_default());
+        Some(id).filter(|id| !id.is_empty())
     };
     // For a video the uploader is often not the artist; the title says who is.
     // (A mix channel's name is no subject at all; `subject` says what such a video is.)
@@ -1638,8 +1692,16 @@ fn lockup_text(v: &Value, row: usize, part: usize) -> &str {
     v["metadata"]["lockupMetadataViewModel"]["metadata"]["contentMetadataViewModel"]["metadataRows"][row]["metadataParts"][part]["text"]["content"].as_str().unwrap_or_default()
 }
 
-/// Playlists matching `topic`, straight from YouTube.
+/// Playlists matching `topic`, as YouTube lists them: its raw answer, before the
+/// music filter, kept a day (Home's crates and scenes, their covers and the shelves
+/// of the artists played ask the same few topics over and over). Kept by the words,
+/// lower case. Nothing is kept of a request refused or unanswered (see `kept`), and
+/// the music filter runs on what is kept exactly as on a fresh answer.
 fn direct_playlists(topic: &str) -> Vec<Card> {
+    kept(&format!("lists-{}", topic.trim().to_lowercase()), 24, Vec::is_empty, || direct_playlists_now(topic))
+}
+
+fn direct_playlists_now(topic: &str) -> Vec<Card> {
     // `EgIQAw==` is YouTube's "playlists only" filter.
     let Some(v) = direct("search", serde_json::json!({ "query": topic, "params": "EgIQAw%3D%3D" })) else { return Vec::new() };
     let mut found = Vec::new();
@@ -1657,7 +1719,15 @@ fn direct_playlists(topic: &str) -> Vec<Card> {
         .collect()
 }
 
-/// The songs in a playlist (the first hundred) with how many times each has been played.
+/// `playlist_counted`, kept a day: for the playlists Home, the crates and the music
+/// filter look into, never for a playlist the listener opens (that is always asked
+/// anew, see `playlist_counted`).
+pub fn playlist_kept(url: &str) -> Vec<(Track, u64)> {
+    kept(&format!("list-{url}"), 24, Vec::is_empty, || playlist_counted(url))
+}
+
+/// The songs in a playlist (the first hundred) with how many times each has been played,
+/// asked now.
 pub fn playlist_counted(url: &str) -> Vec<(Track, u64)> {
     let Some(id) = url.split("list=").nth(1) else { return Vec::new() };
     let Some(v) = direct("browse", serde_json::json!({ "browseId": format!("VL{id}") })) else { return Vec::new() };
@@ -2041,10 +2111,23 @@ pub(crate) fn yt_dlp(pass: &crate::limits::Pass) -> Command {
 /// its picture servers aside, which are not what it limits). A refusal closes the
 /// gate: "Too Many Requests", or a player's "confirm you're not a bot" (which, for one
 /// video alone, is that video's: see `note_refusal`). None when it couldn't be asked.
+/// What a test's own run (see `limits::Tag::run`) is answered by, in place of YouTube:
+/// the address and what was sent, to the answer. Every other test still gets none.
+#[cfg(test)]
+pub(crate) static ANSWERS: Mutex<Option<fn(&str, Option<&Value>) -> Option<Value>>> = Mutex::new(None);
+
 pub(crate) fn ask_youtube(pass: &crate::limits::Pass, url: &str, body: Option<&Value>, secs: u64) -> Option<Value> {
     if cfg!(test) {
         #[cfg(test)]
-        gate_tests::reached(pass.service());
+        {
+            gate_tests::reached(pass.service());
+            // A test's own run may be answered from its fixtures (see `ANSWERS`).
+            if crate::limits::tag().run != 0 {
+                if let Some(answer) = *ANSWERS.lock().unwrap() {
+                    return answer(url, body);
+                }
+            }
+        }
         return None;
     }
     let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(secs))).http_status_as_error(false).build());
@@ -2119,7 +2202,7 @@ pub enum Spend<'a> {
 /// `CHECKS_A_SONG`.
 pub(crate) fn player_check_for(spend: Spend) -> Option<crate::limits::Pass> {
     let Spend::Playing(uri) = spend else { return player_check(CHECKS_KEPT_FOR_SONGS) };
-    let pass = crate::limits::YOUTUBE.gate().ok()?;
+    let pass = crate::limits::checking(|| crate::limits::YOUTUBE.gate()).ok()?;
     CHECKS.with(|checks, now| take_song_check(checks, now, uri)).then_some(pass)
 }
 
@@ -2173,8 +2256,17 @@ fn checks_left(kept: usize) -> usize {
 /// 40 minutes while the songs themselves would have come as usual). Not when no more
 /// than `kept` of the hour's are left (see `CHECKS_KEPT_FOR_SONGS`).
 pub(crate) fn player_check(kept: usize) -> Option<crate::limits::Pass> {
-    let pass = crate::limits::YOUTUBE.gate().ok()?;
+    let pass = crate::limits::checking(|| crate::limits::YOUTUBE.gate()).ok()?;
     CHECKS.with(|checks, now| take_check(checks, now, kept)).then_some(pass)
+}
+
+/// Runs `f` with the hour's player checks all there, then puts back the hour as it was.
+#[cfg(test)]
+pub(crate) fn with_fresh_checks<R>(f: impl FnOnce() -> R) -> R {
+    let kept = CHECKS.with(|checks, _| std::mem::take(checks));
+    let got = f();
+    CHECKS.with(|checks, _| *checks = kept);
+    got
 }
 
 fn checks_refused() {

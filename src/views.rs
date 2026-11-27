@@ -258,7 +258,9 @@ impl eframe::App for App {
         // costs a dozen requests to YouTube, and asking that much of it for a tab
         // that may never be opened got this computer refused. Found once, a song's
         // suggestions are kept for days, so it opens at once the next time.)
-        // Home too, once the song has really been listened to.
+        // Home too, once the song has really been listened to. (Its rows that ask
+        // YouTube may be made again only while it is showing, see `dig::home_shown`.)
+        crate::dig::set_home_shown(matches!(self.nav, Some(Nav::Home)) && !self.mini && crate::in_view(&ctx));
         if let Some(t) = playing_now.as_ref().filter(|_| at >= 20_000) {
             self.want_home(&ctx, t);
         }
@@ -1115,7 +1117,11 @@ impl App {
             // Back and forward, then the two places to start from.
             let digging = matches!(&self.nav, Some(Nav::YouTube(u)) if u.starts_with("crate"));
             let at = if matches!(self.nav, Some(Nav::Home)) { Some(0) } else if digging { Some(3) } else { None };
-            match nav_pill(ui, at, !self.back.is_empty(), !self.forward.is_empty(), full.width() >= 1000.0) {
+            let (picked, to_dig) = nav_pill(ui, at, !self.back.is_empty(), !self.forward.is_empty(), full.width() >= 1000.0);
+            if to_dig && !digging {
+                self.rest_on_dig(&ctx);
+            }
+            match picked {
                 Some(0) if at != Some(0) => self.open(&ctx, Nav::Home),
                 Some(1) => self.go_back(&ctx),
                 Some(2) => self.go_forward(&ctx),
@@ -1649,6 +1655,10 @@ impl App {
         let p = pal();
         let ctx = ui.ctx().clone();
         let mut warm = None;
+        // The pointer on the way to the Dig (see `rest_on_dig`).
+        let mut rest_dig = false;
+        let mut want_rows: Vec<u8> = Vec::new();
+        let mut want_covers: Vec<String> = Vec::new();
         let mut act = None;
         let needle = self.filter.trim().to_lowercase();
         if !needle.is_empty() && (self.lowered.0 != self.page.tracks.len() || self.lowered.1 != self.visit) {
@@ -1858,9 +1868,11 @@ impl App {
                             Some(Nav::YouTube(u)) => u.clone(),
                             _ => String::new(),
                         };
-                        if let Some(to) = dig_tabs(ui, &here, page_right) {
+                        let (to, to_dig) = dig_tabs(ui, &here, page_right);
+                        if let Some(to) = to {
                             act = Some(Act::Open(Nav::YouTube(to.into())));
                         }
+                        rest_dig |= to_dig && here != "crates:dig";
                         if self.page.label == "dig" {
                             // The filters sit in a panel of their own under the tabs.
                             let filters = Frame::new().fill(p.hover.gamma_multiply(0.35)).corner_radius(8).inner_margin(egui::Margin { left: 10, right: 10, top: 2, bottom: 8 });
@@ -2460,6 +2472,10 @@ impl App {
                 ui.add_space(22.0);
             }
             let passed = if is_home { crate::dig::passed() } else { Vec::new() };
+            // Home's rows still to load, and crates' covers still to find, that are within
+            // a screen of the view (see `want_row` and `want_covers`).
+            let near = |ui: &Ui, top: f32| top < ui.clip_rect().bottom() + ui.clip_rect().height();
+            let crates_page = self.page.label == "crates";
             for s in &self.page.sections {
                 // Stretch the cards so each row exactly fills the width.
                 let width = ui.available_width();
@@ -2484,10 +2500,25 @@ impl App {
                     });
                     ui.add_space(6.0);
                 }
+                if s.waiting && near(ui, ui.cursor().top()) {
+                    want_rows.push(s.row);
+                }
+                if s.waiting && cards.is_empty() {
+                    // Its room is kept while it loads, so nothing below it moves.
+                    let (rect, _) = ui.allocate_exact_size(vec2(width, card_w.floor() + 46.0), Sense::hover());
+                    egui::Spinner::new().paint_at(ui, Rect::from_center_size(rect.center(), vec2(20.0, 20.0)));
+                    ui.add_space(24.0);
+                    continue;
+                }
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(CARD_GAP, CARD_GAP);
                     for &(kind, c) in cards {
                         let (clicked, resp, to_artist) = card(ui, c, kind, card_w.floor());
+                        if crates_page && c.art.is_none() && near(ui, resp.rect.top()) {
+                            if let Some(name) = c.id.strip_prefix("crate:") {
+                                want_covers.push(name.to_owned());
+                            }
+                        }
                         match (clicked, to_artist) {
                             (_, Some(nav)) => act = Some(Act::Open(nav)),
                             (Some(true), _) => act = Some(Act::PlayCard(kind, c.clone())),
@@ -2496,6 +2527,10 @@ impl App {
                         }
                         if resp.hovered() && matches!(kind, Kind::Album | Kind::Artist) {
                             warm = Some(nav_for(kind, c));
+                        }
+                        // A crate's card is on the way to digging.
+                        if resp.hovered() && c.id.starts_with("crate") {
+                            rest_dig = true;
                         }
                         // Its radio, wherever it is; on Home, what it says shapes what
                         // Home, the crates and Up next put forward. (Nothing to turn down in
@@ -2570,6 +2605,15 @@ impl App {
 
         if let Some(nav) = warm {
             self.hover_card(&ctx, nav);
+        }
+        if rest_dig {
+            self.rest_on_dig(&ctx);
+        }
+        for row in want_rows {
+            self.want_row(&ctx, row);
+        }
+        if !want_covers.is_empty() {
+            self.want_covers(&ctx, want_covers);
         }
         let list = || -> Vec<Track> { shown.iter().map(|&j| self.page.tracks[j].clone()).collect() };
         // Played while the list is still arriving (whole, in its own order): the rest
@@ -6373,8 +6417,8 @@ fn chip_rows(ui: &mut Ui, name: &str, right: f32, chips: &[(&str, bool)]) -> Opt
 /// The tabs of digging: the endless shuffle, then the crates four ways. A dedicated
 /// bar across the page, each tab named and said in a line, the one open filled and
 /// underlined; the listener's own crates are put forward with a lit icon. Gives the
-/// page of the tab clicked.
-fn dig_tabs(ui: &mut Ui, here: &str, right: f32) -> Option<&'static str> {
+/// page of the tab clicked, and whether the pointer is on the Dig's own tab.
+fn dig_tabs(ui: &mut Ui, here: &str, right: f32) -> (Option<&'static str>, bool) {
     const TABS: [(&str, &str, &str, &str); 5] = [
         ("\u{f074}", "Dig", "Endless shuffle", "crates:dig"),
         ("\u{f005}", "Your crates", "Picked for you", "crates:"),
@@ -6395,6 +6439,7 @@ fn dig_tabs(ui: &mut Ui, here: &str, right: f32) -> Option<&'static str> {
     ui.painter().rect(rect, 10.0, p.hover.gamma_multiply(0.45), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
     let here_at = TABS.iter().position(|t| t.3 == here);
     let mut picked = None;
+    let mut to_dig = false;
     for (i, (icon, name, line, to)) in TABS.iter().enumerate() {
         // Each tab a button of its own, set in from the bar's edge by the same 4px all
         // round, its corners following the bar's.
@@ -6402,6 +6447,7 @@ fn dig_tabs(ui: &mut Ui, here: &str, right: f32) -> Option<&'static str> {
         let cell = if i == 0 { cell.with_min_x(rect.left() + 4.0) } else if i == TABS.len() - 1 { cell.with_max_x(rect.right() - 4.0) } else { cell };
         let on = here_at == Some(i);
         let resp = ui.interact(cell, ui.scope_id().with(("dig-tab", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        to_dig |= *to == "crates:dig" && resp.hovered();
         let painter = ui.painter().with_clip_rect(cell.expand(1.0));
         if on {
             painter.rect(cell, 7.0, p.accent.gamma_multiply(0.18), Stroke::new(1.0, p.accent.gamma_multiply(0.55)), egui::StrokeKind::Inside);
@@ -6432,7 +6478,7 @@ fn dig_tabs(ui: &mut Ui, here: &str, right: f32) -> Option<&'static str> {
         }
     }
     ui.add_space(6.0);
-    picked
+    (picked, to_dig)
 }
 
 fn dig_filters(ui: &mut Ui, right: f32) -> Option<crate::dig::Filter> {
@@ -6816,11 +6862,13 @@ fn resize_edges(ctx: &egui::Context) {
 /// The way about, at the left of the top bar: back and forward as two quiet arrows,
 /// then the two places to start from, Home and Dig, as one pair of named tabs with the
 /// one being looked at filled in; in a narrow window (`named` false) the tabs are their
-/// pictures alone. Gives what was clicked: 0 Home, 1 back, 2 forward, 3 Dig.
-fn nav_pill(ui: &mut Ui, at: Option<usize>, can_back: bool, can_forward: bool, named: bool) -> Option<usize> {
+/// pictures alone. Gives what was clicked: 0 Home, 1 back, 2 forward, 3 Dig; and
+/// whether the pointer is on the Dig's tab.
+fn nav_pill(ui: &mut Ui, at: Option<usize>, can_back: bool, can_forward: bool, named: bool) -> (Option<usize>, bool) {
     const H: f32 = 34.0;
     let p = pal();
     let mut clicked = None;
+    let mut to_dig = false;
 
     let (arrows, _) = ui.allocate_exact_size(vec2(60.0, H), Sense::hover());
     let arrows = snap(ui, arrows);
@@ -6848,6 +6896,7 @@ fn nav_pill(ui: &mut Ui, at: Option<usize>, can_back: bool, can_forward: bool, n
         let resp = ui.interact(tab, ui.scope_id().with(("nav-tab", which)), Sense::click());
         if which == 3 {
             crate::tour::mark(ui, "dig", tab);
+            to_dig = resp.hovered();
         }
         let here = at == Some(which);
         if here {
@@ -6886,7 +6935,7 @@ fn nav_pill(ui: &mut Ui, at: Option<usize>, can_back: bool, can_forward: bool, n
             clicked = Some(which);
         }
     }
-    clicked
+    (clicked, to_dig)
 }
 
 /// Where a library row dragged to `y` would go among the pinned rows `pins` (top to

@@ -177,7 +177,19 @@ struct Section {
     /// and songs); otherwise empty, and every card is of `kind`.
     #[serde(default)]
     kinds: Vec<Kind>,
+    /// Home's row of songs from a crate (`HOME_ROW_CRATE`) or a scene
+    /// (`HOME_ROW_SCENE`); 0 for any other row.
+    #[serde(default)]
+    row: u8,
+    /// A row of Home's still to be loaded, once it is scrolled near (see `want_row`):
+    /// meanwhile it shows what it held last time, if anything.
+    #[serde(default)]
+    waiting: bool,
 }
+
+/// Home's rows of songs from a crate and from a scene (see `Section::row`).
+const HOME_ROW_CRATE: u8 = 1;
+const HOME_ROW_SCENE: u8 = 2;
 
 impl Section {
     /// The kind of card `i`.
@@ -262,6 +274,9 @@ enum Msg {
     Section(u64, Section),
     /// Covers found after their cards were shown, matched to them by id.
     Covers(u64, Vec<Card>),
+    /// One of Home's rows of songs (`Section::row`), loaded once scrolled near: the
+    /// row, or None when it has nothing to show.
+    Row(u8, Option<Section>),
     /// The next stretch of the releases a row was opened on.
     Releases(u64, Result<Vec<Card>, String>),
     Done(u64, Result<(), String>),
@@ -487,6 +502,14 @@ struct App {
     /// The card the pointer rests on and since when: held long enough, its page is
     /// got ready.
     hovering: Option<(String, Instant)>,
+    /// Since when the pointer has rested on the way to the Dig (its tab, a crate's
+    /// card), and the frame it was last seen there: held long enough, the Dig is got
+    /// ready (see `rest_on_dig`).
+    dig_rest: Option<(Instant, u64)>,
+    /// Home's rows of songs being loaded now (see `want_row`), by `Section::row`.
+    rows_loading: Vec<u8>,
+    /// The crates whose covers this page asked for (see `want_covers`).
+    covers_asked: std::collections::HashSet<String>,
     /// The song row the pointer rests on, since when, and whether its sound was asked for.
     resting: Option<(String, Instant, bool)>,
     /// When Home was last got ready again because the song changed.
@@ -1572,6 +1595,31 @@ fn card_songs(kind: Kind, c: &Card, session_player: Option<&PlayerHandle>, api: 
     }
 }
 
+/// Home's rows that ask YouTube, as last made (see `dig::Asked`): the shelves from the
+/// artists played, what is popular around them, and the crates and scenes.
+static HOME_SHELVES: dig::Asked<youtube::HomeShelves> = dig::Asked::new();
+static HOME_TRENDING: dig::Asked<youtube::Trending> = dig::Asked::new();
+/// Home's rows of songs from a crate and from a scene, loaded once scrolled near (see
+/// `App::want_row`).
+static HOME_ROWS: [dig::Asked<Option<(String, Vec<Track>)>>; 2] = [dig::Asked::new(), dig::Asked::new()];
+
+fn home_row_kept(row: u8) -> &'static dig::Asked<Option<(String, Vec<Track>)>> {
+    &HOME_ROWS[if row == HOME_ROW_SCENE { 1 } else { 0 }]
+}
+
+/// Home's row `row` of songs as a section, from what was found.
+fn home_row_section(row: u8, found: &Option<(String, Vec<Track>)>) -> Option<Section> {
+    let (title, songs) = found.as_ref()?;
+    Some(Section { row, ..shelf(title, Kind::YtVideo, songs.iter().map(youtube::video_card).collect()) })
+}
+
+/// Whether all of Home's rows that ask YouTube were made in the last half hour: else a
+/// copy of Home kept in memory is not shown as it is, Home is made again. (Its rows of
+/// songs from a crate and a scene are not among them: they load as scrolled near.)
+fn home_rows_fresh() -> bool {
+    HOME_SHELVES.fresh() && HOME_TRENDING.fresh()
+}
+
 /// The file for the page known as `key` (see `page_key`).
 fn snapshot_path(key: &str) -> Option<std::path::PathBuf> {
     let safe: String = key.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
@@ -1843,7 +1891,7 @@ fn distinct_albums(tracks: &[Track]) -> Vec<Card> {
 }
 
 fn shelf(title: &str, kind: Kind, cards: Vec<Card>) -> Section {
-    Section { title: title.into(), kind, cards, shelf: true, more: Vec::new(), kinds: Vec::new() }
+    Section { title: title.into(), kind, cards, shelf: true, more: Vec::new(), kinds: Vec::new(), row: 0, waiting: false }
 }
 
 /// The station that plays songs like an artist's.
@@ -2084,6 +2132,9 @@ impl App {
             hurry: std::collections::HashMap::new(),
             following: None,
             hovering: None,
+            dig_rest: None,
+            rows_loading: Vec::new(),
+            covers_asked: std::collections::HashSet::new(),
             resting: None,
             home_redone: None,
             home_for: String::new(),
@@ -2613,6 +2664,9 @@ impl App {
         self.popular_all = false;
         self.releases_loading = false;
         self.playing_from = None;
+        self.covers_asked.clear();
+        // (Home's rows that ask YouTube may be made again while it is being opened.)
+        dig::set_home_shown(matches!(nav, Nav::Home) && !self.mini && in_view(ctx));
 
         // Pages that need no network.
         match &nav {
@@ -2637,6 +2691,8 @@ impl App {
             let dig = is_dig(&key);
             let page = match self.ready.get(&key) {
                 Some((at, _)) if at.elapsed() >= fresh_for(&key) => None,
+                // Made while Home could not ask YouTube (minimised, say), or long ago.
+                Some(_) if key == "home" && !home_rows_fresh() => None,
                 Some(_) if dig => self.ready.remove(&key).map(|(_, page)| page),
                 found => found.map(|(_, page)| page.clone()),
             };
@@ -2738,12 +2794,16 @@ impl App {
 
     /// Gets a page ready in the background, so it opens at once when clicked. `again`:
     /// even if a fresh copy is there (Home, once the song changes what it shows).
-    fn warm_page(&mut self, ctx: &egui::Context, nav: Nav, again: bool, pri: jobs::Pri) {
-        let (Some(api), Some(key)) = (self.api.clone(), page_key(&nav).filter(|_| keeps(&nav))) else { return };
+    /// Whether a load was started.
+    fn warm_page(&mut self, ctx: &egui::Context, nav: Nav, again: bool, pri: jobs::Pri) -> bool {
+        let (Some(api), Some(key)) = (self.api.clone(), page_key(&nav).filter(|_| keeps(&nav))) else { return false };
         let fresh = self.ready.get(&key).is_some_and(|(at, _)| at.elapsed() < fresh_for(&key));
+        // One load of a page at a time: not beside the same page loading on screen (it
+        // would ask YouTube for everything a second time).
+        let on_screen = self.loading && self.nav.as_ref().and_then(page_key).is_some_and(|k| k == key);
         // A few at a time, so hovering along a row does not start a crowd of loads.
-        if self.demo || (fresh && !again) || self.ahead.values().any(|(k, _)| *k == key) || self.ahead.len() >= 3 {
-            return;
+        if self.demo || (fresh && !again) || on_screen || self.ahead.values().any(|(k, _)| *k == key) || self.ahead.len() >= 3 {
+            return false;
         }
         // Their own ids, apart from the page on screen (which `load_id` counts).
         let id = (1 << 62) + self.ahead.keys().max().map_or(0, |n| n - (1 << 62)) + 1;
@@ -2752,6 +2812,7 @@ impl App {
         if let Some(hurry) = self.fetch(ctx, api, nav, id, Arc::new(AtomicU64::new(id)), Some(pri)) {
             self.hurry.insert(id, hurry);
         }
+        true
     }
 
     /// The pointer resting on an artist or album: after a moment, their page is got ready.
@@ -2836,14 +2897,18 @@ impl App {
     }
 
     /// Home is made from what you play: once a song has been listened into, Home is
-    /// made again in the background, at most every couple of minutes.
+    /// made again in the background, at most every couple of minutes. Only its rows
+    /// made from what is on this PC: those that ask YouTube stand as last made, unless
+    /// Home is showing and they are half an hour old (see `dig::HOME_ASKS_EVERY`).
+    /// (Not beside a load of Home already going: tried again next frame.)
     fn want_home(&mut self, ctx: &egui::Context, t: &Track) {
         if self.home_for == t.uri || self.home_redone.is_some_and(|at| at.elapsed() < Duration::from_secs(120)) {
             return;
         }
-        self.home_for = t.uri.clone();
-        self.home_redone = Some(Instant::now());
-        self.warm_page(ctx, Nav::Home, true, jobs::Pri::Idle);
+        if self.warm_page(ctx, Nav::Home, true, jobs::Pri::Idle) {
+            self.home_for = t.uri.clone();
+            self.home_redone = Some(Instant::now());
+        }
     }
 
     /// Once typing pauses, the words are searched for on YouTube and in the open
@@ -2862,7 +2927,7 @@ impl App {
         }
         jobs::later(jobs::Pri::Soon, {
             let words = words.clone();
-            move || drop(youtube::search_songs(&words))
+            move || crate::limits::area("search", || drop(youtube::search_songs(&words)))
         });
         if self.no_spotify || self.api.as_ref().is_some_and(|a| !a.connected()) {
             jobs::later(jobs::Pri::Soon, move || drop(catalog::search(&words)));
@@ -2886,6 +2951,15 @@ impl App {
         let on_screen = pri.is_none();
         let radio = move |uri: &str| player.as_ref().ok_or("Audio is unavailable".to_owned()).and_then(|p| p.radio(uri));
         let mut finished = PageDone(Some((tx.clone(), ctx.clone(), id)));
+        // What the page's requests are for, for counting them (see `limits::wanted`).
+        let area = match &nav {
+            Nav::Home => "home",
+            Nav::YouTube(u) if u == "crates:dig" => if on_screen { "dig" } else { "dig.ahead" },
+            Nav::YouTube(u) if u.starts_with("crate") => "crates",
+            Nav::Radio(_) => "radio",
+            Nav::Search(_) => "search",
+            _ => "page",
+        };
         let run = move || {
             let send = |m: Msg| {
                 // Something to show: queued work need hold back no longer.
@@ -3008,10 +3082,11 @@ impl App {
                     }
                     Nav::YouTube(url) if url.starts_with("crates:") => {
                         // Every crate, three ways: for this listener, by sound, by place.
-                        let grid = |title: &str, cards: Vec<Card>| Section { title: title.into(), kind: Kind::YtList, cards, shelf: false, more: Vec::new(), kinds: Vec::new() };
+                        let grid = |title: &str, cards: Vec<Card>| Section { title: title.into(), kind: Kind::YtList, cards, shelf: false, more: Vec::new(), kinds: Vec::new(), row: 0, waiting: false };
                         // Every crate at once with the covers found before; the rest of the
-                        // covers are looked up after, and filled in as they come.
-                        let (all, uncovered) = dig::cards_now(&dig::CRATES.iter().collect::<Vec<_>>());
+                        // covers are looked up as their cards are scrolled near (see
+                        // `want_covers`), and filled in as they come.
+                        let (all, _) = dig::cards_now(&dig::CRATES.iter().collect::<Vec<_>>());
                         let cards = |crates: Vec<&'static dig::Crate>| -> Vec<Card> { crates.iter().filter_map(|cr| all.iter().find(|c| c.name == cr.name).cloned()).collect() };
                         let (title, sub) = match &url[7..] {
                             "now" => ("Right now", "What is being made now, your own kinds of music first"),
@@ -3043,13 +3118,6 @@ impl App {
                                     }
                                 }
                             }
-                        }
-                        // A few at a time, so they show up while the rest are still asked for.
-                        for some in uncovered.chunks(12) {
-                            if !alive() {
-                                break;
-                            }
-                            send(Msg::Covers(id, dig::covered(some.to_vec())));
                         }
                         Ok(())
                     }
@@ -3127,10 +3195,25 @@ impl App {
                         }
                         send(Msg::Page(id, Page { title: "Home".into(), tiles: quick(&[]), ..Default::default() }));
                         // YouTube's picks take a few seconds, so they are fetched alongside.
+                        // They are made again at most every half hour, and only while Home
+                        // is being opened or is the page showing (see `dig::HOME_ASKS_EVERY`);
+                        // otherwise the rows last made stand. The rest of Home is made from
+                        // what is on this PC, every time.
+                        let may_ask = |made: bool| dig::home_shown() || (on_screen && !made);
                         let (seed_tx, seed_rx) = channel::<Vec<Track>>();
-                        let from_youtube = crate::pool::spawn(move || youtube::home_shelves(&seed_rx.recv().unwrap_or_default()));
-                        let mut from_crates = Some(crate::pool::spawn(dig::home));
-                        let trending = crate::pool::spawn(dig::trending);
+                        let ask = may_ask(HOME_SHELVES.made());
+                        let from_youtube = crate::pool::spawn(move || HOME_SHELVES.get(ask, |y| y.finds.is_empty() && y.long.is_empty() && y.playlists.is_empty() && y.saved.is_none(), || youtube::home_shelves(&seed_rx.recv().unwrap_or_default())));
+                        // The crates' and scenes' covers not found before, looked up alongside
+                        // (their cards show at once without them).
+                        let covers = may_ask(true).then(|| {
+                            crate::pool::spawn(|| {
+                                let mut cards = dig::home_cards(false);
+                                cards.extend(dig::home_cards(true));
+                                cards
+                            })
+                        });
+                        let ask = may_ask(HOME_TRENDING.made());
+                        let trending = crate::pool::spawn(move || HOME_TRENDING.get(ask, |t| t.songs.is_empty() && t.flips.is_empty(), dig::trending));
                         let mut seed_tx = Some(seed_tx);
                         // What was played in noobify itself, on either service, decides what is
                         // suggested; Spotify's own list only stands in before anything was.
@@ -3172,12 +3255,12 @@ impl App {
                         if artists.len() >= 4 {
                             send(Msg::Section(id, shelf("Artists near what you play", Kind::Artist, artists)));
                         }
-                        let mut yt = from_youtube.join().unwrap_or_default();
+                        let mut yt = from_youtube.join().ok().flatten().map(|y| (*y).clone()).unwrap_or_default();
                         if !yt.finds.is_empty() {
                             send(Msg::Section(id, shelf("New finds from what you played", Kind::YtVideo, std::mem::take(&mut yt.finds))));
                         }
                         // What is being played a lot right now, around what was played here.
-                        let mut trending = trending.join().unwrap_or_default();
+                        let mut trending = trending.join().ok().flatten().map(|t| (*t).clone()).unwrap_or_default();
                         if !trending.songs.is_empty() {
                             send(Msg::Section(id, shelf("Popular this month around what you play", Kind::YtVideo, std::mem::take(&mut trending.songs))));
                         }
@@ -3195,23 +3278,35 @@ impl App {
                             send(Msg::Section(id, shelf(&format!("Because you saved {name}"), Kind::YtVideo, cards)));
                         }
                         // Last of all here, for digging: scenes of today and crates of old records, near the listener's
-                        // taste and further out, each with the songs of one of them.
-                        let mut dug = from_crates.take().and_then(|h| h.join().ok());
-                        if let Some(dug) = dug.as_mut() {
-                            if !dug.scenes.is_empty() {
-                                send(Msg::Section(id, shelf("Scenes right now", Kind::YtList, std::mem::take(&mut dug.scenes))));
+                        // taste and further out, each with the songs of one of them. The
+                        // cards at once, with the covers found before; each row of songs
+                        // as found in the last half hour, or else waiting to be scrolled
+                        // near (`want_row`), showing what it held last time meanwhile.
+                        let last_home = snapshot_path("home").and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| serde_json::from_str::<Page>(&s).ok());
+                        let row = |row: u8| -> Option<Section> {
+                            let kept = home_row_kept(row);
+                            // (One that came back empty waits to be tried again when near.)
+                            if kept.fresh() && kept.last().is_some_and(|found| found.is_some()) {
+                                return kept.last().and_then(|found| home_row_section(row, &found));
                             }
-                            if let Some((title, songs)) = dug.from_scene.take() {
-                                send(Msg::Section(id, shelf(&title, Kind::YtVideo, songs.iter().map(youtube::video_card).collect())));
-                            }
+                            let first = dig::home_crates(row == HOME_ROW_SCENE).first().map(|cr| dig::home_row_title(cr)).unwrap_or_default();
+                            let before = kept.last().and_then(|found| home_row_section(row, &found)).or_else(|| {
+                                let prefix = if row == HOME_ROW_SCENE { "Right now: " } else { "From the crates: " };
+                                last_home.as_ref()?.sections.iter().find(|s| s.row == row || (s.row == 0 && s.title.starts_with(prefix))).cloned()
+                            });
+                            let title = before.as_ref().map_or(first, |b| b.title.clone());
+                            Some(Section { row, waiting: true, title, ..before.unwrap_or_else(|| shelf("", Kind::YtVideo, Vec::new())) })
+                        };
+                        let scenes = dig::home_cards_now(true);
+                        if !scenes.is_empty() {
+                            send(Msg::Section(id, shelf("Scenes right now", Kind::YtList, scenes)));
                         }
-                        if let Some(dug) = dug.as_mut() {
-                            if !dug.crates.is_empty() {
-                                send(Msg::Section(id, shelf("Crates: dig somewhere new", Kind::YtList, std::mem::take(&mut dug.crates))));
-                            }
-                            if let Some((title, songs)) = dug.from_crate.take() {
-                                send(Msg::Section(id, shelf(&title, Kind::YtVideo, songs.iter().map(youtube::video_card).collect())));
-                            }
+                        if let Some(s) = row(HOME_ROW_SCENE) {
+                            send(Msg::Section(id, s));
+                        }
+                        send(Msg::Section(id, shelf("Crates: dig somewhere new", Kind::YtList, dig::home_cards_now(false))));
+                        if let Some(s) = row(HOME_ROW_CRATE) {
+                            send(Msg::Section(id, s));
                         }
                         // Spotify's side comes after: what was played there, and its radio for
                         // the Spotify songs among those played here.
@@ -3257,6 +3352,9 @@ impl App {
                             if !cards.is_empty() {
                                 send(Msg::Section(id, shelf("On repeat", Kind::Album, cards)));
                             }
+                        }
+                        if let Some(covers) = covers {
+                            send(Msg::Covers(id, covers.join().unwrap_or_default()));
                         }
                         Ok(())
                     }
@@ -3547,6 +3645,7 @@ impl App {
             send(Msg::Done(id, result));
             finished.said();
         };
+        let run = move || crate::limits::area(area, run);
         match pri {
             None => {
                 crate::pool::spawn(run);
@@ -3568,6 +3667,99 @@ impl App {
             return;
         }
         self.warm_page(ctx, Nav::YouTube("crates:dig".into()), false, jobs::Pri::Idle);
+    }
+
+    /// One of Home's rows of songs (`Section::row`) has been scrolled near (within a
+    /// screen of the view): it is loaded now, as found in the last half hour if it was.
+    /// One load of each at a time; one that is still going when Home is left finishes,
+    /// and is kept for when it is shown again.
+    fn want_row(&mut self, ctx: &egui::Context, row: u8) {
+        if self.rows_loading.contains(&row) {
+            return;
+        }
+        self.rows_loading.push(row);
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        crate::pool::spawn(move || {
+            let found = crate::limits::area("home", || home_row_kept(row).get(true, Option::is_none, || dig::home_row(row == HOME_ROW_SCENE)));
+            let section = found.and_then(|found| home_row_section(row, &found));
+            let _ = tx.send(Msg::Row(row, section));
+            ctx.request_repaint();
+        });
+    }
+
+    /// A row of Home's has been loaded: it takes the place of what stood for it, on the
+    /// page showing, the one arriving behind it and the copies kept.
+    fn fill_row(&mut self, row: u8, section: Option<Section>) {
+        self.rows_loading.retain(|r| *r != row);
+        let fill = |page: &mut Page| {
+            if let Some(at) = page.sections.iter().position(|s| s.row == row && s.waiting) {
+                match &section {
+                    Some(s) => page.sections[at] = s.clone(),
+                    None => drop(page.sections.remove(at)),
+                }
+            }
+        };
+        let home = matches!(self.nav, Some(Nav::Home));
+        if home {
+            fill(&mut self.page);
+            if let Some(fresh) = self.fresh.as_mut() {
+                fill(fresh);
+            }
+        }
+        if let Some((_, page)) = self.ready.get_mut("home") {
+            fill(page);
+        }
+        for (key, page) in self.ahead.values_mut() {
+            if key == "home" {
+                fill(page);
+            }
+        }
+        // (Home's copy for next time holds it too, once Home is all there.)
+        if home && !self.loading && self.page_error.is_none() {
+            if let Some(file) = snapshot_path("home") {
+                keep_page(file, self.page.clone());
+            }
+        }
+    }
+
+    /// Crates' cards without a cover have been scrolled near on a page of crates: their
+    /// covers are looked up (those not found without one lately, see `dig::covered`),
+    /// rather than every crate's at once.
+    fn want_covers(&mut self, ctx: &egui::Context, names: Vec<String>) {
+        let crates: Vec<&'static dig::Crate> = names.iter().filter(|n| self.covers_asked.insert((*n).clone())).filter_map(|n| dig::by_name(n)).collect();
+        if crates.is_empty() {
+            return;
+        }
+        let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), self.page_id());
+        crate::pool::spawn(move || {
+            let found = crate::limits::area("crates", || dig::cards_now(&crates).1);
+            let cards = crate::limits::area("crates", || dig::covered(found));
+            let _ = tx.send(Msg::Covers(id, cards));
+            ctx.request_repaint();
+        });
+    }
+
+    /// The pointer is on the way to the Dig this frame (its tab, a crate's card): once
+    /// it has rested there for about 150 ms, the Dig is got ready, so a click on it opens
+    /// at once. Only then: the Dig asks YouTube for five crates' songs, too much to make
+    /// on every start for a page that may not be opened. (By keyboard there is nothing
+    /// to rest on: the page fills as it loads, as any other does.)
+    fn rest_on_dig(&mut self, ctx: &egui::Context) {
+        let frame = ctx.cumulative_pass_nr();
+        match self.dig_rest {
+            Some((since, last)) if last + 1 >= frame => {
+                self.dig_rest = Some((since, frame));
+                if since.elapsed() >= Duration::from_millis(150) {
+                    self.warm_dig(ctx);
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(160) - since.elapsed());
+                }
+            }
+            _ => {
+                self.dig_rest = Some((Instant::now(), frame));
+                ctx.request_repaint_after(Duration::from_millis(160));
+            }
+        }
     }
 
     /// Runs `work` against the Web API on a worker thread.
@@ -4793,6 +4985,7 @@ impl App {
                     }
                 }
                 Msg::Section(id, s) if id == current => self.fresh.as_mut().unwrap_or(&mut self.page).sections.push(s),
+                Msg::Row(row, section) => self.fill_row(row, section),
                 Msg::Covers(id, found) if id == current => {
                     let page = self.fresh.as_mut().unwrap_or(&mut self.page);
                     for card in page.sections.iter_mut().flat_map(|s| s.cards.iter_mut()).filter(|c| c.art.is_none()) {
@@ -4854,10 +5047,8 @@ impl App {
                             let nav = self.nav.clone().unwrap();
                             self.warm_page(ctx, nav, false, jobs::Pri::Idle);
                         } else {
-                            // Home in full: the Dig is got ready next, for a click on it.
-                            if key == "home" {
-                                self.warm_dig(ctx);
-                            }
+                            // (The Dig is no longer got ready after Home: only when the
+                            // pointer rests on the way to it, see `rest_on_dig`.)
                             self.keep_ready(key, self.page.clone());
                         }
                     }
