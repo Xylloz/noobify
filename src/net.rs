@@ -471,11 +471,24 @@ pub fn failed(host: &str, how: Failure) {
 
 /// A request to `host` got through.
 pub fn reached(host: &str) {
-    if loopback(host) || sealed() || cfg!(test) || with(|m| m.state() == State::Up) {
+    if loopback(host) || sealed() || cfg!(test) {
         return;
     }
-    let e = with(|m| m.reached(now_ms()));
-    refresh(e);
+    let (e, changed) = with(|m| got_through(m, now_ms()));
+    if changed {
+        refresh(e);
+    }
+}
+
+/// A request to the internet got through, told to `m`: (what changed, whether the
+/// state did). Told while online too: a site that failed just before is then that
+/// site's trouble, not half of a pair with the next one to fail (`Machine::failed`),
+/// or two sites down with everything else answering between them would be taken as
+/// the PC offline, and songs passed over until noobify's own check said otherwise.
+fn got_through(m: &mut Machine, now: u64) -> (Option<Event>, bool) {
+    let was = m.state();
+    let e = m.reached(now);
+    (e, was != m.state())
 }
 
 /// What an error on the way to a site says of the connection, if anything: its address
@@ -730,6 +743,23 @@ mod tests {
         assert_eq!(m.state(), State::Up);
         assert_eq!(m.failed("api.deezer.com", Failure::Unreachable, 3_000), Some(Event::Gone));
         assert_eq!(m.state(), State::Down);
+    }
+
+    /// Two sites failing with another answering between them: the internet is there,
+    /// each failure its own site's trouble. (Online, a request that got through was
+    /// not told at all, so the two made a pair.)
+    #[test]
+    fn a_request_that_got_through_between_two_failures_keeps_it_online() {
+        let mut m = Machine::new(0);
+        assert_eq!(m.failed("lrclib.net", Failure::Unreachable, 1_000), None);
+        assert_eq!(got_through(&mut m, 2_000), (None, false), "online before and after: nothing to tell");
+        assert_eq!(m.failed("api.deezer.com", Failure::Unreachable, 3_000), None);
+        assert_eq!(m.state(), State::Up);
+        // Nothing got through between the next two: the PC's trouble, as before.
+        assert_eq!(m.failed("lrclib.net", Failure::Unreachable, 4_000), Some(Event::Gone));
+        // Offline, the first to get through is a change, told.
+        assert_eq!(got_through(&mut m, 9_000), (None, true));
+        assert_eq!(m.state(), State::Up);
     }
 
     #[test]
