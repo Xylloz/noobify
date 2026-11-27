@@ -512,6 +512,18 @@ export class Room {
     // host (or ends, when nobody in it can carry it on). On purpose: the room is the
     // next host's from then on, and this one's key no longer takes it back.
     if (said && said.hand === true) {
+      // A host leaving only to be started again (its noobify updating) asks to stay in
+      // (`rejoin`): it is handed a token of its own, as a knock let in is, to come back
+      // on as a listener, with no knock. Older noobifys never ask, and a reply they
+      // aren't waiting for is nothing to them. (A party that ends here takes the token
+      // with it.)
+      if (said.rejoin === true && (await this.state.storage.list({ prefix: "m:" })).size < MOST_MEMBERS) {
+        const token = randomKey(32);
+        await this.state.storage.put("m:" + token, Date.now());
+        try {
+          ws.send(JSON.stringify({ handed: { token } }));
+        } catch {}
+      }
       ws.serializeAttachment({ role: "host", handed: true });
       try {
         ws.close(4002, "handed over");

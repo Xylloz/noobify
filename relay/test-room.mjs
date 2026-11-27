@@ -236,6 +236,34 @@ const o2 = await open("as=listener&token=" + TOKEN);
 await say(o2, { ask: { do: "hello", by: "oldone000001", name: "Old" } });
 await say(h3, { hand: true });
 check(last(o2, "ended")?.ended === true && kept.get("ended"), "a host leaving with nobody to carry the party on ends it");
+check(!h3.got.some((m) => m.handed), "a host leaving, not asking to come back, is handed nothing");
+// A host leaving to be started again (an update) asks to stay in: it is handed a token
+// of its own on the way out, which lets it back in as a listener, no knock; the one it
+// handed the party to is its host.
+await fresh();
+const rh = await open("as=host", { "X-Noobify-Key": KEY, "X-Noobify-Members": "1" });
+const rk = await open("as=knock", { "X-Noobify-Name": "Ari" });
+await say(rh, { let: last(rh, "knock").knock.id });
+const rl = await open("as=listener", { "X-Noobify-Token": last(rk, "token").token, "X-Noobify-By": "ari000000001" });
+await say(rl, { ask: { do: "hello", by: "ari000000001", name: "Ari", lead: true } });
+await say(rh, { heirs: ["ari000000001"] });
+await say(rh, { hand: true, rejoin: true });
+const rejoinToken = last(rh, "handed")?.handed?.token;
+check(/^[A-Za-z0-9_-]{32}$/.test(rejoinToken || "") && rh.readyState === 3 && rh.code === 4002 && last(rl, "lead")?.lead?.key, "rejoin: a host leaving for an update is handed a token of its own, and the party goes on to its heir");
+await open("as=host", { "X-Noobify-Key": last(rl, "lead").lead.key, "X-Noobify-Members": "1" });
+const knocksBefore = sockets.filter((s) => s.tags.includes("knock")).length;
+const rejoined = await open("as=listener", { "X-Noobify-Token": rejoinToken, "X-Noobify-By": "hana00000002" });
+check(rejoined && sockets.filter((s) => s.tags.includes("knock")).length === knocksBefore, "rejoin: and comes back on it as a listener, with no knock");
+// With nobody to carry it on, the party ends, and the token with it.
+await fresh();
+const rh2 = await open("as=host", { "X-Noobify-Key": KEY, "X-Noobify-Members": "1" });
+const rk2 = await open("as=knock", { "X-Noobify-Name": "Old" });
+await say(rh2, { let: last(rh2, "knock").knock.id });
+const ro = await open("as=listener", { "X-Noobify-Token": last(rk2, "token").token });
+await say(ro, { ask: { do: "hello", by: "oldone000002", name: "Old" } });
+await say(rh2, { hand: true, rejoin: true });
+const goneToken = last(rh2, "handed")?.handed?.token;
+check(kept.get("ended") && !(await open("as=listener", { "X-Noobify-Token": goneToken || "" })) && status === 410, "rejoin: a party that ends as its host leaves lets nobody back on that token");
 // An older host that drops is never replaced.
 await fresh();
 const h4 = await open(`as=host&key=${KEY}&token=${TOKEN}`);
