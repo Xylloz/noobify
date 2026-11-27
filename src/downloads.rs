@@ -209,13 +209,12 @@ pub fn badge(t: Tally, hold: Option<Hold>) -> (String, Standing) {
 /// reads (`tally`): one rule for every page that has the button.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Button {
-    /// Not kept, and none of its songs here: a plain "Download".
+    /// Not kept: a plain "Download", however many of its songs happen to be here.
+    /// Songs only played, fetched ahead of the queue or got ready when the page opened
+    /// sit in the bank too, but that isn't downloading: counting them here made every
+    /// page look as if it were downloading, one song at a time, as it was listened to.
+    /// (Each row's dot still says a song is here.)
     Plain,
-    /// Not kept, but some or all of its songs are here now (played, or kept for
-    /// another list): how many, in Liked Songs' words. They are on this PC right now,
-    /// so that is what it says; that songs only played may be cleared to make room is
-    /// the hint's to say. Clicking still asks to download it, as before.
-    Here(String),
     /// Kept on this PC (downloaded on purpose): Liked Songs' own badge (see `badge`).
     Kept(String, Standing),
 }
@@ -227,10 +226,7 @@ pub fn button(kept: bool, t: Tally, hold: Option<Hold>) -> Button {
         let (words, standing) = badge(t, hold);
         return Button::Kept(words, standing);
     }
-    match t.done {
-        0 => Button::Plain,
-        _ => Button::Here(badge(t, None).0),
-    }
+    Button::Plain
 }
 
 /// Why downloads are waiting, in plain words: one sentence of what is happening, and
@@ -638,18 +634,19 @@ mod tests {
         assert!(hold_said(Hold::Limited(1440), "5 GB").contains("in about 24 hours."));
     }
 
-    /// Every list's Download button: plain while nothing is here, the count once some
-    /// is, and Liked Songs' own badge once the list is kept, whatever kind of list.
+    /// Every list's Download button: plain until the list is downloaded, however many of
+    /// its songs are here already, and Liked Songs' own badge once it is, whatever kind
+    /// of list.
     #[test]
     fn every_lists_button_says_where_its_songs_stand() {
         let t = |done, failed, total| Tally { done, failed, total, stand_ins: 0 };
         // Not kept.
         assert_eq!(button(false, t(0, 0, 12), None), Button::Plain);
         assert_eq!(button(false, t(0, 3, 12), Some(Hold::Limited(38))), Button::Plain, "nothing here, nothing to say");
-        assert_eq!(button(false, t(5, 0, 6), None), Button::Here("5 of 6 on this PC".to_owned()));
-        assert_eq!(button(false, t(6, 0, 6), None), Button::Here("On this PC".to_owned()));
-        // A list not kept isn't downloading: YouTube's limit doesn't touch its button.
-        assert_eq!(button(false, t(5, 0, 6), Some(Hold::Limited(38))), Button::Here("5 of 6 on this PC".to_owned()));
+        // Songs only played or fetched ahead are here, but the list isn't downloading.
+        assert_eq!(button(false, t(5, 0, 6), None), Button::Plain);
+        assert_eq!(button(false, t(6, 0, 6), None), Button::Plain);
+        assert_eq!(button(false, t(5, 0, 6), Some(Hold::Limited(38))), Button::Plain);
         assert_eq!(button(false, t(0, 0, 0), None), Button::Plain);
         // Kept: exactly Liked Songs' badge, in every state.
         for (tally, hold) in [(t(495, 2, 506), None), (t(495, 2, 506), Some(Hold::Limited(38))), (t(506, 0, 506), None), (t(497, 3, 500), Some(Hold::Offline)), (t(0, 0, 6), Some(Hold::Pacing))] {

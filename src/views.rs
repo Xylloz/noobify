@@ -3140,9 +3140,9 @@ impl App {
     }
 
     /// The page's Download button, the same on every list (`downloads::button`): a
-    /// plain "Download" while none of its songs are here; "5 of 6 on this PC" with a
-    /// ring once some are, though the list isn't kept; and once it is, Liked Songs'
-    /// badge, a ring filling as its songs come in. True when clicked.
+    /// plain "Download" until the list is downloaded (songs only played or fetched
+    /// ahead don't make it look as if it were), then Liked Songs' badge, a ring filling
+    /// as its songs come in. True when clicked.
     fn download_button(&self, ui: &mut Ui) -> bool {
         use crate::downloads::{Button, Standing};
         let p = pal();
@@ -3152,14 +3152,13 @@ impl App {
         let hold = if kept { crate::downloads::hold() } else { None };
         match crate::downloads::button(kept, tally, hold) {
             // Lit on hover as the other pills are (a plain button sank in instead).
-            Button::Plain => outline_pill(ui, "\u{f019}", "Download", p.dim, &format!("Keep these songs on this PC so they play instantly, even offline: about {}", gb(bytes))),
-            Button::Here(words) => {
-                let hint = if tally.done >= tally.total {
-                    "Every song here is on this PC now, but songs only played can be cleared to make room. Download keeps them all, so they play instantly, even offline.".to_owned()
+            Button::Plain => {
+                let hint = if bytes == 0 && tally.total > 0 {
+                    "Keep these songs on this PC so they play instantly, even offline. They're all here for now, so it takes no more space.".to_owned()
                 } else {
-                    format!("{} of these {} on this PC now, but songs only played can be cleared to make room. Download keeps them all, so they play instantly, even offline: about {} more.", count(tally.done), if tally.done == 1 { "is" } else { "are" }, gb(bytes))
+                    format!("Keep these songs on this PC so they play instantly, even offline: about {}", gb(bytes))
                 };
-                status_pill(ui, tally, None, &words, &hint)
+                outline_pill(ui, "\u{f019}", "Download", p.dim, &hint)
             }
             Button::Kept(words, standing) => {
                 if tally.done < tally.total {
