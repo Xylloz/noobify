@@ -11,6 +11,8 @@
 //! SoundCloud or the relay. A request that reached something other than what it asked
 //! for (a hotel's or a train's sign-in page in its place) says the network wants a
 //! sign-in: `Captive`, its own state, as nothing gets through until then either.
+//! What Windows says of the connection (`listen`) is heard too, but taken at its word
+//! only for no network at all; otherwise it is a reason to check (`windows_says`).
 //!
 //! Back online, what waited is let go only once the connection has held a while
 //! (`SETTLE`), so a flaky one doesn't set everything going and stop it again.
@@ -96,6 +98,22 @@ pub struct Machine {
     /// to nothing so far.
     probe_at: Option<u64>,
     probes: usize,
+    /// What Windows last said of the connection, if it says (see `windows_says`).
+    windows: Option<Level>,
+}
+
+/// What Windows says of the connection (its "connectivity hint").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    /// It can't tell, or doesn't say.
+    Unknown,
+    /// No network at all.
+    None,
+    /// A network, but (it thinks) not the internet.
+    Local,
+    Internet,
+    /// The internet, held back: most often a network that wants a sign-in.
+    Constrained,
 }
 
 /// What changed, for what waits on it.
@@ -109,7 +127,7 @@ pub enum Event {
 
 impl Machine {
     pub fn new(now: u64) -> Machine {
-        Machine { state: State::Up, since: now, failures: Vec::new(), settled: true, probe_at: None, probes: 0 }
+        Machine { state: State::Up, since: now, failures: Vec::new(), settled: true, probe_at: None, probes: 0, windows: None }
     }
 
     pub fn state(&self) -> State {
@@ -169,11 +187,46 @@ impl Machine {
         e
     }
 
-    /// Windows says the network changed: checked shortly, if offline.
+    /// Windows says the network changed (without saying how): checked shortly, if offline.
     pub fn hint(&mut self, now: u64) {
         if self.state != State::Up {
             self.probe_at = Some(now + DEBOUNCE);
             self.probes = 0;
+        }
+    }
+
+    /// What Windows says of the connection (`Level`), at the start (`first`: checked at
+    /// once) or as it changes (checked after `DEBOUNCE`: it tells several at once). What
+    /// changed, if anything.
+    ///
+    /// Only no network at all is taken at its word. Anything else is a reason to check,
+    /// not proof: "local network only" is what Windows says of many a VPN that reaches
+    /// the internet fine, and "internet" of a network that wants a sign-in; noobify's
+    /// own check settles it, and a check that got through holds over Windows' word until
+    /// Windows says something new (the same said again is not news).
+    pub fn windows_says(&mut self, level: Level, first: bool, now: u64) -> Option<Event> {
+        if self.windows == Some(level) {
+            return None;
+        }
+        self.windows = Some(level);
+        let soon = if first { now } else { now + DEBOUNCE };
+        match level {
+            Level::None => {
+                let e = self.set(State::Down, now);
+                self.probe_at = Some(soon.max(now + PROBES[0]));
+                e
+            }
+            // Checked even while online: it may be gone, or want a sign-in.
+            Level::Local | Level::Constrained => {
+                (self.probe_at, self.probes) = (Some(soon), 0);
+                None
+            }
+            Level::Internet | Level::Unknown => {
+                if self.state != State::Up {
+                    (self.probe_at, self.probes) = (Some(soon), 0);
+                }
+                None
+            }
         }
     }
 
@@ -184,8 +237,9 @@ impl Machine {
     }
 
     /// Whether noobify's own check is due (taken: the next is put off until it answers).
+    /// Online, only when Windows' word asked for one (see `windows_says`).
     pub fn probe_due(&mut self, now: u64) -> bool {
-        if self.state == State::Up || !self.probe_at.is_some_and(|at| now >= at) {
+        if !self.probe_at.is_some_and(|at| now >= at) {
             return false;
         }
         self.probe_at = None;
@@ -449,6 +503,80 @@ fn probe() -> Probed {
     judge(answer.as_ref().map(|(s, b)| (*s, b.as_str())))
 }
 
+// ---- What Windows says.
+
+/// Windows said `level` (at the start, `first`).
+fn windows_said(level: Level, first: bool) {
+    crate::trace(&format!("net: Windows says {level:?}"));
+    let e = with(|m| m.windows_says(level, first, now_ms()));
+    refresh(e);
+}
+
+/// Windows said the network changed, without saying how (older Windows).
+fn windows_changed() {
+    with(|m| m.hint(now_ms()));
+}
+
+/// Listens to what Windows says of the connection: its connectivity hint (Windows 10
+/// 2004 on), read now and heard as it changes; on older Windows, which has none, a
+/// network interface changing is a reason to check. What it says at the start is read
+/// and traced in a test run too, but acted on only in a real one.
+#[cfg(windows)]
+fn listen(act: bool) {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, NotifyIpInterfaceChange};
+    use windows_sys::Win32::Networking::WinSock::{AF_UNSPEC, NL_NETWORK_CONNECTIVITY_HINT};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+
+    type Get = unsafe extern "system" fn(*mut NL_NETWORK_CONNECTIVITY_HINT) -> u32;
+    type Callback = unsafe extern "system" fn(*const c_void, NL_NETWORK_CONNECTIVITY_HINT);
+    type Notify = unsafe extern "system" fn(Option<Callback>, *const c_void, bool, *mut HANDLE) -> u32;
+
+    fn level(h: &NL_NETWORK_CONNECTIVITY_HINT) -> Level {
+        match h.ConnectivityLevel {
+            1 => Level::None,
+            2 => Level::Local,
+            3 => Level::Internet,
+            4 => Level::Constrained,
+            _ => Level::Unknown,
+        }
+    }
+    unsafe extern "system" fn heard(_: *const c_void, h: NL_NETWORK_CONNECTIVITY_HINT) {
+        windows_said(level(&h), false);
+    }
+    unsafe extern "system" fn changed(_: *const c_void, _: *const MIB_IPINTERFACE_ROW, _: MIB_NOTIFICATION_TYPE) {
+        windows_changed();
+    }
+
+    // (Looked up, not linked: an older Windows without them would not start at all.)
+    let lib = unsafe { LoadLibraryExW(windows_sys::w!("iphlpapi.dll"), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    let find = |name: &[u8]| if lib.is_null() { None } else { unsafe { GetProcAddress(lib, name.as_ptr()) } };
+    let (get, notify) = (find(b"GetNetworkConnectivityHint\0"), find(b"NotifyNetworkConnectivityHintChange\0"));
+    let mut handle: HANDLE = std::ptr::null_mut();
+    if let (Some(get), Some(notify)) = (get, notify) {
+        let (get, notify): (Get, Notify) = unsafe { (std::mem::transmute(get), std::mem::transmute(notify)) };
+        let mut h: NL_NETWORK_CONNECTIVITY_HINT = unsafe { std::mem::zeroed() };
+        let now = if unsafe { get(&mut h) } == 0 { level(&h) } else { Level::Unknown };
+        if !act {
+            crate::trace(&format!("net: Windows says {now:?} (not acted on: a test run)"));
+            return;
+        }
+        windows_said(now, true);
+        // (Kept for the whole run: never cancelled.)
+        let r = unsafe { notify(Some(heard), std::ptr::null(), false, &mut handle) };
+        if r != 0 {
+            crate::trace(&format!("net: Windows' connectivity changes not heard ({r})"));
+        }
+    } else if act {
+        let r = unsafe { NotifyIpInterfaceChange(AF_UNSPEC, Some(changed), std::ptr::null(), false, &mut handle) };
+        crate::trace(&format!("net: no connectivity hint on this Windows; interface changes {}", if r == 0 { "heard" } else { "not heard" }));
+    }
+}
+
+#[cfg(not(windows))]
+fn listen(_act: bool) {}
+
 // ---- Pretending (developer builds): `--pretend-offline` with a timetable of seconds
 // from the start, offline within each range ("0-30,90-": the first half minute, and
 // from a minute and a half on), or `captive` (a sign-in wanted, all along); alone,
@@ -501,6 +629,8 @@ pub fn start(work_offline_on: bool) {
     }
     WORKING_OFFLINE.store(work_offline_on, Ordering::Relaxed);
     refresh(None);
+    // (Offline at the start, it shows at once: nothing waits on a connection first.)
+    listen(!sealed() && !cfg!(test));
     crate::pool::spawn(|| {
         let mut was_pretended = None;
         loop {
@@ -636,6 +766,53 @@ mod tests {
             let connects = code.matches("connect_async").count() + code.matches("tungstenite::connect(").count() + code.matches("client_async").count();
             assert_eq!(connects, usize::from(name == "along.rs"), "{name}: the relay connected to outside along::connect_why");
         }
+    }
+
+    #[test]
+    fn windows_word_is_taken_only_for_no_network_at_all() {
+        // No network: offline at once, from the start.
+        let mut m = Machine::new(0);
+        assert_eq!(m.windows_says(Level::None, true, 0), Some(Event::Gone));
+        assert_eq!(m.state(), State::Down);
+        // A network again: checked shortly; online only once the check gets through.
+        assert_eq!(m.windows_says(Level::Internet, false, 1_000), None);
+        assert_eq!(m.state(), State::Down);
+        assert!(!m.probe_due(1_000 + DEBOUNCE - 1));
+        assert!(m.probe_due(1_000 + DEBOUNCE));
+        m.reached(1_000 + DEBOUNCE);
+        assert_eq!(m.state(), State::Up);
+    }
+
+    #[test]
+    fn a_vpn_windows_calls_local_stays_online_once_the_check_got_through() {
+        let mut m = Machine::new(0);
+        // Local only, at the start: checked at once, still online meanwhile.
+        assert_eq!(m.windows_says(Level::Local, true, 0), None);
+        assert_eq!(m.state(), State::Up);
+        assert!(m.probe_due(0));
+        m.reached(100);
+        // The same said again is not news: no more checks.
+        assert_eq!(m.windows_says(Level::Local, false, 5_000), None);
+        assert!(!m.probe_due(5_000 + PROBE_MOST));
+        assert_eq!(m.state(), State::Up);
+        // Said anew (after something else), checked again; nothing got through: offline.
+        m.windows_says(Level::Internet, false, 6_000);
+        m.windows_says(Level::Local, false, 7_000);
+        assert!(m.probe_due(7_000 + DEBOUNCE));
+        assert_eq!(m.no_answer(7_000 + DEBOUNCE + 10), Some(Event::Gone));
+    }
+
+    #[test]
+    fn internet_held_back_is_checked_and_may_want_a_sign_in() {
+        let mut m = Machine::new(0);
+        m.windows_says(Level::Constrained, false, 0);
+        assert!(m.probe_due(DEBOUNCE));
+        assert_eq!(m.captive(DEBOUNCE + 5), Some(Event::Gone));
+        assert_eq!(m.state(), State::Captive);
+        // Online and Windows says the internet is there: nothing to check.
+        let mut m = Machine::new(0);
+        m.windows_says(Level::Internet, true, 0);
+        assert!(!m.probe_due(PROBE_MOST));
     }
 
     #[test]
