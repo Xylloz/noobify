@@ -972,19 +972,27 @@ fn alone() -> bool {
 }
 
 /// Whether the services a batch of autoplay's songs for `seed` is asked of are open:
-/// its own (YouTube's mix, SoundCloud's related tracks, Spotify's station) and the
-/// catalogue's, whose neighbours every batch has (see `dig::radio`). Shut, a batch
-/// that came empty couldn't be asked.
+/// the gated one its own picks come from (see `own_picks_from`) and the catalogue's,
+/// whose neighbours every batch has (see `dig::radio`). Shut, a batch that came empty
+/// couldn't be asked.
 fn picks_open(seed: &str) -> bool {
-    use crate::limits::{DEEZER, SOUNDCLOUD, SPOTIFY, YOUTUBE};
-    let own = if youtube::is_sound(seed) {
-        &SOUNDCLOUD
-    } else if seed.starts_with("spotify:") {
-        &SPOTIFY
+    own_picks_from(seed).is_none_or(|own| !own.limited()) && !crate::limits::DEEZER.limited()
+}
+
+/// The gated service a batch for `seed` asks for its own picks, as `Engine::ask_picks`
+/// asks them: YouTube's mix for a video (`youtube::mix`), SoundCloud's related tracks
+/// for a SoundCloud track (`youtube::sound_related`). None for the rest: Spotify's
+/// station comes through the playback session, which no gate holds back (Spotify's
+/// gate is the Web API's, see `api`), and a record or a song of the listener's own
+/// has no picks of its own, only the catalogue's.
+fn own_picks_from(seed: &str) -> Option<&'static crate::limits::Limiter> {
+    if youtube::is_sound(seed) {
+        Some(&crate::limits::SOUNDCLOUD)
+    } else if youtube::is_video(seed) {
+        Some(&crate::limits::YOUTUBE)
     } else {
-        &YOUTUBE
-    };
-    !own.limited() && !DEEZER.limited()
+        None
+    }
 }
 
 /// Autoplay's clock (see `autoplay`): ms since the first time it was read.
@@ -2738,6 +2746,19 @@ mod tests {
 
     fn up_next(s: &State) -> Vec<String> {
         s.coming(20).into_iter().map(|t| t.uri).collect()
+    }
+
+    #[test]
+    fn autoplay_waits_only_on_the_services_its_batch_asks() {
+        use crate::limits::{SOUNDCLOUD, YOUTUBE};
+        let from = |uri: &str| own_picks_from(uri).map(|l| l as *const _);
+        assert_eq!(from("youtube:dQw4w9WgXcQ"), Some(&YOUTUBE as *const _));
+        assert_eq!(from("soundcloud:123"), Some(&SOUNDCLOUD as *const _));
+        // Spotify's station is asked through the playback session, not the Web API's
+        // gate; records and the listener's own songs have only the catalogue's picks.
+        for uri in ["spotify:track:abc", "spotify:local:a:b:c:1", "deezer:42", "discogs:7", "local:00000000000000aa"] {
+            assert_eq!(from(uri), None, "{uri}");
+        }
     }
 
     #[test]
