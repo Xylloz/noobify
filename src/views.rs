@@ -2277,11 +2277,11 @@ impl App {
                 ui.add_space(22.0);
             }
             if searching && !self.page.tracks.is_empty() {
-                // Tabs like the library's, each with how many songs it has; SoundCloud's
+                // Where the songs are from, as chips over them, each with how many songs
+                // it has (as plain tabs, they read as a caption and were missed). SoundCloud's
                 // arrive seconds after the rest, a dot while they're on their way.
-                let (tabs, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-                ui.scope_builder(egui::UiBuilder::new().max_rect(tabs).layout(Layout::left_to_right(Align::Center)), |ui| {
-                    ui.spacing_mut().item_spacing.x = 16.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                     let all = by_source[0] + by_source[1] + by_source[3];
                     for (n, label) in [(0u8, "All"), (1, "YouTube"), (2, "SoundCloud"), (3, records_from)] {
                         let count = if n == 0 { all } else { by_source[n as usize] };
@@ -2291,21 +2291,6 @@ impl App {
                         let on = self.search_tab.1 == n;
                         let waiting = n == 2 && count == 0 && self.loading;
                         let figure = if waiting { "\u{2026}".to_owned() } else { count.to_string() };
-                        // The name and its smaller count drawn on one baseline (laid out as
-                        // one text, the count sat lower than the name).
-                        let name = ui.painter().layout_no_wrap(label.to_owned(), FontId::monospace(12.5), if on { p.accent } else { p.dim });
-                        let count = ui.painter().layout_no_wrap(figure, FontId::monospace(11.0), p.dim.gamma_multiply(0.75));
-                        let baseline = |g: &egui::Galley| g.rows.first().map_or(0.0, |r| r.pos.y + r.row.glyphs.first().map_or(0.0, |gl| gl.pos.y));
-                        let (at, tab) = ui.allocate_exact_size(vec2(name.size().x + 6.0 + count.size().x, name.size().y), Sense::click());
-                        let lift = baseline(&name) - baseline(&count);
-                        ui.painter().galley(at.min, name.clone(), p.dim);
-                        ui.painter().galley(pos2(at.min.x + name.size().x + 6.0, at.min.y + lift), count, p.dim);
-                        let tab = tab.on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if on {
-                            ui.painter().hline(tab.rect.x_range(), tabs.bottom() - 1.0, Stroke::new(2.0, p.accent));
-                        } else if tab.hovered() {
-                            ui.painter().hline(tab.rect.x_range(), tabs.bottom() - 1.0, Stroke::new(1.0, p.border));
-                        }
                         let hint = match n {
                             0 => "Everything found, as ranked: records first, then YouTube".to_owned(),
                             1 => "Only uploads on YouTube".to_owned(),
@@ -2313,7 +2298,8 @@ impl App {
                             2 => "Only tracks on SoundCloud that play without a subscription".to_owned(),
                             _ => format!("Only records from {}", if records_from == "Spotify" { "Spotify" } else { "the open catalogue" }),
                         };
-                        if tab.on_hover_text(hint).clicked() {
+                        let chip = chip_response(ui, &format!("{label}  {figure}"), on).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if chip.on_hover_text(hint).clicked() {
                             self.search_tab.1 = n;
                         }
                     }
