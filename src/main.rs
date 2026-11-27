@@ -3277,7 +3277,8 @@ impl App {
                         let last_home = snapshot_path("home").and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| serde_json::from_str::<Page>(&s).ok());
                         let row = |row: u8| -> Option<Section> {
                             let kept = home_row_kept(row);
-                            if kept.fresh() {
+                            // (One that came back empty waits to be tried again when near.)
+                            if kept.fresh() && kept.last().is_some_and(|found| found.is_some()) {
                                 return kept.last().and_then(|found| home_row_section(row, &found));
                             }
                             let first = dig::home_crates(row == HOME_ROW_SCENE).first().map(|cr| dig::home_row_title(cr)).unwrap_or_default();
