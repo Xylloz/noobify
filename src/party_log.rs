@@ -2,8 +2,9 @@
 //! nowhere else: each song, who in the party picked it, when it played and how long it
 //! was heard here. Nothing of it goes to the relay or to anyone.
 //!
-//! A stretch begins once someone else is in the party with this noobify (a host alone
-//! in a party it started has none yet), and ends when this noobify is out of it, however
+//! A stretch begins once someone else is in the party with this noobify, or as soon as
+//! its own party is started (a host alone has a recap too: of what played, if a song was
+//! heard; see `Log::end`), and ends when this noobify is out of it, however
 //! that came about: the party ended, it left (the host too, handing it on), noobify
 //! closed, or its connection to the room was gone for good. What it was is then a recap
 //! (see `Recap`), shown at once, with the party's mix to save as a playlist if wanted.
@@ -221,12 +222,13 @@ impl Log {
         let mut step = Step::Nothing;
         // Out of it, or in another party now: the stretch is over.
         if self.now.as_ref().is_some_and(|now| seen.is_none_or(|s| s.room != now.room)) {
-            self.end();
-            step = Step::Ended;
+            // (Only a host alone, nothing heard: no recap, nothing to tell.)
+            step = if self.end() { Step::Ended } else { Step::Changed };
         }
         let Some(s) = seen else { return step };
         if self.now.is_none() {
-            if s.others == 0 {
+            // In someone else's party only once someone is in it; its own, from the start.
+            if s.others == 0 && !s.hosting {
                 return step;
             }
             match self.past.first().filter(|r| step == Step::Nothing && r.stretch.room == s.room && at.saturating_sub(r.stretch.last) <= REJOIN) {
@@ -415,11 +417,19 @@ impl Log {
     }
 
     /// The stretch going on ends, its recap the newest.
-    fn end(&mut self) {
-        if let Some(now) = self.now.take() {
-            self.past.insert(0, Recap { stretch: now, name: crate::along::room_name(), saved: false });
-            self.past.truncate(KEPT);
+    /// The stretch is over: kept as a recap, unless this noobify was alone in it all
+    /// through and no song was heard past `SKIPPED` (a party started and ended, or
+    /// opened by mistake). Whether it was kept.
+    fn end(&mut self) -> bool {
+        let Some(now) = self.now.take() else { return false };
+        // (A stretch written before time in it was kept began with others in it.)
+        let alone = !now.time_in.is_empty() && now.time_in.iter().all(|(id, _)| *id == now.me) && now.people.iter().all(|(id, _)| *id == now.me);
+        if alone && now.plays.iter().all(|p| p.heard < SKIPPED) {
+            return false;
         }
+        self.past.insert(0, Recap { stretch: now, name: crate::along::room_name(), saved: false });
+        self.past.truncate(KEPT);
+        true
     }
 }
 
@@ -629,10 +639,10 @@ impl Log {
             log.now = left;
             return (log, false);
         }
-        let ended = left.is_some();
+        let mut ended = false;
         if let Some(left) = left {
             log.now = Some(left);
-            log.end();
+            ended = log.end();
             log.write_past(dir);
             let _ = std::fs::remove_file(now_file(dir));
         }
@@ -2255,6 +2265,43 @@ mod tests {
         assert_eq!(small.stretch.plays.len(), 6);
         assert!(!demo(&songs, "old", 10_000_000).stretch.reacts_kept);
         assert_eq!(demo(&songs, "crowd", 10_000_000).stretch.people_count(), 10);
+    }
+
+    /// This noobify's own party with nobody else in it, playing `id` (hosting).
+    fn alone(id: &str) -> Seen {
+        Seen { room: "solo".into(), me: "me1".into(), hosting: true, host: "Me".into(), host_id: "me1".into(), people: vec![("me1".into(), "Me".into())], others: 0, song: Some(song(id, "me1")), playing: true, ..Default::default() }
+    }
+
+    #[test]
+    fn a_host_alone_in_its_party_has_a_recap_of_what_played() {
+        let mut log = Log::default();
+        let mut at = 1_000_000;
+        for id in ["a1", "b2", "c3"] {
+            for _ in 0..60 {
+                log.step(Some(&alone(id)), at);
+                at += 1000;
+            }
+        }
+        assert_eq!(log.step(None, at), Step::Ended);
+        let r = &log.past[0].stretch;
+        assert_eq!((r.plays.len(), r.people_count()), (3, 1));
+        assert!(r.others().is_empty() && r.hosted);
+        assert_eq!(r.mix().0.len(), 3);
+    }
+
+    #[test]
+    fn a_party_started_and_ended_alone_with_nothing_heard_leaves_no_recap() {
+        let mut log = Log::default();
+        let mut at = 1_000_000;
+        for _ in 0..10 {
+            log.step(Some(&alone("a1")), at);
+            at += 1000;
+        }
+        assert_ne!(log.step(None, at), Step::Ended);
+        assert!(log.past.is_empty() && log.now.is_none());
+        // Someone else's party, nobody else in it yet: nothing begins.
+        log.step(Some(&seen("r", 0, Some(song("a0", "host")))), at);
+        assert!(log.now.is_none());
     }
 
     /// What a noobify sees of its party, by who everyone is (see `Stretch::people`).

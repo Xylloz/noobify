@@ -700,7 +700,7 @@ impl Card<'_> {
             crown(ui, pos2(at.center().x, at.top() + 3.0), 15.0);
         }
         let words = Rect::from_min_max(pos2(x + side - step + 14.0, row.top() + 3.0), row.max);
-        font_in(ui, words.with_max_y(words.center().y + 1.0), &format!("{} together", crate::stats::length(s.length())), FontId::new(17.0, theme::bold()), p.text);
+        font_in(ui, words.with_max_y(words.center().y + 1.0), &if s.others().is_empty() { format!("{} of music", crate::stats::length(s.length())) } else { format!("{} together", crate::stats::length(s.length())) }, FontId::new(17.0, theme::bold()), p.text);
         let with = match party_log::with_names(&s.others()) {
             Some(names) => format!("You, {names}"),
             None => "Just you".to_owned(),
