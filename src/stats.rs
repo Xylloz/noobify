@@ -26,6 +26,11 @@ pub struct Play {
     /// Where the line came from when not from noobify itself: "spotify-export".
     #[serde(skip_serializing_if = "String::is_empty")]
     pub from: String,
+    /// The whole credit when the song gave its artists as one line, not one by one (an
+    /// upload, a file on this PC, SoundCloud): "Tyler, The Creator" or "A, B", which
+    /// `load` reads against the artists this log knows (see `leads`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub credit: String,
 }
 
 impl Play {
@@ -73,9 +78,66 @@ fn file() -> std::path::PathBuf {
     config::dir().join("plays.jsonl")
 }
 
-/// The artist a listen is logged under: the first credited.
+/// The artist a listen is logged under: the first credited. A song that gives its
+/// artists as one line is cut at its first "," or "&", unless what follows starts
+/// with "The": "Tyler, The Creator" and "Bob Marley & The Wailers" are one artist each.
+/// (A name like "Earth, Wind & Fire" is still cut here; `load` mends it from the log.)
 pub(crate) fn first_artist(t: &Track) -> String {
-    t.credits.first().map(|c| c.0.clone()).unwrap_or_else(|| t.artists.split([',', '&']).next().unwrap_or_default().trim().to_owned())
+    t.credits.first().map(|c| c.0.clone()).unwrap_or_else(|| lead(&t.artists))
+}
+
+/// The lead artist of a credit written as one line (see `first_artist`).
+fn lead(credit: &str) -> String {
+    for (at, sep) in credit.match_indices([',', '&']) {
+        let rest = credit[at + sep.len()..].trim_start();
+        if !rest.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("the ")) {
+            return credit[..at].trim().to_owned();
+        }
+    }
+    credit.trim().to_owned()
+}
+
+/// Whether a listen's artist came from the song's own list of artists (a Spotify or
+/// catalogue record), so is one artist's whole name.
+fn credited_alone(p: &Play) -> bool {
+    p.uri.starts_with("spotify:") || p.from == "spotify-export" || crate::youtube::is_record(&p.uri)
+}
+
+/// Mends the artist of listens whose song gave its artists as one line, from the
+/// artists the log knows whole (`credited_alone`): a credit is read as the longest
+/// known artist it starts with, so "Tyler, The Creator" and "Earth, Wind & Fire" are
+/// themselves once any of their records was played. Lines logged before the credit
+/// was kept say only the cut name ("Tyler"): one is taken for the longer known artist
+/// it starts (then "," or "&") only when that artist's record of the same song was
+/// played too, so an artist really called "Tyler" stays Tyler.
+fn leads(plays: &mut [Play]) {
+    let mut known: HashMap<String, String> = HashMap::new();
+    let mut songs: HashMap<String, HashSet<String>> = HashMap::new();
+    for p in plays.iter().filter(|p| credited_alone(p) && !p.artist.is_empty()) {
+        known.entry(p.artist.to_lowercase()).or_insert_with(|| p.artist.clone());
+        songs.entry(p.name.to_lowercase()).or_default().insert(p.artist.to_lowercase());
+    }
+    if known.is_empty() {
+        return;
+    }
+    for p in plays.iter_mut().filter(|p| !credited_alone(p)) {
+        if !p.credit.is_empty() {
+            if let Some(name) = crate::catalog::credited(&p.credit).iter().find_map(|r| known.get(&r.to_lowercase())) {
+                p.artist = name.clone();
+            }
+            continue;
+        }
+        let cut = p.artist.to_lowercase();
+        if cut.is_empty() || known.contains_key(&cut) {
+            continue;
+        }
+        let whole = songs.get(&p.name.to_lowercase()).and_then(|by| {
+            by.iter().find(|k| k.strip_prefix(cut.as_str()).is_some_and(|rest| rest.trim_start().starts_with([',', '&'])))
+        });
+        if let Some(name) = whole.and_then(|k| known.get(k)) {
+            p.artist = name.clone();
+        }
+    }
 }
 
 /// Adds one listen to the log: a line of its own, so nothing already there is rewritten.
@@ -83,7 +145,8 @@ pub fn note(t: &Track, began: u64, ms: u32) {
     // A video's "album" is a guess unless the song was found in a catalogue.
     let known = !crate::youtube::is_track(&t.uri) || crate::youtube::is_record(&t.uri);
     let artist = first_artist(t);
-    let play = Play { at: began, ms, uri: t.uri.clone(), name: t.name.clone(), artist, album: if known { t.album.clone() } else { String::new() }, art: t.art.clone(), dur: t.duration_ms, from: String::new() };
+    let credit = if t.credits.is_empty() && artist != t.artists.trim() { t.artists.trim().to_owned() } else { String::new() };
+    let play = Play { at: began, ms, uri: t.uri.clone(), name: t.name.clone(), artist, album: if known { t.album.clone() } else { String::new() }, art: t.art.clone(), dur: t.duration_ms, from: String::new(), credit };
     let Ok(line) = serde_json::to_string(&play) else { return };
     let _ = std::fs::create_dir_all(config::dir());
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file()) {
@@ -95,6 +158,7 @@ pub fn load() -> Vec<Play> {
     let mut plays: Vec<Play> = std::fs::read_to_string(file()).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     plays.sort_by_key(|p| p.at);
     plays.iter_mut().for_each(tidy);
+    leads(&mut plays);
     plays
 }
 
@@ -156,7 +220,7 @@ fn parse_export(text: &str) -> Vec<Play> {
             }
             let ended = unix_of(&word(v, "ts", "endTime"))? as i64;
             let uri = v["spotify_track_uri"].as_str().map(str::to_owned).unwrap_or_else(|| format!("import:{}:{}", artist.to_lowercase(), name.to_lowercase()));
-            Some(Play { at: (ended - (ms / 1000) as i64).max(0) as u64, ms: ms.min(u32::MAX as u64) as u32, uri, name, artist, album: word(v, "master_metadata_album_album_name", "albumName"), art: None, dur: 0, from: "spotify-export".into() })
+            Some(Play { at: (ended - (ms / 1000) as i64).max(0) as u64, ms: ms.min(u32::MAX as u64) as u32, uri, name, artist, album: word(v, "master_metadata_album_album_name", "albumName"), art: None, dur: 0, from: "spotify-export".into(), credit: String::new() })
         })
         .collect()
 }
@@ -327,10 +391,10 @@ pub(crate) fn demo() -> Vec<Play> {
                 let n = set.songs.len() as u64;
                 let k = if i % 3 == 0 { (i * i / 7) % 4 } else { (i * i / 7 + i * 5 / 3) % n };
                 let song = &set.songs[k as usize];
-                return Some(Play { at, ms: 120_000 + (i % 7) as u32 * 21_000, uri: format!("{}:demo{k}", from[(k % 4) as usize]), name: song.name.clone(), artist: song.artist.clone(), album: song.album.clone(), art: crate::show_pic(&song.cover), dur: song.secs * 1000, from: String::new() });
+                return Some(Play { at, ms: 120_000 + (i % 7) as u32 * 21_000, uri: format!("{}:demo{k}", from[(k % 4) as usize]), name: song.name.clone(), artist: song.artist.clone(), album: song.album.clone(), art: crate::show_pic(&song.cover), dur: song.secs * 1000, from: String::new(), credit: String::new() });
             }
             let name = if i < 5 { format!("Fresh Cut {}", i + 1) } else if i % 23 < 4 && i < 400 { "On A Loop".to_owned() } else { songs[s].to_owned() };
-            Some(Play { at, ms: 120_000 + (i % 7) as u32 * 21_000, uri: format!("{}:demo{a}{s}", from[(i % 4) as usize]), name, artist: artists[a].into(), album: albums[(a + s) % albums.len()].into(), art: crate::App::demo_art(s), dur: 260_000, from: String::new() })
+            Some(Play { at, ms: 120_000 + (i % 7) as u32 * 21_000, uri: format!("{}:demo{a}{s}", from[(i % 4) as usize]), name, artist: artists[a].into(), album: albums[(a + s) % albums.len()].into(), art: crate::App::demo_art(s), dur: 260_000, from: String::new(), credit: String::new() })
         })
         .collect();
     plays.sort_by_key(|p| p.at);
@@ -1604,6 +1668,47 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn listen(uri: &str, name: &str, artist: &str, credit: &str) -> Play {
+        Play { uri: uri.into(), name: name.into(), artist: artist.into(), credit: credit.into(), ..Default::default() }
+    }
+
+    /// "Tyler, The Creator" is one artist wherever the song came from, while two
+    /// artists in one line are still the first of them.
+    #[test]
+    fn a_name_with_a_comma_is_one_artist() {
+        let one_line = |artists: &str| first_artist(&Track { uri: "youtube:x".into(), artists: artists.into(), ..Default::default() });
+        assert_eq!(one_line("Tyler, The Creator"), "Tyler, The Creator");
+        assert_eq!(one_line("Tyler, The Creator, Kali Uchis"), "Tyler, The Creator");
+        assert_eq!(one_line("Bob Marley & The Wailers"), "Bob Marley & The Wailers");
+        assert_eq!(one_line("Kid Francescoli, Julia Minkin"), "Kid Francescoli");
+        assert_eq!(one_line("Simon & Garfunkel"), "Simon");
+        assert_eq!(one_line("Frank Ocean"), "Frank Ocean");
+        // A song with its own list of artists keeps the first of them, as it always did.
+        let record = Track { uri: "spotify:track:1".into(), artists: "Tyler, The Creator, Kali Uchis".into(), credits: vec![("Tyler, The Creator".into(), String::new()), ("Kali Uchis".into(), String::new())], ..Default::default() };
+        assert_eq!(first_artist(&record), "Tyler, The Creator");
+    }
+
+    /// The log mends what was cut before: from the whole credit when it was kept, and
+    /// for older lines only where that artist's record of the same song was played.
+    #[test]
+    fn listens_cut_short_are_mended_from_the_artists_known() {
+        let mut plays = vec![
+            listen("spotify:track:1", "September", "Earth, Wind & Fire", ""),
+            listen("spotify:track:2", "EARFQUAKE", "Tyler, The Creator", ""),
+            listen("youtube:a", "Boogie Wonderland", "Earth", "Earth, Wind & Fire"),
+            listen("youtube:b", "EARFQUAKE", "Tyler", ""),
+            listen("youtube:c", "See You Again", "Tyler", ""),
+            listen("soundcloud:d", "Moon", "Kid Francescoli", "Kid Francescoli, Julia Minkin"),
+        ];
+        leads(&mut plays);
+        let by: Vec<&str> = plays.iter().map(|p| p.artist.as_str()).collect();
+        assert_eq!(by, ["Earth, Wind & Fire", "Tyler, The Creator", "Earth, Wind & Fire", "Tyler, The Creator", "Tyler", "Kid Francescoli"]);
+        // An artist really called Tyler, whose record was played, stays Tyler.
+        let mut plays = vec![listen("spotify:track:1", "EARFQUAKE", "Tyler, The Creator", ""), listen("spotify:track:9", "Wake Up", "Tyler", ""), listen("youtube:b", "EARFQUAKE", "Tyler", "")];
+        leads(&mut plays);
+        assert_eq!(plays[2].artist, "Tyler");
+    }
 
     fn heard(days: &[i64]) -> BTreeMap<i64, (u32, u64)> {
         days.iter().map(|d| (*d, (1, 60_000))).collect()

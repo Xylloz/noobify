@@ -604,7 +604,7 @@ mod tests {
     use super::*;
 
     fn play(at: u64, name: &str, artist: &str, art: Option<&str>) -> Play {
-        Play { at, ms: 200_000, uri: format!("youtube:{name}"), name: name.into(), artist: artist.into(), album: format!("{artist} LP"), art: art.map(str::to_owned), dur: 200_000, from: String::new() }
+        Play { at, ms: 200_000, uri: format!("youtube:{name}"), name: name.into(), artist: artist.into(), album: format!("{artist} LP"), art: art.map(str::to_owned), dur: 200_000, from: String::new(), credit: String::new() }
     }
 
     /// Five artists, each with a song played as often as their place says, just now.
