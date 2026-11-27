@@ -43,6 +43,7 @@ mod radio;
 mod reactions;
 mod record;
 mod scale;
+mod speed;
 mod search;
 mod versions;
 mod pinned;

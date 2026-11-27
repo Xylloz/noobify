@@ -232,7 +232,11 @@ impl eframe::App for App {
         let _timed = crate::record::FrameTimer::start();
         let ctx = ui.ctx().clone();
         crate::record::frame(&ctx);
+        crate::speed::begin(&ctx);
         self.poll(&ctx);
+        if crate::speed::on() {
+            crate::speed::check(&self.speed_seen());
+        }
         // Once a song is on, its cover is the backdrop everywhere; the wallpaper is for
         // a fresh start with nothing played yet.
         let playing_now = self.player.as_ref().and_then(|p| p.state.locked().current().cloned());
@@ -8838,4 +8842,38 @@ fn a_party_guest_cannot_change_repeat_and_the_host_and_solo_still_can() {
     assert!(repeat_after(Repeat::Off, false) == Some(Repeat::All));
     assert!(repeat_after(Repeat::All, false) == Some(Repeat::Track));
     assert!(repeat_after(Repeat::Track, false) == Some(Repeat::Off));
+}
+
+impl App {
+    /// What this frame shows, for `--speed` (see `speed`).
+    fn speed_seen(&self) -> crate::speed::Seen {
+        let page = match &self.nav {
+            Some(Nav::Home) => "home",
+            Some(Nav::Liked) => "liked",
+            Some(Nav::Playlist(_)) => "playlist",
+            Some(Nav::Album(_)) => "album",
+            Some(Nav::Artist(_) | Nav::Channel(_)) => "artist",
+            Some(Nav::Search(_)) => "search",
+            Some(Nav::Radio(_)) => "radio",
+            Some(Nav::NowPlaying) => "now",
+            Some(Nav::YouTube(link)) if link.starts_with("crates:") => "dig",
+            Some(Nav::YouTube(_)) => "youtube",
+            Some(Nav::Shelf(_)) => "shelf",
+            Some(Nav::Settings) => "settings",
+            Some(Nav::Stats) => "stats",
+            None => "",
+        };
+        let mut seen = crate::speed::Seen { page, visit: self.visit, done: !self.loading && self.page_error.is_none(), tracks: self.page.tracks.len(), sections: self.page.sections.len(), library: !self.lib_hidden, ..Default::default() };
+        if let Some(p) = &self.player {
+            let s = p.state.locked();
+            seen.song = s.current().map(|t| t.uri.clone());
+            seen.sounding = s.playing && !s.loading;
+            seen.picked = s.queue.iter().filter(|t| s.picked(&t.uri)).count();
+            if self.queue_tab == 1 && self.show_queue {
+                let suggested = self.suggested.as_ref().filter(|(uri, _)| seen.song.as_ref() == Some(uri)).and_then(|(_, list)| list.as_ref());
+                seen.foryou = suggested.map_or(0, Vec::len);
+            }
+        }
+        seen
+    }
 }
