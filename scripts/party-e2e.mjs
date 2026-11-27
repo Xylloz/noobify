@@ -23,8 +23,8 @@
 // straight in, unless the host has the link ask first; "Make a new link" has an old one ask;
 // someone blocked is turned down even with it; an older link (/play?d=) and a knock
 // with no pass (an older noobify's) ask as before; and on Discord (a stand-in for it,
-// scripts/fake-discord.mjs, never the real one), a host's status has Discord's Join,
-// which a friend's noobify follows straight in, while an Ask to Join asks the host.
+// scripts/fake-discord.mjs, never the real one), a host's status keeps its buttons, an
+// older noobify's Join is still followed straight in, and an Ask to Join asks the host.
 //
 //   cargo.exe build --release --features e2e --target-dir target/e2e
 //   node scripts/party-e2e.mjs [--exe target/e2e/release/noobify.exe] [--port 8799] [--relay http://localhost:8799]
@@ -901,10 +901,16 @@ try {
     await dee.saw(/along: sharing in the room/);
     const door = (await dee.status()).door;
     const status = () => deeDiscord.sent().filter((m) => m.cmd === "SET_ACTIVITY").at(-1)?.args?.activity;
-    const shown = await waitFor(() => status()?.secrets?.join && status(), "Dee's status with Discord's Join");
-    const secret = shown.secrets.join;
-    check(secret.startsWith(`${door}.`) && /^[A-Za-z0-9_-]{16,64}$/.test(secret.slice(door.length + 1)) && !("buttons" in shown) && shown.party?.size?.[1] === 10, "a host's Discord status has Discord's own Join (the door and pass), not the buttons");
-    check(!JSON.stringify({ ...shown, secrets: null }).includes(secret.slice(door.length + 1)), "and the pass is nowhere else on it");
+    // A host's status keeps its buttons (Listen along / Join party, and where the song
+    // lives), as anyone's does: Discord's own Join did nothing for a friend without
+    // noobify, and Discord takes one or the other.
+    const shown = await waitFor(() => status()?.buttons && status()?.party?.size && status(), "Dee's status with its buttons");
+    check(!("secrets" in shown) && shown.buttons.length >= 1 && shown.buttons.every((b) => b.url.startsWith("https://")) && shown.party.size[1] === 10, "a host's Discord status has its buttons, and no Join of Discord's");
+    // An older noobify's status still carries a Join (the door and the invite link's
+    // pass): a friend following it still gets straight in.
+    dee.say("invite");
+    const deeLink = (await dee.saw(/invite (\S+)$/))[1];
+    const secret = `${door}.${passOf(deeLink)}`;
     // A friend clicks Join: Discord starts their noobify, which joins straight in.
     await dax.start();
     daxDiscord.send({ evt: "ACTIVITY_JOIN", data: { secret } });
