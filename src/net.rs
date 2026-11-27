@@ -257,6 +257,17 @@ impl Machine {
         }
     }
 
+    /// The listener turned Work offline off: online, `Back` at once (nothing waits for
+    /// it to hold); offline, it is checked shortly, as for any return.
+    pub fn resumed(&mut self, now: u64) -> Option<Event> {
+        if self.state == State::Up {
+            (self.settled, self.since) = (true, now);
+            return Some(Event::Back);
+        }
+        self.hint(now);
+        None
+    }
+
     /// Time passing: `Back` once online has held `SETTLE`.
     pub fn tick(&mut self, now: u64) -> Option<Event> {
         if self.state == State::Up && !self.settled && now.saturating_sub(self.since) >= SETTLE {
@@ -524,10 +535,10 @@ pub fn work_offline(on: bool) {
         return;
     }
     crate::trace(&format!("net: working offline {}", if on { "on" } else { "off" }));
-    if !on {
-        with(|m| m.returned(now_ms()));
-    }
-    refresh(None);
+    // Turned off by the listener: what waited goes at once if online. (The wait for a
+    // connection to hold is for one that came back by itself, not for their own switch.)
+    let back = if on { None } else { with(|m| m.resumed(now_ms())) };
+    refresh(back);
 }
 
 /// Whether "Work offline" is on.
@@ -780,6 +791,21 @@ mod tests {
         assert_eq!(m.tick(5_000 + SETTLE - 1), None);
         assert_eq!(m.tick(5_000 + SETTLE), Some(Event::Back));
         assert_eq!(m.tick(5_000 + SETTLE + 1), None, "told once");
+    }
+
+    /// Turning Work offline off is the listener's own doing: online, what waited goes
+    /// at once, with no wait for the connection to hold.
+    #[test]
+    fn turning_work_offline_off_lets_what_waited_go_at_once() {
+        let mut m = Machine::new(0);
+        assert_eq!(m.resumed(60_000), Some(Event::Back));
+        assert_eq!(m.tick(60_000 + SETTLE), None, "told once, not again after the settle");
+        // Offline, nothing is let go: it is checked again shortly.
+        let mut m = Machine::new(0);
+        m.failed("a.com", Failure::Unreachable, 0);
+        m.failed("b.com", Failure::Unreachable, 1);
+        assert_ne!(m.state(), State::Up);
+        assert_eq!(m.resumed(5_000), None);
     }
 
     #[test]

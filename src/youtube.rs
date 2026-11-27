@@ -3957,6 +3957,12 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
 }
 
 /// Whether this song's audio is all in the bank already.
+/// Whether playing `source` asks YouTube, and so may wait on noobify's pace: never for
+/// a file on this PC or a song already in the bank.
+fn asks_youtube(source: &Source) -> bool {
+    !matches!(source, Source::File(_)) && !in_bank(source)
+}
+
 fn in_bank(source: &Source) -> bool {
     bank().join(key_of(source)).with_extension("ok").exists() && here_now(&key_of(source))
 }
@@ -4715,7 +4721,7 @@ pub fn play(source: Source, listener: bool, volume: Arc<AtomicU32>, hold: impl F
             Pace::Busy => 30,
             Pace::Hot => 60,
         };
-        if settle > 0 && !in_bank(&source) {
+        if settle > 0 && asks_youtube(&source) {
             for _ in 0..settle {
                 std::thread::sleep(Duration::from_millis(50));
                 if shared.stop.load(Ordering::Relaxed) {
@@ -5775,6 +5781,14 @@ pub(crate) mod gate_tests {
 #[cfg(test)]
 mod channel_tests {
     use super::*;
+
+    /// A song on this PC plays at once, however fast noobify has been asking YouTube.
+    #[test]
+    fn a_local_file_never_waits_on_youtubes_pace() {
+        assert!(!asks_youtube(&Source::File("C:/Music/song.flac".into())));
+        assert!(!asks_youtube(&Source::File("D:/rips/track 01.mp3".into())));
+        assert!(asks_youtube(&Source::Video("dQw4w9WgXcQ".into(), None)));
+    }
 
     /// A channel's Videos tab as yt-dlp lists it (`-J --flat-playlist --playlist-end 30`),
     /// cut to four uploads, with a premiere added that isn't out yet.

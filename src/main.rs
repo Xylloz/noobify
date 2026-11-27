@@ -1634,8 +1634,8 @@ fn keep_page(file: std::path::PathBuf, page: Page) {
         return;
     }
     // A page downloaded on purpose: songs added to it since come in too.
-    let key = file.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned();
-    if config::load().kept_pages.contains(&key) {
+    // (Kept pages are listed by key; the file's name is the key made safe for a file.)
+    if config::load().kept_pages.iter().any(|k| snapshot_path(k).as_ref() == Some(&file)) {
         fetch_missing(&page.tracks, jobs::Pri::Idle);
     }
     crate::pool::spawn(move || {

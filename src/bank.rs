@@ -252,7 +252,9 @@ fn saved_uris() -> Vec<String> {
     pages.push("liked".to_owned());
     pages.dedup();
     for key in pages {
-        let page = std::fs::read_to_string(config::dir().join("pages").join(format!("{key}.json"))).ok();
+        // (The same file the page was kept in: its name is the key made safe for a
+        // file name, so a key with a colon, like own: or deezer:, is still found.)
+        let page = crate::snapshot_path(&key).and_then(|f| std::fs::read_to_string(f).ok());
         if let Some(page) = page.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()) {
             uris.extend(page["tracks"].as_array().into_iter().flatten().filter_map(|t| t["uri"].as_str().map(str::to_owned)));
         }
@@ -372,6 +374,26 @@ pub fn clear_unsaved() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every page downloaded on purpose keeps its songs, whatever its key looks like:
+    /// the bank must read each page from the file it was kept in.
+    #[test]
+    fn songs_of_every_kept_page_count_as_saved() {
+        let keys = ["liked", "playlist-37i9dQZF1DXcBWIGoYBM5M", "playlist-own:mix1", "playlist-deezer:908622995", "album-deezer:302127", "album-discogs:r249504", "playlist-soundcloud:12345", "playlist-PL_aBc-12_x", "artist-0OdUWJ0sBjDrqHygGUXeCF", "channel-0123456789abcdef"];
+        let mut want = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            let uri = format!("youtube:kept{i:02}aaaaa");
+            let file = crate::snapshot_path(key).unwrap();
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, serde_json::json!({ "tracks": [{ "uri": uri }] }).to_string()).unwrap();
+            want.push(uri);
+        }
+        config::update(|c| c.kept_pages = keys.iter().map(|k| k.to_string()).collect());
+        let uris = saved_uris();
+        for (key, uri) in keys.iter().zip(&want) {
+            assert!(uris.contains(uri), "{key}: its songs would be let go");
+        }
+    }
 
     const NOW: u64 = 1_800_000_000;
     const MB: u64 = 1_000_000;
