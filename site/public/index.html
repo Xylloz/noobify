@@ -169,7 +169,7 @@
           <div class="tile-copy">
             <p class="tag">Listening parties</p>
             <h3>Press play together.</h3>
-            <p>Send an invite link and up to ten of you listen together, in time. Anyone can play, pause or skip, and a new song starts for everyone at once. There's one shared queue, and each song shows who added it. The room closes when the last person leaves. No Premium, no accounts.</p>
+            <p>Send an invite link and up to 10 people listen together, in time. Anyone can play, pause or skip, and a new song starts for everyone at once. There's one shared queue, and each song shows who added it. The room closes when the last person leaves. No Premium, no accounts.</p>
           </div>
           <div class="clip clip-party" data-clip="party">
             <picture>
@@ -235,7 +235,7 @@
           <div class="tile-copy">
             <p class="tag">Visualisers</p>
             <h3>See the song.</h3>
-            <p>Stage, a club's wall of light. Aurora, with sparks thrown up by the kicks. Or the classic bars.</p>
+            <p>Stage, a club's wall of light. Aurora, with sparks that jump on the kick drum. Or the classic bars.</p>
           </div>
           <div class="clip clip-viz" data-clip="viz">
             <picture>
@@ -340,7 +340,7 @@
           <div class="tile-copy">
             <p class="tag">Local first</p>
             <h3>On your disk, not ours.</h3>
-            <p>Your files play from where they are. Point noobify at your music folders and it keeps up with them as files come and go. Songs you stream from YouTube and SoundCloud are kept too, so replays start at once and work offline.</p>
+            <p>Your files play from where they are. Point noobify at your music folders and it keeps up with them as files come and go. Songs you've played from YouTube and SoundCloud are kept on your disk too, so replays start at once and work offline.</p>
           </div>
           <div class="files">
             <p><code>%APPDATA%\noobify\</code></p>
@@ -360,12 +360,12 @@
           <div class="tile-copy">
             <p class="tag">Discovery</p>
             <h3>More ways in.</h3>
-            <p>YouTube's autoplay has one source: what YouTube plays next. noobify asks that too, then asks what Last.fm's listeners play beside the song, the open catalogue and, if you're signed in, Spotify. A radio never plays a song twice, and it spaces each artist out.</p>
+            <p>YouTube's autoplay only asks YouTube. noobify asks YouTube, what Last.fm's listeners play next to the song, the music catalogue and, if you're signed in, Spotify. A radio never plays a song twice, and it spaces each artist out.</p>
           </div>
           <dl class="rows">
             <div><dt>For You</dt><dd>Songs picked from what you actually play, beside your queue.</dd></div>
             <div><dt>Discogs digging</dt><dd>Records sorted by how few people own them.</dd></div>
-            <div><dt>Smart shuffle</dt><dd>Mixes songs like the playlist into your shuffle, about one in every three or four, marked so you see them coming.</dd></div>
+            <div><dt>Smart shuffle</dt><dd>Mixes songs like the playlist into your shuffle, one after every three or four of yours, marked so you see them coming.</dd></div>
             <div><dt>Autoplay</dt><dd>When your queue ends, about ten songs picked for you are always waiting in Next up.</dd></div>
             <div><dt>Not interested</dt><dd>Hide a crate or an artist, and less of its kind comes up.</dd></div>
           </dl>
@@ -413,7 +413,6 @@
         <div><dt>Last.fm</dt><dd>Scrobbles what you play, if you want it to.</dd></div>
         <div><dt>Your size and font</dt><dd>Default, Large or Larger (Ctrl+= and Ctrl+-), in Segoe UI, JetBrains Mono, Cascadia Code or Bahnschrift.</dd></div>
         <div><dt>Every format</dt><dd>MP3, FLAC, WAV, M4A, AAC, OGG, Opus, WMA and AIFF.</dd></div>
-        <div><dt>Native</dt><dd>Written in Rust: a real app, not a website in a window.</dd></div>
         <div><dt>Updates itself</dt><dd>Each update is checked before it's installed. Never asks for admin rights.</dd></div>
         <div><dt>Gentle on YouTube</dt><dd>If YouTube tells noobify to slow down, it plays what's on your PC and fills in from SoundCloud until YouTube answers again.</dd></div>
         <div><dt>One artist, one page</dt><dd>An artist on Spotify, YouTube and SoundCloud gets a single page, followed once.</dd></div>
@@ -439,8 +438,8 @@
           <h3>No browser inside.</h3>
         </div>
         <dl class="rows">
-          <div><dt>Spotify's desktop app</dt><dd>It's built on Chromium, the engine inside Chrome: a web page in a window of its own.</dd></div>
-          <div><dt>YouTube Music</dt><dd>It has no Windows app. It plays in a browser tab, with a browser around it.</dd></div>
+          <div><dt>Spotify's desktop app</dt><dd>It's a web page running on its own copy of Chromium, the engine inside Chrome.</dd></div>
+          <div><dt>YouTube Music</dt><dd>No native Windows app. Even "installed", it's the website running in your browser.</dd></div>
           <div><dt>noobify</dt><dd>One program, written in Rust, that draws its own window. No browser engine comes with it.</dd></div>
         </dl>
       </article>
@@ -450,7 +449,7 @@
           <h3>Your RAM is for your game.</h3>
         </div>
         <dl class="rows">
-          <div><dt>Nothing to carry</dt><dd>With no browser engine to load, noobify starts small and stays out of the way of whatever else is open.</dd></div>
+          <div><dt>Nothing to carry</dt><dd>Every Chromium-based player brings a whole browser engine into memory. noobify brings none.</dd></div>
           <div><dt>One app, not three tabs</dt><dd>Your files, Spotify, YouTube and SoundCloud play in the same window. There's no tab to keep open for each.</dd></div>
           <div><dt>It shows its working</dt><dd>Settings shows the memory noobify is using, the same figure Task Manager gives. Check it any time.</dd></div>
         </dl>
@@ -458,12 +457,12 @@
       <article class="tile p-tile reveal">
         <div class="tile-copy">
           <p class="tag">Fast</p>
-          <h3>Open on the next frame.</h3>
+          <h3>Open instantly.</h3>
         </div>
         <dl class="rows">
-          <div><dt>Pages</dt><dd>Home, Now Playing and Settings open in about 14 ms. There's no spinner to watch.</dd></div>
-          <div><dt>Songs</dt><dd>A song you've saved for offline is playing in under 90 ms.</dd></div>
-          <div><dt>Every time</dt><dd>It isn't a first-run trick. The clip above measures each one as it happens.</dd></div>
+          <div><dt>No spinners</dt><dd>Pages are drawn whole the moment you click. There's nothing to watch load.</dd></div>
+          <div><dt>Your own music</dt><dd>Files and saved songs start the moment you press play.</dd></div>
+          <div><dt>Every time</dt><dd>It isn't a first-run trick. The speed clip measures each one as it happens.</dd></div>
         </dl>
       </article>
     </div>
@@ -484,8 +483,8 @@
         </div>
         <dl class="rows">
           <div><dt>Your song on your profile</dt><dd>With Discord open, your profile shows what you're playing: the song, its cover and how far in you are. One switch in Settings turns it off.</dd></div>
-          <div><dt>Join, from Discord</dt><dd>Host a party and your status gets a Join button. Friends ask to listen along from there, and you let them in.</dd></div>
-          <div><dt>Free for everyone in it</dt><dd>Up to ten of you, with one queue, reactions and a recap at the end. Nobody needs Premium or an account.</dd></div>
+          <div><dt>Join, from Discord</dt><dd>Host a listening party and your status gets a button to join it. Friends ask to join from there, and you let them in.</dd></div>
+          <div><dt>Free for everyone in it</dt><dd>Up to 10 people, with one queue, reactions and a recap at the end. Nobody needs Premium or an account.</dd></div>
         </dl>
       </article>
       <article class="tile p-tile reveal">
@@ -497,7 +496,7 @@
           <div><dt>Music folders</dt><dd>Point noobify at your folders. Each becomes a playlist and keeps up as files come and go.</dd></div>
           <div><dt>Never touched</dt><dd>Files play from where they are. Edit a title, artist or cover in noobify and the file itself is never changed.</dd></div>
           <div><dt>Moved isn't lost</dt><dd>Rename or move a file and noobify knows it's the same song. It stays in its playlists.</dd></div>
-          <div><dt>Fully offline</dt><dd>Pick Use it offline and nothing is looked up, downloaded or shared.</dd></div>
+          <div><dt>Fully offline</dt><dd>Pick Use it offline and nothing is looked up or downloaded.</dd></div>
         </dl>
       </article>
       <article class="tile p-tile reveal">
@@ -507,7 +506,7 @@
         </div>
         <dl class="rows">
           <div><dt>Keys that work in-game</dt><dd>Play, skip and volume from any app, on Ctrl+Alt+F6 to F11 or keys you choose. No alt-tab, no overlay.</dd></div>
-          <div><dt>Its own volume</dt><dd>Turn noobify up or down on its own, without touching the game's sound.</dd></div>
+          <div><dt>Media keys too</dt><dd>Your keyboard's play and skip keys work, and so does Windows' media panel.</dd></div>
           <div><dt>A mini player</dt><dd>A small window that stays on top, for a second monitor or a corner of this one.</dd></div>
         </dl>
       </article>
@@ -591,8 +590,8 @@
           <tr>
             <th scope="row">A real Windows app</th>
             <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes, native</span></td>
-            <td data-col="spotify"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>A web page in a window</span></td>
-            <td data-col="ytm"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No, a browser tab</span></td>
+            <td data-col="spotify"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Chromium inside</span></td>
+            <td data-col="ytm"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>No, a web app</span></td>
             <td data-col="local"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Usually</span></td>
           </tr>
           <tr>
@@ -712,11 +711,11 @@
         </details>
         <details>
           <summary>Can I use it just for my own music files?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>Yes. Pick <b>Use it offline</b> on the first screen and choose your music folders. Each folder becomes a playlist, and new files show up by themselves. They play from where they are: nothing is copied, and nothing is looked up or sent anywhere. YouTube and SoundCloud are there if you ever turn <b>Work offline</b> off in Settings.</p>
+          <p>Yes. Pick <b>Use it offline</b> on the first screen and choose your music folders. Each folder becomes a playlist, and new files show up by themselves. They play from where they are: nothing is copied, and nothing is looked up or downloaded. YouTube and SoundCloud are there if you ever turn <b>Work offline</b> off in Settings.</p>
         </details>
         <details>
           <summary>Does it work offline?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>Yes. Your own files always play. Songs you play from YouTube or SoundCloud are kept on your disk too, and the ones you like or save stay for good. Download a playlist to be sure all of it is there. With no internet, noobify plays what's on your PC and passes over the rest until it's back. <b>Work offline</b> in Settings keeps it off the internet whenever you choose.</p>
+          <p>Yes. Your own files always play. Songs you've already played from YouTube or SoundCloud are kept on your disk too, and the ones you like or save stay for good. Download a playlist to be sure all of it is there. With no internet, noobify plays what's on your PC and skips the rest until it's back. <b>Work offline</b> in Settings keeps it off the internet whenever you choose.</p>
         </details>
         <details>
           <summary>Do I need Spotify?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
@@ -742,7 +741,7 @@
         </details>
         <details>
           <summary>Does it work with Discord?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>Yes. With Discord open, your profile shows the song you're playing. When you host a listening party, your status gets a Join button, and friends can ask to listen along from there. One switch in Settings turns all of it off.</p>
+          <p>Yes. With Discord open, your profile shows the song you're playing. When you host a listening party, your status gets a button to join it, and friends can ask to join from there. One switch in Settings turns all of it off.</p>
         </details>
         <details>
           <summary>Do my friends need anything to join a party?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
