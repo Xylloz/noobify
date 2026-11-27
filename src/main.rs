@@ -487,6 +487,10 @@ struct App {
     /// The card the pointer rests on and since when: held long enough, its page is
     /// got ready.
     hovering: Option<(String, Instant)>,
+    /// Since when the pointer has rested on the way to the Dig (its tab, a crate's
+    /// card), and the frame it was last seen there: held long enough, the Dig is got
+    /// ready (see `rest_on_dig`).
+    dig_rest: Option<(Instant, u64)>,
     /// The song row the pointer rests on, since when, and whether its sound was asked for.
     resting: Option<(String, Instant, bool)>,
     /// When Home was last got ready again because the song changed.
@@ -2084,6 +2088,7 @@ impl App {
             hurry: std::collections::HashMap::new(),
             following: None,
             hovering: None,
+            dig_rest: None,
             resting: None,
             home_redone: None,
             home_for: String::new(),
@@ -3568,6 +3573,29 @@ impl App {
         self.warm_page(ctx, Nav::YouTube("crates:dig".into()), false, jobs::Pri::Idle);
     }
 
+    /// The pointer is on the way to the Dig this frame (its tab, a crate's card): once
+    /// it has rested there for about 150 ms, the Dig is got ready, so a click on it opens
+    /// at once. Only then: the Dig asks YouTube for five crates' songs, too much to make
+    /// on every start for a page that may not be opened. (By keyboard there is nothing
+    /// to rest on: the page fills as it loads, as any other does.)
+    fn rest_on_dig(&mut self, ctx: &egui::Context) {
+        let frame = ctx.cumulative_pass_nr();
+        match self.dig_rest {
+            Some((since, last)) if last + 1 >= frame => {
+                self.dig_rest = Some((since, frame));
+                if since.elapsed() >= Duration::from_millis(150) {
+                    self.warm_dig(ctx);
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(160) - since.elapsed());
+                }
+            }
+            _ => {
+                self.dig_rest = Some((Instant::now(), frame));
+                ctx.request_repaint_after(Duration::from_millis(160));
+            }
+        }
+    }
+
     /// Runs `work` against the Web API on a worker thread.
     fn background(&self, ctx: &egui::Context, work: impl FnOnce(&Api, &dyn Fn(Msg)) + Send + 'static) {
         let Some(api) = self.api.clone() else { return };
@@ -4852,10 +4880,8 @@ impl App {
                             let nav = self.nav.clone().unwrap();
                             self.warm_page(ctx, nav, false, jobs::Pri::Idle);
                         } else {
-                            // Home in full: the Dig is got ready next, for a click on it.
-                            if key == "home" {
-                                self.warm_dig(ctx);
-                            }
+                            // (The Dig is no longer got ready after Home: only when the
+                            // pointer rests on the way to it, see `rest_on_dig`.)
                             self.keep_ready(key, self.page.clone());
                         }
                     }

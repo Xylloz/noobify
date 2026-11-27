@@ -571,6 +571,7 @@ pub struct Tag {
 
 impl Tag {
     /// "home.cover", "dig.ahead.gems.search"; "other…" for work no one labelled.
+    #[cfg(any(test, feature = "dev"))]
     pub fn label(&self) -> String {
         let area = if self.area.is_empty() { "other" } else { self.area };
         let mut l = [area, self.what, self.part].iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(".");

@@ -1704,7 +1704,9 @@ pub(crate) mod counts {
     /// about 600; the Crates page every cover it hadn't, 155.
     /// With playlist searches and browses kept a day (and asked once when two ask at
     /// once): 58 for a fresh Home, none for Home again or the hour. With one crate and
-    /// one scene looked into, not two of each: 39.
+    /// one scene looked into, not two of each: 39. The Dig is made ahead only when the
+    /// pointer rests on the way to it, no longer on every start: what it asks (`dig`)
+    /// is no longer part of a start.
     #[test]
     fn what_home_the_crates_and_the_dig_ask_of_youtube() {
         with_fixtures(|| {

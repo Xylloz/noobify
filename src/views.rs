@@ -1115,7 +1115,11 @@ impl App {
             // Back and forward, then the two places to start from.
             let digging = matches!(&self.nav, Some(Nav::YouTube(u)) if u.starts_with("crate"));
             let at = if matches!(self.nav, Some(Nav::Home)) { Some(0) } else if digging { Some(3) } else { None };
-            match nav_pill(ui, at, !self.back.is_empty(), !self.forward.is_empty(), full.width() >= 1000.0) {
+            let (picked, to_dig) = nav_pill(ui, at, !self.back.is_empty(), !self.forward.is_empty(), full.width() >= 1000.0);
+            if to_dig && !digging {
+                self.rest_on_dig(&ctx);
+            }
+            match picked {
                 Some(0) if at != Some(0) => self.open(&ctx, Nav::Home),
                 Some(1) => self.go_back(&ctx),
                 Some(2) => self.go_forward(&ctx),
@@ -1649,6 +1653,8 @@ impl App {
         let p = pal();
         let ctx = ui.ctx().clone();
         let mut warm = None;
+        // The pointer on the way to the Dig (see `rest_on_dig`).
+        let mut rest_dig = false;
         let mut act = None;
         let needle = self.filter.trim().to_lowercase();
         if !needle.is_empty() && (self.lowered.0 != self.page.tracks.len() || self.lowered.1 != self.visit) {
@@ -1858,9 +1864,11 @@ impl App {
                             Some(Nav::YouTube(u)) => u.clone(),
                             _ => String::new(),
                         };
-                        if let Some(to) = dig_tabs(ui, &here, page_right) {
+                        let (to, to_dig) = dig_tabs(ui, &here, page_right);
+                        if let Some(to) = to {
                             act = Some(Act::Open(Nav::YouTube(to.into())));
                         }
+                        rest_dig |= to_dig && here != "crates:dig";
                         if self.page.label == "dig" {
                             // The filters sit in a panel of their own under the tabs.
                             let filters = Frame::new().fill(p.hover.gamma_multiply(0.35)).corner_radius(8).inner_margin(egui::Margin { left: 10, right: 10, top: 2, bottom: 8 });
@@ -2497,6 +2505,10 @@ impl App {
                         if resp.hovered() && matches!(kind, Kind::Album | Kind::Artist) {
                             warm = Some(nav_for(kind, c));
                         }
+                        // A crate's card is on the way to digging.
+                        if resp.hovered() && c.id.starts_with("crate") {
+                            rest_dig = true;
+                        }
                         // Its radio, wherever it is; on Home, what it says shapes what
                         // Home, the crates and Up next put forward. (Nothing to turn down in
                         // the listener's own lists, Jump back in's included, or a radio.)
@@ -2570,6 +2582,9 @@ impl App {
 
         if let Some(nav) = warm {
             self.hover_card(&ctx, nav);
+        }
+        if rest_dig {
+            self.rest_on_dig(&ctx);
         }
         let list = || -> Vec<Track> { shown.iter().map(|&j| self.page.tracks[j].clone()).collect() };
         // Played while the list is still arriving (whole, in its own order): the rest
@@ -6372,8 +6387,8 @@ fn chip_rows(ui: &mut Ui, name: &str, right: f32, chips: &[(&str, bool)]) -> Opt
 /// The tabs of digging: the endless shuffle, then the crates four ways. A dedicated
 /// bar across the page, each tab named and said in a line, the one open filled and
 /// underlined; the listener's own crates are put forward with a lit icon. Gives the
-/// page of the tab clicked.
-fn dig_tabs(ui: &mut Ui, here: &str, right: f32) -> Option<&'static str> {
+/// page of the tab clicked, and whether the pointer is on the Dig's own tab.
+fn dig_tabs(ui: &mut Ui, here: &str, right: f32) -> (Option<&'static str>, bool) {
     const TABS: [(&str, &str, &str, &str); 5] = [
         ("\u{f074}", "Dig", "Endless shuffle", "crates:dig"),
         ("\u{f005}", "Your crates", "Picked for you", "crates:"),
@@ -6394,6 +6409,7 @@ fn dig_tabs(ui: &mut Ui, here: &str, right: f32) -> Option<&'static str> {
     ui.painter().rect(rect, 10.0, p.hover.gamma_multiply(0.45), Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
     let here_at = TABS.iter().position(|t| t.3 == here);
     let mut picked = None;
+    let mut to_dig = false;
     for (i, (icon, name, line, to)) in TABS.iter().enumerate() {
         // Each tab a button of its own, set in from the bar's edge by the same 4px all
         // round, its corners following the bar's.
@@ -6401,6 +6417,7 @@ fn dig_tabs(ui: &mut Ui, here: &str, right: f32) -> Option<&'static str> {
         let cell = if i == 0 { cell.with_min_x(rect.left() + 4.0) } else if i == TABS.len() - 1 { cell.with_max_x(rect.right() - 4.0) } else { cell };
         let on = here_at == Some(i);
         let resp = ui.interact(cell, ui.scope_id().with(("dig-tab", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        to_dig |= *to == "crates:dig" && resp.hovered();
         let painter = ui.painter().with_clip_rect(cell.expand(1.0));
         if on {
             painter.rect(cell, 7.0, p.accent.gamma_multiply(0.18), Stroke::new(1.0, p.accent.gamma_multiply(0.55)), egui::StrokeKind::Inside);
@@ -6431,7 +6448,7 @@ fn dig_tabs(ui: &mut Ui, here: &str, right: f32) -> Option<&'static str> {
         }
     }
     ui.add_space(6.0);
-    picked
+    (picked, to_dig)
 }
 
 fn dig_filters(ui: &mut Ui, right: f32) -> Option<crate::dig::Filter> {
@@ -6815,11 +6832,13 @@ fn resize_edges(ctx: &egui::Context) {
 /// The way about, at the left of the top bar: back and forward as two quiet arrows,
 /// then the two places to start from, Home and Dig, as one pair of named tabs with the
 /// one being looked at filled in; in a narrow window (`named` false) the tabs are their
-/// pictures alone. Gives what was clicked: 0 Home, 1 back, 2 forward, 3 Dig.
-fn nav_pill(ui: &mut Ui, at: Option<usize>, can_back: bool, can_forward: bool, named: bool) -> Option<usize> {
+/// pictures alone. Gives what was clicked: 0 Home, 1 back, 2 forward, 3 Dig; and
+/// whether the pointer is on the Dig's tab.
+fn nav_pill(ui: &mut Ui, at: Option<usize>, can_back: bool, can_forward: bool, named: bool) -> (Option<usize>, bool) {
     const H: f32 = 34.0;
     let p = pal();
     let mut clicked = None;
+    let mut to_dig = false;
 
     let (arrows, _) = ui.allocate_exact_size(vec2(60.0, H), Sense::hover());
     let arrows = snap(ui, arrows);
@@ -6847,6 +6866,7 @@ fn nav_pill(ui: &mut Ui, at: Option<usize>, can_back: bool, can_forward: bool, n
         let resp = ui.interact(tab, ui.scope_id().with(("nav-tab", which)), Sense::click());
         if which == 3 {
             crate::tour::mark(ui, "dig", tab);
+            to_dig = resp.hovered();
         }
         let here = at == Some(which);
         if here {
@@ -6885,7 +6905,7 @@ fn nav_pill(ui: &mut Ui, at: Option<usize>, can_back: bool, can_forward: bool, n
             clicked = Some(which);
         }
     }
-    clicked
+    (clicked, to_dig)
 }
 
 /// Where a library row dragged to `y` would go among the pinned rows `pins` (top to
