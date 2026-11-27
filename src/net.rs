@@ -236,6 +236,10 @@ fn with<R>(f: impl FnOnce(&mut Machine) -> R) -> R {
 /// Whether requests to the internet may go out now: online, not working offline, not
 /// pretending otherwise. (A sealed run refuses them besides, see `allows`.)
 pub fn up() -> bool {
+    #[cfg(test)]
+    if OFFLINE_HERE.get() {
+        return false;
+    }
     NOW.load(Ordering::Relaxed) == 0
 }
 

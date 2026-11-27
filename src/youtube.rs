@@ -1836,7 +1836,17 @@ pub enum Event {
     Paused(u32),
     Ended,
     Failed(String),
+    /// What came of the song before this PC went offline has played; the rest waits
+    /// for the internet. The music moves on (no song's failure, nor its end).
+    Cut,
 }
+
+/// How long the music stays quiet after what came of a song cut off by going offline,
+/// before moving on.
+#[cfg(not(test))]
+const OFFLINE_QUIET: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const OFFLINE_QUIET: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 struct Ctl {
@@ -4065,7 +4075,20 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limi
             return;
         }
         let id_note = (cache.path.extension().is_some_and(|x| x == "swap")).then(|| cache.path.with_extension("swapid"));
-        let Ok((mut child, pass)) = download(source, strict, quick, id_note.as_deref(), turn) else { break };
+        let (mut child, pass) = match download(source, strict, quick, id_note.as_deref(), turn) {
+            Ok(got) => got,
+            Err(why) => {
+                // (Offline, said so: the song isn't at fault, see `net`.)
+                if !crate::net::up() {
+                    cache.offline.store(true, Ordering::Relaxed);
+                    let mut was = cache.why.lock().unwrap();
+                    if was.is_empty() {
+                        *was = why;
+                    }
+                }
+                break;
+            }
+        };
         let Some(mut out) = child.stdout.take() else { break };
         // What it has to say for itself, read alongside so it never blocks on a full pipe.
         // (Waited for only a moment once it's done: anything it started may keep the
@@ -4102,6 +4125,15 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limi
                     }
                     if since.elapsed() > if now == 0 { first } else { STALLED } {
                         crate::trace(&format!("audio: yt-dlp sent nothing for {} s; stopped", since.elapsed().as_secs()));
+                        cut.store(true, Ordering::Relaxed);
+                        stop();
+                        return;
+                    }
+                    // This PC went offline (see `net`): nothing more is coming. What came
+                    // plays, and the rest waits for the internet: no song's failure.
+                    if !crate::net::up() && since.elapsed() > Duration::from_secs(2) {
+                        crate::trace("audio: offline; the download waits for the internet");
+                        cache.offline.store(true, Ordering::Relaxed);
                         cut.store(true, Ordering::Relaxed);
                         stop();
                         return;
@@ -4750,6 +4782,24 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
                 // The end of what came, not of the song: said, rather than moving on as
                 // if it had played through. (It isn't kept: played again, it comes whole.)
                 if !cache.whole.load(Ordering::Relaxed) {
+                    // Offline (see `net`): what came has played, the rest waits for the
+                    // internet. After a moment's quiet the music moves on to a song
+                    // that plays without it.
+                    if cache.offline.load(Ordering::Relaxed) || !crate::net::up() {
+                        crate::trace("audio: offline, and what came of this song has played: on in 10 s");
+                        let until = std::time::Instant::now() + OFFLINE_QUIET;
+                        while std::time::Instant::now() < until && !stopped() && ctl.seek.lock().unwrap().is_none() {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        if stopped() {
+                            break None;
+                        }
+                        if let Some(ms) = ctl.seek.lock().unwrap().take() {
+                            break Some(ms);
+                        }
+                        on(Event::Cut);
+                        break None;
+                    }
                     return Err("The download of this song broke off partway. Play it again to get all of it".into());
                 }
                 on(Event::Ended);

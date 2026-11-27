@@ -3614,7 +3614,7 @@ impl App {
         }
         static WANTED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
         let mut wanted = WANTED.lock().unwrap();
-        if !youtube::refused() || wanted.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
+        if (!youtube::refused() && crate::net::up()) || wanted.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
             return;
         }
         *wanted = Some(Instant::now());

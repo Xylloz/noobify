@@ -1018,6 +1018,42 @@ fn dig_junk(title: &str) -> bool {
 /// artist (the rest of the album first), songs by the artists next to them, and what
 /// the service itself would play next (`similar`). An artist other than the one being
 /// played gets two songs at most, and nothing turned down comes back.
+/// Autoplay's songs while this PC is offline (see `net`): songs on this PC alone, its
+/// own files and the songs played here whose audio is in the bank, the artist's own
+/// first, then the rest, a different turn of each every ten minutes.
+pub fn from_this_pc(cur: &Track) -> Vec<Track> {
+    let mut here = crate::local::all();
+    here.retain(|t| !crate::local::missing(&t.uri));
+    here.extend(history().into_iter().take(2000).filter(|t| !crate::local::is_local(&t.uri) && crate::youtube::is_banked(t)));
+    this_pc_picks(cur, here, crate::now_secs() as usize / 600, &unwanted)
+}
+
+/// `from_this_pc`, from the songs here: one of each song, none unwanted, the artist's
+/// own first, each part turned by `turn`.
+fn this_pc_picks(cur: &Track, here: Vec<Track>, turn: usize, unwanted: &dyn Fn(&Track) -> bool) -> Vec<Track> {
+    let song = |t: &Track| {
+        let (artist, title, _) = crate::lyrics::wanted(t);
+        format!("{}|{}", crate::lyrics::norm(&artist), crate::lyrics::norm(&title))
+    };
+    let seed = crate::catalog::by(cur);
+    let mut seen = std::collections::HashSet::from([song(cur)]);
+    let (mut own, mut rest) = (Vec::new(), Vec::new());
+    for t in here {
+        if t.uri == cur.uri || unwanted(&t) || !seen.insert(song(&t)) {
+            continue;
+        }
+        if crate::catalog::one_artist(&seed, &crate::catalog::by(&t)) { own.push(t) } else { rest.push(t) }
+    }
+    for part in [&mut own, &mut rest] {
+        if !part.is_empty() {
+            let n = turn % part.len();
+            part.rotate_left(n);
+        }
+    }
+    own.truncate(6);
+    own.into_iter().chain(rest).take(25).collect()
+}
+
 pub fn radio(cur: &Track, similar: Vec<Track>) -> Vec<Track> {
     // The lead artist, boiled down: "2Pac ft. Dr. Dre" and "2Pac" are one artist, and so
     // are "Snoop Dogg" and the channel "SnoopDoggTV"; but "Earth" is not "Earth, Wind &
@@ -1397,6 +1433,26 @@ mod tests {
         for fine in ["J Nazier - In My Soul [Official Video]", "Slew Dem - Risky Roadz 2 Freestyles", "C-Bo - \"Deadly Game\" (feat. X-Raided)", "Tyson Tyler - Universal Language (Official Video)", "Young Cellski - Livin In The Bay 1994"] {
             assert!(!super::dig_junk(&fine.to_lowercase()), "{fine}");
         }
+    }
+
+    #[test]
+    fn offline_autoplay_picks_the_artists_own_songs_here_first() {
+        let t = |uri: &str, name: &str, by: &str| super::Track { uri: uri.into(), name: name.into(), artists: by.into(), ..Default::default() };
+        let seed = t("local:1", "Snooze", "SZA");
+        let here = vec![
+            t("local:2", "Thinkin Bout You", "Frank Ocean"),
+            t("local:1", "Snooze", "SZA"),
+            t("youtube:a", "Kill Bill", "SZA"),
+            t("youtube:b", "Kill Bill", "SZA"),
+            t("youtube:c", "Skipped", "Someone"),
+            t("local:3", "Good Days", "SZA"),
+        ];
+        let picks = super::this_pc_picks(&seed, here, 0, &|t| t.name == "Skipped");
+        let names: Vec<&str> = picks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Kill Bill", "Good Days", "Thinkin Bout You"]);
+        // Another turn, another order within each part; the artist's own still first.
+        let again = super::this_pc_picks(&seed, picks.clone(), 1, &|_| false);
+        assert_eq!(again.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Good Days", "Kill Bill", "Thinkin Bout You"]);
     }
 
     #[test]
