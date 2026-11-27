@@ -1161,6 +1161,11 @@ pub(crate) fn player_answered(id: &str, v: &Value) {
 
 /// Which of these videos are music. Each video is asked about once, ever.
 fn music_among(ids: &[String]) -> std::collections::HashSet<String> {
+    music_among_with(ids, checks_left(CHECKS_KEPT_FOR_SONGS), filed_as_music)
+}
+
+/// `music_among`, with `left` checks to spend and `ask` to spend them.
+fn music_among_with(ids: &[String], left: usize, ask_one: impl Fn(&str) -> Option<bool> + Sync) -> std::collections::HashSet<String> {
     let (mut yes, mut ask) = (std::collections::HashSet::new(), Vec::new());
     {
         let mut all = MUSIC.lock().unwrap();
@@ -1185,16 +1190,20 @@ fn music_among(ids: &[String]) -> std::collections::HashSet<String> {
     // These checks go to YouTube one video each, so they are kept few: four at a time,
     // within the checks' own allowance less what is kept for the songs played (see
     // `player_check`), the rest asked another hour.
-    let allowed = checks_left(CHECKS_KEPT_FOR_SONGS).min(ask.len());
-    let mut answers: Vec<(String, Option<bool>)> = ask[allowed..].iter().map(|id| (id.clone(), None)).collect();
+    // What the allowance leaves unasked is shown, as everything is when none is left:
+    // only a video YouTube said isn't music is ever left out for want of a check.
+    let allowed = left.min(ask.len());
+    yes.extend(ask[allowed..].iter().cloned());
+    let mut answers: Vec<(String, Option<bool>)> = Vec::new();
     for some in ask[..allowed].chunks(4) {
         answers.extend(std::thread::scope(|s| {
-            let jobs: Vec<_> = some.iter().map(|id| s.spawn(move || (id.clone(), filed_as_music(id)))).collect();
+            let ask_one = &ask_one;
+            let jobs: Vec<_> = some.iter().map(|id| s.spawn(move || (id.clone(), ask_one(id)))).collect();
             jobs.into_iter().filter_map(|j| j.join().ok()).collect::<Vec<_>>()
         }));
     }
-    // A video that cannot be checked is left out, unless none of them could be (no
-    // connection to the service that says): then nothing is thrown away.
+    // A video asked about that cannot be checked is left out, unless none of them could
+    // be (no connection to the service that says): then nothing is thrown away.
     let down = answers.iter().all(|(_, a)| a.is_none());
     let mut all = MUSIC.lock().unwrap();
     let all = all.get_or_insert_with(Default::default);
@@ -5250,6 +5259,25 @@ pub(crate) mod gate_tests {
             assert_eq!(CHECKS.with(|checks, _| checks.count()), used);
         }
         CHECKS.with(|checks, _| *checks = kept);
+    }
+
+    /// With only some checks left, the videos they don't reach are shown, as all are
+    /// with none left; one asked about is left out only when YouTube says it isn't
+    /// music, or it couldn't be checked while others could (beta.8's rule).
+    #[test]
+    fn checks_running_short_leave_the_unasked_shown() {
+        let _lock = limits::tests::lock();
+        let ids: Vec<String> = ["shortchk001", "shortchk002", "shortchk003", "shortchk004", "shortchk005"].iter().map(|s| s.to_string()).collect();
+        let said = |id: &str| match id {
+            "shortchk001" => Some(true),
+            "shortchk002" => Some(false),
+            "shortchk003" => None,
+            _ => panic!("{id} asked past the checks left"),
+        };
+        let shown = music_among_with(&ids, 3, said);
+        let mut shown: Vec<_> = shown.into_iter().collect();
+        shown.sort();
+        assert_eq!(shown, ["shortchk001", "shortchk004", "shortchk005"]);
     }
 
     /// The checks kept for the song playing (the last twenty of the hour's) go to it
