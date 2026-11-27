@@ -4822,13 +4822,21 @@ impl App {
         let sounds = tracks.iter().skip(12).take(4).enumerate().map(|(i, t)| Track { uri: format!("https://soundcloud.com/demo/{i}"), album: "SoundCloud".into(), ..t.clone() }).collect();
         let channel = |title: String, sub: &str, tracks: Vec<Track>| Page { label: "channel", title, sub: sub.into(), art: Self::demo_art(4), banner: Self::demo_art(6), tracks, ..Default::default() };
         let member = |id: &str, page: &str, rank: u8, why: &str| kinship::Member { id: id.into(), page: page.into(), name: name.clone(), art: None, rank, why: why.into() };
-        let parts = vec![
-            (member("spotify:artist:demo", "demo", 0, ""), spotify),
+        let me = kinship::kin_id(&c.id);
+        let mut parts = vec![
+            (member(&me, &c.id, 0, ""), spotify),
             (member("https://www.youtube.com/channel/UCdemotopic", "https://www.youtube.com/channel/UCdemotopic", 4, "8 of the same songs"), channel(format!("{name} - Topic"), "YouTube channel", topic_songs)),
             (member("https://www.youtube.com/channel/UCdemo", "https://www.youtube.com/channel/UCdemo", 5, "Linked on MusicBrainz"), channel(name.clone(), "YouTube channel \u{b7} 48,210 subscribers", videos)),
             (member("https://soundcloud.com/demo", "https://soundcloud.com/demo", 6, "Linked on MusicBrainz"), channel(name.clone(), "SoundCloud", sounds)),
         ];
-        assemble("spotify:artist:demo", parts)
+        // Known as real accounts are (in the profile it runs in), and kept apart once
+        // said not to be the same artist, as a real page would be.
+        for (m, p) in &parts {
+            kinship::note(kinship::seen(&m.page, &p.title, None, &p.tracks, now_secs()));
+        }
+        let splits = kinship::splits();
+        parts.retain(|(m, _)| m.id == me || !splits.apart(&me, &m.id));
+        assemble(&me, parts)
     }
 
     fn start_demo(&mut self, ctx: &egui::Context) {
