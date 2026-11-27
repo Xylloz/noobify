@@ -6,6 +6,28 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0-beta.11
+
+A new party recap told in chapters, artists that are one page wherever they post, and parties that survive an update.
+
+### New
+- **Party recap, redesigned**: The recap now tells the night in chapters, each with its sound, songs and reactions, and marks the peak. It shows how long each person was there, top artists and styles, the most loved song, songs played twice, and what people saved. Recaps from before this version show what they kept.
+- **Likes in a party**: When someone saves a song as it plays in a party, the others see it, and it counts in the recap. It goes only to that party and nothing of it is kept on the server.
+- **Back in after an update**: Updating noobify during a party no longer drops you. You're back in the same party when it restarts, if that's within three minutes. A host with listeners hands the party on and rejoins as a listener.
+- **Follow any artist**: YouTube channels and SoundCloud profiles can be followed and get Artist radio, are listed in your library's Artists, and open their own page from there.
+- **One artist, one page**: An artist with accounts on several services gets one page, followed as one and listed once in your library. Accounts are only joined on hard evidence (the same songs, MusicBrainz), never because the names match. If noobify gets one wrong, "Not the same artist" in the page's menu splits them again.
+
+### Improved
+- **Visualiser**: The visualiser behind every page is its own soft glow again, and on Now Playing the same one shows stronger behind the cover and lyrics, kept readable.
+- **Memory in Settings**: The memory figure is now what Task Manager shows for noobify.
+- **Autoplay**: Autoplay only waits on the services it needs, so songs from your own library and records come in faster.
+- **From your party to a friend's**: Hosting with people in your party and going into another one now asks first, and names who will host yours. Your party carries on with them while you join the other. You also count as one person in a party, even if you hand it on and come back.
+
+### Fixed
+- **Repeat in a party**: A guest's repeat button (and Ctrl+R) is greyed out, since the host controls repeat.
+- **YouTube checks**: The few checks kept for the song you're playing now hold across a restart, so restarting doesn't use more of YouTube's hourly limit.
+- **Unfollowing**: Removing a followed artist from your library now unfollows them, instead of bringing them back at the next start.
+
 ## 0.5.0-beta.10
 
 Smart shuffle, a better shuffle, and repeat that works the way you'd expect.
