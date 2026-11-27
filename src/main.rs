@@ -1503,8 +1503,26 @@ fn card_songs(kind: Kind, c: &Card, session_player: Option<&PlayerHandle>, api: 
     match kind {
         Kind::Liked => {
             let mut songs = youtube::saved();
-            let have: std::collections::HashSet<String> = songs.iter().map(|t| t.uri.clone()).collect();
-            songs.extend(snapshot_songs(&Nav::Liked).into_iter().filter(|t| !have.contains(&t.uri)));
+            let mut have: std::collections::HashSet<String> = songs.iter().map(|t| t.uri.clone()).collect();
+            songs.extend(snapshot_songs(&Nav::Liked).into_iter().filter(|t| have.insert(t.uri.clone())));
+            // Spotify's liked songs that copy lacks: liked since Liked Songs was last
+            // open, or all of them while it never was (just brought in from Spotify).
+            // Those looked up already, as the library comes in; and of the rest, the
+            // newest fifty asked for now, as Liked Songs itself shows first.
+            if let (Some(player), Some(true)) = (session_player, api.map(Api::connected))
+                && let Ok(liked) = shelf::liked_shared(player)
+            {
+                let unliked = library::unliked();
+                let missing: Vec<String> = liked.iter().filter(|u| !have.contains(*u) && !unliked.contains(*u)).cloned().collect();
+                let known = player::known_tracks(&missing);
+                let asked: Vec<String> = player::unknown(&missing).into_iter().take(50).collect();
+                songs.extend(known);
+                if !asked.is_empty()
+                    && let Ok(found) = player.through(|session| async move { shelf::songs(&session, &asked).await })
+                {
+                    songs.extend(found.into_iter().filter(|t| !t.unloaded()));
+                }
+            }
             Ok(songs)
         }
         Kind::Playlist if library::is_own(&c.id) => Ok(youtube::extras(&c.id)),
@@ -1819,6 +1837,30 @@ fn artist_radio(id: &str, name: &str, art: Option<String>) -> Card {
     // (A YouTube channel or SoundCloud profile is known by its link.)
     let uri = if catalog::is_found(id) || id.starts_with("https://") { id.to_owned() } else { format!("spotify:artist:{id}") };
     Card { id: uri, name: format!("{name} Radio"), sub: name.to_owned(), art, date: String::new(), by: vec![(name.to_owned(), id.to_owned())], added: 0 }
+}
+
+impl App {
+    /// Whether the list behind a card is known, without fetching it, to hold no song a
+    /// radio could start from (see `radio::bare`): Liked Songs with none liked here and
+    /// none on Spotify as last read, a playlist made here with none put in, one of
+    /// Spotify's that Spotify says is empty with none added here. An album, a crate or
+    /// a YouTube playlist isn't known until opened: its radio says so if it comes to it.
+    pub(crate) fn radio_bare(&self, kind: Kind, c: &Card) -> bool {
+        radio_bare(kind, c, self.demo, self.no_spotify)
+    }
+}
+
+/// `App::radio_bare`, for a run with `demo` songs or `no_spotify`.
+pub(crate) fn radio_bare(kind: Kind, c: &Card, demo: bool, no_spotify: bool) -> bool {
+    if demo {
+        return false;
+    }
+    match kind {
+        Kind::Liked => !youtube::saved_usable() && (no_spotify || shelf::liked_count() == Some(0)) && !snapshot_file(&Nav::Liked).is_some_and(|f| f.exists()),
+        Kind::Playlist if library::is_own(&c.id) => !youtube::extras_usable(&c.id),
+        Kind::Playlist => crate::lists::length(&c.id) == Some(0) && !youtube::extras_usable(&c.id),
+        _ => false,
+    }
 }
 
 /// The radio of a card of `kind`: a list's (see `radio::list_card`), or an artist's.
@@ -2890,8 +2932,14 @@ impl App {
                                         songs
                                     }
                                 };
-                                if songs.is_empty() {
-                                    return Err(format!("{name} has no songs yet to find more like"));
+                                // Nothing to find more like: the page says why, calmly, and
+                                // makes no radio from nothing. (Liked Songs while Spotify's
+                                // are still coming in is not yet empty.)
+                                let coming = kind == "liked" && spotify && api.connected() && shelf::liked_count().is_none_or(|n| n > 0 && App::library_filling());
+                                if let Some(bare) = radio::bare(&songs, coming) {
+                                    let (said, advice) = bare.words(&name);
+                                    send(Msg::Page(id, Page { label: "radio", title: c.name.clone(), sub: format!("Songs like {name}"), art: c.art.clone(), note: format!("{said}\n{advice}"), ..Default::default() }));
+                                    return Ok(());
                                 }
                                 // A card that came without the list's cover: its first song's.
                                 if c.art.is_none() {
