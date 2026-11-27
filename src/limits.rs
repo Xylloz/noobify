@@ -604,27 +604,27 @@ pub fn start() {
 // start: kept in memory only, every restart gave a fresh hour's worth, while the
 // service's own count went on.
 //
-// Written every `SAVE_EVERY` asks, not each one: Home asks dozens of checks at once,
-// and a file written whole for each would be dozens of writes in a second. So at most
-// `SAVE_EVERY - 1` asks go uncounted after a crash (or a close: there is no saving on
-// the way out), a few of an hour's allowance. A hold is written at once: rare, and
-// the one thing that must not be forgotten.
+// Written after every ask, so a close (there is no saving on the way out) or a crash
+// forgets none. One write at a time: asks that come while one is on its way (Home
+// asks dozens at once) are written together by it once it is done, so a burst is a
+// few writes, not one each.
 //
 // The file is written outside the allowance's lock, from a copy, so nothing waits on
 // the disk to count an ask. A write that fails (the disk full, the folder locked) is
-// tried again after `SAVE_EVERY` more asks or `RETRY_WRITE` seconds, whichever comes
-// first: not on every ask, which wrote again and again while holding the lock.
+// tried again after `RETRY_ASKS` more asks or `RETRY_WRITE` seconds, whichever comes
+// first: not on every ask, which wrote again and again.
 //
 // noobify runs once per profile (see `already_running` in main.rs), so one process
 // keeps each file; a clock put back is dealt with by `Hour::settle`.
 
 /// The window everything here is counted over.
 const HOUR: u64 = 3600;
-/// Asks between two writes of the file.
-const SAVE_EVERY: usize = 4;
+/// Asks after a failed write before the file is tried again (unless `RETRY_WRITE`
+/// seconds pass first).
+const RETRY_ASKS: usize = 4;
 /// A file bigger than this is no file of ours (an hour's times are well under 1 KB).
 const LARGEST_FILE: u64 = 16 * 1024;
-/// Seconds after a failed write before the file is tried again (unless `SAVE_EVERY`
+/// Seconds after a failed write before the file is tried again (unless `RETRY_ASKS`
 /// more asks come first).
 const RETRY_WRITE: u64 = 60;
 
@@ -678,8 +678,8 @@ impl Hour {
 
     /// Whether the file is to be written at `now`.
     fn due(&self, now: u64) -> bool {
-        let wanted = self.hold_unsaved || self.unsaved >= SAVE_EVERY;
-        let retry = self.failed.is_none_or(|(at, unsaved)| now >= at + RETRY_WRITE || self.unsaved >= unsaved + SAVE_EVERY);
+        let wanted = self.hold_unsaved || self.unsaved > 0;
+        let retry = self.failed.is_none_or(|(at, unsaved)| now >= at + RETRY_WRITE || self.unsaved >= unsaved + RETRY_ASKS);
         wanted && retry && !self.writing
     }
 
@@ -770,10 +770,16 @@ impl Hourly {
             };
             (out, write)
         };
-        if let (Some(p), Some((json, unsaved, held))) = (path, write) {
-            let ok = save_hour(&p, &json);
-            if let Some(hour) = self.hour.lock().unwrap().as_mut() {
-                hour.written(ok, (unsaved, held), now);
+        // Then whatever came while it was on its way, until nothing is left unsaved (or
+        // a write fails: tried again later, see `due`).
+        let mut write = write;
+        while let (Some(p), Some((json, unsaved, held))) = (&path, write.take()) {
+            let ok = save_hour(p, &json);
+            let mut guard = self.hour.lock().unwrap();
+            let Some(hour) = guard.as_mut() else { break };
+            hour.written(ok, (unsaved, held), now);
+            if ok && hour.due(now) {
+                write = Some(hour.take_write());
             }
         }
         out
@@ -1086,7 +1092,7 @@ pub(crate) mod tests {
     fn an_hour_is_kept_across_a_restart() {
         let file = HourFile::new("restart");
         let mut hour = Hour::default();
-        for t in 0..SAVE_EVERY as u64 {
+        for t in 0..4 {
             hour.add(T + t);
         }
         hour.hold_until(T + 3600);
@@ -1094,31 +1100,50 @@ pub(crate) mod tests {
         hour.write(&file.0);
         assert!(!hour.due(T));
         let back = Hour::read(&file.0, T + 600, 60);
-        assert_eq!((back.count(), back.hold), (SAVE_EVERY, T + 3600));
+        assert_eq!((back.count(), back.hold), (4, T + 3600));
         assert_eq!(back.times, hour.times);
         // An hour on, nothing of it.
-        let later = Hour::read(&file.0, T + 3600 + SAVE_EVERY as u64, 60);
+        let later = Hour::read(&file.0, T + 3600 + 4, 60);
         assert_eq!(later.count(), 0);
     }
 
-    /// Written every few asks, not each one, and at once for a hold.
+    /// Every ask is written (a close forgets none), and a hold; asks that come while a
+    /// write is on its way are written by it once it is done, not left for the next ask.
     #[test]
-    fn an_hour_is_written_every_few_asks() {
+    fn every_ask_is_written_and_none_left_behind() {
         let mut hour = Hour::default();
-        for t in 0..SAVE_EVERY as u64 - 1 {
-            hour.add(T + t);
-            assert!(!hour.due(T));
-        }
-        hour.add(T + 10);
-        assert!(hour.due(T + 10));
+        assert!(!hour.due(T));
+        hour.add(T);
+        assert!(hour.due(T));
         let mut held = Hour::default();
         held.hold_until(T + 3600);
         assert!(held.due(T));
-        assert!(SAVE_EVERY <= 5, "a crash may lose no more than a few");
+        // One on its way, two more asked meanwhile: written after it, as it ends.
+        let file = HourFile::new("meanwhile");
+        let hourly = Hourly::new("", 60);
+        hourly.with_file(None::<std::path::PathBuf>, T, |_, _| ());
+        let taken = {
+            let mut g = hourly.hour.lock().unwrap();
+            let h = g.as_mut().unwrap();
+            h.add(T);
+            h.take_write()
+        };
+        hourly.with_file(Some(file.0.clone()), T + 1, |h, now| h.add(now));
+        hourly.with_file(Some(file.0.clone()), T + 2, |h, now| h.add(now));
+        assert!(Hour::read(&file.0, T + 3, 60).count() == 0, "nothing written while one is on its way");
+        // The one on its way ends; what came meanwhile is written with it done.
+        let (json, unsaved, held) = taken;
+        assert!(save_hour(&file.0, &json));
+        {
+            let mut g = hourly.hour.lock().unwrap();
+            g.as_mut().unwrap().written(true, (unsaved, held), T + 3);
+        }
+        hourly.with_file(Some(file.0.clone()), T + 3, |_, _| ());
+        assert_eq!(Hour::read(&file.0, T + 4, 60).count(), 3);
     }
 
     /// A write that fails is not tried on every ask after it (each did, holding the
-    /// lock): again after `SAVE_EVERY` more asks or `RETRY_WRITE` seconds. What it
+    /// lock): again after `RETRY_ASKS` more asks or `RETRY_WRITE` seconds. What it
     /// would have written is still written once the file can be.
     #[test]
     fn a_failed_write_is_tried_again_later_not_every_time() {
@@ -1130,12 +1155,10 @@ pub(crate) mod tests {
         let writes = || HOUR_WRITES.with(|n| n.get());
         let ask = |now: u64| hourly.with_file(Some(file.clone()), now, |h, now| h.add(now));
         let before = writes();
-        for t in 0..SAVE_EVERY as u64 {
-            ask(T + t);
-        }
-        assert_eq!(writes() - before, 1, "the fourth ask writes, and fails");
+        ask(T);
+        assert_eq!(writes() - before, 1, "the ask writes, and fails");
         // (Before, each of these wrote again.)
-        for t in 0..SAVE_EVERY as u64 - 1 {
+        for t in 0..RETRY_ASKS as u64 - 1 {
             ask(T + 10 + t);
         }
         assert_eq!(writes() - before, 1, "not tried on every ask after a failure");
@@ -1149,7 +1172,7 @@ pub(crate) mod tests {
         ask(T + 22 + 2 * RETRY_WRITE);
         assert_eq!(writes() - before, 4);
         let back = Hour::read(&file, T + 30 + 2 * RETRY_WRITE, 60);
-        assert_eq!(back.count(), 2 * SAVE_EVERY + 2);
+        assert_eq!(back.count(), 1 + RETRY_ASKS + 2);
         assert!(!hourly.with_file(Some(file.clone()), T + 23 + 2 * RETRY_WRITE, |h, now| h.due(now)));
     }
 
