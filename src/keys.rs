@@ -224,13 +224,16 @@ pub struct Global {
     pub what: &'static str,
 }
 
-/// The defaults, the one place they are set.
+/// The defaults, the one place they are set: Ctrl+Alt with F6 to F11. F-keys type
+/// nothing, even with AltGr; Ctrl+Alt with Space or the arrows (the first defaults)
+/// are Windows Magnifier's and VS Code's, and Ctrl+Alt+F8 is held by older
+/// Intel graphics drivers (it restores their display defaults), so it is skipped.
 pub const GLOBAL: [Global; 5] = [
-    Global { act: Anywhere::PlayPause, default: Combo::ctrl_alt(0x20), repeat: false, what: "Play or pause" },
-    Global { act: Anywhere::Next, default: Combo::ctrl_alt(0x27), repeat: false, what: "Next song" },
-    Global { act: Anywhere::Prev, default: Combo::ctrl_alt(0x25), repeat: false, what: "Previous song" },
-    Global { act: Anywhere::Louder, default: Combo::ctrl_alt(0x26), repeat: true, what: "noobify louder" },
-    Global { act: Anywhere::Quieter, default: Combo::ctrl_alt(0x28), repeat: true, what: "noobify quieter" },
+    Global { act: Anywhere::PlayPause, default: Combo::ctrl_alt(0x75), repeat: false, what: "Play or pause" },
+    Global { act: Anywhere::Next, default: Combo::ctrl_alt(0x78), repeat: false, what: "Next song" },
+    Global { act: Anywhere::Prev, default: Combo::ctrl_alt(0x76), repeat: false, what: "Previous song" },
+    Global { act: Anywhere::Louder, default: Combo::ctrl_alt(0x7A), repeat: true, what: "noobify louder" },
+    Global { act: Anywhere::Quieter, default: Combo::ctrl_alt(0x79), repeat: true, what: "noobify quieter" },
 ];
 
 pub fn global(act: Anywhere) -> &'static Global {
@@ -465,8 +468,7 @@ mod tests {
             assert_eq!(refuse(&chosen, g.act, g.default), None, "{}", g.default.name());
             assert_eq!(chosen.combo(g.act), g.default);
         }
-        assert_eq!(GLOBAL[0].default.name(), "Ctrl+Alt+Space");
-        assert_eq!(GLOBAL[1].default.name(), "Ctrl+Alt+→");
+        assert_eq!(GLOBAL.map(|g| g.default.name()), ["Ctrl+Alt+F6", "Ctrl+Alt+F9", "Ctrl+Alt+F7", "Ctrl+Alt+F11", "Ctrl+Alt+F10"]);
     }
 
     #[test]
