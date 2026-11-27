@@ -9,9 +9,13 @@
 //! search never leaves the page; the Ctrl ones that open a place work while typing too.
 //!
 //! `GLOBAL` are the few that work from anywhere on the computer, over other apps and
-//! most games: Ctrl+Alt with Space or an arrow (see `player::media_keys`).
+//! most games (see `player::hotkeys`). Their defaults are set there, in one place;
+//! the listener can pick their own in Settings (`Chosen`, kept in the config), and
+//! `refuse` says which keys can't be picked.
 
 use eframe::egui::{self, Key};
+use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Act {
@@ -118,23 +122,255 @@ pub enum Anywhere {
     Quieter,
 }
 
-/// A shortcut that works whichever window is in front: Ctrl+Alt and `vk`, a Windows
-/// virtual-key code. `repeat` ones go on while held (the volume).
+/// A key and the modifiers held with it, as Windows' `RegisterHotKey` takes them:
+/// `vk` is a Windows virtual-key code.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Combo {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub vk: u16,
+}
+
+impl Combo {
+    const fn ctrl_alt(vk: u16) -> Self {
+        Combo { ctrl: true, alt: true, shift: false, vk }
+    }
+
+    /// The modifiers, as `RegisterHotKey` takes them (MOD_ALT 1, MOD_CONTROL 2, MOD_SHIFT 4).
+    pub fn mods(self) -> u32 {
+        self.alt as u32 | (self.ctrl as u32) << 1 | (self.shift as u32) << 2
+    }
+
+    /// As shown: "Ctrl+Alt+Space", "Ctrl+Shift+F8".
+    pub fn name(self) -> String {
+        let mut out = String::new();
+        for (held, word) in [(self.ctrl, "Ctrl+"), (self.alt, "Alt+"), (self.shift, "Shift+")] {
+            if held {
+                out.push_str(word);
+            }
+        }
+        out.push_str(&key_name(self.vk));
+        out
+    }
+}
+
+/// A key as shown, by its virtual-key code.
+fn key_name(vk: u16) -> String {
+    match vk {
+        0x08 => "Backspace".into(),
+        0x09 => "Tab".into(),
+        0x0D => "Enter".into(),
+        0x1B => "Esc".into(),
+        0x20 => "Space".into(),
+        0x21 => "PgUp".into(),
+        0x22 => "PgDn".into(),
+        0x23 => "End".into(),
+        0x24 => "Home".into(),
+        0x25 => "←".into(),
+        0x26 => "↑".into(),
+        0x27 => "→".into(),
+        0x28 => "↓".into(),
+        0x2C => "PrtSc".into(),
+        0x2D => "Ins".into(),
+        0x2E => "Del".into(),
+        0x30..=0x39 | 0x41..=0x5A => char::from(vk as u8).to_string(),
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        _ => format!("key {vk:#04x}"),
+    }
+}
+
+/// The virtual-key code for a key egui saw, among the keys a shortcut that works
+/// anywhere may use: letters by what the key types (Windows names letter keys by the
+/// layout), the rest by where the key is. Punctuation not at all, as its key differs
+/// from one layout to the next.
+pub fn vk_of(key: Key, physical: Option<Key>) -> Option<u16> {
+    fn named(key: Key) -> Option<u16> {
+        use Key::*;
+        Some(match key {
+            Backspace => 0x08,
+            Tab => 0x09,
+            Enter => 0x0D,
+            Escape => 0x1B,
+            Space => 0x20,
+            PageUp => 0x21,
+            PageDown => 0x22,
+            End => 0x23,
+            Home => 0x24,
+            ArrowLeft => 0x25,
+            ArrowUp => 0x26,
+            ArrowRight => 0x27,
+            ArrowDown => 0x28,
+            Insert => 0x2D,
+            Delete => 0x2E,
+            Num0 | Num1 | Num2 | Num3 | Num4 | Num5 | Num6 | Num7 | Num8 | Num9 => 0x30 + key.name().parse::<u16>().ok()?,
+            F1 | F2 | F3 | F4 | F5 | F6 | F7 | F8 | F9 | F10 | F11 | F12 | F13 | F14 | F15 | F16 | F17 | F18 | F19 | F20 | F21 | F22 | F23 | F24 => 0x6F + key.name()[1..].parse::<u16>().ok()?,
+            _ => return None,
+        })
+    }
+    let letter = |key: Key| {
+        let name = key.name().as_bytes();
+        (name.len() == 1 && name[0].is_ascii_uppercase()).then(|| name[0] as u16)
+    };
+    letter(key).or_else(|| physical.and_then(named)).or_else(|| named(key))
+}
+
+/// A shortcut that works whichever window is in front, by what it does: its default
+/// keys, and whether it goes on while held (the volume).
 pub struct Global {
     pub act: Anywhere,
-    pub vk: u16,
+    pub default: Combo,
     pub repeat: bool,
-    pub keys: &'static str,
     pub what: &'static str,
 }
 
+/// The defaults, the one place they are set.
 pub const GLOBAL: [Global; 5] = [
-    Global { act: Anywhere::PlayPause, vk: 0x20, repeat: false, keys: "Ctrl+Alt+Space", what: "Play or pause" },
-    Global { act: Anywhere::Next, vk: 0x27, repeat: false, keys: "Ctrl+Alt+→", what: "Next song" },
-    Global { act: Anywhere::Prev, vk: 0x25, repeat: false, keys: "Ctrl+Alt+←", what: "Previous song" },
-    Global { act: Anywhere::Louder, vk: 0x26, repeat: true, keys: "Ctrl+Alt+↑", what: "noobify louder" },
-    Global { act: Anywhere::Quieter, vk: 0x28, repeat: true, keys: "Ctrl+Alt+↓", what: "noobify quieter" },
+    Global { act: Anywhere::PlayPause, default: Combo::ctrl_alt(0x20), repeat: false, what: "Play or pause" },
+    Global { act: Anywhere::Next, default: Combo::ctrl_alt(0x27), repeat: false, what: "Next song" },
+    Global { act: Anywhere::Prev, default: Combo::ctrl_alt(0x25), repeat: false, what: "Previous song" },
+    Global { act: Anywhere::Louder, default: Combo::ctrl_alt(0x26), repeat: true, what: "noobify louder" },
+    Global { act: Anywhere::Quieter, default: Combo::ctrl_alt(0x28), repeat: true, what: "noobify quieter" },
 ];
+
+pub fn global(act: Anywhere) -> &'static Global {
+    GLOBAL.iter().find(|g| g.act == act).expect("every Anywhere is in GLOBAL")
+}
+
+/// The shortcuts that work anywhere that the listener picked themselves. One never
+/// picked (or picked back to its default) is `None` and follows `GLOBAL`, so a new
+/// default would reach everyone who never chose their own, and no one else.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+#[serde(default)]
+pub struct Chosen {
+    play_pause: Option<Combo>,
+    prev: Option<Combo>,
+    next: Option<Combo>,
+    louder: Option<Combo>,
+    quieter: Option<Combo>,
+}
+
+impl Chosen {
+    fn slot(&mut self, act: Anywhere) -> &mut Option<Combo> {
+        match act {
+            Anywhere::PlayPause => &mut self.play_pause,
+            Anywhere::Prev => &mut self.prev,
+            Anywhere::Next => &mut self.next,
+            Anywhere::Louder => &mut self.louder,
+            Anywhere::Quieter => &mut self.quieter,
+        }
+    }
+
+    /// The keys for `act`: the listener's, or the default.
+    pub fn combo(&self, act: Anywhere) -> Combo {
+        self.clone().slot(act).unwrap_or(global(act).default)
+    }
+
+    pub fn set(&mut self, act: Anywhere, combo: Combo) {
+        *self.slot(act) = (combo != global(act).default).then_some(combo);
+    }
+
+    pub fn all_default(&self) -> bool {
+        *self == Chosen::default()
+    }
+}
+
+/// Why `combo` can't be the keys for `act`, as said to the listener, or None when it
+/// can. Only what is sure to go wrong is refused: keys that would take typing or every
+/// app's own shortcuts, keys that type a character on some keyboards, keys Windows
+/// keeps for itself, and keys another of these already has.
+pub fn refuse(chosen: &Chosen, act: Anywhere, combo: Combo) -> Option<String> {
+    let Combo { ctrl, alt, shift, vk } = combo;
+    let held = ctrl as u8 + alt as u8 + shift as u8;
+    let typed = matches!(vk, 0x30..=0x39 | 0x41..=0x5A);
+    let why = if held == 0 {
+        "hold Ctrl, Alt or Shift with the key, or the key would stop working everywhere else".to_owned()
+    } else if held == 1 {
+        "Ctrl, Alt or Shift alone with a key is every app's own shortcuts (Ctrl+C, Alt+F4…), so hold two of them".to_owned()
+    } else if ctrl && alt && typed {
+        "on many keyboards Ctrl+Alt is AltGr, and with a letter or number it types a character (like @ or €)".to_owned()
+    } else if vk == 0x1B || vk == 0x09 || (ctrl && alt && vk == 0x2E) {
+        "Windows keeps it (Task Manager, switching windows, Ctrl+Alt+Del)".to_owned()
+    } else if ctrl && alt && vk == 0x23 {
+        "Remote Desktop keeps it, as its Ctrl+Alt+Del".to_owned()
+    } else if vk == 0x7B {
+        "Windows keeps F12 for debuggers".to_owned()
+    } else if vk == 0x2C {
+        "Windows keeps Print Screen for screenshots".to_owned()
+    } else if let Some(other) = GLOBAL.iter().find(|g| g.act != act && chosen.combo(g.act) == combo) {
+        format!("it's already {}", other.what.to_lowercase())
+    } else {
+        return None;
+    };
+    Some(format!("{}: {why}.", combo.name()))
+}
+
+/// Settings waiting for new keys for one of `GLOBAL`: which, and the frame that last
+/// showed it waiting. Not shown for a couple of frames (the page was left), it stops.
+static LISTENING: Mutex<Option<(Anywhere, u64)>> = Mutex::new(None);
+/// What was pressed while waiting, for Settings to take.
+static CAUGHT: Mutex<Option<Caught>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Caught {
+    Keys(Combo),
+    /// Esc: keep the keys as they were.
+    Cancel,
+}
+
+/// Wait for new keys for `act`, shown waiting in frame `frame`. While waiting, noobify
+/// lets go of the shortcuts it holds, so pressing one of them reaches the window.
+pub fn listen(act: Anywhere, frame: u64) {
+    let was = LISTENING.lock().unwrap().replace((act, frame));
+    if was.is_none() {
+        crate::player::hold_back(true);
+    }
+}
+
+pub fn listening() -> Option<Anywhere> {
+    LISTENING.lock().unwrap().map(|(act, _)| act)
+}
+
+pub fn stop_listening() {
+    if LISTENING.lock().unwrap().take().is_some() {
+        crate::player::hold_back(false);
+    }
+    CAUGHT.lock().unwrap().take();
+}
+
+/// What was pressed while waiting, once.
+pub fn caught() -> Option<Caught> {
+    CAUGHT.lock().unwrap().take()
+}
+
+/// Before frame `frame`: while Settings wait for keys, the keys pressed are theirs,
+/// taken out of the input so nothing else in noobify acts on them (Space would play,
+/// Esc would close the page).
+pub fn catch(raw: &mut egui::RawInput, frame: u64) {
+    let Some((_, shown)) = *LISTENING.lock().unwrap() else { return };
+    if frame > shown + 2 {
+        stop_listening();
+        return;
+    }
+    let mut got = None;
+    raw.events.retain(|e| match e {
+        egui::Event::Key { key, physical_key, pressed, modifiers, .. } => {
+            if *pressed && got.is_none() {
+                if *key == Key::Escape && !modifiers.any() {
+                    got = Some(Caught::Cancel);
+                } else if let Some(vk) = vk_of(*key, *physical_key) {
+                    got = Some(Caught::Keys(Combo { ctrl: modifiers.ctrl, alt: modifiers.alt, shift: modifiers.shift, vk }));
+                }
+            }
+            false
+        }
+        egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => false,
+        _ => true,
+    });
+    if got.is_some() {
+        *CAUGHT.lock().unwrap() = got;
+    }
+}
 
 /// The keys for `act`, as shown.
 pub fn keys(act: Act) -> &'static str {
@@ -216,5 +452,104 @@ mod tests {
         for act in [PlayPause, Next, Prev, Back5, Ahead5, Louder, Quieter, Mute, Shuffle, Repeat, Like, Search, Home, Dig, NowPlaying, Queue, Settings, Theme, PageBack, PageForward, Shortcuts, Bigger, Smaller, NormalSize] {
             assert!(!keys(act).is_empty(), "{act:?}");
         }
+    }
+
+    fn c(mods: &str, vk: u16) -> Combo {
+        Combo { ctrl: mods.contains('c'), alt: mods.contains('a'), shift: mods.contains('s'), vk }
+    }
+
+    #[test]
+    fn the_defaults_are_allowed_and_apart() {
+        let chosen = Chosen::default();
+        for g in &GLOBAL {
+            assert_eq!(refuse(&chosen, g.act, g.default), None, "{}", g.default.name());
+            assert_eq!(chosen.combo(g.act), g.default);
+        }
+        assert_eq!(GLOBAL[0].default.name(), "Ctrl+Alt+Space");
+        assert_eq!(GLOBAL[1].default.name(), "Ctrl+Alt+→");
+    }
+
+    #[test]
+    fn refuses_what_would_go_wrong() {
+        let none = Chosen::default();
+        let refused = |combo| refuse(&none, Anywhere::PlayPause, combo).is_some();
+        // No modifier, or one alone: typing and every app's own shortcuts.
+        assert!(refused(c("", 0x20)));
+        assert!(refused(c("", 0x77)));
+        assert!(refused(c("c", 0x43)));
+        assert!(refused(c("a", 0x73)));
+        assert!(refused(c("s", 0x41)));
+        // AltGr: Ctrl+Alt with a letter or number types a character.
+        assert!(refused(c("ca", 0x51)));
+        assert!(refused(c("ca", 0x32)));
+        assert!(refused(c("cas", 0x45)));
+        // Windows' own.
+        assert!(refused(c("ca", 0x2E)));
+        assert!(refused(c("cs", 0x1B)));
+        assert!(refused(c("ca", 0x09)));
+        assert!(refused(c("ca", 0x23)));
+        assert!(refused(c("cs", 0x7B)));
+        assert!(refused(c("ca", 0x2C)));
+        // Allowed: two or more modifiers with a key that types nothing, or Ctrl+Shift
+        // and Alt+Shift with a letter (no AltGr there).
+        assert!(!refused(c("cs", 0x77)));
+        assert!(!refused(c("cas", 0x20)));
+        assert!(!refused(c("ca", 0x21)));
+        assert!(!refused(c("cs", 0x50)));
+        assert!(!refused(c("as", 0x50)));
+    }
+
+    #[test]
+    fn refuses_keys_another_one_has() {
+        let mut chosen = Chosen::default();
+        let why = refuse(&chosen, Anywhere::PlayPause, GLOBAL[1].default).unwrap();
+        assert!(why.contains("next song"), "{why}");
+        // Its own keys again are fine, and once moved, the old keys are free.
+        assert_eq!(refuse(&chosen, Anywhere::Next, GLOBAL[1].default), None);
+        chosen.set(Anywhere::Next, c("cs", 0x78));
+        assert_eq!(refuse(&chosen, Anywhere::PlayPause, GLOBAL[1].default), None);
+    }
+
+    #[test]
+    fn only_picked_keys_are_kept() {
+        let mut chosen = Chosen::default();
+        chosen.set(Anywhere::Louder, c("cs", 0x79));
+        assert_eq!(chosen.combo(Anywhere::Louder), c("cs", 0x79));
+        assert!(!chosen.all_default());
+        // Picked back to the default, it follows the default again.
+        chosen.set(Anywhere::Louder, global(Anywhere::Louder).default);
+        assert!(chosen.all_default());
+    }
+
+    #[test]
+    fn old_configs_load() {
+        // Before the keys could be picked there was nothing; partly picked keeps the rest.
+        let cfg: crate::config::Config = serde_json::from_str(r#"{"global_keys": true}"#).unwrap();
+        assert!(cfg.anywhere_keys.all_default());
+        let chosen: Chosen = serde_json::from_str(r#"{"next": {"ctrl": true, "alt": false, "shift": true, "vk": 120}}"#).unwrap();
+        assert_eq!(chosen.combo(Anywhere::Next), c("cs", 120));
+        assert_eq!(chosen.combo(Anywhere::Prev), global(Anywhere::Prev).default);
+    }
+
+    #[test]
+    fn mods_and_names() {
+        assert_eq!(c("a", 0).mods(), 1);
+        assert_eq!(c("c", 0).mods(), 2);
+        assert_eq!(c("s", 0).mods(), 4);
+        assert_eq!(c("cas", 0x77).name(), "Ctrl+Alt+Shift+F8");
+        assert_eq!(c("cs", 0x22).name(), "Ctrl+Shift+PgDn");
+    }
+
+    #[test]
+    fn keys_from_egui() {
+        assert_eq!(vk_of(Key::Space, Some(Key::Space)), Some(0x20));
+        assert_eq!(vk_of(Key::F8, None), Some(0x77));
+        assert_eq!(vk_of(Key::F24, None), Some(0x87));
+        assert_eq!(vk_of(Key::ArrowDown, None), Some(0x28));
+        // A letter by what it types (AZERTY's A is where QWERTY has Q).
+        assert_eq!(vk_of(Key::A, Some(Key::Q)), Some(0x41));
+        // Shift+1 types "!", but the key is 1.
+        assert_eq!(vk_of(Key::Exclamationmark, Some(Key::Num1)), Some(0x31));
+        assert_eq!(vk_of(Key::Comma, Some(Key::Comma)), None);
     }
 }

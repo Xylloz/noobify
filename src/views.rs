@@ -205,6 +205,7 @@ impl eframe::App for App {
     /// long list can be crossed in a couple of flicks. egui then eases each step in.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         crate::remote::drew();
+        keys::catch(raw, ctx.cumulative_frame_nr());
         test_drag(raw);
         test_point(raw);
         // The listener's hand on the window: browsing it, for the Discord status.
@@ -283,7 +284,7 @@ impl eframe::App for App {
         }
         crate::art::trim(&ctx);
         crate::mem::report(&ctx);
-        // Ctrl+Alt+Up/Down from another app set the player's volume: show and keep it.
+        // The volume shortcuts that work anywhere set the player's volume: show and keep it.
         if crate::player::VOLUME_NUDGED.swap(false, std::sync::atomic::Ordering::Relaxed)
             && let Some(v) = self.player.as_ref().map(|p| p.volume())
         {
@@ -3019,12 +3020,14 @@ impl App {
                     ui.add_space(12.0);
                 }
                 group_head(ui, keys::ANYWHERE);
-                let on = config::load().global_keys;
+                let cfg = config::load();
+                let on = cfg.global_keys;
                 for g in &keys::GLOBAL {
-                    row(ui, g.what, &[g.keys], if on { 1.0 } else { 0.45 });
+                    let combo = cfg.anywhere_keys.combo(g.act).name();
+                    row(ui, g.what, &[combo.as_str()], if on { 1.0 } else { 0.45 });
                 }
                 ui.add_space(4.0);
-                let note = if on { "These work over other apps and most games, as do your keyboard's media keys. Single keys and arrows above work in noobify whenever you aren't typing." } else { "Turned off in Settings, under Shortcuts. Single keys and arrows above work in noobify whenever you aren't typing." };
+                let note = if on { "These work over other apps and most games, as do your keyboard's media keys. Pick your own keys for them in Settings, under Shortcuts. Single keys and arrows above work in noobify whenever you aren't typing." } else { "Turned off in Settings, under Shortcuts. Single keys and arrows above work in noobify whenever you aren't typing." };
                 ui.add(Label::new(RichText::new(note).size(12.0).color(p.dim)).wrap());
             });
         });
