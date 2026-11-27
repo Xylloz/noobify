@@ -38,7 +38,7 @@
 @media (max-width: 599px) {
   .clip.clip-lyrics { --ar: 556 / 934; }
   .clip.clip-viz { --ar: 600 / 730; }
-  .clip.clip-party { --ar: 2 / 3; }
+  .clip.clip-party { --ar: 1070 / 976; }
   .clip.clip-dig { --ar: 3 / 4; }
   .clip.clip-search { --ar: 490 / 832; }
   .clip.clip-library { --ar: 3 / 4; }

@@ -2249,7 +2249,7 @@ pub fn demo_party(coming: Vec<String>) {
     for (uri, (by, ..)) in coming.iter().skip(1).step_by(2).zip(friends.iter().cycle()) {
         added(uri, &public_id(by));
     }
-    let knock = set.map(|s| s.knock.clone()).filter(|k| !k.is_empty()).unwrap_or_else(|| "Dee".into());
+    let knock = set.map(|s| s.knock.clone()).filter(|k| !k.is_empty()).unwrap_or_else(|| "M1LO".into());
     let mut roster = ROSTER.lock().unwrap();
     roster.clear();
     if arrive {
@@ -2346,7 +2346,8 @@ fn demo_friends() -> Vec<(String, String, &'static str, Option<Vec<u8>>)> {
         image::DynamicImage::ImageRgb8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
         crate::profile::shrunk(&png, 128)
     };
-    let friends = [("demoana000001", "Ana", PLAYING, Some(([255, 120, 90], [120, 40, 200]))), ("demobo0000002", "Bo", STOOD_IN, Some(([40, 200, 160], [20, 60, 140]))), ("democy0000003", "Cy", GETTING_READY, None)];
+    // (Names as people pick them, in the order they came in: never real people's.)
+    let friends = [("demojas000001", "jas \u{1f319}", PLAYING, Some(([255, 120, 90], [120, 40, 200]))), ("demotobi00002", "tobiii", STOOD_IN, Some(([40, 200, 160], [20, 60, 140]))), ("demonood00003", "noodle", GETTING_READY, None)];
     friends.into_iter().map(|(by, name, status, colours)| (by.to_owned(), name.to_owned(), status, colours.and_then(|(a, b)| picture(a, b)))).collect()
 }
 
