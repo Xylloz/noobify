@@ -52,6 +52,7 @@ mod songs;
 mod cards;
 mod steady;
 mod shelf;
+mod shuffle;
 mod news;
 mod catalog;
 mod art;

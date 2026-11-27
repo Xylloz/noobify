@@ -66,6 +66,9 @@ pub struct State {
     /// which video that is, and how long it is (ms, 0 if not known): see
     /// `video::voice`. The song then runs by the video's clock and to its length.
     voice: Option<(String, String, u32)>,
+    /// What shuffle's deal knows of the queue's songs, by uri (see `shuffle::deal`):
+    /// gathered before the state is locked, as a list is played or shuffle turned on.
+    hints: std::collections::HashMap<String, crate::shuffle::Hint>,
 }
 
 impl State {
@@ -113,11 +116,15 @@ impl State {
         (self.loading, self.failed, self.slow) = (true, false, None);
     }
 
-    fn random(&mut self, n: usize) -> usize {
+    fn roll(&mut self) -> u64 {
         self.rng ^= self.rng << 13;
         self.rng ^= self.rng >> 7;
         self.rng ^= self.rng << 17;
-        (self.rng % n as u64) as usize
+        self.rng
+    }
+
+    fn random(&mut self, n: usize) -> usize {
+        (self.roll() % n as u64) as usize
     }
 
     pub fn shuffle(&self) -> bool {
@@ -134,16 +141,13 @@ impl State {
         self.shuffle = on;
     }
 
-    /// A new shuffled order: the song playing, then everything else at random.
+    /// A new shuffled order: the song playing, then everything else, every one once,
+    /// as `shuffle::deal` leans it (skips, how long since heard, artists kept apart).
     fn deal(&mut self) {
-        let len = self.queue.len();
-        let cur = self.index.filter(|i| *i < len);
-        let mut rest: Vec<usize> = (0..len).filter(|i| Some(*i) != cur).collect();
-        for i in (1..rest.len()).rev() {
-            let j = self.random(i + 1);
-            rest.swap(i, j);
-        }
-        self.order = cur.into_iter().chain(rest).collect();
+        let cur = self.index.filter(|i| *i < self.queue.len());
+        let hints: Vec<crate::shuffle::Hint> = self.queue.iter().map(|t| self.hints.get(&t.uri).cloned().unwrap_or_else(|| crate::shuffle::plain(t))).collect();
+        let now = crate::now_secs();
+        self.order = crate::shuffle::deal(&hints, cur, now, &mut || self.roll());
         self.at = 0;
     }
 
@@ -750,6 +754,7 @@ impl PlayerHandle {
             picks: Default::default(),
             mine: Default::default(),
             voice: None,
+            hints: Default::default(),
         }));
         let mixer = mixer::find(None).ok_or("No audio mixer available")?(MixerConfig { volume_ctrl: librespot_playback::config::VolumeCtrl::Linear, ..MixerConfig::default() })
             .map_err(|e| e.to_string())?;
@@ -797,7 +802,9 @@ impl PlayerHandle {
         if tracks.is_empty() {
             return;
         }
+        let hints = crate::shuffle::hints(&tracks);
         let mut s = self.state.locked();
+        s.hints = hints;
         s.set_shuffle(true);
         let pick = s.random(tracks.len());
         let refused = youtube::refused();
@@ -821,7 +828,12 @@ impl PlayerHandle {
             return;
         }
         let index = chosen.and_then(|uri| tracks.iter().position(|t| t.uri == uri)).unwrap_or(0);
+        // Shuffled, what the deal knows of the songs (read unlocked).
+        let hints = self.state.locked().shuffle().then(|| crate::shuffle::hints(&tracks));
         let mut s = self.state.locked();
+        if let Some(hints) = hints {
+            s.hints = hints;
+        }
         // Hosting a party, what anyone in it queued themselves stays, ahead of the list.
         if crate::along::started() && crate::along::following().is_none() {
             crate::along::host_listed(&tracks);
@@ -854,7 +866,12 @@ impl PlayerHandle {
     /// A party's member played `first` from a list (see `along::obey`): it plays now,
     /// and `rest`, the rest of the list, comes after what anyone queued themselves.
     pub fn play_list_now(&self, first: Track, rest: Vec<Track>) {
+        let all: Vec<Track> = std::iter::once(&first).chain(&rest).cloned().collect();
+        let hints = self.state.locked().shuffle().then(|| crate::shuffle::hints(&all));
         let mut s = self.state.locked();
+        if let Some(hints) = hints {
+            s.hints = hints;
+        }
         s.play_list(std::iter::once(first).chain(rest).collect(), 0);
         drop(s);
         self.load_chosen();
@@ -2348,6 +2365,7 @@ mod tests {
             picks: Default::default(),
             mine: Default::default(),
             voice: None,
+            hints: Default::default(),
         }
     }
 
@@ -2637,6 +2655,7 @@ mod steady_ten {
                 picks: Default::default(),
                 mine: Default::default(),
                 voice: None,
+                hints: Default::default(),
             };
             Sim { s, way, on: true, now: 0, flying: Vec::new(), latency, asks: Vec::new(), made: 0, unwanted: HashSet::new(), script: Vec::new(), gated: false }
         }

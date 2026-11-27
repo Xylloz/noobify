@@ -531,6 +531,16 @@ pub fn skipped_crate(name: &str) -> bool {
     skip_memory() && skips(|map| map.get(&format!("crate|{name}")).is_some_and(|(times, on)| *times >= 4 && day() <= on + 30))
 }
 
+/// How many times this song was skipped early lately (within three months, as
+/// `unwanted` counts them): 0 when skips aren't held against songs. Shuffle deals a
+/// song skipped often later (see `shuffle::deal`).
+pub fn skip_times(t: &Track) -> u32 {
+    if !skip_memory() {
+        return 0;
+    }
+    skips(|map| map.get(&song_key(t)).filter(|(_, on)| day() <= on + 90).map_or(0, |(times, _)| *times))
+}
+
 /// Forgets every skip.
 pub fn forget_skips() {
     skips(|map| map.clear());
