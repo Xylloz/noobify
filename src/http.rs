@@ -79,11 +79,14 @@ mod tests {
         let config = ureq::config::Config::default();
         let found = Lookup.resolve(&uri, &config, timeout).unwrap();
         assert!(!found.is_empty() && found.iter().all(|a| a.port() == 9 && a.ip().is_loopback()));
-        let before = crate::pool::made();
+        let before = crate::pool::made_here();
         for _ in 0..100 {
             Lookup.resolve(&uri, &config, timeout).unwrap();
         }
-        // (Other tests use the pool meanwhile: the bound leaves them room.)
-        assert!(crate::pool::made() - before < 50, "{} threads for 100 lookups", crate::pool::made() - before);
+        // (Only the threads made for these lookups: other tests use the pool meanwhile.
+        // A thread may still be on its way back from one as the next starts: the bound
+        // leaves room for that.)
+        let made = crate::pool::made_here() - before;
+        assert!(made < 50, "{made} threads for 100 lookups");
     }
 }

@@ -49,6 +49,8 @@ fn run(job: Job) {
     }
     drop(w);
     MADE.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    MADE_HERE.with(|n| n.set(n.get() + 1));
     std::thread::Builder::new().name("noobify-pool".into()).spawn(work).expect("failed to spawn thread");
 }
 
@@ -76,6 +78,19 @@ fn work() {
 /// Threads made so far.
 pub fn made() -> usize {
     MADE.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Threads made for the jobs this thread started: what a test counts, as the
+    /// tests running beside it start jobs of their own on the same pool.
+    static MADE_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Threads made so far for jobs this thread started (see `MADE_HERE`).
+#[cfg(test)]
+pub fn made_here() -> usize {
+    MADE_HERE.with(|n| n.get())
 }
 
 /// What `spawn` returns: `join` waits for the job's answer, as a thread's does.
@@ -190,15 +205,15 @@ mod tests {
     use std::time::{Duration, Instant};
 
     /// Many short jobs one after another, as a session's lyrics, covers and searches
-    /// come: they run on the threads kept, not a new thread each. (Other tests use the
-    /// pool meanwhile, so the bound leaves them room.)
+    /// come: they run on the threads kept, not a new thread each. (Only the threads made
+    /// for this test's own jobs are counted: other tests use the pool meanwhile.)
     #[test]
     fn jobs_one_after_another_reuse_their_threads() {
-        let before = made();
+        let before = made_here();
         for _ in 0..300 {
             spawn(|| ()).join().unwrap();
         }
-        assert!(made() - before < 150, "{} threads made for 300 jobs in turn", made() - before);
+        assert!(made_here() - before < 150, "{} threads made for 300 jobs in turn", made_here() - before);
     }
 
     /// Jobs at once each start at once, none waiting behind another.
