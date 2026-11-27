@@ -2132,6 +2132,9 @@ impl App {
         }
         app.watch_wallpaper(ctx);
         app.wait_back(ctx);
+        // (A test's lines are taken from the first screen on, before there is a player.)
+        #[cfg(feature = "e2e")]
+        crate::e2e::start();
         if !app.demo {
             app.dig_from_disk();
             // `--add-folder <folder>` (as often as wanted), in a test run: kept as a
@@ -4413,6 +4416,20 @@ impl App {
         // drops them in as if let go over that list ("liked" or a playlist, by
         // name or id; else over the page open), then opens where they went. (With
         // `--drop-hover` they're only held there: see `file_drop`.)
+        // A test's `click open <list>`: a list opened from the library, by name.
+        #[cfg(feature = "e2e")]
+        if let Some(name) = crate::e2e::asked("open") {
+            ctx.request_repaint_after(Duration::from_millis(200));
+            if name == "liked" {
+                self.open(ctx, Nav::Liked);
+            } else {
+                self.playlists = library::playlists(&self.spotify_lists);
+                match self.playlists.iter().find(|c| c.name == name).cloned() {
+                    Some(card) => self.open(ctx, Nav::Playlist(card)),
+                    None => crate::e2e::said(&format!("! no list {name}")),
+                }
+            }
+        }
         static DROP_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         static DROPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if crate::args::all().any(|a| a == "--drop") && !crate::args::all().any(|a| a == "--drop-hover") {

@@ -30,6 +30,15 @@
 //! `pickfile <file>` (a file of this PC's played as a click plays it); `picklist <uri>
 //! <title>|...` (a list played from its first song); `queue <uri> <title>` (Add to
 //! queue); `stay` and `leaveparty` (the answer to "Leave the party to play this?").
+//!
+//! For the first screen, music folders, offline and the tour (scripts/features-e2e.mjs):
+//! `playfiles <file>...` (files of this PC's played as a list, `|` between them, or a
+//! streamed song of the test's, `<uri> <title>`);
+//! `workoffline on|off` (Settings' "Work offline"); `unfolder <folder>` (Settings' Remove
+//! on a music folder); and `click <what> [<which>]`, a click the window can't be given
+//! off-screen, taken by the window as its own (see `asked`): `click welcome without|offline`,
+//! `click folders start|later`, `click tour try`, `click open <list>` (a list opened from the
+//! library, by name, or `liked`). The window says what it shows (`shown`), in `status`.
 
 use crate::api::Track;
 use std::io::{Read, Seek, Write};
@@ -112,20 +121,48 @@ fn watch(player: crate::player::PlayerHandle) {
     });
 }
 
-/// Starts taking the test's lines, once the player is there.
+/// What the window shows, as it says for the test (see `shown`), by what it is.
+static SHOWN: Mutex<std::collections::BTreeMap<&'static str, String>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// The window says what it shows of `what` (the screen, the Download button…), for `status`.
+pub fn shown(what: &'static str, how: &str) {
+    let mut all = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if all.get(what).is_none_or(|was| was != how) {
+        all.insert(what, how.to_owned());
+    }
+}
+
+/// Clicks asked for (`click <what> <which>`), until the window takes them.
+static ASKED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// A click on `what` the test asked for, taken: which (`without`, `start`, a list's name…).
+pub fn asked(what: &str) -> Option<String> {
+    let mut all = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    let at = all.iter().position(|(w, _)| w == what)?;
+    let (_, which) = all.remove(at);
+    said(&format!("clicked {what} {which}"));
+    Some(which)
+}
+
+/// Starts taking the test's lines (once): as soon as the window or the player is there
+/// (the first screen has no player yet).
 pub fn start() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
     if !crate::offscreen() {
         return;
     }
-    crate::pool::spawn(|| {
-        let player = loop {
-            match crate::remote::player() {
-                Some(p) => break p,
-                None => std::thread::sleep(Duration::from_millis(100)),
-            }
-        };
+    ONCE.call_once(|| {
+        crate::pool::spawn(run);
+    });
+}
+
+fn run() {
+    {
+        while crate::remote::player().is_none() && !SHOWN.lock().unwrap_or_else(|e| e.into_inner()).contains_key("screen") {
+            std::thread::sleep(Duration::from_millis(100));
+        }
         said("ready");
-        watch(player.clone());
+        let mut watching = false;
         let path = crate::config::dir().join("e2e-in.txt");
         let mut read = 0u64;
         let mut last_room = None;
@@ -133,6 +170,11 @@ pub fn start() {
             std::thread::sleep(Duration::from_millis(150));
             if let Some(f) = crate::along::following() {
                 last_room = Some(f.room);
+            }
+            let player = crate::remote::player();
+            if let Some(p) = player.as_ref().filter(|_| !watching) {
+                watch(p.clone());
+                watching = true;
             }
             let Ok(mut file) = std::fs::File::open(&path) else { continue };
             let mut text = String::new();
@@ -145,6 +187,17 @@ pub fn start() {
             for line in text[..end].lines().map(str::trim).filter(|l| !l.is_empty()) {
                 said(&format!("> {line}"));
                 let (what, rest) = line.split_once(' ').unwrap_or((line, ""));
+                // Lines for the window, or with no player yet (the first screen).
+                if let Some(done) = windowed(what, rest, player.as_ref()) {
+                    if let Err(why) = done {
+                        said(&format!("! {why}"));
+                    }
+                    continue;
+                }
+                let Some(player) = player.clone() else {
+                    said("! no player yet");
+                    continue;
+                };
                 let done = match what {
                     "name" => {
                         crate::along::set_me(rest);
@@ -329,13 +382,18 @@ pub fn start() {
                             None => Err("nothing plays".to_owned()),
                         }
                     }
-                    "status" => {
-                        said(&format!("status {}", status(&player)));
-                        Ok(())
-                    }
-                    "quit" => {
-                        crate::remote::close();
-                        Ok(())
+                    // (A part that is no file, `<uri> <title>`, is a streamed song of the test's.)
+                    "playfiles" => {
+                        let tracks: Vec<Track> = rest.split('|').flat_map(|part| match part.split_once(' ').filter(|_| !Path::new(part).exists()) {
+                            Some((uri, name)) if !uri.contains('\\') => vec![e2e_track(uri, name)],
+                            _ => crate::local::import(&[PathBuf::from(part)]),
+                        }).collect();
+                        if tracks.is_empty() {
+                            Err("no songs in those files".to_owned())
+                        } else {
+                            player.play_tracks(tracks, 0);
+                            Ok(())
+                        }
                     }
                     // Closing as an update closes noobify (see `rejoin`), with no update.
                     "updatequit" => {
@@ -370,7 +428,40 @@ pub fn start() {
                 }
             }
         }
-    });
+    }
+}
+
+/// A line that needs no player (the first screen has none), or is for the window: what
+/// came of it; `None` for the rest.
+fn windowed(what: &str, rest: &str, player: Option<&crate::player::PlayerHandle>) -> Option<Result<(), String>> {
+    Some(match what {
+        "status" => {
+            said(&format!("status {}", status(player)));
+            Ok(())
+        }
+        "quit" => {
+            crate::remote::close();
+            Ok(())
+        }
+        "click" => {
+            let (what, which) = rest.split_once(' ').unwrap_or((rest, ""));
+            ASKED.lock().unwrap_or_else(|e| e.into_inner()).push((what.to_owned(), which.to_owned()));
+            crate::remote::repaint();
+            Ok(())
+        }
+        // Settings' "Work offline".
+        "workoffline" => {
+            crate::settings::set_work_offline(rest == "on");
+            Ok(())
+        }
+        // Settings' Remove, on a music folder.
+        "unfolder" => {
+            crate::folders::remove(rest);
+            crate::remote::repaint();
+            Ok(())
+        }
+        _ => return None,
+    })
 }
 
 /// A song of the test's, as a song from YouTube would be (its album known: nothing is
@@ -381,19 +472,29 @@ fn e2e_track(uri: &str, name: &str) -> Track {
 
 /// How things are here, for the test: the room (followed, or this noobify's own), who is
 /// in the party, and what plays.
-fn status(player: &crate::player::PlayerHandle) -> serde_json::Value {
+fn status(player: Option<&crate::player::PlayerHandle>) -> serde_json::Value {
     let following = crate::along::following();
-    let s = player.state.lock().unwrap_or_else(|e| e.into_inner());
-    let current = s.current().map(|t| t.name.clone());
-    let current_uri = s.current().map(|t| t.uri.clone());
-    let queue: Vec<String> = s.coming(20).into_iter().map(|t| t.uri).collect();
-    let failed = s.failed;
-    drop(s);
+    let (mut current, mut current_uri, mut queue, mut failed, mut sounds, mut at_ms, mut listed) = (None, None, Vec::new(), false, false, 0, Vec::new());
+    if let Some(player) = player {
+        let s = player.state.lock().unwrap_or_else(|e| e.into_inner());
+        current = s.current().map(|t| t.name.clone());
+        current_uri = s.current().map(|t| t.uri.clone());
+        queue = s.coming(20).into_iter().map(|t| t.uri).collect();
+        (failed, sounds, at_ms) = (s.failed, s.playing && !s.loading, s.position_ms());
+        listed = s.queue.clone();
+    }
     // The party's songs to come as this noobify shows them, each with who added it.
     let up_next: Vec<String> = match crate::along::room_queue() {
         Some(room) if following.is_some() => room.into_iter().map(|(t, by)| format!("{} {by}", t.uri)).collect(),
-        _ => player.state.lock().unwrap_or_else(|e| e.into_inner()).coming(20).into_iter().map(|t| format!("{} {}", t.uri, crate::along::added_by(&t.uri))).collect(),
+        _ => player.map(|p| p.state.lock().unwrap_or_else(|e| e.into_inner()).coming(20).into_iter().map(|t| format!("{} {}", t.uri, crate::along::added_by(&t.uri))).collect()).unwrap_or_default(),
     };
+    // Songs a list shows greyed, passed over (as `views` greys them): offline (or while
+    // YouTube refuses), those not on this PC.
+    let refused = crate::youtube::refused() || !crate::net::up();
+    let greyed: Vec<String> = listed.iter().filter(|t| refused && !crate::player::playable_now(t)).map(|t| t.uri.clone()).collect();
+    // The playlists made here (a folder's own, "Local files"…), by name, with their songs.
+    let lists: serde_json::Map<String, serde_json::Value> = crate::library::playlists(&[]).into_iter().filter(|c| crate::library::is_own(&c.id)).map(|c| (c.name, serde_json::json!(crate::youtube::extras(&c.id).into_iter().map(|t| t.name).collect::<Vec<_>>()))).collect();
+    let folders = crate::folders::status();
     let party = crate::along::party();
     serde_json::json!({
         "following": following.as_ref().map(|f| f.room.door.clone()),
@@ -417,5 +518,16 @@ fn status(player: &crate::player::PlayerHandle) -> serde_json::Value {
         "knocking": crate::along::knocking_for().is_some(),
         "rejoining": crate::along::rejoining(),
         "recap": crate::party_log::e2e_status(),
+        "recap_showing": crate::party_log::showing().is_some(),
+        "sounds": sounds,
+        "at_ms": at_ms,
+        "greyed": greyed,
+        "net": format!("{:?}", crate::net::state()),
+        "work_offline": crate::config::load().work_offline,
+        "music_folders": crate::folders::all(),
+        "folders_busy": folders.busy,
+        "lists": lists,
+        "liked": crate::youtube::saved().into_iter().map(|t| t.name).collect::<Vec<_>>(),
+        "shown": SHOWN.lock().unwrap_or_else(|e| e.into_inner()).clone(),
     })
 }

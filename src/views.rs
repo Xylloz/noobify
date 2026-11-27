@@ -280,10 +280,14 @@ impl eframe::App for App {
         self.follow_wallpaper(&ctx);
         self.paint_backdrop(ui);
         if self.api.is_none() && !self.demo {
+            #[cfg(feature = "e2e")]
+            crate::e2e::shown("screen", if self.welcome_folders() { "welcome-folders" } else { "welcome" });
             // (The first screen in the theme's own colours too, not the first frame's.)
             theme::tick(&ctx);
             return self.login_ui(ui);
         }
+        #[cfg(feature = "e2e")]
+        crate::e2e::shown("screen", "app");
         crate::art::trim(&ctx);
         crate::mem::report(&ctx);
         // The music folders brought songs in, took some out or read some again: shown.
@@ -3139,6 +3143,13 @@ impl App {
         let kept = key.as_ref().is_some_and(|k| config::load().kept_pages.contains(k));
         let (tally, _, bytes) = self.page_tally();
         let hold = if kept { crate::downloads::hold() } else { None };
+        // (What it says, for a test: by the list it's on.)
+        #[cfg(feature = "e2e")]
+        crate::e2e::shown("download", &format!("{}: {}", self.page.title, match crate::downloads::button(kept, tally, hold) {
+            Button::Plain => "Download".to_owned(),
+            Button::Here => "On this PC".to_owned(),
+            Button::Kept(words, _) => words,
+        }));
         match crate::downloads::button(kept, tally, hold) {
             // Lit on hover as the other pills are (a plain button sank in instead).
             Button::Plain => {
