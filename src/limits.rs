@@ -595,6 +595,130 @@ pub fn start() {
     });
 }
 
+// ---- Allowances counted over the last hour, kept across restarts.
+//
+// What noobify allows itself of a service in an hour (YouTube Music's player checks,
+// the background downloads) is counted from when each was asked, over the last 60
+// minutes, not by clock hour: 60 at 1:59 and 60 more at 2:00 were let through. The
+// times are kept in a small file of the profile, read at the first use after the
+// start: kept in memory only, every restart gave a fresh hour's worth, while the
+// service's own count went on.
+//
+// Written every `SAVE_EVERY` asks, not each one: Home asks dozens of checks at once,
+// and a file written whole for each would be dozens of writes in a second. So at most
+// `SAVE_EVERY - 1` asks go uncounted after a crash (or a close: there is no saving on
+// the way out), a few of an hour's allowance. A hold is written at once: rare, and
+// the one thing that must not be forgotten.
+
+/// The window everything here is counted over.
+const HOUR: u64 = 3600;
+/// Asks between two writes of the file.
+const SAVE_EVERY: usize = 4;
+/// A file bigger than this is no file of ours (an hour's times are well under 1 KB).
+const LARGEST_FILE: u64 = 16 * 1024;
+
+/// One allowance's last hour: when each was asked (unix seconds, oldest first), and
+/// until when the service is left alone (0: not).
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct Hour {
+    pub times: std::collections::VecDeque<u64>,
+    pub hold: u64,
+    /// Asked since the file was last written.
+    unsaved: usize,
+    /// The hold changed since: written at once.
+    hold_unsaved: bool,
+}
+
+impl Hour {
+    /// Only what can be so at `now`: times of the last hour (a time ahead of now is a
+    /// clock put back, and left out), at most `cap` of them, and a hold of an hour at
+    /// most from now.
+    fn settle(&mut self, now: u64, cap: usize) {
+        self.times.retain(|&t| t <= now && t + HOUR > now);
+        self.times.make_contiguous().sort_unstable();
+        while self.times.len() > cap {
+            self.times.pop_front();
+        }
+        self.hold = self.hold.min(now + HOUR);
+    }
+
+    /// How many were asked in the hour up to `now` (once `settle`d).
+    pub fn count(&self) -> usize {
+        self.times.len()
+    }
+
+    /// One asked at `now`.
+    pub fn add(&mut self, now: u64) {
+        self.times.push_back(now);
+        self.unsaved += 1;
+    }
+
+    /// Left alone until `until`.
+    pub fn hold_until(&mut self, until: u64) {
+        if self.hold != until {
+            self.hold = until;
+            self.hold_unsaved = true;
+        }
+    }
+
+    fn due(&self) -> bool {
+        self.hold_unsaved || self.unsaved >= SAVE_EVERY
+    }
+
+    /// What `file` keeps, as of `now`. Missing, damaged or too big: nothing asked.
+    pub(crate) fn read(file: &std::path::Path, now: u64, cap: usize) -> Hour {
+        let v = match std::fs::metadata(file) {
+            Ok(m) if m.len() <= LARGEST_FILE => std::fs::read_to_string(file).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).unwrap_or_default(),
+            _ => serde_json::Value::Null,
+        };
+        let times = v["times"].as_array().map(|a| a.iter().filter_map(|t| t.as_u64()).collect()).unwrap_or_default();
+        let mut hour = Hour { times, hold: v["hold"].as_u64().unwrap_or(0), ..Default::default() };
+        hour.settle(now, cap);
+        hour
+    }
+
+    pub(crate) fn write(&mut self, file: &std::path::Path) {
+        let json = serde_json::json!({ "times": self.times, "hold": self.hold });
+        if crate::config::save(file, json.to_string()).is_ok() {
+            (self.unsaved, self.hold_unsaved) = (0, false);
+        }
+    }
+}
+
+/// An allowance of at most `cap` an hour, its times kept in `file` of the profile.
+/// (No file: in memory only. The tests keep none.)
+pub struct Hourly {
+    file: &'static str,
+    cap: usize,
+    hour: Mutex<Option<Hour>>,
+}
+
+impl Hourly {
+    pub const fn new(file: &'static str, cap: usize) -> Self {
+        Self { file, cap, hour: Mutex::new(None) }
+    }
+
+    fn path(&self) -> Option<std::path::PathBuf> {
+        (!cfg!(test) && !self.file.is_empty()).then(|| crate::config::dir().join(self.file))
+    }
+
+    /// The last hour as of now, to look at or add to; written when due.
+    pub fn with<R>(&self, f: impl FnOnce(&mut Hour, u64) -> R) -> R {
+        let now = crate::now_secs();
+        let mut guard = self.hour.lock().unwrap();
+        let hour = guard.get_or_insert_with(|| self.path().map_or_else(Hour::default, |p| Hour::read(&p, now, self.cap)));
+        hour.settle(now, self.cap);
+        let out = f(hour, now);
+        if hour.due() {
+            match self.path() {
+                Some(p) => hour.write(&p),
+                None => (hour.unsaved, hour.hold_unsaved) = (0, false),
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -855,5 +979,115 @@ pub(crate) mod tests {
         assert!(L.try_now());
         checked(&L);
         assert!(!L.limited());
+    }
+
+    /// A file of its own for each hourly test, gone when it ends.
+    struct HourFile(std::path::PathBuf);
+
+    impl HourFile {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("noobify-test-hour-{name}-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            Self(dir.join("hour.json"))
+        }
+    }
+
+    impl Drop for HourFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+        }
+    }
+
+    const T: u64 = 1_000 * 3600;
+
+    /// Counted over the last 60 minutes: one asked at 0:00 still counts at 59:59 and
+    /// is gone at 60:00, whatever the clock's hour.
+    #[test]
+    fn an_hour_is_the_last_sixty_minutes() {
+        let mut hour = Hour::default();
+        hour.add(T + 1800);
+        hour.add(T + 3000);
+        hour.settle(T + 1800 + 3599, 60);
+        assert_eq!(hour.count(), 2);
+        hour.settle(T + 1800 + 3600, 60);
+        assert_eq!(hour.count(), 1);
+        hour.settle(T + 3000 + 3600, 60);
+        assert_eq!(hour.count(), 0);
+    }
+
+    /// Closed and opened again, what was asked still counts, and the hold still holds.
+    #[test]
+    fn an_hour_is_kept_across_a_restart() {
+        let file = HourFile::new("restart");
+        let mut hour = Hour::default();
+        for t in 0..SAVE_EVERY as u64 {
+            hour.add(T + t);
+        }
+        hour.hold_until(T + 3600);
+        assert!(hour.due());
+        hour.write(&file.0);
+        assert!(!hour.due());
+        let back = Hour::read(&file.0, T + 600, 60);
+        assert_eq!((back.count(), back.hold), (SAVE_EVERY, T + 3600));
+        assert_eq!(back.times, hour.times);
+        // An hour on, nothing of it.
+        let later = Hour::read(&file.0, T + 3600 + SAVE_EVERY as u64, 60);
+        assert_eq!(later.count(), 0);
+    }
+
+    /// Written every few asks, not each one, and at once for a hold.
+    #[test]
+    fn an_hour_is_written_every_few_asks() {
+        let mut hour = Hour::default();
+        for t in 0..SAVE_EVERY as u64 - 1 {
+            hour.add(T + t);
+            assert!(!hour.due());
+        }
+        hour.add(T + 10);
+        assert!(hour.due());
+        let mut held = Hour::default();
+        held.hold_until(T + 3600);
+        assert!(held.due());
+        assert!(SAVE_EVERY <= 5, "a crash may lose no more than a few");
+    }
+
+    /// Times ahead of now (the clock put back since) are left out, and a hold is never
+    /// longer than an hour from now.
+    #[test]
+    fn an_hour_ignores_times_ahead_of_now() {
+        let file = HourFile::new("future");
+        std::fs::write(&file.0, format!(r#"{{"times":[{},{},{}],"hold":{}}}"#, T - 10, T + 5, T + 86_400, T + 86_400)).unwrap();
+        let hour = Hour::read(&file.0, T, 60);
+        assert_eq!(hour.times, [T - 10]);
+        assert_eq!(hour.hold, T + 3600);
+    }
+
+    /// A file missing, damaged, of another shape or far too big is nothing asked.
+    #[test]
+    fn an_hour_from_a_damaged_or_missing_file_is_empty() {
+        let file = HourFile::new("damaged");
+        assert_eq!(Hour::read(&file.0, T, 60), Hour::default());
+        for damaged in ["", "{\"times\":[1,2", "null", "[1,2,3]", r#"{"times":"x","hold":"y"}"#, r#"{"times":[-1,"a",1.5]}"#] {
+            std::fs::write(&file.0, damaged).unwrap();
+            assert_eq!(Hour::read(&file.0, T, 60), Hour::default(), "{damaged}");
+        }
+        let huge = format!(r#"{{"times":[{}],"hold":0}}"#, vec![T.to_string(); 5_000].join(","));
+        assert!(huge.len() as u64 > LARGEST_FILE);
+        std::fs::write(&file.0, huge).unwrap();
+        assert_eq!(Hour::read(&file.0, T, 60), Hour::default());
+    }
+
+    /// No more than the allowance's number is kept, the newest, however many the file
+    /// says, so what is written stays small.
+    #[test]
+    fn an_hour_keeps_no_more_than_its_number() {
+        let file = HourFile::new("bound");
+        let times: Vec<String> = (0..500u64).map(|i| (T - 3000 + i).to_string()).collect();
+        std::fs::write(&file.0, format!(r#"{{"times":[{}],"hold":0}}"#, times.join(","))).unwrap();
+        let mut hour = Hour::read(&file.0, T, 60);
+        assert_eq!(hour.count(), 60);
+        assert_eq!((hour.times[0], hour.times[59]), (T - 3000 + 440, T - 3000 + 499));
+        hour.write(&file.0);
+        assert!(std::fs::metadata(&file.0).unwrap().len() < 1024);
     }
 }

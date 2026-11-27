@@ -1987,20 +1987,28 @@ const CHECKS_AN_HOUR: usize = 60;
 /// after it, a party's among them, then went without its video.
 pub(crate) const CHECKS_KEPT_FOR_SONGS: usize = 20;
 
-/// The checks asked this hour (which hour, and how many), and until when YouTube
-/// Music's player is left alone after refusing them (unix seconds).
-static CHECKS: Mutex<(u64, usize, u64)> = Mutex::new((0, 0, 0));
+/// The checks asked in the last 60 minutes (when each), and until when YouTube Music's
+/// player is left alone after refusing them (unix seconds). Kept in the profile, so
+/// closing and opening noobify gives no fresh hour's worth (see `limits::Hourly`).
+static CHECKS: crate::limits::Hourly = crate::limits::Hourly::new("youtube-checks.json", CHECKS_AN_HOUR);
 
-fn checks_left_at(checks: &mut (u64, usize, u64), now: u64) -> usize {
-    if checks.0 != now / 3600 {
-        (checks.0, checks.1) = (now / 3600, 0);
+/// How many of the last hour's checks are left at `now`.
+fn checks_left_at(checks: &crate::limits::Hour, now: u64) -> usize {
+    if now < checks.hold { 0 } else { CHECKS_AN_HOUR.saturating_sub(checks.count()) }
+}
+
+/// Takes one check at `now`, unless no more than `kept` are left.
+fn take_check(checks: &mut crate::limits::Hour, now: u64, kept: usize) -> bool {
+    if checks_left_at(checks, now) <= kept {
+        return false;
     }
-    if now < checks.2 { 0 } else { CHECKS_AN_HOUR.saturating_sub(checks.1) }
+    checks.add(now);
+    true
 }
 
 /// How many checks may still be asked now, past the `kept` last of the hour's.
 fn checks_left(kept: usize) -> usize {
-    if refused() { 0 } else { checks_left_at(&mut CHECKS.lock().unwrap(), crate::now_secs()).saturating_sub(kept) }
+    if refused() { 0 } else { CHECKS.with(|checks, now| checks_left_at(checks, now)).saturating_sub(kept) }
 }
 
 /// Leave to ask YouTube Music's player what one video is: through the gate, within
@@ -2011,20 +2019,16 @@ fn checks_left(kept: usize) -> usize {
 /// than `kept` of the hour's are left (see `CHECKS_KEPT_FOR_SONGS`).
 pub(crate) fn player_check(kept: usize) -> Option<crate::limits::Pass> {
     let pass = crate::limits::YOUTUBE.gate().ok()?;
-    let mut checks = CHECKS.lock().unwrap();
-    if checks_left_at(&mut checks, crate::now_secs()) <= kept {
-        return None;
-    }
-    checks.1 += 1;
-    Some(pass)
+    CHECKS.with(|checks, now| take_check(checks, now, kept)).then_some(pass)
 }
 
 fn checks_refused() {
-    let mut checks = CHECKS.lock().unwrap();
-    if checks.2 <= crate::now_secs() {
-        crate::trace(&format!("checks: YouTube Music's player refused one; none asked for an hour ({})", asks_said()));
-    }
-    checks.2 = crate::now_secs() + 3600;
+    CHECKS.with(|checks, now| {
+        if checks.hold <= now {
+            crate::trace(&format!("checks: YouTube Music's player refused one; none asked for an hour ({})", asks_said()));
+        }
+        checks.hold_until(now + 3600);
+    });
 }
 
 /// How long an answer says to wait before asking again, in seconds, if it says.
@@ -5212,21 +5216,32 @@ pub(crate) mod gate_tests {
         assert_eq!(probed(true, "jNQXAC9IVRw NA\n", ""), Probe::NoAnswer);
     }
 
-    /// The checks of what a video is have an allowance of their own, an hour's at a
-    /// time, and once YouTube Music's player refuses one none are asked for an hour.
+    /// The checks of what a video is have an allowance of their own over the last 60
+    /// minutes, the songs played keep the last of it, and once YouTube Music's player
+    /// refuses one none are asked for an hour.
     #[test]
     fn the_checks_are_kept_to_their_allowance() {
-        let hour = 1_000 * 3600;
-        let mut checks = (0, 0, 0);
-        assert_eq!(checks_left_at(&mut checks, hour), CHECKS_AN_HOUR);
-        checks.1 = CHECKS_AN_HOUR;
-        assert_eq!(checks_left_at(&mut checks, hour + 10), 0);
-        // The next hour, the whole allowance again.
-        assert_eq!(checks_left_at(&mut checks, hour + 3600), CHECKS_AN_HOUR);
-        // Refused: none until the hour is out, whatever hour it is.
-        checks.2 = hour + 3600 + 3600;
-        assert_eq!(checks_left_at(&mut checks, hour + 2 * 3600 - 1), 0);
-        assert_eq!(checks_left_at(&mut checks, hour + 2 * 3600), CHECKS_AN_HOUR);
+        let start = 1_000 * 3600 + 3540; // 0:59, a minute before the clock's hour.
+        let mut checks = crate::limits::Hour::default();
+        assert_eq!(checks_left_at(&checks, start), CHECKS_AN_HOUR);
+        // What is suggested takes all but the songs' share, and no more.
+        let mut taken = 0;
+        while take_check(&mut checks, start, CHECKS_KEPT_FOR_SONGS) {
+            taken += 1;
+        }
+        assert_eq!(taken, CHECKS_AN_HOUR - CHECKS_KEPT_FOR_SONGS);
+        // The songs played still have theirs, to the last.
+        for _ in 0..CHECKS_KEPT_FOR_SONGS {
+            assert!(take_check(&mut checks, start + 30, 0));
+        }
+        assert!(!take_check(&mut checks, start + 30, 0));
+        // The clock's hour turning gives none back: the last 60 minutes count.
+        assert_eq!(checks_left_at(&checks, start + 60), 0);
+        // Refused: none until its hour is out, even once the others have gone by.
+        checks.hold_until(start + 3600 + 600);
+        checks.times.clear();
+        assert_eq!(checks_left_at(&checks, start + 3600 + 599), 0);
+        assert_eq!(checks_left_at(&checks, start + 3600 + 600), CHECKS_AN_HOUR);
         assert!(CHECKS_AN_HOUR * 2 < 300, "the checks alone must stay far under what YouTube lets a guest have");
     }
 }
