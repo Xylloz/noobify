@@ -134,7 +134,7 @@ for (const u of ["", "discogs:9", "local:abc", "file:C:/Users/me/x.mp3", "javasc
   try { new Function(script); } catch { parses = false; }
   check(parses, "party: its script is one the browser can run");
   check(html.includes("/^noobify:\\/\\/along\\?d=[A-Za-z0-9_-]{16,40}(&k=[A-Za-z0-9_-]{16,64})?$/.test(href)"), "party: only ever noobify's own link to a party");
-  check(all.includes(`${site}/`) && !all.some((l) => l.includes("#download") || l.startsWith(`${site}/download`)) && html.includes("New to noobify?") && all.includes(GET), "party: and noobify for anyone without it");
+  check(all.includes(`${site}/`) && !all.some((l) => l.includes("#download") || l.startsWith(`${site}/download`)) && html.includes("New to noobify?") && all.includes(GET) && all.includes(GET + "#faq"), "party: and noobify for anyone without it");
   const csp = answer.headers.get("content-security-policy");
   const nonce = csp.match(/'nonce-([^']+)'/)?.[1];
   check(nonce && html.includes(`<script nonce="${nonce}">`) && (html.match(/<script/g) || []).length === 1 && !/\son[a-z]+=/i.test(html), "party: one script, by its nonce, and no handlers in the page");

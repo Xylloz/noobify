@@ -375,7 +375,7 @@ const newcomer = (download) => `<section class="new winonly">
 <li>Lyrics, music videos, and songs saved for offline</li>
 </ul>
 <a class="btn main" href="${escape(download)}">Get noobify for Windows</a>
-<div class="small"><a href="${GET}">What it is and how to install it</a></div>
+<div class="small"><a href="${GET}#faq">Is it safe to install? Questions answered</a></div>
 </section>`;
 
 // A page as the browser is given it, `cache` saying how long it may be kept.
