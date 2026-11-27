@@ -44,6 +44,7 @@ mod reactions;
 mod rejoin;
 mod record;
 mod scale;
+mod speed;
 mod search;
 mod versions;
 mod pinned;

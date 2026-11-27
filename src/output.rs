@@ -73,6 +73,9 @@ impl Output {
                     eq.sync(rate);
                     let mut queue = shared.queue.locked();
                     let (mut dry, begun) = (0, shared.begun.load(Ordering::Relaxed));
+                    if !queue.is_empty() {
+                        crate::speed::sounding();
+                    }
                     for frame in out.chunks_mut(channels) {
                         gain += (target - gain) * 0.002;
                         let (l, r) = if shared.paused.load(Ordering::Relaxed) && gain < 0.0005 {
@@ -151,6 +154,7 @@ impl Output {
     pub fn clear(&self) {
         self.shared.queue.locked().clear();
         self.shared.begun.store(false, Ordering::Relaxed);
+        crate::speed::cleared();
     }
 
     /// How long, in all, the sound has broken up since the speakers opened (ms): the

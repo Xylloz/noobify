@@ -289,6 +289,7 @@ fn clicks(raw: &mut egui::RawInput) {
     if HELD.swap(false, Ordering::Relaxed) {
         raw.events.push(button(false));
         DONE.store(done + 1, Ordering::Relaxed);
+        crate::speed::input();
     } else if t >= at {
         raw.events.push(egui::Event::PointerMoved(pos));
         raw.events.push(button(true));
@@ -339,6 +340,7 @@ fn typed(raw: &mut egui::RawInput) {
     } else {
         raw.events.push(key(egui::Key::Enter, true, Default::default()));
         raw.events.push(key(egui::Key::Enter, false, Default::default()));
+        crate::speed::input();
     }
     PRESSED.store(done + 1, Ordering::Relaxed);
 }
