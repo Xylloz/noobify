@@ -185,22 +185,19 @@ pub fn download_estimate(songs: usize) -> String {
     format!("about {long} for {songs} {what}")
 }
 
-static BEGUN: Mutex<VecDeque<u64>> = Mutex::new(VecDeque::new());
+/// When the background downloads of the last hour began, kept in the profile so a
+/// restart doesn't give a fresh hour's worth (see `limits::Hourly`).
+static BEGUN: crate::limits::Hourly = crate::limits::Hourly::new("youtube-downloads.json", DOWNLOADS_PER_HOUR);
 
 /// How long until the next background download may begin, and whether the hour's cap
 /// holds it (see `download_wait`).
 pub fn download_turn() -> (u64, bool) {
-    download_wait(&BEGUN.lock().unwrap(), crate::now_secs())
+    BEGUN.with(|begun, now| download_wait(&begun.times, now))
 }
 
 /// A background download that asks YouTube begins now.
 pub fn download_begun() {
-    let now = crate::now_secs();
-    let mut begun = BEGUN.lock().unwrap();
-    begun.push_back(now);
-    while begun.front().is_some_and(|&t| t + HOUR <= now) {
-        begun.pop_front();
-    }
+    BEGUN.with(|begun, now| begun.add(now));
 }
 
 #[cfg(test)]
