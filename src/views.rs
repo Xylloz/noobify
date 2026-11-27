@@ -5071,7 +5071,12 @@ impl App {
             ui.add_space(4.0);
             ui.label(RichText::new("Friends you invite hear what you play, in time with you, and add songs to the queue. They need noobify; the invite offers it to them.").size(13.0).color(p.dim));
             ui.add_space(12.0);
-            if invite_row(ui, "Invite someone") {
+            // Offline (see `net`), no party starts: it needs the internet.
+            let online = crate::net::up();
+            let asked = ui.add_enabled_ui(online, |ui| invite_row(ui, "Invite someone"));
+            if !online {
+                asked.response.on_hover_text(crate::net::NEEDS);
+            } else if asked.inner {
                 said = Some(invite(ui.ctx(), true));
             }
             self.past_parties_ui(ui);

@@ -1907,7 +1907,7 @@ impl App {
                 bank::start();
                 limits::pretend_from_args();
                 limits::start();
-                net::start(false);
+                net::start(config::load().work_offline);
                 lastfm::start();
                 youtube::set_levelling(config::load().level_volume);
                 youtube::preload(jobs::Pri::Idle, saved.iter().filter_map(|t| youtube::source_for(t, true)).collect());

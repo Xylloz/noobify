@@ -503,6 +503,7 @@ impl App {
             });
         }
         self.equaliser_row(ui);
+        work_offline_row(ui, ctx, &cfg);
 
         heading(ui, "SHORTCUTS");
         row(ui, "Work from anywhere", "Play, skip and set the volume from any app or game. Click a shortcut below to pick your own keys.", |ui| {
@@ -1031,13 +1032,62 @@ impl App {
     }
 }
 
+/// "Work offline": noobify kept off the internet, whatever the network does (see `net`).
+/// Turned on during a listening party, it asks first: the party can't go on without it.
+fn work_offline_row(ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
+    let asking_id = egui::Id::unique("settings-work-offline-asking");
+    let mut asking: bool = ctx.data(|d| d.get_temp(asking_id)).unwrap_or(false);
+    let following = crate::along::following().is_some();
+    let in_party = following || crate::along::started();
+    let mut set = None;
+    row(ui, "Work offline", "Keeps noobify off the internet. Only songs on this PC and downloaded songs play; nothing is looked up, downloaded or shared until you turn this off.", |ui| {
+        if switch(ui, cfg.work_offline) {
+            if !cfg.work_offline && in_party {
+                asking = !asking;
+            } else {
+                set = Some(!cfg.work_offline);
+            }
+        }
+    });
+    if asking && in_party && !cfg.work_offline {
+        let p = theme::pal();
+        egui::Frame::new().fill(p.hover).corner_radius(6).inner_margin(8).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let words = if following { "Working offline leaves the listening party you're in." } else { "Working offline ends your listening party for everyone in it." };
+            ui.add(egui::Label::new(RichText::new(words).size(12.0).color(p.text)).wrap());
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if chip(ui, if following { "Leave and work offline" } else { "End it and work offline" }, true) {
+                    if following {
+                        crate::along::leave();
+                    } else {
+                        crate::along::end_party();
+                    }
+                    set = Some(true);
+                }
+                if chip(ui, "Cancel", false) {
+                    asking = false;
+                }
+            });
+        });
+    }
+    if let Some(on) = set {
+        asking = false;
+        config::update(|c| c.work_offline = on);
+        crate::net::work_offline(on);
+    }
+    ctx.data_mut(|d| d.insert_temp(asking_id, asking && in_party));
+}
+
 /// The version, what is known about a newer one, and what can be done about it.
 fn updates(ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
     use update::State;
     heading(ui, "UPDATES");
     let state = update::state();
     let installed = update::installed();
-    let about = state.words();
+    // (Working offline, nothing is looked for: said so, in place of what a look found.)
+    let working_offline = crate::net::working_offline();
+    let about = if working_offline && matches!(state, State::Unchecked | State::Checking | State::Current | State::Failed(_)) { "Not checked while working offline.".to_owned() } else { state.words() };
     row(ui, &format!("noobify {}", update::label(update::CURRENT)), &about, |ui| {
         match &state {
             State::Ready(m) if update::older(&m.version) && !update::going_back(&m.version) => {
@@ -1057,7 +1107,7 @@ fn updates(ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
             _ => {}
         }
         let busy = matches!(state, State::Checking | State::Downloading(..));
-        if !busy && state != State::Off && chip(ui, if matches!(state, State::Failed(_) | State::NotInstalled(_)) { "Try again" } else { "Check for updates" }, false) {
+        if !busy && !working_offline && state != State::Off && chip(ui, if matches!(state, State::Failed(_) | State::NotInstalled(_)) { "Try again" } else { "Check for updates" }, false) {
             update::check_now();
         }
     });

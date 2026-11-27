@@ -234,6 +234,7 @@ pub fn button(kept: bool, t: Tally, hold: Option<Hold>) -> Button {
 pub fn hold_said(hold: Hold, reserve: &str) -> String {
     match hold {
         Hold::Full => format!("Stopped to leave {reserve} free on your drive. Free up some space and the rest come in by themselves."),
+        Hold::Offline if crate::net::working_offline() => "Paused while working offline. Resumes by itself once you turn Work offline off in Settings.".to_owned(),
         Hold::Offline => "Waiting for the internet. Resumes by itself once this PC is back online.".to_owned(),
         Hold::Limited(minutes) => format!("Paused while YouTube is limiting noobify. Resumes by itself in about {}. Nothing is lost.", crate::limits::wait(minutes)),
         Hold::Pacing => "Taking a short breather so YouTube never minds. The next song comes in a moment.".to_owned(),
