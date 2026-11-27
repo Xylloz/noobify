@@ -692,12 +692,17 @@ fn report_fatal(what: &str, tell: bool) {
 
 /// A message box, for what has to be said when there is no window to say it in.
 pub(crate) fn alert(text: &str) {
+    // Off the screen (a test's run) nothing pops up on the desktop: it is only said.
     #[cfg(windows)]
-    {
+    if !crate::offscreen() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
         let (text, title) = (wide(text), wide("noobify"));
         unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR) };
+    }
+    #[cfg(windows)]
+    if crate::offscreen() {
+        eprintln!("noobify: {text}");
     }
     #[cfg(not(windows))]
     eprintln!("noobify: {text}");
