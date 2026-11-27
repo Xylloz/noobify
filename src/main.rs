@@ -1471,6 +1471,22 @@ fn snapshot_songs(nav: &Nav) -> Vec<Track> {
         .unwrap_or_default()
 }
 
+/// What an offline search looks through (see `search::on_this_pc`): the listener's own
+/// files, Liked Songs (liked here, and Spotify's as last seen), the pages downloaded on
+/// purpose, and the songs heard here, as kept on this PC.
+fn songs_here() -> Vec<Track> {
+    let mut songs = local::all();
+    songs.retain(|t| !local::missing(&t.uri));
+    songs.extend(youtube::saved());
+    songs.extend(snapshot_songs(&Nav::Liked));
+    for key in config::load().kept_pages {
+        let page = snapshot_path(&key).and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| serde_json::from_str::<Page>(&s).ok());
+        songs.extend(page.map(|p| p.tracks).unwrap_or_default());
+    }
+    songs.extend(dig::history());
+    songs
+}
+
 /// The songs behind a card, without opening its page: a playlist's (one made here,
 /// or Spotify's less those taken out here), an album's, an artist's best known, a
 /// crate's, a YouTube or SoundCloud playlist's, Liked Songs (those liked here, and
@@ -3332,6 +3348,12 @@ impl App {
                         };
                         one_artist(&nav, id, on_screen, session_player.clone(), api.clone(), spotify, &send, &alive, late)
                     }
+                    // Offline (see `net`), the songs on this PC alone, said so.
+                    Nav::Search(q) if !net::up() => {
+                        let tracks = search::on_this_pc(&q, songs_here());
+                        send(Msg::Page(id, Page { label: "search", title: format!("\"{q}\""), sub: "Offline: showing songs on this PC".into(), tracks, ..Default::default() }));
+                        Ok(())
+                    }
                     Nav::Search(q) => {
                         // Everything is asked at the same time (see `search`).
                         let (found, sounds) = search::songs(Arc::new(search::Web(Some(api.clone()))), &q, true)?;
@@ -4639,6 +4661,8 @@ impl App {
                     match (self.fresh.take(), &result) {
                         // The saved copy stays up if the fresh one could not be fetched,
                         // and says so.
+                        // (Offline, the chip says why: nothing more is said.)
+                        (Some(_), Err(_)) if !net::up() => continue,
                         (Some(_), Err(e)) => {
                             self.say(said::short(&said::with_details("Couldn't check Spotify for changes, so this is the copy from last time. Try the refresh button in a moment.", e), "Spotify"), None);
                             continue;

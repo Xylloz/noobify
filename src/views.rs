@@ -1539,6 +1539,8 @@ impl App {
             }
             if rail {
                 // (No room for words: the rail's covers say it all.)
+            } else if self.reconnecting.is_some() && !crate::net::up() {
+                // Offline (see `net`): the player bar's chip says so; nothing spins.
             } else if let Some(why) = &self.reconnecting {
                 // Offline (or Spotify unreachable) at start: what was kept is shown,
                 // and the sign-in is renewed by itself once Spotify answers.
@@ -4222,6 +4224,9 @@ impl App {
             // (Theater: nothing more under the title.)
         } else if searching {
             words_ui.label(RichText::new("Looking for lyrics…").size(12.0).color(p.dim.gamma_multiply(0.7)));
+        } else if !has_words && self.show_lyrics && !crate::net::up() {
+            // (Offline nothing could be asked: no answer, not "none", see `lyrics`.)
+            words_ui.label(RichText::new("Lyrics come once you're back online").size(12.0).color(p.dim.gamma_multiply(0.7)));
         } else if !has_words && self.show_lyrics {
             words_ui.label(RichText::new("No accurate lyrics found for this song").size(12.0).color(p.dim.gamma_multiply(0.7)));
         }
@@ -4537,7 +4542,12 @@ impl App {
         let party_words = if in_party { format!("\u{f0c0}{}{}", theme::gap(), crate::along::party_size().min(10)) } else { "\u{f0c0}".to_owned() };
         let queue_words = |words: bool| if words { format!("{}{}Queue", icons().queue, theme::gap()) } else { icons().queue.to_owned() };
         let lyrics_words = |words: bool| if words { format!("\u{f001}{}Lyrics", theme::gap()) } else { "\u{f001}".to_owned() };
-        let youtube_words = |words: bool| crate::youtube::refused().then(|| if words { format!("\u{f071}{}YouTube limited", theme::gap()) } else { "\u{f071}".to_owned() });
+        // Offline (see `net`), its chip takes the note's place: YouTube can't be asked anyway.
+        let offline = crate::net::chip();
+        let youtube_words = |words: bool| match offline {
+            Some((said, _)) => Some(if words { format!("\u{f1eb}{}{said}", theme::gap()) } else { "\u{f1eb}".to_owned() }),
+            None => crate::youtube::refused().then(|| if words { format!("\u{f071}{}YouTube limited", theme::gap()) } else { "\u{f071}".to_owned() }),
+        };
         // Each item, the gaps between them (6) and the spaces added (4, 4 and 6).
         let need = |words: bool, note: bool, vol: f32| {
             let note = youtube_words(note).map_or(0.0, |w| note_w(&w) + 4.0 + 6.0);
@@ -4719,7 +4729,17 @@ impl App {
                 ui.add_space(4.0);
                 // While YouTube refuses this computer: said, and what noobify does about it.
                 // Clicked, it checks at once whether YouTube answers again.
-                if let Some(words) = youtube_words(note_words) {
+                // Offline instead, the chip says so; working offline, it opens Settings,
+                // where that is turned off.
+                if let (Some(words), Some((_, hint))) = (youtube_words(note_words), offline) {
+                    let working = crate::net::state() == crate::net::State::WorkingOffline;
+                    let chip = ui.add(Label::new(RichText::new(words).size(12.0).monospace().color(p.accent2)).selectable(false).sense(Sense::click()));
+                    let chip = if working { chip.on_hover_cursor(egui::CursorIcon::PointingHand) } else { chip };
+                    if chip.on_hover_text(hint).clicked() && working {
+                        self.open(&ctx, Nav::Settings);
+                    }
+                    ui.add_space(4.0);
+                } else if let Some(words) = youtube_words(note_words) {
                     let checking = crate::limits::YOUTUBE.check() == Some(crate::limits::Check::Checking);
                     let words = if checking { words.replace("YouTube limited", "Checking\u{2026}") } else { words };
                     let chip = ui.add(Label::new(RichText::new(words).size(12.0).monospace().color(p.accent2)).selectable(false).sense(Sense::click()));
@@ -6773,6 +6793,12 @@ fn nav_pill(ui: &mut Ui, at: Option<usize>, can_back: bool, can_forward: bool, n
         if named {
             ui.painter().text(pos2(tab.left() + 35.0, tab.center().y), Align2::LEFT_CENTER, name, font.clone(), ink);
         }
+        // Offline (see `net`), the Dig waits: its crates come from the internet.
+        if which == 3 && !here && !crate::net::up() {
+            ui.painter().rect_filled(tab, tab.height() / 2.0, p.bg.gamma_multiply(0.6));
+            resp.on_hover_text(crate::net::NEEDS);
+            continue;
+        }
         if hover(resp, &keys::hint(hint, if which == 0 { Hot::Home } else { Hot::Dig })).clicked() {
             clicked = Some(which);
         }
@@ -8462,8 +8488,10 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
     let now = crate::now_secs();
 
     // While YouTube refuses this computer, songs that would have to come from it are
-    // dimmed: shuffle and Next pass them by until it answers again.
-    let refused = crate::youtube::refused();
+    // dimmed: shuffle and Next pass them by until it answers again. So are songs that
+    // need the internet while this PC is offline (see `net`).
+    let offline = !crate::net::up();
+    let refused = crate::youtube::refused() || offline;
     // (And stand-ins are looked for for the songs on screen, after what plays next.)
     if refused {
         crate::standin::want(crate::standin::Tier::Page, &shown[first..last].iter().map(|&i| tracks[i].clone()).collect::<Vec<_>>());
@@ -8489,6 +8517,8 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
         let waits = gone || refused && !current && !crate::player::playable_now(t);
         if gone {
             resp.clone().on_hover_text("This file isn't where it was any more, and noobify couldn't find where it went. Right-click it and pick Locate file\u{2026}");
+        } else if waits && offline {
+            resp.clone().on_hover_text("Offline. This song isn't on this PC, so it's passed over until you're back online.");
         } else if waits {
             resp.clone().on_hover_text(format!("{}. This song isn't on this PC, and no stand-in that is the very same song was found, so it's passed over until then.", crate::limits::words("YouTube", crate::youtube::refused_minutes())));
         }
@@ -8824,6 +8854,12 @@ fn card(ui: &mut Ui, c: &Card, kind: Kind, width: f32) -> (Option<bool>, egui::R
     // Anything with songs behind it can be played from its cover: the button shows
     // while the pointer is on the card, and a click on it does not open the page.
     let playable = !matches!(kind, Kind::Liked | Kind::Radio) && !c.id.starts_with("crates:");
+    // Offline (see `net`), a radio or a crate is greyed: its songs come from the internet.
+    if (kind == Kind::Radio || c.id.starts_with("crates:")) && !crate::net::up() {
+        ui.painter().rect_filled(art, round, p.bg.gamma_multiply(0.6));
+        let resp = resp.on_hover_text(crate::net::NEEDS);
+        return (None, resp, None);
+    }
     if playable && (hovered || resp.is_pointer_button_down_on()) {
         let button = Rect::from_center_size(art.right_bottom() - vec2(26.0, 26.0), vec2(36.0, 36.0));
         let over = ui.rect_contains_pointer(button);

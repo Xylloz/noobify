@@ -69,6 +69,9 @@ pub enum Failure {
 /// Why something wasn't asked, said the same everywhere.
 pub const OFFLINE: &str = "This PC is offline";
 
+/// What a control that can't work offline says when pointed at.
+pub const NEEDS: &str = "Needs the internet";
+
 /// Two failures on two sites within this (ms) and the PC is taken as offline.
 pub const PAIR: u64 = 15_000;
 /// Online this long without a failure, what waited is let go (ms).
@@ -246,6 +249,18 @@ pub fn up() -> bool {
 /// Where noobify stands with the internet, as shown.
 pub fn state() -> State {
     State::from_code(NOW.load(Ordering::Relaxed))
+}
+
+/// What the player bar's chip says while noobify is off the internet, and what it
+/// says when pointed at; nothing while it is on. (A sealed test run is never put off
+/// it by what it can't reach, see `failed`, so it shows none unless pretending.)
+pub fn chip() -> Option<(&'static str, &'static str)> {
+    match state() {
+        State::Up => None,
+        State::Down => Some(("Offline", "This PC is offline. Songs on this PC and downloaded songs play; the rest are passed over until it's back online.")),
+        State::Captive => Some(("Offline \u{b7} sign in to the network", "This network wants you to sign in (in a browser) before it lets anything through. Songs on this PC and downloaded songs play meanwhile.")),
+        State::WorkingOffline => Some(("Working offline", "Working offline: only songs on this PC and downloaded songs play. Click to change it in Settings.")),
+    }
 }
 
 /// Whether a request to `host` may go out: this PC's own always; the internet only while

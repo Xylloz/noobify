@@ -151,6 +151,28 @@ pub fn songs(src: Arc<dyn Sources>, q: &str, youtube: bool) -> Result<(Songs, cr
     Ok((songs, sounds))
 }
 
+/// What an offline search shows (see `net`): of the songs on this PC and in the kept
+/// library (`here`), one of each, those with every word of `q` in their title, artist
+/// or album; those whose title or artist holds the whole of `q` first.
+pub fn on_this_pc(q: &str, here: Vec<Track>) -> Vec<Track> {
+    let q = q.trim().to_lowercase();
+    let words: Vec<&str> = q.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let (mut whole, mut rest) = (Vec::new(), Vec::new());
+    for t in here {
+        let (name, by) = (t.name.to_lowercase(), t.artists.to_lowercase());
+        let all = format!("{name} {by} {}", t.album.to_lowercase());
+        if t.unloaded() || !words.iter().all(|w| all.contains(w)) || !seen.insert(t.uri.clone()) || !seen.insert(format!("{name}\u{1}{by}")) {
+            continue;
+        }
+        if name.contains(&q) || by.contains(&q) { whole.push(t) } else { rest.push(t) }
+    }
+    whole.into_iter().chain(rest).take(200).collect()
+}
+
 /// A search's songs in the order shown: the records lead (five of them), then the
 /// uploads, then the rest of the records. Except that YouTube's own first answer
 /// leads when it names a song none of those five records is: YouTube is nearly always
@@ -442,6 +464,24 @@ pub fn subtitle(found: &Songs, artist: Option<&Card>) -> String {
 pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn offline_search_finds_songs_here_by_every_word() {
+        let t = |uri: &str, name: &str, by: &str| Track { uri: uri.into(), name: name.into(), artists: by.into(), ..Default::default() };
+        let here = vec![
+            t("local:1", "Flashing Lights", "Kanye West"),
+            t("youtube:a", "Stronger", "Kanye West"),
+            t("youtube:b", "Stronger", "Kanye West"),
+            t("local:2", "Kanye", "The Chainsmokers"),
+            t("local:3", "Runaway", "Kanye West"),
+            t("local:4", "Something Else", "Nobody"),
+        ];
+        let names = |q: &str| on_this_pc(q, here.clone()).into_iter().map(|t| t.name).collect::<Vec<_>>();
+        assert_eq!(names("kanye"), ["Flashing Lights", "Stronger", "Kanye", "Runaway"]);
+        assert_eq!(names("west runaway"), ["Runaway"]);
+        assert_eq!(names("stronger"), ["Stronger"]);
+        assert!(names("  ").is_empty());
+    }
 
     /// Canned answers, and what was asked of each.
     #[derive(Default)]

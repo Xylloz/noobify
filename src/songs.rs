@@ -222,7 +222,12 @@ fn icon_atom(a: SongAction) -> egui::Atom<'static> {
 }
 
 /// One line of a song's menu: its icon, then its words.
+/// Offline (see `net`), a line whose answer has to come from the internet (a song's
+/// radio, its other uploads) is shown greyed, saying so.
 pub fn item(ui: &mut Ui, a: SongAction) -> egui::Response {
+    if matches!(a, Radio | WrongVersion) && !crate::net::up() {
+        return ui.add_enabled(false, egui::Button::new((icon_atom(a), a.label()))).on_disabled_hover_text(crate::net::NEEDS);
+    }
     let resp = ui.add(egui::Button::new((icon_atom(a), a.label())));
     if a.hint().is_empty() { resp } else { resp.on_hover_text(a.hint()) }
 }

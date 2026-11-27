@@ -272,10 +272,11 @@ pub fn prune_kept() {
 }
 
 /// An answer that took a while to get, kept on disk for `hours`. Empty answers are not
-/// kept, so a failed lookup is tried again.
+/// kept, so a failed lookup is tried again. Offline (see `net`), an older one is
+/// given rather than none, and asked for anew once back online.
 pub(crate) fn kept<T: serde::Serialize + serde::de::DeserializeOwned>(name: &str, hours: u64, empty: impl Fn(&T) -> bool, make: impl FnOnce() -> T) -> T {
     if let Some((when, known)) = std::fs::read(kept_file(name)).ok().and_then(|b| serde_json::from_slice::<(u64, T)>(&b).ok()) {
-        if crate::now_secs() < when + hours * 3600 {
+        if crate::now_secs() < when + hours * 3600 || !crate::net::up() {
             return known;
         }
     }
