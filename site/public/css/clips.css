@@ -38,7 +38,7 @@
 @media (max-width: 599px) {
   .clip.clip-lyrics { --ar: 1192 / 808; }
   .clip.clip-viz { --ar: 1600 / 730; }
-  .clip.clip-party { --ar: 2 / 3; } /* (still its upright crop, until it is refilmed) */
+  .clip.clip-party { --ar: 1070 / 976; }
   .clip.clip-dig { --ar: 16 / 9; }
   .clip.clip-search { --ar: 918 / 912; }
   .clip.clip-library { --ar: 16 / 9; }

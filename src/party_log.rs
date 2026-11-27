@@ -1018,15 +1018,32 @@ fn demo_genres(s: &Stretch) -> Vec<Option<Genres>> {
         .collect()
 }
 
+/// The made-up party's people (the host first), as people name themselves: made up,
+/// never real people's (a showcase set's own come first, see `show_set`).
+const DEMO_NAMES: [&str; 5] = ["jas \u{1f319}", "tobiii", "Wren", "M1LO", "noodle"];
+
+/// When each was in the made-up night, by play (`from..to`; past the last play: to
+/// the end): the host all of it, you from the second song, f1 away for three, f2 gone
+/// before the halfway, f3 in late, f4 in after a few and out before the end.
+const DEMO_IN: [(&str, usize, usize); 7] = [("host", 0, usize::MAX), ("me", 1, usize::MAX), ("f1", 0, 19), ("f1", 22, usize::MAX), ("f2", 0, 16), ("f3", 9, usize::MAX), ("f4", 3, 24)];
+
+/// Who picked each song of the made-up night, each while in it (see `DEMO_IN`).
+const DEMO_PICKS: [&str; 30] = [
+    "host", "host", "f1", "me", "f2", "f1", "host", "f4", "f1", "f2", "me", "f3", "f2", "f1", "host", //
+    "f2", "f3", "f1", "me", "host", "f3", "f4", "f1", "host", "f3", "me", "f1", "host", "f3", "f1",
+];
+
 /// The made-up recap `demo_recap` shows, ending at `end`.
 pub(crate) fn demo(songs: &[Track], how: &str, end: u64) -> Recap {
     // (The showcase's friends and pictures, when a test run has them: see `show_set`.)
     let shown: Vec<(String, Option<Vec<u8>>)> = crate::show_set().map(|s| s.party.iter().map(|f| (f.name.clone(), crate::show_bytes(&f.picture).and_then(|b| crate::profile::shrunk(&b, u32::MAX)))).collect()).unwrap_or_default();
     let names: Vec<String> = match how {
-        "crowd" => ["Maximilian Alexander-Featherstone", "Anastasia Wolkonsky-Bergström", "Jules", "Bartholomew \"Bart\" Okonkwo-Lindqvist", "Theo", "Priyanka Ramaswamy-Delacroix", "Sam", "Christopher-Jean Montgomery III", "Ines"].map(str::to_owned).to_vec(),
-        "small" => vec![shown.first().map_or_else(|| "Mara".to_owned(), |(n, _)| n.clone())],
+        // (Long names, as some people's are, for the layout: within the 32 characters
+        // a party keeps of one.)
+        "crowd" => ["Sofía Valentina Ramírez-Ortega", "kenji", "lowkey.just.here.for.the.music", "Oluwaseun Adebayo-Williams", "dani \u{2661}", "xX_midnight_drives_Xx", "Nguyễn Thị Minh Anh", "Ines", "Jean-Baptiste Lefebvre-Moreau"].map(str::to_owned).to_vec(),
+        "small" => vec![shown.first().map_or_else(|| DEMO_NAMES[0].to_owned(), |(n, _)| n.clone())],
         _ if shown.len() >= 5 => shown.iter().map(|(n, _)| n.clone()).collect(),
-        _ => ["Mara", "Jules", "Theo", "Priya", "Sam"].map(str::to_owned).to_vec(),
+        _ => DEMO_NAMES.map(str::to_owned).to_vec(),
     };
     let ids: Vec<String> = std::iter::once("host".to_owned()).chain((1..names.len()).map(|i| format!("f{i}"))).collect();
     let mut people: Vec<(String, String)> = ids.iter().cloned().zip(names.iter().cloned()).collect();
@@ -1034,11 +1051,16 @@ pub(crate) fn demo(songs: &[Track], how: &str, end: u64) -> Recap {
     let faces = if how == "old" { Vec::new() } else { ids.iter().zip(&shown).filter_map(|(id, (_, pic))| Some((id.clone(), crate::along::base64(pic.as_ref()?)))).collect() };
     let count = songs.len().max(1);
     let song = |i: usize| songs.get(i % count).cloned().unwrap_or_else(|| Track { uri: format!("youtube:demo{i}"), name: format!("Song {i}"), artists: "Someone".into(), ..Default::default() });
+    // A song's own length (s); the demo's own songs, a made-up one of 2 to 5 minutes.
+    let whole = |i: usize| match song(i).duration_ms / 1000 {
+        0 => 140 + (i as u64 * 53) % 150,
+        s => u64::from(s),
+    };
     // Which song each play is, who picked it, and how long it was heard (s).
     let (order, by, heard): (Vec<usize>, Vec<&str>, Vec<u64>) = match how {
         "small" => ((0..6).collect(), vec!["host", "me", "host", "me", "host", "me"], vec![250, 236, 262, 241, 228, 214]),
         "old" => ((0..8).collect(), vec!["host", "f1", "me", "host", "f2", "host", "f1", "host"], vec![200; 8]),
-        "crowd" => ((0..14).collect(), (0..14).map(|i| ["host", "f1", "f2", "me", "f3", "f4", "f5", "f6", "f7", "f8"][i % 10]).collect(), (0..14).map(|i| if i == 5 { 20 } else { 180 }).collect()),
+        "crowd" => ((0..14).collect(), (0..14).map(|i| ["host", "f1", "f2", "me", "f3", "f4", "f5", "f6", "f7", "f8"][i % 10]).collect(), (0..14).map(|i| if i == 5 { 20 } else { whole(i) }).collect()),
         _ => {
             // The night in three sounds, by the showcase's songs when there are some of
             // each (else the demo's own, in turn), a song of the third heard early, and
@@ -1057,9 +1079,11 @@ pub(crate) fn demo(songs: &[Track], how: &str, end: u64) -> Recap {
             } else {
                 (0..30).collect()
             };
-            let pickers = ["host", "f1", "me", "f3", "host", "f2", "f1", "me", "host", "f4", "f1", "f3"];
-            let by: Vec<&str> = (0..order.len()).map(|i| if i + 1 == order.len() { "f4" } else { pickers[i % pickers.len()] }).collect();
-            let heard = (0..order.len()).map(|i| if i == 10 || i == 21 { 24 } else { 190 + (i as u64 * 37) % 80 }).collect();
+            // Each picked by someone in the party by then (see `DEMO_IN`), some far more
+            // than others.
+            let by: Vec<&str> = (0..order.len()).map(|i| DEMO_PICKS[i % DEMO_PICKS.len()]).collect();
+            // Most heard whole; two skipped early, one cut off halfway.
+            let heard = order.iter().enumerate().map(|(i, &k)| match i { 10 => 24, 21 => 41, 17 => whole(k) / 2, _ => whole(k) }).collect();
             (order, by, heard)
         }
     };
@@ -1101,40 +1125,61 @@ pub(crate) fn demo(songs: &[Track], how: &str, end: u64) -> Recap {
             time_in = vec![("host".into(), length), ("me".into(), length - 20_000)];
         }
         "old" => {}
+        "crowd" => {
+            // Some came late, some left early, one went and came back: all their time
+            // in it, counted (the part of the night each missed, in hundredths).
+            let missed = [0, 6, 47, 13, 71, 22, 34, 58, 9];
+            time_in = ids.iter().enumerate().map(|(i, id)| (id.clone(), length * (100 - missed[i % missed.len()]) / 100)).collect();
+            time_in.push(("me".to_owned(), length - 2 * 60_000));
+        }
         _ => {
-            // A night of reactions, more of them in its middle; fire for the song played
-            // twice most of all, in a burst.
-            let words = ["fire", "heart", "laugh", "hands", "skull", "wow", "notes", "cry"];
             let n_plays = plays.len();
-            for play in (0..n_plays).filter(|_| how != "crowd") {
+            let here = |who: &str, play: usize| DEMO_IN.iter().any(|(w, from, to)| *w == who && (*from..*to).contains(&play));
+            // Who reacts how much, and with what: one sends a lot, one hardly ever,
+            // most now and then; more in the night's middle, none on a song skipped.
+            let habits: [(&str, u64, u32, [&str; 3]); 6] = [
+                ("host", 30, 2, ["hands", "fire", "heart"]),
+                ("me", 38, 2, ["heart", "fire", "notes"]),
+                ("f1", 55, 3, ["fire", "skull", "laugh"]),
+                ("f2", 48, 3, ["heart", "cry", "fire"]),
+                ("f3", 18, 1, ["wow", "fire", "hands"]),
+                ("f4", 4, 1, ["laugh", "laugh", "laugh"]),
+            ];
+            for play in (0..n_plays).filter(|&p| plays[p].heard >= 60_000) {
                 let loud = (n_plays / 4..n_plays * 3 / 5).contains(&play);
-                for (k, from) in ["host", "me", "f1", "f2", "f3", "f4"].iter().enumerate() {
-                    let roll = (play * 7 + k * 13) % 11;
-                    if roll < if loud { 6 } else { 3 } {
-                        let emoji = words[(play + k * 3 + roll) % if play % 3 == 0 { 3 } else { 8 }];
-                        let n = 1 + ((play + k) % 3) as u32 + if *from == "f1" { 2 } else { 0 } + if loud { 2 } else { 0 };
-                        reactions.push(Reacted { play, from: (*from).to_owned(), emoji: emoji.to_owned(), n });
-                        beat(plays[play].at + (k as u64 * 31_000) % plays[play].heard.max(1), n);
+                for (k, (from, chance, most, words)) in habits.iter().enumerate() {
+                    if !here(from, play) {
+                        continue;
+                    }
+                    let roll = ((play as u64 * 7919 + k as u64 * 104_729 + 31).wrapping_mul(2_654_435_761) >> 9) % 100;
+                    if roll < chance + if loud { 12 } else { 0 } {
+                        let n = 1 + (roll as u32 * 7) % most;
+                        reactions.push(Reacted { play, from: (*from).to_owned(), emoji: words[(play + k + roll as usize) % 3].to_owned(), n });
+                        beat(plays[play].at + (roll * 1_900) % plays[play].heard.max(1), n);
                     }
                 }
             }
-            if how != "crowd" && n_plays > 12 {
-                let anthem = 12;
-                for (from, n) in [("f2", 14u32), ("me", 6), ("f3", 5), ("host", 4)] {
-                    reactions.push(Reacted { play: anthem, from: from.into(), emoji: "fire".into(), n });
+            // The song of the night, picked by the one who loved it most: a burst of fire.
+            let anthem = 12;
+            if n_plays > anthem {
+                for (from, emoji, n) in [("f2", "fire", 9u32), ("f1", "fire", 6), ("me", "fire", 3), ("host", "hands", 2)] {
+                    reactions.push(Reacted { play: anthem, from: from.into(), emoji: emoji.into(), n });
                     beat(plays[anthem].at + 70_000, n);
                 }
-                for (key, who) in [(anthem, ["me", "f1", "f3", "host"].as_slice()), (3, &["f2", "f4", "me"]), (n_plays - 4, &["f1", "f2"]), (8, &["host"])] {
-                    for w in who {
-                        likes.push((plays[key].key.clone(), (*w).to_owned()));
-                    }
+            }
+            // Saved here by some, while they were in it.
+            for (key, who) in [(anthem, ["me", "f1", "f2"].as_slice()), (3, &["f4", "host"]), (20, &["f3", "me"]), (8, &["host"]), (26, &["f1"])] {
+                for w in who.iter().filter(|w| key < n_plays && here(w, key)) {
+                    likes.push((plays[key].key.clone(), (*w).to_owned()));
                 }
             }
-            // Some came late, one left early, one went and came back: all their time
-            // in it, counted.
-            let minute = 60_000;
-            time_in = ids.iter().enumerate().map(|(i, id)| (id.clone(), length.saturating_sub([0, 3, 22, 41, 58, 9, 14, 30, 6][i % 9] * minute))).collect();
-            time_in.push(("me".to_owned(), length - minute));
+            // Their time in it: from the song they came in on to the one they left
+            // before (one stepped away for a few songs).
+            let edge = |play: usize| if play == 0 { start } else if play >= n_plays { end } else { plays[play].at };
+            for id in ids.iter().map(String::as_str).chain(["me"]) {
+                let ms = DEMO_IN.iter().filter(|(w, ..)| *w == id).map(|(_, from, to)| edge(*to).saturating_sub(edge(*from))).sum();
+                time_in.push((id.to_owned(), ms));
+            }
         }
     }
     let stretch = Stretch { room: "noobify-demo".into(), me: "me".into(), hosted: false, host: names[0].clone(), host_id: String::new(), people, unnamed: 0, start, last: end, plays, reactions, reacts_kept: how != "old", faces, time_in, likes, beats };
@@ -2069,7 +2114,7 @@ mod tests {
         assert_eq!(n.favourites.again, None);
         assert!(n.favourites.saved.is_empty());
         assert_eq!(n.peak, Some((n.peak.unwrap().0, 4)));
-        assert_eq!(n.rows.iter().map(|r| r.who.name.as_str()).collect::<Vec<_>>(), ["Mara", "You"]);
+        assert_eq!(n.rows.iter().map(|r| r.who.name.as_str()).collect::<Vec<_>>(), ["jas \u{1f319}", "You"]);
         // An old recap: no time in it, no reactions, no likes; those are left out, not 0.
         let old = demo(&songs, "old", 10_000_000);
         let n = old.stretch.night(&[]);
