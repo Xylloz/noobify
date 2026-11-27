@@ -6,8 +6,8 @@
 //
 // <div class="clip clip-NAME" data-clip="NAME"><picture>…</picture><video muted loop
 // playsinline preload="none"></video></div>, with /img/clips/NAME-dark|light.webm|mp4.
-// On a phone it is NAME-dark|light-m instead: the same take cropped to what the clip
-// is about, as are its poster's sources for (max-width: 599px). The video's file is
+// On a phone it is NAME-dark|light-m instead: the same clip, the whole window, at a
+// phone's lighter size, as are its poster's sources for (max-width: 599px). The video's file is
 // chosen here before anything is fetched, so only the one wanted comes.
 (() => {
   const root = document.documentElement;
@@ -19,7 +19,7 @@
 
   // Which take the clips are: raised whenever they are refilmed (with the ?v= of the
   // posters in the pages), so a browser holding an older take asks for the new one.
-  const TAKE = "2";
+  const TAKE = "3";
 
   const clips = [];
 

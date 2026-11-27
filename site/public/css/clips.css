@@ -33,16 +33,16 @@
 .clip-hero { --ar: 1600 / 1000; }
 .clip-speed, .clip-speed-net { --ar: 16 / 9; }
 
-/* On a phone each clip is its -m cut (see /js/clips.js): a crop of the same take to
-   what the clip is about, upright, so the app's words can be read at that width. */
+/* On a phone each clip is its -m file (see /js/clips.js): the same clip, the whole
+   window, 720 px wide and lighter, so its shape is the desktop's. */
 @media (max-width: 599px) {
-  .clip.clip-lyrics { --ar: 556 / 934; }
-  .clip.clip-viz { --ar: 600 / 730; }
-  .clip.clip-party { --ar: 2 / 3; }
-  .clip.clip-dig { --ar: 3 / 4; }
-  .clip.clip-search { --ar: 490 / 832; }
-  .clip.clip-library { --ar: 3 / 4; }
-  .clip.clip-radio { --ar: 3 / 4; }
-  .clip.clip-hero { --ar: 540 / 796; }
-  .clip.clip-speed, .clip.clip-speed-net { --ar: 640 / 854; }
+  .clip.clip-lyrics { --ar: 1192 / 808; }
+  .clip.clip-viz { --ar: 1600 / 730; }
+  .clip.clip-party { --ar: 2 / 3; } /* (still its upright crop, until it is refilmed) */
+  .clip.clip-dig { --ar: 16 / 9; }
+  .clip.clip-search { --ar: 918 / 912; }
+  .clip.clip-library { --ar: 16 / 9; }
+  .clip.clip-radio { --ar: 16 / 9; }
+  .clip.clip-hero { --ar: 1600 / 1000; }
+  .clip.clip-speed, .clip.clip-speed-net { --ar: 16 / 9; }
 }
