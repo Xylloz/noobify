@@ -609,6 +609,14 @@ pub fn start() {
 // `SAVE_EVERY - 1` asks go uncounted after a crash (or a close: there is no saving on
 // the way out), a few of an hour's allowance. A hold is written at once: rare, and
 // the one thing that must not be forgotten.
+//
+// The file is written outside the allowance's lock, from a copy, so nothing waits on
+// the disk to count an ask. A write that fails (the disk full, the folder locked) is
+// tried again after `SAVE_EVERY` more asks or `RETRY_WRITE` seconds, whichever comes
+// first: not on every ask, which wrote again and again while holding the lock.
+//
+// noobify runs once per profile (see `already_running` in main.rs), so one process
+// keeps each file; a clock put back is dealt with by `Hour::settle`.
 
 /// The window everything here is counted over.
 const HOUR: u64 = 3600;
@@ -616,6 +624,9 @@ const HOUR: u64 = 3600;
 const SAVE_EVERY: usize = 4;
 /// A file bigger than this is no file of ours (an hour's times are well under 1 KB).
 const LARGEST_FILE: u64 = 16 * 1024;
+/// Seconds after a failed write before the file is tried again (unless `SAVE_EVERY`
+/// more asks come first).
+const RETRY_WRITE: u64 = 60;
 
 /// One allowance's last hour: when each was asked (unix seconds, oldest first), and
 /// until when the service is left alone (0: not).
@@ -627,6 +638,10 @@ pub struct Hour {
     unsaved: usize,
     /// The hold changed since: written at once.
     hold_unsaved: bool,
+    /// A write is on its way (see `Hourly::with`): no other is begun meanwhile.
+    writing: bool,
+    /// The last write failed: when (unix seconds), and how many were unsaved then.
+    failed: Option<(u64, usize)>,
 }
 
 impl Hour {
@@ -661,8 +676,31 @@ impl Hour {
         }
     }
 
-    fn due(&self) -> bool {
-        self.hold_unsaved || self.unsaved >= SAVE_EVERY
+    /// Whether the file is to be written at `now`.
+    fn due(&self, now: u64) -> bool {
+        let wanted = self.hold_unsaved || self.unsaved >= SAVE_EVERY;
+        let retry = self.failed.is_none_or(|(at, unsaved)| now >= at + RETRY_WRITE || self.unsaved >= unsaved + SAVE_EVERY);
+        wanted && retry && !self.writing
+    }
+
+    /// What to write, taken as written (see `written`).
+    fn take_write(&mut self) -> (serde_json::Value, usize, bool) {
+        let taken = (serde_json::json!({ "times": self.times, "hold": self.hold }), self.unsaved, self.hold_unsaved);
+        (self.unsaved, self.hold_unsaved, self.writing) = (0, false, true);
+        taken
+    }
+
+    /// How the write `take_write` gave went, at `now`: a failure puts back what it took
+    /// as unsaved, to try again later (see `due`).
+    fn written(&mut self, ok: bool, took: (usize, bool), now: u64) {
+        self.writing = false;
+        if ok {
+            self.failed = None;
+        } else {
+            self.unsaved += took.0;
+            self.hold_unsaved |= took.1;
+            self.failed = Some((now, self.unsaved));
+        }
     }
 
     /// What `file` keeps, as of `now`. Missing, damaged or too big: nothing asked.
@@ -677,12 +715,19 @@ impl Hour {
         hour
     }
 
+    #[cfg(test)]
     pub(crate) fn write(&mut self, file: &std::path::Path) {
-        let json = serde_json::json!({ "times": self.times, "hold": self.hold });
-        if crate::config::save(file, json.to_string()).is_ok() {
-            (self.unsaved, self.hold_unsaved) = (0, false);
-        }
+        let (json, unsaved, held) = self.take_write();
+        let ok = save_hour(file, &json);
+        self.written(ok, (unsaved, held), 0);
     }
+}
+
+/// Writes an hour's file; whether that worked.
+fn save_hour(file: &std::path::Path, json: &serde_json::Value) -> bool {
+    #[cfg(test)]
+    tests::HOUR_WRITES.with(|n| n.set(n.get() + 1));
+    crate::config::save(file, json.to_string()).is_ok()
 }
 
 /// An allowance of at most `cap` an hour, its times kept in `file` of the profile.
@@ -704,15 +749,31 @@ impl Hourly {
 
     /// The last hour as of now, to look at or add to; written when due.
     pub fn with<R>(&self, f: impl FnOnce(&mut Hour, u64) -> R) -> R {
-        let now = crate::now_secs();
-        let mut guard = self.hour.lock().unwrap();
-        let hour = guard.get_or_insert_with(|| self.path().map_or_else(Hour::default, |p| Hour::read(&p, now, self.cap)));
-        hour.settle(now, self.cap);
-        let out = f(hour, now);
-        if hour.due() {
-            match self.path() {
-                Some(p) => hour.write(&p),
-                None => (hour.unsaved, hour.hold_unsaved) = (0, false),
+        self.with_file(self.path(), crate::now_secs(), f)
+    }
+
+    /// `with`, its file `path` (none: in memory only), at `now`. The file is written
+    /// after the lock is let go, from what the hour was then.
+    fn with_file<R>(&self, path: Option<std::path::PathBuf>, now: u64, f: impl FnOnce(&mut Hour, u64) -> R) -> R {
+        let (out, write) = {
+            let mut guard = self.hour.lock().unwrap();
+            let hour = guard.get_or_insert_with(|| path.as_ref().map_or_else(Hour::default, |p| Hour::read(p, now, self.cap)));
+            hour.settle(now, self.cap);
+            let out = f(hour, now);
+            let write = match &path {
+                Some(_) if hour.due(now) => Some(hour.take_write()),
+                Some(_) => None,
+                None => {
+                    (hour.unsaved, hour.hold_unsaved) = (0, false);
+                    None
+                }
+            };
+            (out, write)
+        };
+        if let (Some(p), Some((json, unsaved, held))) = (path, write) {
+            let ok = save_hour(&p, &json);
+            if let Some(hour) = self.hour.lock().unwrap().as_mut() {
+                hour.written(ok, (unsaved, held), now);
             }
         }
         out
@@ -726,6 +787,11 @@ pub(crate) mod tests {
 
     /// Requests turned away at a gate, by service, in the tests.
     static TURNED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+    thread_local! {
+        /// The hours' files written by this test's thread.
+        pub(crate) static HOUR_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     pub(crate) fn turned_away(name: &'static str) {
         TURNED.lock().unwrap().push(name);
@@ -1024,9 +1090,9 @@ pub(crate) mod tests {
             hour.add(T + t);
         }
         hour.hold_until(T + 3600);
-        assert!(hour.due());
+        assert!(hour.due(T));
         hour.write(&file.0);
-        assert!(!hour.due());
+        assert!(!hour.due(T));
         let back = Hour::read(&file.0, T + 600, 60);
         assert_eq!((back.count(), back.hold), (SAVE_EVERY, T + 3600));
         assert_eq!(back.times, hour.times);
@@ -1041,14 +1107,50 @@ pub(crate) mod tests {
         let mut hour = Hour::default();
         for t in 0..SAVE_EVERY as u64 - 1 {
             hour.add(T + t);
-            assert!(!hour.due());
+            assert!(!hour.due(T));
         }
         hour.add(T + 10);
-        assert!(hour.due());
+        assert!(hour.due(T + 10));
         let mut held = Hour::default();
         held.hold_until(T + 3600);
-        assert!(held.due());
+        assert!(held.due(T));
         assert!(SAVE_EVERY <= 5, "a crash may lose no more than a few");
+    }
+
+    /// A write that fails is not tried on every ask after it (each did, holding the
+    /// lock): again after `SAVE_EVERY` more asks or `RETRY_WRITE` seconds. What it
+    /// would have written is still written once the file can be.
+    #[test]
+    fn a_failed_write_is_tried_again_later_not_every_time() {
+        let dir = HourFile::new("failing");
+        // A folder where the file should be: every write fails.
+        let file = dir.0.clone();
+        std::fs::create_dir_all(&file).unwrap();
+        let hourly = Hourly::new("", 60);
+        let writes = || HOUR_WRITES.with(|n| n.get());
+        let ask = |now: u64| hourly.with_file(Some(file.clone()), now, |h, now| h.add(now));
+        let before = writes();
+        for t in 0..SAVE_EVERY as u64 {
+            ask(T + t);
+        }
+        assert_eq!(writes() - before, 1, "the fourth ask writes, and fails");
+        // (Before, each of these wrote again.)
+        for t in 0..SAVE_EVERY as u64 - 1 {
+            ask(T + 10 + t);
+        }
+        assert_eq!(writes() - before, 1, "not tried on every ask after a failure");
+        ask(T + 20);
+        assert_eq!(writes() - before, 2, "tried again after four more");
+        // A minute on, tried again with fewer.
+        ask(T + 21 + RETRY_WRITE);
+        assert_eq!(writes() - before, 3);
+        // The folder gone, the next try writes everything counted.
+        std::fs::remove_dir(&file).unwrap();
+        ask(T + 22 + 2 * RETRY_WRITE);
+        assert_eq!(writes() - before, 4);
+        let back = Hour::read(&file, T + 30 + 2 * RETRY_WRITE, 60);
+        assert_eq!(back.count(), 2 * SAVE_EVERY + 2);
+        assert!(!hourly.with_file(Some(file.clone()), T + 23 + 2 * RETRY_WRITE, |h, now| h.due(now)));
     }
 
     /// Times ahead of now (the clock put back since) are left out, and a hold is never
