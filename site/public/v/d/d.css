@@ -287,7 +287,9 @@ b, strong { font-weight: 600; }
   font-size: 0.75rem; color: rgba(232, 233, 238, 0.7);
 }
 .cover-credit a { color: inherit; }
-@media (max-width: 899px) { .cover-credit { bottom: auto; top: 72px; } }
+/* On a phone or tablet it would sit under the header's button: there it follows the
+   notes instead, as a line of its own. */
+@media (max-width: 899px) { .cover-credit { position: static; margin-top: 18px; padding-inline: var(--gutter); } }
 
 /* The plate: the app, pulled up over the cover's edge, framed as a window is. */
 .plate { position: relative; z-index: 2; margin-top: -110px; }
