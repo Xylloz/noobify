@@ -1188,7 +1188,13 @@ impl App {
         if let (true, Some(h), Some((_, pos))) = (same, &mut self.hearing, cur) {
             let (moved, passed) = (pos as i64 - h.pos as i64, now.duration_since(h.seen).as_millis() as i64);
             if moved > 0 && (moved - passed).abs() < 1500 {
+                let was = h.ms / 1000;
                 h.ms += moved as u32;
+                // Heard in a party with someone else: its genres are looked for, for the
+                // party's recap (once a second at most, see `genres::heard`).
+                if h.ms / 1000 != was && crate::along::party_size() > 1 {
+                    crate::genres::heard(&h.track, (h.ms / 1000) as u64, Some(pos));
+                }
             }
             // On repeat, the song starting over is a listen of its own.
             let again = moved < -5000 && pos < 5000 && h.track.duration_ms > 0 && h.ms >= h.track.duration_ms * 9 / 10;
