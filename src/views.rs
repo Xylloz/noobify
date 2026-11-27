@@ -60,6 +60,12 @@ enum Act {
     Ask(NameDialog),
     /// Follow this artist, or stop.
     Follow(Card, bool),
+    /// "Not the same artist": this account (kin id) taken out of the page's artist
+    /// (the page's accounts, kin ids), and what it is called.
+    Split(String, Vec<String>, String),
+    /// The same artist after all: the account (kin id) put back with the page's
+    /// accounts, and what it is called.
+    Unsplit(String, Vec<String>, String),
     /// Look up the next stretch of the releases in the open row.
     MoreReleases,
     /// Something done to a song from a file on this computer (see `local`).
@@ -1396,7 +1402,7 @@ impl App {
             }
             egui::ScrollArea::horizontal().id_salt("library-tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            let counts = [None, Some(self.playlists.len() + self.sc_cards.len() + 1), Some(self.albums.len()), Some(self.artists.len())];
+            let counts = [None, Some(self.playlists.len() + self.sc_cards.len() + 1), Some(self.albums.len()), Some(crate::kinship::rows(&self.artists).len())];
             for ((kind, label), n) in [(None, "All"), (Some(Kind::Playlist), "Playlists"), (Some(Kind::Album), "Albums"), (Some(Kind::Artist), "Artists")].into_iter().zip(counts) {
                 let on = self.lib_filter == kind;
                 let text = RichText::new(label).size(12.5).monospace().color(if on { p.accent } else { p.dim });
@@ -1439,7 +1445,9 @@ impl App {
         // What the tab lists: Liked Songs first, always, then what is pinned, in the
         // pins' order, then the rest as it comes (see `pinned`).
         let mut listed: Vec<(Kind, Pin, &Card)> = self.sc_cards.iter().filter(|_| wanted(Kind::Playlist)).map(|c| (Kind::YtList, Pin::new(Shelf::Playlist, &c.id), c)).collect();
-        for (kind, shelf, list) in [(Kind::Playlist, Shelf::Playlist, &self.playlists), (Kind::Album, Shelf::Album, &self.albums), (Kind::Artist, Shelf::Artist, &self.artists)] {
+        // (An artist of several accounts followed is one row: see `kinship::rows`.)
+        let artists = crate::kinship::rows(&self.artists);
+        for (kind, shelf, list) in [(Kind::Playlist, Shelf::Playlist, &self.playlists), (Kind::Album, Shelf::Album, &self.albums), (Kind::Artist, Shelf::Artist, &artists)] {
             if wanted(kind) {
                 listed.extend(list.iter().map(|c| (kind, Pin::new(shelf, &c.id), c)));
             }
@@ -1715,6 +1723,8 @@ impl App {
         let is_liked = matches!(self.nav, Some(Nav::Liked));
         let artist = match &self.nav {
             Some(Nav::Artist(c)) => Some(c.id.clone()),
+            // A channel put together with an artist's entry is that artist's page.
+            Some(Nav::Channel(_)) if self.page.label == "artist" => Some(self.page.link.clone()),
             _ => None,
         };
         // A channel's page is laid out as an artist's: it is the page of the artist of
@@ -1914,7 +1924,9 @@ impl App {
                                 // The artist as the page has them, picture and all, is what
                                 // the library keeps and what the station is named for.
                                 let me = Card { id: id.clone(), name: self.page.title.clone(), sub: (*sub).into(), art: self.page.art.clone(), date: String::new(), by: Vec::new(), added: 0 };
-                                let following = self.artists.iter().any(|a| a.id == *id);
+                                // (An artist of several accounts is followed when any of them is.)
+                                let pages: Vec<String> = std::iter::once(id.clone()).chain(self.page.kin.iter().map(|m| m.page.clone())).collect();
+                                let following = crate::kinship::followed(&pages, &self.artists);
                                 if chip(ui, if following { "Following" } else { "Follow" }, following) {
                                     act = Some(Act::Follow(me.clone(), !following));
                                 }
@@ -1959,7 +1971,12 @@ impl App {
                             let list = self.page.playlist_id.clone();
                             // Any list of songs has its radio, first in its menu.
                             let radio = self.page_radio();
-                            if list.is_some() || pin.is_some() || radio.is_some() {
+                            // An artist's accounts (kin ids), the page's own first, and those
+                            // said not to be them: what "Not the same artist" is about.
+                            let kin_ids: Vec<String> = followable.iter().map(|(id, _)| crate::kinship::kin_id(id)).chain(self.page.kin.iter().map(|m| m.id.clone())).collect();
+                            let apart = if kin_ids.is_empty() { Vec::new() } else { crate::kinship::apart_from(&kin_ids) };
+                            let kin_menu = !self.page.kin.is_empty() || !apart.is_empty();
+                            if list.is_some() || pin.is_some() || radio.is_some() || kin_menu {
                                 ui.menu_button(RichText::new("···").color(p.dim), |ui| {
                                     if let Some((kind, card)) = &radio {
                                         let of = crate::cards::RadioOf::of(*kind).unwrap_or(crate::cards::RadioOf::Playlist);
@@ -2005,6 +2022,14 @@ impl App {
                                         if ui.button(if crate::library::is_own(id) { "Delete playlist" } else { "Remove from your library" }).clicked() {
                                             act = Some(Act::Edit(Edit::Delete(id.clone())));
                                             ui.close();
+                                        }
+                                    }
+                                    if kin_menu {
+                                        if pin.is_some() || radio.is_some() {
+                                            ui.separator();
+                                        }
+                                        if let Some(pick) = kin_items(ui, &self.page.kin, &kin_ids, &apart) {
+                                            act = Some(pick);
                                         }
                                     }
                                 });
@@ -2615,6 +2640,16 @@ impl App {
                 self.go(&ctx, Nav::Home);
             }
             Some(Act::Follow(artist, on)) => self.follow(artist, on),
+            Some(Act::Split(off, group, name)) => {
+                crate::kinship::split(&off, &group);
+                self.toast = Some((std::time::Instant::now(), format!("{name} is shown on its own page from now on")));
+                act_reload(self, &ctx);
+            }
+            Some(Act::Unsplit(off, group, name)) => {
+                crate::kinship::unsplit(&off, &group);
+                self.toast = Some((std::time::Instant::now(), format!("{name} is the same artist again")));
+                act_reload(self, &ctx);
+            }
             Some(Act::MoreReleases) => self.more_releases(&ctx),
             Some(song) => self.song_act(&ctx, song),
             None => {}
@@ -7215,6 +7250,41 @@ fn the_plus_has_four_equal_arms_on_whole_pixels() {
 /// and presses in about its own centre, as the round controls do.
 /// How a page's kind (`Page::label`, which the code also goes by) is shown above its
 /// title: "playlist" as "Playlist".
+/// The page menu's part about who the artist is: "Not the same artist", listing the
+/// other accounts the page was put together from (`kin`, each with why it was), and
+/// "Same artist" for each account said not to be (`apart`), from either side. `ids`:
+/// the page's accounts (kin ids), its own first.
+fn kin_items(ui: &mut Ui, kin: &[crate::kinship::Member], ids: &[String], apart: &[crate::kinship::Member]) -> Option<Act> {
+    let mut picked = None;
+    if !kin.is_empty() {
+        ui.menu_button("Not the same artist", |ui| {
+            ui.label(RichText::new("Show apart from this page:").size(12.0).color(pal().dim));
+            for m in kin {
+                let name = format!("{} \u{b7} {}", m.name, m.what());
+                if ui.button(name).on_hover_text(format!("Put with this artist because: {}", if m.why.is_empty() { "linked through the others" } else { &m.why })).clicked() {
+                    picked = Some(Act::Split(m.id.clone(), ids.to_vec(), m.name.clone()));
+                    ui.close();
+                }
+            }
+        });
+    }
+    for m in apart {
+        let name = if m.rank > 6 { m.name.clone() } else { format!("{} \u{b7} {}", m.name, m.what()) };
+        if ui.button(format!("Same artist as {name}")).on_hover_text("Undo \"Not the same artist\"").clicked() {
+            picked = Some(Act::Unsplit(m.id.clone(), ids.to_vec(), m.name.clone()));
+            ui.close();
+        }
+    }
+    picked
+}
+
+/// Loads the page on screen again (after who its artist is changed).
+fn act_reload(app: &mut App, ctx: &egui::Context) {
+    if let Some(nav) = app.nav.clone() {
+        app.go(ctx, nav);
+    }
+}
+
 fn caption(label: &str) -> String {
     match label {
         "youtube" => "YouTube".to_owned(),

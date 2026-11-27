@@ -104,6 +104,8 @@ use std::time::{Duration, Instant};
 pub(crate) const PLAYLIST_GONE: &str = "Spotify won't share this playlist's songs: its owner deleted it or made it private.";
 
 const HOME_TTL: Duration = Duration::from_secs(300);
+/// The demo's artist of several accounts (see `App::demo_kin`).
+const DEMO_KIN: &str = "demo:kin";
 
 #[derive(Clone)]
 enum Nav {
@@ -2419,6 +2421,23 @@ impl App {
     /// Follows an artist, or stops. Like the rest of the library this is kept here:
     /// nothing changes on Spotify, and one followed there is only hidden.
     fn follow(&mut self, artist: Card, on: bool) {
+        // An artist of several accounts: stopping stops following each one followed
+        // (see `kinship`), whichever it was; following follows the one on screen.
+        if !on {
+            let pages = kinship::pages_of(&artist.id);
+            let followed = kinship::followed_of(&pages, &self.artists);
+            if followed.len() > 1 || followed.first().is_some_and(|f| f.id != artist.id) {
+                for one in followed {
+                    self.follow_one(one, false);
+                }
+                self.say(format!("No longer following {}", artist.name), None);
+                return;
+            }
+        }
+        self.follow_one(artist, on);
+    }
+
+    fn follow_one(&mut self, artist: Card, on: bool) {
         let here = library::artists(&[]).iter().any(|a| a.id == artist.id);
         library::follow(&artist, on);
         if on {
@@ -4745,6 +4764,12 @@ impl App {
                 }
                 None => Page { label: "album", title: id.clone(), sub: "Vela · 2024".into(), tracks: tracks[..12].to_vec(), ..Default::default() },
             },
+            Nav::Artist(c) if c.id == DEMO_KIN => self.demo_kin(c),
+            // A channel on its own (`--page channel`), as a YouTube channel's page is.
+            Nav::Channel(c) => {
+                let uploads = tracks.iter().take(12).enumerate().map(|(i, t)| Track { uri: format!("youtube:demo{i:07}"), name: format!("{} - {} (Official Video)", c.name, t.name), artists: c.name.clone(), album: "YouTube".into(), ..t.clone() }).collect();
+                Page { label: "channel", title: c.name.clone(), sub: "YouTube channel \u{b7} 48,210 subscribers".into(), art: Self::demo_art(3), banner: Self::demo_art(5), link: c.id.clone(), tracks: uploads, ..Default::default() }
+            }
             Nav::Artist(c) => Page {
                 label: "artist",
                 title: c.name.clone(),
@@ -4782,6 +4807,28 @@ impl App {
             Nav::YouTube(url) if url == "crates:dig" => Page { label: "dig", title: "Dig".into(), sub: "An endless shuffle through 12 crates. It keeps going as you listen.".into(), tracks, ..Default::default() },
             _ => Page::default(),
         }
+    }
+
+    /// The demo's artist of several accounts (`--page merged`), put together as a real
+    /// one is (`assemble`): Spotify's page, a Topic channel's songs, a channel's videos
+    /// and a SoundCloud profile's tracks, made up and asking nothing.
+    fn demo_kin(&self, c: &Card) -> Page {
+        let tracks = Self::demo_tracks();
+        let name = c.name.clone();
+        let spotify = self.demo_page(&Nav::Artist(Card { id: "demo".into(), ..c.clone() }));
+        let upload = |i: usize, t: &Track, title: String, by: String| Track { uri: format!("youtube:kin{i:08}"), name: title, artists: by, album: "YouTube".into(), credits: Vec::new(), artist_id: String::new(), ..t.clone() };
+        let topic_songs = tracks.iter().skip(8).take(4).enumerate().map(|(i, t)| upload(i, t, t.name.clone(), format!("{name} - Topic"))).collect();
+        let videos = tracks.iter().take(6).enumerate().map(|(i, t)| upload(20 + i, t, format!("{name} - {} (Official Video)", t.name), name.clone())).collect();
+        let sounds = tracks.iter().skip(12).take(4).enumerate().map(|(i, t)| Track { uri: format!("https://soundcloud.com/demo/{i}"), album: "SoundCloud".into(), ..t.clone() }).collect();
+        let channel = |title: String, sub: &str, tracks: Vec<Track>| Page { label: "channel", title, sub: sub.into(), art: Self::demo_art(4), banner: Self::demo_art(6), tracks, ..Default::default() };
+        let member = |id: &str, page: &str, rank: u8, why: &str| kinship::Member { id: id.into(), page: page.into(), name: name.clone(), art: None, rank, why: why.into() };
+        let parts = vec![
+            (member("spotify:artist:demo", "demo", 0, ""), spotify),
+            (member("https://www.youtube.com/channel/UCdemotopic", "https://www.youtube.com/channel/UCdemotopic", 4, "8 of the same songs"), channel(format!("{name} - Topic"), "YouTube channel", topic_songs)),
+            (member("https://www.youtube.com/channel/UCdemo", "https://www.youtube.com/channel/UCdemo", 5, "Linked on MusicBrainz"), channel(name.clone(), "YouTube channel \u{b7} 48,210 subscribers", videos)),
+            (member("https://soundcloud.com/demo", "https://soundcloud.com/demo", 6, "Linked on MusicBrainz"), channel(name.clone(), "SoundCloud", sounds)),
+        ];
+        assemble("spotify:artist:demo", parts)
     }
 
     fn start_demo(&mut self, ctx: &egui::Context) {
@@ -4854,6 +4901,9 @@ impl App {
         match crate::args::all().skip_while(|a| a != "--page").nth(1).as_deref() {
             Some("album") => self.open(ctx, Nav::Album("demo".into())),
             Some("artist") => self.open(ctx, Nav::Artist(Self::demo_cards("Artist").remove(0))),
+            // An artist put together from several accounts, and a channel on its own.
+            Some("merged") => self.open(ctx, Nav::Artist(Card { id: DEMO_KIN.into(), ..Self::demo_cards("Artist").remove(0) })),
+            Some("channel") => self.open(ctx, Nav::Channel(Card { id: "https://www.youtube.com/channel/UCdemochannel".into(), name: "Low Tide Tapes".into(), sub: "Channel".into(), ..Default::default() })),
             Some("liked") => self.open(ctx, Nav::Liked),
             Some("dig") => self.open(ctx, Nav::YouTube("crates:dig".into())),
             Some("playlist") => {
