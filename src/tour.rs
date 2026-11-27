@@ -343,7 +343,7 @@ impl App {
             }
             RADIO => {
                 say(ui, "Start a radio from anything: a song, an artist, an album, any playlist, or Liked Songs. It plays music like it, and keeps going as long as you listen.");
-                say(ui, "To start one, right-click a song, artist, album or playlist and pick its radio, like \"Go to artist radio\". On an album or playlist page, it's also in the ··· menu.");
+                say(ui, "To start one, right-click a song, artist, album or playlist and choose its radio. On an album or playlist page, it's also in the ··· menu.");
                 match self.liked() {
                     Liked::Some if tour.tried => aside(ui, "Here it comes: songs like the ones you like, none you've liked already. Press play when it's ready, or carry on with the tour.", p.accent2),
                     Liked::Some => {
