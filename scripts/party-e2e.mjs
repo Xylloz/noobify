@@ -486,6 +486,23 @@ try {
     check(kept(), "and each one's record of the party keeps them, for its recap");
   });
 
+  // A like in the party: handed on through the room, kept with the song for the host's
+  // and the other friend's recaps ("Saved by"), as hers in her own.
+  await step("like", async () => {
+    ari.say("like");
+    await host.saw(/liked heard/);
+    await bea.saw(/liked heard/);
+    check(!ari.lines().some((l) => /liked heard/.test(l)), "a like reaches the host and the other friend, not back to her");
+    const liked = (who, mine) => {
+      const now = JSON.parse(fs.readFileSync(`${who.wsl}/noobify/party-now.json`, "utf8"));
+      return (now.likes || []).some(([, from]) => (from === now.me) === mine && from !== "host");
+    };
+    const kept = () => liked(ari, true) && liked(host, false) && liked(bea, false);
+    const by = Date.now() + 10000;
+    while (!kept() && Date.now() < by) await sleep(250);
+    check(kept(), "and each one's record of the party keeps it, for its recap");
+  });
+
   // Someone's stats, asked of their own noobify through the room (to them alone), by a
   // friend, the host and of the host; then not shared, once she says so.
   await step("stats", async () => {
