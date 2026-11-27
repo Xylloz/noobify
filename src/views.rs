@@ -814,7 +814,9 @@ impl App {
             draw_look(&mut self.scene_wide, &soft, strip, self.viz_style, &self.spectrum, &self.spectrum_peaks, self.beat, colors, &ink);
             return;
         }
-        if on_page != now_playing {
+        // Drawn on the page's tile while it is (or is still partly) Now Playing's, so
+        // it is seen easing down after Now Playing closes too; behind the tiles after.
+        if on_page != (now_playing || forward > 0.0) {
             return;
         }
         let shown = ctx.animate_bool_with_time(egui::Id::unique("proto-shown"), on && !(now_playing && self.theater_lit), PROTO_EASE);
