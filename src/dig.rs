@@ -1189,22 +1189,49 @@ pub struct Home {
 }
 
 pub fn home() -> Home {
-    let (crates, scenes) = (for_you(8, false), for_you(8, true));
-    // The first crate and the first scene with enough songs lead; two of each are tried.
-    let songs_of = |some: &[&'static Crate], title: fn(&Crate) -> String| -> Option<(String, Vec<Track>)> {
-        let filled: Vec<Vec<Track>> = crate::pool::scope(|s| {
-            let jobs: Vec<_> = some.iter().take(2).map(|cr| s.spawn(move || gems(cr, 16))).collect();
-            jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
-        });
-        some.iter().zip(filled).find(|(_, songs)| songs.len() >= 5).map(|(cr, songs)| (title(cr), songs))
-    };
     crate::pool::scope(|s| {
-        let old = s.spawn(|| songs_of(&crates, |cr| format!("From the crates: {} ({})", cr.name, cr.place)));
-        let new = s.spawn(|| songs_of(&scenes, |cr| format!("Right now: {} ({})", cr.name, cr.place)));
-        let (old_cards, new_cards) = (s.spawn(|| covered(crates.clone())), s.spawn(|| covered(scenes.clone())));
-        let mut crate_cards = old_cards.join().unwrap_or_default();
-        crate_cards.push(Card { name: "Every crate".into(), ..all_card() });
-        Home { crates: crate_cards, scenes: new_cards.join().unwrap_or_default(), from_crate: old.join().ok().flatten(), from_scene: new.join().ok().flatten() }
+        let old = s.spawn(|| home_row(false));
+        let new = s.spawn(|| home_row(true));
+        let (old_cards, new_cards) = (s.spawn(|| home_cards(false)), s.spawn(|| home_cards(true)));
+        Home { crates: old_cards.join().unwrap_or_default(), scenes: new_cards.join().unwrap_or_default(), from_crate: old.join().ok().flatten(), from_scene: new.join().ok().flatten() }
+    })
+}
+
+/// The crates (`now`: the scenes of today) Home puts forward.
+pub fn home_crates(now: bool) -> Vec<&'static Crate> {
+    for_you(8, now)
+}
+
+/// Home's row of crates (`now`: of scenes) as cards, with their covers; the crates end
+/// with the card that opens every crate.
+pub fn home_cards(now: bool) -> Vec<Card> {
+    let mut cards = covered(home_crates(now));
+    if !now {
+        cards.push(Card { name: "Every crate".into(), ..all_card() });
+    }
+    cards
+}
+
+/// What `home_cards` shows before any cover is looked up (see `cards_now`).
+pub fn home_cards_now(now: bool) -> Vec<Card> {
+    let mut cards = cards_now(&home_crates(now)).0;
+    if !now {
+        cards.push(Card { name: "Every crate".into(), ..all_card() });
+    }
+    cards
+}
+
+/// The title of Home's row of songs from a crate (`now`: from a scene).
+pub fn home_row_title(cr: &Crate) -> String {
+    if cr.now { format!("Right now: {} ({})", cr.name, cr.place) } else { format!("From the crates: {} ({})", cr.name, cr.place) }
+}
+
+/// The songs of the first crate (`now`: scene) Home puts forward, under their shelf
+/// title; the second is tried, after, only when the first has fewer than 5.
+pub fn home_row(now: bool) -> Option<(String, Vec<Track>)> {
+    home_crates(now).into_iter().take(2).find_map(|cr| {
+        let songs = gems(cr, 16);
+        (songs.len() >= 5).then(|| (home_row_title(cr), songs))
     })
 }
 
@@ -1676,7 +1703,8 @@ pub(crate) mod counts {
     /// day 40 for Home; an hour of listening (15 songs, Home made again for each)
     /// about 600; the Crates page every cover it hadn't, 155.
     /// With playlist searches and browses kept a day (and asked once when two ask at
-    /// once): 58 for a fresh Home, none for Home again or the hour.
+    /// once): 58 for a fresh Home, none for Home again or the hour. With one crate and
+    /// one scene looked into, not two of each: 39.
     #[test]
     fn what_home_the_crates_and_the_dig_ask_of_youtube() {
         with_fixtures(|| {
@@ -1692,7 +1720,7 @@ pub(crate) mod counts {
             // (Which of a crate's playlists are browsed for its songs changes with the
             // day, and some of them were browsed for the music filter already: a few
             // either way.)
-            assert!(total(&fresh) <= 60, "{fresh:?}");
+            assert!(total(&fresh) <= 40, "{fresh:?}");
             assert!(total(&dig) <= 5 * 13, "{dig:?}");
             // What was asked is kept a day: nothing is asked again.
             assert_eq!(total(&again), 0, "{again:?}");
