@@ -1970,6 +1970,9 @@ pub struct Cache {
     /// The audio came to its end, as against stopping partway (the download stalled
     /// or failed): only a whole song is kept in the bank.
     whole: AtomicBool,
+    /// Nothing came because this PC couldn't reach the internet: "couldn't tell", never
+    /// the song's failure (see `net`).
+    offline: AtomicBool,
 }
 
 impl Cache {
@@ -3526,7 +3529,7 @@ fn ensure_for(source: Source, listener: bool) -> Arc<Cache> {
     if let Source::File(path) = source {
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let why = if size == 0 { "This file isn't where it was any more. Right-click the song and pick Locate file… to point noobify at it".to_owned() } else { String::new() };
-        return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Mutex::new(why), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(true) });
+        return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Mutex::new(why), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(true), offline: Default::default() });
     }
     let key = key_of(&source);
     let path = bank().join(format!("{key}.audio"));
@@ -3572,11 +3575,11 @@ fn ensure_for(source: Source, listener: bool) -> Arc<Cache> {
     if complete.exists() {
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         if size > 0 {
-            return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(true) });
+            return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(true), offline: Default::default() });
         }
     }
     let _ = std::fs::create_dir_all(bank());
-    let cache = Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false) });
+    let cache = Arc::new(Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default() });
     active.push((key.clone(), cache.clone()));
     let job = cache.clone();
     crate::pool::spawn(move || {
@@ -3977,7 +3980,7 @@ pub fn bring(source: Source) -> Brought {
         return Brought::Stopped;
     }
     // (Decided now: YouTube may have started refusing, or the internet gone, partway.)
-    if refused() || !crate::downloads::online() {
+    if refused() || !crate::net::up() || cache.offline.load(Ordering::Relaxed) {
         return Brought::Waiting;
     }
     let why = cache.why.lock().unwrap().clone();
@@ -4022,18 +4025,9 @@ pub(crate) fn words(source: &Source) -> String {
     }
 }
 
-/// When a download last found the internet gone (unix seconds).
-static OFFLINE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Whether a download found the internet gone within the last minute.
-pub(crate) fn lately_offline() -> bool {
-    crate::now_secs() < OFFLINE_AT.load(Ordering::Relaxed) + 60
-}
-
 /// Whether what yt-dlp said means this PC couldn't reach the internet at all.
 fn offline_error(said: &str) -> bool {
-    let s = said.to_lowercase();
-    ["getaddrinfo failed", "failed to resolve", "name or service not known", "temporary failure in name resolution", "network is unreachable", "no route to host", "errno 11001", "errno 11002"].iter().any(|w| s.contains(w))
+    crate::net::offline_words(said)
 }
 
 /// How long yt-dlp has to send the first of a song before it is stopped and the next
@@ -4174,7 +4168,8 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limi
                     }
                 }
                 if offline_error(error) {
-                    OFFLINE_AT.store(crate::now_secs(), Ordering::Relaxed);
+                    cache.offline.store(true, Ordering::Relaxed);
+                    crate::net::failed(service_of(source).name, crate::net::Failure::Unreachable);
                 }
                 *cache.why.lock().unwrap() = reason(error);
             }
@@ -4467,7 +4462,7 @@ pub fn swap_in(source: Source) -> Brought {
             }
             swapping.push((key.clone(), stop.clone()));
         }
-        let job = Cache { path: base.with_extension("swap"), bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false) };
+        let job = Cache { path: base.with_extension("swap"), bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default() };
         let over = AtomicBool::new(false);
         crate::pool::scope(|scope| {
             // Paused, YouTube limiting noobify meanwhile, or another version chosen:
@@ -4498,7 +4493,7 @@ pub fn swap_in(source: Source) -> Brought {
             for ext in ["swap", "swapid"] {
                 let _ = std::fs::remove_file(base.with_extension(ext));
             }
-            if job.cancel.load(Ordering::Relaxed) || refused() || !crate::downloads::online() || bytes > 0 {
+            if job.cancel.load(Ordering::Relaxed) || refused() || !crate::net::up() || job.offline.load(Ordering::Relaxed) || bytes > 0 {
                 return Brought::Waiting;
             }
             let why = job.why.lock().unwrap().clone();
@@ -4802,7 +4797,7 @@ mod tests {
     /// A download as `fill` is given it, into a file of its own.
     fn job(name: &str) -> Cache {
         let path = std::env::temp_dir().join(format!("noobify-test-{name}-{}.audio", std::process::id()));
-        Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false) }
+        Cache { path, bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default() }
     }
 
     /// Runs `fill` with `fake` for yt-dlp; how long it took.

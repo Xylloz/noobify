@@ -28,9 +28,9 @@ pub fn pace() {
 
 /// One answer of MusicBrainz's web service: None when it doesn't know what was asked
 /// about (404). Err when it couldn't be asked or didn't answer (a test run sealed off
-/// the network is one: see `limits::sealed`): nothing is learned, and nothing is kept.
+/// the network is one: see `net::sealed`): nothing is learned, and nothing is kept.
 fn ask(path: &str) -> Result<Option<serde_json::Value>, String> {
-    if cfg!(test) || crate::limits::sealed() {
+    if cfg!(test) || crate::net::sealed() {
         return Err("MusicBrainz isn't asked in a test run".into());
     }
     pace();

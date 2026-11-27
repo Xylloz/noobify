@@ -1,0 +1,551 @@
+//! Whether this PC can reach the internet: one state that everything asking the web
+//! consults, so being offline is learned once and acted on everywhere alike.
+//!
+//! It is learned from what noobify asks anyway (`failed`, `reached`): a request that
+//! can't find its site's address, or can't reach it, is one failure; two on two
+//! different sites within `PAIR` and noobify takes the PC as offline (one site down is
+//! that site's trouble, not the PC's). One request that gets through and it is online.
+//! While offline nothing goes out (`http`'s lookups, the services' gates, Spotify's
+//! session and the relay all ask `up` first), but for the check of noobify's own
+//! (`probe`, see `Machine::probe_due`): Windows' own test page, never YouTube, Spotify,
+//! SoundCloud or the relay. A request that reached something other than what it asked
+//! for (a hotel's or a train's sign-in page in its place) says the network wants a
+//! sign-in: `Captive`, its own state, as nothing gets through until then either.
+//!
+//! Back online, what waited is let go only once the connection has held a while
+//! (`SETTLE`), so a flaky one doesn't set everything going and stop it again.
+//!
+//! "Work offline" (Settings) keeps noobify off the internet whatever the network does.
+//! A test run sealed off the network (`sealed`) refuses every site but this PC's own,
+//! quietly: it doesn't say it is offline. And `--pretend-offline` (developer builds)
+//! acts out being offline for working on all this without unplugging anything.
+
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
+
+/// Where noobify stands with the internet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Up,
+    /// The PC can't reach the internet.
+    Down,
+    /// The network wants a sign-in (a captive portal) before anything gets through.
+    Captive,
+    /// "Work offline" is on: noobify stays off the internet by choice.
+    WorkingOffline,
+}
+
+impl State {
+    fn code(self) -> u8 {
+        match self {
+            State::Up => 0,
+            State::Down => 1,
+            State::Captive => 2,
+            State::WorkingOffline => 3,
+        }
+    }
+
+    fn from_code(c: u8) -> State {
+        match c {
+            1 => State::Down,
+            2 => State::Captive,
+            3 => State::WorkingOffline,
+            _ => State::Up,
+        }
+    }
+}
+
+/// What a request that failed says of the connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The site's address couldn't be found, or it couldn't be reached at all.
+    Unreachable,
+    /// Something else answered in its place (a certificate not the site's): a network
+    /// that wants a sign-in, likely.
+    Captive,
+}
+
+/// Two failures on two sites within this (ms) and the PC is taken as offline.
+pub const PAIR: u64 = 15_000;
+/// Online this long without a failure, what waited is let go (ms).
+pub const SETTLE: u64 = 10_000;
+/// A change Windows tells of is checked this long after (ms): it tells several at once.
+pub const DEBOUNCE: u64 = 3_000;
+/// While offline, checked again after these (ms), then every `PROBE_MOST`.
+pub const PROBES: [u64; 3] = [30_000, 60_000, 120_000];
+pub const PROBE_MOST: u64 = 300_000;
+
+/// The state as learned, on a clock given to it (ms, any start), so tests can drive it.
+#[derive(Debug)]
+pub struct Machine {
+    state: State,
+    /// When `state` last changed.
+    since: u64,
+    /// Recent failures: the site, when, and what kind.
+    failures: Vec<(String, u64, Failure)>,
+    /// Online, and held `SETTLE` since: what waited has been let go.
+    settled: bool,
+    /// While offline, when noobify checks for itself next, and how many checks came
+    /// to nothing so far.
+    probe_at: Option<u64>,
+    probes: usize,
+}
+
+/// What changed, for what waits on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// Offline (or a sign-in wanted) from now.
+    Gone,
+    /// Back online and held a while: what waited may go.
+    Back,
+}
+
+impl Machine {
+    pub fn new(now: u64) -> Machine {
+        Machine { state: State::Up, since: now, failures: Vec::new(), settled: true, probe_at: None, probes: 0 }
+    }
+
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    fn set(&mut self, state: State, now: u64) -> Option<Event> {
+        if self.state == state {
+            return None;
+        }
+        let was = self.state;
+        (self.state, self.since) = (state, now);
+        if state == State::Up {
+            self.settled = false;
+            (self.probe_at, self.probes) = (None, 0);
+            self.failures.clear();
+            None
+        } else {
+            self.probe_at = Some(now + PROBES[0]);
+            self.probes = 0;
+            (was == State::Up).then_some(Event::Gone)
+        }
+    }
+
+    /// A request to `host` failed as `how`. What changed, if anything.
+    pub fn failed(&mut self, host: &str, how: Failure, now: u64) -> Option<Event> {
+        self.failures.retain(|(h, at, _)| now.saturating_sub(*at) < PAIR && h != host);
+        self.failures.push((host.to_owned(), now, how));
+        if self.state != State::Up {
+            return None;
+        }
+        // Online but not yet settled, one failure is enough: it was a flaky return.
+        if self.failures.len() < 2 && self.settled {
+            return None;
+        }
+        let captive = self.failures.iter().filter(|f| f.2 == Failure::Captive).count() * 2 > self.failures.len();
+        self.set(if captive { State::Captive } else { State::Down }, now)
+    }
+
+    /// A request to the internet got through. What changed, if anything.
+    pub fn reached(&mut self, now: u64) -> Option<Event> {
+        self.failures.clear();
+        self.set(State::Up, now)
+    }
+
+    /// The network wants a sign-in, as noobify's own check found.
+    pub fn captive(&mut self, now: u64) -> Option<Event> {
+        let e = self.set(State::Captive, now);
+        self.probe_next(now);
+        e
+    }
+
+    /// noobify's own check came back with nothing.
+    pub fn no_answer(&mut self, now: u64) -> Option<Event> {
+        let e = self.set(State::Down, now);
+        self.probe_next(now);
+        e
+    }
+
+    /// Windows says the network changed: checked shortly, if offline.
+    pub fn hint(&mut self, now: u64) {
+        if self.state != State::Up {
+            self.probe_at = Some(now + DEBOUNCE);
+            self.probes = 0;
+        }
+    }
+
+    fn probe_next(&mut self, now: u64) {
+        let wait = PROBES.get(self.probes).copied().unwrap_or(PROBE_MOST);
+        self.probes += 1;
+        self.probe_at = Some(now + wait);
+    }
+
+    /// Whether noobify's own check is due (taken: the next is put off until it answers).
+    pub fn probe_due(&mut self, now: u64) -> bool {
+        if self.state == State::Up || !self.probe_at.is_some_and(|at| now >= at) {
+            return false;
+        }
+        self.probe_at = None;
+        true
+    }
+
+    /// noobify goes back on the internet after keeping off it (Work offline turned off,
+    /// a pretended spell over): online, what waited goes once it holds; offline, it is
+    /// checked shortly.
+    pub fn returned(&mut self, now: u64) {
+        if self.state == State::Up {
+            (self.settled, self.since) = (false, now);
+        } else {
+            self.hint(now);
+        }
+    }
+
+    /// Time passing: `Back` once online has held `SETTLE`.
+    pub fn tick(&mut self, now: u64) -> Option<Event> {
+        if self.state == State::Up && !self.settled && now.saturating_sub(self.since) >= SETTLE {
+            self.settled = true;
+            return Some(Event::Back);
+        }
+        None
+    }
+}
+
+// ---- The state of this run.
+
+/// The state everything reads, kept apart for a cheap look (`State::code`).
+static NOW: AtomicU8 = AtomicU8::new(0);
+static WORKING_OFFLINE: AtomicBool = AtomicBool::new(false);
+static MACHINE: Mutex<Option<Machine>> = Mutex::new(None);
+/// Rung at every change, for what waits on the internet (`wait_up`).
+static CHANGED: Condvar = Condvar::new();
+static CHANGED_LOCK: Mutex<u64> = Mutex::new(0);
+/// What changed since the window last asked (`news`).
+static NEWS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+
+/// ms since this run began: the machine's clock.
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+fn with<R>(f: impl FnOnce(&mut Machine) -> R) -> R {
+    let mut m = MACHINE.lock().unwrap_or_else(|e| e.into_inner());
+    f(m.get_or_insert_with(|| Machine::new(now_ms())))
+}
+
+/// Whether requests to the internet may go out now: online, not working offline, not
+/// pretending otherwise. (A sealed run refuses them besides, see `allows`.)
+pub fn up() -> bool {
+    NOW.load(Ordering::Relaxed) == 0
+}
+
+/// Where noobify stands with the internet, as shown.
+pub fn state() -> State {
+    State::from_code(NOW.load(Ordering::Relaxed))
+}
+
+/// Whether a request to `host` may go out: this PC's own always; the internet only while
+/// `up`, and never from a sealed run.
+pub fn allows(host: &str) -> bool {
+    loopback(host) || (up() && !sealed())
+}
+
+/// Whether `host` (a name or an address, with or without its port) is this PC.
+pub fn loopback(host: &str) -> bool {
+    let h = host.trim_start_matches('[');
+    let h = h.split(']').next().unwrap_or(h);
+    let h = if h.matches(':').count() == 1 { h.split(':').next().unwrap_or(h) } else { h };
+    h.eq_ignore_ascii_case("localhost") || h.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether this is a test run (`--offscreen`) that may not reach YouTube, SoundCloud
+/// and the rest: none may unless started with `--net`, so tests and screenshots never
+/// spend the PC's standing with them (one refused test run limits the player too).
+/// Sealed runs refuse quietly: they don't say they are offline.
+pub(crate) fn sealed() -> bool {
+    static SEALED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SEALED.get_or_init(|| crate::offscreen() && !crate::args::all().any(|a| a == "--net"))
+}
+
+/// Works the state out again and tells what waits when it changed.
+fn refresh(event: Option<Event>) {
+    let real = with(|m| m.state());
+    let state = if WORKING_OFFLINE.load(Ordering::Relaxed) {
+        State::WorkingOffline
+    } else {
+        pretended(now_ms()).unwrap_or(real)
+    };
+    let was = State::from_code(NOW.swap(state.code(), Ordering::Relaxed));
+    let mut news = Vec::new();
+    if was != state {
+        crate::trace(&format!("net: {was:?} -> {state:?}"));
+        if was == State::Up {
+            news.push(Event::Gone);
+        }
+    }
+    // (Back is told once it has held, whichever way it came back.)
+    if event == Some(Event::Back) && state == State::Up {
+        news.push(Event::Back);
+    }
+    if was != state || !news.is_empty() {
+        NEWS.lock().unwrap_or_else(|e| e.into_inner()).extend(news);
+        *CHANGED_LOCK.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        CHANGED.notify_all();
+        crate::remote::repaint();
+    }
+}
+
+/// What changed since this was last asked: for the window, and for letting go of what
+/// waited, in order (see `main`).
+pub fn news() -> Vec<Event> {
+    std::mem::take(&mut *NEWS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Waits until requests may go out again (`up`), at most `most`. Whether they may.
+pub fn wait_up(most: Duration) -> bool {
+    let until = std::time::Instant::now() + most;
+    let mut seen = CHANGED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    while !up() {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        seen = CHANGED.wait_timeout(seen, left.min(Duration::from_secs(1))).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    true
+}
+
+/// A request to `host` failed as `how`. (Nothing is learned in a test run: its
+/// failures are its own refusals.)
+pub fn failed(host: &str, how: Failure) {
+    if loopback(host) || sealed() || cfg!(test) {
+        return;
+    }
+    crate::trace(&format!("net: {host} unreachable ({how:?})"));
+    let e = with(|m| m.failed(host, how, now_ms()));
+    refresh(e);
+}
+
+/// A request to `host` got through.
+pub fn reached(host: &str) {
+    if loopback(host) || sealed() || cfg!(test) || with(|m| m.state() == State::Up) {
+        return;
+    }
+    let e = with(|m| m.reached(now_ms()));
+    refresh(e);
+}
+
+/// What an error on the way to a site says of the connection, if anything: its address
+/// not found, the network or the host unreachable, or no answer in time.
+pub fn io_failure(e: &std::io::Error) -> Option<Failure> {
+    use std::io::ErrorKind as K;
+    // WSAHOST_NOT_FOUND, WSATRY_AGAIN, WSAENETUNREACH, WSAEHOSTUNREACH, WSAETIMEDOUT,
+    // WSAENETDOWN.
+    let wsa = e.raw_os_error().is_some_and(|c| [11001, 11002, 10051, 10065, 10060, 10050].contains(&c));
+    (wsa || matches!(e.kind(), K::TimedOut | K::HostUnreachable | K::NetworkUnreachable | K::NetworkDown)).then_some(Failure::Unreachable)
+}
+
+/// `io_failure`, for what ureq says.
+pub fn ureq_failure(e: &ureq::Error) -> Option<Failure> {
+    match e {
+        ureq::Error::Io(e) => io_failure(e),
+        ureq::Error::Timeout(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => Some(Failure::Unreachable),
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) => Some(Failure::Captive),
+        _ => None,
+    }
+}
+
+/// Whether what a program said (yt-dlp, Spotify's session) means the PC couldn't reach
+/// the internet at all.
+pub fn offline_words(said: &str) -> bool {
+    let s = said.to_lowercase();
+    ["getaddrinfo failed", "failed to resolve", "name or service not known", "temporary failure in name resolution", "network is unreachable", "no route to host", "errno 11001", "errno 11002", "os error 11001", "os error 11002", "no such host is known"].iter().any(|w| s.contains(w))
+}
+
+/// "Work offline" (Settings): on, noobify stays off the internet until it is off.
+pub fn work_offline(on: bool) {
+    if WORKING_OFFLINE.swap(on, Ordering::Relaxed) == on {
+        return;
+    }
+    crate::trace(&format!("net: working offline {}", if on { "on" } else { "off" }));
+    if !on {
+        with(|m| m.returned(now_ms()));
+    }
+    refresh(None);
+}
+
+/// Whether "Work offline" is on.
+pub fn working_offline() -> bool {
+    WORKING_OFFLINE.load(Ordering::Relaxed)
+}
+
+// ---- Pretending (developer builds): `--pretend-offline` with a timetable of seconds
+// from the start, offline within each range ("0-30,90-": the first half minute, and
+// from a minute and a half on), or `captive` (a sign-in wanted, all along); alone,
+// offline all along. A test can also pretend from now on for a while (`pretend_for`).
+
+/// Each range (ms from the start, the end `None` for for ever), and whether captive.
+static PRETEND: Mutex<Vec<(u64, Option<u64>, State)>> = Mutex::new(Vec::new());
+
+/// The timetable `spec` says, as `PRETEND` keeps it.
+fn timetable(spec: &str) -> Vec<(u64, Option<u64>, State)> {
+    let spec = spec.trim();
+    if spec.is_empty() || spec.starts_with("--") {
+        return vec![(0, None, State::Down)];
+    }
+    if spec.eq_ignore_ascii_case("captive") {
+        return vec![(0, None, State::Captive)];
+    }
+    spec.split(',')
+        .filter_map(|part| {
+            let (from, to) = part.trim().split_once('-')?;
+            let from = from.trim().parse::<u64>().ok()? * 1000;
+            let to = if to.trim().is_empty() { None } else { Some(to.trim().parse::<u64>().ok()? * 1000) };
+            Some((from, to, State::Down))
+        })
+        .collect()
+}
+
+/// What is pretended at `now` (ms from the start), if anything.
+fn pretended(now: u64) -> Option<State> {
+    PRETEND.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(from, to, _)| now >= *from && to.is_none_or(|t| now < t)).map(|p| p.2)
+}
+
+/// Pretends the PC is offline from now for `secs` (a test's `offline`, see `e2e`).
+#[allow(dead_code)]
+pub fn pretend_for(secs: u64) {
+    let now = now_ms();
+    PRETEND.lock().unwrap_or_else(|e| e.into_inner()).push((now, Some(now + secs * 1000), State::Down));
+    crate::trace(&format!("net: pretending to be offline for {secs} s"));
+    refresh(None);
+}
+
+/// Starts keeping the state: `--pretend-offline` read, and the keeper that tells when
+/// a return has held and checks for itself while offline (see `probe`).
+pub fn start(work_offline_on: bool) {
+    let args: Vec<String> = crate::args::all().collect();
+    if let Some(i) = args.iter().position(|a| a == "--pretend-offline") {
+        let list = timetable(args.get(i + 1).map_or("", String::as_str));
+        crate::trace(&format!("net: pretending {list:?}"));
+        *PRETEND.lock().unwrap_or_else(|e| e.into_inner()) = list;
+    }
+    WORKING_OFFLINE.store(work_offline_on, Ordering::Relaxed);
+    refresh(None);
+    crate::pool::spawn(|| {
+        let mut was_pretended = None;
+        loop {
+            let now = now_ms();
+            let e = with(|m| m.tick(now));
+            // A pretended spell over is a return like any other: it settles first.
+            let pretend = pretended(now);
+            if was_pretended.is_some() && pretend.is_none() {
+                with(|m| m.returned(now));
+            }
+            was_pretended = pretend;
+            refresh(e);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_site_failing_is_its_own_trouble_two_are_the_pcs() {
+        let mut m = Machine::new(0);
+        assert_eq!(m.failed("lrclib.net", Failure::Unreachable, 1_000), None);
+        assert_eq!(m.failed("lrclib.net", Failure::Unreachable, 2_000), None, "the same site twice is still one site");
+        assert_eq!(m.state(), State::Up);
+        assert_eq!(m.failed("api.deezer.com", Failure::Unreachable, 3_000), Some(Event::Gone));
+        assert_eq!(m.state(), State::Down);
+    }
+
+    #[test]
+    fn failures_far_apart_are_not_a_pair() {
+        let mut m = Machine::new(0);
+        m.failed("a.com", Failure::Unreachable, 0);
+        assert_eq!(m.failed("b.com", Failure::Unreachable, PAIR + 1), None);
+        assert_eq!(m.state(), State::Up);
+    }
+
+    #[test]
+    fn one_success_is_online_and_what_waited_goes_once_it_held() {
+        let mut m = Machine::new(0);
+        m.failed("a.com", Failure::Unreachable, 0);
+        m.failed("b.com", Failure::Unreachable, 1);
+        assert_eq!(m.reached(5_000), None);
+        assert_eq!(m.state(), State::Up);
+        assert_eq!(m.tick(5_000 + SETTLE - 1), None);
+        assert_eq!(m.tick(5_000 + SETTLE), Some(Event::Back));
+        assert_eq!(m.tick(5_000 + SETTLE + 1), None, "told once");
+    }
+
+    #[test]
+    fn a_flaky_return_goes_down_again_at_the_first_failure() {
+        let mut m = Machine::new(0);
+        m.failed("a.com", Failure::Unreachable, 0);
+        m.failed("b.com", Failure::Unreachable, 1);
+        m.reached(5_000);
+        assert_eq!(m.failed("a.com", Failure::Unreachable, 6_000), Some(Event::Gone));
+        assert_eq!(m.tick(5_000 + SETTLE), None, "nothing let go");
+    }
+
+    #[test]
+    fn mostly_certificates_not_the_sites_is_a_network_wanting_a_sign_in() {
+        let mut m = Machine::new(0);
+        m.failed("a.com", Failure::Captive, 0);
+        m.failed("b.com", Failure::Captive, 10);
+        assert_eq!(m.state(), State::Captive);
+    }
+
+    #[test]
+    fn checks_while_offline_come_further_apart() {
+        let mut m = Machine::new(0);
+        m.failed("a.com", Failure::Unreachable, 0);
+        m.failed("b.com", Failure::Unreachable, 0);
+        assert!(!m.probe_due(PROBES[0] - 1));
+        assert!(m.probe_due(PROBES[0]));
+        assert!(!m.probe_due(PROBES[0] + 1), "one at a time");
+        let mut at = PROBES[0];
+        for wait in PROBES.into_iter().chain([PROBE_MOST, PROBE_MOST]) {
+            m.no_answer(at);
+            assert!(!m.probe_due(at + wait - 1));
+            assert!(m.probe_due(at + wait));
+            at += wait;
+        }
+        // Windows telling of a change: checked shortly.
+        m.no_answer(at);
+        m.hint(at + 5);
+        assert!(m.probe_due(at + 5 + DEBOUNCE));
+        // Online, nothing is checked.
+        m.reached(at + 10_000);
+        m.hint(at + 10_000);
+        assert!(!m.probe_due(at + 10_000 + PROBE_MOST));
+    }
+
+    #[test]
+    fn a_timetable_reads_as_seconds_from_the_start() {
+        assert_eq!(timetable(""), vec![(0, None, State::Down)]);
+        assert_eq!(timetable("--offscreen"), vec![(0, None, State::Down)]);
+        assert_eq!(timetable("captive"), vec![(0, None, State::Captive)]);
+        assert_eq!(timetable("0-30,90-"), vec![(0, Some(30_000), State::Down), (90_000, None, State::Down)]);
+    }
+
+    #[test]
+    fn this_pc_is_never_the_internet() {
+        for h in ["localhost", "127.0.0.1", "127.0.0.1:8799", "[::1]:80", "::1", "LOCALHOST"] {
+            assert!(loopback(h), "{h}");
+        }
+        for h in ["lrclib.net", "www.youtube.com:443", "10.0.0.1", "192.168.1.1:80"] {
+            assert!(!loopback(h), "{h}");
+        }
+    }
+
+    #[test]
+    fn what_offline_looks_like() {
+        assert_eq!(io_failure(&std::io::Error::from_raw_os_error(11001)), Some(Failure::Unreachable));
+        assert_eq!(io_failure(&std::io::Error::from(std::io::ErrorKind::TimedOut)), Some(Failure::Unreachable));
+        assert_eq!(io_failure(&std::io::Error::from(std::io::ErrorKind::ConnectionRefused)), None, "something answered");
+        assert!(offline_words("ERROR: [youtube] x: Unable to download webpage: <urlopen error [Errno 11001] getaddrinfo failed>"));
+        assert!(!offline_words("ERROR: Video unavailable"));
+    }
+}

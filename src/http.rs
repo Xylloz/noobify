@@ -8,7 +8,7 @@ use std::net::ToSocketAddrs;
 use std::sync::OnceLock;
 use std::time::Duration;
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
-use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+use ureq::unversioned::transport::{ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport};
 
 /// How long a connection may take to open.
 const CONNECT: Duration = Duration::from_secs(8);
@@ -26,7 +26,31 @@ pub fn agent() -> &'static ureq::Agent {
 /// A client of these settings. Every client is made here, for how it looks names up
 /// (see `Lookup`).
 pub fn agent_with(config: ureq::config::Config) -> ureq::Agent {
-    ureq::Agent::with_parts(config, DefaultConnector::new(), Lookup)
+    ureq::Agent::with_parts(config, Watch(DefaultConnector::new()), Lookup)
+}
+
+/// Connects as ureq does, telling `net` what each connection found: a site reached, or
+/// the internet not (see `net::ureq_failure`).
+#[derive(Debug)]
+struct Watch(DefaultConnector);
+
+impl Connector<()> for Watch {
+    type Out = Box<dyn Transport>;
+
+    fn connect(&self, details: &ConnectionDetails, chained: Option<()>) -> Result<Option<Self::Out>, ureq::Error> {
+        let made = self.0.connect(details, chained);
+        let host = details.uri.host().unwrap_or_default();
+        match &made {
+            Ok(Some(_)) => crate::net::reached(host),
+            Err(e) => {
+                if let Some(how) = crate::net::ureq_failure(e) {
+                    crate::net::failed(host, how);
+                }
+            }
+            Ok(None) => {}
+        }
+        made
+    }
 }
 
 pub fn get(url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
@@ -48,7 +72,29 @@ impl Resolver for Lookup {
     fn resolve(&self, uri: &ureq::http::Uri, config: &ureq::config::Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
         let bad = || ureq::Error::BadUri(uri.to_string());
         let addr = DefaultResolver::host_and_port(uri.scheme().ok_or_else(bad)?, uri.authority().ok_or_else(bad)?).ok_or_else(bad)?;
-        let found: Vec<std::net::SocketAddr> = if timeout.after.is_not_happening() {
+        let host = uri.host().unwrap_or_default().to_owned();
+        let found = self.look_up(addr, timeout);
+        let found = match found {
+            Ok(found) => found,
+            Err(e) => {
+                // (A lookup that failed is the first sign of a PC gone offline.)
+                if let Some(how) = crate::net::ureq_failure(&e) {
+                    crate::net::failed(&host, how);
+                }
+                return Err(e);
+            }
+        };
+        let mut out = self.empty();
+        for addr in config.ip_family().keep_wanted(found.into_iter()).take(16) {
+            out.push(addr);
+        }
+        if out.is_empty() { Err(ureq::Error::HostNotFound) } else { Ok(out) }
+    }
+}
+
+impl Lookup {
+    fn look_up(&self, addr: String, timeout: NextTimeout) -> Result<Vec<std::net::SocketAddr>, ureq::Error> {
+        Ok(if timeout.after.is_not_happening() {
             addr.to_socket_addrs()?.collect()
         } else {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -57,12 +103,7 @@ impl Resolver for Lookup {
                 Ok(found) => found?,
                 Err(_) => return Err(ureq::Error::Timeout(timeout.reason)),
             }
-        };
-        let mut out = self.empty();
-        for addr in config.ip_family().keep_wanted(found.into_iter()).take(16) {
-            out.push(addr);
-        }
-        if out.is_empty() { Err(ureq::Error::HostNotFound) } else { Ok(out) }
+        })
     }
 }
 

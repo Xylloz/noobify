@@ -534,15 +534,9 @@ fn nothing() {}
 /// (Each by name, until when, and from when.)
 static PRETEND: Mutex<Vec<(String, u64, u64)>> = Mutex::new(Vec::new());
 
-/// Reads `--pretend-limit` (once, at the start).
-/// Whether this is a test run (`--offscreen`) that may not reach YouTube, SoundCloud
-/// and the rest: none may unless started with `--net`, so tests and screenshots never
-/// spend the PC's standing with them (one refused test run limits the player too).
-pub(crate) fn sealed() -> bool {
-    static SEALED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SEALED.get_or_init(|| crate::offscreen() && !crate::args::all().any(|a| a == "--net"))
-}
+use crate::net::sealed;
 
+/// Reads `--pretend-limit` (once, at the start).
 pub fn pretend_from_args() {
     let Some(list) = crate::args::all().skip_while(|a| a != "--pretend-limit").nth(1) else { return };
     let now = crate::now_secs();

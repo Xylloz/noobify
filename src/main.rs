@@ -34,6 +34,7 @@ mod secrets;
 mod session;
 mod youtube;
 mod limits;
+mod net;
 mod standin;
 mod jump;
 mod library;
@@ -1884,6 +1885,7 @@ impl App {
                 bank::start();
                 limits::pretend_from_args();
                 limits::start();
+                net::start(false);
                 youtube::set_levelling(config::load().level_volume);
                 youtube::preload(jobs::Pri::Idle, saved.iter().filter_map(|t| youtube::source_for(t, true)).collect());
                 // Downloads not finished last time (noobify closed, or the drive was
