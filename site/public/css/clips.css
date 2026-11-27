@@ -31,7 +31,7 @@
 .clip-library { --ar: 16 / 9; }
 .clip-radio { --ar: 16 / 9; }
 .clip-hero { --ar: 1600 / 1000; }
-.clip-speed, .clip-speed-net { --ar: 16 / 9; }
+.clip-speed, .clip-speed-net, .clip-video { --ar: 16 / 9; }
 
 /* On a phone each clip is its -m file (see /js/clips.js): the same clip, the whole
    window, 720 px wide and lighter, so its shape is the desktop's. */
@@ -44,5 +44,5 @@
   .clip.clip-library { --ar: 16 / 9; }
   .clip.clip-radio { --ar: 16 / 9; }
   .clip.clip-hero { --ar: 1600 / 1000; }
-  .clip.clip-speed, .clip.clip-speed-net { --ar: 16 / 9; }
+  .clip.clip-speed, .clip.clip-speed-net, .clip.clip-video { --ar: 16 / 9; }
 }

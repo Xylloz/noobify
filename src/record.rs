@@ -18,6 +18,11 @@
 //! places in the window (in points, as the layout is measured), the pointer moving
 //! there a moment before. `r5@410,290` is a right-click, for a menu.
 //!
+//! `--presses 2@h;5.5@ctrl+right;9@alt+left` presses those keys at those seconds of
+//! the recording, as a person at the keyboard would (`ctrl`, `shift` and `alt` held
+//! with it; keys by egui's names: `h`, `n`, `slash`, `comma`, `right`…). Each is an
+//! input of `--speed`'s next step, as a click is.
+//!
 //! `--wheel 3@640,400,-900,1.5` scrolls the mouse wheel there from that second, 900
 //! points down over a second and a half, evenly (`;` between several), as a hand
 //! turning it steadily would.
@@ -238,6 +243,55 @@ fn parse_clicks(text: &str) -> Vec<(f32, egui::Pos2, egui::PointerButton)> {
         .collect()
 }
 
+/// `--presses`, read: each press's second, key and the keys held with it.
+fn parse_presses(text: &str) -> Vec<(f32, egui::Key, egui::Modifiers)> {
+    text.split(';')
+        .filter_map(|one| {
+            let (at, keys) = one.trim().split_once('@')?;
+            let mut held = egui::Modifiers::default();
+            let mut key = None;
+            for word in keys.split('+') {
+                match word.trim().to_lowercase().as_str() {
+                    "ctrl" => (held.ctrl, held.command) = (true, true),
+                    "shift" => held.shift = true,
+                    "alt" => held.alt = true,
+                    name => key = egui::Key::ALL.iter().copied().find(|k| k.name().eq_ignore_ascii_case(name) || k.symbol_or_name().eq_ignore_ascii_case(name) || format!("{k:?}").eq_ignore_ascii_case(name)),
+                }
+            }
+            Some((at.parse().ok()?, key?, held))
+        })
+        .collect()
+}
+
+/// The keys `--presses` asks for, as they come due: pressed and let go in one frame.
+fn presses(raw: &mut egui::RawInput) {
+    static PRESSES: std::sync::OnceLock<Vec<(f32, egui::Key, egui::Modifiers)>> = std::sync::OnceLock::new();
+    static DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let all = PRESSES.get_or_init(|| {
+        let text = crate::args::all().skip_while(|a| a != "--presses").nth(1).filter(|_| crate::offscreen());
+        text.map(|t| parse_presses(&t)).unwrap_or_default()
+    });
+    // (The keys held with one are let go the frame after.)
+    static HELD: AtomicBool = AtomicBool::new(false);
+    if HELD.swap(false, Ordering::Relaxed) {
+        raw.events.push(egui::Event::ModifiersChanged(Default::default()));
+    }
+    let done = DONE.load(Ordering::Relaxed);
+    let Some(&(at, key, modifiers)) = all.get(done) else { return };
+    crate::remote::repaint();
+    if now() < at {
+        return;
+    }
+    if modifiers.any() {
+        raw.events.push(egui::Event::ModifiersChanged(modifiers));
+        HELD.store(true, Ordering::Relaxed);
+    }
+    raw.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers });
+    raw.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: false, repeat: false, modifiers });
+    DONE.store(done + 1, Ordering::Relaxed);
+    crate::speed::input();
+}
+
 /// `--wheel`, read: each turn's second, place, how far (points, down as negative) and
 /// over how many seconds.
 fn parse_wheel(text: &str) -> Vec<(f32, egui::Pos2, f32, f32)> {
@@ -313,6 +367,7 @@ fn clicks(raw: &mut egui::RawInput) {
 /// they come due.
 pub fn keys(raw: &mut egui::RawInput) {
     clicks(raw);
+    presses(raw);
     wheel(raw);
     typed(raw);
 }
@@ -371,6 +426,15 @@ mod tests {
         assert!(super::plan().is_none());
         assert_eq!(super::pixels(), 1.0);
         assert_eq!(crate::scale::zoom(0), 1.0);
+    }
+
+    #[test]
+    fn presses_are_read_as_seconds_keys_and_held_keys() {
+        let got = super::parse_presses("2@h;5.5@ctrl+right; 9@alt+left;10@ctrl+comma;11@slash;x@h;3@nokey");
+        use eframe::egui::{Key, Modifiers};
+        let ctrl = Modifiers { ctrl: true, command: true, ..Default::default() };
+        let alt = Modifiers { alt: true, ..Default::default() };
+        assert_eq!(got, vec![(2.0, Key::H, Default::default()), (5.5, Key::ArrowRight, ctrl), (9.0, Key::ArrowLeft, alt), (10.0, Key::Comma, ctrl), (11.0, Key::Slash, Default::default())]);
     }
 
     #[test]

@@ -3117,6 +3117,14 @@ impl App {
                             tiles.extend(playlists.iter().take(room).map(|c| (Kind::Playlist, c.clone())));
                             tiles
                         };
+                        // `--home-kept` (a developer switch, for filming with `--net`): Home is
+                        // the copy kept last time, and its rows ask nothing online (nor is the
+                        // Dig got ready after it: see `warm_dig`).
+                        if crate::args::all().any(|a| a == "--home-kept") {
+                            let kept = snapshot_path("home").and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| serde_json::from_str::<Page>(&s).ok());
+                            send(Msg::Page(id, kept.unwrap_or_else(|| Page { title: "Home".into(), tiles: quick(&[]), ..Default::default() })));
+                            return Ok(());
+                        }
                         send(Msg::Page(id, Page { title: "Home".into(), tiles: quick(&[]), ..Default::default() }));
                         // YouTube's picks take a few seconds, so they are fetched alongside.
                         let (seed_tx, seed_rx) = channel::<Vec<Track>>();
@@ -3555,6 +3563,10 @@ impl App {
 
     /// Gets the Dig ready in the background, for whenever it is opened.
     fn warm_dig(&mut self, ctx: &egui::Context) {
+        // (Not with `--home-kept`: a filming run asks nothing for the rows it won't show.)
+        if crate::args::all().any(|a| a == "--home-kept") {
+            return;
+        }
         self.warm_page(ctx, Nav::YouTube("crates:dig".into()), false, jobs::Pri::Idle);
     }
 

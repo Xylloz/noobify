@@ -2268,6 +2268,8 @@ static ASKS: Mutex<std::collections::VecDeque<(std::time::Instant, &'static str)
 /// downloads also wait on); and "captions", "kind", "music", "lengths" and "probe",
 /// counted for the trace only.
 pub fn asked(kind: &'static str) {
+    // (With `--trace`, each by its kind, to count what a run asked.)
+    crate::trace(&format!("youtube ask: {kind}"));
     let mut asks = ASKS.lock().unwrap();
     asks.push_back((std::time::Instant::now(), kind));
     while asks.front().is_some_and(|(at, _)| at.elapsed() > Duration::from_secs(3600)) {

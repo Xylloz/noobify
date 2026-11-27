@@ -346,6 +346,10 @@ impl Limiter {
         if self.limited() || sealed() || budget_spent(self.name) {
             #[cfg(test)]
             tests::turned_away(self.name);
+            // (A sealed run says what it would have asked, for a dry run's count.)
+            if sealed() {
+                crate::trace(&format!("limits: sealed, not asking {}", self.name));
+            }
             return Err(Limited { service: self.name, minutes: self.minutes(), offline: false });
         }
         // (With `--trace`, each request is said, to count what a run asked.)
