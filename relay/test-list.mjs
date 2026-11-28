@@ -81,6 +81,7 @@ let id;
   check(/stops working in (23|24) hours/.test(html), "and says when it stops working");
   check(html.includes("Let&#39;s Groove") && html.includes("Earth, Wind &#38; Fire"), "with its songs");
   check(html.includes(`href="noobify://list?id=${id}"`) && html.includes(`location.href = "noobify://list?id=${id}"`), "opened in noobify, at once on Windows");
+  check(html.includes('location.hash !== "#opened"') && html.includes('history.replaceState(null, "", "#opened")'), "once: not again coming back to the page");
   check(html.includes('property="og:title" content="Friday"') && html.includes('property="og:image" content="https://i.scdn.co/image/abc"'), "unfurled with its title and first cover");
   check(html.includes('href="https://relay.example/"') && html.includes('id="missing"'), "and noobify for anyone without it");
   const csp = answer.headers.get("content-security-policy");
@@ -98,6 +99,11 @@ let id;
   check(page.status === 302, "its page goes to what noobify is");
   const got = await ask("/api/lists", { method: "GET" });
   check(got.status === 405, "the lists themselves aren't listed");
+  for (const method of ["PUT", "PATCH", "POST"]) {
+    const other = await ask(`/api/lists/${id}`, { method, body: "{}" });
+    check(other.status === 405 && other.headers.get("allow") === "GET, HEAD, DELETE", `a list isn't changed by ${method}`);
+  }
+  check((await ask(`/api/lists/${id}`, { method: "HEAD" })).status === 200, "HEAD reads it");
 }
 
 // What a list may be.

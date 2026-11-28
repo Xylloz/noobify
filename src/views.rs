@@ -1955,8 +1955,11 @@ impl App {
                                 let share = chip_response(ui, "Share", false).on_hover_cursor(egui::CursorIcon::PointingHand);
                                 if share.clicked() {
                                     let list = crate::share::list_share(self.page.title.trim_matches('"'), &self.page.tracks);
-                                    let link = crate::share::active(&list.key, crate::now_secs());
-                                    self.share_seen = Some(crate::ShareSeen { key: list.key, kept: list.kept, skipped: list.skipped, link, busy: false });
+                                    // (Sharing or deleting this one still: left to finish, as it was.)
+                                    if !self.share_seen.as_ref().is_some_and(|s| s.key == list.key && s.busy) {
+                                        let link = crate::share::active(&list.key, crate::now_secs());
+                                        self.share_seen = Some(crate::ShareSeen { key: list.key, kept: list.kept, skipped: list.skipped, link, busy: false });
+                                    }
                                 }
                                 if let Some(seen) = &self.share_seen {
                                     egui::Popup::menu(&share).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {

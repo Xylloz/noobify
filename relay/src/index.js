@@ -187,7 +187,9 @@ export default {
     }
     const list = url.pathname.match(/^\/api\/lists\/([^/]+)$/);
     if (list) {
-      return request.method === "DELETE" ? await deleteList(request, env, list[1]) : await readList(env, list[1]);
+      if (request.method === "DELETE") return await deleteList(request, env, list[1]);
+      if (request.method === "GET" || request.method === "HEAD") return await readList(env, list[1]);
+      return new Response("GET, HEAD or DELETE only\n", { status: 405, headers: { allow: "GET, HEAD, DELETE" } });
     }
     const listed = url.pathname.match(/^\/l\/([^/]+)\/?$/);
     if (listed) {

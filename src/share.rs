@@ -143,9 +143,21 @@ pub struct Link {
 }
 
 /// Where the links of lists shared from this PC are kept, by their `ListShare::key`.
+/// (In a test, a file of its own: tests run side by side, each pruning by its own
+/// clock.)
 fn shared_file() -> std::path::PathBuf {
+    #[cfg(test)]
+    {
+        let test = std::thread::current().name().unwrap_or("test").replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+        return crate::config::dir().join(format!("shared-lists-{test}.json"));
+    }
+    #[cfg(not(test))]
     crate::config::dir().join("shared-lists.json")
 }
+
+/// Held while the file is read, changed and written again, so that two of those
+/// at once (a share and a delete) can't lose either's change.
+static SHARED_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn shared_before() -> std::collections::HashMap<String, Link> {
     std::fs::read(shared_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
@@ -165,12 +177,14 @@ pub fn active(key: &str, now: u64) -> Option<Link> {
 }
 
 fn remember(key: &str, link: &Link, now: u64) {
+    let _held = SHARED_FILE.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = shared_before();
     all.insert(key.to_owned(), link.clone());
     keep(all, now);
 }
 
 fn forget(key: &str, now: u64) {
+    let _held = SHARED_FILE.lock().unwrap_or_else(|e| e.into_inner());
     let mut all = shared_before();
     all.remove(key);
     keep(all, now);
@@ -282,7 +296,7 @@ pub fn open_list(id: &str) -> Result<Opened, String> {
     }
     let url = format!("{}/api/lists/{id}", crate::along::site());
     let mut answer = crate::http::get(&url).call().map_err(|e| match e {
-        ureq::Error::StatusCode(404) => "This shared playlist isn't there any more: links last a year".to_owned(),
+        ureq::Error::StatusCode(404) => "This shared playlist isn't there any more: its link expired or was deleted".to_owned(),
         e if e.to_string().contains(crate::net::OFFLINE) => "noobify is offline, so the shared playlist couldn't be opened".to_owned(),
         _ => "The shared playlist couldn't be opened just now".to_owned(),
     })?;

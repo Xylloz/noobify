@@ -253,7 +253,12 @@ const watch = () => {
   setTimeout(() => { if (!away) document.getElementById("missing").classList.add("shown"); }, 1800);
 };
 for (const link of document.querySelectorAll("[data-app]")) link.addEventListener("click", watch);
-if (/Windows/i.test(navigator.userAgent)) { watch(); location.href = ${JSON.stringify(open)}; }
+// (Once: back on this page, or reloaded, it isn't opened again.)
+if (/Windows/i.test(navigator.userAgent) && location.hash !== "#opened") {
+  history.replaceState(null, "", "#opened");
+  watch();
+  location.href = ${JSON.stringify(open)};
+}
 </script>
 </body></html>`;
   return respond(html, nonce, "no-store");
