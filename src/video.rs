@@ -535,6 +535,7 @@ fn fetch_sound(id: &str) -> Result<Option<Vec<f32>>, ()> {
         .args(["--no-js-runtimes", "--no-warnings", "--quiet", "--no-playlist", "--no-part", "--force-overwrites", "--no-simulate"])
         .args(["--print", "%(formats.:.{height,vcodec,vbr})j", "-f", "worstaudio[acodec=opus][protocol^=http]/worstaudio[acodec^=mp4a.40.2][protocol^=http]/bestaudio[protocol^=http]/worstaudio/bestaudio/worst", "-o"])
         .arg(&file.0)
+        .arg("--")
         .arg(format!("https://www.youtube.com/watch?v={id}"))
         .stderr(Stdio::piped()), std::time::Duration::from_secs(90))
     else {
@@ -1657,6 +1658,7 @@ fn fetch(s: &Arc<Shared>, id: &str, tier: u32) -> Option<Fetch> {
         .args(["--no-js-runtimes", "--no-warnings", "--no-playlist", "--no-part", "--force-overwrites", "--no-simulate", "--fixup", "never"])
         .args(["-f", &format, "--print", "%(width)s %(height)s %(fps)s", "-o"])
         .arg(&path)
+        .arg("--")
         .arg(format!("https://www.youtube.com/watch?v={id}"))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

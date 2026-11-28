@@ -468,7 +468,9 @@ static OFFERED: AtomicBool = AtomicBool::new(false);
 pub fn share_playing() {
     start_when_ready();
     let Some(player) = crate::remote::player() else { return };
-    let discord = crate::config::load().discord;
+    // Discord's status only while Discord is there to show it: with it closed, nothing
+    // goes to the room unless a party is on.
+    let discord = discord_shows(crate::config::load().discord, crate::discord::LINKED.load(Ordering::Relaxed));
     let on = started() || discord;
     // (Asked before the player's state is locked, which is never locked around it.)
     let hosting = following().is_none();
@@ -498,6 +500,12 @@ pub fn share_playing() {
     let next = if on { s.coming(15) } else { Vec::new() };
     drop(s);
     share(track.as_ref().map(|t| (t, pos, playing)), &next, cue);
+}
+
+/// Whether the song here goes to the room for Discord's status: the status is on in
+/// Settings (`setting`) and Discord is running (`running`). Either alone sends nothing.
+fn discord_shows(setting: bool, running: bool) -> bool {
+    setting && running
 }
 
 // ---- Starting a song together ----
@@ -560,8 +568,7 @@ pub fn hold_start(uri: &str) -> bool {
         hold
     } else {
         let synced = {
-            let roster = ROSTER.lock().unwrap();
-            let synced = SYNCED.lock().unwrap();
+            let (roster, synced) = roster_and_synced();
             roster.iter().any(|(by, _)| synced.iter().any(|(b, _)| b == by))
         };
         // (Not the song the room has already: that one starting over.)
@@ -632,7 +639,10 @@ fn start_when_ready() {
             let s = p.state.locked();
             s.failed && s.current().is_some_and(|t| t.uri == uri)
         });
-    let everyone = all_ready(&ROSTER.lock().unwrap(), &SYNCED.lock().unwrap(), &shared);
+    let everyone = {
+        let (roster, synced) = roster_and_synced();
+        all_ready(&roster, &synced, &shared)
+    };
     let waited = began.elapsed();
     if !(here && everyone) && waited < CUE_MOST {
         return;
@@ -644,8 +654,7 @@ fn start_when_ready() {
     }
     // (Who it didn't wait for any longer, by name.)
     let late: Vec<String> = {
-        let synced = SYNCED.lock().unwrap();
-        let roster = ROSTER.lock().unwrap();
+        let (roster, synced) = roster_and_synced();
         let mut late: Vec<String> = roster.iter().filter(|(by, _)| !all_ready(&[(by.clone(), Member::default())], &synced, &shared)).map(|(_, m)| m.name.clone()).collect();
         if !here {
             late.insert(0, "this noobify".into());
@@ -1402,6 +1411,14 @@ static BLOCKED_IDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Whether a listener's ask (as the relay hands it on, `by` the id they ask by) is from
 /// someone blocked in this party.
+/// `ROSTER` and `SYNCED` both, always taken in this order: one place taking them the
+/// other way round would wait on another forever (each holding what the other wants).
+fn roster_and_synced() -> (std::sync::MutexGuard<'static, Vec<(String, Member)>>, std::sync::MutexGuard<'static, Vec<(String, String)>>) {
+    let roster = ROSTER.lock().unwrap();
+    let synced = SYNCED.lock().unwrap();
+    (roster, synced)
+}
+
 fn from_blocked(ask: &Value) -> bool {
     ask["by"].as_str().is_some_and(|by| BLOCKED_IDS.lock().unwrap().contains(&public_id(by)))
 }
@@ -1420,6 +1437,10 @@ pub fn remove(id: &str, block: bool) {
     if block {
         BLOCKED.lock().unwrap().push(m.name.to_lowercase());
         BLOCKED_IDS.lock().unwrap().push(id.to_owned());
+        // They have the invite link: by another name, its pass would let them straight
+        // back in. A new pass, so knocks with the old link are asked about from now on.
+        *PASS.lock().unwrap() = None;
+        GRANTED.lock().unwrap().clear();
     } else {
         PUT_OUT.lock().unwrap().push(m.name.to_lowercase());
     }
@@ -3122,7 +3143,14 @@ fn heard_track(v: &Value) -> Option<Track> {
 }
 
 pub(crate) fn cover_from_known_place(url: &str) -> bool {
-    let Some(host) = url.strip_prefix("https://").and_then(|r| r.split(['/', '?', '#', ':']).next()) else { return false };
+    // Read as a URL is: `https://i.scdn.co:x@evil.com` is evil.com's, with a name and
+    // password before it. Any such is turned down.
+    let Ok(uri) = url.parse::<::http::Uri>() else { return false };
+    let Some(auth) = uri.authority().filter(|a| !a.as_str().contains('@')) else { return false };
+    if uri.scheme_str() != Some("https") {
+        return false;
+    }
+    let host = auth.host().to_ascii_lowercase();
     ["scdn.co", "spotifycdn.com", "ytimg.com", "ggpht.com", "googleusercontent.com", "sndcdn.com", "dzcdn.net"]
         .iter()
         .any(|d| host == *d || host.ends_with(&format!(".{d}")))
@@ -4459,6 +4487,15 @@ mod tests {
         assert!(!super::cover_from_known_place("https://evil.example/i.scdn.co/x"));
         assert!(!super::cover_from_known_place("https://notscdn.co/x"));
         assert!(!super::cover_from_known_place("https://i.scdn.co.evil.example/x"));
+        // A name and password before the host: the host is what comes after them.
+        // (Here too: nothing of what plays goes to the room for a Discord status that
+        // can't show, with Discord closed.)
+        assert!(super::discord_shows(true, true));
+        assert!(!super::discord_shows(true, false) && !super::discord_shows(false, true));
+        assert!(!super::cover_from_known_place("https://i.scdn.co:x@evil.com/x"));
+        assert!(!super::cover_from_known_place("https://i.scdn.co@evil.com/x"));
+        assert!(!super::cover_from_known_place("https://evil.com@i.scdn.co/x"));
+        assert!(super::cover_from_known_place("https://I.SCDN.CO/image/x"));
     }
 
     #[test]
@@ -4635,8 +4672,13 @@ mod tests {
 
         // The host puts someone out: the relay is told who (by the id they ask by), to
         // take back the token they came in with, at once whatever the pace.
+        let link = super::invite_pass().unwrap();
         super::remove(&super::public_id(old), true);
         assert!(super::OUTBOX.lock().unwrap().iter().any(|m| m["remove"] == old && m["block"] == true));
+        // Blocked, the invite link they have no longer lets them straight back in by
+        // another name: the party's pass is a new one.
+        assert!(!super::is_our_pass(Some(&link)), "the old link still lets in");
+        let link = super::invite_pass().unwrap();
         assert!(super::always_goes(&json!({"remove": old})));
         assert!(!super::ROSTER.lock().unwrap().iter().any(|(b, _)| b == old));
         // Blocked, their words still on the way never put them back: a hello sent as they
@@ -4672,6 +4714,8 @@ mod tests {
         let late = super::public_id("late00000001");
         super::ROSTER.lock().unwrap().iter_mut().filter(|(_, m)| m.id == late).for_each(|(b, _)| b.clear());
         super::remove(&late, false);
+        // (Only put out, not blocked: the link stays as it was.)
+        assert!(super::is_our_pass(Some(&link)));
         assert!(!super::OUTBOX.lock().unwrap().iter().any(|m| m["remove"] == "late00000001"));
         super::gone(None, Some(&[json!("late00000001")]));
         assert!(super::OUTBOX.lock().unwrap().iter().any(|m| m["remove"] == "late00000001" && m["block"] == false));
@@ -4721,6 +4765,8 @@ mod tests {
     #[test]
     fn a_join_secret_is_the_door_and_pass_and_nothing_else() {
         use super::*;
+        // (The pass is the party's, as a block changes it: see the test of putting out.)
+        let _held = ROSTER_HELD.lock().unwrap_or_else(|e| e.into_inner());
         let door = "joindoor0123456789abcd";
         let pass = random_id(24);
         let secret = secret_for(door, &pass);
