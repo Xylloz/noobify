@@ -167,7 +167,10 @@ fn shared_before() -> std::collections::HashMap<String, Link> {
 fn keep(mut links: std::collections::HashMap<String, Link>, now: u64) {
     links.retain(|_, l| now < l.expires_at);
     if let Ok(json) = serde_json::to_vec(&links) {
-        let _ = crate::config::save(shared_file(), json);
+        // (Its folder too, when nothing has been kept there yet: without it the link
+        // just shared would be forgotten at once, its delete token with it.)
+        let _ = std::fs::create_dir_all(crate::config::dir());
+        let _ =crate::config::save(shared_file(), json);
     }
 }
 
