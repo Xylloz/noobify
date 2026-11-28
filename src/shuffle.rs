@@ -5,16 +5,101 @@
 //! tends to come later, one not heard for a long while sooner, and the same artist is
 //! not put twice in a row where another order avoids it.
 //!
-//! Smart shuffle is shuffle with songs like the list mixed in, one after every three or
-//! four of its own (see `player::State::smart_fill`). The songs come from autoplay's
+//! Smart shuffle is shuffle with songs like the list mixed in, one after every two or
+//! three of its own (see `player::State::smart_fill`). The songs come from autoplay's
 //! own asking (`autoplay::Picks`, the same batches, the same one-at-a-time, spacing and
-//! backoff), seeded on the list's songs in turn; only a song starting asks.
+//! backoff), seeded on the list's songs in turn; only a song starting asks, or smart
+//! shuffle being turned on with none waiting. Those new to the listener, and like the
+//! list, go first (see `fit`).
 
 use crate::api::Track;
 use std::collections::HashMap;
 
 /// How many of the songs to come smart shuffle keeps its suggestions mixed into.
-pub const WINDOW: usize = crate::autoplay::SHOWN;
+pub const WINDOW: usize = 28;
+
+/// How many of the list's songs come before a suggestion after `t`: two or three, as
+/// the song has it (the same for every fill).
+pub fn gap_after(t: &Track) -> usize {
+    2 + (t.uri.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) & 1) as usize
+}
+
+/// A song as one song, wherever it is from: its lead artist and its title, boiled
+/// down (no brackets, no "Artist - " on an upload). A Spotify record and its YouTube
+/// upload are one.
+pub fn song_key(t: &Track) -> (String, String) {
+    let (artist, title, _) = crate::lyrics::wanted(t);
+    let lead = artist.split([',', '&']).next().unwrap_or_default();
+    (crate::lyrics::norm(lead), crate::lyrics::norm(&crate::lyrics::unbracketed(&title)))
+}
+
+/// A song's lead artist, boiled down: two suggestions with the same one aren't put
+/// together, nor next to the list's songs by them. Empty when not known.
+pub fn artist_of(t: &Track) -> String {
+    crate::lyrics::norm(&crate::stats::first_artist(t))
+}
+
+/// What is known of a suggestion before it is mixed in (see `fit`).
+#[derive(Clone, Default, Debug)]
+pub struct Known {
+    /// When it was last heard (unix seconds), if ever.
+    pub last: Option<u64>,
+    /// Liked or saved already: in the listener's library.
+    pub saved: bool,
+    /// How like the list it is, 0 to 1: by one of its artists, or of their families of
+    /// sound (as far as already known here: nothing is looked up for it).
+    pub like: f32,
+}
+
+/// Heard within this long, a song isn't new to the listener (seconds).
+pub const FRESH_AFTER: u64 = 60 * 86_400;
+
+/// How far ahead a suggestion goes: one new to the listener (not heard for two months,
+/// not in their library) well ahead of one they know, then the more like the list.
+pub fn fit(k: &Known, now: u64) -> f32 {
+    let fresh = !k.saved && k.last.is_none_or(|at| now.saturating_sub(at) > FRESH_AFTER);
+    (if fresh { 2.0 } else { 0.0 }) + k.like.clamp(0.0, 1.0)
+}
+
+/// How far ahead each of `found` goes as a suggestion for the list whose artists are
+/// `list` (boiled down as `artist_of`), by uri (see `fit`): from the listening log,
+/// the library and the families of sound already known here. Nothing is asked of
+/// any service; read before the player's state is locked.
+pub fn judge(found: &[Track], list: &std::collections::HashSet<String>, now: u64) -> HashMap<String, f32> {
+    if found.is_empty() {
+        return HashMap::new();
+    }
+    let last = crate::stats::last_played();
+    let library = crate::bank::in_library();
+    let mut list_kinds = [0.0f32; 7];
+    // (A long list's artists, as many as tell its sound.)
+    for kinds in list.iter().take(60).filter_map(|a| crate::dig::artist_families_known(a)) {
+        list_kinds.iter_mut().zip(kinds).for_each(|(k, v)| *k += v);
+    }
+    found
+        .iter()
+        .map(|t| {
+            let artist = artist_of(t);
+            let kinds = (!artist.is_empty()).then(|| crate::dig::artist_families_known(&artist)).flatten();
+            let known = Known { last: crate::stats::played_at(&last, t), saved: library.contains(&t.uri), like: likeness(&artist, kinds, list, list_kinds) };
+            (t.uri.clone(), fit(&known, now))
+        })
+        .collect()
+}
+
+/// How like the list's artists (`list`, boiled down as `artist_of`) a song by `artist`
+/// is: 1 by one of them, else how far its families of sound (`kinds`) and theirs
+/// (`list_kinds`, summed) go together.
+pub fn likeness(artist: &str, kinds: Option<[f32; 7]>, list: &std::collections::HashSet<String>, list_kinds: [f32; 7]) -> f32 {
+    if !artist.is_empty() && list.contains(artist) {
+        return 1.0;
+    }
+    let Some(kinds) = kinds else { return 0.0 };
+    let dot: f32 = kinds.iter().zip(list_kinds).map(|(a, b)| a * b).sum();
+    let size = |v: &[f32; 7]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let (a, b) = (size(&kinds), size(&list_kinds));
+    if a == 0.0 || b == 0.0 { 0.0 } else { (dot / (a * b)).clamp(0.0, 1.0) * 0.9 }
+}
 
 /// What the deal knows of a song.
 #[derive(Clone, Default, Debug, PartialEq)]

@@ -244,6 +244,12 @@ pub fn saved_keys() -> HashSet<String> {
     saved_uris().iter().filter_map(|u| key_for(u)).collect()
 }
 
+/// The songs in the listener's library, by uri (see `saved_uris`): read from what is
+/// kept here, nothing asked.
+pub fn in_library() -> HashSet<String> {
+    saved_uris().into_iter().collect()
+}
+
 /// Saved songs, Spotify's liked ones as last seen on the Liked Songs page, and the
 /// songs of every page downloaded on purpose (as last seen).
 fn saved_uris() -> Vec<String> {
