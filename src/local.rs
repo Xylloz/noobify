@@ -280,6 +280,43 @@ pub fn import(paths: &[PathBuf]) -> Vec<Track> {
     songs
 }
 
+/// Imports a single local audio file and optionally applies known metadata (e.g. from
+/// an exported playlist manifest or M3U8 `#EXTINF`), preserving tags where overrides
+/// are empty. Used by portable playlist import so exact track metadata survives.
+pub fn import_with_meta(
+    path: &Path,
+    title: Option<&str>,
+    artist: Option<&str>,
+    album: Option<&str>,
+    duration_ms: Option<u32>,
+) -> Option<Track> {
+    let (uri, size) = id_of(path)?;
+    let mut e = match entry(&uri) {
+        Some(mut known) => {
+            known.path = path.to_string_lossy().into_owned();
+            known.size = size;
+            note_id(&mut known, path);
+            known
+        }
+        None => read(path, &uri, size),
+    };
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        e.title = t.to_owned();
+    }
+    if let Some(a) = artist.map(str::trim).filter(|s| !s.is_empty()) {
+        e.artist = a.to_owned();
+    }
+    if let Some(al) = album.map(str::trim).filter(|s| !s.is_empty()) {
+        e.album = al.to_owned();
+    }
+    if let Some(ms) = duration_ms.filter(|&ms| ms > 0) {
+        e.duration_ms = ms;
+    }
+    change(|all| all.insert(uri.clone(), e.clone()));
+    forget_missing(&uri);
+    Some(track(&uri, &e))
+}
+
 /// What the file's tags say, with its name standing in for what they don't
 /// ("Artist - Title.mp3" gives both).
 pub(crate) fn read(path: &Path, uri: &str, size: u64) -> Entry {

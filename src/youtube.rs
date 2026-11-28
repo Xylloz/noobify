@@ -89,6 +89,18 @@ pub fn tool(name: &str) -> Command {
     c
 }
 
+/// Whether helper `name` (e.g. `"ffmpeg"`) can be found in noobify's own tools folder,
+/// WinGet packages, or `PATH`, without spawning any subprocess.
+pub fn has_tool(name: &str) -> bool {
+    let exe = exe_name(name);
+    let mut dirs: Vec<std::path::PathBuf> = own_tools().into_iter().collect();
+    dirs.extend(winget_dirs());
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    dirs.into_iter().any(|d| d.join(&exe).is_file())
+}
+
 fn winget_dirs() -> Vec<std::path::PathBuf> {
     static DIRS: std::sync::OnceLock<Vec<std::path::PathBuf>> = std::sync::OnceLock::new();
     DIRS.get_or_init(|| {
@@ -4105,6 +4117,16 @@ const LONGEST: Duration = Duration::from_secs(20 * 60);
 /// place (`swap_in`); else it waits. A download under way when the limit starts is let
 /// go of, what had come thrown away, and nothing noted against the song.
 pub fn bring(source: Source) -> Brought {
+    static NEVER: AtomicBool = AtomicBool::new(false);
+    bring_cancellable(source, &NEVER)
+}
+
+/// Like `bring`, but also stops cleanly if `cancel` is set while waiting for the audio
+/// to arrive (e.g. a playlist folder export cancelled by the listener).
+pub fn bring_cancellable(source: Source, cancel: &AtomicBool) -> Brought {
+    if cancel.load(Ordering::Relaxed) {
+        return Brought::Stopped;
+    }
     let key = key_of(&source);
     if is_stand_in(&key) {
         keep_stand_in(&key);
@@ -4126,6 +4148,10 @@ pub fn bring(source: Source) -> Brought {
     let cache = ensure(source);
     let begun = std::time::Instant::now();
     while !cache.done.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) {
+            let_go(cache);
+            return Brought::Stopped;
+        }
         // Paused by the listener: let go of at once (a song playing that wants it
         // keeps it coming), and asked for again on resuming.
         if crate::downloads::paused() {

@@ -60,6 +60,10 @@ enum Act {
     ShareList(crate::share::Expiry),
     /// Delete the page's list's link (see `share::delete_list`).
     DeleteShare,
+    /// Open the portable playlist folder export dialog for the current playlist.
+    ExportFolder,
+    /// Re-run the last ffmpeg-blocked playlist export using Original audio format.
+    ExportFallbackOriginal,
     Edit(Edit),
     Ask(NameDialog),
     /// Follow this artist, or stop.
@@ -477,11 +481,14 @@ impl eframe::App for App {
         // And while it is on screen as songs start, each song's video is part of its
         // start, and the next song's is fetched near the end of this one.
         crate::video::set_watching(matches!(self.nav, Some(Nav::NowPlaying)) && self.video_on && crate::lively(ui.ctx(), self.video_focus));
-        let page = egui::CentralPanel::default().frame(tile(false)).show(ui, |ui| match self.nav {
-            Some(Nav::NowPlaying) => self.now_playing_ui(ui),
-            Some(Nav::Settings) => self.settings_ui(ui),
-            Some(Nav::Stats) => self.stats_ui(ui),
-            _ => self.page_ui(ui),
+        let page = egui::CentralPanel::default().frame(tile(false)).show(ui, |ui| {
+            self.export_progress_ui(ui);
+            match self.nav {
+                Some(Nav::NowPlaying) => self.now_playing_ui(ui),
+                Some(Nav::Settings) => self.settings_ui(ui),
+                Some(Nav::Stats) => self.stats_ui(ui),
+                _ => self.page_ui(ui),
+            }
         });
         // The visualiser across the app on its way between the pages and Now Playing,
         // over them all, so it is seen the whole way (see `paint_wide_viz`).
@@ -502,6 +509,7 @@ impl eframe::App for App {
         self.file_drop(&ctx);
         self.local_edit_ui(&ctx);
         self.download_ask_ui(&ctx);
+        self.export_ask_ui(&ctx);
         self.download_fails_ui(&ctx);
         if crate::bank::STOPPED.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.toast = Some((std::time::Instant::now(), format!("Downloads stopped: noobify leaves {} free on your drive. Free up space and they go on.", gb(crate::bank::reserve()))));
@@ -1972,6 +1980,12 @@ impl App {
                                         }
                                     });
                                 }
+                                let export_btn = chip_response(ui, "Export folder", false)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Export this playlist to a portable folder with audio files, playlist.m3u8, and noobify-playlist.json");
+                                if export_btn.clicked() {
+                                    act = Some(Act::ExportFolder);
+                                }
                             }
                             if self.page.playlist_id.is_none() {
                                 // Any list of songs (an album, a mix, a YouTube playlist, search
@@ -2299,12 +2313,22 @@ impl App {
             // (Where it is said: a radio scrolled past it says it at its end too.)
             let toast_at = ui.cursor().top();
             if let Some((at, text)) = self.toast_line() {
-                if at.elapsed().as_secs() < 8 {
+                let is_export_notice = self.export_notice.as_ref().is_some_and(|n| n.at == *at);
+                let ttl = if is_export_notice { 20 } else { 8 };
+                if at.elapsed().as_secs() < ttl {
                     // (Wrapped: a long note set on one line made the page wider than the window.)
                     ui.horizontal_wrapped(|ui| {
                         ui.colored_label(p.accent2, text);
                         if self.undo.as_ref().is_some_and(|(of, _)| of == at) && ui.link("Undo").clicked() {
                             act = Some(Act::Undo);
+                        }
+                        if let Some(notice) = self.export_notice.as_ref().filter(|n| n.at == *at) {
+                            if !notice.ffmpeg_missing && notice.target_dir.is_dir() && ui.link("Open folder").clicked() {
+                                crate::export::open_folder(&notice.target_dir);
+                            }
+                            if notice.ffmpeg_missing && ui.link("Export as Original audio").clicked() {
+                                act = Some(Act::ExportFallbackOriginal);
+                            }
                         }
                     });
                     ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
@@ -2725,6 +2749,23 @@ impl App {
                 act_reload(self, &ctx);
             }
             Some(Act::MoreReleases) => self.more_releases(&ctx),
+            Some(Act::ExportFolder) => {
+                if self.export_job.is_some() {
+                    self.toast = Some((std::time::Instant::now(), "A playlist export is already running. Cancel it first to start another.".into()));
+                } else {
+                    let title = self.page.title.trim_matches('"').trim().to_owned();
+                    let tracks = self.page.tracks.clone();
+                    let format = crate::export::Format::default();
+                    let preflight = crate::export::preflight(&title, &tracks, format);
+                    self.export_ask = Some(crate::ExportAsk { title, tracks, format, preflight });
+                }
+            }
+            Some(Act::ExportFallbackOriginal) => {
+                if let Some(notice) = self.export_notice.as_ref().filter(|n| n.ffmpeg_missing) {
+                    let (title, tracks) = (notice.title.clone(), notice.tracks.clone());
+                    self.start_export_folder(&ctx, title, tracks, crate::export::Format::Original);
+                }
+            }
             Some(song) => self.song_act(&ctx, song),
             None => {}
         }
@@ -3365,6 +3406,146 @@ impl App {
         }
     }
 
+    /// Pre-flight dialog before exporting a playlist to a portable folder: lets the user
+    /// pick MP3 (320k), Original audio, or WAV, shows track breakdown & rough size
+    /// estimate, warns if ffmpeg is missing, and launches the folder picker.
+    fn export_ask_ui(&mut self, ctx: &egui::Context) {
+        let Some(ask) = &mut self.export_ask else { return };
+        let p = pal();
+        let watch = crate::closing::Watch::before(ctx, egui::Id::unique("export-ask"));
+        let (mut go, mut cancel) = (false, false);
+        let needs_ffmpeg_now = ask.format.needs_ffmpeg() && !ask.preflight.ffmpeg_available && (ask.preflight.cached + ask.preflight.to_fetch) > 0;
+        let shown = egui::Window::new("Export folder")
+            .title_bar(false)
+            .frame(Frame::popup(&ctx.global_style()).inner_margin(18))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(400.0);
+                ui.label(RichText::new(format!("Export \u{201c}{}\u{201d}", ask.title)).size(17.0).strong());
+                ui.add_space(6.0);
+                ui.label(RichText::new("Format").size(12.5).color(p.dim));
+                ui.add_space(3.0);
+                let mut picked_format = ask.format;
+                ui.horizontal_wrapped(|ui| {
+                    for fmt in crate::export::Format::ALL {
+                        if chip_response(ui, fmt.label(), picked_format == fmt).on_hover_text(fmt.hint()).clicked() {
+                            picked_format = fmt;
+                        }
+                    }
+                });
+                if picked_format != ask.format {
+                    ask.format = picked_format;
+                    ask.preflight = crate::export::preflight(&ask.title, &ask.tracks, picked_format);
+                }
+                ui.add_space(4.0);
+                ui.label(RichText::new(ask.format.hint()).size(12.0).color(p.dim));
+                ui.add_space(8.0);
+
+                let mut switch_original = false;
+                {
+                    let pf = &ask.preflight;
+                    let mut breakdown = Vec::new();
+                    if pf.local > 0 {
+                        breakdown.push(format!("{} local (copied as-is)", pf.local));
+                    }
+                    if pf.cached > 0 {
+                        breakdown.push(format!("{} cached", pf.cached));
+                    }
+                    if pf.to_fetch > 0 {
+                        breakdown.push(format!("{} to fetch", pf.to_fetch));
+                    }
+                    if pf.missing_local > 0 {
+                        breakdown.push(format!("{} missing local", pf.missing_local));
+                    }
+                    if pf.unavailable > 0 {
+                        breakdown.push(format!("{} unavailable", pf.unavailable));
+                    }
+                    ui.label(RichText::new(format!("{}, about {}.", songs_said(pf.total), gb(pf.estimated_bytes))).size(14.0));
+                    if !breakdown.is_empty() {
+                        ui.label(RichText::new(breakdown.join(" \u{b7} ")).size(12.5).color(p.dim));
+                    }
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("Folder: {}/ (includes playlist.m3u8 & noobify-playlist.json)", pf.folder_name)).size(12.0).color(p.dim));
+                    if pf.to_fetch > 0 {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(format!("Songs not cached yet are fetched steadily ({}). Existing files are skipped if you resume later.", crate::steady::download_estimate(pf.to_fetch))).size(12.0).color(p.dim));
+                    }
+                    if needs_ffmpeg_now {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("ffmpeg was not found on this PC, so transcoding to MP3/WAV isn't available right now.").size(12.5).color(p.accent));
+                        if ui.link("Switch to Original audio (no ffmpeg needed)").clicked() {
+                            switch_original = true;
+                        }
+                    }
+                }
+                if switch_original {
+                    ask.format = crate::export::Format::Original;
+                    ask.preflight = crate::export::preflight(&ask.title, &ask.tracks, crate::export::Format::Original);
+                }
+                ui.add_space(10.0);
+                let pf = &ask.preflight;
+                let exportable = pf.total.saturating_sub(pf.missing_local + pf.unavailable) > 0;
+                let blocked_ffmpeg = ask.format.needs_ffmpeg() && !pf.ffmpeg_available && (pf.cached + pf.to_fetch) > 0;
+                ui.horizontal(|ui| {
+                    go = ui.add_enabled(exportable && !blocked_ffmpeg, egui::Button::new(RichText::new("Choose folder & export\u{2026}").strong())).clicked();
+                    cancel |= ui.button("Cancel").clicked();
+                });
+            });
+        cancel |= watch.closes(ctx, shown.as_ref().map(|s| &s.response), false);
+        go &= !cancel;
+        if go {
+            let ask = self.export_ask.take().unwrap();
+            self.start_export_folder(ctx, ask.title, ask.tracks, ask.format);
+        } else if cancel {
+            self.export_ask = None;
+        }
+    }
+
+    /// Non-blocking progress strip shown while a portable playlist folder export runs.
+    fn export_progress_ui(&mut self, ui: &mut Ui) {
+        let Some(job) = &self.export_job else { return };
+        let prog = job.progress.lock().map(|g| g.clone()).unwrap_or_default();
+        let cancelling = job.cancel.load(std::sync::atomic::Ordering::Relaxed);
+        let p = pal();
+        Frame::new()
+            .fill(p.hover.gamma_multiply(0.55))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    let head = if prog.total > 0 && prog.current > 0 {
+                        if prog.track_label.is_empty() {
+                            format!("Exporting {} / {}", prog.current, prog.total)
+                        } else {
+                            format!("Exporting {} / {} \u{2014} {}", prog.current, prog.total, prog.track_label)
+                        }
+                    } else {
+                        format!("Exporting \u{201c}{}\u{201d}\u{2026}", job.title)
+                    };
+                    ui.label(RichText::new(head).size(13.0).strong());
+                    if !prog.status.is_empty() {
+                        ui.label(RichText::new(format!("\u{b7} {}", prog.status)).size(12.0).color(p.dim));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add_enabled(!cancelling, egui::Button::new(if cancelling { "Cancelling\u{2026}" } else { "Cancel" })).clicked() {
+                            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    });
+                });
+                if prog.total > 0 {
+                    ui.add_space(4.0);
+                    let done = prog.exported + prog.skipped + prog.failed;
+                    let frac = (done as f32 / prog.total as f32).clamp(0.0, 1.0);
+                    ui.add(egui::ProgressBar::new(frac).desired_height(4.0));
+                }
+            });
+        ui.add_space(6.0);
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
+    }
+
     /// Undoes the page's download: the songs stay until room is needed, like any
     /// played song, and those not here yet aren't fetched after all (saved songs still
     /// are: they are wanted for themselves).
@@ -3767,27 +3948,36 @@ impl App {
         if !hovered.is_empty() {
             let name = into.clone().or_else(crate::library::catch_all).map_or(crate::library::CATCH_ALL.to_owned(), |c| c.name);
             let p = pal();
-            let music = hovered.iter().filter(|f| f.is_dir() || crate::local::takes(f)).count();
+            let playlist_drops = hovered.iter().filter(|f| crate::export::is_playlist_drop(f)).count();
+            let non_playlist: Vec<&std::path::PathBuf> = hovered.iter().filter(|f| !crate::export::is_playlist_drop(f)).collect();
+            let music = playlist_drops + non_playlist.iter().filter(|f| f.is_dir() || crate::local::takes(f)).count();
             let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("file-drop"));
             let painter = ctx.layer_painter(layer);
             let screen = ctx.content_rect();
             painter.rect_filled(screen, 0.0, Color32::from_black_alpha(110));
             // The list they'd go into, lit where it's held over.
-            if let Some((rect, _)) = over.as_ref().filter(|_| into.is_some() && music > 0 && hovered.iter().any(|f| !f.is_dir())) {
+            if let Some((rect, _)) = over.as_ref().filter(|_| into.is_some() && music > 0 && non_playlist.iter().any(|f| !f.is_dir() && crate::local::takes(f))) {
                 painter.rect_filled(rect.shrink(1.0), 6.0, p.accent.gamma_multiply(0.18));
                 painter.rect_stroke(rect.shrink(1.0), 6.0, Stroke::new(2.0, p.accent), egui::StrokeKind::Inside);
             }
-            let dirs = hovered.iter().filter(|f| f.is_dir()).count();
-            let files = music - dirs.min(music);
+            let dirs = non_playlist.iter().filter(|f| f.is_dir()).count();
+            let files = non_playlist.iter().filter(|f| !f.is_dir() && crate::local::takes(f)).count();
             let words = if music == 0 {
-                "None of these are music files noobify plays (MP3, WAV, FLAC, M4A, OGG, Opus\u{2026})".to_owned()
+                "None of these are music files or playlists noobify reads (MP3, WAV, FLAC, M4A, OGG, Opus, M3U8\u{2026})".to_owned()
+            } else if playlist_drops > 0 && dirs == 0 && files == 0 {
+                if playlist_drops == 1 {
+                    "Drop to import this playlist into your library in exact order".to_owned()
+                } else {
+                    format!("Drop to import {playlist_drops} playlists into your library")
+                }
             } else {
                 // (Folders let go of anywhere become music folders: see below.)
                 let what = if files == 1 { "1 song".to_owned() } else { format!("{files} songs") };
-                match (dirs, files) {
-                    (1, 0) => "Drop to keep this folder's music in a playlist of its own".to_owned(),
-                    (_, 0) => "Drop to keep each folder's music in a playlist of its own".to_owned(),
-                    (0, _) => format!("Drop to add {what} to \u{201c}{name}\u{201d}"),
+                match (dirs, files, playlist_drops) {
+                    (1, 0, 0) => "Drop to keep this folder's music in a playlist of its own".to_owned(),
+                    (_, 0, 0) => "Drop to keep each folder's music in a playlist of its own".to_owned(),
+                    (0, _, 0) => format!("Drop to add {what} to \u{201c}{name}\u{201d}"),
+                    (0, _, p) => format!("Drop to import {p} playlist{} and add {what} to \u{201c}{name}\u{201d}", if p == 1 { "" } else { "s" }),
                     _ => format!("Drop: the folders get playlists of their own, {what} go to \u{201c}{name}\u{201d}"),
                 }
             };
@@ -3799,7 +3989,7 @@ impl App {
             if music > 0 && dirs > 0 {
                 let tip = painter.layout_no_wrap(format!("Kept in step, and in \u{201c}{}\u{201d} too: songs added to the folder later come in. Manage your music folders in Settings", crate::library::CATCH_ALL), egui::FontId::proportional(12.0), p.dim);
                 painter.galley(pos2(screen.center().x - tip.size().x / 2.0, pill.bottom() + 8.0), tip, p.dim);
-            } else if into.is_none() && music > 0 {
+            } else if into.is_none() && files > 0 {
                 let why = match &over {
                     Some((_, c)) => format!("\u{201c}{}\u{201d} isn't yours to add to: hold over Liked Songs or one of your playlists", c.name),
                     None => "Hold over Liked Songs or one of your playlists to add them there".to_owned(),
@@ -3812,10 +4002,24 @@ impl App {
         if dropped.is_empty() {
             return;
         }
+        // Exported playlist folders, playlist.m3u8, and noobify-playlist.json import as
+        // new local playlists in exact order.
+        let (playlist_drops, rest): (Vec<_>, Vec<_>) = dropped.into_iter().partition(|p| crate::export::is_playlist_drop(p));
+        if !playlist_drops.is_empty() {
+            let (tx, wake) = (self.tx.clone(), ctx.clone());
+            crate::pool::spawn(move || {
+                let results = playlist_drops.iter().map(|p| crate::export::import_path(p)).collect();
+                let _ = tx.send(crate::Msg::ImportedPlaylists(results));
+                wake.request_repaint();
+            });
+            if rest.is_empty() {
+                return;
+            }
+        }
         // Folders let go of anywhere become music folders: gone through whole, however
         // big, and kept in step with them, each in a playlist of its own and in "Local
         // files". Files go in as they always have.
-        let (folders, dropped) = crate::folders::split_drop(dropped);
+        let (folders, dropped) = crate::folders::split_drop(rest);
         if !folders.is_empty() {
             let added = folders.iter().filter(|d| crate::folders::add(d)).count();
             let name = |d: &std::path::PathBuf| d.file_name().map_or_else(|| d.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
@@ -3895,6 +4099,64 @@ impl App {
         if showing || crate::args::all().any(|a| a == "--drop") {
             let nav = if list.id == "liked" { Nav::Liked } else { Nav::Playlist(self.playlists.iter().find(|c| c.id == list.id).cloned().unwrap_or(list)) };
             if showing { self.go(ctx, nav) } else { self.open(ctx, nav) }
+        }
+    }
+
+    /// Creates new local playlists in exact order for dropped exported playlist folders,
+    /// `playlist.m3u8`, or `noobify-playlist.json` files.
+    pub fn imported_playlists(&mut self, ctx: &egui::Context, results: Vec<Result<crate::export::ImportedPlaylist, String>>) {
+        let mut created: Vec<(Card, usize, usize)> = Vec::new();
+        let mut cover_uris: Vec<String> = Vec::new();
+        let mut first_err: Option<String> = None;
+        for res in results {
+            match res {
+                Ok(pl) if !pl.tracks.is_empty() => {
+                    let count = pl.tracks.len();
+                    for t in &pl.tracks {
+                        if crate::local::is_local(&t.uri) && t.art.is_none() {
+                            cover_uris.push(t.uri.clone());
+                        }
+                    }
+                    let card = crate::library::create(&pl.name);
+                    crate::library::add(&card.id, pl.tracks);
+                    created.push((card, count, pl.missing));
+                }
+                Ok(pl) => {
+                    first_err.get_or_insert_with(|| format!("No playable audio files found in \u{201c}{}\u{201d}", pl.name));
+                }
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        if !cover_uris.is_empty() {
+            let (tx, wake) = (self.tx.clone(), ctx.clone());
+            crate::pool::spawn(move || {
+                for t in crate::local::find_covers(&cover_uris) {
+                    let _ = tx.send(crate::Msg::Local(t));
+                    wake.request_repaint();
+                }
+            });
+        }
+        if !created.is_empty() {
+            self.playlists = crate::library::playlists(&self.spotify_lists);
+            let said = if created.len() == 1 {
+                let (card, count, missing) = &created[0];
+                if *missing > 0 {
+                    format!("Imported \u{201c}{}\u{201d} ({}; {missing} missing skipped)", card.name, songs_said(*count))
+                } else {
+                    format!("Imported \u{201c}{}\u{201d} ({})", card.name, songs_said(*count))
+                }
+            } else {
+                let total_songs: usize = created.iter().map(|(_, n, _)| *n).sum();
+                format!("Imported {} playlists ({})", created.len(), songs_said(total_songs))
+            };
+            let first = created[0].0.clone();
+            let card = self.playlists.iter().find(|c| c.id == first.id).cloned().unwrap_or(first);
+            self.open(ctx, Nav::Playlist(card));
+            self.toast = Some((std::time::Instant::now(), said));
+        } else if let Some(err) = first_err {
+            self.toast = Some((std::time::Instant::now(), err));
         }
     }
 
@@ -8688,8 +8950,15 @@ fn share_popover(ui: &mut Ui, seen: &crate::ShareSeen, expiry: &mut crate::share
     let mut act = None;
     ui.set_min_width(240.0);
     if seen.kept == 0 {
-        let why = if seen.skipped > 0 { "Only your own files are here, and those aren't uploaded as links. Sharing them as a folder comes next." } else { "Nothing here to share yet." };
+        let why = if seen.skipped > 0 { "Only your own files are here, and those aren't uploaded as links. Export them as a portable folder instead." } else { "Nothing here to share yet." };
         ui.add(Label::new(RichText::new(why).color(p.dim)).wrap());
+        if seen.skipped > 0 {
+            ui.add_space(6.0);
+            if chip(ui, "Export folder", true) {
+                ui.close();
+                return Some(Act::ExportFolder);
+            }
+        }
         return None;
     }
     ui.add_enabled_ui(!seen.busy, |ui| {
