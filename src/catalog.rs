@@ -300,6 +300,49 @@ pub fn album(id: &str) -> Option<(Card, Vec<Track>)> {
     Some((card, tracks))
 }
 
+/// The album a release's title says its song is from: "COUNT UP (from GTAVI: The
+/// Album)" is from "GTAVI: The Album". A song put out on its own ahead of its album is
+/// often named so, as is its one-song release.
+pub fn said_from(title: &str) -> Option<String> {
+    let lower = title.to_lowercase();
+    let (at, close) = [("(from ", ')'), ("[from ", ']')].iter().find_map(|(open, close)| lower.find(open).map(|at| (at + open.len(), *close)))?;
+    let rest = title.get(at..)?;
+    let from = rest.split(close).next()?.trim().trim_matches(|c| c == '"' || c == '\'' || c == '\u{201c}' || c == '\u{201d}').trim();
+    (crate::lyrics::norm(from).len() > 1).then(|| from.to_owned())
+}
+
+/// Whether an album is a one-song release of `song`: named after it (brackets aside,
+/// as "COUNT UP (from GTAVI: The Album)" is after "COUNT UP"), or saying which album
+/// the song is from.
+pub fn is_single_of(album: &str, song: &str) -> bool {
+    said_from(album).is_some() || crate::lyrics::norm(album) == crate::lyrics::norm(song)
+}
+
+/// Of `found` (a search's songs), `song` by `artist` on an album of more than itself:
+/// none of its one-song releases (see `is_single_of`), the album named `from` first
+/// when one is (its name holding the other's, letters and digits alone), else the
+/// first as found.
+pub fn on_its_album(song: &str, artist: &str, from: &str, found: &[Track]) -> Option<Track> {
+    let want = crate::lyrics::norm(song);
+    let lead = credited(artist).last().map(|n| crate::lyrics::norm(n)).unwrap_or_default();
+    if want.is_empty() || lead.is_empty() {
+        return None;
+    }
+    let by = |t: &Track| t.credits.iter().map(|c| crate::lyrics::norm(&c.0)).chain([crate::lyrics::norm(&t.artists)]).any(|c| same_artist(&c, &lead) || c.starts_with(&lead));
+    let copies: Vec<&Track> = found.iter().filter(|t| crate::lyrics::norm(&t.name) == want && !t.album_id.is_empty() && !is_single_of(&t.album, song) && by(t)).collect();
+    let from = crate::lyrics::norm(from);
+    let named = |t: &&&Track| {
+        let album = crate::lyrics::norm(&t.album);
+        from.len() > 2 && (album.contains(&from) || from.contains(&album))
+    };
+    copies.iter().find(named).or(copies.first()).map(|t| (*t).clone())
+}
+
+/// The catalogue's songs for a search, as it gives them (one request).
+pub fn songs_found(query: &str) -> Vec<Track> {
+    list(&get(&format!("search?q={}&limit=10", encode(query)))).filter_map(|v| track(v, None)).collect()
+}
+
 /// The catalogue's record of a song known by artist and title: which album it is on,
 /// its cover and its length.
 pub fn find(artist: &str, title: &str) -> Option<Track> {
@@ -512,6 +555,44 @@ pub fn around(cur: &Track, turn: usize) -> (Vec<Track>, Vec<Track>) {
 
 #[cfg(test)]
 mod tests {
+    fn copy(name: &str, artists: &str, album: &str, album_id: &str) -> Track {
+        Track { uri: format!("deezer:{album_id}{name}"), name: name.into(), artists: artists.into(), album: album.into(), album_id: album_id.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn a_title_says_which_album_its_song_is_from() {
+        assert_eq!(super::said_from("COUNT UP (from GTAVI: The Album)").as_deref(), Some("GTAVI: The Album"));
+        assert_eq!(super::said_from("Song [From \"The Movie\"]").as_deref(), Some("The Movie"));
+        assert_eq!(super::said_from("Song (From \u{201c}Show\u{201d}) - Remix").as_deref(), Some("Show"));
+        for none in ["COUNT UP", "Far From Home", "Song (feat. From)", "Song (from )", "from me (to you)"] {
+            assert_eq!(super::said_from(none), None, "{none}");
+        }
+        assert!(super::is_single_of("COUNT UP (from GTAVI: The Album)", "COUNT UP (from GTAVI: The Album)"));
+        assert!(super::is_single_of("Count Up", "COUNT UP"));
+        assert!(!super::is_single_of("Grand Theft Auto VI: The Album", "COUNT UP"));
+    }
+
+    // As Deezer answered "Gunna COUNT UP" (2026-11-27), the copies of the song, the
+    // one-song release among them, and a song of the same name by someone else.
+    #[test]
+    fn a_song_put_out_ahead_of_its_album_opens_the_album() {
+        let found = [
+            copy("COUNT UP (from GTAVI: The Album)", "Gunna", "COUNT UP (from GTAVI: The Album)", "1148544241"),
+            copy("Count Up (feat. Manning Allor)", "RewindRaps", "You Gunna Help Us Out 3", "1122758892"),
+            copy("COUNT UP", "Gunna", "Grand Theft Auto VI: The Album", "1119883012"),
+            copy("COUNT UP", "Gunna", "Grand Theft Auto VI: The Album (Deluxe Edition)", "1152002071"),
+        ];
+        let on = |from: &str| super::on_its_album("COUNT UP (from GTAVI: The Album)", "Gunna, Grand Theft Auto VI", from, &found).map(|t| t.album_id);
+        assert_eq!(on("GTAVI: The Album").as_deref(), Some("1119883012"));
+        assert_eq!(on("").as_deref(), Some("1119883012"));
+        // The album named, when the search has it later.
+        let named = [found[3].clone(), copy("COUNT UP", "Gunna", "Some Compilation", "9"), found[2].clone()];
+        assert_eq!(super::on_its_album("COUNT UP", "Gunna", "Grand Theft Auto VI: The Album (Deluxe Edition)", &named).map(|t| t.album_id).as_deref(), Some("1152002071"));
+        // Only its one-song release, or another's song: none.
+        assert!(super::on_its_album("COUNT UP", "Gunna", "", &found[..2]).is_none());
+        assert!(super::on_its_album("COUNT UP", "Someone Else", "", &found).is_none());
+    }
+
     use super::*;
 
     #[test]
