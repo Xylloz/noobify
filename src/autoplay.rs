@@ -90,6 +90,11 @@ impl Picks {
         self.reserve.len()
     }
 
+    /// The songs waiting, by uri.
+    pub fn waiting_uris(&self) -> impl Iterator<Item = &str> {
+        self.reserve.iter().map(|t| t.uri.as_str())
+    }
+
     #[cfg(test)]
     pub fn reserve(&self) -> impl Iterator<Item = &Track> {
         self.reserve.iter()
@@ -134,6 +139,31 @@ impl Picks {
             }
         }
         None
+    }
+
+    /// Smart shuffle's pick for a place (see `player::State::smart_fill`): of the songs
+    /// waiting that `may` lets through here, the one `score` puts furthest ahead (the
+    /// first of equals), among those `best` lets through too where there are any.
+    /// Those `ok` doesn't let through, or heard lately, go for good; the others stay,
+    /// in their order, for another place.
+    pub fn take_best(&mut self, ok: impl Fn(&Track) -> bool, may: impl Fn(&Track) -> bool, best: impl Fn(&Track) -> bool, score: impl Fn(&Track) -> f32) -> Option<Track> {
+        let recent = &self.recent;
+        self.reserve.retain(|t| ok(t) && !recent.iter().any(|u| *u == t.uri));
+        let pick = |only: bool| {
+            let mut found: Option<(usize, f32)> = None;
+            for (i, t) in self.reserve.iter().enumerate() {
+                if !may(t) || (only && !best(t)) {
+                    continue;
+                }
+                let s = score(t);
+                if found.is_none_or(|(_, top)| s > top) {
+                    found = Some((i, s));
+                }
+            }
+            found.map(|(i, _)| i)
+        };
+        let i = pick(true).or_else(|| pick(false))?;
+        self.reserve.remove(i)
     }
 
     /// Songs picked that Next up made way with (the listener queued their own): they

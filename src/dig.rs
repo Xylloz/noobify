@@ -237,10 +237,22 @@ fn artist_kinds_file() -> std::path::PathBuf {
 /// The families of sound an artist makes, 0 to 1 each and summing to 1 (or all 0
 /// when nothing says): from the names of the playlists people file them in, looked
 /// up once and remembered.
+static KNOWN_KINDS: std::sync::Mutex<Option<std::collections::HashMap<String, [f32; 7]>>> = std::sync::Mutex::new(None);
+
+fn read_kinds() -> std::collections::HashMap<String, [f32; 7]> {
+    std::fs::read(artist_kinds_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// An artist's families of sound (see `artist_families`) as already known here: never
+/// looked up.
+pub fn artist_families_known(artist: &str) -> Option<[f32; 7]> {
+    KNOWN_KINDS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(read_kinds).get(&crate::lyrics::norm(artist)).copied()
+}
+
 pub fn artist_families(artist: &str) -> [f32; 7] {
-    static KNOWN: std::sync::Mutex<Option<std::collections::HashMap<String, [f32; 7]>>> = std::sync::Mutex::new(None);
+    use KNOWN_KINDS as KNOWN;
     let key = crate::lyrics::norm(artist);
-    let read = || std::fs::read(artist_kinds_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let read = read_kinds;
     // One look-up per artist at a time: another asking meanwhile waits for it.
     static ASKING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     static DONE: std::sync::Condvar = std::sync::Condvar::new();

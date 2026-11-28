@@ -89,7 +89,15 @@ struct Smart {
     /// The list's songs batches were asked for this run: each is asked about once,
     /// so the suggestions follow the whole list, not only the song playing.
     seeds: std::collections::HashSet<String>,
+    /// The artists of the last few seeds (boiled down), so the next is by another.
+    seed_artists: std::collections::VecDeque<String>,
+    /// How far ahead each song waiting goes, by uri (see `shuffle::fit`): judged as its
+    /// batch came. One not judged goes in its batch's order, behind those judged new.
+    fit: std::collections::HashMap<String, f32>,
 }
+
+/// How many seeds' artists smart shuffle steers the next seed away from.
+const SEED_ARTISTS: usize = 4;
 
 impl State {
     pub fn current(&self) -> Option<&Track> {
@@ -252,10 +260,15 @@ impl State {
     }
 
     /// Smart shuffle's suggestions mixed into the next `shuffle::WINDOW` songs to come
-    /// (after the listener's own queue), one after every three or four of the list's,
+    /// (after the listener's own queue), one after every two or three of the list's,
     /// from autoplay's songs waiting unseen: never anything asked for. Each goes in the
-    /// queue just after the song it follows. True when a place is still wanting one
-    /// and none is waiting: a batch would be asked for, as the next song starts.
+    /// queue just after the song it follows. For each place, of those waiting: none
+    /// already in the queue (by uri, or as the same song from elsewhere: see
+    /// `shuffle::song_key`), none by an artist already suggested in the window, and,
+    /// where one is waiting that can be, none by the artist of the song before it or
+    /// after; of those, the one `shuffle::fit` puts first (new to the listener, like the
+    /// list). True when a place is still wanting one and none is waiting: a batch would
+    /// be asked for, as the next song starts.
     fn smart_fill(&mut self, unwanted: &dyn Fn(&Track) -> bool) -> bool {
         if !self.smart_active() {
             return false;
@@ -265,6 +278,8 @@ impl State {
         // The list's songs heard since the last suggestion, this one counted: read from
         // the play order, so every fill agrees on where the next one goes.
         let mut run = self.order.get(..=self.at).unwrap_or_default().iter().rev().map(|&i| &self.queue[i]).take_while(|t| !self.smart.songs.contains(&t.uri)).filter(|t| self.of_list(t)).count();
+        // The songs of the queue as songs, read once a place wants one.
+        let mut songs: Option<std::collections::HashSet<(String, String)>> = None;
         let mut p = 0;
         loop {
             let base = self.at + 1;
@@ -280,14 +295,37 @@ impl State {
                     run += 1;
                 }
             }
-            // Three songs of the list or four, as the song before the place has it (the
-            // same for every fill).
-            let gap = 3 + (t.uri.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32)) & 1) as usize;
+            let gap = crate::shuffle::gap_after(t);
             // (Between two of the list's songs only: after the last, autoplay's own.)
             let next = self.order.get(base + p + 1).and_then(|&i| self.queue.get(i));
             if p >= ahead && run >= gap && p + 1 < end && next.is_some_and(|n| self.of_list(n)) {
+                let (before, after) = (crate::shuffle::artist_of(t), next.map(crate::shuffle::artist_of).unwrap_or_default());
                 let have: std::collections::HashSet<String> = self.queue.iter().map(|t| t.uri.clone()).collect();
-                let Some(t) = self.picks.take(|t| !have.contains(&t.uri) && !unwanted(t)) else { return true };
+                let songs = songs.get_or_insert_with(|| self.queue.iter().map(crate::shuffle::song_key).filter(|k| !k.0.is_empty() && !k.1.is_empty()).collect());
+                // Artists suggested in the window already: one song each.
+                let shown: std::collections::HashSet<String> = self.order[base..(base + end).min(self.order.len())].iter().map(|&i| &self.queue[i]).filter(|t| self.smart.songs.contains(&t.uri)).map(crate::shuffle::artist_of).filter(|a| !a.is_empty()).collect();
+                let fit = &self.smart.fit;
+                let picked = self.picks.take_best(
+                    |c| {
+                        let k = crate::shuffle::song_key(c);
+                        !have.contains(&c.uri) && (k.0.is_empty() || k.1.is_empty() || !songs.contains(&k)) && !unwanted(c)
+                    },
+                    |c| {
+                        let a = crate::shuffle::artist_of(c);
+                        a.is_empty() || !shown.contains(&a)
+                    },
+                    |c| {
+                        let a = crate::shuffle::artist_of(c);
+                        a.is_empty() || (a != before && a != after)
+                    },
+                    |c| fit.get(&c.uri).copied().unwrap_or(0.0),
+                );
+                let Some(t) = picked else { return true };
+                let k = crate::shuffle::song_key(&t);
+                if !k.0.is_empty() && !k.1.is_empty() {
+                    songs.insert(k);
+                }
+                self.smart.fit.remove(&t.uri);
                 self.suggest_at(base + p + 1, t);
                 run = 0;
                 p += 1;
@@ -312,22 +350,70 @@ impl State {
         self.order.insert(at, pos);
     }
 
-    /// The song a batch of suggestions is asked for: the next of the list's to come
-    /// not asked about yet this run (else the song playing, else the next again).
+    /// The song a batch of suggestions is asked for: of the list's songs to come (then
+    /// the song playing) not asked about yet this run, and not skipped lately where
+    /// there are any, the next by the artist seeded longest ago (or not lately at all).
+    /// Once all were asked about, round again the same way.
     fn smart_seed(&mut self) -> Option<Track> {
         let list: Vec<usize> = self.upcoming().into_iter().filter(|&i| self.queue.get(i).is_some_and(|t| self.of_list(t))).collect();
         let cur = self.index.filter(|&i| self.queue.get(i).is_some_and(|t| self.of_list(t)));
-        let fresh = list.iter().copied().chain(cur).find(|&i| !self.smart.seeds.contains(&self.queue[i].uri));
-        let i = match fresh {
+        let all: Vec<usize> = list.into_iter().chain(cur).collect();
+        let skips = |i: usize| self.hints.get(&self.queue[i].uri).map_or(0, |h| h.skips);
+        // The artist seeded longest ago (or not lately at all) first.
+        let lately = |i: usize| {
+            let a = crate::shuffle::artist_of(&self.queue[i]);
+            self.smart.seed_artists.iter().rposition(|s| *s == a).map_or(-1, |p| p as i64)
+        };
+        let choose = |from: &[usize]| {
+            let unskipped: Vec<usize> = from.iter().copied().filter(|&i| skips(i) == 0).collect();
+            let from = if unskipped.is_empty() { from.to_vec() } else { unskipped };
+            from.iter().copied().min_by_key(|&i| lately(i))
+        };
+        let fresh: Vec<usize> = all.iter().copied().filter(|&i| !self.smart.seeds.contains(&self.queue[i].uri)).collect();
+        let i = match choose(&fresh) {
             Some(i) => i,
             None => {
                 self.smart.seeds.clear();
-                list.first().copied().or(cur)?
+                choose(&all)?
             }
         };
         let seed = self.queue[i].clone();
         self.smart.seeds.insert(seed.uri.clone());
+        let artist = crate::shuffle::artist_of(&seed);
+        if !artist.is_empty() {
+            self.smart.seed_artists.push_back(artist);
+            while self.smart.seed_artists.len() > SEED_ARTISTS {
+                self.smart.seed_artists.pop_front();
+            }
+        }
         Some(seed)
+    }
+
+    /// The artists of the list's songs (boiled down: see `shuffle::artist_of`), for
+    /// judging how like it a batch is (see `shuffle::judge`).
+    pub fn list_artists(&self) -> std::collections::HashSet<String> {
+        self.queue.iter().filter(|t| self.of_list(t)).map(crate::shuffle::artist_of).filter(|a| !a.is_empty()).collect()
+    }
+
+    /// How far ahead the songs of a batch go (see `shuffle::judge`), kept for when they
+    /// are mixed in; only for songs still waiting.
+    /// (Given as the batch comes, before it waits: those of earlier batches no longer
+    /// waiting are let go.)
+    pub fn note_fit(&mut self, fit: std::collections::HashMap<String, f32>) {
+        let waiting: std::collections::HashSet<&str> = self.picks.waiting_uris().collect();
+        self.smart.fit.retain(|uri, _| waiting.contains(uri.as_str()));
+        self.smart.fit.extend(fit);
+    }
+
+    /// Smart shuffle was just turned on by the listener: when the songs waiting can't
+    /// fill the places to come, a batch is asked for at once, not only as the next song
+    /// starts (within autoplay's own bounds: one on its way, `GAP_MS` apart). Not while
+    /// listening along (`alone` false).
+    pub fn smart_turned_on(&mut self, alone: bool, now: u64, unwanted: &dyn Fn(&Track) -> bool) -> Option<crate::autoplay::Ask> {
+        if !alone || !self.smart_active() {
+            return None;
+        }
+        self.smart_want(now, unwanted)
     }
 
     /// A new shuffled order: the song playing, then everything else, every one once,
@@ -610,10 +696,12 @@ impl State {
         if !self.smart_fill(unwanted) || self.picks.reserved() > 0 {
             return None;
         }
+        let artists_before = self.smart.seed_artists.clone();
         let seed = self.smart_seed()?;
         // (Songs of the list are still to come: never "nothing left".)
         if !self.picks.may_ask(&seed.uri, false, now) {
             self.smart.seeds.remove(&seed.uri);
+            self.smart.seed_artists = artists_before;
             return None;
         }
         Some(self.picks.asked(seed, now))
@@ -1342,8 +1430,15 @@ impl PlayerHandle {
         if let Some(hints) = hints {
             s.hints = hints;
         }
+        let was = s.smart();
         s.cycle_shuffle(&crate::dig::unwanted);
+        // Turned on by the listener: songs like the list asked for now if none wait.
+        let ask = (!was && s.smart()).then(|| s.smart_turned_on(alone(), clock_ms(), &crate::dig::unwanted)).flatten();
         drop(s);
+        if let Some(ask) = ask {
+            crate::trace("autoplay: smart shuffle turned on; asking for more");
+            let _ = self.tx.send(Cmd::Picks(ask));
+        }
         self.remember();
     }
 
@@ -2427,8 +2522,18 @@ impl Engine {
             let (on, alone) = (autoplay_on(), alone());
             let came = found.len();
             let gated = !picks_open(&ask.seed.uri);
+            // Smart shuffle's: judged against the list before they are mixed in (read
+            // from what is kept here only).
+            let list = alone.then(|| {
+                let s = state.locked();
+                s.smart().then(|| s.list_artists())
+            }).flatten();
+            let fit = list.map(|list| crate::shuffle::judge(&found, &list, crate::now_secs()));
             let (again, said, held) = {
                 let mut s = state.locked();
+                if let Some(fit) = fit {
+                    s.note_fit(fit);
+                }
                 let again = s.autoplay_answer(&ask, found, gated, on, alone, clock_ms(), &crate::dig::unwanted);
                 (again, s.autoplay_said(), s.picks.held_back())
             };
@@ -4092,7 +4197,8 @@ mod steady_ten {
     fn smart_shuffle_asks_only_as_a_song_starts() {
         let mut sim = smart_sim(40, 3_000);
         assert!(sim.s.smart() && sim.s.shuffle());
-        // Turned on with nothing waiting: nothing is asked (only a song starting asks).
+        // Turned on with nothing waiting (not by the listener here, so not asking at
+        // once: see `smart_turned_on`): nothing is asked.
         assert!(!sim.s.picks.asking());
         // The queue drawn, read and scrolled many times over asks nothing either.
         for _ in 0..100 {
@@ -4104,11 +4210,11 @@ mod steady_ten {
         assert_eq!(sim.asks.len(), 1);
         assert!(sim.flying[0].1.seed.uri.starts_with('l'));
         sim.tick(3_000);
-        // Mixed in: one after every three or four of the list's songs, none side by side.
+        // Mixed in: one after every two or three of the list's songs, none side by side.
         let at = suggestions_ahead(&sim);
-        assert!(at.len() >= 2, "{at:?} in {:?}", sim.coming());
-        assert!(at.windows(2).all(|w| w[1] - w[0] >= 4), "{at:?}");
-        assert!(at[0] >= 2, "{at:?}");
+        assert!(at.len() >= 6, "{at:?} in {:?}", sim.coming());
+        assert!(at.windows(2).all(|w| w[1] - w[0] >= 3), "{at:?}");
+        assert!(at[0] >= 1, "{at:?}");
         // Every one of the list's songs is still there, once.
         let mut want: Vec<String> = (0..40).map(|i| format!("l{i}")).collect();
         want.sort();
@@ -4139,7 +4245,7 @@ mod steady_ten {
 
     #[test]
     fn smart_shuffle_asks_about_a_batch_for_every_forty_songs_heard() {
-        // Heard out, three minutes each: a batch of twelve lasts some forty songs.
+        // Heard out, three minutes each: a batch of twelve lasts some thirty-five songs.
         let mut sim = smart_sim(120, 3_000);
         sim.started();
         let mut seeds = Vec::new();
@@ -4154,8 +4260,8 @@ mod steady_ten {
                 assert!(!suggestions_ahead(&sim).is_empty(), "song {n}: {:?}", sim.coming());
             }
         }
-        // 120 songs of the list, about 36 suggestions: three or four batches, no more.
-        assert!((2..=5).contains(&sim.asks.len()), "{:?}", sim.asks);
+        // 120 songs of the list, about 48 suggestions: four or five batches, no more.
+        assert!((2..=6).contains(&sim.asks.len()), "{:?}", sim.asks);
         // Each batch for another of the list's songs.
         seeds.dedup();
         let distinct: HashSet<&String> = seeds.iter().collect();
@@ -4234,9 +4340,9 @@ mod steady_ten {
     }
 
     #[test]
-    fn suggestions_keep_three_or_four_apart_however_often_filled() {
+    fn suggestions_keep_two_or_three_apart_however_often_filled() {
         // Turned on with songs waiting (filled then), then the song starts (filled
-        // again), then song after song: always three or four of the list in between.
+        // again), then song after song: always two or three of the list in between.
         let mut sim = Sim::new(Way::Steady, 3_000);
         sim.s.queue = (0..60).map(|i| song(&format!("l{i}"))).collect();
         sim.s.picks.keep_first((0..40).map(|i| song(&format!("x{i}"))).collect());
@@ -4249,12 +4355,12 @@ mod steady_ten {
                 sim.skip();
             }
             let at = suggestions_ahead(&sim);
-            assert!(at.windows(2).all(|w| (4..=5).contains(&(w[1] - w[0]))), "song {n}: {at:?}");
+            assert!(at.windows(2).all(|w| (3..=4).contains(&(w[1] - w[0]))), "song {n}: {at:?}");
         }
-        // Over the whole play order, none closer than three of the list's songs.
+        // Over the whole play order, none closer than two of the list's songs.
         let marks: Vec<usize> = sim.s.order.iter().enumerate().filter(|(_, i)| sim.s.suggested(&sim.s.queue[**i].uri)).map(|(p, _)| p).collect();
-        assert!(marks.len() >= 8, "{marks:?}");
-        assert!(marks[0] >= 3 && marks.windows(2).all(|w| (4..=5).contains(&(w[1] - w[0]))), "{marks:?}");
+        assert!(marks.len() >= 12, "{marks:?}");
+        assert!(marks[0] >= 2 && marks.windows(2).all(|w| (3..=4).contains(&(w[1] - w[0]))), "{marks:?}");
     }
 
     #[test]
@@ -4271,5 +4377,186 @@ mod steady_ten {
         // Another waiting takes its place; nothing asked.
         assert_eq!(suggestions_ahead(&sim).len(), count);
         assert_eq!(sim.asks.len(), 1);
+    }
+
+    /// A queue of `n` songs, the first playing, nothing else on.
+    fn plain_state(n: usize) -> State {
+        let mut s = Sim::new(Way::Steady, 0).s;
+        s.queue = (0..n).map(|i| song(&format!("t{i}"))).collect();
+        s
+    }
+
+    fn by(uri: &str, artist: &str, name: &str) -> Track {
+        Track { uri: uri.into(), artists: artist.into(), name: name.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn smart_shuffle_turned_on_asks_at_once_when_nothing_waits() {
+        let mut sim = Sim::new(Way::Steady, 3_000);
+        sim.s.queue = (0..40).map(|i| by(&format!("l{i}"), &format!("act{}", i % 4), &format!("song {i}"))).collect();
+        // Shuffle, then smart shuffle: the listener's click asks, one batch, for one of the list's.
+        let un = |_: &Track| false;
+        sim.s.cycle_shuffle(&un);
+        sim.s.cycle_shuffle(&un);
+        let ask = sim.s.smart_turned_on(true, 0, &un).expect("asked at once");
+        assert!(ask.seed.uri.starts_with('l') && sim.s.picks.asking());
+        // Clicked off and on again at once: still one on its way, nothing more asked.
+        sim.s.set_smart(false, &un);
+        sim.s.set_smart(true, &un);
+        assert!(sim.s.smart_turned_on(true, 1_000, &un).is_none());
+        // The batch comes: mixed in at once, before any song starts.
+        sim.ask(ask);
+        sim.tick(3_000);
+        assert!(suggestions_ahead(&sim).len() >= 6, "{:?}", sim.coming());
+        // Off and on again within GAP_MS, the batch used up: not asked again yet.
+        sim.s.picks.new_run();
+        sim.s.set_smart(false, &un);
+        sim.s.set_smart(true, &un);
+        assert!(sim.s.smart_turned_on(true, GAP_MS - 1, &un).is_none());
+        // Listening along: never.
+        assert!(sim.s.smart_turned_on(false, 10 * GAP_MS, &un).is_none());
+        // With songs waiting enough for the places to come: nothing asked.
+        let mut s = plain_state(40);
+        s.picks.keep_first((0..30).map(|i| song(&format!("x{i}"))).collect());
+        s.set_smart(true, &un);
+        assert!(s.smart_turned_on(true, 0, &un).is_none() && !s.picks.asking());
+    }
+
+    #[test]
+    fn a_suggestion_already_in_the_list_from_elsewhere_is_left_out() {
+        let mut s = plain_state(0);
+        s.queue = (0..20).map(|i| by(&format!("spotify:track:{i}"), &format!("act{}", i % 4), &format!("Song {i}"))).collect();
+        // The same songs as uploads ("Artist - Song (Official Video)"), and new ones.
+        let mut waiting: Vec<Track> = (0..20).map(|i| by(&format!("youtube:v{i}"), "Some Channel", &format!("act{} - Song {i} (Official Video)", i % 4))).collect();
+        waiting.extend((0..20).map(|i| by(&format!("youtube:new{i}"), &format!("new{i}"), &format!("Other {i}"))));
+        s.picks.keep_first(waiting);
+        s.set_smart(true, &|_| false);
+        let suggested: Vec<String> = s.queue.iter().filter(|t| s.suggested(&t.uri)).map(|t| t.uri.clone()).collect();
+        assert!(!suggested.is_empty());
+        assert!(suggested.iter().all(|u| u.starts_with("youtube:new")), "{suggested:?}");
+    }
+
+    #[test]
+    fn new_songs_come_before_ones_heard_lately_or_saved() {
+        let mut s = plain_state(40);
+        let waiting: Vec<Track> = (0..12).map(|i| song(&format!("x{i}"))).collect();
+        s.picks.keep_first(waiting);
+        // Judged as their batch came: the first six heard lately or saved, the rest new.
+        let now = 100 * 86_400;
+        let fit = (0..12).map(|i| {
+            let known = crate::shuffle::Known { last: (i < 3).then_some(now - 86_400), saved: (3..6).contains(&i), like: 0.0 };
+            (format!("x{i}"), crate::shuffle::fit(&known, now))
+        });
+        s.note_fit(fit.collect());
+        s.set_smart(true, &|_| false);
+        let order: Vec<String> = s.upcoming().into_iter().map(|i| s.queue[i].uri.clone()).filter(|u| u.starts_with('x')).collect();
+        assert!(order.len() >= 6, "{order:?}");
+        let first: Vec<usize> = order.iter().take(6).map(|u| u[1..].parse().unwrap()).collect();
+        assert!(first.iter().all(|&i| i >= 6), "new ones first: {order:?}");
+        // One heard over two months ago is new again; like the list, further ahead.
+        let old = crate::shuffle::Known { last: Some(now - crate::shuffle::FRESH_AFTER - 1), ..Default::default() };
+        let like = crate::shuffle::Known { like: 1.0, ..Default::default() };
+        let heard = crate::shuffle::Known { last: Some(now), like: 1.0, ..Default::default() };
+        assert!(crate::shuffle::fit(&like, now) > crate::shuffle::fit(&old, now));
+        assert!(crate::shuffle::fit(&old, now) > crate::shuffle::fit(&heard, now));
+    }
+
+    #[test]
+    fn suggestions_are_not_by_the_artist_beside_them_nor_twice_in_the_window() {
+        let mut s = plain_state(0);
+        s.queue = (0..40).map(|i| by(&format!("l{i}"), &format!("act{}", i % 4), &format!("song {i}"))).collect();
+        // Waiting: many by the list's own artists, a few by others (one twice).
+        let mut waiting: Vec<Track> = (0..24).map(|i| by(&format!("x{i}"), &format!("act{}", i % 4), &format!("x song {i}"))).collect();
+        waiting.extend((0..8).map(|i| by(&format!("o{i}"), &format!("other{}", i.min(6)), &format!("o song {i}"))));
+        s.picks.keep_first(waiting);
+        s.set_smart(true, &|_| false);
+        let up: Vec<&Track> = s.upcoming().into_iter().take(crate::shuffle::WINDOW).map(|i| &s.queue[i]).collect();
+        let artist = |t: &Track| crate::shuffle::artist_of(t);
+        let mut seen = HashSet::new();
+        for (p, t) in up.iter().enumerate().filter(|(_, t)| s.suggested(&t.uri)) {
+            assert!(seen.insert(artist(t)), "{} twice in the window", artist(t));
+            if p > 0 {
+                assert_ne!(artist(up[p - 1]), artist(t), "after {}", up[p - 1].uri);
+            }
+            if let Some(n) = up.get(p + 1) {
+                assert_ne!(artist(n), artist(t), "before {}", n.uri);
+            }
+        }
+        assert!(seen.len() >= 6, "{seen:?}");
+    }
+
+    #[test]
+    fn the_seed_is_a_song_of_the_list_not_skipped_and_by_another_artist_each_time() {
+        let mut sim = Sim::new(Way::Steady, 0);
+        sim.s.queue = (0..20).map(|i| by(&format!("l{i}"), &format!("act{}", i % 4), &format!("song {i}"))).collect();
+        sim.s.set_shuffle(true);
+        // Every song by act0 skipped often.
+        for t in &sim.s.queue {
+            let skips = if t.artists == "act0" { 5 } else { 0 };
+            sim.s.hints.insert(t.uri.clone(), crate::shuffle::Hint { artist: t.artists.clone(), skips, last: None });
+        }
+        let mut artists = Vec::new();
+        for _ in 0..6 {
+            let seed = sim.s.smart_seed().unwrap();
+            assert_ne!(seed.artists, "act0", "skipped often: {}", seed.uri);
+            artists.push(seed.artists);
+        }
+        // Round the list's other artists in turn.
+        assert!(artists.windows(3).all(|w| w[0] != w[1] && w[1] != w[2] && w[0] != w[2]), "{artists:?}");
+    }
+
+    #[test]
+    fn gap_ms_blocked_ask_rolls_back_seeds_and_seed_artists() {
+        let mut s = plain_state(0);
+        s.queue = (0..40).map(|i| by(&format!("l{i}"), &format!("act{}", i % 4), &format!("song {i}"))).collect();
+        let un = |_: &Track| false;
+        s.set_smart(true, &un);
+        let ask1 = s.smart_turned_on(true, 0, &un).expect("initial ask with empty reserve");
+        // Answer with a single track so it is consumed into the window, leaving reserve empty
+        // while the window still wants more suggestions.
+        assert!(s.autoplay_answer(&ask1, vec![by("fresh0", "Fresh0", "Fresh Track 0")], false, true, true, 1_000, &un).is_none());
+        assert_eq!(s.picks.reserved(), 0);
+        let seeds_before = s.smart.seeds.clone();
+        let artists_before = s.smart.seed_artists.clone();
+        assert_eq!(seeds_before.len(), 1);
+        assert_eq!(artists_before.len(), 1);
+        // Within GAP_MS, may_ask rejects: neither seeds nor seed_artists may mutate.
+        assert!(s.smart_turned_on(true, GAP_MS - 1, &un).is_none());
+        assert_eq!(s.smart.seeds, seeds_before, "GAP_MS-blocked ask must roll back seeds");
+        assert_eq!(s.smart.seed_artists, artists_before, "GAP_MS-blocked ask must roll back seed_artists");
+        // Once GAP_MS passes, the next ask succeeds and records the new seed and artist.
+        let ask2 = s.smart_turned_on(true, GAP_MS, &un).expect("ask succeeds once GAP_MS elapsed");
+        assert_ne!(ask2.seed.uri, ask1.seed.uri);
+        assert!(s.smart.seeds.contains(&ask2.seed.uri));
+        assert_eq!(s.smart.seed_artists.len(), artists_before.len() + 1);
+    }
+
+    #[test]
+    fn smart_fill_places_at_most_one_cross_platform_copy_in_a_single_pass() {
+        let mut s = plain_state(0);
+        s.queue = (0..40).map(|i| by(&format!("l{i}"), &format!("act{}", i % 4), &format!("Song {i}"))).collect();
+        // Reserve holds a Spotify copy and a YouTube upload of the same song (different
+        // channel/artists strings so `shown` alone would not dedupe them), plus other tracks.
+        let mut waiting = vec![
+            by("spotify:track:dup", "Dup Artist", "Same Song"),
+            by("youtube:dup", "Some Channel", "Dup Artist - Same Song (Official Video)"),
+        ];
+        waiting.extend((0..12).map(|i| by(&format!("spotify:track:other{i}"), &format!("Other{i}"), &format!("Other Song {i}"))));
+        s.picks.keep_first(waiting);
+        s.set_smart(true, &|_| false);
+        let placed_dups: Vec<String> = s.queue.iter().filter(|t| s.suggested(&t.uri) && (t.uri == "spotify:track:dup" || t.uri == "youtube:dup")).map(|t| t.uri.clone()).collect();
+        assert_eq!(placed_dups.len(), 1, "at most one copy placed in a single pass: {placed_dups:?}");
+        assert!(!s.picks.reserve().any(|t| t.uri == "spotify:track:dup" || t.uri == "youtube:dup"), "other copy dropped from reserve");
+        // Empty-artist tracks with a generic title ("Intro") do not collide on song_key,
+        // and empty-artist seeds do not consume a seed_artists slot.
+        let mut s2 = plain_state(0);
+        s2.queue = std::iter::once(by("local:0", "", "Intro")).chain((1..40).map(|i| by(&format!("l{i}"), "", &format!("Track {i}")))).collect();
+        let mut waiting2 = vec![by("local:intro1", "", "Intro"), by("local:intro2", "", "Intro")];
+        waiting2.extend((0..10).map(|i| by(&format!("local:other{i}"), &format!("Other{i}"), &format!("Other {i}"))));
+        s2.picks.keep_first(waiting2);
+        s2.set_smart(true, &|_| false);
+        assert!(s2.suggested("local:intro1") && s2.suggested("local:intro2"), "empty-artist Intro tracks must not collide");
+        let _ = s2.smart_seed().unwrap();
+        assert!(s2.smart.seed_artists.is_empty(), "empty artist must not consume a seed_artists slot");
     }
 }
