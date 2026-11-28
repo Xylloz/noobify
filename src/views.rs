@@ -354,11 +354,13 @@ impl eframe::App for App {
         let focus = matches!(self.nav, Some(Nav::NowPlaying));
         // Painted before every tile, so it lights the backdrop behind them and never
         // washes over their contents.
-        if focus {
-            self.paint_ambient(ui);
+        // (It comes and goes with Now Playing, eased as the visualiser's way there is.)
+        let near = self.now_near(&ctx);
+        if near > 0.0 {
+            self.paint_ambient(ui, near);
         }
         let window = ui.max_rect().expand(half);
-        self.paint_wide_viz(ui, window, Depth::Behind);
+        self.paint_wide_viz(ui, window, Depth::Behind, window);
         let active = self.player.as_ref().is_some_and(|p| p.state.locked().playing);
         // The bar's controls stand 34 points tall; with the usual margins they would
         // overflow its 62 and the panel would cut off the tile's bottom edge.
@@ -491,8 +493,9 @@ impl eframe::App for App {
             }
         });
         // The visualiser across the app on its way between the pages and Now Playing,
-        // over them all, so it is seen the whole way (see `paint_wide_viz`).
-        self.paint_wide_viz(ui, window, Depth::Front);
+        // over the page, so it is seen the whole way (see `paint_wide_viz`): only over
+        // the page's own tile, never the bars or the panels beside it.
+        self.paint_wide_viz(ui, window, Depth::Front, page.response.rect.shrink(theme::GAP as f32 / 2.0));
         // Files dropped on the page of a list go into that list (see `file_drop`).
         if let Some(list) = self.open_list() {
             drop_target(ui, page.response.rect, &list);
@@ -561,16 +564,24 @@ impl App {
             }
         };
         self.paint_theme_backdrop(ui, area);
-        let faint = self.cover_shown();
+        let faint = self.cover_shown(ui.ctx());
         if faint > 0.0 {
             cover(ui, Color32::WHITE.gamma_multiply(faint));
         }
     }
 
     /// How strongly the song's cover is laid over the backdrop: faintly on Now
-    /// Playing (not on Midnight, which stays black), not at all elsewhere.
-    fn cover_shown(&self) -> f32 {
-        if matches!(self.nav, Some(Nav::NowPlaying)) { now_cover() } else { 0.0 }
+    /// Playing (not on Midnight, which stays black), not at all elsewhere, easing in
+    /// and out between the two (see `now_near`).
+    fn cover_shown(&self, ctx: &egui::Context) -> f32 {
+        now_cover() * self.now_near(ctx)
+    }
+
+    /// How near the app is to Now Playing, 0 on the pages and 1 there: the one curve
+    /// the visualiser across the app, the tiles over it, the cover behind and the glow
+    /// all move on as Now Playing opens or closes (see `wide_viz_near`).
+    fn now_near(&self, ctx: &egui::Context) -> f32 {
+        wide_viz_near(self.viz_forward(ctx))
     }
 
     /// Keeps the moving wallpaper (see `wallpaper`) told where the window is and
@@ -733,11 +744,12 @@ impl App {
 
     /// Now Playing mood lighting for the whole window: the cover's colours washed
     /// across the backdrop, and a glow from the bottom edge that swells with the bass.
-    fn paint_ambient(&self, ui: &Ui) {
+    /// `near` Now Playing (see `now_near`) it is that much of itself.
+    fn paint_ambient(&self, ui: &Ui, near: f32) {
         let area = ui.max_rect();
         let top = area.bottom() - area.height() * (0.3 + 0.25 * self.pulse);
-        let ink = theme::VizInk::on(theme::viz_ground(self.cover_shown(), false));
-        let glow = ink.color(spectrum_color(0.0)).gamma_multiply(0.1 + 0.3 * self.pulse);
+        let ink = theme::VizInk::on(theme::viz_ground(self.cover_shown(ui.ctx()), false));
+        let glow = ink.color(spectrum_color(0.0)).gamma_multiply((0.1 + 0.3 * self.pulse) * near);
         let mut mesh = egui::Mesh::default();
         for (at, color) in [(pos2(area.left(), area.bottom()), glow), (pos2(area.right(), area.bottom()), glow), (pos2(area.right(), top), Color32::TRANSPARENT), (pos2(area.left(), top), Color32::TRANSPARENT)] {
             mesh.colored_vertex(at, color);
@@ -755,21 +767,24 @@ impl App {
     /// There is only this one, drawn from one scene, wherever it is. As Now Playing
     /// opens it closes in from the window onto Now Playing's own place, growing to
     /// Now Playing's strength, and Now Playing then draws it as its own; as Now
-    /// Playing closes it opens back out. On the way it is drawn over the pages
-    /// (`Depth::Front`, after them), as Now Playing draws its own over its page, so
-    /// nothing on a page hides it at any moment; it sinks behind the tiles
-    /// (`Depth::Behind`, drawn before them) over the last of its way out, and rises
-    /// from there over the first of its way in (see `wide_viz_depths`).
-    fn paint_wide_viz(&mut self, ui: &mut Ui, area: Rect, depth: Depth) {
+    /// Playing closes it opens back out. On the way it passes from behind the tiles
+    /// (`Depth::Behind`, drawn before them) to over the page (`Depth::Front`, after
+    /// it, as Now Playing draws its own over its page), on the same curve its place
+    /// and strength move on (see `wide_viz_depths`). `clip` is where this depth may
+    /// draw: the window behind the tiles, only the page's tile over it. With no place
+    /// on Now Playing to go to (a video in Theater, no visualiser there) it stays
+    /// behind the tiles and fades.
+    fn paint_wide_viz(&mut self, ui: &mut Ui, area: Rect, depth: Depth, clip: Rect) {
         let ctx = ui.ctx().clone();
         let playing = self.demo || self.player.as_ref().is_some_and(|p| p.state.locked().playing);
         let on = self.viz_wide && self.viz_style != crate::scenes::OFF && playing && crate::in_view(&ctx);
         // How far it is in behind the pages: it fades as the song stops.
         let shown = ctx.animate_bool_with_time(egui::Id::unique("viz-across-the-app"), on, WIDE_EASE);
         // The tiles turn as solid as their words need over it as it comes in behind
-        // them, and back to themselves on Now Playing, where it is not behind them.
+        // them, and back to themselves on Now Playing, where it is not behind them:
+        // as solid as the share of it that is behind them.
         if depth == Depth::Behind {
-            theme::lit_tiles(shown * (1.0 - self.viz_forward(&ctx)));
+            theme::lit_tiles(shown * (1.0 - self.now_near(&ctx)));
         }
         if !self.viz_wide || self.viz_style == crate::scenes::OFF {
             return;
@@ -780,7 +795,7 @@ impl App {
         if now_playing && forward >= 1.0 {
             return;
         }
-        let (behind, front) = wide_viz_depths(forward);
+        let (behind, front) = wide_viz_depths(forward, self.np_viz_at.is_some());
         let weight = if depth == Depth::Behind { behind } else { front };
         if weight <= 0.0 {
             return;
@@ -790,7 +805,7 @@ impl App {
             return;
         }
         let mut lit = ui.new_child(egui::UiBuilder::new().max_rect(area));
-        lit.set_clip_rect(area);
+        lit.set_clip_rect(clip);
         lit.multiply_opacity(strength * weight);
         self.draw_now_viz(&lit, snap(ui, rect));
     }
@@ -808,7 +823,7 @@ impl App {
     /// `shown` leaves it; on Now Playing as Now Playing draws it, which is not at all
     /// while a video takes the page.
     fn wide_viz_at(&self, area: Rect, shown: f32, forward: f32) -> (Rect, f32) {
-        let k = egui::emath::easing::cubic_in_out(forward.clamp(0.0, 1.0));
+        let k = wide_viz_near(forward);
         let (np, np_strength) = match self.np_viz_at {
             Some(at) => (at, 1.0),
             None => (area, 0.0),
@@ -4300,13 +4315,18 @@ impl App {
     /// side by side when there are lyrics, a centred cover when there are none, and
     /// the visualiser along the bottom when this PC's audio can be captured.
     fn now_playing_ui(&mut self, ui: &mut Ui) {
-        let Some(player) = self.player.clone() else { return };
+        // (With nothing to show, its visualiser has no place here: see `paint_wide_viz`.)
+        let Some(player) = self.player.clone() else {
+            self.np_viz_at = None;
+            return;
+        };
         let (p, ctx) = (pal(), ui.ctx().clone());
         let (cur, playing, pos, voiced_now) = {
             let s = player.state.locked();
             (s.current().cloned(), s.playing || self.demo, s.position_ms(), s.voiced().map(str::to_owned))
         };
         let Some(t) = cur else {
+            self.np_viz_at = None;
             ui.centered_and_justified(|ui| ui.label(RichText::new("Nothing is playing. Double-click a song to start.").color(p.dim)));
             return;
         };
@@ -4388,19 +4408,26 @@ impl App {
         // window has focus: it doesn't come and go as the pointer leaves the window.)
         self.theater_lit = has_video && self.video_on && self.theater;
         let full = now_full(ui.available_rect_before_wrap());
-        // Without lyrics the visualiser gets more room; without a visualiser it gets none.
-        let viz_h = if theater || self.viz.is_none() || self.viz_style == crate::scenes::OFF { 0.0 } else { now_viz_height(full.height(), has_words) };
-        let top = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - viz_h - if viz_h > 0.0 { 18.0 } else { 0.0 }));
-        // Room above the cover and lyrics for their switches (Lyrics, Video, the look).
-        const SWITCHES: f32 = 36.0;
-        let top = Rect::from_min_max(pos2(top.left(), top.top() + SWITCHES), top.max);
-        let has_words = has_words && !(theater && top.width() < 760.0);
-        // Narrow windows stack the cover above the lyrics instead of beside them.
-        let stacked = has_words && top.width() < 620.0;
         // Tempo, key and samples each take a line under the artist when they are known.
         let facts = self.facts.as_ref().filter(|(uri, _)| *uri == t.uri).map(|(_, f)| f);
         let tempo = facts.and_then(|f| f.tempo.clone()).flatten();
         let (uses, used_by) = facts.and_then(|f| f.samples.clone()).unwrap_or_default();
+        // Without lyrics the visualiser gets more room; without a visualiser it gets none.
+        // The cover and the words under it come first: in a short window it gives way
+        // to them, and is left out when too little is left (see `now_viz_fit`).
+        let viz_h = if theater || self.viz.is_none() || self.viz_style == crate::scenes::OFF {
+            0.0
+        } else {
+            let text_h = now_text_h(false, !has_words as usize + !uses.is_empty() as usize + !used_by.is_empty() as usize);
+            now_viz_fit(full.height(), has_words, now_art_least(wide, has_words, has_words && full.width() < 620.0), text_h)
+        };
+        let top = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - viz_h - if viz_h > 0.0 { NOW_VIZ_GAP } else { 0.0 }));
+        // Room above the cover and lyrics for their switches (Lyrics, Video, the look).
+        const SWITCHES: f32 = NOW_SWITCHES;
+        let top = Rect::from_min_max(pos2(top.left(), top.top() + SWITCHES), top.max);
+        let has_words = has_words && !(theater && top.width() < 760.0);
+        // Narrow windows stack the cover above the lyrics instead of beside them.
+        let stacked = has_words && top.width() < 620.0;
         // (Tempo and key share the album's line, or take one of their own without it.)
         // Under the cover (no lyrics beside it) the text is centred, and a row can't be:
         // the album and the tempo each get their own line there from the first frame, not
@@ -4408,7 +4435,7 @@ impl App {
         let own_line = !has_words;
         let fact_lines = own_line as usize + !uses.is_empty() as usize + !used_by.is_empty() as usize;
         #[allow(non_snake_case)]
-        let TEXT_H: f32 = if theater { 58.0 } else { 84.0 + fact_lines as f32 * 19.0 };
+        let TEXT_H: f32 = now_text_h(theater, fact_lines);
         // Right-click the picture or the title for everything that can be done with it.
         let liked = self.is_liked(&t.uri);
         let mut song_pick = None;
@@ -4447,7 +4474,8 @@ impl App {
         let art = if stacked { Rect::from_min_size(info.min, vec2(side, art_h)) } else { Rect::from_min_size(pos2(info.center().x - side / 2.0, info.top()), vec2(side, art_h)) };
         // The switches always sit top right, in the room kept for them: the same place
         // in every layout, and while lyrics are being looked for.
-        let row = Rect::from_min_max(pos2(top.right() - 440.0, top.top() - 10.0 - 24.0), pos2(top.right(), top.top() - 10.0));
+        // (Never wider than the page: in a narrow one they stay inside its left edge.)
+        let row = Rect::from_min_max(pos2((top.right() - 440.0).max(top.left()), top.top() - 10.0 - 24.0), pos2(top.right(), top.top() - 10.0));
         let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Max)));
         corner.spacing_mut().item_spacing.x = 6.0;
         use crate::scenes::{LOOKS, OFF, place};
@@ -4874,7 +4902,7 @@ impl App {
             // behind everything.
             let area = ui.max_rect().expand2(vec2(8.0, 6.0));
             let area = Rect::from_min_max(pos2(area.left(), area.top() + area.height() * 0.35), area.max);
-            let ink = theme::VizInk::on(theme::viz_ground(self.cover_shown(), true));
+            let ink = theme::VizInk::on(theme::viz_ground(self.cover_shown(ui.ctx()), true));
             // (A livelier one to try, `--bar-viz-lively`: see `livelier`.)
             let lively = bar_viz_lively();
             let values = |count: usize| {
@@ -5466,8 +5494,12 @@ impl App {
         let words = ui.painter().text(pos2(row.left(), row.center().y), Align2::LEFT_CENTER, "Listening party", FontId::new(15.0, theme::bold()), p.text);
         if in_party {
             let n = crate::along::party_size().min(10);
-            ui.painter().text(pos2(words.right() + 10.0, row.center().y), Align2::LEFT_CENTER, format!("{n}/10"), FontId::monospace(12.0), p.dim);
             let more = Rect::from_center_size(pos2(close.left() - 15.0, row.center().y), vec2(22.0, 22.0));
+            // The count only where it fits between the heading and the menu.
+            let count = ui.painter().layout_no_wrap(format!("{n}/10"), FontId::monospace(12.0), p.dim);
+            if party_count_fits(words.right(), count.size().x, more.left()) {
+                ui.painter().galley(pos2(words.right() + 10.0, row.center().y - count.size().y / 2.0), count, p.dim);
+            }
             let menu = ctl_at(ui, more, "party-menu", crate::songs::MORE, 14.0, p.dim, "Party settings, leaving the party");
             if party_shows("menu") {
                 egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&menu));
@@ -6568,15 +6600,24 @@ enum Depth {
     Front,
 }
 
+/// How near Now Playing the visualiser across the app is, `forward` of the way there
+/// in time (see `App::viz_forward`): the one curve its place, its strength, its
+/// depths, the tiles over it and Now Playing's cover and glow all move on.
+fn wide_viz_near(forward: f32) -> f32 {
+    egui::emath::easing::cubic_in_out(forward.clamp(0.0, 1.0))
+}
+
 /// How much of the visualiser across the app is drawn behind the tiles and how much
-/// over the pages, `forward` of the way to Now Playing (see `App::viz_forward`): over
-/// them on its way, so the pages put up nothing in front of it, sinking behind them
-/// over the last of its way back (and rising from there on its way in). Together
-/// they are always the whole of it.
-fn wide_viz_depths(forward: f32) -> (f32, f32) {
-    const SINK: f32 = 0.35;
-    let t = (forward / SINK).clamp(0.0, 1.0);
-    let front = t * t * (3.0 - 2.0 * t);
+/// over the page, `forward` of the way to Now Playing (see `App::viz_forward`): it
+/// passes from behind to over as near as it is (see `wide_viz_near`), and together
+/// they are always the whole of it. With no place of its own on Now Playing
+/// (`placed` false: Theater, a video, no visualiser there) it never comes over the
+/// page: all of it stays behind the tiles, where it fades.
+fn wide_viz_depths(forward: f32, placed: bool) -> (f32, f32) {
+    if !placed {
+        return (1.0, 0.0);
+    }
+    let front = wide_viz_near(forward);
     (1.0 - front, front)
 }
 
@@ -6584,6 +6625,12 @@ fn wide_viz_depths(forward: f32) -> (f32, f32) {
 /// app draws the same, so its colours are Now Playing's wherever it is.
 fn now_ink() -> theme::VizInk {
     theme::VizInk::on(theme::viz_ground(now_cover(), true))
+}
+
+/// Whether the party's head count, `count_w` wide and 10 points after the heading
+/// ending at `words_right`, clears the menu button starting at `more_left`.
+fn party_count_fits(words_right: f32, count_w: f32, more_left: f32) -> bool {
+    words_right + 10.0 + count_w <= more_left - 6.0
 }
 
 /// Where Now Playing lays itself out in `room`, the room inside the page's tile.
@@ -6595,6 +6642,40 @@ fn now_full(room: Rect) -> Rect {
 /// more room without them.
 fn now_viz_height(full_h: f32, has_words: bool) -> f32 {
     if has_words { (full_h * 0.26).clamp(80.0, 190.0) } else { (full_h * 0.3).clamp(90.0, 230.0) }
+}
+
+/// Room above Now Playing's cover and lyrics for their switches.
+const NOW_SWITCHES: f32 = 36.0;
+/// The gap between Now Playing's visualiser and what is above it.
+const NOW_VIZ_GAP: f32 = 18.0;
+/// Shorter than this, Now Playing's visualiser is left out.
+const NOW_VIZ_LEAST: f32 = 56.0;
+
+/// How tall Now Playing's visualiser is in `full_h` of room when the cover (never
+/// shorter than `least_art`) and the `text_h` of words under it come first: as
+/// `now_viz_height`, less whatever they need in a short window, and none at all once
+/// too little is left for it.
+fn now_viz_fit(full_h: f32, has_words: bool, least_art: f32, text_h: f32) -> f32 {
+    let room = (full_h - NOW_SWITCHES - NOW_VIZ_GAP - (least_art + text_h)).max(0.0);
+    let tall = now_viz_height(full_h, has_words).min(room);
+    if tall < NOW_VIZ_LEAST { 0.0 } else { tall }
+}
+
+/// The shortest Now Playing draws its cover (or video, `wide`) in each layout.
+fn now_art_least(wide: bool, has_words: bool, stacked: bool) -> f32 {
+    match (stacked, wide, has_words) {
+        (true, _, _) => 70.0,
+        (_, true, true) => 200.0 * 9.0 / 16.0,
+        (_, true, false) => 160.0 * 9.0 / 16.0,
+        (_, false, true) => 110.0,
+        (_, false, false) => 90.0,
+    }
+}
+
+/// How tall the words under Now Playing's cover are: title and artist, and outside
+/// Theater the album and a line for each of `fact_lines`.
+fn now_text_h(theater: bool, fact_lines: usize) -> f32 {
+    if theater { 58.0 } else { 84.0 + fact_lines as f32 * 19.0 }
 }
 
 /// Now Playing's visualiser, `tall`, along the bottom of `full` (see `now_full`).
@@ -9609,12 +9690,88 @@ impl App {
 fn the_visualiser_across_the_app_is_whole_at_every_step_between_its_depths() {
     // Behind the tiles at rest on the pages, over them the moment it leaves, and never
     // less than the whole of it between the two.
-    assert_eq!(wide_viz_depths(0.0), (1.0, 0.0));
-    assert_eq!(wide_viz_depths(1.0), (0.0, 1.0));
+    assert_eq!(wide_viz_depths(0.0, true), (1.0, 0.0));
+    assert_eq!(wide_viz_depths(1.0, true), (0.0, 1.0));
     for i in 0..=100 {
-        let (behind, front) = wide_viz_depths(i as f32 / 100.0);
+        let (behind, front) = wide_viz_depths(i as f32 / 100.0, true);
         assert!((behind + front - 1.0).abs() < 1e-6 && behind >= 0.0 && front >= 0.0, "{i}");
     }
+}
+
+/// The visualiser across the app passes from behind the tiles to over the page on the
+/// one curve its place and strength move on: steadily, not all of it over the page a
+/// third of the way there (which showed it whole over every tile at once).
+#[cfg(test)]
+#[test]
+fn the_visualiser_across_the_app_changes_depth_on_the_curve_it_moves_on() {
+    let mut last = 0.0;
+    for i in 0..=100 {
+        let forward = i as f32 / 100.0;
+        let (behind, front) = wide_viz_depths(forward, true);
+        assert_eq!(front, egui::emath::easing::cubic_in_out(forward), "{i}");
+        assert_eq!(front, wide_viz_near(forward), "{i}");
+        assert!(front >= last && behind == 1.0 - front, "{i}");
+        last = front;
+    }
+    // Where the old one was already all over the page, most of it is still behind.
+    let (behind, front) = wide_viz_depths(0.35, true);
+    assert!(front < 0.2 && behind > 0.8, "{front}");
+    assert_eq!(wide_viz_depths(0.5, true), (0.5, 0.5));
+    assert_eq!((wide_viz_near(-1.0), wide_viz_near(2.0)), (0.0, 1.0));
+}
+
+/// With no place on Now Playing to go to (Theater, a video, no visualiser there) the
+/// visualiser across the app never comes over the page: it stays behind the tiles.
+#[cfg(test)]
+#[test]
+fn the_visualiser_across_the_app_stays_behind_with_no_place_on_now_playing() {
+    for i in 0..=100 {
+        assert_eq!(wide_viz_depths(i as f32 / 100.0, false), (1.0, 0.0), "{i}");
+    }
+}
+
+/// In a short window Now Playing's visualiser gives way to the cover and the words
+/// under it, and is left out rather than drawn as a sliver; with room it is as tall
+/// as it always was.
+#[cfg(test)]
+#[test]
+fn now_playing_s_visualiser_gives_way_to_the_cover_and_its_words() {
+    for (wide, has_words, stacked) in [(false, false, false), (false, true, false), (false, true, true), (true, false, false), (true, true, false), (true, true, true)] {
+        let least = now_art_least(wide, has_words, stacked);
+        for fact_lines in 0..=3 {
+            let text_h = now_text_h(false, fact_lines);
+            for full_h in 150..=1400 {
+                let full_h = full_h as f32;
+                let tall = now_viz_fit(full_h, has_words, least, text_h);
+                let said = format!("{wide} {has_words} {stacked} {fact_lines} {full_h}");
+                assert!(tall == 0.0 || tall >= NOW_VIZ_LEAST, "{said}");
+                assert!(tall <= now_viz_height(full_h, has_words), "{said}");
+                // What is left above it holds the switches, the cover and its words.
+                if tall > 0.0 {
+                    assert!(full_h - tall - NOW_VIZ_GAP - NOW_SWITCHES >= least + text_h - 1e-3, "{said}");
+                }
+                if full_h >= 620.0 {
+                    assert_eq!(tall, now_viz_height(full_h, has_words), "{said}");
+                }
+            }
+        }
+    }
+    // About the page's room in a window at its least height (540 points): the plain
+    // height would leave the cover and its words short; fitted, it is shorter.
+    let (full_h, text_h) = (344.0, now_text_h(false, 1));
+    assert!(full_h - now_viz_height(full_h, false) - NOW_VIZ_GAP - NOW_SWITCHES < 90.0 + text_h);
+    assert_eq!(now_viz_fit(full_h, false, 90.0, text_h), 97.0);
+    // With less room still, it is left out rather than squeezed under its least.
+    assert_eq!(now_viz_fit(290.0, false, 90.0, text_h), 0.0);
+}
+
+/// The party's head count is drawn only where it clears the menu button beside it.
+#[cfg(test)]
+#[test]
+fn the_party_s_head_count_is_left_out_where_it_would_run_into_the_menu() {
+    assert!(party_count_fits(120.0, 36.0, 172.0));
+    assert!(!party_count_fits(120.0, 36.0, 171.0));
+    assert!(!party_count_fits(150.0, 44.0, 180.0));
 }
 
 /// Search's All tab: SoundCloud's songs too, after YouTube's and the records', so a
