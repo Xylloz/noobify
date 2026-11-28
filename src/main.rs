@@ -1004,6 +1004,13 @@ fn lyrics_file(uri: &str) -> std::path::PathBuf {
     config::dir().join("lyrics").join(format!("{hash:016x}.json"))
 }
 
+/// Where `track`'s words are kept: by the song and the upload it is heard from as far
+/// as known now (see `youtube::matched_id`), since words timed to one upload are out of
+/// step with another.
+fn lyrics_key_file(track: &Track) -> std::path::PathBuf {
+    lyrics_file(&format!("{} {}", track.uri, youtube::matched_id(track).unwrap_or_default()))
+}
+
 fn history_file() -> std::path::PathBuf {
     config::dir().join("history.json")
 }
@@ -1458,7 +1465,7 @@ fn short_spotify(text: &str) -> bool {
 
 /// Where a short share link leads (its first redirect), without following it further.
 fn follow_short(url: &str) -> Option<String> {
-    let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false).timeout_global(Some(Duration::from_secs(8))).build());
+    let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().max_redirects(0).http_status_as_error(false).timeout_global(Some(Duration::from_secs(8))));
     let answer = agent.get(url).call().ok()?;
     answer.headers().get("location")?.to_str().ok().map(str::to_owned)
 }
@@ -3308,7 +3315,7 @@ impl App {
                             if kept.fresh() && kept.last().is_some_and(|found| found.is_some()) {
                                 return kept.last().and_then(|found| home_row_section(row, &found));
                             }
-                            let first = dig::home_crates(row == HOME_ROW_SCENE).first().map(|cr| dig::home_row_title(cr)).unwrap_or_default();
+                            let first = dig::home_crates(row == HOME_ROW_SCENE, may_ask(true)).first().map(|cr| dig::home_row_title(cr)).unwrap_or_default();
                             let before = kept.last().and_then(|found| home_row_section(row, &found)).or_else(|| {
                                 let prefix = if row == HOME_ROW_SCENE { "Right now: " } else { "From the crates: " };
                                 last_home.as_ref()?.sections.iter().find(|s| s.row == row || (s.row == 0 && s.title.starts_with(prefix))).cloned()
@@ -3316,14 +3323,14 @@ impl App {
                             let title = before.as_ref().map_or(first, |b| b.title.clone());
                             Some(Section { row, waiting: true, title, ..before.unwrap_or_else(|| shelf("", Kind::YtVideo, Vec::new())) })
                         };
-                        let scenes = dig::home_cards_now(true);
+                        let scenes = dig::home_cards_now(true, may_ask(true));
                         if !scenes.is_empty() {
                             send(Msg::Section(id, shelf("Scenes right now", Kind::YtList, scenes)));
                         }
                         if let Some(s) = row(HOME_ROW_SCENE) {
                             send(Msg::Section(id, s));
                         }
-                        send(Msg::Section(id, shelf("Crates: dig somewhere new", Kind::YtList, dig::home_cards_now(false))));
+                        send(Msg::Section(id, shelf("Crates: dig somewhere new", Kind::YtList, dig::home_cards_now(false, may_ask(true)))));
                         if let Some(s) = row(HOME_ROW_CRATE) {
                             send(Msg::Section(id, s));
                         }
@@ -3996,7 +4003,7 @@ impl App {
             // with none is noted for a week, so an instrumental isn't asked each play.
             // Kept by the upload the song is heard from too: words timed to one are out
             // of step with another (a version switched, a stand-in replaced).
-            let file = lyrics_file(&format!("{} {}", track.uri, youtube::matched_id(&track).unwrap_or_default()));
+            let file = lyrics_key_file(&track);
             if let Some((when, lines, heard)) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, Vec<lyrics::Line>, Vec<(u32, String)>)>(&b).ok()) {
                 if !lines.is_empty() || now_secs() < when + 7 * 86_400 {
                     art::used_now(&file);
@@ -4032,6 +4039,9 @@ impl App {
             // unanswered: "couldn't tell" isn't "no words" (asked again later).
             let keep = found.timed_to_upload && !found.unsure;
             if keep && !youtube::holding_extras() {
+                // (Under the upload they were timed to, found while they were fetched:
+                // the key worked out before it was known missed them on every replay.)
+                let file = lyrics_key_file(&track);
                 if let Ok(json) = serde_json::to_vec(&(now_secs(), &found.lines, &found.heard)) {
                     let _ = std::fs::create_dir_all(config::dir().join("lyrics"));
                     let _ = config::save(&file, json);

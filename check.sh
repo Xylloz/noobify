@@ -40,6 +40,9 @@ else
   out="$(cargo.exe build --release --features e2e --target-dir target/e2e --message-format short 2>&1)" || { echo "$out" | grep -E "^(src|build).*error|^error" >&2; say e2e "build failed"; exit 1; }
   out="$(node scripts/party-e2e.mjs 2>&1)" || { echo "$out" | tail -60 >&2; say e2e failed; exit 1; }
   say e2e "$(echo "$out" | tail -1)"
+  # The features run end to end with the same build (scripts/features-e2e.mjs).
+  out="$(node scripts/features-e2e.mjs 2>&1)" || { echo "$out" | tail -60 >&2; say features failed; exit 1; }
+  say features "$(echo "$out" | tail -1)"
 fi
 
 ./release.sh --check

@@ -44,7 +44,7 @@ pub const CRATES: &[Crate] = &[
     c("Benga", "Kenya, 1970s", 1, 5, "kenya benga 1970s"),
     c("Township jazz", "South Africa", 1, 1, "south african jazz 1970s township"),
     c("Bubblegum & kwaito", "South Africa, 1980s–90s", 1, 3, "south african bubblegum kwaito 1980s"),
-    c("Amapiano", "South Africa, today", 1, 3, "amapiano deep underground"),
+    c("Deep amapiano", "South Africa, today", 1, 3, "amapiano deep underground"),
     c("Taarab", "Zanzibar & the Swahili coast", 1, 5, "taarab zanzibar"),
     c("Semba & kizomba", "Angola, 1970s", 1, 5, "angola semba 1970s"),
     c("Raï", "Algeria, 1980s", 2, 6, "algerian rai 1980s cassette"),
@@ -53,7 +53,7 @@ pub const CRATES: &[Crate] = &[
     c("Cairo pop & shaabi", "Egypt, 1970s–80s", 2, 6, "egyptian 1970s funk shaabi cassette"),
     c("Funk & pop", "Iran, before 1979", 2, 0, "iranian funk pop 1970s"),
     c("Lebanese jazz & pop", "Beirut, 1970s–80s", 2, 1, "lebanese 1970s jazz funk ziad rahbani"),
-    c("Desert blues", "The Sahara", 2, 2, "tuareg desert blues tishoumaren"),
+    c("Tishoumaren", "The Sahara", 2, 2, "tuareg desert blues tishoumaren"),
     c("Dabke & synth", "Syria & the Levant", 2, 3, "dabke synth syrian wedding"),
     c("Filmi funk", "India, 1970s", 3, 0, "bollywood funk 1970s r d burman"),
     c("Qawwali", "Pakistan", 3, 5, "qawwali live"),
@@ -90,7 +90,7 @@ pub const CRATES: &[Crate] = &[
     c("Tropicália", "Brazil, late 1960s", 6, 2, "tropicalia 1968"),
     c("Samba soul & MPB", "Brazil, 1970s", 6, 0, "brazilian samba soul 1970s"),
     c("Bossa & samba jazz", "Rio, 1960s", 6, 1, "samba jazz 1960s bossa trio"),
-    c("Baile funk", "Rio's favelas", 6, 3, "funk carioca antigo 1990s"),
+    c("Funk carioca antigo", "Rio's favelas", 6, 3, "funk carioca antigo 1990s"),
     c("Cumbia", "Colombia", 6, 5, "cumbia colombiana 1970s discos fuentes"),
     c("Chicha", "Peru, 1970s", 6, 2, "chicha peruana cumbia amazonica 1970s"),
     c("Salsa dura", "Colombia & Venezuela", 6, 0, "salsa dura 1970s"),
@@ -101,7 +101,7 @@ pub const CRATES: &[Crate] = &[
     c("Roots reggae", "Jamaica, 1970s", 7, 5, "roots reggae 1970s 7 inch"),
     c("Dub", "Kingston's studios", 7, 3, "dub 1970s king tubby"),
     c("Rocksteady & ska", "Jamaica, 1960s", 7, 0, "rocksteady 1967"),
-    c("Dancehall", "Jamaica, 1980s", 7, 4, "dancehall 1985 digital riddim"),
+    c("Digital dancehall", "Jamaica, 1980s", 7, 4, "dancehall 1985 digital riddim"),
     c("Son & descarga", "Cuba", 7, 1, "descarga cubana 1960s"),
     c("Compas & mizik rasin", "Haiti", 7, 5, "haiti compas 1970s"),
     c("Calypso & soca", "Trinidad", 7, 5, "calypso 1970s trinidad soca"),
@@ -241,10 +241,28 @@ pub fn artist_families(artist: &str) -> [f32; 7] {
     static KNOWN: std::sync::Mutex<Option<std::collections::HashMap<String, [f32; 7]>>> = std::sync::Mutex::new(None);
     let key = crate::lyrics::norm(artist);
     let read = || std::fs::read(artist_kinds_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    if let Some(found) = KNOWN.lock().unwrap().get_or_insert_with(read).get(&key) {
-        return *found;
+    // One look-up per artist at a time: another asking meanwhile waits for it.
+    static ASKING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static DONE: std::sync::Condvar = std::sync::Condvar::new();
+    {
+        let mut asking = ASKING.lock().unwrap_or_else(|e| e.into_inner());
+        while asking.contains(&key) {
+            asking = DONE.wait(asking).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(found) = KNOWN.lock().unwrap().get_or_insert_with(read).get(&key) {
+            return *found;
+        }
+        asking.push(key.clone());
     }
-    let filed: String = crate::youtube::playlists(artist).iter().map(|p| p.name.to_lowercase()).collect::<Vec<_>>().join(" | ");
+    struct Asked(String);
+    impl Drop for Asked {
+        fn drop(&mut self) {
+            ASKING.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| *k != self.0);
+            DONE.notify_all();
+        }
+    }
+    let _asked = Asked(key.clone());
+    let filed: String = crate::youtube::playlists_listed(artist).iter().map(|p| p.name.to_lowercase()).collect::<Vec<_>>().join(" | ");
     if filed.is_empty() {
         return [0.0; 7]; // not found, or not reachable now: asked again next time
     }
@@ -393,7 +411,12 @@ pub fn strays(seed: &Track, x: &Track, regional: bool) -> bool {
 /// the artists played here lately: each is looked up on YouTube, and the names of the
 /// playlists people file them in say what kind of music it is. Worked out once a day.
 pub fn taste() -> [f32; 7] {
-    let mut weights = listened();
+    taste_with(true)
+}
+
+/// `taste`, asking YouTube only if `may_ask` (see `listened`).
+pub fn taste_with(may_ask: bool) -> [f32; 7] {
+    let mut weights = listened(may_ask);
     // What the listener turned down counts against its family of sound, at once.
     for (w, off) in weights.iter_mut().zip(put_off()) {
         *w *= 1.0 - off.min(0.8);
@@ -655,20 +678,33 @@ pub fn seeds(count: usize, fallback: &[Track]) -> Vec<Track> {
     out
 }
 
-fn listened() -> [f32; 7] {
+/// The kinds of music listened to, worked out at most once a day. Without `may_ask`
+/// (Home made in the background), YouTube isn't asked: what was worked out last stands,
+/// however old. One at a time: Home and Dig asking together ask once.
+fn listened(may_ask: bool) -> [f32; 7] {
+    static WORKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     // (The 2 is this way of working it out; one saved by an earlier one is redone.)
-    let file = crate::config::dir().join("taste.json");
-    if let Some((on, 2, known)) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, u8, [f32; 7])>(&b).ok()) {
-        if on == day() {
+    let file = profile_file("taste.json");
+    let kept = || std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, u8, [f32; 7])>(&b).ok()).filter(|k| k.1 == 2);
+    if let Some((on, _, known)) = kept() {
+        if on == day() || !may_ask {
             return known;
         }
+    }
+    if !may_ask {
+        return [0.0; 7];
+    }
+    let _one = WORKING.lock().unwrap_or_else(|e| e.into_inner());
+    // (Worked out by another meanwhile.)
+    if let Some((_, _, known)) = kept().filter(|k| k.0 == day()) {
+        return known;
     }
     let heard = heard_artists(16);
     let artists: Vec<String> = heard.iter().map(|(a, _)| a.clone()).collect();
     // Titles that name a kind of music: of songs heard for a minute or more lately.
     let titles: Vec<String> = crate::stats::load().iter().rev().filter(|p| p.ms >= 60_000).take(80).map(|p| p.name.to_lowercase()).collect();
     let filed: Vec<String> = crate::pool::scope(|s| {
-        let jobs: Vec<_> = artists.iter().map(|artist| s.spawn(move || crate::youtube::playlists(artist).iter().map(|p| p.name.to_lowercase()).chain([artist.to_lowercase()]).collect::<Vec<_>>().join(" | "))).collect();
+        let jobs: Vec<_> = artists.iter().map(|artist| s.spawn(move || crate::youtube::playlists_listed(artist).iter().map(|p| p.name.to_lowercase()).chain([artist.to_lowercase()]).collect::<Vec<_>>().join(" | "))).collect();
         jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
     });
     let mut weights = [0.0f32; 7];
@@ -711,7 +747,7 @@ const COUNTRIES: [&str; 10] = [
 /// first answer is in, every part counts the same (all zero).
 pub fn places() -> [f32; 10] {
     static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let file = crate::config::dir().join("places.json");
+    let file = profile_file("places.json");
     let known = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, u8, [f32; 10])>(&b).ok()).filter(|k| k.1 == 2).map(|(on, _, w)| (on, w));
     if known.is_none_or(|(on, _)| on != day()) && !ASKING.swap(true, std::sync::atomic::Ordering::Relaxed) {
         crate::pool::spawn(move || {
@@ -751,7 +787,12 @@ pub fn places() -> [f32; 10] {
 /// (`lane`), the families next door to those, and everything else. Within a pile the
 /// order changes daily and moves around the world rather than staying in one place.
 pub fn piles() -> (Vec<&'static Crate>, Vec<&'static Crate>, Vec<&'static Crate>) {
-    let taste = taste();
+    piles_with(true)
+}
+
+/// `piles`, asking YouTube only if `may_ask` (see `listened`).
+pub fn piles_with(may_ask: bool) -> (Vec<&'static Crate>, Vec<&'static Crate>, Vec<&'static Crate>) {
+    let taste = taste_with(may_ask);
     let own: Vec<u8> = (0..7u8).filter(|f| taste[*f as usize] >= 0.55).collect();
     let next: Vec<u8> = own.iter().flat_map(|f| NEXT_DOOR[*f as usize].iter().copied()).filter(|f| !own.contains(f)).collect();
     let n = CRATES.len() as u64;
@@ -777,8 +818,8 @@ pub fn piles() -> (Vec<&'static Crate>, Vec<&'static Crate>, Vec<&'static Crate>
 /// The crates put forward on Home: some in the listener's lane, more from next door,
 /// and a couple from somewhere else entirely. Before there is any taste to go by, a
 /// spread from around the world.
-pub fn for_you(count: usize, now: bool) -> Vec<&'static Crate> {
-    let (lane, door, rest) = piles();
+pub fn for_you(count: usize, now: bool, may_ask: bool) -> Vec<&'static Crate> {
+    let (lane, door, rest) = piles_with(may_ask);
     let of = |pile: Vec<&'static Crate>| pile.into_iter().filter(move |c| c.now == now);
     if lane.is_empty() {
         return if now { of(rest).take(count).collect() } else { today(count) };
@@ -789,6 +830,16 @@ pub fn for_you(count: usize, now: bool) -> Vec<&'static Crate> {
     picked.extend(of(door).take(count - picked.len() - 1));
     picked.extend(of(rest).take(count - picked.len()));
     picked
+}
+
+/// A file of what Dig works out from the listener's own profile, `name`: a test run's
+/// own, apart from every other's (see `limits::Tag::run`), when it has one.
+fn profile_file(name: &str) -> std::path::PathBuf {
+    #[cfg(test)]
+    if crate::limits::tag().run != 0 {
+        return crate::config::dir().join(format!("{}-{}.json", name.trim_end_matches(".json"), crate::limits::tag().run));
+    }
+    crate::config::dir().join(name)
 }
 
 /// Where the covers found for crates are remembered.
@@ -1312,14 +1363,16 @@ pub fn home() -> Home {
 }
 
 /// The crates (`now`: the scenes of today) Home puts forward.
-pub fn home_crates(now: bool) -> Vec<&'static Crate> {
-    for_you(8, now)
+/// Without `may_ask` (Home made while not being opened or shown), nothing is asked
+/// of YouTube to choose them: the taste last worked out stands.
+pub fn home_crates(now: bool, may_ask: bool) -> Vec<&'static Crate> {
+    for_you(8, now, may_ask)
 }
 
 /// Home's row of crates (`now`: of scenes) as cards, with their covers; the crates end
 /// with the card that opens every crate.
 pub fn home_cards(now: bool) -> Vec<Card> {
-    let mut cards = covered(home_crates(now));
+    let mut cards = covered(home_crates(now, true));
     if !now {
         cards.push(Card { name: "Every crate".into(), ..all_card() });
     }
@@ -1327,8 +1380,8 @@ pub fn home_cards(now: bool) -> Vec<Card> {
 }
 
 /// What `home_cards` shows before any cover is looked up (see `cards_now`).
-pub fn home_cards_now(now: bool) -> Vec<Card> {
-    let mut cards = cards_now(&home_crates(now)).0;
+pub fn home_cards_now(now: bool, may_ask: bool) -> Vec<Card> {
+    let mut cards = cards_now(&home_crates(now, may_ask)).0;
     if !now {
         cards.push(Card { name: "Every crate".into(), ..all_card() });
     }
@@ -1343,7 +1396,7 @@ pub fn home_row_title(cr: &Crate) -> String {
 /// The songs of the first crate (`now`: scene) Home puts forward, under their shelf
 /// title; the second is tried, after, only when the first has fewer than 5.
 pub fn home_row(now: bool) -> Option<(String, Vec<Track>)> {
-    home_crates(now).into_iter().take(2).find_map(|cr| {
+    home_crates(now, true).into_iter().take(2).find_map(|cr| {
         let songs = gems(cr, 16);
         (songs.len() >= 5).then(|| (home_row_title(cr), songs))
     })
@@ -1870,6 +1923,88 @@ pub(crate) mod counts {
             // A page of crates' covers: one search each, then none (found, or missed).
             assert_eq!(total(&crates), 24, "{crates:?}");
             assert_eq!(total(&crates_again), 0, "{crates_again:?}");
+        });
+    }
+
+    /// Every crate and scene has a name of its own: a crate is found by its name
+    /// (`by_name`), so a scene named as an old crate opened that crate instead.
+    #[test]
+    fn crates_and_scenes_have_names_of_their_own() {
+        let mut names: Vec<&str> = CRATES.iter().map(|c| c.name).collect();
+        names.sort();
+        let twice: Vec<&&str> = names.windows(2).filter(|w| w[0] == w[1]).map(|w| &w[0]).collect();
+        assert!(twice.is_empty(), "{twice:?}");
+        assert!(by_name("Amapiano").is_some_and(|c| c.now) && by_name("Deep amapiano").is_some_and(|c| !c.now));
+    }
+
+    /// A playlist with a cover of its own whose browse fails (its first video unknown)
+    /// is unchecked, so shown: only one YouTube said isn't music is left out.
+    #[test]
+    fn a_list_that_could_not_be_browsed_is_shown() {
+        fn no_browse(url: &str, body: Option<&Value>) -> Option<Value> {
+            if url.contains("/browse") { None } else { fixture(url, body) }
+        }
+        with_fixtures(|| {
+            *crate::youtube::ANSWERS.lock().unwrap() = Some(no_browse);
+            let q = "unbrowsable lists test";
+            let (_, lists) = counted(new_run(), "home", || crate::youtube::playlists(q));
+            let music = |id: &str| !id.ends_with(['d', 'e', 'f']);
+            // Bare topics have no list with a video's cover: pick one that has.
+            let bare = hash(q) % 5 == 0;
+            let wanted: Vec<String> = (0..14).filter(|&i| i % 2 == 1 || bare || music(&video(q, i))).map(|i| format!("{q} list {i}")).collect();
+            assert_eq!(lists.iter().map(|l| l.name.clone()).collect::<Vec<_>>(), wanted);
+        });
+    }
+
+    /// A returning listener's profile, for run `run`: 30 minutes and more of each of
+    /// three artists heard lately (as `heard_artists` wants), where they are from
+    /// already worked out today (MusicBrainz is never asked here), and the taste worked
+    /// out `taste_days_ago` days ago.
+    fn returning(run: u64, taste_days_ago: u64) {
+        crate::limits::with_tag(crate::limits::Tag { run, ..Default::default() }, || {
+            let mut log = String::new();
+            for (i, artist) in ["Burna Boy", "Tems", "Rema"].iter().enumerate() {
+                for n in 0..10 {
+                    let play = crate::stats::Play { at: 1_700_000_000 + (i * 10 + n) as u64 * 300, ms: 200_000, uri: format!("youtube:{}", video(artist, n)), name: format!("{artist} song {n}"), artist: artist.to_string(), album: String::new(), art: None, dur: 200_000, ..Default::default() };
+                    log.push_str(&serde_json::to_string(&play).unwrap());
+                    log.push('\n');
+                }
+            }
+            std::fs::write(crate::stats::file_for_tests(), log).unwrap();
+            std::fs::write(profile_file("places.json"), serde_json::to_vec(&(day(), 2u8, [0.0f32; 10])).unwrap()).unwrap();
+            let _ = std::fs::remove_file(profile_file("taste.json"));
+            if taste_days_ago > 0 {
+                let mut was = [0.0f32; 7];
+                was[1] = 1.0;
+                std::fs::write(profile_file("taste.json"), serde_json::to_vec(&(day() - taste_days_ago, 2u8, was)).unwrap()).unwrap();
+            }
+        });
+    }
+
+    /// Home on a returning listener's profile, with history: working out their taste
+    /// asks one playlist search per artist heard (three here), browses none of them
+    /// (only the lists' names are read), and once a day. Made while Home isn't being
+    /// opened or shown, choosing its crates asks nothing, even with yesterday's taste.
+    #[test]
+    fn a_returning_listener_s_home_asks_for_their_taste_once_a_day_and_only_when_shown() {
+        with_fixtures(|| {
+            let run = new_run();
+            returning(run, 0);
+            let (taste, weights) = counted(run, "home", || taste_with(true));
+            let (fresh, _) = counted(run, "home", home_opens);
+            let (again, _) = counted(run, "home", home_opens);
+            println!("taste {taste:?} {weights:?}\nfresh {} {fresh:?}\nagain {again:?}", total(&fresh));
+            assert!(total(&taste) <= 3 && !taste.iter().any(|(k, _)| k.ends_with(".browse")), "{taste:?}");
+            assert!(total(&fresh) <= 45, "{fresh:?}");
+            assert_eq!(total(&again), 0, "{again:?}");
+            // Yesterday's taste, Home made in the background: nothing asked to choose
+            // its crates. Opened: it is worked out again, once.
+            let stale = new_run();
+            returning(stale, 1);
+            let (quiet, _) = counted(stale, "home", || (home_cards_now(true, false), home_cards_now(false, false), home_crates(true, false)));
+            assert_eq!(total(&quiet), 0, "{quiet:?}");
+            let (shown, _) = counted(stale, "home", || (home_cards_now(true, true), home_cards_now(false, true)));
+            assert!(total(&shown) > 0 && total(&shown) <= 3, "{shown:?}");
         });
     }
 

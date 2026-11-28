@@ -109,7 +109,7 @@ pub fn start() {
             // Listening along shows the listener in their friend's party, setting or no:
             // joining asked for it.
             let following = crate::along::following().is_some();
-            let on = cfg.discord || following;
+            let on = status_on(cfg.discord, following, crate::net::working_offline());
             let now = crate::remote::state();
             // A song on its way changes nothing yet: the last stays up until it plays.
             // (The listening party isn't told from here: it hears from the player itself, so
@@ -203,6 +203,13 @@ pub fn start() {
             }
         }
     });
+}
+
+/// Whether the status shows anything: the setting on, or listening along (joining asked
+/// for it); never while "Work offline" is on, which keeps what is played on this PC.
+/// (Cleared then, and back as it was once it's turned off.)
+fn status_on(setting: bool, following: bool, working_offline: bool) -> bool {
+    (setting || following) && !working_offline
 }
 
 /// What Discord was told: a song (its uri, when it started, the party's size and
@@ -795,8 +802,16 @@ fn heard(p: &mut Pipe, op: u32, body: &Value) -> std::io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Seen, Showing, browsing, idle_activity, showing};
+    use super::{Seen, Showing, browsing, idle_activity, showing, status_on};
     use std::time::Duration;
+
+    /// "Work offline" pauses the status, whatever else would show it.
+    #[test]
+    fn working_offline_pauses_the_status() {
+        assert!(status_on(true, false, false) && status_on(false, true, false));
+        assert!(!status_on(true, false, true) && !status_on(false, true, true) && !status_on(true, true, true));
+        assert!(!status_on(false, false, false));
+    }
 
     const DOOR: &str = "abcdefghij0123456789";
 

@@ -307,7 +307,7 @@ fn local(url: &str) -> bool {
 }
 
 fn agent(url: &str, patience: Duration) -> ureq::Agent {
-    crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(patience)).https_only(!local(url)).build())
+    crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(patience)).https_only(!local(url)))
 }
 
 /// The file a version's setup program is saved as. None for a version that is not

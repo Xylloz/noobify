@@ -331,7 +331,7 @@ pub fn chip() -> Option<(&'static str, &'static str)> {
 pub fn allows(host: &str) -> bool {
     #[cfg(test)]
     if OFFLINE_HERE.get() {
-        return loopback(host);
+        return loopback(host) && !LOOPBACK_REFUSED_HERE.get();
     }
     loopback(host) || (up() && !sealed())
 }
@@ -345,6 +345,17 @@ thread_local!(static OFFLINE_HERE: std::cell::Cell<bool> = const { std::cell::Ce
 #[cfg(test)]
 pub fn offline_here() {
     OFFLINE_HERE.set(true);
+}
+
+// (This PC's own too, for a test whose stand-in for a site is this PC: see
+// `http::tests`.)
+#[cfg(test)]
+thread_local!(static LOOPBACK_REFUSED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Offline on this test thread, this PC's own addresses are refused too.
+#[cfg(test)]
+pub fn refuse_loopback_here() {
+    LOOPBACK_REFUSED_HERE.set(true);
 }
 
 /// Whether `host` (a name or an address, with or without its port) is this PC.
