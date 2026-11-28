@@ -969,9 +969,14 @@ enum Cmd {
     Session(std::sync::mpsc::Sender<Result<(Session, tokio::runtime::Handle), String>>),
     /// Swap this song's YouTube match for another version.
     Rematch(Track, Option<String>),
-    /// Start the song (by uri) again from this point, if it is still the one playing,
-    /// with the sound that now goes with its music video (see `video::voice`).
-    Revoice(String, u32),
+    /// Switch the song (by uri), if it is still the one playing, to its music video's
+    /// own sound (`true`) or back to the record's, carrying on from the same place: by
+    /// the other sound taking over as it plays (see `Engine::stage`) where it can, or
+    /// else started again from this point (on the clock of the sound switched to) as the
+    /// last field says.
+    Revoice(String, bool, u32, bool),
+    /// The sound staged to take over (by its number) is due to now.
+    RevoiceGo(u64),
     /// Fetch the songs to come ahead again: they changed while the song plays.
     Ahead,
     /// Ask for this batch of autoplay's songs (see `Engine::ask_picks`).
@@ -1156,6 +1161,7 @@ impl PlayerHandle {
             spotify_loads: 0,
             spotify_heard: (0, None),
             waiting: None,
+            staged: None,
         };
         crate::pool::spawn(move || rt.block_on(engine.run(rx)));
         back_online(state.clone(), tx.clone(), loads.clone(), no_spotify);
@@ -1525,11 +1531,12 @@ impl PlayerHandle {
         let _ = self.tx.send(Cmd::Rematch(track, want));
     }
 
-    /// Carries the song `uri` on from `at_ms` with the sound that now goes with its
-    /// music video: its own, or the record's again (see `video::voice`). `at_ms` is on
-    /// the clock of the sound it switches to.
-    pub fn revoice(&self, uri: &str, at_ms: u32) {
-        let _ = self.tx.send(Cmd::Revoice(uri.to_owned(), at_ms));
+    /// Carries the song `uri` on with the sound that now goes with its music video: its
+    /// own (`to_video`), or the record's again (see `video::voice`), heard without a
+    /// break. `at_ms`, on the clock of the sound it switches to, is where it starts
+    /// again from when that can't be done (back to a song Spotify plays, say).
+    pub fn revoice(&self, uri: &str, to_video: bool, at_ms: u32) {
+        let _ = self.tx.send(Cmd::Revoice(uri.to_owned(), to_video, at_ms, true));
     }
 
     /// Gets the songs to come ready again, as when a song starts (see `Engine::ahead`):
@@ -1696,7 +1703,56 @@ struct Engine {
     spotify_heard: (u64, Option<u64>),
     /// The load whose song hasn't started yet (see `Cmd::Overdue`).
     waiting: Option<u64>,
+    /// The song's other sound, getting ready to take over from the one playing (see
+    /// `stage`).
+    staged: Option<Staged>,
 }
+
+/// A song's other sound (its music video's own, or the record's again), getting ready
+/// to take over from the one playing without a break (see `Engine::stage`).
+struct Staged {
+    number: u64,
+    playback: youtube::Playback,
+    source: youtube::Source,
+    uri: String,
+    /// The video whose sound it is, and its length: what `State::voice` becomes as it
+    /// takes over. `None`: the record's.
+    voice: Option<(String, u32)>,
+    picture: crate::video::Picture,
+    choice: crate::video::Choice,
+    /// Where it is staged, on its own clock.
+    at: u32,
+    /// How many times it has been staged again, too late for where the other had got to.
+    tries: u32,
+}
+
+impl Staged {
+    fn live(&self, s: &State) -> u32 {
+        live_on(self.voice.is_some(), &self.picture, self.choice, s.position_ms())
+    }
+
+    fn lead(&self) -> u32 {
+        lead_for(&self.source, self.tries)
+    }
+}
+
+/// Where the song playing now (`pos`, on the clock of the sound playing) is on the
+/// clock of the other: the video's (`to_video`) or the record's (see
+/// `video::video_clock`).
+fn live_on(to_video: bool, picture: &crate::video::Picture, choice: crate::video::Choice, pos: u32) -> u32 {
+    if to_video { crate::video::video_clock(picture, choice, pos) } else { crate::video::song_clock(picture, choice, pos) }
+}
+
+/// How far ahead of where the song is a sound is staged (`tries` times staged again
+/// already): time for its decoder to start and, not here yet, for its first part to
+/// arrive; more each time that wasn't enough.
+fn lead_for(source: &youtube::Source, tries: u32) -> u32 {
+    let base = if youtube::is_here(source) { 700 } else { 2_500 };
+    base * (tries + 1)
+}
+
+/// How many times a sound is staged again before it is started the plain way.
+const STAGE_TRIES: u32 = 3;
 
 async fn next_event(events: &mut Option<PlayerEventChannel>) -> Option<PlayerEvent> {
     match events {
@@ -1832,8 +1888,9 @@ impl Engine {
                     notify();
                 });
             }
-            Cmd::Revoice(uri, at) => {
-                if self.state.locked().current().is_none_or(|t| t.uri != uri) {
+            Cmd::Revoice(uri, to_video, at, seamless) => {
+                let Some(track) = self.state.locked().current().filter(|t| t.uri == uri).cloned() else { return };
+                if seamless && self.stage(&track, to_video) {
                     return;
                 }
                 self.load().await;
@@ -1842,6 +1899,7 @@ impl Engine {
                     self.state.locked().set_pos(at);
                 }
             }
+            Cmd::RevoiceGo(number) => self.revoice_due(number),
             Cmd::Session(reply) => {
                 let session = self.connect().await.and_then(|_| self.session.clone().ok_or("Not connected to Spotify".to_owned()));
                 let _ = reply.send(session.map(|s| (s, tokio::runtime::Handle::current())));
@@ -1903,10 +1961,140 @@ impl Engine {
         }
     }
 
+    /// Puts the song's other sound on its way to take over from the one playing,
+    /// staged a moment ahead of where the song is (see `youtube::play_staged`): the
+    /// music video's own (`to_video`), or the record's from YouTube. Whether it could
+    /// be: not for a picture not known here, a record Spotify plays or that a stand-in
+    /// plays for, or a video neither here nor reachable.
+    fn stage(&mut self, track: &Track, to_video: bool) -> bool {
+        let Some(picture) = crate::video::known_picture(track).filter(|p| !p.own) else { return false };
+        let (source, voice) = if to_video {
+            let source = youtube::Source::Video(picture.id.clone(), None);
+            if !crate::net::up() && !youtube::is_here(&source) {
+                return false;
+            }
+            (source, Some((picture.id.clone(), picture.len_ms)))
+        } else {
+            if crate::standin::ready(track).is_some() {
+                return false;
+            }
+            let Some(source) = self.youtube_source(track) else { return false };
+            (source, None)
+        };
+        self.yt_count += 1;
+        let number = self.yt_count;
+        let choice = crate::video::choice(track);
+        let at = live_on(to_video, &picture, choice, self.state.locked().position_ms()) + lead_for(&source, 0);
+        let (tx, notify) = (self.tx.clone(), self.notify.clone());
+        let playback = youtube::play_staged(source.clone(), at, self.volume.clone(), move |ev| {
+            let _ = tx.send(Cmd::Yt(number, ev));
+            notify();
+        });
+        crate::trace(&format!("audio: {} staged at {at} ms to take over", if to_video { "the music video's own sound" } else { "the record's sound" }));
+        self.staged = Some(Staged { number, playback, source, uri: track.uri.clone(), voice, picture, choice, at, tries: 0 });
+        true
+    }
+
+    /// What the sound staged to take over says (see `stage`): ready where it was staged,
+    /// it takes over when the song gets there; staged too late for where the song has
+    /// got to, it is staged again further on, and after `STAGE_TRIES` the song starts
+    /// again the plain way with it. One that fails is let go: the sound playing plays on.
+    fn staged_event(&mut self, ev: youtube::Event) {
+        let Some(st) = self.staged.as_mut() else { return };
+        match ev {
+            youtube::Event::Paused(ready) => {
+                st.at = ready;
+                let (live, playing) = {
+                    let s = self.state.locked();
+                    (st.live(&s), s.playing && !s.loading)
+                };
+                if !playing {
+                    // Paused: it takes over at once, held where the song stands.
+                    if live.abs_diff(ready) > 40 {
+                        st.playback.seek(live);
+                    } else {
+                        self.take_over();
+                    }
+                } else if ready > live + 20 && ready - live < 15_000 {
+                    let (tx, number, wait) = (self.tx.clone(), st.number, ready - live);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(wait as u64)).await;
+                        let _ = tx.send(Cmd::RevoiceGo(number));
+                    });
+                } else if st.tries < STAGE_TRIES {
+                    st.tries += 1;
+                    let at = live + st.lead();
+                    crate::trace(&format!("audio: staged too late ({ready} ms, the song at {live}): again at {at}"));
+                    st.playback.seek(at);
+                } else {
+                    let (uri, to_video) = (st.uri.clone(), st.voice.is_some());
+                    crate::trace("audio: the other sound couldn't be staged in time: started again with it");
+                    self.staged = None;
+                    let _ = self.tx.send(Cmd::Revoice(uri, to_video, live, false));
+                }
+            }
+            youtube::Event::Failed(e) => {
+                crate::trace(&format!("audio: the other sound couldn't be had ({e}): the sound playing plays on"));
+                self.staged = None;
+            }
+            youtube::Event::Ended | youtube::Event::Cut => self.staged = None,
+            youtube::Event::Playing(_) => {}
+        }
+    }
+
+    /// The sound staged is due to take over (see `staged_event`): it does, if the song
+    /// is where it was due to be; else it is put right for where the song is now.
+    fn revoice_due(&mut self, number: u64) {
+        let Some(st) = self.staged.as_mut().filter(|st| st.number == number) else { return };
+        let (live, playing) = {
+            let s = self.state.locked();
+            (st.live(&s), s.playing && !s.loading)
+        };
+        if !playing || live > st.at + 60 {
+            // Paused, or moved on past it (a seek): staged again where it is now, and
+            // told ready again (see `staged_event`).
+            st.playback.seek(if playing { live + st.lead() } else { live });
+        } else if live + 20 < st.at {
+            // Not there yet (the sound held up a moment): a little longer.
+            let (tx, wait) = (self.tx.clone(), st.at - live);
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(wait as u64)).await;
+                let _ = tx.send(Cmd::RevoiceGo(number));
+            });
+        } else {
+            self.take_over();
+        }
+    }
+
+    /// The sound staged takes over: the one playing stops (its speakers with it) and the
+    /// staged one is heard from where it was staged, as the song's sound from now on.
+    /// Only now does the song run by its clock (`State::voice`), so nothing that follows
+    /// the song (its lyrics, its picture) sees it anywhere else meanwhile.
+    fn take_over(&mut self) {
+        let Some(st) = self.staged.take() else { return };
+        let mut s = self.state.locked();
+        if s.current().is_none_or(|t| t.uri != st.uri) {
+            return;
+        }
+        youtube::now_playing(&st.source);
+        let playing = s.playing;
+        st.playback.pause(!playing);
+        s.voice = st.voice.map(|(id, ms)| (st.uri.clone(), id, ms));
+        s.set_pos(st.at);
+        drop(s);
+        let was_youtube = self.yt.replace((st.number, st.playback)).is_some();
+        if !was_youtube && let Some(p) = &self.player {
+            p.stop();
+        }
+        crate::trace(&format!("audio: switched sound at {} ms, without a break", st.at));
+        (self.notify)();
+    }
+
     /// Starts the current queue entry, from Spotify or YouTube.
     async fn load(&mut self) {
         started_now();
         self.yt = None;
+        self.staged = None;
         let Some(track) = self.state.locked().current().cloned() else { return };
         {
             let mut s = self.state.locked();
@@ -2072,6 +2260,9 @@ impl Engine {
     }
 
     fn youtube_event(&mut self, number: u64, ev: youtube::Event) {
+        if self.staged.as_ref().is_some_and(|st| st.number == number) {
+            return self.staged_event(ev);
+        }
         if self.yt.as_ref().is_none_or(|(n, _)| *n != number) {
             return; // from a video that was already replaced
         }
