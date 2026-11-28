@@ -91,6 +91,13 @@ find_iscc() {
     done
 }
 
+# The first file `find` finds, or nothing. Never a failure of its own, which would end
+# the script (set -e, pipefail) before it can do without the file: find fails when a
+# folder isn't there, and is cut short by head once there is more than it wants.
+first() {
+    find "$@" 2>/dev/null | head -1 || true
+}
+
 # Whether the kept tools are all there and are the files that were put there.
 tools_kept() {
     local file
@@ -107,26 +114,33 @@ fill_tools() {
     local new="$kept_tools.new" want found fetch
     rm -rf "$new" && mkdir -p "$new"
     for want in "yt-dlp.yt-dlp*:yt-dlp.exe" "DenoLand.Deno*:deno.exe" "Gyan.FFmpeg*:ffmpeg.exe"; do
-        found="$(find "$packages"/${want%%:*} -name "${want##*:}" 2>/dev/null | head -1)"
+        found="$(first "$packages"/${want%%:*} -name "${want##*:}")"
         [ -n "$found" ] || break
         cp "$found" "$new/"
     done
-    found="$(find "$packages"/Gyan.FFmpeg* -maxdepth 2 -name LICENSE 2>/dev/null | head -1)"
+    found="$(first "$packages"/Gyan.FFmpeg* -maxdepth 2 -name LICENSE)"
     if [ -n "$found" ] && [ -f "$new/ffmpeg.exe" ] && [ -f "$new/deno.exe" ] && [ -f "$new/yt-dlp.exe" ]; then
         cp "$found" "$new/ffmpeg-LICENSE.txt"
         echo "package.sh: tools copied from winget's installs to $kept_tools"
     else
         echo "package.sh: yt-dlp, Deno and ffmpeg aren't all installed with winget here: downloading them" >&2
         command -v unzip >/dev/null 2>&1 || { echo "package.sh: unzip is needed to unpack them (or install the three with winget)" >&2; exit 1; }
+        # (Not some of winget's beside what is downloaded.)
+        rm -rf "$new" && mkdir -p "$new"
         fetch="$new/fetch"
         mkdir -p "$fetch"
         curl -fsSL -o "$new/yt-dlp.exe" https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe
         curl -fsSL -o "$fetch/deno.zip" https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip
         unzip -q -o "$fetch/deno.zip" -d "$new"
+        [ -f "$new/deno.exe" ] || { echo "package.sh: no deno.exe in what was downloaded" >&2; exit 1; }
         curl -fsSL -o "$fetch/ffmpeg.zip" https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip
         unzip -q -o "$fetch/ffmpeg.zip" -d "$fetch/ffmpeg"
-        cp "$(find "$fetch/ffmpeg" -name ffmpeg.exe | head -1)" "$new/"
-        cp "$(find "$fetch/ffmpeg" -maxdepth 2 -name LICENSE | head -1)" "$new/ffmpeg-LICENSE.txt"
+        found="$(first "$fetch/ffmpeg" -name ffmpeg.exe)"
+        [ -n "$found" ] || { echo "package.sh: no ffmpeg.exe in what was downloaded" >&2; exit 1; }
+        cp "$found" "$new/"
+        found="$(first "$fetch/ffmpeg" -maxdepth 2 -name LICENSE)"
+        [ -n "$found" ] || { echo "package.sh: no LICENSE for ffmpeg in what was downloaded" >&2; exit 1; }
+        cp "$found" "$new/ffmpeg-LICENSE.txt"
         rm -rf "$fetch"
         echo "package.sh: tools downloaded to $kept_tools"
     fi
@@ -222,7 +236,7 @@ Copyright 2019 Twitter, Inc and other contributors, licensed under CC-BY 4.0
 The Skyline theme's picture is artwork by catzz.work (https://catzz.work). It belongs
 to the artist and is not covered by noobify's MIT license.
 EOF
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 | tr '+' '.')"
+version="$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1 | tr '+' '.')"
 sed -i "s|__VERSION__|$version|" "$out/README.txt"
 sed -i 's/$/\r/' "$out/README.txt" "$out/LICENSES.txt"
 

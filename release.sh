@@ -86,7 +86,7 @@ for arg in "$@"; do
         *) echo "release.sh: unknown argument $arg" >&2; exit 2 ;;
     esac
 done
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 | tr '+' '.')"
+version="$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1 | tr '+' '.')"
 export NOOBIFY_DOWNLOAD_BASE="${NOOBIFY_DOWNLOAD_BASE:-https://downloads.noobify.xyz}"
 export NOOBIFY_UPDATE_URL="${NOOBIFY_UPDATE_URL-${NOOBIFY_DOWNLOAD_BASE%/}/latest.json}"
 export NOOBIFY_DOWNLOAD_PAGE="${NOOBIFY_DOWNLOAD_PAGE-https://noobify.xyz/}"

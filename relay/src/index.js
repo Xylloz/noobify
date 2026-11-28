@@ -180,10 +180,13 @@ export function setupFrom(manifest, base) {
 }
 
 // One manifest: what it holds, "none" when there isn't one (a 404: no version of that
-// kind is out yet), or null when it couldn't be asked for or isn't one.
+// kind is out yet), or null when it couldn't be asked for or isn't one. A good answer
+// is kept a minute and a 404 ten seconds; a failure of the downloads' own isn't kept,
+// so the link works again as soon as they do.
+export const MANIFEST_KEPT = { cacheTtlByStatus: { "200-299": 60, 404: 10, "500-599": 0 }, cacheEverything: true };
 async function manifestAt(url) {
   try {
-    const answer = await fetch(url, { headers: { "user-agent": "noobify-relay", accept: "application/json" }, cf: { cacheTtl: 60, cacheEverything: true } });
+    const answer = await fetch(url, { headers: { "user-agent": "noobify-relay", accept: "application/json" }, cf: MANIFEST_KEPT });
     if (answer.status === 404) return "none";
     return answer.ok ? await answer.json() : null;
   } catch {

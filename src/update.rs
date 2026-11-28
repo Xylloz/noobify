@@ -792,6 +792,12 @@ fn releases_list(source: &str) -> Option<String> {
     github_api(source).or_else(|| flat_base(source).map(|base| format!("{base}/releases.json")))
 }
 
+/// What a list of releases at `url` is asked for as: GitHub's API by its own name for
+/// what it answers with, anything else as plain JSON.
+fn accept(url: &str) -> &'static str {
+    if url.starts_with("https://api.github.com/") { "application/vnd.github+json" } else { "application/json" }
+}
+
 /// Whether this copy can go back to an older version: an installed one, of a build
 /// whose releases are listed somewhere (`releases_list`), from `FLOOR` on.
 pub fn can_go_back() -> bool {
@@ -992,7 +998,7 @@ fn releases_json() -> Result<String, String> {
     if !kept.body.is_empty() && crate::now_secs().saturating_sub(kept.fetched) < LISTED_FOR {
         return Ok(kept.body);
     }
-    let mut ask = agent(&url, Duration::from_secs(15)).get(&url).header("Accept", "application/vnd.github+json").header("User-Agent", "noobify");
+    let mut ask = agent(&url, Duration::from_secs(15)).get(&url).header("Accept", accept(&url)).header("User-Agent", "noobify");
     if !kept.body.is_empty() && !kept.etag.is_empty() {
         ask = ask.header("If-None-Match", &kept.etag);
     }
@@ -1380,6 +1386,14 @@ mod tests {
         // So does one whose kept list is from before where it came from was written down.
         let old: Listed = serde_json::from_str(r#"{"fetched": 5, "etag": "x", "body": "[]"}"#).unwrap();
         assert!(kept_for(old, github).body.is_empty());
+    }
+
+    #[test]
+    fn only_github_is_asked_for_githubs_kind_of_json() {
+        let github = "https://github.com/Xylloz/noobify-releases/releases/latest/download/latest.json";
+        assert_eq!(accept(&releases_list(github).unwrap()), "application/vnd.github+json");
+        assert_eq!(accept(&releases_list(DOWNLOADS).unwrap()), "application/json");
+        assert_eq!(accept("https://api.github.com.example.com/releases.json"), "application/json");
     }
 
     #[test]

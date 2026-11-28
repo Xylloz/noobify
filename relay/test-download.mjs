@@ -1,7 +1,7 @@
 // "/download" and "/get", with no network at all: the manifests noobify's downloads
 // would answer with are stood in for here, and every address asked for is written down.
 //   node relay/test-download.mjs
-import relay, { downloadBase, setupFrom } from "./src/index.js";
+import relay, { downloadBase, setupFrom, MANIFEST_KEPT } from "./src/index.js";
 
 let failed = 0;
 const check = (ok, what) => {
@@ -16,8 +16,10 @@ const json = (body, status = 200) => new Response(typeof body === "string" ? bod
 // What is "online": address -> a manifest, a status, text that isn't JSON, or (missing) a 404.
 let online = {};
 let asked = [];
-globalThis.fetch = async (url) => {
+let kept = [];
+globalThis.fetch = async (url, how = {}) => {
   asked.push(String(url));
+  kept.push(how.cf);
   const there = online[String(url)];
   if (there === "down") throw new Error("no network");
   if (there === undefined) return new Response("not found", { status: 404 });
@@ -25,6 +27,7 @@ globalThis.fetch = async (url) => {
 };
 const get = async (path, env = {}, is = {}) => {
   asked = [];
+  kept = [];
   online = is;
   return relay.fetch(new Request(`https://noobify.xyz${path}`), env);
 };
@@ -36,6 +39,8 @@ const to = (answer) => answer.headers.get("location");
   check(answer.status === 302 && to(answer) === `${BASE}/v0.5.1/Noobify-0.5.1-setup.exe`, "download: the newest stable setup program");
   check(asked.length === 1 && asked[0] === `${BASE}/latest.json`, "asking only noobify's downloads for latest.json (never GitHub)");
   check(answer.headers.get("cache-control") === "public, max-age=60", "the answer may be kept a minute");
+  const by = MANIFEST_KEPT.cacheTtlByStatus;
+  check(kept.length === 1 && kept[0] === MANIFEST_KEPT && kept[0].cacheTtl === undefined && by["200-299"] === 60 && by["404"] === 10 && by["500-599"] === 0, "the manifest is kept a minute, a 404 ten seconds, and a failure of the downloads' own not at all");
 }
 
 // With betas wanted: whichever of the two is newer.
