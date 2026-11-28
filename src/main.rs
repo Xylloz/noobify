@@ -1475,6 +1475,11 @@ fn fill_gaps(tracks: &mut [Track], got: Vec<Track>) {
 
 fn pasted(text: &str) -> Option<Nav> {
     let text = text.trim();
+    // A link pasted without its `https://` (as a browser's address bar shows it) gets
+    // one: only a link that starts with it goes on to yt-dlp (see `youtube::is_link`).
+    let bare = ["youtube.com/", "www.youtube.com/", "m.youtube.com/", "music.youtube.com/", "youtu.be/", "soundcloud.com/", "on.soundcloud.com/", "m.soundcloud.com/"];
+    let with_scheme = bare.iter().any(|h| text.starts_with(h)).then(|| format!("https://{text}"));
+    let text = with_scheme.as_deref().unwrap_or(text);
     // A phone's share link (spotify.link/…, spoti.fi/…) is followed to the page it
     // stands for once the page loads (see `Nav::YouTube`).
     if youtube::is_link(text) || short_spotify(text) {
@@ -5635,6 +5640,20 @@ mod kin_pages {
     }
 
     use crate::kin;
+}
+
+#[cfg(test)]
+mod pasting {
+    use super::{Nav, pasted};
+
+    /// A YouTube or SoundCloud link pasted bare still opens, with its `https://`; one
+    /// that is an option for yt-dlp in disguise opens nothing.
+    #[test]
+    fn a_pasted_link_opens_and_an_option_never_does() {
+        assert!(matches!(pasted("youtube.com/watch?v=dQw4w9WgXcQ"), Some(Nav::YouTube(l)) if l == "https://youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert!(matches!(pasted(" https://youtu.be/dQw4w9WgXcQ "), Some(Nav::YouTube(l)) if l == "https://youtu.be/dQw4w9WgXcQ"));
+        assert!(pasted("--exec=calc youtube.com/").is_none());
+    }
 }
 
 #[cfg(test)]

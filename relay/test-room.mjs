@@ -734,6 +734,80 @@ check(!tenth && status === 429 && why === "full", "link: a full party is full, w
 // Ended: said so.
 await say(fh, { end: true });
 check(JSON.stringify(await room.look()) === JSON.stringify({ party: false, ended: true }), "look: a party over is said to be");
+// A member's token is theirs alone, and goes when the host puts them out, connected or not.
+await fresh();
+{
+  const th = await open("as=host", { "X-Noobify-Key": KEY });
+  const letIn = async (name) => {
+    const k = await open("as=knock", { "X-Noobify-Name": name });
+    await say(th, { let: last(th, "knock").knock.id });
+    return last(k, "token").token;
+  };
+  const tok = await letIn("Ana");
+  const ana = await open("as=listener", { "X-Noobify-Token": tok, "X-Noobify-By": "ana000000001" });
+  await say(ana, { ask: { do: "hello", by: "ana000000001", name: "Ana" } });
+  check(!(await open("as=listener", { "X-Noobify-Token": tok, "X-Noobify-By": "eve000000001" })) && status === 403, "token: someone else can't come in on a member's token");
+  check(!(await open("as=listener", { "X-Noobify-Token": tok })) && status === 403, "token: nor on it without saying who they are");
+  check(ana.readyState === 1, "token: and the member stays in");
+  // Said on their first hello (no header): bound then. Before it, one more on the token
+  // takes the first one's place; after it, nobody else comes in on it.
+  const tok2 = await letIn("Bo");
+  const early = await open("as=listener", { "X-Noobify-Token": tok2 });
+  const bo = await open("as=listener", { "X-Noobify-Token": tok2 });
+  check(early.readyState === 3 && bo.readyState === 1, "token: one connection on a token at a time");
+  await say(bo, { ask: { do: "hello", by: "bo0000000001", name: "Bo" } });
+  check(!(await open("as=listener", { "X-Noobify-Token": tok2 })) && status === 403 && bo.readyState === 1, "token: bound by their hello, nobody else comes in on it");
+  // Put out while away: the token goes all the same.
+  await leave(ana);
+  await say(th, { remove: "ana000000001", block: false });
+  check(!kept.has("m:" + tok) && !(await open("as=listener", { "X-Noobify-Token": tok, "X-Noobify-By": "ana000000001" })) && status === 403, "token: put out while away, their token no longer lets them in");
+  // `more` (a listener-started long playlist's rest) reaches the host.
+  const tok3 = await letIn("Cy");
+  const cy = await open("as=listener", { "X-Noobify-Token": tok3, "X-Noobify-By": "cy0000000001" });
+  await say(cy, { ask: { do: "hello", by: "cy0000000001", name: "Cy" } });
+  await say(cy, { ask: { do: "more", list: 1, tracks: [{ uri: "youtube:a" }] } });
+  check(last(th, "ask").ask.do === "more" && last(th, "ask").ask.by === "cy0000000001", "more: the rest of a long list reaches the host");
+  // An id nobody could be put out or paced by never reaches the host.
+  const old = await open("as=listener&token=" + (await letIn("Old")));
+  for (const by of ["x", "", "a b c d e f", "../../etc", 7, "z".repeat(41)]) {
+    await say(old, { ask: { do: "next", by } });
+    check(last(th, "ask").ask.do === "next" && !("by" in last(th, "ask").ask), `by: an ask by ${JSON.stringify(by)} goes without it`);
+  }
+}
+
+// An older listener (no hello, the room's own token) is who its first ask says, from then
+// on: it can't ask by a new id each time, nor as someone blocked or in already, and the
+// host can put it out.
+await fresh();
+{
+  const oh = await open("as=host&key=hostkey0123456789abcd&token=tok0123456789abcdefgh");
+  const asks = () => oh.got.filter((m) => "ask" in m).length;
+  const o = await open("as=listener&token=tok0123456789abcdefgh");
+  await say(o, { ask: { do: "next", by: "rot000000001" } });
+  await say(o, { ask: { do: "next", by: "rot000000002" } });
+  check(last(oh, "ask").ask.by === "rot000000001", "no hello: its first id stays its own, whatever it asks by after");
+  const ana = await open("as=listener&token=tok0123456789abcdefgh");
+  await say(ana, { ask: { do: "hello", by: "ana000000009", name: "Ana" } });
+  const spoof = await open("as=listener&token=tok0123456789abcdefgh");
+  let n = asks();
+  await say(spoof, { ask: { do: "next", by: "ana000000009" } });
+  check(spoof.readyState === 3 && ana.readyState === 1 && asks() === n, "no hello: it can't ask as someone in the party");
+  await say(oh, { remove: "blk000000001", block: true });
+  const blocked = await open("as=listener&token=tok0123456789abcdefgh");
+  n = asks();
+  await say(blocked, { ask: { do: "queue", by: "blk000000001", tracks: [] } });
+  check(blocked.readyState === 3 && asks() === n, "no hello: nor as someone blocked");
+  await say(oh, { remove: "rot000000001", block: false });
+  n = asks();
+  await say(o, { ask: { do: "next", by: "rot000000003" } });
+  check(o.readyState === 3 && asks() === n, "no hello: put out, it is let go like anyone");
+  // (Known only by its asks, it is never said to have left, as before.)
+  const quiet = await open("as=listener&token=tok0123456789abcdefgh");
+  await say(quiet, { ask: { do: "next", by: "qui000000001" } });
+  await leave(quiet);
+  check(!oh.got.some((m) => m.left === "qui000000001"), "no hello: never said to have left");
+}
+
 // The download: the newest stable setup, or with betas wanted the newest of all.
 {
   const gh = (tag, pre, draft = false) => ({ tag_name: tag, prerelease: pre, draft, assets: [{ name: `Noobify-${tag.slice(1)}-setup.exe`, browser_download_url: `https://github.com/x/r/${tag}.exe` }, { name: "latest.json", browser_download_url: "https://github.com/x/r/j" }] });

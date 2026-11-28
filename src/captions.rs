@@ -34,7 +34,7 @@ pub fn fetch(id: &str) -> Option<Captions> {
     let pass = crate::limits::YOUTUBE.gate().ok()?;
     crate::youtube::asked("captions");
     let out = crate::procs::output_within(crate::youtube::yt_dlp(&pass)
-        .args(["--no-js-runtimes", "--no-warnings", "--no-playlist", "--skip-download", "-J"])
+        .args(["--no-js-runtimes", "--no-warnings", "--no-playlist", "--skip-download", "-J", "--"])
         .arg(format!("https://www.youtube.com/watch?v={id}")), std::time::Duration::from_secs(30))
         .ok()?;
     if let Some(error) = String::from_utf8_lossy(&out.stderr).lines().rev().find(|l| l.contains("ERROR")) {

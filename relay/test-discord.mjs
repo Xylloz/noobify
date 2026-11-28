@@ -145,15 +145,16 @@ const profile = {
   },
 };
 // Discord, as the widget asks it: who the token is, then the write.
-const widgetSays = (me, write) => (url) => (url.endsWith("/users/@me") ? me() : write());
-const isKim = () => Response.json({ id: "80351110224678912", username: "kim_l" });
+const widgetSays = (me, write) => (url) => (url.endsWith("/oauth2/@me") ? me() : write());
+const authOf = (app, scopes) => () => Response.json({ application: { id: app }, scopes, expires: "2026-12-01T00:00:00Z", user: { id: "80351110224678912", username: "kim_l" } });
+const isKim = authOf(env.DISCORD_CLIENT_ID, ["identify", "application_identities.write"]);
 
 {
   asked = [];
   discordSays = widgetSays(isKim, () => new Response(null, { status: 201 }));
   const answer = await post("/discord/widget", { access_token: "fake-access", id: ID, profile });
   check(answer.status === 200, "the figures go on the profile");
-  check(asked[0].url === "https://discord.com/api/v10/users/@me" && asked[0].auth === "Bearer fake-access", "of whoever the listener's token says they are");
+  check(asked[0].url === "https://discord.com/api/v10/oauth2/@me" && asked[0].auth === "Bearer fake-access", "of whoever the listener's token says they are");
   check(asked[1].url === `https://discord.com/api/v10/applications/${env.DISCORD_CLIENT_ID}/users/80351110224678912/identities/${ID}/profile`, "to that listener's widget, by noobify's id for it");
   check(asked[1].method === "PATCH" && asked[1].auth === "Bot fake-bot-token", "written with the bot token");
   check(JSON.stringify(JSON.parse(asked[1].body)) === JSON.stringify(profile), "as noobify sent them, nothing else");
@@ -167,6 +168,13 @@ const isKim = () => Response.json({ id: "80351110224678912", username: "kim_l" }
   asked = [];
   let answer = await post("/discord/widget", { access_token: "fake-access", id: ID, profile });
   check(answer.status === 401 && (await answer.json()).error === "revoked" && asked.length === 1, "a token Discord turns down writes nothing, and says so");
+  // A token given to another app, or without the widget's leave, never reaches the bot.
+  for (const [what, says] of [["another app's token", authOf("999999999999999999", ["identify", "application_identities.write"])], ["a token without the widget's leave", authOf(env.DISCORD_CLIENT_ID, ["identify"])], ["a token Discord says no scopes of", () => Response.json({ application: { id: env.DISCORD_CLIENT_ID }, user: { id: "80351110224678912" } })]]) {
+    discordSays = widgetSays(says, () => new Response(null, { status: 204 }));
+    asked = [];
+    answer = await post("/discord/widget", { access_token: "fake-access", id: ID, profile });
+    check(answer.status === 401 && (await answer.json()).error === "revoked" && asked.length === 1, `${what}: nothing written with the bot token`);
+  }
   discordSays = widgetSays(isKim, () => Response.json({ message: "Missing Access", code: 50001 }, { status: 403 }));
   answer = await post("/discord/widget", { access_token: "fake-access", id: ID, profile });
   check(answer.status === 401 && (await answer.json()).error === "revoked", "nor does one without the widget's leave");

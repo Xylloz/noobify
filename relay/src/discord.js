@@ -109,16 +109,23 @@ async function widget(remove, request, env) {
       return null;
     }
   };
-  const me = await ask("/users/@me", { headers: { authorization: `Bearer ${body.access_token}` } });
+  // Whose the token is, and for what: Discord's word on this authorization. A token
+  // given to another app, or without the leave to write the widget, goes no further
+  // (the bot token would otherwise write for it all the same).
+  const me = await ask("/oauth2/@me", { headers: { authorization: `Bearer ${body.access_token}` } });
   if (!me) return answer({ error: "failed" }, 502);
   if (me.status === 401) return answer({ error: "revoked" }, 401);
-  let user = {};
+  let auth = {};
   try {
-    user = await me.json();
+    auth = await me.json();
   } catch {}
-  if (!me.ok || typeof user.id !== "string" || !/^[0-9]{1,24}$/.test(user.id)) return answer({ error: "failed" }, 502);
-  const bot = { authorization: `Bot ${env.DISCORD_BOT_TOKEN}`, "content-type": "application/json" };
   const app = env.DISCORD_CLIENT_ID;
+  if (!me.ok || !auth || typeof auth !== "object") return answer({ error: "failed" }, 502);
+  if (!auth.application || String(auth.application.id) !== String(app)) return answer({ error: "revoked" }, 401);
+  if (!Array.isArray(auth.scopes) || !auth.scopes.includes("application_identities.write")) return answer({ error: "revoked" }, 401);
+  const user = auth.user || {};
+  if (typeof user.id !== "string" || !/^[0-9]{1,24}$/.test(user.id)) return answer({ error: "failed" }, 502);
+  const bot = { authorization: `Bot ${env.DISCORD_BOT_TOKEN}`, "content-type": "application/json" };
   const done = remove
     ? // (A widget written by noobify alone is Discord's identity "NONE": see its docs.)
       await ask(`/users/${user.id}/application-identities/${app}/NONE/${body.id}/delete`, { method: "POST", headers: bot, body: "{}" })

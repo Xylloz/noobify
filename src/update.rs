@@ -299,8 +299,11 @@ fn trusted(url: &str) -> bool {
     url.starts_with("https://") || local(url)
 }
 
+/// Whether `url` is this PC's own (a test's server), read as a URL is: not
+/// `http://localhost:80@evil.com`, which is evil.com's.
 fn local(url: &str) -> bool {
-    ["http://127.0.0.1", "http://localhost"].iter().any(|own| url.strip_prefix(own).is_some_and(|rest| rest.starts_with([':', '/']) || rest.is_empty()))
+    let Ok(uri) = url.parse::<::http::Uri>() else { return false };
+    uri.scheme_str() == Some("http") && uri.authority().is_some_and(|a| !a.as_str().contains('@') && (a.host() == "127.0.0.1" || a.host().eq_ignore_ascii_case("localhost")))
 }
 
 fn agent(url: &str, patience: Duration) -> ureq::Agent {
@@ -972,6 +975,18 @@ pub fn stay() {
 
 #[cfg(test)]
 mod tests {
+    /// Only this PC's own server is reached over plain http, read as a URL is: a name
+    /// and password before the host never make another one local.
+    #[test]
+    fn only_this_pc_is_local() {
+        for yes in ["http://127.0.0.1:8787/latest.json", "http://localhost/x", "http://localhost:1234"] {
+            assert!(super::local(yes), "{yes}");
+        }
+        for no in ["http://localhost:80@evil.com/x", "http://127.0.0.1@evil.com", "http://localhost.evil.com/x", "https://localhost/x", "http://evil.com/?localhost"] {
+            assert!(!super::local(no), "{no}");
+        }
+    }
+
     use super::*;
 
     #[test]

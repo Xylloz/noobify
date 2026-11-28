@@ -97,7 +97,7 @@ const HEARD_MS = 15_000;
 // Tokens handed to knocks let in, at most, over a party's life.
 const MOST_MEMBERS = 64;
 const NAME = (s) => clean(s, 64);
-const ASKS = new Set(["play", "pause", "seek", "next", "prev", "song", "queue", "hello", "move", "drop"]);
+const ASKS = new Set(["play", "pause", "seek", "next", "prev", "song", "queue", "hello", "move", "drop", "more"]);
 // Who a listener is, as their noobify names itself in its asks (random, its own).
 const BY = /^[A-Za-z0-9_-]{6,40}$/;
 // Reactions (a heart, an emoji) anyone in a party sends, handed on to everyone else in
@@ -368,7 +368,13 @@ export class Room {
       if (BY.test(by) && (await this.state.storage.get("x:" + by))) {
         return new Response("not let in\n", { status: 403 });
       }
+      // A token handed to one knock is that one listener's: once they have said who they
+      // are on it, nobody else comes in on it.
+      if (mine && !(await this.bind(token, BY.test(by) ? by : null))) {
+        return new Response("not let in\n", { status: 403 });
+      }
       const was = BY.test(by) ? this.replace(by) : null;
+      if (mine) this.replaceTok(token);
       if (this.listeners() >= MOST_LISTENERS) {
         return new Response("room is full\n", { status: 429 });
       }
@@ -469,9 +475,27 @@ export class Room {
     if (seen.role !== "host") {
       // A listener is who their first hello says, from then on; and their hello says
       // whether their noobify could take the party over (`lead`).
+      // An older noobify never says hello, and asks by an id of its own: that id, too, is
+      // who it is from its first ask on, checked and bound as a hello's is, so it can't
+      // ask as another, as someone blocked, or by a new one each time. (Known only by its
+      // asks, `byAsk`: never said to have left, nor counted here, as before.)
       const ask = said && said.ask;
-      const by = !seen.by && ask && ask.do === "hello" && typeof ask.by === "string" && BY.test(ask.by) ? ask.by : seen.by;
+      const claimed = ask && typeof ask.by === "string" && BY.test(ask.by) ? ask.by : null;
+      const by = seen.by || claimed;
+      const hello = ask && ask.do === "hello";
+      const byAsk = seen.by ? seen.byAsk && !(hello && claimed === seen.by) : !!claimed && !hello;
+      // (An id someone is in by already isn't taken by asking with it: only their own
+      // hello, back on a new connection, takes their place.)
+      if (by && !seen.by && byAsk && this.state.getWebSockets("listener").some((l) => l !== ws && (l.deserializeAttachment() || {}).by === by)) {
+        ws.close(4003, "removed");
+        return;
+      }
       if (by && !seen.by && (await this.state.storage.get("x:" + by))) {
+        ws.close(4003, "removed");
+        return;
+      }
+      // (Their token is theirs from their first hello: one already someone else's isn't.)
+      if (by && !seen.by && seen.tok && (await this.state.storage.get("m:" + seen.tok)) && !(await this.bind(seen.tok, by))) {
         ws.close(4003, "removed");
         return;
       }
@@ -480,10 +504,10 @@ export class Room {
       // (an older noobify doesn't say who it is as it comes in), and they keep their place.
       const was = by && !seen.by ? this.replace(by, ws) : null;
       const back = was ? { since: Math.min(was.since || Infinity, seen.since || Date.now()), ...(typeof was.rank === "number" ? { rank: was.rank } : {}) } : {};
-      ws.serializeAttachment({ ...seen, sent, ...(by ? { by } : {}), ...(lead ? { lead } : { lead: undefined }), ...back });
+      ws.serializeAttachment({ ...seen, sent, ...(by ? { by } : {}), ...(byAsk ? { byAsk } : { byAsk: undefined }), ...(lead ? { lead } : { lead: undefined }), ...back });
       // (Only from one who said who they are: it goes saying so.)
       if (said && isObject(said.pass)) {
-        if (by) await this.pass(said.pass, said.to, await publicId(by));
+        if (by && !byAsk) await this.pass(said.pass, said.to, await publicId(by));
         return;
       }
       this.passAsk(said, by);
@@ -608,12 +632,18 @@ export class Room {
     }
     const shared = await this.state.storage.get("token");
     let found = false;
+    // The token they came in on, whether or not they are connected just now: gone either
+    // way, so it never lets them back.
+    const tok = await this.state.storage.get("b:" + by);
+    if (tok && tok !== shared) {
+      await this.state.storage.delete(["m:" + tok, "t:" + tok, "b:" + by]);
+    }
     for (const l of this.state.getWebSockets("listener")) {
       const seen = l.deserializeAttachment() || {};
       if (seen.by !== by) continue;
       found = true;
       if (seen.tok && seen.tok !== shared) {
-        await this.state.storage.delete("m:" + seen.tok);
+        await this.state.storage.delete(["m:" + seen.tok, "t:" + seen.tok]);
       }
       try {
         l.serializeAttachment({ ...seen, removed: true });
@@ -685,7 +715,11 @@ export class Room {
     if (!ask || typeof ask !== "object" || !ASKS.has(ask.do)) {
       return;
     }
-    const out = { ...ask, ...(by ? { by } : {}) };
+    // (An id the room can't go by is never handed on: the host couldn't put out, block
+    // or pace one asking by it. An older listener, which never says hello, asks by its own.)
+    const { by: claimed, ...rest } = ask;
+    const own = by || (typeof claimed === "string" && BY.test(claimed) ? claimed : null);
+    const out = { ...rest, ...(own ? { by: own } : {}) };
     if (ask.do === "hello" && typeof ask.name === "string") {
       out.name = NAME(ask.name);
     }
@@ -719,7 +753,7 @@ export class Room {
     if (sent === 0) {
       return;
     }
-    const from = seen.role === "host" ? "host" : BY.test(seen.by || "") ? await publicId(seen.by) : null;
+    const from = seen.role === "host" ? "host" : !seen.byAsk && BY.test(seen.by || "") ? await publicId(seen.by) : null;
     const song = typeof react.song === "string" && react.song.length > 0 && react.song.length <= REACT_SONG_MOST ? react.song : null;
     const msg = JSON.stringify({ react: { ...(from ? { from } : {}), e: out, ...(song ? { song } : {}) } });
     for (const s of this.state.getWebSockets("host").concat(this.state.getWebSockets("listener"))) {
@@ -745,7 +779,7 @@ export class Room {
       return;
     }
     this.reacted.set(ws, lately.concat([[at, 1]]));
-    const from = seen.role === "host" ? "host" : BY.test(seen.by || "") ? await publicId(seen.by) : null;
+    const from = seen.role === "host" ? "host" : !seen.byAsk && BY.test(seen.by || "") ? await publicId(seen.by) : null;
     const msg = JSON.stringify({ liked: { ...(from ? { from } : {}), song } });
     for (const s of this.state.getWebSockets("host").concat(this.state.getWebSockets("listener"))) {
       if (s === ws) continue;
@@ -772,7 +806,7 @@ export class Room {
     if (to !== "host") {
       for (const l of this.state.getWebSockets("listener")) {
         const seen = l.deserializeAttachment() || {};
-        if (seen.by && !seen.removed && (await publicId(seen.by)) === to) them.push(l);
+        if (seen.by && !seen.byAsk && !seen.removed && (await publicId(seen.by)) === to) them.push(l);
       }
     }
     for (const s of them) {
@@ -830,7 +864,7 @@ export class Room {
       // (A listener back on a new connection: still in, as far as the host knows. One
       // put out was said to have left as they were.)
       this.tellCount();
-    } else if (seen.by && !this.here().includes(seen.by)) {
+    } else if (seen.by && !seen.byAsk && !this.here().includes(seen.by)) {
       // Gone, and not back already on another connection.
       this.toHost({ listeners: this.listeners(), left: seen.by });
     } else {
@@ -1086,6 +1120,31 @@ export class Room {
 
   // Closes the listener `by`'s connections (all but `keep`), which they have left for a
   // new one: what the room knew of them on one of those, or null.
+  // Binds the member token `tok` to the listener `by` (`t:` and `b:`), unless it is
+  // someone's already. True if it is theirs, or still nobody's (`by` unknown: not yet
+  // said). One bound comes in only as who it is bound to.
+  async bind(tok, by) {
+    const bound = await this.state.storage.get("t:" + tok);
+    if (bound) return bound === by;
+    if (!by) return true;
+    await this.state.storage.put("t:" + tok, by);
+    await this.state.storage.put("b:" + by, tok);
+    return true;
+  }
+
+  // One connection per member token: any other still on it gives way (left behind, not
+  // yet seen to close, as with `replace`).
+  replaceTok(tok, keep) {
+    for (const l of this.state.getWebSockets("listener")) {
+      const seen = l.deserializeAttachment() || {};
+      if (l === keep || seen.tok !== tok || seen.replaced) continue;
+      try {
+        l.serializeAttachment({ ...seen, replaced: true });
+        l.close(4000, "replaced");
+      } catch {}
+    }
+  }
+
   replace(by, keep) {
     let was = null;
     for (const l of this.state.getWebSockets("listener")) {
@@ -1102,7 +1161,7 @@ export class Room {
 
   // Who is listening, by who they said they are.
   here() {
-    return this.state.getWebSockets("listener").filter((s) => s.readyState === 1).map((s) => (s.deserializeAttachment() || {}).by).filter(Boolean);
+    return this.state.getWebSockets("listener").filter((s) => s.readyState === 1).map((s) => s.deserializeAttachment() || {}).filter((seen) => !seen.byAsk).map((seen) => seen.by).filter(Boolean);
   }
 
   listeners() {
