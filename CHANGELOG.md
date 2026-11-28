@@ -6,6 +6,28 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0-beta.14
+
+Share a playlist by link or as a folder, switch between a song and its video without a break, and a smarter shuffle.
+
+### New
+- **Share links**: Share a playlist from its page as an unlisted link that lasts an hour, 24 hours (the default), 7 days or 30 days, and delete it from the app at any time. A link opens in noobify, or can be pasted into Search, and saves to your library. Local files never leave your PC.
+- **Export and import playlists**: Export a playlist as a folder of MP3 (320k), original or WAV files with a `playlist.m3u8` and a `noobify-playlist.json`. An export can be cancelled and picks up where it stopped, and local files are copied without re-encoding. Drop a folder, an `.m3u8` or the manifest onto noobify to import it.
+- **Song and video sound**: Switching between a song's audio and its music video's own audio carries on without a break, and the lyrics follow the video's clock. The new Sync pill beside Video and Lyrics sets the lyrics timing for each song, and the video's sound and timing.
+
+### Improved
+- **Smart shuffle**: Suggestions arrive as soon as you turn it on and are mixed into the next 28 songs every two or three tracks. Copies of a song from different services and songs by the same artist are kept apart, fresh and fitting tracks come first, and it draws on a rotation of your artists while leaving out songs you recently skipped.
+- **Albums**: A single that names its album, like "(from ...)", opens the full album from both its Album link and Find album.
+- **Engine, Home and Search**: Spotify's pages are read alongside playback, and Search's All tab shows SoundCloud's songs too. Local and SoundCloud tracks never wait on YouTube's pace, the Dig's taste lookups wait until Home is shown, unchecked playlists stay visible, and More like starts from your newest liked YouTube video.
+
+### Changed
+- **Spotify**: noobify asks Spotify for reading and playing only.
+- **Work offline**: It holds every network request, kept connections too, and pauses your Discord status.
+
+### Fixed
+- **Listening party**: Each listener's token is bound to them, and a blocked listener can't come back with a late hello or an old invite link, since blocking makes a new invite. The Discord widget's token is checked, and listeners reliably rejoin the same party after leaving, a change of host or an update.
+- **Crashes and lost data**: A download in progress is never deleted, an unreadable library no longer costs you covers, and a wallpaper video that fails no longer restarts ffmpeg without end. Fixed crashes when hiding secrets and ordering caption words, pages loading ahead sharing an id, Ctrl+/ not opening the shortcuts, Play not retrying a song that failed, and lyrics drifting from the upload they were timed to.
+
 ## 0.5.0-beta.13
 
 Home asks YouTube far less, so it stays quick and leaves room for your radio and videos.
