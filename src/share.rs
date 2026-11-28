@@ -237,37 +237,124 @@ pub fn share_list(title: &str, tracks: &[Track], expiry: Expiry) -> Result<Share
     Ok(Shared::Link(link, list.skipped))
 }
 
+/// What kept a request to the relay's lists from coming to anything, as far as it can
+/// be told apart: each is said in its own words (see `said`), with what to do next.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Trouble {
+    /// Nothing goes out: offline, working offline, a sealed run.
+    Offline,
+    /// No answer in the time a request has (see `http`).
+    Slow,
+    /// No connection: the name not found, refused, or not noobify's certificate.
+    Unreachable,
+    /// A 404 or 405 that isn't the relay's own: the site didn't pass the request on.
+    NotPassedOn,
+    /// The relay, or what is in front of it, failing (a 5xx).
+    Down(u16),
+    /// Any other refusal, by its status.
+    Refused(u16),
+}
+
+/// What was being asked for, as a sentence about its trouble ends.
+#[derive(Clone, Copy)]
+enum Asked {
+    Share,
+    Delete,
+    Open,
+}
+
+/// The trouble a request that never got an answer met. (Written to the trace, when
+/// there is one: the error itself is said nowhere else.)
+fn unanswered(e: &ureq::Error) -> Trouble {
+    crate::trace(&format!("share: {e}"));
+    match e {
+        e if e.to_string().contains(crate::net::OFFLINE) => Trouble::Offline,
+        ureq::Error::Timeout(_) => Trouble::Slow,
+        _ => Trouble::Unreachable,
+    }
+}
+
+/// The trouble an answer of this `status` (not a success) is, `relays` when it is the
+/// relay's own answer (see `from_relay`).
+fn refusal(status: u16, relays: bool) -> Trouble {
+    crate::trace(&format!("share: answered {status}{}", if relays { "" } else { ", not by the relay" }));
+    match status {
+        500..=599 => Trouble::Down(status),
+        404 | 405 if !relays => Trouble::NotPassedOn,
+        _ => Trouble::Refused(status),
+    }
+}
+
+/// Whether an answer is the relay's own, which answers these paths in JSON alone
+/// (relay/src/lists.js): not a page from the site in front of it, a filter or a sign-in.
+fn from_relay(answer: &ureq::http::Response<ureq::Body>) -> bool {
+    answer.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.trim_start().to_ascii_lowercase().starts_with("application/json"))
+}
+
+/// A trouble as the listener is told it: what went wrong, what that came to, and what
+/// to do about it where there is something.
+fn said(trouble: Trouble, asked: Asked) -> String {
+    let so = match asked {
+        Asked::Share => "so the playlist wasn't shared",
+        Asked::Delete => "so the link wasn't deleted",
+        Asked::Open => "so the shared playlist wasn't opened",
+    };
+    match trouble {
+        Trouble::Offline => format!("noobify is offline, {so}"),
+        Trouble::Slow => format!("noobify.xyz took too long to answer, {so}. Check your connection and try again"),
+        Trouble::Unreachable => format!("Couldn't reach noobify.xyz, {so}. Check your connection or firewall and try again"),
+        Trouble::NotPassedOn => format!("noobify's site isn't passing shared playlists on right now, {so}. That's on noobify's side, not your PC: try again later"),
+        Trouble::Down(status) => format!("noobify's share service is having trouble (error {status}), {so}. Try again in a few minutes"),
+        Trouble::Refused(status) => format!("noobify.xyz refused the request (error {status}), {so}. Try again later"),
+    }
+}
+
 /// Deletes the list of this `key` shared from this PC, at once: the relay forgets it
 /// (asked with its delete token), and so does this PC. Blocks: call from a worker thread.
 pub fn delete_list(key: &str) -> Result<(), String> {
+    delete_at(&crate::along::site(), key)
+}
+
+fn delete_at(site: &str, key: &str) -> Result<(), String> {
     let now = crate::now_secs();
     let Some(link) = active(key, now) else {
         forget(key, now);
         return Ok(());
     };
-    let url = format!("{}/api/lists/{}", crate::along::site(), link.id);
-    match crate::http::delete(&url).header("X-Noobify-Delete", &link.delete_token).call() {
-        // (Already gone there: gone.)
-        Ok(_) | Err(ureq::Error::StatusCode(404)) => {
+    let url = format!("{site}/api/lists/{}", link.id);
+    let answer = crate::http::delete(&url).config().http_status_as_error(false).build().header("X-Noobify-Delete", &link.delete_token).call().map_err(|e| said(unanswered(&e), Asked::Delete))?;
+    match (answer.status().as_u16(), from_relay(&answer)) {
+        // (Already gone there, as the relay itself says: gone. A 404 from anything else
+        // says nothing of the list, which is kept here to delete later.)
+        (200..=299, _) | (404, true) => {
             forget(key, now);
             Ok(())
         }
-        Err(ureq::Error::StatusCode(403)) => Err("The relay didn't take this PC's token for that link, so it wasn't deleted".to_owned()),
-        Err(e) if e.to_string().contains(crate::net::OFFLINE) => Err("noobify is offline, so the link couldn't be deleted".to_owned()),
-        Err(_) => Err("The link couldn't be deleted just now".to_owned()),
+        (403, true) => Err("The relay didn't take this PC's token for that link, so it wasn't deleted".to_owned()),
+        (status, relays) => Err(said(refusal(status, relays), Asked::Delete)),
     }
 }
 
 fn send(body: &serde_json::Value, now: u64, expiry: Expiry) -> Result<Link, String> {
-    let url = format!("{}/api/lists", crate::along::site());
-    let mut answer = crate::http::post(&url).send_json(body).map_err(|e| match e {
-        ureq::Error::StatusCode(429) => "Too many lists shared just now. Try again in a minute".to_owned(),
-        ureq::Error::StatusCode(413) => "That playlist is too big to share as a link".to_owned(),
-        e if e.to_string().contains(crate::net::OFFLINE) => "noobify is offline, so the playlist couldn't be shared".to_owned(),
-        _ => "The playlist couldn't be shared just now".to_owned(),
-    })?;
-    let said: serde_json::Value = answer.body_mut().read_json().map_err(|_| "The playlist couldn't be shared just now".to_owned())?;
-    link_said(&said, now, expiry).ok_or_else(|| "The playlist couldn't be shared just now".to_owned())
+    send_to(&crate::along::site(), body, now, expiry)
+}
+
+fn send_to(site: &str, body: &serde_json::Value, now: u64, expiry: Expiry) -> Result<Link, String> {
+    let url = format!("{site}/api/lists");
+    let mut answer = crate::http::post(&url).config().http_status_as_error(false).build().send_json(body).map_err(|e| said(unanswered(&e), Asked::Share))?;
+    let (status, relays) = (answer.status().as_u16(), from_relay(&answer));
+    if !(200..300).contains(&status) {
+        return Err(match (status, relays) {
+            (429, _) => "Too many lists shared just now. Try again in a minute".to_owned(),
+            (413, _) => format!("That playlist is too big to share as a link ({MOST_SONGS} songs at most)"),
+            // (The relay's "not a list": nothing in it that it keeps.)
+            (400, true) => "This playlist couldn't be shared: it needs a name and at least one song with a title".to_owned(),
+            _ => said(refusal(status, relays), Asked::Share),
+        });
+    }
+    // (A success that isn't the relay's JSON: a sign-in page or a filter answered.)
+    let answered: serde_json::Value = answer.body_mut().read_json().map_err(|_| "Something between this PC and noobify.xyz answered in its place (a sign-in page or a filter?), so the playlist wasn't shared. Try another network".to_owned())?;
+    link_said(&answered, now, expiry).ok_or_else(|| "noobify's share service answered with something this version can't read, so the playlist wasn't shared. Update noobify and try again".to_owned())
 }
 
 /// The link the relay gave, as kept here: its id as an id must be, the link made here
@@ -291,15 +378,20 @@ pub struct Opened {
 
 /// The list at `id`, from the relay. Blocks: call from a worker thread.
 pub fn open_list(id: &str) -> Result<Opened, String> {
+    open_at(&crate::along::site(), id)
+}
+
+fn open_at(site: &str, id: &str) -> Result<Opened, String> {
     if !list_id_ok(id) {
         return Err("That isn't a playlist link".into());
     }
-    let url = format!("{}/api/lists/{id}", crate::along::site());
-    let mut answer = crate::http::get(&url).call().map_err(|e| match e {
-        ureq::Error::StatusCode(404) => "This shared playlist isn't there any more: its link expired or was deleted".to_owned(),
-        e if e.to_string().contains(crate::net::OFFLINE) => "noobify is offline, so the shared playlist couldn't be opened".to_owned(),
-        _ => "The shared playlist couldn't be opened just now".to_owned(),
-    })?;
+    let url = format!("{site}/api/lists/{id}");
+    let mut answer = crate::http::get(&url).config().http_status_as_error(false).build().call().map_err(|e| said(unanswered(&e), Asked::Open))?;
+    match (answer.status().as_u16(), from_relay(&answer)) {
+        (200..=299, _) => {}
+        (404, true) => return Err("This shared playlist isn't there any more: its link expired or was deleted".to_owned()),
+        (status, relays) => return Err(said(refusal(status, relays), Asked::Open)),
+    }
     let list: serde_json::Value = answer.body_mut().read_json().map_err(|_| "The shared playlist couldn't be read".to_owned())?;
     Ok(opened(&list))
 }
@@ -479,6 +571,145 @@ mod tests {
         assert!(delete_list(&key).is_err_and(|e| e.contains("offline")));
         // (Not deleted there, so still known here.)
         assert!(active(&key, crate::now_secs()).is_some());
+    }
+
+    /// A stand-in for noobify.xyz on this PC, answering one request with `status`,
+    /// as `kind` (its content type), `body`: where it is (as `along::site` says it).
+    fn answering(status: u16, kind: &'static str, body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://127.0.0.1:{}", server.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = server.accept() else { return };
+            // (The whole request first: its head, then as much as it says follows.)
+            let (mut got, mut buf) = (Vec::new(), [0u8; 4096]);
+            loop {
+                let head = got.windows(4).position(|w| w == b"\r\n\r\n");
+                if let Some(head) = head {
+                    let text = String::from_utf8_lossy(&got[..head]).to_ascii_lowercase();
+                    let more = text.lines().find_map(|l| l.strip_prefix("content-length:")).and_then(|n| n.trim().parse::<usize>().ok()).unwrap_or(0);
+                    if got.len() >= head + 4 + more {
+                        break;
+                    }
+                }
+                match stream.read(&mut buf) {
+                    Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                    _ => return,
+                }
+            }
+            let _ = stream.write_all(format!("HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes());
+        });
+        site
+    }
+
+    const JSON: &str = "application/json; charset=utf-8";
+    const HTML: &str = "text/html";
+
+    fn sent(status: u16, kind: &'static str, body: &'static str) -> Result<Link, String> {
+        let list = list_share("Friday", &[track("youtube:dQw4w9WgXcQ", "Never", "Rick")]);
+        send_to(&answering(status, kind, body), &list.body, crate::now_secs(), Expiry::Day)
+    }
+
+    #[test]
+    fn each_way_sharing_fails_is_said_in_its_own_words() {
+        let said = |status, kind, body| sent(status, kind, body).unwrap_err();
+        // The site's own "not found" page, as noobify.xyz answered while it didn't pass
+        // lists on to the relay (and a 405 from it): on noobify's side.
+        for status in [404, 405] {
+            let s = said(status, HTML, "<!doctype html><title>Not found</title>");
+            assert!(s.contains("isn't passing shared playlists on") && s.contains("not your PC") && s.contains("try again later"), "{s}");
+        }
+        // The relay failing, or what is in front of it: with its number, and when to try.
+        for status in [500, 502, 503] {
+            let s = said(status, JSON, r#"{"error":"lists aren't kept here"}"#);
+            assert!(s.contains("having trouble") && s.contains(&format!("(error {status})")) && s.contains("Try again in a few minutes"), "{s}");
+        }
+        // The relay's "not a list".
+        let s = said(400, JSON, r#"{"error":"not a list"}"#);
+        assert!(s.contains("needs a name and at least one song with a title"), "{s}");
+        // Any other refusal, by its number (a 400 or a 404 that isn't the relay's too).
+        for (status, kind) in [(403, HTML), (400, HTML), (404, JSON), (418, JSON)] {
+            let s = said(status, kind, "{}");
+            assert!(s.contains("refused the request") && s.contains(&format!("(error {status})")), "{s}");
+        }
+        // Those said before, as before.
+        assert_eq!(said(429, JSON, "{}"), "Too many lists shared just now. Try again in a minute");
+        assert!(said(413, JSON, "{}").starts_with("That playlist is too big to share as a link"));
+        // A success that isn't the relay's: a sign-in page, a filter.
+        let s = said(200, HTML, "<html>Sign in to the Wi-Fi</html>");
+        assert!(s.contains("answered in its place") && s.contains("Try another network"), "{s}");
+        // The relay's JSON, without a link in it as a link must be.
+        for body in ["{}", r#"{"id":"../x","delete_token":"t"}"#, r#"{"id":"AbCdEfGh_-"}"#] {
+            let s = said(201, JSON, body);
+            assert!(s.contains("this version can't read") && s.contains("Update noobify"), "{s}");
+        }
+        // And none of them is the one line that said nothing.
+        for (status, kind, body) in [(404, HTML, ""), (503, JSON, "{}"), (400, JSON, "{}"), (403, HTML, ""), (200, HTML, "x"), (201, JSON, "{}")] {
+            assert!(!said(status, kind, body).contains("just now"));
+        }
+    }
+
+    #[test]
+    fn a_list_the_relay_keeps_is_a_link() {
+        let l = sent(201, JSON, r#"{"id":"AbCdEfGh_-","url":"https://evil.example/x","expires_at":1,"delete_token":"AbCdEfGhIjKlMnOpQrStUvWxYz012345"}"#).unwrap();
+        assert_eq!((l.id.as_str(), l.url), ("AbCdEfGh_-", list_link("AbCdEfGh_-")));
+    }
+
+    #[test]
+    fn a_request_never_answered_says_why() {
+        use ureq::Error;
+        assert_eq!(unanswered(&crate::http::offline()), Trouble::Offline);
+        assert_eq!(unanswered(&Error::Timeout(ureq::Timeout::Global)), Trouble::Slow);
+        for e in [Error::HostNotFound, Error::ConnectionFailed, Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset))] {
+            assert_eq!(unanswered(&e), Trouble::Unreachable, "{e}");
+        }
+        assert_eq!((refusal(404, false), refusal(405, false), refusal(404, true)), (Trouble::NotPassedOn, Trouble::NotPassedOn, Trouble::Refused(404)));
+        assert_eq!((refusal(503, true), refusal(502, false), refusal(403, false)), (Trouble::Down(503), Trouble::Down(502), Trouble::Refused(403)));
+        // Each is its own sentence, for each thing asked: what it came to, and (but
+        // offline, which says it all) what to do next.
+        let all = [Trouble::Offline, Trouble::Slow, Trouble::Unreachable, Trouble::NotPassedOn, Trouble::Down(503), Trouble::Refused(403)];
+        for (asked, so) in [(Asked::Share, "so the playlist wasn't shared"), (Asked::Delete, "so the link wasn't deleted"), (Asked::Open, "so the shared playlist wasn't opened")] {
+            let words: Vec<String> = all.iter().map(|t| said(*t, asked)).collect();
+            assert!(words.iter().all(|w| w.contains(so)), "{words:?}");
+            assert!(words[1..].iter().all(|w| w.to_lowercase().contains("try again")), "{words:?}");
+            assert_eq!(words.iter().collect::<std::collections::HashSet<_>>().len(), all.len());
+        }
+        assert!(said(Trouble::Offline, Asked::Share).contains("offline"));
+        assert!(said(Trouble::Slow, Asked::Share).contains("too long") && said(Trouble::Unreachable, Asked::Share).contains("Couldn't reach noobify.xyz"));
+    }
+
+    #[test]
+    fn a_link_is_forgotten_only_when_the_relay_says_it_is_gone() {
+        let t = crate::now_secs();
+        let key = format!("test-delete-{t}-{}", line!());
+        remember(&key, &link("AbCdEfGh_-", t + 3_600), t);
+        // The site's "not found" page says nothing of the list: still known here.
+        let s = delete_at(&answering(404, HTML, "<!doctype html>"), &key).unwrap_err();
+        assert!(s.contains("isn't passing shared playlists on") && s.contains("so the link wasn't deleted"), "{s}");
+        let s = delete_at(&answering(503, JSON, "{}"), &key).unwrap_err();
+        assert!(s.contains("(error 503)") && s.contains("so the link wasn't deleted"), "{s}");
+        let s = delete_at(&answering(403, JSON, r#"{"error":"not yours to delete"}"#), &key).unwrap_err();
+        assert!(s.contains("didn't take this PC's token"), "{s}");
+        assert!(active(&key, t).is_some());
+        // Gone there already, as the relay says: gone here.
+        assert_eq!(delete_at(&answering(404, JSON, r#"{"error":"no such list"}"#), &key), Ok(()));
+        assert_eq!(active(&key, t), None);
+        // And deleted (204).
+        remember(&key, &link("AbCdEfGh_-", t + 3_600), t);
+        assert_eq!(delete_at(&answering(204, "text/plain", ""), &key), Ok(()));
+        assert_eq!(active(&key, t), None);
+    }
+
+    #[test]
+    fn a_shared_list_that_doesn_t_open_says_why() {
+        let open = |status, kind, body| open_at(&answering(status, kind, body), "AbCdEfGh_-").map(|o| o.tracks.len());
+        assert_eq!(open(200, JSON, r#"{"title":"Friday","tracks":[{"u":"youtube:dQw4w9WgXcQ","t":"Never"}]}"#), Ok(1));
+        assert!(open(404, JSON, r#"{"error":"no such list"}"#).unwrap_err().contains("expired or was deleted"));
+        // (The site's "not found" page isn't the relay saying the list is gone.)
+        let s = open(404, HTML, "<!doctype html>").unwrap_err();
+        assert!(s.contains("isn't passing shared playlists on") && !s.contains("expired"), "{s}");
+        assert!(open(503, JSON, "{}").unwrap_err().contains("(error 503)"));
+        assert!(open(200, HTML, "<html>").unwrap_err().contains("couldn't be read"));
     }
 
     #[test]
