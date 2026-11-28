@@ -20,6 +20,11 @@ pub struct Rejoin {
     pub from: String,
     /// When it was written (ms since 1970).
     pub at: u64,
+    /// The number of the next ask it would have made of the party's host: it asks by the
+    /// same id once back (see `along::my_by`), so it counts on from there. (None from a
+    /// version that wrote none: 0.)
+    #[serde(default)]
+    pub seq: u64,
 }
 
 /// How long after it was written it is still used (ms): an update takes seconds; a
@@ -80,7 +85,7 @@ mod tests {
     }
 
     fn r(from: &str, at: u64) -> Rejoin {
-        Rejoin { door: "door0123456789abcdef".into(), token: "token0123456789abcdef".into(), from: from.into(), at }
+        Rejoin { door: "door0123456789abcdef".into(), token: "token0123456789abcdef".into(), from: from.into(), at, seq: 7 }
     }
 
     #[test]
@@ -91,6 +96,9 @@ mod tests {
         assert!(!String::from_utf8_lossy(&std::fs::read(file(&d)).unwrap()).contains("token0123456789abcdef"));
         assert_eq!(take(&d, "0.5.0-beta.11", 1_005_000), Some(r("0.5.0-beta.10", 1_000_000)));
         assert_eq!(take(&d, "0.5.0-beta.11", 1_005_000), None, "used once");
+        // (One from a version that wrote no `seq` reads as none.)
+        let old: Rejoin = serde_json::from_str(r#"{"door":"d","token":"t","from":"v","at":1}"#).unwrap();
+        assert_eq!(old.seq, 0);
         assert!(!file(&d).exists());
         let _ = std::fs::remove_dir_all(&d);
     }
