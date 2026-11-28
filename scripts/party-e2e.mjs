@@ -774,7 +774,10 @@ try {
   // a test run, Discord itself is never reached): the door its status offers is held
   // while the song still loads (beta.5's wasn't, until the song played: a friend's
   // Listen along there was turned away), and its invite lets a friend in all the same.
-  const yuki = new Noobify("Yuki", { args: ["--pretend-limit", "youtube=30"], extra: { discord: true } });
+  // (A stand-in for Discord, running: with Discord closed its status shows nowhere, and
+  // nothing is offered, see `along::discord_shows`.)
+  const yukiDiscord = await fakeDiscord("yuki");
+  const yuki = new Noobify("Yuki", { args: ["--pretend-limit", "youtube=30"], env: { NOOBIFY_DISCORD_PIPE: yukiDiscord.pipe }, extra: { discord: true } });
   const nova = new Noobify("Nova", { fresh: true });
   all.push(yuki, nova);
   await step("held", async () => {
@@ -803,6 +806,7 @@ try {
     nova.say(`knock ${invited}`);
     const said = (await nova.saw(/knock said (.*)$/))[1];
     check(/isn't reachable/.test(said) && !/sharing/.test(said), "a knock at a host gone without a word is told its noobify isn't reachable");
+    yukiDiscord.quit();
   });
   // ---- The party's invite link ----
   // Ivy's party (Newbie in it) has its link; Lou has noobify, and the link.

@@ -1576,7 +1576,9 @@ fn write_rejoin(room: &Room) {
     if cfg!(test) || !fits_relay(&room.door) || !fits_relay(&room.token) {
         return;
     }
-    let r = crate::rejoin::Rejoin { door: room.door.clone(), token: room.token.clone(), from: crate::rejoin::current(), at: crate::rejoin::now_ms() };
+    // (`seq`: it comes back asking by the same id, see `my_by`, and the host does only
+    // asks numbered after the last it heard from that id, see `newer`.)
+    let r = crate::rejoin::Rejoin { door: room.door.clone(), token: room.token.clone(), from: crate::rejoin::current(), at: crate::rejoin::now_ms(), seq: ASKED.load(Ordering::Relaxed) };
     note(if crate::rejoin::write(&crate::config::dir(), &r) { "closing for an update: back into the party once started again" } else { "closing for an update: couldn't write down the party to go back to" });
 }
 
@@ -1609,6 +1611,7 @@ pub fn rejoin_read() {
         return;
     }
     note(&format!("updated from {}: going back into the party", r.from));
+    ASKED.fetch_max(r.seq, Ordering::Relaxed);
     *REJOIN.lock().unwrap() = Some(Room { door: r.door, token: r.token });
     REJOINING.store(true, Ordering::Relaxed);
     REJOINED.store(true, Ordering::Relaxed);
@@ -1815,6 +1818,18 @@ fn who_secret(door: &str) -> String {
     use sha2::Digest;
     let hash = sha2::Sha256::new().chain_update(salt()).chain_update(b"noobify who ").chain_update(door.as_bytes()).finalize();
     hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The id this noobify asks by, listening along in `room` on its token: the same every
+/// time it comes in on that token (having left and come back, as the room's host that
+/// stood in and listens along again, started again after an update), since the relay
+/// lets a member's token in only as the one who first came in on it; another for each
+/// room and each token. Made with this install's own secret (see `salt`), so the token
+/// alone, in someone else's hands, doesn't give it.
+fn my_by(room: &Room) -> String {
+    use sha2::Digest;
+    let hash = sha2::Sha256::new().chain_update(salt()).chain_update(b"noobify by ").chain_update(room.door.as_bytes()).chain_update(b" ").chain_update(room.token.as_bytes()).finalize();
+    hash[..12].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A `who` from the room: what `public_id` makes, or nothing.
@@ -3438,7 +3453,7 @@ fn follow_as(room: Room, rejoin: bool) {
     stop_knocking();
     leave();
     let (asks, asked) = tokio::sync::mpsc::unbounded_channel();
-    let f = Follow { room, listeners: Default::default(), stop: Default::default(), ctl: Default::default(), playing: Default::default(), song: Default::default(), by: random_id(12), asks, rejoin };
+    let f = Follow { listeners: Default::default(), stop: Default::default(), ctl: Default::default(), playing: Default::default(), song: Default::default(), by: my_by(&room), room, asks, rejoin };
     *FOLLOWING.lock().unwrap() = Some(f.clone());
     // (In the party from here on, as its recap sees it: see `rejoining`.)
     REJOINING.store(false, Ordering::Relaxed);
@@ -5135,6 +5150,27 @@ mod tests {
         assert_eq!(clean_who("NOT-HEX-0000"), "");
         let hello = hello_msg("by0123456789", &who_secret(a), "Ana", "", None, 1, "");
         assert_eq!(hello["ask"]["who"], who_secret(a));
+    }
+
+    #[test]
+    fn a_listener_asks_by_the_same_id_each_time_on_a_token_and_another_on_each() {
+        use super::{Room, my_by};
+        let room = |door: &str, token: &str| Room { door: door.into(), token: token.into() };
+        let (d1, d2, t1, t2) = ("door0123456789abcdef01", "door0123456789abcdef02", "token0123456789abcdef1", "token0123456789abcdef2");
+        // The relay lets a member's token in only as the one first heard on it (`bind`,
+        // relay/src/index.js): left and back, or started again (nothing kept but the
+        // install's own secret), it is the same.
+        let by = my_by(&room(d1, t1));
+        assert_eq!(by, my_by(&room(d1, t1)), "the same on the same token, in the same room");
+        // (What the relay takes for one: its `BY`.)
+        assert!((6..=40).contains(&by.len()) && by.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        assert_ne!(by, my_by(&room(d1, t2)), "another token (let in again by a knock): another");
+        assert_ne!(by, my_by(&room(d2, t1)), "another room: another");
+        assert_ne!(my_by(&room("ab", "c")), my_by(&room("a", "bc")), "door and token apart");
+        // Not to be made from the token by someone without this install's secret.
+        use sha2::Digest;
+        let bare = sha2::Sha256::new().chain_update(b"noobify by ").chain_update(d1.as_bytes()).chain_update(b" ").chain_update(t1.as_bytes()).finalize();
+        assert_ne!(by, bare[..12].iter().map(|b| format!("{b:02x}")).collect::<String>());
     }
 
     #[test]
