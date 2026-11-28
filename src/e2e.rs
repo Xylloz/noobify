@@ -886,6 +886,7 @@ fn status(player: Option<&crate::player::PlayerHandle>) -> serde_json::Value {
         "repeat": repeat,
         "volume": volume,
         "viz": look_name(crate::config::load().viz_style),
+        "viz_fed": crate::viz::fed_now(),
         "device_rate": device_rate,
         "device_wedged": device_wedged,
         "greyed": greyed,

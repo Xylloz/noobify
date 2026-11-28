@@ -409,10 +409,7 @@ impl Output {
                     if dry > 0 {
                         shared.dry.fetch_add(dry, Ordering::Relaxed);
                     }
-                    if !heard.is_empty() {
-                        crate::viz::tap(&heard, rate);
-                        heard.clear();
-                    }
+                    show(crate::viz::Source::Output, &mut heard, rate);
                 },
                 on_error,
                 None,
@@ -498,6 +495,22 @@ impl Output {
     }
 }
 
+/// Hands the visualiser what a device's callback just played (and empties `heard`).
+fn show(from: crate::viz::Source, heard: &mut Vec<f32>, rate: f32) {
+    if !heard.is_empty() {
+        crate::viz::tap(from, heard, rate);
+        heard.clear();
+    }
+}
+
+/// `show`, into a tap of the test's own, as of `now`.
+#[cfg(test)]
+fn hand(tap: &mut crate::viz::Tap, from: crate::viz::Source, heard: &mut Vec<f32>, rate: f32, now: Instant) -> Option<crate::viz::Fed> {
+    let fed = (!heard.is_empty()).then(|| tap.feed(from, heard, rate, now));
+    heard.clear();
+    fed
+}
+
 /// What the device's callback and `SpotifySink` share.
 struct Fed {
     /// Stereo samples at the device's rate, left then right.
@@ -516,7 +529,11 @@ impl Fed {
 
 /// What the device's callback does for Spotify's sound: `out` filled from the queue
 /// (silence once it is empty), and the speakers noted as heard once they take any.
-fn play<T: cpal::SizedSample + cpal::FromSample<f32>>(fed: &Fed, pace: &mut fault::Pace, hooks: fault::Hooks, out: &mut [T], channels: usize, silent: bool) {
+/// `heard` is given what was played, in mono, for the visualiser: as `Output` gives
+/// it, at the device's rate and whether or not the run is silent. Only sound that was
+/// queued, though: speakers open with nothing to play say nothing, so they never
+/// stand in the way of a song `Output` is playing (`viz::Tap::feed`).
+fn play<T: cpal::SizedSample + cpal::FromSample<f32>>(fed: &Fed, pace: &mut fault::Pace, hooks: fault::Hooks, out: &mut [T], channels: usize, silent: bool, heard: &mut Vec<f32>) {
     if held(hooks, out) {
         return;
     }
@@ -525,7 +542,11 @@ fn play<T: cpal::SizedSample + cpal::FromSample<f32>>(fed: &Fed, pace: &mut faul
         fed.heard.store(true, Ordering::Relaxed);
     }
     for frame in out.chunks_mut(channels) {
+        let queued = !queue.is_empty();
         let (l, r) = pace.frame(&mut queue);
+        if queued {
+            heard.push((l + r) * 0.5);
+        }
         if silent { place(frame, 0.0, 0.0) } else { place(frame, l, r) }
     }
 }
@@ -587,10 +608,15 @@ impl Line {
         let fed = Fed::new();
         fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(device: &cpal::Device, config: &cpal::StreamConfig, channels: usize, fed: Arc<Fed>, hooks: fault::Hooks, mut pace: fault::Pace) -> Result<cpal::Stream, cpal::BuildStreamError> {
             let fail = fed.clone();
+            let mut heard: Vec<f32> = Vec::new();
+            let rate = config.sample_rate.0 as f32;
             device.build_output_stream(
                 config,
                 // (A test run plays everything, but silently.)
-                move |out: &mut [T], _: &cpal::OutputCallbackInfo| play(&fed, &mut pace, hooks, out, channels, silent()),
+                move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
+                    play(&fed, &mut pace, hooks, out, channels, silent(), &mut heard);
+                    show(crate::viz::Source::Spotify, &mut heard, rate);
+                },
                 move |e| {
                     fail.broken.store(true, Ordering::Relaxed);
                     crate::trace(&format!("spotify: stream error: {e}"));
@@ -1012,7 +1038,7 @@ mod tests {
                     // only a wedged one ever keeps a write waiting.)
                     let mut out = [0.0f32; 9600];
                     while let Some(fed) = fed.upgrade().filter(|f| Arc::strong_count(f) > 2) {
-                        play(&fed, &mut pace, hooks, &mut out, 2, false);
+                        play(&fed, &mut pace, hooks, &mut out, 2, false, &mut Vec::new());
                         drop(fed);
                         std::thread::sleep(Duration::from_millis(2));
                     }
@@ -1155,11 +1181,11 @@ mod tests {
         faults.wedge(true);
         let mut out = [0.25f32; 4];
         assert!(held(hooks, &mut out));
-        play(&fed, &mut pace, hooks, &mut out, 2, false);
+        play(&fed, &mut pace, hooks, &mut out, 2, false, &mut Vec::new());
         assert_eq!((out, fed.queue.locked().len(), fed.heard.load(Ordering::Relaxed)), ([0.0; 4], 8, false));
         faults.wedge(false);
         assert!(!held(hooks, &mut out));
-        play(&fed, &mut pace, hooks, &mut out, 2, false);
+        play(&fed, &mut pace, hooks, &mut out, 2, false, &mut Vec::new());
         assert_eq!((out, fed.queue.locked().len(), fed.heard.load(Ordering::Relaxed)), ([0.5; 4], 4, true));
     }
 
@@ -1182,6 +1208,73 @@ mod tests {
         let mut queue: VecDeque<f32> = [0.1, 0.2, 0.3, 0.4].into();
         let mut same = fault::Pace::new(48_000, 48_000);
         assert_eq!((same.frame(&mut queue), same.frame(&mut queue), same.frame(&mut queue)), ((0.1, 0.2), (0.3, 0.4), (0.0, 0.0)));
+    }
+
+    /// What Spotify's speakers play is given to the visualiser as `Output` gives its
+    /// own: each frame in mono, also in a silent run; and nothing once the queue is
+    /// empty.
+    #[test]
+    fn spotifys_sound_is_given_to_the_visualiser() {
+        let (fed, hooks) = (fed(), fault::Hooks::now());
+        let mut pace = hooks.pace(48_000);
+        fed.queue.locked().extend([0.2, 0.4, -0.5, 0.1]);
+        let (mut out, mut heard) = ([1.0f32; 8], Vec::new());
+        play(&fed, &mut pace, hooks, &mut out, 2, true, &mut heard);
+        assert_eq!(out, [0.0; 8]);
+        assert_eq!(heard.len(), 2, "{heard:?}");
+        assert!((heard[0] - 0.3).abs() < 1e-6 && (heard[1] + 0.2).abs() < 1e-6, "{heard:?}");
+        // Nothing queued: nothing said.
+        heard.clear();
+        play(&fed, &mut pace, hooks, &mut out, 2, false, &mut heard);
+        assert!(heard.is_empty());
+    }
+
+    /// What was played reaches the visualiser's tap as Spotify's, at the device's rate,
+    /// and is taken from `heard`; with nothing played the tap is left as it was.
+    #[test]
+    fn what_was_played_is_handed_to_the_tap_and_cleared() {
+        let mut tap = crate::viz::Tap::new();
+        let now = Instant::now();
+        let mut heard = vec![0.25f32; 16];
+        hand(&mut tap, crate::viz::Source::Spotify, &mut heard, 44_100.0, now);
+        assert!(heard.is_empty());
+        assert_eq!(tap.fresh_at(now), Some((vec![0.25; 16], 44_100.0)));
+        assert_eq!(tap.from(), Some(crate::viz::Source::Spotify));
+        hand(&mut tap, crate::viz::Source::Output, &mut heard, 48_000.0, now + Duration::from_secs(1));
+        assert_eq!(tap.from(), Some(crate::viz::Source::Spotify));
+    }
+
+    /// After the default device changes mid-song, the visualiser is fed by the speakers
+    /// opened in its place, at their rate, and the ones before are let go of (with them
+    /// their stream, so nothing of noobify's stays open on the old device).
+    #[cfg(feature = "e2e")]
+    #[test]
+    fn after_a_switch_the_visualiser_is_fed_by_the_new_speakers_alone() {
+        let faults = faults();
+        let (mut sink, rates, lines) = faulty(faults, false, Duration::from_secs(60));
+        sink.start().unwrap();
+        let (mut tap, mut heard, mut out) = (crate::viz::Tap::new(), Vec::new(), [0.0f32; 64]);
+        let begun = Instant::now();
+        let mut device = |n: usize, rate: u32, at: Instant, tap: &mut crate::viz::Tap| {
+            let (fed, hooks) = (lines.locked()[n].clone(), fault::Hooks::of(faults));
+            play(&fed, &mut hooks.pace(rate), hooks, &mut out, 2, false, &mut heard);
+            hand(tap, crate::viz::Source::Spotify, &mut heard, rate as f32, at)
+        };
+        let (result, sink) = write(sink);
+        assert!(result.is_ok());
+        assert_eq!(device(0, 48_000, begun, &mut tap), Some(crate::viz::Fed::Begun));
+        assert_eq!(tap.fresh_at(begun).map(|(_, rate)| rate), Some(48_000.0));
+        faults.switch(44_100);
+        let (result, _sink) = write(sink);
+        assert!(result.is_ok());
+        assert_eq!(*rates.locked(), [48_000, 44_100]);
+        // The old speakers are held by nothing but this test's own list of them.
+        assert_eq!(Arc::strong_count(&lines.locked()[0]), 1);
+        // The new ones feed the picture at once (no wait for the old to go stale), afresh.
+        let at = begun + Duration::from_millis(10);
+        assert_eq!(device(1, 44_100, at, &mut tap), Some(crate::viz::Fed::Begun));
+        let (sound, rate) = tap.fresh_at(at).unwrap();
+        assert_eq!((rate, sound.len()), (44_100.0, 32));
     }
 
     /// A test run is silent, unless it was told to be heard; a run that is no test

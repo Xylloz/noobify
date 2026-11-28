@@ -189,14 +189,11 @@ pub fn run() {
         if audio.is_empty() {
             return println!("could not decode");
         }
-        let mut viz = match crate::viz::Viz::start() {
-            Ok(v) => v,
-            Err(e) => return println!("no visualiser: {e}"),
-        };
+        let mut viz = crate::viz::Viz::new();
         let (step, mut beats, mut was, mut sum, mut top, mut frames) = (rate as usize / 60, 0, 0.0f32, 0.0f32, 0usize, 0usize);
         let mut spent = std::time::Duration::ZERO;
         for (n, block) in audio.chunks(step).enumerate() {
-            crate::viz::tap(block, rate as f32);
+            crate::viz::tap(crate::viz::Source::Output, block, rate as f32);
             let began = std::time::Instant::now();
             let (bars, _) = viz.bars(64, 1.0 / 60.0, true);
             spent += began.elapsed();
