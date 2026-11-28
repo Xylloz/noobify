@@ -39,6 +39,12 @@
 //! off-screen, taken by the window as its own (see `asked`): `click welcome without|offline`,
 //! `click folders start|later`, `click tour try`, `click open <list>` (a list opened from the
 //! library, by name, or `liked`). The window says what it shows (`shown`), in `status`.
+//!
+//! For the speakers (a default device changed under a paused song): `pause` and `resume`,
+//! the play button pressed while a song plays, or while it is paused (`status` says
+//! which, in `paused`). A test that measures what comes out of a virtual device asks for
+//! the sound a test run otherwise keeps silent with `NOOBIFY_E2E_AUDIBLE=1` in the
+//! environment (see `args::audible`).
 
 use crate::api::Track;
 use std::io::{Read, Seek, Write};
@@ -250,6 +256,19 @@ fn run() {
                     "next" => {
                         player.next();
                         Ok(())
+                    }
+                    // The play button, pressed only where it does what the line says (see
+                    // `presses`): the same press a click, the space bar or a media key is.
+                    "pause" | "resume" => {
+                        let (chosen, playing) = {
+                            let s = crate::lock(&player.state);
+                            (s.current().is_some(), s.playing)
+                        };
+                        presses(what == "pause", chosen, playing).map(|press| {
+                            if press {
+                                player.toggle();
+                            }
+                        })
                     }
                     "songs" => {
                         *SONGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(PathBuf::from(rest));
@@ -475,6 +494,16 @@ fn windowed(what: &str, rest: &str, player: Option<&crate::player::PlayerHandle>
     })
 }
 
+/// Whether `pause` (or `resume`) presses the play button: with a song `chosen`, only
+/// when it isn't already as asked (`playing` or not), so the line never does the
+/// opposite of what it says. With no song there is nothing to press.
+fn presses(pause: bool, chosen: bool, playing: bool) -> Result<bool, String> {
+    if !chosen {
+        return Err("nothing plays".to_owned());
+    }
+    Ok(playing == pause)
+}
+
 /// A song of the test's, as a song from YouTube would be (its album known: nothing is
 /// looked up for it).
 fn e2e_track(uri: &str, name: &str) -> Track {
@@ -485,13 +514,14 @@ fn e2e_track(uri: &str, name: &str) -> Track {
 /// in the party, and what plays.
 fn status(player: Option<&crate::player::PlayerHandle>) -> serde_json::Value {
     let following = crate::along::following();
-    let (mut current, mut current_uri, mut queue, mut failed, mut sounds, mut at_ms, mut listed) = (None, None, Vec::new(), false, false, 0, Vec::new());
+    let (mut current, mut current_uri, mut queue, mut failed, mut sounds, mut paused, mut at_ms, mut listed) = (None, None, Vec::new(), false, false, false, 0, Vec::new());
     if let Some(player) = player {
         let s = player.state.lock().unwrap_or_else(|e| e.into_inner());
         current = s.current().map(|t| t.name.clone());
         current_uri = s.current().map(|t| t.uri.clone());
         queue = s.coming(20).into_iter().map(|t| t.uri).collect();
         (failed, sounds, at_ms) = (s.failed, s.playing && !s.loading, s.position_ms());
+        paused = s.current().is_some() && !s.playing;
         listed = s.queue.clone();
     }
     // The party's songs to come as this noobify shows them, each with who added it.
@@ -531,6 +561,7 @@ fn status(player: Option<&crate::player::PlayerHandle>) -> serde_json::Value {
         "recap": crate::party_log::e2e_status(),
         "recap_showing": crate::party_log::showing().is_some(),
         "sounds": sounds,
+        "paused": paused,
         "at_ms": at_ms,
         "greyed": greyed,
         "net": format!("{:?}", crate::net::state()),
@@ -541,4 +572,28 @@ fn status(player: Option<&crate::player::PlayerHandle>) -> serde_json::Value {
         "liked": crate::youtube::saved().into_iter().map(|t| t.name).collect::<Vec<_>>(),
         "shown": SHOWN.lock().unwrap_or_else(|e| e.into_inner()).clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `pause` presses the play button only while the song plays, `resume` only while
+    /// it is paused: said twice, neither undoes itself.
+    #[test]
+    fn pause_and_resume_press_play_only_where_it_does_what_they_say() {
+        assert_eq!(presses(true, true, true), Ok(true));
+        assert_eq!(presses(true, true, false), Ok(false));
+        assert_eq!(presses(false, true, false), Ok(true));
+        assert_eq!(presses(false, true, true), Ok(false));
+    }
+
+    /// With no song chosen, the test is told so (not "no such line", which a test takes
+    /// for a build without these lines).
+    #[test]
+    fn pause_and_resume_with_no_song_say_nothing_plays() {
+        for (pause, playing) in [(true, false), (false, false), (true, true), (false, true)] {
+            assert_eq!(presses(pause, false, playing), Err("nothing plays".to_owned()));
+        }
+    }
 }

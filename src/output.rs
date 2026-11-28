@@ -103,6 +103,18 @@ impl Watch {
     }
 }
 
+/// Whether the speakers are given silence in place of the sound: in a test run, which
+/// plays everything but silently, unless the test asked to hear it (`args::audible`,
+/// which only a build a test drives can be told).
+fn silent() -> bool {
+    silenced(crate::offscreen(), crate::args::audible())
+}
+
+/// `silent`, of a run that is (or isn't) a test run, told (or not) to be heard.
+fn silenced(offscreen: bool, audible: bool) -> bool {
+    offscreen && !audible
+}
+
 /// One stereo frame, fitted to the device's channels: one channel gets the mix, any
 /// beyond two stay silent.
 fn place<T: cpal::SizedSample + cpal::FromSample<f32>>(frame: &mut [T], l: f32, r: f32) {
@@ -154,7 +166,7 @@ impl Output {
                     }
                     let v = f32::from_bits(shared.volume.load(Ordering::Relaxed));
                     // (A test run plays everything, but silently.)
-                    let target = if shared.paused.load(Ordering::Relaxed) || crate::offscreen() { 0.0 } else { crate::player::loudness(v) };
+                    let target = if shared.paused.load(Ordering::Relaxed) || silent() { 0.0 } else { crate::player::loudness(v) };
                     eq.sync(rate);
                     let mut queue = shared.queue.locked();
                     let (mut dry, begun) = (0, shared.begun.load(Ordering::Relaxed));
@@ -338,7 +350,7 @@ impl Line {
                 config,
                 move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
                     // (A test run plays everything, but silently.)
-                    let silent = crate::offscreen();
+                    let silent = silent();
                     let mut queue = fed.queue.locked();
                     if !queue.is_empty() {
                         fed.heard.store(true, Ordering::Relaxed);
@@ -711,5 +723,15 @@ mod tests {
         let (mut same, mut out) = (Resample::new(44_100), Vec::new());
         same.run(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6], &mut out);
         assert_eq!(out, [0.0, 0.0, 0.1, 0.2, 0.3, 0.4]);
+    }
+
+    /// A test run is silent, unless it was told to be heard; a run that is no test
+    /// run is never silenced, told or not.
+    #[test]
+    fn only_a_test_run_not_told_to_be_heard_is_silenced() {
+        assert!(silenced(true, false));
+        assert!(!silenced(true, true));
+        assert!(!silenced(false, false));
+        assert!(!silenced(false, true));
     }
 }

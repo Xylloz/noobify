@@ -28,6 +28,30 @@ pub fn var(name: &str) -> Option<String> {
     var_os(name)?.into_string().ok()
 }
 
+/// Whether a test run's sound is let out to the speakers (a test run is silent, see
+/// `output::silenced`): only in a build a test drives (`--features e2e`, which no
+/// release is built with), and only when the test says so, `NOOBIFY_E2E_AUDIBLE=1`,
+/// to measure what comes out of a virtual device. Read once: the speakers ask each time
+/// they are fed.
+#[cfg(feature = "e2e")]
+pub fn audible() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| asks_audible(var("NOOBIFY_E2E_AUDIBLE").as_deref()))
+}
+
+/// A build no test drives is never told to: whatever the environment holds, there is
+/// nothing here that reads it.
+#[cfg(not(feature = "e2e"))]
+pub const fn audible() -> bool {
+    false
+}
+
+/// Whether `NOOBIFY_E2E_AUDIBLE`, as set (or not), asks for sound: `1` alone does.
+#[cfg(feature = "e2e")]
+fn asks_audible(set: Option<&str>) -> bool {
+    set == Some("1")
+}
+
 /// What of `args` noobify acts on: all of it in a developer build, else only the
 /// public switches and their values.
 fn heard(args: Vec<String>, dev: bool) -> Vec<String> {
@@ -59,5 +83,26 @@ mod tests {
         let line = v(&["noobify.exe", "--offscreen", "--pretend-limit", "youtube=30", "--open", "noobify://along?d=x", "--find", "song", "--discord", "--apply-update"]);
         assert_eq!(heard(line.clone(), false), v(&["noobify.exe", "--open", "noobify://along?d=x", "--discord", "--apply-update"]));
         assert_eq!(heard(line.clone(), true), line);
+    }
+
+    /// A build no test drives can't be made audible in a test run: `audible` is a
+    /// constant there, with no environment read behind it.
+    #[cfg(not(feature = "e2e"))]
+    #[test]
+    fn a_build_no_test_drives_is_never_audible() {
+        const NEVER: bool = audible();
+        assert!(!NEVER);
+    }
+
+    /// In a build a test drives, only `NOOBIFY_E2E_AUDIBLE=1` asks for sound: unset, it
+    /// is silent as before, and nothing else set there counts.
+    #[cfg(feature = "e2e")]
+    #[test]
+    fn a_test_run_is_audible_only_when_told_so_with_1() {
+        assert!(!asks_audible(None));
+        for other in ["", "0", "true", "yes", "on", " 1", "1 ", "11"] {
+            assert!(!asks_audible(Some(other)), "{other:?}");
+        }
+        assert!(asks_audible(Some("1")));
     }
 }
