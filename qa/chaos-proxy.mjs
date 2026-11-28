@@ -7,11 +7,21 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const PROFILES = ["ok", "rate-limit", "502", "503", "5xx-burst", "captive-portal", "truncated-json", "slow-drip", "random-seeded"];
+export const FORBIDDEN_PORTS = new Set([47886]);
 const RANDOM_POOL = ["ok", "rate-limit", "502", "503", "captive-portal", "truncated-json", "slow-drip"];
 const PNG_1X1 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
 const CAPTIVE_HTML = '<!doctype html><html><head><meta charset="utf-8"><title>Guest Wi-Fi Sign In</title></head><body><h1>Sign in to Guest Wi-Fi</h1><form method="post" action="/portal/login"><input type="hidden" name="accept" value="1"><button type="submit">Continue</button></form></body></html>';
 const TRUNCATED_JSON = '{"ok":true,"items":[{"id":"trun';
 const IMAGE_HINT_RE = /\.(png|jpe?g|webp|gif)(\?|$)|\/(cover|art|image|thumb|img)(\/|$|\?)/i;
+
+function parseStrictNumber(name, raw, { integer = false, min = 0, max = Infinity } = {}) {
+  if (raw === undefined || raw === null || raw === "") throw new Error(`Missing value for ${name}`);
+  const n = typeof raw === "number" ? raw : Number(String(raw).trim());
+  if (!Number.isFinite(n) || (integer && !Number.isInteger(n)) || n < min || n > max) {
+    throw new Error(`Invalid ${name}="${raw}": expected ${integer ? "integer" : "number"} in [${min}, ${max}]`);
+  }
+  return n;
+}
 
 export function mulberry32(seed) {
   let a = (Number(seed) >>> 0) || 1;
@@ -25,19 +35,21 @@ export function mulberry32(seed) {
 
 export async function createChaosProxy(options = {}) {
   const host = "127.0.0.1";
+  const requestedPort = options.port !== undefined ? parseStrictNumber("port", options.port, { integer: true, min: 0, max: 65535 }) : 0;
+  if (FORBIDDEN_PORTS.has(requestedPort)) {
+    throw new Error(`Refusing to bind port ${requestedPort}: reserved for live Noobify feed`);
+  }
   let state = { profile: "ok", seed: 1337, dripMs: 35, dripChunks: 5, retryAfter: 5, rng: mulberry32(1337), burstCount: 0 };
   const requests = [], sockets = new Set(), timers = new Set();
 
   function setProfile(profile, opts = {}) {
     const p = String(profile);
     if (!PROFILES.includes(p)) throw new Error(`Unknown profile "${p}". Expected: ${PROFILES.join(", ")}`);
-    const seed = opts.seed !== undefined ? Number(opts.seed) >>> 0 : state.seed;
-    state = {
-      profile: p, seed, rng: mulberry32(seed), burstCount: 0,
-      dripMs: Math.max(1, Number(opts.dripMs ?? state.dripMs)),
-      dripChunks: Math.max(2, Number(opts.dripChunks ?? state.dripChunks)),
-      retryAfter: Math.max(1, Number(opts.retryAfter ?? state.retryAfter)),
-    };
+    const seed = opts.seed !== undefined ? (parseStrictNumber("seed", opts.seed, { integer: true, min: 0, max: 0xffffffff }) >>> 0) : state.seed;
+    const dripMs = opts.dripMs !== undefined ? parseStrictNumber("dripMs", opts.dripMs, { min: 1 }) : state.dripMs;
+    const dripChunks = opts.dripChunks !== undefined ? parseStrictNumber("dripChunks", opts.dripChunks, { integer: true, min: 2 }) : state.dripChunks;
+    const retryAfter = opts.retryAfter !== undefined ? parseStrictNumber("retryAfter", opts.retryAfter, { integer: true, min: 1 }) : state.retryAfter;
+    state = { profile: p, seed, rng: mulberry32(seed), burstCount: 0, dripMs, dripChunks, retryAfter };
   }
   setProfile(options.profile ?? "ok", options);
 
@@ -108,9 +120,13 @@ export async function createChaosProxy(options = {}) {
   server.on("connection", (s) => { sockets.add(s); s.on("close", () => sockets.delete(s)); });
   await new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(options.port ?? 0, host, () => { server.off("error", reject); resolve(); });
+    server.listen(requestedPort, host, () => { server.off("error", reject); resolve(); });
   });
   const { port } = server.address();
+  if (FORBIDDEN_PORTS.has(port)) {
+    await new Promise((resolve) => server.close(() => resolve()));
+    throw new Error(`OS assigned forbidden port ${port}; refusing to run`);
+  }
   return {
     url: `http://${host}:${port}`, port, setProfile,
     getRequests: () => requests.map((r) => ({ ...r, headers: { ...r.headers } })),
@@ -209,6 +225,13 @@ async function runSelfTest() {
       assert.equal(rec.status, 200);
       assert.equal(typeof rec.ts, "number");
     });
+    await check("refuses live Noobify port 47886 and invalid numeric options", async () => {
+      await assert.rejects(() => createChaosProxy({ port: 47886 }), /47886/);
+      await assert.rejects(() => createChaosProxy({ port: -1 }), /Invalid port/);
+      await assert.rejects(() => createChaosProxy({ port: Number.NaN }), /Invalid port/);
+      await assert.rejects(() => createChaosProxy({ seed: -5 }), /Invalid seed/);
+      await assert.rejects(() => createChaosProxy({ seed: "abc" }), /Invalid seed/);
+    });
   } finally {
     await proxy.close();
   }
@@ -218,13 +241,26 @@ async function runSelfTest() {
 
 if (process.argv[1] && path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1])) {
   const args = process.argv.slice(2);
-  const flag = (k, d) => { const i = args.indexOf(k); return i >= 0 && i + 1 < args.length ? args[i + 1] : d; };
+  const flag = (k, d) => {
+    const i = args.indexOf(k);
+    if (i < 0) return d;
+    if (i + 1 >= args.length) throw new Error(`Missing value for ${k}`);
+    return args[i + 1];
+  };
   if (args.includes("--self-test")) await runSelfTest();
   else {
-    const proxy = await createChaosProxy({ profile: flag("--profile", "ok"), seed: Number(flag("--seed", "1337")), port: Number(flag("--port", "0")) });
-    console.log(JSON.stringify({ url: proxy.url, port: proxy.port, profile: flag("--profile", "ok"), seed: Number(flag("--seed", "1337")) }));
-    const stop = async () => { await proxy.close(); process.exit(0); };
-    process.on("SIGINT", stop);
-    process.on("SIGTERM", stop);
+    try {
+      const profile = flag("--profile", "ok");
+      const seed = parseStrictNumber("--seed", flag("--seed", "1337"), { integer: true, min: 0, max: 0xffffffff });
+      const port = parseStrictNumber("--port", flag("--port", "0"), { integer: true, min: 0, max: 65535 });
+      const proxy = await createChaosProxy({ profile, seed, port });
+      console.log(JSON.stringify({ url: proxy.url, port: proxy.port, profile, seed }));
+      const stop = async () => { await proxy.close(); process.exit(0); };
+      process.on("SIGINT", stop);
+      process.on("SIGTERM", stop);
+    } catch (err) {
+      console.error(`[chaos-proxy] ERROR: ${err.message}`);
+      process.exit(2);
+    }
   }
 }
