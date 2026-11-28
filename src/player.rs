@@ -8,8 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use librespot_core::{Session, SpotifyUri};
 use librespot_metadata::Metadata;
 use librespot_playback::{
-    audio_backend,
-    config::{AudioFormat, PlayerConfig},
+    config::PlayerConfig,
     mixer::{self, Mixer, MixerConfig},
     player::{Player, PlayerEvent, PlayerEventChannel},
 };
@@ -1921,7 +1920,6 @@ impl Engine {
                 p.clone()
             }
             _ => {
-                let backend = audio_backend::find(None).ok_or("No audio output backend available")?;
                 // Spotify's best ("Very high", 320 kbps Ogg Vorbis), as its desktop app
                 // plays it for Premium (which streaming through librespot needs anyway);
                 // librespot goes down the list when a song has no such file.
@@ -1929,7 +1927,9 @@ impl Engine {
                     PlayerConfig { bitrate: librespot_playback::config::Bitrate::Bitrate320, ..PlayerConfig::default() },
                     session.clone(),
                     self.mixer.get_soft_volume(),
-                    move || backend(None, AudioFormat::default()),
+                    // Our own sink, which opens the speakers again when they change or go
+                    // away (rodio's, opened once, never did: songs then played on unheard).
+                    || Box::new(crate::output::SpotifySink::new()),
                 );
                 self.events = Some(p.get_player_event_channel());
                 // (A new player numbers its play requests afresh.)

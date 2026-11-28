@@ -5026,6 +5026,8 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
                 out.clear();
                 break Some(ms);
             }
+            // (Windows sends no stream error when only the default device changes.)
+            out.watch();
             if out.broken() {
                 dry_told = 0;
                 // The speakers changed (unplugged, or another device chosen): open
