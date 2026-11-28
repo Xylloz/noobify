@@ -310,6 +310,8 @@ enum Msg {
     PlayAll(Vec<Track>),
     /// Go to this page: something looked up in the background has been found.
     Go(Nav),
+    /// A list was shared: its link, to copy, and what to say.
+    Shared(String, String),
 }
 
 /// An edit to the user's playlists.
@@ -1480,8 +1482,15 @@ fn fill_gaps(tracks: &mut [Track], got: Vec<Track>) {
     }
 }
 
+/// A playlist shared from noobify, as `Nav::YouTube` names its page: this and its id.
+pub(crate) const SHARED_LIST: &str = "shared-list:";
+
 fn pasted(text: &str) -> Option<Nav> {
     let text = text.trim();
+    // A playlist shared from noobify (see `share`): its page, here.
+    if let Some(id) = crate::link::list_id(text) {
+        return Some(Nav::YouTube(format!("{SHARED_LIST}{id}")));
+    }
     // A link pasted without its `https://` (as a browser's address bar shows it) gets
     // one: only a link that starts with it goes on to yt-dlp (see `youtube::is_link`).
     let bare = ["youtube.com/", "www.youtube.com/", "m.youtube.com/", "music.youtube.com/", "youtu.be/", "soundcloud.com/", "on.soundcloud.com/", "m.soundcloud.com/"];
@@ -3161,6 +3170,22 @@ impl App {
                         }
                         Ok(())
                     }
+                    Nav::YouTube(url) if url.starts_with(SHARED_LIST) => {
+                        // A playlist shared from noobify, as its sharer had it: played and
+                        // saved as any playlist from a link is (see `share::open_list`).
+                        let list = crate::share::open_list(&url[SHARED_LIST.len()..])?;
+                        let n = list.tracks.len();
+                        let mut sub = format!("Shared playlist \u{b7} {n} song{}", if n == 1 { "" } else { "s" });
+                        if !list.by.is_empty() {
+                            sub = format!("Shared by {} \u{b7} {n} song{}", list.by, if n == 1 { "" } else { "s" });
+                        }
+                        if list.unplayable > 0 {
+                            sub.push_str(&format!(" \u{b7} {} known only by name left out", list.unplayable));
+                        }
+                        let title = if list.title.is_empty() { "Shared playlist".to_owned() } else { list.title };
+                        send(Msg::Page(id, Page { label: "shared list", title, sub, art: list.tracks.iter().find_map(|t| t.art.clone()), tracks: list.tracks, keepable: true, ..Default::default() }));
+                        Ok(())
+                    }
                     Nav::YouTube(url) if discogs::is_found(&url) => {
                         // A song from Discogs opens as the release it is on.
                         let (title, sub, art, tracks) = discogs::opened(&url).ok_or("That release could not be found")?;
@@ -4740,6 +4765,10 @@ impl App {
         if let Some(why) = update::said() {
             self.toast = Some((Instant::now(), why));
         }
+        // A shared playlist a `noobify://list` link asked for (see `link::open`).
+        if let Some(id) = crate::link::take_opened_list() {
+            self.open(ctx, Nav::YouTube(format!("{SHARED_LIST}{id}")));
+        }
         let current = self.page_id();
         while let Ok(msg) = self.rx.try_recv() {
             let page_id = match &msg {
@@ -4937,6 +4966,10 @@ impl App {
                     }
                 }
                 Msg::Toast(text) => self.toast = Some((Instant::now(), said::short(&text, "the internet"))),
+                Msg::Shared(link, text) => {
+                    ctx.copy_text(link);
+                    self.toast = Some((Instant::now(), text));
+                }
                 Msg::Versions(uri, turn, found) => {
                     if let Some(d) = self.versions.as_mut().filter(|d| d.track.uri == uri) {
                         d.answered(turn, found);

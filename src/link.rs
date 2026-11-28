@@ -29,6 +29,35 @@ pub fn linkable(uri: &str) -> bool {
     playable(uri) && uri.len() <= 64 && uri.chars().all(|c| c.is_ascii_alphanumeric() || ":-_".contains(c))
 }
 
+/// The shared list a link is to, by its id: `noobify://list?id=<id>`, from the list's
+/// page, or the page's own link as pasted into Search, `<relay>/l/<id>` (with or
+/// without its `https://`, the relay this noobify talks to or noobify's own site).
+pub fn list_id(link: &str) -> Option<String> {
+    let link = link.trim();
+    let id = if let Some(query) = link.strip_prefix("noobify://list").map(|r| r.trim_start_matches('/')).and_then(|r| r.strip_prefix('?')) {
+        query.split('&').find_map(|p| p.strip_prefix("id="))?
+    } else {
+        let bare = link.strip_prefix("https://").unwrap_or(link);
+        let site = crate::along::site();
+        let hosts = [site.strip_prefix("https://").or_else(|| site.strip_prefix("http://")).unwrap_or(&site), "noobify.xyz", "www.noobify.xyz"];
+        let from_site = |h: &str| bare.strip_prefix(h).and_then(|r| r.strip_prefix("/l/"));
+        let with_scheme = link.starts_with("https://") || link.starts_with("http://") || !link.contains("://");
+        // (`http://` only for a relay of this PC's own, as tests and `wrangler dev` run.)
+        let rest = if link.starts_with("http://") { link.strip_prefix(site.as_str()).and_then(|r| r.strip_prefix("/l/")) } else { hosts.iter().find_map(|h| from_site(h)) };
+        rest.filter(|_| with_scheme)?.split(['?', '#']).next()?.trim_end_matches('/')
+    };
+    crate::share::list_id_ok(id).then(|| id.to_owned())
+}
+
+/// The shared list a link asked to open, for the window to open as it next draws (see
+/// `open`).
+static OPENED_LIST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The shared list a link asked to open since last asked, if any.
+pub fn take_opened_list() -> Option<String> {
+    OPENED_LIST.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 /// The link this noobify was opened with (`--open <link>`), if any.
 pub fn from_args() -> Option<String> {
     crate::args::all().skip_while(|a| a != "--open").nth(1)
@@ -70,9 +99,16 @@ pub fn playable(uri: &str) -> bool {
 /// button on their page, the listener's own say), and `along?d=<door>&k=<pass>`, from
 /// a party's invite page, knocks with the link's pass; `discord?…` is Discord's answer to
 /// the profile widget's Connect, or a sign-in begun on Discord's side asking to start
-/// it (see `discord_link`); a song
-/// plays.
+/// it (see `discord_link`); `list?id=<id>` opens a shared list's page (see `share`); a
+/// song plays.
 pub fn open(link: &str) {
+    if link.starts_with("noobify://list") {
+        if let Some(id) = list_id(link) {
+            *OPENED_LIST.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
+            crate::remote::repaint();
+        }
+        return;
+    }
     if link.starts_with("noobify://discord") {
         crate::discord_link::open(link);
         return;
@@ -127,6 +163,21 @@ pub fn register() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_list_link_gives_its_id_and_nothing_else() {
+        let site = crate::along::site();
+        assert_eq!(super::list_id("noobify://list?id=AbCdEfGh_-").as_deref(), Some("AbCdEfGh_-"));
+        assert_eq!(super::list_id("noobify://list/?x=1&id=AbCdEfGh_-").as_deref(), Some("AbCdEfGh_-"));
+        assert_eq!(super::list_id(&format!("{site}/l/AbCdEfGh_-")).as_deref(), Some("AbCdEfGh_-"));
+        assert_eq!(super::list_id(&format!("  {site}/l/AbCdEfGh_-/?from=discord#x ")).as_deref(), Some("AbCdEfGh_-"));
+        assert_eq!(super::list_id("https://noobify.xyz/l/AbCdEfGh_-").as_deref(), Some("AbCdEfGh_-"));
+        assert_eq!(super::list_id("noobify.xyz/l/AbCdEfGh_-").as_deref(), Some("AbCdEfGh_-"));
+        // Not a list, not its id, not this relay's.
+        for not in ["noobify://list?id=AbCd", "noobify://list?id=AbCdEfGh_-/x", "noobify://play?id=AbCdEfGh_-", "https://evil.example/l/AbCdEfGh_-", "https://noobify.xyz.evil.example/l/AbCdEfGh_-", "https://noobify.xyz/l/AbCd%2FfGh_-", "https://noobify.xyz/song?u=x", "ftp://noobify.xyz/l/AbCdEfGh_-", "http://noobify.xyz/l/AbCdEfGh_-", "javascript:noobify.xyz/l/AbCdEfGh_-"] {
+            assert_eq!(super::list_id(not), None, "{not}");
+        }
+    }
+
     #[test]
     fn a_play_link_gives_its_song_and_nothing_else() {
         let t = super::song("noobify://play/?u=youtube:abc_-1&t=Mellow%20My%20Man&a=The+Roots").unwrap();

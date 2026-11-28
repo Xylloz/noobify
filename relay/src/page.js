@@ -30,9 +30,9 @@ export const GET = "https://noobify.xyz/";
 
 const ROOM_ID = /^[A-Za-z0-9_-]{16,40}$/;
 const PASS = /^[A-Za-z0-9_-]{16,64}$/;
-const PLAYABLE = /^(youtube:[A-Za-z0-9_-]{6,20}|soundcloud:[0-9A-Za-z:_-]{1,40}|spotify:track:[A-Za-z0-9]{22}|deezer:[0-9]{1,20})$/;
+export const PLAYABLE = /^(youtube:[A-Za-z0-9_-]{6,20}|soundcloud:[0-9A-Za-z:_-]{1,40}|spotify:track:[A-Za-z0-9]{22}|deezer:[0-9]{1,20})$/;
 
-const escape = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+export const escape = (s) => String(s).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
 // The song on the web, for a friend without noobify, and what that place is called.
 function onTheWeb(uri, title, artist) {
@@ -60,7 +60,7 @@ export function services(uri, title, artist) {
 
 // The song's cover, from where the song is from: asked once a day at most (Cloudflare
 // keeps the answer), and never waited on long. The logo when there is none.
-async function cover(uri) {
+export async function cover(uri) {
   if (uri.startsWith("youtube:")) {
     return `https://i.ytimg.com/vi/${uri.slice(8)}/hqdefault.jpg`;
   }
@@ -315,7 +315,7 @@ if (${on ? "true" : "false"} && windows && location.hash !== "#opened" && /^noob
 }
 
 // The pages' looks: dark, with the song's cover glowing behind (`art`).
-const style = (art) => `:root{--bg:#0d0c12;--card:rgba(22,20,30,.78);--line:rgba(255,255,255,.08);--text:#f4f3f8;--dim:#a19fb2;--faint:#6f6d80;--a1:#b48cff;--a2:#6fc8ff}
+export const style = (art) => `:root{--bg:#0d0c12;--card:rgba(22,20,30,.78);--line:rgba(255,255,255,.08);--text:#f4f3f8;--dim:#a19fb2;--faint:#6f6d80;--a1:#b48cff;--a2:#6fc8ff}
 *{box-sizing:border-box}
 html,body{margin:0;min-height:100%}
 body{background:var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden}
@@ -366,7 +366,7 @@ footer{display:block;color:var(--dim);font-size:13px;text-align:center;max-width
 @media (max-width:440px){.song{flex-direction:column;align-items:flex-start;gap:14px}.where{grid-template-columns:1fr 1fr}.svc:last-child:nth-child(odd){grid-column:1/-1}}`;
 
 // What noobify is, for someone who hasn't got it, and its download.
-const newcomer = (download) => `<section class="new winonly">
+export const newcomer = (download) => `<section class="new winonly">
 <h2>New to noobify?</h2>
 <p>A free music player for Windows. No account, no ads, nothing about you stored.</p>
 <ul>
@@ -383,7 +383,7 @@ const newcomer = (download) => `<section class="new winonly">
 // its one script (by its `nonce`), and nothing more: nothing put into it can run, load
 // or send anything, it is never shown inside another page, and where it leads is never
 // told where it came from (its address names the friend's room).
-function respond(html, nonce, cache) {
+export function respond(html, nonce, cache) {
   const csp = `default-src 'none'; img-src https:; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
   return new Response(html, {
     headers: {

@@ -56,6 +56,8 @@ enum Act {
     FindAlbum(Track),
     /// Copy the link that shares this song (see `share`).
     Share(Track),
+    /// Share the page's list as a link (see `share::share_list`).
+    ShareList,
     Edit(Edit),
     Ask(NameDialog),
     /// Follow this artist, or stop.
@@ -1946,6 +1948,10 @@ impl App {
                                     }
                                 }
                             }
+                            // A list of songs, shared as a link (none of your own files in it).
+                            if !self.loading && shares_as_list(self.nav.as_ref(), &self.page.label, self.page.keepable) && chip(ui, "Share", false) {
+                                act = Some(Act::ShareList);
+                            }
                             if self.page.playlist_id.is_none() {
                                 // Any list of songs (an album, a mix, a YouTube playlist, search
                                 // results) can be kept whole as a playlist of your own.
@@ -2727,6 +2733,20 @@ impl App {
             Act::Party(ask) => drop(crate::along::ask(ask)),
             Act::Link(url) => crate::open_link(&url),
             Act::FindAlbum(t) => self.find_album(ctx, t),
+            Act::ShareList => {
+                let (tx, wake, title, tracks) = (self.tx.clone(), ctx.clone(), self.page.title.trim_matches('"').to_owned(), self.page.tracks.clone());
+                crate::pool::spawn(move || {
+                    let msg = match crate::share::share_list(&title, &tracks) {
+                        Ok(shared) => match share_said(&title, &shared) {
+                            (Some(link), said) => crate::Msg::Shared(link, said),
+                            (None, said) => crate::Msg::Toast(said),
+                        },
+                        Err(e) => crate::Msg::Toast(e),
+                    };
+                    let _ = tx.send(msg);
+                    wake.request_repaint();
+                });
+            }
             Act::Share(t) => {
                 if let Some(link) = crate::share::song_link(&t) {
                     ctx.copy_text(link);
@@ -8549,6 +8569,30 @@ fn export_choices(ui: &mut Ui) -> Option<u8> {
     picked
 }
 
+/// Whether a page's songs are shared as a list (its Share): a playlist (the listener's,
+/// Spotify's, or one opened from a link), Liked Songs, an album, a radio, a crate or a
+/// scene, a party's mix, or a list shared before. Not an artist's, a channel's, a
+/// search's or Home's songs, which aren't a list of anyone's.
+fn shares_as_list(nav: Option<&Nav>, label: &str, keepable: bool) -> bool {
+    match nav {
+        Some(Nav::Playlist(_) | Nav::Liked | Nav::Album(_) | Nav::Radio(_)) => true,
+        Some(Nav::YouTube(url)) => url.starts_with("crate:") || url.starts_with(crate::SHARED_LIST) || crate::recap::mix_id(url).is_some() || label == "album" || (label == "youtube" && keepable),
+        _ => false,
+    }
+}
+
+/// What sharing `title` came to, as the listener is told it: the link to copy, if any,
+/// and what to say.
+fn share_said(title: &str, shared: &crate::share::Shared) -> (Option<String>, String) {
+    use crate::share::Shared;
+    match shared {
+        Shared::Link(link, 0) => (Some(link.clone()), format!("Link to {title} copied. Anyone with it can open the playlist in noobify")),
+        Shared::Link(link, own) => (Some(link.clone()), format!("Link to {title} copied. {own} song{} from your own files {} left out: they never leave your PC", if *own == 1 { "" } else { "s" }, if *own == 1 { "was" } else { "were" })),
+        Shared::OnlyOwn => (None, format!("{title} has only your own files, and those aren't uploaded as links. Sharing them as a folder comes next")),
+        Shared::Empty => (None, format!("Nothing in {title} to share")),
+    }
+}
+
 /// Which of a search's songs (`shown`, by index) a tab shows: All (0) every one, the
 /// rest only theirs (`tab_of`: 1 YouTube, 2 SoundCloud, 3 the records). In the search's
 /// own order (`own`), All puts SoundCloud's after the others, which lead as before; a
@@ -9182,4 +9226,25 @@ fn search_s_all_tab_has_soundcloud_s_songs_after_the_rest() {
     assert_eq!(search_tab_shows((0..5).collect(), 2, true, tab_of), [1, 3]);
     assert_eq!(search_tab_shows((0..5).collect(), 1, true, tab_of), [0, 4]);
     assert_eq!(search_tab_shows(vec![1, 3], 0, true, tab_of), [1, 3]);
+}
+
+/// Share is on lists of songs, not on an artist's, a search's or Home's; and what the
+/// listener is told says how many of their own files were left out, or why nothing was
+/// shared.
+#[cfg(test)]
+#[test]
+fn share_is_on_lists_and_says_what_was_left_out() {
+    let card = Card::default();
+    for nav in [Nav::Playlist(card.clone()), Nav::Liked, Nav::Album("x".into()), Nav::Radio(card.clone()), Nav::YouTube("crate:Amapiano".into()), Nav::YouTube(format!("{}AbCdEfGh_-", crate::SHARED_LIST))] {
+        assert!(shares_as_list(Some(&nav), "", false));
+    }
+    assert!(shares_as_list(Some(&Nav::YouTube("https://www.youtube.com/playlist?list=PL1".into())), "youtube", true));
+    assert!(!shares_as_list(Some(&Nav::YouTube("https://www.youtube.com/watch?v=x".into())), "youtube", false));
+    assert!(!shares_as_list(Some(&Nav::Artist(card.clone())), "", false) && !shares_as_list(Some(&Nav::Home), "", false) && !shares_as_list(None, "", false));
+    use crate::share::Shared;
+    assert_eq!(share_said("Friday", &Shared::Link("L".into(), 0)).0.as_deref(), Some("L"));
+    assert!(share_said("Friday", &Shared::Link("L".into(), 2)).1.contains("2 songs from your own files were left out"));
+    assert!(share_said("Friday", &Shared::Link("L".into(), 1)).1.contains("1 song from your own files was left out"));
+    let (link, said) = share_said("Mine", &Shared::OnlyOwn);
+    assert!(link.is_none() && said.contains("aren't uploaded as links"));
 }
