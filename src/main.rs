@@ -16,6 +16,7 @@ mod e2e;
 mod profile;
 mod link;
 mod share;
+mod export;
 #[cfg(test)]
 mod stress;
 mod bank;
@@ -313,6 +314,18 @@ enum Msg {
     /// A list was shared, or its link deleted: the list's `share::ListShare::key`, its
     /// link now (if it has one), whether to copy it, and what to say.
     Shared { key: String, link: Option<crate::share::Link>, copy: bool, said: String },
+    /// A portable playlist folder export began on a background thread.
+    ExportStarted {
+        title: String,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+        progress: Arc<std::sync::Mutex<export::Progress>>,
+    },
+    /// The export destination folder picker was closed without starting an export.
+    ExportPickCancelled(String),
+    /// A portable playlist folder export finished (or was cancelled).
+    ExportDone(export::ExportSummary, Vec<Track>),
+    /// Dropped playlist folders / `.m3u8` / `noobify-playlist.json` files finished reading.
+    ImportedPlaylists(Vec<Result<export::ImportedPlaylist, String>>),
 }
 
 /// An edit to the user's playlists.
@@ -548,6 +561,14 @@ struct App {
     local_edit: Option<LocalEdit>,
     /// A big download waiting to be confirmed: the page's key, its title, its songs.
     download_ask: Option<(String, String, Vec<Track>)>,
+    /// Pre-flight modal for exporting the current playlist to a portable folder.
+    export_ask: Option<ExportAsk>,
+    /// True while the OS folder picker for a playlist export is open (prevents double-start).
+    export_picking: bool,
+    /// Active background portable playlist export job, if any.
+    export_job: Option<ExportJob>,
+    /// Metadata for the latest export completion toast ("Open folder" / Original fallback).
+    export_notice: Option<ExportNotice>,
     /// The page's songs that couldn't be downloaded are listed, with why (its
     /// Download button opens it).
     download_fails: bool,
@@ -1515,6 +1536,30 @@ pub(crate) struct ShareSeen {
     pub busy: bool,
 }
 
+/// Pre-flight modal state for exporting a playlist to a portable folder.
+pub(crate) struct ExportAsk {
+    pub title: String,
+    pub tracks: Vec<Track>,
+    pub format: export::Format,
+    pub preflight: export::Preflight,
+}
+
+/// Active background playlist folder export.
+pub(crate) struct ExportJob {
+    pub title: String,
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
+    pub progress: Arc<std::sync::Mutex<export::Progress>>,
+}
+
+/// Completion toast metadata for the most recent portable playlist export.
+pub(crate) struct ExportNotice {
+    pub at: Instant,
+    pub target_dir: std::path::PathBuf,
+    pub ffmpeg_missing: bool,
+    pub title: String,
+    pub tracks: Vec<Track>,
+}
+
 /// A playlist shared from noobify, as `Nav::YouTube` names its page: this and its id.
 pub(crate) const SHARED_LIST: &str = "shared-list:";
 
@@ -2124,6 +2169,10 @@ impl App {
             end_party_ask: false,
             local_edit: None,
             download_ask: None,
+            export_ask: None,
+            export_picking: false,
+            export_job: None,
+            export_notice: None,
             download_fails: false,
             searching_more: None,
             save_to: None,
@@ -4602,6 +4651,60 @@ impl App {
         });
     }
 
+    /// Picks a destination parent folder off the UI thread and exports the playlist into
+    /// `<ChosenDir>/<Sanitized Playlist Name>/` with live progress, cancellation, and
+    /// completion notice.
+    fn start_export_folder(&mut self, ctx: &egui::Context, title: String, tracks: Vec<Track>, format: export::Format) {
+        if self.export_picking || self.export_job.is_some() {
+            self.toast = Some((Instant::now(), "A playlist export is already in progress. Finish or cancel it first.".into()));
+            return;
+        }
+        self.export_picking = true;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        crate::pool::spawn(move || {
+            let start = export::default_export_dir();
+            #[cfg(windows)]
+            let picked = rfd::FileDialog::new()
+                .set_title(format!("Choose where to export \"{title}\""))
+                .set_directory(start.ancestors().find(|d| d.exists()).unwrap_or(std::path::Path::new(".")))
+                .pick_folder();
+            #[cfg(not(windows))]
+            let picked = Some(start.clone());
+            let Some(chosen) = picked else {
+                let _ = tx.send(Msg::ExportPickCancelled(format!("Export of \"{title}\" cancelled")));
+                ctx.request_repaint();
+                return;
+            };
+            config::update(|c| c.export_dir = Some(chosen.display().to_string()));
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let progress = Arc::new(std::sync::Mutex::new(export::Progress {
+                current: 0,
+                total: tracks.len(),
+                track_label: String::new(),
+                status: "Starting export\u{2026}".to_owned(),
+                exported: 0,
+                skipped: 0,
+                failed: 0,
+            }));
+            let _ = tx.send(Msg::ExportStarted {
+                title: title.clone(),
+                cancel: cancel.clone(),
+                progress: progress.clone(),
+            });
+            ctx.request_repaint();
+            let progress_cb = progress.clone();
+            let wake = ctx.clone();
+            let summary = export::export_playlist(&title, &tracks, &chosen, format, cancel, move |p| {
+                if let Ok(mut guard) = progress_cb.lock() {
+                    *guard = p;
+                }
+                wake.request_repaint();
+            });
+            let _ = tx.send(Msg::ExportDone(summary, tracks));
+            ctx.request_repaint();
+        });
+    }
+
     /// Opens the album a YouTube or SoundCloud upload belongs to, looked up in the
     /// catalogue by its artist and title.
     fn find_album(&mut self, ctx: &egui::Context, track: Track) {
@@ -4804,15 +4907,21 @@ impl App {
                 let files: Vec<std::path::PathBuf> = crate::args::all().skip_while(|a| a != "--drop").skip(1).take_while(|a| !a.starts_with("--")).map(Into::into).collect();
                 let over = crate::args::all().skip_while(|a| a != "--into").nth(1).and_then(|name| std::iter::once(liked_card()).chain(self.playlists.iter().cloned()).find(|c| c.name == name || c.id == name));
                 let into = self.drop_into(over.as_ref());
+                // Exported playlist folders / M3U8 / noobify-playlist.json import as playlists.
+                let (playlist_drops, rest): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| export::is_playlist_drop(p));
+                if !playlist_drops.is_empty() {
+                    let imported: Vec<_> = playlist_drops.iter().map(|p| export::import_path(p)).collect();
+                    self.imported_playlists(ctx, imported);
+                }
                 // (Folders as a drop takes them: kept, each in a playlist of its own.)
-                let (folders, files) = folders::split_drop(files);
+                let (folders, files) = folders::split_drop(rest);
                 for f in &folders {
                     folders::add(f);
                 }
                 let songs = local::import(&files);
                 trace(&format!("drop: {} files read as {} songs", files.len(), songs.len()));
                 let first = songs.first().cloned();
-                if !(files.is_empty() && !folders.is_empty()) {
+                if !(files.is_empty() && (!folders.is_empty() || !playlist_drops.is_empty())) {
                     self.dropped(ctx, into, songs);
                 }
                 if let Some(t) = first.filter(|_| crate::args::all().any(|a| a == "--edit")) {
@@ -5083,6 +5192,29 @@ impl App {
                     }
                     self.toast = Some((Instant::now(), said));
                 }
+                Msg::ExportStarted { title, cancel, progress } => {
+                    self.export_picking = false;
+                    self.export_job = Some(ExportJob { title, cancel, progress });
+                }
+                Msg::ExportPickCancelled(said) => {
+                    self.export_picking = false;
+                    self.toast = Some((Instant::now(), said));
+                }
+                Msg::ExportDone(summary, tracks) => {
+                    self.export_picking = false;
+                    self.export_job = None;
+                    let now = Instant::now();
+                    let said = summary.toast_message();
+                    self.toast = Some((now, said));
+                    self.export_notice = Some(ExportNotice {
+                        at: now,
+                        target_dir: summary.target_dir,
+                        ffmpeg_missing: summary.ffmpeg_missing,
+                        title: summary.playlist_name,
+                        tracks,
+                    });
+                }
+                Msg::ImportedPlaylists(results) => self.imported_playlists(ctx, results),
                 Msg::Versions(uri, turn, found) => {
                     if let Some(d) = self.versions.as_mut().filter(|d| d.track.uri == uri) {
                         d.answered(turn, found);
