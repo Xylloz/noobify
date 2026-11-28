@@ -2614,6 +2614,29 @@ pub(crate) fn busy() -> Vec<String> {
     busy
 }
 
+/// Runs `delete` (taking `key`'s files out of the bank) only if `key` is not being
+/// fetched or played from the bank, holding both lists meanwhile so no fetch of it can
+/// begin between the look and the deleting. Whether it ran and said it deleted.
+pub(crate) fn unless_busy(key: &str, delete: impl FnOnce() -> bool) -> bool {
+    let active = ACTIVE.lock().unwrap();
+    let swapping = SWAPPING.lock().unwrap();
+    if active.iter().any(|(k, _)| k == key) || swapping.iter().any(|(k, _)| k == key) {
+        return false;
+    }
+    delete()
+}
+
+/// Marks `key` as being fetched (or not), as a download does, for the tests.
+#[cfg(test)]
+pub(crate) fn fetching_for_test(key: &str, on: bool) {
+    let mut active = ACTIVE.lock().unwrap();
+    active.retain(|(k, _)| k != key);
+    if on {
+        let cache = Cache { path: bank().join(key).with_extension("audio"), bytes: Default::default(), done: AtomicBool::new(false), why: Default::default(), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(false), offline: Default::default() };
+        active.push((key.to_owned(), Arc::new(cache)));
+    }
+}
+
 /// A song taken out of the bank (see `bank::tidy`).
 pub(crate) fn forget_banked(key: &str) {
     banked(|set| set.remove(key));

@@ -494,6 +494,9 @@ struct App {
     ready: std::collections::HashMap<String, (Instant, Page)>,
     /// Pages being got ready in the background, by their load id.
     ahead: std::collections::HashMap<u64, (String, Page)>,
+    /// The load id the last page loading ahead was given: each one's own for good, so a
+    /// load that was followed (and left `ahead`) never shares its id with a newer one.
+    ahead_ids: u64,
     /// For each page loading ahead: starting it at once, and holding the rest back
     /// meanwhile, when it is opened before it is ready.
     hurry: std::collections::HashMap<u64, Hurry>,
@@ -1684,6 +1687,16 @@ fn page_key(nav: &Nav) -> Option<String> {
     })
 }
 
+/// Where the ids of pages loading ahead start: well apart from the page on screen's
+/// (which `load_id` counts up from 0).
+const AHEAD_IDS: u64 = 1 << 62;
+
+/// A new id for a page loading ahead, never one given before (`last` is the last given).
+fn next_ahead_id(last: &mut u64) -> u64 {
+    *last += 1;
+    *last
+}
+
 /// A page loading ahead: its place in the queue, and where it holds a `Waited`.
 struct Hurry {
     ticket: jobs::Ticket,
@@ -2129,6 +2142,7 @@ impl App {
             load_id: Arc::new(AtomicU64::new(0)),
             ready: std::collections::HashMap::new(),
             ahead: std::collections::HashMap::new(),
+            ahead_ids: AHEAD_IDS,
             hurry: std::collections::HashMap::new(),
             following: None,
             hovering: None,
@@ -2806,7 +2820,7 @@ impl App {
             return false;
         }
         // Their own ids, apart from the page on screen (which `load_id` counts).
-        let id = (1 << 62) + self.ahead.keys().max().map_or(0, |n| n - (1 << 62)) + 1;
+        let id = next_ahead_id(&mut self.ahead_ids);
         trace(&format!("ahead {key}"));
         self.ahead.insert(id, (key, Page::default()));
         if let Some(hurry) = self.fetch(ctx, api, nav, id, Arc::new(AtomicU64::new(id)), Some(pri)) {
@@ -5621,6 +5635,29 @@ mod kin_pages {
     }
 
     use crate::kin;
+}
+
+#[cfg(test)]
+mod ahead_ids {
+    use super::{AHEAD_IDS, next_ahead_id};
+
+    /// A page loading ahead that was opened (and so left the loads ahead) keeps its id:
+    /// the next one loading ahead gets another, or the followed page's answers would go
+    /// to it.
+    #[test]
+    fn a_followed_load_never_shares_its_id_with_a_newer_one() {
+        let mut last = AHEAD_IDS;
+        let mut ahead = std::collections::HashMap::new();
+        let first = next_ahead_id(&mut last);
+        ahead.insert(first, ());
+        let second = next_ahead_id(&mut last);
+        ahead.insert(second, ());
+        // The newest is opened: followed, and out of the loads ahead.
+        ahead.remove(&second);
+        let third = next_ahead_id(&mut last);
+        assert!(third != first && third != second);
+        assert!(first > AHEAD_IDS && second > first && third > second);
+    }
 }
 
 #[cfg(test)]
