@@ -305,13 +305,19 @@ pub fn remove(id: &str, uri: &str) -> bool {
 
 /// Lets go of the covers of playlists that are gone, and of files no playlist uses.
 pub fn tidy_covers(from_spotify: &[Card]) {
-    let mut keep = Vec::new();
-    change(|own| {
+    tidy_covers_in(&OWN, &covers(), from_spotify);
+}
+
+/// `tidy_covers`, with the library kept in `own` and its covers in `dir`. Nothing is
+/// deleted while the library can't be read: which covers it uses isn't known then.
+fn tidy_covers_in(own: &crate::store::Store<Own>, dir: &std::path::Path, from_spotify: &[Card]) {
+    let keep: Option<Vec<String>> = own.edit(|own| {
         let lists = &own.lists;
         own.covers.retain(|id, _| lists.iter().any(|l| l.0 == *id) || !is_own(id) && (from_spotify.is_empty() || from_spotify.iter().any(|c| c.id == *id)));
-        keep = own.covers.values().cloned().collect();
+        own.covers.values().cloned().collect()
     });
-    let Ok(files) = std::fs::read_dir(covers()) else { return };
+    let Some(keep) = keep else { return };
+    let Ok(files) = std::fs::read_dir(dir) else { return };
     for f in files.flatten() {
         let path = f.path().to_string_lossy().into_owned();
         if !keep.contains(&path) {
@@ -377,6 +383,30 @@ pub fn set_unliked(uri: &str, on: bool) {
 
 #[cfg(test)]
 mod tests {
+    /// While the library can't be read (an antivirus scan holding it), no cover is
+    /// deleted: its playlists' own pictures stay. Once it reads, unused ones go.
+    #[test]
+    fn an_unreadable_library_never_costs_a_cover() {
+        use super::*;
+        fn held() -> std::path::PathBuf {
+            crate::store::test_run().join("covers-held").join("library.json")
+        }
+        static HELD: crate::store::Store<Own> = crate::store::Store::new(held, "a held library");
+        let dir = crate::store::test_run().join("covers-held").join("covers");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        let cover = dir.join("own-mix1.jpg");
+        std::fs::write(&cover, "x").unwrap();
+        // A folder where the file is: there, but it can't be read.
+        std::fs::create_dir_all(held()).unwrap();
+        tidy_covers_in(&HELD, &dir, &[]);
+        assert!(cover.exists(), "a cover was deleted while the library couldn't be read");
+        // Readable, and no playlist uses it: it goes.
+        std::fs::remove_dir(held()).unwrap();
+        tidy_covers_in(&HELD, &dir, &[]);
+        assert!(!cover.exists());
+    }
+
     #[test]
     fn save_to_knows_which_playlists_hold_a_song() {
         crate::store::test_profile();

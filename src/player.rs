@@ -1462,7 +1462,9 @@ impl PlayerHandle {
         if s.index.is_none() {
             return;
         }
-        if s.ended {
+        // Played to its end, or couldn't be played (nothing is loaded then to play on
+        // from): started again, as a play of it would.
+        if s.ended || s.failed {
             self.load_chosen();
         } else {
             let _ = self.tx.send(if s.playing { Cmd::Pause } else { Cmd::Play });
@@ -2854,6 +2856,21 @@ mod tests {
 
     fn song(uri: &str) -> Track {
         Track { uri: uri.into(), ..Default::default() }
+    }
+
+    /// Play on a song that couldn't be played tries it again: nothing is loaded to play
+    /// on from, so a plain Play would do nothing. Paused, it plays on.
+    #[test]
+    fn play_on_a_song_that_failed_tries_it_again() {
+        let mixer = mixer::find(None).unwrap()(MixerConfig::default()).unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let state = Arc::new(Mutex::new(State { failed: true, error: Some("couldn't".into()), ..state(2) }));
+        let handle = PlayerHandle { state: state.clone(), tx, loads: Default::default(), chosen: Default::default(), mixer, volume: Default::default() };
+        handle.toggle();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::LoadCurrent(_))));
+        state.locked().failed = false;
+        handle.toggle();
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Play)));
     }
 
     /// Signed out (or in the demo), a Spotify song comes from its copy in the bank or

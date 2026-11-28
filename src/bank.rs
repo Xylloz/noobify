@@ -309,7 +309,9 @@ pub fn tidy() {
         }
     }
     for path in leftovers(&crate::youtube::bank_dir(), &busy) {
-        let _ = std::fs::remove_file(&path);
+        // (Looked at again as it goes: a download may have begun since `busy`.)
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned();
+        crate::youtube::unless_busy(&stem, || std::fs::remove_file(&path).is_ok());
     }
     let left: Vec<&Song> = songs.iter().filter(|s| !gone.contains(&s.key)).collect();
     let held = Held {
@@ -348,16 +350,23 @@ fn leftovers(dir: &std::path::Path, busy: &[String]) -> Vec<std::path::PathBuf> 
 
 /// Removes one song from the bank. The audio goes first: while it is being played it
 /// cannot be, and then its notes stay with it.
+/// Never one being fetched or played from the bank at this moment (not only when the
+/// caller looked).
 fn remove(key: &str) -> bool {
     let base = crate::youtube::bank_dir().join(key);
-    if std::fs::remove_file(base.with_extension("audio")).is_err() {
-        return false;
+    let gone = crate::youtube::unless_busy(key, || {
+        if std::fs::remove_file(base.with_extension("audio")).is_err() {
+            return false;
+        }
+        for ext in BESIDES {
+            let _ = std::fs::remove_file(base.with_extension(ext));
+        }
+        true
+    });
+    if gone {
+        crate::youtube::forget_banked(key);
     }
-    for ext in BESIDES {
-        let _ = std::fs::remove_file(base.with_extension(ext));
-    }
-    crate::youtube::forget_banked(key);
-    true
+    gone
 }
 
 /// Empties the bank of everything but saved and liked songs (and anything playing or
@@ -482,6 +491,27 @@ mod tests {
         assert_eq!(key_for("spotify:track:4P6B85nK5qQPYycpgNq7Jb").as_deref(), Some("sp-4P6B85nK5qQPYycpgNq7Jb"));
         // (A file on this PC is never downloaded.)
         assert_eq!(key_for("local:00000000000000aa"), None);
+    }
+
+    /// A song the bank meant to let go of stays if its download began after the keeper
+    /// looked: what is busy is asked again at the moment of deleting.
+    #[test]
+    fn a_download_begun_after_the_look_is_never_deleted() {
+        let dir = crate::youtube::bank_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        for key in ["late-sc-12345", "late-sp-4P6B85nK5qQPYycpgNq7Jb"] {
+            let base = dir.join(key);
+            for ext in ["audio", "ok", "id"] {
+                std::fs::write(base.with_extension(ext), "x").unwrap();
+            }
+            // Planned to go with nothing busy, and then its download begins.
+            crate::youtube::fetching_for_test(key, true);
+            assert!(!remove(key), "{key}");
+            assert!(base.with_extension("audio").exists() && base.with_extension("ok").exists(), "{key}: its files were deleted mid-download");
+            crate::youtube::fetching_for_test(key, false);
+            assert!(remove(key), "{key}");
+            assert!(!base.with_extension("audio").exists(), "{key}");
+        }
     }
 
     /// The keeper never takes a song's only copy: not its audio while another version

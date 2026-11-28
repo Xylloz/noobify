@@ -337,7 +337,9 @@ fn without(text: &str, known: &[String]) -> String {
             if len >= 8 || (len > 0 && gap == 0 && mark.ends_with('=')) {
                 hide.push((start, start + len));
             }
-            from = start + len.max(1);
+            // On past what was hidden; past nothing, on by one character, which
+            // after a mark need not be one byte ("token=é…"): a cut inside it panics.
+            from = start + if len > 0 { len } else { low[start..].chars().next().map_or(1, char::len_utf8) };
             if from >= low.len() {
                 break;
             }
@@ -362,6 +364,17 @@ fn without(text: &str, known: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mark with no token after it but a letter beyond ASCII (as a message in another
+    /// language has) is passed over whole, not cut in two.
+    #[test]
+    fn a_mark_before_a_wide_letter_never_panics() {
+        for text in ["token=é", "code=日本語のテキスト", "password ü und mehr", "Bearer \u{1F3B5}", "secret=ñ token=abcdefghijkl"] {
+            let said = redacted(text);
+            assert!(!said.contains("abcdefghijkl"), "{said}");
+        }
+        assert_eq!(redacted("token=é"), "token=é");
+    }
 
     /// One at a time: both use `PLAIN`, and look at what was traced.
     static ONE: Mutex<()> = Mutex::new(());

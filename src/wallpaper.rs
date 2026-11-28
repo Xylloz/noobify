@@ -358,20 +358,17 @@ fn sample(video: &Path) -> Option<image::RgbImage> {
     let mut out = image::RgbImage::new(pw as u32, (ph * N) as u32);
     for i in 0..N {
         let at = length * (i as f64 + 0.5) / N as f64;
-        let mut child = crate::youtube::tool("ffmpeg")
-            .args(["-loglevel", "error", "-ss", &format!("{at:.3}"), "-i"])
+        // (Within a limit, as `probe` is: a drive that stopped answering would hold
+        // whoever asked for the theme's colours for good.)
+        let mut cmd = crate::youtube::tool("ffmpeg");
+        cmd.args(["-loglevel", "error", "-ss", &format!("{at:.3}"), "-i"])
             .arg(video)
-            .args(["-an", "-frames:v", "1", "-vf", &format!("scale={pw}:{ph}"), "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut pixels = vec![0u8; pw * ph * 3];
-        let ok = child.stdout.take()?.read_exact(&mut pixels).is_ok();
-        let _ = child.wait();
-        if !ok {
+            .args(["-an", "-frames:v", "1", "-vf", &format!("scale={pw}:{ph}"), "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]);
+        let mut pixels = crate::procs::output_within(&mut cmd, Duration::from_secs(20)).ok()?.stdout;
+        if pixels.len() < pw * ph * 3 {
             return None;
         }
+        pixels.truncate(pw * ph * 3);
         let part = image::RgbImage::from_raw(pw as u32, ph as u32, pixels)?;
         image::imageops::replace(&mut out, &part, 0, (ph * i) as i64);
     }
@@ -425,29 +422,81 @@ fn play(ctx: &egui::Context, video: &Path, since: SystemTime) -> bool {
     let lap = length - seam;
     // Where the clock is now, in the video's own time.
     let now_at = || seam + SystemTime::now().duration_since(since).unwrap_or_default().as_secs_f64().rem_euclid(lap);
-
-    let mut serial = FRAME.locked().as_ref().map_or(0, |(n, _)| *n);
-    let mut at = now_at();
+    let at = now_at();
     crate::trace(&format!("wallpaper: playing {} from {at:.1} s of {length:.1}", video.display()));
+    let still_wanted = || wanted().is_some_and(|(v, s)| v == video && s == since);
+    laps(ctx, Laps { length, seam, at, size, high, head: &head }, |from| decode(video, from, high), still_wanted)
+}
+
+/// Where a lap's pictures come from: ffmpeg's output, or the tests' own.
+trait Lap {
+    /// The next picture into `px`; false at the end of the lap (or a failure).
+    fn frame(&mut self, px: &mut [u8]) -> bool;
+    /// Stops it.
+    fn end(&mut self);
+}
+
+impl Lap for Child {
+    fn frame(&mut self, px: &mut [u8]) -> bool {
+        self.stdout.as_mut().is_some_and(|o| o.read_exact(px).is_ok())
+    }
+    fn end(&mut self) {
+        let _ = self.kill();
+        let _ = self.wait();
+    }
+}
+
+/// What `laps` plays: the video's length, where its seam is, where to start, and the
+/// size of its pictures.
+struct Laps<'a> {
+    length: f64,
+    seam: f64,
+    at: f64,
+    size: usize,
+    high: usize,
+    head: &'a [Vec<u8>],
+}
+
+/// Plays lap after lap from `start` (a lap from a given second) while `still_wanted`.
+/// True once a picture was shown; false if one never was. A lap that gives no picture
+/// at all ends it as well: the video no longer plays (taken away, or broken from
+/// there on), and starting it again would only start ffmpeg again and again.
+fn laps<L: Lap>(ctx: &egui::Context, l: Laps, mut start: impl FnMut(f64) -> Option<L>, still_wanted: impl Fn() -> bool) -> bool {
+    let Laps { length, seam, mut at, size, high, head } = l;
+    let mut serial = FRAME.locked().as_ref().map_or(0, |(n, _)| *n);
     let mut due = Instant::now();
-    let mut child = decode(video, at, high);
-    let mut next: Option<Child> = None;
+    let mut child = start(at);
+    let mut next: Option<L> = None;
     let mut shown = false;
+    let mut this_lap = 0usize;
+    let stop = |child: &mut Option<L>, next: &mut Option<L>| {
+        for c in child.iter_mut().chain(next.iter_mut()) {
+            c.end();
+        }
+    };
     loop {
         let Some(c) = child.as_mut() else { return shown };
         let mut px = vec![0u8; size];
-        let got = c.stdout.as_mut().is_some_and(|o| o.read_exact(&mut px).is_ok());
-        if !got {
+        if !c.frame(&mut px) {
             // The end of the video: on with the next lap, started already if there was time.
-            let _ = c.kill();
-            let _ = c.wait();
-            if !shown && next.is_none() {
+            c.end();
+            if this_lap == 0 {
+                stop(&mut child, &mut next);
+                if shown {
+                    crate::trace("wallpaper: a lap gave no picture, so the video stops");
+                }
                 return false;
             }
-            child = next.take().or_else(|| decode(video, seam, high));
+            if !still_wanted() {
+                stop(&mut child, &mut next);
+                return true;
+            }
+            child = next.take().or_else(|| start(seam));
             at = seam;
+            this_lap = 0;
             continue;
         }
+        this_lap += 1;
         // The last half second fades into the first.
         let into_seam = at - (length - seam);
         if into_seam >= 0.0 && !head.is_empty() {
@@ -459,7 +508,7 @@ fn play(ctx: &egui::Context, video: &Path, since: SystemTime) -> bool {
         }
         // The next lap starts decoding a second early, so the loop has no pause.
         if next.is_none() && at > length - seam - 1.0 {
-            next = decode(video, seam, high);
+            next = start(seam);
         }
         // Dimmed towards the theme's background, as the still one is.
         let [br, bg, bb, _] = crate::theme::pal().bg.to_array();
@@ -483,11 +532,8 @@ fn play(ctx: &egui::Context, video: &Path, since: SystemTime) -> bool {
         }
         // No longer wanted, or another wallpaper: stop, and leave the clock to say
         // where to pick up next time.
-        if wanted().is_none_or(|(v, s)| v != video || s != since) {
-            for c in child.iter_mut().chain(next.iter_mut()) {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
+        if !still_wanted() {
+            stop(&mut child, &mut next);
             return true;
         }
     }
@@ -495,6 +541,55 @@ fn play(ctx: &egui::Context, video: &Path, since: SystemTime) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// A lap of `frames` pictures, standing in for ffmpeg.
+    struct Fake(usize);
+
+    impl Lap for Fake {
+        fn frame(&mut self, _: &mut [u8]) -> bool {
+            self.0.checked_sub(1).map(|n| self.0 = n).is_some()
+        }
+        fn end(&mut self) {}
+    }
+
+    fn plays(frames_per_lap: &[usize], wanted_for: usize) -> (bool, usize) {
+        let started = Cell::new(0);
+        let checked = Cell::new(0);
+        let l = Laps { length: 100.0, seam: 0.0, at: 0.0, size: WIDE * 2 * 3, high: 2, head: &[] };
+        let shown = laps(
+            &egui::Context::default(),
+            l,
+            |_| {
+                let n = started.get();
+                started.set(n + 1);
+                assert!(n < 20, "ffmpeg started again and again");
+                Some(Fake(frames_per_lap.get(n).copied().unwrap_or(0)))
+            },
+            || {
+                checked.set(checked.get() + 1);
+                checked.get() <= wanted_for
+            },
+        );
+        (shown, started.get())
+    }
+
+    /// A video that stops giving pictures after it has played (deleted, or broken from
+    /// there on) stops the wallpaper rather than starting ffmpeg on it without end.
+    #[test]
+    fn a_video_that_stops_playing_is_not_started_again_and_again() {
+        let (shown, started) = plays(&[3, 0], usize::MAX);
+        assert!(!shown);
+        assert_eq!(started, 2);
+        // One that never gave a picture, the same.
+        assert_eq!(plays(&[0], usize::MAX), (false, 1));
+        // A good one goes on lap after lap while it is wanted, and stops when it isn't,
+        // at the end of a lap as well as in the middle of one.
+        assert_eq!(plays(&[2, 2, 2, 2], 5), (true, 2));
+        assert_eq!(plays(&[2, 2, 2, 2], 6), (true, 3));
+    }
+
     #[test]
     fn library_paths() {
         let vdf = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"C:\\\\Program Files (x86)\\\\Steam\"\n\t\t\"label\"\t\t\"\"\n\t}\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"D:\\\\SteamLibrary\"\n\t}\n}";

@@ -3016,7 +3016,9 @@ impl App {
         let watch = crate::closing::Watch::before(ctx, egui::Id::unique("shortcuts"));
         let p = pal();
         let room = ctx.content_rect().size();
-        let mut close = keys::hit(ctx, Hot::Shortcuts);
+        // (Its own key, Ctrl+/ or ?, opens and closes it in `keys`, which runs first: read
+        // here as well, the press that opened it would close it in the same frame.)
+        let mut close = false;
         let frame = Frame::window(&ctx.global_style()).inner_margin(egui::Margin::symmetric(24, 20));
         let shown = egui::Window::new("Keyboard shortcuts").title_bar(false).frame(frame).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
             ui.set_width(360.0f32.min(room.x - 80.0));

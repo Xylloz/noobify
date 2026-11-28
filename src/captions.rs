@@ -51,7 +51,11 @@ pub fn fetch(id: &str) -> Option<Captions> {
     let url = own.or_else(|| pick(auto, &|l| l.ends_with("-orig")).or_else(|| pick(auto, &|l| l == "en")))?;
     // (YouTube's own: asked through its gate, as everything of YouTube's is.)
     let body: Value = crate::youtube::ask_youtube(&crate::limits::YOUTUBE.gate().ok()?, &url, None, 8)?;
+    read(&body, written)
+}
 
+/// Captions from YouTube's json3 `body`.
+fn read(body: &Value, written: bool) -> Option<Captions> {
     let (mut words, mut lines, mut timed) = (Vec::new(), Vec::new(), 0);
     for event in body["events"].as_array()? {
         let (Some(start), Some(segs)) = (event["tStartMs"].as_u64(), event["segs"].as_array()) else { continue };
@@ -76,6 +80,10 @@ pub fn fetch(id: &str) -> Option<Captions> {
             lines.push((Some(start as u32), text.trim_start_matches("- ").to_owned()));
         }
     }
+    // In order of time, as everything after takes them to be: events need not come in
+    // order (one overlapping the next), and a word out of place would put a later line
+    // before an earlier one.
+    words.sort_by_key(|(at, _)| *at);
     let timed = timed * 10 >= words.len() * 9;
     (words.len() >= 20).then_some(Captions { words, lines, written, timed })
 }
@@ -192,4 +200,22 @@ pub fn place(lyrics: &[Line], heard: &[(u32, String)]) -> Option<Vec<Line>> {
     }
     let (first, last) = (*known.first()?, *known.last()?);
     Some(lyrics.iter().enumerate().map(|(i, (_, text))| (Some(times[i].unwrap_or(if i < first.0 { first.1 } else { last.1 })), text.clone())).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Events that come out of order (one overlapping the line before) still give their
+    /// words in order of time, so lines placed from them never run backwards.
+    #[test]
+    fn words_come_in_order_of_time_whatever_order_the_events_came_in() {
+        let lines = ["one two three four five", "six seven eight nine ten", "eleven twelve thirteen fourteen fifteen", "sixteen seventeen eighteen nineteen twenty"];
+        // Each line's event at 10 s apart, given last first.
+        let events: Vec<Value> = lines.iter().enumerate().rev().map(|(i, l)| serde_json::json!({ "tStartMs": 1000 + i as u64 * 10_000, "dDurationMs": 4000, "segs": [{ "utf8": l }] })).collect();
+        let caps = read(&serde_json::json!({ "events": events }), true).unwrap();
+        assert!(caps.words.windows(2).all(|w| w[0].0 <= w[1].0), "{:?}", caps.words);
+        // And a word is found by the time it's sung.
+        assert_eq!(crate::lyrics::sung("six seven eight", 11_000, Some(15_000), 11_500, &caps.words).map(|n| n > 0), Some(true));
+    }
 }
