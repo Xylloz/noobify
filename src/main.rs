@@ -1939,6 +1939,24 @@ fn demo_found(tracks: &[Track], q: &str) -> Vec<Track> {
     found
 }
 
+/// The demo's crates, for the site's clips (a developer build's `--demo`): every crate
+/// once, under its part of the world (`place`) or its kind of music, as the crates'
+/// own pages list them. `art` is the cover for the crate at that place in
+/// `dig::CRATES`: one of the demo's, as none is looked up.
+#[cfg(any(feature = "dev", test))]
+fn demo_crates(place: bool, art: &dyn Fn(usize) -> Option<String>) -> Vec<Section> {
+    let groups: &[&str] = if place { &dig::REGIONS } else { &dig::FAMILIES };
+    groups
+        .iter()
+        .enumerate()
+        .map(|(g, title)| {
+            let of = |c: &dig::Crate| if place { c.region } else { c.family } as usize;
+            let cards = dig::CRATES.iter().enumerate().filter(|(_, c)| of(c) == g).map(|(i, c)| dig::card(c, art(i))).collect();
+            Section { title: (*title).into(), kind: Kind::YtList, cards, shelf: false, more: Vec::new(), kinds: Vec::new(), row: 0, waiting: false }
+        })
+        .collect()
+}
+
 /// Whether `text` holds every word of `q`, in any case.
 fn holds_words(q: &str, text: &str) -> bool {
     let text = text.to_lowercase();
@@ -5458,7 +5476,17 @@ impl App {
             }
             Nav::Liked => Page { label: "playlist", title: "Liked Songs".into(), tracks, ..Default::default() },
             // (One made here, in the profile it runs in, can be changed as one is.)
-            Nav::Playlist(c) => Page { label: "playlist", title: c.name.clone(), sub: c.sub.clone(), tracks, playlist_id: library::is_own(&c.id).then(|| c.id.clone()), ..Default::default() },
+            Nav::Playlist(c) => Page {
+                label: "playlist",
+                title: c.name.clone(),
+                sub: c.sub.clone(),
+                // (For the site's clips: its cover, as a playlist's page has one.)
+                #[cfg(feature = "dev")]
+                art: c.art.clone(),
+                tracks,
+                playlist_id: library::is_own(&c.id).then(|| c.id.clone()),
+                ..Default::default()
+            },
             Nav::Album(id) => match show_set() {
                 Some(_) => {
                     let first = tracks[0].clone();
@@ -5507,6 +5535,19 @@ impl App {
             }
             Nav::Radio(c) => Page { label: "radio", title: c.name.clone(), sub: format!("Songs like {}", c.sub), tracks, ..Default::default() },
             Nav::YouTube(url) if url == "crates:dig" => Page { label: "dig", title: "Dig".into(), sub: "An endless shuffle through 12 crates. It keeps going as you listen.".into(), tracks, ..Default::default() },
+            // (For the site's clips: every crate by sound or by place, as their pages list
+            // them, with the demo's covers and nothing looked up.)
+            #[cfg(feature = "dev")]
+            Nav::YouTube(url) if url == "crates:sound" || url == "crates:place" => {
+                let place = url == "crates:place";
+                Page {
+                    label: "crates",
+                    title: if place { "Crates by place" } else { "Crates by sound" }.into(),
+                    sub: if place { "Every crate, by part of the world" } else { "Every crate, by kind of music" }.into(),
+                    sections: demo_crates(place, &|i| tracks[i % tracks.len()].art.clone()),
+                    ..Default::default()
+                }
+            }
             _ => Page::default(),
         }
     }
@@ -5751,6 +5792,24 @@ impl App {
         if let Some(tab) = crate::args::all().skip_while(|a| a != "--side").nth(1).and_then(|t| t.parse().ok()) {
             self.queue_tab = tab;
             self.side_visit += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod demo_crates {
+    #[test]
+    fn every_crate_is_listed_once_by_sound_and_once_by_place_with_its_cover() {
+        for place in [false, true] {
+            let sections = super::demo_crates(place, &|i| Some(format!("cover {i}")));
+            let titles: Vec<&str> = sections.iter().map(|s| s.title.as_str()).collect();
+            assert_eq!(titles, if place { super::dig::REGIONS.to_vec() } else { super::dig::FAMILIES.to_vec() });
+            let mut listed: Vec<(String, Option<String>)> = sections.iter().flat_map(|s| s.cards.iter().map(|c| (c.id.clone(), c.art.clone()))).collect();
+            listed.sort();
+            let mut all: Vec<(String, Option<String>)> = super::dig::CRATES.iter().enumerate().map(|(i, c)| (format!("crate:{}", c.name), Some(format!("cover {i}")))).collect();
+            all.sort();
+            assert_eq!(listed, all);
+            assert!(sections.iter().all(|s| !s.shelf && !s.cards.is_empty()));
         }
     }
 }

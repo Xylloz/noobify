@@ -5,7 +5,9 @@
 # the rest is real time. The caption is the run's own number (its speed.json), shown
 # as the video arrives.
 set -e
-D=/mnt/c/Users/me/Documents/Repos/Noobify/.claude/worktrees/clips12/target/clips12-data
+# CLIPS_DATA: the folder the runs are in (runs/<run>), as video_take.sh leaves them.
+D=${CLIPS_DATA:?set CLIPS_DATA to the folder holding runs/}
+HERE=$(cd "$(dirname "$0")" && pwd)
 run=$D/runs/$1; name=$2; tone=$3; END=$4; out=$D/clips; mkdir -p $out
 WORDS="Its video=First play of this song: its official video, found and lined up"
 # Seconds of the run: A the wait's start (the song just started), V the video on screen.
@@ -20,8 +22,8 @@ echo "wait $A..$B fast ($FAST s), video at $V run s = $CAP clip s"
 for variant in "1024 576 1024 " "736 414 860 -m"; do
   set -- $variant; W=$1; H=$2; CW=$3; suf=$4
   cap=$run/cap-$W; rm -rf $cap
-  python.exe "$(wslpath -w $D/../../site/tools/speed_captions.py)" "$(wslpath -w $run/speed.json)" "$(wslpath -w $cap)" $(( W * 1024 / CW )) $tone "$WORDS" > /dev/null
-  python.exe "$(wslpath -w $D/../../site/tools/badge.py)" "$(wslpath -w $cap/fast.png)" $(( W * 1024 / CW )) $tone "4× speed while it looks"
+  python.exe "$(wslpath -w $HERE/speed_captions.py)" "$(wslpath -w $run/speed.json)" "$(wslpath -w $cap)" $(( W * 1024 / CW )) $tone "$WORDS" > /dev/null
+  python.exe "$(wslpath -w $HERE/badge.py)" "$(wslpath -w $cap/fast.png)" $(( W * 1024 / CW )) $tone "4× speed while it looks"
   png=$(ls $cap/[0-9]*.png | head -1)
   f="[0]split=3[a][b][c];[a]trim=0:$A,setpts=PTS-STARTPTS[a1];[b]trim=$A:$B,setpts=(PTS-STARTPTS)/4[b1];[c]trim=$B:$END,setpts=PTS-STARTPTS[c1];[a1][b1][c1]concat=n=3,fps=24,scale=$W:$H:flags=lanczos[v0]"
   f="$f;[v0][1]overlay=x=W-w-$((W*3/100)):y=$((H*3/100)):enable='between(t,$A,$A+$FAST)'[v1]"
