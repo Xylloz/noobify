@@ -1961,6 +1961,8 @@ struct Ctl {
     seek: Mutex<Option<u32>>,
     /// The running decoder, so a seek or stop can interrupt it at once.
     decoder: Mutex<Option<Child>>,
+    /// Staged to take over from the sound playing (see `play_staged`).
+    staged: AtomicBool,
 }
 
 impl Ctl {
@@ -4755,14 +4757,36 @@ static PLAYING: Mutex<Option<String>> = Mutex::new(None);
 /// `listener`: they started it themselves (see `ensure_for`), rather than it coming
 /// next by itself.
 pub fn play(source: Source, listener: bool, volume: Arc<AtomicU32>, hold: impl Fn(Duration) -> bool + Send + 'static, on: impl Fn(Event) + Send + 'static) -> Playback {
-    *PLAYING.lock().unwrap() = Some(key_of(&source));
-    drop_stand_in(&source, true);
-    let ctl = Arc::new(Ctl::default());
-    let shared = ctl.clone();
+    now_playing(&source);
     // When the last song started only a moment ago, the listener is skipping through:
     // one not in the bank yet is asked of YouTube only once they stop on it.
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let skipping = LAST.lock().unwrap().replace(std::time::Instant::now()).is_some_and(|t| t.elapsed() < Duration::from_millis(800));
+    start(source, listener, skipping, volume, hold, on, Arc::new(Ctl::default()))
+}
+
+/// `source` is the song's sound from now on (another of the same song taking over: see
+/// `play_staged`), as far as the bank's stand-ins go.
+pub fn now_playing(source: &Source) {
+    *PLAYING.lock().unwrap() = Some(key_of(source));
+    drop_stand_in(source, true);
+}
+
+/// Gets `source` ready to take over from the sound of the same song playing now (the
+/// record's and its music video's own, one for the other), at `at_ms` on its clock:
+/// its audio fetched as any song's is, its decoder started there and its first sound
+/// read, all while the other still plays. Said ready by `Event::Paused(at_ms)` (and
+/// again after each `seek`, which stages it elsewhere); let go by `pause(false)` once
+/// the other is stopped, it is heard at once. Nothing else is held for it: not the
+/// music video's first pictures (already showing), nor the bank's idea of the song
+/// playing (see `now_playing`) until it takes over.
+pub fn play_staged(source: Source, at_ms: u32, volume: Arc<AtomicU32>, on: impl Fn(Event) + Send + 'static) -> Playback {
+    let ctl = Ctl { staged: AtomicBool::new(true), paused: AtomicBool::new(true), seek: Mutex::new(Some(at_ms)), ..Default::default() };
+    start(source, false, false, volume, |_| false, on, Arc::new(ctl))
+}
+
+fn start(source: Source, listener: bool, skipping: bool, volume: Arc<AtomicU32>, hold: impl Fn(Duration) -> bool + Send + 'static, on: impl Fn(Event) + Send + 'static, ctl: Arc<Ctl>) -> Playback {
+    let shared = ctl.clone();
     crate::pool::spawn(move || {
         // Everything queued waits until this song has started.
         let mut waited = crate::jobs::waited();
@@ -4828,6 +4852,63 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
         }
         crate::trace(&format!("audio: waited {} ms for the music video's first pictures", ready.elapsed().as_millis()));
     }
+    let let_go_decoder = || {
+        if let Some(mut child) = ctl.decoder.lock().unwrap().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    };
+    // Staged to take over from the sound playing (see `play_staged`): its decoder is
+    // started where it is to come in and its first sound read now, before it waits for
+    // the speakers the other still has, and it says so. Staged elsewhere (a seek), it
+    // starts again there. Let go, it is heard as soon as the speakers are its own.
+    let mut primed: Option<(u32, u32, bool, std::process::ChildStdout, Vec<u8>)> = None;
+    if ctl.staged.load(Ordering::Relaxed)
+        && let Some(rate) = crate::output::device_rate()
+    {
+        let mut at = ctl.seek.lock().unwrap().take().unwrap_or(0);
+        loop {
+            if stopped() {
+                let_go_decoder();
+                return Ok(());
+            }
+            let following = !done();
+            let mut child = decoder(&cache.path, at, following, rate)?;
+            let mut pcm = child.stdout.take().ok_or("ffmpeg gave no output")?;
+            *ctl.decoder.lock().unwrap() = Some(child);
+            let mut first = vec![0u8; FRAMES * 8];
+            let read = pcm.read_exact(&mut first).is_ok();
+            if let Some(ms) = ctl.seek.lock().unwrap().take() {
+                let_go_decoder();
+                at = ms;
+                continue;
+            }
+            if stopped() || !read {
+                let_go_decoder();
+                if stopped() {
+                    return Ok(());
+                }
+                // Said failed, so the player lets it go and the sound playing plays on
+                // (rather than this waiting for speakers it would never be let go to).
+                return Err("the sound to switch to couldn't be read".into());
+            }
+            on(Event::Paused(at));
+            while ctl.paused.load(Ordering::Relaxed) && !stopped() && ctl.seek.lock().unwrap().is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if let Some(ms) = ctl.seek.lock().unwrap().take() {
+                let_go_decoder();
+                at = ms;
+                continue;
+            }
+            if stopped() {
+                let_go_decoder();
+                return Ok(());
+            }
+            primed = Some((at, rate, following, pcm, first));
+            break;
+        }
+    }
     // One song owns the speakers at a time: a new one waits here until the last has
     // gone quiet and let go, so two never sound over each other.
     static OUTPUT: Mutex<()> = Mutex::new(());
@@ -4837,18 +4918,28 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
     }
     let mut out = crate::output::Output::open(volume.clone())?;
     crate::trace(&format!("speakers open at {} Hz", out.rate));
-    let (mut from_ms, mut dry_told) = (0u32, 0u64);
+    let (mut from_ms, mut dry_told) = (primed.as_ref().map_or(0, |p| p.0), 0u64);
     loop {
-        let following = !done();
         let rate = out.rate as u64;
-        let mut child = decoder(&cache.path, from_ms, following, out.rate)?;
-        let mut pcm = child.stdout.take().ok_or("ffmpeg gave no output")?;
-        *ctl.decoder.lock().unwrap() = Some(child);
-        let (mut frames, mut announced, mut paused) = (0u64, false, false);
-        // The first sound, read while the song is held before it (see below).
-        let mut read_ahead = false;
-        let mut told: Option<(u32, std::time::Instant)> = None;
         let mut bytes = [0u8; FRAMES * 8];
+        // The first sound, read while the song is held before it (see below), or while
+        // it was staged (above: its decoder carries on, at the speakers' rate).
+        let (following, mut pcm, mut read_ahead) = match primed.take().filter(|p| p.0 == from_ms && p.1 == out.rate) {
+            Some((_, _, following, pcm, first)) => {
+                bytes.copy_from_slice(&first);
+                (following, pcm, true)
+            }
+            None => {
+                let_go_decoder();
+                let following = !done();
+                let mut child = decoder(&cache.path, from_ms, following, out.rate)?;
+                let pcm = child.stdout.take().ok_or("ffmpeg gave no output")?;
+                *ctl.decoder.lock().unwrap() = Some(child);
+                (following, pcm, false)
+            }
+        };
+        let (mut frames, mut announced, mut paused) = (0u64, false, false);
+        let mut told: Option<(u32, std::time::Instant)> = None;
         let mut samples = [0f32; FRAMES * 2];
         out.pause(false);
         // A decoder that waits for more of the file may sit in a read that never

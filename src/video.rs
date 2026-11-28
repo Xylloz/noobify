@@ -885,10 +885,25 @@ fn coming_of(s: &Shared) -> Coming {
     }
 }
 
+/// Where in the video the picture for the record's sound at `song_ms` shows, as the
+/// listener nudged it (`Choice::nudge_ms`: later than lined up when more than
+/// nothing). The video's clock under the record, and where its own sound carries on
+/// from when the song switches to it.
+pub fn video_clock(picture: &Picture, choice: Choice, song_ms: u32) -> u32 {
+    (picture.at(song_ms) as i64 - choice.nudge_ms as i64).max(0) as u32
+}
+
+/// The other way: where in the record the video's sound at `video_ms` is, by the same
+/// nudge. What the record's lyrics follow under the video's own sound, and where the
+/// record carries on from when the song switches back to it.
+pub fn song_clock(picture: &Picture, choice: Choice, video_ms: u32) -> u32 {
+    picture.song_at((video_ms as i64 + choice.nudge_ms as i64).max(0) as u32)
+}
+
 /// Where in the video a song starting from its beginning is: the record's place in it
 /// (as nudged), or the video's own start under its own sound.
 fn start_in(track: &Track, picture: &Picture, voiced: bool) -> u32 {
-    if picture.own || voiced { 0 } else { (picture.at(0) as i64 - choice(track).nudge_ms as i64).max(0) as u32 }
+    if picture.own || voiced { 0 } else { video_clock(picture, choice(track), 0) }
 }
 
 /// Puts the video of `track`, which is starting now, on its way with its sound, when
@@ -2665,5 +2680,23 @@ mod tests {
         assert_eq!(Kind::named("MUSIC_VIDEO_TYPE_OMV"), Kind::Video);
         assert_eq!(Kind::named("MUSIC_VIDEO_TYPE_ATV"), Kind::Record);
         assert_eq!(Kind::named("MUSIC_VIDEO_TYPE_UGC"), Kind::Other);
+    }
+
+    /// Switching sound carries on from the same place: the video's clock under the
+    /// record (as nudged) is where its own sound takes over, and back again, the record
+    /// carries on where the video's sound left it, the nudge counted both ways.
+    #[test]
+    fn a_switch_of_sound_carries_on_from_the_same_place() {
+        let picture = Picture { id: "v".into(), pieces: vec![(0, 12_000), (60_000, 15_000)], off: Vec::new(), sure: 100, len_ms: 240_000, own: false };
+        for nudge in [0, 150, -150, 2_000] {
+            let choice = Choice { nudge_ms: nudge, sound: Sound::Auto };
+            for song in [5_000u32, 30_000, 59_000, 61_000, 120_000] {
+                let video = video_clock(&picture, choice, song);
+                assert_eq!(video as i64, (picture.at(song) as i64 - nudge as i64).max(0), "{song} {nudge}");
+                assert_eq!(song_clock(&picture, choice, video), song, "back from {video} ({nudge})");
+            }
+        }
+        // The video's intro, before the record begins: the record's start.
+        assert_eq!(song_clock(&picture, Choice::default(), 4_000), 0);
     }
 }

@@ -555,8 +555,12 @@ struct App {
     searching_more: Option<u64>,
     /// "Save to": the song whose places are being picked (see `saveto`).
     save_to: Option<saveto::SaveTo>,
-    /// Lyrics for the song with this uri; `None` while they are being fetched.
+    /// Lyrics for the song with this key (see `lyric_key`); `None` while they are
+    /// being fetched.
     lyrics: Option<(String, Option<Vec<lyrics::Line>>)>,
+    /// Songs' music videos with no words timed to them (by `lyric_key`): under their
+    /// own sound the record's words show, followed through `video::song_clock`.
+    lyric_video_none: std::collections::HashSet<String>,
     /// The lyrics of the last songs played or coming next, fetched as they play so
     /// that opening them is instant, and what is still on its way.
     lyric_kept: std::collections::VecDeque<(String, Vec<lyrics::Line>, Vec<(u32, String)>)>,
@@ -1009,6 +1013,19 @@ fn lyrics_file(uri: &str) -> std::path::PathBuf {
     let mut hash = 0xcbf29ce484222325u64;
     uri.bytes().for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
     config::dir().join("lyrics").join(format!("{hash:016x}.json"))
+}
+
+/// What lyrics timed to a song's music video are known by, after the song's uri.
+pub(crate) const LYRICS_ON_VIDEO: char = '\u{1}';
+
+/// What a song's lyrics are known by while they are shown, kept and asked for: the
+/// song's uri, and for those timed to its music video's captions (`on_video`, by its
+/// id) that too, since they run on the video's clock.
+pub(crate) fn lyric_key(uri: &str, on_video: Option<&str>) -> String {
+    match on_video {
+        Some(id) => format!("{uri}{LYRICS_ON_VIDEO}{id}"),
+        None => uri.to_owned(),
+    }
 }
 
 /// Where `track`'s words are kept: by the song and the upload it is heard from as far
@@ -2239,6 +2256,7 @@ impl App {
             big_art: None,
             lyric_kept: Default::default(),
             lyric_asked: Default::default(),
+            lyric_video_none: Default::default(),
             lyric_second: u32::MAX,
             video_on: config::load().video,
             theater: config::load().theater,
@@ -3920,12 +3938,30 @@ impl App {
     }
 
     /// Shows the lyrics of `track`: at once when they were fetched ahead, or else as
-    /// soon as they come.
-    fn want_lyrics(&mut self, ctx: &egui::Context, track: &Track) {
-        if self.lyrics.as_ref().is_some_and(|(uri, _)| *uri == track.uri) {
+    /// soon as they come. Playing its music video's own sound (`voiced`, by the video's
+    /// id), those timed to that video's captions, where it has them.
+    /// Those timed to the video are looked for while the record's show (followed by
+    /// where the song is in the record): they take over only once some come (see
+    /// `Msg::Lyrics`), so a video without captions never blanks the words a moment.
+    fn want_lyrics(&mut self, ctx: &egui::Context, track: &Track, voiced: Option<&str>) {
+        let video_key = voiced.map(|id| lyric_key(&track.uri, Some(id))).filter(|k| !self.lyric_video_none.contains(k));
+        if let Some(vk) = &video_key {
+            if self.lyrics.as_ref().is_some_and(|(k, _)| k == vk) {
+                return;
+            }
+            if let Some((_, lines, heard)) = self.lyric_kept.iter().find(|(k, ..)| k == vk) {
+                self.lyric_heard = heard.clone();
+                self.lyrics = Some((vk.clone(), Some(lines.clone())));
+                self.lyric_at = usize::MAX;
+                return;
+            }
+            self.ask_lyrics(ctx, track, voiced.map(str::to_owned));
+        }
+        let key = track.uri.clone();
+        if self.lyrics.as_ref().is_some_and(|(k, _)| *k == key) {
             return;
         }
-        self.lyrics = Some((track.uri.clone(), None));
+        self.lyrics = Some((key.clone(), None));
         self.lyric_heard.clear();
         if let Some(set) = show_set().filter(|s| self.demo && !s.lyrics.is_empty()) {
             self.lyrics = Some((track.uri.clone(), Some(set.lyrics.iter().map(|(at, line)| (Some(*at), line.clone())).collect())));
@@ -3954,13 +3990,13 @@ impl App {
             self.lyrics = Some((track.uri.clone(), Some((0..40).map(|i| (Some(i * 4000), WORDS[i as usize % WORDS.len()].to_owned())).collect())));
             return;
         }
-        if let Some((_, lines, heard)) = self.lyric_kept.iter().find(|(uri, ..)| *uri == track.uri) {
+        if let Some((_, lines, heard)) = self.lyric_kept.iter().find(|(k, ..)| *k == key) {
             self.lyric_heard = heard.clone();
-            self.lyrics = Some((track.uri.clone(), Some(lines.clone())));
+            self.lyrics = Some((key, Some(lines.clone())));
             self.lyric_at = usize::MAX;
             return;
         }
-        self.ask_lyrics(ctx, track);
+        self.ask_lyrics(ctx, track, None);
     }
 
     /// Fetches the lyrics of the song playing a few seconds in, and of the next one
@@ -3989,7 +4025,7 @@ impl App {
         let wanted = |t: &Track| !self.lyric_kept.iter().any(|(u, ..)| *u == t.uri) && !self.lyric_asked.contains(&t.uri) && lyrics::upload_known(t) && !lyrics_lately(&t.uri);
         let ask: Vec<Track> = [(pos > 3000).then_some(cur), next].into_iter().flatten().filter(|t| wanted(t)).collect();
         for t in ask {
-            self.ask_lyrics(ctx, &t);
+            self.ask_lyrics(ctx, &t, None);
         }
     }
 
@@ -4059,8 +4095,11 @@ impl App {
 
     /// Fetches lyrics for `track` unless they are already here or on their way.
     /// (`lyrics_lately` keeps an answer that wasn't kept from being asked again at once.)
-    fn ask_lyrics(&mut self, ctx: &egui::Context, track: &Track) {
-        if self.lyric_kept.iter().any(|(uri, ..)| *uri == track.uri) || !self.lyric_asked.insert(track.uri.clone()) {
+    /// `on_video`: those timed to the song's music video, by its id (see
+    /// `lyrics::fetch_on_video`), kept apart from the record's (see `lyric_key`).
+    fn ask_lyrics(&mut self, ctx: &egui::Context, track: &Track, on_video: Option<String>) {
+        let key = lyric_key(&track.uri, on_video.as_deref());
+        if self.lyric_kept.iter().any(|(k, ..)| *k == key) || !self.lyric_asked.insert(key.clone()) {
             return;
         }
         let (tx, ctx, mut track, player) = (self.tx.clone(), ctx.clone(), track.clone(), self.player.clone().filter(|_| self.api.is_some()));
@@ -4070,11 +4109,15 @@ impl App {
             // with none is noted for a week, so an instrumental isn't asked each play.
             // Kept by the upload the song is heard from too: words timed to one are out
             // of step with another (a version switched, a stand-in replaced).
-            let file = lyrics_key_file(&track);
+            let file_of = |track: &Track| match &on_video {
+                Some(id) => lyrics_file(&format!("{} video:{id}", track.uri)),
+                None => lyrics_key_file(track),
+            };
+            let file = file_of(&track);
             if let Some((when, lines, heard)) = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, Vec<lyrics::Line>, Vec<(u32, String)>)>(&b).ok()) {
                 if !lines.is_empty() || now_secs() < when + 7 * 86_400 {
                     art::used_now(&file);
-                    let _ = tx.send(Msg::Lyrics(track.uri.clone(), lines, heard, true));
+                    let _ = tx.send(Msg::Lyrics(key, lines, heard, true));
                     ctx.request_repaint();
                     return;
                 }
@@ -4098,7 +4141,10 @@ impl App {
                 let id = t.uri.strip_prefix("spotify:track:")?.to_owned();
                 player.as_ref()?.through(|session| async move { shelf::lyrics(&session, &id).await }).ok()?
             };
-            let found = lyrics::fetch_heard(&track, &spotify);
+            let found = match &on_video {
+                Some(id) => lyrics::fetch_on_video(&track, &spotify, id),
+                None => lyrics::fetch_heard(&track, &spotify),
+            };
             trace(&format!("lyrics: {} lines from {}, {} words heard", found.lines.len(), found.source, found.heard.len()));
             // Kept once timed to the upload that plays (fetched before it was known, they
             // are fetched again). Not kept while YouTube refuses: its captions, which time
@@ -4108,13 +4154,13 @@ impl App {
             if keep && !youtube::holding_extras() {
                 // (Under the upload they were timed to, found while they were fetched:
                 // the key worked out before it was known missed them on every replay.)
-                let file = lyrics_key_file(&track);
+                let file = file_of(&track);
                 if let Ok(json) = serde_json::to_vec(&(now_secs(), &found.lines, &found.heard)) {
                     let _ = std::fs::create_dir_all(config::dir().join("lyrics"));
                     let _ = config::save(&file, json);
                 }
             }
-            let _ = tx.send(Msg::Lyrics(track.uri.clone(), found.lines, found.heard, keep));
+            let _ = tx.send(Msg::Lyrics(key, found.lines, found.heard, keep));
             ctx.request_repaint();
         });
     }
@@ -4940,6 +4986,16 @@ impl App {
                 }
                 Msg::Lyrics(uri, lines, heard, keep) => {
                     self.lyric_asked.remove(&uri);
+                    // None timed to a music video: the record's words show under it
+                    // (see `want_lyrics`), asked for as it next draws.
+                    if let Some((song, _)) = uri.split_once(LYRICS_ON_VIDEO) {
+                        if lines.is_empty() {
+                            self.lyric_video_none.insert(uri.clone());
+                        } else if self.lyrics.as_ref().is_some_and(|(k, _)| k == song) {
+                            // Timed to the video playing: they take over from the record's.
+                            self.lyrics = Some((uri.clone(), None));
+                        }
+                    }
                     if self.lyrics.as_ref().is_some_and(|(u, _)| *u == uri) {
                         self.lyric_heard = heard.clone();
                         self.lyrics = Some((uri.clone(), Some(lines.clone())));

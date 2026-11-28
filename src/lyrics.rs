@@ -124,7 +124,19 @@ pub fn upload_known(t: &Track) -> bool {
 pub fn fetch_heard(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync)) -> Found {
     let mut found = Found::default();
     let unsure = std::sync::atomic::AtomicBool::new(false);
-    found.lines = find(t, spotify, &mut found.heard, &mut found.source, &mut found.timed_to_upload, &unsure);
+    found.lines = find(t, spotify, None, &mut found.heard, &mut found.source, &mut found.timed_to_upload, &unsure);
+    found.unsure = unsure.into_inner();
+    found
+}
+
+/// The lyrics timed to the music video `video` (by its captions), for while the song
+/// plays the video's own sound: none when they can't be (no captions, or none the
+/// words line up with), and the record's words, followed by where the song is in the
+/// record (`video::song_clock`), show instead.
+pub fn fetch_on_video(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), video: &str) -> Found {
+    let mut found = Found::default();
+    let unsure = std::sync::atomic::AtomicBool::new(false);
+    found.lines = find(t, spotify, Some(video), &mut found.heard, &mut found.source, &mut found.timed_to_upload, &unsure);
     found.unsure = unsure.into_inner();
     found
 }
@@ -181,7 +193,7 @@ pub fn sung(line: &str, start: u32, end: Option<u32>, pos: u32, heard: &[(u32, S
     }).count())
 }
 
-fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), heard: &mut Vec<(u32, String)>, source: &mut &'static str, known: &mut bool, unsure: &std::sync::atomic::AtomicBool) -> Vec<Line> {
+fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), on_video: Option<&str>, heard: &mut Vec<(u32, String)>, source: &mut &'static str, known: &mut bool, unsure: &std::sync::atomic::AtomicBool) -> Vec<Line> {
     let secs = (t.duration_ms / 1000) as f64;
     // Songs that have no words to look for have none whichever upload plays: known as
     // final (and noted), else the song was asked about again every second it played.
@@ -198,7 +210,11 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), heard
     // The upload the song is heard from and Spotify's own words, asked at once.
     let ((upload, heard_secs), own) = crate::pool::scope(|s| {
         let own = s.spawn(|| spotify(t).filter(|l| l.iter().any(|l| !l.1.is_empty())));
-        (heard_from(t), own.join().ok().flatten())
+        let upload = match on_video {
+            Some(id) => (Some(id.to_owned()), None),
+            None => heard_from(t),
+        };
+        (upload, own.join().ok().flatten())
     });
     *known = upload.is_some() || (crate::youtube::is_track(&t.uri) && !t.uri.starts_with("youtube:"));
     // How long what is heard runs: times written for a record of another length are
@@ -273,6 +289,14 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), heard
             captions = Some(caps);
         }
     }
+    // Under the music video's own sound, only words timed to it will do.
+    if on_video.is_some() {
+        if captions.is_none() && (crate::youtube::holding_extras() || !crate::net::up()) {
+            unsure.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        *source = "nothing timed to the music video";
+        return Vec::new();
+    }
     // Words that could not be lined up (or not found at all): captions written by the
     // uploader are the next best thing, and they are timed to this very video.
     let or_captions = |lines: Vec<Line>| {
@@ -324,8 +348,124 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), heard
     or_captions(or_untimed(best(list(format!("search?q={}", encode(&format!("{artist} {title}"))))).unwrap_or_default()))
 }
 
+/// The furthest the lyrics are moved either way, in ms.
+pub const OFFSET_MAX_MS: i32 = 15_000;
+/// How many songs' lyrics offsets are kept: the latest set. An older one goes first.
+const KEPT_OFFSETS: usize = 2000;
+
+/// How much later than their times the lyrics show (ms; earlier when less than
+/// nothing), as the listener set it, by "<song's uri> <the audio heard>": words timed
+/// to one upload are out by another amount under another.
+static OFFSETS: std::sync::Mutex<Option<Vec<(String, i32)>>> = std::sync::Mutex::new(None);
+
+fn offsets_file() -> std::path::PathBuf {
+    // (The tests' own, never the profile's.)
+    #[cfg(test)]
+    let file = crate::store::test_run().join("lyrics-offsets.json");
+    #[cfg(not(test))]
+    let file = crate::config::dir().join("lyrics-offsets.json");
+    file
+}
+
+fn offset_key(uri: &str, audio: &str) -> String {
+    format!("{uri} {audio}")
+}
+
+/// What the lyrics of the song `uri` are moved by under the audio `audio` (see
+/// `audio_heard`): 0 when not set.
+pub fn offset(uri: &str, audio: &str) -> i32 {
+    let key = offset_key(uri, audio);
+    let mut all = OFFSETS.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(|| std::fs::read(offsets_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
+    all.iter().find(|(k, _)| *k == key).map_or(0, |(_, ms)| (*ms).clamp(-OFFSET_MAX_MS, OFFSET_MAX_MS))
+}
+
+/// Keeps what the lyrics of `uri` are moved by under `audio`, within `OFFSET_MAX_MS`
+/// (0: as timed, nothing kept), as the latest set; only the latest `KEPT_OFFSETS`.
+pub fn set_offset(uri: &str, audio: &str, ms: i32) {
+    let key = offset_key(uri, audio);
+    let ms = ms.clamp(-OFFSET_MAX_MS, OFFSET_MAX_MS);
+    let mut all = OFFSETS.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(|| std::fs::read(offsets_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
+    note_offset(all, key, ms);
+    if let Ok(json) = serde_json::to_vec(&*all) {
+        let _ = crate::config::save(offsets_file(), json);
+    }
+}
+
+/// Puts `key`'s offset last, as the latest (none for 0), and keeps the latest
+/// `KEPT_OFFSETS`.
+fn note_offset(all: &mut Vec<(String, i32)>, key: String, ms: i32) {
+    all.retain(|(k, _)| *k != key);
+    if ms != 0 {
+        all.push((key, ms));
+    }
+    let over = all.len().saturating_sub(KEPT_OFFSETS);
+    all.drain(..over);
+}
+
+/// The audio a song is heard from, as its lyrics offset goes by: the music video whose
+/// own sound plays (`voiced`), Spotify's, or the upload it is matched to ("-" when
+/// none is known).
+pub fn audio_heard(t: &Track, voiced: Option<&str>) -> String {
+    if let Some(id) = voiced {
+        return id.to_owned();
+    }
+    if t.uri.starts_with("spotify:track:") && crate::player::spotify_streams(t) {
+        return "spotify".into();
+    }
+    if let Some(id) = t.uri.strip_prefix("youtube:") {
+        return id.to_owned();
+    }
+    crate::youtube::matched_id(t).unwrap_or_else(|| "-".into())
+}
+
+/// Where the lyrics are at for the song at `pos` (on their own clock), moved by
+/// `offset` (later when more than nothing).
+pub fn at_offset(pos: u32, offset: i32) -> u32 {
+    (pos as i64 - offset as i64).max(0) as u32
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_lyrics_offset_is_kept_by_song_and_audio_within_its_reach() {
+        let uri = format!("spotify:track:offset{}", std::process::id());
+        assert_eq!(super::offset(&uri, "aud1"), 0);
+        super::set_offset(&uri, "aud1", -400);
+        assert_eq!(super::offset(&uri, "aud1"), -400);
+        // (Another audio, another offset: words timed to one are out by another amount.)
+        assert_eq!(super::offset(&uri, "video1"), 0);
+        super::set_offset(&uri, "video1", 99_000);
+        assert_eq!(super::offset(&uri, "video1"), super::OFFSET_MAX_MS);
+        super::set_offset(&uri, "video1", -99_000);
+        assert_eq!(super::offset(&uri, "video1"), -super::OFFSET_MAX_MS);
+        // Kept on disk, read back as set.
+        *super::OFFSETS.lock().unwrap() = None;
+        assert_eq!((super::offset(&uri, "aud1"), super::offset(&uri, "video1")), (-400, -super::OFFSET_MAX_MS));
+        // Reset: nothing kept.
+        super::set_offset(&uri, "aud1", 0);
+        let file = std::fs::read_to_string(super::offsets_file()).unwrap();
+        assert!(!file.contains(&format!("{uri} aud1")) && file.contains(&format!("{uri} video1")));
+        // Later lyrics are behind the song; earlier, ahead of it.
+        assert_eq!((super::at_offset(10_000, 500), super::at_offset(10_000, -500), super::at_offset(100, 500)), (9_500, 10_500, 0));
+    }
+
+    #[test]
+    fn only_the_latest_lyrics_offsets_are_kept() {
+        let mut all = Vec::new();
+        for n in 0..super::KEPT_OFFSETS + 5 {
+            super::note_offset(&mut all, format!("s{n} a"), 100);
+        }
+        assert_eq!(all.len(), super::KEPT_OFFSETS);
+        assert_eq!((all[0].0.as_str(), all.last().unwrap().0.clone()), ("s5 a", format!("s{} a", super::KEPT_OFFSETS + 4)));
+        // Set again, a song's offset is the latest; set to nothing, it goes.
+        super::note_offset(&mut all, "s5 a".into(), -200);
+        assert_eq!(all.last().unwrap(), &("s5 a".to_owned(), -200));
+        super::note_offset(&mut all, "s5 a".into(), 0);
+        assert!(!all.iter().any(|(k, _)| k == "s5 a"));
+    }
+
     use crate::api::Track;
 
     /// A mix (or a song with no title) has no words to look for: that answer is final,

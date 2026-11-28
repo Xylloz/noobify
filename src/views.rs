@@ -890,16 +890,20 @@ impl App {
     fn revoice(&mut self, player: &crate::player::PlayerHandle, t: &Track, picture: &crate::video::Picture, choice: crate::video::Choice, voiced: bool, pos: u32, playing: bool) {
         let want = self.video_on && !crate::youtube::refused() && crate::video::plays_own_sound(t, picture, choice);
         if want == voiced {
-            self.revoicing = None;
+            // Taken back before it was made (the Video switch flipped back, say): it
+            // isn't made after all.
+            if self.revoicing.take().is_some() {
+                player.revoice_cancel(&t.uri);
+            }
             return;
         }
         let asking = (t.uri.clone(), want);
         if !playing || self.revoicing.as_ref() == Some(&asking) {
             return;
         }
-        let at = if want { picture.at(pos) } else { picture.song_at(pos) };
+        let at = if want { crate::video::video_clock(picture, choice, pos) } else { crate::video::song_clock(picture, choice, pos) };
         self.revoicing = Some(asking);
-        player.revoice(&t.uri, at);
+        player.revoice(&t.uri, want, at);
     }
 
     /// The music video over everything, letterboxed on black. Moving the pointer shows
@@ -4047,9 +4051,9 @@ impl App {
     fn now_playing_ui(&mut self, ui: &mut Ui) {
         let Some(player) = self.player.clone() else { return };
         let (p, ctx) = (pal(), ui.ctx().clone());
-        let (cur, playing, pos) = {
+        let (cur, playing, pos, voiced_now) = {
             let s = player.state.locked();
-            (s.current().cloned(), s.playing || self.demo, s.position_ms())
+            (s.current().cloned(), s.playing || self.demo, s.position_ms(), s.voiced().map(str::to_owned))
         };
         let Some(t) = cur else {
             ui.centered_and_justified(|ui| ui.label(RichText::new("Nothing is playing. Double-click a song to start.").color(p.dim)));
@@ -4058,7 +4062,7 @@ impl App {
         // What is on screen follows what is heard, which can trail the player's clock.
         let pos = (pos as i64 - crate::output::EXTRA_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed) as i64).max(0) as u32;
         if self.show_lyrics {
-            self.want_lyrics(&ctx, &t);
+            self.want_lyrics(&ctx, &t, voiced_now.as_deref());
         }
         self.want_facts(&ctx, &t);
         if playing && crate::lively(&ctx, self.calm) {
@@ -4103,8 +4107,25 @@ impl App {
         }
         let clock = pos;
         let pos = match (&picture, &voiced) {
-            (Some(p), Some(_)) => p.song_at(clock),
+            (Some(p), Some(_)) => crate::video::song_clock(p, choice, clock),
             _ => clock,
+        };
+        // The lyrics' own clock: the video's for words timed to its captions, under its
+        // own sound; else the record's. Moved as the listener set it for this song and
+        // the audio heard (see `lyrics::offset`).
+        let lyrics_on_video = voiced.is_some() && self.lyrics.as_ref().is_some_and(|(k, _)| k.contains(crate::LYRICS_ON_VIDEO));
+        let lyric_offset = crate::lyrics::offset(&t.uri, &crate::lyrics::audio_heard(&t, voiced.as_deref()));
+        let lyric_pos = crate::lyrics::at_offset(if lyrics_on_video { clock } else { pos }, lyric_offset);
+        // A line picked: the player's clock where it is sung.
+        let line_clock = {
+            let (picture, voiced) = (picture.clone(), voiced.is_some());
+            move |ms: u32| {
+                let at = (ms as i64 + lyric_offset as i64).max(0) as u32;
+                match &picture {
+                    Some(p) if voiced && !lyrics_on_video => crate::video::video_clock(p, choice, at),
+                    _ => at,
+                }
+            }
         };
         // Set to play only while focused (or minimized), the cover shows instead and the
         // video is let go; it picks up where the song is when the window is back.
@@ -4200,6 +4221,20 @@ impl App {
             let on = self.show_lyrics;
             config::update(|c| c.lyrics = on);
         }
+        // Sync: the lyrics' timing, and the music video's sound and timing, in one place.
+        let timed_lyrics = self.show_lyrics && self.lyrics.as_ref().and_then(|(_, l)| l.as_ref()).is_some_and(|l| l.iter().any(|l| l.0.is_some()));
+        let other_video = picture.as_ref().filter(|p| !p.own && has_video && self.video_on);
+        if timed_lyrics || other_video.is_some() {
+            let set = lyric_offset != 0 || (other_video.is_some() && choice != crate::video::Choice::default());
+            let sync = switch_response(&mut corner, "Sync", false, "The lyrics' timing, and the music video's sound and timing");
+            if set {
+                // (Set by the listener for this song: a dot says so.)
+                corner.painter().circle_filled(sync.rect.right_top() + vec2(-5.0, 5.0), 3.0, p.accent);
+            }
+            egui::Popup::menu(&sync).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                sync_popover(ui, &t, timed_lyrics, lyric_offset, voiced.as_deref(), other_video, choice);
+            });
+        }
 
         // A soft shadow lifts the cover off the backdrop.
         // On the light theme it is a fraction as strong: black on paper reads as a grey box.
@@ -4215,7 +4250,7 @@ impl App {
             // sound it is where that sound is.
             let (id, pos_heard) = (picture.id.clone(), pos);
             let under_record = voiced.is_none() && !picture.own;
-            let pos = if under_record { (picture.at(pos) as i64 - choice.nudge_ms as i64).max(0) as u32 } else { clock };
+            let pos = if under_record { crate::video::video_clock(&picture, choice, pos) } else { clock };
             // How tall it is drawn, in pixels (a 16:9 picture's height in a square, or
             // the square's): what decides how sharp a copy is fetched.
             let px = art.height().max(art.width() * 9.0 / 16.0) * ui.pixels_per_point();
@@ -4280,9 +4315,6 @@ impl App {
                 let go = ctl_at(ui, corner, "video-full", "\u{f065}", 13.0, Color32::WHITE, "Full screen (double-click the video, Esc to leave)");
                 if go.clicked() || pic.double_clicked() {
                     self.set_video_full(&ctx, true);
-                }
-                if !picture.own {
-                    sync_ui(ui, art, &t, choice, under_record);
                 }
             }
             if self.video_full {
@@ -4421,7 +4453,7 @@ impl App {
             // The lines fade by themselves; the scroll area's own edge shading would show
             // as a dark box over the backdrop.
             right.style_mut().spacing.scroll.fade.strength = 0.0;
-            let now = lines.iter().rposition(|(ms, _)| ms.is_some_and(|ms| ms <= pos + 250));
+            let now = lines.iter().rposition(|(ms, _)| ms.is_some_and(|ms| ms <= lyric_pos + 250));
             // A monospace face is wider, so it gets a size down to keep a line on one row.
             let (big, small) = if listing { (18.0, 15.0) } else if theme::mono_text() { (22.0, 17.0) } else { (25.0, 19.0) };
             // The sung line is held in the middle on every frame, not only when it changes,
@@ -4490,7 +4522,7 @@ impl App {
                     } else {
                         // The line being sung lights up a word at a time, when asked for
                         // and when the words' times are known; the whole line otherwise.
-                        let by_word = ms.filter(|_| here && !words.is_empty() && self.lyric_words > 0).and_then(|start| crate::lyrics::sung(words, start, lines[i + 1..].iter().find_map(|l| l.0), pos, &self.lyric_heard));
+                        let by_word = ms.filter(|_| here && !words.is_empty() && self.lyric_words > 0).and_then(|start| crate::lyrics::sung(words, start, lines[i + 1..].iter().find_map(|l| l.0), lyric_pos, &self.lyric_heard));
                         let line = match by_word {
                             Some(done) => {
                                 let mut job = egui::text::LayoutJob::default();
@@ -4517,7 +4549,7 @@ impl App {
                 self.lyric_at = i;
             }
             if let Some(ms) = seek {
-                player.seek(ms);
+                player.seek(line_clock(ms));
                 ctx.data_mut(|d| d.remove::<f64>(hold)); // picking a line jumps straight to it
             }
         }
@@ -6782,6 +6814,11 @@ fn sort_control(ui: &mut Ui, view: &crate::arrange::View, words: bool) -> Option
 /// A switch over Now Playing: a small pill, filled softly with the accent and ringed
 /// with it while on, only outlined while off. True when clicked.
 fn switch(ui: &mut Ui, label: &str, on: bool, hint: &str) -> bool {
+    switch_response(ui, label, on, hint).clicked()
+}
+
+/// `switch`, giving its response (for a popover to open from).
+fn switch_response(ui: &mut Ui, label: &str, on: bool, hint: &str) -> egui::Response {
     let p = pal();
     let words = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(12.5), if on { p.text } else { p.dim });
     let (rect, resp) = ui.allocate_exact_size(vec2(words.size().x + 26.0, 24.0), Sense::click());
@@ -6795,7 +6832,7 @@ fn switch(ui: &mut Ui, label: &str, on: bool, hint: &str) -> bool {
     let y = if ink.is_finite() { rect.center().y - ink.center().y } else { rect.center().y - words.size().y / 2.0 };
     let color = if hot && !on { p.text } else if on { p.text } else { p.dim };
     ui.painter().galley(pos2(((rect.center().x - words.size().x / 2.0) * px).round() / px, (y * px).round() / px), words, color);
-    resp.on_hover_text(hint).clicked()
+    resp.on_hover_text(hint)
 }
 
 /// A small button in the top bar while there is an update to act on; nothing
@@ -8153,60 +8190,85 @@ fn ctl(ui: &mut Ui, icon: &str, size: f32, color: Color32, hint: &str) -> egui::
     hover(resp, hint)
 }
 
-/// A round icon control at an exact position.
-/// The music video's timing, there only while the pointer is on the picture: a small
-/// strip in its lower left. Under the record's sound (`under_record`), where the
-/// picture's place is worked out and can be a little off, it nudges the picture 50 ms
-/// earlier or later (250 with Shift, again and again while held: `held_steps`), says
-/// by how much ("auto": where noobify lined it up), and goes back to that; and it
-/// switches to the video's own sound, in step by nature. Under the video's own sound
-/// it switches back to the record's. What is set is kept for the song (`video::choose`).
-fn sync_ui(ui: &mut Ui, art: Rect, t: &Track, choice: crate::video::Choice, under_record: bool) {
-    use crate::video::{Choice, NUDGE_MAX_MS, Sound};
-    let h = 26.0;
-    let font = FontId::proportional(11.5);
-    let label = if choice.nudge_ms == 0 { "auto".to_owned() } else { format!("{:+} ms", choice.nudge_ms) };
-    // (As wide as the widest it says, so the strip holds still while it is nudged.)
-    let text_w = if under_record { ui.painter().layout_no_wrap(format!("{:+} ms", -NUDGE_MAX_MS), font.clone(), Color32::WHITE).size().x + 8.0 } else { 0.0 };
-    let buttons = if under_record { 3.0 } else { 1.0 } + (choice != Choice::default()) as u8 as f32;
-    let strip = Rect::from_min_size(art.left_bottom() + vec2(8.0, -8.0 - h), vec2(buttons * h + text_w + 8.0, h));
-    ui.painter().rect_filled(strip, h / 2.0, Color32::from_black_alpha(140));
-    let mut at = strip.left() + 4.0;
-    let place = |at: &mut f32, w: f32| {
-        let r = Rect::from_min_size(pos2(*at, strip.top()), vec2(w, h));
-        *at += w;
-        r
-    };
-    let mut set = None;
-    if under_record {
-        let mut nudge = |ui: &mut Ui, r: Rect, id: &str, icon: &str, way: i32, hint: &str| {
-            let resp = ctl_at(ui, r, id, icon, 11.0, Color32::WHITE, hint);
-            let steps = held(ui, &resp);
-            if steps > 0 {
-                let by = if ui.input(|i| i.modifiers.shift) { 250 } else { 50 };
-                set = Some(set.unwrap_or(choice).nudged(way * by * steps as i32));
+/// The Sync popover. Lyrics timing (with synced lyrics): Earlier and Later move them
+/// 100 ms (500 with Shift, again and again while held), as far as
+/// `lyrics::OFFSET_MAX_MS` either way, kept for the song and the audio heard (see
+/// `lyrics::offset`). Music video (one that isn't the song's own upload): whose audio
+/// plays under it, Auto saying which it chose; and, under the song's audio, where the
+/// picture is lined up with it, 50 ms at a time (250 with Shift). What is set for the
+/// video is kept for the song (`video::choose`).
+fn sync_popover(ui: &mut Ui, t: &Track, timed_lyrics: bool, lyric_offset: i32, voiced: Option<&str>, video: Option<&crate::video::Picture>, choice: crate::video::Choice) {
+    use crate::video::{Choice, Sound};
+    let p = pal();
+    ui.set_min_width(280.0);
+    // A row of Earlier, what is set, Later and Reset: by how much the buttons moved it,
+    // or None.
+    let row = |ui: &mut Ui, said: String, step: i32, shift_step: i32, set: bool| -> (Option<i32>, bool) {
+        let mut by = None;
+        let mut reset = false;
+        ui.horizontal(|ui| {
+            for (way, name) in [(-1, "Earlier"), (1, "Later")] {
+                if way == 1 {
+                    ui.add_sized(vec2(70.0, 22.0), Label::new(RichText::new(&said).monospace().color(if set { p.text } else { p.dim })));
+                }
+                let resp = ui.add(egui::Button::new(name)).on_hover_text(format!("{} ms {} (Shift: {} ms). Hold to keep going", step, name.to_lowercase(), shift_step));
+                let steps = held(ui, &resp);
+                if steps > 0 {
+                    let each = if ui.input(|i| i.modifiers.shift) { shift_step } else { step };
+                    by = Some(by.unwrap_or(0) + way * each * steps as i32);
+                }
             }
-        };
-        nudge(ui, place(&mut at, h), "video-earlier", "\u{f068}", -1, "Show the picture 50 ms earlier (Shift: 250 ms). Hold to keep going");
-        let r = place(&mut at, text_w);
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, &label, font, Color32::from_white_alpha(200));
-        let what = match choice.nudge_ms {
-            0 => "auto: the picture is where noobify lined it up with the song".to_owned(),
-            ms => format!("The picture shows {} ms {} than noobify lined it up", ms.abs(), if ms > 0 { "later" } else { "earlier" }),
-        };
-        hover(ui.interact(r, ui.scope_id().with("video-nudge-said"), Sense::hover()), &what);
-        nudge(ui, place(&mut at, h), "video-later", "\u{f067}", 1, "Show the picture 50 ms later (Shift: 250 ms). Hold to keep going");
-        if ctl_at(ui, place(&mut at, h), "video-own-sound", "\u{f008}", 11.0, Color32::WHITE, "Use the video's own audio for this song (in step by nature, with its intro and scenes)").clicked() {
-            set = Some(Choice { sound: Sound::Video, ..choice });
+            if set && ui.add(egui::Button::new("Reset")).on_hover_text("Back to as timed").clicked() {
+                reset = true;
+            }
+        });
+        (by, reset)
+    };
+    if timed_lyrics {
+        ui.label(RichText::new("Lyrics timing").strong());
+        let audio = crate::lyrics::audio_heard(t, voiced);
+        let said = if lyric_offset == 0 { "auto".to_owned() } else { format!("{:+.1} s", lyric_offset as f64 / 1000.0) };
+        let (by, reset) = row(ui, said, 100, 500, lyric_offset != 0);
+        if let Some(by) = by {
+            crate::lyrics::set_offset(&t.uri, &audio, lyric_offset.saturating_add(by));
         }
-    } else if ctl_at(ui, place(&mut at, h), "video-record-sound", "\u{f001}", 11.0, Color32::WHITE, "Use the song's own audio under the video (the picture is lined up with it)").clicked() {
-        set = Some(Choice { sound: Sound::Song, ..choice });
+        if reset {
+            crate::lyrics::set_offset(&t.uri, &audio, 0);
+        }
     }
-    if choice != Choice::default() && ctl_at(ui, place(&mut at, h), "video-sync-reset", "\u{f0e2}", 11.0, Color32::WHITE, "Back to as noobify lined it up").clicked() {
-        set = Some(Choice::default());
-    }
-    if let Some(c) = set.filter(|c| *c != choice) {
-        crate::video::choose(t, c);
+    if let Some(picture) = video {
+        if timed_lyrics {
+            ui.separator();
+        }
+        ui.label(RichText::new("Music video").strong());
+        let auto_video = crate::video::plays_own_sound(t, picture, Choice { sound: Sound::Auto, ..choice });
+        let mut set = None;
+        ui.horizontal(|ui| {
+            for (sound, name) in [(Sound::Auto, "Auto"), (Sound::Song, "Song audio"), (Sound::Video, "Video audio")] {
+                if chip(ui, name, choice.sound == sound) && choice.sound != sound {
+                    set = Some(Choice { sound, ..choice });
+                }
+            }
+        });
+        if choice.sound == Sound::Auto {
+            let why = if auto_video { "Auto is playing the video's audio: the song's doesn't line up with this video cleanly" } else { "Auto is playing the song's audio, lined up with the picture" };
+            ui.add(Label::new(RichText::new(why).size(11.0).color(p.dim)).wrap());
+        }
+        // Under the song's audio, the picture is lined up with it: where, by hand.
+        if voiced.is_none() {
+            let said = if choice.nudge_ms == 0 { "auto".to_owned() } else { format!("{:+} ms", choice.nudge_ms) };
+            ui.label(RichText::new("Video timing").color(p.dim));
+            let (by, reset) = row(ui, said, 50, 250, choice.nudge_ms != 0);
+            if let Some(by) = by {
+                set = Some(set.unwrap_or(choice).nudged(by));
+            }
+            if reset {
+                set = Some(Choice { nudge_ms: 0, ..set.unwrap_or(choice) });
+            }
+        }
+        if let Some(c) = set.filter(|c| *c != choice) {
+            crate::video::choose(t, c);
+        }
     }
 }
 

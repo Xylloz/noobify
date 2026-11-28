@@ -39,6 +39,11 @@ pub struct Output {
     _stream: cpal::Stream,
 }
 
+/// The rate the speakers play at, as `Output::open` would open them now.
+pub fn device_rate() -> Option<u32> {
+    Some(cpal::default_host().default_output_device()?.default_output_config().ok()?.sample_rate().0)
+}
+
 impl Output {
     pub fn open(volume: Arc<AtomicU32>) -> Result<Self, String> {
         let device = cpal::default_host().default_output_device().ok_or("No audio output device")?;
