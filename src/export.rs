@@ -74,7 +74,7 @@ impl Format {
     }
 }
 
-/// Pre-flight counts and rough size estimate shown before starting an export.
+/// Pre-flight counts and rough size estimates (per format) computed once on modal open.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Preflight {
     pub total: usize,
@@ -83,9 +83,31 @@ pub struct Preflight {
     pub cached: usize,
     pub to_fetch: usize,
     pub unavailable: usize,
-    pub estimated_bytes: u64,
+    pub estimated_mp3_bytes: u64,
+    pub estimated_original_bytes: u64,
+    pub estimated_wav_bytes: u64,
     pub folder_name: String,
     pub ffmpeg_available: bool,
+}
+
+impl Preflight {
+    /// Rough estimated total size in bytes for `format` without re-scanning disk or bank.
+    pub fn estimated_bytes(&self, format: Format) -> u64 {
+        match format {
+            Format::Mp3 => self.estimated_mp3_bytes,
+            Format::Original => self.estimated_original_bytes,
+            Format::Wav => self.estimated_wav_bytes,
+        }
+    }
+}
+
+/// Default destination parent folder for portable playlist exports: uses the dedicated
+/// `config.export_dir` if set, otherwise falls back to `youtube::exports()`.
+pub fn default_export_dir() -> PathBuf {
+    if let Some(dir) = crate::config::load().export_dir.filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(dir);
+    }
+    crate::youtube::exports()
 }
 
 /// Rough byte size of one non-local track in `format`.
@@ -112,8 +134,8 @@ pub fn estimate_track_bytes(track: &Track, format: Format, banked_bytes: Option<
     }
 }
 
-/// Computes pre-flight counts and rough size estimate for exporting `tracks`.
-pub fn preflight(playlist_name: &str, tracks: &[Track], format: Format) -> Preflight {
+/// Computes pre-flight counts, ffmpeg availability, and per-format size estimates once.
+pub fn preflight(playlist_name: &str, tracks: &[Track]) -> Preflight {
     let mut out = Preflight {
         total: tracks.len(),
         folder_name: sanitize_folder_name(playlist_name),
@@ -125,7 +147,9 @@ pub fn preflight(playlist_name: &str, tracks: &[Track], format: Format) -> Prefl
             out.local += 1;
             if let Some(p) = crate::local::path(&t.uri) {
                 let bytes = std::fs::metadata(&p).map(|m| m.len()).unwrap_or_else(|_| crate::bank::song_bytes(t.duration_ms));
-                out.estimated_bytes = out.estimated_bytes.saturating_add(bytes);
+                out.estimated_mp3_bytes = out.estimated_mp3_bytes.saturating_add(bytes);
+                out.estimated_original_bytes = out.estimated_original_bytes.saturating_add(bytes);
+                out.estimated_wav_bytes = out.estimated_wav_bytes.saturating_add(bytes);
             } else {
                 out.missing_local += 1;
             }
@@ -135,15 +159,20 @@ pub fn preflight(playlist_name: &str, tracks: &[Track], format: Format) -> Prefl
             out.unavailable += 1;
             continue;
         }
-        if let Some(bank_file) = crate::youtube::banked_file(t) {
+        let banked_bytes = if let Some(bank_file) = crate::youtube::banked_file(t) {
             out.cached += 1;
-            let bytes = std::fs::metadata(&bank_file).ok().map(|m| m.len());
-            out.estimated_bytes = out.estimated_bytes.saturating_add(estimate_track_bytes(t, format, bytes));
+            Some(std::fs::metadata(&bank_file).ok().map(|m| m.len()))
         } else if crate::youtube::source_for(t, true).is_some() {
             out.to_fetch += 1;
-            out.estimated_bytes = out.estimated_bytes.saturating_add(estimate_track_bytes(t, format, None));
+            Some(None)
         } else {
             out.unavailable += 1;
+            None
+        };
+        if let Some(bytes) = banked_bytes {
+            out.estimated_mp3_bytes = out.estimated_mp3_bytes.saturating_add(estimate_track_bytes(t, Format::Mp3, bytes));
+            out.estimated_original_bytes = out.estimated_original_bytes.saturating_add(estimate_track_bytes(t, Format::Original, bytes));
+            out.estimated_wav_bytes = out.estimated_wav_bytes.saturating_add(estimate_track_bytes(t, Format::Wav, bytes));
         }
     }
     out
@@ -251,6 +280,9 @@ fn is_windows_reserved(stem: &str) -> bool {
             | "PRN"
             | "AUX"
             | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "COM0"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -260,6 +292,10 @@ fn is_windows_reserved(stem: &str) -> bool {
             | "COM7"
             | "COM8"
             | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
+            | "LPT0"
             | "LPT1"
             | "LPT2"
             | "LPT3"
@@ -269,6 +305,9 @@ fn is_windows_reserved(stem: &str) -> bool {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
     )
 }
 
@@ -433,12 +472,21 @@ fn find_existing_original(dir: &Path, stem: &str) -> Option<String> {
     None
 }
 
-/// Atomically replaces `to` with `from` (removing an existing `to` first on Windows).
+/// Atomically replaces `to` with `from` without a remove-then-rename gap.
 fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    if to.exists() {
-        let _ = std::fs::remove_file(to);
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
+        let src: Vec<u16> = from.as_os_str().encode_wide().chain([0]).collect();
+        let dst: Vec<u16> = to.as_os_str().encode_wide().chain([0]).collect();
+        let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
+        if ok != 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
     }
-    std::fs::rename(from, to)
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)
+    }
 }
 
 /// Writes `bytes` atomically via a sibling `.part` file.
@@ -588,18 +636,13 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, String> {
 // ---- Safe path resolution & playlist drop detection / import
 
 /// Resolves a relative file reference safely inside `base_dir`, rejecting absolute paths,
-/// Windows drive prefixes, UNC paths, URLs, `..` traversal, and symlinks escaping `base_dir`.
+/// Windows drive prefixes, Alternate Data Streams (`:`), UNC paths, URLs, `..` traversal,
+/// and symlinks escaping `base_dir`.
 pub fn resolve_safe_relative(base_dir: &Path, raw: &str) -> Option<PathBuf> {
     let raw = raw.trim();
-    if raw.is_empty() || raw.contains('\0') || raw.contains("://") {
-        return None;
-    }
-    // Reject absolute Unix/Windows paths, UNC paths, and drive-prefixed paths (`C:...`).
-    if raw.starts_with('/') || raw.starts_with('\\') {
-        return None;
-    }
-    let bytes = raw.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    // Reject empty strings, NUL bytes, colons (drive prefixes, URLs, Windows ADS), and
+    // leading path separators (absolute Unix/Windows paths & UNC paths).
+    if raw.is_empty() || raw.contains('\0') || raw.contains(':') || raw.starts_with('/') || raw.starts_with('\\') {
         return None;
     }
     let mut rel = PathBuf::new();
@@ -669,15 +712,16 @@ fn find_m3u8_in_dir(dir: &Path) -> Option<PathBuf> {
 /// watched music folder or individual audio file.
 ///
 /// Matches:
-/// - Exported playlist folders (containing `noobify-playlist.json` or an `.m3u8`/`.m3u` file)
-/// - `noobify-playlist.json` files
-/// - `.m3u8` / `.m3u` playlist files
+/// - Exported playlist folders containing `noobify-playlist.json` (plain folders that
+///   only contain `.m3u8` files stay handled as watched music folders)
+/// - Directly dropped `noobify-playlist.json` files
+/// - Directly dropped `.m3u8` / `.m3u` playlist files
 pub fn is_playlist_drop(path: &Path) -> bool {
     if is_manifest_file(path) || is_m3u8_file(path) {
         return true;
     }
     if path.is_dir() {
-        return path.join(MANIFEST_FILE).is_file() || find_m3u8_in_dir(path).is_some();
+        return path.join(MANIFEST_FILE).is_file();
     }
     false
 }
@@ -859,9 +903,11 @@ fn transcode_with_ffmpeg(
             String::from_utf8_lossy(&buf).into_owned()
         })
     });
+    let join_stderr = |handle: Option<std::thread::JoinHandle<String>>| handle.and_then(|h| h.join().ok()).unwrap_or_default();
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
             crate::procs::kill(&mut child);
+            let _ = join_stderr(stderr_handle);
             let _ = std::fs::remove_file(&part);
             return Err(TranscodeErr::Cancelled);
         }
@@ -870,12 +916,13 @@ fn transcode_with_ffmpeg(
             Ok(None) => std::thread::sleep(Duration::from_millis(80)),
             Err(e) => {
                 crate::procs::kill(&mut child);
+                let _ = join_stderr(stderr_handle);
                 let _ = std::fs::remove_file(&part);
                 return Err(TranscodeErr::Failed(format!("ffmpeg failed: {e}")));
             }
         }
     };
-    let stderr = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = join_stderr(stderr_handle);
     if !status.success() || !is_non_empty_file(&part) {
         let _ = std::fs::remove_file(&part);
         let msg = stderr.lines().last().unwrap_or("ffmpeg exited with an error").trim().to_owned();
@@ -916,7 +963,8 @@ fn fetch_bank_audio(
     if !from_yt && crate::limits::SOUNDCLOUD.limited() {
         return Err(Ok("SoundCloud is limiting noobify".to_owned()));
     }
-    // Pace YouTube fetches through steady.rs — never bypass steady or limits::Hourly.
+    // Pace YouTube fetches through steady.rs and downloads::gate's GENTLE threshold —
+    // never bypass steady, downloads::gate, or limits::Hourly.
     if from_yt {
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -924,6 +972,20 @@ fn fetch_bank_audio(
             }
             if crate::youtube::refused() {
                 return Err(Ok(format!("YouTube is limiting noobify (~{} min left)", crate::youtube::refused_minutes().max(1))));
+            }
+            let asks = crate::youtube::asks_of(&["page", "audio", "video"], Duration::from_secs(600));
+            if matches!(crate::downloads::gate(false, None, true, asks), Some(crate::downloads::Hold::Pacing)) {
+                on_status("Taking a short breather so YouTube never minds\u{2026}".to_owned());
+                let mut left_ms = 5_000u64;
+                while left_ms > 0 {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(Err(()));
+                    }
+                    let step = left_ms.min(250);
+                    std::thread::sleep(Duration::from_millis(step));
+                    left_ms -= step;
+                }
+                continue;
             }
             let (wait, capped) = crate::steady::download_turn();
             if wait == 0 {
@@ -1201,21 +1263,29 @@ fn export_playlist_with(
     }
 
     // 5. Write manifests (`playlist.m3u8` and `noobify-playlist.json`) for completed files.
+    // On cancel, never overwrite existing manifests so a cancelled re-export cannot shrink
+    // or destroy a previously complete export.
     if !manifest_tracks.is_empty() {
-        let m3u8 = render_m3u8(playlist_name, &manifest_tracks);
-        if let Err(e) = write_atomic(&target_dir.join(M3U8_FILE), m3u8.as_bytes()) {
-            summary.failed.push((M3U8_FILE.to_owned(), format!("Could not write {M3U8_FILE}: {e}")));
+        let m3u8_dest = target_dir.join(M3U8_FILE);
+        if !(summary.cancelled && m3u8_dest.exists()) {
+            let m3u8 = render_m3u8(playlist_name, &manifest_tracks);
+            if let Err(e) = write_atomic(&m3u8_dest, m3u8.as_bytes()) {
+                summary.failed.push((M3U8_FILE.to_owned(), format!("Could not write {M3U8_FILE}: {e}")));
+            }
         }
-        let manifest = Manifest {
-            version: MANIFEST_VERSION,
-            name: playlist_name.to_owned(),
-            exported_at: crate::now_secs(),
-            format,
-            tracks: manifest_tracks,
-        };
-        match render_manifest(&manifest).and_then(|json| write_atomic(&target_dir.join(MANIFEST_FILE), json.as_bytes()).map_err(|e| e.to_string())) {
-            Ok(()) => {}
-            Err(e) => summary.failed.push((MANIFEST_FILE.to_owned(), e)),
+        let manifest_dest = target_dir.join(MANIFEST_FILE);
+        if !(summary.cancelled && manifest_dest.exists()) {
+            let manifest = Manifest {
+                version: MANIFEST_VERSION,
+                name: playlist_name.to_owned(),
+                exported_at: crate::now_secs(),
+                format,
+                tracks: manifest_tracks,
+            };
+            match render_manifest(&manifest).and_then(|json| write_atomic(&manifest_dest, json.as_bytes()).map_err(|e| e.to_string())) {
+                Ok(()) => {}
+                Err(e) => summary.failed.push((MANIFEST_FILE.to_owned(), e)),
+            }
         }
     }
 
@@ -1272,8 +1342,12 @@ mod tests {
         for bad in ['<', '>', ':', '"', '/', '\\', '|', '?', '*', '\x07'] {
             assert!(!s.contains(bad), "still contains {bad:?}: {s}");
         }
-        // Reserved Windows device names (bare, lowercase, and with extensions).
-        for reserved in ["CON", "con", "PRN", "AUX", "NUL", "COM1", "com9", "LPT1", "lpt9", "CON.txt", "nul.mp3"] {
+        // Reserved Windows device names (bare, lowercase, COM0/LPT0, CONIN$/CONOUT$, superscripts, and with extensions).
+        for reserved in [
+            "CON", "con", "PRN", "AUX", "NUL", "CONIN$", "conout$", "COM0", "COM1", "com9",
+            "LPT0", "LPT1", "lpt9", "COM\u{00B9}", "COM\u{00B2}", "COM\u{00B3}",
+            "LPT\u{00B9}", "LPT\u{00B2}", "LPT\u{00B3}", "CON.txt", "nul.mp3", "COM\u{00B3}.mp3",
+        ] {
             let out = sanitize_folder_name(reserved);
             let stem = out.split('.').next().unwrap_or(&out);
             assert!(!is_windows_reserved(stem), "{reserved} -> {out}");
@@ -1400,19 +1474,21 @@ mod tests {
         assert_eq!((parsed.entries[0].artist.as_str(), parsed.entries[0].title.as_str(), parsed.entries[0].duration_ms), ("Björk", "Jóga", 305_000));
         assert_eq!(parsed.entries[1].path, "02 - 坂本龍一 - Merry Christmas.wav");
 
-        // Append malicious traversal & absolute paths to an M3U8 file and import it.
+        // Append malicious traversal, ADS, & absolute paths to an M3U8 file and import it.
         let mut with_bad = rendered.clone();
         with_bad.push_str("#EXTINF:10,Evil - Traversal\n../secret.wav\n");
         with_bad.push_str("#EXTINF:10,Evil - WinTrav\n..\\secret.wav\n");
         with_bad.push_str(&format!("#EXTINF:10,Evil - Abs\n{}\n", outside.display()));
         with_bad.push_str("#EXTINF:10,Evil - Url\nhttps://example.com/a.mp3\n");
+        with_bad.push_str("#EXTINF:10,Evil - Ads\n01 - Björk - Jóga.wav:hidden\n");
+        with_bad.push_str("#EXTINF:10,Evil - AdsData\n01 - Björk - Jóga.wav:$DATA\n");
         let m3u8_path = pl_dir.join(M3U8_FILE);
         std::fs::write(&m3u8_path, with_bad).unwrap();
 
         let imported = import_m3u8(&m3u8_path).unwrap();
         assert_eq!(imported.name, "Café Mix");
         assert_eq!(imported.tracks.len(), 2);
-        assert_eq!(imported.missing, 4, "all 4 unsafe paths must be rejected");
+        assert_eq!(imported.missing, 6, "all 6 unsafe paths (traversal/absolute/URL/ADS) must be rejected");
         assert_eq!(imported.tracks[0].name, "Jóga");
         assert_eq!(imported.tracks[0].artists, "Björk");
         assert_eq!(imported.tracks[1].name, "Merry Christmas");
@@ -1710,6 +1786,99 @@ mod tests {
         );
         assert_eq!((resumed.exported, resumed.skipped), (0, 1));
         assert!(resumed.failed.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_reexport_preserves_existing_manifests() {
+        let dir = temp_dir("cancel-reexport");
+        let src = dir.join("src");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&src).unwrap();
+
+        let mut tracks = Vec::new();
+        let mut map = HashMap::new();
+        for i in 1..=3u8 {
+            let p = src.join(format!("t{i}.wav"));
+            std::fs::write(&p, tiny_wav(60 + i)).unwrap();
+            let uri = format!("local:00000000000000d{i}");
+            map.insert(uri.clone(), p);
+            tracks.push(Track { uri, name: format!("Track {i}"), artists: "Artist".into(), duration_ms: 180_000, ..Default::default() });
+        }
+
+        // First export completes all 3 tracks and writes 3-track manifests.
+        let first = export_playlist_with(
+            "Complete Mix",
+            &tracks,
+            &out,
+            Format::Original,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+            |uri| map.get(uri).cloned(),
+            |_, _, _| unreachable!(),
+            |_, _, _, _, _, _, _| unreachable!(),
+        );
+        assert!(!first.cancelled && first.exported == 3 && first.failed.is_empty());
+        let orig_m3u8 = std::fs::read_to_string(first.target_dir.join(M3U8_FILE)).unwrap();
+        let orig_json = std::fs::read_to_string(first.target_dir.join(MANIFEST_FILE)).unwrap();
+        assert_eq!(parse_m3u8(&orig_m3u8).entries.len(), 3);
+        assert_eq!(parse_manifest(&orig_json).unwrap().tracks.len(), 3);
+
+        // Re-export into the same folder, cancelling after track 1.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_hook = cancel.clone();
+        let second = export_playlist_with(
+            "Complete Mix",
+            &tracks,
+            &out,
+            Format::Original,
+            cancel,
+            move |p| {
+                if p.skipped >= 1 {
+                    cancel_hook.store(true, Ordering::Relaxed);
+                }
+            },
+            |uri| map.get(uri).cloned(),
+            |_, _, _| unreachable!(),
+            |_, _, _, _, _, _, _| unreachable!(),
+        );
+        assert!(second.cancelled, "re-export should have cancelled mid-way");
+        assert_eq!(
+            std::fs::read_to_string(first.target_dir.join(M3U8_FILE)).unwrap(),
+            orig_m3u8,
+            "existing 3-track playlist.m3u8 must remain intact on cancelled re-export"
+        );
+        assert_eq!(
+            std::fs::read_to_string(first.target_dir.join(MANIFEST_FILE)).unwrap(),
+            orig_json,
+            "existing 3-track noobify-playlist.json must remain intact on cancelled re-export"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_drop_only_matches_exported_manifest_folders() {
+        let dir = temp_dir("drop-narrow");
+        let ripped_album = dir.join("Ripped Album");
+        let exported_pl = dir.join("Exported Playlist");
+        std::fs::create_dir_all(&ripped_album).unwrap();
+        std::fs::create_dir_all(&exported_pl).unwrap();
+
+        // A ripped album folder with an .m3u8 must NOT hijack watched music folder drops.
+        let album_m3u8 = ripped_album.join("album.m3u8");
+        std::fs::write(ripped_album.join("01.wav"), tiny_wav(1)).unwrap();
+        std::fs::write(&album_m3u8, "#EXTM3U\n01.wav\n").unwrap();
+        assert!(!is_playlist_drop(&ripped_album), "folder with only .m3u8 must stay a watched music folder");
+        // Dropping the .m3u8 file directly STILL counts as a playlist import.
+        assert!(is_playlist_drop(&album_m3u8));
+
+        // An exported playlist folder with noobify-playlist.json DOES match as a playlist drop.
+        let manifest_path = exported_pl.join(MANIFEST_FILE);
+        std::fs::write(&manifest_path, r#"{"version":1,"name":"X","exported_at":1,"format":"mp3","tracks":[]}"#).unwrap();
+        assert!(is_playlist_drop(&exported_pl));
+        assert!(is_playlist_drop(&manifest_path));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -320,6 +320,8 @@ enum Msg {
         cancel: Arc<std::sync::atomic::AtomicBool>,
         progress: Arc<std::sync::Mutex<export::Progress>>,
     },
+    /// The export destination folder picker was closed without starting an export.
+    ExportPickCancelled(String),
     /// A portable playlist folder export finished (or was cancelled).
     ExportDone(export::ExportSummary, Vec<Track>),
     /// Dropped playlist folders / `.m3u8` / `noobify-playlist.json` files finished reading.
@@ -561,6 +563,8 @@ struct App {
     download_ask: Option<(String, String, Vec<Track>)>,
     /// Pre-flight modal for exporting the current playlist to a portable folder.
     export_ask: Option<ExportAsk>,
+    /// True while the OS folder picker for a playlist export is open (prevents double-start).
+    export_picking: bool,
     /// Active background portable playlist export job, if any.
     export_job: Option<ExportJob>,
     /// Metadata for the latest export completion toast ("Open folder" / Original fallback).
@@ -2166,6 +2170,7 @@ impl App {
             local_edit: None,
             download_ask: None,
             export_ask: None,
+            export_picking: false,
             export_job: None,
             export_notice: None,
             download_fails: false,
@@ -4650,13 +4655,14 @@ impl App {
     /// `<ChosenDir>/<Sanitized Playlist Name>/` with live progress, cancellation, and
     /// completion notice.
     fn start_export_folder(&mut self, ctx: &egui::Context, title: String, tracks: Vec<Track>, format: export::Format) {
-        if self.export_job.is_some() {
-            self.toast = Some((Instant::now(), "A playlist export is already running. Cancel it first to start another.".into()));
+        if self.export_picking || self.export_job.is_some() {
+            self.toast = Some((Instant::now(), "A playlist export is already in progress. Finish or cancel it first.".into()));
             return;
         }
+        self.export_picking = true;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         crate::pool::spawn(move || {
-            let start = youtube::exports();
+            let start = export::default_export_dir();
             #[cfg(windows)]
             let picked = rfd::FileDialog::new()
                 .set_title(format!("Choose where to export \"{title}\""))
@@ -4665,11 +4671,11 @@ impl App {
             #[cfg(not(windows))]
             let picked = Some(start.clone());
             let Some(chosen) = picked else {
-                let _ = tx.send(Msg::Toast(format!("Export of \"{title}\" cancelled")));
+                let _ = tx.send(Msg::ExportPickCancelled(format!("Export of \"{title}\" cancelled")));
                 ctx.request_repaint();
                 return;
             };
-            config::update(|c| c.download_dir = chosen.display().to_string());
+            config::update(|c| c.export_dir = Some(chosen.display().to_string()));
             let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let progress = Arc::new(std::sync::Mutex::new(export::Progress {
                 current: 0,
@@ -5187,9 +5193,15 @@ impl App {
                     self.toast = Some((Instant::now(), said));
                 }
                 Msg::ExportStarted { title, cancel, progress } => {
+                    self.export_picking = false;
                     self.export_job = Some(ExportJob { title, cancel, progress });
                 }
+                Msg::ExportPickCancelled(said) => {
+                    self.export_picking = false;
+                    self.toast = Some((Instant::now(), said));
+                }
                 Msg::ExportDone(summary, tracks) => {
+                    self.export_picking = false;
                     self.export_job = None;
                     let now = Instant::now();
                     let said = summary.toast_message();

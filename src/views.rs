@@ -2750,13 +2750,13 @@ impl App {
             }
             Some(Act::MoreReleases) => self.more_releases(&ctx),
             Some(Act::ExportFolder) => {
-                if self.export_job.is_some() {
-                    self.toast = Some((std::time::Instant::now(), "A playlist export is already running. Cancel it first to start another.".into()));
+                if self.export_picking || self.export_job.is_some() {
+                    self.toast = Some((std::time::Instant::now(), "A playlist export is already in progress. Finish or cancel it first.".into()));
                 } else {
                     let title = self.page.title.trim_matches('"').trim().to_owned();
                     let tracks = self.page.tracks.clone();
                     let format = crate::export::Format::default();
-                    let preflight = crate::export::preflight(&title, &tracks, format);
+                    let preflight = crate::export::preflight(&title, &tracks);
                     self.export_ask = Some(crate::ExportAsk { title, tracks, format, preflight });
                 }
             }
@@ -3414,7 +3414,6 @@ impl App {
         let p = pal();
         let watch = crate::closing::Watch::before(ctx, egui::Id::unique("export-ask"));
         let (mut go, mut cancel) = (false, false);
-        let needs_ffmpeg_now = ask.format.needs_ffmpeg() && !ask.preflight.ffmpeg_available && (ask.preflight.cached + ask.preflight.to_fetch) > 0;
         let shown = egui::Window::new("Export folder")
             .title_bar(false)
             .frame(Frame::popup(&ctx.global_style()).inner_margin(18))
@@ -3435,57 +3434,47 @@ impl App {
                         }
                     }
                 });
-                if picked_format != ask.format {
-                    ask.format = picked_format;
-                    ask.preflight = crate::export::preflight(&ask.title, &ask.tracks, picked_format);
-                }
+                ask.format = picked_format;
                 ui.add_space(4.0);
                 ui.label(RichText::new(ask.format.hint()).size(12.0).color(p.dim));
                 ui.add_space(8.0);
 
-                let mut switch_original = false;
-                {
-                    let pf = &ask.preflight;
-                    let mut breakdown = Vec::new();
-                    if pf.local > 0 {
-                        breakdown.push(format!("{} local (copied as-is)", pf.local));
-                    }
-                    if pf.cached > 0 {
-                        breakdown.push(format!("{} cached", pf.cached));
-                    }
-                    if pf.to_fetch > 0 {
-                        breakdown.push(format!("{} to fetch", pf.to_fetch));
-                    }
-                    if pf.missing_local > 0 {
-                        breakdown.push(format!("{} missing local", pf.missing_local));
-                    }
-                    if pf.unavailable > 0 {
-                        breakdown.push(format!("{} unavailable", pf.unavailable));
-                    }
-                    ui.label(RichText::new(format!("{}, about {}.", songs_said(pf.total), gb(pf.estimated_bytes))).size(14.0));
-                    if !breakdown.is_empty() {
-                        ui.label(RichText::new(breakdown.join(" \u{b7} ")).size(12.5).color(p.dim));
-                    }
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(format!("Folder: {}/ (includes playlist.m3u8 & noobify-playlist.json)", pf.folder_name)).size(12.0).color(p.dim));
-                    if pf.to_fetch > 0 {
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(format!("Songs not cached yet are fetched steadily ({}). Existing files are skipped if you resume later.", crate::steady::download_estimate(pf.to_fetch))).size(12.0).color(p.dim));
-                    }
-                    if needs_ffmpeg_now {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("ffmpeg was not found on this PC, so transcoding to MP3/WAV isn't available right now.").size(12.5).color(p.accent));
-                        if ui.link("Switch to Original audio (no ffmpeg needed)").clicked() {
-                            switch_original = true;
-                        }
-                    }
+                let pf = &ask.preflight;
+                let mut breakdown = Vec::new();
+                if pf.local > 0 {
+                    breakdown.push(format!("{} local (copied as-is)", pf.local));
                 }
-                if switch_original {
-                    ask.format = crate::export::Format::Original;
-                    ask.preflight = crate::export::preflight(&ask.title, &ask.tracks, crate::export::Format::Original);
+                if pf.cached > 0 {
+                    breakdown.push(format!("{} cached", pf.cached));
+                }
+                if pf.to_fetch > 0 {
+                    breakdown.push(format!("{} to fetch", pf.to_fetch));
+                }
+                if pf.missing_local > 0 {
+                    breakdown.push(format!("{} missing local", pf.missing_local));
+                }
+                if pf.unavailable > 0 {
+                    breakdown.push(format!("{} unavailable", pf.unavailable));
+                }
+                ui.label(RichText::new(format!("{}, about {}.", songs_said(pf.total), gb(pf.estimated_bytes(ask.format)))).size(14.0));
+                if !breakdown.is_empty() {
+                    ui.label(RichText::new(breakdown.join(" \u{b7} ")).size(12.5).color(p.dim));
+                }
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("Folder: {}/ (includes playlist.m3u8 & noobify-playlist.json)", pf.folder_name)).size(12.0).color(p.dim));
+                if pf.to_fetch > 0 {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("Songs not cached yet are fetched steadily ({}). Existing files are skipped if you resume later.", crate::steady::download_estimate(pf.to_fetch))).size(12.0).color(p.dim));
+                }
+                let blocked_ffmpeg = ask.format.needs_ffmpeg() && !pf.ffmpeg_available && (pf.cached + pf.to_fetch) > 0;
+                if blocked_ffmpeg {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("ffmpeg was not found on this PC, so transcoding to MP3/WAV isn't available right now.").size(12.5).color(p.accent));
+                    if ui.link("Switch to Original audio (no ffmpeg needed)").clicked() {
+                        ask.format = crate::export::Format::Original;
+                    }
                 }
                 ui.add_space(10.0);
-                let pf = &ask.preflight;
                 let exportable = pf.total.saturating_sub(pf.missing_local + pf.unavailable) > 0;
                 let blocked_ffmpeg = ask.format.needs_ffmpeg() && !pf.ffmpeg_available && (pf.cached + pf.to_fetch) > 0;
                 ui.horizontal(|ui| {
