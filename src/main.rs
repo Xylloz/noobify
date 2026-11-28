@@ -4922,6 +4922,9 @@ impl App {
         // drops them in as if let go over that list ("liked" or a playlist, by
         // name or id; else over the page open), then opens where they went. (With
         // `--drop-hover` they're only held there: see `file_drop`.)
+        // What a test asked of the window itself (`viz`, `resize`).
+        #[cfg(feature = "e2e")]
+        crate::e2e::window(self, ctx);
         // A test's `click open <list>`: a list opened from the library, by name.
         #[cfg(feature = "e2e")]
         if let Some(name) = crate::e2e::asked("open") {

@@ -245,6 +245,8 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let _timed = crate::record::FrameTimer::start();
+        #[cfg(feature = "e2e")]
+        let _timed_for_a_test = crate::e2e::FrameTime::start();
         let ctx = ui.ctx().clone();
         crate::record::frame(&ctx);
         crate::speed::begin(&ctx);
@@ -8683,7 +8685,7 @@ fn a_held_nudge_waits_then_quickens() {
 /// What the repeat button and its key turn repeat to from `repeat`: off, all, this
 /// song, round again. Nothing for a guest of a listening party, whose host controls
 /// repeat: their own stays as it was, and works again once they leave.
-fn repeat_after(repeat: Repeat, guest: bool) -> Option<Repeat> {
+pub(crate) fn repeat_after(repeat: Repeat, guest: bool) -> Option<Repeat> {
     (!guest).then_some(match repeat {
         Repeat::Off => Repeat::All,
         Repeat::All => Repeat::Track,

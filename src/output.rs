@@ -16,6 +16,210 @@ pub static DEVICE_DELAY_MS: AtomicU32 = AtomicU32::new(0);
 /// headphones), set by the listener, in ms. Lyrics and video wait this long.
 pub static EXTRA_DELAY_MS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
+/// Faults a test asks of the speakers (`e2e`'s `device-switch` and `device-wedge`), in a
+/// build made for a test alone (`--features e2e`, which no release is built with). They
+/// pretend what Windows would report, and nothing else: the speakers are found gone and
+/// opened again by the same code as for a real change (`Watch::moved`, `Output::watch`,
+/// `Line::gone`, `SpotifySink::put`). No device of the PC's is touched.
+#[cfg(feature = "e2e")]
+pub mod fault {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+    /// The rates a test may have the speakers pretend to run at.
+    pub const RATES: [u32; 3] = [48_000, 44_100, 16_000];
+
+    /// What a test asked for.
+    pub struct Faults {
+        /// How many times the default device was said to have changed.
+        switches: AtomicU64,
+        /// The rate speakers opened from now on pretend to run at (0: their own).
+        rate: AtomicU32,
+        /// Whether the speakers take no sound.
+        wedged: AtomicBool,
+    }
+
+    impl Faults {
+        pub const fn new() -> Self {
+            Self { switches: AtomicU64::new(0), rate: AtomicU32::new(0), wedged: AtomicBool::new(false) }
+        }
+
+        /// The default device changed, to one running at `rate` (0: the real one's own).
+        /// (The rate first: speakers opened in between are at worst opened once more.)
+        pub fn switch(&self, rate: u32) {
+            self.rate.store(rate, Ordering::SeqCst);
+            self.switches.fetch_add(1, Ordering::SeqCst);
+        }
+
+        /// The speakers stop (or go back to) taking sound.
+        pub fn wedge(&self, on: bool) {
+            self.wedged.store(on, Ordering::SeqCst);
+        }
+    }
+
+    /// What the test driving this noobify asked for.
+    static ASKED: Faults = Faults::new();
+
+    /// `device-switch <rate>`.
+    pub fn switch(rate: u32) {
+        ASKED.switch(rate);
+    }
+
+    /// `device-wedge on|off`.
+    pub fn wedge(on: bool) {
+        ASKED.wedge(on);
+    }
+
+    /// The rate pretended (none: the device's own) and whether the speakers are wedged,
+    /// for `status`.
+    pub fn asked() -> (Option<u32>, bool) {
+        (Some(ASKED.rate.load(Ordering::SeqCst)).filter(|r| *r > 0), ASKED.wedged.load(Ordering::SeqCst))
+    }
+
+    /// Says to the test that speakers were opened (`output`: songs decoded here;
+    /// `spotify`), and the rate they are fed at.
+    pub fn opened(what: &str, rate: u32) {
+        crate::e2e::said(&format!("speakers opened {what} {rate}"));
+    }
+
+    /// Says to the test that speakers opened again went away unheard, and no more are tried.
+    pub fn gave_up(what: &str) {
+        crate::e2e::said(&format!("speakers gave-up {what}"));
+    }
+
+    /// The faults as some opened speakers see them: asked of them each time, and whether
+    /// the default device was said to change since they were opened.
+    #[derive(Clone, Copy)]
+    pub struct Hooks {
+        of: &'static Faults,
+        at: u64,
+    }
+
+    impl Hooks {
+        pub fn now() -> Self {
+            Self::of(&ASKED)
+        }
+
+        pub fn of(of: &'static Faults) -> Self {
+            Self { of, at: of.switches.load(Ordering::SeqCst) }
+        }
+
+        /// Whether the default device was said to have changed since.
+        pub fn switched(&self) -> bool {
+            self.of.switches.load(Ordering::SeqCst) != self.at
+        }
+
+        /// Whether the speakers take no sound now.
+        pub fn wedged(&self) -> bool {
+            self.of.wedged.load(Ordering::SeqCst)
+        }
+
+        /// The rate speakers really running at `real` are fed at.
+        pub fn rate(&self, real: u32) -> u32 {
+            match self.of.rate.load(Ordering::SeqCst) {
+                0 => real,
+                pretended => pretended,
+            }
+        }
+
+        /// What takes the queue's sound, fed at `rate`, to a device really running at `real`.
+        pub fn pace(&self, real: u32) -> Pace {
+            Pace::new(self.rate(real), real)
+        }
+    }
+
+    /// Takes frames from a queue fed at one rate for a device running at another, on
+    /// straight lines between them, so a song fed at the pretended rate still plays at
+    /// its own speed. The same rate: each frame as it is.
+    pub struct Pace {
+        /// How far one frame out moves through the queue's frames.
+        step: f64,
+        /// Where the next frame out lies between `last` (0) and `cur` (1).
+        at: f64,
+        last: [f32; 2],
+        cur: [f32; 2],
+    }
+
+    impl Pace {
+        pub fn new(queued: u32, device: u32) -> Self {
+            Self { step: queued.max(1) as f64 / device.max(1) as f64, at: 1.0, last: [0.0; 2], cur: [0.0; 2] }
+        }
+
+        /// The next stereo frame for the device (silence once the queue is empty).
+        pub fn frame(&mut self, queue: &mut VecDeque<f32>) -> (f32, f32) {
+            if self.step == 1.0 {
+                return (queue.pop_front().unwrap_or(0.0), queue.pop_front().unwrap_or(0.0));
+            }
+            while self.at >= 1.0 {
+                self.last = self.cur;
+                self.cur = [queue.pop_front().unwrap_or(0.0), queue.pop_front().unwrap_or(0.0)];
+                self.at -= 1.0;
+            }
+            let t = self.at as f32;
+            self.at += self.step;
+            (self.last[0] + (self.cur[0] - self.last[0]) * t, self.last[1] + (self.cur[1] - self.last[1]) * t)
+        }
+    }
+}
+
+/// A build no test drives has no faults: nothing here holds or reads anything, each
+/// answer is a constant (as `args::audible` is), and a frame is taken from the queue
+/// just as it was before there were any.
+#[cfg(not(feature = "e2e"))]
+mod fault {
+    use std::collections::VecDeque;
+
+    pub const fn opened(_what: &str, _rate: u32) {}
+
+    pub const fn gave_up(_what: &str) {}
+
+    #[derive(Clone, Copy)]
+    pub struct Hooks;
+
+    impl Hooks {
+        pub const fn now() -> Self {
+            Self
+        }
+
+        pub const fn switched(&self) -> bool {
+            false
+        }
+
+        pub const fn wedged(&self) -> bool {
+            false
+        }
+
+        pub const fn rate(&self, real: u32) -> u32 {
+            real
+        }
+
+        pub const fn pace(&self, _real: u32) -> Pace {
+            Pace
+        }
+    }
+
+    pub struct Pace;
+
+    impl Pace {
+        #[inline(always)]
+        pub fn frame(&mut self, queue: &mut VecDeque<f32>) -> (f32, f32) {
+            (queue.pop_front().unwrap_or(0.0), queue.pop_front().unwrap_or(0.0))
+        }
+    }
+}
+
+/// Whether the speakers take no sound, as a test asked (`fault`): then `out` is given
+/// silence and the queue is left as it is. Never, in a build no test drives.
+fn held<T: cpal::SizedSample + cpal::FromSample<f32>>(hooks: fault::Hooks, out: &mut [T]) -> bool {
+    if !hooks.wedged() {
+        return false;
+    }
+    for sample in out.iter_mut() {
+        *sample = T::from_sample(0.0);
+    }
+    true
+}
+
 struct Shared {
     /// Stereo samples waiting to be played, left then right.
     queue: Mutex<VecDeque<f32>>,
@@ -86,15 +290,21 @@ struct Watch {
     opened: Option<Speakers>,
     every: Duration,
     asked: std::cell::Cell<Instant>,
+    /// What a test asks of these speakers (nothing, in a build no test drives).
+    hooks: fault::Hooks,
 }
 
 impl Watch {
     fn new(opened: Option<Speakers>) -> Self {
-        Self { opened, every: Duration::from_secs(1), asked: std::cell::Cell::new(Instant::now()) }
+        Self { opened, every: Duration::from_secs(1), asked: std::cell::Cell::new(Instant::now()), hooks: fault::Hooks::now() }
     }
 
     /// `now` gives the default speakers; it is asked only when a look is due.
     fn moved(&self, now: impl FnOnce() -> Option<Speakers>) -> bool {
+        // (A test's `device-switch`: seen at once. Never, in a build no test drives.)
+        if self.hooks.switched() {
+            return true;
+        }
         if self.asked.get().elapsed() < self.every {
             return false;
         }
@@ -132,15 +342,19 @@ fn place<T: cpal::SizedSample + cpal::FromSample<f32>>(frame: &mut [T], l: f32, 
 
 /// The rate the speakers play at, as `Output::open` would open them now.
 pub fn device_rate() -> Option<u32> {
-    Some(cpal::default_host().default_output_device()?.default_output_config().ok()?.sample_rate().0)
+    Some(fault::Hooks::now().rate(cpal::default_host().default_output_device()?.default_output_config().ok()?.sample_rate().0))
 }
 
 impl Output {
     pub fn open(volume: Arc<AtomicU32>) -> Result<Self, String> {
         let device = cpal::default_host().default_output_device().ok_or("No audio output device")?;
         let config = device.default_output_config().map_err(|e| e.to_string())?;
-        let (rate, channels) = (config.sample_rate().0, config.channels() as usize);
+        let channels = config.channels() as usize;
         let watch = Watch::new(Some(Speakers::Device(device.clone())));
+        // (The device's own rate, but for a test's `device-switch`: see `fault`.)
+        let hooks = watch.hooks;
+        let rate = hooks.rate(config.sample_rate().0);
+        let pace = hooks.pace(config.sample_rate().0);
         let shared = Arc::new(Shared { queue: Mutex::new(VecDeque::new()), paused: AtomicBool::new(false), broken: AtomicBool::new(false), volume, dry: AtomicU64::new(0), begun: AtomicBool::new(false) });
         let (fill, fail) = (shared.clone(), shared.clone());
         let on_error = move |_| fail.broken.store(true, Ordering::Relaxed);
@@ -151,6 +365,8 @@ impl Output {
             channels: usize,
             shared: Arc<Shared>,
             on_error: impl FnMut(cpal::StreamError) + Send + 'static,
+            hooks: fault::Hooks,
+            mut pace: fault::Pace,
         ) -> Result<cpal::Stream, cpal::BuildStreamError> {
             // The gain glides to the volume setting, so moving the slider never clicks.
             let mut gain = 0.0f32;
@@ -163,6 +379,9 @@ impl Output {
                     let stamp = info.timestamp();
                     if let Some(ahead) = stamp.playback.duration_since(&stamp.callback) {
                         DEVICE_DELAY_MS.store(ahead.as_millis().min(2000) as u32, Ordering::Relaxed);
+                    }
+                    if held(hooks, out) {
+                        return;
                     }
                     let v = f32::from_bits(shared.volume.load(Ordering::Relaxed));
                     // (A test run plays everything, but silently.)
@@ -179,7 +398,8 @@ impl Output {
                             (0.0, 0.0) // paused and faded out: hold the queue as it is
                         } else {
                             dry += (begun && queue.is_empty() && !shared.paused.load(Ordering::Relaxed)) as u64;
-                            let (l, r) = eq.run(queue.pop_front().unwrap_or(0.0), queue.pop_front().unwrap_or(0.0));
+                            let (l, r) = pace.frame(&mut queue);
+                            let (l, r) = eq.run(l, r);
                             heard.push((l + r) * 0.5); // for the visualiser, before the volume
                             (l * gain, r * gain)
                         };
@@ -200,14 +420,15 @@ impl Output {
         }
         let stream_config: cpal::StreamConfig = config.clone().into();
         let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => build::<f32>(&device, &stream_config, channels, fill, on_error),
-            cpal::SampleFormat::I16 => build::<i16>(&device, &stream_config, channels, fill, on_error),
-            cpal::SampleFormat::I32 => build::<i32>(&device, &stream_config, channels, fill, on_error),
-            cpal::SampleFormat::U16 => build::<u16>(&device, &stream_config, channels, fill, on_error),
+            cpal::SampleFormat::F32 => build::<f32>(&device, &stream_config, channels, fill, on_error, hooks, pace),
+            cpal::SampleFormat::I16 => build::<i16>(&device, &stream_config, channels, fill, on_error, hooks, pace),
+            cpal::SampleFormat::I32 => build::<i32>(&device, &stream_config, channels, fill, on_error, hooks, pace),
+            cpal::SampleFormat::U16 => build::<u16>(&device, &stream_config, channels, fill, on_error, hooks, pace),
             other => return Err(format!("Unsupported audio format {other:?}")),
         }
         .map_err(|e| e.to_string())?;
         stream.play().map_err(|e| e.to_string())?;
+        fault::opened("output", rate);
         Ok(Self { shared, rate, room: rate as usize * 2 / 5, watch, _stream: stream })
     }
 
@@ -293,6 +514,22 @@ impl Fed {
     }
 }
 
+/// What the device's callback does for Spotify's sound: `out` filled from the queue
+/// (silence once it is empty), and the speakers noted as heard once they take any.
+fn play<T: cpal::SizedSample + cpal::FromSample<f32>>(fed: &Fed, pace: &mut fault::Pace, hooks: fault::Hooks, out: &mut [T], channels: usize, silent: bool) {
+    if held(hooks, out) {
+        return;
+    }
+    let mut queue = fed.queue.locked();
+    if !queue.is_empty() {
+        fed.heard.store(true, Ordering::Relaxed);
+    }
+    for frame in out.chunks_mut(channels) {
+        let (l, r) = pace.frame(&mut queue);
+        if silent { place(frame, 0.0, 0.0) } else { place(frame, l, r) }
+    }
+}
+
 /// Spotify's stereo sound (44.1 kHz) brought to the device's rate, on straight lines
 /// between samples, as rodio did it.
 struct Resample {
@@ -342,24 +579,18 @@ impl Line {
     fn open() -> Result<Self, String> {
         let device = cpal::default_host().default_output_device().ok_or("No audio output device")?;
         let config = device.default_output_config().map_err(|e| e.to_string())?;
-        let (rate, channels) = (config.sample_rate().0, config.channels() as usize);
+        let channels = config.channels() as usize;
+        // (The device's own rate, but for a test's `device-switch`: see `fault`.)
+        let hooks = fault::Hooks::now();
+        let rate = hooks.rate(config.sample_rate().0);
+        let pace = hooks.pace(config.sample_rate().0);
         let fed = Fed::new();
-        fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(device: &cpal::Device, config: &cpal::StreamConfig, channels: usize, fed: Arc<Fed>) -> Result<cpal::Stream, cpal::BuildStreamError> {
+        fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(device: &cpal::Device, config: &cpal::StreamConfig, channels: usize, fed: Arc<Fed>, hooks: fault::Hooks, mut pace: fault::Pace) -> Result<cpal::Stream, cpal::BuildStreamError> {
             let fail = fed.clone();
             device.build_output_stream(
                 config,
-                move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
-                    // (A test run plays everything, but silently.)
-                    let silent = silent();
-                    let mut queue = fed.queue.locked();
-                    if !queue.is_empty() {
-                        fed.heard.store(true, Ordering::Relaxed);
-                    }
-                    for frame in out.chunks_mut(channels) {
-                        let (l, r) = (queue.pop_front().unwrap_or(0.0), queue.pop_front().unwrap_or(0.0));
-                        if silent { place(frame, 0.0, 0.0) } else { place(frame, l, r) }
-                    }
-                },
+                // (A test run plays everything, but silently.)
+                move |out: &mut [T], _: &cpal::OutputCallbackInfo| play(&fed, &mut pace, hooks, out, channels, silent()),
                 move |e| {
                     fail.broken.store(true, Ordering::Relaxed);
                     crate::trace(&format!("spotify: stream error: {e}"));
@@ -369,16 +600,20 @@ impl Line {
         }
         let stream_config: cpal::StreamConfig = config.clone().into();
         let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => build::<f32>(&device, &stream_config, channels, fed.clone()),
-            cpal::SampleFormat::I16 => build::<i16>(&device, &stream_config, channels, fed.clone()),
-            cpal::SampleFormat::I32 => build::<i32>(&device, &stream_config, channels, fed.clone()),
-            cpal::SampleFormat::U16 => build::<u16>(&device, &stream_config, channels, fed.clone()),
+            cpal::SampleFormat::F32 => build::<f32>(&device, &stream_config, channels, fed.clone(), hooks, pace),
+            cpal::SampleFormat::I16 => build::<i16>(&device, &stream_config, channels, fed.clone(), hooks, pace),
+            cpal::SampleFormat::I32 => build::<i32>(&device, &stream_config, channels, fed.clone(), hooks, pace),
+            cpal::SampleFormat::U16 => build::<u16>(&device, &stream_config, channels, fed.clone(), hooks, pace),
             other => return Err(format!("Unsupported audio format {other:?}")),
         }
         .map_err(|e| e.to_string())?;
         stream.play().map_err(|e| e.to_string())?;
         crate::trace(&format!("spotify: speakers opened at {rate} Hz, {channels} channels"));
-        Ok(Self::new(rate, Some(Speakers::Device(device)), Some(stream), fed))
+        fault::opened("spotify", rate);
+        let mut line = Self::new(rate, Some(Speakers::Device(device)), Some(stream), fed);
+        // (As these were opened: a change said since then is still seen.)
+        line.watch.hooks = hooks;
+        Ok(line)
     }
 
     /// Whether these speakers can no longer be played to: a stream error, or the
@@ -436,6 +671,7 @@ impl SpotifySink {
                     }
                     if self.reopened_unheard {
                         crate::trace("spotify: the speakers opened again went away unheard too");
+                        fault::gave_up("spotify");
                         return Err("the speakers went away again before any sound was heard".into());
                     }
                     self.reopen("they went away")?;
@@ -723,6 +959,229 @@ mod tests {
         let (mut same, mut out) = (Resample::new(44_100), Vec::new());
         same.run(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6], &mut out);
         assert_eq!(out, [0.0, 0.0, 0.1, 0.2, 0.3, 0.4]);
+    }
+
+    /// A build no test drives has no faults to ask about: each answer is a constant,
+    /// worked out when noobify is built, with nothing held or read behind it, and a
+    /// frame is taken from the queue as it always was.
+    #[cfg(not(feature = "e2e"))]
+    #[test]
+    fn a_build_no_test_drives_has_no_faults() {
+        const HOOKS: fault::Hooks = fault::Hooks::now();
+        const NEVER: bool = HOOKS.switched() || HOOKS.wedged();
+        const OWN: u32 = HOOKS.rate(48_000);
+        const _: () = { fault::opened("output", 48_000); fault::gave_up("spotify") };
+        assert!(!NEVER);
+        assert_eq!(OWN, 48_000);
+        assert_eq!((std::mem::size_of::<fault::Hooks>(), std::mem::size_of::<fault::Pace>()), (0, 0));
+        let mut queue: VecDeque<f32> = [0.1, 0.2, 0.3].into();
+        let mut pace = HOOKS.pace(48_000);
+        assert_eq!((pace.frame(&mut queue), pace.frame(&mut queue), pace.frame(&mut queue)), ((0.1, 0.2), (0.3, 0.0), (0.0, 0.0)));
+        let mut out = [0.5f32; 4];
+        assert!(!held(HOOKS, &mut out));
+        assert_eq!(out, [0.5; 4]);
+    }
+
+    /// Faults of a test's own, so that no other test's speakers see them.
+    #[cfg(feature = "e2e")]
+    fn faults() -> &'static fault::Faults {
+        Box::leak(Box::new(fault::Faults::new()))
+    }
+
+    /// A sink as `sink` makes, whose speakers see `faults` and are fed at the rate
+    /// `faults` pretends (their own is 48 kHz), as `Line::open` opens them. With `device`,
+    /// each has a device taking its sound (see `play`) until it is let go of. Gives the
+    /// rates opened at, and each speakers' queue.
+    #[cfg(feature = "e2e")]
+    fn faulty(faults: &'static fault::Faults, device: bool, stall: Duration) -> (SpotifySink, Arc<Mutex<Vec<u32>>>, Arc<Mutex<Vec<Arc<Fed>>>>) {
+        let (rates, lines) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let (opened, made) = (rates.clone(), lines.clone());
+        let open = move || -> Result<Line, String> {
+            let hooks = fault::Hooks::of(faults);
+            let rate = hooks.rate(48_000);
+            let fed = Fed::new();
+            opened.locked().push(rate);
+            made.locked().push(fed.clone());
+            let mut line = Line::new(rate, Some(Speakers::Named("Speakers")), None, fed.clone());
+            (line.watch.every, line.watch.hooks) = (Duration::ZERO, hooks);
+            if device {
+                let mut pace = hooks.pace(48_000);
+                let fed = Arc::downgrade(&fed);
+                std::thread::spawn(move || {
+                    // (A tenth of a second each time: faster than a real device, so that
+                    // only a wedged one ever keeps a write waiting.)
+                    let mut out = [0.0f32; 9600];
+                    while let Some(fed) = fed.upgrade().filter(|f| Arc::strong_count(f) > 2) {
+                        play(&fed, &mut pace, hooks, &mut out, 2, false);
+                        drop(fed);
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                });
+            }
+            Ok(line)
+        };
+        (SpotifySink { line: None, open: Box::new(open), now: Box::new(|| Some(Speakers::Named("Speakers"))), stall, reopened_unheard: false }, rates, lines)
+    }
+
+    /// Writes until one fails (true) or `most` were taken (false).
+    #[cfg(feature = "e2e")]
+    fn write_until_failed(mut sink: SpotifySink, most: usize) -> (bool, SpotifySink) {
+        for _ in 0..most {
+            let (result, back) = write(sink);
+            sink = back;
+            if result.is_err() {
+                return (true, sink);
+            }
+        }
+        (false, sink)
+    }
+
+    /// `device-switch`: the speakers count as moved at once (as `Output::watch` asks, and
+    /// `Line::gone`), whatever Windows says and without asking it; ones opened after it
+    /// don't.
+    #[cfg(feature = "e2e")]
+    #[test]
+    fn a_switch_a_test_asks_for_counts_as_the_default_device_changed() {
+        let faults = faults();
+        let mut watch = Watch::new(Some(Speakers::Named("Speakers")));
+        watch.hooks = fault::Hooks::of(faults);
+        assert!(!watch.moved(|| panic!("asked too soon")));
+        assert_eq!(watch.hooks.rate(48_000), 48_000);
+        faults.switch(16_000);
+        assert!(watch.moved(|| panic!("Windows was asked")));
+        assert_eq!(watch.hooks.rate(48_000), 16_000);
+        let mut after = Watch::new(Some(Speakers::Named("Speakers")));
+        after.hooks = fault::Hooks::of(faults);
+        assert!(!after.moved(|| panic!("asked too soon")));
+        // Back to the device's own rate: a change again.
+        faults.switch(0);
+        assert!(after.moved(|| panic!("Windows was asked")));
+        assert_eq!(after.hooks.rate(44_100), 44_100);
+    }
+
+    /// `device-switch 16000` under Spotify's sound: the speakers are opened again, once,
+    /// at the new rate, and the sound is brought to it.
+    #[cfg(feature = "e2e")]
+    #[test]
+    fn a_switch_opens_spotifys_speakers_again_at_the_new_rate() {
+        let faults = faults();
+        let (mut sink, rates, lines) = faulty(faults, false, Duration::from_secs(60));
+        sink.start().unwrap();
+        let (result, sink) = write(sink);
+        assert!(result.is_ok());
+        assert_eq!(*rates.locked(), [48_000]);
+        faults.switch(16_000);
+        let (result, sink) = write(sink);
+        assert!(result.is_ok());
+        assert_eq!(*rates.locked(), [48_000, 16_000]);
+        let lines = lines.locked().clone();
+        assert!(lines[0].broken.load(Ordering::Relaxed));
+        // 441 frames at 44.1 kHz are 160 at 16 kHz.
+        let queued = lines[1].queue.locked().len() as i64;
+        assert!((queued - 320).abs() <= 4, "{queued}");
+        // Nothing more changed: the same speakers take the next write.
+        let (result, _sink) = write(sink);
+        assert!(result.is_ok());
+        assert_eq!(*rates.locked(), [48_000, 16_000]);
+        for rate in fault::RATES {
+            faults.switch(rate);
+            assert_eq!(fault::Hooks::of(faults).rate(48_000), rate);
+        }
+    }
+
+    /// `device-wedge on`: speakers that played stop taking sound. They are opened again
+    /// once; those take nothing either, and the write fails. No third is opened, however
+    /// often it is asked. `device-wedge off`, and a stop and a start (as after librespot's
+    /// pause): the sound is taken again.
+    #[cfg(feature = "e2e")]
+    #[test]
+    fn wedged_speakers_end_the_write_after_one_more_try_and_come_back_unwedged() {
+        let faults = faults();
+        let (mut sink, rates, lines) = faulty(faults, true, Duration::from_millis(300));
+        sink.start().unwrap();
+        // Three seconds of sound, all taken by the device.
+        let (failed, sink) = write_until_failed(sink, 300);
+        assert!(!failed);
+        assert_eq!(rates.locked().len(), 1);
+        assert!(lines.locked()[0].heard.load(Ordering::Relaxed));
+        faults.wedge(true);
+        let (failed, sink) = write_until_failed(sink, 1000);
+        assert!(failed, "writes went on being taken");
+        assert_eq!(rates.locked().len(), 2);
+        assert!(!lines.locked()[1].heard.load(Ordering::Relaxed));
+        let (result, mut sink) = write(sink);
+        assert!(result.is_err());
+        assert_eq!(rates.locked().len(), 2);
+        faults.wedge(false);
+        sink.stop().unwrap();
+        sink.start().unwrap();
+        let (failed, _sink) = write_until_failed(sink, 300);
+        assert!(!failed);
+        assert_eq!(rates.locked().len(), 3);
+        assert!(lines.locked()[2].heard.load(Ordering::Relaxed));
+    }
+
+    /// Unwedged before the speakers opened again were given up on: they play, and
+    /// nothing fails.
+    #[cfg(feature = "e2e")]
+    #[test]
+    fn speakers_unwedged_in_time_carry_on() {
+        let faults = faults();
+        let (mut sink, rates, lines) = faulty(faults, true, Duration::from_millis(300));
+        sink.start().unwrap();
+        faults.wedge(true);
+        // The first take nothing: given up on, and others opened in their place.
+        while rates.locked().len() < 2 {
+            let (result, back) = write(sink);
+            assert!(result.is_ok());
+            sink = back;
+        }
+        faults.wedge(false);
+        let (failed, _sink) = write_until_failed(sink, 300);
+        assert!(!failed);
+        assert_eq!(rates.locked().len(), 2);
+        assert!(lines.locked()[1].heard.load(Ordering::Relaxed));
+    }
+
+    /// A wedged device is given silence and the queue is left as it is; unwedged, the
+    /// queue is played.
+    #[cfg(feature = "e2e")]
+    #[test]
+    fn a_wedged_device_takes_nothing_from_the_queue() {
+        let faults = faults();
+        let (hooks, fed) = (fault::Hooks::of(faults), fed());
+        fed.queue.locked().extend([0.5; 8]);
+        let mut pace = hooks.pace(48_000);
+        faults.wedge(true);
+        let mut out = [0.25f32; 4];
+        assert!(held(hooks, &mut out));
+        play(&fed, &mut pace, hooks, &mut out, 2, false);
+        assert_eq!((out, fed.queue.locked().len(), fed.heard.load(Ordering::Relaxed)), ([0.0; 4], 8, false));
+        faults.wedge(false);
+        assert!(!held(hooks, &mut out));
+        play(&fed, &mut pace, hooks, &mut out, 2, false);
+        assert_eq!((out, fed.queue.locked().len(), fed.heard.load(Ordering::Relaxed)), ([0.5; 4], 4, true));
+    }
+
+    /// A song fed at the pretended rate plays at its own speed on the real device: a
+    /// second of sound at 16 kHz lasts a second of a 48 kHz device's frames, at the
+    /// level it had; at the device's own rate each frame passes as it is.
+    #[cfg(feature = "e2e")]
+    #[test]
+    fn sound_at_a_pretended_rate_lasts_as_long_on_the_real_device() {
+        for pretended in fault::RATES {
+            let mut queue: VecDeque<f32> = std::iter::repeat(0.5).take(2 * pretended as usize).collect();
+            let mut pace = fault::Pace::new(pretended, 48_000);
+            let mut frames = Vec::new();
+            while !queue.is_empty() {
+                frames.push(pace.frame(&mut queue));
+            }
+            assert!((frames.len() as i64 - 48_000).abs() <= 4, "{pretended}: {}", frames.len());
+            assert!(frames[4..].iter().all(|(l, r)| (l - 0.5).abs() < 1e-6 && (r - 0.5).abs() < 1e-6), "{pretended}");
+        }
+        let mut queue: VecDeque<f32> = [0.1, 0.2, 0.3, 0.4].into();
+        let mut same = fault::Pace::new(48_000, 48_000);
+        assert_eq!((same.frame(&mut queue), same.frame(&mut queue), same.frame(&mut queue)), ((0.1, 0.2), (0.3, 0.4), (0.0, 0.0)));
     }
 
     /// A test run is silent, unless it was told to be heard; a run that is no test
