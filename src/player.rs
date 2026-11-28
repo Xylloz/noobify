@@ -2243,7 +2243,7 @@ impl Engine {
         });
     }
 
-    /// The session, and an artist as it describes one.
+    /// An artist as the session describes one.
     async fn told(session: &Session, id: &str) -> Result<librespot_metadata::Artist, String> {
         let uri = SpotifyUri::from_uri(&format!("spotify:artist:{id}")).map_err(|e| e.to_string())?;
         librespot_metadata::Artist::get(session, &uri).await.map_err(|e| e.to_string())

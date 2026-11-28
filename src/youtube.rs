@@ -1813,10 +1813,11 @@ fn times_file() -> std::path::PathBuf {
 static TIMES: crate::store::Store<std::collections::HashMap<String, u64>> = crate::store::Store::new(times_file, "when your songs were liked");
 
 /// The song Home's "More like" shelf starts from: the newest liked here (`saved` is
-/// newest first) that YouTube or SoundCloud plays. A record (`deezer:`, `discogs:`) or a
-/// song on this PC has no video to start a mix from.
+/// newest first) that is a YouTube video. Only a video starts a mix (see `mix`): a
+/// SoundCloud song, a record (`deezer:`, `discogs:`) or a song on this PC left the shelf
+/// empty.
 fn more_like(saved: &[Track]) -> Option<&Track> {
-    saved.iter().find(|t| is_video(&t.uri) || is_sound(&t.uri))
+    saved.iter().find(|t| is_video(&t.uri))
 }
 
 pub fn saved() -> Vec<Track> {
@@ -5946,14 +5947,14 @@ mod channel_tests {
 mod more_like_tests {
     use super::*;
 
-    /// "More like" starts from the newest song liked (the list's first), passing over
-    /// records and songs on this PC, which no mix can start from.
+    /// "More like" starts from the newest YouTube video liked (the list is newest
+    /// first), passing over SoundCloud songs, records and songs on this PC, which no mix
+    /// can start from.
     #[test]
-    fn more_like_starts_from_the_newest_liked_song_youtube_or_soundcloud_plays() {
+    fn more_like_starts_from_the_newest_liked_youtube_video() {
         let t = |uri: &str| Track { uri: uri.into(), ..Default::default() };
-        let saved = [t("deezer:1"), t("local:C:/a.mp3"), t("discogs:2"), t("youtube:newer000001"), t("youtube:older000001")];
+        let saved = [t("deezer:1"), t("local:C:/a.mp3"), t("discogs:2"), t("soundcloud:9"), t("youtube:newer000001"), t("youtube:older000001")];
         assert_eq!(more_like(&saved).map(|t| t.uri.as_str()), Some("youtube:newer000001"));
-        assert_eq!(more_like(&[t("soundcloud:9"), t("youtube:x")]).map(|t| t.uri.as_str()), Some("soundcloud:9"));
-        assert!(more_like(&[t("deezer:1")]).is_none());
+        assert!(more_like(&[t("deezer:1"), t("soundcloud:9")]).is_none());
     }
 }

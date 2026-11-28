@@ -8549,8 +8549,6 @@ fn export_choices(ui: &mut Ui) -> Option<u8> {
     picked
 }
 
-/// Where a song is from, for a list that holds songs from more than one place: the
-/// name, and the colour that place goes by.
 /// Which of a search's songs (`shown`, by index) a tab shows: All (0) every one, the
 /// rest only theirs (`tab_of`: 1 YouTube, 2 SoundCloud, 3 the records). In the search's
 /// own order (`own`), All puts SoundCloud's after the others, which lead as before; a
@@ -8564,6 +8562,8 @@ fn search_tab_shows(mut shown: Vec<usize>, tab: u8, own: bool, tab_of: impl Fn(u
     shown
 }
 
+/// Where a song is from, for a list that holds songs from more than one place: the
+/// name, and the colour that place goes by.
 fn source_of(t: &Track) -> (&'static str, Color32) {
     use crate::arrange::Place;
     let place = Place::of(&t.uri);

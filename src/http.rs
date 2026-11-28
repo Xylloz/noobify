@@ -90,7 +90,8 @@ pub fn post(url: &str) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
 /// lookup with a time limit, which every request here has, and each thread that comes
 /// and goes leaves memory behind.
 ///
-/// (Being offline is kept to by `Gate`, which every request passes, before this.)
+/// Being offline is kept to here too (see `Gate`): a site other than this PC's own is
+/// refused at once while `net` says nothing goes out, a redirect's next hop included.
 #[derive(Debug)]
 struct Lookup {
     /// `net`'s own check, the one request that goes while offline.
@@ -107,6 +108,10 @@ impl Resolver for Lookup {
         let bad = || ureq::Error::BadUri(uri.to_string());
         let addr = DefaultResolver::host_and_port(uri.scheme().ok_or_else(bad)?, uri.authority().ok_or_else(bad)?).ok_or_else(bad)?;
         let host = uri.host().unwrap_or_default().to_owned();
+        // (Asked again here, for a redirect's next hop as much as the first.)
+        if !self.probe && !crate::net::allows(&host) {
+            return Err(offline());
+        }
         let found = match self.look_up(addr, timeout) {
             Ok(found) => found,
             Err(e) => {
