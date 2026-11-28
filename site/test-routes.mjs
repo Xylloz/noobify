@@ -95,6 +95,28 @@ for (const path of ["/play", "/p/AbCdEfGh", "/song", "/download", "/get", "/disc
   check(by === "relay" && runs(path), `${path} goes to the relay`);
 }
 
+// The download link, asked for at noobify.xyz: the relay's answer comes back as it is,
+// the setup program noobify's downloads name (relay/test-download.mjs has the rest).
+{
+  const was = globalThis.fetch;
+  const base = "https://downloads.noobify.xyz";
+  const asked = [];
+  let manifest = { version: "0.5.1", url: `${base}/v0.5.1/Noobify-0.5.1-setup.exe`, sha256: "ab".repeat(32) };
+  globalThis.fetch = async (url) => {
+    asked.push(String(url));
+    return String(url) === `${base}/latest.json` ? new Response(JSON.stringify(manifest), { status: 200 }) : new Response("not found", { status: 404 });
+  };
+  const got = await ask("/download");
+  check(got.by === "relay" && got.answer.status === 302 && got.answer.headers.get("location") === manifest.url, "noobify.xyz/download goes to the setup program at noobify's downloads");
+  check(asked.length > 0 && asked.every((a) => a.startsWith(`${base}/`)), "asking nobody else for it");
+  manifest = { ...manifest, url: "https://evil.example/v0.5.1/Noobify-0.5.1-setup.exe" };
+  const off = await ask("/download");
+  check(off.by === "relay" && off.answer.status === 502 && !off.answer.headers.get("location"), "a manifest naming another site sends nobody anywhere");
+  const page = await ask("/get");
+  check(page.by === "relay" && page.answer.status === 302 && page.answer.headers.get("location") === "https://noobify.xyz/", "noobify.xyz/get is the landing page");
+  globalThis.fetch = was;
+}
+
 // And the site's own don't.
 for (const path of ["/", "/privacy.html", "/v/d/", "/api", "/api/other", "/l", "/lists", "/songs", "/playlist"]) {
   const { by } = await ask(path);

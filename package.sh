@@ -5,12 +5,23 @@
 #                                     computer (winget install JRSoftware.InnoSetup)
 # Either way nothing else has to be installed to run noobify.
 #
-# The tools are copied from this computer's winget installs (yt-dlp, Deno, ffmpeg),
-# so they are the versions noobify was last run and tested with here; or, when
-# NOOBIFY_TOOLS names a folder (the release build on GitHub), from there: yt-dlp.exe,
-# deno.exe, ffmpeg.exe and ffmpeg-LICENSE.txt.
+# The tools it comes with (yt-dlp.exe, deno.exe, ffmpeg.exe and ffmpeg-LICENSE.txt) are
+# kept in one folder on this computer between builds, %LOCALAPPDATA%\noobify-release-tools,
+# with their checksums: a build copies them from there and fetches nothing. The folder
+# is filled once, from this computer's winget installs (yt-dlp, Deno, ffmpeg: the
+# versions noobify was last run and tested with here) or, without those, by downloading
+# what the release build on GitHub downloads; and again when a kept file no longer
+# matches its checksum, or when asked:
+#   ./package.sh --refresh-tools   fill the folder afresh, then build
+#   ./package.sh --check           only say which Inno Setup and which tools a build
+#                                  would use; builds, fetches and writes nothing
+# When NOOBIFY_TOOLS names a folder (the release build on GitHub), the tools are taken
+# from there as they are and nothing is kept.
 #
-# It runs in WSL here, or in Git Bash on a GitHub runner (.github/workflows/release.yml).
+# It runs in WSL or in Git Bash here, or in Git Bash on a GitHub runner
+# (.github/workflows/release.yml). Inno Setup is found wherever it is installed: $ISCC
+# if set, then PATH, Program Files (x86), Program Files, and an install for this user
+# only (%LOCALAPPDATA%\Programs\Inno Setup 6).
 # NOOBIFY_SKIP_BUILD=1 packages the noobify.exe already in target/dist (built, and
 # signed, by an earlier step) instead of building it.
 #
@@ -18,13 +29,23 @@
 # in to for one's library, with nothing to set up.
 #
 # NOOBIFY_UPDATE_URL is built in as where this noobify looks for updates (see
-# src/update.rs): the releases repository's, unless set to something else. Set it to
-# nothing for a build that never looks.
+# src/update.rs): latest.json where releases are put (NOOBIFY_DOWNLOAD_BASE, see
+# release.sh), unless set to something else. Set it to nothing for a build that never
+# looks.
 set -euo pipefail
 cd "$(dirname "$0")"
+refresh=""
+check=""
+for arg in "$@"; do
+    case "$arg" in
+        --refresh-tools) refresh=1 ;;
+        --check) check=1 ;;
+        *) echo "package.sh: unknown argument $arg" >&2; exit 2 ;;
+    esac
+done
 # Where releases are put (see release.sh).
-export NOOBIFY_RELEASE_REPO="${NOOBIFY_RELEASE_REPO:-Xylloz/noobify-releases}"
-export NOOBIFY_UPDATE_URL="${NOOBIFY_UPDATE_URL-https://github.com/$NOOBIFY_RELEASE_REPO/releases/latest/download/latest.json}"
+export NOOBIFY_DOWNLOAD_BASE="${NOOBIFY_DOWNLOAD_BASE:-https://downloads.noobify.xyz}"
+export NOOBIFY_UPDATE_URL="${NOOBIFY_UPDATE_URL-${NOOBIFY_DOWNLOAD_BASE%/}/latest.json}"
 # Windows paths, and the folders programs are found in, from WSL or from Git Bash.
 if command -v wslpath >/dev/null 2>&1; then
     winpath() { wslpath -w "$1"; }
@@ -32,34 +53,120 @@ if command -v wslpath >/dev/null 2>&1; then
     export WSLENV="NOOBIFY_UPDATE_URL:${WSLENV:-}"
     localappdata="$(wslpath "$(cmd.exe /c 'echo %LOCALAPPDATA%' 2>/dev/null | tr -d '\r')")"
     programs86="/mnt/c/Program Files (x86)"
+    programs="/mnt/c/Program Files"
 else
     winpath() { cygpath -w "$1"; }
     localappdata="$(cygpath -u "$LOCALAPPDATA")"
     programs86="/c/Program Files (x86)"
+    programs="/c/Program Files"
 fi
 
 packages="$localappdata/Microsoft/WinGet/Packages"
 out="dist/package/Noobify"
+# (ffmpeg is GPL software: its licence travels with it.)
+tool_files="yt-dlp.exe deno.exe ffmpeg.exe ffmpeg-LICENSE.txt"
+# The folder the tools are kept in between builds. Not noobify's own folders, which
+# belong to the copy in use on this computer; not dist, which is cleared.
+kept_tools="$localappdata/noobify-release-tools"
 
-[ "${NOOBIFY_SKIP_BUILD:-}" = 1 ] || cargo.exe build --profile dist
+# Inno Setup's compiler, or nothing.
+find_iscc() {
+    local found
+    if [ -n "${ISCC:-}" ]; then
+        [ -f "$ISCC" ] || { echo "package.sh: ISCC is set to $ISCC, which is not a file" >&2; exit 1; }
+        echo "$ISCC"
+        return
+    fi
+    for found in ISCC.exe iscc; do
+        if command -v "$found" >/dev/null 2>&1; then
+            command -v "$found"
+            return
+        fi
+    done
+    for found in "$programs86/Inno Setup 6/ISCC.exe" "$programs/Inno Setup 6/ISCC.exe" "$localappdata/Programs/Inno Setup 6/ISCC.exe"; do
+        if [ -f "$found" ]; then
+            echo "$found"
+            return
+        fi
+    done
+}
+
+# Whether the kept tools are all there and are the files that were put there.
+tools_kept() {
+    local file
+    for file in $tool_files SHA256SUMS; do
+        [ -f "$kept_tools/$file" ] || return 1
+    done
+    (cd "$kept_tools" && sha256sum --check --quiet SHA256SUMS >/dev/null 2>&1)
+}
+
+# Fills the folder afresh, beside it first so that a fetch cut short leaves what was
+# there: from winget's installs when all three are here, otherwise downloaded (the
+# newest of each, as .github/workflows/release.yml does).
+fill_tools() {
+    local new="$kept_tools.new" want found fetch
+    rm -rf "$new" && mkdir -p "$new"
+    for want in "yt-dlp.yt-dlp*:yt-dlp.exe" "DenoLand.Deno*:deno.exe" "Gyan.FFmpeg*:ffmpeg.exe"; do
+        found="$(find "$packages"/${want%%:*} -name "${want##*:}" 2>/dev/null | head -1)"
+        [ -n "$found" ] || break
+        cp "$found" "$new/"
+    done
+    found="$(find "$packages"/Gyan.FFmpeg* -maxdepth 2 -name LICENSE 2>/dev/null | head -1)"
+    if [ -n "$found" ] && [ -f "$new/ffmpeg.exe" ] && [ -f "$new/deno.exe" ] && [ -f "$new/yt-dlp.exe" ]; then
+        cp "$found" "$new/ffmpeg-LICENSE.txt"
+        echo "package.sh: tools copied from winget's installs to $kept_tools"
+    else
+        echo "package.sh: yt-dlp, Deno and ffmpeg aren't all installed with winget here: downloading them" >&2
+        command -v unzip >/dev/null 2>&1 || { echo "package.sh: unzip is needed to unpack them (or install the three with winget)" >&2; exit 1; }
+        fetch="$new/fetch"
+        mkdir -p "$fetch"
+        curl -fsSL -o "$new/yt-dlp.exe" https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe
+        curl -fsSL -o "$fetch/deno.zip" https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip
+        unzip -q -o "$fetch/deno.zip" -d "$new"
+        curl -fsSL -o "$fetch/ffmpeg.zip" https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip
+        unzip -q -o "$fetch/ffmpeg.zip" -d "$fetch/ffmpeg"
+        cp "$(find "$fetch/ffmpeg" -name ffmpeg.exe | head -1)" "$new/"
+        cp "$(find "$fetch/ffmpeg" -maxdepth 2 -name LICENSE | head -1)" "$new/ffmpeg-LICENSE.txt"
+        rm -rf "$fetch"
+        echo "package.sh: tools downloaded to $kept_tools"
+    fi
+    (cd "$new" && sha256sum $tool_files > SHA256SUMS)
+    rm -rf "$kept_tools" && mv "$new" "$kept_tools"
+}
+
+if [ -n "$check" ]; then
+    iscc="$(find_iscc)"
+    echo "Inno Setup: ${iscc:-not found (winget install JRSoftware.InnoSetup); only the zip would be built}"
+    if [ -n "${NOOBIFY_TOOLS:-}" ]; then
+        echo "tools: from NOOBIFY_TOOLS ($NOOBIFY_TOOLS)"
+    elif [ -n "$refresh" ]; then
+        echo "tools: $kept_tools, filled afresh"
+    elif tools_kept; then
+        echo "tools: $kept_tools, as kept"
+    else
+        echo "tools: $kept_tools, to be filled (nothing kept there yet, or not what was put there)"
+    fi
+    echo "updates: ${NOOBIFY_UPDATE_URL:-none (this build would never look)}"
+    exit 0
+fi
+
+# (-j 4: this computer stays usable while it builds.)
+[ "${NOOBIFY_SKIP_BUILD:-}" = 1 ] || cargo.exe build --profile dist -j 4
 rm -rf dist/package && mkdir -p "$out/tools"
 cp target/dist/noobify.exe "$out/"
 
-# One of each tool, wherever winget unpacked it.
-# (ffmpeg is GPL software: its licence travels with it.)
 if [ -n "${NOOBIFY_TOOLS:-}" ]; then
-    for file in yt-dlp.exe deno.exe ffmpeg.exe ffmpeg-LICENSE.txt; do
-        [ -f "$NOOBIFY_TOOLS/$file" ] || { echo "missing $NOOBIFY_TOOLS/$file" >&2; exit 1; }
-        cp "$NOOBIFY_TOOLS/$file" "$out/tools/"
-    done
+    tools="$NOOBIFY_TOOLS"
 else
-    for want in "yt-dlp.yt-dlp*:yt-dlp.exe" "DenoLand.Deno*:deno.exe" "Gyan.FFmpeg*:ffmpeg.exe"; do
-        found="$(find "$packages"/${want%%:*} -name "${want##*:}" 2>/dev/null | head -1)"
-        [ -n "$found" ] || { echo "missing ${want##*:}: install it with winget first" >&2; exit 1; }
-        cp "$found" "$out/tools/"
-    done
-    find "$packages"/Gyan.FFmpeg* -maxdepth 2 -name LICENSE | head -1 | xargs -I{} cp {} "$out/tools/ffmpeg-LICENSE.txt"
+    if [ -n "$refresh" ] || ! tools_kept; then
+        fill_tools
+    fi
+    tools="$kept_tools"
 fi
+for file in $tool_files; do
+    [ -f "$tools/$file" ] || { echo "missing $tools/$file" >&2; exit 1; }
+    cp "$tools/$file" "$out/tools/"
+done
 
 # So is the font built into noobify.exe (SIL Open Font License).
 cp assets/JetBrainsMono-OFL.txt "$out/font-LICENSE.txt"
@@ -125,7 +232,7 @@ powershell.exe -NoProfile -Command "Compress-Archive -Path '$(winpath dist/packa
 du -sh "$out"/* "$out"/tools/* "$zip"
 
 # The installer, when Inno Setup is on this computer.
-iscc="$(find "$localappdata/Programs/Inno Setup 6" "$programs86/Inno Setup 6" -maxdepth 1 -name ISCC.exe 2>/dev/null | head -1 || true)"
+iscc="$(find_iscc)"
 if [ -z "$iscc" ]; then
     echo "no installer built: Inno Setup 6 is not installed (winget install JRSoftware.InnoSetup)" >&2
     exit 0

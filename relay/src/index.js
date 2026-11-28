@@ -135,36 +135,85 @@ const EMPTY_MS = 75_000;
 // How long an ended room says it ended, before even that is forgotten.
 const ENDED_MS = 7 * 24 * 3600_000;
 
-const RELEASES = "https://github.com/Xylloz/noobify-releases/releases/latest";
+// Where releases are kept (release.sh puts them there): `DOWNLOAD_BASE` in the Worker's
+// settings, or this.
+const DOWNLOADS = "https://downloads.noobify.xyz";
 
-// "/download": the newest setup program itself, so a link can start the download in
-// one click without anyone picking through a release's files. Which release:
-// `DOWNLOAD` "experimental" takes the newest one at all, pre-releases (0.5.0-beta.7)
-// included, while they are better than the last stable one; anything else, the newest
-// stable one. GitHub's answer is cached for ten minutes; without it, the releases page.
-export function newestSetup(releases, experimental) {
-  for (const release of Array.isArray(releases) ? releases : []) {
-    if (!release || release.draft || (release.prerelease && !experimental)) continue;
-    const setup = (release.assets || []).find((a) => /^Noobify-[0-9.]+(-beta\.[0-9]+)?-setup\.exe$/.test(a.name));
-    if (setup && typeof setup.browser_download_url === "string" && setup.browser_download_url.startsWith("https://github.com/")) {
-      return setup.browser_download_url;
-    }
-  }
-  return null;
+// The base the setup program is looked for under, with no slash after it: only an
+// https address with nothing but a path, or the one above.
+export function downloadBase(env) {
+  const set = env && typeof env.DOWNLOAD_BASE === "string" ? env.DOWNLOAD_BASE.trim().replace(/\/+$/, "") : "";
+  try {
+    const url = new URL(set);
+    if (url.protocol === "https:" && !url.username && !url.password && !url.search && !url.hash && url.href.replace(/\/+$/, "") === set) return set;
+  } catch {}
+  return DOWNLOADS;
 }
 
-async function download(env) {
+// A version's place among the others, as noobify reckons it (`order` in
+// src/update.rs): a hotfix (a fourth number) after its version, an experimental one
+// (0.5.0-beta.7) before it. Null for anything that isn't a version.
+function order(version) {
+  const m = typeof version === "string" ? /^(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:\.(\d{1,9}))?(?:-beta\.(\d{1,9}))?$/.exec(version) : null;
+  return m ? [+m[1], +m[2], +m[3], +(m[4] || 0), m[5] === undefined ? Infinity : +m[5]] : null;
+}
+function newer(a, b) {
+  const [x, y] = [order(a), order(b)];
+  for (let i = 0; x && y && i < x.length; i++) if (x[i] !== y[i]) return x[i] > y[i];
+  return false;
+}
+
+// The setup program a manifest (latest.json, see release.sh) names, if it is exactly
+// where that version's is kept under `base`: <base>/v<version>/Noobify-<version>-setup.exe.
+// Anything else (another site, plain http, a path of its own) is nothing, so "/download"
+// never sends anyone anywhere but to noobify's own downloads.
+export function setupFrom(manifest, base) {
+  if (!manifest || typeof manifest !== "object" || !order(manifest.version) || typeof manifest.url !== "string") return null;
+  const wanted = `${base}/v${manifest.version}/Noobify-${manifest.version}-setup.exe`;
+  if (manifest.url !== wanted) return null;
   try {
-    const answer = await fetch("https://api.github.com/repos/Xylloz/noobify-releases/releases?per_page=20", {
-      headers: { "user-agent": "noobify-relay", accept: "application/vnd.github+json" },
-      cf: { cacheTtl: 600, cacheEverything: true },
-    });
-    if (answer.ok) {
-      const url = newestSetup(await answer.json(), env.DOWNLOAD === "experimental");
-      if (url) return Response.redirect(url, 302);
-    }
-  } catch {}
-  return Response.redirect(env.DOWNLOAD === "experimental" ? RELEASES.replace(/\/latest$/, "") : RELEASES, 302);
+    const [url, home] = [new URL(wanted), new URL(base)];
+    return url.protocol === "https:" && url.origin === home.origin && url.href === wanted ? wanted : null;
+  } catch {
+    return null;
+  }
+}
+
+// One manifest: what it holds, "none" when there isn't one (a 404: no version of that
+// kind is out yet), or null when it couldn't be asked for or isn't one.
+async function manifestAt(url) {
+  try {
+    const answer = await fetch(url, { headers: { "user-agent": "noobify-relay", accept: "application/json" }, cf: { cacheTtl: 60, cacheEverything: true } });
+    if (answer.status === 404) return "none";
+    return answer.ok ? await answer.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+const sorry = (status, text) => new Response(text, { status, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "retry-after": "60" } });
+
+// "/download": the newest setup program itself, so a link can start the download in
+// one click. Which one: `DOWNLOAD` "experimental" takes the newest version at all,
+// experimental ones (0.5.0-beta.7) included, while they are better than the last
+// stable one; anything else, the newest stable one. It is read from the manifests
+// noobify itself updates from (latest.json and latest-experimental.json under
+// `downloadBase`), kept for a minute. With no manifest to be had the answer is a 503;
+// with one that names anything but that version's setup program under the base, a 502.
+// Neither sends anyone anywhere.
+async function download(env) {
+  const base = downloadBase(env);
+  const [stable, early] = await Promise.all([manifestAt(`${base}/latest.json`), env.DOWNLOAD === "experimental" ? manifestAt(`${base}/latest-experimental.json`) : "none"]);
+  const found = [stable, early].filter((m) => m && m !== "none");
+  if (!found.length) {
+    return sorry(503, "noobify's download can't be reached right now. Try again in a minute, or see https://noobify.xyz/\n");
+  }
+  const setups = found.map((m) => ({ version: m.version, url: setupFrom(m, base) })).filter((s) => s.url);
+  if (!setups.length) {
+    return sorry(502, "noobify's download isn't where it should be right now. Try again in a minute, or see https://noobify.xyz/\n");
+  }
+  const newest = setups.reduce((a, b) => (newer(b.version, a.version) ? b : a));
+  return new Response(null, { status: 302, headers: { location: newest.url, "cache-control": "public, max-age=60" } });
 }
 export default {
   async fetch(request, env) {

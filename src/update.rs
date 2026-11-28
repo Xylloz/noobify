@@ -16,8 +16,14 @@
 //! starts noobify again (see `[Run]` in installer.iss). A portable copy, unzipped
 //! somewhere of the user's choosing, only says that a newer version is out.
 //!
+//! Release builds look at noobify's own downloads, `https://downloads.noobify.xyz/latest.json`
+//! (package.sh builds that in; release.sh puts the files there, laid out as written at
+//! `hosted_versions`). Builds up to 0.5.0-beta.15 looked at a GitHub repository's
+//! releases, and a build told to still does: both kinds of address are understood.
+//!
 //! An installed copy can also go back to an older version (Settings, Older versions):
-//! the past releases are read from GitHub's list of them (see `past_versions`), and
+//! the past releases are read from the list beside the manifest (`releases.json`, see
+//! `hosted_versions`) or from GitHub's list of them (see `past_versions`), and
 //! the one picked is fetched and checked the same way as an update, from the manifest
 //! uploaded with it. Once it runs, updates are held there (`Config::update_hold`):
 //! newer versions are offered, not fetched, until the listener chooses to update.
@@ -180,14 +186,41 @@ fn source() -> Option<&'static str> {
     option_env!("NOOBIFY_UPDATE_URL").map(str::trim).filter(|url| !url.is_empty())
 }
 
-/// Where experimental versions' manifest is: `NOOBIFY_EXPERIMENTAL_URL`, or beside a
-/// GitHub release site's (on its standing "experimental" release, as the newest
-/// release is only ever a stable one).
+/// What a GitHub repository's releases serve the newest stable manifest as.
+const GITHUB_LATEST: &str = "/releases/latest/download/latest.json";
+
+/// The folder a manifest that isn't on GitHub's releases is in: `<base>/latest.json`
+/// gives `<base>`, where `latest-experimental.json` and `releases.json` are too (see
+/// `hosted_versions`). Only for an address that may be fetched at all, with nothing
+/// after the file's name.
+fn flat_base(source: &str) -> Option<&str> {
+    let base = source.strip_suffix("/latest.json")?;
+    let host = base.split_once("://")?.1;
+    (trusted(source) && !source.ends_with(GITHUB_LATEST) && !host.is_empty() && !host.starts_with('/') && !source.contains(['?', '#'])).then_some(base)
+}
+
+/// Where the experimental manifest is for a build that looks at `source`: on a GitHub
+/// release site, its standing "experimental" release (the newest release there is only
+/// ever a stable one); anywhere else, `latest-experimental.json` beside `latest.json`.
+fn experimental_beside(source: &str) -> Option<String> {
+    if let Some(site) = source.strip_suffix(GITHUB_LATEST) {
+        return Some(format!("{site}/releases/download/experimental/latest-experimental.json"));
+    }
+    flat_base(source).map(|base| format!("{base}/latest-experimental.json"))
+}
+
+/// Where experimental versions' manifest is: `NOOBIFY_EXPERIMENTAL_URL`, or beside
+/// the stable one (see `experimental_beside`).
 fn experimental_source() -> Option<String> {
     if let Some(url) = option_env!("NOOBIFY_EXPERIMENTAL_URL").map(str::trim).filter(|url| !url.is_empty()) {
         return Some(url.to_owned());
     }
-    source()?.strip_suffix("/releases/latest/download/latest.json").map(|site| format!("{site}/releases/download/experimental/latest-experimental.json"))
+    experimental_beside(source()?)
+}
+
+/// Who the releases are asked of, as said when they can't be had.
+fn host() -> &'static str {
+    if source().is_some_and(|s| flat_base(s).is_some()) { "noobify's downloads" } else { "GitHub" }
 }
 
 /// Whether this copy can take experimental updates at all.
@@ -684,7 +717,8 @@ pub struct Past {
     /// Its setup program, and the manifest uploaded with it.
     setup: String,
     manifest: String,
-    /// The setup program's SHA-256 as GitHub reckons it, when it says.
+    /// The setup program's SHA-256 as the list of releases gives it (GitHub's, when it
+    /// says; `releases.json` always does).
     digest: String,
 }
 
@@ -743,18 +777,25 @@ fn fixture() -> Option<PathBuf> {
     crate::offscreen().then(|| crate::args::all().skip_while(|a| a != "--releases").nth(1).map(PathBuf::from)).flatten()
 }
 
-/// Where GitHub lists this build's releases: beside the manifest it looks at.
-fn releases_api() -> Option<String> {
-    let repo = source()?.strip_prefix("https://github.com/")?.strip_suffix("/releases/latest/download/latest.json")?;
+/// Where GitHub lists the releases of a build that looks at `source` on a GitHub
+/// repository's releases.
+fn github_api(source: &str) -> Option<String> {
+    let repo = source.strip_prefix("https://github.com/")?.strip_suffix(GITHUB_LATEST)?;
     let (owner, name) = repo.split_once('/')?;
     let fine = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
     (fine(owner) && fine(name)).then(|| format!("https://api.github.com/repos/{owner}/{name}/releases?per_page=40"))
 }
 
+/// Where the past releases of a build that looks at `source` are listed: GitHub's own
+/// list for a GitHub repository's releases, `releases.json` beside any other manifest.
+fn releases_list(source: &str) -> Option<String> {
+    github_api(source).or_else(|| flat_base(source).map(|base| format!("{base}/releases.json")))
+}
+
 /// Whether this copy can go back to an older version: an installed one, of a build
-/// that updates from GitHub, from `FLOOR` on.
+/// whose releases are listed somewhere (`releases_list`), from `FLOOR` on.
 pub fn can_go_back() -> bool {
-    fixture().is_some() || (past_floor() && installed() && releases_api().is_some())
+    fixture().is_some() || (past_floor() && installed() && source().and_then(releases_list).is_some())
 }
 
 #[derive(Deserialize)]
@@ -786,12 +827,10 @@ pub fn past_versions(json: &str, current: &str, experimental: bool) -> Result<Ve
         .into_iter()
         .filter_map(|r| {
             let version = r.tag_name.strip_prefix('v')?.to_owned();
-            order(&version)?;
-            let early = self::experimental(&version);
-            // (A release marked other than its version says is not one of these.)
-            if r.draft || r.prerelease != early || (early && !experimental) || !newer(current, &version) || newer(FLOOR, &version) {
+            if r.draft || !offered(&version, r.prerelease, current, experimental) {
                 return None;
             }
+            let early = self::experimental(&version);
             let asset = |name: &str| r.assets.iter().find(|a| a.name == name && a.browser_download_url.starts_with("https://"));
             // The copy updates download (and the release's manifest names), from 0.5.0-beta.12
             // on; before, the setup program itself.
@@ -808,15 +847,117 @@ pub fn past_versions(json: &str, current: &str, experimental: bool) -> Result<Ve
     Ok(past)
 }
 
-/// GitHub's list of releases as last fetched: kept beside the downloaded updates (not
+/// Whether a listed release is one `current` can go back to: a version (nothing else
+/// gets into an address or a file's name), marked as what it is (a release marked
+/// other than its version says is not one of these), experimental only when those
+/// are wanted, older than `current`, and never from before `FLOOR`.
+fn offered(version: &str, prerelease: bool, current: &str, experimental: bool) -> bool {
+    let early = self::experimental(version);
+    order(version).is_some() && prerelease == early && (!early || experimental) && newer(current, version) && !newer(FLOOR, version)
+}
+
+/// One release in `releases.json` (see `hosted_versions`).
+#[derive(Deserialize)]
+struct Hosted {
+    version: String,
+    url: String,
+    sha256: String,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
+}
+
+/// The versions in noobify's own list of releases (`json`, the `releases.json` beside
+/// the manifest in `base`) that `current` can go back to, newest first, by the same
+/// rules as `past_versions`.
+///
+/// What release.sh puts under `base` (https://downloads.noobify.xyz):
+///
+///   latest.json                         the newest stable version's manifest
+///   latest-experimental.json            the newest experimental version's
+///   releases.json                       every version published, as below
+///   v<version>/Noobify-<version>-setup.exe
+///   v<version>/Noobify-<version>.zip
+///   v<version>/manifest.json            that version's own manifest, never replaced
+///
+/// and `releases.json` is:
+///
+///   { "releases": [
+///       { "version": "0.5.1",
+///         "url": "<base>/v0.5.1/Noobify-0.5.1-setup.exe",
+///         "sha256": "<64 hex digits, the setup program's>",
+///         "prerelease": false,
+///         "published_at": "2026-11-28T12:00:00Z",
+///         "notes": "the one line that sums it up" } ] }
+///
+/// `version`, `url` and `sha256` are needed; `prerelease` is true for an experimental
+/// version (0.5.1-beta.1) and may be left out for a stable one; `published_at` and
+/// `notes` may be left out. Anything else in an entry is passed over. An entry that
+/// doesn't read, whose `url` isn't exactly where that version's setup program is kept
+/// under `base`, or whose `sha256` isn't one, is left out, and the rest still read.
+/// The order in the file doesn't matter.
+///
+/// Going back then fetches `v<version>/manifest.json` and takes the setup program
+/// only if the two agree on its address and SHA-256 (see `back_to`), and the download
+/// is checked against that SHA-256 as an update's is.
+pub fn hosted_versions(json: &str, base: &str, current: &str, experimental: bool) -> Result<Vec<Past>, String> {
+    #[derive(Deserialize)]
+    struct List {
+        releases: Vec<serde_json::Value>,
+    }
+    let list: List = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let mut past: Vec<Past> = list
+        .releases
+        .into_iter()
+        .filter_map(|entry| {
+            let r: Hosted = serde_json::from_value(entry).ok()?;
+            if !offered(&r.version, r.prerelease, current, experimental) {
+                return None;
+            }
+            let version = r.version;
+            let folder = format!("{base}/v{version}");
+            let setup = format!("{folder}/Noobify-{version}-setup.exe");
+            if r.url != setup || !trusted(&setup) || r.sha256.len() != 64 || !r.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let summary = r.notes.unwrap_or_default().lines().next().unwrap_or_default().trim().to_owned();
+            Some(Past { date: r.published_at.unwrap_or_default().chars().take(10).collect(), summary, setup, manifest: format!("{folder}/manifest.json"), digest: r.sha256, version })
+        })
+        .collect();
+    past.sort_by(|a, b| order(&b.version).cmp(&order(&a.version)));
+    past.dedup_by(|a, b| a.version == b.version);
+    Ok(past)
+}
+
+/// The versions there are to go back to in a list of releases as fetched: noobify's
+/// own list for a build that looks there, GitHub's otherwise (and from `--releases`).
+fn past(json: &str) -> Result<Vec<Past>, String> {
+    match source().and_then(flat_base).filter(|_| fixture().is_none()) {
+        Some(base) => hosted_versions(json, base, CURRENT, experimental_on()),
+        None => past_versions(json, CURRENT, experimental_on()),
+    }
+}
+
+/// The list of releases as last fetched: kept beside the downloaded updates (not
 /// among them, which are cleared out), with its ETag, so asking again whether it
-/// changed costs nothing of the hourly allowance GitHub gives each address.
+/// changed costs nothing of the hourly allowance GitHub gives each address. `url` is
+/// where it was fetched from: a copy that now looks elsewhere (GitHub before, noobify's
+/// own downloads since) doesn't read the other's list as its own.
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct Listed {
     fetched: u64,
     etag: String,
     body: String,
+    url: String,
+}
+
+/// What was kept of the list at `url`, or nothing if what is kept is another's.
+fn kept_for(kept: Listed, url: &str) -> Listed {
+    if kept.url == url { kept } else { Listed::default() }
 }
 
 fn listed_file() -> PathBuf {
@@ -834,10 +975,10 @@ pub fn look_for_older() {
     }
     set_older(Older::Looking);
     crate::pool::spawn(|| {
-        let found = releases_json().and_then(|json| past_versions(&json, CURRENT, experimental_on()));
+        let found = releases_json().and_then(|json| past(&json));
         set_older(match found {
             Ok(past) => Older::Found(past),
-            Err(e) => Older::Failed(crate::said::with_details("Couldn't get the list of older versions from GitHub. Try again in a while.", e)),
+            Err(e) => Older::Failed(crate::said::with_details(&format!("Couldn't get the list of older versions from {}. Try again in a while.", host()), e)),
         });
     });
 }
@@ -846,8 +987,8 @@ fn releases_json() -> Result<String, String> {
     if let Some(file) = fixture() {
         return std::fs::read_to_string(file).map_err(|e| e.to_string());
     }
-    let url = releases_api().ok_or("this copy doesn't update from GitHub")?;
-    let mut kept: Listed = std::fs::read(listed_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let url = source().and_then(releases_list).ok_or("this copy's releases aren't listed anywhere")?;
+    let mut kept = kept_for(std::fs::read(listed_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(), &url);
     if !kept.body.is_empty() && crate::now_secs().saturating_sub(kept.fetched) < LISTED_FOR {
         return Ok(kept.body);
     }
@@ -862,11 +1003,11 @@ fn releases_json() -> Result<String, String> {
         Ok(mut answer) if answer.status().is_success() => {
             let etag = answer.headers().get("etag").and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
             let body = answer.body_mut().with_config().limit(4 << 20).read_to_string().map_err(|e| e.to_string())?;
-            kept = Listed { fetched: crate::now_secs(), etag, body };
+            kept = Listed { fetched: crate::now_secs(), etag, body, url: url.clone() };
         }
         // What was fetched before still lists what there is to go back to.
         Ok(_) | Err(_) if !kept.body.is_empty() => return Ok(kept.body),
-        Ok(answer) => return Err(format!("GitHub answered {}", answer.status())),
+        Ok(answer) => return Err(format!("{} answered {}", host(), answer.status())),
         Err(e) => return Err(e.to_string()),
     }
     if let Some(dir) = listed_file().parent() {
@@ -895,7 +1036,7 @@ pub fn retry_back(version: String) {
         return;
     }
     crate::pool::spawn(move || {
-        let found = releases_json().and_then(|json| past_versions(&json, CURRENT, experimental_on()));
+        let found = releases_json().and_then(|json| past(&json));
         match found {
             Ok(past) => {
                 let one = past.iter().find(|p| p.version == version).cloned();
@@ -905,7 +1046,7 @@ pub fn retry_back(version: String) {
                     None => failed_back(&version, format!("noobify {version} is no longer offered to go back to.")),
                 }
             }
-            Err(e) => failed_back(&version, crate::said::with_details("Couldn't get the list of older versions from GitHub. Try again in a while.", e)),
+            Err(e) => failed_back(&version, crate::said::with_details(&format!("Couldn't get the list of older versions from {}. Try again in a while.", host()), e)),
         }
     });
 }
@@ -915,10 +1056,10 @@ fn back_to(past: &Past) {
     *BACK_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let manifest = match fetch(&past.manifest) {
         Ok(m) => m,
-        Err(e) => return failed_back(&past.version, crate::said::with_details(&format!("Couldn't get noobify {} from GitHub. Check your internet connection and click Try again.", past.version), e)),
+        Err(e) => return failed_back(&past.version, crate::said::with_details(&format!("Couldn't get noobify {} from {}. Check your internet connection and click Try again.", past.version, host()), e)),
     };
     // The release's own manifest names this version's setup program, and the file
-    // GitHub holds is the one it names.
+    // the list of releases holds is the one it names.
     if manifest.version != past.version || manifest.url != past.setup || (!past.digest.is_empty() && !past.digest.eq_ignore_ascii_case(&manifest.sha256)) {
         return failed_back(&past.version, format!("The details of noobify {} didn't add up, so it wasn't downloaded. {} keeps working as it is.", past.version, CURRENT));
     }
@@ -1110,6 +1251,145 @@ mod tests {
         let both = files("0.5.1", "latest.json") + r#", {"name": "Noobify-0.5.1-update.exe", "browser_download_url": "https://example.com/u.exe", "digest": null}"#;
         assert_eq!(past_versions(&release("v0.5.1", false, &both), "0.5.2", false).unwrap()[0].setup, "https://example.com/u.exe");
         assert!(past_versions("not json", "0.5.2", false).is_err());
+    }
+
+    /// Where package.sh and release.sh point a release build unless told otherwise.
+    const DOWNLOADS: &str = "https://downloads.noobify.xyz/latest.json";
+
+    #[test]
+    fn release_builds_look_at_noobifys_own_downloads() {
+        // The scripts that build a release build this address in, and no other.
+        for script in [include_str!("../package.sh"), include_str!("../release.sh")] {
+            assert!(script.contains(r#"NOOBIFY_DOWNLOAD_BASE="${NOOBIFY_DOWNLOAD_BASE:-https://downloads.noobify.xyz}""#));
+            assert!(script.contains(r#"NOOBIFY_UPDATE_URL="${NOOBIFY_UPDATE_URL-${NOOBIFY_DOWNLOAD_BASE%/}/latest.json}""#));
+        }
+        assert!(trusted(DOWNLOADS));
+        assert_eq!(flat_base(DOWNLOADS), Some("https://downloads.noobify.xyz"));
+        assert_eq!(releases_list(DOWNLOADS).as_deref(), Some("https://downloads.noobify.xyz/releases.json"));
+        // Not GitHub's API: there is no repository in it.
+        assert_eq!(github_api(DOWNLOADS), None);
+    }
+
+    #[test]
+    fn the_experimental_manifest_is_beside_the_stable_one() {
+        assert_eq!(experimental_beside(DOWNLOADS).as_deref(), Some("https://downloads.noobify.xyz/latest-experimental.json"));
+        // Any folder, and a test's server on this PC.
+        assert_eq!(experimental_beside("https://example.com/a/b/latest.json").as_deref(), Some("https://example.com/a/b/latest-experimental.json"));
+        assert_eq!(experimental_beside("http://127.0.0.1:8787/latest.json").as_deref(), Some("http://127.0.0.1:8787/latest-experimental.json"));
+        // Not an address that wouldn't be fetched, nor one that isn't `<base>/latest.json`.
+        for no in ["http://example.com/latest.json", "https://example.com/manifest.json", "https://example.com/latest.json?x=1", "https://example.com/latest.json#x", "https:///latest.json", "latest.json", "/latest.json", "https://example.com/xlatest.json", ""] {
+            assert_eq!(experimental_beside(no), None, "{no}");
+            assert_eq!(releases_list(no), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn a_github_release_sites_addresses_are_as_they_were() {
+        // What every build up to 0.5.0-beta.15 looks at.
+        let github = "https://github.com/Xylloz/noobify-releases/releases/latest/download/latest.json";
+        assert_eq!(experimental_beside(github).as_deref(), Some("https://github.com/Xylloz/noobify-releases/releases/download/experimental/latest-experimental.json"));
+        assert_eq!(releases_list(github).as_deref(), Some("https://api.github.com/repos/Xylloz/noobify-releases/releases?per_page=40"));
+        assert_eq!(flat_base(github), None);
+        // A repository's name that could reach elsewhere in GitHub's API lists nothing.
+        assert_eq!(releases_list("https://github.com/a/b/c/releases/latest/download/latest.json"), None);
+        assert_eq!(releases_list("https://github.com/a/b?x/releases/latest/download/latest.json"), None);
+    }
+
+    const BASE: &str = "https://downloads.noobify.xyz";
+    const SUM: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn entry(version: &str, pre: bool) -> String {
+        format!(r#"{{"version": "{version}", "url": "{BASE}/v{version}/Noobify-{version}-setup.exe", "sha256": "{SUM}", "prerelease": {pre}, "published_at": "2026-11-28T12:00:00Z", "notes": "What {version} brings."}}"#)
+    }
+
+    fn list(entries: &[String]) -> String {
+        format!(r#"{{"releases": [{}]}}"#, entries.join(", "))
+    }
+
+    fn versions(past: &[Past]) -> Vec<&str> {
+        past.iter().map(|p| p.version.as_str()).collect()
+    }
+
+    #[test]
+    fn the_versions_to_go_back_to_come_from_releases_json() {
+        // Whatever order the file is in: newest first, a hotfix after its version, an
+        // experimental one before it, one listed twice once.
+        let json = list(&[entry("0.5.1", false), entry("0.6.0-beta.2", true), entry("0.5.0", false), entry("0.5.2.1", false), entry("0.5.2", false), entry("0.5.1", false), entry("0.6.0", false), entry("0.4.6", false), entry("0.5.0-beta.15", true)]);
+        // Only older than the one running; nothing from before the floor, betas of it included.
+        assert_eq!(versions(&hosted_versions(&json, BASE, "0.6.0", true).unwrap()), ["0.6.0-beta.2", "0.5.2.1", "0.5.2", "0.5.1", "0.5.0"]);
+        // Experimental ones only with experimental updates on.
+        assert_eq!(versions(&hosted_versions(&json, BASE, "0.6.0", false).unwrap()), ["0.5.2.1", "0.5.2", "0.5.1", "0.5.0"]);
+        assert_eq!(versions(&hosted_versions(&json, BASE, "0.5.2", true).unwrap()), ["0.5.1", "0.5.0"]);
+        assert!(hosted_versions(&json, BASE, FLOOR, true).unwrap().is_empty());
+        let one = &hosted_versions(&json, BASE, "0.5.1", false).unwrap()[0];
+        assert_eq!(one, &Past { version: "0.5.0".into(), date: "2026-11-28".into(), summary: "What 0.5.0 brings.".into(), setup: format!("{BASE}/v0.5.0/Noobify-0.5.0-setup.exe"), manifest: format!("{BASE}/v0.5.0/manifest.json"), digest: SUM.into() });
+        // Only what is needed, and things this version doesn't know of.
+        let bare = format!(r#"{{"releases": [{{"version": "0.5.1", "url": "{BASE}/v0.5.1/Noobify-0.5.1-setup.exe", "sha256": "{SUM}", "channel": "stable", "size": 5}}], "updated": "x"}}"#);
+        let one = &hosted_versions(&bare, BASE, "0.5.2", false).unwrap()[0];
+        assert_eq!((one.version.as_str(), one.date.as_str(), one.summary.as_str()), ("0.5.1", "", ""));
+        let nulls = bare.replace(r#""channel": "stable""#, r#""published_at": null, "notes": null"#);
+        assert_eq!(hosted_versions(&nulls, BASE, "0.5.2", false).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_listed_release_that_doesnt_add_up_is_not_offered() {
+        let only = |entry: String| hosted_versions(&list(&[entry]), BASE, "0.5.2", true).unwrap();
+        assert_eq!(only(entry("0.5.1", false)).len(), 1);
+        // Marked other than its version says.
+        assert!(only(entry("0.5.1", true)).is_empty());
+        assert!(only(entry("0.5.2-beta.1", false)).is_empty());
+        // A setup program anywhere but where that version's is kept: another site,
+        // another version's folder, something after its name, plain http, a version
+        // that isn't one.
+        assert!(only(entry("0.5.1", false).replace(BASE, "https://evil.example")).is_empty());
+        assert!(only(entry("0.5.1", false).replace("/v0.5.1/", "/v0.5.0/")).is_empty());
+        assert!(only(entry("0.5.1", false).replace("-setup.exe", "-setup.exe?x")).is_empty());
+        assert!(hosted_versions(&list(&[entry("0.5.1", false).replace("https://", "http://")]), "http://downloads.noobify.xyz", "0.5.2", true).unwrap().is_empty());
+        assert!(only(entry("0.5.1/../x", false)).is_empty());
+        assert!(only(entry("0.5.1", false).replace("\"version\": \"0.5.1\"", "\"version\": \"v0.5.1\"")).is_empty());
+        // No SHA-256, or one that isn't.
+        assert!(only(entry("0.5.1", false).replace(SUM, "")).is_empty());
+        assert!(only(entry("0.5.1", false).replace(SUM, &SUM.replace('0', "g"))).is_empty());
+        assert!(only(entry("0.5.1", false).replace(SUM, &SUM[1..])).is_empty());
+        // One that doesn't read is left out, and the rest still read.
+        let mixed = list(&[r#"{"version": "0.5.1"}"#.to_owned(), "7".to_owned(), "null".to_owned(), r#"{"version": 5, "url": [], "sha256": {}}"#.to_owned(), entry("0.5.0", false)]);
+        assert_eq!(versions(&hosted_versions(&mixed, BASE, "0.5.2", true).unwrap()), ["0.5.0"]);
+    }
+
+    #[test]
+    fn a_releases_json_that_isnt_one_is_an_error_not_a_crash() {
+        // Missing (a 404's page), cut short, GitHub's kind of list, or nothing in it.
+        for bad in ["", "not json", "<html>404</html>", r#"{"releases": [{"version""#, "[]", "null", "{}", r#"{"releases": {}}"#, r#"{"releases": "x"}"#] {
+            assert!(hosted_versions(bad, BASE, "0.5.2", true).is_err(), "{bad}");
+        }
+        assert!(hosted_versions(RELEASES, BASE, "0.5.2", true).is_err());
+        assert!(hosted_versions(r#"{"releases": []}"#, BASE, "0.5.2", true).unwrap().is_empty());
+        // And noobify's own list isn't read as GitHub's.
+        assert!(past_versions(&list(&[entry("0.5.1", false)]), "0.5.2", true).is_err());
+    }
+
+    #[test]
+    fn a_list_kept_from_elsewhere_is_not_read_as_this_builds() {
+        let github = "https://api.github.com/repos/Xylloz/noobify-releases/releases?per_page=40";
+        let kept = || Listed { fetched: 5, etag: "x".into(), body: "[]".into(), url: github.into() };
+        assert_eq!(kept_for(kept(), github).body, "[]");
+        // A copy that looked at GitHub and now looks at noobify's downloads asks afresh,
+        // without the other's ETag.
+        let other = kept_for(kept(), "https://downloads.noobify.xyz/releases.json");
+        assert!(other.body.is_empty() && other.etag.is_empty() && other.fetched == 0);
+        // So does one whose kept list is from before where it came from was written down.
+        let old: Listed = serde_json::from_str(r#"{"fetched": 5, "etag": "x", "body": "[]"}"#).unwrap();
+        assert!(kept_for(old, github).body.is_empty());
+    }
+
+    #[test]
+    fn the_floor_is_where_it_was() {
+        assert_eq!(FLOOR, "0.5.0");
+        // Nothing from before it is offered by either list, however it is marked.
+        assert!(!offered("0.4.9", false, "0.6.0", true) && !offered("0.5.0-beta.15", true, "0.6.0", true));
+        assert!(offered("0.5.0", false, "0.6.0", false) && offered("0.5.1-beta.1", true, "0.6.0", true));
+        // Nor the version running, a newer one, or something that isn't a version.
+        assert!(!offered("0.6.0", false, "0.6.0", true) && !offered("0.6.1", false, "0.6.0", true) && !offered("latest", false, "0.6.0", true));
     }
 
     #[test]

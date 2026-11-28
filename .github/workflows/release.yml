@@ -147,7 +147,9 @@ jobs:
           PYTHON: python
           # The setup program went through SignPath (above) when it is set up.
           NOOBIFY_SIGNED: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && '1' || '' }}
-        run: ./release.sh --packaged --publish
+        # (To GitHub's releases alone: the bucket at downloads.noobify.xyz is published
+        # to from the developer's machine, see release.sh.)
+        run: ./release.sh --packaged --publish --github-only
 
       # VirusTotal's scan of the files, added to the release's notes and the download
       # page. Skipped without the VT_API_KEY secret; never fails a release.

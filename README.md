@@ -160,22 +160,28 @@ git config core.hooksPath .githooks
 
 1. Bump `version` in `Cargo.toml`.
 2. Write its section of `CHANGELOG.md`: a one-line summary, then **New**, **Improved**,
-   **Changed** and **Fixed**. The app's What's new window, the GitHub release and the
-   update offer all come from this.
-3. Commit, then tag and push: `git tag v0.4.0 && git push origin v0.4.0`.
+   **Changed** and **Fixed**. The app's What's new window and the update offer both come
+   from this.
+3. Commit, then run `./release.sh --publish`, in WSL or Git Bash.
 
-[`.github/workflows/release.yml`](.github/workflows/release.yml) takes it from there:
+`release.sh` takes it from there, on your own machine, in a couple of minutes:
 
 - runs the tests
-- builds with the `dist` profile and fetches the tools
-- packages the zip and the installer (Inno Setup 6, [`installer.iss`](installer.iss))
-- publishes to [noobify-releases](https://github.com/Xylloz/noobify-releases) with
-  `release.sh`, uploading `latest.json` last
+- builds with the `dist` profile and packages the zip and the installer (`package.sh`:
+  Inno Setup 6, [`installer.iss`](installer.iss), and the tools it keeps between builds)
+- uploads to noobify's downloads (a Cloudflare R2 bucket served at
+  `https://downloads.noobify.xyz`, with `wrangler`): the version's files first, then
+  `releases.json` and `latest.json`, which installed copies read
+- tags the commit
 
-Code signing through SignPath is already wired in. It turns on once the project's SignPath
-variables are set. See [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md).
+`./release.sh --publish --also-github` also mirrors the release to
+[noobify-releases](https://github.com/Xylloz/noobify-releases) with `gh`, where copies up
+to 0.5.0-beta.15 look for updates.
 
-You can also run `package.sh` and `release.sh` by hand, in WSL or Git Bash.
+Pushing a version tag still runs [`.github/workflows/release.yml`](.github/workflows/release.yml),
+which builds on GitHub and publishes to GitHub's releases alone. Code signing through
+SignPath is wired in there. It turns on once the project's SignPath variables are set. See
+[`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md).
 
 For a hotfix, add a fourth number: `version = "0.3.6+1"`, tagged `v0.3.6.1`. `release.sh`
 explains the details.

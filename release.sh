@@ -1,29 +1,53 @@
 #!/usr/bin/env bash
-# Makes a release: the files to upload, and the manifest that tells installed copies
+# Makes a release: the files to upload, and the manifests that tell installed copies
 # of noobify a newer version is out (see src/update.rs).
 #
-# Everything goes to one GitHub repository's releases, and each of these follows from
-# it unless set to something else:
+# Releases go to noobify's own downloads, a Cloudflare R2 bucket served at
+# https://downloads.noobify.xyz, and can be mirrored to a GitHub repository's releases
+# as well, where copies up to 0.5.0-beta.15 look. Each of these follows from that
+# unless set to something else:
 #
-#   NOOBIFY_RELEASE_REPO   <owner>/<repo>; Xylloz/noobify-releases unless set.
+#   NOOBIFY_DOWNLOAD_BASE  where the bucket is served: https://downloads.noobify.xyz
+#   NOOBIFY_R2_BUCKET      the bucket: noobify-releases
 #   NOOBIFY_UPDATE_URL     where this build will look for the manifest from now on:
-#                          https://github.com/<repo>/releases/latest/download/latest.json
-#   NOOBIFY_DOWNLOAD_BASE  the address the uploaded files will be under:
-#                          https://github.com/<repo>/releases/download/v<version>
+#                          <base>/latest.json
 #   NOOBIFY_DOWNLOAD_PAGE  a page for people to fetch a new version by hand, which is
-#                          all a portable (zip) copy can offer: <repo>/releases/latest
+#                          all a portable (zip) copy can offer: https://noobify.xyz/
 #   NOOBIFY_NOTES          optional: the one line an update offer shows, in place of
 #                          the summary line under this version in CHANGELOG.md.
+#   NOOBIFY_RELEASES_JSON  optional: a file to take as the releases.json there now,
+#                          instead of fetching <base>/releases.json when publishing.
+#   NOOBIFY_RELEASE_REPO   the GitHub mirror, <owner>/<repo>: Xylloz/noobify-releases
+#   WRANGLER               how Cloudflare's wrangler is run here: wrangler
 #
-#   ./release.sh             build, test, write dist/latest.json, list what to upload
-#   ./release.sh --publish   then also create the release with gh
-#   ./release.sh --check     only that this version's notes and manifest can be made
-#                            (check.sh runs it before every push)
+#   ./release.sh             build, test, write the manifests, list what to upload
+#   ./release.sh --publish   then also upload it all to the bucket (--r2 says the same)
+#   --also-github            with --publish: to the bucket, and to GitHub's releases
+#                            with gh (--github says the same)
+#   --github-only            with --publish: to GitHub's releases alone, as releases
+#                            were made up to 0.5.0-beta.15 (the build on GitHub does)
+#   ./release.sh --check     only that this version's notes and manifests can be made;
+#                            nothing is built, fetched or uploaded (check.sh runs it
+#                            before every push)
 #   --packaged               use what package.sh already made in dist (the GitHub
 #                            build tests, packages and signs in steps of its own)
 #
+# What is in the bucket, under the base (src/update.rs and relay/src/index.js read
+# exactly this; scripts/release-manifests.py writes the manifests and says what is in
+# them):
+#
+#   v<version>/Noobify-<version>-setup.exe   kept as they are for good: served as
+#   v<version>/Noobify-<version>.zip         never changing
+#   v<version>/manifest.json
+#   releases.json                            every version published
+#   latest.json                              the newest stable version's manifest
+#   latest-experimental.json                 the newest experimental version's
+#
+# The files of a version are uploaded first and the three at the top last, so nothing a
+# copy of noobify reads ever names a file that isn't there yet.
+#
 # To release: raise `version` in Cargo.toml, write its section of CHANGELOG.md (the
-# app's What's new and the GitHub release's notes both come from it), commit, then
+# app's What's new and the update offer both come from it), commit, then
 #   ./release.sh --publish
 #
 # A hotfix is a fourth number: 0.3.6.1, written `version = "0.3.6+1"` in Cargo.toml
@@ -34,18 +58,18 @@
 #
 # An experimental version is the next version's numbers and "-beta.N": 0.5.0-beta.1,
 # written so in Cargo.toml and tagged v0.5.0-beta.1, with its own CHANGELOG.md section.
-# It is published as a pre-release (so the newest release, which stable copies look
-# at, stays the stable one) and its manifest is latest-experimental.json, kept on the
-# standing "experimental" release, where copies with experimental updates on look.
-#
-# Copies already out there learn of the release when latest.json is replaced where
-# THEIR build looks, so upload it last, after the setup program it names.
+# Its manifest is latest-experimental.json, where copies with experimental updates on
+# look; latest.json, which every copy looks at, stays the newest stable one's. (On
+# GitHub it is a pre-release, and that manifest is kept on the standing "experimental"
+# release.)
 set -euo pipefail
 cd "$(dirname "$0")"
 
 publish=""
 packaged=""
 check=""
+r2=1
+github=""
 # python3 here, python on a GitHub runner.
 python="${PYTHON:-python3}"
 # UTF-8 in and out: Windows' Python would otherwise write cp1252, which has no
@@ -54,29 +78,30 @@ export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
 for arg in "$@"; do
     case "$arg" in
         --publish) publish=1 ;;
+        --r2) ;;
+        --also-github | --github) github=1 ;;
+        --github-only) github=1; r2="" ;;
         --packaged) packaged=1 ;;
         --check) check=1 ;;
         *) echo "release.sh: unknown argument $arg" >&2; exit 2 ;;
     esac
 done
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1 | tr '+' '.')"
+export NOOBIFY_DOWNLOAD_BASE="${NOOBIFY_DOWNLOAD_BASE:-https://downloads.noobify.xyz}"
+export NOOBIFY_UPDATE_URL="${NOOBIFY_UPDATE_URL-${NOOBIFY_DOWNLOAD_BASE%/}/latest.json}"
+export NOOBIFY_DOWNLOAD_PAGE="${NOOBIFY_DOWNLOAD_PAGE-https://noobify.xyz/}"
 export NOOBIFY_RELEASE_REPO="${NOOBIFY_RELEASE_REPO:-Xylloz/noobify-releases}"
+base="${NOOBIFY_DOWNLOAD_BASE%/}"
+bucket="${NOOBIFY_R2_BUCKET:-noobify-releases}"
 site="https://github.com/$NOOBIFY_RELEASE_REPO/releases"
-export NOOBIFY_UPDATE_URL="${NOOBIFY_UPDATE_URL-$site/latest/download/latest.json}"
-export NOOBIFY_DOWNLOAD_BASE="${NOOBIFY_DOWNLOAD_BASE:-$site/download/v$version}"
-# An experimental version (0.5.0-beta.1): a pre-release with a manifest of its own.
+# An experimental version (0.5.0-beta.1): a manifest of its own.
 experimental=""
-manifest=dist/latest.json
+latest=latest.json
 case "$version" in
-    *-beta.*) experimental=1; manifest=dist/latest-experimental.json ;;
+    *-beta.*) experimental=1; latest=latest-experimental.json ;;
     *-*) echo "release.sh: $version: an experimental version is <numbers>-beta.<n>" >&2; exit 2 ;;
 esac
-if [ -n "$experimental" ]; then
-    export NOOBIFY_DOWNLOAD_PAGE="${NOOBIFY_DOWNLOAD_PAGE-$site/tag/v$version}"
-else
-    export NOOBIFY_DOWNLOAD_PAGE="${NOOBIFY_DOWNLOAD_PAGE-$site/latest}"
-fi
-case "$NOOBIFY_DOWNLOAD_BASE" in
+case "$base" in
     https://*) ;;
     *) echo "release.sh: NOOBIFY_DOWNLOAD_BASE must start with https://, or noobify refuses the download" >&2; exit 2 ;;
 esac
@@ -92,7 +117,7 @@ command -v wslpath >/dev/null 2>&1 && export WSLENV="NOOBIFY_UPDATE_URL:${WSLENV
 [ -n "$NOOBIFY_UPDATE_URL" ] || echo "release.sh: NOOBIFY_UPDATE_URL is not set: this build will not look for updates" >&2
 
 if [ -z "$packaged" ] && [ -z "$check" ]; then
-    cargo.exe test --release -q
+    cargo.exe test --release -q -j 4
     ./package.sh
 fi
 
@@ -101,8 +126,8 @@ zip="dist/Noobify-$version.zip"
 [ -n "$check" ] && setup="dist/Noobify-$version-setup.exe"
 [ -n "$setup" ] || { echo "release.sh: no setup program was built; Inno Setup 6 is needed (winget install JRSoftware.InnoSetup)" >&2; exit 1; }
 
-# The release's notes: how to get it first (people new to noobify land here from a
-# link), then this version's section of CHANGELOG.md, word for word.
+# The release's notes on GitHub: how to get it first (people new to noobify land here
+# from a link), then this version's section of CHANGELOG.md, word for word.
 notes="dist/notes-$version.md"
 [ -z "$check" ] || notes="$(mktemp)"
 NOOBIFY_VERSION="$version" NOOBIFY_SETUP="$(basename "$setup")" NOOBIFY_ZIP="$(basename "$zip")" "$python" - > "$notes" <<'EOF'
@@ -141,64 +166,127 @@ export NOOBIFY_NOTES
 if [ -n "$check" ]; then
     rm -f "$notes"
     [ -n "$NOOBIFY_NOTES" ] || { echo "release.sh: $version's section of CHANGELOG.md has no summary line" >&2; exit 1; }
+    # The bucket's manifests can be made for this version (with a checksum that is
+    # nobody's, into a folder thrown away), and are made as they should be.
+    made="$(mktemp -d)"
+    NOOBIFY_VERSION="$version" NOOBIFY_SUM="$(printf '0%.0s' $(seq 64))" "$python" scripts/release-manifests.py "$made" ${NOOBIFY_RELEASES_JSON:+"$NOOBIFY_RELEASES_JSON"} >/dev/null || { rm -rf "$made"; exit 1; }
+    rm -rf "$made"
+    out="$("$python" scripts/test-release-manifests.py)" || { echo "$out" | grep -v '^ok' >&2; exit 1; }
     exit 0
 fi
 
-# The same setup program again, under the name updates download (the manifest names
-# it): GitHub's count of the setup program is then of people downloading noobify, not
-# of copies updating. Nothing else tells them apart; noobify sends nothing more.
-update="dist/Noobify-$version-update.exe"
-cp "$setup" "$update"
 sum="$(sha256sum "$setup" | cut -d' ' -f1)"
-NOOBIFY_VERSION="$version" NOOBIFY_SETUP="$(basename "$update")" NOOBIFY_SUM="$sum" "$python" - > "$manifest" <<'EOF'
+
+# For the bucket: dist/r2 holds the manifests at the paths they are served at.
+if [ -n "$r2" ]; then
+    rm -rf dist/r2 && mkdir -p dist/r2
+    # The releases.json there now, which this version is added to: a 404 is a bucket
+    # with no release yet. Anything else stops here, as carrying on would publish a
+    # list without the older versions.
+    there="${NOOBIFY_RELEASES_JSON:-}"
+    if [ -z "$there" ] && [ -n "$publish" ]; then
+        there=dist/releases-before.json
+        code="$(curl -sS -o "$there" -w '%{http_code}' -H 'Cache-Control: no-cache' "$base/releases.json?at=$(date +%s)")" ||
+            { echo "release.sh: $base/releases.json couldn't be fetched; nothing was uploaded" >&2; exit 1; }
+        case "$code" in
+            200) ;;
+            404) there="" ;;
+            *) echo "release.sh: $base/releases.json answered $code; nothing was uploaded (NOOBIFY_RELEASES_JSON names a file to use instead)" >&2; exit 1 ;;
+        esac
+    fi
+    NOOBIFY_VERSION="$version" NOOBIFY_SUM="$sum" "$python" scripts/release-manifests.py dist/r2 ${there:+"$there"} >/dev/null
+    [ -n "$there" ] || [ -n "$publish" ] || echo "release.sh: dist/r2/releases.json lists this version alone; --publish adds it to the list there is"
+fi
+
+# For GitHub: the same setup program again, under the name updates download (the
+# manifest names it): GitHub's count of the setup program is then of people
+# downloading noobify, not of copies updating. Nothing else tells them apart; noobify
+# sends nothing more.
+if [ -n "$github" ]; then
+    update="dist/Noobify-$version-update.exe"
+    cp "$setup" "$update"
+    if [ -n "$experimental" ]; then
+        page="$site/tag/v$version"
+    else
+        page="$site/latest"
+    fi
+    NOOBIFY_VERSION="$version" NOOBIFY_URL="$site/download/v$version/$(basename "$update")" NOOBIFY_SUM="$sum" NOOBIFY_PAGE="$page" "$python" - > "dist/$latest" <<'EOF'
 import json, os
 env = os.environ
 manifest = {
     "version": env["NOOBIFY_VERSION"],
-    "url": env["NOOBIFY_DOWNLOAD_BASE"].rstrip("/") + "/" + env["NOOBIFY_SETUP"],
+    "url": env["NOOBIFY_URL"],
     "sha256": env["NOOBIFY_SUM"],
     "notes": env.get("NOOBIFY_NOTES", ""),
 }
 # Copies with Smart App Control on install only a signed setup (see update.rs).
 if env.get("NOOBIFY_SIGNED") == "1":
     manifest["signed"] = True
-if env.get("NOOBIFY_DOWNLOAD_PAGE"):
-    manifest["page"] = env["NOOBIFY_DOWNLOAD_PAGE"]
+manifest["page"] = env["NOOBIFY_PAGE"]
 print(json.dumps(manifest, indent=2))
 EOF
-
-echo
-echo "noobify $version is built. Upload these four, $(basename "$manifest") last:"
-echo "  $setup"
-echo "  $update"
-echo "  $zip"
-echo "  $manifest"
-echo "so that they are served as:"
-echo "  ${NOOBIFY_DOWNLOAD_BASE%/}/$(basename "$setup")"
-echo "  ${NOOBIFY_DOWNLOAD_BASE%/}/$(basename "$update")"
-if [ -n "$experimental" ]; then
-    echo "  $site/download/experimental/latest-experimental.json"
-else
-    echo "  ${NOOBIFY_UPDATE_URL:-<the NOOBIFY_UPDATE_URL of the copies to be updated>}"
 fi
-echo
-cat "$manifest"
-echo
-echo "Release notes ($notes):"
-cat "$notes"
 
-if [ -n "$publish" ]; then
+echo
+echo "noobify $version is built."
+if [ -n "$r2" ]; then
+    echo "For the bucket $bucket, in this order (the last three after the rest):"
+    echo "  $setup -> $base/v$version/$(basename "$setup")"
+    echo "  $zip -> $base/v$version/$(basename "$zip")"
+    echo "  dist/r2/v$version/manifest.json -> $base/v$version/manifest.json"
+    echo "  dist/r2/releases.json -> $base/releases.json"
+    echo "  dist/r2/$latest -> $base/$latest"
+    echo
+    cat "dist/r2/$latest"
+fi
+if [ -n "$github" ]; then
+    echo "For GitHub ($NOOBIFY_RELEASE_REPO), dist/$latest last:"
+    echo "  $setup"
+    echo "  $update"
+    echo "  $zip"
+    echo "  dist/$latest"
+    echo
+    cat "dist/$latest"
+    echo
+    echo "Release notes ($notes):"
+    cat "$notes"
+fi
+
+[ -n "$publish" ] || exit 0
+
+if [ -n "$r2" ]; then
+    for file in "$setup" "$zip" "dist/r2/v$version/manifest.json" dist/r2/releases.json "dist/r2/$latest"; do
+        [ -s "$file" ] || { echo "release.sh: $file is missing; nothing was uploaded" >&2; exit 1; }
+    done
+    # put <key> <file> <type> <how long it may be kept>
+    put() {
+        ${WRANGLER:-wrangler} r2 object put "$bucket/$1" --remote --file "$2" --content-type "$3" --cache-control "$4"
+    }
+    # A version's files never change once out; the three that name the newest are
+    # asked for again within a minute.
+    kept="public, max-age=31536000, immutable"
+    fresh="public, max-age=60, must-revalidate"
+    put "v$version/$(basename "$setup")" "$setup" application/vnd.microsoft.portable-executable "$kept"
+    put "v$version/$(basename "$zip")" "$zip" application/zip "$kept"
+    put "v$version/manifest.json" "dist/r2/v$version/manifest.json" application/json "$kept"
+    # Last, what copies of noobify and the download link read: everything they name is
+    # there by now.
+    put releases.json dist/r2/releases.json application/json "$fresh"
+    put "$latest" "dist/r2/$latest" application/json "$fresh"
+fi
+
+if [ -n "$github" ]; then
     if [ -n "$experimental" ]; then
-        gh release create "v$version" "$setup" "$update" "$zip" "$manifest" --repo "$NOOBIFY_RELEASE_REPO" --title "noobify $version (experimental)" --notes-file "$notes" --prerelease --latest=false
+        gh release create "v$version" "$setup" "$update" "$zip" "dist/$latest" --repo "$NOOBIFY_RELEASE_REPO" --title "noobify $version (experimental)" --notes-file "$notes" --prerelease --latest=false
         # Where copies with experimental updates on look: one standing release, whose
         # manifest each experimental version replaces.
         gh release view experimental --repo "$NOOBIFY_RELEASE_REPO" >/dev/null 2>&1 ||
             gh release create experimental --repo "$NOOBIFY_RELEASE_REPO" --prerelease --latest=false --title "Experimental updates" \
                 --notes "Where noobify copies with Settings > Experimental updates on look for the newest experimental version. The versions themselves are the releases marked experimental."
-        gh release upload experimental "$manifest" --repo "$NOOBIFY_RELEASE_REPO" --clobber
+        gh release upload experimental "dist/$latest" --repo "$NOOBIFY_RELEASE_REPO" --clobber
     else
-        gh release create "v$version" "$setup" "$update" "$zip" "$manifest" --repo "$NOOBIFY_RELEASE_REPO" --title "noobify $version" --notes-file "$notes"
+        gh release create "v$version" "$setup" "$update" "$zip" "dist/$latest" --repo "$NOOBIFY_RELEASE_REPO" --title "noobify $version" --notes-file "$notes"
     fi
-    # The source is marked at what was published.
-    git tag "v$version" 2>/dev/null || echo "(the tag v$version already exists)"
 fi
+# The source is marked at what was published.
+git tag "v$version" 2>/dev/null || echo "(the tag v$version already exists)"
