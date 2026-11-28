@@ -1674,8 +1674,10 @@ impl App {
         let view = self.view.1;
         let latest = self.history.first().map(|(at, _)| *at);
         let mut shown = self.arranged.of(&self.page.tracks, shown, &view, latest);
-        // A search's songs by where they're from: All (as it always was, SoundCloud's in
-        // their shelf below), or only YouTube's, SoundCloud's, or the records'.
+        // A search's songs by where they're from: All (every one, SoundCloud's after
+        // YouTube's and the records' in the search's own order, so a search only
+        // SoundCloud has an answer for doesn't show All as 0), or only YouTube's,
+        // SoundCloud's, or the records'.
         let searching = matches!(self.nav, Some(Nav::Search(_)));
         if !searching || self.search_tab.0 != self.visit {
             self.search_tab = (self.visit, 0);
@@ -1691,10 +1693,7 @@ impl App {
                 by_source[source_tab(&self.page.tracks[i]) as usize] += 1;
             }
             let tab = self.search_tab.1;
-            shown.retain(|&i| {
-                let of = source_tab(&self.page.tracks[i]);
-                if tab == 0 { of != 2 } else { of == tab }
-            });
+            shown = search_tab_shows(shown, tab, view.sort == crate::arrange::Sort::Own, |i| source_tab(&self.page.tracks[i]));
         }
         // All shows the first songs, then the albums, artists and playlists found, as
         // Spotify does: a list that went on loading forever kept them out of reach.
@@ -2298,7 +2297,7 @@ impl App {
                 // arrive seconds after the rest, a dot while they're on their way.
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    let all = by_source[0] + by_source[1] + by_source[3];
+                    let all = by_source.iter().sum::<usize>();
                     for (n, label) in [(0u8, "All"), (1, "YouTube"), (2, "SoundCloud"), (3, records_from)] {
                         let count = if n == 0 { all } else { by_source[n as usize] };
                         if n == 3 && count == 0 {
@@ -8552,6 +8551,19 @@ fn export_choices(ui: &mut Ui) -> Option<u8> {
 
 /// Where a song is from, for a list that holds songs from more than one place: the
 /// name, and the colour that place goes by.
+/// Which of a search's songs (`shown`, by index) a tab shows: All (0) every one, the
+/// rest only theirs (`tab_of`: 1 YouTube, 2 SoundCloud, 3 the records). In the search's
+/// own order (`own`), All puts SoundCloud's after the others, which lead as before; a
+/// sort the listener picked stands as picked.
+fn search_tab_shows(mut shown: Vec<usize>, tab: u8, own: bool, tab_of: impl Fn(usize) -> u8) -> Vec<usize> {
+    if tab != 0 {
+        shown.retain(|&i| tab_of(i) == tab);
+    } else if own {
+        shown.sort_by_key(|&i| tab_of(i) == 2);
+    }
+    shown
+}
+
 fn source_of(t: &Track) -> (&'static str, Color32) {
     use crate::arrange::Place;
     let place = Place::of(&t.uri);
@@ -9156,4 +9168,18 @@ fn the_visualiser_across_the_app_is_whole_at_every_step_between_its_depths() {
         let (behind, front) = wide_viz_depths(i as f32 / 100.0);
         assert!((behind + front - 1.0).abs() < 1e-6 && behind >= 0.0 && front >= 0.0, "{i}");
     }
+}
+
+/// Search's All tab: SoundCloud's songs too, after YouTube's and the records', so a
+/// search only SoundCloud answers shows them; the other tabs only their own.
+#[cfg(test)]
+#[test]
+fn search_s_all_tab_has_soundcloud_s_songs_after_the_rest() {
+    let of = [1u8, 2, 3, 2, 1];
+    let tab_of = |i: usize| of[i];
+    assert_eq!(search_tab_shows((0..5).collect(), 0, true, tab_of), [0, 2, 4, 1, 3]);
+    assert_eq!(search_tab_shows(vec![3, 1, 0], 0, false, tab_of), [3, 1, 0]);
+    assert_eq!(search_tab_shows((0..5).collect(), 2, true, tab_of), [1, 3]);
+    assert_eq!(search_tab_shows((0..5).collect(), 1, true, tab_of), [0, 4]);
+    assert_eq!(search_tab_shows(vec![1, 3], 0, true, tab_of), [1, 3]);
 }

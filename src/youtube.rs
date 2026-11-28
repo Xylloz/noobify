@@ -460,7 +460,7 @@ fn sound_key(fresh: bool) -> Option<String> {
     if cfg!(test) {
         return None;
     }
-    let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build());
+    let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))));
     let page = agent.get("https://soundcloud.com/").header("User-Agent", BROWSER).call().ok()?.body_mut().read_to_string().ok()?;
     // The key is in one of the site's own scripts, usually the last.
     let scripts: Vec<&str> = page.split("src=\"").skip(1).filter_map(|s| s.split('"').next()).filter(|u| u.starts_with("https://a-v2.sndcdn.com/assets/") && u.ends_with(".js")).collect();
@@ -494,7 +494,7 @@ fn sound_api_search(query: &str, count: usize) -> Option<Vec<(Track, u64)>> {
 /// couldn't be reached.
 fn sound_api(path: &str) -> Result<Value, String> {
     let pass = crate::limits::SOUNDCLOUD.gate().map_err(|no| no.to_string())?;
-    let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false).build());
+    let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false));
     let sep = if path.contains('?') { '&' } else { '?' };
     let url = |key: &str| format!("https://api-v2.soundcloud.com/{path}{sep}client_id={key}");
     let offline = |raw: &dyn std::fmt::Display| crate::said::with_details("Couldn't reach SoundCloud. Check that you're connected to the internet, then try again.", raw);
@@ -823,7 +823,7 @@ pub fn open(url: &str) -> Result<Lookup, String> {
     let long;
     let url = if url.contains("on.soundcloud.com/") {
         crate::limits::SOUNDCLOUD.gate().map_err(|no| no.to_string())?;
-        let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).build());
+        let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))));
         use ureq::ResponseExt;
         long = agent.get(url).call().map_err(|_| "That SoundCloud link couldn't be opened".to_owned())?.get_uri().to_string();
         long.split('?').next().unwrap_or(&long)
@@ -1350,7 +1350,9 @@ fn music_lists(lists: Vec<Card>) -> Vec<Card> {
         jobs.into_iter().map(|j| j.join().ok().flatten()).collect()
     });
     let music = music_among(&firsts.iter().flatten().cloned().collect::<Vec<_>>());
-    lists.into_iter().zip(firsts).filter(|(_, first)| first.as_ref().is_some_and(|f| music.contains(f))).map(|(l, _)| l).collect()
+    // (A list whose first video couldn't be found, its own cover and its browse failing,
+    // is unchecked: shown, as the music filter shows anything it couldn't check.)
+    lists.into_iter().zip(firsts).filter(|(_, first)| first.as_ref().is_none_or(|f| music.contains(f))).map(|(l, _)| l).collect()
 }
 
 fn long_card(t: &Track) -> Card {
@@ -1626,7 +1628,7 @@ fn home_shelves_now(seeds: &[Track]) -> HomeShelves {
         let mixes: Vec<_> = seeds.iter().take(5).map(|seed| s.spawn(|| music_only(video_of(seed).map(|id| mix(&id)).unwrap_or_default()))).collect();
         let long: Vec<_> = subjects.iter().take(5).map(|about| s.spawn(move || long_mixes(about))).collect();
         let lists: Vec<_> = subjects.iter().map(|about| s.spawn(move || playlists(about))).collect();
-        let more = s.spawn(|| saved.last().map(|last| (last.name.clone(), music_only(mix(last.uri.trim_start_matches("youtube:"))))));
+        let more = s.spawn(|| more_like(&saved).map(|last| (last.name.clone(), music_only(mix(last.uri.trim_start_matches("youtube:"))))));
         let mixes: Vec<Vec<Track>> = mixes.into_iter().map(|j| j.join().unwrap_or_default()).collect();
         // The mixes take turns; one song per artist, and none by artists just played.
         let mut artists = std::collections::HashSet::new();
@@ -1809,6 +1811,13 @@ fn times_file() -> std::path::PathBuf {
 }
 
 static TIMES: crate::store::Store<std::collections::HashMap<String, u64>> = crate::store::Store::new(times_file, "when your songs were liked");
+
+/// The song Home's "More like" shelf starts from: the newest liked here (`saved` is
+/// newest first) that YouTube or SoundCloud plays. A record (`deezer:`, `discogs:`) or a
+/// song on this PC has no video to start a mix from.
+fn more_like(saved: &[Track]) -> Option<&Track> {
+    saved.iter().find(|t| is_video(&t.uri) || is_sound(&t.uri))
+}
 
 pub fn saved() -> Vec<Track> {
     SAVED.read(Vec::clone)
@@ -2144,7 +2153,7 @@ pub(crate) fn ask_youtube(pass: &crate::limits::Pass, url: &str, body: Option<&V
         }
         return None;
     }
-    let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(secs))).http_status_as_error(false).build());
+    let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(secs))).http_status_as_error(false));
     let mut answer = match body {
         Some(body) => agent.post(url).send_json(body),
         None => agent.get(url).call(),
@@ -2343,7 +2352,7 @@ pub(crate) fn sound_probe(_: &crate::limits::Pass) -> crate::limits::Probe {
         return Probe::NoAnswer;
     }
     let Some(key) = sound_key(false) else { return Probe::NoAnswer };
-    let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false).build());
+    let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(8))).http_status_as_error(false));
     match agent.get(&format!("https://api-v2.soundcloud.com/search/tracks?q=music&limit=1&client_id={key}")).header("User-Agent", BROWSER).call() {
         Ok(r) if r.status().as_u16() == 429 => Probe::Refused(retry_after(&r)),
         // (A key it has since changed is read again by the next search.)
@@ -5930,5 +5939,21 @@ mod channel_tests {
         assert_eq!(c.art.as_deref(), Some("https://i1.sndcdn.com/avatars-abc-t500x500.jpg"));
         assert!(c.banner.is_some());
         assert_eq!(c.tracks[0].channel, "https://soundcloud.com/someone");
+    }
+}
+
+#[cfg(test)]
+mod more_like_tests {
+    use super::*;
+
+    /// "More like" starts from the newest song liked (the list's first), passing over
+    /// records and songs on this PC, which no mix can start from.
+    #[test]
+    fn more_like_starts_from_the_newest_liked_song_youtube_or_soundcloud_plays() {
+        let t = |uri: &str| Track { uri: uri.into(), ..Default::default() };
+        let saved = [t("deezer:1"), t("local:C:/a.mp3"), t("discogs:2"), t("youtube:newer000001"), t("youtube:older000001")];
+        assert_eq!(more_like(&saved).map(|t| t.uri.as_str()), Some("youtube:newer000001"));
+        assert_eq!(more_like(&[t("soundcloud:9"), t("youtube:x")]).map(|t| t.uri.as_str()), Some("soundcloud:9"));
+        assert!(more_like(&[t("deezer:1")]).is_none());
     }
 }

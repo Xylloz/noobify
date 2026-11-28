@@ -75,7 +75,19 @@ impl Play {
 }
 
 fn file() -> std::path::PathBuf {
+    // (A test run of its own keeps its plays apart from every other's: see
+    // `limits::Tag::run`. One without plays the shared log, as before.)
+    #[cfg(test)]
+    if crate::limits::tag().run != 0 {
+        return config::dir().join(format!("plays-{}.jsonl", crate::limits::tag().run));
+    }
     config::dir().join("plays.jsonl")
+}
+
+/// Where this run's plays are logged (see `file`), for the tests.
+#[cfg(test)]
+pub(crate) fn file_for_tests() -> std::path::PathBuf {
+    file()
 }
 
 /// The artist a listen is logged under: the first credited. A song that gives its

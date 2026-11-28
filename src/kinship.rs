@@ -356,7 +356,9 @@ impl Book {
                 Member { id: s.account.id.clone(), page: s.page.clone(), name: s.account.name.trim_end_matches(" - Topic").to_owned(), art: s.art.clone(), rank: rank(s.account.platform, s.account.kind), why }
             })
             .collect();
-        out.sort_by_key(|m| m.rank);
+        // (Accounts of one rank in id order: which comes first is the artist's key, see
+        // `key`, and it must be the same whichever of their accounts is asked about.)
+        out.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.id.cmp(&b.id)));
         out
     }
 
@@ -579,6 +581,18 @@ mod tests {
         assert_eq!(g[1].why, "4 of the same songs");
         // Opened from the catalogue's side, the same artist, Spotify still first.
         assert_eq!(b.group("deezer:7", &Splits::default())[0].page, SPOTIFY);
+    }
+
+    /// Two catalogue entries of one artist, of the same rank: one key whichever is asked.
+    #[test]
+    fn accounts_of_one_rank_give_one_key_from_either_side() {
+        let mut b = Book::default();
+        b.note(seen("deezer:7", "Bloom", None, &songs("Bloom", 5), 1));
+        b.note(seen("deezer:3", "Bloom", None, &songs("Bloom", 4), 1));
+        let (one, other) = (b.group("deezer:7", &Splits::default()), b.group("deezer:3", &Splits::default()));
+        assert_eq!(one.len(), 2);
+        assert_eq!(one[0].id, other[0].id);
+        assert_eq!(b.key("deezer:7", &Splits::default()), b.key("deezer:3", &Splits::default()));
     }
 
     #[test]

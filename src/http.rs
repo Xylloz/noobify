@@ -20,13 +20,29 @@ const WHOLE: Duration = Duration::from_secs(20);
 /// the same site twice doesn't connect twice.
 pub fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| agent_with(ureq::Agent::config_builder().timeout_connect(Some(CONNECT)).timeout_global(Some(WHOLE)).build()))
+    AGENT.get_or_init(|| agent_with(ureq::Agent::config_builder().timeout_connect(Some(CONNECT)).timeout_global(Some(WHOLE))))
 }
 
 /// A client of these settings. Every client is made here, for how it looks names up
-/// (see `Lookup`).
-pub fn agent_with(config: ureq::config::Config) -> ureq::Agent {
-    ureq::Agent::with_parts(config, Watch(DefaultConnector::new()), Lookup { probe: false })
+/// (see `Lookup`) and for what it may ask while offline (see `Gate`).
+pub fn agent_with(config: ureq::config::ConfigBuilder<ureq::typestate::AgentScope>) -> ureq::Agent {
+    ureq::Agent::with_parts(config.middleware(Gate).build(), Watch(DefaultConnector::new()), Lookup { probe: false })
+}
+
+/// Every request to the internet passes here, one over a connection kept open from
+/// before as much as one that opens a new one: while `net` says nothing goes out
+/// (offline, working offline, a sealed test run), a site other than this PC's own is
+/// refused at once, unasked (see `offline`). (Kept at the lookup alone, a connection
+/// still open from just before "Work offline" was turned on carried requests on.)
+struct Gate;
+
+impl ureq::middleware::Middleware for Gate {
+    fn handle(&self, request: ureq::http::Request<ureq::SendBody>, next: ureq::middleware::MiddlewareNext) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+        if !crate::net::allows(request.uri().host().unwrap_or_default()) {
+            return Err(offline());
+        }
+        next.handle(request)
+    }
 }
 
 /// The one client that asks while offline: `net`'s own check of whether the internet
@@ -74,9 +90,7 @@ pub fn post(url: &str) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
 /// lookup with a time limit, which every request here has, and each thread that comes
 /// and goes leaves memory behind.
 ///
-/// Every request to the internet starts here, so here is where being offline is kept
-/// to: while `net` says nothing goes out (offline, working offline, a sealed test run),
-/// a site other than this PC's own is refused at once, unasked (see `offline`).
+/// (Being offline is kept to by `Gate`, which every request passes, before this.)
 #[derive(Debug)]
 struct Lookup {
     /// `net`'s own check, the one request that goes while offline.
@@ -93,9 +107,6 @@ impl Resolver for Lookup {
         let bad = || ureq::Error::BadUri(uri.to_string());
         let addr = DefaultResolver::host_and_port(uri.scheme().ok_or_else(bad)?, uri.authority().ok_or_else(bad)?).ok_or_else(bad)?;
         let host = uri.host().unwrap_or_default().to_owned();
-        if !self.probe && !crate::net::allows(&host) {
-            return Err(offline());
-        }
         let found = match self.look_up(addr, timeout) {
             Ok(found) => found,
             Err(e) => {
@@ -132,6 +143,43 @@ impl Lookup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request over a connection kept open from before is refused while this thread
+    /// is offline as much as one over a new one: the gate is passed by every request,
+    /// not only those that look a name up.
+    #[test]
+    fn a_kept_connection_carries_nothing_while_offline() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = served.clone();
+        std::thread::spawn(move || {
+            for stream in server.incoming().take(1) {
+                let mut stream = stream.unwrap();
+                let mut buf = [0u8; 2048];
+                // (One connection, kept open: every request on it is answered.)
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok");
+                }
+            }
+        });
+        let agent = agent_with(ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(5))));
+        // "localhost" stands in for a site: this PC's own addresses always pass, so the
+        // gate is asked about a name `net` refuses below.
+        let url = format!("http://localhost:{port}/");
+        assert_eq!(agent.get(&url).call().unwrap().body_mut().read_to_string().unwrap(), "ok");
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+        crate::net::offline_here();
+        crate::net::refuse_loopback_here();
+        let refused = agent.get(&url).call();
+        assert!(matches!(&refused, Err(ureq::Error::Io(e)) if e.to_string().contains(crate::net::OFFLINE)), "{refused:?}");
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 
     /// Names looked up again and again, as every request does: found as ureq finds
     /// them, without a new thread each time.

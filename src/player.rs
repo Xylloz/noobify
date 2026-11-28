@@ -1627,34 +1627,34 @@ impl PlayerHandle {
     pub fn artist(&self, id: &str) -> Result<Artist, String> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.tx.send(Cmd::Artist(id.to_owned(), tx)).map_err(|e| e.to_string())?;
-        rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| "Spotify did not answer".to_owned())?
+        rx.recv_timeout(META_WITHIN).map_err(|_| "Spotify did not answer".to_owned())?
     }
 
     /// The artists listened to alongside this one (`named` is `Artist::related`).
     pub fn similar(&self, id: &str, named: Vec<(String, String)>) -> Result<Vec<Card>, String> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.tx.send(Cmd::Similar(id.to_owned(), named, tx)).map_err(|e| e.to_string())?;
-        rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| "Spotify did not answer".to_owned())?
+        rx.recv_timeout(META_WITHIN).map_err(|_| "Spotify did not answer".to_owned())?
     }
 
     /// The releases with these ids, in that order, each with its year and kind.
     pub fn albums(&self, ids: &[String]) -> Result<Vec<Card>, String> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.tx.send(Cmd::Albums(ids.to_vec(), tx)).map_err(|e| e.to_string())?;
-        rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| "Spotify did not answer".to_owned())?
+        rx.recv_timeout(META_WITHIN).map_err(|_| "Spotify did not answer".to_owned())?
     }
 
     pub fn album(&self, id: &str) -> Result<Album, String> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.tx.send(Cmd::Album(id.to_owned(), tx)).map_err(|e| e.to_string())?;
-        rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| "Spotify did not answer".to_owned())?
+        rx.recv_timeout(META_WITHIN).map_err(|_| "Spotify did not answer".to_owned())?
     }
 
     /// An artist's albums and singles, newest first, through the playback session.
     pub fn releases(&self, id: &str, most: usize) -> Result<Vec<Card>, String> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.tx.send(Cmd::Releases(id.to_owned(), most, tx)).map_err(|e| e.to_string())?;
-        rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(|_| "Spotify did not answer".to_owned())?
+        rx.recv_timeout(META_WITHIN).map_err(|_| "Spotify did not answer".to_owned())?
     }
 
     pub fn radio(&self, uri: &str) -> Result<Vec<Track>, String> {
@@ -1663,6 +1663,10 @@ impl PlayerHandle {
         rx.recv_timeout(std::time::Duration::from_secs(25)).map_err(|_| "Spotify radio did not answer".to_owned())?
     }
 }
+
+/// How long the player's callers wait for a page read through Spotify's session (an
+/// artist, an album, a station): as long as each waits for its answer.
+const META_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
 
 struct Engine {
     tx: UnboundedSender<Cmd>,
@@ -1842,24 +1846,14 @@ impl Engine {
                 let session = self.connect().await.and_then(|_| self.session.clone().ok_or("Not connected to Spotify".to_owned()));
                 let _ = reply.send(session.map(|s| (s, tokio::runtime::Handle::current())));
             }
-            Cmd::Artist(id, reply) => {
-                let _ = reply.send(self.artist(&id).await);
-            }
-            Cmd::Similar(id, named, reply) => {
-                let _ = reply.send(self.similar(&id, named).await);
-            }
-            Cmd::Albums(ids, reply) => {
-                let _ = reply.send(self.albums(&ids, false).await);
-            }
-            Cmd::Album(id, reply) => {
-                let _ = reply.send(self.album(&id).await);
-            }
-            Cmd::Releases(id, most, reply) => {
-                let _ = reply.send(self.releases(&id, most).await);
-            }
-            Cmd::Radio(uri, reply) => {
-                let _ = reply.send(self.radio(&uri).await);
-            }
+            // Spotify's pages are read beside the loop (see `aside`): one slow to answer
+            // never holds up Play, Pause, a seek or the end of a song.
+            Cmd::Artist(id, reply) => self.aside(reply, move |s| async move { Self::artist(s, &id).await }).await,
+            Cmd::Similar(id, named, reply) => self.aside(reply, move |s| async move { Self::similar(s, &id, named).await }).await,
+            Cmd::Albums(ids, reply) => self.aside(reply, move |s| async move { Self::albums(s, &ids, false).await }).await,
+            Cmd::Album(id, reply) => self.aside(reply, move |s| async move { Self::album(s, &id).await }).await,
+            Cmd::Releases(id, most, reply) => self.aside(reply, move |s| async move { Self::releases(s, &id, most).await }).await,
+            Cmd::Radio(uri, reply) => self.aside(reply, move |s| async move { Self::radio(&s, &uri).await }).await,
             Cmd::Yt(number, ev) => self.youtube_event(number, ev),
             Cmd::Overdue(n, _) if self.waiting != Some(n) || n != self.loads.load(Ordering::SeqCst) => {}
             Cmd::Overdue(_, last) => {
@@ -2198,7 +2192,11 @@ impl Engine {
         // way (see `dig::radio`).
         // Offline (see `net`), songs on this PC alone, like this one (`dig::from_this_pc`).
         let offline = !crate::net::may(crate::net::Turn::Autoplay);
-        let spotify = if cur.uri.starts_with("spotify:track:") && !offline { self.radio(&cur.uri).await.unwrap_or_default() } else { Vec::new() };
+        // (Its station is read on the worker too, not in the loop: see `aside`.)
+        let station = match cur.uri.starts_with("spotify:track:") && !offline {
+            true => self.spotify().await.ok().map(|session| (session, tokio::runtime::Handle::current())),
+            false => None,
+        };
         // YouTube's answer takes a few seconds; the player must stay responsive.
         let (state, notify, tx) = (self.state.clone(), self.notify.clone(), self.tx.clone());
         crate::pool::spawn(move || {
@@ -2206,6 +2204,7 @@ impl Engine {
                 if offline {
                     return crate::dig::from_this_pc(&cur);
                 }
+                let spotify = station.map_or_else(Vec::new, |(session, runtime)| runtime.block_on(async { tokio::time::timeout(META_WITHIN, Self::radio(&session, &cur.uri)).await }).ok().and_then(Result::ok).unwrap_or_default());
                 let similar = if youtube::is_track(&cur.uri) { crate::dig::similar(&cur) } else { spotify };
                 crate::dig::radio(&cur, similar)
             }))
@@ -2245,20 +2244,41 @@ impl Engine {
     }
 
     /// The session, and an artist as it describes one.
-    async fn told(&mut self, id: &str) -> Result<(Session, librespot_metadata::Artist), String> {
-        self.connect().await?;
-        let session = self.session.clone().ok_or("Not connected to Spotify")?;
+    async fn told(session: &Session, id: &str) -> Result<librespot_metadata::Artist, String> {
         let uri = SpotifyUri::from_uri(&format!("spotify:artist:{id}")).map_err(|e| e.to_string())?;
-        let artist = librespot_metadata::Artist::get(&session, &uri).await.map_err(|e| e.to_string())?;
-        Ok((session, artist))
+        librespot_metadata::Artist::get(session, &uri).await.map_err(|e| e.to_string())
+    }
+
+    /// The live session, connecting first if need be.
+    async fn spotify(&mut self) -> Result<Session, String> {
+        self.connect().await?;
+        self.session.clone().ok_or_else(|| "Not connected to Spotify".to_owned())
+    }
+
+    /// Answers `reply` with what `ask` reads through the session, on a task of its own
+    /// rather than in the loop, given as long as the asker waits for it (`META_WITHIN`).
+    /// Only connecting, which playing needs as much, is waited for here.
+    async fn aside<T: Send + 'static, F: Future<Output = Result<T, String>> + Send + 'static>(&mut self, reply: std::sync::mpsc::Sender<Result<T, String>>, ask: impl FnOnce(Session) -> F) {
+        let session = match self.spotify().await {
+            Ok(session) => session,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return;
+            }
+        };
+        let job = ask(session);
+        tokio::spawn(async move {
+            let got = tokio::time::timeout(META_WITHIN, job).await.unwrap_or_else(|_| Err("Spotify did not answer".to_owned()));
+            let _ = reply.send(got);
+        });
     }
 
     /// An artist read through the playback session: the picture, the most played songs
     /// and every release by id (Spotify's Web API no longer gives these to apps like
     /// this one). The releases are only listed here; `albums` looks them up.
-    async fn artist(&mut self, id: &str) -> Result<Artist, String> {
+    async fn artist(session: Session, id: &str) -> Result<Artist, String> {
         use librespot_metadata::artist::ActivityPeriod;
-        let (session, artist) = self.told(id).await?;
+        let artist = Self::told(&session, id).await?;
         let top: Vec<SpotifyUri> = artist.top_tracks.for_country(&session.country()).0.into_iter().take(10).collect();
         let since = artist.activity_periods.0.iter().map(|p| match p {
             ActivityPeriod::Decade(decade) => *decade,
@@ -2278,12 +2298,10 @@ impl Engine {
     /// what the artist's own entry lists. Spotify no longer fills that in; the
     /// artist's radio station is built from them, so the other artists on it stand
     /// in for that list.
-    async fn similar(&mut self, id: &str, named: Vec<(String, String)>) -> Result<Vec<Card>, String> {
-        self.connect().await?;
-        let session = self.session.clone().ok_or("Not connected to Spotify")?;
+    async fn similar(session: Session, id: &str, named: Vec<(String, String)>) -> Result<Vec<Card>, String> {
         let mut similar = named;
         if similar.is_empty() {
-            for t in self.radio(&format!("spotify:artist:{id}")).await.unwrap_or_default() {
+            for t in Self::radio(&session, &format!("spotify:artist:{id}")).await.unwrap_or_default() {
                 if !t.artist_id.is_empty() && t.artist_id != id && !similar.iter().any(|s| s.1 == t.artists) {
                     similar.push((t.artist_id, t.artists));
                 }
@@ -2307,10 +2325,8 @@ impl Engine {
     /// These releases with their names and covers, in the order asked for. Under its
     /// name each says when it came out and what it is, as on an artist's page; with
     /// `by`, who made it instead.
-    async fn albums(&mut self, ids: &[String], by: bool) -> Result<Vec<Card>, String> {
+    async fn albums(session: Session, ids: &[String], by: bool) -> Result<Vec<Card>, String> {
         use librespot_metadata::album::AlbumType;
-        self.connect().await?;
-        let session = self.session.clone().ok_or("Not connected to Spotify")?;
         let mut jobs = tokio::task::JoinSet::new();
         for (i, id) in ids.iter().cloned().enumerate() {
             let session = session.clone();
@@ -2345,20 +2361,18 @@ impl Engine {
 
     /// An artist's latest albums and singles (`most` of each), newest first, each
     /// saying who made it.
-    async fn releases(&mut self, id: &str, most: usize) -> Result<Vec<Card>, String> {
-        let (_, artist) = self.told(id).await?;
+    async fn releases(session: Session, id: &str, most: usize) -> Result<Vec<Card>, String> {
+        let artist = Self::told(&session, id).await?;
         let ids: Vec<String> = [&artist.albums, &artist.singles].into_iter().flat_map(|group| listed(group).into_iter().take(most)).collect();
-        let mut cards = self.albums(&ids, true).await?;
+        let mut cards = Self::albums(session, &ids, true).await?;
         cards.sort_by(|a, b| b.date.cmp(&a.date));
         cards.dedup_by(|a, b| a.id == b.id);
         Ok(cards)
     }
 
     /// An album and its songs through the playback session, for when the Web API refuses.
-    async fn album(&mut self, id: &str) -> Result<Album, String> {
+    async fn album(session: Session, id: &str) -> Result<Album, String> {
         use librespot_metadata::Metadata;
-        self.connect().await?;
-        let session = self.session.clone().ok_or("Not connected to Spotify")?;
         let uri = SpotifyUri::from_uri(&format!("spotify:album:{id}")).map_err(|e| e.to_string())?;
         let album = librespot_metadata::Album::get(&session, &uri).await.map_err(|e| e.to_string())?;
         let uris: Vec<SpotifyUri> = album.tracks().cloned().collect();
@@ -2375,9 +2389,7 @@ impl Engine {
         Ok(Album { card, tracks })
     }
 
-    async fn radio(&mut self, uri: &str) -> Result<Vec<Track>, String> {
-        self.connect().await?;
-        let session = self.session.clone().ok_or("Not connected to Spotify")?;
+    async fn radio(session: &Session, uri: &str) -> Result<Vec<Track>, String> {
         let bytes = session
             .spclient()
             .get_apollo_station("tracks", uri, Some(50), Vec::new(), false)

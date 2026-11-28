@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 /// Must be registered as a redirect URI on the user's Spotify developer app.
 pub const REDIRECT_URI: &str = "http://127.0.0.1:8989/login";
 
+/// Read-only, besides playing: noobify changes nothing on the Spotify account (a song
+/// liked here is liked here, see `App::set_liked`; nothing is added to its playlists or
+/// sent to its other players), so it asks to change nothing.
 const SCOPES: &[&str] = &[
     "streaming",
     "user-read-private",
@@ -15,11 +18,7 @@ const SCOPES: &[&str] = &[
     "user-read-recently-played",
     "user-top-read",
     "user-follow-read",
-    "user-library-modify",
-    "playlist-modify-public",
-    "playlist-modify-private",
     "user-read-playback-state",
-    "user-modify-playback-state",
 ];
 
 /// Signing in as Spotify's own player, the way the playback session already does:
@@ -142,5 +141,15 @@ impl Auth {
         let old = tok.refresh.clone();
         *tok = Self::store(t, &old);
         Ok(tok.access.clone())
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    /// Nothing asked of Spotify changes the account: no scope that would let it.
+    #[test]
+    fn only_reading_and_playing_is_asked_for() {
+        assert!(super::SCOPES.iter().all(|s| !s.contains("modify")), "{:?}", super::SCOPES);
+        assert!(super::SCOPES.contains(&"streaming") && super::SCOPES.contains(&"user-library-read"));
     }
 }
