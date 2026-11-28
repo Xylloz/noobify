@@ -6,6 +6,21 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0-beta.15
+
+Audio and the visualiser now follow speaker and headphone switches seamlessly, Aurora is the default look, and playlist sharing is fixed.
+
+### Improved
+- **Visualiser**: It keeps moving when you change speakers or headphones, and now works for Spotify songs. It follows only noobify's own sound, not other apps, and shows on PCs where it was hidden because the sound device couldn't be listened to.
+- **Transitions and layout**: Opening Now Playing eases cleanly over the page without flashing, and compact windows no longer clip or overlap controls.
+
+### Changed
+- **Default look**: Aurora is now the default visualiser look for fresh setups and the Default preset.
+
+### Fixed
+- **Spotify**: Songs no longer play silently after you change speakers or headphones; sound moves to the new device.
+- **Sharing**: Sharing a playlist works again, and when it fails it says why.
+
 ## 0.5.0-beta.14
 
 Share a playlist by link or as a folder, switch between a song and its video without a break, and a smarter shuffle.
