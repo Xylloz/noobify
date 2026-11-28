@@ -4,9 +4,10 @@
 # kept copy and asks nothing online (--home-kept). The hour of YouTube checks starts
 # with 40 of 60 spent, so nothing but the song playing may check (the rest stop at 20
 # left), and its 40 background downloads begun (none start during the run).
-# Sealed unless --net is given. Run from target/clips12-data, beside run.sh (one offscreen
+# Sealed unless --net is given. CLIPS_DATA names the folder holding run.sh (one offscreen
 # run of the dev build in a fresh temp profile, deleted after) and seedv (the demo profile).
-cd /mnt/c/Users/me/Documents/Repos/Noobify/.claude/worktrees/clips12/target/clips12-data
+HERE=$(cd "$(dirname "$0")" && pwd)
+cd "${CLIPS_DATA:?set CLIPS_DATA to the folder holding run.sh and seedv}" || exit 1
 name=$1; theme=$2; size=$3; px=$4; clicks=$5; presses=$6; net=$7
 rm -rf seedt; cp -r seedv seedt
 now=$(date +%s)
@@ -28,7 +29,7 @@ for t in json.load(open(P+'/youtube.json')):
         artist=', '.join(names) if names else t['artists']
         open(f'{P}/songbank/{k}.q','w',encoding='utf-8').write(f"m2 {artist} - {t['name']}")
 EOF
-if [ -n "$net" ]; then echo "$(date -Is) youtube noobify --net run $name (video clip, Theater; every ask traced as 'youtube ask: <kind>')" >> ../../site/tools/clips12-network.log; fi
+if [ -n "$net" ]; then echo "$(date -Is) youtube noobify --net run $name (video clip, Theater; every ask traced as 'youtube ask: <kind>')" >> "$HERE/clips12-network.log"; fi
 PROFILE=$PWD/seedt LIMIT=150 bash run.sh $name $net --home-kept --trace --size $size --pixels $px --theme $theme --record @RUNS@ 24 32 7 \
   --clicks "$clicks" --presses "$presses" \
   --speed '@RUNS@\speed.json' "Queue=-;Liked Songs=liked:2000;a=-;Song=sound;Its video=+video;b=-;c=-"
