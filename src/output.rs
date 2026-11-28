@@ -40,38 +40,66 @@ pub struct Output {
     _stream: cpal::Stream,
 }
 
-/// What Windows calls the speakers it plays through now.
-fn default_name() -> Option<String> {
-    cpal::default_host().default_output_device()?.name().ok()
+/// Some speakers, told apart by Windows' own id for them. (Not by name: two can share
+/// one, and cpal's reading of it can panic while a device is being plugged in or out.)
+enum Speakers {
+    Device(cpal::Device),
+    #[cfg(test)]
+    Named(&'static str),
 }
 
-/// Whether sound now goes to other speakers than the ones opened. (A name that could
-/// not be read says nothing either way.)
-fn moved(opened: Option<&str>, now: Option<&str>) -> bool {
-    matches!((opened, now), (Some(a), Some(b)) if a != b)
+impl Speakers {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            #[cfg(windows)]
+            (Self::Device(a), Self::Device(b)) => match (a.as_inner(), b.as_inner()) {
+                (cpal::platform::DeviceInner::Wasapi(a), cpal::platform::DeviceInner::Wasapi(b)) => a == b,
+                // (Told apart only under WASAPI; elsewhere no change is seen.)
+                #[allow(unreachable_patterns)]
+                _ => true,
+            },
+            #[cfg(not(windows))]
+            (Self::Device(_), Self::Device(_)) => true,
+            #[cfg(test)]
+            (Self::Named(a), Self::Named(b)) => a == b,
+            #[cfg(test)]
+            _ => true,
+        }
+    }
+}
+
+/// The speakers Windows plays through now.
+fn default_speakers() -> Option<Speakers> {
+    cpal::default_host().default_output_device().map(Speakers::Device)
+}
+
+/// Whether sound now goes to other speakers than the ones opened. (With either not
+/// known, nothing is said either way.)
+fn moved(opened: Option<&Speakers>, now: Option<&Speakers>) -> bool {
+    matches!((opened, now), (Some(a), Some(b)) if !a.same(b))
 }
 
 /// Looks, about once a second, whether the default speakers are still the ones
 /// opened: Windows reports no stream error when only the default changes, and the old
 /// ones would go on being played to.
 struct Watch {
-    opened: Option<String>,
+    opened: Option<Speakers>,
     every: Duration,
     asked: std::cell::Cell<Instant>,
 }
 
 impl Watch {
-    fn new(opened: Option<String>) -> Self {
+    fn new(opened: Option<Speakers>) -> Self {
         Self { opened, every: Duration::from_secs(1), asked: std::cell::Cell::new(Instant::now()) }
     }
 
-    /// `now` names the default speakers; it is asked only when a look is due.
-    fn moved(&self, now: impl FnOnce() -> Option<String>) -> bool {
+    /// `now` gives the default speakers; it is asked only when a look is due.
+    fn moved(&self, now: impl FnOnce() -> Option<Speakers>) -> bool {
         if self.asked.get().elapsed() < self.every {
             return false;
         }
         self.asked.set(Instant::now());
-        moved(self.opened.as_deref(), now().as_deref())
+        moved(self.opened.as_ref(), now().as_ref())
     }
 }
 
@@ -100,7 +128,7 @@ impl Output {
         let device = cpal::default_host().default_output_device().ok_or("No audio output device")?;
         let config = device.default_output_config().map_err(|e| e.to_string())?;
         let (rate, channels) = (config.sample_rate().0, config.channels() as usize);
-        let watch = Watch::new(device.name().ok());
+        let watch = Watch::new(Some(Speakers::Device(device.clone())));
         let shared = Arc::new(Shared { queue: Mutex::new(VecDeque::new()), paused: AtomicBool::new(false), broken: AtomicBool::new(false), volume, dry: AtomicU64::new(0), begun: AtomicBool::new(false) });
         let (fill, fail) = (shared.clone(), shared.clone());
         let on_error = move |_| fail.broken.store(true, Ordering::Relaxed);
@@ -223,7 +251,7 @@ impl Output {
     /// Counts the speakers as gone once Windows plays through others (looked at about
     /// once a second), so they are opened again just as after a stream error.
     pub fn watch(&self) {
-        if self.watch.moved(default_name) {
+        if self.watch.moved(default_speakers) {
             crate::trace("audio: the default speakers changed");
             self.shared.broken.store(true, Ordering::Relaxed);
         }
@@ -243,6 +271,14 @@ struct Fed {
     queue: Mutex<VecDeque<f32>>,
     /// Set when the device goes away, the default device changed, or it stopped taking sound.
     broken: AtomicBool,
+    /// Set once the device has taken queued sound: these speakers do play.
+    heard: AtomicBool,
+}
+
+impl Fed {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { queue: Mutex::new(VecDeque::new()), broken: AtomicBool::new(false), heard: AtomicBool::new(false) })
+    }
 }
 
 /// Spotify's stereo sound (44.1 kHz) brought to the device's rate, on straight lines
@@ -286,8 +322,8 @@ struct Line {
 }
 
 impl Line {
-    fn new(rate: u32, name: Option<String>, stream: Option<cpal::Stream>, fed: Arc<Fed>) -> Self {
-        Self { fed, resample: Resample::new(rate), room: rate as usize, watch: Watch::new(name), _stream: stream }
+    fn new(rate: u32, speakers: Option<Speakers>, stream: Option<cpal::Stream>, fed: Arc<Fed>) -> Self {
+        Self { fed, resample: Resample::new(rate), room: rate as usize, watch: Watch::new(speakers), _stream: stream }
     }
 
     /// Opens the default speakers as they are now.
@@ -295,8 +331,7 @@ impl Line {
         let device = cpal::default_host().default_output_device().ok_or("No audio output device")?;
         let config = device.default_output_config().map_err(|e| e.to_string())?;
         let (rate, channels) = (config.sample_rate().0, config.channels() as usize);
-        let name = device.name().ok();
-        let fed = Arc::new(Fed { queue: Mutex::new(VecDeque::new()), broken: AtomicBool::new(false) });
+        let fed = Fed::new();
         fn build<T: cpal::SizedSample + cpal::FromSample<f32>>(device: &cpal::Device, config: &cpal::StreamConfig, channels: usize, fed: Arc<Fed>) -> Result<cpal::Stream, cpal::BuildStreamError> {
             let fail = fed.clone();
             device.build_output_stream(
@@ -305,14 +340,17 @@ impl Line {
                     // (A test run plays everything, but silently.)
                     let silent = crate::offscreen();
                     let mut queue = fed.queue.locked();
+                    if !queue.is_empty() {
+                        fed.heard.store(true, Ordering::Relaxed);
+                    }
                     for frame in out.chunks_mut(channels) {
                         let (l, r) = (queue.pop_front().unwrap_or(0.0), queue.pop_front().unwrap_or(0.0));
                         if silent { place(frame, 0.0, 0.0) } else { place(frame, l, r) }
                     }
                 },
                 move |e| {
-                    crate::trace(&format!("spotify: stream error: {e}"));
                     fail.broken.store(true, Ordering::Relaxed);
+                    crate::trace(&format!("spotify: stream error: {e}"));
                 },
                 None,
             )
@@ -327,18 +365,22 @@ impl Line {
         }
         .map_err(|e| e.to_string())?;
         stream.play().map_err(|e| e.to_string())?;
-        crate::trace(&format!("spotify: speakers opened: {} at {rate} Hz", name.as_deref().unwrap_or("(no name)")));
-        Ok(Self::new(rate, name, Some(stream), fed))
+        crate::trace(&format!("spotify: speakers opened at {rate} Hz, {channels} channels"));
+        Ok(Self::new(rate, Some(Speakers::Device(device)), Some(stream), fed))
     }
 
     /// Whether these speakers can no longer be played to: a stream error, or the
     /// default device is another now.
-    fn gone(&self, now: &dyn Fn() -> Option<String>) -> bool {
-        if self.watch.moved(now) {
-            crate::trace("spotify: the default speakers changed");
-            self.fed.broken.store(true, Ordering::Relaxed);
+    fn gone(&self, now: &dyn Fn() -> Option<Speakers>) -> bool {
+        if self.fed.broken.load(Ordering::Relaxed) {
+            return true;
         }
-        self.fed.broken.load(Ordering::Relaxed)
+        let moved = self.watch.moved(now);
+        if moved {
+            self.fed.broken.store(true, Ordering::Relaxed);
+            crate::trace("spotify: the default speakers changed");
+        }
+        moved
     }
 }
 
@@ -348,15 +390,19 @@ impl Line {
 pub struct SpotifySink {
     line: Option<Line>,
     open: Box<dyn FnMut() -> Result<Line, String>>,
-    /// Names the default speakers.
-    now: Box<dyn Fn() -> Option<String>>,
+    /// Gives the default speakers.
+    now: Box<dyn Fn() -> Option<Speakers>>,
     /// Speakers that take nothing for this long while sound waits count as gone.
     stall: Duration,
+    /// The speakers in `line` were opened because the ones before went away, and have
+    /// not been heard yet. If these go away unheard too, opening more would go on for
+    /// ever (each takes half a second of sound before it shows): the write fails instead.
+    reopened_unheard: bool,
 }
 
 impl SpotifySink {
     pub fn new() -> Self {
-        Self { line: None, open: Box::new(Line::open), now: Box::new(default_name), stall: Duration::from_secs(2) }
+        Self { line: None, open: Box::new(Line::open), now: Box::new(default_speakers), stall: Duration::from_secs(2), reopened_unheard: false }
     }
 
     fn reopen(&mut self, why: &str) -> Result<(), String> {
@@ -367,16 +413,24 @@ impl SpotifySink {
     }
 
     /// Queues stereo samples at Spotify's rate, waiting while the queue is full. Speakers
-    /// that went away are opened again, once; it never waits on ones that take nothing.
+    /// that went away are opened again, but not a second time before any were heard:
+    /// then it fails (and librespot pauses). It never waits on ones that take nothing.
     fn put(&mut self, samples: &[f32]) -> Result<(), String> {
-        let mut reopened = false;
         'line: loop {
-            if self.line.as_ref().is_none_or(|line| line.gone(&*self.now)) {
-                if reopened {
-                    return Err("the speakers went away again".into());
+            match &self.line {
+                Some(line) if line.gone(&*self.now) => {
+                    if line.fed.heard.load(Ordering::Relaxed) {
+                        self.reopened_unheard = false;
+                    }
+                    if self.reopened_unheard {
+                        crate::trace("spotify: the speakers opened again went away unheard too");
+                        return Err("the speakers went away again before any sound was heard".into());
+                    }
+                    self.reopen("they went away")?;
+                    self.reopened_unheard = true;
                 }
-                reopened = true;
-                self.reopen("they went away")?;
+                Some(_) => {}
+                None => self.reopen("none were open")?,
             }
             let Some(line) = self.line.as_mut() else { return Err("no speakers".into()) };
             let mut block = Vec::with_capacity(samples.len() * 2);
@@ -412,11 +466,13 @@ impl librespot_playback::audio_backend::Sink for SpotifySink {
     /// Each start (a song begun, or carried on after a pause) opens whatever the
     /// default speakers are by then.
     fn start(&mut self) -> librespot_playback::audio_backend::SinkResult<()> {
+        self.reopened_unheard = false;
         self.reopen("starting").map_err(librespot_playback::audio_backend::SinkError::ConnectionRefused)
     }
 
     /// Lets what is queued play out, as rodio's sink did, then lets go of the speakers.
     fn stop(&mut self) -> librespot_playback::audio_backend::SinkResult<()> {
+        self.reopened_unheard = false;
         if let Some(line) = self.line.take() {
             let since = Instant::now();
             while !line.fed.queue.locked().is_empty() && !line.gone(&*self.now) && since.elapsed() < Duration::from_secs(1) {
@@ -441,13 +497,13 @@ mod tests {
     use std::sync::mpsc;
 
     fn fed() -> Arc<Fed> {
-        Arc::new(Fed { queue: Mutex::new(VecDeque::new()), broken: AtomicBool::new(false) })
+        Fed::new()
     }
 
-    type Name = Arc<Mutex<Option<String>>>;
+    type Name = Arc<Mutex<Option<&'static str>>>;
 
-    fn named(name: &str) -> Name {
-        Arc::new(Mutex::new(Some(name.to_owned())))
+    fn named(name: &'static str) -> Name {
+        Arc::new(Mutex::new(Some(name)))
     }
 
     /// A sink whose speakers are the `lines` given, in turn (none left: opening fails),
@@ -458,11 +514,11 @@ mod tests {
         let (count, mut lines, at_open) = (opened.clone(), lines.into_iter(), now.clone());
         let open = move || -> Result<Line, String> {
             count.fetch_add(1, Ordering::Relaxed);
-            let mut line = Line::new(44_100, at_open.locked().clone(), None, lines.next().ok_or("No audio output device")?);
+            let mut line = Line::new(44_100, at_open.locked().map(Speakers::Named), None, lines.next().ok_or("No audio output device")?);
             line.watch.every = Duration::ZERO;
             Ok(line)
         };
-        (SpotifySink { line: None, open: Box::new(open), now: Box::new(move || now.locked().clone()), stall }, opened)
+        (SpotifySink { line: None, open: Box::new(open), now: Box::new(move || now.locked().map(Speakers::Named)), stall, reopened_unheard: false }, opened)
     }
 
     /// (A test's sink holds no real stream, so it may cross to another thread.)
@@ -519,17 +575,71 @@ mod tests {
     }
 
     #[test]
-    fn speakers_that_take_nothing_never_hold_a_write_for_good() {
-        // Neither ever breaks nor takes a sample: the first is given up on and the
-        // second tried, then the write says so.
-        let (first, second) = (fed(), fed());
-        fill(&first);
-        fill(&second);
-        let (mut sink, opened) = sink(vec![first, second], named("Speakers"), Duration::from_millis(50));
+    fn speakers_that_take_nothing_are_not_opened_again_for_ever() {
+        // No speakers here ever take a sample or report an error, and each starts
+        // empty, as really opened ones do: writes fill the first, which is given up
+        // on; they fill the second, and then a write fails. A third is never opened.
+        let lines = vec![fed(), fed(), fed(), fed()];
+        let (mut sink, opened) = sink(lines.clone(), named("Speakers"), Duration::from_millis(50));
         sink.start().unwrap();
+        let mut written = 0;
+        let failed = loop {
+            let (result, back) = write(sink);
+            sink = back;
+            if result.is_err() {
+                break true;
+            }
+            written += 1;
+            if written > 1000 {
+                break false;
+            }
+        };
+        assert!(failed, "writes went on being taken");
+        assert_eq!(opened.load(Ordering::Relaxed), 2);
+        assert!(lines[2].queue.locked().is_empty());
+        // Asked again, it fails again, still without opening more.
+        let (result, mut sink) = write(sink);
+        assert!(result.is_err());
+        assert_eq!(opened.load(Ordering::Relaxed), 2);
+        // A stop and a start (as after librespot's pause) try afresh.
+        sink.stop().unwrap();
+        sink.start().unwrap();
+        let (result, _sink) = write(sink);
+        assert!(result.is_ok());
+        assert_eq!((opened.load(Ordering::Relaxed), lines[2].queue.locked().len()), (3, 882));
+    }
+
+    #[test]
+    fn speakers_that_break_right_after_opening_unheard_end_the_write() {
+        let lines = vec![fed(), fed(), fed()];
+        let (mut sink, opened) = sink(lines.clone(), named("Speakers"), Duration::from_secs(60));
+        sink.start().unwrap();
+        lines[0].broken.store(true, Ordering::Relaxed);
+        let (result, sink) = write(sink);
+        assert!(result.is_ok());
+        assert_eq!(opened.load(Ordering::Relaxed), 2);
+        // The ones opened in their place break before a sample of theirs was heard
+        // (a start that fails a moment after it seemed to work).
+        lines[1].broken.store(true, Ordering::Relaxed);
         let (result, _sink) = write(sink);
         assert!(result.is_err());
         assert_eq!(opened.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn speakers_that_were_heard_and_then_break_are_opened_again_each_time() {
+        let lines = vec![fed(), fed(), fed()];
+        let (mut sink, opened) = sink(lines.clone(), named("Speakers"), Duration::from_secs(60));
+        sink.start().unwrap();
+        lines[0].broken.store(true, Ordering::Relaxed);
+        let (result, sink) = write(sink);
+        assert!(result.is_ok());
+        // The second played (its device took sound) before it broke in turn.
+        lines[1].heard.store(true, Ordering::Relaxed);
+        lines[1].broken.store(true, Ordering::Relaxed);
+        let (result, _sink) = write(sink);
+        assert!(result.is_ok());
+        assert_eq!((opened.load(Ordering::Relaxed), lines[2].queue.locked().len()), (3, 882));
     }
 
     #[test]
@@ -542,7 +652,7 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!((opened.load(Ordering::Relaxed), first.queue.locked().len()), (1, 882));
         // No stream error comes when only the default changes.
-        *now.locked() = Some("Headphones".to_owned());
+        *now.locked() = Some("Headphones");
         let (result, _sink) = write(sink);
         assert!(result.is_ok());
         assert!(first.broken.load(Ordering::Relaxed));
@@ -564,26 +674,27 @@ mod tests {
 
     #[test]
     fn only_another_name_counts_as_moved() {
-        assert!(moved(Some("Speakers"), Some("Headphones")));
-        assert!(!moved(Some("Speakers"), Some("Speakers")));
-        // A name that could not be read (then or now) is no change.
-        assert!(!moved(None, Some("Headphones")));
-        assert!(!moved(Some("Speakers"), None));
+        let (speakers, headphones) = (Speakers::Named("Speakers"), Speakers::Named("Headphones"));
+        assert!(moved(Some(&speakers), Some(&headphones)));
+        assert!(!moved(Some(&speakers), Some(&Speakers::Named("Speakers"))));
+        // Speakers not known (then or now) are no change.
+        assert!(!moved(None, Some(&headphones)));
+        assert!(!moved(Some(&speakers), None));
         assert!(!moved(None, None));
     }
 
     #[test]
     fn the_default_device_is_asked_about_once_a_second() {
-        let mut watch = Watch::new(Some("Speakers".to_owned()));
+        let mut watch = Watch::new(Some(Speakers::Named("Speakers")));
         watch.every = Duration::from_millis(150);
         // Just opened: not asked yet, whatever the answer would be.
         assert!(!watch.moved(|| panic!("asked too soon")));
         std::thread::sleep(Duration::from_millis(170));
-        assert!(watch.moved(|| Some("Headphones".to_owned())));
+        assert!(watch.moved(|| Some(Speakers::Named("Headphones"))));
         // Asked a moment ago: not again.
         assert!(!watch.moved(|| panic!("asked too soon")));
         std::thread::sleep(Duration::from_millis(170));
-        assert!(!watch.moved(|| Some("Speakers".to_owned())));
+        assert!(!watch.moved(|| Some(Speakers::Named("Speakers"))));
         assert_eq!(Watch::new(None).every, Duration::from_secs(1));
     }
 
