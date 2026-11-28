@@ -1501,6 +1501,21 @@ pub(crate) struct ShareSeen {
 /// A playlist shared from noobify, as `Nav::YouTube` names its page: this and its id.
 pub(crate) const SHARED_LIST: &str = "shared-list:";
 
+/// When an album is a one-song release that says which album its song is from ("COUNT
+/// UP (from GTAVI: The Album)"), the song on that album as `search` finds it (by its
+/// lead artist and title), from the same service the release is from. One search,
+/// asked only for such a release.
+fn album_of_single(name: &str, tracks: &[Track], search: impl FnOnce(&str) -> Vec<Track>) -> Option<Track> {
+    if tracks.len() > 3 {
+        return None;
+    }
+    let from = catalog::said_from(name)?;
+    let song = tracks.first()?;
+    let lead = catalog::credited(&song.artists).pop()?;
+    let query = format!("{lead} {}", lyrics::unbracketed(&song.name).trim());
+    catalog::on_its_album(&song.name, &song.artists, &from, &search(&query))
+}
+
 fn pasted(text: &str) -> Option<Nav> {
     let text = text.trim();
     // A playlist shared from noobify (see `share`): its page, here.
@@ -3594,7 +3609,11 @@ impl App {
                         listed
                     }
                     Nav::Album(album) if catalog::is_found(&album) => {
-                        let (card, tracks) = catalog::album(&album).ok_or("That album could not be found")?;
+                        let (mut card, mut tracks) = catalog::album(&album).ok_or("That album could not be found")?;
+                        // A song's one-song release saying which album it is from: that album.
+                        if let Some((c, t)) = album_of_single(&card.name, &tracks, catalog::songs_found).and_then(|t| catalog::album(&t.album_id)) {
+                            (card, tracks) = (c, t);
+                        }
                         let year = card.date.get(..4).unwrap_or_default();
                         let sub = if year.is_empty() { card.sub } else { format!("{} · {year}", card.sub) };
                         youtube::warm(&tracks);
@@ -3612,10 +3631,15 @@ impl App {
                             }
                             None => album,
                         };
-                        let a = match (api.album(&album), &session_player) {
-                            (Err(_), Some(player)) => player.album(&album)?,
-                            (a, _) => a?,
+                        let open = |album: &str| match (api.album(album), &session_player) {
+                            (Err(_), Some(player)) => player.album(album),
+                            (a, _) => a,
                         };
+                        let mut a = open(&album)?;
+                        // A song's one-song release saying which album it is from: that album.
+                        if let Some(b) = album_of_single(&a.card.name, &a.tracks, |q| api.search_tracks(q, 10).unwrap_or_default()).and_then(|t| open(&t.album_id).ok()) {
+                            a = b;
+                        }
                         let year = a.card.date.get(..4).unwrap_or_default();
                         let sub = if year.is_empty() { a.card.sub } else { format!("{} · {year}", a.card.sub) };
                         youtube::warm(&a.tracks);
@@ -4539,7 +4563,16 @@ impl App {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         crate::pool::spawn(move || {
             let (artist, title, _) = lyrics::wanted(&track);
-            let found = catalog::find(&artist, &title).or_else(|| catalog::find(&title, &artist)).filter(|t| !t.album_id.is_empty());
+            let mut found = catalog::find(&artist, &title).or_else(|| catalog::find(&title, &artist)).filter(|t| !t.album_id.is_empty());
+            // Found on a one-song release: the song on its album, when the catalogue has it
+            // (named as the title says, if it says).
+            if let Some(t) = found.as_ref().filter(|t| catalog::is_single_of(&t.album, &t.name)) {
+                let from = catalog::said_from(&title).or_else(|| catalog::said_from(&t.album)).unwrap_or_default();
+                let query = format!("{} {}", t.artists, lyrics::unbracketed(&t.name).trim());
+                if let Some(on) = catalog::on_its_album(&t.name, &t.artists, &from, &catalog::songs_found(&query)) {
+                    found = Some(on);
+                }
+            }
             let _ = tx.send(match found {
                 Some(t) => Msg::Go(Nav::Album(t.album_id)),
                 None => Msg::Toast(format!("No album was found for {}", track.name)),
