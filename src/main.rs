@@ -1957,6 +1957,25 @@ fn demo_crates(place: bool, art: &dyn Fn(usize) -> Option<String>) -> Vec<Sectio
         .collect()
 }
 
+/// The demo's radio of the song `seed` (its uri), for the site's clips (a developer
+/// build's `--demo`): that song first, then the demo's other songs in an order of the
+/// radio's own, the same each time, with nothing looked up. A radio of anything else
+/// is the demo's songs as they come.
+#[cfg(any(feature = "dev", test))]
+fn demo_radio(mut tracks: Vec<Track>, seed: &str) -> Vec<Track> {
+    let Some(at) = tracks.iter().position(|t| t.uri == seed) else { return tracks };
+    let first = tracks.remove(at);
+    // (FNV-1a over the seed and the song, its bits then stirred so the last letters
+    // count as the first do: a place for each that only the two decide.)
+    let place = |t: &Track| {
+        let h = seed.bytes().chain(t.uri.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+        (h ^ (h >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    };
+    tracks.sort_by_key(place);
+    tracks.insert(0, first);
+    tracks
+}
+
 /// Whether `text` holds every word of `q`, in any case.
 fn holds_words(q: &str, text: &str) -> bool {
     let text = text.to_lowercase();
@@ -5528,12 +5547,30 @@ impl App {
                 Page {
                     label: "search",
                     title: format!("\"{q}\""),
+                    // (For the site's clips: an artist the words name, as the card a search
+                    // puts at its top.)
+                    #[cfg(feature = "dev")]
+                    tiles: artists.iter().filter(|c| c.name.eq_ignore_ascii_case(q.trim())).map(|c| (Kind::Artist, Card { sub: String::new(), ..c.clone() })).collect(),
                     tracks: found.unwrap_or_else(|| tracks[..6].to_vec()),
                     sections: [shelf("Albums", Kind::Album, albums), shelf("Artists", Kind::Artist, artists)].into_iter().filter(|s| !s.cards.is_empty()).collect(),
                     ..Default::default()
                 }
             }
-            Nav::Radio(c) => Page { label: "radio", title: c.name.clone(), sub: format!("Songs like {}", c.sub), tracks, ..Default::default() },
+            Nav::Radio(c) => {
+                // (For the site's clips: a run of its own, from the song it is a radio of.)
+                #[cfg(feature = "dev")]
+                let tracks = demo_radio(tracks, &c.id);
+                Page {
+                    label: "radio",
+                    title: c.name.clone(),
+                    sub: format!("Songs like {}", c.sub),
+                    // (Its cover, as a radio's page has its song's.)
+                    #[cfg(feature = "dev")]
+                    art: c.art.clone(),
+                    tracks,
+                    ..Default::default()
+                }
+            }
             Nav::YouTube(url) if url == "crates:dig" => Page { label: "dig", title: "Dig".into(), sub: "An endless shuffle through 12 crates. It keeps going as you listen.".into(), tracks, ..Default::default() },
             // (For the site's clips: every crate by sound or by place, as their pages list
             // them, with the demo's covers and nothing looked up.)
@@ -5638,6 +5675,11 @@ impl App {
             self.open(ctx, Nav::Settings);
         }
         if let Some(q) = crate::args::all().skip_while(|a| a != "--find").nth(1) {
+            // (For the site's clips: the box holds the words, as after typing them.)
+            #[cfg(feature = "dev")]
+            {
+                self.search = q.clone();
+            }
             self.open(ctx, Nav::Search(q));
         }
         if crate::args::all().any(|a| a == "--stats") {
@@ -6039,5 +6081,21 @@ mod demo_search {
         assert_eq!(names("blonde"), ["Blonde Radio", "Nights", "Ivy"]);
         assert_eq!(names("DREAMS"), ["Dreams"]);
         assert!(names("nothing like it").is_empty());
+    }
+
+    #[test]
+    fn a_radio_starts_from_its_song_and_holds_every_song_once() {
+        let tracks: Vec<Track> = (0..12).map(|i| Track { uri: format!("spotify:track:demo{i}"), name: format!("Song {i}"), ..Default::default() }).collect();
+        let radio = super::demo_radio(tracks.clone(), "spotify:track:demo5");
+        assert_eq!(radio[0].uri, "spotify:track:demo5");
+        // Every song once, in another order than the list's, and the same each time.
+        let mut uris: Vec<&str> = radio.iter().map(|t| t.uri.as_str()).collect();
+        assert_ne!(uris[1..], tracks.iter().filter(|t| t.uri != "spotify:track:demo5").map(|t| t.uri.as_str()).collect::<Vec<_>>()[..]);
+        assert_eq!(super::demo_radio(tracks.clone(), "spotify:track:demo5").iter().map(|t| &t.uri).collect::<Vec<_>>(), radio.iter().map(|t| &t.uri).collect::<Vec<_>>());
+        uris.sort();
+        uris.dedup();
+        assert_eq!(uris.len(), 12);
+        // A radio of anything else (an artist's) is the list as it comes.
+        assert_eq!(super::demo_radio(tracks.clone(), "spotify:artist:demo").iter().map(|t| &t.uri).collect::<Vec<_>>(), tracks.iter().map(|t| &t.uri).collect::<Vec<_>>());
     }
 }
