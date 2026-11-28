@@ -2705,6 +2705,16 @@ impl App {
                         // (Each saying which list it is, if the page is one: see `jump`.)
                         let (mut songs, at) = crate::arrange::queue(&self.page.tracks, &shown, i);
                         crate::jump::tag(&mut songs, self.page_source());
+                        // (For the site's clips, a developer build's `--demo --playing`: a
+                        // list played is shown playing as the demo's own song is, its clock
+                        // running, with nothing loaded or heard.)
+                        #[cfg(feature = "dev")]
+                        if self.demo && crate::showcase() && crate::args::all().any(|a| a == "--playing") {
+                            pl.seem_playing(songs, at, 0);
+                        } else {
+                            pl.play_tracks(songs, at);
+                        }
+                        #[cfg(not(feature = "dev"))]
                         pl.play_tracks(songs, at);
                     }
                 }

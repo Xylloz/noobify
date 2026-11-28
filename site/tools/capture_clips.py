@@ -43,19 +43,23 @@ TONES = {'dark': 5, 'light': 3}
 # closer and larger): set per clip, as what moves in it costs (a page scrolled most).
 FILMS = {
     # Now Playing, lived in: Sync's timing, a playlist (the visualiser carrying on behind
-    # it, Share's link), the listening party and someone let in, and back.
+    # it, Share's link), the listening party with someone asking to join, and back. (Nobody
+    # is let in: the request stays up from the first frame to the last, so the film loops
+    # into itself.)
     'hero': {
         'tones': ['dark'], 'size': (1600, 1000), 'phone': (720, 450), 'secs': 15, 'crf': (28, 42),
         'more': ['--now', '--party', 'queue'],
-        'clicks': '2@1104,102;4.6@44,240;6.4@663,205;8.8@1475,947;10.2@1530,462;12.8@1551,947',
+        'clicks': '2@1104,102;4.6@44,240;6.4@663,205;8.8@1475,947;12.8@1551,947',
         'presses': '3.6@escape;8@escape;11.8@n',
     },
-    # The visualiser's looks, one after another, then carrying on behind Home and back.
+    # The visualiser, from Aurora (the look a new profile has) to Aurora: carrying on
+    # behind Home and a playlist, back on Now Playing, then the other looks in turn
+    # (Classic, none for a moment, Stage) and Aurora again, as the film began.
     'viz': {
         'size': (1600, 730), 'phone': (720, 328), 'secs': 12, 'crf': (27, 38),
         'more': ['--now', '--no-queue'],
-        'clicks': '2.2@1542,102;4.6@1542,102',
-        'presses': '6.8@h;9@n',
+        'clicks': '4@110,233;7.4@1542,102;8.9@1542,102;9.2@1542,102;10.7@1542,102',
+        'presses': '2@h;6.2@n',
     },
     # The Dig: two filters, the crates by sound scrolled through, and back as it was.
     'dig': {
@@ -72,6 +76,24 @@ FILMS = {
         'more': ['--page', 'playlist'],
         'clicks': '2.5@548,655;3.7@548,655;5.2@664,205;8@760,205;10.8@548,655',
         'presses': '7.4@escape;9.9@escape',
+    },
+    # A search's results: the artist's card over the songs, then SoundCloud's, YouTube's
+    # and Spotify's alone by the chips, all of them again, and down to the albums and
+    # back. (The showcase set's songs: nothing is asked online.)
+    'search': {
+        'size': (918, 912), 'phone': (720, 716), 'secs': 8, 'crf': (27, 38),
+        'more': ['--find', 'travis scott'],
+        'clicks': '1.4@508,327;2.6@402,327;3.8@615,327;5@314,327',
+        'wheel': '5.8@600,560,-330,0.9;7@600,560,330,0.7',
+    },
+    # A song's radio from its menu in a playlist: played, the queue filling with it,
+    # its list scrolled through, and back to the playlist.
+    'radio': {
+        'size': (1280, 720), 'phone': (720, 406), 'secs': 12, 'crf': (27, 38),
+        'more': ['--page', 'playlist'],
+        'clicks': 'r1.2@520,333;2.3@600,396;4.4@465,205',
+        'wheel': '6.4@640,450,-420,2.2;9.2@640,450,420,1',
+        'presses': '10.8@alt+left',
     },
 }
 CLIPS = {f'{name}-{tone}': film for name, film in FILMS.items() for tone in film.get('tones', ['dark', 'light'])}

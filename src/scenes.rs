@@ -15,6 +15,8 @@ pub const AURORA: u8 = 2;
 /// The look drawn in `views` rather than here, and no visualiser at all.
 pub const CLASSIC: u8 = 3;
 pub const OFF: u8 = 4;
+/// The look a new profile has, and the one "Start from: Default" goes back to.
+pub const DEFAULT: u8 = AURORA;
 
 /// Every look with its name, in the order they are offered and stepped through.
 /// (Numbered by when they arrived, so a saved choice keeps meaning the same look.)

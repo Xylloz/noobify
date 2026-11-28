@@ -335,7 +335,7 @@ impl App {
     /// be seen; the lighter choices rest it while you're elsewhere, and nothing stops
     /// working in any of them.
     fn performance(&mut self, ui: &mut Ui) {
-        use crate::scenes::{LOOKS, OFF, STAGE, place};
+        use crate::scenes::{DEFAULT, LOOKS, OFF, place};
         let p = theme::pal();
         heading(ui, "PERFORMANCE");
         ui.add_space(2.0);
@@ -360,7 +360,7 @@ impl App {
         if let Some(which) = preset {
             let light = which == 1;
             (self.video_on, self.video_focus, self.bar_viz, self.calm) = (!light, false, if light { 3 } else { 1 }, light);
-            self.viz_style = if light { OFF } else { STAGE };
+            self.viz_style = if light { OFF } else { DEFAULT };
             let (bar, style, calm) = (self.bar_viz, self.viz_style, self.calm);
             config::update(|c| (c.video, c.video_focus, c.bar_viz, c.viz_style, c.calm) = (!light, false, bar, style, calm));
         }

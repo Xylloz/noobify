@@ -40,8 +40,12 @@ SONGS = [
     ('Superstition', 'Stevie Wonder'), ('Smooth Operator', 'Sade'), ('September', 'Earth, Wind & Fire'), ('Weird Fishes / Arpeggi', 'Radiohead'),
     ('Come Together', 'The Beatles'), ('Billie Jean', 'Michael Jackson'), ('On Melancholy Hill', 'Gorillaz'), ('EARFQUAKE', 'Tyler, The Creator'),
     ('Good Days', 'SZA'), ('Time to Pretend', 'MGMT'),
+    # What the search clip's words find ("travis scott"): after the rest, whose places and covers' names stay as they were.
+    ('goosebumps', 'Travis Scott'), ('SICKO MODE', 'Travis Scott'), ('HIGHEST IN THE ROOM', 'Travis Scott'), ('BUTTERFLY EFFECT', 'Travis Scott'),
+    ('YOSEMITE', 'Travis Scott'), ('STARGAZING', 'Travis Scott'), ('Antidote', 'Travis Scott'), ('MY EYES', 'Travis Scott'),
+    ('90210', 'Travis Scott'), ('TELEKINESIS', 'Travis Scott'),
 ]
-ARTISTS = ['Tame Impala', 'Daft Punk', 'Frank Ocean', 'Gorillaz', 'SZA', 'Tyler, The Creator', 'Fleetwood Mac', 'The Weeknd']
+ARTISTS = ['Tame Impala', 'Daft Punk', 'Frank Ocean', 'Gorillaz', 'SZA', 'Tyler, The Creator', 'Fleetwood Mac', 'The Weeknd', 'Travis Scott']
 # Each playlist's cover is one of the songs' (by its place in SONGS).
 PLAYLISTS = [('on repeat', 0), ('rap rotation', 13), ('late night drive', 5), ('sunday morning', 3), ('soundcloud finds', 8), ('mixes', 12)]
 # Made-up friends: (name, colours, how the song plays for them).
