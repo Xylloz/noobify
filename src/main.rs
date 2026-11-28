@@ -310,8 +310,9 @@ enum Msg {
     PlayAll(Vec<Track>),
     /// Go to this page: something looked up in the background has been found.
     Go(Nav),
-    /// A list was shared: its link, to copy, and what to say.
-    Shared(String, String),
+    /// A list was shared, or its link deleted: the list's `share::ListShare::key`, its
+    /// link now (if it has one), whether to copy it, and what to say.
+    Shared { key: String, link: Option<crate::share::Link>, copy: bool, said: String },
 }
 
 /// An edit to the user's playlists.
@@ -527,6 +528,10 @@ struct App {
     liked: std::collections::HashMap<String, bool>,
     yt_saved: Vec<Track>,
     toast: Option<(Instant, String)>,
+    /// The page's list as its Share shows it, since Share was last opened (see `share`).
+    share_seen: Option<ShareSeen>,
+    /// How long a list shared next is kept, as last chosen on Share (for this run).
+    share_expiry: crate::share::Expiry,
     /// What the message on screen can take back, with the time of that message.
     undo: Option<(Instant, Undo)>,
     /// The time of the message on screen when it is what YouTube's "Try now" found:
@@ -1482,6 +1487,17 @@ fn fill_gaps(tracks: &mut [Track], got: Vec<Track>) {
     }
 }
 
+/// A page's list as its Share popover shows it: what of it would be shared, and its link
+/// from before while that still works.
+pub(crate) struct ShareSeen {
+    pub key: String,
+    pub kept: usize,
+    pub skipped: usize,
+    pub link: Option<crate::share::Link>,
+    /// Sharing or deleting, not answered yet.
+    pub busy: bool,
+}
+
 /// A playlist shared from noobify, as `Nav::YouTube` names its page: this and its id.
 pub(crate) const SHARED_LIST: &str = "shared-list:";
 
@@ -2064,6 +2080,8 @@ impl App {
                 saved
             },
             toast: None,
+            share_seen: None,
+            share_expiry: Default::default(),
             undo: None,
             check_said: None,
             // After an update, once: what is new. (Not on a first run, which has no history.)
@@ -4966,9 +4984,15 @@ impl App {
                     }
                 }
                 Msg::Toast(text) => self.toast = Some((Instant::now(), said::short(&text, "the internet"))),
-                Msg::Shared(link, text) => {
-                    ctx.copy_text(link);
-                    self.toast = Some((Instant::now(), text));
+                Msg::Shared { key, link, copy, said } => {
+                    if let (true, Some(l)) = (copy, &link) {
+                        ctx.copy_text(l.url.clone());
+                    }
+                    if let Some(seen) = self.share_seen.as_mut().filter(|s| s.key == key) {
+                        seen.link = link;
+                        seen.busy = false;
+                    }
+                    self.toast = Some((Instant::now(), said));
                 }
                 Msg::Versions(uri, turn, found) => {
                     if let Some(d) = self.versions.as_mut().filter(|d| d.track.uri == uri) {

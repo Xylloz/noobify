@@ -56,8 +56,10 @@ enum Act {
     FindAlbum(Track),
     /// Copy the link that shares this song (see `share`).
     Share(Track),
-    /// Share the page's list as a link (see `share::share_list`).
-    ShareList,
+    /// Share the page's list as a link kept this long (see `share::share_list`).
+    ShareList(crate::share::Expiry),
+    /// Delete the page's list's link (see `share::delete_list`).
+    DeleteShare,
     Edit(Edit),
     Ask(NameDialog),
     /// Follow this artist, or stop.
@@ -1949,8 +1951,20 @@ impl App {
                                 }
                             }
                             // A list of songs, shared as a link (none of your own files in it).
-                            if !self.loading && shares_as_list(self.nav.as_ref(), &self.page.label, self.page.keepable) && chip(ui, "Share", false) {
-                                act = Some(Act::ShareList);
+                            if !self.loading && shares_as_list(self.nav.as_ref(), &self.page.label, self.page.keepable) {
+                                let share = chip_response(ui, "Share", false).on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if share.clicked() {
+                                    let list = crate::share::list_share(self.page.title.trim_matches('"'), &self.page.tracks);
+                                    let link = crate::share::active(&list.key, crate::now_secs());
+                                    self.share_seen = Some(crate::ShareSeen { key: list.key, kept: list.kept, skipped: list.skipped, link, busy: false });
+                                }
+                                if let Some(seen) = &self.share_seen {
+                                    egui::Popup::menu(&share).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                                        if let Some(pick) = share_popover(ui, seen, &mut self.share_expiry) {
+                                            act = Some(pick);
+                                        }
+                                    });
+                                }
                             }
                             if self.page.playlist_id.is_none() {
                                 // Any list of songs (an album, a mix, a YouTube playlist, search
@@ -2733,15 +2747,34 @@ impl App {
             Act::Party(ask) => drop(crate::along::ask(ask)),
             Act::Link(url) => crate::open_link(&url),
             Act::FindAlbum(t) => self.find_album(ctx, t),
-            Act::ShareList => {
+            Act::ShareList(expiry) => {
                 let (tx, wake, title, tracks) = (self.tx.clone(), ctx.clone(), self.page.title.trim_matches('"').to_owned(), self.page.tracks.clone());
+                let key = crate::share::list_share(&title, &self.page.tracks).key;
+                if let Some(seen) = self.share_seen.as_mut().filter(|s| s.key == key) {
+                    seen.busy = true;
+                }
                 crate::pool::spawn(move || {
-                    let msg = match crate::share::share_list(&title, &tracks) {
-                        Ok(shared) => match share_said(&title, &shared) {
-                            (Some(link), said) => crate::Msg::Shared(link, said),
-                            (None, said) => crate::Msg::Toast(said),
-                        },
-                        Err(e) => crate::Msg::Toast(e),
+                    let msg = match crate::share::share_list(&title, &tracks, expiry) {
+                        Ok(shared) => {
+                            let (link, said) = share_said(&title, &shared);
+                            crate::Msg::Shared { key, copy: link.is_some(), link, said }
+                        }
+                        Err(said) => crate::Msg::Shared { link: crate::share::active(&key, crate::now_secs()), key, copy: false, said },
+                    };
+                    let _ = tx.send(msg);
+                    wake.request_repaint();
+                });
+            }
+            Act::DeleteShare => {
+                let (tx, wake, title) = (self.tx.clone(), ctx.clone(), self.page.title.trim_matches('"').to_owned());
+                let key = crate::share::list_share(&title, &self.page.tracks).key;
+                if let Some(seen) = self.share_seen.as_mut().filter(|s| s.key == key) {
+                    seen.busy = true;
+                }
+                crate::pool::spawn(move || {
+                    let msg = match crate::share::delete_list(&key) {
+                        Ok(()) => crate::Msg::Shared { key, link: None, copy: false, said: format!("Link to {title} deleted. It no longer opens anywhere") },
+                        Err(said) => crate::Msg::Shared { link: crate::share::active(&key, crate::now_secs()), key, copy: false, said },
                     };
                     let _ = tx.send(msg);
                     wake.request_repaint();
@@ -8581,12 +8614,59 @@ fn shares_as_list(nav: Option<&Nav>, label: &str, keepable: bool) -> bool {
     }
 }
 
+/// The Share popover: how long a new link works (a day unless chosen otherwise), Copy
+/// link; and, while a link shared before still works, how long it has left and Delete
+/// link. A link works for the time it was shared for: to share for another, delete it
+/// first.
+fn share_popover(ui: &mut Ui, seen: &crate::ShareSeen, expiry: &mut crate::share::Expiry) -> Option<Act> {
+    let p = pal();
+    let mut act = None;
+    ui.set_min_width(240.0);
+    if seen.kept == 0 {
+        let why = if seen.skipped > 0 { "Only your own files are here, and those aren't uploaded as links. Sharing them as a folder comes next." } else { "Nothing here to share yet." };
+        ui.add(Label::new(RichText::new(why).color(p.dim)).wrap());
+        return None;
+    }
+    ui.add_enabled_ui(!seen.busy, |ui| {
+        if let Some(link) = &seen.link {
+            ui.label(RichText::new(format!("Link works for: {}", crate::share::time_left(link, crate::now_secs()))).color(p.dim));
+            ui.horizontal(|ui| {
+                if chip(ui, "Copy link", true) {
+                    act = Some(Act::ShareList(*expiry));
+                }
+                if chip(ui, "Delete link", false) {
+                    act = Some(Act::DeleteShare);
+                }
+            });
+            ui.add(Label::new(RichText::new("To share it for another time, delete this link first.").size(11.0).color(p.dim)).wrap());
+        } else {
+            ui.label(RichText::new("Link works for").color(p.dim));
+            ui.horizontal_wrapped(|ui| {
+                for e in crate::share::Expiry::ALL {
+                    if chip(ui, e.name(), *expiry == e) {
+                        *expiry = e;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            if chip(ui, "Copy link", true) {
+                act = Some(Act::ShareList(*expiry));
+            }
+        }
+    });
+    if seen.skipped > 0 {
+        let n = seen.skipped;
+        ui.add(Label::new(RichText::new(format!("{n} song{} from your own files {} left out: they never leave your PC.", if n == 1 { "" } else { "s" }, if n == 1 { "is" } else { "are" })).size(11.0).color(p.dim)).wrap());
+    }
+    act
+}
+
 /// What sharing `title` came to, as the listener is told it: the link to copy, if any,
 /// and what to say.
-fn share_said(title: &str, shared: &crate::share::Shared) -> (Option<String>, String) {
+fn share_said(title: &str, shared: &crate::share::Shared) -> (Option<crate::share::Link>, String) {
     use crate::share::Shared;
     match shared {
-        Shared::Link(link, 0) => (Some(link.clone()), format!("Link to {title} copied. Anyone with it can open the playlist in noobify")),
+        Shared::Link(link, 0) => (Some(link.clone()), format!("Link to {title} copied. Anyone with it can open the playlist in noobify ({})", crate::share::time_left(link, crate::now_secs()))),
         Shared::Link(link, own) => (Some(link.clone()), format!("Link to {title} copied. {own} song{} from your own files {} left out: they never leave your PC", if *own == 1 { "" } else { "s" }, if *own == 1 { "was" } else { "were" })),
         Shared::OnlyOwn => (None, format!("{title} has only your own files, and those aren't uploaded as links. Sharing them as a folder comes next")),
         Shared::Empty => (None, format!("Nothing in {title} to share")),
@@ -9242,9 +9322,10 @@ fn share_is_on_lists_and_says_what_was_left_out() {
     assert!(!shares_as_list(Some(&Nav::YouTube("https://www.youtube.com/watch?v=x".into())), "youtube", false));
     assert!(!shares_as_list(Some(&Nav::Artist(card.clone())), "", false) && !shares_as_list(Some(&Nav::Home), "", false) && !shares_as_list(None, "", false));
     use crate::share::Shared;
-    assert_eq!(share_said("Friday", &Shared::Link("L".into(), 0)).0.as_deref(), Some("L"));
-    assert!(share_said("Friday", &Shared::Link("L".into(), 2)).1.contains("2 songs from your own files were left out"));
-    assert!(share_said("Friday", &Shared::Link("L".into(), 1)).1.contains("1 song from your own files was left out"));
+    let l = crate::share::Link { id: "AbCdEfGh_-".into(), url: "L".into(), expires_at: crate::now_secs() + 86_400, delete_token: "t".repeat(32) };
+    assert_eq!(share_said("Friday", &Shared::Link(l.clone(), 0)).0.map(|l| l.url).as_deref(), Some("L"));
+    assert!(share_said("Friday", &Shared::Link(l.clone(), 2)).1.contains("2 songs from your own files were left out"));
+    assert!(share_said("Friday", &Shared::Link(l, 1)).1.contains("1 song from your own files was left out"));
     let (link, said) = share_said("Mine", &Shared::OnlyOwn);
     assert!(link.is_none() && said.contains("aren't uploaded as links"));
 }

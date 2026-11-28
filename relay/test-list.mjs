@@ -2,10 +2,12 @@
 // KV store and rate limit stood in for, covers answered here. Checks a list kept and
 // read back (as JSON, and as its page), one missing or never there, what a list may be
 // (its size, how many songs), a listener's own files never kept, what a list says made
-// into nothing that runs on its page, and sharing held to the rate limit:
+// into nothing that runs on its page, how long it is kept (only the four times there
+// are), deleted by its token alone and never showing its hash, and sharing held to the
+// rate limit:
 //   node test-list.mjs
 import worker from "./src/index.js";
-import { MOST_SONGS, KEPT_FOR } from "./src/lists.js";
+import { MOST_SONGS, TTLS } from "./src/lists.js";
 
 globalThis.fetch = async () => new Response(JSON.stringify({ thumbnail_url: "https://i.scdn.co/image/abc" }), { status: 200 });
 
@@ -26,6 +28,9 @@ class Kv {
   async put(k, v, opts) {
     this.kept.set(k, v);
     this.ttls.set(k, opts && opts.expirationTtl);
+  }
+  async delete(k) {
+    this.kept.delete(k);
   }
 }
 let left = Infinity;
@@ -48,14 +53,21 @@ let id;
   const said = await answer.json();
   id = said.id;
   check(/^[A-Za-z0-9_-]{10}$/.test(id) && said.url === `${site}/l/${id}`, "at a random id of 10, with its link");
-  check(env.PLAYLISTS.ttls.get(id) === KEPT_FOR && KEPT_FOR === 31536000, "for a year");
+  const now = Date.now() / 1000;
+  check(env.PLAYLISTS.ttls.get(id) === 86400 && Math.abs(said.expires_at - (now + 86400)) < 5, "for a day, unless asked otherwise");
+  check(/^[A-Za-z0-9_-]{32}$/.test(said.delete_token), "with a token of 32 to delete it");
+  const stored = env.PLAYLISTS.kept.get(id);
+  check(!stored.includes(said.delete_token) && /"delete_hash":"[0-9a-f]{64}"/.test(stored), "kept only as its SHA-256");
   const read = await ask(`/api/lists/${id}`);
   const list = await read.json();
   check(read.status === 200 && list.title === "Friday" && list.tracks.length === 3, "and read back whole");
+  check(list.delete_hash === undefined && list.delete_token === undefined && Number.isInteger(list.expires_at), "never with its token or hash, with when it stops");
+  check(read.headers.get("cache-control") === "no-store", "and never kept by a cache (a deleted list is gone at once)");
   check(list.tracks[0].u === songs[0].u && list.tracks[0].d === 339000, "each song with where it plays from");
   check(list.tracks[2].u === undefined && list.tracks[2].t === "A record", "a song from elsewhere by its name alone");
   const page = await ask(`/l/${id}`, { headers: { accept: "application/json" } });
-  check(page.status === 200 && (await page.json()).title === "Friday", "the link asked for JSON gives the list");
+  const asJson = await page.json();
+  check(page.status === 200 && asJson.title === "Friday" && asJson.delete_hash === undefined, "the link asked for JSON gives the list, without its hash");
   const again = await share({ title: "Friday", tracks: songs });
   check((await again.json()).id !== id, "the same list shared again is another id (noobify reuses its own link)");
 }
@@ -65,6 +77,8 @@ let id;
   const answer = await ask(`/l/${id}`);
   const html = await answer.text();
   check(answer.status === 200 && html.includes("<h1>Friday</h1>"), "the link is the list's page");
+  check(!/[0-9a-f]{64}/.test(html), "which never shows its hash");
+  check(/stops working in (23|24) hours/.test(html), "and says when it stops working");
   check(html.includes("Let&#39;s Groove") && html.includes("Earth, Wind &#38; Fire"), "with its songs");
   check(html.includes(`href="noobify://list?id=${id}"`) && html.includes(`location.href = "noobify://list?id=${id}"`), "opened in noobify, at once on Windows");
   check(html.includes('property="og:title" content="Friday"') && html.includes('property="og:image" content="https://i.scdn.co/image/abc"'), "unfurled with its title and first cover");
@@ -122,6 +136,46 @@ let id;
   const hidden = await share({ title: "A\u202eB\u200bC", tracks: [{ t: "D\u0007E" }] });
   const kept = JSON.parse(env.PLAYLISTS.kept.get((await hidden.json()).id));
   check(kept.title === "ABC" && kept.tracks[0].t === "DE", "nor invisible letters");
+}
+
+// How long, as asked: only the four times there are.
+{
+  const kept = async (ttl) => {
+    const said = await (await share({ title: "T", ttl, tracks: songs })).json();
+    return [env.PLAYLISTS.ttls.get(said.id), said.expires_at - Math.floor(Date.now() / 1000)];
+  };
+  for (const ttl of TTLS) {
+    const [stored, left] = await kept(ttl);
+    check(stored === ttl && Math.abs(left - ttl) <= 2, `${ttl} s as asked`);
+  }
+  check(TTLS.join() === "3600,86400,604800,2592000", "an hour, a day, a week, 30 days");
+  check((await kept(31536000))[0] === 2592000, "a year: 30 days at most");
+  check((await kept(7200))[0] === 3600 && (await kept(60))[0] === 3600, "between times: the shorter, an hour at least");
+  check((await kept("forever"))[0] === 86400 && (await kept(-5))[0] === 86400 && (await kept(undefined))[0] === 86400, "anything else: a day");
+}
+
+// Deleted by its token, and by nothing else.
+{
+  const said = await (await share({ title: "Gone soon", tracks: songs })).json();
+  const del = (token) => ask(`/api/lists/${said.id}`, { method: "DELETE", headers: token === undefined ? {} : { "X-Noobify-Delete": token } });
+  check((await del(undefined)).status === 403, "no token: not deleted");
+  check((await del("x".repeat(32))).status === 403, "another token: not deleted");
+  const other = await (await share({ title: "Other", tracks: songs })).json();
+  check((await del(other.delete_token)).status === 403, "another list's token: not deleted");
+  check((await ask(`/api/lists/${said.id}`)).status === 200, "still there");
+  const gone = await del(said.delete_token);
+  check(gone.status === 204, "its own token: deleted");
+  check((await ask(`/api/lists/${said.id}`)).status === 404 && (await ask(`/l/${said.id}`)).status === 302, "and gone at once");
+  check((await del(said.delete_token)).status === 404, "deleted again: already gone");
+}
+
+// Past its time, gone (Cloudflare forgets a key a little after its expirationTtl).
+{
+  const said = await (await share({ title: "Old", tracks: songs })).json();
+  const list = JSON.parse(env.PLAYLISTS.kept.get(said.id));
+  list.expires_at = Math.floor(Date.now() / 1000) - 1;
+  env.PLAYLISTS.kept.set(said.id, JSON.stringify(list));
+  check((await ask(`/api/lists/${said.id}`)).status === 404, "a list past its time is 404");
 }
 
 // Held to the rate limit.

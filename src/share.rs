@@ -5,11 +5,13 @@
 //! elsewhere). Nothing is kept anywhere: the link is all there is of it.
 //!
 //! A list shared from its page's Share button: its title and its songs (where each
-//! plays from, its title, artists and length) are kept by the relay for a year at a
-//! random, unlisted link, `<relay>/l/<id>` (relay/src/lists.js). Only what the button
-//! was clicked for leaves the PC, and never one of the listener's own files: those are
-//! left out of the list before it is sent. Shared again unchanged, the same link is
-//! given again (see `reused`), so nothing is kept twice.
+//! plays from, its title, artists and length) are kept by the relay at a random,
+//! unlisted link, `<relay>/l/<id>` (relay/src/lists.js), for the time the listener chose
+//! (`Expiry`: an hour to 30 days, a day unless they choose otherwise), or until they
+//! delete it from the same Share. Only what the button was clicked for leaves the PC,
+//! and never one of the listener's own files: those are left out of the list before it
+//! is sent. Shared again unchanged while its link still works, the same link is given
+//! again (see `active`), so nothing is kept twice.
 
 use crate::api::Track;
 
@@ -35,9 +37,39 @@ pub fn song_link(t: &Track) -> Option<String> {
 
 /// The most songs a shared list may have (as the relay keeps it).
 pub const MOST_SONGS: usize = 2000;
-/// How long a shared list's link is given again: a little less than the year the relay
-/// keeps it.
-const REUSED_FOR: u64 = 350 * 86_400;
+
+/// How long a shared list's link works, as the listener chooses it on Share (the
+/// relay's `TTLS`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Expiry {
+    Hour,
+    #[default]
+    Day,
+    Week,
+    Month,
+}
+
+impl Expiry {
+    pub const ALL: [Expiry; 4] = [Expiry::Hour, Expiry::Day, Expiry::Week, Expiry::Month];
+
+    pub fn secs(self) -> u64 {
+        match self {
+            Expiry::Hour => 3600,
+            Expiry::Day => 86_400,
+            Expiry::Week => 604_800,
+            Expiry::Month => 2_592_000,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Expiry::Hour => "1 hour",
+            Expiry::Day => "24 hours",
+            Expiry::Week => "7 days",
+            Expiry::Month => "30 days",
+        }
+    }
+}
 
 /// A song of the listener's own, which never leaves the PC: a file on it (as noobify
 /// lists it, or as a uri naming its place), or one in Spotify's list of local files.
@@ -99,28 +131,56 @@ pub fn list_share(title: &str, tracks: &[Track]) -> ListShare {
     ListShare { body: serde_json::json!({ "title": title, "tracks": songs }), kept, skipped, key: format!("{hash:016x}") }
 }
 
-/// Where the links of lists shared before are kept, by their `ListShare::key`: (the
-/// list's id at the relay, when it was shared).
+/// A list's link as shared from this PC: what it is, when it stops working, and the
+/// token that deletes it (given by the relay this once; it never leaves the PC again
+/// but to delete the list).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Link {
+    pub id: String,
+    pub url: String,
+    pub expires_at: u64,
+    pub delete_token: String,
+}
+
+/// Where the links of lists shared from this PC are kept, by their `ListShare::key`.
 fn shared_file() -> std::path::PathBuf {
     crate::config::dir().join("shared-lists.json")
 }
 
-fn shared_before() -> std::collections::HashMap<String, (String, u64)> {
+fn shared_before() -> std::collections::HashMap<String, Link> {
     std::fs::read(shared_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-/// The id a list of this `key` was shared at before, while the relay still keeps it.
-fn reused(key: &str, now: u64) -> Option<String> {
-    shared_before().get(key).filter(|(_, at)| now < at + REUSED_FOR).map(|(id, _)| id.clone())
-}
-
-fn remember(key: &str, id: &str, now: u64) {
-    let mut all = shared_before();
-    all.retain(|_, (_, at)| now < *at + REUSED_FOR);
-    all.insert(key.to_owned(), (id.to_owned(), now));
-    if let Ok(json) = serde_json::to_vec(&all) {
+/// Keeps `links`, without any that no longer work.
+fn keep(mut links: std::collections::HashMap<String, Link>, now: u64) {
+    links.retain(|_, l| now < l.expires_at);
+    if let Ok(json) = serde_json::to_vec(&links) {
         let _ = crate::config::save(shared_file(), json);
     }
+}
+
+/// The link a list of this `key` was shared at from this PC, while it still works.
+pub fn active(key: &str, now: u64) -> Option<Link> {
+    shared_before().remove(key).filter(|l| now < l.expires_at)
+}
+
+fn remember(key: &str, link: &Link, now: u64) {
+    let mut all = shared_before();
+    all.insert(key.to_owned(), link.clone());
+    keep(all, now);
+}
+
+fn forget(key: &str, now: u64) {
+    let mut all = shared_before();
+    all.remove(key);
+    keep(all, now);
+}
+
+/// How long until `link` stops working, as Share says it: "23 hours left".
+pub fn time_left(link: &Link, now: u64) -> String {
+    let secs = link.expires_at.saturating_sub(now);
+    let (n, unit) = if secs >= 2 * 86_400 { (secs / 86_400, "day") } else if secs >= 2 * 3600 { (secs / 3600, "hour") } else { ((secs / 60).max(1), "minute") };
+    format!("{n} {unit}{} left", if n == 1 { "" } else { "s" })
 }
 
 /// A shared list's id: 10 letters, digits, `-` and `_`.
@@ -137,31 +197,54 @@ pub fn list_link(id: &str) -> String {
 #[derive(Debug, PartialEq)]
 pub enum Shared {
     /// Its link, and how many of the listener's own files were left out of it.
-    Link(String, usize),
+    Link(Link, usize),
     /// Nothing in it but the listener's own files: nothing was sent.
     OnlyOwn,
     /// No songs at all.
     Empty,
 }
 
-/// Shares `tracks` under `title`: the link given before for the same list, or a new
-/// one from the relay. Blocks: call from a worker thread. Goes through the one web
-/// client (see `http`), so it is refused while working offline and in sealed runs.
-pub fn share_list(title: &str, tracks: &[Track]) -> Result<Shared, String> {
-    let list = list_share(title, tracks);
+/// Shares `tracks` under `title` for `expiry`: the link given before for the same list
+/// while it still works (for the time it was shared for), or a new one from the relay.
+/// Blocks: call from a worker thread. Goes through the one web client (see `http`), so
+/// it is refused while working offline and in sealed runs.
+pub fn share_list(title: &str, tracks: &[Track], expiry: Expiry) -> Result<Shared, String> {
+    let mut list = list_share(title, tracks);
     if list.kept == 0 {
         return Ok(if list.skipped > 0 { Shared::OnlyOwn } else { Shared::Empty });
     }
     let now = crate::now_secs();
-    if let Some(id) = reused(&list.key, now) {
-        return Ok(Shared::Link(list_link(&id), list.skipped));
+    if let Some(link) = active(&list.key, now) {
+        return Ok(Shared::Link(link, list.skipped));
     }
-    let id = send(&list.body)?;
-    remember(&list.key, &id, now);
-    Ok(Shared::Link(list_link(&id), list.skipped))
+    list.body["ttl"] = expiry.secs().into();
+    let link = send(&list.body, now, expiry)?;
+    remember(&list.key, &link, now);
+    Ok(Shared::Link(link, list.skipped))
 }
 
-fn send(body: &serde_json::Value) -> Result<String, String> {
+/// Deletes the list of this `key` shared from this PC, at once: the relay forgets it
+/// (asked with its delete token), and so does this PC. Blocks: call from a worker thread.
+pub fn delete_list(key: &str) -> Result<(), String> {
+    let now = crate::now_secs();
+    let Some(link) = active(key, now) else {
+        forget(key, now);
+        return Ok(());
+    };
+    let url = format!("{}/api/lists/{}", crate::along::site(), link.id);
+    match crate::http::delete(&url).header("X-Noobify-Delete", &link.delete_token).call() {
+        // (Already gone there: gone.)
+        Ok(_) | Err(ureq::Error::StatusCode(404)) => {
+            forget(key, now);
+            Ok(())
+        }
+        Err(ureq::Error::StatusCode(403)) => Err("The relay didn't take this PC's token for that link, so it wasn't deleted".to_owned()),
+        Err(e) if e.to_string().contains(crate::net::OFFLINE) => Err("noobify is offline, so the link couldn't be deleted".to_owned()),
+        Err(_) => Err("The link couldn't be deleted just now".to_owned()),
+    }
+}
+
+fn send(body: &serde_json::Value, now: u64, expiry: Expiry) -> Result<Link, String> {
     let url = format!("{}/api/lists", crate::along::site());
     let mut answer = crate::http::post(&url).send_json(body).map_err(|e| match e {
         ureq::Error::StatusCode(429) => "Too many lists shared just now. Try again in a minute".to_owned(),
@@ -170,7 +253,17 @@ fn send(body: &serde_json::Value) -> Result<String, String> {
         _ => "The playlist couldn't be shared just now".to_owned(),
     })?;
     let said: serde_json::Value = answer.body_mut().read_json().map_err(|_| "The playlist couldn't be shared just now".to_owned())?;
-    said["id"].as_str().filter(|id| list_id_ok(id)).map(str::to_owned).ok_or_else(|| "The playlist couldn't be shared just now".to_owned())
+    link_said(&said, now, expiry).ok_or_else(|| "The playlist couldn't be shared just now".to_owned())
+}
+
+/// The link the relay gave, as kept here: its id as an id must be, the link made here
+/// (never one the answer names), and no later than the time chosen.
+fn link_said(said: &serde_json::Value, now: u64, expiry: Expiry) -> Option<Link> {
+    let id = said["id"].as_str().filter(|id| list_id_ok(id))?;
+    let delete_token = said["delete_token"].as_str().filter(|t| t.len() == 32 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))?;
+    let latest = now + expiry.secs();
+    let expires_at = said["expires_at"].as_u64().filter(|at| *at > now).unwrap_or(latest).min(latest);
+    Some(Link { id: id.to_owned(), url: list_link(id), expires_at, delete_token: delete_token.to_owned() })
 }
 
 /// A shared list as it opens: its title, who shared it (if it says), its songs that
@@ -307,21 +400,71 @@ mod tests {
         assert_ne!(key("ab", &[track("youtube:cdefghijklm", "x", "")]), key("a", &[track("youtube:bcdefghijkl", "x", "")]));
     }
 
+    fn link(id: &str, expires_at: u64) -> Link {
+        Link { id: id.into(), url: list_link(id), expires_at, delete_token: "t".repeat(32) }
+    }
+
     #[test]
-    fn a_list_shared_before_is_given_its_link_again_until_the_relay_forgets_it() {
-        let key = format!("test-{}", crate::now_secs());
-        assert_eq!(reused(&key, 1_000), None);
-        remember(&key, "AbCdEfGh_-", 1_000);
-        assert_eq!(reused(&key, 1_000 + 86_400).as_deref(), Some("AbCdEfGh_-"));
-        assert_eq!(reused(&key, 1_000 + REUSED_FOR), None);
+    fn a_list_shared_before_is_given_its_link_again_only_while_it_works() {
+        // (Times from now: other tests keep links here as well, by the clock.)
+        let t = crate::now_secs();
+        let key = format!("test-{t}-{}", line!());
+        assert_eq!(active(&key, t), None);
+        remember(&key, &link("AbCdEfGh_-", t + 86_400), t);
+        assert_eq!(active(&key, t + 3_600).map(|l| l.id).as_deref(), Some("AbCdEfGh_-"));
+        assert_eq!(active(&key, t + 86_400), None);
+        // Kept with it: the token that deletes it, and nothing past its time is kept.
+        assert_eq!(active(&key, t).unwrap().delete_token, "t".repeat(32));
+        let other = format!("{key}-other");
+        remember(&other, &link("ZyXwVuTs_-", t + 5_000), t);
+        let third = format!("{key}-third");
+        remember(&third, &link("QqQqQqQqQq", t + 1_000_000), t + 100_000);
+        assert!(!shared_before().contains_key(&other) && !shared_before().contains_key(&key) && shared_before().contains_key(&third));
+        // Deleted, it is forgotten here too (and when it is gone there already).
+        forget(&third, t);
+        assert_eq!(active(&third, t), None);
+    }
+
+    #[test]
+    fn the_relay_s_answer_is_kept_only_as_a_link_may_be() {
+        let token = "AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+        let ok = serde_json::json!({ "id": "AbCdEfGh_-", "url": "https://evil.example/x", "expires_at": 2_000, "delete_token": token });
+        let l = link_said(&ok, 1_000, Expiry::Hour).unwrap();
+        assert_eq!((l.url, l.expires_at, l.delete_token.as_str()), (list_link("AbCdEfGh_-"), 2_000, token));
+        // (Never later than the time chosen, nor already past.)
+        let long = serde_json::json!({ "id": "AbCdEfGh_-", "expires_at": 99_999_999, "delete_token": token });
+        assert_eq!(link_said(&long, 1_000, Expiry::Hour).unwrap().expires_at, 4_600);
+        let past = serde_json::json!({ "id": "AbCdEfGh_-", "expires_at": 10, "delete_token": token });
+        assert_eq!(link_said(&past, 1_000, Expiry::Day).unwrap().expires_at, 1_000 + 86_400);
+        for bad in [serde_json::json!({ "id": "../x", "delete_token": token }), serde_json::json!({ "id": "AbCdEfGh_-" }), serde_json::json!({ "id": "AbCdEfGh_-", "delete_token": "short" })] {
+            assert_eq!(link_said(&bad, 1_000, Expiry::Day), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_link_works_for_the_time_chosen_a_day_unless_said() {
+        assert_eq!(Expiry::default(), Expiry::Day);
+        assert_eq!(Expiry::ALL.map(Expiry::secs), [3600, 86_400, 604_800, 2_592_000]);
+        assert_eq!(Expiry::ALL.map(Expiry::name), ["1 hour", "24 hours", "7 days", "30 days"]);
+        assert_eq!(time_left(&link("AbCdEfGh_-", 86_400), 0), "24 hours left");
+        assert_eq!(time_left(&link("AbCdEfGh_-", 7 * 86_400), 0), "7 days left");
+        assert_eq!(time_left(&link("AbCdEfGh_-", 90), 0), "1 minute left");
+        assert_eq!(time_left(&link("AbCdEfGh_-", 3_600), 0), "60 minutes left");
     }
 
     #[test]
     fn nothing_leaves_while_offline() {
         crate::net::offline_here();
-        let shared = share_list(&format!("Offline {}", crate::now_secs()), &[track("youtube:dQw4w9WgXcQ", "Never", "Rick")]);
+        let title = format!("Offline {}", crate::now_secs());
+        let songs = [track("youtube:dQw4w9WgXcQ", "Never", "Rick")];
+        let shared = share_list(&title, &songs, Expiry::Day);
         assert!(shared.as_ref().is_err_and(|e| e.contains("offline")), "{shared:?}");
         assert!(open_list("AbCdEfGh_-").is_err());
+        let key = list_share(&title, &songs).key;
+        remember(&key, &link("AbCdEfGh_-", crate::now_secs() + 3_600), crate::now_secs());
+        assert!(delete_list(&key).is_err_and(|e| e.contains("offline")));
+        // (Not deleted there, so still known here.)
+        assert!(active(&key, crate::now_secs()).is_some());
     }
 
     #[test]

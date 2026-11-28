@@ -85,6 +85,10 @@ pub fn post(url: &str) -> ureq::RequestBuilder<ureq::typestate::WithBody> {
     agent().post(url)
 }
 
+pub fn delete(url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+    agent().delete(url)
+}
+
 /// Finds a site's addresses as ureq itself does, giving up when the request's time is
 /// up, but on a kept thread (see `pool`): ureq's own starts a new thread for every
 /// lookup with a time limit, which every request here has, and each thread that comes

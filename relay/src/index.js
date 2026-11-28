@@ -63,7 +63,7 @@
 // nothing of who is in it but its host's name and how many, and nothing that lets
 // anyone in.
 
-import { createList, readList, listPage } from "./lists.js";
+import { createList, readList, deleteList, listPage } from "./lists.js";
 import { playPage, sharedPage, partyPage, GET } from "./page.js";
 import { clean } from "./clean.js";
 import { discord } from "./discord.js";
@@ -187,7 +187,7 @@ export default {
     }
     const list = url.pathname.match(/^\/api\/lists\/([^/]+)$/);
     if (list) {
-      return await readList(env, list[1]);
+      return request.method === "DELETE" ? await deleteList(request, env, list[1]) : await readList(env, list[1]);
     }
     const listed = url.pathname.match(/^\/l\/([^/]+)\/?$/);
     if (listed) {
