@@ -47,3 +47,16 @@ simple = { limit = 12, period = 60 }
 name = "TOKENS"
 namespace_id = "4303"
 simple = { limit = 10, period = 60 }
+
+# Shared playlists (src/lists.js): each kept at a random, unlisted id for the time its
+# sharer chose (an hour to 30 days, a day by default), then forgotten (expirationTtl);
+# or sooner, deleted with its token.
+[[kv_namespaces]]
+binding = "PLAYLISTS"
+id = "d197ae60555b4581a6da7824ca71ff3e"
+
+# How often one address may share a playlist (POST /api/lists).
+[[ratelimits]]
+name = "SHARES"
+namespace_id = "4304"
+simple = { limit = 10, period = 60 }

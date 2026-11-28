@@ -31,6 +31,8 @@ if ! command -v node >/dev/null; then
 else
   out="$(node relay/test-room.mjs 2>&1)" || { echo "$out" | grep -v "^ok" >&2; say relay failed; exit 1; }
   say relay "$(echo "$out" | grep -c "^ok") checks ok"
+  out="$(node relay/test-list.mjs 2>&1)" || { echo "$out" | grep -v "^ok" >&2; say lists failed; exit 1; }
+  say lists "$(echo "$out" | grep -c "^ok") checks ok"
 fi
 if [ "${NOOBIFY_SKIP_E2E:-}" = 1 ]; then
   say e2e skipped

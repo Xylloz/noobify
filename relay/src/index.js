@@ -63,6 +63,7 @@
 // nothing of who is in it but its host's name and how many, and nothing that lets
 // anyone in.
 
+import { createList, readList, deleteList, listPage } from "./lists.js";
 import { playPage, sharedPage, partyPage, GET } from "./page.js";
 import { clean } from "./clean.js";
 import { discord } from "./discord.js";
@@ -179,6 +180,20 @@ export default {
     }
     if (url.pathname === "/song") {
       return await sharedPage(url);
+    }
+    // Shared playlists (see lists.js).
+    if (url.pathname === "/api/lists" || url.pathname === "/api/lists/") {
+      return request.method === "POST" ? await createList(request, env, url) : new Response("POST only\n", { status: 405 });
+    }
+    const list = url.pathname.match(/^\/api\/lists\/([^/]+)$/);
+    if (list) {
+      if (request.method === "DELETE") return await deleteList(request, env, list[1]);
+      if (request.method === "GET" || request.method === "HEAD") return await readList(env, list[1]);
+      return new Response("GET, HEAD or DELETE only\n", { status: 405, headers: { allow: "GET, HEAD, DELETE" } });
+    }
+    const listed = url.pathname.match(/^\/l\/([^/]+)\/?$/);
+    if (listed) {
+      return await listPage(request, env, url, listed[1]);
     }
     if (url.pathname === "/download") {
       return download(env);
