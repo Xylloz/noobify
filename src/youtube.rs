@@ -4884,12 +4884,13 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
                 continue;
             }
             if stopped() || !read {
-                // (One that can't be read here starts the usual way, below.)
                 let_go_decoder();
                 if stopped() {
                     return Ok(());
                 }
-                break;
+                // Said failed, so the player lets it go and the sound playing plays on
+                // (rather than this waiting for speakers it would never be let go to).
+                return Err("the sound to switch to couldn't be read".into());
             }
             on(Event::Paused(at));
             while ctl.paused.load(Ordering::Relaxed) && !stopped() && ctl.seek.lock().unwrap().is_none() {

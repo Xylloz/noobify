@@ -977,6 +977,9 @@ enum Cmd {
     Revoice(String, bool, u32, bool),
     /// The sound staged to take over (by its number) is due to now.
     RevoiceGo(u64),
+    /// The song (by uri) is to keep the sound it plays now after all: one staged to take
+    /// over from it is let go.
+    RevoiceCancel(String),
     /// Fetch the songs to come ahead again: they changed while the song plays.
     Ahead,
     /// Ask for this batch of autoplay's songs (see `Engine::ask_picks`).
@@ -1539,6 +1542,12 @@ impl PlayerHandle {
         let _ = self.tx.send(Cmd::Revoice(uri.to_owned(), to_video, at_ms, true));
     }
 
+    /// The song `uri` keeps the sound it plays now: a switch asked by `revoice` and not
+    /// made yet isn't.
+    pub fn revoice_cancel(&self, uri: &str) {
+        let _ = self.tx.send(Cmd::RevoiceCancel(uri.to_owned()));
+    }
+
     /// Gets the songs to come ready again, as when a song starts (see `Engine::ahead`):
     /// listening along, the party's queue changed while the song plays.
     pub fn fetch_ahead(&self) {
@@ -1900,6 +1909,12 @@ impl Engine {
                 }
             }
             Cmd::RevoiceGo(number) => self.revoice_due(number),
+            Cmd::RevoiceCancel(uri) => {
+                if self.staged.as_ref().is_some_and(|st| st.uri == uri) {
+                    crate::trace("audio: the switch of sound was taken back before it was made");
+                    self.staged = None;
+                }
+            }
             Cmd::Session(reply) => {
                 let session = self.connect().await.and_then(|_| self.session.clone().ok_or("Not connected to Spotify".to_owned()));
                 let _ = reply.send(session.map(|s| (s, tokio::runtime::Handle::current())));
@@ -2050,9 +2065,17 @@ impl Engine {
             let s = self.state.locked();
             (st.live(&s), s.playing && !s.loading)
         };
-        if !playing || live > st.at + 60 {
-            // Paused, or moved on past it (a seek): staged again where it is now, and
-            // told ready again (see `staged_event`).
+        if playing && live > st.at + 60 && st.tries >= STAGE_TRIES {
+            let (uri, to_video) = (st.uri.clone(), st.voice.is_some());
+            crate::trace("audio: the other sound kept falling behind: started again with it");
+            self.staged = None;
+            let _ = self.tx.send(Cmd::Revoice(uri, to_video, live, false));
+        } else if !playing || live > st.at + 60 {
+            // Paused, or moved on past it (a seek, or the sound playing ran ahead):
+            // staged again where it is now, and told ready again (see `staged_event`).
+            if playing {
+                st.tries += 1;
+            }
             st.playback.seek(if playing { live + st.lead() } else { live });
         } else if live + 20 < st.at {
             // Not there yet (the sound held up a moment): a little longer.

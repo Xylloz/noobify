@@ -3940,12 +3940,27 @@ impl App {
     /// Shows the lyrics of `track`: at once when they were fetched ahead, or else as
     /// soon as they come. Playing its music video's own sound (`voiced`, by the video's
     /// id), those timed to that video's captions, where it has them.
+    /// Those timed to the video are looked for while the record's show (followed by
+    /// where the song is in the record): they take over only once some come (see
+    /// `Msg::Lyrics`), so a video without captions never blanks the words a moment.
     fn want_lyrics(&mut self, ctx: &egui::Context, track: &Track, voiced: Option<&str>) {
-        let key = voiced.map(|id| lyric_key(&track.uri, Some(id))).filter(|k| !self.lyric_video_none.contains(k)).unwrap_or_else(|| track.uri.clone());
+        let video_key = voiced.map(|id| lyric_key(&track.uri, Some(id))).filter(|k| !self.lyric_video_none.contains(k));
+        if let Some(vk) = &video_key {
+            if self.lyrics.as_ref().is_some_and(|(k, _)| k == vk) {
+                return;
+            }
+            if let Some((_, lines, heard)) = self.lyric_kept.iter().find(|(k, ..)| k == vk) {
+                self.lyric_heard = heard.clone();
+                self.lyrics = Some((vk.clone(), Some(lines.clone())));
+                self.lyric_at = usize::MAX;
+                return;
+            }
+            self.ask_lyrics(ctx, track, voiced.map(str::to_owned));
+        }
+        let key = track.uri.clone();
         if self.lyrics.as_ref().is_some_and(|(k, _)| *k == key) {
             return;
         }
-        let on_video = (key != track.uri).then(|| voiced.unwrap_or_default().to_owned());
         self.lyrics = Some((key.clone(), None));
         self.lyric_heard.clear();
         if let Some(set) = show_set().filter(|s| self.demo && !s.lyrics.is_empty()) {
@@ -3981,7 +3996,7 @@ impl App {
             self.lyric_at = usize::MAX;
             return;
         }
-        self.ask_lyrics(ctx, track, on_video);
+        self.ask_lyrics(ctx, track, None);
     }
 
     /// Fetches the lyrics of the song playing a few seconds in, and of the next one
@@ -4973,9 +4988,13 @@ impl App {
                     self.lyric_asked.remove(&uri);
                     // None timed to a music video: the record's words show under it
                     // (see `want_lyrics`), asked for as it next draws.
-                    if uri.contains(LYRICS_ON_VIDEO) && lines.is_empty() {
-                        self.lyric_video_none.insert(uri.clone());
-                        self.lyrics.take_if(|(k, _)| *k == uri);
+                    if let Some((song, _)) = uri.split_once(LYRICS_ON_VIDEO) {
+                        if lines.is_empty() {
+                            self.lyric_video_none.insert(uri.clone());
+                        } else if self.lyrics.as_ref().is_some_and(|(k, _)| k == song) {
+                            // Timed to the video playing: they take over from the record's.
+                            self.lyrics = Some((uri.clone(), None));
+                        }
                     }
                     if self.lyrics.as_ref().is_some_and(|(u, _)| *u == uri) {
                         self.lyric_heard = heard.clone();

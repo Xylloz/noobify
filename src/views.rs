@@ -890,7 +890,11 @@ impl App {
     fn revoice(&mut self, player: &crate::player::PlayerHandle, t: &Track, picture: &crate::video::Picture, choice: crate::video::Choice, voiced: bool, pos: u32, playing: bool) {
         let want = self.video_on && !crate::youtube::refused() && crate::video::plays_own_sound(t, picture, choice);
         if want == voiced {
-            self.revoicing = None;
+            // Taken back before it was made (the Video switch flipped back, say): it
+            // isn't made after all.
+            if self.revoicing.take().is_some() {
+                player.revoice_cancel(&t.uri);
+            }
             return;
         }
         let asking = (t.uri.clone(), want);
