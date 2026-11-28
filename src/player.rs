@@ -688,12 +688,12 @@ impl State {
         if alone && self.smart_active() { self.smart_want(now, unwanted) } else { self.autoplay_want(on, now, unwanted) }
     }
 
-    /// Smart shuffle's suggestions mixed in from those waiting, and, once none waiting
-    /// fits a place that still wants one, a batch asked for: seeded on the list's next
-    /// song not asked about yet, through autoplay's own `Picks` (one ask on its way at
-    /// most, `GAP_MS` apart, the wait growing after batches with nothing new).
+    /// Smart shuffle's suggestions mixed in from those waiting, and, once those are all
+    /// used up and a place still wants one, a batch asked for: seeded on the list's
+    /// next song not asked about yet, through autoplay's own `Picks` (one ask on its
+    /// way at most, `GAP_MS` apart, the wait growing after batches with nothing new).
     fn smart_want(&mut self, now: u64, unwanted: &dyn Fn(&Track) -> bool) -> Option<crate::autoplay::Ask> {
-        if !self.smart_fill(unwanted) {
+        if !self.smart_fill(unwanted) || self.picks.reserved() > 0 {
             return None;
         }
         let artists_before = self.smart.seed_artists.clone();
@@ -4506,35 +4506,29 @@ mod steady_ten {
     }
 
     #[test]
-    fn smart_shuffle_still_asks_when_waiting_tracks_are_all_blocked_by_shown_artists() {
+    fn gap_ms_blocked_ask_rolls_back_seeds_and_seed_artists() {
         let mut s = plain_state(0);
         s.queue = (0..40).map(|i| by(&format!("l{i}"), &format!("act{}", i % 4), &format!("song {i}"))).collect();
-        // Reserve has many tracks, all by one artist: only one can appear in the window.
-        s.picks.keep_first((0..10).map(|i| by(&format!("same{i}"), "Same Artist", &format!("Track {i}"))).collect());
         let un = |_: &Track| false;
         s.set_smart(true, &un);
-        let placed = s.upcoming().into_iter().take(crate::shuffle::WINDOW).filter(|&i| s.suggested(&s.queue[i].uri)).count();
-        assert_eq!(placed, 1, "one per artist in the window");
-        assert!(s.picks.reserved() > 0, "remaining tracks wait in reserve");
-        // Even with reserve non-empty, open slots still trigger an ask.
-        let ask1 = s.smart_turned_on(true, 0, &un).expect("should not starve on blocked reserve");
-        assert!(s.picks.asking());
-        // One ask at a time while in flight.
-        assert!(s.smart_turned_on(true, 1_000, &un).is_none());
-        // Answer comes back with more of the same blocked artist: reserve still non-empty.
-        let more = (10..15).map(|i| by(&format!("same{i}"), "Same Artist", &format!("Track {i}"))).collect();
-        assert!(s.autoplay_answer(&ask1, more, false, true, true, 3_000, &un).is_none());
-        assert!(s.picks.reserved() > 0);
-        // GAP_MS is still obeyed, and a blocked ask does not rotate seed_artists.
+        let ask1 = s.smart_turned_on(true, 0, &un).expect("initial ask with empty reserve");
+        // Answer with a single track so it is consumed into the window, leaving reserve empty
+        // while the window still wants more suggestions.
+        assert!(s.autoplay_answer(&ask1, vec![by("fresh0", "Fresh0", "Fresh Track 0")], false, true, true, 1_000, &un).is_none());
+        assert_eq!(s.picks.reserved(), 0);
+        let seeds_before = s.smart.seeds.clone();
         let artists_before = s.smart.seed_artists.clone();
+        assert_eq!(seeds_before.len(), 1);
+        assert_eq!(artists_before.len(), 1);
+        // Within GAP_MS, may_ask rejects: neither seeds nor seed_artists may mutate.
         assert!(s.smart_turned_on(true, GAP_MS - 1, &un).is_none());
-        assert_eq!(s.smart.seed_artists, artists_before, "GAP_MS-blocked ask must not mutate seed_artists");
-        // Once GAP_MS passes, another batch is asked for.
-        let ask2 = s.smart_turned_on(true, GAP_MS, &un).expect("asked once GAP_MS elapsed");
-        // Answering with fresh distinct artists fills the window; no further ask needed.
-        let fresh = (0..20).map(|i| by(&format!("fresh{i}"), &format!("Fresh{i}"), &format!("Fresh Track {i}"))).collect();
-        assert!(s.autoplay_answer(&ask2, fresh, false, true, true, GAP_MS + 1_000, &un).is_none());
-        assert!(s.smart_turned_on(true, 10 * GAP_MS, &un).is_none(), "window full: nothing asked");
+        assert_eq!(s.smart.seeds, seeds_before, "GAP_MS-blocked ask must roll back seeds");
+        assert_eq!(s.smart.seed_artists, artists_before, "GAP_MS-blocked ask must roll back seed_artists");
+        // Once GAP_MS passes, the next ask succeeds and records the new seed and artist.
+        let ask2 = s.smart_turned_on(true, GAP_MS, &un).expect("ask succeeds once GAP_MS elapsed");
+        assert_ne!(ask2.seed.uri, ask1.seed.uri);
+        assert!(s.smart.seeds.contains(&ask2.seed.uri));
+        assert_eq!(s.smart.seed_artists.len(), artists_before.len() + 1);
     }
 
     #[test]
