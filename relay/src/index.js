@@ -475,8 +475,21 @@ export class Room {
     if (seen.role !== "host") {
       // A listener is who their first hello says, from then on; and their hello says
       // whether their noobify could take the party over (`lead`).
+      // An older noobify never says hello, and asks by an id of its own: that id, too, is
+      // who it is from its first ask on, checked and bound as a hello's is, so it can't
+      // ask as another, as someone blocked, or by a new one each time. (Known only by its
+      // asks, `byAsk`: never said to have left, nor counted here, as before.)
       const ask = said && said.ask;
-      const by = !seen.by && ask && ask.do === "hello" && typeof ask.by === "string" && BY.test(ask.by) ? ask.by : seen.by;
+      const claimed = ask && typeof ask.by === "string" && BY.test(ask.by) ? ask.by : null;
+      const by = seen.by || claimed;
+      const hello = ask && ask.do === "hello";
+      const byAsk = seen.by ? seen.byAsk && !(hello && claimed === seen.by) : !!claimed && !hello;
+      // (An id someone is in by already isn't taken by asking with it: only their own
+      // hello, back on a new connection, takes their place.)
+      if (by && !seen.by && byAsk && this.state.getWebSockets("listener").some((l) => l !== ws && (l.deserializeAttachment() || {}).by === by)) {
+        ws.close(4003, "removed");
+        return;
+      }
       if (by && !seen.by && (await this.state.storage.get("x:" + by))) {
         ws.close(4003, "removed");
         return;
@@ -491,10 +504,10 @@ export class Room {
       // (an older noobify doesn't say who it is as it comes in), and they keep their place.
       const was = by && !seen.by ? this.replace(by, ws) : null;
       const back = was ? { since: Math.min(was.since || Infinity, seen.since || Date.now()), ...(typeof was.rank === "number" ? { rank: was.rank } : {}) } : {};
-      ws.serializeAttachment({ ...seen, sent, ...(by ? { by } : {}), ...(lead ? { lead } : { lead: undefined }), ...back });
+      ws.serializeAttachment({ ...seen, sent, ...(by ? { by } : {}), ...(byAsk ? { byAsk } : { byAsk: undefined }), ...(lead ? { lead } : { lead: undefined }), ...back });
       // (Only from one who said who they are: it goes saying so.)
       if (said && isObject(said.pass)) {
-        if (by) await this.pass(said.pass, said.to, await publicId(by));
+        if (by && !byAsk) await this.pass(said.pass, said.to, await publicId(by));
         return;
       }
       this.passAsk(said, by);
@@ -740,7 +753,7 @@ export class Room {
     if (sent === 0) {
       return;
     }
-    const from = seen.role === "host" ? "host" : BY.test(seen.by || "") ? await publicId(seen.by) : null;
+    const from = seen.role === "host" ? "host" : !seen.byAsk && BY.test(seen.by || "") ? await publicId(seen.by) : null;
     const song = typeof react.song === "string" && react.song.length > 0 && react.song.length <= REACT_SONG_MOST ? react.song : null;
     const msg = JSON.stringify({ react: { ...(from ? { from } : {}), e: out, ...(song ? { song } : {}) } });
     for (const s of this.state.getWebSockets("host").concat(this.state.getWebSockets("listener"))) {
@@ -766,7 +779,7 @@ export class Room {
       return;
     }
     this.reacted.set(ws, lately.concat([[at, 1]]));
-    const from = seen.role === "host" ? "host" : BY.test(seen.by || "") ? await publicId(seen.by) : null;
+    const from = seen.role === "host" ? "host" : !seen.byAsk && BY.test(seen.by || "") ? await publicId(seen.by) : null;
     const msg = JSON.stringify({ liked: { ...(from ? { from } : {}), song } });
     for (const s of this.state.getWebSockets("host").concat(this.state.getWebSockets("listener"))) {
       if (s === ws) continue;
@@ -793,7 +806,7 @@ export class Room {
     if (to !== "host") {
       for (const l of this.state.getWebSockets("listener")) {
         const seen = l.deserializeAttachment() || {};
-        if (seen.by && !seen.removed && (await publicId(seen.by)) === to) them.push(l);
+        if (seen.by && !seen.byAsk && !seen.removed && (await publicId(seen.by)) === to) them.push(l);
       }
     }
     for (const s of them) {
@@ -851,7 +864,7 @@ export class Room {
       // (A listener back on a new connection: still in, as far as the host knows. One
       // put out was said to have left as they were.)
       this.tellCount();
-    } else if (seen.by && !this.here().includes(seen.by)) {
+    } else if (seen.by && !seen.byAsk && !this.here().includes(seen.by)) {
       // Gone, and not back already on another connection.
       this.toHost({ listeners: this.listeners(), left: seen.by });
     } else {
@@ -1148,7 +1161,7 @@ export class Room {
 
   // Who is listening, by who they said they are.
   here() {
-    return this.state.getWebSockets("listener").filter((s) => s.readyState === 1).map((s) => (s.deserializeAttachment() || {}).by).filter(Boolean);
+    return this.state.getWebSockets("listener").filter((s) => s.readyState === 1).map((s) => s.deserializeAttachment() || {}).filter((seen) => !seen.byAsk).map((seen) => seen.by).filter(Boolean);
   }
 
   listeners() {

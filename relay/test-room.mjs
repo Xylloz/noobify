@@ -775,6 +775,39 @@ await fresh();
   }
 }
 
+// An older listener (no hello, the room's own token) is who its first ask says, from then
+// on: it can't ask by a new id each time, nor as someone blocked or in already, and the
+// host can put it out.
+await fresh();
+{
+  const oh = await open("as=host&key=hostkey0123456789abcd&token=tok0123456789abcdefgh");
+  const asks = () => oh.got.filter((m) => "ask" in m).length;
+  const o = await open("as=listener&token=tok0123456789abcdefgh");
+  await say(o, { ask: { do: "next", by: "rot000000001" } });
+  await say(o, { ask: { do: "next", by: "rot000000002" } });
+  check(last(oh, "ask").ask.by === "rot000000001", "no hello: its first id stays its own, whatever it asks by after");
+  const ana = await open("as=listener&token=tok0123456789abcdefgh");
+  await say(ana, { ask: { do: "hello", by: "ana000000009", name: "Ana" } });
+  const spoof = await open("as=listener&token=tok0123456789abcdefgh");
+  let n = asks();
+  await say(spoof, { ask: { do: "next", by: "ana000000009" } });
+  check(spoof.readyState === 3 && ana.readyState === 1 && asks() === n, "no hello: it can't ask as someone in the party");
+  await say(oh, { remove: "blk000000001", block: true });
+  const blocked = await open("as=listener&token=tok0123456789abcdefgh");
+  n = asks();
+  await say(blocked, { ask: { do: "queue", by: "blk000000001", tracks: [] } });
+  check(blocked.readyState === 3 && asks() === n, "no hello: nor as someone blocked");
+  await say(oh, { remove: "rot000000001", block: false });
+  n = asks();
+  await say(o, { ask: { do: "next", by: "rot000000003" } });
+  check(o.readyState === 3 && asks() === n, "no hello: put out, it is let go like anyone");
+  // (Known only by its asks, it is never said to have left, as before.)
+  const quiet = await open("as=listener&token=tok0123456789abcdefgh");
+  await say(quiet, { ask: { do: "next", by: "qui000000001" } });
+  await leave(quiet);
+  check(!oh.got.some((m) => m.left === "qui000000001"), "no hello: never said to have left");
+}
+
 // The download: the newest stable setup, or with betas wanted the newest of all.
 {
   const gh = (tag, pre, draft = false) => ({ tag_name: tag, prerelease: pre, draft, assets: [{ name: `Noobify-${tag.slice(1)}-setup.exe`, browser_download_url: `https://github.com/x/r/${tag}.exe` }, { name: "latest.json", browser_download_url: "https://github.com/x/r/j" }] });

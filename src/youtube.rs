@@ -108,10 +108,19 @@ fn winget_dirs() -> Vec<std::path::PathBuf> {
     .clone()
 }
 
-/// Whether `text` is a YouTube or SoundCloud link: it must start `http://` or
-/// `https://`, so nothing handed on to yt-dlp from it can read as one of its options.
+/// Whether `text` is a YouTube or SoundCloud link, read as a URL is: `http://` or
+/// `https://` (so nothing handed on to yt-dlp from it can read as one of its options),
+/// no name or password before the host, and the host YouTube's or SoundCloud's own, not
+/// a page elsewhere that only names them (`https://evil.com/?youtube.com/`).
 pub fn is_link(text: &str) -> bool {
-    (text.starts_with("https://") || text.starts_with("http://")) && (text.contains("youtube.com/") || text.contains("youtu.be/") || text.contains("soundcloud.com/"))
+    let Ok(uri) = text.parse::<::http::Uri>() else { return false };
+    if !matches!(uri.scheme_str(), Some("https" | "http")) {
+        return false;
+    }
+    let Some(auth) = uri.authority().filter(|a| !a.as_str().contains('@')) else { return false };
+    let host = auth.host().to_ascii_lowercase();
+    let host = host.trim_end_matches('.');
+    host == "youtu.be" || ["youtube.com", "soundcloud.com"].iter().any(|d| host == *d || host.strip_suffix(d).is_some_and(|sub| sub.ends_with('.')))
 }
 
 /// Whether this song plays from the song bank: a YouTube video (`youtube:<id>`) or a
@@ -5821,10 +5830,10 @@ mod channel_tests {
     /// options (`--exec=…`) never does, whatever host it names.
     #[test]
     fn a_link_starts_with_its_scheme() {
-        for yes in ["https://www.youtube.com/watch?v=dQw4w9WgXcQ", "https://youtu.be/dQw4w9WgXcQ", "http://soundcloud.com/a/b", "https://music.youtube.com/playlist?list=PL_aBc"] {
+        for yes in ["https://www.youtube.com/watch?v=dQw4w9WgXcQ", "https://youtu.be/dQw4w9WgXcQ", "http://soundcloud.com/a/b", "https://music.youtube.com/playlist?list=PL_aBc", "https://on.soundcloud.com/abc", "https://WWW.YouTube.com/watch?v=x", "https://m.youtube.com/watch?v=x"] {
             assert!(is_link(yes), "{yes}");
         }
-        for no in ["--exec=calc youtube.com/", "-o C:/x youtu.be/", "--batch-file=x soundcloud.com/", "youtube.com/watch?v=x", " https://youtu.be/x"] {
+        for no in ["--exec=calc youtube.com/", "-o C:/x youtu.be/", "--batch-file=x soundcloud.com/", "youtube.com/watch?v=x", " https://youtu.be/x", "https://evil.com/?youtube.com/", "https://evil.com/youtu.be/x", "https://notyoutube.com/watch", "https://youtube.com.evil.com/x", "https://youtube.com@evil.com/x", "https://evil.com:x@youtube.com/x", "ftp://youtube.com/x"] {
             assert!(!is_link(no), "{no}");
         }
     }
