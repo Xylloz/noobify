@@ -624,8 +624,7 @@ struct App {
     /// Chapter markers of the YouTube video that is playing (uri, chapters).
     chapters: Option<(String, Vec<(u32, String)>)>,
     viz: Option<viz::Viz>,
-    viz_error: Option<String>,
-    /// Since when no visualiser has been shown: the capture is closed after a while.
+    /// Since when no visualiser has been shown: it is let go of after a while.
     viz_idle: Option<Instant>,
     viz_style: u8,
     /// The player bar's visualiser (see `Config::bar_viz`).
@@ -2235,7 +2234,6 @@ impl App {
             chapters: None,
             facts: None,
             viz: None,
-            viz_error: None,
             viz_style: crate::args::all().skip_while(|a| a != "--viz").nth(1).and_then(|n| n.parse().ok()).map_or(crate::scenes::known(config::load().viz_style), crate::scenes::known),
             bar_viz: config::load().bar_viz,
             eq_on: config::load().eq_on,

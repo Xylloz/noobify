@@ -1,18 +1,22 @@
-//! Spectrum visualiser, in the spirit of `cava`: listens to whatever this PC is
-//! playing (so it works for Spotify and YouTube alike) and turns it into bars.
+//! Spectrum visualiser, in the spirit of `cava`: turns the sound noobify itself is
+//! playing into bars. Both of its ways out to the speakers hand it what they play
+//! (`tap`: songs decoded here from `output::Output`, Spotify's from
+//! `output::SpotifySink`), so nothing is opened on any sound device for it: it has no
+//! device to follow when the default one changes, and none to be left open on.
 
 use crate::Locked;
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Samples analysed at a time: long enough to tell bass notes apart. A fresh
 /// analysis runs for every frame drawn, so the picture still follows within a frame.
 const WINDOW: usize = 4096;
 
+/// How long after it was last added to the tapped sound still counts as playing now.
+const FRESH: Duration = Duration::from_millis(250);
+
 pub struct Viz {
-    samples: Arc<Mutex<VecDeque<f32>>>,
-    rate: f32,
     bars: Vec<f32>,
     /// A marker above each bar that hangs for a moment, then drops.
     peaks: Vec<(f32, f32)>,
@@ -26,52 +30,103 @@ pub struct Viz {
     flux: f32,
     beat: f32,
     hann: Vec<f32>,
-    _stream: cpal::Stream,
+}
+
+/// Which of noobify's ways out to the speakers some sound came by.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Source {
+    /// Songs decoded here (`output::Output`).
+    Output,
+    /// Spotify's (`output::SpotifySink`).
+    Spotify,
+}
+
+/// What became of a block handed to the tap.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Fed {
+    /// Added after what the same source gave before.
+    Added,
+    /// Another source than last time, or the same at another rate: begun afresh.
+    Begun,
+    /// Left out: the other source is the one feeding now.
+    LeftOut,
 }
 
 /// The sound noobify itself is sending to the speakers right now (mono), its sample
-/// rate, and when it was last added to. Drawing from this instead of listening to
-/// the speakers keeps the picture in step with the music and deaf to other apps.
-pub static TAP: Mutex<(VecDeque<f32>, f32, Option<std::time::Instant>)> = Mutex::new((VecDeque::new(), 48000.0, None));
+/// rate, when it was last added to and by which source. Drawing from this keeps the
+/// picture in step with the music and deaf to other apps.
+pub struct Tap {
+    samples: VecDeque<f32>,
+    rate: f32,
+    at: Option<Instant>,
+    from: Option<Source>,
+}
 
-/// Called by the sound output with each block it plays.
-pub fn tap(block: &[f32], rate: f32) {
-    let mut tap = TAP.locked();
-    tap.0.extend(block.iter().copied());
-    let extra = tap.0.len().saturating_sub(WINDOW);
-    tap.0.drain(..extra);
-    (tap.1, tap.2) = (rate, Some(std::time::Instant::now()));
+impl Tap {
+    pub const fn new() -> Self {
+        Self { samples: VecDeque::new(), rate: 48000.0, at: None, from: None }
+    }
+
+    /// Takes a block `from` one source, as of `now`. One source at a time: while one
+    /// has fed within `FRESH`, the other's blocks are left out, so two streams open at
+    /// once never have their samples woven together; and what one left is dropped
+    /// when the other (or another rate) takes over.
+    pub(crate) fn feed(&mut self, from: Source, block: &[f32], rate: f32, now: Instant) -> Fed {
+        let other = self.from != Some(from);
+        if other && self.at.is_some_and(|at| now.saturating_duration_since(at) < FRESH) {
+            return Fed::LeftOut;
+        }
+        let begun = other || rate != self.rate;
+        if begun {
+            self.samples.clear();
+        }
+        self.samples.extend(block.iter().copied());
+        let extra = self.samples.len().saturating_sub(WINDOW);
+        self.samples.drain(..extra);
+        (self.rate, self.at, self.from) = (rate, Some(now), Some(from));
+        if begun { Fed::Begun } else { Fed::Added }
+    }
+
+    /// The sound and its rate, if it was added to within `FRESH` of `now`.
+    pub(crate) fn fresh_at(&self, now: Instant) -> Option<(Vec<f32>, f32)> {
+        self.at.is_some_and(|at| now.saturating_duration_since(at) < FRESH).then(|| (self.samples.iter().copied().collect(), self.rate))
+    }
+
+    /// The source that fed last.
+    #[cfg(test)]
+    pub(crate) fn from(&self) -> Option<Source> {
+        self.from
+    }
+
+    /// The sound playing now and its rate (none: nothing of noobify's is sounding).
+    pub fn fresh(&self) -> Option<(Vec<f32>, f32)> {
+        self.fresh_at(Instant::now())
+    }
+}
+
+pub static TAP: Mutex<Tap> = Mutex::new(Tap::new());
+
+/// Called by each sound output with every block it plays (mono, at the device's rate).
+pub fn tap(from: Source, block: &[f32], rate: f32) {
+    let fed = TAP.locked().feed(from, block, rate, Instant::now());
+    // (Once a change of source or rate, not once a block; and only with `--trace`.)
+    if fed == Fed::Begun {
+        crate::trace(&format!("viz: fed by {from:?} at {rate} Hz"));
+    }
+}
+
+/// For a test's `status`: which output feeds the visualiser now, and at what rate
+/// ("spotify 48000"); none while nothing of noobify's is sounding.
+#[cfg(feature = "e2e")]
+pub fn fed_now() -> Option<String> {
+    let tap = TAP.locked();
+    tap.fresh().and(tap.from).map(|from| format!("{} {}", format!("{from:?}").to_lowercase(), tap.rate))
 }
 
 impl Viz {
-    /// Starts listening to the default output device.
-    pub fn start() -> Result<Self, String> {
-        let device = cpal::default_host().default_output_device().ok_or("no audio output device")?;
-        let config = device.default_output_config().map_err(|e| e.to_string())?;
-        if config.sample_format() != cpal::SampleFormat::F32 {
-            return Err("unsupported audio format".into());
-        }
-        let (rate, channels) = (config.sample_rate().0 as f32, config.channels() as usize);
-        let samples = Arc::new(Mutex::new(VecDeque::with_capacity(WINDOW * 2)));
-        let sink = samples.clone();
-        // An input stream on an output device captures what is being played.
-        let stream = device
-            .build_input_stream(
-                &config.into(),
-                move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    let mut buf = sink.locked();
-                    for frame in data.chunks(channels.max(1)) {
-                        buf.push_back(frame.iter().sum::<f32>() / frame.len() as f32);
-                    }
-                    let extra = buf.len().saturating_sub(WINDOW);
-                    buf.drain(..extra);
-                },
-                |_| {},
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-        stream.play().map_err(|e| e.to_string())?;
-        Ok(Self { samples, rate, bars: Vec::new(), peaks: Vec::new(), peak: 0.05, fall: Vec::new(), last: Vec::new(), flux: 0.0, beat: 0.0, hann: (0..WINDOW).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / WINDOW as f32).cos()).collect(), _stream: stream })
+    /// Opens nothing: the bars are drawn from what the outputs hand to `tap`.
+    pub fn new() -> Self {
+        Self { bars: Vec::new(), peaks: Vec::new(), peak: 0.05, fall: Vec::new(), last: Vec::new(), flux: 0.0, beat: 0.0, hann: (0..WINDOW).map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / WINDOW as f32).cos()).collect() }
     }
 
     /// 1 on a beat (a sudden rise in the bass), fading out over a fraction of a second.
@@ -84,15 +139,8 @@ impl Viz {
     pub fn bars(&mut self, count: usize, dt: f32, playing: bool) -> (&[f32], Vec<f32>) {
         self.bars.resize(count, 0.0);
         self.peaks.resize(count, (0.0, 0.0));
-        // Our own output when it is the one playing; otherwise whatever the speakers carry.
-        let own = {
-            let tap = TAP.locked();
-            tap.2.is_some_and(|at| at.elapsed().as_millis() < 250).then(|| (tap.0.iter().copied().collect::<Vec<f32>>(), tap.1))
-        };
-        let (mut re, rate) = match own {
-            Some(own) => own,
-            None => (self.samples.locked().iter().copied().collect(), self.rate),
-        };
+        // Our own sound, while any is playing: otherwise nothing, and the bars fall.
+        let (mut re, rate) = TAP.locked().fresh().unwrap_or_default();
         self.fall.resize(count, 0.0);
         self.last.resize(count, 0.0);
         let mut target = vec![0.0f32; count];
@@ -209,5 +257,65 @@ pub fn fft(re: &mut [f32], im: &mut [f32]) {
             }
         }
         len <<= 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// While one output feeds the tap, the other's blocks are left out, so two never
+    /// feed it at once; once the first has said nothing for `FRESH`, the other takes
+    /// over, and nothing of the first's is left in what is drawn.
+    #[test]
+    fn one_output_feeds_the_tap_at_a_time() {
+        let (mut tap, t) = (Tap::new(), Instant::now());
+        assert_eq!(tap.feed(Source::Output, &[0.5; 100], 48000.0, t), Fed::Begun);
+        assert_eq!(tap.feed(Source::Output, &[0.5; 100], 48000.0, t + MS * 10), Fed::Added);
+        assert_eq!(tap.feed(Source::Spotify, &[0.9; 100], 48000.0, t + MS * 20), Fed::LeftOut);
+        assert_eq!(tap.feed(Source::Spotify, &[0.9; 100], 48000.0, t + MS * 259), Fed::LeftOut);
+        assert_eq!(tap.fresh_at(t + MS * 259), Some((vec![0.5; 200], 48000.0)));
+        // (Being left out did not keep the first one's sound fresh.)
+        assert_eq!(tap.fresh_at(t + MS * 260), None);
+        assert_eq!(tap.feed(Source::Spotify, &[0.9; 100], 48000.0, t + MS * 260), Fed::Begun);
+        assert_eq!(tap.fresh_at(t + MS * 260), Some((vec![0.9; 100], 48000.0)));
+        assert_eq!(tap.from(), Some(Source::Spotify));
+        assert_eq!(tap.feed(Source::Output, &[0.5; 100], 48000.0, t + MS * 300), Fed::LeftOut);
+    }
+
+    /// Speakers opened at another rate (the default device changed) begin the tap
+    /// afresh at once: sound at two rates is never analysed as one.
+    #[test]
+    fn another_rate_begins_the_tap_afresh() {
+        let (mut tap, t) = (Tap::new(), Instant::now());
+        tap.feed(Source::Spotify, &[0.5; 300], 48000.0, t);
+        assert_eq!(tap.feed(Source::Spotify, &[0.1; 50], 44100.0, t + MS), Fed::Begun);
+        assert_eq!(tap.fresh_at(t + MS), Some((vec![0.1; 50], 44100.0)));
+    }
+
+    /// The tap keeps the last `WINDOW` samples and no more.
+    #[test]
+    fn the_tap_keeps_one_window() {
+        let (mut tap, t) = (Tap::new(), Instant::now());
+        tap.feed(Source::Output, &vec![0.1; WINDOW], 48000.0, t);
+        tap.feed(Source::Output, &[0.7; 10], 48000.0, t);
+        let (sound, _) = tap.fresh_at(t).unwrap();
+        assert_eq!((sound.len(), sound[WINDOW - 11], sound[WINDOW - 10]), (WINDOW, 0.1, 0.7));
+    }
+
+    /// The visualiser opens nothing on any sound device: it is made without one, and
+    /// this file has no stream and no device in it, so there is none to be left open
+    /// on speakers that are no longer the default, and none to open again and again.
+    #[test]
+    fn the_visualiser_opens_no_sound_device() {
+        let mut viz = Viz::new();
+        let (bars, peaks) = viz.bars(8, 0.016, true);
+        assert_eq!((bars.len(), peaks.len()), (8, 8));
+        let source = include_str!("viz.rs");
+        for word in [concat!("cp", "al"), concat!("build_", "input_stream"), concat!("build_", "output_stream"), concat!("default_", "output_device")] {
+            assert!(!source.contains(word), "{word}");
+        }
     }
 }

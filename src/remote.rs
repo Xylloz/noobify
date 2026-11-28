@@ -366,10 +366,7 @@ impl Spectrum {
     }
 
     fn frame(&mut self, dt: f32, playing: bool) -> (Vec<u8>, u8) {
-        let own = {
-            let tap = crate::viz::TAP.locked();
-            tap.2.is_some_and(|at| at.elapsed().as_millis() < 250).then(|| (tap.0.iter().copied().collect::<Vec<f32>>(), tap.1))
-        };
+        let own = crate::viz::TAP.locked().fresh();
         let mut target = [0.0f32; BARS];
         if let Some((mut re, rate)) = own.filter(|(re, _)| playing && re.len() == WINDOW) {
             for (s, w) in re.iter_mut().zip(&self.hann) {

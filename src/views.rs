@@ -686,21 +686,14 @@ impl App {
             self.spectrum.clear();
             self.pulse = 0.0;
             self.beat = 0.0;
-            // Listening to the speakers costs a little all the time: stopped after a while
-            // with nothing to show, started again when a visualiser is.
+            // Let go of after a while with nothing to show, made again when a visualiser is.
             if self.viz_idle.get_or_insert_with(std::time::Instant::now).elapsed() > Duration::from_secs(10) {
                 self.viz = None;
             }
             return;
         }
         self.viz_idle = None;
-        if self.viz.is_none() && self.viz_error.is_none() {
-            match crate::viz::Viz::start() {
-                Ok(v) => self.viz = Some(v),
-                Err(e) => self.viz_error = Some(e),
-            }
-        }
-        let Some(viz) = &mut self.viz else { return };
+        let viz = self.viz.get_or_insert_with(crate::viz::Viz::new);
         let (bars, peaks) = viz.bars(BANDS, ctx.input(|i| i.stable_dt).min(0.1), playing);
         let mut bars = bars.to_vec();
         let mut peaks = peaks;
@@ -4492,7 +4485,7 @@ impl App {
         corner.spacing_mut().item_spacing.x = 6.0;
         use crate::scenes::{LOOKS, OFF, place};
         let name = if self.viz_style == OFF { "No visualiser" } else { LOOKS[place(self.viz_style)].1 };
-        if self.viz_error.is_none() && switch(&mut corner, name, self.viz_style != OFF, "Change the visualiser's look") {
+        if switch(&mut corner, name, self.viz_style != OFF, "Change the visualiser's look") {
             self.viz_style = LOOKS[(place(self.viz_style) + 1) % LOOKS.len()].0;
             let style = self.viz_style;
             config::update(|c| c.viz_style = style);
