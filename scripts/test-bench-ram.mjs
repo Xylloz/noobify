@@ -8,6 +8,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -490,4 +492,519 @@ test("live: killSync leaves alone a process that started before the run did", { 
   } finally {
     B.killSync([{ pid, path: process.execPath }], startedAt);
   }
+});
+
+// ---------------------------------------------------------------- media: lines to the run
+
+test("e2e-out lines, the metrics line and the ms a line ends with are read as src/e2e.rs says them", () => {
+  assert.deepEqual(B.outLines("   0.52 ready\n  12.30 metrics rss_mb=200.5 threads=41 handles=1234 frame_ms=16.67\nnot a line\r\n"), [
+    { at: 0.52, text: "ready" },
+    { at: 12.3, text: "metrics rss_mb=200.5 threads=41 handles=1234 frame_ms=16.67" },
+  ]);
+  // (The same line src/e2e.rs's own test makes: `metrics_is_one_line_of_four_numbers`.)
+  assert.deepEqual(B.parseMetricsLine("metrics rss_mb=200.5 threads=41 handles=1234 frame_ms=16.67"), { rssMb: 200.5, threads: 41, handles: 1234, frameMs: 16.67 });
+  assert.deepEqual(B.parseMetricsLine("metrics rss_mb=0.0 threads=0 handles=0 frame_ms=0.00"), { rssMb: 0, threads: 0, handles: 0, frameMs: 0 });
+  for (const no of ["metrics rss_mb=1 threads=2 handles=3", "metrics rss_mb=x threads=2 handles=3 frame_ms=1", "> metrics", "metrics rss_mb=1 threads=-2 handles=3 frame_ms=1"]) assert.equal(B.parseMetricsLine(no), null, no);
+  assert.equal(B.unixMsOf("plays own:a 1732752000123"), 1732752000123);
+  assert.equal(B.unixMsOf("fetched http://127.0.0.1:1/a.wav 1234 5"), null, "a byte count is not a time");
+});
+
+/// A run as src/e2e.rs answers one, in memory: each line said back at once. Playing
+/// takes 5 threads and 50 handles, and `stop` gives back all but `leak` of them.
+function fakeRun({ leak = 0, refuse = null, silentMetrics = false, live = false } = {}) {
+  const lines = [];
+  let t = 0;
+  let playing = false;
+  let [threads, handles] = [30, 400];
+  const say = (w) => lines.push(`${(t += 0.01).toFixed(2).padStart(7)} ${w}`);
+  say("ready");
+  const ctx = {
+    phases: [],
+    sent: [],
+    extra: "",
+    say,
+    send(line) {
+      ctx.sent.push(line);
+      say(`> ${line}`);
+      const [what, ...r] = line.split(" ");
+      const rest = r.join(" ");
+      if (refuse && (refuse === what || refuse === line)) return say("! no can do");
+      const now = Date.now();
+      const start = () => {
+        if (!playing) [threads, handles] = [threads + 5, handles + 50];
+        playing = true;
+      };
+      if (what === "metrics" && !silentMetrics) say(`metrics rss_mb=${playing ? 300 : 200}.0 threads=${threads} handles=${handles} frame_ms=${playing ? "8.50" : "2.25"}`);
+      if (what === "playfiles") start(), say(`plays own:a ${now}`);
+      if (what === "viz") say(`viz ${rest}`);
+      if (what === "seek") say(`seeked ${rest}`);
+      if (what === "next") say(`plays own:b ${now}`);
+      if (what === "playurl" && live) start(), say(`picked youtube:${rest.match(/v=([\w-]{11})/)[1]} ${now}`), say(`plays youtube:x ${now + 900}`);
+      if (what === "playurl" && !live) start(), say(`fetching ${r[0]} ${now}`), say(`fetched ${r[0]} 1234 5`), say(`picked own:s ${now + 6}`), say(`plays own:s ${now + 40}`);
+      if (what === "playvideo") say(`video started ${now}`), say(`video shows 1920x1080 ${now + 300}`);
+      if (what === "pause" || what === "resume") ctx.paused = what === "pause";
+      if (what === "status") say(`status {"paused":${!!ctx.paused},"video":{"frames":42,"failed":false,"size":[1920,1080]}}`);
+      if (line === "video off") say("video off 42");
+      if (what === "stop") {
+        if (playing) [threads, handles] = [threads - 5 + leak, handles - 50 + leak * 10];
+        playing = false;
+        say("stopped");
+      }
+    },
+    out: () => lines.join("\n") + "\n",
+    setPhase: (n) => ctx.phases.push(n),
+    hold: () => new Promise((ok) => setTimeout(ok, 1)),
+    alive: () => true,
+  };
+  return ctx;
+}
+
+const M = { songA: "C:\\m\\a.wav", songB: "C:\\m\\b.mp3", video: "C:\\m\\v.mp4", streamUrl: "http://127.0.0.1:5555/bench-stream.wav" };
+const D = { baselineS: 1, activeS: 5, recoverS: 1 };
+
+test("each media scenario's steps run through: lines said, answers waited for, metrics kept, phases in order", async () => {
+  for (const name of B.MEDIA) {
+    const ctx = fakeRun();
+    const into = await B.runSteps(B.mediaSteps(name, M, D), ctx);
+    assert.deepEqual([...new Set(ctx.phases)], ["baseline", name, "stop", "recovery"], name);
+    assert.equal(into.metrics[0].label, "baseline");
+    assert.equal(into.metrics.at(-1).label, "recovered");
+    assert.equal(into.metrics.at(-1).phase, "recovery");
+    assert.deepEqual(into.notes, [], name);
+    assert.equal(ctx.sent.at(-1), "metrics");
+    assert.ok(ctx.sent.includes("stop"), name);
+    assert.ok(!ctx.sent.some((l) => /youtube|https:/.test(l)), `${name} asks nothing of YouTube`);
+    const names = into.events.map((e) => e.name);
+    if (name !== "music-video") assert.ok(names.includes(name === "stream-audio" ? "plays-stream" : "plays-local"), `${name}: ${names}`);
+    if (name === "music-video" || name === "mixed-soak") assert.ok(names.includes("video-shows") && names.includes("video-off"), `${name}: ${names}`);
+    if (name === "local-media" || name === "mixed-soak") assert.ok(ctx.sent.includes(`playfiles ${M.songA}|${M.songB}`) && ctx.sent.includes("viz aurora") && ctx.sent.includes("next") && ctx.sent.includes("pause") && ctx.sent.includes("resume") && names.includes("paused") && names.includes("resumed"));
+    if (name === "stream-audio" || name === "mixed-soak") assert.ok(ctx.sent.includes(`playurl ${M.streamUrl} Bench Stream`));
+    const lat = B.latencies(into.events);
+    if (name === "stream-audio") assert.deepEqual(lat.map((l) => [l.name, l.ms]), [["stream fetch → plays (ms)", 40]]);
+    if (name === "music-video") assert.deepEqual(lat.map((l) => [l.name, l.ms]), [["video started → first picture (ms)", 300]]);
+  }
+});
+
+test("a step's refusal fails at once with what was said; a miss times out; optional misses and silent metrics are noted", async () => {
+  await assert.rejects(B.runSteps(B.mediaSteps("music-video", M, D), fakeRun({ refuse: "playvideo" })), /video-started: it said "! no can do"/);
+  const began = Date.now();
+  await assert.rejects(B.runSteps([{ send: "nothing-answers", expect: /^never$/, timeoutMs: 300, name: "x" }], fakeRun()), /x: nothing like \/\^never\$\/ within 0 s/);
+  assert.ok(Date.now() - began < 5000);
+  const into = await B.runSteps([{ send: "nothing-answers", expect: /^never$/, timeoutMs: 100, optional: true, name: "maybe" }, { metrics: "m", timeoutMs: 100 }], fakeRun({ silentMetrics: true }));
+  assert.deepEqual(into.notes, ["maybe: nothing like /^never$/ within 0 s", 'no metrics line for "m"']);
+  assert.deepEqual(into.metrics, []);
+  // A line said before the step was sent is never taken for its answer.
+  const ctx = fakeRun();
+  ctx.send("stop");
+  await assert.rejects(B.runSteps([{ send: "nothing", expect: /^stopped$/, timeoutMs: 100, name: "late" }], ctx), /late: nothing like/);
+  // A run that has closed fails the next step, naming it.
+  const gone = { ...fakeRun(), alive: () => false };
+  await assert.rejects(B.runSteps([{ send: "stop" }], gone), /closed by itself before "stop"/);
+});
+
+test("recovery: after stop against before playing, threads and handles leaked show, gates pass and fail", async () => {
+  const run = async (leak) => {
+    const into = await B.runSteps(B.mediaSteps("local-media", M, D), fakeRun({ leak }));
+    const phases = { baseline: { metrics: { privateMiB: { median: 180 } } }, recovery: { metrics: { privateMiB: { median: 180 + leak * 4 } } } };
+    return B.recoveryOf(phases, into.metrics);
+  };
+  const clean = await run(0);
+  assert.deepEqual(clean.delta, { privateMiB: 0, rssMb: 0, threads: 0, handles: 0 });
+  assert.deepEqual([clean.peak.threads, clean.peak.handles, clean.peak.frameMs, clean.peak.rssMb], [35, 450, 8.5, 300]);
+  assert.deepEqual(B.recoveryVerdict(clean, {}), { status: "info", why: [] });
+  assert.equal(B.recoveryVerdict(clean, { maxRecoveryMb: 5, maxThreadLeak: 0, maxHandleLeak: 0 }).status, "pass");
+  const leaky = await run(3);
+  assert.deepEqual(leaky.delta, { privateMiB: 12, rssMb: 0, threads: 3, handles: 30 });
+  const v = B.recoveryVerdict(leaky, { maxRecoveryMb: 10, maxThreadLeak: 2, maxHandleLeak: 50 });
+  assert.equal(v.status, "fail");
+  assert.deepEqual(v.why, ["private Δ MiB 12.0 > 10", "threads Δ 3.0 > 2"]);
+  // Nothing measured is said so, and fails no gate it can't hold.
+  assert.deepEqual(B.recoveryVerdict(B.recoveryOf({}, []), { maxThreadLeak: 1 }), { status: "pass", why: ["threads Δ: not measured"] });
+  assert.deepEqual(B.recoveryVerdict(null, { maxThreadLeak: 1 }), { status: "pass", why: ["threads Δ: not measured"] });
+});
+
+test("a report of a media run keeps its metrics, events, latencies, video and recovery", async () => {
+  const into = await B.runSteps(B.mediaSteps("mixed-soak", M, D), fakeRun({ leak: 1 }));
+  const samples = [];
+  for (const [phase, v] of [["startup", 150], ["baseline", 180], ["mixed-soak", 260], ["stop", 240], ["recovery", 190]]) for (let i = 0; i < 4; i++) samples.push({ t: samples.length * 500, phase, procs: 2, privateMiB: v + i, workingSetMiB: v + 50, pagedMiB: v, tree: [] });
+  const o = B.parseMeasure(["--exe", "n.exe", "--out", "r.json", "--scenario", "mixed-soak", "--max-thread-leak", "0"]);
+  const r = B.buildReport({ o, target: {}, args: ["--offscreen", "--trace"], result: { samples, readyMs: 3000, firstSampleMs: 900, exitedCleanly: true, forced: [], leftAlive: [], tempDeleted: true, errorLines: [], ...into } });
+  assert.equal(r.run.mainPhase, "mixed-soak");
+  assert.equal(r.run.net, false);
+  near(r.recovery.delta.privateMiB, 10);
+  assert.equal(r.recovery.delta.threads, 1);
+  assert.equal(r.recoveryVerdict.status, "fail");
+  assert.deepEqual(r.video, [{ frames: 42, failed: false, size: [1920, 1080] }]);
+  assert.deepEqual(r.latencies.map((l) => l.ms), [40, 300]);
+  assert.ok(r.run.metrics.length >= 5 && r.run.events.length >= 10);
+});
+
+// ---------------------------------------------------------------- media: what the run plays
+
+test("a WAV made here is one: RIFF, PCM, 44.1 kHz stereo, as long as asked, not silent", () => {
+  const b = B.wavBytes(2, 440);
+  assert.equal(b.toString("ascii", 0, 4), "RIFF");
+  assert.equal(b.toString("ascii", 8, 12), "WAVE");
+  assert.deepEqual([b.readUInt16LE(20), b.readUInt16LE(22), b.readUInt32LE(24), b.readUInt16LE(34)], [1, 2, 44100, 16]);
+  assert.equal(b.readUInt32LE(40), 2 * 44100 * 4);
+  assert.equal(b.length, 44 + 2 * 44100 * 4);
+  assert.equal(b.readUInt32LE(4), b.length - 8);
+  let loud = 0;
+  for (let i = 44; i < b.length; i += 400) loud = Math.max(loud, Math.abs(b.readInt16LE(i)));
+  assert.ok(loud > 5000, `peak ${loud}`);
+});
+
+test("the made-up music video is 1080p H.264 with no sound, as ffmpeg is asked for it; without ffmpeg, no video", () => {
+  const a = B.videoArgs("C:\\m\\v.mp4", { secs: 30 });
+  assert.ok(a.includes("testsrc2=size=1920x1080:rate=30") && a.includes("libx264") && a.includes("-an") && a.includes("yuv420p") && a.includes("-nostdin"));
+  assert.deepEqual(a.slice(a.indexOf("-t"), a.indexOf("-t") + 2), ["-t", "30"]);
+  assert.equal(a.at(-1), "C:\\m\\v.mp4");
+  assert.equal(B.findFfmpeg("x", () => ({ status: 1 })), null);
+  assert.equal(B.findFfmpeg(null, (c) => ({ status: c === "ffmpeg" ? 0 : 1 })), "ffmpeg");
+  assert.equal(
+    B.findFfmpeg(null, () => {
+      throw new Error("ENOENT");
+    }),
+    null,
+  );
+  const dir = tmp();
+  try {
+    assert.throws(() => B.makeMedia(dir, { video: true, ffmpeg: null, songS: 1 }), B.UsageError);
+    const m = B.makeMedia(dir, { video: false, ffmpeg: null, songS: 1 });
+    assert.deepEqual(Object.keys(m.files).sort(), ["songA", "songB", "stream"]);
+    assert.ok(m.files.songB.endsWith(".wav"), "a WAV stands in for the MP3 without ffmpeg");
+    for (const f of Object.values(m.files)) assert.equal(fs.readFileSync(f).toString("ascii", 0, 4), "RIFF");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/// One request to the server: status, headers, body.
+const ask = (port, { method = "GET", path: p = "/a.wav", headers = {} } = {}) =>
+  new Promise((ok, no) => {
+    const req = http.request({ host: "127.0.0.1", port, method, path: p, headers, agent: false }, (res) => {
+      const parts = [];
+      res.on("data", (d) => parts.push(d)).on("end", () => ok({ status: res.statusCode, headers: res.headers, body: Buffer.concat(parts) }));
+    });
+    req.on("error", no).end();
+  });
+
+test("the loopback media server: GET, HEAD, ranges, refusals; on 127.0.0.1 only; closed with a connection still open", async () => {
+  const dir = tmp();
+  const file = path.join(dir, "a.wav");
+  const bytes = Buffer.from([...Array(10_000)].map((_, i) => i % 256));
+  fs.writeFileSync(file, bytes);
+  const s = await B.startMediaServer({ "/a.wav": file });
+  try {
+    assert.match(s.url("/a.wav"), /^http:\/\/127\.0\.0\.1:\d+\/a\.wav$/);
+    let r = await ask(s.port);
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body, bytes);
+    assert.equal(r.headers["content-type"], "audio/wav");
+    assert.equal(r.headers["accept-ranges"], "bytes");
+    r = await ask(s.port, { headers: { Range: "bytes=100-199" } });
+    assert.equal(r.status, 206);
+    assert.equal(r.headers["content-range"], "bytes 100-199/10000");
+    assert.deepEqual(r.body, bytes.subarray(100, 200));
+    r = await ask(s.port, { headers: { Range: "bytes=9990-" } });
+    assert.deepEqual([r.status, r.body.length, r.headers["content-range"]], [206, 10, "bytes 9990-9999/10000"]);
+    r = await ask(s.port, { headers: { Range: "bytes=-5" } });
+    assert.deepEqual([r.status, [...r.body]], [206, [...bytes.subarray(9995)]]);
+    r = await ask(s.port, { headers: { Range: "bytes=99999-" } });
+    assert.deepEqual([r.status, r.headers["content-range"]], [416, "bytes */10000"]);
+    r = await ask(s.port, { headers: { Range: "pages=1-2" } });
+    assert.equal(r.status, 416);
+    r = await ask(s.port, { method: "HEAD" });
+    assert.deepEqual([r.status, r.headers["content-length"], r.body.length], [200, "10000", 0]);
+    assert.equal((await ask(s.port, { path: "/../a.wav.bak" })).status, 404);
+    assert.equal((await ask(s.port, { method: "POST" })).status, 405);
+    assert.deepEqual(s.requests.slice(0, 2).map((q) => [q.method, q.url, q.range]), [["GET", "/a.wav", null], ["GET", "/a.wav", "bytes=100-199"]]);
+    // Not on any other address of this PC.
+    const lan = Object.values(os.networkInterfaces()).flat().find((i) => i && i.family === "IPv4" && !i.internal);
+    if (lan) {
+      const reached = await new Promise((ok) => {
+        const c = net.connect({ host: lan.address, port: s.port, timeout: 1500 }, () => (c.destroy(), ok(true)));
+        c.on("error", () => ok(false)).on("timeout", () => (c.destroy(), ok(false)));
+      });
+      assert.equal(reached, false, `reached on ${lan.address}`);
+    }
+    // A connection left open doesn't hold the close up.
+    const idle = net.connect({ host: "127.0.0.1", port: s.port });
+    await new Promise((ok) => idle.on("connect", ok));
+    idle.on("error", () => {});
+    const began = Date.now();
+    await s.close();
+    assert.ok(Date.now() - began < 2000);
+    await assert.rejects(ask(s.port), /ECONNREFUSED|ECONNRESET/);
+  } finally {
+    await s.close(); // (twice is fine)
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------- matrix
+
+/// A media run's report as measure writes it, built from samples: `recoverBy` MiB of
+/// private memory not given back, `leak` threads and handles, `active` MiB while playing.
+function mediaReport(name, { recoverBy = 0, leak = 0, active = 260 } = {}) {
+  const main = name === "idle" ? "idle-soak" : name;
+  const samples = [];
+  for (const [phase, v] of [["startup", 150], ["baseline", 180], [main, active], ["stop", 220], ["recovery", 180 + recoverBy]]) for (let i = 0; i < 12; i++) samples.push({ t: samples.length * 500, phase, procs: 1, privateMiB: v, workingSetMiB: v + 40, pagedMiB: v, tree: [] });
+  const metrics = [
+    { label: "baseline", phase: "baseline", rssMb: 200, threads: 30, handles: 400, frameMs: 2 },
+    { label: "x", phase: main, rssMb: 300, threads: 36, handles: 460, frameMs: 9.5 },
+    { label: "recovered", phase: "recovery", rssMb: 205, threads: 30 + leak, handles: 400 + leak, frameMs: 2 },
+  ];
+  const o = B.parseMeasure(["--exe", "n.exe", "--out", "r.json", "--scenario", name]);
+  return B.buildReport({ o, target: { gitSha: "abc" }, args: ["--offscreen", "--trace", ...o.plan.args], result: { samples, readyMs: 2500, firstSampleMs: 800, exitedCleanly: true, forced: [], leftAlive: [], tempDeleted: true, errorLines: [], metrics, events: [], notes: [] } });
+}
+
+test("matrix: each Tier A scenario in turn, one table, summary files, exit 0 when all pass", async () => {
+  const dir = tmp();
+  try {
+    const o = B.parseMatrix(["--exe", "n.exe", "--out-dir", path.join(dir, "out"), "--active-s", "6"]);
+    assert.deepEqual(o.scenarios, B.TIER_A);
+    const seen = [];
+    let made = null;
+    const c = capture();
+    const code = await B.runMatrix(o, c.io, {
+      mediaDir: path.join(dir, "media"),
+      ffmpegFn: () => "ffmpeg",
+      makeMediaFn: (d, opts) => ((made = opts), { files: {}, win: { songA: "A", songB: "B", video: "V", stream: "S" } }),
+      measureFn: async (mo) => {
+        seen.push(mo);
+        return mediaReport(mo.scenario);
+      },
+    });
+    assert.equal(code, 0, c.out.join("\n"));
+    assert.deepEqual(seen.map((m) => m.scenario), B.TIER_A, "in order, one at a time");
+    assert.deepEqual(made, { video: true, ffmpeg: "ffmpeg", videoS: 30 });
+    for (const mo of seen) {
+      assert.ok(!mo.plan.args.includes("--net"), `${mo.scenario} is sealed`);
+      assert.equal(mo.out, path.join(dir, "out", `${mo.scenario}.json`));
+      assert.equal(mo.media != null, mo.scenario !== "idle");
+      assert.ok(mo.timeoutS > 6);
+    }
+    const md = fs.readFileSync(path.join(dir, "out", "summary.md"), "utf8");
+    assert.equal(md.trim(), c.out[0].trim());
+    assert.ok(md.includes("| Scenario | Startup (s) | Private median (MiB) | Private peak (MiB) | After stop Δ private (MiB) | Threads before → peak → after | Handles before → peak → after | frame_ms peak | vs baseline | Result |"), md);
+    assert.ok(md.includes("| music-video | 2.5 | 260.0 | 260.0 | 0.0 | 30 → 36 → 30 | 400 → 460 → 400 | 9.50 | — | PASS |"), md);
+    assert.match(md, /\*\*PASS\*\*: 5 of 5 passed/);
+    const j = JSON.parse(fs.readFileSync(path.join(dir, "out", "summary.json"), "utf8"));
+    assert.equal(j.rows.length, 5);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("matrix: a leak over its gate, a regression against the baseline, or a failed run fails it (exit 1); usage errors exit 2", async () => {
+  const dir = tmp();
+  try {
+    const base = path.join(dir, "base");
+    fs.mkdirSync(base);
+    for (const n of ["local-media", "stream-audio"]) fs.writeFileSync(path.join(base, `${n}.json`), JSON.stringify(mediaReport(n)));
+    const o = B.parseMatrix(["--exe", "n.exe", "--out-dir", path.join(dir, "out"), "--scenarios", "local-media,stream-audio,music-video,idle", "--baseline-dir", base, "--max-private-delta-mb", "20", "--max-thread-leak", "0", "--max-recovery-mb", "8"]);
+    const c = capture();
+    const code = await B.runMatrix(o, c.io, {
+      mediaDir: path.join(dir, "media"),
+      ffmpegFn: () => "ffmpeg",
+      makeMediaFn: () => ({ files: {}, win: {} }),
+      measureFn: async (mo) => {
+        if (mo.scenario === "music-video") throw new Error('video-shows: it said "video failed"\nlast said in e2e-out.txt:\n  1.00 video failed');
+        if (mo.scenario === "local-media") return mediaReport(mo.scenario, { active: 300 }); // +40 MiB against its baseline
+        if (mo.scenario === "stream-audio") return mediaReport(mo.scenario, { recoverBy: 12, leak: 2 });
+        return mediaReport(mo.scenario);
+      },
+    });
+    assert.equal(code, 1);
+    const md = c.out[0];
+    assert.match(md, /\| local-media \|.*\| REGRESSION \(\+40\.0 MiB\) \| FAIL \(/);
+    assert.match(md, /\| stream-audio \|.*\| \+12\.0 \|.*\| PASS \(0\.0 MiB\) \| FAIL \(private Δ MiB 12\.0 > 8; threads Δ 2\.0 > 0\) \|/);
+    assert.match(md, /\| music-video \| — .*FAIL \(video-shows: it said "video failed"\) \|/);
+    assert.match(md, /\| idle \|.*\| — \| PASS \|/, "no baseline of its own: nothing to compare");
+    assert.match(md, /\*\*FAIL\*\*: 1 of 4 passed/);
+    for (const argv of [
+      ["matrix"],
+      ["matrix", "--exe", "n.exe"],
+      ["matrix", "--exe", "n.exe", "--out-dir", dir, "--scenarios", "idle,live-stream"],
+      ["matrix", "--exe", "n.exe", "--out-dir", dir, "--scenarios", "soak"],
+      ["matrix", "--exe", "n.exe", "--out-dir", dir, "--scenarios", "idle,idle"],
+      ["matrix", "--exe", "n.exe", "--out-dir", dir, "--live-stream", "https://youtu.be/dQw4w9WgXcQ"],
+      ["matrix", "--exe", "n.exe", "--out-dir", dir, "--live-mv"],
+      ["matrix", "--exe", "n.exe", "--out-dir", dir, "--scenario", "idle"],
+    ]) {
+      const cc = capture();
+      assert.equal(await B.cli(argv, cc.io), 2, argv.join(" "));
+      assert.match(cc.err.join("\n"), /usage:/);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------- Tier B
+
+test("Tier B: off by default, at most 2 links, https to YouTube only; --net only with --live-stream", () => {
+  for (const name of ["idle", ...B.MEDIA, "soak", "soak-pages", "soak-songs", "page:album"]) {
+    const o = B.parseMeasure(["--exe", "n.exe", "--out", "r.json", "--scenario", name]);
+    assert.ok(!o.plan.args.includes("--net") && !o.plan.live, `${name} is sealed`);
+    assert.ok(!B.stepsFor(o, M).some((s) => /youtube|https:/.test(s.send ?? "")), `${name} asks nothing of YouTube`);
+  }
+  assert.ok(!B.parseMeasure(["--exe", "n.exe", "--out", "r.json"]).plan.args.includes("--net"), "the default is sealed");
+  const one = B.parseMeasure(["--exe", "n.exe", "--out", "r.json", "--live-stream", "https://music.youtube.com/watch?v=dQw4w9WgXcQ&si=xyz"]);
+  assert.deepEqual(one.plan.args, ["--net", "--net-budget", "10"]);
+  assert.deepEqual(one.liveLinks, [{ url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", id: "dQw4w9WgXcQ" }], "noobify is given the plain link, nothing else of what was passed");
+  const two = B.parseMeasure(["--exe", "n.exe", "--out", "r.json", "--live-stream", "https://youtu.be/dQw4w9WgXcQ", "--live-stream", "https://www.youtube.com/watch?v=9bZkp7q19f0", "--live-mv", "--live-budget", "6"]);
+  assert.deepEqual([two.liveLinks.length, two.liveMv, two.plan.args], [2, true, ["--net", "--net-budget", "6"]]);
+  const bad = [
+    ["--live-stream", "https://youtu.be/dQw4w9WgXcQ", "--live-stream", "https://youtu.be/9bZkp7q19f0", "--live-stream", "https://youtu.be/kJQP7kiw5Fk"],
+    ["--live-stream", "http://www.youtube.com/watch?v=dQw4w9WgXcQ"],
+    ["--live-stream", "youtube:dQw4w9WgXcQ"],
+    ["--live-stream", "http://127.0.0.1:8080/a.wav"],
+    ["--live-stream", "https://example.com/watch?v=dQw4w9WgXcQ"],
+    ["--live-stream", "https://www.youtube.com.evil.com/watch?v=dQw4w9WgXcQ"],
+    ["--live-stream", "https://user:pw@www.youtube.com/watch?v=dQw4w9WgXcQ"],
+    ["--live-stream", "https://www.youtube.com:8443/watch?v=dQw4w9WgXcQ"],
+    ["--live-stream", "https://www.youtube.com/watch?v=short"],
+    ["--live-stream", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "--scenario", "idle"],
+    ["--live-stream", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "--live-budget", "31"],
+    ["--live-mv"],
+    ["--live-budget", "5"],
+    ["--scenario", "live-stream"],
+  ];
+  for (const extra of bad) assert.throws(() => B.parseMeasure(["--exe", "n.exe", "--out", "r.json", ...extra]), B.UsageError, extra.join(" "));
+  assert.equal(B.LIVE_MAX_URLS, 2);
+  assert.throws(() => B.checkLiveUrls([]), B.UsageError);
+});
+
+test("Tier B's steps: each link played and measured, then stopped; a refusal or YouTube's bot check ends it at once", async () => {
+  const o = B.parseMeasure(["--exe", "n.exe", "--out", "r.json", "--live-stream", "https://youtu.be/dQw4w9WgXcQ", "--live-stream", "https://youtu.be/9bZkp7q19f0", "--live-mv", "--active-s", "6", "--baseline-s", "1", "--recover-s", "1"]);
+  const steps = B.stepsFor(o);
+  assert.deepEqual(steps.filter((s) => s.send && s.send !== "metrics").map((s) => s.send), [
+    "playurl https://www.youtube.com/watch?v=dQw4w9WgXcQ Live 1",
+    "playvideo youtube:dQw4w9WgXcQ",
+    "video off",
+    "playurl https://www.youtube.com/watch?v=9bZkp7q19f0 Live 2",
+    "playvideo youtube:9bZkp7q19f0",
+    "video off",
+    "stop",
+  ]);
+  const into = await B.runSteps(steps, fakeRun({ live: true }));
+  assert.deepEqual(B.latencies(into.events).map((l) => [l.name, l.ms]), [["live 1 picked → plays (ms)", 900], ["live 2 picked → plays (ms)", 900], ["live 1 video → first picture (ms)", 300], ["live 2 video → first picture (ms)", 300]]);
+  // YouTube's bot check on the first link: the second is never asked for.
+  const held = fakeRun({ live: true });
+  held.send = (line) => {
+    held.sent.push(line);
+    if (line.startsWith("playurl")) held.say("youtube: Sign in to confirm you’re not a bot");
+    else if (line === "metrics") held.say("metrics rss_mb=1.0 threads=1 handles=1 frame_ms=1.00");
+  };
+  await assert.rejects(B.runSteps(steps, held), /picked-1: it said "youtube: Sign in to confirm you’re not a bot"/);
+  assert.equal(held.sent.filter((l) => l.startsWith("playurl") || l.startsWith("playvideo")).length, 1, "nothing more asked after the bot check");
+  await assert.rejects(B.runSteps(steps, fakeRun({ live: true, refuse: "playurl" })), /picked-1: it said "! no can do"/);
+});
+
+// ---------------------------------------------------------------- live, on Windows: the driver over real files
+
+// Acts as an e2e noobify answers the media lines (in e2e-in.txt, a line at a time, read
+// from where it left off), fetching a stream from the loopback server as noobify does.
+const MEDIA_CHILD = `
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+const dir = path.join(process.env.APPDATA, "noobify");
+const began = Date.now();
+const say = (w) => fs.appendFileSync(path.join(dir, "e2e-out.txt"), ((Date.now() - began) / 1000).toFixed(2).padStart(7) + " " + w + "\\n");
+const keep = [];
+let read = 0;
+let playing = null;
+say("ready");
+setInterval(() => {
+  let t = "";
+  try { t = fs.readFileSync(path.join(dir, "e2e-in.txt"), "utf8"); } catch {}
+  const end = t.lastIndexOf("\\n");
+  if (end < read) return;
+  const lines = t.slice(read, end).split("\\n").map((l) => l.trim()).filter(Boolean);
+  read = end + 1;
+  for (const line of lines) {
+    say("> " + line);
+    const [what, ...r] = line.split(" ");
+    if (what === "quit") process.exit(0);
+    if (what === "metrics") say("metrics rss_mb=" + (process.memoryUsage().rss / 1048576).toFixed(1) + " threads=" + (playing ? 12 : 8) + " handles=" + (playing ? 300 : 250) + " frame_ms=1.50");
+    if (what === "playurl") {
+      say("fetching " + r[0] + " " + Date.now());
+      http.get(r[0], (res) => {
+        const parts = [];
+        res.on("data", (d) => parts.push(d)).on("end", () => {
+          const body = Buffer.concat(parts);
+          keep.push(body);
+          playing = r[0];
+          say("fetched " + r[0] + " " + body.length + " 7");
+          say("plays own:stream " + Date.now());
+        });
+      }).on("error", (e) => say("! fetch " + e.message));
+    }
+    if (what === "seek") say("seeked " + r[0]);
+    if (what === "stop") { playing = null; keep.length = 0; say("stopped"); }
+  }
+}, 50);
+`;
+
+test("live: stream-audio's steps over real files, its song fetched from the loopback server by another process", { ...live, timeout: 90_000 }, async () => {
+  const work = tmp();
+  const song = path.join(work, "bench-stream.wav");
+  fs.writeFileSync(song, B.wavBytes(3, 330));
+  const server = await B.startMediaServer({ "/bench-stream.wav": song });
+  try {
+    const script = path.join(work, "child.mjs");
+    fs.writeFileSync(script, MEDIA_CHILD);
+    const runDir = path.join(work, "run");
+    fs.mkdirSync(path.join(runDir, "noobify"), { recursive: true });
+    fs.writeFileSync(path.join(runDir, "noobify", "e2e-in.txt"), "");
+    const steps = B.mediaSteps("stream-audio", { streamUrl: server.url("/bench-stream.wav") }, { baselineS: 1, activeS: 5, recoverS: 1 });
+    const r = await B.runMeasurement({
+      exeWin: process.execPath,
+      args: [script],
+      env: { APPDATA: runDir, LOCALAPPDATA: runDir },
+      hidden: true,
+      tempLocal: runDir,
+      readyFile: path.join(runDir, "noobify", "e2e-out.txt"),
+      readyPattern: /^\s*[\d.]+ ready\s*$/m,
+      quitFile: path.join(runDir, "noobify", "e2e-in.txt"),
+      readyTimeoutMs: 20_000,
+      settleMs: 300,
+      steps,
+      intervalMs: 250,
+      quitTimeoutMs: 5000,
+      timeoutMs: 60_000,
+    });
+    assert.equal(r.exitedCleanly, true);
+    assert.deepEqual(r.notes, []);
+    const fetched = r.events.find((e) => e.name === "fetched");
+    assert.match(fetched.line, new RegExp(`^fetched \\S+ ${fs.statSync(song).size} 7$`));
+    assert.deepEqual(server.requests.map((q) => [q.method, q.url]), [["GET", "/bench-stream.wav"]]);
+    assert.deepEqual(r.metrics.map((m) => m.label), ["baseline", "stream", "before-stop", "recovered"]);
+    const { phases } = B.phaseStats(r.samples);
+    for (const p of ["baseline", "stream-audio", "recovery"]) assert.ok(phases[p]?.samples >= 1, `${p}: ${Object.keys(phases)}`);
+    const rec = B.recoveryOf(phases, r.metrics);
+    assert.deepEqual([rec.delta.threads, rec.delta.handles, rec.peak.threads], [0, 0, 12]);
+    assert.ok(B.latencies(r.events)[0].ms >= 0);
+    assert.equal(r.tempDeleted, true);
+  } finally {
+    await server.close();
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("a step with pollMs asks again until the answer changes (a press the player takes a moment later), and times out if it never does", async () => {
+  const ctx = fakeRun();
+  let asked = 0;
+  const send = ctx.send;
+  // (As noobify: `pause` is taken by the player only by the third `status`.)
+  ctx.send = (line) => (line === "status" ? (asked++, ctx.say(`status {"paused":${asked >= 3}}`)) : send(line));
+  const into = await B.runSteps([{ send: "status", expect: /^status \{.*"paused":true/, pollMs: 20, timeoutMs: 2000, name: "paused" }], ctx);
+  assert.equal(asked, 3);
+  assert.equal(into.events[0].name, "paused");
+  const never = fakeRun();
+  never.send = (line) => never.say(`status {"paused":false}`);
+  await assert.rejects(B.runSteps([{ send: "status", expect: /"paused":true/, pollMs: 20, timeoutMs: 200, name: "never" }], never), /never: nothing like/);
 });

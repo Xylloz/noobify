@@ -36,15 +36,47 @@
 // private peak; --max-drift-mb-per-min holds the current run's private drift. A row at
 // --warn-at of its gate or more warns. Exit 0 pass (warnings too), 1 regression, 2 usage.
 //
+// Media (Tier A, sealed like the rest: nothing leaves this PC). The scenarios
+// local-media, stream-audio, music-video and mixed-soak play media made for the run
+// (songs as WAV in pure Node, the second as MP3 when ffmpeg is there; a 1920x1080 H.264
+// MP4 by ffmpeg, which music videos need), deleted after, through src/e2e.rs's lines:
+// `playfiles`, `viz aurora`, `seek`, `next`, `playurl` (a song from an HTTP server on
+// 127.0.0.1 this script starts and stops), `playvideo` (noobify's own video decoder,
+// drawn each frame), `video off` and `stop`. Their phases: `baseline` (--baseline-s, after
+// startup), the scenario's own (its main phase, --active-s), `stop`, then `recovery`
+// (--recover-s). `metrics` (working set, threads, handles, frame_ms as noobify counts
+// them) is asked before playing, during, and after the recovery: the report's
+// `recovery` is after − before (private memory by the medians of the `baseline` and
+// `recovery` phases), gated by --max-recovery-mb, --max-thread-leak, --max-handle-leak
+// (exit 1 over one). Every run, idle too, asks `metrics` before and after its main phase.
+//
+//   node scripts/bench-ram.mjs matrix --exe <e2e noobify.exe> --out-dir ram-matrix [--scenarios idle,local-media,…]
+//        [--baseline-dir ram-matrix-old] [compare's gates] [measure's options]
+//
+// matrix: the Tier A scenarios in turn, one noobify at a time, to <out-dir>/<scenario>.json,
+// then summary.md (the table) and summary.json; with --baseline-dir, each against the
+// report of the same name there, by compare's gates. Exit 0 all passed, 1 any failed, 2
+// usage. Never live: it takes no --live-* switch and no scenario of Tier B.
+//
+// Tier B, a live spot check, only with --live-stream <https link to a YouTube upload>
+// (once or twice: at most 2 links a run, refused before anything starts otherwise):
+// the one run this script starts with `--net` (and `--net-budget`, --live-budget, 10 by
+// default, at most 30, enforced by noobify's own gate), still in a temp profile, off-screen,
+// nothing on Discord. Each link is played as a song from YouTube (`playurl`), with
+// --live-mv its picture fetched as a music video's (`playvideo youtube:<id>`), measured,
+// then stopped; picked → plays latency is reported. The first refusal, or YouTube asking
+// to confirm this isn't a bot, ends the run: nothing more is asked.
+//
 // Whatever ends it (done, a timeout, an error, Ctrl+C, SIGTERM): the process tree it
 // started is killed (only processes whose exe is the one it started, or that it saw in
 // that tree with the same exe) and the temp profile is deleted.
 // Not done here: more than one noobify run at a time. A test run of someone else's
 // (a noobify.exe with --offscreen on its command line) makes measure refuse to start,
 // unless --allow-concurrent. The user's own noobify is never looked at beyond that.
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -489,7 +521,7 @@ export async function runMeasurement(o) {
   let pid = null;
   let cleaned = false;
   let launchedAt = null;
-  const result = { pid: null, readyMs: null, firstSampleMs: null, exitedCleanly: false, forced: [], leftAlive: [], tempDeleted: false, errorLines: [], samples };
+  const result = { pid: null, readyMs: null, firstSampleMs: null, exitedCleanly: false, forced: [], leftAlive: [], tempDeleted: false, errorLines: [], samples, metrics: [], events: [], notes: [] };
 
   const cleanupSync = () => {
     if (cleaned) return;
@@ -562,7 +594,21 @@ export async function runMeasurement(o) {
     // has at least two samples, and the report says when the first one came.)
     await hold(o.readyTimeoutMs ?? 60_000, () => !rootAlive || samples.filter((s) => s.procs > 0).length >= 2);
     result.firstSampleMs = samples.length ? samples[0].sinceLaunchMs : null;
-    for (const p of o.phases) {
+    if (o.steps) {
+      // Lines said to the run in e2e-in.txt, and what it says back (see `runSteps`).
+      await runSteps(
+        o.steps,
+        {
+          send: (line) => fs.appendFileSync(o.quitFile, `${line}\n`),
+          out: () => readText(o.readyFile),
+          setPhase: (n) => (phase = n),
+          hold: (ms) => hold(ms, () => !rootAlive),
+          alive: () => rootAlive,
+          log,
+        },
+        result,
+      );
+    } else for (const p of o.phases) {
       if (!rootAlive) throw new Error(`it closed by itself before "${p.name}"`);
       phase = p.name;
       log(`${p.name}: ${(p.ms / 1000).toFixed(0)} s`);
@@ -579,25 +625,469 @@ export async function runMeasurement(o) {
       .split(/\r?\n/)
       .filter((l) => /^\s*[\d.]+ ! /.test(l));
     if (o.beforeCleanup) await o.beforeCleanup();
+  } catch (e) {
+    // (What the run said last, before its profile goes: why it failed is likely there.)
+    let said = "";
+    try {
+      said = outLines(fs.readFileSync(o.readyFile, "utf8")).slice(-12).map((l) => `  ${l.at.toFixed(2)} ${l.text}`).join("\n");
+    } catch {}
+    if (said && e instanceof Error) e.message += `\nlast said in e2e-out.txt:\n${said}`;
+    throw e;
   } finally {
     cleanupSync();
   }
   return result;
 }
 
+// ---------------------------------------------------------------- lines to the run
+
+/// e2e-out.txt as lines: each `{ at, text }` (seconds since it began, what was said).
+export function outLines(text) {
+  const out = [];
+  for (const line of String(text).split(/\r?\n/)) {
+    const m = /^\s*([\d.]+) (.*)$/.exec(line);
+    if (m) out.push({ at: Number(m[1]), text: m[2] });
+  }
+  return out;
+}
+
+/// The `metrics` line of src/e2e.rs (`metrics rss_mb=<n> threads=<n> handles=<n>
+/// frame_ms=<n>`) as numbers; null for any other line.
+export function parseMetricsLine(text) {
+  const m = /^metrics rss_mb=(\d+(?:\.\d+)?) threads=(\d+) handles=(\d+) frame_ms=(\d+(?:\.\d+)?)$/.exec(String(text).trim());
+  return m ? { rssMb: Number(m[1]), threads: Number(m[2]), handles: Number(m[3]), frameMs: Number(m[4]) } : null;
+}
+
+/// The ms since 1970 a line ends with (`plays <uri> <ms>`, `fetching <url> <ms>`…).
+export function unixMsOf(text) {
+  const m = /(\d{12,})$/.exec(String(text).trim());
+  return m ? Number(m[1]) : null;
+}
+
+/// A line the run says when what it was asked fails.
+export const REFUSED = /^! /;
+/// What YouTube says when it holds this PC back: a live run stops at the first one.
+export const BOT_CHECK = /sign in to confirm|not a bot/i;
+
+/// Waits for a line said since line `from` that matches `want` (and is not first a line
+/// that matches `failOn`). `{ line, waitedMs }`, `{ refused: line }` or `{ timedOut }`.
+async function waitFor(ctx, from, want, timeoutMs, failOn = REFUSED) {
+  const began = Date.now();
+  for (;;) {
+    for (const line of outLines(ctx.out()).slice(from)) {
+      if (want.test(line.text)) return { line, waitedMs: Date.now() - began };
+      if (failOn && failOn.test(line.text)) return { refused: line };
+    }
+    if (!ctx.alive()) return { closed: true };
+    if (Date.now() - began >= timeoutMs) return { timedOut: true };
+    await ctx.hold(Math.min(100, timeoutMs));
+  }
+}
+
+/// Runs a scenario's steps against a run (`ctx`: send(line), out() (e2e-out.txt's text),
+/// setPhase(name), hold(ms), alive(), log). Steps, in order:
+///   { phase }                  samples from here on are of this phase
+///   { hold: ms }               waits
+///   { metrics: label }         asks `metrics`; its numbers kept under that label (a run
+///                              that doesn't answer is noted, not failed)
+///   { send, expect?, name? }   says a line; with `expect`, waits for a line said back
+///   { expect, name? }          waits for a line said since the last line sent
+/// `expect` steps take timeoutMs (15 s), failOn (a `! ` line), optional (a miss is noted).
+/// What came is kept in `into.events` ({ name, line, at, unixMs, waitedMs }).
+export async function runSteps(steps, ctx, into = {}) {
+  into.metrics ??= [];
+  into.events ??= [];
+  into.notes ??= [];
+  let phase = null;
+  let from = outLines(ctx.out()).length;
+  const mark = () => outLines(ctx.out()).length;
+  for (const st of steps) {
+    if (!ctx.alive()) throw new Error(`it closed by itself before ${JSON.stringify(st.send ?? st.phase ?? st.metrics ?? st.name ?? "a step")}`);
+    if (st.phase) {
+      phase = st.phase;
+      ctx.setPhase(st.phase);
+      ctx.log?.(`phase ${st.phase}`);
+      continue;
+    }
+    if (st.hold != null) {
+      await ctx.hold(st.hold);
+      continue;
+    }
+    if (st.metrics) {
+      const at = mark();
+      ctx.send("metrics");
+      const got = await waitFor(ctx, at, /^metrics /, st.timeoutMs ?? 10_000, null);
+      const m = got.line && parseMetricsLine(got.line.text);
+      if (m) into.metrics.push({ label: st.metrics, phase, t: Date.now(), ...m });
+      else into.notes.push(`no metrics line for "${st.metrics}"`);
+      continue;
+    }
+    if (st.send != null) {
+      from = mark();
+      ctx.send(st.send);
+    }
+    if (!st.expect) continue;
+    const failOn = st.failOn === undefined ? REFUSED : st.failOn;
+    let got;
+    if (st.pollMs && st.send != null) {
+      // Said again every pollMs until an answer matches (for what changes a moment later).
+      const end = Date.now() + (st.timeoutMs ?? 15_000);
+      for (;;) {
+        got = await waitFor(ctx, from, st.expect, Math.max(1, Math.min(st.pollMs, end - Date.now())), failOn);
+        if (got.line || got.refused || got.closed || Date.now() >= end) break;
+        ctx.send(st.send);
+      }
+      if (!got.line && !got.refused && !got.closed) got = { timedOut: true };
+    } else got = await waitFor(ctx, from, st.expect, st.timeoutMs ?? 15_000, failOn);
+    const what = st.name ?? st.send ?? String(st.expect);
+    if (got.line) {
+      into.events.push({ name: what, line: got.line.text, at: got.line.at, unixMs: unixMsOf(got.line.text), waitedMs: got.waitedMs, phase });
+      continue;
+    }
+    const why = got.refused ? `it said "${got.refused.text}"` : got.closed ? "it closed" : `nothing like ${st.expect} within ${((st.timeoutMs ?? 15_000) / 1000).toFixed(0)} s`;
+    if (st.optional && !got.closed) {
+      into.notes.push(`${what}: ${why}`);
+      continue;
+    }
+    throw new Error(`${what}: ${why}`);
+  }
+  return into;
+}
+
+// ---------------------------------------------------------------- media for the run
+
+/// A WAV of `secs` seconds (44.1 kHz, 16-bit, stereo): a tone of `hz` that swells and
+/// fades four times a second, so the visualiser has something to show. Pure Node.
+export function wavBytes(secs, hz = 440, rate = 44100) {
+  const frames = Math.max(1, Math.round(secs * rate));
+  const data = frames * 4;
+  const b = Buffer.alloc(44 + data);
+  b.write("RIFF", 0, "ascii");
+  b.writeUInt32LE(36 + data, 4);
+  b.write("WAVE", 8, "ascii");
+  b.write("fmt ", 12, "ascii");
+  b.writeUInt32LE(16, 16);
+  b.writeUInt16LE(1, 20); // PCM
+  b.writeUInt16LE(2, 22); // stereo
+  b.writeUInt32LE(rate, 24);
+  b.writeUInt32LE(rate * 4, 28);
+  b.writeUInt16LE(4, 32);
+  b.writeUInt16LE(16, 34);
+  b.write("data", 36, "ascii");
+  b.writeUInt32LE(data, 40);
+  for (let i = 0; i < frames; i++) {
+    const t = i / rate;
+    const v = Math.round(Math.sin(2 * Math.PI * hz * t) * (0.25 + 0.2 * Math.sin(2 * Math.PI * 4 * t)) * 32767);
+    b.writeInt16LE(v, 44 + i * 4);
+    b.writeInt16LE(v, 46 + i * 4);
+  }
+  return b;
+}
+
+/// ffmpeg, if one runs: `given` (--ffmpeg), else the one on PATH. null when none does.
+export function findFfmpeg(given, run = spawnSync) {
+  for (const cand of given ? [given] : ["ffmpeg", "ffmpeg.exe"]) {
+    try {
+      const r = run(cand, ["-hide_banner", "-version"], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"], timeout: 15_000 });
+      if (r.status === 0) return cand;
+    } catch {}
+  }
+  return null;
+}
+
+/// ffmpeg's arguments for a made-up video of `secs` seconds, `w`×`h` at `fps`, H.264 as
+/// a music video's usually is, with no sound (a video's picture comes on its own).
+export function videoArgs(out, { secs = 40, w = 1920, h = 1080, fps = 30 } = {}) {
+  return ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "lavfi", "-i", `testsrc2=size=${w}x${h}:rate=${fps}`, "-t", String(secs), "-an", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-g", String(fps * 2), "-b:v", "4000k", "-movflags", "+faststart", out];
+}
+
+/// The songs and the video a scenario plays, made in `dirLocal` (deleted by whoever made
+/// it): two songs (the second an MP3 when ffmpeg is there, else a WAV), a song to stream,
+/// and, with `video`, a 1920x1080 H.264 MP4 (ffmpeg needed). Paths as noobify takes them.
+export function makeMedia(dirLocal, { video = false, ffmpeg = null, songS = 90, videoS = 40 } = {}) {
+  fs.mkdirSync(dirLocal, { recursive: true });
+  const win = (p) => (canRunWindows ? toWin(p) : p);
+  const out = { dir: dirLocal, ffmpeg, files: {} };
+  const put = (name, bytes) => {
+    const p = path.join(dirLocal, name);
+    fs.writeFileSync(p, bytes);
+    return p;
+  };
+  out.files.songA = put("bench-song-a.wav", wavBytes(songS, 440));
+  out.files.stream = put("bench-stream.wav", wavBytes(songS, 330));
+  const wavB = put("bench-song-b.wav", wavBytes(songS, 550));
+  out.files.songB = wavB;
+  const ff = (args) => spawnSync(ffmpeg, args, { windowsHide: true, stdio: ["ignore", "ignore", "pipe"], timeout: 180_000 });
+  if (ffmpeg) {
+    const mp3 = path.join(dirLocal, "bench-song-b.mp3");
+    if (ff(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", win(wavB), "-c:a", "libmp3lame", "-b:a", "192k", win(mp3)]).status === 0 && fs.existsSync(mp3)) out.files.songB = mp3;
+  }
+  if (video) {
+    if (!ffmpeg) throw new UsageError("music videos are made with ffmpeg: none runs here (--ffmpeg <path>)");
+    const mp4 = path.join(dirLocal, "bench-video-1080p.mp4");
+    const r = ff(videoArgs(win(mp4), { secs: videoS }));
+    if (r.status !== 0 || !fs.existsSync(mp4)) throw new Error(`ffmpeg couldn't make the video: ${String(r.stderr ?? r.error ?? "").slice(0, 400)}`);
+    out.files.video = mp4;
+  }
+  out.win = Object.fromEntries(Object.entries(out.files).map(([k, p]) => [k, win(p)]));
+  return out;
+}
+
+/// An HTTP server on this PC's own loopback (127.0.0.1, a port of its choosing) serving
+/// `files` ({ "/path": local file }): GET and HEAD, whole or by `Range: bytes=`. Every
+/// request is kept in `requests`. `close()` ends it and every connection it has.
+export async function startMediaServer(files) {
+  const routes = new Map(Object.entries(files));
+  const requests = [];
+  const sockets = new Set();
+  const server = http.createServer((req, res) => {
+    const file = routes.get(new URL(req.url, "http://127.0.0.1").pathname);
+    requests.push({ method: req.method, url: req.url, range: req.headers.range ?? null });
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      res.writeHead(405, { Allow: "GET, HEAD" }).end();
+      return;
+    }
+    if (!file) {
+      res.writeHead(404).end();
+      return;
+    }
+    const size = fs.statSync(file).size;
+    const type = file.endsWith(".mp3") ? "audio/mpeg" : file.endsWith(".mp4") ? "video/mp4" : "audio/wav";
+    let [start, end, status] = [0, size - 1, 200];
+    const range = req.headers.range;
+    if (range) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+      const a = m && m[1] !== "" ? Number(m[1]) : null;
+      const z = m && m[2] !== "" ? Number(m[2]) : null;
+      if (!m || (a == null && z == null) || (a != null && a >= size) || (a != null && z != null && z < a)) {
+        res.writeHead(416, { "Content-Range": `bytes */${size}` }).end();
+        return;
+      }
+      [start, end, status] = a == null ? [Math.max(0, size - z), size - 1, 206] : [a, Math.min(z ?? size - 1, size - 1), 206];
+    }
+    const headers = { "Content-Type": type, "Content-Length": end - start + 1, "Accept-Ranges": "bytes" };
+    if (status === 206) headers["Content-Range"] = `bytes ${start}-${end}/${size}`;
+    res.writeHead(status, headers);
+    if (req.method === "HEAD") {
+      res.end();
+      return;
+    }
+    fs.createReadStream(file, { start, end }).pipe(res);
+  });
+  server.on("connection", (s) => {
+    sockets.add(s);
+    s.on("close", () => sockets.delete(s));
+  });
+  await new Promise((ok, no) => server.once("error", no).listen(0, "127.0.0.1", ok));
+  const { port } = server.address();
+  let closed = null;
+  return {
+    port,
+    requests,
+    url: (p) => `http://127.0.0.1:${port}${p}`,
+    close: () =>
+      (closed ??= new Promise((ok) => {
+        server.close(() => ok());
+        for (const s of sockets) s.destroy();
+      })),
+  };
+}
+
+// ---------------------------------------------------------------- scenarios with media
+
+/// Tier A: the scenarios `matrix` runs, all sealed (nothing leaves this PC).
+export const TIER_A = ["idle", "local-media", "stream-audio", "music-video", "mixed-soak"];
+export const MEDIA = ["local-media", "stream-audio", "music-video", "mixed-soak"];
+/// A song's sound starting (src/e2e.rs's `watch`).
+const PLAYS = /^plays (?!- )\S+ \d+$/;
+/// At most this many links a live run plays (Tier B), whatever it is asked.
+export const LIVE_MAX_URLS = 2;
+
+/// Waits before and after: what a scenario's run is measured against (`baseline`, its
+/// metrics), and what it comes back to once stopped (`recovery`, then `recovered`).
+const head = (d, name) => [{ phase: "baseline" }, { hold: d.baselineS * 1000 }, { metrics: "baseline" }, { phase: name }];
+const tail = (d) => [{ metrics: "before-stop" }, { phase: "stop" }, { send: "stop", expect: /^stopped$/, name: "stopped" }, { phase: "recovery" }, { hold: d.recoverS * 1000 }, { metrics: "recovered" }];
+
+const local = (m, d, share) => [
+  { send: `playfiles ${m.songA}|${m.songB}`, expect: PLAYS, timeoutMs: 30_000, name: "plays-local" },
+  { send: "viz aurora", expect: /^viz aurora$/, name: "viz-aurora" },
+  { hold: d.activeS * 1000 * share * 0.4 },
+  { metrics: "local" },
+  { send: "seek 20000", expect: /^seeked \d+$/, name: "seek-local" },
+  // (The play button pressed and pressed again: said only in `status`, once the player
+  // has taken the press, so `status` is asked again until it says so.)
+  { send: "pause" },
+  { send: "status", expect: /^status \{.*"paused":true/, pollMs: 300, timeoutMs: 5000, name: "paused" },
+  { send: "resume" },
+  { send: "status", expect: /^status \{.*"paused":false/, pollMs: 300, timeoutMs: 5000, name: "resumed" },
+  { hold: d.activeS * 1000 * share * 0.3 },
+  { send: "next", expect: PLAYS, timeoutMs: 30_000, name: "plays-next" },
+  { hold: d.activeS * 1000 * share * 0.3 },
+];
+const stream = (m, d, share) => [
+  { send: `playurl ${m.streamUrl} Bench Stream`, expect: /^fetching \S+ \d+$/, name: "fetching" },
+  { expect: /^fetched \S+ \d+ \d+$/, timeoutMs: 30_000, name: "fetched" },
+  { expect: PLAYS, timeoutMs: 30_000, name: "plays-stream" },
+  { hold: d.activeS * 1000 * share * 0.4 },
+  { metrics: "stream" },
+  { send: "seek 15000", expect: /^seeked \d+$/, name: "seek-stream" },
+  { hold: d.activeS * 1000 * share * 0.3 },
+  { send: "seek 5000", expect: /^seeked \d+$/, name: "seek-stream-back" },
+  { hold: d.activeS * 1000 * share * 0.3 },
+];
+const video = (m, d, share, withSong = true) => [
+  ...(withSong ? [{ send: `playfiles ${m.songA}`, expect: PLAYS, timeoutMs: 30_000, name: "plays-under-video" }] : []),
+  { send: `playvideo 1920x1080@30 ${m.video}`, expect: /^video started \d+$/, name: "video-started" },
+  { expect: /^video shows \d+x\d+ \d+$/, timeoutMs: 45_000, failOn: /^(! |video failed$)/, name: "video-shows" },
+  { hold: d.activeS * 1000 * share * 0.5 },
+  { metrics: "video" },
+  { hold: d.activeS * 1000 * share * 0.5 },
+  { send: "status", expect: /^status \{/, name: "video-status" },
+  { send: "video off", expect: /^video off \d+$/, name: "video-off" },
+];
+
+/// The steps of a scenario with media (`m`: noobify's paths and the stream's link; `d`:
+/// baselineS, activeS, recoverS), and the latencies worth reporting (from, to: events).
+export function mediaSteps(name, m, d) {
+  const plans = {
+    "local-media": () => [...local(m, d, 1)],
+    "stream-audio": () => [...stream(m, d, 1)],
+    "music-video": () => [...video(m, d, 1)],
+    "mixed-soak": () => [...local(m, d, 0.3), ...stream(m, d, 0.3), ...video(m, d, 0.4, false), { send: "viz aurora", expect: /^viz aurora$/, name: "viz-aurora-again" }, { hold: 2000 }],
+  };
+  if (!plans[name]) throw new UsageError(`no media scenario ${name}`);
+  return [...head(d, name), ...plans[name](), ...tail(d)];
+}
+
+export const LATENCIES = [
+  { name: "stream fetch → plays (ms)", from: "fetching", to: "plays-stream" },
+  { name: "video started → first picture (ms)", from: "video-started", to: "video-shows" },
+  { name: "live 1 picked → plays (ms)", from: "picked-1", to: "plays-live-1" },
+  { name: "live 2 picked → plays (ms)", from: "picked-2", to: "plays-live-2" },
+  { name: "live 1 video → first picture (ms)", from: "video-started-1", to: "video-shows-1" },
+  { name: "live 2 video → first picture (ms)", from: "video-started-2", to: "video-shows-2" },
+];
+
+/// Each latency both of whose events came, in ms (by the run's own clock, ms since 1970).
+export function latencies(events) {
+  const at = (n) => events.find((e) => e.name === n)?.unixMs ?? null;
+  return LATENCIES.map((l) => ({ ...l, ms: at(l.from) != null && at(l.to) != null ? at(l.to) - at(l.from) : null })).filter((l) => l.ms != null);
+}
+
+/// The id of a YouTube upload a `https://` link is to (youtube.com, music.youtube.com,
+/// m.youtube.com, youtu.be, as src/e2e.rs's `link_of` takes them); null for any other.
+export function youtubeIdOf(url) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:" || u.username || u.password || u.port) return null;
+  const host = u.hostname.toLowerCase();
+  const id = host === "youtu.be" ? u.pathname.slice(1) : ["www.youtube.com", "youtube.com", "m.youtube.com", "music.youtube.com"].includes(host) && u.pathname === "/watch" ? u.searchParams.get("v") : null;
+  return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+}
+
+/// Tier B's links, checked before anything starts: one or two (`LIVE_MAX_URLS`), each
+/// `https://` to a YouTube upload. Each as { url, id } (the link noobify is given is
+/// `https://www.youtube.com/watch?v=<id>`, nothing else of what was passed).
+export function checkLiveUrls(urls) {
+  const list = [urls ?? []].flat();
+  if (!list.length) throw new UsageError("--live-stream wants a link");
+  if (list.length > LIVE_MAX_URLS) throw new UsageError(`--live-stream: at most ${LIVE_MAX_URLS} links a run (YouTube's checks are few), not ${list.length}`);
+  return list.map((url) => {
+    if (!/^https:\/\//i.test(url)) throw new UsageError(`--live-stream takes https:// links only, not ${JSON.stringify(url)}`);
+    const id = youtubeIdOf(url);
+    if (!id) throw new UsageError(`--live-stream: not a link to a YouTube upload: ${JSON.stringify(url)}`);
+    return { url: `https://www.youtube.com/watch?v=${id}`, id };
+  });
+}
+
+/// Tier B's steps: each link played as a song from YouTube (and, with `mv`, its picture
+/// fetched as a music video's), measured, then stopped. A refusal, or YouTube asking to
+/// confirm this isn't a bot, ends it at once: nothing more is asked.
+export function liveSteps(links, d, mv) {
+  const stop = { failOn: new RegExp(`${REFUSED.source}|${BOT_CHECK.source}`, "i") };
+  const share = d.activeS * 1000 / links.length;
+  const steps = [...head(d, "live-stream")];
+  links.forEach(({ url, id }, i) => {
+    const n = i + 1;
+    steps.push({ send: `playurl ${url} Live ${n}`, expect: /^picked youtube:\S+ \d+$/, name: `picked-${n}`, ...stop });
+    steps.push({ expect: PLAYS, timeoutMs: 90_000, name: `plays-live-${n}`, ...stop });
+    if (mv) {
+      steps.push({ send: `playvideo youtube:${id}`, expect: /^video started \d+$/, name: `video-started-${n}`, ...stop });
+      steps.push({ expect: /^video shows \d+x\d+ \d+$/, timeoutMs: 60_000, name: `video-shows-${n}`, optional: true, failOn: new RegExp(`${stop.failOn.source}|^video failed$`, "i") });
+    }
+    steps.push({ hold: share }, { metrics: `live-${n}` });
+    if (mv) steps.push({ send: "video off", expect: /^video off \d+$/, name: `video-off-${n}` });
+  });
+  return [...steps, ...tail(d)];
+}
+
+// ---------------------------------------------------------------- recovery
+
+/// What a run with metrics took back once stopped: the `metrics` before playing
+/// (`baseline`), after stopping and settling (`recovered`), the highest of those between
+/// (`peak`), and the differences after − before (`delta`: private memory by the medians
+/// of the `baseline` and `recovery` phases' samples; the rest by the metrics lines).
+export function recoveryOf(phases, metrics = []) {
+  const snap = (l) => metrics.find((m) => m.label === l) ?? null;
+  const base = snap("baseline");
+  const after = snap("recovered");
+  const between = metrics.filter((m) => m.label !== "baseline" && m.label !== "recovered");
+  const max = (k) => (between.length ? between.reduce((a, m) => Math.max(a, m[k]), -Infinity) : null);
+  const pb = phases?.baseline?.metrics.privateMiB.median ?? null;
+  const pr = phases?.recovery?.metrics.privateMiB.median ?? null;
+  const d = (k) => (base && after ? after[k] - base[k] : null);
+  return {
+    baseline: base,
+    recovered: after,
+    peak: { rssMb: max("rssMb"), threads: max("threads"), handles: max("handles"), frameMs: max("frameMs") },
+    privateBaselineMiB: pb,
+    privateRecoveredMiB: pr,
+    delta: { privateMiB: pb != null && pr != null ? pr - pb : null, rssMb: d("rssMb"), threads: d("threads"), handles: d("handles") },
+  };
+}
+
+/// The recovery's gates ({ maxRecoveryMb, maxThreadLeak, maxHandleLeak }, each
+/// optional): `fail` when a delta is over its gate, `pass` when all held, `info` with no
+/// gates (or no recovery measured: its gates are then noted, not failed).
+export function recoveryVerdict(rec, gates = {}) {
+  const held = [
+    ["private Δ MiB", rec?.delta.privateMiB, gates.maxRecoveryMb],
+    ["threads Δ", rec?.delta.threads, gates.maxThreadLeak],
+    ["handles Δ", rec?.delta.handles, gates.maxHandleLeak],
+  ].filter(([, , limit]) => limit != null);
+  if (!held.length) return { status: "info", why: [] };
+  const why = [];
+  let status = "pass";
+  for (const [what, value, limit] of held) {
+    if (value == null) why.push(`${what}: not measured`);
+    else if (value > limit) {
+      status = "fail";
+      why.push(`${what} ${fmt(value)} > ${limit}`);
+    }
+  }
+  return { status, why };
+}
+
 // ---------------------------------------------------------------- measure
 
-export const PAGES = ["album", "artist", "merged", "channel", "liked", "dig", "playlist"];
+export const PAGES =["album", "artist", "merged", "channel", "liked", "dig", "playlist"];
 
 /// A scenario as noobify's switches and the name of its phase.
 export function scenario(name) {
   if (name === "idle") return { args: [], phase: "idle-soak" };
+  // (Media scenarios are sealed too: their stream is this PC's own loopback.)
+  if (MEDIA.includes(name)) return { args: [], phase: name, media: true, video: name === "music-video" || name === "mixed-soak", stream: name === "stream-audio" || name === "mixed-soak" };
+  if (name === "live-stream") throw new UsageError("live-stream runs only with --live-stream <https link> (Tier B, never by default)");
   if (name === "soak") return { args: ["--soak"], phase: "soak" };
   if (name === "soak-pages") return { args: ["--soak", "pages"], phase: "soak-pages" };
   if (name === "soak-songs") return { args: ["--soak", "songs"], phase: "soak-songs" };
   const m = /^page:(.+)$/.exec(name ?? "");
   if (m && PAGES.includes(m[1])) return { args: ["--page", m[1]], phase: `page-${m[1]}` };
-  throw new UsageError(`unknown --scenario ${name}: idle, soak, soak-pages, soak-songs, page:${PAGES.join("|")}`);
+  throw new UsageError(`unknown --scenario ${name}: idle, ${MEDIA.join(", ")}, soak, soak-pages, soak-songs, page:${PAGES.join("|")}`);
 }
 
 /// The settings a test run starts with (as features-e2e.mjs's): silent, nothing on
@@ -620,39 +1110,95 @@ function parse(argv, options) {
   }
 }
 
-export function parseMeasure(argv) {
-  const v = parse(argv, {
-    exe: { type: "string" },
-    out: { type: "string" },
-    "soak-s": { type: "string" },
-    "settle-s": { type: "string" },
-    "interval-ms": { type: "string" },
-    "ready-timeout-s": { type: "string" },
-    "quit-timeout-s": { type: "string" },
-    "timeout-s": { type: "string" },
-    scenario: { type: "string" },
-    label: { type: "string" },
-    sha: { type: "string" },
-    "allow-concurrent": { type: "boolean" },
-  });
-  if (!v.exe) throw new UsageError("measure needs --exe <noobify.exe>");
-  if (!v.out) throw new UsageError("measure needs --out <report.json>");
+/// Options measure and matrix share: the run's timing, media, recovery gates.
+const RUN_OPTIONS = {
+  "soak-s": { type: "string" },
+  "settle-s": { type: "string" },
+  "interval-ms": { type: "string" },
+  "ready-timeout-s": { type: "string" },
+  "quit-timeout-s": { type: "string" },
+  "timeout-s": { type: "string" },
+  "baseline-s": { type: "string" },
+  "active-s": { type: "string" },
+  "recover-s": { type: "string" },
+  ffmpeg: { type: "string" },
+  "max-recovery-mb": { type: "string" },
+  "max-thread-leak": { type: "string" },
+  "max-handle-leak": { type: "string" },
+  label: { type: "string" },
+  sha: { type: "string" },
+  "allow-concurrent": { type: "boolean" },
+};
+
+function runOptions(v) {
   const o = {
-    exe: v.exe,
-    out: v.out,
     soakS: num(v["soak-s"], "--soak-s", { min: 1 }) ?? 60,
     settleS: num(v["settle-s"], "--settle-s") ?? 5,
     intervalMs: num(v["interval-ms"], "--interval-ms", { min: 100, integer: true }) ?? 500,
     readyTimeoutS: num(v["ready-timeout-s"], "--ready-timeout-s", { min: 1 }) ?? 60,
     quitTimeoutS: num(v["quit-timeout-s"], "--quit-timeout-s", { min: 1 }) ?? 15,
-    scenario: v.scenario ?? "idle",
+    baselineS: num(v["baseline-s"], "--baseline-s", { min: 1 }) ?? 5,
+    activeS: num(v["active-s"], "--active-s", { min: 5 }) ?? 20,
+    recoverS: num(v["recover-s"], "--recover-s", { min: 1 }) ?? 10,
+    ffmpeg: v.ffmpeg ?? null,
+    recoveryGates: {
+      maxRecoveryMb: num(v["max-recovery-mb"], "--max-recovery-mb", { min: -Infinity }),
+      maxThreadLeak: num(v["max-thread-leak"], "--max-thread-leak", { min: -Infinity }),
+      maxHandleLeak: num(v["max-handle-leak"], "--max-handle-leak", { min: -Infinity }),
+    },
     label: v.label ?? null,
     sha: v.sha ?? null,
     allowConcurrent: !!v["allow-concurrent"],
   };
-  o.timeoutS = num(v["timeout-s"], "--timeout-s", { min: 1 }) ?? o.readyTimeoutS + o.settleS + o.soakS + o.quitTimeoutS + 60;
-  o.plan = scenario(o.scenario);
+  o.timeoutArg = num(v["timeout-s"], "--timeout-s", { min: 1 });
   return o;
+}
+
+/// The whole run's time limit: as given, else the run's own waits and some to spare.
+function timeoutFor(o) {
+  if (o.timeoutArg != null) return o.timeoutArg;
+  const own = o.plan.media || o.plan.live ? o.baselineS + o.activeS + o.recoverS + 180 : o.soakS;
+  return o.readyTimeoutS + o.settleS + own + o.quitTimeoutS + 60;
+}
+
+export function parseMeasure(argv) {
+  const v = parse(argv, {
+    exe: { type: "string" },
+    out: { type: "string" },
+    scenario: { type: "string" },
+    "live-stream": { type: "string", multiple: true },
+    "live-mv": { type: "boolean" },
+    "live-budget": { type: "string" },
+    ...RUN_OPTIONS,
+  });
+  if (!v.exe) throw new UsageError("measure needs --exe <noobify.exe>");
+  if (!v.out) throw new UsageError("measure needs --out <report.json>");
+  const o = { exe: v.exe, out: v.out, ...runOptions(v) };
+  if (v["live-stream"]) {
+    // Tier B: only ever when asked for, by its own switch.
+    if (v.scenario && v.scenario !== "live-stream") throw new UsageError("--live-stream is a scenario of its own: leave out --scenario");
+    o.liveLinks = checkLiveUrls(v["live-stream"]);
+    o.liveMv = !!v["live-mv"];
+    o.liveBudget = num(v["live-budget"], "--live-budget", { min: 1, integer: true }) ?? 10;
+    if (o.liveBudget > 30) throw new UsageError("--live-budget: at most 30 (the most a test run may ask of YouTube in an hour)");
+    o.scenario = "live-stream";
+    o.plan = { args: ["--net", "--net-budget", String(o.liveBudget)], phase: "live-stream", live: true };
+  } else {
+    if (v["live-mv"] || v["live-budget"]) throw new UsageError("--live-mv and --live-budget go with --live-stream <https link>");
+    o.scenario = v.scenario ?? "idle";
+    o.plan = scenario(o.scenario);
+  }
+  o.timeoutS = timeoutFor(o);
+  return o;
+}
+
+/// The scenario steps of `o` (`m`: the media's paths and the stream's link, if any).
+/// Every run asks `metrics` before and after its main phase.
+export function stepsFor(o, m = null) {
+  const d = { baselineS: o.baselineS, activeS: o.activeS, recoverS: o.recoverS };
+  if (o.plan.live) return liveSteps(o.liveLinks, d, o.liveMv);
+  if (o.plan.media) return mediaSteps(o.scenario, m, d);
+  return [{ metrics: "baseline" }, { phase: o.plan.phase }, { hold: o.soakS * 1000 }, { metrics: "end" }];
 }
 
 export function parseCompare(argv) {
@@ -718,7 +1264,26 @@ export async function measure(o, io = console) {
   const stat = fs.statSync(exeLocal);
   const target = { exe: exeWin, exeBytes: stat.size, exeModified: stat.mtime.toISOString(), sha256: sha256File(exeLocal), gitSha: o.sha ?? git(["rev-parse", "HEAD"]), gitShaFrom: o.sha ? "--sha" : "this checkout's HEAD", gitBranch: git(["rev-parse", "--abbrev-ref", "HEAD"]), gitDirty: o.sha ? null : (git(["status", "--porcelain", "--untracked-files=no"]) ?? "") !== "" };
   const log = (...w) => io.error(`[bench-ram] ${w.join(" ")}`);
-  const result = await runMeasurement({
+  // The media it plays (made here, in its own temp folder, unless matrix made them for
+  // every run), and the loopback server its stream comes from: gone however it ends.
+  let media = o.media ?? null;
+  let server = null;
+  let steps;
+  try {
+    if (o.plan.media && !media) media = makeMedia(path.join(tempLocal, "media"), { video: o.plan.video, ffmpeg: findFfmpeg(o.ffmpeg), videoS: Math.max(30, o.activeS * 2 + 10) });
+    if (o.plan.stream) {
+      server = await startMediaServer({ "/bench-stream.wav": media.files.stream });
+      log(`stream served at ${server.url("/bench-stream.wav")}`);
+    }
+    steps = stepsFor(o, media && { ...media.win, streamUrl: server?.url("/bench-stream.wav") });
+  } catch (e) {
+    await server?.close();
+    rmRetrySync(tempLocal);
+    throw e;
+  }
+  let result;
+  try {
+  result = await runMeasurement({
     exeWin,
     args,
     env: { APPDATA: tempRunWin, LOCALAPPDATA: tempRunWin },
@@ -730,7 +1295,7 @@ export async function measure(o, io = console) {
     quitLine: "quit",
     readyTimeoutMs: o.readyTimeoutS * 1000,
     settleMs: o.settleS * 1000,
-    phases: [{ name: o.plan.phase, ms: o.soakS * 1000 }],
+    steps,
     intervalMs: o.intervalMs,
     quitTimeoutMs: o.quitTimeoutS * 1000,
     timeoutMs: o.timeoutS * 1000,
@@ -741,18 +1306,35 @@ export async function measure(o, io = console) {
     },
     log,
   });
-  const report = buildReport({ o, target, args, result, selfReported });
+  } finally {
+    await server?.close();
+  }
+  const report = buildReport({ o, target, args, result, selfReported, served: server?.requests ?? null });
   fs.mkdirSync(path.dirname(path.resolve(o.out)), { recursive: true });
   fs.writeFileSync(o.out, JSON.stringify(report, null, 1));
   const m = report.phases[o.plan.phase]?.metrics;
   log(`wrote ${o.out}: ${o.plan.phase} private median ${fmt(m?.privateMiB.median)} MiB, peak ${fmt(m?.privateMiB.max)}, drift ${fmt(m?.privateMiB.driftMiBPerMin, 2)} MiB/min`);
+  const rec = report.recovery;
+  if (rec?.baseline && rec?.recovered) log(`after stop: private ${signed(rec.delta.privateMiB)} MiB, threads ${signed(rec.delta.threads, 0)}, handles ${signed(rec.delta.handles, 0)} against before playing (${report.recoveryVerdict.status}${report.recoveryVerdict.why.length ? `: ${report.recoveryVerdict.why.join("; ")}` : ""})`);
+  for (const n of result.notes) log(`note: ${n}`);
   if (!result.tempDeleted) log(`WARNING: couldn't delete ${tempLocal}`);
   if (result.leftAlive.length) log(`WARNING: still alive after killing: ${result.leftAlive.join(", ")}`);
   return report;
 }
 
-export function buildReport({ o, target, args, result, selfReported = [] }) {
+export function buildReport({ o, target, args, result, selfReported = [], served = null }) {
   const { phases, overall } = phaseStats(result.samples);
+  const metrics = result.metrics ?? [];
+  const events = result.events ?? [];
+  const recovery = metrics.length ? recoveryOf(phases, metrics) : null;
+  // (The test's music video, as `status` said it before it was let go.)
+  const video = events.filter((e) => /^video-status/.test(e.name)).map((e) => {
+    try {
+      return JSON.parse(e.line.slice("status ".length)).video ?? null;
+    } catch {
+      return null;
+    }
+  });
   return {
     schema: SCHEMA,
     version: SCHEMA_VERSION,
@@ -774,7 +1356,21 @@ export function buildReport({ o, target, args, result, selfReported = [] }) {
       leftAlive: result.leftAlive,
       tempDeleted: result.tempDeleted,
       errorLines: result.errorLines,
+      net: args.includes("--net"),
+      liveLinks: o.liveLinks?.map((l) => l.url) ?? null,
+      liveMv: o.liveMv ?? null,
+      baselineS: o.baselineS ?? null,
+      activeS: o.activeS ?? null,
+      recoverS: o.recoverS ?? null,
+      metrics,
+      events,
+      notes: result.notes ?? [],
+      served,
     },
+    recovery,
+    recoveryVerdict: recoveryVerdict(recovery, o.recoveryGates),
+    latencies: latencies(events),
+    video,
     phases,
     overall,
     selfReported,
@@ -782,12 +1378,157 @@ export function buildReport({ o, target, args, result, selfReported = [] }) {
   };
 }
 
+// ---------------------------------------------------------------- matrix
+
+export function parseMatrix(argv) {
+  const v = parse(argv, {
+    exe: { type: "string" },
+    "out-dir": { type: "string" },
+    scenarios: { type: "string" },
+    "baseline-dir": { type: "string" },
+    "max-private-delta-mb": { type: "string" },
+    "max-private-delta-pct": { type: "string" },
+    "max-drift-mb-per-min": { type: "string" },
+    "warn-at": { type: "string" },
+    ...RUN_OPTIONS,
+  });
+  if (!v.exe) throw new UsageError("matrix needs --exe <noobify.exe>");
+  if (!v["out-dir"]) throw new UsageError("matrix needs --out-dir <folder>");
+  const scenarios = (v.scenarios ?? TIER_A.join(",")).split(",").map((s) => s.trim()).filter(Boolean);
+  if (!scenarios.length) throw new UsageError("--scenarios is empty");
+  for (const s of scenarios) if (!TIER_A.includes(s)) throw new UsageError(`matrix runs Tier A only (${TIER_A.join(", ")}), not ${JSON.stringify(s)}`);
+  if (new Set(scenarios).size !== scenarios.length) throw new UsageError("--scenarios names one twice");
+  const warnAt = num(v["warn-at"], "--warn-at") ?? 0.75;
+  if (warnAt > 1) throw new UsageError("--warn-at is a fraction of the gate, 0 to 1");
+  return {
+    exe: v.exe,
+    outDir: v["out-dir"],
+    scenarios,
+    baselineDir: v["baseline-dir"] ?? null,
+    gates: {
+      maxPrivateDeltaMb: num(v["max-private-delta-mb"], "--max-private-delta-mb", { min: -Infinity }),
+      maxPrivateDeltaPct: num(v["max-private-delta-pct"], "--max-private-delta-pct", { min: -Infinity }),
+      maxDriftMbPerMin: num(v["max-drift-mb-per-min"], "--max-drift-mb-per-min", { min: -Infinity }),
+      warnAt,
+    },
+    run: runOptions(v),
+  };
+}
+
+/// One scenario's row of the matrix: from its report (or the error that ended it),
+/// against its baseline report if there is one.
+export function matrixRow(name, report, { baseline = null, gates = {}, recoveryGates = {}, error = null } = {}) {
+  if (error) return { scenario: name, error, result: "FAIL", why: [error] };
+  const main = report.phases?.[report.run?.mainPhase]?.metrics?.privateMiB ?? {};
+  const rec = report.recovery;
+  const rv = recoveryVerdict(rec, recoveryGates);
+  let vs = null;
+  if (baseline) {
+    try {
+      const cmp = compareReports(baseline, report, { gates });
+      vs = { verdict: cmp.verdict, fails: cmp.fails, warns: cmp.warns, privateMedianDeltaMiB: cmp.rows.find((r) => r.key === "privateMedian")?.deltaMiB ?? null, why: cmp.rows.flatMap((r) => r.why) };
+    } catch (e) {
+      vs = { verdict: "n/a", why: [e.message] };
+    }
+  }
+  const why = [...(rv.status === "fail" ? rv.why : []), ...(vs?.verdict === "REGRESSION" ? vs.why : [])];
+  return {
+    scenario: name,
+    startupS: report.run?.readyMs != null ? report.run.readyMs / 1000 : null,
+    privateMedianMiB: main.median ?? null,
+    privatePeakMiB: main.max ?? null,
+    recoveryPrivateMiB: rec?.delta.privateMiB ?? null,
+    threads: rec ? [rec.baseline?.threads, rec.peak.threads, rec.recovered?.threads] : null,
+    handles: rec ? [rec.baseline?.handles, rec.peak.handles, rec.recovered?.handles] : null,
+    frameMsPeak: rec?.peak.frameMs ?? null,
+    recovery: rv.status,
+    vs,
+    exitedCleanly: report.run?.exitedCleanly ?? null,
+    result: rv.status === "fail" || vs?.verdict === "REGRESSION" ? "FAIL" : "PASS",
+    why,
+  };
+}
+
+export function matrixMarkdown(rows, { label = null, sha = null } = {}) {
+  const trio = (t) => (t ? t.map((x) => (x == null ? "—" : String(x))).join(" → ") : "—");
+  const lines = [
+    `### noobify media RAM matrix${label || sha ? `: ${[label, sha?.slice(0, 9)].filter(Boolean).join(" @ ")}` : ""}`,
+    "",
+    "| Scenario | Startup (s) | Private median (MiB) | Private peak (MiB) | After stop Δ private (MiB) | Threads before → peak → after | Handles before → peak → after | frame_ms peak | vs baseline | Result |",
+    "|---|---:|---:|---:|---:|---|---|---:|---|---|",
+  ];
+  for (const r of rows) {
+    if (r.error) {
+      lines.push(`| ${r.scenario} | — | — | — | — | — | — | — | — | FAIL (${r.error.replace(/\|/g, "\\|")}) |`);
+      continue;
+    }
+    const vs = r.vs ? `${r.vs.verdict}${r.vs.privateMedianDeltaMiB != null ? ` (${signed(r.vs.privateMedianDeltaMiB)} MiB)` : ""}` : "—";
+    lines.push(`| ${r.scenario} | ${fmt(r.startupS)} | ${fmt(r.privateMedianMiB)} | ${fmt(r.privatePeakMiB)} | ${signed(r.recoveryPrivateMiB)} | ${trio(r.threads)} | ${trio(r.handles)} | ${fmt(r.frameMsPeak, 2)} | ${vs} | ${r.result}${r.why.length ? ` (${r.why.join("; ").replace(/\|/g, "\\|")})` : ""}${r.exitedCleanly === false ? " (killed: didn't close)" : ""} |`);
+  }
+  const fails = rows.filter((r) => r.result === "FAIL").length;
+  lines.push("", `**${fails ? "FAIL" : "PASS"}**: ${rows.length - fails} of ${rows.length} passed. Tier A only: sealed, the stream from 127.0.0.1, nothing asked of YouTube.`);
+  return lines.join("\n");
+}
+
+/// Runs each scenario of `o.scenarios` in turn (one noobify at a time), each to
+/// `<out-dir>/<scenario>.json`, then `summary.md` and `summary.json`. The media are made
+/// once, in a temp folder deleted after. 0 when every row passed, 1 otherwise.
+export async function runMatrix(o, io = console, { measureFn = measure, makeMediaFn = makeMedia, ffmpegFn = findFfmpeg, mediaDir = null } = {}) {
+  const log = (...w) => io.error(`[bench-ram] ${w.join(" ")}`);
+  fs.mkdirSync(o.outDir, { recursive: true });
+  const needs = o.scenarios.filter((s) => MEDIA.includes(s));
+  const video = needs.some((s) => scenario(s).video);
+  let media = null;
+  let dir = mediaDir;
+  const rows = [];
+  try {
+    if (needs.length) {
+      dir ??= toLocal(`${windowsTemp()}\\noobify-bench-media-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`);
+      media = makeMediaFn(dir, { video, ffmpeg: ffmpegFn(o.run.ffmpeg), videoS: Math.max(30, o.run.activeS * 2 + 10) });
+    }
+    for (const name of o.scenarios) {
+      const mo = { ...o.run, exe: o.exe, out: path.join(o.outDir, `${name}.json`), scenario: name, plan: scenario(name), media: MEDIA.includes(name) ? media : null };
+      mo.timeoutS = timeoutFor(mo);
+      log(`matrix: ${name}`);
+      let baseline = null;
+      if (o.baselineDir) {
+        try {
+          baseline = JSON.parse(fs.readFileSync(path.join(o.baselineDir, `${name}.json`), "utf8"));
+        } catch {}
+      }
+      try {
+        const report = await measureFn(mo, io);
+        rows.push(matrixRow(name, report, { baseline, gates: o.gates, recoveryGates: o.run.recoveryGates }));
+      } catch (e) {
+        if (e instanceof UsageError) throw e;
+        rows.push(matrixRow(name, null, { error: String(e.message ?? e).split("\n")[0] }));
+        log(`matrix: ${name} failed: ${e.message}`);
+      }
+    }
+  } finally {
+    if (dir && !mediaDir) rmRetrySync(dir);
+  }
+  const md = matrixMarkdown(rows, { label: o.run.label, sha: o.run.sha ?? git(["rev-parse", "HEAD"]) });
+  fs.writeFileSync(path.join(o.outDir, "summary.md"), md + "\n");
+  fs.writeFileSync(path.join(o.outDir, "summary.json"), JSON.stringify({ schema: `${SCHEMA}-matrix`, version: SCHEMA_VERSION, createdAt: new Date().toISOString(), scenarios: o.scenarios, baselineDir: o.baselineDir, gates: o.gates, recoveryGates: o.run.recoveryGates, rows }, null, 1));
+  io.log(md);
+  return rows.some((r) => r.result === "FAIL") ? 1 : 0;
+}
+
 // ---------------------------------------------------------------- the command line
 
 const USAGE = `usage:
   node scripts/bench-ram.mjs measure --exe <e2e noobify.exe> --out <report.json> [--soak-s 60] [--settle-s 5]
-       [--interval-ms 500] [--scenario idle|soak|soak-pages|soak-songs|page:<name>] [--label L] [--sha S]
+       [--interval-ms 500] [--scenario idle|local-media|stream-audio|music-video|mixed-soak|soak|soak-pages|soak-songs|page:<name>]
+       [--baseline-s 5] [--active-s 20] [--recover-s 10] [--ffmpeg <path>]
+       [--max-recovery-mb N] [--max-thread-leak N] [--max-handle-leak N] [--label L] [--sha S]
        [--ready-timeout-s 60] [--quit-timeout-s 15] [--timeout-s N] [--allow-concurrent]
+  node scripts/bench-ram.mjs measure --exe <e2e noobify.exe> --out <report.json> --live-stream <https YouTube link>
+       [--live-stream <second link>] [--live-mv] [--live-budget 10] [the timing options above]
+       (Tier B, off by default: at most ${LIVE_MAX_URLS} links; the only run started with --net)
+  node scripts/bench-ram.mjs matrix --exe <e2e noobify.exe> --out-dir <folder> [--scenarios ${TIER_A.join(",")}]
+       [--baseline-dir <folder>] [--max-private-delta-mb N] [--max-private-delta-pct N] [--max-drift-mb-per-min N]
+       [--warn-at 0.75] [the measure options above, but --scenario and --live-*]
   node scripts/bench-ram.mjs compare --baseline <a.json> --current <b.json> [--phase P]
        [--max-private-delta-mb N] [--max-private-delta-pct N] [--max-drift-mb-per-min N] [--warn-at 0.75] [--json]`;
 
@@ -796,9 +1537,10 @@ export async function cli(argv, io = console) {
   const [mode, ...rest] = argv;
   try {
     if (mode === "measure") {
-      await measure(parseMeasure(rest), io);
-      return 0;
+      const report = await measure(parseMeasure(rest), io);
+      return report.recoveryVerdict?.status === "fail" ? 1 : 0;
     }
+    if (mode === "matrix") return await runMatrix(parseMatrix(rest), io);
     if (mode === "compare") {
       const o = parseCompare(rest);
       const load = (f, which) => {

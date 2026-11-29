@@ -67,6 +67,19 @@
 //! speakers take no sound). Speakers opened are said as `speakers opened output|spotify
 //! <rate>`, and Spotify's given up on as `speakers gave-up spotify`; `status` says what
 //! is pretended, in `device_rate` and `device_wedged`.
+//!
+//! For memory over playback (scripts/bench-ram.mjs): `stop` (nothing chosen any more,
+//! what played let go, and the test's music video too; said as `stopped`), so what is
+//! taken back after playing can be measured; `playvideo [<w>x<h>@<fps>] <file>` (a
+//! video file of this PC's shown as a music video, by the player's own decoder, drawn
+//! each frame; said as `video started`, then `video shows <w>x<h> <ms>` or `video
+//! failed`) and `video off` (let go, said as `video off <pictures>`); `playvideo
+//! youtube:<id>` and `playurl <https link to YouTube | youtube:<id>> <title>` (an
+//! upload's picture, or its song, as YouTube's are fetched: only in a run started with
+//! `--net`); `playurl http://127.0.0.1:<port>/<path> <title>` (a song fetched from this
+//! PC's own loopback, said as `fetching`, then `fetched <url> <bytes> <ms>`, and played
+//! as a file of this PC's, `picked`, then `plays`). `status` says the video's pictures in
+//! `video`.
 
 use crate::api::Track;
 use std::io::{Read, Seek, Write};
@@ -214,6 +227,211 @@ pub fn window(app: &mut crate::App, ctx: &eframe::egui::Context) {
         }
         ctx.request_repaint();
     }
+    show_video(ctx);
+}
+
+/// A music video a test plays (`playvideo`): decoded by the player's own decoder
+/// (`video::Video`), and its pictures made into a texture and drawn each frame as the
+/// Now Playing page does, on its own clock from when it began.
+struct Playing {
+    video: crate::video::Video,
+    began: Instant,
+    tex: Option<eframe::egui::TextureHandle>,
+    /// Pictures that came, and whether its first one, or its failing, was said.
+    frames: u64,
+    told: bool,
+}
+
+static VIDEO: Mutex<Option<Playing>> = Mutex::new(None);
+
+/// Draws the test's music video, if one plays, over the window (off-screen: nobody sees
+/// it), and says when its first picture came (`video shows <w>x<h> <ms since 1970>`) or
+/// that it failed (`video failed`).
+fn show_video(ctx: &eframe::egui::Context) {
+    use eframe::egui;
+    let mut playing = VIDEO.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(p) = playing.as_mut() else { return };
+    let pos = p.began.elapsed().as_millis().min(u32::MAX as u128) as u32;
+    if let Some((size, pixels)) = p.video.frame(pos) {
+        let picture = egui::ColorImage::from_rgba_premultiplied(size, &pixels);
+        match &mut p.tex {
+            Some(tex) => tex.set(picture, egui::TextureOptions::LINEAR),
+            None => p.tex = Some(ctx.load_texture("e2e-music-video", picture, egui::TextureOptions::LINEAR)),
+        }
+        p.frames += 1;
+        if !p.told {
+            p.told = true;
+            said(&format!("video shows {}x{} {}", size[0], size[1], unix_ms()));
+        }
+    }
+    if p.video.failed() && !p.told {
+        p.told = true;
+        said("video failed");
+    }
+    if let Some(tex) = &p.tex {
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::NULL.with("e2e-music-video"))).image(tex.id(), ctx.content_rect(), uv, egui::Color32::WHITE);
+    }
+    ctx.request_repaint_after(Duration::from_millis(16)); // pictures are due many times a second
+}
+
+/// `playvideo [<w>x<h>@<fps>] <file>`: a video file of this PC's shown as a music video
+/// (1920x1080 at 30 when not said); `playvideo youtube:<id>`: that upload's picture,
+/// fetched as a music video's is, only in a run started with `--net`.
+fn play_video(rest: &str) -> Result<(), String> {
+    let wake = || crate::remote::repaint();
+    let video = match rest.strip_prefix("youtube:") {
+        Some(id) => {
+            if crate::net::sealed() {
+                return Err("playvideo youtube:<id> needs a run started with --net".to_owned());
+            }
+            if !youtube_id_ok(id) {
+                return Err(format!("not an upload's id: {id}"));
+            }
+            crate::video::Video::open(id, 0, 1080.0, wake)
+        }
+        None => {
+            let ((w, h, fps), file) = video_of(rest)?;
+            crate::video::Video::e2e_file(Path::new(file), w, h, fps, wake)?
+        }
+    };
+    let was = VIDEO.lock().unwrap_or_else(|e| e.into_inner()).replace(Playing { video, began: Instant::now(), tex: None, frames: 0, told: false });
+    drop(was);
+    said(&format!("video started {}", unix_ms()));
+    crate::remote::repaint();
+    Ok(())
+}
+
+/// `[<w>x<h>@<fps>] <file>`: the size and pace said (else 1920x1080 at 30), and the file.
+fn video_of(rest: &str) -> Result<((f32, f32, f32), &str), String> {
+    let usage = || "playvideo [<w>x<h>@<fps>] <file>".to_owned();
+    let (first, after) = rest.split_once(' ').unwrap_or((rest, ""));
+    let said = first.split_once('x').and_then(|(w, hf)| {
+        let (h, fps) = hf.split_once('@')?;
+        let (w, h, fps) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?, fps.parse::<f32>().ok()?);
+        (w >= 16 && h >= 16 && w <= 7680 && h <= 4320 && fps > 0.0 && fps <= 240.0).then_some((w as f32, h as f32, fps))
+    });
+    let (size, file) = match said {
+        Some(size) => (size, after.trim()),
+        None => ((1920.0, 1080.0, 30.0), rest.trim()),
+    };
+    if file.is_empty() { Err(usage()) } else { Ok((size, file)) }
+}
+
+/// Whether `id` looks like a YouTube upload's id (11 of A-Z, a-z, 0-9, `-`, `_`).
+fn youtube_id_ok(id: &str) -> bool {
+    id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// What a link to play is: a file on this PC's own loopback (`http://127.0.0.1:<port>/…`:
+/// the port and the path), or an upload of YouTube's (its id), as `youtube:<id>` or a
+/// `https://` link to it (youtube.com, music.youtube.com, m.youtube.com, youtu.be).
+#[derive(Debug, PartialEq)]
+enum Link<'a> {
+    Loopback(u16, &'a str),
+    YouTube(&'a str),
+}
+
+fn link_of(url: &str) -> Result<Link<'_>, String> {
+    if let Some(id) = url.strip_prefix("youtube:") {
+        return youtube_id_ok(id).then_some(Link::YouTube(id)).ok_or_else(|| format!("not an upload's id: {id}"));
+    }
+    if let Some(rest) = url.strip_prefix("http://127.0.0.1:") {
+        let (port, path) = rest.split_once('/').map_or((rest, "/"), |(p, _)| (p, &rest[p.len()..]));
+        let port = port.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| format!("no port in {url}"))?;
+        if path.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+            return Err(format!("not a path: {path}"));
+        }
+        return Ok(Link::Loopback(port, path));
+    }
+    if let Some(rest) = url.strip_prefix("https://") {
+        let (host, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        let id = match host.to_ascii_lowercase().as_str() {
+            "youtu.be" => tail.split(['?', '&', '#']).next(),
+            "www.youtube.com" | "youtube.com" | "m.youtube.com" | "music.youtube.com" => tail.strip_prefix("watch?").and_then(|q| q.split(['&', '#']).find_map(|kv| kv.strip_prefix("v="))),
+            _ => None,
+        };
+        return id.filter(|id| youtube_id_ok(id)).map(Link::YouTube).ok_or_else(|| format!("only a YouTube upload's link plays: {url}"));
+    }
+    Err(format!("only http://127.0.0.1:<port>/…, https:// to YouTube, or youtube:<id>: {url}"))
+}
+
+/// `playurl <url> <title>`: a song played from a link (see `Link`). A loopback file is
+/// fetched (said as `fetched <url> <bytes> <ms>`, or `! fetch <why>`) and played as a file
+/// of this PC's; a YouTube upload is played as a song from YouTube is (only in a run
+/// started with `--net`). Said as `picked <uri> <ms since 1970>`; `plays` says when its
+/// sound starts.
+fn play_url(rest: &str, player: &crate::player::PlayerHandle) -> Result<(), String> {
+    let (url, title) = rest.split_once(' ').map_or((rest, "Streamed"), |(u, t)| (u, t.trim()));
+    match link_of(url)? {
+        Link::YouTube(id) => {
+            if crate::net::sealed() {
+                return Err("playurl of YouTube needs a run started with --net".to_owned());
+            }
+            let uri = format!("youtube:{id}");
+            said(&format!("picked {uri} {}", unix_ms()));
+            player.play_tracks(vec![e2e_track(&uri, title)], 0);
+            Ok(())
+        }
+        Link::Loopback(port, path) => {
+            static FETCHES: AtomicU64 = AtomicU64::new(0);
+            let ext = path.rsplit_once('.').map(|(_, e)| e).filter(|e| e.len() <= 4 && e.bytes().all(|b| b.is_ascii_alphanumeric())).unwrap_or("wav");
+            let name: String = title.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).take(60).collect();
+            let dir = crate::config::dir().join("e2e-stream");
+            let file = dir.join(format!("{}-{}.{ext}", FETCHES.fetch_add(1, Ordering::Relaxed), name.trim()));
+            let (url, path, player) = (url.to_owned(), path.to_owned(), player.clone());
+            said(&format!("fetching {url} {}", unix_ms()));
+            crate::pool::spawn(move || {
+                let begun = Instant::now();
+                let fetched = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| fetch_loopback(port, &path, &file));
+                match fetched {
+                    Ok(bytes) => {
+                        said(&format!("fetched {url} {bytes} {}", begun.elapsed().as_millis()));
+                        match crate::local::import(&[file]).into_iter().next() {
+                            Some(t) => {
+                                said(&format!("picked {} {}", t.uri, unix_ms()));
+                                player.play_tracks(vec![t], 0);
+                            }
+                            None => said(&format!("! fetch {url}: no song in it")),
+                        }
+                    }
+                    Err(why) => said(&format!("! fetch {url}: {why}")),
+                }
+            });
+            Ok(())
+        }
+    }
+}
+
+/// Fetches `path` from this PC's own `127.0.0.1:<port>` (plain HTTP/1.0: nothing else
+/// is ever reached) into `to`: its bytes.
+fn fetch_loopback(port: u16, path: &str, to: &Path) -> Result<u64, String> {
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut conn = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    conn.set_read_timeout(Some(Duration::from_secs(30))).map_err(|e| e.to_string())?;
+    write!(conn, "GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").map_err(|e| e.to_string())?;
+    let mut reader = std::io::BufReader::new(conn);
+    let mut head = String::new();
+    loop {
+        let mut line = String::new();
+        if std::io::BufRead::read_line(&mut reader, &mut line).map_err(|e| e.to_string())? == 0 {
+            return Err("no answer".to_owned());
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if head.len() > 64 * 1024 {
+            return Err("an answer with no end to its head".to_owned());
+        }
+        head.push_str(&line);
+    }
+    let status = head.lines().next().unwrap_or_default();
+    if status.split_whitespace().nth(1) != Some("200") {
+        return Err(format!("answered {status}"));
+    }
+    let mut out = std::fs::File::create(to).map_err(|e| e.to_string())?;
+    std::io::copy(&mut reader, &mut out).map_err(|e| e.to_string())
 }
 
 /// How long the window took to make its last frame (µs): see `FrameTime`.
@@ -641,6 +859,23 @@ fn run() {
                         crate::config::update(|c| c.party_stats.on = on);
                         Ok(())
                     }
+                    // Nothing playing any more, the music video shown let go too: said as
+                    // `stopped`, once the player has nothing chosen (`shows -`).
+                    "stop" => {
+                        drop(VIDEO.lock().unwrap_or_else(|e| e.into_inner()).take());
+                        player.e2e_stop();
+                        said("stopped");
+                        Ok(())
+                    }
+                    "playurl" => play_url(rest, &player),
+                    "playvideo" => play_video(rest),
+                    "video" if rest == "off" => {
+                        let was = VIDEO.lock().unwrap_or_else(|e| e.into_inner()).take();
+                        let frames = was.as_ref().map_or(0, |v| v.frames);
+                        drop(was);
+                        said(&format!("video off {frames}"));
+                        Ok(())
+                    }
                     _ => Err("no such line".to_owned()),
                 };
                 if let Err(why) = done {
@@ -855,7 +1090,10 @@ fn status(player: Option<&crate::player::PlayerHandle>) -> serde_json::Value {
     let lists: serde_json::Map<String, serde_json::Value> = crate::library::playlists(&[]).into_iter().filter(|c| crate::library::is_own(&c.id)).map(|c| (c.name, serde_json::json!(crate::youtube::extras(&c.id).into_iter().map(|t| t.name).collect::<Vec<_>>()))).collect();
     let folders = crate::folders::status();
     let party = crate::along::party();
-    serde_json::json!({
+    // The test's music video (`playvideo`): pictures shown, whether it failed, its size.
+    // (Put in after: one more field and `json!` runs out of room.)
+    let video = VIDEO.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|v| serde_json::json!({ "frames": v.frames, "failed": v.video.failed(), "size": v.tex.as_ref().map(|t| t.size()) }));
+    let mut all = serde_json::json!({
         "following": following.as_ref().map(|f| f.room.door.clone()),
         "token": following.as_ref().map(|f| f.room.token.clone()),
         "door": following.is_none().then(|| crate::along::room().door),
@@ -897,7 +1135,9 @@ fn status(player: Option<&crate::player::PlayerHandle>) -> serde_json::Value {
         "lists": lists,
         "liked": crate::youtube::saved().into_iter().map(|t| t.name).collect::<Vec<_>>(),
         "shown": SHOWN.lock().unwrap_or_else(|e| e.into_inner()).clone(),
-    })
+    });
+    all["video"] = video.into();
+    all
 }
 
 #[cfg(test)]
@@ -1058,5 +1298,80 @@ mod tests {
         for (pause, playing) in [(true, false), (false, false), (true, true), (false, true)] {
             assert_eq!(presses(pause, false, playing), Err("nothing plays".to_owned()));
         }
+    }
+
+    /// `playvideo` takes a file, with its size and pace said before it or not; a size
+    /// out of reason is taken for part of the file's name.
+    #[test]
+    fn playvideo_takes_a_file_and_maybe_its_size() {
+        assert_eq!(video_of(r"C:\t\a b.mp4"), Ok(((1920.0, 1080.0, 30.0), r"C:\t\a b.mp4")));
+        assert_eq!(video_of(r"1280x720@60 C:\t\a b.mp4"), Ok(((1280.0, 720.0, 60.0), r"C:\t\a b.mp4")));
+        assert_eq!(video_of("0x720@60 x.mp4"), Ok(((1920.0, 1080.0, 30.0), "0x720@60 x.mp4")));
+        assert!(video_of("").is_err());
+        assert!(video_of("1280x720@30").is_err(), "a size with no file");
+        assert!(video_of("1280x720@30 ").is_err());
+    }
+
+    /// `playurl` plays only this PC's own loopback over HTTP, or a YouTube upload: never
+    /// another host, another scheme, or a name for this PC that would be looked up.
+    #[test]
+    fn playurl_takes_only_loopback_or_youtube() {
+        assert_eq!(link_of("http://127.0.0.1:8080/a/b.wav"), Ok(Link::Loopback(8080, "/a/b.wav")));
+        assert_eq!(link_of("http://127.0.0.1:8080"), Ok(Link::Loopback(8080, "/")));
+        assert_eq!(link_of("youtube:dQw4w9WgXcQ"), Ok(Link::YouTube("dQw4w9WgXcQ")));
+        assert_eq!(link_of("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=3"), Ok(Link::YouTube("dQw4w9WgXcQ")));
+        assert_eq!(link_of("https://music.youtube.com/watch?list=x&v=dQw4w9WgXcQ"), Ok(Link::YouTube("dQw4w9WgXcQ")));
+        assert_eq!(link_of("https://youtu.be/dQw4w9WgXcQ?si=1"), Ok(Link::YouTube("dQw4w9WgXcQ")));
+        for no in [
+            "http://localhost:8080/a.wav",
+            "http://127.0.0.2:8080/a.wav",
+            "http://127.0.0.1.evil.com:80/a.wav",
+            "http://127.0.0.1:0/a.wav",
+            "http://127.0.0.1:99999/a.wav",
+            "http://127.0.0.1:8080/a b.wav",
+            "http://example.com/a.wav",
+            "https://example.com/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com.evil.com/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=short",
+            "youtube:../../x",
+            "file:///C:/a.wav",
+            "ftp://127.0.0.1:21/a.wav",
+        ] {
+            assert!(link_of(no).is_err(), "{no}");
+        }
+    }
+
+    /// A loopback fetch writes the body that came, and says a refusal for what it is.
+    #[test]
+    fn a_loopback_fetch_writes_the_body() {
+        use std::net::TcpListener;
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let (b, asked) = (body.clone(), std::sync::Arc::new(Mutex::new(String::new())));
+        let heard = asked.clone();
+        let serving = std::thread::spawn(move || {
+            for (n, conn) in server.incoming().take(2).enumerate() {
+                let mut conn = conn.unwrap();
+                let mut req = [0u8; 1024];
+                let got = conn.read(&mut req).unwrap();
+                *heard.lock().unwrap() = String::from_utf8_lossy(&req[..got]).into_owned();
+                if n == 0 {
+                    conn.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: audio/wav\r\n\r\n").unwrap();
+                    conn.write_all(&b).unwrap();
+                } else {
+                    conn.write_all(b"HTTP/1.0 404 Not Found\r\n\r\n").unwrap();
+                }
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("noobify-e2e-fetch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let to = dir.join("a.wav");
+        assert_eq!(fetch_loopback(port, "/a.wav", &to), Ok(body.len() as u64));
+        assert_eq!(std::fs::read(&to).unwrap(), body);
+        assert!(asked.lock().unwrap().starts_with("GET /a.wav HTTP/1.0\r\n"));
+        assert!(fetch_loopback(port, "/gone.wav", &dir.join("b.wav")).unwrap_err().contains("404"));
+        serving.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

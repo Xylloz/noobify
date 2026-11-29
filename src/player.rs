@@ -1677,6 +1677,26 @@ impl PlayerHandle {
     /// Starts the queue's current song, as the listener asked (a click, a skip, a song
     /// put on): one not here yet may have a real go at YouTube while it limits noobify
     /// (see `youtube::play`), which a song coming next by itself never has.
+    /// For a test (`stop` in e2e-in.txt, see src/e2e.rs): nothing chosen any more, as
+    /// before anything was played, and what played let go (`Engine::load` drops the
+    /// playback when there is no song to start).
+    #[cfg(feature = "e2e")]
+    pub fn e2e_stop(&self) {
+        {
+            let mut s = self.state.locked();
+            s.queue.clear();
+            s.order.clear();
+            s.at = 0;
+            s.index = None;
+            s.mine.clear();
+            s.voice = None;
+            s.fresh_run();
+            (s.playing, s.loading, s.ended, s.failed, s.slow, s.error) = (false, false, false, false, None, None);
+            s.set_pos(0);
+        }
+        self.load_chosen();
+    }
+
     fn load_chosen(&self) {
         let n = self.loads.fetch_add(1, Ordering::SeqCst) + 1;
         self.chosen.store(n, Ordering::SeqCst);

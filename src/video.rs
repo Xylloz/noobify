@@ -1704,6 +1704,29 @@ impl Video {
         }
     }
 
+    /// For a test (`playvideo` in e2e-in.txt, see src/e2e.rs): a video file of this
+    /// PC's, `w`×`h` at `fps`, shown as a music video fetched whole is, by the same
+    /// decoder (`play`), from its start. A copy is played (the file a video plays from
+    /// goes with it); nothing is fetched, a sharper copy neither.
+    #[cfg(feature = "e2e")]
+    pub fn e2e_file(file: &std::path::Path, w: f32, h: f32, fps: f32, wake: impl Fn() + Send + 'static) -> Result<Self, String> {
+        static COPIES: AtomicU32 = AtomicU32::new(0);
+        std::fs::create_dir_all(folder()).map_err(|e| e.to_string())?;
+        let copy = folder().join(format!("e2e-{}.video", COPIES.fetch_add(1, Ordering::Relaxed)));
+        std::fs::copy(file, &copy).map_err(|e| format!("{}: {e}", file.display()))?;
+        let whole = Fetch { file: Temp(copy), tier: h as u32, w, h, fps, done: Arc::new(AtomicBool::new(true)), ok: Arc::new(AtomicBool::new(true)), cancel: Arc::new(AtomicBool::new(false)) };
+        let shared = Shared::new(0, h);
+        shared.ceiling.store(0, Ordering::Relaxed); // (no sharper copy to fetch)
+        let job = shared.clone();
+        crate::pool::spawn(move || {
+            if play(&job, "e2e", whole, &wake).is_none() && !job.stop.load(Ordering::Relaxed) {
+                job.failed.store(true, Ordering::Relaxed);
+                wake();
+            }
+        });
+        Ok(Self { shared })
+    }
+
     pub fn failed(&self) -> bool {
         self.shared.failed.load(Ordering::Relaxed)
     }
