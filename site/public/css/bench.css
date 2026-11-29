@@ -1,4 +1,4 @@
-﻿/* Memory & speed benchmark section. Tokens come from /v/d/d.css; nothing here is hard-coded colour. */
+/* Memory & speed benchmark section. Tokens come from /v/d/d.css; nothing here is hard-coded colour. */
 .bench .bench-kpis { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--gap); }
 .bench .kpi, .bench .chart { background: var(--tile); border: 1px solid var(--border); border-radius: var(--r-tile); }
 .bench .kpi { padding: var(--pad); min-width: 0; }
@@ -8,8 +8,8 @@
 .bench .kpi-c { margin: 0; font-size: 0.875rem; line-height: 1.45; color: var(--dim); }
 .bench .chart { margin-top: var(--gap); padding: var(--pad); }
 .bench .chart-h { margin: 0 0 18px; font: 600 1.1875rem/1.3 var(--font-display); letter-spacing: -0.01em; }
-.bench .rows { list-style: none; margin: 0; padding: 0; display: grid; gap: 14px; }
-.bench .row { display: grid; grid-template-columns: minmax(0, 15rem) minmax(0, 1fr) 8rem; align-items: center; column-gap: 16px; }
+.bench .bench-rows { list-style: none; margin: 0; padding: 0; display: grid; gap: 14px; }
+.bench .bench-row { display: grid; grid-template-columns: minmax(0, 15rem) minmax(0, 1fr) 8rem; align-items: center; column-gap: 16px; }
 .bench .row-l { min-width: 0; font-size: 0.9375rem; color: var(--text); }
 .bench .row-l b { font-weight: 600; }
 .bench .badge { display: inline-block; margin-left: 8px; padding: 1px 8px; border: 1px solid var(--border); border-radius: var(--r-chip); font-size: 0.75rem; line-height: 1.5; color: var(--dim); white-space: nowrap; }
@@ -27,8 +27,8 @@
 @media (max-width: 679px) {
   .bench .bench-kpis { grid-template-columns: minmax(0, 1fr); }
   .bench .kpi, .bench .chart { padding: 16px; }
-  .bench .rows { gap: 16px; }
-  .bench .row { grid-template-columns: minmax(0, 1fr) auto; row-gap: 6px; }
+  .bench .bench-rows { gap: 16px; }
+  .bench .bench-row { grid-template-columns: minmax(0, 1fr) auto; row-gap: 6px; }
   .bench .row-l { grid-column: 1; }
   .bench .row-v { grid-column: 2; grid-row: 1; }
   .bench .track { grid-column: 1 / -1; }
@@ -36,3 +36,5 @@
   .bench .axis > span:first-child, .bench .axis > span:last-child { display: none; }
 }
 
+
+#memory { scroll-margin-top: 72px; }
