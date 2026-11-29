@@ -2665,13 +2665,17 @@ mod tests {
         let cut = |begins: usize, gone: usize| {
             let fit = line_up(&song, &[song[..begins].to_vec(), song[begins + gone..].to_vec()].concat()).unwrap();
             assert_eq!((fit.pieces.len(), fit.off.len()), (2, 1), "{begins} {gone}: {fit:?}");
-            cut_is(&fit, 1, begins, gone, 0);
+            fit
         };
-        cut(2280, 1980);
-        // And wherever in their parts a cut begins and ends.
+        cut_is(&cut(2280, 1980), 1, 2280, 1980, 0);
+        // And wherever in their parts a cut begins and ends: to a second here, as this
+        // made-up sound has stretches without a hit, where the exact place can't be
+        // told (a wrong start to look from was out by up to five).
         for begins in [2010, 2130, 2250, 2370, 2490] {
             for gone in [510, 990, 1250, 1740, 1980] {
-                cut(begins, gone);
+                let fit = cut(begins, gone);
+                assert!(fit.off[0].0.abs_diff((begins * HOP_MS) as u32) <= 1000, "{begins} {gone}: {fit:?}");
+                assert_eq!((fit.off[0].1 - fit.off[0].0, fit.pieces[1]), ((gone * HOP_MS) as u32, (fit.off[0].1, -((gone * HOP_MS) as i32))), "{begins} {gone}: {fit:?}");
             }
         }
     }
