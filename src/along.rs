@@ -406,6 +406,12 @@ fn salt() -> &'static [u8; 32] {
 /// playing yet, with `cue` (everyone gets it ready, and holds it), until its start is
 /// named, from when it is said to play from then.
 fn share(now: Option<(&Track, u32, bool)>, next: &[Track], cue: Option<Option<i64>>) {
+    share_at(now_ms(), now, next, cue)
+}
+
+/// `share` with the moment (`at`, ms since 1970 on this clock) given, so a test can say
+/// what time it is instead of waiting for it.
+fn share_at(at: i64, now: Option<(&Track, u32, bool)>, next: &[Track], cue: Option<Option<i64>>) {
     if following().is_some() {
         return; // the room is someone else's
     }
@@ -413,7 +419,7 @@ fn share(now: Option<(&Track, u32, bool)>, next: &[Track], cue: Option<Option<i6
     let said = now.map(|(track, pos, playing)| {
         let track = shareable(track);
         let playing = cue.map_or(playing, |start| start.is_some());
-        let mut start = now_ms() - pos as i64;
+        let mut start = at - pos as i64;
         if let Some(was) = shared.as_ref().filter(|was| was["track"]["uri"] == track.uri.as_str() && was["playing"] == playing) {
             let before = was["start"].as_i64().unwrap_or(0);
             // Paused, the start holds still; playing, it stays put but for a jump.
@@ -4400,38 +4406,36 @@ mod tests {
     fn a_song_shared_each_second_only_changes_when_it_does() {
         let t = crate::api::Track { uri: "youtube:abc".into(), name: "One".into(), ..Default::default() };
         let start = || super::SHARED.lock().unwrap().as_ref().unwrap()["start"].as_i64().unwrap();
-        super::share(Some((&t, 10_000, true)), &[], None);
+        let t0 = 1_000_000_000_000i64; // a clock the test sets, so no wait can skew it
+        super::share_at(t0, Some((&t, 10_000, true)), &[], None);
         let first = start();
         // A second on, a second further in: the same start.
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        super::share(Some((&t, 10_300, true)), &[], None);
+        super::share_at(t0 + 1000, Some((&t, 11_000, true)), &[], None);
         assert_eq!(start(), first);
         // Paused, it holds still however long it rests.
-        super::share(Some((&t, 10_300, false)), &[], None);
+        super::share_at(t0 + 1000, Some((&t, 11_000, false)), &[], None);
         let paused = start();
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        super::share(Some((&t, 10_300, false)), &[], None);
+        super::share_at(t0 + 301_000, Some((&t, 11_000, false)), &[], None);
         assert_eq!(start(), paused);
         // A jump moves it.
-        super::share(Some((&t, 60_000, true)), &[], None);
-        assert!((first - start() - 50_000).abs() < 1000);
+        super::share_at(t0 + 302_000, Some((&t, 60_000, true)), &[], None);
+        assert_eq!(start(), t0 + 302_000 - 60_000);
         // A new song held for the party to start together: said at once, not playing
         // and cued, its start held still; then from the start the host names, which
         // holds once it plays.
         let shared = || super::SHARED.lock().unwrap().clone().unwrap();
         let u = crate::api::Track { uri: "youtube:def".into(), name: "Two".into(), ..Default::default() };
-        super::share(Some((&u, 0, false)), &[], Some(None));
+        super::share_at(t0, Some((&u, 0, false)), &[], Some(None));
         let cued = shared();
         assert!(cued["track"]["uri"] == "youtube:def" && cued["playing"] == false && cued["cue"] == true);
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        super::share(Some((&u, 0, false)), &[], Some(None));
+        super::share_at(t0 + 50, Some((&u, 0, false)), &[], Some(None));
         assert_eq!(shared(), cued);
-        let at = super::now_ms() + super::START_LEAD;
-        super::share(Some((&u, 0, false)), &[], Some(Some(at)));
+        let at = t0 + super::START_LEAD;
+        super::share_at(t0, Some((&u, 0, false)), &[], Some(Some(at)));
         assert!(shared()["playing"] == true && shared()["start"] == at && shared().get("cue").is_none());
-        super::share(Some((&u, 20, true)), &[], None);
+        super::share_at(t0 + 20, Some((&u, 20, true)), &[], None);
         assert_eq!(shared()["start"], at);
-        super::share(None, &[], None);
+        super::share_at(t0 + 21, None, &[], None);
         assert!(super::SHARED.lock().unwrap().is_none());
     }
 
