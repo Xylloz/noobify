@@ -6,6 +6,17 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0-beta.17
+
+Search results show up straight away and find the artist you meant, and synced lyrics stay in time with what you hear.
+
+### Improved
+- **Search**: Results from Spotify and YouTube show as soon as they arrive instead of waiting on SoundCloud, whose songs and artist join the same search when they come in.
+- **Search ranking**: A close spelling now finds the artist you meant, so "sexy redd" brings up Sexyy Red ahead of an uploader who happens to be called "Sexy Redd".
+
+### Fixed
+- **Synced lyrics**: Lyrics are timed against the song as you hear it, and lyrics filed under the wrong length are skipped instead of drifting out of time.
+
 ## 0.5.0-beta.16
 
 Music video lyrics now follow mid-song cuts, updates come straight from noobify's own downloads, and release notes have their own page at noobify.xyz/releases.
