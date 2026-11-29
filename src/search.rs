@@ -323,9 +323,10 @@ enum Said {
 ///   Spotify or the catalogue put first in its answer, and five letters or more: a
 ///   record service knows who a first name means, an uploader's name may be anything.
 ///
-/// Spelled the same from YouTube beats a slip from Spotify. But the start of the name
-/// of a record service's first answer beats a name spelled the same that it (or an
-/// uploader) answered lower: "kanye" is Kanye West, not an artist called Kanye.
+/// Spelled the same from a record service beats everything lower down, and a slip from a
+/// record service's first answer (sexy redd for Sexyy Red) beats an uploader spelled the
+/// same. But the start of the name of a record service's first answer beats a name spelled
+/// the same that it (or an uploader) answered lower: "kanye" is Kanye West, not an artist called Kanye.
 /// Nicknames the services don't answer with, and a name in another script than they
 /// spell it in ("방탄소년단" for BTS), aren't matched.
 pub fn meant_artist(q: &str, spotify: &[Card], catalogue: &[Card], uploads: &[Track]) -> Option<Meant> {

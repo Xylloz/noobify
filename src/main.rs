@@ -2037,6 +2037,37 @@ fn liked_card() -> Card {
     Card { id: "liked".into(), name: "Liked Songs".into(), sub: "Playlist".into(), ..Default::default() }
 }
 
+/// send, but only while id is still the page on screen (live): what a search or page left
+/// behind, arriving after the user went on, is dropped and never shown on the next one.
+fn only_while_live(live: Arc<std::sync::atomic::AtomicU64>, id: u64, send: impl Fn(Msg)) -> impl Fn(Msg) {
+    move |m| {
+        if live.load(Ordering::Relaxed) == id {
+            send(m);
+        }
+    }
+}
+/// SoundCloud's part of a search, sent as it arrives, after the page is done: its shelf, the
+/// artist only it knows (beside the album's card; a named artist from the record services is
+/// never replaced), and its songs for its own tab. late drops what a search left behind.
+fn soundcloud_late(id: u64, q: &str, mut tiles: Vec<(Kind, Card)>, named_artist: bool, sounds: crate::pool::Handle<Vec<Track>>, late: impl Fn(Msg)) {
+    let sound_tracks = sounds.join().unwrap_or_default();
+    let cards: Vec<Card> = sound_tracks.iter().map(youtube::video_card).collect();
+    if !cards.is_empty() {
+        late(Msg::Section(id, shelf("On SoundCloud", Kind::YtVideo, cards)));
+    }
+    if !named_artist {
+        let artist = search::meant_on_soundcloud(q, &sound_tracks);
+        let album = tiles.iter().find(|t| t.0 == Kind::Album).map(|t| t.1.clone());
+        let top = search::top_cards(q, album.as_ref(), artist.as_ref());
+        if top.iter().any(|c| c.0) {
+            tiles = top.into_iter().map(|(artist, c)| (if artist { Kind::Artist } else { Kind::Album }, c)).collect();
+            late(Msg::Tiles(id, tiles));
+        }
+    }
+    if !sound_tracks.is_empty() {
+        late(Msg::Tracks(id, sound_tracks));
+    }
+}
 /// The albums these tracks come from, in order, without repeats.
 fn distinct_albums(tracks: &[Track]) -> Vec<Card> {
     let mut out: Vec<Card> = Vec::new();
@@ -3780,7 +3811,7 @@ impl App {
                         let tile = |(artist, c): (bool, Card)| (if artist { Kind::Artist } else { Kind::Album }, c);
                         let sub = search::subtitle(&found, top.iter().find(|c| c.0).map(|c| &c.1));
                         let named_artist = top.iter().any(|c| c.0);
-                        let mut tiles: Vec<(Kind, Card)> = top.into_iter().map(tile).collect();
+                        let tiles: Vec<(Kind, Card)> = top.into_iter().map(tile).collect();
                         let search::Songs { tracks, from_catalogue, meant, spotify: found, albums, artists, .. } = found;
                         youtube::warm(&tracks);
                         send(Msg::Page(id, Page { label: "search", title: format!("\"{q}\""), sub, tracks, tiles: tiles.clone(), ..Default::default() }));
@@ -3813,30 +3844,19 @@ impl App {
                         }
                         // SoundCloud's answers come last, in a shelf of their own: its search
                         // takes 3 to 5 seconds, and finding which of its songs anyone may play
-                        // (most need a subscription when signed out) about 4 more, so the
-                        // albums and artists, known long before, no longer wait for it. Added
-                        // at the end, so nothing on the page moves when it arrives.
-                        // Its songs also join the list for its own tab (All leaves them out, so
-                        // nothing there moves).
-                        let sound_tracks = sounds.join().unwrap_or_default();
-                        let sounds: Vec<Card> = sound_tracks.iter().map(youtube::video_card).collect();
-                        if !sounds.is_empty() {
-                            send(Msg::Section(id, shelf("On SoundCloud", Kind::YtVideo, sounds)));
-                        }
-                        // An artist only SoundCloud knows (a producer, say): their card
-                        // beside the album's, once its answer is here.
-                        if !named_artist {
-                            let artist = search::meant_on_soundcloud(&q, &sound_tracks);
-                            let album = tiles.iter().find(|t| t.0 == Kind::Album).map(|t| t.1.clone());
-                            let top = search::top_cards(&q, album.as_ref(), artist.as_ref());
-                            if top.iter().any(|c| c.0) {
-                                tiles = top.into_iter().map(tile).collect();
-                                send(Msg::Tiles(id, tiles));
-                            }
-                        }
-                        if !sound_tracks.is_empty() {
-                            send(Msg::Tracks(id, sound_tracks));
-                        }
+                        // (most need a subscription when signed out) about 4 more. So the page
+                        // is done (and its spinner gone) without them: they follow on a thread
+                        // of their own, into this same search, and only if it is still the one
+                        // on screen (live; a newer search or page drops them).
+                        let late = {
+                            let (tx, ctx) = (tx.clone(), ctx.clone());
+                            only_while_live(live.clone(), id, move |m| {
+                                let _ = tx.send(m);
+                                ctx.request_repaint();
+                            })
+                        };
+                        let q = q.clone();
+                        crate::pool::spawn(move || soundcloud_late(id, &q, tiles, named_artist, sounds, late));
                         Ok(())
                     }
                 }
@@ -6116,5 +6136,67 @@ mod demo_search {
         assert_eq!(uris.len(), 12);
         // A radio of anything else (an artist's) is the list as it comes.
         assert_eq!(super::demo_radio(tracks.clone(), "spotify:artist:demo").iter().map(|t| &t.uri).collect::<Vec<_>>(), tracks.iter().map(|t| &t.uri).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(test)]
+mod soundcloud_late_tests {
+    use super::{Card, Kind, Msg, Track, only_while_live, soundcloud_late};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    fn upload(who: &str) -> Track {
+        Track { uri: "soundcloud:1".into(), name: "Some upload".into(), artists: who.into(), channel: format!("https://soundcloud.com/{}", who.to_lowercase()), ..Default::default() }
+    }
+
+    fn kinds(got: &[Msg]) -> Vec<&'static str> {
+        got.iter().map(|m| match m { Msg::Section(..) => "section", Msg::Tiles(..) => "tiles", Msg::Tracks(..) => "tracks", _ => "other" }).collect()
+    }
+
+    /// SoundCloud still in flight leaves the page free to be done: nothing is sent until
+    /// its answer is in, and then it arrives as the shelf, the artist card and its songs.
+    #[test]
+    fn soundcloud_follows_the_page_done_without_it() {
+        let (job_tx, job_rx) = mpsc::channel::<Vec<Track>>();
+        let sounds = crate::pool::spawn(move || job_rx.recv().unwrap_or_default());
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let live = Arc::new(AtomicU64::new(7));
+        let sink = got.clone();
+        let late = only_while_live(live, 7, move |m| sink.lock().unwrap().push(m));
+        let worker = std::thread::spawn(move || soundcloud_late(7, "icemans", Vec::<(Kind, Card)>::new(), false, sounds, late));
+        // Still in flight: the caller is not held, and nothing has been sent.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(got.lock().unwrap().is_empty(), "nothing before SoundCloud answers");
+        assert!(!worker.is_finished());
+        job_tx.send(vec![upload("ICEMANS")]).unwrap();
+        worker.join().unwrap();
+        let got = got.lock().unwrap();
+        assert_eq!(kinds(&got), ["section", "tiles", "tracks"]);
+        assert!(got.iter().all(|m| matches!(m, Msg::Section(7, _) | Msg::Tiles(7, _) | Msg::Tracks(7, _))));
+    }
+
+    /// A named artist from the record services is never replaced by SoundCloud's.
+    #[test]
+    fn soundcloud_does_not_replace_a_named_artist() {
+        let got = Mutex::new(Vec::new());
+        let sounds = crate::pool::spawn(|| vec![upload("ICEMANS")]);
+        soundcloud_late(1, "icemans", Vec::new(), true, sounds, |m| got.lock().unwrap().push(m));
+        assert_eq!(kinds(&got.lock().unwrap()), ["section", "tracks"]);
+    }
+
+    /// The user starts a new search while SoundCloud is in flight: its late answer is dropped.
+    #[test]
+    fn a_late_soundcloud_for_an_old_search_is_dropped() {
+        let (job_tx, job_rx) = mpsc::channel::<Vec<Track>>();
+        let sounds = crate::pool::spawn(move || job_rx.recv().unwrap_or_default());
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let live = Arc::new(AtomicU64::new(7));
+        let sink = got.clone();
+        let late = only_while_live(live.clone(), 7, move |m| sink.lock().unwrap().push(m));
+        let worker = std::thread::spawn(move || soundcloud_late(7, "icemans", Vec::new(), false, sounds, late));
+        live.store(8, Ordering::Relaxed); // a new search (or page) took the screen
+        job_tx.send(vec![upload("ICEMANS")]).unwrap();
+        worker.join().unwrap();
+        assert!(got.lock().unwrap().is_empty(), "stale SoundCloud leaked: {:?}", kinds(&got.lock().unwrap()));
     }
 }
