@@ -193,6 +193,45 @@ pub fn sung(line: &str, start: u32, end: Option<u32>, pos: u32, heard: &[(u32, S
     }).count())
 }
 
+/// Seconds into the song of the last timestamp in `lrc`, if it has any.
+fn last_stamp(lrc: &str) -> Option<f64> {
+    lrc.lines()
+        .filter_map(|l| {
+            let (min, sec) = l.strip_prefix('[')?.split_once(']')?.0.split_once(':')?;
+            Some(min.parse::<f64>().ok()? * 60.0 + sec.parse::<f64>().ok()?)
+        })
+        .reduce(f64::max)
+}
+
+/// How good a match an entry is, or None when it cannot be trusted. `secs` is the
+/// catalogue length, `clock` how long what is actually heard runs.
+fn rank(v: &Value, na: &str, nt: &str, sure: bool, secs: f64, clock: f64) -> Option<(i64, bool)> {
+    let (ct, ca) = (norm(v["trackName"].as_str()?), norm(v["artistName"].as_str().unwrap_or_default()));
+    let same_title = ct == nt;
+    let close_title = same_title || (ct.len().min(nt.len()) >= 5 && (ct.contains(nt) || nt.contains(&ct)));
+    let same_artist = !ca.is_empty() && !na.is_empty() && (ca.contains(na) || na.contains(&ca));
+    let dur = v["duration"].as_f64().unwrap_or(0.0);
+    let off = if secs == 0.0 { 0.0 } else { (dur - secs).abs() };
+    // Without a dependable artist name, only an exact title of the same length will do.
+    // A matching artist and exact title of another length (a video with an intro, say)
+    // is still the right words; it just loses its timing below.
+    let trusted = if same_artist { same_title || (close_title && off <= 15.0) } else { !sure && same_title && off <= 3.0 };
+    if !trusted {
+        return None;
+    }
+    // The times are the record's: they hold when what is *heard* is as long, whatever
+    // length the catalogue lists (an album cut heard as the radio edit, say).
+    // An entry whose own lines run past the end of what is heard (LRCLIB holds 323 s of
+    // lines filed as 287 s) was timed to another cut, whatever length it claims.
+    let timed = clock > 0.0 && (dur - clock).abs() <= 3.0 && v["syncedLyrics"].as_str().is_some_and(|s| last_stamp(s).is_some_and(|t| t <= clock + 3.0));
+    Some((timed as i64 * 1000 + same_title as i64 * 100 + same_artist as i64 * 50 - off as i64, timed))
+}
+
+/// The best entry's lyrics, timed only when its length matches what is heard.
+fn best_of(found: Vec<Value>, na: &str, nt: &str, sure: bool, secs: f64, clock: f64) -> Option<Vec<Line>> {
+    found.into_iter().filter_map(|v| rank(&v, na, nt, sure, secs, clock).map(|r| (r, v))).max_by_key(|(r, _)| r.0).and_then(|((_, timed), v)| parse(&v, timed))
+}
+
 fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), on_video: Option<&str>, heard: &mut Vec<(u32, String)>, source: &mut &'static str, known: &mut bool, unsure: &std::sync::atomic::AtomicBool) -> Vec<Line> {
     let secs = (t.duration_ms / 1000) as f64;
     // Songs that have no words to look for have none whichever upload plays: known as
@@ -222,24 +261,7 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), on_vi
     let clock = heard_secs.unwrap_or(secs);
     let mut untimed: Option<Vec<Line>> = None;
     // How good a match an entry is, or None when it cannot be trusted.
-    let rank = |v: &Value| -> Option<(i64, bool)> {
-        let (ct, ca) = (norm(v["trackName"].as_str()?), norm(v["artistName"].as_str().unwrap_or_default()));
-        let same_title = ct == nt;
-        let close_title = same_title || (ct.len().min(nt.len()) >= 5 && (ct.contains(&nt) || nt.contains(&ct)));
-        let same_artist = !ca.is_empty() && !na.is_empty() && (ca.contains(&na) || na.contains(&ca));
-        let off = if secs == 0.0 { 0.0 } else { (v["duration"].as_f64().unwrap_or(0.0) - secs).abs() };
-        // Without a dependable artist name, only an exact title of the same length will do.
-        // A matching artist and exact title of another length (a video with an intro, say)
-        // is still the right words; it just loses its timing below.
-        let trusted = if same_artist { same_title || (close_title && off <= 15.0) } else { !sure && same_title && off <= 3.0 };
-        if !trusted {
-            return None;
-        }
-        // The times are the record's: they hold only when what is heard is as long.
-        let timed = off <= 3.0 && (v["duration"].as_f64().unwrap_or(0.0) - clock).abs() <= 3.0 && v["syncedLyrics"].as_str().is_some_and(|s| !s.trim().is_empty());
-        Some((timed as i64 * 1000 + same_title as i64 * 100 + same_artist as i64 * 50 - off as i64, timed))
-    };
-    let best = |found: Vec<Value>| found.into_iter().filter_map(|v| rank(&v).map(|r| (r, v))).max_by_key(|(r, _)| r.0).and_then(|((_, timed), v)| parse(&v, timed));
+    let best = |found: Vec<Value>| best_of(found, &na, &nt, sure, secs, clock);
     // (Any question unanswered makes the whole answer unsure: see `Found::unsure`.)
     let get = |path: &str| {
         get(path).unwrap_or_else(|()| {
@@ -335,17 +357,33 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), on_vi
     };
     *source = "LRCLIB";
 
-    let mut exact = format!("get?track_name={}&artist_name={}&duration={}", encode(&title), encode(&artist), secs as u32);
+    let mut exact = format!("get?track_name={}&artist_name={}&duration={}", encode(&title), encode(&artist), if clock > 0.0 { clock } else { secs } as u32);
     if !crate::youtube::is_track(&t.uri) || crate::youtube::is_record(&t.uri) || !t.uploader.is_empty() {
         exact.push_str(&format!("&album_name={}", encode(&t.album)));
     }
+    // Words without times from the exact answer are kept, but only as the last resort:
+    // the full candidate lists may still hold an entry timed to what is heard.
+    let timed = |lines: &[Line]| lines.iter().any(|l| l.0.is_some());
+    let mut plain: Option<Vec<Line>> = None;
     if let Some(lines) = get(&exact).and_then(|v| best(vec![v])) {
-        return or_captions(or_untimed(lines));
+        if timed(&lines) {
+            return or_captions(or_untimed(lines));
+        }
+        plain = Some(lines);
     }
     if let Some(lines) = best(list(format!("search?track_name={}&artist_name={}", encode(&title), encode(&artist)))) {
-        return or_captions(or_untimed(lines));
+        if timed(&lines) || plain.is_none() {
+            return or_captions(or_untimed(lines));
+        }
     }
-    or_captions(or_untimed(best(list(format!("search?q={}", encode(&format!("{artist} {title}"))))).unwrap_or_default()))
+    let found = best(list(format!("search?q={}", encode(&format!("{artist} {title}")))));
+    let lines = match (found, plain) {
+        (Some(f), None) => f,
+        (Some(f), Some(_)) if timed(&f) => f,
+        (_, Some(p)) => p,
+        (None, None) => Vec::new(),
+    };
+    or_captions(or_untimed(lines))
 }
 
 /// Whether the record's words of the song `uri` have no times (or there are none), so
@@ -448,6 +486,84 @@ pub fn at_offset(pos: u32, offset: i32) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn synced_words_without_any_stamp_or_an_unknown_length_are_never_timed() {
+        let mut bad = entry(324.0, true);
+        bad["syncedLyrics"] = "no stamps here\nnor here".into();
+        let l = pick(vec![bad], 324.0, 324.0).unwrap();
+        assert_eq!(first(&l), (None, "plain words"));
+        // Neither the song's length nor the entry's is known.
+        let mut none = entry(324.0, true);
+        none["duration"] = 0.0.into();
+        let l = pick(vec![none], 0.0, 0.0).unwrap();
+        assert_eq!(first(&l), (None, "plain words"));
+    }
+
+    #[test]
+    fn an_untimed_exact_answer_gives_way_to_a_timed_candidate_for_what_is_heard() {
+        // The exact (plain) answer first, then the list: the timed 287 s entry wins.
+        let exact = pick(vec![entry(324.0, true)], 324.0, 287.0).unwrap();
+        assert!(exact.iter().all(|l| l.0.is_none()));
+        let list = pick(vec![entry(324.0, true), entry(287.0, true)], 324.0, 287.0).unwrap();
+        assert!(list.iter().any(|l| l.0.is_some()));
+    }
+
+    #[test]
+    fn lines_running_past_the_audio_heard_are_not_timed_to_it() {
+        // LRCLIB files 324 s worth of lines under 287 s: heard as 287 s they would drift.
+        let mut liar = entry(287.0, true);
+        liar["syncedLyrics"] = "[00:01.00] synced 287\n[05:23.27] ".into();
+        let l = pick(vec![liar.clone()], 324.0, 287.0).unwrap();
+        assert_eq!(first(&l), (None, "plain words"));
+        // Where the audio is the full 324 s the honest 324 s lines are used.
+        let l = pick(vec![liar, entry(324.0, true)], 324.0, 324.0).unwrap();
+        assert_eq!(first(&l), (Some(1000), "synced 324"));
+    }
+
+    use super::{best_of, Line};
+    use serde_json::Value;
+
+    fn entry(dur: f64, synced: bool) -> Value {
+        let mut v = serde_json::json!({"trackName": "Cowboys", "artistName": "Fugees", "duration": dur, "plainLyrics": "plain words"});
+        if synced {
+            let end = dur as u32 - 1;
+            v["syncedLyrics"] = format!("[00:01.00] synced {dur}\n[{:02}:{:02}.00] ", end / 60, end % 60).into();
+        }
+        v
+    }
+    fn pick(found: Vec<Value>, secs: f64, clock: f64) -> Option<Vec<Line>> {
+        best_of(found, "fugees", "cowboys", true, secs, clock)
+    }
+    fn first(l: &[Line]) -> (Option<u32>, &str) {
+        (l[0].0, l[0].1.as_str())
+    }
+
+    #[test]
+    fn a_synced_entry_matching_the_edit_heard_keeps_its_times() {
+        let l = pick(vec![entry(324.0, true), entry(287.0, true)], 324.0, 287.0).unwrap();
+        assert_eq!(first(&l), (Some(1000), "synced 287"));
+        // Even when the catalogue length only matches the other cut.
+        let l = pick(vec![entry(287.0, true)], 324.0, 287.0).unwrap();
+        assert_eq!(first(&l).0, Some(1000));
+    }
+
+    #[test]
+    fn times_of_another_length_than_heard_are_never_applied() {
+        let l = pick(vec![entry(324.0, true)], 324.0, 287.0).unwrap();
+        assert_eq!(first(&l), (None, "plain words"));
+    }
+
+    #[test]
+    fn matching_lengths_and_unknown_clock_stay_timed() {
+        let l = pick(vec![entry(324.0, true), entry(287.0, true)], 324.0, 324.0).unwrap();
+        assert_eq!(first(&l), (Some(1000), "synced 324"));
+        // No heard length: the clock is the catalogue's.
+        let l = pick(vec![entry(287.0, true), entry(324.0, true)], 324.0, 324.0).unwrap();
+        assert_eq!(first(&l), (Some(1000), "synced 324"));
+        let l = pick(vec![entry(324.0, false)], 324.0, 324.0).unwrap();
+        assert_eq!(first(&l), (None, "plain words"));
+    }
+
     #[test]
     fn a_lyrics_offset_is_kept_by_song_and_audio_within_its_reach() {
         let uri = format!("spotify:track:offset{}", std::process::id());
