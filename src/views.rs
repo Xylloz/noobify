@@ -486,6 +486,7 @@ impl eframe::App for App {
         // start, and the next song's is fetched near the end of this one.
         crate::video::set_watching(matches!(self.nav, Some(Nav::NowPlaying)) && self.video_on && crate::lively(ui.ctx(), self.video_focus));
         let page = egui::CentralPanel::default().frame(tile(false)).show(ui, |ui| {
+            update_banner_ui(ui);
             self.export_progress_ui(ui);
             match self.nav {
                 Some(Nav::NowPlaying) => self.now_playing_ui(ui),
@@ -7181,6 +7182,49 @@ fn switch_response(ui: &mut Ui, label: &str, on: bool, hint: &str) -> egui::Resp
     resp.on_hover_text(hint)
 }
 
+/// The strip over the page when there is an update to act on (see `update::banner`):
+/// what is new in one line, the button for it, and "Later" for the rest of this run.
+/// The top bar's button stays whatever is chosen here.
+fn update_banner_ui(ui: &mut Ui) {
+    use crate::update::Act;
+    let Some(banner) = crate::update::banner() else { return };
+    let p = pal();
+    let (head, action) = match banner.act {
+        Act::Restart => (format!("noobify {} is ready.", crate::update::label(&banner.version)), "Restart to update"),
+        Act::Download => (format!("noobify {} is out.", crate::update::label(&banner.version)), "Update"),
+        Act::Page => (format!("noobify {} is out.", crate::update::label(&banner.version)), "Open download"),
+    };
+    let words = if banner.summary.is_empty() { head } else { format!("{head} {}", banner.summary) };
+    let (mut act, mut later) = (false, false);
+    Frame::new().fill(p.hover.gamma_multiply(0.55)).corner_radius(8).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            // The buttons keep their room; the words take what is left and are cut
+            // short (the whole line is in the hover) rather than overflow a narrow page.
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                later = chip(ui, "Later", false);
+                act = chip(ui, action, true);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&words).size(13.0).color(p.text)).truncate()).on_hover_text(&words);
+                });
+            });
+        });
+    });
+    ui.add_space(6.0);
+    if act {
+        match banner.act {
+            Act::Restart => crate::update::restart(),
+            Act::Download => crate::update::download_now(),
+            Act::Page => {
+                if let crate::update::State::Available(m) = crate::update::state() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(crate::update::page_of(&m)));
+                }
+            }
+        }
+    }
+    if later {
+        crate::update::later(&banner.version);
+    }
+}
 /// A small button in the top bar while there is an update to act on; nothing
 /// otherwise. `Some(true)` when clicked to restart into a downloaded update,
 /// `Some(false)` when clicked to read about one that is only announced.

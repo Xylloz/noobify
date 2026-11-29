@@ -81,7 +81,7 @@ pub const BLOCKED_HELP: &str = "https://github.com/Xylloz/noobify-releases#if-wi
 /// noobify's site, where the newest version is downloaded by hand.
 const SITE: &str = "https://noobify.xyz/";
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum State {
     /// This build was made without an update address.
     Off,
@@ -389,14 +389,35 @@ pub fn start(window: &egui::Context) {
             let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
             consider(seen);
         }
+        // Whether this run has looked yet: every start looks once, however recently an
+        // earlier run did (a second experimental version can come out the same day).
+        let mut looked = false;
         loop {
             // (Offline, or working offline, not looked for: looked for once back.)
-            if crate::net::up() && crate::now_secs().saturating_sub(config::load().update_checked) >= DAY {
-                check();
+            let up = crate::net::up();
+            if up && look_due(looked, crate::now_secs(), config::load().update_checked) && check() {
+                looked = true;
             }
-            std::thread::sleep(HOUR);
+            std::thread::sleep(pause(looked, up));
         }
     });
+}
+
+/// Whether it is time to look for an update: always until this run has looked once
+/// (`looked`), then once a day since the last look, for noobify left open for days.
+fn look_due(looked: bool, now: u64, checked: u64) -> bool {
+    !looked || now.saturating_sub(checked) >= DAY
+}
+
+/// How long to wait before asking again whether it is time to look. Until this run has
+/// looked it asks soon (offline: noobify looks within half a minute of being back
+/// online; a look that failed is tried again in five minutes), then hourly.
+fn pause(looked: bool, up: bool) -> Duration {
+    match (looked, up) {
+        (true, _) => HOUR,
+        (false, false) => Duration::from_secs(30),
+        (false, true) => Duration::from_secs(300),
+    }
 }
 
 /// Clears out setup programs that are no longer wanted: all but one for a version
@@ -434,12 +455,14 @@ pub fn check_now() {
     });
 }
 
-fn check() {
-    let Some(url) = source() else { return };
-    let Ok(_turn) = ONE_AT_A_TIME.try_lock() else { return };
+/// Looks for an update. Whether a look was made and answered (not when another is
+/// under way, or the manifest couldn't be had).
+fn check() -> bool {
+    let Some(url) = source() else { return false };
+    let Ok(_turn) = ONE_AT_A_TIME.try_lock() else { return false };
     // Going back to an older version is under way: what is offered is that.
     if chosen().is_some() {
-        return;
+        return false;
     }
     let before = state();
     set(State::Checking);
@@ -460,11 +483,18 @@ fn check() {
         Ok(manifest) => {
             config::update(|c| (c.update_checked, c.update_seen) = (crate::now_secs(), Some(manifest.clone())));
             consider(manifest);
+            true
         }
-        // Not written down as a look, so the next hour tries again. An update that
+        // Not written down as a look, so it is tried again soon. An update that
         // was already found stays on offer.
-        Err(_) if matches!(before, State::Available(_) | State::Ready(_)) => set(before),
-        Err(e) => set(State::Failed(crate::said::with_details("Couldn't look for updates. noobify keeps working as it is: try again later.", e))),
+        Err(_) if matches!(before, State::Available(_) | State::Ready(_)) => {
+            set(before);
+            false
+        }
+        Err(e) => {
+            set(State::Failed(crate::said::with_details("Couldn't look for updates. noobify keeps working as it is: try again later.", e)));
+            false
+        }
     }
 }
 
@@ -623,6 +653,61 @@ pub fn restart() {
             }
         }
     });
+}
+
+/// What the update banner offers (see `banner`).
+#[derive(Clone, PartialEq, Debug)]
+pub enum Act {
+    /// Downloaded and verified: restarting installs it.
+    Restart,
+    /// An installed copy with "Update automatically" off: fetch it.
+    Download,
+    /// A copy that was unzipped: the page it is got from by hand.
+    Page,
+}
+
+/// The banner shown over the page when there is an update to act on.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Banner {
+    pub version: String,
+    /// The first line of the release's notes, if any.
+    pub summary: String,
+    pub act: Act,
+}
+
+/// The version whose banner was put away with "Later", for this run only: a newer
+/// version, or the next start, shows it again.
+static LATER: Mutex<String> = Mutex::new(String::new());
+
+/// "Later" on the banner for `version`: it stays away for the rest of this run.
+pub fn later(version: &str) {
+    *LATER.lock().unwrap_or_else(|e| e.into_inner()) = version.to_owned();
+    if let Some(window) = WINDOW.get() {
+        window.request_repaint();
+    }
+}
+
+/// The banner to show now, if any.
+pub fn banner() -> Option<Banner> {
+    let put_away = LATER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    banner_for(&state(), &put_away, installed())
+}
+
+/// `banner` for a given state: only for a version newer than this one (not the way
+/// back to a stable one, nor one waiting on a hold, which were asked for), and not the
+/// one put away with "Later".
+fn banner_for(state: &State, put_away: &str, installed: bool) -> Option<Banner> {
+    let (m, act) = match state {
+        State::Ready(m) => (m, Act::Restart),
+        State::Available(m) if installed => (m, Act::Download),
+        State::Available(m) => (m, Act::Page),
+        _ => return None,
+    };
+    if !newer(&m.version, CURRENT) || m.version == put_away {
+        return None;
+    }
+    let summary = m.notes.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default().to_owned();
+    Some(Banner { version: m.version.clone(), summary, act })
 }
 
 /// The page a version is fetched from by hand: the one its manifest gives, or this
@@ -1428,6 +1513,64 @@ mod tests {
         assert_eq!(accept(&releases_list(github).unwrap()), "application/vnd.github+json");
         assert_eq!(accept(&releases_list(DOWNLOADS).unwrap()), "application/json");
         assert_eq!(accept("https://api.github.com.example.com/releases.json"), "application/json");
+    }
+
+    #[test]
+    fn every_start_looks_once_however_recently_the_last_one_did() {
+        let now = 1_000_000;
+        // A fresh start, the last look five minutes ago: looks.
+        assert!(look_due(false, now, now - 300));
+        // Never looked: looks.
+        assert!(look_due(false, now, 0));
+        // The same run's next tick, five minutes after: doesn't look again.
+        assert!(!look_due(true, now, now - 300));
+        assert!(!look_due(true, now, now - (DAY - 1)));
+        // Left open for a day: looks again.
+        assert!(look_due(true, now, now - DAY));
+    }
+
+    #[test]
+    fn a_start_offline_asks_again_soon_and_looks_once_back() {
+        assert!(pause(false, false) < Duration::from_secs(60));
+        assert!(pause(false, true) < HOUR);
+        assert_eq!(pause(true, true), HOUR);
+        assert_eq!(pause(true, false), HOUR);
+        // Online ten minutes later, nothing looked yet, last look long ago or just now: due.
+        assert!(look_due(false, 10_000, 9_900));
+    }
+
+    fn manifest(version: &str, notes: &str) -> Manifest {
+        Manifest { version: version.to_owned(), notes: notes.to_owned(), ..Default::default() }
+    }
+
+    #[test]
+    fn the_banner_offers_a_newer_version_ready_or_available() {
+        let ready = banner_for(&State::Ready(manifest("99.0.0", "Faster search.\nMore.")), "", true).unwrap();
+        assert_eq!((ready.version.as_str(), ready.summary.as_str(), &ready.act), ("99.0.0", "Faster search.", &Act::Restart));
+        assert_eq!(banner_for(&State::Available(manifest("99.0.0", "")), "", true).unwrap().act, Act::Download);
+        let portable = banner_for(&State::Available(manifest("99.0.0", "")), "", false).unwrap();
+        assert_eq!((portable.act, portable.summary.as_str()), (Act::Page, ""));
+    }
+
+    #[test]
+    fn the_banner_is_for_nothing_else() {
+        let m = || manifest("99.0.0", "x");
+        for state in [State::Off, State::Unchecked, State::Checking, State::Current, State::Downloading(m(), 5), State::Blocked(m()), State::NotInstalled(m()), State::Held(m()), State::Failed("x".into())] {
+            assert_eq!(banner_for(&state, "", true), None, "{state:?}");
+        }
+        // The version running, or an older one (the way back), is no update.
+        assert_eq!(banner_for(&State::Ready(manifest(CURRENT, "x")), "", true), None);
+        assert_eq!(banner_for(&State::Ready(manifest("0.0.1", "x")), "", true), None);
+    }
+
+    #[test]
+    fn later_puts_a_banner_away_for_that_version_only() {
+        let ready = |v: &str| State::Ready(manifest(v, "x"));
+        assert!(banner_for(&ready("99.0.0"), "", true).is_some());
+        assert_eq!(banner_for(&ready("99.0.0"), "99.0.0", true), None);
+        // A newer version shows it again.
+        assert_eq!(banner_for(&ready("99.0.1"), "99.0.0", true).unwrap().version, "99.0.1");
+        // (It is only in memory, so the next run starts with none put away.)
     }
 
     #[test]
