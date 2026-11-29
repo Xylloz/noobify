@@ -6,6 +6,16 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0-beta.18
+
+Automatic update checks now run on every launch and show a clear in-app banner when a newer version is ready.
+
+### Improved
+- **Update prompt banner**: When a newer update is downloaded or available, a dismissible banner appears at the top of the app with a one-click **Restart to update** or **Update** button and **Later**, which hides it for the current session while the top-bar notice stays.
+
+### Fixed
+- **Startup update check**: Noobify now checks for a newer release once on every launch, and retries cleanly if you start offline, instead of waiting 24 hours since the last check.
+
 ## 0.5.0-beta.17
 
 Search results show up straight away and find the artist you meant, and synced lyrics stay in time with what you hear.
