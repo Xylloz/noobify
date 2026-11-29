@@ -67,6 +67,7 @@ import { createList, readList, deleteList, listPage } from "./lists.js";
 import { playPage, sharedPage, partyPage, GET } from "./page.js";
 import { clean } from "./clean.js";
 import { discord } from "./discord.js";
+import { releasesPage } from "./releases.js";
 
 
 const ROOM_ID = /^[A-Za-z0-9_-]{16,40}$/;
@@ -153,11 +154,11 @@ export function downloadBase(env) {
 // A version's place among the others, as noobify reckons it (`order` in
 // src/update.rs): a hotfix (a fourth number) after its version, an experimental one
 // (0.5.0-beta.7) before it. Null for anything that isn't a version.
-function order(version) {
+export function order(version) {
   const m = typeof version === "string" ? /^(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:\.(\d{1,9}))?(?:-beta\.(\d{1,9}))?$/.exec(version) : null;
   return m ? [+m[1], +m[2], +m[3], +(m[4] || 0), m[5] === undefined ? Infinity : +m[5]] : null;
 }
-function newer(a, b) {
+export function newer(a, b) {
   const [x, y] = [order(a), order(b)];
   for (let i = 0; x && y && i < x.length; i++) if (x[i] !== y[i]) return x[i] > y[i];
   return false;
@@ -252,6 +253,10 @@ export default {
     }
     if (url.pathname === "/get") {
       return Response.redirect(GET, 302);
+    }
+    // Every version that is out, as a page (see releases.js).
+    if (url.pathname === "/releases" || url.pathname === "/releases/") {
+      return await releasesPage(request, { base: downloadBase(env), kept: MANIFEST_KEPT, setupFrom, newer, order });
     }
     if (url.pathname.startsWith("/discord/")) {
       return await discord(request, env, url);

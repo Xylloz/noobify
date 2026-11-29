@@ -1889,6 +1889,29 @@ pub(crate) mod counts {
         home_opens_with(2)
     }
 
+    /// What Home's row of songs from `cr` can ask of the fixtures' YouTube at most: its
+    /// two searches, and its playlists browsed. The music filter browses each list with
+    /// a cover of its own for its first video: 7 of a topic's 14, or all 14 of a topic
+    /// with no video's picture (one in five, see `fixture`); and the two lists chosen
+    /// for their songs are browsed if they weren't yet (all were, of such a topic).
+    /// (The crate's playlist search is its cover's, asked once.)
+    fn row_asks_at_most(cr: &Crate) -> usize {
+        2 + if hash(cr.query) % 5 == 0 { 14 } else { 7 + 2 }
+    }
+
+    /// What Home asks at most before its rows of songs: a cover for each of 8 crates
+    /// and 8 scenes, and 3 searches for what is popular.
+    const HOME_ASKS_FIRST: usize = 8 + 8 + 3;
+
+    /// What the rows of songs of run `run`'s Home can ask at most, the scene's then the
+    /// crate's: which scene and crate lead Home changes with the day (and the taste),
+    /// and one in five of the fixtures' topics costs the music filter twice the browses,
+    /// so a ceiling is worked out from the two that lead, not one number for every day.
+    /// (Chosen without asking anything: the taste last worked out stands.)
+    fn rows_ask_at_most(run: u64) -> [usize; 2] {
+        counted(run, "home", || [true, false].map(|now| home_crates(now, false).first().map_or(0, |cr| row_asks_at_most(cr)))).1
+    }
+
     /// The counts, each a run as the listener would see it, YouTube answered by the
     /// fixtures. Before beta.13 (as counted here at its start): a fresh start asked
     /// 67 for Home and about 60 more for the Dig made ahead (127); a start again within
@@ -1918,11 +1941,13 @@ pub(crate) mod counts {
             println!("fresh {} {fresh:?}\nunscrolled {} {unscrolled:?}\nscrolled {} {scrolled:?}\nagain {} {again:?}\nhour {} {hour:?}\ndig {} {dig:?}\ncrates {} {crates:?}\ncrates again {} {crates_again:?}", total(&fresh), total(&unscrolled), total(&scrolled), total(&again), total(&hour), total(&dig), total(&crates), total(&crates_again));
             // (Which of a crate's playlists are browsed for its songs changes with the
             // day, and some of them were browsed for the music filter already: a few
-            // either way.)
-            assert!(total(&fresh) <= 45, "{fresh:?}");
+            // either way. And which scene and crate lead Home changes with the day: see
+            // `rows_ask_at_most`.)
+            let [scene, a_crate] = rows_ask_at_most(run);
+            assert!(total(&fresh) <= HOME_ASKS_FIRST + scene + a_crate, "{fresh:?}");
             // Only the scene's row of songs near the top: the crate's comes when scrolled.
-            assert!(total(&unscrolled) <= 32, "{unscrolled:?}");
-            assert!(total(&scrolled) <= 15, "{scrolled:?}");
+            assert!(total(&unscrolled) <= HOME_ASKS_FIRST + scene, "{unscrolled:?}");
+            assert!(total(&scrolled) <= a_crate, "{scrolled:?}");
             // The Dig's five crates are drawn at random, and how many of a crate's
             // playlists need browsing to be checked differs: so not a total, but what
             // five crates can ask at most, one playlist search, two searches and at most
@@ -2007,7 +2032,8 @@ pub(crate) mod counts {
             let (again, _) = counted(run, "home", home_opens);
             println!("taste {taste:?} {weights:?}\nfresh {} {fresh:?}\nagain {again:?}", total(&fresh));
             assert!(total(&taste) <= 3 && !taste.iter().any(|(k, _)| k.ends_with(".browse")), "{taste:?}");
-            assert!(total(&fresh) <= 45, "{fresh:?}");
+            let [scene, a_crate] = rows_ask_at_most(run);
+            assert!(total(&fresh) <= HOME_ASKS_FIRST + scene + a_crate, "{fresh:?}");
             assert_eq!(total(&again), 0, "{again:?}");
             // Yesterday's taste, Home made in the background: nothing asked to choose
             // its crates. Opened: it is worked out again, once.

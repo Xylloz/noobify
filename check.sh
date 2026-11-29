@@ -35,6 +35,8 @@ else
   say tools "$(echo "$out" | grep -c "^ok") checks ok"
   out="$(node relay/test-download.mjs 2>&1)" || { echo "$out" | grep -v "^ok" >&2; say download failed; exit 1; }
   say download "$(echo "$out" | grep -c "^ok") checks ok"
+  out="$(node relay/test-releases.mjs 2>&1)" || { echo "$out" | grep -v "^ok" >&2; say releases failed; exit 1; }
+  say releases "$(echo "$out" | grep -c "^ok") checks ok"
   out="$(node relay/test-list.mjs 2>&1)" || { echo "$out" | grep -v "^ok" >&2; say lists failed; exit 1; }
   say lists "$(echo "$out" | grep -c "^ok") checks ok"
   # What noobify.xyz hands to the relay (a shared playlist's paths among them).

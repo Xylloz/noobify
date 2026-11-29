@@ -2168,6 +2168,8 @@ fn party_shared() -> Value {
 }
 
 /// The party as a listener reads it from its host's word (`None`: an older host).
+/// Everyone may steer unless the host says only they do (`"open": false`): a host that
+/// says nothing of it lets everyone, as an older host does (see `may_steer`).
 fn party_heard(v: &Value, listeners: usize, me: &str) -> Option<Party> {
     let host = serde_json::from_value::<Member>(v["host"].clone()).ok()?;
     let mut members: Vec<Member> = v["members"].as_array()?.iter().filter_map(|m| serde_json::from_value(m.clone()).ok()).take(MOST_IN_A_PARTY).collect();
@@ -2176,7 +2178,7 @@ fn party_heard(v: &Value, listeners: usize, me: &str) -> Option<Party> {
     }
     let host = Member { id: HOST.into(), name: clean_name(&host.name), status: clean(&host.status, 60), lead: false, who: clean_who(&host.who) };
     let unnamed = listeners.saturating_sub(members.len());
-    Some(Party { host, members, unnamed, open: v["open"] == true, me: me.to_owned() })
+    Some(Party { host, members, unnamed, open: v["open"].as_bool().unwrap_or(true), me: me.to_owned() })
 }
 
 /// Discord's parties, and the relay's rooms, hold ten: the host and nine.
@@ -4931,6 +4933,25 @@ mod tests {
         assert_eq!(clock.ahead(), -40_000);
         clock.heard(2_000_000, 2_000_100, t + Duration::from_secs(5));
         assert_eq!(clock.ahead(), -100);
+    }
+
+    /// Only a host that says so keeps the steering to itself: one that says nothing of
+    /// it (or nothing that reads as yes or no) lets everyone, as an older host does.
+    #[test]
+    fn a_party_whose_host_does_not_say_who_steers_lets_everyone() {
+        use serde_json::json;
+        let party = |open: Option<serde_json::Value>| {
+            let mut said = json!({"host": {"id": "host", "name": "Kim"}, "members": [{"id": "abc", "name": "Ana"}]});
+            if let Some(open) = open {
+                said["open"] = open;
+            }
+            super::party_heard(&said, 1, "abc").unwrap().open
+        };
+        assert!(party(None));
+        assert!(party(Some(json!(true))));
+        assert!(!party(Some(json!(false))));
+        assert!(party(Some(serde_json::Value::Null)));
+        assert!(party(Some(json!("no"))));
     }
 
     #[test]

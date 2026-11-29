@@ -90,7 +90,7 @@ const runs = (path) => first.some((p) => (p.endsWith("/*") ? path.startsWith(p.s
 }
 
 // Every path the relay answers (relay/src/index.js) reaches it, by both lists.
-for (const path of ["/play", "/p/AbCdEfGh", "/song", "/download", "/get", "/discord/widget", "/room/AbCdEfGh", "/api/lists", "/api/lists/", "/api/lists/AbCdEfGh_-", "/l/AbCdEfGh_-", "/l/AbCdEfGh_-/"]) {
+for (const path of ["/play", "/p/AbCdEfGh", "/song", "/download", "/get", "/releases", "/discord/widget", "/room/AbCdEfGh", "/api/lists", "/api/lists/", "/api/lists/AbCdEfGh_-", "/l/AbCdEfGh_-", "/l/AbCdEfGh_-/"]) {
   const { by } = await ask(path);
   check(by === "relay" && runs(path), `${path} goes to the relay`);
 }
@@ -117,8 +117,42 @@ for (const path of ["/play", "/p/AbCdEfGh", "/song", "/download", "/get", "/disc
   globalThis.fetch = was;
 }
 
+// The page of every version, asked for at noobify.xyz: the relay's, made from the list
+// at noobify's downloads (relay/test-releases.mjs has the rest); and the site's own
+// links to what's new lead there, not to GitHub.
+{
+  const was = globalThis.fetch;
+  const base = "https://downloads.noobify.xyz";
+  const asked = [];
+  const release = (version, more = {}) => ({ version, url: `${base}/v${version}/Noobify-${version}-setup.exe`, sha256: "ab".repeat(32), prerelease: false, published_at: "2026-11-28T12:00:00Z", notes: "Faster starts.", ...more });
+  let there = () => new Response(JSON.stringify({ releases: [release("0.5.1", { notes: "<script>alert(1)</script>" }), release("0.5.0", { url: "https://evil.example/v0.5.0/Noobify-0.5.0-setup.exe" })] }), { status: 200 });
+  globalThis.fetch = async (url) => {
+    asked.push(String(url));
+    return String(url) === `${base}/releases.json` ? there() : new Response("not found", { status: 404 });
+  };
+  const got = await ask("/releases");
+  const html = await got.answer.text();
+  check(got.by === "relay" && got.answer.status === 200 && (got.answer.headers.get("content-type") || "").startsWith("text/html") && html.includes("<h2>0.5.1</h2>") && html.includes(`href="${base}/v0.5.1/Noobify-0.5.1-setup.exe"`), "noobify.xyz/releases is the page of every version, each with its setup program at noobify's downloads");
+  check(asked.length === 1 && asked[0] === `${base}/releases.json`, "asking nobody else for the list");
+  check(got.answer.headers.get("cache-control") === "public, max-age=60" && (got.answer.headers.get("content-security-policy") || "").startsWith("default-src 'none'"), "kept a minute, with nothing on it allowed that it wasn't given");
+  check(!html.includes("<script>alert(1)") && html.includes("&#60;script&#62;alert(1)") && html.includes("<h2>0.5.0</h2>") && !html.includes("evil.example"), "what the list says is shown as text, and a setup program named elsewhere gets no link");
+  there = () => new Response("down", { status: 500 });
+  const off = await ask("/releases");
+  check(off.by === "relay" && off.answer.status === 503 && off.answer.headers.get("cache-control") === "no-store" && (await off.answer.text()).includes("Try again in a minute."), "the list out of reach: a page that says so, kept by nobody");
+  there = () => new Response("{", { status: 200 });
+  const odd = await ask("/releases");
+  check(odd.by === "relay" && odd.answer.status === 502 && odd.answer.headers.get("cache-control") === "no-store", "a list that doesn't read: the same, a 502");
+  globalThis.fetch = was;
+  // The site's pages, as written: "What's new" (twice) and both footers' "Releases".
+  const [home, privacy] = ["./public/index.html", "./public/privacy.html"].map((f) => readFileSync(here(f), "utf8"));
+  const to = (page, text) => [...page.matchAll(/<a[^>]*href="([^"]*)"[^>]*>([^<]*)<\/a>/g)].filter((m) => m[2] === text).map((m) => m[1]);
+  check(to(home, "What's new").join() === "/releases,/releases" && to(home, "Releases").join() === "/releases" && to(privacy, "Releases").join() === "/releases", "the site's \"What's new\" and \"Releases\" links lead to noobify.xyz/releases");
+  check(!home.includes("noobify-releases/releases") && !privacy.includes("noobify-releases/releases"), "none of them to GitHub's list");
+  check(to(home, "Ask on GitHub").join() === "https://github.com/Xylloz/noobify-releases/issues" && to(home, "Report a problem").join() === to(home, "Ask on GitHub").join() && to(privacy, "Report a problem").join() === to(home, "Ask on GitHub").join(), "questions and problems still go to GitHub's issues");
+}
+
 // And the site's own don't.
-for (const path of ["/", "/privacy.html", "/v/d/", "/api", "/api/other", "/l", "/lists", "/songs", "/playlist"]) {
+for (const path of ["/", "/privacy.html", "/v/d/", "/release", "/releases.json", "/releases/x", "/api", "/api/other", "/l", "/lists", "/songs", "/playlist"]) {
   const { by } = await ask(path);
   check(by === "site" && !runs(path), `${path} is the site's`);
 }
