@@ -67,7 +67,7 @@ let base = null;
 const cleanUp = () => {
   for (const pid of running.splice(0)) {
     try {
-      execFileSync("taskkill.exe", ["/PID", String(pid), "/F"], { stdio: "ignore" });
+      execFileSync("taskkill.exe", ["/PID", String(pid), "/F"], { stdio: "ignore", windowsHide: true });
     } catch {}
   }
   if (wrangler) {
@@ -87,7 +87,7 @@ const cleanUp = () => {
         fs.rmSync(base.wsl, { recursive: true, force: true });
         break;
       } catch {
-        execFileSync("sleep", ["0.5"]);
+        execFileSync("sleep", ["0.5"], { windowsHide: true });
       }
     }
   }
@@ -121,7 +121,7 @@ async function startRelay() {
   const p = await freePort();
   relayState = fs.mkdtempSync("/tmp/noobify-e2e-relay-");
   const state = relayState;
-  wrangler = spawn("npx", ["--no-install", "wrangler@4", "dev", "--port", String(p), "--ip", "0.0.0.0", "--var", `EMPTY_MS:${EMPTY_MS}`, "--persist-to", state, "--show-interactive-dev-session=false"], { cwd: path.join(repo, "relay"), detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  wrangler = spawn("npx", ["--no-install", "wrangler@4", "dev", "--port", String(p), "--ip", "0.0.0.0", "--var", `EMPTY_MS:${EMPTY_MS}`, "--persist-to", state, "--show-interactive-dev-session=false"], { cwd: path.join(repo, "relay"), detached: true, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   let said = "";
   wrangler.stdout.on("data", (d) => (said += d));
   wrangler.stderr.on("data", (d) => (said += d));
@@ -167,7 +167,7 @@ const knockAt = (door) => answer(door, "as=knock", { "X-Noobify-Name": "e2e" });
 // `who` takes now.
 function usage(who, since) {
   const ids = who.map((n) => n.pid).join(",");
-  const out = execFileSync("powershell.exe", ["-NoProfile", "-Command", `Get-Process -Id ${ids} | ForEach-Object { \"$($_.Id) $($_.TotalProcessorTime.TotalSeconds) $($_.PrivateMemorySize64)\" }`]).toString();
+  const out = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", `Get-Process -Id ${ids} | ForEach-Object { \"$($_.Id) $($_.TotalProcessorTime.TotalSeconds) $($_.PrivateMemorySize64)\" }`], { windowsHide: true }).toString();
   const at = Date.now();
   return who.map((n, i) => {
     const [, secs, bytes] = out.split("\n").map((l) => l.trim().split(" ")).find(([id]) => Number(id) === n.pid) || [];
@@ -179,8 +179,8 @@ function usage(who, since) {
 
 // ---- The noobifys ----
 function windowsTemp() {
-  const win = execFileSync("powershell.exe", ["-NoProfile", "-Command", "[IO.Path]::GetTempPath()"]).toString().trim();
-  return { win, wsl: execFileSync("wslpath", ["-u", win]).toString().trim() };
+  const win = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", "[IO.Path]::GetTempPath()"], { windowsHide: true }).toString().trim();
+  return { win, wsl: execFileSync("wslpath", ["-u", win], { windowsHide: true }).toString().trim() };
 }
 
 // A silent song: 8 kHz, 8 bits, `secs` long (each its own length, so its own song).
@@ -247,8 +247,8 @@ class Noobify {
     lastLaunch = Date.now();
     const q = (s) => `'${s.replace(/'/g, "''")}'`;
     const env = Object.entries(this.env).filter(([k]) => /^NOOBIFY_[A-Z_]+$/.test(k)).map(([k, v]) => `$env:${k}=${q(v)}; `).join("");
-    const ps = `$env:APPDATA=${q(this.win)}; $env:LOCALAPPDATA=${q(this.win)}; $env:NOOBIFY_RELAY=${q(site)}; ${env}(Start-Process -FilePath ${q(execFileSync("wslpath", ["-w", exe]).toString().trim())} -ArgumentList ${q(["--offscreen", ...this.args].join(" "))} -PassThru).Id`;
-    this.pid = Number(execFileSync("powershell.exe", ["-NoProfile", "-Command", ps]).toString().trim());
+    const ps = `$env:APPDATA=${q(this.win)}; $env:LOCALAPPDATA=${q(this.win)}; $env:NOOBIFY_RELAY=${q(site)}; ${env}(Start-Process -FilePath ${q(execFileSync("wslpath", ["-w", exe], { windowsHide: true }).toString().trim())} -ArgumentList ${q(["--offscreen", ...this.args].join(" "))} -WindowStyle Hidden -PassThru).Id`;
+    this.pid = Number(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps], { windowsHide: true }).toString().trim());
     running.push(this.pid);
     await this.saw(/ready$/, 30_000);
     if (!this.fresh) this.say(`name ${this.name}`);
@@ -318,7 +318,7 @@ class Noobify {
   // Whether the process has ended.
   gone() {
     try {
-      return !execFileSync("tasklist.exe", ["/FI", `PID eq ${this.pid}`, "/NH"]).toString().includes(String(this.pid));
+      return !execFileSync("tasklist.exe", ["/FI", `PID eq ${this.pid}`, "/NH"], { windowsHide: true }).toString().includes(String(this.pid));
     } catch {
       return false;
     }
@@ -326,7 +326,7 @@ class Noobify {
 
   kill() {
     try {
-      execFileSync("taskkill.exe", ["/PID", String(this.pid), "/F"], { stdio: "ignore" });
+      execFileSync("taskkill.exe", ["/PID", String(this.pid), "/F"], { stdio: "ignore", windowsHide: true });
     } catch {}
     running.splice(running.indexOf(this.pid), 1);
   }
@@ -348,8 +348,8 @@ async function fakeDiscord(name) {
   const out = { win: `${base.win}\\discord-${name}-out.txt`, wsl: `${base.wsl}/discord-${name}-out.txt` };
   const input = { win: `${base.win}\\discord-${name}-in.txt`, wsl: `${base.wsl}/discord-${name}-in.txt` };
   fs.writeFileSync(input.wsl, "");
-  const script = execFileSync("wslpath", ["-w", path.join(repo, "scripts/fake-discord.mjs")]).toString().trim();
-  spawn(winNode, [script, pipe, out.win, input.win], { stdio: "ignore", detached: true }).unref();
+  const script = execFileSync("wslpath", ["-w", path.join(repo, "scripts/fake-discord.mjs")], { windowsHide: true }).toString().trim();
+  spawn(winNode, [script, pipe, out.win, input.win], { stdio: "ignore", detached: true, windowsHide: true }).unref();
   const sent = () => {
     try {
       return fs.readFileSync(out.wsl, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));

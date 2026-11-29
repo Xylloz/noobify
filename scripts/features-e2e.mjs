@@ -47,7 +47,7 @@ if (!fs.existsSync(exe)) {
   process.exit(2);
 }
 try {
-  execFileSync("ffmpeg", ["-version"], { stdio: "ignore" });
+  execFileSync("ffmpeg", ["-version"], { stdio: "ignore", windowsHide: true });
 } catch {
   console.error("no ffmpeg: it makes the test's MP3 and FLAC files");
   process.exit(2);
@@ -61,7 +61,7 @@ let base = null;
 const cleanUp = () => {
   for (const pid of running.splice(0)) {
     try {
-      execFileSync("taskkill.exe", ["/PID", String(pid), "/F"], { stdio: "ignore" });
+      execFileSync("taskkill.exe", ["/PID", String(pid), "/F"], { stdio: "ignore", windowsHide: true });
     } catch {}
   }
   if (wrangler) {
@@ -81,7 +81,7 @@ const cleanUp = () => {
         fs.rmSync(base.wsl, { recursive: true, force: true });
         break;
       } catch {
-        execFileSync("sleep", ["0.5"]);
+        execFileSync("sleep", ["0.5"], { windowsHide: true });
       }
     }
   }
@@ -115,7 +115,7 @@ async function freePort() {
 async function startRelay() {
   const p = await freePort();
   relayState = fs.mkdtempSync("/tmp/noobify-features-relay-");
-  wrangler = spawn("npx", ["--no-install", "wrangler@4", "dev", "--port", String(p), "--ip", "0.0.0.0", "--var", "EMPTY_MS:6000", "--persist-to", relayState, "--show-interactive-dev-session=false"], { cwd: path.join(repo, "relay"), detached: true, stdio: ["ignore", "pipe", "pipe"] });
+  wrangler = spawn("npx", ["--no-install", "wrangler@4", "dev", "--port", String(p), "--ip", "0.0.0.0", "--var", "EMPTY_MS:6000", "--persist-to", relayState, "--show-interactive-dev-session=false"], { cwd: path.join(repo, "relay"), detached: true, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   let said = "";
   wrangler.stdout.on("data", (d) => (said += d));
   wrangler.stderr.on("data", (d) => (said += d));
@@ -131,8 +131,8 @@ async function startRelay() {
 
 // ---- The music ----
 function windowsTemp() {
-  const win = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", "[IO.Path]::GetTempPath()"]).toString().trim();
-  return { win, wsl: execFileSync("wslpath", ["-u", win]).toString().trim() };
+  const win = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", "[IO.Path]::GetTempPath()"], { windowsHide: true }).toString().trim();
+  return { win, wsl: execFileSync("wslpath", ["-u", win], { windowsHide: true }).toString().trim() };
 }
 
 // A tagged tone, `secs` long, as MP3 or FLAC (by the file's ending), at `hz`.
@@ -140,7 +140,7 @@ function tone(dir, file, { title, artist, album = "Tones", secs = 40, hz = 440 }
   fs.mkdirSync(`${base.wsl}/${dir}`, { recursive: true });
   const out = `${base.wsl}/${dir}/${file}`;
   const codec = file.endsWith(".flac") ? ["-c:a", "flac"] : ["-c:a", "libmp3lame", "-b:a", "32k", "-id3v2_version", "3"];
-  execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", `sine=frequency=${hz}:duration=${secs}`, "-ar", "22050", "-ac", "1", ...codec, "-metadata", `title=${title}`, "-metadata", `artist=${artist}`, "-metadata", `album=${album}`, out]);
+  execFileSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", `sine=frequency=${hz}:duration=${secs}`, "-ar", "22050", "-ac", "1", ...codec, "-metadata", `title=${title}`, "-metadata", `artist=${artist}`, "-metadata", `album=${album}`, out], { windowsHide: true });
   return `${base.win}\\${dir.replace(/\//g, "\\")}\\${file}`;
 }
 const winDir = (dir) => `${base.win}\\${dir.replace(/\//g, "\\")}`;
@@ -182,8 +182,8 @@ class Noobify {
     this.read = Math.max(0, this.lines().length - 1);
     const q = (s) => `'${s.replace(/'/g, "''")}'`;
     const relay = site ? `$env:NOOBIFY_RELAY=${q(site)}; ` : "";
-    const ps = `$env:APPDATA=${q(this.win)}; $env:LOCALAPPDATA=${q(this.win)}; ${relay}(Start-Process -FilePath ${q(execFileSync("wslpath", ["-w", exe]).toString().trim())} -ArgumentList ${q(["--offscreen", "--trace", ...args].join(" "))} -PassThru).Id`;
-    this.pid = Number(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps]).toString().trim());
+    const ps = `$env:APPDATA=${q(this.win)}; $env:LOCALAPPDATA=${q(this.win)}; ${relay}(Start-Process -FilePath ${q(execFileSync("wslpath", ["-w", exe], { windowsHide: true }).toString().trim())} -ArgumentList ${q(["--offscreen", "--trace", ...args].join(" "))} -WindowStyle Hidden -PassThru).Id`;
+    this.pid = Number(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps], { windowsHide: true }).toString().trim());
     running.push(this.pid);
     await this.saw(/ready$/, 30_000);
   }
@@ -260,7 +260,7 @@ class Noobify {
 
   gone() {
     try {
-      return !execFileSync("tasklist.exe", ["/FI", `PID eq ${this.pid}`, "/NH"]).toString().includes(String(this.pid));
+      return !execFileSync("tasklist.exe", ["/FI", `PID eq ${this.pid}`, "/NH"], { windowsHide: true }).toString().includes(String(this.pid));
     } catch {
       return false;
     }
@@ -517,7 +517,7 @@ for (const { name, f } of parts) {
     // What each noobify still running said last, then it's ended.
     for (const pid of running.splice(before)) {
       try {
-        execFileSync("taskkill.exe", ["/PID", String(pid), "/F"], { stdio: "ignore" });
+        execFileSync("taskkill.exe", ["/PID", String(pid), "/F"], { stdio: "ignore", windowsHide: true });
       } catch {}
     }
     for (const d of fs.readdirSync(base.wsl)) {
