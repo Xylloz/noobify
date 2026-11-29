@@ -23,7 +23,14 @@
 // measure: phases `startup` (launch to `ready`, then --settle-s), then the scenario's own
 // phase for --soak-s (`idle-soak` for idle, else the scenario's name), then `shutdown`
 // (after `quit`, until it is gone). Every --interval-ms a hidden PowerShell sums
-// WorkingSet64, PrivateMemorySize64 and PagedMemorySize64 over noobify's process tree.
+// WorkingSet64, PrivateMemorySize64 and PagedMemorySize64 over noobify's process tree,
+// and each one's WorkingSetPrivate (Win32_PerfRawData_PerfProc_Process, by pid).
+// Two figures that must not be mixed up:
+//   RAM (Task Mgr / PrivateWS)  `privateWsMiB`: the private working set, what is in RAM
+//                               and noobify's own (src/mem.rs's `in RAM`, the figure it
+//                               says Task Manager's Memory column shows);
+//   Commit (Private)            `privateMiB`: PrivateMemorySize64, all that is committed,
+//                               in RAM or not (the graphics driver's reserves too).
 // Each phase gets min, median, p95, max, mean and drift (least-squares slope, MiB/min).
 // noobify's own `mem` lines from trace.log (src/mem.rs) are kept beside them.
 // Scenarios (switches read in src/main.rs): idle (none), soak (`--soak`), soak-pages
@@ -66,6 +73,18 @@
 // --live-mv its picture fetched as a music video's (`playvideo youtube:<id>`), measured,
 // then stopped; picked → plays latency is reported. The first refusal, or YouTube asking
 // to confirm this isn't a bot, ends the run: nothing more is asked.
+//
+// mv-cycles (sealed, the made-up 1080p MP4, nothing asked of YouTube; not one of
+// matrix's default scenarios, it runs there only when named in --scenarios): in one
+// noobify, an idle `baseline`, then --cycles (5) times: `playvideo`, --cycle-play-s (5)
+// of pictures (phase `play-<n>`), `video off`, --cycle-settle-s (5) (`settle-<n>`), then
+// a snapshot (`settled-<n>`: the samples' medians, `metrics`, and noobify's next `mem`
+// line of trace.log). The report's `cycles` has each snapshot, each one's difference to
+// the one before, and per figure: `firstDelta` (cycle 1 − baseline, what a first video
+// costs once), `slope` (last cycle − cycle 1) and `perCycle`; a slope within
+// --cycle-tolerance-mb (5) is a `plateau` (or `flat`), growth at every cycle a `leak`.
+//
+//   node scripts/bench-ram.mjs measure --exe <e2e noobify.exe> --out mv-cycles.json --scenario mv-cycles
 //
 // Whatever ends it (done, a timeout, an error, Ctrl+C, SIGTERM): the process tree it
 // started is killed (only processes whose exe is the one it started, or that it saw in
@@ -143,7 +162,10 @@ export function describe(tsMs, ys) {
   };
 }
 
-export const METRICS = ["privateMiB", "workingSetMiB", "pagedMiB"];
+export const METRICS = ["privateMiB", "workingSetMiB", "pagedMiB", "privateWsMiB"];
+/// What the two figures are called wherever they are shown, so neither is taken for the other.
+export const RAM_LABEL = "RAM (Task Mgr / PrivateWS)";
+export const COMMIT_LABEL = "Commit (Private)";
 
 /// Per phase (in order of first appearance) and over all: how many samples, how long,
 /// the largest tree seen, and `describe` of each metric. Samples with nothing alive
@@ -160,7 +182,12 @@ export function phaseStats(samples) {
       if (t > hi) hi = t;
     }
     const out = { samples: list.length, durationS: list.length ? (hi - lo) / 1000 : 0, maxProcs: list.reduce((a, s) => Math.max(a, s.procs), 0), metrics: {} };
-    for (const m of METRICS) out.metrics[m] = describe(ts, list.map((s) => s[m]));
+    // (A sample without a figure, such as one of before `privateWsMiB` was read, is left
+    // out of that figure, its time too.)
+    for (const m of METRICS) {
+      const has = list.filter((s) => Number.isFinite(s[m]));
+      out.metrics[m] = describe(has.map((s) => s.t), has.map((s) => s[m]));
+    }
     return out;
   };
   const phases = {};
@@ -169,9 +196,14 @@ export function phaseStats(samples) {
 }
 
 /// One sampler line (the processes of the tree, bytes) as a sample (MiB, summed).
+/// `privateWsMiB` (`pws`, WorkingSetPrivate), `handles` and `threads` are null when no
+/// process of the line has them (Windows hadn't the figure yet, or an older sampler).
 export function toSample(line, phase, launchedAt) {
   const procs = [line.procs ?? []].flat().filter(Boolean);
   const sum = (k) => procs.reduce((a, p) => a + (Number(p[k]) || 0), 0) / MIB;
+  const known = (v) => v != null && Number.isFinite(Number(v));
+  const count = (k) => (procs.some((p) => known(p[k])) ? procs.reduce((a, p) => a + (known(p[k]) ? Number(p[k]) : 0), 0) : null);
+  const pws = count("pws");
   return {
     t: line.t,
     sinceLaunchMs: line.t - launchedAt,
@@ -180,17 +212,36 @@ export function toSample(line, phase, launchedAt) {
     privateMiB: sum("priv"),
     workingSetMiB: sum("ws"),
     pagedMiB: sum("paged"),
-    tree: procs.map((p) => ({ pid: p.pid, ppid: p.ppid, name: p.name, privateMiB: (Number(p.priv) || 0) / MIB, workingSetMiB: (Number(p.ws) || 0) / MIB, pagedMiB: (Number(p.paged) || 0) / MIB })),
+    privateWsMiB: pws == null ? null : pws / MIB,
+    handles: count("handles"),
+    threads: count("threads"),
+    sampleMs: known(line.ms) ? Number(line.ms) : null,
+    tree: procs.map((p) => ({ pid: p.pid, ppid: p.ppid, name: p.name, privateMiB: (Number(p.priv) || 0) / MIB, workingSetMiB: (Number(p.ws) || 0) / MIB, pagedMiB: (Number(p.paged) || 0) / MIB, privateWsMiB: known(p.pws) ? Number(p.pws) / MIB : null })),
   };
 }
 
 /// noobify's own lines of memory in trace.log (src/mem.rs), every five seconds.
+/// `inRamMiB` is its private working set and `privateMiB` all it has committed. Where the
+/// line goes on as src/mem.rs writes it, its textures (the font's MiB, how many pictures
+/// and their MiB, the two together, how many were ever made, the largest), what its
+/// loaders hold and its kept threads are read too.
 export function parseTraceMem(text) {
   const out = [];
   const re = /^\s*([\d.]+)s\s+mem fps (\S+) in RAM (\S+) private (\S+) heaps (\S+) heap (\S+)/;
+  const tex = /\| textures: font ([\d.]+), (\d+) pictures ([\d.]+) \((\d+) made; largest (.*?)\)(?= \| loaders:|\s*$)/;
+  const loaders = /\| loaders: files ([\d.]+), decoded ([\d.]+)/;
+  const kept = /\| (\d+) kept threads/;
   for (const line of String(text).split(/\r?\n/)) {
     const m = line.match(re);
-    if (m) out.push({ s: Number(m[1]), fps: Number(m[2]), inRamMiB: Number(m[3]), privateMiB: Number(m[4]), heapsMiB: Number(m[5]), heapMiB: Number(m[6]) });
+    if (!m) continue;
+    const one = { s: Number(m[1]), fps: Number(m[2]), inRamMiB: Number(m[3]), privateMiB: Number(m[4]), heapsMiB: Number(m[5]), heapMiB: Number(m[6]) };
+    const t = line.match(tex);
+    if (t) Object.assign(one, { fontMiB: Number(t[1]), pictures: Number(t[2]), picturesMiB: Number(t[3]), texturesMiB: Number(t[1]) + Number(t[3]), texturesMade: Number(t[4]), largest: t[5].trim() });
+    const l = line.match(loaders);
+    if (l) Object.assign(one, { loaderFilesMiB: Number(l[1]), loaderDecodedMiB: Number(l[2]) });
+    const k = line.match(kept);
+    if (k) one.keptThreads = Number(k[1]);
+    out.push(one);
   }
   return out;
 }
@@ -198,12 +249,16 @@ export function parseTraceMem(text) {
 // ---------------------------------------------------------------- compare
 
 export const ROWS = [
-  { key: "privateMedian", label: "Private median (MiB)", metric: "privateMiB", stat: "median", gate: "private" },
-  { key: "privatePeak", label: "Private peak (MiB)", metric: "privateMiB", stat: "max", gate: "private" },
-  { key: "workingSetMedian", label: "Working set median (MiB)", metric: "workingSetMiB", stat: "median" },
-  { key: "workingSetPeak", label: "Working set peak (MiB)", metric: "workingSetMiB", stat: "max" },
-  { key: "privateDrift", label: "Private drift (MiB/min)", metric: "privateMiB", stat: "driftMiBPerMin", gate: "drift" },
-  { key: "workingSetDrift", label: "Working set drift (MiB/min)", metric: "workingSetMiB", stat: "driftMiBPerMin" },
+  // (RAM is not in reports of before it was read: its rows then show —. No gate holds them.)
+  { key: "ramMedian", label: `${RAM_LABEL} median (MiB)`, metric: "privateWsMiB", stat: "median" },
+  { key: "ramPeak", label: `${RAM_LABEL} peak (MiB)`, metric: "privateWsMiB", stat: "max" },
+  { key: "privateMedian", label: `${COMMIT_LABEL} median (MiB)`, metric: "privateMiB", stat: "median", gate: "private" },
+  { key: "privatePeak", label: `${COMMIT_LABEL} peak (MiB)`, metric: "privateMiB", stat: "max", gate: "private" },
+  { key: "workingSetMedian", label: "Working set, shared too, median (MiB)", metric: "workingSetMiB", stat: "median" },
+  { key: "workingSetPeak", label: "Working set, shared too, peak (MiB)", metric: "workingSetMiB", stat: "max" },
+  { key: "ramDrift", label: `${RAM_LABEL} drift (MiB/min)`, metric: "privateWsMiB", stat: "driftMiBPerMin" },
+  { key: "privateDrift", label: `${COMMIT_LABEL} drift (MiB/min)`, metric: "privateMiB", stat: "driftMiBPerMin", gate: "drift" },
+  { key: "workingSetDrift", label: "Working set, shared too, drift (MiB/min)", metric: "workingSetMiB", stat: "driftMiBPerMin" },
 ];
 
 export function checkReport(r, which) {
@@ -222,8 +277,8 @@ export function compareReports(baseline, current, { phase, gates = {} } = {}) {
   if (!b || !c) throw new UsageError(`phase "${name}" is not in both reports (baseline: ${Object.keys(baseline.phases ?? {}).join(", ")}; current: ${Object.keys(current.phases ?? {}).join(", ")})`);
   const warnAt = gates.warnAt ?? 0.75;
   const rows = ROWS.map((row) => {
-    const bv = b.metrics[row.metric][row.stat];
-    const cv = c.metrics[row.metric][row.stat];
+    const bv = b.metrics[row.metric]?.[row.stat] ?? null;
+    const cv = c.metrics[row.metric]?.[row.stat] ?? null;
     const deltaMiB = bv == null || cv == null ? null : cv - bv;
     const deltaPct = deltaMiB == null || !bv ? null : (deltaMiB / Math.abs(bv)) * 100;
     // Each gate this row has: what it holds, against what limit.
@@ -367,6 +422,11 @@ export function otherTestRuns() {
 
 /// The hidden sampler: every `intervalMs`, the tree under `root` (children made after
 /// it, so a reused pid is never taken for one), with each one's memory, as a JSON line.
+/// `pws` is each one's WorkingSetPrivate, read from Win32_PerfRawData_PerfProc_Process
+/// by pid (a raw figure in bytes; the tree's pids only, all processes when the tree is
+/// over 32), in this same PowerShell: nothing is started for it, no window, no compiler.
+/// `ms` is how long the tick took. (The first such query can take seconds, while
+/// Windows loads its counters: the first sample is then late.)
 /// It stops itself 3 ticks after the root is gone, or at `maxMs`.
 export function samplerScript(root, intervalMs, maxMs) {
   return `
@@ -399,12 +459,15 @@ while ((& $now) -lt $deadline) {
   }
   $procs = @()
   if ($ids.Count -gt 0) {
+    $pws = @{}
+    $perf = if ($ids.Count -le 32) { @(Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter ((@($ids.ToArray()) | ForEach-Object { "IDProcess=$_" }) -join ' OR ') -Property IDProcess,WorkingSetPrivate) } else { @(Get-CimInstance Win32_PerfRawData_PerfProc_Process -Property IDProcess,WorkingSetPrivate) }
+    foreach ($w in $perf) { if ($w -and $w.WorkingSetPrivate -ne $null) { $pws[[int]$w.IDProcess] = $w.WorkingSetPrivate } }
     foreach ($p in @(Get-Process -Id ([int[]]$ids.ToArray()))) {
-      $procs += [pscustomobject]@{ pid = $p.Id; ppid = [int]$by[$p.Id].ParentProcessId; name = $p.ProcessName; path = $by[$p.Id].ExecutablePath; ws = $p.WorkingSet64; priv = $p.PrivateMemorySize64; paged = $p.PagedMemorySize64 }
+      $procs += [pscustomobject]@{ pid = $p.Id; ppid = [int]$by[$p.Id].ParentProcessId; name = $p.ProcessName; path = $by[$p.Id].ExecutablePath; ws = $p.WorkingSet64; priv = $p.PrivateMemorySize64; paged = $p.PagedMemorySize64; pws = $pws[$p.Id]; handles = $p.HandleCount; threads = $p.Threads.Count }
     }
   }
   $alive = $by.ContainsKey($root)
-  [Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 4 ([pscustomobject]@{ t = $t; root = $alive; procs = @($procs) })))
+  [Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 4 ([pscustomobject]@{ t = $t; root = $alive; ms = ((& $now) - $t); procs = @($procs) })))
   [Console]::Out.Flush()
   if (-not $alive) { $gone++; if ($gone -ge 3) { break } }
   $next += $iv; $wait = $next - (& $now)
@@ -545,7 +608,7 @@ export async function runMeasurement(o) {
   let pid = null;
   let cleaned = false;
   let launchedAt = null;
-  const result = { pid: null, readyMs: null, firstSampleMs: null, exitedCleanly: false, forced: [], leftAlive: [], tempDeleted: false, errorLines: [], samples, metrics: [], events: [], notes: [] };
+  const result = { pid: null, readyMs: null, firstSampleMs: null, exitedCleanly: false, forced: [], leftAlive: [], tempDeleted: false, errorLines: [], samples, metrics: [], events: [], traceMem: [], notes: [] };
 
   const cleanupSync = () => {
     if (cleaned) return;
@@ -625,6 +688,7 @@ export async function runMeasurement(o) {
         {
           send: (line) => fs.appendFileSync(o.quitFile, `${line}\n`),
           out: () => readText(o.readyFile),
+          trace: () => (o.traceFile ? readText(o.traceFile) : ""),
           setPhase: (n) => (phase = n),
           hold: (ms) => hold(ms, () => !rootAlive),
           alive: () => rootAlive,
@@ -714,6 +778,10 @@ async function waitFor(ctx, from, want, timeoutMs, failOn = REFUSED) {
 ///   { hold: ms }               waits
 ///   { metrics: label }         asks `metrics`; its numbers kept under that label (a run
 ///                              that doesn't answer is noted, not failed)
+///   { traceMem: label }        waits (timeoutMs, 8 s) for noobify's next `mem` line in
+///                              trace.log (ctx.trace(), its text; one comes every 5 s)
+///                              and keeps it under that label in `into.traceMem`; none
+///                              in time is noted, not failed
 ///   { send, expect?, name? }   says a line; with `expect`, waits for a line said back
 ///   { expect, name? }          waits for a line said since the last line sent
 /// `expect` steps take timeoutMs (15 s), failOn (a `! ` line), optional (a miss is noted).
@@ -722,11 +790,12 @@ export async function runSteps(steps, ctx, into = {}) {
   into.metrics ??= [];
   into.events ??= [];
   into.notes ??= [];
+  into.traceMem ??= [];
   let phase = null;
   let from = outLines(ctx.out()).length;
   const mark = () => outLines(ctx.out()).length;
   for (const st of steps) {
-    if (!ctx.alive()) throw new Error(`it closed by itself before ${JSON.stringify(st.send ?? st.phase ?? st.metrics ?? st.name ?? "a step")}`);
+    if (!ctx.alive()) throw new Error(`it closed by itself before ${JSON.stringify(st.send ?? st.phase ?? st.metrics ?? st.traceMem ?? st.name ?? "a step")}`);
     if (st.phase) {
       phase = st.phase;
       ctx.setPhase(st.phase);
@@ -744,6 +813,19 @@ export async function runSteps(steps, ctx, into = {}) {
       const m = got.line && parseMetricsLine(got.line.text);
       if (m) into.metrics.push({ label: st.metrics, phase, t: Date.now(), ...m });
       else into.notes.push(`no metrics line for "${st.metrics}"`);
+      continue;
+    }
+    if (st.traceMem) {
+      const read = () => parseTraceMem(ctx.trace?.() ?? "");
+      const had = read().length;
+      const end = Date.now() + (st.timeoutMs ?? 8000);
+      let lines = read();
+      while (lines.length <= had && Date.now() < end && ctx.alive()) {
+        await ctx.hold(Math.min(200, Math.max(1, end - Date.now())));
+        lines = read();
+      }
+      if (lines.length > had) into.traceMem.push({ label: st.traceMem, phase, t: Date.now(), ...lines[lines.length - 1] });
+      else into.notes.push(`no mem line in trace.log for "${st.traceMem}"`);
       continue;
     }
     if (st.send != null) {
@@ -922,6 +1004,8 @@ export async function startMediaServer(files) {
 /// Tier A: the scenarios `matrix` runs, all sealed (nothing leaves this PC).
 export const TIER_A = ["idle", "local-media", "stream-audio", "music-video", "mixed-soak"];
 export const MEDIA = ["local-media", "stream-audio", "music-video", "mixed-soak"];
+/// What `matrix` may be asked for by --scenarios: Tier A (its default), and mv-cycles.
+export const MATRIX_SCENARIOS = [...TIER_A, "mv-cycles"];
 /// A song's sound starting (src/e2e.rs's `watch`).
 const PLAYS = /^plays (?!- )\S+ \d+$/;
 /// At most this many links a live run plays (Tier B), whatever it is asked.
@@ -981,6 +1065,155 @@ export function mediaSteps(name, m, d) {
   };
   if (!plans[name]) throw new UsageError(`no media scenario ${name}`);
   return [...head(d, name), ...plans[name](), ...tail(d)];
+}
+
+/// mv-cycles: one noobify, idle first (`baseline`), then `cycles` times a music video
+/// started, shown `playS` seconds (`play-<n>`), let go, left `settleS` seconds
+/// (`settle-<n>`), then measured (`settled-<n>`: 2 s of samples, `metrics`, and
+/// noobify's next `mem` line, so that line is of at least 2 s after the settling).
+/// It ends as the media scenarios do (`recovery`, `recovered`), so their gates hold
+/// here too. No song plays under it: the baseline is noobify idle. `m.video`: the file.
+export function mvCycleSteps(m, d, { cycles = 5, playS = 5, settleS = 5 } = {}) {
+  const steps = [{ phase: "baseline" }, { hold: d.baselineS * 1000 }, { metrics: "baseline" }, { traceMem: "baseline" }];
+  for (let n = 1; n <= cycles; n++) {
+    steps.push(
+      { phase: `play-${n}` },
+      { send: `playvideo 1920x1080@30 ${m.video}`, expect: /^video started \d+$/, name: `video-started-${n}` },
+      { expect: /^video shows \d+x\d+ \d+$/, timeoutMs: 45_000, failOn: /^(! |video failed$)/, name: `video-shows-${n}` },
+      { hold: playS * 1000 },
+      { metrics: `play-${n}` },
+      { send: "status", expect: /^status \{/, name: `video-status-${n}` },
+      { send: "video off", expect: /^video off \d+$/, name: `video-off-${n}` },
+      { phase: `settle-${n}` },
+      { hold: settleS * 1000 },
+      { phase: `settled-${n}` },
+      { hold: 2000 },
+      { metrics: `settled-${n}` },
+      { traceMem: `settled-${n}` },
+    );
+  }
+  steps.push({ phase: "recovery" }, { hold: d.recoverS * 1000 }, { metrics: "recovered" });
+  return steps;
+}
+
+/// The figures a cycle run is judged by. `unit`: what the tolerance is in (MiB, or a
+/// count). `from`: the sampler's medians of a snapshot's phase, the `metrics` line, or
+/// noobify's own `mem` line.
+export const CYCLE_FIGURES = [
+  { key: "privateWsMiB", label: `${RAM_LABEL} MiB`, unit: "MiB", from: "samples" },
+  { key: "privateMiB", label: `${COMMIT_LABEL} MiB`, unit: "MiB", from: "samples" },
+  { key: "handles", label: "Handles", unit: "count", from: "metrics" },
+  { key: "threads", label: "Threads", unit: "count", from: "metrics" },
+  { key: "traceInRamMiB", label: "noobify's own: in RAM MiB", unit: "MiB", from: "trace", field: "inRamMiB" },
+  { key: "traceHeapsMiB", label: "noobify's own: heaps MiB", unit: "MiB", from: "trace", field: "heapsMiB" },
+  { key: "traceTexturesMiB", label: "noobify's own: textures MiB", unit: "MiB", from: "trace", field: "texturesMiB" },
+];
+/// How many handles or threads more, first cycle to last, still count as none.
+export const CYCLE_COUNT_TOLERANCE = 8;
+
+/// A one-time cost told from a leak, for one figure: `baseline`, then its value after
+/// each cycle (`values`). `firstDelta`: cycle 1 − baseline (what the first video costs,
+/// once). `deltas`: each cycle − the one before (the first: − baseline). `slope`: last
+/// cycle − cycle 1; `perCycle`: that over the cycles between. Verdicts: within
+/// `tolerance` of no slope, `plateau` when the first cycle cost more than the tolerance
+/// and `flat` when it didn't; over it, `leak` when every cycle after the first grew and
+/// `grew` when only some did (noise, or a cache filling); under −tolerance, `shrinking`;
+/// `n/a` with fewer than two cycles measured.
+export function plateauOrLeak(baseline, values, tolerance) {
+  const ok = (x) => x != null && Number.isFinite(x);
+  const deltas = values.map((v, i) => {
+    const before = i === 0 ? baseline : values[i - 1];
+    return ok(v) && ok(before) ? v - before : null;
+  });
+  const first = values[0];
+  const last = values[values.length - 1];
+  const out = { baseline: ok(baseline) ? baseline : null, values, deltas, firstDelta: deltas[0] ?? null, slope: null, perCycle: null, tolerance, verdict: "n/a" };
+  if (values.length < 2 || !values.every(ok)) return out;
+  out.slope = last - first;
+  out.perCycle = out.slope / (values.length - 1);
+  if (Math.abs(out.slope) <= tolerance) out.verdict = out.firstDelta != null && out.firstDelta > tolerance ? "plateau" : "flat";
+  else if (out.slope < 0) out.verdict = "shrinking";
+  else out.verdict = deltas.slice(1).every((d) => d > 0) ? "leak" : "grew";
+  return out;
+}
+
+/// A cycle run's snapshots (`baseline`, then `settled-<n>` of each cycle: the medians
+/// of that phase's samples, its `metrics` line, noobify's `mem` line, the pictures the
+/// cycle's video showed) and each figure's `plateauOrLeak`. `verdict` is RAM's (the
+/// private working set), the commit's where RAM wasn't read; `invalid` when a cycle's
+/// video showed fewer than 2 pictures (nothing was played, so nothing was measured).
+export function cyclesOf({ phases = {}, metrics = [], traceMem = [], events = [], cycles = 5, toleranceMiB = 5 } = {}) {
+  const snap = (label, n) => {
+    const ph = phases[label]?.metrics ?? {};
+    const line = metrics.find((x) => x.label === label) ?? null;
+    const trace = traceMem.find((x) => x.label === label) ?? null;
+    const off = n ? events.find((e) => e.name === `video-off-${n}`) : null;
+    const shown = off ? Number(/^video off (\d+)$/.exec(off.line)?.[1] ?? NaN) : null;
+    return {
+      label,
+      cycle: n,
+      privateWsMiB: ph.privateWsMiB?.median ?? null,
+      privateMiB: ph.privateMiB?.median ?? null,
+      workingSetMiB: ph.workingSetMiB?.median ?? null,
+      handles: line?.handles ?? null,
+      threads: line?.threads ?? null,
+      rssMb: line?.rssMb ?? null,
+      trace: trace && { s: trace.s, inRamMiB: trace.inRamMiB, privateMiB: trace.privateMiB, heapsMiB: trace.heapsMiB, texturesMiB: trace.texturesMiB ?? null, fontMiB: trace.fontMiB ?? null, pictures: trace.pictures ?? null, picturesMiB: trace.picturesMiB ?? null, texturesMade: trace.texturesMade ?? null },
+      picturesShown: n ? (Number.isFinite(shown) ? shown : null) : null,
+    };
+  };
+  const baseline = snap("baseline", 0);
+  const list = [];
+  for (let n = 1; n <= cycles; n++) list.push(snap(`settled-${n}`, n));
+  const of = (s, f) => (f.from === "trace" ? s.trace?.[f.field] ?? null : s[f.key]);
+  const figures = {};
+  for (const f of CYCLE_FIGURES) figures[f.key] = { label: f.label, unit: f.unit, ...plateauOrLeak(of(baseline, f), list.map((s) => of(s, f)), f.unit === "MiB" ? toleranceMiB : CYCLE_COUNT_TOLERANCE) };
+  const notPlayed = list.filter((s) => !(s.picturesShown >= 2)).map((s) => s.cycle);
+  const judged = figures.privateWsMiB.verdict !== "n/a" ? "privateWsMiB" : "privateMiB";
+  return {
+    cycles,
+    toleranceMiB,
+    countTolerance: CYCLE_COUNT_TOLERANCE,
+    baseline,
+    snapshots: list,
+    figures,
+    notPlayed,
+    judgedBy: judged,
+    verdict: notPlayed.length ? "invalid" : figures[judged].verdict,
+  };
+}
+
+/// A cycle run as a table and what it says, RAM and commit each under its own name.
+export function cyclesMarkdown(c, { label = null, sha = null } = {}) {
+  const lines = [
+    `### noobify music video cycles${label || sha ? `: ${[label, sha?.slice(0, 9)].filter(Boolean).join(" @ ")}` : ""} (${c.cycles} × play → video off → settle, one noobify, sealed)`,
+    "",
+    `| Snapshot | ${RAM_LABEL} MiB | Δ | ${COMMIT_LABEL} MiB | Δ | Handles | Δ | Threads | noobify's own: in RAM | heaps | textures | Pictures shown |`,
+    "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+  ];
+  const int = (x) => (x == null ? "—" : String(x));
+  const row = (s, i) => {
+    const d = (k) => (i < 0 ? "—" : signed(c.figures[k].deltas[i], k.endsWith("MiB") ? 1 : 0));
+    return `| ${s.cycle ? `after cycle ${s.cycle}` : "baseline (idle)"} | ${fmt(s.privateWsMiB)} | ${d("privateWsMiB")} | ${fmt(s.privateMiB)} | ${d("privateMiB")} | ${int(s.handles)} | ${d("handles")} | ${int(s.threads)} | ${fmt(s.trace?.inRamMiB, 0)} | ${fmt(s.trace?.heapsMiB, 0)} | ${fmt(s.trace?.texturesMiB)} | ${int(s.picturesShown)} |`;
+  };
+  lines.push(row(c.baseline, -1));
+  c.snapshots.forEach((s, i) => lines.push(row(s, i)));
+  lines.push("", `| Figure | First cycle − baseline (one-time) | Cycle ${c.cycles} − cycle 1 (slope) | Per cycle | Tolerance | Verdict |`, "|---|---:|---:|---:|---:|---|");
+  for (const f of Object.values(c.figures)) {
+    const digits = f.unit === "MiB" ? 1 : 0;
+    lines.push(`| ${f.label} | ${signed(f.firstDelta, digits)} | ${signed(f.slope, digits)} | ${signed(f.perCycle, 2)} | ±${f.tolerance} | ${f.verdict} |`);
+  }
+  const said = {
+    plateau: "a one-time plateau: the first video costs it once, later cycles add nothing beyond the tolerance",
+    flat: "flat: nothing beyond the tolerance is kept, by the first video or by later ones",
+    leak: "a per-cycle leak: every cycle after the first kept more",
+    grew: "grew from cycle 1 to the last, but not at every cycle: unclear, run more cycles",
+    shrinking: "less after the last cycle than after the first",
+    invalid: `not measured: no pictures were shown in cycle ${c.notPlayed.join(", ")}`,
+    "n/a": "not measured",
+  };
+  lines.push("", `**${c.verdict.toUpperCase()}** by ${c.judgedBy === "privateWsMiB" ? RAM_LABEL : COMMIT_LABEL}: ${said[c.verdict]}.`);
+  return lines.join("\n");
 }
 
 export const LATENCIES = [
@@ -1063,6 +1296,9 @@ export function recoveryOf(phases, metrics = []) {
   const max = (k) => (between.length ? between.reduce((a, m) => Math.max(a, m[k]), -Infinity) : null);
   const pb = phases?.baseline?.metrics.privateMiB.median ?? null;
   const pr = phases?.recovery?.metrics.privateMiB.median ?? null;
+  // (RAM, the private working set, by the same two phases; null where it wasn't read.)
+  const wb = phases?.baseline?.metrics.privateWsMiB?.median ?? null;
+  const wr = phases?.recovery?.metrics.privateWsMiB?.median ?? null;
   const d = (k) => (base && after ? after[k] - base[k] : null);
   return {
     baseline: base,
@@ -1070,7 +1306,9 @@ export function recoveryOf(phases, metrics = []) {
     peak: { rssMb: max("rssMb"), threads: max("threads"), handles: max("handles"), frameMs: max("frameMs") },
     privateBaselineMiB: pb,
     privateRecoveredMiB: pr,
-    delta: { privateMiB: pb != null && pr != null ? pr - pb : null, rssMb: d("rssMb"), threads: d("threads"), handles: d("handles") },
+    privateWsBaselineMiB: wb,
+    privateWsRecoveredMiB: wr,
+    delta: { privateMiB: pb != null && pr != null ? pr - pb : null, rssMb: d("rssMb"), threads: d("threads"), handles: d("handles"), privateWsMiB: wb != null && wr != null ? wr - wb : null },
   };
 }
 
@@ -1100,9 +1338,11 @@ export function recoveryVerdict(rec, gates = {}) {
 
 export const PAGES =["album", "artist", "merged", "channel", "liked", "dig", "playlist"];
 
-/// A scenario as noobify's switches and the name of its phase.
-export function scenario(name) {
+/// A scenario as noobify's switches and the name of its phase. (mv-cycles' main phase
+/// is its last snapshot, `settled-<cycles>`: what is left once all of them are done.)
+export function scenario(name, { cycles = 5 } = {}) {
   if (name === "idle") return { args: [], phase: "idle-soak" };
+  if (name === "mv-cycles") return { args: [], phase: `settled-${cycles}`, media: true, video: true, stream: false, cycles };
   // (Media scenarios are sealed too: their stream is this PC's own loopback.)
   if (MEDIA.includes(name)) return { args: [], phase: name, media: true, video: name === "music-video" || name === "mixed-soak", stream: name === "stream-audio" || name === "mixed-soak" };
   if (name === "live-stream") throw new UsageError("live-stream runs only with --live-stream <https link> (Tier B, never by default)");
@@ -1111,7 +1351,7 @@ export function scenario(name) {
   if (name === "soak-songs") return { args: ["--soak", "songs"], phase: "soak-songs" };
   const m = /^page:(.+)$/.exec(name ?? "");
   if (m && PAGES.includes(m[1])) return { args: ["--page", m[1]], phase: `page-${m[1]}` };
-  throw new UsageError(`unknown --scenario ${name}: idle, ${MEDIA.join(", ")}, soak, soak-pages, soak-songs, page:${PAGES.join("|")}`);
+  throw new UsageError(`unknown --scenario ${name}: idle, ${MEDIA.join(", ")}, mv-cycles, soak, soak-pages, soak-songs, page:${PAGES.join("|")}`);
 }
 
 /// The settings a test run starts with (as features-e2e.mjs's): silent, nothing on
@@ -1145,6 +1385,10 @@ const RUN_OPTIONS = {
   "baseline-s": { type: "string" },
   "active-s": { type: "string" },
   "recover-s": { type: "string" },
+  cycles: { type: "string" },
+  "cycle-play-s": { type: "string" },
+  "cycle-settle-s": { type: "string" },
+  "cycle-tolerance-mb": { type: "string" },
   ffmpeg: { type: "string" },
   "max-recovery-mb": { type: "string" },
   "max-thread-leak": { type: "string" },
@@ -1164,6 +1408,10 @@ function runOptions(v) {
     baselineS: num(v["baseline-s"], "--baseline-s", { min: 1 }) ?? 5,
     activeS: num(v["active-s"], "--active-s", { min: 5 }) ?? 20,
     recoverS: num(v["recover-s"], "--recover-s", { min: 1 }) ?? 10,
+    cycles: num(v.cycles, "--cycles", { min: 2, integer: true }) ?? 5,
+    cyclePlayS: num(v["cycle-play-s"], "--cycle-play-s", { min: 1 }) ?? 5,
+    cycleSettleS: num(v["cycle-settle-s"], "--cycle-settle-s", { min: 1 }) ?? 5,
+    cycleToleranceMb: num(v["cycle-tolerance-mb"], "--cycle-tolerance-mb") ?? 5,
     ffmpeg: v.ffmpeg ?? null,
     recoveryGates: {
       maxRecoveryMb: num(v["max-recovery-mb"], "--max-recovery-mb", { min: -Infinity }),
@@ -1181,13 +1429,16 @@ function runOptions(v) {
 /// The whole run's time limit: as given, else the run's own waits and some to spare.
 function timeoutFor(o) {
   if (o.timeoutArg != null) return o.timeoutArg;
-  const own = o.plan.media || o.plan.live ? o.baselineS + o.activeS + o.recoverS + 180 : o.soakS;
+  // (A cycle: its play and settle, 2 s of snapshot, up to 8 s for a `mem` line, and the
+  // lines said between.)
+  const own = o.plan.cycles ? o.baselineS + o.plan.cycles * (o.cyclePlayS + o.cycleSettleS + 15) + o.recoverS + 180 : o.plan.media || o.plan.live ? o.baselineS + o.activeS + o.recoverS + 180 : o.soakS;
   return o.readyTimeoutS + o.settleS + own + o.quitTimeoutS + 60;
 }
 
 export function parseMeasure(argv) {
   const v = parse(argv, {
     exe: { type: "string" },
+    bin: { type: "string" },
     out: { type: "string" },
     scenario: { type: "string" },
     "live-stream": { type: "string", multiple: true },
@@ -1195,6 +1446,9 @@ export function parseMeasure(argv) {
     "live-budget": { type: "string" },
     ...RUN_OPTIONS,
   });
+  // (--bin is another name for --exe.)
+  if (v.exe && v.bin) throw new UsageError("--exe and --bin are the same switch: give one");
+  v.exe ??= v.bin;
   if (!v.exe) throw new UsageError("measure needs --exe <noobify.exe>");
   if (!v.out) throw new UsageError("measure needs --out <report.json>");
   const o = { exe: v.exe, out: v.out, ...runOptions(v) };
@@ -1210,7 +1464,7 @@ export function parseMeasure(argv) {
   } else {
     if (v["live-mv"] || v["live-budget"]) throw new UsageError("--live-mv and --live-budget go with --live-stream <https link>");
     o.scenario = v.scenario ?? "idle";
-    o.plan = scenario(o.scenario);
+    o.plan = scenario(o.scenario, { cycles: o.cycles });
   }
   o.timeoutS = timeoutFor(o);
   return o;
@@ -1221,6 +1475,7 @@ export function parseMeasure(argv) {
 export function stepsFor(o, m = null) {
   const d = { baselineS: o.baselineS, activeS: o.activeS, recoverS: o.recoverS };
   if (o.plan.live) return liveSteps(o.liveLinks, d, o.liveMv);
+  if (o.plan.cycles) return mvCycleSteps(m, d, { cycles: o.plan.cycles, playS: o.cyclePlayS ?? 5, settleS: o.cycleSettleS ?? 5 });
   if (o.plan.media) return mediaSteps(o.scenario, m, d);
   return [{ metrics: "baseline" }, { phase: o.plan.phase }, { hold: o.soakS * 1000 }, { metrics: "end" }];
 }
@@ -1315,6 +1570,7 @@ export async function measure(o, io = console) {
     readyFile: path.join(profile, "e2e-out.txt"),
     readyPattern: /^\s*[\d.]+ ready\s*$/m,
     quitFile: path.join(profile, "e2e-in.txt"),
+    traceFile: path.join(profile, "trace.log"),
     quitLine: "quit",
     readyTimeoutMs: o.readyTimeoutS * 1000,
     settleMs: o.settleS * 1000,
@@ -1336,9 +1592,15 @@ export async function measure(o, io = console) {
   fs.mkdirSync(path.dirname(path.resolve(o.out)), { recursive: true });
   fs.writeFileSync(o.out, JSON.stringify(report, null, 1));
   const m = report.phases[o.plan.phase]?.metrics;
-  log(`wrote ${o.out}: ${o.plan.phase} private median ${fmt(m?.privateMiB.median)} MiB, peak ${fmt(m?.privateMiB.max)}, drift ${fmt(m?.privateMiB.driftMiBPerMin, 2)} MiB/min`);
+  log(`wrote ${o.out}: ${o.plan.phase}`);
+  log(`  ${RAM_LABEL}: median ${fmt(m?.privateWsMiB?.median)} MiB, peak ${fmt(m?.privateWsMiB?.max)}, drift ${fmt(m?.privateWsMiB?.driftMiBPerMin, 2)} MiB/min`);
+  log(`  ${COMMIT_LABEL}: median ${fmt(m?.privateMiB.median)} MiB, peak ${fmt(m?.privateMiB.max)}, drift ${fmt(m?.privateMiB.driftMiBPerMin, 2)} MiB/min`);
+  const own = report.selfReported.at(-1);
+  if (own) log(`  noobify's own last mem line: in RAM ${fmt(own.inRamMiB, 0)} MiB, private ${fmt(own.privateMiB, 0)}, heaps ${fmt(own.heapsMiB, 0)}, textures ${fmt(own.texturesMiB)}`);
+  if (report.run.samplerMs?.median != null) log(`  a sample took ${fmt(report.run.samplerMs.median, 0)} ms (median; p95 ${fmt(report.run.samplerMs.p95, 0)}, most ${fmt(report.run.samplerMs.max, 0)}) of every ${o.intervalMs}`);
+  if (report.cycles) io.log(cyclesMarkdown(report.cycles, { label: report.label, sha: report.target?.gitSha }));
   const rec = report.recovery;
-  if (rec?.baseline && rec?.recovered) log(`after stop: private ${signed(rec.delta.privateMiB)} MiB, threads ${signed(rec.delta.threads, 0)}, handles ${signed(rec.delta.handles, 0)} against before playing (${report.recoveryVerdict.status}${report.recoveryVerdict.why.length ? `: ${report.recoveryVerdict.why.join("; ")}` : ""})`);
+  if (rec?.baseline && rec?.recovered) log(`after stop: ${RAM_LABEL} ${signed(rec.delta.privateWsMiB)} MiB, ${COMMIT_LABEL} ${signed(rec.delta.privateMiB)} MiB, threads ${signed(rec.delta.threads, 0)}, handles ${signed(rec.delta.handles, 0)} against before playing (${report.recoveryVerdict.status}${report.recoveryVerdict.why.length ? `: ${report.recoveryVerdict.why.join("; ")}` : ""})`);
   for (const n of result.notes) log(`note: ${n}`);
   if (!result.tempDeleted) log(`WARNING: couldn't delete ${tempLocal}`);
   if (result.leftAlive.length) log(`WARNING: still alive after killing: ${result.leftAlive.join(", ")}`);
@@ -1350,6 +1612,8 @@ export function buildReport({ o, target, args, result, selfReported = [], served
   const metrics = result.metrics ?? [];
   const events = result.events ?? [];
   const recovery = metrics.length ? recoveryOf(phases, metrics) : null;
+  const traceMem = result.traceMem ?? [];
+  const took = result.samples.map((s) => s.sampleMs).filter((x) => Number.isFinite(x));
   // (The test's music video, as `status` said it before it was let go.)
   const video = events.filter((e) => /^video-status/.test(e.name)).map((e) => {
     try {
@@ -1389,7 +1653,14 @@ export function buildReport({ o, target, args, result, selfReported = [], served
       events,
       notes: result.notes ?? [],
       served,
+      traceMem,
+      // How long a sample took to take (the sampler's own count), against intervalMs.
+      samplerMs: took.length ? { median: median(took), p95: percentile(took, 95), max: percentile(took, 100) } : null,
+      cycles: o.plan.cycles ?? null,
+      cyclePlayS: o.plan.cycles ? o.cyclePlayS ?? null : null,
+      cycleSettleS: o.plan.cycles ? o.cycleSettleS ?? null : null,
     },
+    cycles: o.plan.cycles ? cyclesOf({ phases, metrics, traceMem, events, cycles: o.plan.cycles, toleranceMiB: o.cycleToleranceMb ?? 5 }) : null,
     recovery,
     recoveryVerdict: recoveryVerdict(recovery, o.recoveryGates),
     latencies: latencies(events),
@@ -1406,6 +1677,7 @@ export function buildReport({ o, target, args, result, selfReported = [], served
 export function parseMatrix(argv) {
   const v = parse(argv, {
     exe: { type: "string" },
+    bin: { type: "string" },
     "out-dir": { type: "string" },
     scenarios: { type: "string" },
     "baseline-dir": { type: "string" },
@@ -1415,11 +1687,14 @@ export function parseMatrix(argv) {
     "warn-at": { type: "string" },
     ...RUN_OPTIONS,
   });
+  if (v.exe && v.bin) throw new UsageError("--exe and --bin are the same switch: give one");
+  v.exe ??= v.bin;
   if (!v.exe) throw new UsageError("matrix needs --exe <noobify.exe>");
   if (!v["out-dir"]) throw new UsageError("matrix needs --out-dir <folder>");
+  // (Tier A unless told otherwise; mv-cycles only when named, as it is as sealed.)
   const scenarios = (v.scenarios ?? TIER_A.join(",")).split(",").map((s) => s.trim()).filter(Boolean);
   if (!scenarios.length) throw new UsageError("--scenarios is empty");
-  for (const s of scenarios) if (!TIER_A.includes(s)) throw new UsageError(`matrix runs Tier A only (${TIER_A.join(", ")}), not ${JSON.stringify(s)}`);
+  for (const s of scenarios) if (!MATRIX_SCENARIOS.includes(s)) throw new UsageError(`matrix runs Tier A only (${TIER_A.join(", ")}; and mv-cycles when named), not ${JSON.stringify(s)}`);
   if (new Set(scenarios).size !== scenarios.length) throw new UsageError("--scenarios names one twice");
   const warnAt = num(v["warn-at"], "--warn-at") ?? 0.75;
   if (warnAt > 1) throw new UsageError("--warn-at is a fraction of the gate, 0 to 1");
@@ -1443,6 +1718,7 @@ export function parseMatrix(argv) {
 export function matrixRow(name, report, { baseline = null, gates = {}, recoveryGates = {}, error = null } = {}) {
   if (error) return { scenario: name, error, result: "FAIL", why: [error] };
   const main = report.phases?.[report.run?.mainPhase]?.metrics?.privateMiB ?? {};
+  const ram = report.phases?.[report.run?.mainPhase]?.metrics?.privateWsMiB ?? {};
   const rec = report.recovery;
   const rv = recoveryVerdict(rec, recoveryGates);
   let vs = null;
@@ -1461,6 +1737,11 @@ export function matrixRow(name, report, { baseline = null, gates = {}, recoveryG
     privateMedianMiB: main.median ?? null,
     privatePeakMiB: main.max ?? null,
     recoveryPrivateMiB: rec?.delta.privateMiB ?? null,
+    // RAM (the private working set), beside the commit above; null in older reports.
+    ramMedianMiB: ram.median ?? null,
+    ramPeakMiB: ram.max ?? null,
+    recoveryRamMiB: rec?.delta.privateWsMiB ?? null,
+    cycles: report.cycles ? { verdict: report.cycles.verdict, judgedBy: report.cycles.judgedBy, ramSlopeMiB: report.cycles.figures.privateWsMiB.slope, commitSlopeMiB: report.cycles.figures.privateMiB.slope } : null,
     threads: rec ? [rec.baseline?.threads, rec.peak.threads, rec.recovered?.threads] : null,
     handles: rec ? [rec.baseline?.handles, rec.peak.handles, rec.recovered?.handles] : null,
     frameMsPeak: rec?.peak.frameMs ?? null,
@@ -1477,19 +1758,21 @@ export function matrixMarkdown(rows, { label = null, sha = null } = {}) {
   const lines = [
     `### noobify media RAM matrix${label || sha ? `: ${[label, sha?.slice(0, 9)].filter(Boolean).join(" @ ")}` : ""}`,
     "",
-    "| Scenario | Startup (s) | Private median (MiB) | Private peak (MiB) | After stop Δ private (MiB) | Threads before → peak → after | Handles before → peak → after | frame_ms peak | vs baseline | Result |",
-    "|---|---:|---:|---:|---:|---|---|---:|---|---|",
+    `| Scenario | Startup (s) | ${RAM_LABEL} median (MiB) | ${RAM_LABEL} peak (MiB) | After stop Δ ${RAM_LABEL} (MiB) | ${COMMIT_LABEL} median (MiB) | ${COMMIT_LABEL} peak (MiB) | After stop Δ ${COMMIT_LABEL} (MiB) | Threads before → peak → after | Handles before → peak → after | frame_ms peak | vs baseline (commit) | Result |`,
+    "|---|---:|---:|---:|---:|---:|---:|---:|---|---|---:|---|---|",
   ];
   for (const r of rows) {
     if (r.error) {
-      lines.push(`| ${r.scenario} | — | — | — | — | — | — | — | — | FAIL (${r.error.replace(/\|/g, "\\|")}) |`);
+      lines.push(`| ${r.scenario} | — | — | — | — | — | — | — | — | — | — | — | FAIL (${r.error.replace(/\|/g, "\\|")}) |`);
       continue;
     }
     const vs = r.vs ? `${r.vs.verdict}${r.vs.privateMedianDeltaMiB != null ? ` (${signed(r.vs.privateMedianDeltaMiB)} MiB)` : ""}` : "—";
-    lines.push(`| ${r.scenario} | ${fmt(r.startupS)} | ${fmt(r.privateMedianMiB)} | ${fmt(r.privatePeakMiB)} | ${signed(r.recoveryPrivateMiB)} | ${trio(r.threads)} | ${trio(r.handles)} | ${fmt(r.frameMsPeak, 2)} | ${vs} | ${r.result}${r.why.length ? ` (${r.why.join("; ").replace(/\|/g, "\\|")})` : ""}${r.exitedCleanly === false ? " (killed: didn't close)" : ""} |`);
+    lines.push(`| ${r.scenario} | ${fmt(r.startupS)} | ${fmt(r.ramMedianMiB)} | ${fmt(r.ramPeakMiB)} | ${signed(r.recoveryRamMiB)} | ${fmt(r.privateMedianMiB)} | ${fmt(r.privatePeakMiB)} | ${signed(r.recoveryPrivateMiB)} | ${trio(r.threads)} | ${trio(r.handles)} | ${fmt(r.frameMsPeak, 2)} | ${vs} | ${r.result}${r.why.length ? ` (${r.why.join("; ").replace(/\|/g, "\\|")})` : ""}${r.exitedCleanly === false ? " (killed: didn't close)" : ""} |`);
   }
   const fails = rows.filter((r) => r.result === "FAIL").length;
   lines.push("", `**${fails ? "FAIL" : "PASS"}**: ${rows.length - fails} of ${rows.length} passed. Tier A only: sealed, the stream from 127.0.0.1, nothing asked of YouTube.`);
+  lines.push("", `${RAM_LABEL}: the private working set, what is in RAM and noobify's own. ${COMMIT_LABEL}: all it has committed, in RAM or not (the graphics driver's reserves too); the gates and "vs baseline" hold this one. Each is of the scenario's main phase; — where a report hasn't the figure.`);
+  for (const r of rows) if (r.cycles) lines.push("", `${r.scenario}: **${r.cycles.verdict.toUpperCase()}** by ${r.cycles.judgedBy === "privateWsMiB" ? RAM_LABEL : COMMIT_LABEL} (first cycle to last: ${RAM_LABEL} ${signed(r.cycles.ramSlopeMiB)} MiB, ${COMMIT_LABEL} ${signed(r.cycles.commitSlopeMiB)} MiB); its table is in ${r.scenario}.md.`);
   return lines.join("\n");
 }
 
@@ -1499,8 +1782,9 @@ export function matrixMarkdown(rows, { label = null, sha = null } = {}) {
 export async function runMatrix(o, io = console, { measureFn = measure, makeMediaFn = makeMedia, ffmpegFn = findFfmpeg, mediaDir = null } = {}) {
   const log = (...w) => io.error(`[bench-ram] ${w.join(" ")}`);
   fs.mkdirSync(o.outDir, { recursive: true });
-  const needs = o.scenarios.filter((s) => MEDIA.includes(s));
-  const video = needs.some((s) => scenario(s).video);
+  const plan = (s) => scenario(s, { cycles: o.run.cycles });
+  const needs = o.scenarios.filter((s) => plan(s).media);
+  const video = needs.some((s) => plan(s).video);
   let media = null;
   let dir = mediaDir;
   const rows = [];
@@ -1510,7 +1794,7 @@ export async function runMatrix(o, io = console, { measureFn = measure, makeMedi
       media = makeMediaFn(dir, { video, ffmpeg: ffmpegFn(o.run.ffmpeg), videoS: Math.max(30, o.run.activeS * 2 + 10) });
     }
     for (const name of o.scenarios) {
-      const mo = { ...o.run, exe: o.exe, out: path.join(o.outDir, `${name}.json`), scenario: name, plan: scenario(name), media: MEDIA.includes(name) ? media : null };
+      const mo = { ...o.run, exe: o.exe, out: path.join(o.outDir, `${name}.json`), scenario: name, plan: plan(name), media: plan(name).media ? media : null };
       mo.timeoutS = timeoutFor(mo);
       log(`matrix: ${name}`);
       let baseline = null;
@@ -1521,6 +1805,7 @@ export async function runMatrix(o, io = console, { measureFn = measure, makeMedi
       }
       try {
         const report = await measureFn(mo, io);
+        if (report.cycles) fs.writeFileSync(path.join(o.outDir, `${name}.md`), cyclesMarkdown(report.cycles, { label: report.label, sha: report.target?.gitSha }) + "\n");
         rows.push(matrixRow(name, report, { baseline, gates: o.gates, recoveryGates: o.run.recoveryGates }));
       } catch (e) {
         if (e instanceof UsageError) throw e;
@@ -1542,8 +1827,9 @@ export async function runMatrix(o, io = console, { measureFn = measure, makeMedi
 
 const USAGE = `usage:
   node scripts/bench-ram.mjs measure --exe <e2e noobify.exe> --out <report.json> [--soak-s 60] [--settle-s 5]
-       [--interval-ms 500] [--scenario idle|local-media|stream-audio|music-video|mixed-soak|soak|soak-pages|soak-songs|page:<name>]
+       [--interval-ms 500] [--scenario idle|local-media|stream-audio|music-video|mixed-soak|mv-cycles|soak|soak-pages|soak-songs|page:<name>]
        [--baseline-s 5] [--active-s 20] [--recover-s 10] [--ffmpeg <path>]
+       [--cycles 5] [--cycle-play-s 5] [--cycle-settle-s 5] [--cycle-tolerance-mb 5]   (mv-cycles)
        [--max-recovery-mb N] [--max-thread-leak N] [--max-handle-leak N] [--label L] [--sha S]
        [--ready-timeout-s 60] [--quit-timeout-s 15] [--timeout-s N] [--allow-concurrent]
   node scripts/bench-ram.mjs measure --exe <e2e noobify.exe> --out <report.json> --live-stream <https YouTube link>
@@ -1553,11 +1839,27 @@ const USAGE = `usage:
        [--baseline-dir <folder>] [--max-private-delta-mb N] [--max-private-delta-pct N] [--max-drift-mb-per-min N]
        [--warn-at 0.75] [the measure options above, but --scenario and --live-*]
   node scripts/bench-ram.mjs compare --baseline <a.json> --current <b.json> [--phase P]
-       [--max-private-delta-mb N] [--max-private-delta-pct N] [--max-drift-mb-per-min N] [--warn-at 0.75] [--json]`;
+       [--max-private-delta-mb N] [--max-private-delta-pct N] [--max-drift-mb-per-min N] [--warn-at 0.75] [--json]
+
+  With no mode, measure is meant; --bin is another name for --exe:
+  node scripts/bench-ram.mjs --scenario mv-cycles --bin <e2e noobify.exe> --out <report.json>
+
+  Two figures, never one for the other. ${RAM_LABEL}: the private working set
+  (privateWsMiB), what is in RAM and noobify's own. ${COMMIT_LABEL}: all it has committed
+  (privateMiB), in RAM or not, the graphics driver's reserves too; the --max-private-* gates
+  hold this one. Every run starts noobify with --trace and keeps its own mem lines.
+
+  mv-cycles: one sealed noobify, idle, then --cycles times a made-up 1080p music video played
+  --cycle-play-s, let go, settled --cycle-settle-s and measured; says whether what is kept is a
+  one-time plateau or a per-cycle leak (last cycle − first, within --cycle-tolerance-mb or not).
+  About 2 minutes by default. matrix runs it only when --scenarios names it: its default
+  five scenarios, and how long they take, are as they were.`;
 
 /// The exit code: 0 done / pass, 1 a regression or a failed run, 2 a usage error.
 export async function cli(argv, io = console) {
-  const [mode, ...rest] = argv;
+  let [mode, ...rest] = argv;
+  // (Switches with no mode before them: measure.)
+  if (mode && mode.startsWith("--") && mode !== "--help") [mode, rest] = ["measure", argv];
   try {
     if (mode === "measure") {
       const report = await measure(parseMeasure(rest), io);

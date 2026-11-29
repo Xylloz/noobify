@@ -69,9 +69,61 @@ test("samples are summed over the tree and grouped by phase; gone trees are left
 test("noobify's own memory lines are read from trace.log", () => {
   const log = ["   5.01s  repaints by main.rs:1x3", "   5.02s  mem fps 2 in RAM 143 private 201 heaps 98 heap 0 | textures: font 1.0, 3 pictures 0.5 (9 made; largest a 1x1) | loaders: files 0.0, decoded 0.0 | 12 kept threads", "  10.00s  mem fps 0 in RAM 150 private 205 heaps 99 heap 12 | ..."].join("\r\n");
   assert.deepEqual(B.parseTraceMem(log), [
-    { s: 5.02, fps: 2, inRamMiB: 143, privateMiB: 201, heapsMiB: 98, heapMiB: 0 },
+    { s: 5.02, fps: 2, inRamMiB: 143, privateMiB: 201, heapsMiB: 98, heapMiB: 0, fontMiB: 1, pictures: 3, picturesMiB: 0.5, texturesMiB: 1.5, texturesMade: 9, largest: "a 1x1", loaderFilesMiB: 0, loaderDecodedMiB: 0, keptThreads: 12 },
     { s: 10, fps: 0, inRamMiB: 150, privateMiB: 205, heapsMiB: 99, heapMiB: 12 },
   ]);
+});
+
+/// A `mem` line exactly as src/mem.rs's `line` formats it (its format string, lines
+/// 151-164, with main.rs's `trace` prefix `{:7.2}s  `).
+const memLine = (s, { fps = 30, inRam, priv, heaps, heap = 0, font = 2.1, count = 1, pictures, made = 14, largest = "", files = 0, decoded = 0, kept = 9 }) =>
+  `${s.toFixed(2).padStart(7)}s  mem fps ${fps.toFixed(0)} in RAM ${inRam.toFixed(0)} private ${priv.toFixed(0)} heaps ${heaps.toFixed(0)} heap ${heap.toFixed(0)} | textures: font ${font.toFixed(1)}, ${count} pictures ${pictures.toFixed(1)} (${made} made; largest ${largest}) | loaders: files ${files.toFixed(1)}, decoded ${decoded.toFixed(1)} | ${kept} kept threads`;
+
+test("a mem line as src/mem.rs writes it: in RAM, private (commit), heaps and textures are each read as what they are", () => {
+  const text = [
+    "   0.31s  window shown",
+    "  35.02s  repaints by e2e.rs:275x148 app.rs:912x2",
+    memLine(35.02, { fps: 30, inRam: 187.4, priv: 912.6, heaps: 141.2, font: 2.1, count: 2, pictures: 8.3, made: 14, largest: "e2e-music-video 1920x1080=7.9 cover 256x256=0.3", files: 0.4, decoded: 1.3, kept: 9 }),
+    "  35.02s  art waits: none",
+    // No pictures at all: `largest` is empty, and the line still reads.
+    memLine(40.02, { fps: 0, inRam: 151, priv: 905, heaps: 120, font: 2.1, count: 0, pictures: 0, made: 14, largest: "" }),
+  ].join("\n");
+  const [playing, idle] = B.parseTraceMem(text);
+  assert.deepEqual(playing, { s: 35.02, fps: 30, inRamMiB: 187, privateMiB: 913, heapsMiB: 141, heapMiB: 0, fontMiB: 2.1, pictures: 2, picturesMiB: 8.3, texturesMiB: 2.1 + 8.3, texturesMade: 14, largest: "e2e-music-video 1920x1080=7.9 cover 256x256=0.3", loaderFilesMiB: 0.4, loaderDecodedMiB: 1.3, keptThreads: 9 });
+  assert.ok(playing.inRamMiB < playing.privateMiB, "in RAM is the private working set, private all that is committed");
+  assert.deepEqual([idle.s, idle.inRamMiB, idle.pictures, idle.picturesMiB, idle.largest, idle.keptThreads], [40.02, 151, 0, 0, "", 9]);
+  assert.equal(B.parseTraceMem(text).length, 2, "only mem lines");
+});
+
+test("a sample has RAM (WorkingSetPrivate) beside the commit, summed over the tree; privateMiB is as it was", () => {
+  const MiB = 1024 * 1024;
+  const proc = (pid, { ws, priv, pws, handles, threads }) => ({ pid, ppid: 1, name: "noobify", ws: ws * MiB, priv: priv * MiB, paged: priv * MiB, pws: pws == null ? pws : pws * MiB, handles, threads });
+  const s = B.toSample({ t: 1500, root: true, ms: 142, procs: [proc(10, { ws: 300, priv: 900, pws: 180, handles: 700, threads: 40 }), proc(11, { ws: 20, priv: 15, pws: 6, handles: 90, threads: 3 })] }, "soak", 1000);
+  assert.deepEqual([s.privateWsMiB, s.privateMiB, s.workingSetMiB, s.pagedMiB, s.handles, s.threads, s.sampleMs, s.sinceLaunchMs], [186, 915, 320, 915, 790, 43, 142, 500]);
+  assert.deepEqual(s.tree.map((p) => [p.pid, p.privateWsMiB, p.privateMiB]), [[10, 180, 900], [11, 6, 15]]);
+  // A process Windows has no figure for yet (PowerShell says null) counts for nothing; with none at all it is null, not 0.
+  assert.equal(B.toSample({ t: 1, procs: [proc(10, { ws: 300, priv: 900, pws: 180 }), proc(11, { ws: 20, priv: 15, pws: null })] }, "x", 0).privateWsMiB, 180);
+  const old = B.toSample({ t: 1, procs: { pid: 9, ws: MiB, priv: 2 * MiB, paged: 0 } }, "x", 0);
+  assert.deepEqual([old.privateWsMiB, old.handles, old.threads, old.sampleMs, old.privateMiB], [null, null, null, null, 2], "a line of the sampler as it was");
+  // Stats: RAM is one of the metrics; samples without it are left out of it, not counted as 0.
+  assert.deepEqual(B.METRICS, ["privateMiB", "workingSetMiB", "pagedMiB", "privateWsMiB"]);
+  const mk = (t, pws) => B.toSample({ t, procs: [proc(10, { ws: 300, priv: 900, pws })] }, "soak", 0);
+  const { phases } = B.phaseStats([mk(0, undefined), mk(60000, 100), mk(120000, 110), mk(180000, 120)]);
+  assert.equal(phases.soak.samples, 4);
+  assert.deepEqual([phases.soak.metrics.privateWsMiB.min, phases.soak.metrics.privateWsMiB.median, phases.soak.metrics.privateWsMiB.max], [100, 110, 120]);
+  near(phases.soak.metrics.privateWsMiB.driftMiBPerMin, 10);
+  assert.equal(phases.soak.metrics.privateMiB.median, 900);
+  assert.equal(B.phaseStats([mk(0, undefined)]).phases.soak.metrics.privateWsMiB.median, null);
+});
+
+test("the sampler reads WorkingSetPrivate by pid inside its own hidden PowerShell: nothing started, nothing compiled", () => {
+  const ps = B.samplerScript(4242, 500, 60000);
+  assert.match(ps, /Get-CimInstance Win32_PerfRawData_PerfProc_Process[^\n]*"IDProcess=\$_"[^\n]*-Property IDProcess,WorkingSetPrivate/);
+  assert.match(ps, /pws = \$pws\[\$p\.Id\]; handles = \$p\.HandleCount; threads = \$p\.Threads\.Count/);
+  assert.match(ps, /priv = \$p\.PrivateMemorySize64/, "the commit is read as it was");
+  assert.match(ps, /ms = \(\(& \$now\) - \$t\)/);
+  assert.doesNotMatch(ps, /Start-Process|Add-Type|Start-Job|Invoke-Expression|\bcmd\b|\bcsc\b|\b\w+\.exe\b/i, "no process, window or compiler");
+  assert.deepEqual(B.psArgs(ps).slice(0, 5), ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand"]);
 });
 
 // ---------------------------------------------------------------- compare
@@ -160,13 +212,40 @@ test("the Markdown table", () => {
   assert.equal(lines[0], "### noobify RAM: beta.16 @ 012345678 → beta.17 @ 012345678 (phase `idle-soak`)");
   assert.equal(lines[2], "| Metric | Baseline | Current | Δ MiB | Δ % | Gate | Result |");
   assert.equal(lines[3], "|---|---:|---:|---:|---:|---|---|");
-  assert.equal(lines[4], "| Private median (MiB) | 100.0 | 125.0 | +25.0 | +25.0% | ≤ +20 MiB | fail (deltaMiB 25.0 > 20) |");
-  assert.equal(lines[5], "| Private peak (MiB) | 120.0 | 120.0 | 0.0 | 0.0% | ≤ +20 MiB | pass |");
-  assert.equal(lines[8], "| Private drift (MiB/min) | 0.00 | 0.25 | +0.25 | — | ≤ 2 MiB/min | pass |");
-  assert.equal(lines[9], "| Working set drift (MiB/min) | 0.00 | 0.00 | 0.00 | — | — | info |");
+  // (These two reports are of before RAM was read: its rows say so, and the rest is as it was.)
+  assert.equal(lines[4], "| RAM (Task Mgr / PrivateWS) median (MiB) | — | — | — | — | — | info |");
+  assert.equal(lines[5], "| RAM (Task Mgr / PrivateWS) peak (MiB) | — | — | — | — | — | info |");
+  assert.equal(lines[6], "| Commit (Private) median (MiB) | 100.0 | 125.0 | +25.0 | +25.0% | ≤ +20 MiB | fail (deltaMiB 25.0 > 20) |");
+  assert.equal(lines[7], "| Commit (Private) peak (MiB) | 120.0 | 120.0 | 0.0 | 0.0% | ≤ +20 MiB | pass |");
+  assert.equal(lines[10], "| RAM (Task Mgr / PrivateWS) drift (MiB/min) | — | — | — | — | — | info |");
+  assert.equal(lines[11], "| Commit (Private) drift (MiB/min) | 0.00 | 0.25 | +0.25 | — | ≤ 2 MiB/min | pass |");
+  assert.equal(lines[12], "| Working set, shared too, drift (MiB/min) | 0.00 | 0.00 | 0.00 | — | — | info |");
   assert.equal(lines.at(-1), "**REGRESSION**: 1 failed, 0 warned.");
   // Every table row has the same 7 cells.
-  for (const l of lines.slice(2, 10)) assert.equal(l.split("|").length, 9, l);
+  for (const l of lines.slice(2, 13)) assert.equal(l.split("|").length, 9, l);
+});
+
+test("compare: RAM and commit are rows of their own; an old baseline without RAM still compares, by the keys it had", () => {
+  const withRam = (r, med, max, drift = 0) => {
+    r.phases["idle-soak"].metrics.privateWsMiB = { min: med - 5, median: med, p95: max - 1, max, mean: med, driftMiBPerMin: drift };
+    return r;
+  };
+  const gates = { maxPrivateDeltaMb: 20 };
+  // The commit is up 400 MiB (a driver's reserve) while the RAM is up 4: only the commit's gate fails.
+  let cmp = B.compareReports(withRam(report(), 150, 160), withRam(report({ privMed: 500, privMax: 520 }), 154, 190, 0.5), { gates });
+  assert.deepEqual([row(cmp, "ramMedian").baseline, row(cmp, "ramMedian").current, row(cmp, "ramMedian").deltaMiB, row(cmp, "ramMedian").status], [150, 154, 4, "info"]);
+  assert.equal(row(cmp, "ramPeak").deltaMiB, 30);
+  assert.equal(row(cmp, "ramDrift").current, 0.5);
+  assert.deepEqual([row(cmp, "privateMedian").deltaMiB, row(cmp, "privateMedian").status], [400, "fail"]);
+  const md = B.toMarkdown(cmp);
+  assert.ok(md.includes("| RAM (Task Mgr / PrivateWS) median (MiB) | 150.0 | 154.0 | +4.0 | +2.7% | — | info |"), md);
+  assert.ok(md.includes("| Commit (Private) median (MiB) | 100.0 | 500.0 | +400.0 | +400.0% | ≤ +20 MiB | fail (deltaMiB 400.0 > 20) |"), md);
+  // A baseline of before (no privateWsMiB in it) against a run of now: the old keys' rows and gates as ever.
+  cmp = B.compareReports(report(), withRam(report({ privMed: 105, privMax: 125 }), 154, 190), { gates });
+  assert.equal(cmp.verdict, "PASS");
+  assert.deepEqual([row(cmp, "privateMedian").deltaMiB, row(cmp, "privateMedian").status, row(cmp, "privatePeak").status], [5, "pass", "pass"]);
+  assert.deepEqual([row(cmp, "ramMedian").baseline, row(cmp, "ramMedian").current, row(cmp, "ramMedian").deltaMiB], [null, 154, null]);
+  assert.deepEqual(cmp.rows.map((r) => r.key).filter((k) => !k.startsWith("ram")), ["privateMedian", "privatePeak", "workingSetMedian", "workingSetPeak", "privateDrift", "workingSetDrift"], "every key there was");
 });
 
 // ---------------------------------------------------------------- the command line
@@ -339,6 +418,18 @@ test("live: a run is sampled over its tree, closes on quit, and its orphan and p
     assert.ok(priv.median >= 64, `private median ${priv.median} MiB holds the 64 MiB buffer`);
     assert.ok(priv.median < 400, `private median ${priv.median} MiB`);
     assert.ok(phases.soak.metrics.workingSetMiB.median >= 64);
+    // RAM as Windows counts it (WorkingSetPrivate): the 64 MiB buffer is written to, so
+    // it is in RAM; and the private working set is never more than the whole working set.
+    const ram = phases.soak.metrics.privateWsMiB;
+    assert.ok(ram.median >= 64, `RAM (private working set) median ${ram.median} MiB holds the 64 MiB buffer`);
+    assert.ok(ram.median <= phases.soak.metrics.workingSetMiB.max, `RAM ${ram.median} within the working set ${phases.soak.metrics.workingSetMiB.max}`);
+    const soak = r.samples.filter((x) => x.phase === "soak" && x.procs > 0);
+    assert.ok(soak.filter((x) => x.privateWsMiB != null).length >= soak.length - 1, "RAM is read at every sample (but maybe the first of a new process)");
+    assert.ok(soak.every((x) => x.handles > 0 && x.threads > 0), "handles and threads too");
+    // What a sample costs: well under one a second (they are asked for every 250 ms here).
+    const took = B.median(soak.map((x) => x.sampleMs));
+    console.error(`[test] a sample took ${took} ms (median of ${soak.length}; most ${Math.max(...soak.map((x) => x.sampleMs))} ms)`);
+    assert.ok(took > 0 && took < 1000, `a sample took ${took} ms`);
     assert.ok(Math.abs(priv.driftMiBPerMin) < 60, `no leak, drift ${priv.driftMiBPerMin}`);
     assert.ok(r.samples.some((x) => x.tree.some((p) => p.pid === s.kid)), "the child's child is in the tree");
     assert.ok(r.forced.includes(s.kid), "the orphan was killed");
@@ -608,12 +699,16 @@ test("recovery: after stop against before playing, threads and handles leaked sh
     return B.recoveryOf(phases, into.metrics);
   };
   const clean = await run(0);
-  assert.deepEqual(clean.delta, { privateMiB: 0, rssMb: 0, threads: 0, handles: 0 });
+  // (privateWsMiB: RAM, null here as these phases are of before it was read.)
+  assert.deepEqual(clean.delta, { privateMiB: 0, rssMb: 0, threads: 0, handles: 0, privateWsMiB: null });
   assert.deepEqual([clean.peak.threads, clean.peak.handles, clean.peak.frameMs, clean.peak.rssMb], [35, 450, 8.5, 300]);
   assert.deepEqual(B.recoveryVerdict(clean, {}), { status: "info", why: [] });
   assert.equal(B.recoveryVerdict(clean, { maxRecoveryMb: 5, maxThreadLeak: 0, maxHandleLeak: 0 }).status, "pass");
   const leaky = await run(3);
-  assert.deepEqual(leaky.delta, { privateMiB: 12, rssMb: 0, threads: 3, handles: 30 });
+  assert.deepEqual(leaky.delta, { privateMiB: 12, rssMb: 0, threads: 3, handles: 30, privateWsMiB: null });
+  // With RAM read: its own difference, beside the commit's, neither standing in for the other.
+  const both = B.recoveryOf({ baseline: { metrics: { privateMiB: { median: 900 }, privateWsMiB: { median: 150 } } }, recovery: { metrics: { privateMiB: { median: 1300 }, privateWsMiB: { median: 153 } } } }, []);
+  assert.deepEqual([both.delta.privateMiB, both.delta.privateWsMiB, both.privateWsBaselineMiB, both.privateWsRecoveredMiB, both.privateBaselineMiB], [400, 3, 150, 153, 900]);
   const v = B.recoveryVerdict(leaky, { maxRecoveryMb: 10, maxThreadLeak: 2, maxHandleLeak: 50 });
   assert.equal(v.status, "fail");
   assert.deepEqual(v.why, ["private Δ MiB 12.0 > 10", "threads Δ 3.0 > 2"]);
@@ -745,10 +840,10 @@ test("the loopback media server: GET, HEAD, ranges, refusals; on 127.0.0.1 only;
 
 /// A media run's report as measure writes it, built from samples: `recoverBy` MiB of
 /// private memory not given back, `leak` threads and handles, `active` MiB while playing.
-function mediaReport(name, { recoverBy = 0, leak = 0, active = 260 } = {}) {
+function mediaReport(name, { recoverBy = 0, leak = 0, active = 260, ram = true } = {}) {
   const main = name === "idle" ? "idle-soak" : name;
   const samples = [];
-  for (const [phase, v] of [["startup", 150], ["baseline", 180], [main, active], ["stop", 220], ["recovery", 180 + recoverBy]]) for (let i = 0; i < 12; i++) samples.push({ t: samples.length * 500, phase, procs: 1, privateMiB: v, workingSetMiB: v + 40, pagedMiB: v, tree: [] });
+  for (const [phase, v] of [["startup", 150], ["baseline", 180], [main, active], ["stop", 220], ["recovery", 180 + recoverBy]]) for (let i = 0; i < 12; i++) samples.push({ t: samples.length * 500, phase, procs: 1, privateMiB: v, workingSetMiB: v + 40, pagedMiB: v, ...(ram ? { privateWsMiB: v / 2 } : {}), tree: [] });
   const metrics = [
     { label: "baseline", phase: "baseline", rssMb: 200, threads: 30, handles: 400, frameMs: 2 },
     { label: "x", phase: main, rssMb: 300, threads: 36, handles: 460, frameMs: 9.5 },
@@ -786,11 +881,24 @@ test("matrix: each Tier A scenario in turn, one table, summary files, exit 0 whe
     }
     const md = fs.readFileSync(path.join(dir, "out", "summary.md"), "utf8");
     assert.equal(md.trim(), c.out[0].trim());
-    assert.ok(md.includes("| Scenario | Startup (s) | Private median (MiB) | Private peak (MiB) | After stop Δ private (MiB) | Threads before → peak → after | Handles before → peak → after | frame_ms peak | vs baseline | Result |"), md);
-    assert.ok(md.includes("| music-video | 2.5 | 260.0 | 260.0 | 0.0 | 30 → 36 → 30 | 400 → 460 → 400 | 9.50 | — | PASS |"), md);
+    // RAM and the commit, each under its own name, RAM first.
+    assert.ok(md.includes("| Scenario | Startup (s) | RAM (Task Mgr / PrivateWS) median (MiB) | RAM (Task Mgr / PrivateWS) peak (MiB) | After stop Δ RAM (Task Mgr / PrivateWS) (MiB) | Commit (Private) median (MiB) | Commit (Private) peak (MiB) | After stop Δ Commit (Private) (MiB) | Threads before → peak → after | Handles before → peak → after | frame_ms peak | vs baseline (commit) | Result |"), md);
+    assert.ok(md.includes("| music-video | 2.5 | 130.0 | 130.0 | 0.0 | 260.0 | 260.0 | 0.0 | 30 → 36 → 30 | 400 → 460 → 400 | 9.50 | — | PASS |"), md);
+    const table = md.split("\n").filter((l) => l.startsWith("|"));
+    assert.equal(table.length, 7);
+    for (const l of table) assert.equal(l.split("|").length, 15, l);
     assert.match(md, /\*\*PASS\*\*: 5 of 5 passed/);
+    assert.match(md, /RAM \(Task Mgr \/ PrivateWS\): the private working set.*Commit \(Private\): all it has committed/);
     const j = JSON.parse(fs.readFileSync(path.join(dir, "out", "summary.json"), "utf8"));
     assert.equal(j.rows.length, 5);
+    const mv = j.rows.find((r) => r.scenario === "music-video");
+    // The keys a summary.json had are all there with what they held; RAM's are new beside them.
+    assert.deepEqual([mv.privateMedianMiB, mv.privatePeakMiB, mv.recoveryPrivateMiB, mv.startupS, mv.recovery, mv.result], [260, 260, 0, 2.5, "info", "PASS"]);
+    assert.deepEqual([mv.ramMedianMiB, mv.ramPeakMiB, mv.recoveryRamMiB, mv.cycles], [130, 130, 0, null]);
+    // A report of before RAM was read makes a row all the same, RAM shown as not there.
+    const oldRow = B.matrixRow("music-video", mediaReport("music-video", { ram: false }));
+    assert.deepEqual([oldRow.privateMedianMiB, oldRow.ramMedianMiB, oldRow.recoveryRamMiB, oldRow.result], [260, null, null, "PASS"]);
+    assert.ok(B.matrixMarkdown([oldRow]).includes("| music-video | 2.5 | — | — | — | 260.0 | 260.0 | 0.0 |"));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1057,6 +1165,235 @@ $hosts = @(Get-CimInstance Win32_Process -Filter ("ParentProcessId=" + ${B.psPid
 
 test("launch: an exe that isn't there throws, and nothing is left listening for it", { ...live }, () => {
   assert.throws(() => B.launch({ exeWin: "C:\\never\\started-bench-ram.exe" }), /no pid from starting/);
+});
+
+// ---------------------------------------------------------------- mv-cycles
+
+test("plateau or leak: the first cycle's cost is told from what each later cycle adds", () => {
+  // A one-time plateau: the first video costs 40 MiB, the four after it nothing to speak of.
+  let p = B.plateauOrLeak(150, [190, 191, 190.5, 192, 191], 5);
+  assert.deepEqual(p.deltas, [40, 1, -0.5, 1.5, -1]);
+  assert.deepEqual([p.firstDelta, p.slope, p.perCycle, p.verdict], [40, 1, 0.25, "plateau"]);
+  // A per-cycle leak: the same first cost, then 12 MiB more at every cycle.
+  p = B.plateauOrLeak(150, [190, 202, 214, 226, 238], 5);
+  assert.deepEqual(p.deltas, [40, 12, 12, 12, 12]);
+  assert.deepEqual([p.firstDelta, p.slope, p.perCycle, p.verdict], [40, 48, 12, "leak"]);
+  // The two have the same first cycle: only cycle 5 − cycle 1 tells them apart.
+  assert.equal(B.plateauOrLeak(150, [190, 190, 190, 190, 190], 5).firstDelta, B.plateauOrLeak(150, [190, 202, 214, 226, 238], 5).firstDelta);
+  // A small leak under the tolerance at each cycle is still one over five cycles (2 × 4 = 8 > 5).
+  assert.equal(B.plateauOrLeak(150, [190, 192, 194, 196, 198], 5).verdict, "leak");
+  // All given back: flat. At the tolerance exactly: still within it.
+  assert.deepEqual([B.plateauOrLeak(150, [151, 150, 152, 150, 151], 5).verdict, B.plateauOrLeak(150, [150, 150, 150, 150, 155], 5).verdict], ["flat", "flat"]);
+  // Up over the tolerance, but not at every cycle (one step, or noise): not called a leak.
+  p = B.plateauOrLeak(150, [190, 190, 210, 209, 210], 5);
+  assert.deepEqual([p.slope, p.verdict], [20, "grew"]);
+  assert.equal(B.plateauOrLeak(150, [190, 180, 170, 160, 150], 5).verdict, "shrinking");
+  // Counts (handles): whole numbers, their own tolerance.
+  assert.deepEqual([B.plateauOrLeak(400, [420, 421, 420, 422, 420], 8).verdict, B.plateauOrLeak(400, [420, 440, 460, 480, 500], 8).verdict], ["plateau", "leak"]);
+  // Not measured: one cycle only, or a cycle without the figure.
+  assert.equal(B.plateauOrLeak(150, [190], 5).verdict, "n/a");
+  p = B.plateauOrLeak(150, [190, null, 190, 190, 190], 5);
+  assert.deepEqual([p.verdict, p.slope, p.deltas], ["n/a", null, [40, null, null, 0, 0]]);
+  assert.equal(B.plateauOrLeak(null, [190, 190, 190], 5).verdict, "flat", "no baseline: the first cycle's cost is unknown, the slope is not");
+});
+
+/// An mv-cycles run against the fake: its steps run, then a report built from samples
+/// as the sampler would give them. `leakMiB` more RAM and commit, and `leakHandles`
+/// more handles, are kept at every cycle; the first video costs 40 MiB of RAM and 400
+/// of commit once (a driver's reserve), whatever the cycle.
+async function cycleRun({ leakMiB = 0, leakHandles = 0, cycles = 5, pictures = 150, args = [] } = {}) {
+  const ctx = fakeRun();
+  let plays = 0;
+  let traceText = "";
+  let t = 0;
+  let extraHandles = 0;
+  const send = ctx.send;
+  ctx.send = (line) => {
+    if (line.startsWith("playvideo ")) plays++;
+    if (line === "video off") {
+      ctx.sent.push(line);
+      ctx.say(`> ${line}`);
+      extraHandles = plays * leakHandles;
+      return ctx.say(`video off ${pictures}`);
+    }
+    if (line === "metrics") {
+      ctx.sent.push(line);
+      return ctx.say(`metrics rss_mb=200.0 threads=30 handles=${400 + (plays ? 20 : 0) + extraHandles} frame_ms=2.25`);
+    }
+    send(line);
+  };
+  const ram = () => 150 + (plays ? 40 : 0) + plays * leakMiB;
+  const commit = () => 500 + (plays ? 400 : 0) + plays * leakMiB;
+  // (noobify writes a mem line every 5 s: here, one more each time the log is read.)
+  ctx.trace = () => (traceText += memLine((t += 5), { inRam: ram(), priv: commit(), heaps: 100 + plays * leakMiB, font: 2, count: plays ? 1 : 0, pictures: plays ? 0.5 : 0, made: 10 + plays }) + "\n");
+  const samples = [];
+  ctx.setPhase = (n) => {
+    ctx.phases.push(n);
+    const playing = n.startsWith("play-");
+    for (let i = 0; i < 4; i++) samples.push({ t: samples.length * 500, phase: n, procs: 1, privateMiB: commit() + (playing ? 60 : 0), workingSetMiB: ram() + 80, pagedMiB: commit(), privateWsMiB: ram() + (playing ? 90 : 0), handles: 400, threads: 30, sampleMs: 140, tree: [] });
+  };
+  const o = B.parseMeasure(["--exe", "n.exe", "--out", "r.json", "--scenario", "mv-cycles", "--cycles", String(cycles), ...args]);
+  const into = await B.runSteps(B.stepsFor(o, M), ctx);
+  const r = B.buildReport({ o, target: { gitSha: "abcdef0123456789" }, args: ["--offscreen", "--trace", ...o.plan.args], result: { samples, readyMs: 2000, firstSampleMs: 700, exitedCleanly: true, forced: [], leftAlive: [], tempDeleted: true, errorLines: [], ...into } });
+  return { ctx, o, into, r };
+}
+
+test("mv-cycles: one sealed noobify, a baseline, then 5 times play → video off → settle → snapshot", async () => {
+  const { ctx, o, into, r } = await cycleRun();
+  assert.deepEqual(o.plan, { args: [], phase: "settled-5", media: true, video: true, stream: false, cycles: 5 });
+  assert.deepEqual([o.cycles, o.cyclePlayS, o.cycleSettleS, o.cycleToleranceMb], [5, 5, 5, 5]);
+  assert.ok(!o.plan.args.includes("--net") && !ctx.sent.some((l) => /youtube|https?:/.test(l)), "sealed: nothing asked of YouTube, no link at all");
+  // One process: nothing in the steps starts or stops noobify, and the same video file each time.
+  assert.equal(ctx.sent.filter((l) => l === `playvideo 1920x1080@30 ${M.video}`).length, 5);
+  assert.equal(ctx.sent.filter((l) => l === "video off").length, 5);
+  assert.ok(!ctx.sent.some((l) => /^(quit|playfiles|playurl|stop)\b/.test(l)), "no song under it: the baseline is noobify idle");
+  const want = ["baseline"];
+  for (let n = 1; n <= 5; n++) want.push(`play-${n}`, `settle-${n}`, `settled-${n}`);
+  assert.deepEqual(ctx.phases, [...want, "recovery"]);
+  // In each cycle: started, a picture shown, played, let go, settled, then measured; in that order.
+  const steps = B.stepsFor(o, M);
+  const at = (f) => steps.findIndex(f);
+  const [shows, played, off, settle, measured, mem] = [at((s) => s.name === "video-shows-3"), at((s) => s.metrics === "play-3"), at((s) => s.name === "video-off-3"), at((s) => s.phase === "settle-3"), at((s) => s.metrics === "settled-3"), at((s) => s.traceMem === "settled-3")];
+  assert.ok(shows < played && played < off && off < settle && settle < measured && measured < mem, [shows, played, off, settle, measured, mem].join());
+  assert.equal(steps[shows].optional, undefined, "a video that shows no picture fails the run");
+  assert.deepEqual([steps[shows + 1], steps[settle + 1]], [{ hold: 5000 }, { hold: 5000 }], "5 s played, 5 s settled");
+  assert.deepEqual(B.mvCycleSteps(M, D, { cycles: 2, playS: 3, settleS: 7 }).filter((s) => s.hold != null).map((s) => s.hold), [1000, 3000, 7000, 2000, 3000, 7000, 2000, 1000]);
+  // What was kept: metrics and a mem line for the baseline and each cycle.
+  assert.deepEqual(into.metrics.map((m) => m.label).filter((l) => !l.startsWith("play-")), ["baseline", "settled-1", "settled-2", "settled-3", "settled-4", "settled-5", "recovered"]);
+  assert.deepEqual(into.traceMem.map((m) => [m.label, m.phase]), [["baseline", "baseline"], ...[1, 2, 3, 4, 5].map((n) => [`settled-${n}`, `settled-${n}`])]);
+  assert.deepEqual(into.notes, []);
+  assert.deepEqual([r.run.scenario, r.run.mainPhase, r.run.cycles, r.run.net, r.run.args], ["mv-cycles", "settled-5", 5, false, ["--offscreen", "--trace"]]);
+  assert.deepEqual(r.run.samplerMs, { median: 140, p95: 140, max: 140 });
+  assert.equal(r.video.length, 5, "each cycle's video as status said it");
+  // --cycles and the waits can be set; fewer than 2 cycles can't tell anything.
+  const three = B.parseMeasure(["--exe", "n.exe", "--out", "r.json", "--scenario", "mv-cycles", "--cycles", "3", "--cycle-play-s", "8", "--cycle-settle-s", "6", "--cycle-tolerance-mb", "2"]);
+  assert.deepEqual([three.plan.phase, three.plan.cycles, three.cyclePlayS, three.cycleSettleS, three.cycleToleranceMb], ["settled-3", 3, 8, 6, 2]);
+  assert.ok(three.timeoutS >= 5 + 3 * (8 + 6 + 10) + 10, `time for it all: ${three.timeoutS}`);
+  assert.throws(() => B.parseMeasure(["--exe", "n.exe", "--out", "r.json", "--scenario", "mv-cycles", "--cycles", "1"]), /--cycles wants a number \(whole\) ≥ 2/);
+  // No trace.log (or no new line in time) is noted, and the run goes on.
+  const quiet = fakeRun();
+  const q = await B.runSteps([{ phase: "baseline" }, { traceMem: "baseline", timeoutMs: 30 }], quiet);
+  assert.deepEqual([q.traceMem, q.notes], [[], ['no mem line in trace.log for "baseline"']]);
+});
+
+test("mv-cycles: snapshots, per-cycle deltas and cycle 5 − cycle 1 tell a one-time plateau from a per-cycle leak", async () => {
+  const plateau = (await cycleRun()).r.cycles;
+  assert.deepEqual([plateau.cycles, plateau.toleranceMiB, plateau.judgedBy, plateau.verdict, plateau.notPlayed], [5, 5, "privateWsMiB", "plateau", []]);
+  assert.deepEqual(plateau.baseline, { label: "baseline", cycle: 0, privateWsMiB: 150, privateMiB: 500, workingSetMiB: 230, handles: 400, threads: 30, rssMb: 200, trace: { s: 10, inRamMiB: 150, privateMiB: 500, heapsMiB: 100, texturesMiB: 2, fontMiB: 2, pictures: 0, picturesMiB: 0, texturesMade: 10 }, picturesShown: null });
+  assert.deepEqual(plateau.snapshots.map((s) => [s.label, s.cycle, s.privateWsMiB, s.privateMiB, s.handles, s.trace.inRamMiB, s.trace.heapsMiB, s.trace.texturesMiB, s.picturesShown]), [1, 2, 3, 4, 5].map((n) => [`settled-${n}`, n, 190, 900, 420, 190, 100, 2.5, 150]));
+  // RAM: +40 once. Commit: +400 once (a reserve, not RAM). Neither grows after: a plateau, each by its own figure.
+  const fig = (c, k) => [c.figures[k].firstDelta, c.figures[k].slope, c.figures[k].perCycle, c.figures[k].verdict];
+  assert.deepEqual(fig(plateau, "privateWsMiB"), [40, 0, 0, "plateau"]);
+  assert.deepEqual(fig(plateau, "privateMiB"), [400, 0, 0, "plateau"]);
+  assert.deepEqual(plateau.figures.privateWsMiB.deltas, [40, 0, 0, 0, 0]);
+  assert.deepEqual(fig(plateau, "handles"), [20, 0, 0, "plateau"]);
+  assert.deepEqual(fig(plateau, "threads"), [0, 0, 0, "flat"]);
+  assert.deepEqual(fig(plateau, "traceInRamMiB"), [40, 0, 0, "plateau"]);
+  assert.deepEqual(fig(plateau, "traceHeapsMiB"), [0, 0, 0, "flat"]);
+  assert.deepEqual(fig(plateau, "traceTexturesMiB"), [0.5, 0, 0, "flat"]);
+  assert.deepEqual(Object.keys(plateau.figures), B.CYCLE_FIGURES.map((f) => f.key));
+
+  // 12 MiB and 10 handles kept at every cycle: the same first cycle, another verdict.
+  const leak = (await cycleRun({ leakMiB: 12, leakHandles: 10 })).r.cycles;
+  assert.equal(leak.verdict, "leak");
+  assert.deepEqual(leak.snapshots.map((s) => s.privateWsMiB), [202, 214, 226, 238, 250]);
+  assert.deepEqual(fig(leak, "privateWsMiB"), [52, 48, 12, "leak"]);
+  assert.deepEqual(leak.figures.privateWsMiB.deltas, [52, 12, 12, 12, 12]);
+  assert.deepEqual(fig(leak, "privateMiB"), [412, 48, 12, "leak"]);
+  assert.deepEqual(fig(leak, "handles"), [30, 40, 10, "leak"]);
+  assert.deepEqual(fig(leak, "traceHeapsMiB"), [12, 48, 12, "leak"]);
+  // A leak under the tolerance over the whole run is within it; a tighter tolerance finds it.
+  assert.equal((await cycleRun({ leakMiB: 1 })).r.cycles.verdict, "plateau");
+  assert.equal((await cycleRun({ leakMiB: 1, args: ["--cycle-tolerance-mb", "2"] })).r.cycles.verdict, "leak");
+  // A video that showed no pictures measured nothing: said, not passed off as a plateau.
+  const none = (await cycleRun({ pictures: 0 })).r.cycles;
+  assert.deepEqual([none.verdict, none.notPlayed, none.snapshots[0].picturesShown], ["invalid", [1, 2, 3, 4, 5], 0]);
+  // RAM not read (an old Windows): judged by the commit, and it says so.
+  const noRam = B.cyclesOf({ phases: Object.fromEntries(["baseline", "settled-1", "settled-2"].map((p, i) => [p, { metrics: { privateMiB: { median: 500 + (i ? 400 : 0) } } }])), events: [1, 2].map((n) => ({ name: `video-off-${n}`, line: "video off 90" })), cycles: 2 });
+  assert.deepEqual([noRam.judgedBy, noRam.verdict, noRam.figures.privateWsMiB.verdict, noRam.figures.handles.verdict], ["privateMiB", "plateau", "n/a", "n/a"]);
+  // Other scenarios have no cycles.
+  assert.equal(mediaReport("music-video").cycles, null);
+});
+
+test("mv-cycles: its table names RAM and commit apart, and says plateau or leak in words", async () => {
+  const { r } = await cycleRun();
+  const md = B.cyclesMarkdown(r.cycles, { label: "beta.18", sha: r.target.gitSha });
+  const lines = md.split("\n");
+  assert.equal(lines[0], "### noobify music video cycles: beta.18 @ abcdef012 (5 × play → video off → settle, one noobify, sealed)");
+  assert.equal(lines[2], "| Snapshot | RAM (Task Mgr / PrivateWS) MiB | Δ | Commit (Private) MiB | Δ | Handles | Δ | Threads | noobify's own: in RAM | heaps | textures | Pictures shown |");
+  assert.equal(lines[4], "| baseline (idle) | 150.0 | — | 500.0 | — | 400 | — | 30 | 150 | 100 | 2.0 | — |");
+  assert.equal(lines[5], "| after cycle 1 | 190.0 | +40.0 | 900.0 | +400.0 | 420 | +20 | 30 | 190 | 100 | 2.5 | 150 |");
+  assert.equal(lines[9], "| after cycle 5 | 190.0 | 0.0 | 900.0 | 0.0 | 420 | 0 | 30 | 190 | 100 | 2.5 | 150 |");
+  for (const l of lines.slice(2, 10)) assert.equal(l.split("|").length, 14, l);
+  assert.equal(lines[11], "| Figure | First cycle − baseline (one-time) | Cycle 5 − cycle 1 (slope) | Per cycle | Tolerance | Verdict |");
+  assert.equal(lines[13], "| RAM (Task Mgr / PrivateWS) MiB | +40.0 | 0.0 | 0.00 | ±5 | plateau |");
+  assert.equal(lines[14], "| Commit (Private) MiB | +400.0 | 0.0 | 0.00 | ±5 | plateau |");
+  assert.equal(lines[15], "| Handles | +20 | 0 | 0.00 | ±8 | plateau |");
+  assert.equal(lines.at(-1), "**PLATEAU** by RAM (Task Mgr / PrivateWS): a one-time plateau: the first video costs it once, later cycles add nothing beyond the tolerance.");
+  const leak = B.cyclesMarkdown((await cycleRun({ leakMiB: 12 })).r.cycles);
+  assert.ok(leak.includes("| RAM (Task Mgr / PrivateWS) MiB | +52.0 | +48.0 | +12.00 | ±5 | leak |"), leak);
+  assert.match(leak, /\*\*LEAK\*\* by RAM \(Task Mgr \/ PrivateWS\): a per-cycle leak: every cycle after the first kept more\.$/);
+  assert.match(B.cyclesMarkdown((await cycleRun({ pictures: 1 })).r.cycles), /\*\*INVALID\*\*.*no pictures were shown in cycle 1, 2, 3, 4, 5\.$/);
+});
+
+test("mv-cycles runs by itself or when matrix is told to; matrix's own five are as they were; --bin and no mode", async () => {
+  assert.deepEqual(B.TIER_A, ["idle", "local-media", "stream-audio", "music-video", "mixed-soak"]);
+  assert.deepEqual(B.parseMatrix(["--exe", "n.exe", "--out-dir", "o"]).scenarios, B.TIER_A, "not in the default matrix");
+  assert.deepEqual(B.parseMatrix(["--bin", "n.exe", "--out-dir", "o", "--scenarios", "idle,mv-cycles", "--cycles", "3"]).scenarios, ["idle", "mv-cycles"]);
+  assert.throws(() => B.parseMatrix(["--exe", "n.exe", "--out-dir", "o", "--scenarios", "live-stream"]), /Tier A only/);
+  // --bin is --exe; both at once is refused.
+  assert.equal(B.parseMeasure(["--bin", "b.exe", "--out", "r.json", "--scenario", "mv-cycles"]).exe, "b.exe");
+  assert.throws(() => B.parseMeasure(["--bin", "b.exe", "--exe", "c.exe", "--out", "r.json"]), /same switch/);
+  // With no mode it is measure (here it stops at the exe that isn't there: exit 2, nothing started).
+  const c = capture();
+  assert.equal(await B.cli(["--scenario", "mv-cycles", "--bin", path.join(os.tmpdir(), "no-such-noobify.exe"), "--out", path.join(os.tmpdir(), "never.json")], c.io), 2);
+  if (B.canRunWindows) assert.match(c.err.join("\n"), /no exe at .*no-such-noobify\.exe/);
+  const h = capture();
+  assert.equal(await B.cli(["--help"], h.io), 0);
+  assert.match(h.out.join("\n"), /--scenario mv-cycles --bin/);
+  assert.match(h.out.join("\n"), /matrix runs it only when --scenarios names it/);
+  assert.match(h.out.join("\n"), /RAM \(Task Mgr \/ PrivateWS\): the private working set[\s\S]*Commit \(Private\): all it has committed/);
+  // In a matrix: one noobify for it, the video made, its own table beside summary.md.
+  const dir = tmp();
+  try {
+    const o = B.parseMatrix(["--exe", "n.exe", "--out-dir", path.join(dir, "out"), "--scenarios", "idle,mv-cycles"]);
+    const seen = [];
+    let made = null;
+    const io = capture();
+    const code = await B.runMatrix(o, io.io, {
+      mediaDir: path.join(dir, "media"),
+      ffmpegFn: () => "ffmpeg",
+      makeMediaFn: (d, opts) => ((made = opts), { files: {}, win: { songA: "A", songB: "B", video: "V", stream: "S" } }),
+      measureFn: async (mo) => (seen.push(mo), mo.scenario === "idle" ? mediaReport("idle") : (await cycleRun({ leakMiB: 12 })).r),
+    });
+    assert.equal(code, 0, "a leak is said, it is not a gate");
+    assert.deepEqual(seen.map((m) => [m.scenario, m.plan.phase, m.media != null]), [["idle", "idle-soak", false], ["mv-cycles", "settled-5", true]]);
+    assert.equal(made.video, true);
+    assert.ok(seen[1].timeoutS >= 5 + 5 * 20 + 10, `time for five cycles: ${seen[1].timeoutS}`);
+    const md = fs.readFileSync(path.join(dir, "out", "summary.md"), "utf8");
+    // (After the last cycle against the idle baseline: the one-time 40 and 400, and 5 × 12 leaked.)
+    assert.ok(md.includes("| mv-cycles | 2.0 | 250.0 | 250.0 | +100.0 | 960.0 | 960.0 | +460.0 |"), md);
+    assert.match(md, /mv-cycles: \*\*LEAK\*\* by RAM \(Task Mgr \/ PrivateWS\) \(first cycle to last: RAM \(Task Mgr \/ PrivateWS\) \+48\.0 MiB, Commit \(Private\) \+48\.0 MiB\); its table is in mv-cycles\.md\./);
+    assert.match(fs.readFileSync(path.join(dir, "out", "mv-cycles.md"), "utf8"), /\| after cycle 5 \| 250\.0 \| \+12\.0 \|/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("PowerShell is only ever started hidden, through psArgs; nothing is started from inside it but the WSL launch, hidden", () => {
+  const src = fs.readFileSync(path.join(HERE, "bench-ram.mjs"), "utf8");
+  // Every line that starts powershell.exe: psArgs (-NoProfile -WindowStyle Hidden, the script encoded) and windowsHide.
+  const starts = src.split("\n").filter((l) => /"powershell(\.exe)?"/i.test(l));
+  assert.equal(starts.length, 2, starts.join("\n"));
+  for (const l of starts) assert.match(l, /^(?=.*\b(?:spawn|execFileSync)\("powershell\.exe", psArgs\()(?=.*windowsHide: true)/, l);
+  assert.deepEqual(B.psArgs("1").slice(0, 4), ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden"]);
+  assert.doesNotMatch(src, /pwsh|cmd\.exe|\bshell: true|\bexecSync\(|[^.\w]exec\(/, "no other shell");
+  // Start-Process: one, the WSL launch, with -WindowStyle Hidden on its own line; none in the sampler.
+  const sp = src.split("\n").filter((l) => /Start-Process/.test(l) && !/^\s*\/\//.test(l));
+  assert.equal(sp.length, 1, sp.join("\n"));
+  assert.match(sp[0], /Start-Process -FilePath .* -WindowStyle Hidden -PassThru/);
+  assert.doesNotMatch(src, /Add-Type|Start-Job|-WindowStyle (?!Hidden)/, "nothing compiled, no job, no other window style");
+  assert.doesNotMatch(B.samplerScript(1, 500, 1000), /Start-Process/);
 });
 
 test("every child process bench-ram.mjs starts is started hidden", () => {
