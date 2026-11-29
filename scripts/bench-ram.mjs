@@ -120,7 +120,14 @@ export function phaseStats(samples) {
   const live = samples.filter((s) => s.procs > 0);
   const group = (list) => {
     const ts = list.map((s) => s.t);
-    const out = { samples: list.length, durationS: list.length ? (Math.max(...ts) - Math.min(...ts)) / 1000 : 0, maxProcs: list.reduce((a, s) => Math.max(a, s.procs), 0), metrics: {} };
+    // (A loop, not Math.max(...ts): a long soak has more samples than a call takes arguments.)
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (const t of ts) {
+      if (t < lo) lo = t;
+      if (t > hi) hi = t;
+    }
+    const out = { samples: list.length, durationS: list.length ? (hi - lo) / 1000 : 0, maxProcs: list.reduce((a, s) => Math.max(a, s.procs), 0), metrics: {} };
     for (const m of METRICS) out.metrics[m] = describe(ts, list.map((s) => s[m]));
     return out;
   };
@@ -270,7 +277,23 @@ export function psArgs(script) {
 export function psSync(script, timeout = 60_000) {
   return execFileSync("powershell.exe", psArgs(`${script}\nexit 0`),{ windowsHide: true, timeout, stdio: ["ignore", "pipe", "pipe"] }).toString();
 }
-export const psQuote = (s) => `'${String(s).replace(/'/g, "''")}'`;
+/// `s` as a PowerShell expression that gives it back as it is. Not a quoted string:
+/// PowerShell 5.1 also ends a '…' string at Unicode quotes (‘ ’ ‚ ‛), so the text goes
+/// in as Base64, which holds nothing PowerShell reads as code.
+export function psQuote(s) {
+  const b64 = Buffer.from(String(s), "utf8").toString("base64");
+  return `([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}')))`;
+}
+
+/// The name of an environment variable a run is given: letters, digits and `_`.
+export const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/// Pids as a PowerShell list: whole numbers above 0 only, never anything else.
+export function psPids(pids) {
+  const bad = pids.filter((p) => !Number.isInteger(p) || p <= 0);
+  if (bad.length) throw new TypeError(`not pids: ${bad.map((p) => JSON.stringify(p)).join(", ")}`);
+  return pids.join(",");
+}
 
 /// One Windows command line out of `args` (CommandLineToArgvW's rules).
 export function winCommandLine(args) {
@@ -362,9 +385,10 @@ while ((& $now) -lt $deadline) {
 /// also hides its own window (for a console program; noobify is started without it, as
 /// features-e2e does). Its pid.
 export function launch({ exeWin, args = [], env = {}, hidden = false }) {
+  for (const k of Object.keys(env)) if (!ENV_NAME.test(k)) throw new UsageError(`not an environment variable's name: ${JSON.stringify(k)}`);
   const sets = Object.entries(env)
-    .map(([k, v]) => `$env:${k} = ${psQuote(v)}`)
-    .join("; ");
+    .map(([k, v]) => `Set-Item -LiteralPath ('Env:' + ${psQuote(k)}) -Value ${psQuote(v)}`)
+    .join("\n");
   const argList = args.length ? ` -ArgumentList ${psQuote(winCommandLine(args))}` : "";
   const script = `$ErrorActionPreference = 'Stop'
 Get-ChildItem Env: | Where-Object { $_.Name -like 'NOOBIFY_*' } | ForEach-Object { Remove-Item -LiteralPath ("Env:" + $_.Name) }
@@ -377,18 +401,22 @@ $p = Start-Process -FilePath ${psQuote(exeWin)}${argList}${hidden ? " -WindowSty
 }
 
 /// Kills, by force, each of `targets` ({pid, path}) still alive whose exe is still
-/// `path` (so a pid Windows gave to something else is left alone), with its tree.
+/// `path` and that started at `notBeforeMs` (ms since 1970) or later, give or take 2 s
+/// for clocks (so a pid Windows gave to something else is left alone), with its tree.
 /// `killed`: those it killed; `left`: those of them still alive after.
-export function killSync(targets) {
-  const list = targets.filter((t) => t.pid && t.path);
+export function killSync(targets, notBeforeMs) {
+  if (!Number.isFinite(notBeforeMs)) throw new TypeError("killSync needs the time the run was started");
+  const list = targets.filter((t) => Number.isInteger(t.pid) && t.pid > 0 && t.path);
   if (!list.length) return { killed: [], left: [] };
-  const items = list.map((t) => `@{ pid = ${Number(t.pid)}; path = ${psQuote(t.path)} }`).join(", ");
+  const items = list.map((t) => `@{ pid = ${psPids([t.pid])}; path = ${psQuote(t.path)} }`).join(", ");
   const script = `$ErrorActionPreference = 'SilentlyContinue'
 $ts = @(${items})
+$nb = [DateTimeOffset]::FromUnixTimeMilliseconds(${Math.floor(notBeforeMs) - 2000}).UtcDateTime
 $hit = @()
 foreach ($t in $ts) {
   $p = Get-Process -Id $t.pid
-  if ($p -and $p.Path -and ($p.Path -ieq $t.path)) { $hit += $t; [Console]::Out.WriteLine("K " + $t.pid); & taskkill.exe /PID $t.pid /T /F 2>&1 | Out-Null }
+  $began = $null; if ($p) { $began = $p.StartTime }
+  if ($p -and $p.Path -and ($p.Path -ieq $t.path) -and $began -and ($began.ToUniversalTime() -ge $nb)) { $hit += $t; [Console]::Out.WriteLine("K " + $t.pid); & taskkill.exe /PID $t.pid /T /F 2>&1 | Out-Null }
 }
 if ($hit.Count -gt 0) { Start-Sleep -Milliseconds 300 }
 foreach ($t in $hit) { $p = Get-Process -Id $t.pid; if ($p -and $p.Path -ieq $t.path) { [Console]::Out.WriteLine("L " + $t.pid) } }`;
@@ -404,7 +432,7 @@ foreach ($t in $hit) { $p = Get-Process -Id $t.pid; if ($p -and $p.Path -ieq $t.
 /// Which of `pids` are alive (for tests and checks).
 export function aliveSync(pids) {
   if (!pids.length) return [];
-  const out = psSync(`$ErrorActionPreference='SilentlyContinue'; foreach ($id in @(${pids.map(Number).join(",")})) { if (Get-Process -Id $id) { [Console]::Out.WriteLine($id) } }`);
+  const out = psSync(`$ErrorActionPreference='SilentlyContinue'; foreach ($id in @(${psPids(pids)})) { if (Get-Process -Id $id) { [Console]::Out.WriteLine($id) } }`);
   return out.split(/\s+/).filter(Boolean).map(Number);
 }
 
@@ -460,6 +488,7 @@ export async function runMeasurement(o) {
   let sampler = null;
   let pid = null;
   let cleaned = false;
+  let launchedAt = null;
   const result = { pid: null, readyMs: null, firstSampleMs: null, exitedCleanly: false, forced: [], leftAlive: [], tempDeleted: false, errorLines: [], samples };
 
   const cleanupSync = () => {
@@ -473,7 +502,7 @@ export async function runMeasurement(o) {
     }
     if (pid) {
       const targets = [{ pid, path: o.exeWin }, ...[...seen].filter(([p]) => p !== pid).map(([p, exe]) => ({ pid: p, path: exe }))];
-      const { killed, left } = killSync(targets);
+      const { killed, left } = killSync(targets, launchedAt);
       result.forced = killed;
       result.leftAlive = left;
     }
@@ -495,7 +524,7 @@ export async function runMeasurement(o) {
     }
   };
   try {
-    const launchedAt = Date.now();
+    launchedAt = Date.now();
     pid = launch({ exeWin: o.exeWin, args: o.args, env: o.env, hidden: o.hidden });
     result.pid = pid;
     seen.set(pid, o.exeWin);
@@ -512,7 +541,7 @@ export async function runMeasurement(o) {
         return;
       }
       rootAlive = !!line.root;
-      for (const p of [line.procs ?? []].flat().filter(Boolean)) if (p.path) seen.set(p.pid, p.path);
+      for (const p of [line.procs ?? []].flat().filter(Boolean)) if (p.path && Number.isInteger(p.pid) && p.pid > 0) seen.set(p.pid, p.path);
       samples.push(toSample(line, phase, launchedAt));
     });
 

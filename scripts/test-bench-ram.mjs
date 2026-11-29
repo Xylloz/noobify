@@ -230,7 +230,6 @@ test("Windows command lines quote what needs it", () => {
   assert.equal(B.winCommandLine(['say "hi"']), '"say \\"hi\\""');
   assert.equal(B.winCommandLine(["C:\\dir with space\\"]), '"C:\\dir with space\\\\"');
   assert.equal(B.winCommandLine([""]), '""');
-  assert.equal(B.psQuote("it's"), "'it''s'");
 });
 
 test("an exe is refused when missing, inside %TEMP%, or not an e2e build", () => {
@@ -413,5 +412,82 @@ await B.runMeasurement(opts);`);
     assert.equal(fs.existsSync(runDir), false);
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------- PowerShell, as it reads what is given it
+
+test("psQuote is Base64, and a list of pids takes whole numbers only", () => {
+  const q = B.psQuote("it's ’ $(x)");
+  assert.match(q, /^\(\[Text\.Encoding\]::UTF8\.GetString\(\[Convert\]::FromBase64String\('[A-Za-z0-9+/=]*'\)\)\)$/);
+  assert.equal(Buffer.from(q.match(/'([^']*)'/)[1], "base64").toString("utf8"), "it's ’ $(x)");
+  assert.equal(B.psPids([1, 22, 333]), "1,22,333");
+  for (const bad of [NaN, 0, -1, 1.5, "12", "1);Write-Output x;(", null, undefined, Infinity]) assert.throws(() => B.psPids([4, bad]), TypeError, String(bad));
+  assert.throws(() => B.aliveSync([Number("x")]), TypeError);
+  assert.throws(() => B.killSync([{ pid: 1, path: "C:\\x.exe" }]), /time the run was started/);
+  // A pid that isn't one is never put in a script at all.
+  assert.deepEqual(B.killSync([{ pid: "1); Write-Output x; (", path: "C:\\x.exe" }, { pid: NaN, path: "C:\\x.exe" }], Date.now()), { killed: [], left: [] });
+});
+
+test("an environment variable's name must be one, before anything is started", () => {
+  for (const k of ["A;B", "A B", "1A", "A=B", "A$(x)", "", "A’;Write-Output INJECTED;’", "Env:A", "A-B"]) {
+    assert.throws(() => B.launch({ exeWin: "C:\\never\\started.exe", env: { [k]: "x" } }), B.UsageError, JSON.stringify(k));
+  }
+  for (const k of ["APPDATA", "LOCALAPPDATA", "_X", "BENCH_TEST_OUT", "a1"]) assert.match(k, B.ENV_NAME);
+});
+
+test("text with quotes of every kind (Unicode ones too) comes back from PowerShell as it was, run as nothing", { ...live, timeout: 60_000 }, () => {
+  const nasty = [
+    "\u2019; Write-Output INJECTED; \u2019",
+    "\u2018; Write-Output INJECTED; \u2018",
+    "\u201a; Write-Output INJECTED; \u201b",
+    "'; Write-Output INJECTED; '",
+    '"; Write-Output INJECTED; "',
+    "$(Write-Output INJECTED)",
+    "`n`$x; Write-Output INJECTED",
+    "line\nWrite-Output INJECTED\r\nend",
+    "C:\\Program Files\\nöobify ✓\\noobify.exe",
+    "",
+  ];
+  // Each one written back between markers; anything that ran would print INJECTED on its own.
+  const script = `[Console]::OutputEncoding = [Text.Encoding]::UTF8\n` + nasty.map((s, i) => `[Console]::Out.Write('<' + ${i} + '>' + ${B.psQuote(s)} + '</>')`).join("\n");
+  const out = B.psSync(script);
+  const back = [...out.matchAll(/<(\d+)>([\s\S]*?)<\/>/g)].map((m) => m[2]);
+  assert.deepEqual(back, nasty);
+  assert.equal(out.replace(/<(\d+)>([\s\S]*?)<\/>/g, "").trim(), "", `nothing else printed: ${JSON.stringify(out)}`);
+  // As an argument and as a hashtable's value, as launch and killSync use it.
+  const used = B.psSync(`[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$h = @{ path = ${B.psQuote(nasty[0])} }
+Set-Item -LiteralPath ('Env:' + ${B.psQuote("BENCH_Q")}) -Value ${B.psQuote(nasty[1])}
+[Console]::Out.Write((Write-Output -InputObject ${B.psQuote(nasty[2])}) + '|' + $h.path + '|' + $env:BENCH_Q)`);
+  assert.equal(used, `${nasty[2]}|${nasty[0]}|${nasty[1]}`);
+});
+
+test("live: an environment value with Unicode quotes reaches the run as it is", { ...live, timeout: 60_000 }, async () => {
+  const work = tmp();
+  try {
+    const said = path.join(work, "said.txt");
+    const value = "\u2019; Write-Output INJECTED; \u2019 '\"$(x)";
+    const pid = B.launch({ exeWin: process.execPath, args: ["-e", `require("fs").writeFileSync(process.env.BENCH_TEST_OUT, process.env.BENCH_Q)`], env: { BENCH_TEST_OUT: said, BENCH_Q: value }, hidden: true });
+    for (let i = 0; i < 100 && !fs.existsSync(said); i++) await new Promise((r) => setTimeout(r, 100));
+    assert.equal(fs.readFileSync(said, "utf8"), value);
+    assert.deepEqual(B.killSync([{ pid, path: process.execPath }], Date.now() - 60_000).left, []);
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("live: killSync leaves alone a process that started before the run did", { ...live, timeout: 60_000 }, async () => {
+  const startedAt = Date.now();
+  const pid = B.launch({ exeWin: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"], hidden: true });
+  try {
+    // Its pid and exe, but a run said to have started a minute after it: not ours.
+    assert.deepEqual(B.killSync([{ pid, path: process.execPath }], Date.now() + 60_000), { killed: [], left: [] });
+    assert.deepEqual(B.aliveSync([pid]), [pid]);
+    // Started when it was: killed.
+    assert.deepEqual(B.killSync([{ pid, path: process.execPath }], startedAt), { killed: [pid], left: [] });
+    assert.deepEqual(B.aliveSync([pid]), []);
+  } finally {
+    B.killSync([{ pid, path: process.execPath }], startedAt);
   }
 });
