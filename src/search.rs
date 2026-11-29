@@ -367,8 +367,12 @@ pub fn meant_artist(q: &str, spotify: &[Card], catalogue: &[Card], uploads: &[Tr
     // 1 the start of the name of a record service's first answer: the service put the
     //   artist people mean by it first ("kanye" for Kanye West), above a lesser-known
     //   artist who happens to be called just that, which it answers lower down;
-    // 2 spelled the same, anywhere else;
-    // 3 a slip of the keys.
+    // 2 spelled the same, from a record service (not its first answer);
+    // 3 a slip of the keys from a record service's first answer: the service ranks by
+    //   who people mean, so "sexy redd" is Sexyy Red, above an uploader who happens to
+    //   be called just "Sexy Redd" (no records, no picture);
+    // 4 spelled the same, from an uploader only;
+    // 5 a slip of the keys, anywhere else.
     let close = |said: Said, at: usize, name: &str| -> Option<u8> {
         let key = name_key(name);
         if key.is_empty() {
@@ -376,13 +380,13 @@ pub fn meant_artist(q: &str, spotify: &[Card], catalogue: &[Card], uploads: &[Tr
         }
         let first = at == 0 && matches!(said, Said::Spotify | Said::Catalogue);
         if key == want {
-            return Some(if first { 0 } else { 2 });
+            return Some(if first { 0 } else if matches!(said, Said::Spotify | Said::Catalogue) { 2 } else { 4 });
         }
         let theirs = name_words(name);
         if first && length >= 5 && words.len() < theirs.len() && theirs.starts_with(&words) {
             return Some(1);
         }
-        (length >= 4 && catalog::near(&want, &key)).then_some(3)
+        (length >= 4 && catalog::near(&want, &key)).then_some(if first { 3 } else { 5 })
     };
     let (how, best) = named.iter().filter_map(|n| Some(((close(n.0, n.1, &n.2.name)?, n.0, n.1), n))).min_by_key(|(how, _)| *how)?;
     // One card for one name: the surest service's (their page there), with the first
@@ -392,7 +396,7 @@ pub fn meant_artist(q: &str, spotify: &[Card], catalogue: &[Card], uploads: &[Tr
     same.sort_by_key(|n| (n.0, n.1));
     let mut card = same[0].2.clone();
     card.art = card.art.or_else(|| same.iter().find_map(|n| n.2.art.clone()));
-    Some(Meant { card, exact: matches!(how.0, 0 | 2), on_record: matches!(same[0].0, Said::Spotify | Said::Catalogue) })
+    Some(Meant { card, exact: matches!(how.0, 0 | 2 | 4), on_record: matches!(same[0].0, Said::Spotify | Said::Catalogue) })
 }
 
 /// The artist's picture when no answer that named them had one: one seen already
@@ -721,6 +725,26 @@ pub(crate) mod tests {
         assert_eq!(top_cards("drake", None, Some(&m)).len(), 1);
     }
 
+    #[test]
+    fn a_slip_of_the_keys_from_a_record_service_beats_an_uploader_spelled_the_same() {
+        // "sexy redd": the catalogue's first answer is Sexyy Red (with her picture); a YouTube
+        // or SoundCloud uploader called just "Sexy Redd" has no records and no picture.
+        let stub = Answers { uploads: vec![upload("Sexy Redd", false)], ..sp(&["Sexyy Red", "Sexy Red Fan"]) };
+        assert_eq!(top_for("sexy redd", &stub), "artist:Sexyy Red");
+        let m = meant_artist("sexy redd", &stub.spotify, &[], &stub.uploads).unwrap();
+        assert!(m.on_record && !m.exact);
+        assert!(m.card.art.is_some());
+        let sound = Answers { catalogue: vec![artist("Sexyy Red")], uploads: vec![upload("Sexy Redd", true)], ..Default::default() };
+        assert_eq!(top_for("sexy redd", &sound), "artist:Sexyy Red");
+        // Typed right, the record service's name stays.
+        assert_eq!(top_for("sexyy red", &stub), "artist:Sexyy Red");
+        // Not regressed: with nothing from a record service, an uploader spelled the same still is the artist.
+        let only = Answers { uploads: vec![upload("Sexy Redd", false)], ..Default::default() };
+        assert_eq!(top_for("sexy redd", &only), "artist:Sexy Redd");
+        // And a record service's exact name anywhere beats its first answer's slip.
+        let exact = sp(&["Sexyy Red", "Sexy Redd"]);
+        assert_eq!(top_for("sexy redd", &exact), "artist:Sexy Redd");
+    }
     #[test]
     fn an_artist_only_an_uploads_service_knows_opens_their_channel() {
         let m = meant_artist("pierre bourne", &[], &[], &[upload("Pi'erre Bourne", true)]).unwrap();
