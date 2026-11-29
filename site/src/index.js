@@ -8,7 +8,7 @@
 export default {
   async fetch(request, env) {
     const { pathname } = new URL(request.url);
-    if (RELAY_PATHS.some((p) => (p.endsWith("/") ? pathname.startsWith(p) : pathname === p))) {
+    if (RELAY_PATHS.some((p) => (p.endsWith("/*") ? pathname.startsWith(p.slice(0, -1)) : pathname === p))) {
       return env.RELAY.fetch(request);
     }
     return env.ASSETS.fetch(request);
@@ -16,5 +16,7 @@ export default {
 };
 
 // The relay's own paths (relay/src/index.js): kept in step with `run_worker_first` in
-// wrangler.toml. A path ending in "/" takes everything under it.
-const RELAY_PATHS = ["/play", "/p/", "/song", "/download", "/get", "/releases", "/discord/", "/room/", "/api/lists", "/api/lists/", "/l/"];
+// wrangler.toml, the same list written the same way. A path ending in "/*" takes
+// everything under it; any other is that path alone ("/releases/" is the page of every
+// version typed with a slash after it, and nothing under it).
+const RELAY_PATHS = ["/play", "/p/*", "/song", "/download", "/get", "/releases", "/releases/", "/discord/*", "/room/*", "/api/lists", "/api/lists/*", "/l/*"];

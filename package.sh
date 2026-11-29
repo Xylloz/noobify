@@ -234,7 +234,7 @@ The listening party's reaction emoji are from Twemoji (https://github.com/jdecke
 Copyright 2019 Twitter, Inc and other contributors, licensed under CC-BY 4.0
 (https://creativecommons.org/licenses/by/4.0/).
 The Skyline theme's picture is artwork by catzz.work (https://catzz.work). It belongs
-to the artist and is not covered by noobify's MIT license.
+to the artist and is not covered by noobify's license.
 EOF
 version="$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1 | tr '+' '.')"
 sed -i "s|__VERSION__|$version|" "$out/README.txt"

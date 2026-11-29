@@ -298,7 +298,7 @@ pub static THEMES: [Theme; 7] = [
     Theme { name: "Light", ground: Ground::Gradient, palette: Some(LIGHT), swatch: [LIGHT.bg, LIGHT.accent, LIGHT.accent2] },
     Theme { name: "Ember", ground: Ground::Gradient, palette: Some(EMBER), swatch: [EMBER.bg, EMBER.accent, EMBER.accent2] },
     // A city at night by catzz.work (https://catzz.work), shipped with the artist's
-    // work credited; it is not under noobify's MIT license (see LICENSES.txt). Night
+    // work credited; it is not under noobify's license (see LICENSES.txt). Night
     // blue and lamplight.
     Theme { name: "Skyline", ground: Ground::Image(include_bytes!("../assets/skyline.jpg")), palette: None, swatch: [c(22, 26, 36), c(236, 184, 112), c(128, 160, 220)] },
     // Frost ringing ice blue and lilac.

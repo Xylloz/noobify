@@ -34,8 +34,8 @@ DisableProgramGroupPage=yes
 ; The pages: a welcome, where to install it, the shortcuts and links it sets up, a
 ; summary to check, then the finish page that opens noobify. Every choice starts at
 ; what most people want, so Next all the way through is right, and anyone who wants
-; it elsewhere or without a shortcut can say so. No licence to accept: MIT asks
-; nothing of the person using it (it's in LICENSES.txt).
+; it elsewhere or without a shortcut can say so. No licence to accept: the GPL asks
+; nothing of someone who only runs it (the licences are in LICENSES.txt).
 DisableWelcomePage=no
 ; The folder is asked the first time; an update goes where noobify already is.
 DisableDirPage=auto

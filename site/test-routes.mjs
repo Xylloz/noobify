@@ -90,7 +90,7 @@ const runs = (path) => first.some((p) => (p.endsWith("/*") ? path.startsWith(p.s
 }
 
 // Every path the relay answers (relay/src/index.js) reaches it, by both lists.
-for (const path of ["/play", "/p/AbCdEfGh", "/song", "/download", "/get", "/releases", "/discord/widget", "/room/AbCdEfGh", "/api/lists", "/api/lists/", "/api/lists/AbCdEfGh_-", "/l/AbCdEfGh_-", "/l/AbCdEfGh_-/"]) {
+for (const path of ["/play", "/p/AbCdEfGh", "/song", "/download", "/get", "/releases", "/releases/", "/discord/widget", "/room/AbCdEfGh", "/api/lists", "/api/lists/", "/api/lists/AbCdEfGh_-", "/l/AbCdEfGh_-", "/l/AbCdEfGh_-/"]) {
   const { by } = await ask(path);
   check(by === "relay" && runs(path), `${path} goes to the relay`);
 }
@@ -136,6 +136,8 @@ for (const path of ["/play", "/p/AbCdEfGh", "/song", "/download", "/get", "/rele
   check(asked.length === 1 && asked[0] === `${base}/releases.json`, "asking nobody else for the list");
   check(got.answer.headers.get("cache-control") === "public, max-age=60" && (got.answer.headers.get("content-security-policy") || "").startsWith("default-src 'none'"), "kept a minute, with nothing on it allowed that it wasn't given");
   check(!html.includes("<script>alert(1)") && html.includes("&#60;script&#62;alert(1)") && html.includes("<h2>0.5.0</h2>") && !html.includes("evil.example"), "what the list says is shown as text, and a setup program named elsewhere gets no link");
+  const slash = await ask("/releases/");
+  check(slash.by === "relay" && runs("/releases/") && slash.answer.status === 200 && (await slash.answer.text()).includes("<h2>0.5.1</h2>"), "noobify.xyz/releases/ (a slash after it) is the same page, not the site's \"not found\"");
   there = () => new Response("down", { status: 500 });
   const off = await ask("/releases");
   check(off.by === "relay" && off.answer.status === 503 && off.answer.headers.get("cache-control") === "no-store" && (await off.answer.text()).includes("Try again in a minute."), "the list out of reach: a page that says so, kept by nobody");
@@ -159,8 +161,7 @@ for (const path of ["/", "/privacy.html", "/v/d/", "/release", "/releases.json",
 
 // The two lists say the same.
 {
-  const asGlob = (p) => (p.endsWith("/") ? `${p}*` : p);
-  check(script.length > 0 && first.length === script.length && script.every((p) => first.includes(asGlob(p))), "RELAY_PATHS and run_worker_first name the same paths");
+  check(script.length > 0 && first.length === script.length && new Set(script).size === script.length && script.every((p) => first.includes(p)),"RELAY_PATHS and run_worker_first name the same paths");
 }
 
 console.log(failed ? `${failed} failed` : "all ok");

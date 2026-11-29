@@ -7,7 +7,7 @@ We got tired of choosing between listening on YouTube, which was never built for
 and the Spotify desktop app, which is heavy and keeps the good stuff behind Premium. So
 we made our own.
 
-Written in Rust with [egui](https://github.com/emilk/egui). Free and MIT licensed.
+Written in Rust with [egui](https://github.com/emilk/egui). Free, under the GNU GPL, version 3.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/Xylloz/noobify-releases/main/brand/now-playing.png" alt="Now Playing with synced lyrics, in the Skyline theme" width="880">
@@ -238,9 +238,10 @@ will notice the change, add a line for it in `CHANGELOG.md` under the next versi
 
 ## License
 
-[MIT](LICENSE). noobify ships with yt-dlp (Unlicense), ffmpeg (GPL) and Deno (MIT), each
+[GNU General Public License, version 3](LICENSE) (GPL-3.0-only). Copyright © 2026 xylloz.
+noobify ships with yt-dlp (Unlicense), ffmpeg (GPL) and Deno (MIT), each
 under its own license. The Skyline theme's picture (`assets/skyline.jpg`) is artwork by
-[catzz.work](https://catzz.work). It's credited to the artist and isn't covered by the MIT
+[catzz.work](https://catzz.work). It's credited to the artist and isn't covered by noobify's
 license. The listening party's reaction emoji (`assets/twemoji`) are from
 [Twemoji](https://github.com/jdecked/twemoji), © Twitter, Inc and other contributors,
 licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/).
