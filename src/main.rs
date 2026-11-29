@@ -4027,6 +4027,9 @@ impl App {
     /// Those timed to the video are looked for while the record's show (followed by
     /// where the song is in the record): they take over only once some come (see
     /// `Msg::Lyrics`), so a video without captions never blanks the words a moment.
+    ///
+    /// A video that is the song in several pieces is asked with `voiced` as none: the
+    /// record's words then follow the pieces (see `video::Picture::pieced`).
     fn want_lyrics(&mut self, ctx: &egui::Context, track: &Track, voiced: Option<&str>) {
         let video_key = voiced.map(|id| lyric_key(&track.uri, Some(id))).filter(|k| !self.lyric_video_none.contains(k));
         if let Some(vk) = &video_key {
@@ -4308,6 +4311,14 @@ impl App {
             });
         }
         Vec::new()
+    }
+
+    /// Whether the record's words for the song `uri` are here and none of them has a
+    /// time (or there are none): only a video's captions could time them then.
+    fn record_words_untimed(&self, uri: &str) -> bool {
+        let shown = self.lyrics.as_ref().filter(|(k, _)| k == uri).and_then(|(_, lines)| lines.as_ref());
+        let lines = shown.or_else(|| self.lyric_kept.iter().find(|(k, ..)| k == uri).map(|(_, lines, _)| lines));
+        lines.is_some_and(|lines| !lines.iter().any(|l| l.0.is_some()))
     }
 
     /// The official music video to show for `track`: its own picture when the song is

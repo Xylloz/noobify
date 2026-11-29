@@ -25,7 +25,8 @@
 //! looked for in the video (`line_up`), which gives the pieces the record lies in
 //! there: one, when the video is the record's own edit, behind an intro or not; one
 //! more for every scene the video stops the song for, which the picture then steps
-//! over as the song goes on. Each piece is then settled to the ms on a 2 ms outline,
+//! over as the song goes on, and one more for every part of the record the video
+//! leaves out (a cut), which the song steps over under the video's own sound. Each piece is then settled to the ms on a 2 ms outline,
 //! in several stretches of it at once, whose agreement says how sure the place is
 //! (`settle`). A video is taken for the song's when three in ten of the record's
 //! ten-second parts are the same sound in it (`Fit::holds`); another song, or another
@@ -188,10 +189,26 @@ impl Picture {
         !self.off.iter().any(|(from, to)| (*from..*to).contains(&pos_ms))
     }
 
-    /// Where in the video the picture for the sound at `pos_ms` is.
+    /// Where in the video the picture for the sound at `pos_ms` is. Over a part of
+    /// the song the video leaves out (the next piece lies less far into the video),
+    /// the video waits where it carries on, so it never has to go back.
     pub fn at(&self, pos_ms: u32) -> u32 {
-        let later = self.pieces.iter().rev().find(|(from, _)| *from <= pos_ms).or(self.pieces.first()).map_or(0, |piece| piece.1);
-        (pos_ms as i64 + later as i64).max(0) as u32
+        let k = self.pieces.iter().rposition(|(from, _)| *from <= pos_ms).unwrap_or(0);
+        let Some(&(_, later)) = self.pieces.get(k) else { return pos_ms };
+        let mut at = pos_ms as i64 + later as i64;
+        if let Some(&(from, next)) = self.pieces.get(k + 1).filter(|next| next.1 < later) {
+            at = at.min(from as i64 + next as i64);
+        }
+        at.max(0) as u32
+    }
+
+    /// Whether the record's words follow the song through this picture's pieces
+    /// under the video's own sound, rather than being timed again to the video's
+    /// captions: when the video is the song in more than one piece (a scene, a cut).
+    /// The sounds themselves say where each piece begins; captions follow a change
+    /// only where enough lines around it are heard clearly (see `captions::align`).
+    pub fn pieced(&self) -> bool {
+        !self.own && self.pieces.len() > 1
     }
 }
 
@@ -209,6 +226,12 @@ const PART: usize = 10_000 / HOP_MS;
 const SAME: f32 = 0.5;
 /// What a change of place has to gain over staying put (see `line_up`).
 const MOVE: f32 = 0.3;
+/// What a cut (the video leaving out ten seconds or more of the record) has to gain
+/// over staying put, and how many of the song's parts in a row have to be the same
+/// sound at the new place right after it (see `line_up`). Dearer than a scene: a
+/// chorus heard again is also found earlier in the video, and must not pass for one.
+const CUT: f32 = 2.0 * MOVE;
+const CUT_PARTS: usize = 3;
 
 /// One step of the fine outline, in ms. The pieces are found on the 20 ms outline,
 /// which can only say where the picture belongs to within a step or two, and then
@@ -392,6 +415,20 @@ fn align(song: &[f32], video: &[f32]) -> Option<Fit> {
 /// than staying would (`MOVE`), which the same chorus elsewhere does not. Where one
 /// piece ends and the next begins is then found to a fifth of a second, and the
 /// song's parts are counted against the video as so lined up.
+///
+/// A video can also leave out part of the record (a verse, an outro's start): what
+/// comes after then lies less far into the video, by as much as was left out. That
+/// is a cut, and it is taken for one only on strong grounds, since a chorus heard
+/// again is found earlier in the video too:
+/// - the video still only goes forward: as many of the song's parts as the cut is
+///   long are passed over, and they count for nothing where they are the same sound
+///   (a part the video does have, there, cannot have been left out) and against the
+///   way where they are not, as staying would;
+/// - the `CUT_PARTS` parts right after it are all the same sound at the new place;
+/// - and it has to gain `CUT` over staying.
+/// So a chorus heard again never pays: passing over the parts before it gives up
+/// more than the chorus brings. The song's stretch a cut leaves out is told to a
+/// fifth of a second, and only that is `off`, not the whole parts around it.
 /// `None` when either is too short to tell.
 fn line_up(song: &[f32], video: &[f32]) -> Option<Fit> {
     let m = video.len() as i64;
@@ -421,33 +458,64 @@ fn line_up(song: &[f32], video: &[f32]) -> Option<Fit> {
     // How alike every part is at every such place, and the best way through them.
     let at = |k: usize, lag: i64| (lag - 1..=lag + 1).map(|lag| alike(song, video, lag, starts[k], starts[k] + PART)).fold(0.0f32, f32::max);
     let gain: Vec<Vec<f32>> = (0..starts.len()).map(|k| places.iter().map(|&lag| if sounding[k] { at(k, lag) - SAME } else { 0.0 }).collect()).collect();
-    let mut best: Vec<Vec<(f32, usize)>> = vec![gain[0].iter().map(|g| (*g, 0)).collect()];
-    for k in 1..starts.len() {
+    // (For every part and place: the best sum of a way that has the part there, and
+    // the part before it on that way with its place. That is the part just before,
+    // but for a cut, which passes over the parts the video leaves out.)
+    let parts = starts.len();
+    let mut best: Vec<Vec<(f32, usize, usize)>> = vec![gain[0].iter().enumerate().map(|(c, g)| (*g, 0, c)).collect()];
+    for k in 1..parts {
         let row = (0..places.len())
             .map(|c| {
                 // (Forward only: the part before lies earlier in the video.)
-                let before = (0..places.len()).filter(|&p| p == c || places[c] > places[p] - PART as i64).map(|p| (best[k - 1][p].0 - if p == c { 0.0 } else { MOVE }, p));
-                let (sum, p) = before.max_by(|x, y| x.0.total_cmp(&y.0)).unwrap_or((best[k - 1][c].0, c));
-                (sum + gain[k][c], p)
+                let before = (0..places.len()).filter(|&p| p == c || places[c] > places[p] - PART as i64).map(|p| (best[k - 1][p].0 - if p == c { 0.0 } else { MOVE }, k - 1, p));
+                // A cut to here, from every place a part or more further into the video.
+                let lands = k + CUT_PARTS <= parts && (k..k + CUT_PARTS).all(|i| sounding[i] && gain[i][c] >= 0.0);
+                let cuts = (0..places.len()).filter(|_| lands).filter_map(|p| {
+                    let over = usize::try_from((places[p] - places[c]) / PART as i64).ok().filter(|over| *over >= 1)?;
+                    let j = k.checked_sub(over + 1)?;
+                    let lost: f32 = (j + 1..k).map(|i| gain[i][p].min(0.0)).sum();
+                    Some((best[j][p].0 + lost - CUT, j, p))
+                });
+                let (sum, j, p) = cuts.chain(before).max_by(|x, y| x.0.total_cmp(&y.0)).unwrap_or((best[k - 1][c].0, k - 1, c));
+                (sum + gain[k][c], j, p)
             })
             .collect();
         best.push(row);
     }
-    let mut way = vec![0; starts.len()];
-    way[starts.len() - 1] = (0..places.len()).max_by(|&x, &y| best[starts.len() - 1][x].0.total_cmp(&best[starts.len() - 1][y].0))?;
-    for k in (1..starts.len()).rev() {
-        way[k - 1] = best[k][way[k]].1;
+    // The way back from its end: each part's place, none for a part passed over.
+    let mut way: Vec<Option<usize>> = vec![None; parts];
+    let (mut k, mut c) = (parts - 1, (0..places.len()).max_by(|&x, &y| best[parts - 1][x].0.total_cmp(&best[parts - 1][y].0))?);
+    loop {
+        way[k] = Some(c);
+        if k == 0 {
+            break;
+        }
+        (_, k, c) = best[k][c];
     }
+    let on: Vec<(usize, i64)> = way.iter().enumerate().filter_map(|(k, c)| Some((k, places[(*c)?]))).collect();
     // The pieces, each from where its sound takes over from the one before: the point
     // in the two parts around the change that leaves most of both sides alike.
-    let mut pieces: Vec<(usize, i64)> = vec![(0, places[way[0]])];
-    for k in 1..starts.len() {
-        let (was, now) = (places[way[k - 1]], places[way[k]]);
+    let mut pieces: Vec<(usize, i64)> = vec![(0, on[0].1)];
+    // The song's stretches the video cuts out, in steps.
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    let side = |lag: i64, i: usize| video.get((i as i64 + lag).max(0) as usize).map_or(0.0, |v| song[i] * v);
+    for pair in on.windows(2) {
+        let ((j, was), (k, now)) = (pair[0], pair[1]);
         if was == now {
             continue;
         }
-        let (from, to) = (starts[k - 1], (starts[k] + PART).min(song.len()));
-        let side = |lag: i64, i: usize| video.get((i as i64 + lag).max(0) as usize).map_or(0.0, |v| song[i] * v);
+        let (from, to) = (starts[j], (starts[k] + PART).min(song.len()));
+        if k > j + 1 {
+            // A cut: the video carries on where it left, so the song goes on as much
+            // further as the place drops by. Where it begins is what leaves most of the
+            // song before it, and after it, alike.
+            let gone = (was - now) as usize;
+            let sum = |t: usize| (from..t).map(|i| side(was, i)).sum::<f32>() + (t + gone..to).map(|i| side(now, i)).sum::<f32>();
+            let begins = (from..=to.saturating_sub(gone).max(from)).step_by(10).max_by(|&x, &y| sum(x).total_cmp(&sum(y))).unwrap_or(from);
+            cuts.push((begins, begins + gone));
+            pieces.push((begins + gone, now));
+            continue;
+        }
         let turn = (from..to).step_by(10).max_by(|&x, &y| {
             let sum = |t: usize| (from..t).map(|i| side(was, i)).sum::<f32>() + (t..to).map(|i| side(now, i)).sum::<f32>();
             sum(x).total_cmp(&sum(y))
@@ -457,15 +525,38 @@ fn line_up(song: &[f32], video: &[f32]) -> Option<Fit> {
     // The video as the song would see it, and the parts counted against that.
     let lag_at = |i: usize| pieces.iter().rev().find(|(from, _)| *from <= i).map_or(0, |piece| piece.1);
     let seen: Vec<f32> = (0..song.len()).map(|i| usize::try_from(i as i64 + lag_at(i)).ok().filter(|&j| (j as i64) < m).map_or(0.0, |j| video[j])).collect();
-    let agrees: Vec<bool> = (0..starts.len()).map(|k| sounding[k] && (-1..=1).any(|lag| alike(song, &seen, lag, starts[k], starts[k] + PART) >= SAME)).collect();
+    // What of a part lies outside the cuts (the longest such stretch), when that is
+    // half of it or more: a part mostly cut out has nothing to be counted by.
+    let outside = |k: usize| -> Option<(usize, usize)> {
+        let (mut at, to) = (starts[k], starts[k] + PART);
+        let mut left: Vec<(usize, usize)> = Vec::new();
+        for &(a, b) in cuts.iter().filter(|(a, b)| *a < to && *b > starts[k]) {
+            if a > at {
+                left.push((at, a));
+            }
+            at = at.max(b);
+        }
+        if at < to {
+            left.push((at, to));
+        }
+        left.into_iter().max_by_key(|(a, b)| b - a).filter(|(a, b)| b - a >= PART / 2)
+    };
+    let agrees: Vec<bool> = (0..parts).map(|k| sounding[k] && outside(k).is_some_and(|(a, b)| (-1..=1).any(|lag| alike(song, &seen, lag, a, b) >= SAME))).collect();
     let agreeing = agrees.iter().filter(|a| **a).count();
-    // The sounding parts that don't agree, joined where they meet. (The last part
+    // What the video doesn't have: the cuts, and the sounding parts that don't agree
+    // (what of each lies outside a cut), joined where they meet. (The last part
     // reaches to the song's end.)
+    let mut gone = cuts.clone();
+    for k in (0..parts).filter(|&k| sounding[k] && !agrees[k]) {
+        if let Some((a, b)) = outside(k) {
+            gone.push((a, if k + 1 == parts && b == starts[k] + PART { song.len() } else { b }));
+        }
+    }
+    gone.sort_unstable();
     let mut off: Vec<(u32, u32)> = Vec::new();
-    for k in (0..starts.len()).filter(|&k| sounding[k] && !agrees[k]) {
-        let (from, to) = ((starts[k] * HOP_MS) as u32, (if k + 1 == starts.len() { song.len() } else { starts[k] + PART } * HOP_MS) as u32);
+    for (from, to) in gone.into_iter().map(|(a, b)| ((a * HOP_MS) as u32, (b * HOP_MS) as u32)) {
         match off.last_mut() {
-            Some(last) if last.1 == from => last.1 = to,
+            Some(last) if last.1 >= from => last.1 = last.1.max(to),
             _ => off.push((from, to)),
         }
     }
@@ -566,6 +657,7 @@ fn fetch_sound(id: &str) -> Result<Option<Vec<f32>>, ()> {
 /// (Notes from before the places were settled to the ms, without "sure=", and the
 /// older "-" and "--" for none, were lined up against YouTube's HLS sound, a tenth of
 /// a second late, and only by the 20 ms outline: they are asked again.)
+/// "cuts=1" marks a note made since `line_up` tells a cut (see `due_again`).
 fn noted(note: &str, from: &str) -> Option<Option<Picture>> {
     let mut words = note.split_whitespace();
     if words.next()? != from {
@@ -584,6 +676,7 @@ fn noted(note: &str, from: &str) -> Option<Option<Picture>> {
             sure = Some(pct.parse::<u8>().ok()?.min(100));
         } else if let Some(ms) = word.strip_prefix("len=") {
             len_ms = ms.parse().ok()?;
+        } else if word.starts_with("cuts=") {
         } else if let Some(stretch) = word.strip_prefix('!') {
             off.push(stretch.split_once('-').and_then(|(from, to)| Some((from.parse().ok()?, to.parse().ok()?)))?);
         } else {
@@ -599,10 +692,61 @@ fn note_of(from: &str, picture: Option<&Picture>) -> String {
     match picture {
         Some(p) => {
             let words = p.pieces.iter().map(|(from, later)| format!("{from}:{later}")).chain(p.off.iter().map(|(from, to)| format!("!{from}-{to}")));
-            format!("{from} {} {} sure={} len={}", p.id, words.collect::<Vec<_>>().join(" "), p.sure, p.len_ms)
+            format!("{from} {} {} sure={} len={} cuts=1", p.id, words.collect::<Vec<_>>().join(" "), p.sure, p.len_ms)
         }
         None => format!("{from} none"),
     }
+}
+
+/// The picture of a note whose video is compared with its song once more: one made
+/// before `line_up` could tell a cut (no "cuts=" in it) that has ten seconds or more
+/// of the song the video was found not to have. A video that cuts a verse was noted
+/// so, in one piece, with everything after the cut taken for missing. Every other
+/// note stays as it is: "none", a video with nothing missing, and any note already
+/// marked, whatever it says.
+fn due_again(note: &str, from: &str) -> Option<Picture> {
+    if note.split_whitespace().any(|word| word.starts_with("cuts=")) {
+        return None;
+    }
+    noted(note, from)?.filter(|p| p.off.iter().any(|(from, to)| to.saturating_sub(*from) >= 10_000))
+}
+
+/// Whether a note that is `due_again` is looked at again now: only for the song
+/// playing, while its video is being shown, and never from the checks kept for the
+/// songs played (`spare`: how many of the hour's are left past those; none also
+/// while YouTube refuses this computer).
+fn looks_again(spend: Spend, showing: bool, spare: usize) -> bool {
+    matches!(spend, Spend::Playing(_)) && showing && spare > 0
+}
+
+/// The songs whose note was looked at again this session, by the upload their audio
+/// came from: one that couldn't be fetched waits for another session.
+static AGAIN: Memo<()> = Memo::new();
+
+/// Compares a song (`song`, its sound) once more with the video noted for it
+/// (`old`), now that a cut can be told: what to note in its place, marked as
+/// compared. The same video's sound is fetched (`fetch`), nothing else is asked, and
+/// the answer "this is its video" stays whatever comes of it: the picture as it was
+/// when the video is gone, or doesn't line up this time. `None` when the sound
+/// couldn't be fetched now: the note is left as it is, unmarked, for another day.
+fn compared_again(old: &Picture, song: &[f32], fetch: &mut dyn FnMut(&str) -> Fetched, say: &mut dyn FnMut(String)) -> Option<Picture> {
+    let sound = match fetch(&old.id) {
+        Fetched::Sound(sound) => sound,
+        Fetched::Gone => {
+            say(format!("{}: gone for good, its place stays as noted", old.id));
+            return Some(old.clone());
+        }
+        Fetched::Failed => {
+            say(format!("{}: its sound could not be fetched to compare again", old.id));
+            return None;
+        }
+    };
+    let Some(fit) = align(song, &sound).filter(Fit::holds) else {
+        say(format!("{}: compared again, its place stays as noted", old.id));
+        return Some(old.clone());
+    };
+    say(format!("{}: compared again, {} of {} parts agree in {} piece(s), {:.0}% sure", old.id, fit.agreeing, fit.parts, fit.pieces.len(), fit.sure * 100.0));
+    Some(Picture { id: old.id.clone(), pieces: fit.pieces, off: fit.off, sure: (fit.sure * 100.0).round() as u8, len_ms: (sound.len() * 1000 / RATE) as u32, own: false })
 }
 
 /// Whose sound a song plays while its music video shows, as the listener chose it.
@@ -898,6 +1042,15 @@ pub fn video_clock(picture: &Picture, choice: Choice, song_ms: u32) -> u32 {
 /// record carries on from when the song switches back to it.
 pub fn song_clock(picture: &Picture, choice: Choice, video_ms: u32) -> u32 {
     picture.song_at((video_ms as i64 + choice.nudge_ms as i64).max(0) as u32)
+}
+
+/// Whether the record's words can't be placed now: the song plays the video's own
+/// sound (`voiced`), and where the song would be (`song_ms`, from `song_clock`) is in
+/// a stretch the video was found not to have, so that place is a guess. The lyrics
+/// then show unlit rather than light a wrong line. (Under the record's sound the
+/// words are the record's own, always in step.)
+pub fn unplaced(picture: &Picture, voiced: bool, song_ms: u32) -> bool {
+    voiced && !picture.own && !picture.shows(song_ms)
 }
 
 /// Where in the video a song starting from its beginning is: the record's place in it
@@ -1294,7 +1447,20 @@ pub fn find_picture(track: &Track, spend: Spend, say: &mut dyn FnMut(String)) ->
         say(format!("which upload the audio of {title} came from is not known"));
         return Found::Unsure;
     };
-    if let Some(known) = std::fs::read_to_string(&note).ok().and_then(|note| noted(&note, &from)) {
+    let read = std::fs::read_to_string(&note).unwrap_or_default();
+    if let Some(known) = noted(&read, &from) {
+        // A video noted with a long stretch missing, before a cut could be told: its
+        // one video is compared once more, the next time the song plays with it.
+        let old = due_again(&read, &from).filter(|_| looks_again(spend, SHOWING.load(Ordering::Relaxed), crate::youtube::checks_left_for(Spend::Listed)) && AGAIN.get(&from).is_none());
+        if let Some(old) = old {
+            AGAIN.keep(&from, ());
+            say(format!("{}: noted before a cut could be told, compared again", old.id));
+            let song = crate::youtube::decode_mono(&audio, 0, 1200, RATE);
+            if let Some(found) = compared_again(&old, &song, &mut sound_of, say) {
+                let _ = crate::config::save(&note, note_of(&from, Some(&found)));
+                return Found::Video(found);
+            }
+        }
         return tried(known, true);
     }
     // No label's audio was found and the song plays from the video itself.
@@ -2308,7 +2474,7 @@ mod tests {
     fn a_note_keeps_the_stretches_the_video_does_not_have() {
         let p = Picture { off: vec![(60_000, 80_000)], ..picture(vec![(0, 25_280), (120_000, 40_300)]) };
         let note = note_of("aud", Some(&p));
-        assert_eq!(note, "aud vid 0:25280 120000:40300 !60000-80000 sure=90 len=200000");
+        assert_eq!(note, "aud vid 0:25280 120000:40300 !60000-80000 sure=90 len=200000 cuts=1");
         let back = noted(&note, "aud").unwrap().unwrap();
         assert_eq!(back, p);
         assert!(back_shows(&note, 59_999) && !back_shows(&note, 60_000) && back_shows(&note, 80_000));
@@ -2421,6 +2587,173 @@ mod tests {
         let fit = line_up(&song, &video).unwrap();
         assert_eq!(fit.pieces, vec![(0, 512 * HOP_MS as i32)]);
         assert!(fit.holds(), "{fit:?}");
+    }
+
+    /// What `line_up` must find of a cut: where the song's cut-out stretch is (steps,
+    /// to a fifth of a second or so), as the only thing off, and the piece after it.
+    fn cut_is(fit: &Fit, piece: usize, begins: usize, gone: usize, off: usize) {
+        let ms = |steps: usize| (steps * HOP_MS) as u32;
+        assert!(fit.off[off].0.abs_diff(ms(begins)) <= 400 && fit.off[off].1.abs_diff(ms(begins + gone)) <= 400, "{fit:?}");
+        assert_eq!(fit.pieces[piece].0, fit.off[off].1, "{fit:?}");
+        assert_eq!(fit.pieces[piece - 1].1 - fit.pieces[piece].1, ms(gone) as i32, "{fit:?}");
+    }
+
+    #[test]
+    fn a_video_shorter_by_a_verse_carries_on_after_the_cut() {
+        // 34 s of the record left out, 62.6 s in, behind a 14 s intro (90210's video
+        // leaves out about as much): the rest is the record again, that much earlier.
+        let (song, begins, gone) = (song(), 3130, 1700);
+        let video = [sound(2, 700), song[..begins].to_vec(), song[begins + gone..].to_vec()].concat();
+        let fit = line_up(&song, &video).unwrap();
+        assert!(fit.holds(), "{fit:?}");
+        assert_eq!((fit.pieces.len(), fit.off.len()), (2, 1), "{fit:?}");
+        assert_eq!((fit.pieces[0], fit.pieces[1].1), ((0, 14_000), 14_000 - 34_000));
+        cut_is(&fit, 1, begins, gone, 0);
+        // Only the cut is missing: every part outside it is the same sound.
+        assert_eq!(fit.agreeing, 14, "{fit:?}");
+        // The song is found back from the video on either side of the cut, which is
+        // what the lyrics follow under the video's own sound.
+        let p = Picture { off: fit.off.clone(), ..picture(fit.pieces.clone()) };
+        assert_eq!(p.song_at(14_000 + 30_000), 30_000);
+        let after = fit.off[0].1 + 20_000;
+        assert_eq!(p.song_at(p.at(after)), after);
+        assert_eq!(p.song_at(14_000 + fit.off[0].0 + 20_000), after);
+        // Under the record's sound the picture is back after the cut, and over the cut
+        // the video waits where it carries on (it never goes back).
+        assert!(p.shows(after) && p.shows(170_000) && !p.shows(fit.off[0].0 + 1000));
+        assert_eq!(p.at(fit.off[0].0 + 10_000), p.at(fit.off[0].1));
+        assert!((0..180_000).step_by(500).map(|ms| p.at(ms)).is_sorted());
+        // And the words can be placed everywhere under the video's own sound.
+        assert!((0..p.at(179_000)).step_by(500).all(|ms| !unplaced(&p, true, p.song_at(ms))));
+    }
+
+    #[test]
+    fn a_video_without_the_songs_start_lines_up() {
+        // The first 25 s of the record left out: the video opens on the song there.
+        let song = song();
+        let fit = line_up(&song, &song[1250..]).unwrap();
+        assert_eq!(fit.pieces, vec![(0, -25_000)]);
+        assert!(fit.holds() && fit.agreeing >= 15, "{fit:?}");
+        assert!(fit.off.len() == 1 && fit.off[0].0 == 0 && (20_000..=30_000).contains(&fit.off[0].1), "{fit:?}");
+        let p = Picture { off: fit.off.clone(), ..picture(fit.pieces) };
+        assert_eq!((p.song_at(0), p.song_at(40_000)), (25_000, 65_000));
+        // Behind a scene of its own as well.
+        let fit = line_up(&song, &[sound(2, 600), song[1250..].to_vec()].concat()).unwrap();
+        assert_eq!(fit.pieces, vec![(0, 12_000 - 25_000)]);
+    }
+
+    #[test]
+    fn two_cuts_are_three_pieces() {
+        let song = sound(1, 24 * PART);
+        let (a, a_gone, b, b_gone) = (2580, 900, 7300, 1300);
+        let video = [song[..a].to_vec(), song[a + a_gone..b].to_vec(), song[b + b_gone..].to_vec()].concat();
+        let fit = line_up(&song, &video).unwrap();
+        assert!(fit.holds(), "{fit:?}");
+        assert_eq!((fit.pieces.len(), fit.off.len()), (3, 2), "{fit:?}");
+        assert_eq!((fit.pieces[0], fit.pieces[1].1, fit.pieces[2].1), ((0, 0), -18_000, -44_000));
+        cut_is(&fit, 1, a, a_gone, 0);
+        cut_is(&fit, 2, b, b_gone, 1);
+        assert_eq!(fit.agreeing, 20, "{fit:?}");
+    }
+
+    #[test]
+    fn a_scene_and_a_cut_are_both_found() {
+        // A scene of 24 s in the first minute, and 30 s of the record left out later.
+        let song = sound(1, 24 * PART);
+        let (scene, begins, gone) = (2270, 6150, 1500);
+        let video = [song[..scene].to_vec(), sound(3, 1200), song[scene..begins].to_vec(), song[begins + gone..].to_vec()].concat();
+        let fit = line_up(&song, &video).unwrap();
+        assert!(fit.holds(), "{fit:?}");
+        assert_eq!((fit.pieces.len(), fit.off.len()), (3, 1), "{fit:?}");
+        assert_eq!((fit.pieces[0], fit.pieces[1].1, fit.pieces[2].1), ((0, 0), 24_000, -6_000));
+        assert!(fit.pieces[1].0.abs_diff((scene * HOP_MS) as u32) <= 400, "{fit:?}");
+        cut_is(&fit, 2, begins, gone, 0);
+        // The picture steps over the scene, and the song over the cut.
+        let p = Picture { off: fit.off.clone(), ..picture(fit.pieces) };
+        assert_eq!((p.at(60_000), p.song_at(84_000)), (84_000, 60_000));
+        assert_eq!(p.song_at(p.at(200_000)), 200_000);
+    }
+
+    #[test]
+    fn a_chorus_heard_again_is_never_a_cut() {
+        // A chorus of forty seconds, three times: each is also found a verse and a
+        // chorus earlier in the video, as what comes after a cut would be.
+        let chorus = sound(9, 4 * PART);
+        let verses = [sound(1, 3 * PART), sound(2, 4 * PART), sound(3, 3 * PART), sound(4, 2 * PART)];
+        let song = [verses[0].clone(), chorus.clone(), verses[1].clone(), chorus.clone(), verses[2].clone(), chorus.clone(), verses[3].clone()].concat();
+        let fit = line_up(&song, &[sound(5, 512), song.clone()].concat()).unwrap();
+        assert_eq!(fit.pieces, vec![(0, 512 * HOP_MS as i32)]);
+        assert!(fit.off.is_empty() && fit.agreeing == fit.parts, "{fit:?}");
+        // The video plays something else over the second verse, for as long: staying
+        // put costs those parts, and a cut to the chorus heard before would skip
+        // them. Still one piece, with only that verse missing.
+        let video = [verses[0].clone(), chorus.clone(), sound(6, 4 * PART), chorus.clone(), verses[2].clone(), chorus.clone(), verses[3].clone()].concat();
+        let fit = line_up(&song, &video).unwrap();
+        assert_eq!(fit.pieces, vec![(0, 0)], "{fit:?}");
+        let ms = |parts: usize| (parts * PART * HOP_MS) as u32;
+        assert_eq!(fit.off, vec![(ms(7), ms(11))], "{fit:?}");
+        // The same ten seconds over and over (a loop) is no cut either.
+        let bar = sound(7, PART);
+        let song = [sound(1, 4 * PART), bar.repeat(8), sound(2, 6 * PART)].concat();
+        let fit = line_up(&song, &song).unwrap();
+        assert_eq!(fit.pieces, vec![(0, 0)], "{fit:?}");
+        assert!(fit.off.is_empty(), "{fit:?}");
+    }
+
+    #[test]
+    fn only_an_old_note_with_a_long_stretch_missing_is_compared_again() {
+        // As noobify noted a video that cuts a verse: one piece, the rest missing.
+        let old = "aud vid 0:14000 !60000-339000 sure=90 len=305000";
+        assert_eq!(due_again(old, "aud").map(|p| p.id), Some("vid".to_owned()));
+        // Once compared it is marked, and never due again, whatever it says.
+        let marked = note_of("aud", noted(old, "aud").unwrap().as_ref());
+        assert!(marked.ends_with(" cuts=1") && due_again(&marked, "aud").is_none());
+        assert_eq!(noted(&marked, "aud"), noted(old, "aud"));
+        // Every other note stays as it is: nothing missing, a short stretch, none,
+        // one for other audio, one from before the places were settled.
+        for note in ["aud vid 0:14000 sure=90 len=305000", "aud vid 0:14000 60000:38000 sure=90 len=305000", "aud vid 0:14000 !60000-69999 sure=90 len=305000", "aud none", "other vid 0:14000 !60000-339000 sure=90 len=305000", "aud vid 0:140 !60000-339000"] {
+            assert!(due_again(note, "aud").is_none(), "{note}");
+        }
+        // Only for the song playing, with its video showing, and never from the
+        // checks kept for the songs played.
+        let playing = Spend::Playing("spotify:track:x");
+        assert!(looks_again(playing, true, 1));
+        assert!(!looks_again(playing, true, 0) && !looks_again(playing, false, 40) && !looks_again(Spend::Listed, true, 40));
+    }
+
+    #[test]
+    fn a_note_compared_again_gets_its_cut() {
+        // The record, and its video with 34.2 s left out a minute in.
+        let song = music(21, 150.0);
+        let (begins, gone) = (61 * RATE, RATE * 342 / 10);
+        let video = [copied(&song[..begins], 22), copied(&song[begins + gone..], 23)].concat();
+        let old = Picture { off: vec![(60_000, 150_000)], ..picture(vec![(0, 0)]) };
+        let mut asked = Vec::new();
+        let mut fetch = |id: &str| {
+            asked.push(id.to_owned());
+            Fetched::Sound(video.clone())
+        };
+        let found = compared_again(&old, &song, &mut fetch, &mut |_| {}).unwrap();
+        // Its one video's sound, once.
+        assert_eq!(asked, ["vid"]);
+        assert_eq!((found.id.as_str(), found.pieces.len(), found.off.len()), ("vid", 2, 1), "{found:?}");
+        assert!(found.pieces[0].1.abs() <= 2 && (found.pieces[1].1 + 34_200).abs() <= 2, "{found:?}");
+        assert!(found.off[0].0.abs_diff(61_000) <= 400 && found.off[0].1.abs_diff(95_200) <= 400, "{found:?}");
+        assert_eq!(found.len_ms, 150_000 - 34_200);
+        assert!(found.pieced() && !old.pieced());
+        // Under the video's own sound the words were unplaced from the cut on, and
+        // are placed to the end now.
+        assert!(unplaced(&old, true, old.song_at(100_000)) && !unplaced(&found, true, found.song_at(100_000)));
+        assert!(found.song_at(100_000).abs_diff(134_200) <= 2);
+        // Never under the record's sound, nor for a video's own upload.
+        assert!(!unplaced(&old, false, 100_000) && !unplaced(&Picture::own("vid"), true, 100_000));
+        // Not fetched now: nothing to note, so it is left for another day.
+        assert_eq!(compared_again(&old, &song, &mut |_| Fetched::Failed, &mut |_| {}), None);
+        // Gone, a still, or another sound altogether: its place stays as it was noted
+        // (and is marked), never "no video".
+        assert_eq!(compared_again(&old, &song, &mut |_| Fetched::Gone, &mut |_| {}), Some(old.clone()));
+        assert_eq!(compared_again(&old, &song, &mut |_| Fetched::Sound(Vec::new()), &mut |_| {}), Some(old.clone()));
+        assert_eq!(compared_again(&old, &song, &mut |_| Fetched::Sound(music(24, 120.0)), &mut |_| {}), Some(old.clone()));
     }
 
     #[test]

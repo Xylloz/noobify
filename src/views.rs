@@ -4337,8 +4337,15 @@ impl App {
         };
         // What is on screen follows what is heard, which can trail the player's clock.
         let pos = (pos as i64 - crate::output::EXTRA_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed) as i64).max(0) as u32;
+        // A song with an official music video can show it where the cover is, as a
+        // wide picture instead of a square.
+        let picture = self.has_video(&ctx, &t);
+        let has_video = picture.is_some();
         if self.show_lyrics {
-            self.want_lyrics(&ctx, &t, voiced_now.as_deref());
+            // (A video that is the song in several pieces: the record's words follow
+            // those, where they have times, rather than the video's captions.)
+            let by_pieces = picture.as_ref().is_some_and(|p| p.pieced()) && !self.record_words_untimed(&t.uri);
+            self.want_lyrics(&ctx, &t, voiced_now.as_deref().filter(|_| !by_pieces));
         }
         self.want_facts(&ctx, &t);
         if playing && crate::lively(&ctx, self.calm) {
@@ -4356,10 +4363,6 @@ impl App {
         }
         let has_words = !lines.is_empty();
 
-        // A song with an official music video can show it where the cover is, as a
-        // wide picture instead of a square.
-        let picture = self.has_video(&ctx, &t);
-        let has_video = picture.is_some();
         // Near the end of the song, the next one's video is fetched (see `video::ahead`).
         if playing && crate::video::fetch_ahead(pos, player.state.locked().length_ms()) {
             let next = player.state.locked().coming(1).pop().filter(|next| next.uri != t.uri);
@@ -4392,6 +4395,9 @@ impl App {
         let lyrics_on_video = voiced.is_some() && self.lyrics.as_ref().is_some_and(|(k, _)| k.contains(crate::LYRICS_ON_VIDEO));
         let lyric_offset = crate::lyrics::offset(&t.uri, &crate::lyrics::audio_heard(&t, voiced.as_deref()));
         let lyric_pos = crate::lyrics::at_offset(if lyrics_on_video { clock } else { pos }, lyric_offset);
+        // Under the video's own sound, in a part of it that couldn't be matched to the
+        // record: where the song is isn't known, so no line is lit or followed.
+        let unplaced = !lyrics_on_video && !listing && lines.iter().any(|l| l.0.is_some()) && picture.as_ref().is_some_and(|p| crate::video::unplaced(p, voiced.is_some(), pos));
         // A line picked: the player's clock where it is sung.
         let line_clock = {
             let (picture, voiced) = (picture.clone(), voiced.is_some());
@@ -4694,6 +4700,8 @@ impl App {
             words_ui.label(RichText::new("Lyrics come once you're back online").size(12.0).color(p.dim.gamma_multiply(0.7)));
         } else if !has_words && self.show_lyrics {
             words_ui.label(RichText::new("No accurate lyrics found for this song").size(12.0).color(p.dim.gamma_multiply(0.7)));
+        } else if unplaced && self.show_lyrics {
+            words_ui.label(RichText::new("Lyrics can't follow this part of the video. Try Sync › Song audio.").size(12.0).color(p.dim.gamma_multiply(0.7)));
         }
         if let Some(page) = crate::youtube::sound_link(&t.uri).filter(|_| !theater) {
             if words_ui.link(RichText::new("Open on SoundCloud").size(12.0)).clicked() {
@@ -4737,7 +4745,7 @@ impl App {
             // The lines fade by themselves; the scroll area's own edge shading would show
             // as a dark box over the backdrop.
             right.style_mut().spacing.scroll.fade.strength = 0.0;
-            let now = lines.iter().rposition(|(ms, _)| ms.is_some_and(|ms| ms <= lyric_pos + 250));
+            let now = lines.iter().rposition(|(ms, _)| ms.is_some_and(|ms| ms <= lyric_pos + 250)).filter(|_| !unplaced);
             // A monospace face is wider, so it gets a size down to keep a line on one row.
             let (big, small) = if listing { (18.0, 15.0) } else if theme::mono_text() { (22.0, 17.0) } else { (25.0, 19.0) };
             // The sung line is held in the middle on every frame, not only when it changes,
@@ -4767,7 +4775,7 @@ impl App {
             // song's position, otherwise left it at the bottom until its first line.
             // Once each time the song comes up (a scroll by hand stays where it was left).
             let topped = egui::Id::NULL.with(("lyrics-topped", &t.uri));
-            let to_top = now.is_none() && due && ctx.data(|d| d.get_temp::<bool>(topped)).is_none();
+            let to_top = now.is_none() && !unplaced && due && ctx.data(|d| d.get_temp::<bool>(topped)).is_none();
             if to_top {
                 ctx.data_mut(|d| d.insert_temp(topped, true));
             }
