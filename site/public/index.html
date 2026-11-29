@@ -296,7 +296,7 @@
           <div class="tile-copy">
             <p class="tag">Speed</p>
             <h3>Faster than you can blink.</h3>
-            <p>Pages open on the next frame (~14 ms). A 2,400-song library opens in ~30 ms. Local and saved songs start playing in ~60 ms. No spinners, no grey skeletons — just instant playback.</p>
+            <p>Pages open on the next frame (~14 ms). A 2,400-song library opens in ~30 ms. All of it at about 51 MB idle, under 8% of the ~656 MB Spotify Desktop uses sitting on its homepage; even decoding a 1080p music video (~280–300 MB), noobify uses less than half of that. Local and saved songs start playing in ~60 ms. No spinners, no grey skeletons — just instant playback.</p>
           </div>
           <div class="clip clip-speed" data-clip="speed">
             <picture>
@@ -643,10 +643,20 @@
             <td data-col="ytm"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>Yes</span></td>
             <td data-col="local"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Depends on the player</span></td>
           </tr>
+          <tr>
+            <th scope="row">Memory in Task Manager</th>
+            <td class="us"><span class="a a-good"><i aria-hidden="true"></i><span class="sr">Yes: </span>~51 MB idle</span></td>
+            <td data-col="spotify"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>~656 MB idle</span></td>
+            <td data-col="ytm"><span class="a a-no"><i aria-hidden="true"></i><span class="sr">No: </span>~544 MB</span></td>
+            <td data-col="local"><span class="a a-catch"><i aria-hidden="true"></i><span class="sr">With a catch: </span>Varies by player</span></td>
+          </tr>
+          <tr class="why">
+            <td colspan="5"><details><summary>More<span class="sr"> on noobify's answer</span><svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary><p>Under 100 MB while playing audio, about 280–300 MB while decoding a 1080p music video, and back to about 59 MB once it stops. Spotify: 7 processes on its homepage. YouTube Music: a paused YouTube watch page in Chrome, 13 processes.</p></details></td>
+          </tr>
         </tbody>
       </table>
       <div class="cmp-foot">
-        <p>Spotify and YouTube Music as on their free plans in late 2026. Plans differ by country and change over time.</p>
+        <p>Spotify and YouTube Music as on their free plans in late 2026. Plans differ by country and change over time. Memory measured as Windows Task Manager private working set on Windows 11, late 2026.</p>
         <ul class="key" aria-hidden="true"><li class="a a-good"><i></i>Yes</li><li class="a a-catch"><i></i>With a catch</li><li class="a a-no"><i></i>No</li></ul>
       </div>
     </div>
@@ -769,7 +779,7 @@
         </details>
         <details>
           <summary>How much memory does it use?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
-          <p>About 51 MB in Task Manager with nothing playing, and under 100 MB while it plays music. A 1080p music video takes around 280–300 MB while you watch it and gives it back when you stop: after five videos in a row, noobify was at 59 MB. Settings shows the figure, the same one Task Manager gives.</p>
+          <p>About 51 MB in Task Manager with nothing playing, and under 100 MB while it plays music. For comparison, Spotify Desktop sat at about 656 MB on its idle homepage, so noobify idle is under 8% of that. A 1080p music video takes around 280–300 MB while you watch it and gives it back when you stop: after five videos in a row, noobify was at 59 MB, and even at 280–300 MB it uses less than half of Spotify's idle RAM. Settings shows the figure, the same one Task Manager gives.</p>
         </details>
         <details>
           <summary>Does it work with Discord?<svg width="16" height="16" aria-hidden="true"><use href="#i-chev"/></svg></summary>
