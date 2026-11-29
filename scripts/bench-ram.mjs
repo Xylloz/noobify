@@ -293,11 +293,11 @@ export const canRunWindows = process.platform === "win32" || IS_WSL;
 
 export function toWin(p) {
   if (process.platform === "win32") return path.resolve(p);
-  return execFileSync("wslpath", ["-w", path.resolve(p)]).toString().trim();
+  return execFileSync("wslpath", ["-w", path.resolve(p)], { windowsHide: true }).toString().trim();
 }
 export function toLocal(w) {
   if (process.platform === "win32") return w;
-  return execFileSync("wslpath", ["-u", w]).toString().trim();
+  return execFileSync("wslpath", ["-u", w], { windowsHide: true }).toString().trim();
 }
 
 /// PowerShell, hidden, no profile, the script passed encoded (no quoting to get wrong).
@@ -412,12 +412,36 @@ while ((& $now) -lt $deadline) {
 }`;
 }
 
-/// Starts `exe` as features-e2e.mjs starts noobify (Start-Process from a hidden
-/// PowerShell, APPDATA and LOCALAPPDATA set, no NOOBIFY_* from this shell); `hidden`
-/// also hides its own window (for a console program; noobify is started without it, as
-/// features-e2e does). Its pid.
-export function launch({ exeWin, args = [], env = {}, hidden = false }) {
+/// The environment a run gets: this one's, less every NOOBIFY_* (any case: Windows
+/// names are), with `env` set over it (each name checked first; one already there in
+/// another case is replaced, not doubled).
+export function launchEnv(env = {}, base = process.env) {
   for (const k of Object.keys(env)) if (!ENV_NAME.test(k)) throw new UsageError(`not an environment variable's name: ${JSON.stringify(k)}`);
+  const out = {};
+  for (const [k, v] of Object.entries(base)) if (!/^noobify_/i.test(k) && v !== undefined) out[k] = v;
+  for (const [k, v] of Object.entries(env)) {
+    for (const had of Object.keys(out)) if (had.toLowerCase() === k.toLowerCase()) delete out[had];
+    out[k] = String(v);
+  }
+  return out;
+}
+
+/// Starts `exe` with launchEnv(env) (APPDATA and LOCALAPPDATA set, no NOOBIFY_* from this
+/// shell), never with a window: on Windows straight from Node, hidden (windowsHide) and
+/// detached, no PowerShell in between; from WSL by Start-Process -WindowStyle Hidden
+/// from a hidden PowerShell. Its pid.
+export function launch({ exeWin, args = [], env = {} }) {
+  const cleanEnv = launchEnv(env);
+  if (!IS_WSL) {
+    const child = spawn(exeWin, args, { env: cleanEnv, windowsHide: true, detached: true, stdio: "ignore" });
+    // A start that fails (no such exe) is told as an event; without a listener it would
+    // end this process.
+    child.on("error", () => {});
+    const pid = child.pid;
+    if (!Number.isInteger(pid) || pid <= 0) throw new Error(`no pid from starting ${exeWin}`);
+    child.unref();
+    return pid;
+  }
   const sets = Object.entries(env)
     .map(([k, v]) => `Set-Item -LiteralPath ('Env:' + ${psQuote(k)}) -Value ${psQuote(v)}`)
     .join("\n");
@@ -425,7 +449,7 @@ export function launch({ exeWin, args = [], env = {}, hidden = false }) {
   const script = `$ErrorActionPreference = 'Stop'
 Get-ChildItem Env: | Where-Object { $_.Name -like 'NOOBIFY_*' } | ForEach-Object { Remove-Item -LiteralPath ("Env:" + $_.Name) }
 ${sets}
-$p = Start-Process -FilePath ${psQuote(exeWin)}${argList}${hidden ? " -WindowStyle Hidden" : ""} -PassThru
+$p = Start-Process -FilePath ${psQuote(exeWin)}${argList} -WindowStyle Hidden -PassThru
 [Console]::Out.WriteLine($p.Id)`;
   const pid = Number(psSync(script).trim().split(/\s+/).pop());
   if (!Number.isInteger(pid) || pid <= 0) throw new Error(`no pid from starting ${exeWin}`);
@@ -504,7 +528,7 @@ function hookSignals() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/// One measured run. `o`: exeWin; args; env; hidden; tempLocal (deleted after, whatever
+/// One measured run. `o`: exeWin; args; env; tempLocal (deleted after, whatever
 /// happens); readyFile + readyPattern (local path; the run is ready when the file holds
 /// it); quitFile + quitLine (appended to ask it to close); readyTimeoutMs; settleMs;
 /// phases [{name, ms}]; intervalMs; quitTimeoutMs; timeoutMs (the whole run);
@@ -557,7 +581,7 @@ export async function runMeasurement(o) {
   };
   try {
     launchedAt = Date.now();
-    pid = launch({ exeWin: o.exeWin, args: o.args, env: o.env, hidden: o.hidden });
+    pid = launch({ exeWin: o.exeWin, args: o.args, env: o.env });
     result.pid = pid;
     seen.set(pid, o.exeWin);
     log(`started pid ${pid}`);
@@ -1287,7 +1311,6 @@ export async function measure(o, io = console) {
     exeWin,
     args,
     env: { APPDATA: tempRunWin, LOCALAPPDATA: tempRunWin },
-    hidden: false,
     tempLocal,
     readyFile: path.join(profile, "e2e-out.txt"),
     readyPattern: /^\s*[\d.]+ ready\s*$/m,

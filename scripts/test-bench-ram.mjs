@@ -301,7 +301,6 @@ function liveRun(mode, extra = {}) {
     exeWin: process.execPath,
     args: [script, mode],
     env: { APPDATA: runDir, LOCALAPPDATA: runDir, BENCH_TEST_OUT: said },
-    hidden: true,
     tempLocal: runDir,
     readyFile: path.join(runDir, "noobify", "e2e-out.txt"),
     readyPattern: /^\s*[\d.]+ ready\s*$/m,
@@ -470,7 +469,7 @@ test("live: an environment value with Unicode quotes reaches the run as it is", 
   try {
     const said = path.join(work, "said.txt");
     const value = "\u2019; Write-Output INJECTED; \u2019 '\"$(x)";
-    const pid = B.launch({ exeWin: process.execPath, args: ["-e", `require("fs").writeFileSync(process.env.BENCH_TEST_OUT, process.env.BENCH_Q)`], env: { BENCH_TEST_OUT: said, BENCH_Q: value }, hidden: true });
+    const pid = B.launch({ exeWin: process.execPath, args: ["-e", `require("fs").writeFileSync(process.env.BENCH_TEST_OUT, process.env.BENCH_Q)`], env: { BENCH_TEST_OUT: said, BENCH_Q: value } });
     for (let i = 0; i < 100 && !fs.existsSync(said); i++) await new Promise((r) => setTimeout(r, 100));
     assert.equal(fs.readFileSync(said, "utf8"), value);
     assert.deepEqual(B.killSync([{ pid, path: process.execPath }], Date.now() - 60_000).left, []);
@@ -481,7 +480,7 @@ test("live: an environment value with Unicode quotes reaches the run as it is", 
 
 test("live: killSync leaves alone a process that started before the run did", { ...live, timeout: 60_000 }, async () => {
   const startedAt = Date.now();
-  const pid = B.launch({ exeWin: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"], hidden: true });
+  const pid = B.launch({ exeWin: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"] });
   try {
     // Its pid and exe, but a run said to have started a minute after it: not ours.
     assert.deepEqual(B.killSync([{ pid, path: process.execPath }], Date.now() + 60_000), { killed: [], left: [] });
@@ -965,7 +964,6 @@ test("live: stream-audio's steps over real files, its song fetched from the loop
       exeWin: process.execPath,
       args: [script],
       env: { APPDATA: runDir, LOCALAPPDATA: runDir },
-      hidden: true,
       tempLocal: runDir,
       readyFile: path.join(runDir, "noobify", "e2e-out.txt"),
       readyPattern: /^\s*[\d.]+ ready\s*$/m,
@@ -1007,4 +1005,64 @@ test("a step with pollMs asks again until the answer changes (a press the player
   const never = fakeRun();
   never.send = (line) => never.say(`status {"paused":false}`);
   await assert.rejects(B.runSteps([{ send: "status", expect: /"paused":true/, pollMs: 20, timeoutMs: 200, name: "never" }], never), /never: nothing like/);
+});
+
+// ---------------------------------------------------------------- launch: no window, no NOOBIFY_*
+
+test("launchEnv: NOOBIFY_* of any case left out, the run's own names set over the rest, a bad name refused", () => {
+  const base = { Path: "C:\\x", NOOBIFY_RELAY: "https://relay", noobify_trace: "1", Noobify_Mixed: "2", AppData: "C:\\real", KEEP: "k", GONE: undefined };
+  const got = B.launchEnv({ APPDATA: "C:\\run", LOCALAPPDATA: "C:\\run", N: 7 }, base);
+  assert.deepEqual(got, { Path: "C:\\x", KEEP: "k", APPDATA: "C:\\run", LOCALAPPDATA: "C:\\run", N: "7" });
+  assert.equal(base.NOOBIFY_RELAY, "https://relay", "the shell's own environment is left as it was");
+  for (const k of ["A;B", "1A", "A=B", "", "Env:A"]) assert.throws(() => B.launchEnv({ [k]: "x" }, base), B.UsageError, JSON.stringify(k));
+});
+
+test("live: launch starts the exe itself (no PowerShell between), with no console or window, its NOOBIFY_* gone and its names set; killed cleanly", { ...live, timeout: 60_000 }, async () => {
+  const work = tmp();
+  const said = path.join(work, "said.json");
+  const set = { BENCH_TEST_OUT: said, APPDATA: path.join(work, "run") };
+  const was = { a: process.env.NOOBIFY_BENCH_PROBE, b: process.env.Noobify_Lower_Probe };
+  process.env.NOOBIFY_BENCH_PROBE = "1";
+  process.env.Noobify_Lower_Probe = "1";
+  const startedAt = Date.now();
+  let pid;
+  try {
+    pid = B.launch({
+      exeWin: process.execPath,
+      args: ["-e", `require("fs").writeFileSync(process.env.BENCH_TEST_OUT, JSON.stringify({ pid: process.pid, appdata: process.env.APPDATA, noobify: Object.keys(process.env).filter((k) => /^noobify_/i.test(k)), tty: !!process.stdout.isTTY })); setInterval(() => {}, 1000)`],
+      env: set,
+    });
+    assert.ok(Number.isInteger(pid) && pid > 0, String(pid));
+    for (let i = 0; i < 100 && !fs.existsSync(said); i++) await new Promise((r) => setTimeout(r, 100));
+    const s = JSON.parse(fs.readFileSync(said, "utf8"));
+    assert.equal(s.pid, pid);
+    assert.equal(s.appdata, set.APPDATA);
+    assert.deepEqual(s.noobify, [], "no NOOBIFY_* reaches the run");
+    assert.equal(s.tty, false);
+    // Its parent is this process, it has no window, and no console host was made for it.
+    const seen = JSON.parse(B.psSync(`[Console]::OutputEncoding=[Text.Encoding]::UTF8
+$me = Get-CimInstance Win32_Process -Filter ("ProcessId=" + ${B.psPids([pid])})
+$hosts = @(Get-CimInstance Win32_Process -Filter ("ParentProcessId=" + ${B.psPids([pid])}) | Where-Object { $_.Name -eq 'conhost.exe' })
+[Console]::Out.Write((ConvertTo-Json -Compress @{ parent = [int]$me.ParentProcessId; window = [int64](Get-Process -Id ${B.psPids([pid])}).MainWindowHandle; hosts = $hosts.Count }))`));
+    assert.deepEqual(seen, { parent: process.pid, window: 0, hosts: 0 });
+    assert.deepEqual(B.killSync([{ pid, path: process.execPath }], startedAt), { killed: [pid], left: [] });
+    assert.deepEqual(B.aliveSync([pid]), []);
+  } finally {
+    if (pid) B.killSync([{ pid, path: process.execPath }], startedAt);
+    if (was.a === undefined) delete process.env.NOOBIFY_BENCH_PROBE; else process.env.NOOBIFY_BENCH_PROBE = was.a;
+    if (was.b === undefined) delete process.env.Noobify_Lower_Probe; else process.env.Noobify_Lower_Probe = was.b;
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("launch: an exe that isn't there throws, and nothing is left listening for it", { ...live }, () => {
+  assert.throws(() => B.launch({ exeWin: "C:\\never\\started-bench-ram.exe" }), /no pid from starting/);
+});
+
+test("every child process bench-ram.mjs starts is started hidden", () => {
+  const src = fs.readFileSync(path.join(HERE, "bench-ram.mjs"), "utf8");
+  const calls = [...src.matchAll(/\b(spawn|spawnSync|execFileSync|run)\(([^;]*?)\)(?:\.|;|\n)/g)].filter((m) => /^(spawn|spawnSync|execFileSync)$/.test(m[1]) || /\["-hide_banner"/.test(m[2]));
+  assert.ok(calls.length >= 8, `found ${calls.length}`);
+  for (const m of calls) assert.match(m[0], /windowsHide: true/, m[0]);
+  assert.doesNotMatch(src, /Start-Process(?![^\n]*-WindowStyle Hidden)[^\n]*-PassThru/, "Start-Process only ever hidden");
 });
