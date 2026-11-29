@@ -246,6 +246,76 @@ export function parseTraceMem(text) {
   return out;
 }
 
+/// What a run asked of each service, counted from trace.log's own lines (src/limits.rs,
+/// said at the gate every request of a service goes through; pictures never come to it):
+///   `limits: wanted <service> <label>`      came to the gate, let through or not
+///                                           (`wanted`, and `byLabel`)
+///   `limits: asking <service>`              let through: a request was made (`asked`)
+///   `limits: sealed, not asking <service>`  turned away, the run being sealed (`sealed`)
+///   `limits: this run's budget of <n> requests of <service> is spent (--net-budget): refused from here`
+///                                           (`budget`; said once, the first time over it)
+///   `limits: <service> refused noobify|the probe (…)…`   the service refused (`refusals`)
+/// and the last `youtube asks: <n> last hour (<kind> <n>, …), <n> last 10 min` of
+/// src/youtube.rs, as noobify counts its own (`youtubeAsks`). `services` is by name
+/// ("YouTube", "SoundCloud", "Spotify", "Last.fm", "Deezer"); `youtube` is YouTube's,
+/// zeros when it never came up.
+export function parseTraceRequests(text) {
+  const services = {};
+  const of = (name) => (services[name] ??= { wanted: 0, asked: 0, sealed: 0, budget: null, refusals: 0, byLabel: {} });
+  let youtubeAsks = null;
+  for (const line of String(text).split(/\r?\n/)) {
+    const said = /^\s*[\d.]+s\s+(.*)$/.exec(line)?.[1];
+    if (!said) continue;
+    let m;
+    if ((m = /^limits: wanted (\S+) (.+)$/.exec(said))) {
+      const s = of(m[1]);
+      s.wanted++;
+      s.byLabel[m[2]] = (s.byLabel[m[2]] ?? 0) + 1;
+    } else if ((m = /^limits: asking (\S+)$/.exec(said))) of(m[1]).asked++;
+    else if ((m = /^limits: sealed, not asking (\S+)$/.exec(said))) of(m[1]).sealed++;
+    else if ((m = /^limits: this run's budget of (\d+) requests of (\S+) is spent \(--net-budget\): refused from here$/.exec(said))) of(m[2]).budget = Number(m[1]);
+    else if ((m = /^limits: (\S+) refused (?:noobify|the probe) \(/.exec(said))) of(m[1]).refusals++;
+    else if ((m = /^youtube asks: (\d+) last hour \((.*)\), (\d+) last 10 min$/.exec(said))) {
+      const kinds = {};
+      for (const k of m[2].split(", ").filter(Boolean)) {
+        const at = k.lastIndexOf(" ");
+        kinds[k.slice(0, at)] = Number(k.slice(at + 1));
+      }
+      youtubeAsks = { lastHour: Number(m[1]), last10Min: Number(m[3]), kinds };
+    }
+  }
+  return { services, youtube: services.YouTube ?? { wanted: 0, asked: 0, sealed: 0, budget: null, refusals: 0, byLabel: {} }, youtubeAsks };
+}
+
+/// `parseTraceRequests`' count in a line, for the log: YouTube first, then any other
+/// service that was asked.
+export function requestsSaid(r) {
+  const one = (name, s) => `${name}: ${s.asked} asked (${s.wanted} wanted${s.sealed ? `, ${s.sealed} not asked, sealed` : ""}${s.budget != null ? `, its budget of ${s.budget} spent` : ""}${s.refusals ? `, refused ${s.refusals} times` : ""})`;
+  const others = Object.entries(r.services).filter(([n, s]) => n !== "YouTube" && s.asked > 0);
+  return [one("YouTube", r.youtube), ...others.map(([n, s]) => one(n, s))].join("; ") + (r.youtubeAsks ? `; noobify's own count of YouTube: ${r.youtubeAsks.lastHour} in the hour` : "");
+}
+
+/// The lines of trace.log worth reading when a run failed: those about limits,
+/// YouTube, errors, failures and refusals, the last `max` of them (20), each cut at
+/// `width` characters. The same thing said many times in a row (Home's `limits: wanted
+/// …` come by the hundred) is one line with how many times, so a few of them never
+/// push the rest out, and the log is never flooded.
+export const TRACE_TAIL = /limits:|youtube|\berr|\bfail|refus/i;
+export function traceTail(text, { max = 20, width = 240 } = {}) {
+  const kept = [];
+  for (const line of String(text).split(/\r?\n/)) {
+    if (!TRACE_TAIL.test(line)) continue;
+    const said = line.replace(/^\s*[\d.]+s\s+/, "");
+    const last = kept[kept.length - 1];
+    if (last && last.said === said) last.times++;
+    else kept.push({ line: line.trim(), said, times: 1 });
+  }
+  return kept.slice(-Math.max(0, max)).map((k) => {
+    const more = k.times > 1 ? ` (×${k.times}, first here)` : "";
+    return (k.line.length > width ? `${k.line.slice(0, width)}…` : k.line) + more;
+  });
+}
+
 // ---------------------------------------------------------------- compare
 
 export const ROWS = [
@@ -720,6 +790,23 @@ export async function runMeasurement(o) {
       said = outLines(fs.readFileSync(o.readyFile, "utf8")).slice(-12).map((l) => `  ${l.at.toFixed(2)} ${l.text}`).join("\n");
     } catch {}
     if (said && e instanceof Error) e.message += `\nlast said in e2e-out.txt:\n${said}`;
+    // (And what trace.log holds of limits, YouTube and errors, read now: the profile it
+    // is in is deleted next. A step that timed out waiting for a song is most often a
+    // budget spent or a refusal, said there and nowhere else.)
+    if (o.traceFile) {
+      try {
+        const text = fs.readFileSync(o.traceFile, "utf8");
+        const tail = traceTail(text);
+        const requests = parseTraceRequests(text);
+        if (e instanceof Error) Object.assign(e, { traceTail: tail, requests });
+        log(`it failed: ${String(e?.message ?? e).split("\n")[0]}`);
+        log(`requests by trace.log: ${requestsSaid(requests)}`);
+        log(tail.length ? `trace.log, the last ${tail.length} lines about limits, YouTube and errors:` : "trace.log has no line about limits, YouTube or errors");
+        for (const l of tail) log(`  ${l}`);
+      } catch {
+        log("no trace.log to read");
+      }
+    }
     throw e;
   } finally {
     cleanupSync();
@@ -1460,7 +1547,10 @@ export function parseMeasure(argv) {
     o.liveBudget = num(v["live-budget"], "--live-budget", { min: 1, integer: true }) ?? 10;
     if (o.liveBudget > 30) throw new UsageError("--live-budget: at most 30 (the most a test run may ask of YouTube in an hour)");
     o.scenario = "live-stream";
-    o.plan = { args: ["--net", "--net-budget", String(o.liveBudget)], phase: "live-stream", live: true };
+    // (--no-home-fetch, src/args.rs: Home is the page every start loads, and its rows and
+    // covers would spend the budget before the link is played. Only ever with --net: a
+    // sealed run's Home asks nothing as it is.)
+    o.plan = { args: ["--net", "--net-budget", String(o.liveBudget), "--no-home-fetch"], phase: "live-stream", live: true };
   } else {
     if (v["live-mv"] || v["live-budget"]) throw new UsageError("--live-mv and --live-budget go with --live-stream <https link>");
     o.scenario = v.scenario ?? "idle";
@@ -1540,6 +1630,7 @@ export async function measure(o, io = console) {
   fs.writeFileSync(path.join(profile, "e2e-in.txt"), "");
   const args = ["--offscreen", "--trace", ...o.plan.args];
   let selfReported = [];
+  let requests = null;
   const stat = fs.statSync(exeLocal);
   const target = { exe: exeWin, exeBytes: stat.size, exeModified: stat.mtime.toISOString(), sha256: sha256File(exeLocal), gitSha: o.sha ?? git(["rev-parse", "HEAD"]), gitShaFrom: o.sha ? "--sha" : "this checkout's HEAD", gitBranch: git(["rev-parse", "--abbrev-ref", "HEAD"]), gitDirty: o.sha ? null : (git(["status", "--porcelain", "--untracked-files=no"]) ?? "") !== "" };
   const log = (...w) => io.error(`[bench-ram] ${w.join(" ")}`);
@@ -1580,7 +1671,9 @@ export async function measure(o, io = console) {
     timeoutMs: o.timeoutS * 1000,
     beforeCleanup: () => {
       try {
-        selfReported = parseTraceMem(fs.readFileSync(path.join(profile, "trace.log"), "utf8"));
+        const text = fs.readFileSync(path.join(profile, "trace.log"), "utf8");
+        selfReported = parseTraceMem(text);
+        requests = parseTraceRequests(text);
       } catch {}
     },
     log,
@@ -1588,7 +1681,7 @@ export async function measure(o, io = console) {
   } finally {
     await server?.close();
   }
-  const report = buildReport({ o, target, args, result, selfReported, served: server?.requests ?? null });
+  const report = buildReport({ o, target, args, result, selfReported, served: server?.requests ?? null, requests });
   fs.mkdirSync(path.dirname(path.resolve(o.out)), { recursive: true });
   fs.writeFileSync(o.out, JSON.stringify(report, null, 1));
   const m = report.phases[o.plan.phase]?.metrics;
@@ -1598,6 +1691,8 @@ export async function measure(o, io = console) {
   const own = report.selfReported.at(-1);
   if (own) log(`  noobify's own last mem line: in RAM ${fmt(own.inRamMiB, 0)} MiB, private ${fmt(own.privateMiB, 0)}, heaps ${fmt(own.heapsMiB, 0)}, textures ${fmt(own.texturesMiB)}`);
   if (report.run.samplerMs?.median != null) log(`  a sample took ${fmt(report.run.samplerMs.median, 0)} ms (median; p95 ${fmt(report.run.samplerMs.p95, 0)}, most ${fmt(report.run.samplerMs.max, 0)}) of every ${o.intervalMs}`);
+  // (What it asked of the services: always for a live run, else only if anything was asked.)
+  if (report.requests && (o.plan.live || Object.values(report.requests.services).some((s) => s.asked > 0))) log(`  requests by trace.log: ${requestsSaid(report.requests)}${o.plan.live ? ` (--net-budget ${o.liveBudget})` : ""}`);
   if (report.cycles) io.log(cyclesMarkdown(report.cycles, { label: report.label, sha: report.target?.gitSha }));
   const rec = report.recovery;
   if (rec?.baseline && rec?.recovered) log(`after stop: ${RAM_LABEL} ${signed(rec.delta.privateWsMiB)} MiB, ${COMMIT_LABEL} ${signed(rec.delta.privateMiB)} MiB, threads ${signed(rec.delta.threads, 0)}, handles ${signed(rec.delta.handles, 0)} against before playing (${report.recoveryVerdict.status}${report.recoveryVerdict.why.length ? `: ${report.recoveryVerdict.why.join("; ")}` : ""})`);
@@ -1607,7 +1702,7 @@ export async function measure(o, io = console) {
   return report;
 }
 
-export function buildReport({ o, target, args, result, selfReported = [], served = null }) {
+export function buildReport({ o, target, args, result, selfReported = [], served = null, requests = null }) {
   const { phases, overall } = phaseStats(result.samples);
   const metrics = result.metrics ?? [];
   const events = result.events ?? [];
@@ -1661,6 +1756,9 @@ export function buildReport({ o, target, args, result, selfReported = [], served
       cycleSettleS: o.plan.cycles ? o.cycleSettleS ?? null : null,
     },
     cycles: o.plan.cycles ? cyclesOf({ phases, metrics, traceMem, events, cycles: o.plan.cycles, toleranceMiB: o.cycleToleranceMb ?? 5 }) : null,
+    // What trace.log says the run asked of each service (`parseTraceRequests`); null
+    // when there was no trace.log to read. `youtube.asked` is the requests made.
+    requests,
     recovery,
     recoveryVerdict: recoveryVerdict(recovery, o.recoveryGates),
     latencies: latencies(events),
@@ -1834,7 +1932,8 @@ const USAGE = `usage:
        [--ready-timeout-s 60] [--quit-timeout-s 15] [--timeout-s N] [--allow-concurrent]
   node scripts/bench-ram.mjs measure --exe <e2e noobify.exe> --out <report.json> --live-stream <https YouTube link>
        [--live-stream <second link>] [--live-mv] [--live-budget 10] [the timing options above]
-       (Tier B, off by default: at most ${LIVE_MAX_URLS} links; the only run started with --net)
+       (Tier B, off by default: at most ${LIVE_MAX_URLS} links; the only run started with --net, and with
+       --no-home-fetch so Home spends none of the budget; the report's \`requests\` counts what was asked)
   node scripts/bench-ram.mjs matrix --exe <e2e noobify.exe> --out-dir <folder> [--scenarios ${TIER_A.join(",")}]
        [--baseline-dir <folder>] [--max-private-delta-mb N] [--max-private-delta-pct N] [--max-drift-mb-per-min N]
        [--warn-at 0.75] [the measure options above, but --scenario and --live-*]

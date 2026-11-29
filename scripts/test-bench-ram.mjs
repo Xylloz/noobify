@@ -959,10 +959,10 @@ test("Tier B: off by default, at most 2 links, https to YouTube only; --net only
   }
   assert.ok(!B.parseMeasure(["--exe", "n.exe", "--out", "r.json"]).plan.args.includes("--net"), "the default is sealed");
   const one = B.parseMeasure(["--exe", "n.exe", "--out", "r.json", "--live-stream", "https://music.youtube.com/watch?v=dQw4w9WgXcQ&si=xyz"]);
-  assert.deepEqual(one.plan.args, ["--net", "--net-budget", "10"]);
+  assert.deepEqual(one.plan.args, ["--net", "--net-budget", "10", "--no-home-fetch"]);
   assert.deepEqual(one.liveLinks, [{ url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", id: "dQw4w9WgXcQ" }], "noobify is given the plain link, nothing else of what was passed");
   const two = B.parseMeasure(["--exe", "n.exe", "--out", "r.json", "--live-stream", "https://youtu.be/dQw4w9WgXcQ", "--live-stream", "https://www.youtube.com/watch?v=9bZkp7q19f0", "--live-mv", "--live-budget", "6"]);
-  assert.deepEqual([two.liveLinks.length, two.liveMv, two.plan.args], [2, true, ["--net", "--net-budget", "6"]]);
+  assert.deepEqual([two.liveLinks.length, two.liveMv, two.plan.args], [2, true, ["--net", "--net-budget", "6", "--no-home-fetch"]]);
   const bad = [
     ["--live-stream", "https://youtu.be/dQw4w9WgXcQ", "--live-stream", "https://youtu.be/9bZkp7q19f0", "--live-stream", "https://youtu.be/kJQP7kiw5Fk"],
     ["--live-stream", "http://www.youtube.com/watch?v=dQw4w9WgXcQ"],
@@ -1165,6 +1165,137 @@ $hosts = @(Get-CimInstance Win32_Process -Filter ("ParentProcessId=" + ${B.psPid
 
 test("launch: an exe that isn't there throws, and nothing is left listening for it", { ...live }, () => {
   assert.throws(() => B.launch({ exeWin: "C:\\never\\started-bench-ram.exe" }), /no pid from starting/);
+});
+
+// ---------------------------------------------------------------- live runs: Home, requests, why one failed
+
+test("--no-home-fetch goes to a --live-stream run only: never to a sealed one, of measure or of matrix", () => {
+  const liveRunOf = B.parseMeasure(["--exe", "n.exe", "--out", "r.json", "--live-stream", "https://youtu.be/dQw4w9WgXcQ", "--live-budget", "10"]);
+  assert.deepEqual(liveRunOf.plan.args, ["--net", "--net-budget", "10", "--no-home-fetch"]);
+  assert.equal(liveRunOf.plan.args.filter((a) => a === "--no-home-fetch").length, 1);
+  // (noobify takes the switch only beside --offscreen, which every run is started with: src/args.rs.)
+  const sealed = ["idle", ...B.MEDIA, "mv-cycles", "soak", "soak-pages", "soak-songs", ...B.PAGES.map((p) => `page:${p}`)];
+  for (const name of sealed) {
+    const o = B.parseMeasure(["--exe", "n.exe", "--out", "r.json", "--scenario", name]);
+    assert.deepEqual(o.plan.args.filter((a) => a === "--no-home-fetch" || a === "--net"), [], `${name} is sealed, and its Home is as it was`);
+  }
+  assert.ok(!B.parseMeasure(["--exe", "n.exe", "--out", "r.json"]).plan.args.includes("--no-home-fetch"), "the default run");
+  for (const name of B.MATRIX_SCENARIOS) assert.ok(!B.scenario(name).args.includes("--no-home-fetch"), `matrix's ${name}`);
+});
+
+/// trace.log lines as src/main.rs's `trace` writes them (`{:7.2}s  {}`).
+const traceLines = (...said) => said.map((w, i) => `${(1 + i * 0.25).toFixed(2).padStart(7)}s  ${w}`).join("\r\n") + "\r\n";
+
+test("requests are counted from trace.log's own lines: wanted, asked, sealed, the budget spent, refusals, noobify's own count", () => {
+  // A live run whose budget of 3 was spent: 5 came to YouTube's gate, 3 were let through.
+  const live = traceLines(
+    "window shown",
+    "limits: wanted YouTube e2e.play",
+    "limits: asking YouTube",
+    "limits: wanted YouTube e2e.play (check)",
+    "limits: asking YouTube",
+    "limits: wanted Deezer other.cover",
+    "limits: asking Deezer",
+    "limits: wanted YouTube e2e.play",
+    "limits: asking YouTube",
+    "limits: wanted YouTube home.cover",
+    "limits: this run's budget of 3 requests of YouTube is spent (--net-budget): refused from here",
+    "limits: wanted YouTube home.cover",
+    "limits: YouTube refused noobify (Bot); asked again in 30 min (hold 1)",
+    "limits: wanted Last.fm other.similar",
+    "youtube asks: 1 last hour (search 1), 1 last 10 min",
+    "mem fps 2 in RAM 143 private 201 heaps 98 heap 0 | textures: font 1.0, 3 pictures 0.5 (9 made; largest a 1x1) | loaders: files 0.0, decoded 0.0 | 12 kept threads",
+    "youtube asks: 3 last hour (player 2, search 1), 3 last 10 min",
+  );
+  const r = B.parseTraceRequests(live);
+  assert.deepEqual(r.youtube, { wanted: 5, asked: 3, sealed: 0, budget: 3, refusals: 1, byLabel: { "e2e.play": 2, "e2e.play (check)": 1, "home.cover": 2 } });
+  assert.equal(r.youtube, r.services.YouTube);
+  assert.deepEqual(r.services.Deezer, { wanted: 1, asked: 1, sealed: 0, budget: null, refusals: 0, byLabel: { "other.cover": 1 } });
+  assert.deepEqual([r.services["Last.fm"].wanted, r.services["Last.fm"].asked], [1, 0]);
+  assert.deepEqual(r.youtubeAsks, { lastHour: 3, last10Min: 3, kinds: { player: 2, search: 1 } }, "the last such line");
+  assert.equal(B.requestsSaid(r), "YouTube: 3 asked (5 wanted, its budget of 3 spent, refused 1 times); Deezer: 1 asked (1 wanted); noobify's own count of YouTube: 3 in the hour");
+  // A sealed run: what it would have asked is counted, and nothing was.
+  const sealed = B.parseTraceRequests(traceLines("limits: wanted YouTube home.rows", "limits: sealed, not asking YouTube", "limits: wanted YouTube home.cover", "limits: sealed, not asking YouTube", "youtube asks: 0 last hour (), 0 last 10 min"));
+  assert.deepEqual([sealed.youtube.wanted, sealed.youtube.asked, sealed.youtube.sealed, sealed.youtube.budget], [2, 0, 2, null]);
+  assert.deepEqual(sealed.youtubeAsks, { lastHour: 0, last10Min: 0, kinds: {} });
+  assert.equal(B.requestsSaid(sealed), "YouTube: 0 asked (2 wanted, 2 not asked, sealed); noobify's own count of YouTube: 0 in the hour");
+  // Nothing about YouTube at all: zeros, not a missing key. Lines that only look alike count for nothing.
+  const none = B.parseTraceRequests(traceLines("window shown", "limits: the listener asked to check YouTube now", "limits: YouTube answers again", "kin: limits: asking YouTube twice", "limits: asking YouTube now"));
+  assert.deepEqual(none, { services: {}, youtube: { wanted: 0, asked: 0, sealed: 0, budget: null, refusals: 0, byLabel: {} }, youtubeAsks: null });
+  assert.deepEqual(B.parseTraceRequests("").youtube.asked, 0);
+  // In the report: under `requests`, as given; null when there was no trace.log.
+  const o = B.parseMeasure(["--exe", "n.exe", "--out", "r.json", "--live-stream", "https://youtu.be/dQw4w9WgXcQ"]);
+  const result = { samples: [], readyMs: 1, firstSampleMs: 1, exitedCleanly: true, forced: [], leftAlive: [], tempDeleted: true, errorLines: [], metrics: [], events: [], notes: [] };
+  const rep = B.buildReport({ o, target: {}, args: ["--offscreen", "--trace", ...o.plan.args], result, requests: r });
+  assert.deepEqual([rep.requests.youtube.asked, rep.requests.youtube.wanted, rep.requests.youtube.budget, rep.run.net, rep.run.args.includes("--no-home-fetch")], [3, 5, 3, true, true]);
+  assert.equal(B.buildReport({ o, target: {}, args: ["--offscreen", "--trace"], result }).requests, null);
+});
+
+test("why a run failed: trace.log's last lines about limits, YouTube and errors, repeats folded, never more than 20, long ones cut", () => {
+  const text = traceLines(
+    "window shown",
+    "limits: wanted YouTube e2e.play",
+    "limits: asking YouTube",
+    "page loader started",
+    ...Array(300).fill("limits: wanted YouTube home.cover"),
+    "limits: this run's budget of 10 requests of YouTube is spent (--net-budget): refused from here",
+    "mem fps 2 in RAM 143 private 201 heaps 98 heap 0",
+    "play: youtube:dQw4w9WgXcQ could not be fetched: " + "x".repeat(400),
+    "stream error: connection reset",
+    "decode failed",
+    "youtube asks: 10 last hour (player 10), 10 last 10 min",
+  );
+  const tail = B.traceTail(text);
+  assert.deepEqual(tail.map((l) => l.replace(/^[\d.]+s\s+/, "").slice(0, 60)), [
+    "limits: wanted YouTube e2e.play",
+    "limits: asking YouTube",
+    "limits: wanted YouTube home.cover (×300, first here)",
+    "limits: this run's budget of 10 requests of YouTube is spent",
+    "play: youtube:dQw4w9WgXcQ could not be fetched: xxxxxxxxxxxx",
+    "stream error: connection reset",
+    "decode failed",
+    "youtube asks: 10 last hour (player 10), 10 last 10 min",
+  ]);
+  assert.ok(tail[2].startsWith("2.00s"), "when it was first said");
+  assert.ok(tail[4].endsWith("…") && tail[4].length === 241, `cut at 240: ${tail[4].length}`);
+  assert.ok(!tail.some((l) => /window shown|page loader|mem fps/.test(l)), "nothing else");
+  // Never more than asked for, and the last ones: 50 different lines give the last 20.
+  const many = B.traceTail(traceLines(...Array.from({ length: 50 }, (_, i) => `limits: wanted YouTube label-${i}`)));
+  assert.equal(many.length, 20);
+  assert.match(many[0], /label-30$/);
+  assert.match(many[19], /label-49$/);
+  assert.equal(B.traceTail(text, { max: 3 }).length, 3);
+  assert.deepEqual([B.traceTail(""), B.traceTail(traceLines("window shown"))], [[], []]);
+});
+
+test("live: a step that times out says what trace.log held, before the profile it is in is deleted", { ...live, timeout: 90_000 }, async () => {
+  const said = [];
+  const { work, runDir, opts } = liveRun("polite", { steps: [{ send: "playurl x", expect: /^plays /, timeoutMs: 700, name: "plays-live-1" }], log: (...w) => said.push(w.join(" ")) });
+  const traceFile = path.join(runDir, "noobify", "trace.log");
+  fs.writeFileSync(traceFile, traceLines("window shown", ...Array(40).fill("limits: wanted YouTube home.cover"), "limits: asking YouTube", "limits: this run's budget of 1 requests of YouTube is spent (--net-budget): refused from here", "limits: wanted YouTube e2e.play"));
+  try {
+    const err = await B.runMeasurement({ ...opts, traceFile }).then(() => null, (e) => e);
+    assert.match(err?.message ?? "", /^plays-live-1: nothing like/);
+    assert.equal(fs.existsSync(runDir), false, "the profile is gone all the same");
+    assert.deepEqual(err.traceTail.map((l) => l.replace(/^[\d.]+s\s+/, "")), ["limits: wanted YouTube home.cover (×40, first here)", "limits: asking YouTube", "limits: this run's budget of 1 requests of YouTube is spent (--net-budget): refused from here", "limits: wanted YouTube e2e.play"]);
+    assert.deepEqual([err.requests.youtube.wanted, err.requests.youtube.asked, err.requests.youtube.budget], [41, 1, 1]);
+    const at = said.findIndex((l) => /^trace\.log, the last 4 lines about limits, YouTube and errors:$/.test(l));
+    assert.ok(at > 0, said.join("\n"));
+    assert.match(said[at - 2], /^it failed: plays-live-1: nothing like/);
+    assert.equal(said[at - 1], "requests by trace.log: YouTube: 1 asked (41 wanted, its budget of 1 spent)");
+    assert.match(said[at + 3], /^  [\d.]+s  limits: this run's budget of 1 requests of YouTube is spent/);
+    assert.ok(said.length < 40, `the log is not flooded: ${said.length} lines`);
+    // Without a trace.log the failure is the same, and says there was none.
+    const again = liveRun("polite", { steps: [{ send: "playurl x", expect: /^plays /, timeoutMs: 500, name: "plays-live-1" }], log: (...w) => said.push(w.join(" ")) });
+    try {
+      await assert.rejects(B.runMeasurement({ ...again.opts, traceFile: path.join(again.runDir, "noobify", "trace.log") }), /^Error: plays-live-1: nothing like/);
+      assert.equal(said.at(-1), "no trace.log to read");
+    } finally {
+      fs.rmSync(again.work, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
 });
 
 // ---------------------------------------------------------------- mv-cycles
