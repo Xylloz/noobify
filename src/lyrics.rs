@@ -348,6 +348,26 @@ fn find(t: &Track, spotify: &(dyn Fn(&Track) -> Option<Vec<Line>> + Sync), on_vi
     or_captions(or_untimed(best(list(format!("search?q={}", encode(&format!("{artist} {title}"))))).unwrap_or_default()))
 }
 
+/// Whether the record's words of the song `uri` have no times (or there are none), so
+/// that only a video's captions could time them: as `here` shows (the record's words
+/// where they are on screen or kept), and remembered in `known` for when they are
+/// not. Words that came untimed and are not kept (an answer that was unsure, or one
+/// since pushed out by later songs') are no longer here once the video's take over:
+/// forgetting them then had the record's asked for again, and again as they came.
+pub fn untimed(known: &mut std::collections::HashSet<String>, uri: &str, here: Option<&[Line]>) -> bool {
+    match here {
+        Some(lines) if lines.iter().any(|l| l.0.is_some()) => {
+            known.remove(uri);
+            false
+        }
+        Some(_) => {
+            known.insert(uri.to_owned());
+            true
+        }
+        None => known.contains(uri),
+    }
+}
+
 /// The furthest the lyrics are moved either way, in ms.
 pub const OFFSET_MAX_MS: i32 = 15_000;
 /// How many songs' lyrics offsets are kept: the latest set. An older one goes first.
@@ -476,6 +496,17 @@ mod tests {
         let mix = Track { uri: "youtube:HIr8vgRllxc".into(), name: "an hour of jungle".into(), duration_ms: 55 * 60_000, ..Default::default() };
         let found = super::fetch_heard(&mix, &none);
         assert!(found.lines.is_empty() && found.timed_to_upload);
+        // Words that came without times stay known as untimed once they are no longer
+        // here (the video's showing in their place, and they were not kept): the
+        // record's are not asked for again every time that is looked at.
+        let mut known = std::collections::HashSet::new();
+        let (plain, timed): (Vec<super::Line>, Vec<super::Line>) = (vec![(None, "la la la".into())], vec![(Some(1000), "la la la".into())]);
+        assert!(!super::untimed(&mut known, "song", None));
+        assert!(super::untimed(&mut known, "song", Some(&plain)));
+        assert!((0..3).all(|_| super::untimed(&mut known, "song", None)));
+        assert!(super::untimed(&mut known, "song", Some(&[])) && !super::untimed(&mut known, "other", None));
+        // Until words with times are here for it.
+        assert!(!super::untimed(&mut known, "song", Some(&timed)) && !super::untimed(&mut known, "song", None));
         let untitled = Track { uri: "youtube:aaaaaaaaaaa".into(), duration_ms: 180_000, ..Default::default() };
         assert!(super::fetch_heard(&untitled, &none).timed_to_upload);
     }

@@ -4343,9 +4343,10 @@ impl App {
         let has_video = picture.is_some();
         if self.show_lyrics {
             // (A video that is the song in several pieces: the record's words follow
-            // those, where they have times, rather than the video's captions.)
-            let by_pieces = picture.as_ref().is_some_and(|p| p.pieced()) && !self.record_words_untimed(&t.uri);
-            self.want_lyrics(&ctx, &t, voiced_now.as_deref().filter(|_| !by_pieces));
+            // those, where they have times, rather than the video's captions. Nor are
+            // its captions asked for before the picture is known.)
+            let untimed = picture.as_ref().is_some_and(|p| p.pieced()) && self.record_words_untimed(&t.uri);
+            self.want_lyrics(&ctx, &t, crate::video::Picture::captioned(picture.as_ref(), voiced_now.as_deref(), untimed));
         }
         self.want_facts(&ctx, &t);
         if playing && crate::lively(&ctx, self.calm) {

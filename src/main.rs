@@ -582,6 +582,9 @@ struct App {
     /// Songs' music videos with no words timed to them (by `lyric_key`): under their
     /// own sound the record's words show, followed through `video::song_clock`.
     lyric_video_none: std::collections::HashSet<String>,
+    /// Songs (by uri) whose record's words came without times, among those whose
+    /// video is in several pieces (see `record_words_untimed`).
+    lyric_untimed: std::collections::HashSet<String>,
     /// The lyrics of the last songs played or coming next, fetched as they play so
     /// that opening them is instant, and what is still on its way.
     lyric_kept: std::collections::VecDeque<(String, Vec<lyrics::Line>, Vec<(u32, String)>)>,
@@ -2341,6 +2344,7 @@ impl App {
             lyric_kept: Default::default(),
             lyric_asked: Default::default(),
             lyric_video_none: Default::default(),
+            lyric_untimed: Default::default(),
             lyric_second: u32::MAX,
             video_on: config::load().video,
             theater: config::load().theater,
@@ -4313,12 +4317,13 @@ impl App {
         Vec::new()
     }
 
-    /// Whether the record's words for the song `uri` are here and none of them has a
-    /// time (or there are none): only a video's captions could time them then.
-    fn record_words_untimed(&self, uri: &str) -> bool {
+    /// Whether the record's words for the song `uri` have no times (or there are
+    /// none): only a video's captions could time them then. Remembered for the session
+    /// once seen (see `lyrics::untimed`).
+    fn record_words_untimed(&mut self, uri: &str) -> bool {
         let shown = self.lyrics.as_ref().filter(|(k, _)| k == uri).and_then(|(_, lines)| lines.as_ref());
-        let lines = shown.or_else(|| self.lyric_kept.iter().find(|(k, ..)| k == uri).map(|(_, lines, _)| lines));
-        lines.is_some_and(|lines| !lines.iter().any(|l| l.0.is_some()))
+        let here = shown.or_else(|| self.lyric_kept.iter().find(|(k, ..)| k == uri).map(|(_, lines, _)| lines));
+        lyrics::untimed(&mut self.lyric_untimed, uri, here.map(Vec::as_slice))
     }
 
     /// The official music video to show for `track`: its own picture when the song is

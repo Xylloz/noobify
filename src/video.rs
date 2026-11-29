@@ -210,6 +210,16 @@ impl Picture {
     pub fn pieced(&self) -> bool {
         !self.own && self.pieces.len() > 1
     }
+
+    /// The video whose captions the lyrics are timed to (`lyrics::fetch_on_video`),
+    /// for a song playing the sound of the video `voiced`, whose picture is `picture`
+    /// as far as it is known: none until the picture is known (its captions are not
+    /// fetched for nothing, nor shown for a moment, while a video in several pieces is
+    /// still being looked up), and none for one in several pieces (`pieced`), unless
+    /// the record's words have no times of their own to follow them by (`untimed`).
+    pub fn captioned<'a>(picture: Option<&Picture>, voiced: Option<&'a str>, untimed: bool) -> Option<&'a str> {
+        voiced.filter(|_| picture.is_some_and(|p| !p.pieced() || untimed))
+    }
 }
 
 /// How often the sound is sampled for comparing: speech and drums are well below
@@ -510,6 +520,11 @@ fn line_up(song: &[f32], video: &[f32]) -> Option<Fit> {
             // further as the place drops by. Where it begins is what leaves most of the
             // song before it, and after it, alike.
             let gone = (was - now) as usize;
+            // (Looked for from a part earlier than the last one on the old place: the
+            // parts passed over are counted in whole parts, and a cut that is most of a
+            // part longer than that began up to a part before it. Never before the
+            // piece before began.)
+            let from = starts[j.saturating_sub(1)].max(pieces.last().map_or(0, |piece| piece.0));
             let sum = |t: usize| (from..t).map(|i| side(was, i)).sum::<f32>() + (t + gone..to).map(|i| side(now, i)).sum::<f32>();
             let begins = (from..=to.saturating_sub(gone).max(from)).step_by(10).max_by(|&x, &y| sum(x).total_cmp(&sum(y))).unwrap_or(from);
             cuts.push((begins, begins + gone));
@@ -2640,6 +2655,41 @@ mod tests {
         // Behind a scene of its own as well.
         let fit = line_up(&song, &[sound(2, 600), song[1250..].to_vec()].concat()).unwrap();
         assert_eq!(fit.pieces, vec![(0, 12_000 - 25_000)]);
+    }
+
+    #[test]
+    fn a_cut_that_began_before_the_last_part_on_the_old_place_is_found_where_it_began() {
+        // 39.6 s left out from 45.6 s: the first part wholly after it is the ninth, and
+        // four parts before that is the fifth, which begins 4.4 s after the cut did.
+        let song = song();
+        let cut = |begins: usize, gone: usize| {
+            let fit = line_up(&song, &[song[..begins].to_vec(), song[begins + gone..].to_vec()].concat()).unwrap();
+            assert_eq!((fit.pieces.len(), fit.off.len()), (2, 1), "{begins} {gone}: {fit:?}");
+            cut_is(&fit, 1, begins, gone, 0);
+        };
+        cut(2280, 1980);
+        // And wherever in their parts a cut begins and ends.
+        for begins in [2010, 2130, 2250, 2370, 2490] {
+            for gone in [510, 990, 1250, 1740, 1980] {
+                cut(begins, gone);
+            }
+        }
+    }
+
+    #[test]
+    fn captions_wait_for_the_picture_and_leave_a_pieced_video_to_its_pieces() {
+        let (whole, pieced) = (picture(vec![(0, 7_800)]), picture(vec![(0, 0), (95_200, -34_200)]));
+        // Not known yet (before the first answer, or while it is compared again):
+        // nothing is asked of the video's captions.
+        assert_eq!(Picture::captioned(None, Some("vid"), false), None);
+        assert_eq!(Picture::captioned(None, Some("vid"), true), None);
+        // In one piece: its captions time the words, as before.
+        assert_eq!(Picture::captioned(Some(&whole), Some("vid"), false), Some("vid"));
+        // In several: the record's words follow the pieces, unless they have no times.
+        assert_eq!(Picture::captioned(Some(&pieced), Some("vid"), false), None);
+        assert_eq!(Picture::captioned(Some(&pieced), Some("vid"), true), Some("vid"));
+        // Under the record's sound there is no video to time them to.
+        assert_eq!(Picture::captioned(Some(&whole), None, true), None);
     }
 
     #[test]
