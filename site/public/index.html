@@ -30,6 +30,7 @@
 <meta name="twitter:image:alt" content="The noobify logo beside the app playing a song, with its lyrics and music video">
 <link rel="preload" as="image" type="image/avif" imagesrcset="/img/vb-skyline-960.avif 960w, /img/vb-skyline-1440.avif 1440w, /img/vb-skyline-1920.avif 1920w" imagesizes="(max-aspect-ratio: 16/9) 178vh, 100vw">
 <link rel="stylesheet" href="/css/clips.css">
+<link rel="stylesheet" href="/css/bench.css">
 <link rel="stylesheet" href="/v/d/d.css">
 <script src="/v/d/d.js"></script>
 <script src="/js/clips.js" defer></script>
@@ -51,6 +52,7 @@
     <a class="brand" href="#top" aria-label="noobify, back to the top"><img src="/favicon.svg" width="28" height="28" alt=""><span>noob<span class="ify">ify</span></span></a>
     <nav class="bar-nav" aria-label="Sections">
       <a href="#features">Features</a>
+      <a href="#memory">Memory</a>
       <a href="#compare">Compare</a>
       <a href="#themes">Themes</a>
       <a href="#privacy">Privacy</a>
@@ -87,6 +89,7 @@
       <li>Free, no ads</li>
       <li>No account, ever</li>
       <li>Plays offline</li>
+      <li>~51 MB RAM · ~14 ms pages</li>
     </ul>
   </div>
   <p class="cover-credit">Cover: Skyline's city, by <a href="https://catzz.work">catzz.work</a></p>
@@ -108,6 +111,34 @@
       <figcaption>Now Playing, in the Skyline theme: the lyrics in time beside the cover, the visualizer under them.</figcaption>
     </figure>
     <p class="sources"><span class="sources-k">Plays from</span><span>Your files</span><span>Spotify</span><span>YouTube</span><span>SoundCloud</span></p>
+  </div>
+</section>
+
+<section class="sec bench" id="memory" aria-labelledby="memory-h">
+  <div class="wrap">
+    <header class="sec-head">
+      <p class="tag">Memory &amp; speed</p>
+      <h2 id="memory-h">Under 8% of Spotify's memory.</h2>
+      <p>Measured in Windows Task Manager (private working set). Even while actively decoding a 1080p music video, noobify uses less than half the RAM of Spotify sitting idle on its homepage — while opening pages on the next frame (~14 ms).</p>
+    </header>
+    <div class="bench-kpis">
+      <div class="kpi"><p class="kpi-k">Idle in Task Manager</p><p class="kpi-v">51<small>MB</small></p><p class="kpi-c">1 process · under 8% of Spotify idle</p></div>
+      <div class="kpi"><p class="kpi-k">Decoding 1080p video</p><p class="kpi-v">&lt; half</p><p class="kpi-c">~280–300 MB vs. Spotify's 656 MB idle · back to 59 MB on stop</p></div>
+      <div class="kpi"><p class="kpi-k">Page &amp; library loads</p><p class="kpi-v">~14<small>ms</small></p><p class="kpi-c">next-frame UI · 2,400-song library in ~30 ms</p></div>
+    </div>
+    <div class="chart">
+      <h3 class="chart-h" id="memory-chart-h">Task Manager, private working set</h3>
+      <ul class="rows" aria-labelledby="memory-chart-h">
+          <li class="row"><span class="row-l"><b>noobify — idle</b><span class="badge">1 process</span></span><span class="track" aria-hidden="true"><span class="fill c-yes" style="--w:7.7%"></span></span><span class="row-v">51 MB</span></li>
+          <li class="row"><span class="row-l"><b>noobify — 5 hours running</b><span class="badge">1 process</span></span><span class="track" aria-hidden="true"><span class="fill c-yes" style="--w:11.5%"></span></span><span class="row-v">75 MB</span></li>
+          <li class="row"><span class="row-l"><b>Chrome — blank tab</b><span class="badge">14 processes</span></span><span class="track" aria-hidden="true"><span class="fill c-dim" style="--w:22.9%"></span></span><span class="row-v">150 MB</span></li>
+          <li class="row"><span class="row-l"><b>noobify — active 1080p music video</b><span class="badge">1 process</span></span><span class="track" aria-hidden="true"><span class="fill c-acc" style="--w:45.7%"></span></span><span class="row-v">~280–300 MB</span></li>
+          <li class="row"><span class="row-l"><b>Chrome — paused YouTube watch page</b><span class="badge">13 processes</span></span><span class="track" aria-hidden="true"><span class="fill c-no" style="--w:83.0%"></span></span><span class="row-v">544 MB</span></li>
+          <li class="row"><span class="row-l"><b>Spotify Desktop — idle homepage</b><span class="badge">7 processes</span></span><span class="track" aria-hidden="true"><span class="fill c-no" style="--w:100%"></span></span><span class="row-v">656 MB</span></li>
+      </ul>
+      <div class="axis" aria-hidden="true"><span></span><span><span>0</span><span>328 MB (half of Spotify idle)</span><span>656 MB</span></span><span></span></div>
+      <p class="note">Windows 11, Task Manager private working set (WorkingSetPrivate), late 2026. Noobify 1080p video peak drops back to 59 MB after five videos in a row.</p>
+    </div>
   </div>
 </section>
 
