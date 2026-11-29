@@ -52,6 +52,33 @@ fn asks_audible(set: Option<&str>) -> bool {
     set == Some("1")
 }
 
+/// Whether this test run's Home asks nothing online (`--no-home-fetch`): Home is the
+/// page noobify starts on, so every start loads it, and its rows, covers and crates ask
+/// YouTube before the page a test asked for (`--page liked`) is opened. A `--net` run
+/// with a small `--net-budget` would spend it there, and have none left for the song it
+/// is to play. Only in a build a test drives (`--features e2e`), and only in a test run
+/// (`--offscreen`). Read once: Home asks each time it is loaded.
+#[cfg(feature = "e2e")]
+pub fn no_home_fetch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| asks_no_home_fetch(&all().collect::<Vec<_>>()))
+}
+
+/// A build no test drives always loads its Home: whatever the command line holds, there
+/// is nothing here that reads it.
+#[cfg(not(feature = "e2e"))]
+pub const fn no_home_fetch() -> bool {
+    false
+}
+
+/// Whether the command line `args` (the program's path first) asks for a Home that asks
+/// nothing online: `--no-home-fetch`, in a test run (`--offscreen`).
+#[cfg(feature = "e2e")]
+fn asks_no_home_fetch(args: &[String]) -> bool {
+    let said = |switch: &str| args.iter().skip(1).any(|a| a == switch);
+    said("--no-home-fetch") && said("--offscreen")
+}
+
 /// What of `args` noobify acts on: all of it in a developer build, else only the
 /// public switches and their values.
 fn heard(args: Vec<String>, dev: bool) -> Vec<String> {
@@ -104,5 +131,47 @@ mod tests {
             assert!(!asks_audible(Some(other)), "{other:?}");
         }
         assert!(asks_audible(Some("1")));
+    }
+
+    /// A build no test drives can't be told to leave its Home unloaded: `no_home_fetch`
+    /// is a constant there, with no command line read behind it.
+    #[cfg(not(feature = "e2e"))]
+    #[test]
+    fn a_build_no_test_drives_always_loads_its_home() {
+        const NEVER: bool = no_home_fetch();
+        assert!(!NEVER);
+    }
+
+    /// In a build a test drives, Home is loaded as ever unless a test run is told
+    /// `--no-home-fetch`: the switch left out, misspelt, or said outside a test run
+    /// (no `--offscreen`) changes nothing.
+    #[cfg(feature = "e2e")]
+    #[test]
+    fn a_test_run_s_home_asks_nothing_only_when_told_no_home_fetch() {
+        for loads in [
+            &["noobify.exe"][..],
+            &["noobify.exe", "--offscreen"],
+            &["noobify.exe", "--offscreen", "--net", "--net-budget", "10", "--page", "liked"],
+            &["noobify.exe", "--no-home-fetch"],
+            &["noobify.exe", "--offscreen", "--no-home-fetches"],
+            &["noobify.exe", "--offscreen", "--home-fetch"],
+            &["--no-home-fetch", "--offscreen"],
+        ] {
+            assert!(!asks_no_home_fetch(&v(loads)), "{loads:?}");
+        }
+        for quiet in [
+            &["noobify.exe", "--offscreen", "--no-home-fetch"][..],
+            &["noobify.exe", "--no-home-fetch", "--offscreen"],
+            &["noobify.exe", "--offscreen", "--net", "--net-budget", "10", "--page", "liked", "--no-home-fetch"],
+        ] {
+            assert!(asks_no_home_fetch(&v(quiet)), "{quiet:?}");
+        }
+    }
+
+    /// A public build never hears the switch at all (see `heard`): it is dropped from
+    /// the command line before anything reads it.
+    #[test]
+    fn a_public_build_never_hears_no_home_fetch() {
+        assert_eq!(heard(v(&["noobify.exe", "--offscreen", "--no-home-fetch", "--discord"]), false), v(&["noobify.exe", "--discord"]));
     }
 }

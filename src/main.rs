@@ -3377,8 +3377,9 @@ impl App {
                         };
                         // `--home-kept` (a developer switch, for filming with `--net`): Home is
                         // the copy kept last time, and its rows ask nothing online (nor is the
-                        // Dig got ready after it: see `warm_dig`).
-                        if crate::args::all().any(|a| a == "--home-kept") {
+                        // Dig got ready after it: see `warm_dig`). So it is in a test run told
+                        // `--no-home-fetch` (a build a test drives only: `args::no_home_fetch`).
+                        if crate::args::all().any(|a| a == "--home-kept") || crate::args::no_home_fetch() {
                             let kept = snapshot_path("home").and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| serde_json::from_str::<Page>(&s).ok());
                             send(Msg::Page(id, kept.unwrap_or_else(|| Page { title: "Home".into(), tiles: quick(&[]), ..Default::default() })));
                             return Ok(());
@@ -3873,7 +3874,8 @@ impl App {
     /// One load of each at a time; one that is still going when Home is left finishes,
     /// and is kept for when it is shown again.
     fn want_row(&mut self, ctx: &egui::Context, row: u8) {
-        if self.rows_loading.contains(&row) {
+        // (Not in a test run told `--no-home-fetch`: its Home asks nothing online.)
+        if crate::args::no_home_fetch() || self.rows_loading.contains(&row) {
             return;
         }
         self.rows_loading.push(row);
