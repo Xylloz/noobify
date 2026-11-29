@@ -6,6 +6,17 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0-beta.16
+
+Music video lyrics now follow mid-song cuts, updates come straight from noobify's own downloads, and release notes have their own page at noobify.xyz/releases.
+
+### Improved
+- **Music video lyrics**: When a music video cuts or skips part of a song, lyrics now follow the cut across both halves, and lines that can't be placed stay dimmed with a quick pointer to Sync > Song audio.
+- **Updates and downloads**: Downloads, in-app updates, and older versions now load straight from noobify's own downloads (downloads.noobify.xyz) with a dedicated release-notes page at noobify.xyz/releases.
+
+### Fixed
+- **Listening party**: Parties whose host doesn't specify a control lock now default cleanly to letting everyone steer, while hosts who turn off "Everyone can control" stay host-only.
+
 ## 0.5.0-beta.15
 
 Audio and the visualiser now follow speaker and headphone switches seamlessly, Aurora is the default look, and playlist sharing is fixed.
