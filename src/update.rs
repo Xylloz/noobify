@@ -78,6 +78,9 @@ pub fn smart_app_control_on() -> bool {
 /// What a page about this says, for when Smart App Control blocks a version.
 pub const BLOCKED_HELP: &str = "https://github.com/Xylloz/noobify-releases#if-windows-warns-you";
 
+/// noobify's site, where the newest version is downloaded by hand.
+const SITE: &str = "https://noobify.xyz/";
+
 #[derive(Clone, PartialEq)]
 pub enum State {
     /// This build was made without an update address.
@@ -121,9 +124,9 @@ impl State {
             State::Ready(m) if older(&m.version) => format!("noobify {} is ready. Restarting goes back to it; your library and settings are kept, and updates wait until you choose to update.", label(&m.version)),
             State::Ready(m) => format!("noobify {} is ready. Restarting installs it.", label(&m.version)),
             State::Blocked(m) => format!("noobify {} is out, but Windows' Smart App Control won't run it. It only runs apps that are signed or that it already knows, and noobify isn't signed yet. Running the installer yourself gets blocked the same way. {} keeps working as it is, and updates come through once noobify is signed.", m.version, CURRENT),
-            State::NotInstalled(m) => format!("The update to noobify {} didn't finish installing, so this is still {}, which works as before. Click Try again, or install it yourself: download Noobify-{}-setup.exe from GitHub and run it. Your settings and songs are kept.", m.version, CURRENT, m.version),
+            State::NotInstalled(m) => format!("The update to noobify {} didn't finish installing, so this is still {}, which works as before. Click Try again, or install it yourself: {} Your settings and songs are kept.", m.version, CURRENT, if hosted() { "download the installer from noobify.xyz and run it.".to_owned() } else { format!("download Noobify-{}-setup.exe from GitHub and run it.", m.version) }),
             State::Held(m) => format!("You went back to this version, so updates wait. noobify {} is available: Update installs it, and updates carry on as before.", label(&m.version)),
-            State::Failed(why) => format!("The update didn't come through. {}", crate::said::short(why, "GitHub")),
+            State::Failed(why) => format!("The update didn't come through. {}", crate::said::short(why, host())),
         }
     }
 }
@@ -218,9 +221,15 @@ fn experimental_source() -> Option<String> {
     experimental_beside(source()?)
 }
 
+/// Whether this build's releases are at noobify's own downloads (not a GitHub
+/// repository's releases, as builds up to 0.5.0-beta.15 and `--github-only` ones are).
+pub fn hosted() -> bool {
+    source().is_some_and(|s| flat_base(s).is_some())
+}
+
 /// Who the releases are asked of, as said when they can't be had.
-fn host() -> &'static str {
-    if source().is_some_and(|s| flat_base(s).is_some()) { "noobify's downloads" } else { "GitHub" }
+pub fn host() -> &'static str {
+    if hosted() { "noobify's downloads" } else { "GitHub" }
 }
 
 /// Whether this copy can take experimental updates at all.
@@ -402,7 +411,7 @@ fn tidy() {
     }
     if hold_over(&cfg.update_hold, CURRENT) {
         if cfg.update_tried == cfg.update_hold {
-            failed_back(&cfg.update_hold, format!("Going back to noobify {} didn't finish installing, so this is still {}, which works as before. Click Try again, or install it yourself from GitHub.", cfg.update_hold, CURRENT));
+            failed_back(&cfg.update_hold, format!("Going back to noobify {} didn't finish installing, so this is still {}, which works as before. Click Try again{}.", cfg.update_hold, CURRENT, if hosted() { "" } else { ", or install it yourself from GitHub" }));
         }
         config::update(|c| c.update_hold.clear());
     }
@@ -616,10 +625,23 @@ pub fn restart() {
     });
 }
 
-/// The release's page on GitHub: that version's own page when the manifest gives the
-/// latest one.
+/// The page a version is fetched from by hand: the one its manifest gives, or this
+/// build's own (see `page_for`).
 pub fn page_of(m: &Manifest) -> String {
-    let page = if m.page.starts_with("https://") { m.page.clone() } else { "https://github.com/Xylloz/noobify-releases/releases/latest".to_owned() };
+    page_for(m, hosted())
+}
+
+/// `page_of` for a build whose releases are at noobify's downloads (`hosted`) or on
+/// GitHub. A manifest without a page gives noobify's site, or GitHub's releases; and
+/// GitHub's page of the latest release gives that version's own.
+fn page_for(m: &Manifest, hosted: bool) -> String {
+    let page = if m.page.starts_with("https://") {
+        m.page.clone()
+    } else if hosted {
+        SITE.to_owned()
+    } else {
+        "https://github.com/Xylloz/noobify-releases/releases/latest".to_owned()
+    };
     match page.strip_suffix("/latest") {
         Some(base) => format!("{base}/tag/v{}", m.version),
         None => page,
@@ -757,7 +779,7 @@ pub fn said() -> Option<String> {
 
 fn failed_back(version: &str, why: String) {
     log::warn!("update: going back to {version}: {why}");
-    *TO_SAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::said::short(&why, "GitHub"));
+    *TO_SAY.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::said::short(&why, host()));
     *BACK_FAILED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Failed { version: version.to_owned(), why });
     if let Some(window) = WINDOW.get() {
         window.request_repaint();
@@ -1077,7 +1099,7 @@ fn back_to(past: &Past) {
     // A download that didn't come through leaves nothing chosen, and says so.
     if let State::Failed(why) = state() {
         *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        failed_back(&past.version, format!("noobify {} didn't download. {}", past.version, crate::said::short(&why, "GitHub")));
+        failed_back(&past.version, format!("noobify {} didn't download. {}", past.version, crate::said::short(&why, host())));
         match config::load().update_seen {
             Some(seen) => consider(seen),
             None => set(State::Current),
@@ -1139,8 +1161,20 @@ mod tests {
     #[test]
     fn a_blocked_update_points_at_its_own_release() {
         let m = Manifest { version: "0.3.3".into(), page: "https://github.com/Xylloz/noobify-releases/releases/latest".into(), ..Default::default() };
-        assert_eq!(page_of(&m), "https://github.com/Xylloz/noobify-releases/releases/tag/v0.3.3");
-        assert_eq!(page_of(&Manifest { version: "1.0".into(), ..Default::default() }), "https://github.com/Xylloz/noobify-releases/releases/tag/v1.0");
+        assert_eq!(page_for(&m, false), "https://github.com/Xylloz/noobify-releases/releases/tag/v0.3.3");
+        assert_eq!(page_for(&Manifest { version: "1.0".into(), ..Default::default() }, false), "https://github.com/Xylloz/noobify-releases/releases/tag/v1.0");
+        // A manifest that names GitHub is taken at its word wherever the build looks.
+        assert_eq!(page_for(&m, true), "https://github.com/Xylloz/noobify-releases/releases/tag/v0.3.3");
+    }
+
+    #[test]
+    fn a_build_at_noobifys_downloads_never_falls_back_to_github() {
+        // What release.sh writes: noobify's site, opened as it is.
+        let m = Manifest { version: "0.5.1".into(), page: "https://noobify.xyz/".into(), ..Default::default() };
+        assert_eq!(page_for(&m, true), "https://noobify.xyz/");
+        // No page, or one that isn't https: noobify's site, not GitHub's releases.
+        assert_eq!(page_for(&Manifest { version: "0.5.1".into(), ..Default::default() }, true), "https://noobify.xyz/");
+        assert_eq!(page_for(&Manifest { version: "0.5.1".into(), page: "http://example.com/latest".into(), ..Default::default() }, true), "https://noobify.xyz/");
     }
 
     #[test]

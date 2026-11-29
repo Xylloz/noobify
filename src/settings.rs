@@ -1156,7 +1156,7 @@ fn updates(ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
             State::Available(_) if installed && chip(ui, "Download", true) => update::download_now(),
             State::Available(m) if !installed && m.page.starts_with("https://") && chip(ui, "Download page", true) => ctx.open_url(egui::OpenUrl::new_tab(&m.page)),
             State::Blocked(_) if chip(ui, "Why?", false) => ctx.open_url(egui::OpenUrl::new_tab(update::BLOCKED_HELP)),
-            State::NotInstalled(m) if chip(ui, "Get it on GitHub", true) => ctx.open_url(egui::OpenUrl::new_tab(update::page_of(m))),
+            State::NotInstalled(m) if chip(ui, if update::hosted() { "Download page" } else { "Get it on GitHub" }, true) => ctx.open_url(egui::OpenUrl::new_tab(update::page_of(m))),
             _ => {}
         }
         let busy = matches!(state, State::Checking | State::Downloading(..));
@@ -1220,7 +1220,7 @@ fn older_versions(ui: &mut Ui, ctx: &egui::Context, state: &update::State) {
     if let Some(failed) = update::back_failed() {
         let mut retry = false;
         ui.horizontal(|ui| {
-            ui.add(egui::Label::new(RichText::new(crate::said::short(&failed.why, "GitHub")).size(12.0).color(p.accent)).wrap());
+            ui.add(egui::Label::new(RichText::new(crate::said::short(&failed.why, update::host())).size(12.0).color(p.accent)).wrap());
         });
         ui.horizontal(|ui| retry = chip(ui, "Try again", true));
         if retry {
@@ -1245,12 +1245,12 @@ fn older_versions(ui: &mut Ui, ctx: &egui::Context, state: &update::State) {
             Older::Unasked | Older::Looking => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new("Looking up the older versions on GitHub\u{2026}").size(12.0).color(p.dim));
+                    ui.label(RichText::new("Looking up the older versions\u{2026}").size(12.0).color(p.dim));
                 });
             }
             Older::Failed(why) => {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(crate::said::short(&why, "GitHub")).size(12.0).color(p.dim));
+                    ui.label(RichText::new(crate::said::short(&why, update::host())).size(12.0).color(p.dim));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| again = chip(ui, "Try again", false));
                 });
             }
