@@ -210,13 +210,13 @@ pub(crate) fn fans(artist: &str) -> Option<u64> {
     FANS.of(artist)
 }
 
-/// An artist's entry with nothing behind it, as Spotify's search answers with now and
-/// then: no picture, and Spotify itself says nobody follows them. One with a picture
-/// or a follower is an artist, however small; so is one Spotify doesn't say the
-/// following of.
+/// An artist's entry with next to nothing behind it, as Spotify's search answers with
+/// now and then, by the catalogue's rule (`catalog::too_few_fans`): fewer than 5
+/// following with a picture, fewer than 25 without. One Spotify doesn't say the
+/// following of is kept.
 fn empty_stub(v: &Value) -> bool {
     let pictured = v["images"].as_array().is_some_and(|i| !i.is_empty());
-    !pictured && v["followers"]["total"].as_u64() == Some(0)
+    crate::catalog::too_few_fans(v["followers"]["total"].as_u64(), pictured)
 }
 
 fn artist_card(v: &Value) -> Option<Card> {
@@ -472,9 +472,13 @@ mod tests {
         // No picture and nobody following: nothing behind the entry.
         assert!(empty_stub(&v(r#"{"id": "stub1", "name": "Sexy Red", "images": [], "followers": {"total": 0}, "popularity": 0}"#)));
         assert!(empty_stub(&v(r#"{"id": "stub2", "name": "Sexy Red", "followers": {"total": 0}}"#)));
-        // A picture or a follower: an artist, however small.
-        assert!(!empty_stub(&v(r#"{"id": "a", "name": "Small", "images": [{"url": "https://i.scdn.co/image/x", "width": 320}], "followers": {"total": 0}, "popularity": 0}"#)));
-        assert!(!empty_stub(&v(r#"{"id": "b", "name": "Small", "images": [], "followers": {"total": 12}, "popularity": 0}"#)));
+        // As the catalogue: with a picture, 4 following is too few and 5 enough; without,
+        // 24 too few and 25 enough.
+        let pic = r#""images": [{"url": "https://i.scdn.co/image/x", "width": 320}]"#;
+        assert!(empty_stub(&v(&format!(r#"{{"id": "a", "name": "Small", {pic}, "followers": {{"total": 4}}}}"#))));
+        assert!(!empty_stub(&v(&format!(r#"{{"id": "a", "name": "Small", {pic}, "followers": {{"total": 5}}}}"#))));
+        assert!(empty_stub(&v(r#"{"id": "b", "name": "Small", "images": [], "followers": {"total": 24}, "popularity": 0}"#)));
+        assert!(!empty_stub(&v(r#"{"id": "b", "name": "Small", "images": [], "followers": {"total": 25}, "popularity": 0}"#)));
         // Spotify not saying how many follow them: not known to be empty.
         assert!(!empty_stub(&v(r#"{"id": "c", "name": "Unsaid", "images": [], "popularity": 0}"#)));
         assert!(!empty_stub(&v(r#"{"id": "d", "name": "Unsaid", "images": []}"#)));

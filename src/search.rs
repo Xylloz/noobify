@@ -135,8 +135,7 @@ pub fn songs_as_found(src: Arc<dyn Sources>, q: &str, youtube: bool, first: impl
     let uploads = match videos {
         Some(videos) => {
             let so_far = answered.with(q, Vec::new(), &fans);
-            let cards = so_far.spotify.as_ref().is_some_and(|f| !f.albums.is_empty() || !f.artists.is_empty() || !f.playlists.is_empty());
-            if !may_fail && (cards || !so_far.tracks.is_empty() || !so_far.albums.is_empty() || !so_far.artists.is_empty()) {
+            if !may_fail && worth_a_first_paint(&so_far, answered.records.len()) {
                 first(&so_far);
             }
             videos.join().unwrap_or_default()
@@ -147,6 +146,15 @@ pub fn songs_as_found(src: Arc<dyn Sources>, q: &str, youtube: bool, first: impl
         Some(e) if uploads.is_empty() && answered.records.is_empty() => Err(e),
         _ => Ok((answered.with(q, uploads, &fans), sounds)),
     }
+}
+
+/// Whether what the record services have answered so far is worth showing before
+/// YouTube's uploads come: any of Spotify's songs or cards, the open catalogue's records
+/// (`from_catalogue`: how many), its albums or artists, or the album the search names.
+/// Nothing yet: no early page, only the whole one.
+fn worth_a_first_paint(so_far: &Songs, from_catalogue: usize) -> bool {
+    let cards = so_far.spotify.as_ref().is_some_and(|f| !f.albums.is_empty() || !f.artists.is_empty() || !f.playlists.is_empty());
+    cards || so_far.from_spotify > 0 || from_catalogue > 0 || !so_far.tracks.is_empty() || !so_far.albums.is_empty() || !so_far.artists.is_empty() || so_far.meant.is_some()
 }
 
 /// What the record services answered a search with (see `songs_as_found`).
@@ -682,24 +690,18 @@ pub fn hero_may_change(q: &str, current: Option<&Cand>) -> bool {
 /// An upload (YouTube's or SoundCloud's) the search names strongly: its title holds
 /// every word of it, or it is by the artist the search names (`named`).
 pub fn strong_non_catalogue(q: &str, t: &Track, named: Option<&str>) -> bool {
-    text_match(q, Kind4::Song, &t.name, &t.artists) >= 50 || named.is_some_and(|n| !name_key(n).is_empty() && name_key(channel_name(&t.artists.split([',', '&']).next().unwrap_or_default())) == name_key(n))
+    text_match(q, Kind4::Song, &t.name, &t.artists) >= 50 || by_named(t, named)
 }
 
 /// Whether two songs are one: alike by title, lead artist and length (within 2 s, as the
 /// search keeps one of a song's editions), or an upload of that very record.
-fn one_song(a: &Track, b: &Track) -> bool {
+pub fn one_song(a: &Track, b: &Track) -> bool {
     use crate::arrange::Place;
     let alike = lyrics::norm(&a.name) == lyrics::norm(&b.name) && crate::lead_artist(a) == crate::lead_artist(b) && a.duration_ms.abs_diff(b.duration_ms) <= 2000;
     let upload = |t: &Track| matches!(Place::of(&t.uri), Place::YouTube | Place::SoundCloud);
     alike || a.uri == b.uri || (upload(b) && !upload(a) && youtube::same_recording(a, b)) || (upload(a) && !upload(b) && youtube::same_recording(b, a))
 }
 
-/// The search's "Songs" beside its top result: `n` songs from everywhere at once. The
-/// first four as the search orders them (records first, see `order`); then the surest
-/// upload found beyond those (SoundCloud's first, else YouTube's: see
-/// `strong_non_catalogue`); then the best of the listener's own (`library`, as
-/// `on_this_pc` gives them); and whatever room is left from the search's order. One song
-/// once, wherever it is from. Nothing is asked of any service.
 /// What the songs beside a search's top result are worked out from, as one number: the
 /// visit, the search, the source picked, the artist it names, the search's songs as shown
 /// (so the filter, the sort and songs filled in where they are all count) and the
@@ -722,46 +724,134 @@ pub fn top_songs_key<'a>(visit: u64, q: &str, src: u8, named: Option<&str>, show
     h.finish()
 }
 
-/// The search's "Songs" beside its top result: `n` songs from everywhere at once. The
-/// first four as the search orders them (records first, see `order`); then the surest
-/// upload found beyond those (SoundCloud's first, else YouTube's: see
-/// `strong_non_catalogue`); then the best of the listener's own (`library`, as
-/// `on_this_pc` gives them); and whatever room is left from the search's order. One song
-/// once, wherever it is from. Nothing is asked of any service.
+/// Words in a search that ask for uploads rather than records: a leak, a live take, a
+/// remix and the like (each a word, or words in a row, of the search).
+const UPLOAD_INTENT: [&[&str]; 22] = [&["unreleased"], &["leak"], &["leaks"], &["leaked"], &["remix"], &["sped", "up"], &["slowed"], &["reverb"], &["live"], &["freestyle"], &["demo"], &["type", "beat"], &["nightcore"], &["cover"], &["mashup"], &["edit"], &["og"], &["prod"], &["unplugged"], &["snippet"], &["session"], &["bootleg"]];
+
+/// The words of `s`, lowercased, split at anything not a letter or digit.
+fn plain_words(s: &str) -> Vec<String> {
+    s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_owned).collect()
+}
+
+/// Whether `words` hold `term`'s words, in a row.
+fn holds(words: &[String], term: &[&str]) -> bool {
+    words.windows(term.len()).any(|w| w.iter().zip(term).all(|(a, b)| a.as_str() == *b))
+}
+
+/// The upload words (`UPLOAD_INTENT`) the search `q` holds.
+pub fn upload_intent(q: &str) -> Vec<&'static [&'static str]> {
+    let words = plain_words(q);
+    UPLOAD_INTENT.iter().copied().filter(|term| holds(&words, term)).collect()
+}
+
+/// Whether a song is by the artist the search names (its lead artist, a channel's
+/// "- Topic" or "VEVO" left off).
+fn by_named(t: &Track, named: Option<&str>) -> bool {
+    named.is_some_and(|n| !name_key(n).is_empty() && name_key(channel_name(t.artists.split([',', '&']).next().unwrap_or_default())) == name_key(n))
+}
+
+/// Which source a song counts against, for `blend_top_songs`' fewer-of-one-source rule:
+/// Spotify's and the catalogue's records are one; YouTube, SoundCloud and the
+/// listener's own are each their own. (Its place in a tie, too: records first.)
+fn blend_bucket(p: crate::arrange::Place) -> usize {
+    use crate::arrange::Place;
+    match p {
+        Place::Spotify | Place::Release => 0,
+        Place::YouTube => 1,
+        Place::SoundCloud => 2,
+        Place::Local => 3,
+    }
+}
+
+/// What a song beside the top result gives up for each song from its source already
+/// picked (the first nothing): one source's songs keep coming only while they are
+/// clearly the better match.
+const BLEND_REPEAT: [i32; 8] = [0, 6, 14, 24, 36, 50, 66, 84];
+
+/// How well a song beside the top result fits the search, before the fewer-of-one-source
+/// rule: how its title and artist match (`text_match`, or 50 by the artist the search
+/// names, and 20 more for that), plus its own source's ranking of it (30 for its first,
+/// a fifth less each place after), plus 15 for a record when the search asks for no upload
+/// (`upload_intent`), or 15 for an upload whose title has the upload words asked for,
+/// plus 12 for the listener's own that matches. None for an upload that doesn't match
+/// the search when `floor` (songs from more than one source: an unrelated upload never
+/// joins records). With upload words, the title is matched by the rest of the search too
+/// (`core`), as titles keep "[Unreleased]" and the like in brackets the match leaves out;
+/// an upload whose title hasn't the words asked for matches that way 10 less.
+fn blend_score(q: &str, core: &str, t: &Track, named_as: Option<&str>, intent: &[&[&str]], bucket: usize, rank: usize, floor: bool) -> Option<i32> {
+    let upload = bucket == 1 || bucket == 2;
+    let asked = !intent.is_empty() && intent.iter().any(|term| holds(&plain_words(&t.name), term));
+    let mut text = text_match(q, Kind4::Song, &t.name, &t.artists);
+    if !intent.is_empty() && !core.is_empty() {
+        let rest = text_match(core, Kind4::Song, &t.name, &t.artists);
+        text = text.max(if upload && !asked { rest - 10 } else { rest }.max(0));
+    }
+    let named = by_named(t, named_as);
+    if upload && floor && text < 50 && !strong_non_catalogue(q, t, named_as) {
+        return None;
+    }
+    let matched = text.max(if named { 50 } else { 0 }) + if named { 20 } else { 0 };
+    let ranked = if bucket == 3 { 0 } else { (30.0 * 0.8f32.powi(rank.min(30) as i32)).round() as i32 };
+    let leaning = match bucket {
+        0 if intent.is_empty() => 15,
+        1 | 2 if asked => 15,
+        3 if text >= 50 || named => 12,
+        _ => 0,
+    };
+    Some(matched + ranked + leaning)
+}
+
+/// The search's "Songs" beside its top result: the `n` that fit it best from every source
+/// at once (`tracks`, as the search orders them, each source's own order kept; and the
+/// listener's own, `library`, as `on_this_pc` gives them). Each is scored (`blend_score`),
+/// then picked best first, each pick from a source costing that source's next ones more
+/// (`BLEND_REPEAT`): an artist's search leads with their records and still shows YouTube's
+/// and SoundCloud's best, a search for a leak or a live take is mostly uploads, and a
+/// search only records match keeps unrelated uploads out. Ties go to the higher score
+/// before the cost, then records, YouTube, SoundCloud, the listener's own, then the order
+/// given. One song once, wherever it is from. Pure: nothing is asked of any service.
 pub fn blend_top_songs(q: &str, tracks: &[Track], library: &[Track], named: Option<&str>, n: usize) -> Vec<Track> {
     use crate::arrange::Place;
+    let intent = upload_intent(q);
+    // (The search without its upload words.)
+    let mut words = plain_words(q);
+    for term in &intent {
+        while let Some(at) = words.windows(term.len()).position(|w| holds(w, term)) {
+            words.drain(at..at + term.len());
+        }
+    }
+    let core = words.join(" ");
+    let buckets: Vec<usize> = tracks.iter().map(|t| blend_bucket(Place::of(&t.uri))).collect();
+    // (A search kept to one source fills from it whatever its songs are called.)
+    let floor = buckets.iter().any(|b| *b != buckets[0]) || (!library.is_empty() && !buckets.is_empty());
+    let mut seen = [0usize; 4];
+    let mut pool: Vec<(i32, usize, usize, &Track)> = Vec::new();
+    for (i, (t, &b)) in tracks.iter().zip(&buckets).enumerate() {
+        let rank = seen[b];
+        seen[b] += 1;
+        if let Some(score) = blend_score(q, &core, t, named, &intent, b, rank, floor) {
+            pool.push((score, b, i, t));
+        }
+    }
+    for (i, t) in library.iter().enumerate() {
+        if let Some(score) = blend_score(q, &core, t, named, &intent, 3, i, floor) {
+            pool.push((score, 3, tracks.len() + i, t));
+        }
+    }
     let mut out: Vec<Track> = Vec::new();
-    let mut taken = vec![false; tracks.len()];
-    let fits = |out: &Vec<Track>, t: &Track| !t.unloaded() && !out.iter().any(|o| one_song(o, t));
-    for (i, t) in tracks.iter().enumerate() {
-        if out.len() >= n.min(4) {
-            break;
-        }
-        if fits(&out, t) {
-            out.push(t.clone());
-            taken[i] = true;
-        }
-    }
-    if out.len() < n {
-        let upload = |p: Place| tracks.iter().enumerate().find(|(i, t)| !taken[*i] && Place::of(&t.uri) == p && strong_non_catalogue(q, t, named) && fits(&out, t)).map(|(i, _)| i);
-        if let Some(i) = upload(Place::SoundCloud).or_else(|| upload(Place::YouTube)) {
-            out.push(tracks[i].clone());
-            taken[i] = true;
-        }
-    }
-    if out.len() < n {
-        if let Some(t) = library.iter().find(|t| fits(&out, t)) {
-            out.push(t.clone());
-        }
-    }
-    for (i, t) in tracks.iter().enumerate() {
-        if out.len() >= n {
-            break;
-        }
-        if !taken[i] && fits(&out, t) {
-            out.push(t.clone());
-            taken[i] = true;
-        }
+    let mut picked = [0usize; 4];
+    let mut taken = vec![false; pool.len()];
+    while out.len() < n {
+        let best = pool
+            .iter()
+            .enumerate()
+            .filter(|(j, (_, _, _, t))| !taken[*j] && !t.unloaded() && !out.iter().any(|o| one_song(o, t)))
+            .map(|(j, &(score, b, i, _))| (j, score - BLEND_REPEAT[picked[b].min(BLEND_REPEAT.len() - 1)], score, b, i))
+            .min_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)).then(a.3.cmp(&b.3)).then(a.4.cmp(&b.4)));
+        let Some((j, _, _, b, _)) = best else { break };
+        taken[j] = true;
+        picked[b] += 1;
+        out.push(pool[j].3.clone());
     }
     out
 }
@@ -1303,6 +1393,15 @@ pub(crate) mod tests {
     /// The songs beside the top result: four in the search's order, then SoundCloud's
     /// surest upload, then the listener's own song, then the rest in order.
     #[test]
+    fn early_paint_waits_for_something_and_takes_catalogue_records() {
+        assert!(!worth_a_first_paint(&Songs::default(), 0));
+        assert!(worth_a_first_paint(&Songs::default(), 3));
+        assert!(worth_a_first_paint(&Songs { from_spotify: 1, ..Default::default() }, 0));
+        assert!(worth_a_first_paint(&Songs { meant: Some((Card::default(), Vec::new())), ..Default::default() }, 0));
+        assert!(worth_a_first_paint(&Songs { artists: vec![Card::default()], ..Default::default() }, 0));
+    }
+
+    #[test]
     fn top_songs_key_follows_what_the_songs_are_made_from() {
         let a = tr("spotify:track:a", "A", "X", 200);
         let b = tr("youtube:bbbbbbbbbbb", "B", "X", 200);
@@ -1320,8 +1419,12 @@ pub(crate) mod tests {
         assert_ne!(base, top_songs_key(2, "x", 0, None, [&a, &b].into_iter(), &[]));
     }
 
+    /// The best match first, then each source's best by how well it fits, a source's
+    /// second and later songs costing more: records, YouTube's, SoundCloud's and the
+    /// listener's own all show for a plain search. An unrelated upload is left out of a
+    /// search from several sources, but fills a search kept to its one source.
     #[test]
-    fn blend_top_songs_keeps_record_order_but_reserves_a_soundcloud_and_local_slot() {
+    fn blend_top_songs_mixes_sources_by_relevance() {
         let q = "night drive";
         let tracks = vec![
             tr("spotify:track:1", "Night Drive", "A Artist", 200),
@@ -1334,22 +1437,83 @@ pub(crate) mod tests {
             tr("soundcloud:2", "Totally Else", "H Artist", 270),
         ];
         let library = vec![tr("local:C:/m/nd.mp3", "Night Drive Demo", "Me", 180)];
-        let top = blend_top_songs(q, &tracks, &library, None, 6);
-        let uris: Vec<&str> = top.iter().map(|t| t.uri.as_str()).collect();
-        assert_eq!(uris, ["spotify:track:1", "spotify:track:2", "spotify:track:3", "spotify:track:4", "soundcloud:1", "local:C:/m/nd.mp3"]);
-        // Without SoundCloud or the listener's own, YouTube's strong upload, then the order.
-        let top = blend_top_songs(q, &tracks[..6], &[], None, 6);
-        let uris: Vec<&str> = top.iter().map(|t| t.uri.as_str()).collect();
-        assert_eq!(uris, ["spotify:track:1", "spotify:track:2", "spotify:track:3", "spotify:track:4", "youtube:aaaaaaaaaaa", "spotify:track:5"]);
-        // A weak upload takes no reserved slot, only room left over.
+        let uris = |top: Vec<Track>| top.into_iter().map(|t| t.uri).collect::<Vec<_>>();
+        let top = uris(blend_top_songs(q, &tracks, &library, None, 6));
+        assert_eq!(top, ["spotify:track:1", "spotify:track:2", "youtube:aaaaaaaaaaa", "soundcloud:1", "spotify:track:3", "local:C:/m/nd.mp3"]);
+        let top = uris(blend_top_songs(q, &tracks[..6], &[], None, 6));
+        assert_eq!(top, ["spotify:track:1", "spotify:track:2", "youtube:aaaaaaaaaaa", "spotify:track:3", "spotify:track:5", "spotify:track:4"]);
+        // An unrelated upload doesn't join records...
         let weak = vec![tracks[0].clone(), tracks[7].clone()];
-        let top = blend_top_songs(q, &weak, &[], None, 6);
-        assert_eq!(top.len(), 2);
-        assert_eq!(top[1].uri, "soundcloud:2");
+        assert_eq!(uris(blend_top_songs(q, &weak, &[], None, 6)), ["spotify:track:1"]);
+        // ...but a search kept to SoundCloud shows what SoundCloud found.
+        assert_eq!(uris(blend_top_songs(q, &tracks[6..], &[], None, 6)), ["soundcloud:1", "soundcloud:2"]);
         // Uploads by the artist the search names are strong whatever they're called.
         assert!(!strong_non_catalogue("night drive", &tracks[7], None));
         assert!(strong_non_catalogue("night drive", &tracks[7], Some("H Artist")));
         assert!(blend_top_songs(q, &[], &[], None, 6).is_empty());
+    }
+
+    fn artist_search() -> Vec<Track> {
+        let mut tracks: Vec<Track> = ["Stronger", "Heartless", "Power", "Gold Digger", "Runaway", "Flashing Lights", "Touch the Sky", "All of the Lights"].iter().enumerate().map(|(i, n)| tr(&format!("spotify:track:{i}"), n, "Kanye West", 200 + i as u32 * 7)).collect();
+        for (i, n) in ["Kanye West - Never Heard [Unreleased]", "Kanye West - Hurricane (Live at Glastonbury)", "Kanye West - Lost Tape [Unreleased]", "Kanye West - Late Snippet [Unreleased]"].iter().enumerate() {
+            tracks.push(tr(&format!("youtube:yt{i:09}"), n, "Leak Vault", 300 + i as u32 * 11));
+        }
+        for (i, n) in ["kanye west - studio session (unreleased)", "kanye west - demo (unreleased)", "kanye west - flip (unreleased)", "kanye west - old tape (unreleased)"].iter().enumerate() {
+            tracks.push(tr(&format!("soundcloud:{i}"), n, "sc archive", 400 + i as u32 * 13));
+        }
+        tracks
+    }
+
+    fn from(top: &[Track]) -> [usize; 3] {
+        let mut n = [0; 3];
+        for t in top {
+            n[match crate::arrange::Place::of(&t.uri) {
+                crate::arrange::Place::YouTube => 1,
+                crate::arrange::Place::SoundCloud => 2,
+                _ => 0,
+            }] += 1;
+        }
+        n
+    }
+
+    /// An artist's search leads with their records, and YouTube's and SoundCloud's best
+    /// still have a place among the eight.
+    #[test]
+    fn blend_top_songs_artist_search_leads_with_records_and_keeps_uploads() {
+        let top = blend_top_songs("kanye", &artist_search(), &[], Some("Kanye West"), 8);
+        assert_eq!(top.len(), 8);
+        assert!(top[..2].iter().all(|t| t.uri.starts_with("spotify:")), "{:?}", top.iter().map(|t| &t.uri).collect::<Vec<_>>());
+        let [records, youtube, soundcloud] = from(&top);
+        assert!(records >= 3 && youtube >= 1 && soundcloud >= 1, "{records} {youtube} {soundcloud}");
+    }
+
+    /// A search for what isn't on record (unreleased, leaks, live takes) is mostly
+    /// uploads, those named with the words asked for first.
+    #[test]
+    fn blend_top_songs_upload_intent_lets_uploads_lead() {
+        let top = blend_top_songs("kanye unreleased", &artist_search(), &[], Some("Kanye West"), 8);
+        assert_eq!(top.len(), 8);
+        assert!(!top[0].uri.starts_with("spotify:"));
+        let [records, youtube, soundcloud] = from(&top);
+        assert!(youtube + soundcloud >= 5 && records <= 3, "{records} {youtube} {soundcloud}");
+        assert_eq!(upload_intent("Playboi Carti leaks").len(), 1);
+        assert_eq!(upload_intent("song sped up").len(), 1);
+        assert!(upload_intent("kanye").is_empty() && upload_intent("olive garden").is_empty() && upload_intent("speed").is_empty());
+    }
+
+    /// A search only records match keeps unrelated uploads out of the eight.
+    #[test]
+    fn blend_top_songs_official_only_search_keeps_upload_noise_out() {
+        let q = "bohemian rhapsody";
+        let tracks = vec![
+            tr("spotify:track:1", "Bohemian Rhapsody", "Queen", 354),
+            tr("spotify:track:2", "Bohemian Rhapsody - Live Aid", "Queen", 380),
+            tr("youtube:aaaaaaaaaaa", "Top 10 Funny Cats", "CatChannel", 600),
+            tr("youtube:bbbbbbbbbbb", "My Vlog", "Someone", 500),
+            tr("soundcloud:1", "mix 2019", "dj nobody", 3600),
+        ];
+        let top = blend_top_songs(q, &tracks, &[], Some("Queen"), 8);
+        assert_eq!(top.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>(), ["spotify:track:1", "spotify:track:2"]);
     }
 
     /// One song once: the same record listed twice, a file of a song already shown, and

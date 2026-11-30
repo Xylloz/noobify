@@ -193,7 +193,7 @@ struct Section {
     /// rest); 0 for any other row, which goes where it arrives.
     #[serde(default)]
     slot: u8,
-    /// A row of songs (a search's "In your library" and "From SoundCloud & YouTube",
+    /// A row of songs (a search's "In your library", "From YouTube" and "From SoundCloud",
     /// Home's "On repeat"), each played from its tile; empty for a row of cards.
     #[serde(default)]
     tracks: Vec<Track>,
@@ -217,7 +217,8 @@ const SLOT_ARTISTS: u8 = 1;
 const SLOT_ALBUMS: u8 = 2;
 const SLOT_PLAYLISTS: u8 = 3;
 const SLOT_LIBRARY: u8 = 4;
-const SLOT_UPLOADS: u8 = 5;
+const SLOT_YOUTUBE: u8 = 5;
+const SLOT_SOUNDCLOUD: u8 = 6;
 
 impl Section {
     /// The kind of card `i`.
@@ -2144,12 +2145,11 @@ fn only_while_live(live: Arc<std::sync::atomic::AtomicU64>, id: u64, send: impl 
         }
     }
 }
-/// What `soundcloud_late` goes on from once a search's page is sent: its top cards,
-/// whether they or the top result are named (so neither gives way), and YouTube's shelf.
+/// What `soundcloud_late` goes on from once a search's page is sent: its top cards, and
+/// whether they or the top result are named (so neither gives way).
 struct SearchSent {
     tiles: Vec<(Kind, Card)>,
     named: bool,
-    uploads: Vec<Track>,
 }
 
 /// A search's whole page from what has answered so far (`found`: the record services
@@ -2178,10 +2178,9 @@ fn search_page(q: &str, found: &search::Songs, own_songs: &[Track], own_lists: &
         _ => hero,
     };
     let hero_named = hero.as_ref().is_some_and(|h| h.named(q));
-    let artist_name = found.artist.as_ref().map(|m| m.card.name.clone());
-    // YouTube's uploads the search names strongly (remixes, live takes,
-    // songs no record service has), for their own shelf.
-    let uploads: Vec<Track> = found.tracks.iter().filter(|t| arrange::Place::of(&t.uri) == arrange::Place::YouTube && search::strong_non_catalogue(q, t, artist_name.as_deref())).take(20).cloned().collect();
+    // YouTube's songs found (remixes, live takes, songs no record service has), for
+    // their own shelf.
+    let uploads: Vec<Track> = found.tracks.iter().filter(|t| arrange::Place::of(&t.uri) == arrange::Place::YouTube).cloned().collect();
     let mut page = Page { label: "search", title: format!("\"{q}\""), sub, tracks: found.tracks.clone(), tiles: tiles.clone(), hero, ..Default::default() };
     let (from_catalogue, meant) = (found.from_catalogue, &found.meant);
     let r = found.spotify.clone().unwrap_or_default();
@@ -2223,21 +2222,20 @@ fn search_page(q: &str, found: &search::Songs, own_songs: &[Track], own_lists: &
         put_section(&mut page, Section { slot: SLOT_LIBRARY, tracks: own_songs.to_vec(), ..shelf("In your library", Kind::YtVideo, Vec::new()) });
     }
     if !uploads.is_empty() {
-        put_section(&mut page, uploads_shelf(uploads.clone(), Vec::new()));
+        put_section(&mut page, uploads_shelf(SLOT_YOUTUBE, uploads));
     }
-    (page, SearchSent { tiles, named: named_artist || hero_named, uploads })
+    (page, SearchSent { tiles, named: named_artist || hero_named })
 }
 
 /// SoundCloud's part of a search, sent as it arrives, after the page is done: its shelf, the
 /// artist only it knows (beside the album's card; a named artist from the record services is
 /// never replaced), and its songs for its own tab. late drops what a search left behind.
 /// `named`: the record services named the artist, or the top result is named exactly by
-/// the search, so neither gives way. `uploads`: YouTube's shelf so far, which SoundCloud's
-/// songs join (see `uploads_shelf`).
-fn soundcloud_late(id: u64, q: &str, mut tiles: Vec<(Kind, Card)>, named: bool, uploads: Vec<Track>, sounds: crate::pool::Handle<Vec<Track>>, late: impl Fn(Msg)) {
+/// the search, so neither gives way. Its shelf is "From SoundCloud" (see `uploads_shelf`).
+fn soundcloud_late(id: u64, q: &str, mut tiles: Vec<(Kind, Card)>, named: bool, sounds: crate::pool::Handle<Vec<Track>>, late: impl Fn(Msg)) {
     let sound_tracks = sounds.join().unwrap_or_default();
     if !sound_tracks.is_empty() {
-        late(Msg::Section(id, uploads_shelf(uploads, sound_tracks.clone())));
+        late(Msg::Section(id, uploads_shelf(SLOT_SOUNDCLOUD, sound_tracks.clone())));
     }
     if !named {
         let artist = search::meant_on_soundcloud(q, &sound_tracks);
@@ -2256,17 +2254,18 @@ fn soundcloud_late(id: u64, q: &str, mut tiles: Vec<(Kind, Card)>, named: bool, 
         late(Msg::Tracks(id, sound_tracks));
     }
 }
-/// A search's "From SoundCloud & YouTube": SoundCloud's songs that play without a
-/// subscription first (most are remixes and edits no record service has), then YouTube's
-/// uploads the search names strongly, each once.
-fn uploads_shelf(youtube: Vec<Track>, soundcloud: Vec<Track>) -> Section {
+/// A search's "From YouTube" (`SLOT_YOUTUBE`: YouTube's songs found) or "From
+/// SoundCloud" (`SLOT_SOUNDCLOUD`: SoundCloud's that play without a subscription, most
+/// remixes and edits no record service has), in the search's order, each once.
+fn uploads_shelf(slot: u8, songs: Vec<Track>) -> Section {
     let mut tracks: Vec<Track> = Vec::new();
-    for t in soundcloud.into_iter().chain(youtube) {
+    for t in songs {
         if !tracks.iter().any(|k| k.uri == t.uri) {
             tracks.push(t);
         }
     }
-    Section { slot: SLOT_UPLOADS, tracks, ..shelf("From SoundCloud & YouTube", Kind::YtVideo, Vec::new()) }
+    let title = if slot == SLOT_SOUNDCLOUD { "From SoundCloud" } else { "From YouTube" };
+    Section { slot, tracks, ..shelf(title, Kind::YtVideo, Vec::new()) }
 }
 
 /// The listener's playlists for a search to look through: those made here and those
@@ -4115,6 +4114,10 @@ impl App {
                         // join the page when they come.
                         let shown = std::cell::OnceCell::new();
                         let first = |so_far: &search::Songs| {
+                            // (A search let go of meanwhile asks nothing more and sends nothing.)
+                            if !alive() {
+                                return;
+                            }
                             let (own_songs, own_lists) = mine.get_or_init(joined);
                             let page = search_page(&q, so_far, own_songs, own_lists, &artist_called, None).0;
                             let _ = shown.set((page.tiles.clone(), page.hero.clone()));
@@ -4139,7 +4142,7 @@ impl App {
                             })
                         };
                         let q = q.clone();
-                        crate::pool::spawn(move || soundcloud_late(id, &q, sent.tiles, sent.named, sent.uploads, sounds, late));
+                        crate::pool::spawn(move || soundcloud_late(id, &q, sent.tiles, sent.named, sounds, late));
                         Ok(())
                     }
                 }
@@ -6559,7 +6562,7 @@ mod soundcloud_late_tests {
         let live = Arc::new(AtomicU64::new(7));
         let sink = got.clone();
         let late = only_while_live(live, 7, move |m| sink.lock().unwrap().push(m));
-        let worker = std::thread::spawn(move || soundcloud_late(7, "icemans", Vec::<(Kind, Card)>::new(), false, Vec::new(), sounds, late));
+        let worker = std::thread::spawn(move || soundcloud_late(7, "icemans", Vec::<(Kind, Card)>::new(), false, sounds, late));
         // Still in flight: the caller is not held, and nothing has been sent.
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(got.lock().unwrap().is_empty(), "nothing before SoundCloud answers");
@@ -6576,7 +6579,7 @@ mod soundcloud_late_tests {
     fn soundcloud_does_not_replace_a_named_artist() {
         let got = Mutex::new(Vec::new());
         let sounds = crate::pool::spawn(|| vec![upload("ICEMANS")]);
-        soundcloud_late(1, "icemans", Vec::new(), true, Vec::new(), sounds, |m| got.lock().unwrap().push(m));
+        soundcloud_late(1, "icemans", Vec::new(), true, sounds, |m| got.lock().unwrap().push(m));
         assert_eq!(kinds(&got.lock().unwrap()), ["section", "tracks"]);
     }
 
@@ -6589,7 +6592,7 @@ mod soundcloud_late_tests {
         let live = Arc::new(AtomicU64::new(7));
         let sink = got.clone();
         let late = only_while_live(live.clone(), 7, move |m| sink.lock().unwrap().push(m));
-        let worker = std::thread::spawn(move || soundcloud_late(7, "icemans", Vec::new(), false, Vec::new(), sounds, late));
+        let worker = std::thread::spawn(move || soundcloud_late(7, "icemans", Vec::new(), false, sounds, late));
         live.store(8, Ordering::Relaxed); // a new search (or page) took the screen
         job_tx.send(vec![upload("ICEMANS")]).unwrap();
         worker.join().unwrap();

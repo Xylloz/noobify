@@ -17,7 +17,7 @@ const ROW_H: f32 = 46.0;
 /// A song list's rows when it's shown compact.
 const COMPACT_ROW_H: f32 = 30.0;
 /// How many songs a search's All view shows beside its top result.
-const SEARCH_TOP_SONGS: usize = 6;
+const SEARCH_TOP_SONGS: usize = 8;
 /// How many of a search's songs, as shown, the songs beside its top result are picked from.
 const SEARCH_TOP_FROM: usize = 60;
 const CARD_MIN: f32 = 150.0;
@@ -62,6 +62,8 @@ enum Act {
     /// Show a search's songs and things from this source (0 All, 1 records, 2 YouTube,
     /// 3 SoundCloud, 4 Local), from the next frame on, when its songs are kept to it.
     SearchSource(u8),
+    /// Show a search's things of this kind from this source at once (a shelf's "Show all").
+    SearchView(u8, u8),
     /// The pointer rests on a card whose page can be got ready (see `hover_card`).
     Warm(Nav),
     Like(Track, bool),
@@ -2752,6 +2754,10 @@ impl App {
             }
             Some(Act::SearchKind(n)) => self.search_tab.1 = n,
             Some(Act::SearchSource(n)) => self.search_tab.2 = n,
+            Some(Act::SearchView(ty, src)) => {
+                self.search_tab.1 = ty;
+                self.search_tab.2 = src;
+            }
             Some(Act::Warm(nav)) => self.hover_card(&ctx, nav),
             Some(Act::Repeat(w)) => {
                 crate::set_repeat_window(w);
@@ -7639,7 +7645,7 @@ impl crate::App {
         let songs_of = |n: u8, f: u8| -> Vec<Track> { slot(n).map(|s| s.tracks.iter().filter(|t| source_shows(f, Place::of(&t.uri))).cloned().collect()).unwrap_or_default() };
         let own_lists = |f: u8| -> Vec<(Kind, Card)> { cards_of(crate::SLOT_PLAYLISTS, f).into_iter().filter(|(_, c)| card_place(&c.id) == Place::Local).collect() };
         // What each source has, anywhere on the page (a source with nothing is left out).
-        let hits = |f: u8| by_source[f as usize] + (1..=5).map(|n| cards_of(n, f).len() + songs_of(n, f).len()).sum::<usize>();
+        let hits = |f: u8| by_source[f as usize] + (1..=6).map(|n| cards_of(n, f).len() + songs_of(n, f).len()).sum::<usize>();
         let records = if records_from == "Spotify" { "Spotify" } else { "Catalogue" };
         // The kinds, each with how many it has.
         let counts = [0, shown.len(), cards_of(crate::SLOT_ARTISTS, src).len(), cards_of(crate::SLOT_ALBUMS, src).len(), cards_of(crate::SLOT_PLAYLISTS, src).len(), songs_of(crate::SLOT_LIBRARY, src).len() + own_lists(src).len()];
@@ -7718,7 +7724,7 @@ impl crate::App {
                     self.search_top = (key, top);
                 }
                 let top = self.search_top.1.clone();
-                if hero.is_none() && top.is_empty() && !self.loading && (1..=5).all(|n| cards_of(n, src).is_empty() && songs_of(n, src).is_empty()) {
+                if hero.is_none() && top.is_empty() && !self.loading && (1..=6).all(|n| cards_of(n, src).is_empty() && songs_of(n, src).is_empty()) {
                     ui.label(RichText::new("Nothing from here for this search.").size(13.0).color(p.dim));
                 }
                 let wide = width >= 720.0;
@@ -7759,25 +7765,35 @@ impl crate::App {
                     column(ui, &mut act);
                 }
                 ui.add_space(24.0);
-                // Then the shelves, in their order however they arrived.
-                for n in [crate::SLOT_ARTISTS, crate::SLOT_ALBUMS, crate::SLOT_PLAYLISTS, crate::SLOT_LIBRARY, crate::SLOT_UPLOADS] {
+                // Then the shelves, in their order however they arrived: YouTube's and
+                // SoundCloud's each their own, without the songs already beside the top
+                // result (a shelf left with none isn't shown).
+                for n in [crate::SLOT_ARTISTS, crate::SLOT_ALBUMS, crate::SLOT_YOUTUBE, crate::SLOT_SOUNDCLOUD, crate::SLOT_PLAYLISTS, crate::SLOT_LIBRARY] {
                     let Some(s) = slot(n) else { continue };
-                    let (cards, songs) = (cards_of(n, src), songs_of(n, src));
+                    let (cards, mut songs) = (cards_of(n, src), songs_of(n, src));
+                    let uploads = matches!(n, crate::SLOT_YOUTUBE | crate::SLOT_SOUNDCLOUD);
+                    if uploads {
+                        songs.retain(|t| !top.iter().any(|o| crate::search::one_song(o, t)));
+                    }
                     if cards.is_empty() && songs.is_empty() {
                         continue;
                     }
-                    let to = match n {
-                        crate::SLOT_ARTISTS => 2,
-                        crate::SLOT_ALBUMS => 3,
-                        crate::SLOT_PLAYLISTS => 4,
-                        crate::SLOT_LIBRARY => 5,
-                        _ => 1,
+                    // (Show all: the kind's tab; for YouTube's and SoundCloud's, every
+                    // song kept to that source, whenever the search has more of them
+                    // than the row shows.)
+                    let (to, more) = match n {
+                        crate::SLOT_ARTISTS => ((2, src), false),
+                        crate::SLOT_ALBUMS => ((3, src), false),
+                        crate::SLOT_PLAYLISTS => ((4, src), false),
+                        crate::SLOT_LIBRARY => ((5, src), false),
+                        crate::SLOT_YOUTUBE => ((1, 2), by_source[2] > songs.len().min(fit)),
+                        _ => ((1, 3), by_source[3] > songs.len().min(fit)),
                     };
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&s.title).size(19.0).strong().family(theme::bold()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if cards.len() + songs.len() > fit && ui.add(Label::new(RichText::new("Show all").size(12.0).monospace().color(p.dim)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                act = Some(Act::SearchKind(to));
+                            if (cards.len() + songs.len() > fit || more) && ui.add(Label::new(RichText::new("Show all").size(12.0).monospace().color(p.dim)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                act = Some(if uploads { Act::SearchView(to.0, to.1) } else { Act::SearchKind(to.0) });
                             }
                         });
                     });

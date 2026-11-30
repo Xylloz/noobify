@@ -63,13 +63,14 @@ enum Opening {
 }
 
 /// Whether `url` may be handed to the browser: a web address over https with a host,
-/// of a sane length, and no spaces or control characters in it. Nothing else is: not
+/// of a sane length, all ASCII (anything else comes percent-encoded), and no spaces,
+/// control characters, quotes, backslashes or angle brackets in it. Nothing else is: not
 /// http, a file, a script, another app's link ("spotify:", "noobify://") or nothing at
 /// all, since Windows would open whatever handles it.
 fn web_address(url: &str) -> bool {
     let Some(rest) = url.get(..8).filter(|scheme| scheme.eq_ignore_ascii_case("https://")).map(|_| &url[8..]) else { return false };
     let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    !host.is_empty() && url.len() <= 2048 && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+    !host.is_empty() && url.len() <= 2048 && !url.chars().any(|c| !c.is_ascii() || c.is_control() || c.is_whitespace() || matches!(c, '"' | '\\' | '<' | '>'))
 }
 
 /// What `open_url` does with `url`; `sealed`: a test run.
@@ -124,13 +125,33 @@ pub fn open_url(url: &str) {
 
 /// Hands a web address to Windows to open in the default browser, as a click on a link
 /// does (ShellExecute's "open"): no console, no window of noobify's own.
+/// ShellExecute may hand the address to a shell extension that needs COM, so the pool
+/// thread it runs on starts COM first (single-threaded, as Windows asks for
+/// ShellExecute, without OLE 1's DDE), and ends it after only if it started it here.
 #[cfg(windows)]
 fn in_browser(url: &str) -> bool {
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    // (windows-sys is built without its COM part; these two are all that's needed.)
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *const std::ffi::c_void, coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    // SAFETY: the reserved pointer must be null, and is; the flags are documented ones.
+    let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
     let (verb, file) = (wide("open"), wide(url));
     // SAFETY: both strings are NUL-terminated and outlive the call; the rest are null.
     let done = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    // (S_OK or S_FALSE: this call started COM on this thread, or it was already
+    // started the same way, and either way is balanced here; a failure, such as the
+    // thread already in another apartment, is not.)
+    if hr == 0 || hr == 1 {
+        // SAFETY: balances the successful CoInitializeEx above, on the same thread.
+        unsafe { CoUninitialize() };
+    }
     // (ShellExecute says it worked with a number above 32.)
     done as usize > 32
 }
@@ -514,7 +535,7 @@ mod link_tests {
             assert_eq!(opening(ok, false), Opening::Browser, "{ok}");
         }
         let long = format!("https://example.com/{}", "a".repeat(2100));
-        for no in ["", "https://", "https:///path", "http://example.com/", "file:///C:/Windows/System32/calc.exe", "C:\\Windows\\System32\\calc.exe", "javascript:alert(1)", "spotify:track:6habFhsOp2NvshLv26DqMb", "noobify://along?d=x", "ms-settings:privacy", "ftp://example.com/", "www.example.com", " https://example.com/", "https://example.com/a b", "https://example.com/\n", "https\u{3a}//", "h\u{e9}ttps://example.com/", long.as_str()] {
+        for no in ["", "https://", "https:///path", "http://example.com/", "file:///C:/Windows/System32/calc.exe", "C:\\Windows\\System32\\calc.exe", "javascript:alert(1)", "spotify:track:6habFhsOp2NvshLv26DqMb", "noobify://along?d=x", "ms-settings:privacy", "ftp://example.com/", "www.example.com", " https://example.com/", "https://example.com/a b", "https://example.com/\n", "https\u{3a}//", "h\u{e9}ttps://example.com/", "https://ex\u{e4}mple.com/", "https://example.com/caf\u{e9}", "https://example.com/\"onload", "https://example.com/a\\b", "https://example.com/<script>", "https://example.com/a>b", long.as_str()] {
             assert!(!web_address(no), "{no:?}");
             assert_eq!(opening(no, false), Opening::Refused, "{no:?}");
             assert_eq!(opening(no, true), Opening::Refused, "{no:?}");
