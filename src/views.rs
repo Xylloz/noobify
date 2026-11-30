@@ -3960,9 +3960,17 @@ impl App {
             let p = pal();
             // (Spotify's listening history is told apart first: its `.json` files would
             // otherwise be taken for anything else that is `.json`.)
-            let history = hovered.iter().filter(|f| crate::stats::is_history_drop(f)).count();
-            let playlist_drops = hovered.iter().filter(|f| !crate::stats::is_history_drop(f) && crate::export::is_playlist_drop(f)).count();
-            let non_playlist: Vec<&std::path::PathBuf> = hovered.iter().filter(|f| !crate::stats::is_history_drop(f) && !crate::export::is_playlist_drop(f)).collect();
+            // (Each told apart once a frame: a `.zip` is opened to tell.)
+            let (mut history, mut playlist_drops, mut non_playlist) = (0, 0, Vec::new());
+            for f in &hovered {
+                if crate::stats::is_history_drop(f) {
+                    history += 1;
+                } else if crate::export::is_playlist_drop(f) {
+                    playlist_drops += 1;
+                } else {
+                    non_playlist.push(f);
+                }
+            }
             let music = history + playlist_drops + non_playlist.iter().filter(|f| f.is_dir() || crate::local::takes(f)).count();
             let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("file-drop"));
             let painter = ctx.layer_painter(layer);
@@ -3975,7 +3983,7 @@ impl App {
             }
             let dirs = non_playlist.iter().filter(|f| f.is_dir()).count();
             let files = non_playlist.iter().filter(|f| !f.is_dir() && crate::local::takes(f)).count();
-            let words = if history > 0 && history == hovered.len() {
+            let words = if history > 0 && playlist_drops == 0 && dirs == 0 && files == 0 {
                 "Drop to import listening history".to_owned()
             } else if music == 0 {
                 "None of these are music files or playlists noobify reads (MP3, WAV, FLAC, M4A, OGG, Opus, M3U8\u{2026})".to_owned()

@@ -88,8 +88,19 @@ fn file() -> std::path::PathBuf {
 /// Where this run's plays are logged (see `file`), for the tests.
 #[cfg(test)]
 pub(crate) fn file_for_tests() -> std::path::PathBuf {
+    // (Asked for to write the log some other way: what was read of it is let go of.)
+    changed();
     file()
 }
+
+/// Notes that the log was written here, so it is read again (see `Stamp`).
+fn changed() {
+    *crate::lock(&WRITES).get_or_insert_default().entry(file()).or_default() += 1;
+}
+
+/// How many times each log was written here since noobify started (see `Stamp`): the
+/// one log, but in the tests, whose runs each have their own (see `file`).
+static WRITES: std::sync::Mutex<Option<HashMap<std::path::PathBuf, u64>>> = std::sync::Mutex::new(None);
 
 /// The artist a listen is logged under: the first credited. A song that gives its
 /// artists as one line is cut at its first "," or "&", unless what follows starts
@@ -165,6 +176,7 @@ pub fn note(t: &Track, began: u64, ms: u32) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(file()) {
         let _ = writeln!(f, "{line}");
     }
+    changed();
 }
 
 /// The log, oldest first: a copy of `shared`.
@@ -172,14 +184,17 @@ pub fn load() -> Vec<Play> {
     (*shared()).clone()
 }
 
-/// Which log is read and how it stands (its length and when it last changed): the
-/// log read is kept until either does.
-type Stamp = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
+/// Which log is read and how it stands: its length, when it last changed, and how many
+/// times noobify wrote it (`WRITES`: a file's time of change moves in steps of up to
+/// 16 ms on Windows, so a write in the same step at the same length would not show
+/// otherwise). The log read is kept until any of them changes.
+type Stamp = (std::path::PathBuf, u64, Option<std::time::SystemTime>, u64);
 
 fn stamp() -> Stamp {
     let path = file();
+    let writes = crate::lock(&WRITES).as_ref().and_then(|w| w.get(&path).copied()).unwrap_or(0);
     let meta = std::fs::metadata(&path).ok();
-    (path, meta.as_ref().map_or(0, |m| m.len()), meta.and_then(|m| m.modified().ok()))
+    (path, meta.as_ref().map_or(0, |m| m.len()), meta.and_then(|m| m.modified().ok()), writes)
 }
 
 /// The log as last read, and the taste worked out from it (see `taste_seed`), by
@@ -343,10 +358,10 @@ fn parse_export(text: &str) -> Vec<Play> {
                 return None;
             }
             // The time given is when the listen ended, in UTC: "2023-05-01T12:34:56Z" or "2023-05-01 12:34".
-            let ended = unix_of(&word(&r.ts, &r.end_time))? as i64;
+            let ended = unix_of(&word(&r.ts, &r.end_time))?;
             let uri = r.spotify_track_uri.as_deref().map(str::trim).filter(|u| u.starts_with("spotify:track:")).map(str::to_owned).unwrap_or_else(|| format!("import:{}:{}", artist.to_lowercase(), name.to_lowercase()));
             let album = word(&r.master_metadata_album_album_name, &r.album_name);
-            Some(Play { at: (ended - (ms / 1000) as i64).max(0) as u64, ms: ms.min(u32::MAX as u64) as u32, uri, name, artist, album, art: None, dur: 0, from: "spotify-export".into(), credit: String::new() })
+            Some(Play { at: ended.saturating_sub(ms / 1000), ms: ms.min(u32::MAX as u64) as u32, uri, name, artist, album, art: None, dur: 0, from: "spotify-export".into(), credit: String::new() })
         })
         .collect()
 }
@@ -376,11 +391,16 @@ pub fn is_history_drop(path: &std::path::Path) -> bool {
     static ZIPS: std::sync::Mutex<Option<HashMap<std::path::PathBuf, (u64, bool)>>> = std::sync::Mutex::new(None);
     let len = std::fs::metadata(path).map_or(0, |m| m.len());
     let mut zips = crate::lock(&ZIPS);
-    if let Some((_, has)) = zips.get_or_insert_default().get(path).filter(|(was, _)| *was == len) {
+    let zips = zips.get_or_insert_default();
+    if let Some((_, has)) = zips.get(path).filter(|(was, _)| *was == len) {
         return *has;
     }
     let has = zip::entries(path).is_ok_and(|all| all.iter().any(|e| history_name(&e.name)));
-    zips.get_or_insert_default().insert(path.to_path_buf(), (len, has));
+    // (Only what is held over the window now is worth remembering.)
+    if zips.len() >= 64 {
+        zips.clear();
+    }
+    zips.insert(path.to_path_buf(), (len, has));
     has
 }
 
@@ -400,6 +420,10 @@ mod zip {
         at: u64,
     }
 
+    /// The most a `.zip`'s list of files may take: a Spotify export's is a few KB, and
+    /// a list claiming more is not read into memory at all.
+    pub const DIR_MAX: u64 = 16 * 1024 * 1024;
+
     fn u16_at(b: &[u8], at: usize) -> u16 {
         u16::from_le_bytes([b[at], b[at + 1]])
     }
@@ -409,9 +433,9 @@ mod zip {
     }
 
     /// Whether a name inside the `.zip` would step outside it if it were unpacked:
-    /// from the root or a drive, or up through "..".
+    /// from the root or a drive, or up through "..", or cut short by a NUL.
     pub fn strays(name: &str) -> bool {
-        name.starts_with(['/', '\\']) || name.contains(':') || name.split(['/', '\\']).any(|part| part == "..")
+        name.starts_with(['/', '\\']) || name.contains([':', '\0']) || name.split(['/', '\\']).any(|part| part == "..")
     }
 
     /// The files listed in the `.zip`'s central directory.
@@ -424,35 +448,46 @@ mod zip {
         f.seek(SeekFrom::Start(len - tail)).map_err(|e| e.to_string())?;
         let mut end = vec![0; tail as usize];
         f.read_exact(&mut end).map_err(|e| e.to_string())?;
-        let at = (0..end.len().saturating_sub(21)).rev().find(|&i| u32_at(&end, i) == 0x0605_4b50).ok_or_else(bad)?;
+        // The end record is the one whose comment runs to the very end of the file, so
+        // its signature written inside a comment is not taken for it.
+        let at = (0..end.len().saturating_sub(21)).rev().find(|&i| u32_at(&end, i) == 0x0605_4b50 && i + 22 + u16_at(&end, i + 20) as usize == end.len()).ok_or_else(bad)?;
         let (count, size, start) = (u16_at(&end, at + 10), u32_at(&end, at + 12) as u64, u32_at(&end, at + 16) as u64);
         if count == 0xffff || size == 0xffff_ffff || start == 0xffff_ffff {
             return Err("That .zip is too big a kind to read (ZIP64)".into());
         }
-        if start + size > len {
+        // One part only: not split over several disks.
+        if u16_at(&end, at + 4) != 0 || u16_at(&end, at + 6) != 0 || u16_at(&end, at + 8) != count {
+            return Err("That .zip is split in parts, which noobify doesn't read".into());
+        }
+        if size > DIR_MAX || start + size > len {
             return Err(bad());
         }
         let mut dir = vec![0; size as usize];
         f.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
         f.read_exact(&mut dir).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
-        let mut i = 0;
+        let mut i: usize = 0;
         while out.len() < count as usize {
-            if i + 46 > dir.len() || u32_at(&dir, i) != 0x0201_4b50 {
+            if i.checked_add(46).is_none_or(|head| head > dir.len()) || u32_at(&dir, i) != 0x0201_4b50 {
                 return Err(bad());
             }
             let (name_len, extra, note) = (u16_at(&dir, i + 28) as usize, u16_at(&dir, i + 30) as usize, u16_at(&dir, i + 32) as usize);
             let name = dir.get(i + 46..i + 46 + name_len).ok_or_else(bad)?;
+            let (packed, size, local) = (u32_at(&dir, i + 20), u32_at(&dir, i + 24), u32_at(&dir, i + 42));
+            // (A file given in ZIP64's extra field: a Spotify export has none.)
+            if [packed, size, local].contains(&0xffff_ffff) {
+                return Err("That .zip is too big a kind to read (ZIP64)".into());
+            }
             out.push(Entry {
                 name: String::from_utf8_lossy(name).into_owned(),
                 flags: u16_at(&dir, i + 8),
                 method: u16_at(&dir, i + 10),
                 crc: u32_at(&dir, i + 16),
-                packed: u32_at(&dir, i + 20) as u64,
-                size: u32_at(&dir, i + 24) as u64,
-                at: u32_at(&dir, i + 42) as u64,
+                packed: packed as u64,
+                size: size as u64,
+                at: local as u64,
             });
-            i += 46 + name_len + extra + note;
+            i = i.checked_add(46 + name_len + extra + note).ok_or_else(bad)?;
         }
         Ok(out)
     }
@@ -478,8 +513,8 @@ mod zip {
         let packed = f.take(e.packed);
         let mut bytes = Vec::new();
         match e.method {
-            0 => packed.take(max + 1).read_to_end(&mut bytes),
-            8 => flate2::read::DeflateDecoder::new(packed).take(max + 1).read_to_end(&mut bytes),
+            0 => packed.take(max.saturating_add(1)).read_to_end(&mut bytes),
+            8 => flate2::read::DeflateDecoder::new(packed).take(max.saturating_add(1)).read_to_end(&mut bytes),
             _ => return Err(format!("{} in that .zip is packed in a way noobify doesn't read", e.name)),
         }
         .map_err(|_| bad())?;
@@ -498,13 +533,22 @@ mod zip {
 /// Each file of listening history in what was picked or dropped, handed to `each`
 /// as its name and its text, one at a time: `.json` files of it, `.zip`s of the
 /// export (read in memory, never unpacked to disk), and folders with either in them,
-/// one or two folders down. Any that can't be read stops it all, so nothing is
-/// imported from half an export.
-fn open_inputs(paths: &[std::path::PathBuf], mut each: impl FnMut(&str, String)) -> Result<usize, String> {
+/// one or two folders down. Any history that can't be read stops it all, so nothing
+/// is imported from half an export. A `.zip` found in a folder that isn't Spotify's
+/// export (it can't be read, or has no listening history in it) is passed over; one
+/// picked or dropped itself is not.
+fn open_inputs(paths: &[std::path::PathBuf], each: impl FnMut(&str, String)) -> Result<usize, String> {
+    open_within(paths, ZIP_ENTRY_MAX, ZIP_TOTAL_MAX, each)
+}
+
+/// `open_inputs`, unpacking at most `entry_max` bytes of any one file in a `.zip` and
+/// `total_max` of all of them, in every `.zip`, whatever they say their sizes are.
+fn open_within(paths: &[std::path::PathBuf], entry_max: u64, total_max: u64, mut each: impl FnMut(&str, String)) -> Result<usize, String> {
+    // (Each with whether it was picked or dropped itself.)
     let mut files = Vec::new();
     for path in paths {
         if !path.is_dir() {
-            files.push(path.clone());
+            files.push((path.clone(), true));
             continue;
         }
         let mut look = vec![(path.clone(), 0)];
@@ -514,24 +558,35 @@ fn open_inputs(paths: &[std::path::PathBuf], mut each: impl FnMut(&str, String))
                 if path.is_dir() && depth < 2 {
                     look.push((path, depth + 1));
                 } else if history_name(&entry.file_name().to_string_lossy()) || is_zip(&path) {
-                    files.push(path);
+                    files.push((path, false));
                 }
             }
         }
     }
-    let mut found = 0;
-    for path in files {
+    let (mut found, mut unpacked) = (0, 0u64);
+    let too_big = || "That .zip is too big to be Spotify's export".to_owned();
+    for (path, picked) in files {
         if is_zip(&path) {
-            let entries = zip::entries(&path)?;
-            if let Some(e) = entries.iter().find(|e| zip::strays(&e.name)) {
-                return Err(format!("That .zip names a file outside itself ({}), so it was left alone", e.name));
-            }
+            let entries = match zip::entries(&path) {
+                Ok(entries) => entries,
+                Err(_) if !picked => continue,
+                Err(e) => return Err(e),
+            };
             let wanted: Vec<&zip::Entry> = entries.iter().filter(|e| history_name(&e.name)).collect();
-            if wanted.iter().map(|e| e.size).sum::<u64>() > ZIP_TOTAL_MAX {
-                return Err("That .zip is too big to be Spotify's export".into());
+            if wanted.is_empty() && !picked {
+                continue;
+            }
+            if let Some(e) = entries.iter().find(|e| zip::strays(&e.name)) {
+                return Err(format!("That .zip names a file outside itself ({}), so it was left alone", e.name.replace('\0', "\\0")));
+            }
+            if wanted.iter().map(|e| e.size).sum::<u64>() > total_max.saturating_sub(unpacked) {
+                return Err(too_big());
             }
             for e in wanted {
-                each(&e.name, zip::read(&path, e, ZIP_ENTRY_MAX)?);
+                let left = total_max.saturating_sub(unpacked);
+                let text = zip::read(&path, e, entry_max.min(left)).map_err(|err| if e.size <= entry_max && e.size > left { too_big() } else { err })?;
+                unpacked += text.len() as u64;
+                each(&e.name, text);
                 found += 1;
             }
         } else if history_name(&path.to_string_lossy()) {
@@ -617,7 +672,9 @@ fn append(plays: &[Play]) -> Result<(), String> {
     }
     let _ = std::fs::create_dir_all(config::dir());
     let mut log = std::fs::OpenOptions::new().create(true).append(true).open(file()).map_err(|e| e.to_string())?;
-    log.write_all(out.as_bytes()).map_err(|e| e.to_string())
+    let wrote = log.write_all(out.as_bytes()).map_err(|e| e.to_string());
+    changed();
+    wrote
 }
 
 /// Adds the listening history in Spotify's data export to the log: its `.zip`, its
@@ -653,13 +710,15 @@ pub fn import_spotify(paths: &[std::path::PathBuf]) -> Result<(usize, usize), St
 /// Keeps Spotify's recently played (songs with when each was played, unix seconds) in
 /// the log, so listening on the account between exports builds up here too. A song
 /// already in the log (see `Seen`) is not added again. Spotify gives no time heard, so
-/// each counts as heard through. Gives how many were added.
+/// each counts as heard through; and as it gives when each was played to the end (as
+/// the export does), each began that song's length before (as `Play::at` is). Gives
+/// how many were added.
 pub fn keep_recent(played: &[(Track, u64)]) -> usize {
     let _one = crate::lock(&ADDING);
     let mut seen = Seen::of(&shared());
     let mut new = Vec::new();
     for (t, at) in played.iter().filter(|(t, at)| t.uri.starts_with("spotify:track:") && *at > 0 && !t.name.is_empty()) {
-        let play = Play { at: *at, ms: t.duration_ms, uri: t.uri.clone(), name: t.name.clone(), artist: first_artist(t), album: t.album.clone(), art: t.art.clone(), dur: t.duration_ms, from: "spotify-recent".into(), credit: String::new() };
+        let play = Play { at: at.saturating_sub(u64::from(t.duration_ms) / 1000), ms: t.duration_ms, uri: t.uri.clone(), name: t.name.clone(), artist: first_artist(t), album: t.album.clone(), art: t.art.clone(), dur: t.duration_ms, from: "spotify-recent".into(), credit: String::new() };
         if seen.has_recent(&play) {
             continue;
         }
@@ -2353,8 +2412,25 @@ mod tests {
     fn a_zip_that_reaches_outside_or_is_too_big_imports_nothing() {
         own_run(|dir| {
             let good = ("Spotify Extended Streaming History/Streaming_History_Audio_2023.json", EXTENDED.as_bytes(), true, None);
-            let cases: [(&str, Vec<u8>); 5] = [
+            // The list of files claims to be 17 MB: not read into memory.
+            let mut huge_list = zip_of(&[good]);
+            let end = huge_list.len() - 22;
+            huge_list[end + 12..end + 16].copy_from_slice(&(zip::DIR_MAX as u32 + 1).to_le_bytes());
+            // Split over two disks.
+            let mut split = zip_of(&[good]);
+            let end = split.len() - 22;
+            split[end + 4..end + 6].copy_from_slice(&1u16.to_le_bytes());
+            // A file whose size is given in ZIP64's extra field.
+            let mut zip64 = zip_of(&[good]);
+            let end = zip64.len() - 22;
+            let list = u32::from_le_bytes(zip64[end + 16..end + 20].try_into().unwrap()) as usize;
+            zip64[list + 24..list + 28].copy_from_slice(&u32::MAX.to_le_bytes());
+            let cases: [(&str, Vec<u8>); 9] = [
                 ("slip", zip_of(&[good, ("../../Streaming_History_Audio_2024.json", EXTENDED.as_bytes(), true, None)])),
+                ("nul", zip_of(&[good, ("Streaming_History_Audio_2024.json\0../../x", EXTENDED.as_bytes(), true, None)])),
+                ("huge list", huge_list),
+                ("split", split),
+                ("zip64", zip64),
                 ("rooted", zip_of(&[good, ("/Windows/Streaming_History_Audio_2024.json", EXTENDED.as_bytes(), true, None)])),
                 ("huge", zip_of(&[good, ("Streaming_History_Audio_2024.json", EXTENDED.as_bytes(), true, Some(ZIP_ENTRY_MAX as u32 + 1))])),
                 ("lying", zip_of(&[good, ("Streaming_History_Audio_2024.json", EXTENDED.as_bytes(), true, Some(10))])),
@@ -2366,7 +2442,7 @@ mod tests {
                 assert!(import_spotify(&[zip]).is_err(), "{what}");
                 assert_eq!(lines(), 0, "{what}");
             }
-            assert!(zip::strays("a/../b.json") && zip::strays("C:/x.json") && zip::strays("\\x.json"));
+            assert!(zip::strays("a/../b.json") && zip::strays("C:/x.json") && zip::strays("\\x.json") && zip::strays("Streaming_History_Audio_1.json\0.txt"));
             assert!(!zip::strays("Spotify Account Data/StreamingHistory_music_0.json"));
             // Unpacked, a file is never let grow past its limit.
             let zip = dir.join("big.zip");
@@ -2374,6 +2450,63 @@ mod tests {
             let entries = zip::entries(&zip).unwrap();
             assert!(zip::read(&zip, &entries[0], 100).is_err());
             assert!(zip::read(&zip, &entries[0], ZIP_ENTRY_MAX).is_ok_and(|text| text == EXTENDED));
+        });
+    }
+
+    /// What is unpacked of every `.zip` in one import is counted up as it is unpacked,
+    /// so neither a size a `.zip` lies about nor several `.zip`s together get past the
+    /// limit for all of them.
+    #[test]
+    fn what_is_unpacked_in_all_is_counted_whatever_the_zips_say() {
+        own_run(|dir| {
+            let len = EXTENDED.len() as u64;
+            let one = |name: &str, claims: Option<u32>| {
+                let zip = dir.join(name);
+                std::fs::write(&zip, zip_of(&[("Streaming_History_Audio_2023.json", EXTENDED.as_bytes(), true, claims)])).unwrap();
+                zip
+            };
+            let (a, b) = (one("a.zip", None), one("b.zip", None));
+            let count = |paths: &[std::path::PathBuf], total: u64| open_within(paths, ZIP_ENTRY_MAX, total, |_, _| {});
+            assert_eq!(count(&[a.clone(), b.clone()], 2 * len), Ok(2));
+            assert_eq!(count(&[a.clone(), b.clone()], len + len / 2), Err("That .zip is too big to be Spotify's export".to_owned()));
+            // Says it is 10 bytes: unpacked only as far as the limit, then refused.
+            let lying = one("lying.zip", Some(10));
+            assert!(count(&[lying.clone()], len / 2).is_err());
+            assert!(count(&[lying], 10 * len).is_err());
+        });
+    }
+
+    /// The end of a `.zip` is found where it really is, not at its signature written
+    /// in the `.zip`'s comment.
+    #[test]
+    fn a_zip_s_comment_is_not_taken_for_its_end() {
+        own_run(|dir| {
+            let mut bytes = zip_of(&[("Streaming_History_Audio_2023.json", EXTENDED.as_bytes(), true, None)]);
+            let mut comment = b"see PK\x05\x06".to_vec();
+            comment.extend_from_slice(&[0xff; 18]);
+            let end = bytes.len() - 22;
+            bytes[end + 20..end + 22].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+            bytes.extend_from_slice(&comment);
+            let zip = dir.join("commented.zip");
+            std::fs::write(&zip, bytes).unwrap();
+            assert_eq!(zip::entries(&zip).unwrap().iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Streaming_History_Audio_2023.json"]);
+            assert_eq!(import_spotify(&[zip]).unwrap(), (3, 0));
+        });
+    }
+
+    /// Picking a folder passes over `.zip`s in it that aren't Spotify's export (broken,
+    /// or with no listening history), but one picked itself that can't be read is refused.
+    #[test]
+    fn a_folder_s_other_zips_are_passed_over() {
+        own_run(|dir| {
+            let folder = dir.join("Downloads");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("broken.zip"), b"not a zip at all").unwrap();
+            std::fs::write(folder.join("photos.zip"), zip_of(&[("Userdata.json", b"{}", false, None)])).unwrap();
+            std::fs::write(folder.join("Streaming_History_Audio_2023.json"), EXTENDED).unwrap();
+            assert_eq!(import_spotify(std::slice::from_ref(&folder)).unwrap(), (3, 0));
+            assert!(import_spotify(&[folder.join("broken.zip")]).is_err());
+            assert_eq!(lines(), 3);
         });
     }
 
@@ -2412,8 +2545,8 @@ mod tests {
             assert_eq!(load().len(), 2);
             // Rewritten to the same length: still read again.
             let text = std::fs::read_to_string(file()).unwrap().replace("Say So", "Say No");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            std::fs::write(file(), text).unwrap();
+            // (At once, in the same tick of the file's time of change.)
+            std::fs::write(file_for_tests(), text).unwrap();
             assert_eq!(shared()[0].name, "Say No");
         });
     }
@@ -2443,6 +2576,24 @@ mod tests {
         });
     }
 
+    /// A song from Spotify's recently played began its length before the time Spotify
+    /// gives, so a twenty-minute one is the listen noobify logged when it began.
+    #[test]
+    fn a_long_song_from_recently_played_is_the_listen_noobify_logged() {
+        own_run(|_| {
+            // Twenty minutes long, begun at `began`: Spotify says it was played at its end.
+            let mix = Track { uri: "spotify:track:4u7EnebtmKWzUH433cf5Qv".into(), name: "Bohemian Rhapsody".into(), artists: "Queen".into(), duration_ms: 1_200_000, ..Default::default() };
+            let began = 1_700_000_000;
+            note(&mix, began, 1_200_000);
+            assert_eq!(keep_recent(&[(mix.clone(), began + 1_200)]), 0);
+            // And the export's line of it, which gives its end too.
+            let exported = Play { at: began, ms: 1_200_000, uri: mix.uri.clone(), name: mix.name.clone(), artist: "Queen".into(), from: "spotify-export".into(), ..Default::default() };
+            append(&[exported]).unwrap();
+            assert_eq!(keep_recent(&[(mix, began + 1_200 + 3)]), 0);
+            assert_eq!(lines(), 2);
+        });
+    }
+
     /// Spotify's recently played is kept once, however often it is asked for, and a
     /// song noobify itself logged is not added again.
     #[test]
@@ -2455,7 +2606,8 @@ mod tests {
             assert_eq!(keep_recent(&recent), 2);
             assert_eq!(keep_recent(&recent), 0);
             let kept: Vec<(String, u64)> = shared().iter().filter(|p| p.from == "spotify-recent").map(|p| (p.name.clone(), p.at)).collect();
-            assert_eq!(kept, [("Say So".to_owned(), 1_700_000_800), ("Say So".to_owned(), 1_700_001_000)]);
+            // Each as begun its length (200 s) before Spotify says it was played.
+            assert_eq!(kept, [("Say So".to_owned(), 1_700_000_600), ("Say So".to_owned(), 1_700_000_800)]);
             assert_eq!(lines(), 3);
         });
     }
