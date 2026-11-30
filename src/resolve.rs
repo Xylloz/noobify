@@ -81,7 +81,8 @@ pub fn named_uri(artist: &str, title: &str) -> String {
 
 /// The hex digits of a `named:` uri, if it is one.
 pub fn named_id(uri: &str) -> Option<&str> {
-    uri.strip_prefix("named:").filter(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    // (Lowercase only, as `named_uri` writes it: one song, one bank key.)
+    uri.strip_prefix("named:").filter(|id| id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 pub fn is_named(uri: &str) -> bool {
@@ -394,10 +395,15 @@ pub fn start() {
             // YouTube is asked only while it isn't holding noobify back, and never more
             // than once in `YOUTUBE_GAP`: what is playing comes first.
             let youtube = |words: &str| {
-                if crate::limits::YOUTUBE.limited() || !crate::net::up() {
+                let held = || crate::limits::YOUTUBE.limited() || !crate::net::up() || crate::net::sealed();
+                if held() {
                     return None;
                 }
                 paced(&YOUTUBE_LAST, YOUTUBE_GAP);
+                // (Looked at again after the wait: YouTube may have said "enough" meanwhile.)
+                if held() {
+                    return None;
+                }
                 Some(crate::youtube::search_songs(words))
             };
             let look = Lookups { catalog: &catalog, youtube: &youtube };
@@ -465,6 +471,8 @@ mod tests {
         let uri = named_uri("A", "B");
         assert!(is_named(&uri) && uri.len() == "named:".len() + 16);
         assert!(!is_named("named:xyz") && !is_named("deezer:1") && !is_named("named:0123456789abcdefg"));
+        // (Lowercase alone, as it is written: one song is one bank key.)
+        assert!(is_named("named:0123456789abcdef") && !is_named("named:0123456789ABCDEF"));
         assert_eq!(key("Daft Punk", "One More Time"), "daft punk\none more time");
     }
 

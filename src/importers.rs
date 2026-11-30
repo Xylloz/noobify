@@ -17,6 +17,9 @@ use std::path::{Path, PathBuf};
 /// The most of a CSV read, and of rows in it: far above any real export.
 const CSV_MAX: u64 = 64 << 20;
 const ROWS_MAX: usize = 500_000;
+/// The most columns a row of it keeps: a line of commas alone is not thousands of
+/// fields held in memory.
+const COLS_MAX: usize = 256;
 /// The most of a `Library.xml` read: a library of a hundred thousand songs is well
 /// under it.
 const XML_MAX: u64 = 512 << 20;
@@ -54,10 +57,18 @@ pub fn csv_rows(text: &str) -> Vec<Vec<String>> {
         }
         match c {
             '"' if field.is_empty() => quoted = true,
-            c if c == sep => row.push(std::mem::take(&mut field)),
+            c if c == sep => {
+                let f = std::mem::take(&mut field);
+                if row.len() < COLS_MAX {
+                    row.push(f);
+                }
+            }
             '\r' => {}
             '\n' => {
-                row.push(std::mem::take(&mut field));
+                let f = std::mem::take(&mut field);
+                if row.len() < COLS_MAX {
+                    row.push(f);
+                }
                 if row.iter().any(|f| !f.is_empty()) {
                     rows.push(std::mem::take(&mut row));
                     if rows.len() >= ROWS_MAX {
@@ -69,7 +80,9 @@ pub fn csv_rows(text: &str) -> Vec<Vec<String>> {
             _ => field.push(c),
         }
     }
-    row.push(field);
+    if row.len() < COLS_MAX {
+        row.push(field);
+    }
     if row.iter().any(|f| !f.is_empty()) {
         rows.push(row);
     }
@@ -116,8 +129,13 @@ fn columns(header: &[String]) -> Columns {
 fn length_ms(text: &str, in_ms: bool) -> u32 {
     let text = text.trim();
     if text.contains(':') {
-        let parts: Vec<u64> = text.split(':').map(|p| p.trim().parse::<f64>().unwrap_or(0.0) as u64).collect();
-        return (parts.iter().fold(0u64, |acc, p| acc * 60 + p) * 1000).min(u32::MAX as u64) as u32;
+        // (At most "d:h:m:s", each part a number of its own: never negative or endless.)
+        let parts: Vec<f64> = text.split(':').map(|p| p.trim().parse::<f64>().unwrap_or(f64::NAN)).collect();
+        if parts.len() > 4 || parts.iter().any(|p| !p.is_finite() || *p < 0.0) {
+            return 0;
+        }
+        let secs = parts.iter().fold(0u64, |acc, p| acc.saturating_mul(60).saturating_add(*p as u64));
+        return secs.saturating_mul(1000).min(u32::MAX as u64) as u32;
     }
     let Ok(n) = text.parse::<f64>() else { return 0 };
     if !n.is_finite() || n <= 0.0 {
@@ -568,18 +586,63 @@ fn merge(all: &mut Imported, found: Imported) {
 
 // ---- A public Apple Music playlist's page
 
-/// A playlist on Apple Music's site: `music.apple.com/<country>/playlist/<name>/pl.<id>`
-/// (with or without its `https://`), as its id, `pl.…`.
-pub fn apple_playlist_id(link: &str) -> Option<String> {
+/// A playlist on Apple Music's site, `music.apple.com/<country>/playlist/<name>/pl.<id>`
+/// (with or without its `https://`, its name, its country), as its country (two
+/// letters, lowercased; "us" when not said) and its id (`pl.…`). Nothing else of the
+/// link is kept: not what follows `?` or `#`, nor any other part of its path. A link
+/// with anything before its host (`user@`), another host or a port is none.
+pub fn apple_playlist_ref(link: &str) -> Option<(String, String)> {
     let link = link.trim();
+    if link.contains(['@', '\\']) || link.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
     let bare = link.strip_prefix("https://").or_else(|| link.strip_prefix("http://")).unwrap_or(link);
-    let path = ["music.apple.com/", "embed.music.apple.com/", "itunes.apple.com/"].iter().find_map(|h| bare.strip_prefix(h))?;
+    let (host, path) = bare.split_once('/')?;
+    if !["music.apple.com", "embed.music.apple.com"].contains(&host.to_ascii_lowercase().as_str()) {
+        return None;
+    }
     let path = path.split(['?', '#']).next()?;
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-    let at = parts.iter().position(|p| *p == "playlist")?;
-    let id = parts.get(at + 1..)?.iter().find(|p| p.starts_with("pl."))?;
-    (id.len() <= 80 && id.len() > 3 && id.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))).then(|| (*id).to_owned())
+    let (country, rest) = match parts.split_first()? {
+        (c, rest) if c.len() == 2 && c.chars().all(|c| c.is_ascii_alphabetic()) => (c.to_ascii_lowercase(), rest),
+        _ => ("us".to_owned(), parts.as_slice()),
+    };
+    // "playlist", then its name (or not), then its id.
+    let (kind, rest) = rest.split_first()?;
+    if *kind != "playlist" {
+        return None;
+    }
+    let id = rest.iter().take(2).find(|p| p.starts_with("pl."))?;
+    let fine = id.len() > 3 && id.len() <= 80 && !id.contains("..") && id.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c));
+    fine.then(|| (country, (*id).to_owned()))
 }
+
+/// The id (`pl.…`) of the Apple Music playlist a link is to (see `apple_playlist_ref`).
+#[cfg(test)]
+fn apple_playlist_id(link: &str) -> Option<String> {
+    apple_playlist_ref(link).map(|(_, id)| id)
+}
+
+/// The one link an Apple Music playlist is asked for by, made from its country and id
+/// alone (see `apple_playlist_ref`): never the link as pasted.
+pub fn apple_playlist_url(link: &str) -> Option<String> {
+    apple_playlist_ref(link).map(|(country, id)| format!("https://music.apple.com/{country}/playlist/{id}"))
+}
+
+/// Where Apple's site sends a request on (`Location`), if it may be followed: a page
+/// on `https://music.apple.com/` itself (a path there given alone counts), nothing
+/// with `@`, a backslash, a space or another host, scheme or port.
+fn apple_hop(location: &str) -> Option<String> {
+    let location = location.trim();
+    if location.contains(['@', '\\']) || location.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let url = if location.starts_with('/') && !location.starts_with("//") { format!("https://music.apple.com{location}") } else { location.to_owned() };
+    url.starts_with("https://music.apple.com/").then_some(url)
+}
+
+/// How many times Apple's site may send a request on (to the page under its name).
+const HOPS_MAX: usize = 3;
 
 /// The scripts in a page, as (what the `<script …>` tag says, what it holds).
 fn scripts(html: &str) -> Vec<(&str, &str)> {
@@ -602,16 +665,24 @@ fn iso_length(text: &str) -> u32 {
     let Some(rest) = text.strip_prefix("PT").or_else(|| text.strip_prefix("P0DT")) else { return 0 };
     let (mut ms, mut num) = (0f64, String::new());
     for c in rest.chars() {
-        match c {
-            'H' => ms += num.parse::<f64>().unwrap_or(0.0) * 3_600_000.0,
-            'M' => ms += num.parse::<f64>().unwrap_or(0.0) * 60_000.0,
-            'S' => ms += num.parse::<f64>().unwrap_or(0.0) * 1000.0,
+        let unit = match c {
+            'H' => 3_600_000.0,
+            'M' => 60_000.0,
+            'S' => 1000.0,
             _ => {
                 num.push(c);
                 continue;
             }
+        };
+        // (Only a number that is one: not "NaN", "inf" or below nothing.)
+        let n = num.parse::<f64>().unwrap_or(0.0);
+        if n.is_finite() && n > 0.0 {
+            ms += n * unit;
         }
         num.clear();
+    }
+    if !ms.is_finite() || ms <= 0.0 {
+        return 0;
     }
     ms.min(u32::MAX as f64) as u32
 }
@@ -718,16 +789,28 @@ pub fn apple_page(html: &str) -> Result<ImpList, String> {
 /// The Apple Music playlist at `link`, asked of Apple's site. Blocks: call from a
 /// worker thread. Offline (or a sealed run), nothing is asked.
 pub fn apple_playlist(link: &str) -> Result<ImpList, String> {
-    let id = apple_playlist_id(link).ok_or_else(|| "That isn't an Apple Music playlist link".to_owned())?;
+    let mut url = apple_playlist_url(link).ok_or_else(|| "That isn't an Apple Music playlist link".to_owned())?;
     if !crate::net::up() {
         return Err("Apple Music's page can't be read while offline".into());
     }
-    let bare = link.trim().strip_prefix("https://").or_else(|| link.trim().strip_prefix("http://")).unwrap_or(link.trim());
-    let url = format!("https://{}", bare.split('#').next().unwrap_or(bare));
-    crate::trace(&format!("importers: asking Apple Music for playlist {id}"));
-    let mut answer = crate::http::get(&url).call().map_err(|_| APPLE_PAGE_ERROR.to_owned())?;
-    let html = answer.body_mut().with_config().limit(PAGE_MAX).read_to_string().map_err(|_| APPLE_PAGE_ERROR.to_owned())?;
-    apple_page(&html)
+    crate::trace(&format!("importers: asking Apple Music for {url}"));
+    // Redirects are followed here, not by the client: each one checked (see `apple_hop`).
+    let agent: ureq::Agent = crate::http::agent_with(ureq::Agent::config_builder().max_redirects(0).https_only(true).http_status_as_error(false).timeout_connect(Some(std::time::Duration::from_secs(8))).timeout_global(Some(std::time::Duration::from_secs(20))));
+    for _ in 0..=HOPS_MAX {
+        let mut answer = agent.get(&url).call().map_err(|_| APPLE_PAGE_ERROR.to_owned())?;
+        match answer.status().as_u16() {
+            200..=299 => {
+                let html = answer.body_mut().with_config().limit(PAGE_MAX).read_to_string().map_err(|_| APPLE_PAGE_ERROR.to_owned())?;
+                return apple_page(&html);
+            }
+            301 | 302 | 303 | 307 | 308 => {
+                let location = answer.headers().get("location").and_then(|l| l.to_str().ok()).unwrap_or_default();
+                url = apple_hop(location).ok_or_else(|| APPLE_PAGE_ERROR.to_owned())?;
+            }
+            _ => break,
+        }
+    }
+    Err(APPLE_PAGE_ERROR.to_owned())
 }
 
 // ---- Telling what a file is, and reading it
@@ -791,12 +874,16 @@ pub fn is_library_drop(path: &Path) -> bool {
     is
 }
 
+/// A file's text, at most `max` bytes of it read whatever it says its size is (one
+/// that grows while read, or isn't a plain file, stops there): longer is an error.
 fn read_bounded(path: &Path, max: u64) -> Result<String, String> {
-    let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if len > max {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max {
         return Err(format!("{} is too big to be a music library", path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())));
     }
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -1112,6 +1199,70 @@ mod tests {
         assert_eq!(apple_playlist_id("https://music.apple.com/us/album/discovery/697194953"), None);
         assert_eq!(apple_playlist_id("https://evil.example/music.apple.com/us/playlist/x/pl.abc"), None);
         assert_eq!(apple_playlist_id("https://music.apple.com/us/playlist/x/pl.ab<c"), None);
+    }
+
+    /// The page asked for is made from the link's country and id alone, whatever else
+    /// the link carries; and Apple's site may send it on only to a page of its own.
+    #[test]
+    fn an_apple_music_link_is_asked_for_only_as_apple_s_own_page() {
+        let url = |l: &str| apple_playlist_url(l);
+        let canonical = Some("https://music.apple.com/gb/playlist/pl.abc123".to_owned());
+        assert_eq!(url("https://music.apple.com/GB/playlist/road-trip/pl.abc123?l=en&x=https://evil.example#frag"), canonical);
+        assert_eq!(url("music.apple.com/gb/playlist/road-trip/pl.abc123/extra/../../steps"), canonical);
+        assert_eq!(url("http://embed.music.apple.com/gb/playlist/pl.abc123"), canonical);
+        assert_eq!(url("https://music.apple.com/playlist/road-trip/pl.abc123"), Some("https://music.apple.com/us/playlist/pl.abc123".to_owned()));
+        // Anything before the host, another host or a port, a smuggled path: none.
+        for bad in [
+            "https://user@music.apple.com/us/playlist/x/pl.abc",
+            "https://music.apple.com@evil.example/us/playlist/x/pl.abc",
+            "https://music.apple.com.evil.example/us/playlist/x/pl.abc",
+            "https://music.apple.com:8080/us/playlist/x/pl.abc",
+            "https://127.0.0.1/us/playlist/x/pl.abc",
+            "https://music.apple.com/us/playlist/x/pl..%2f..",
+            "https://music.apple.com/us/playlist/x/pl.a..b",
+            "https://music.apple.com/us/playlist/x/pl.a/b\\c",
+            "https://music.apple.com/usa/playlist/x/pl.abc",
+            "https://music.apple.com/us/album/x/pl.abc",
+            "https://music.apple.com/us/playlist/a/b/pl.abc",
+        ] {
+            assert_eq!(url(bad), None, "{bad}");
+        }
+        // Where Apple's site sends a request on.
+        assert_eq!(apple_hop("https://music.apple.com/us/playlist/road-trip/pl.abc"), Some("https://music.apple.com/us/playlist/road-trip/pl.abc".to_owned()));
+        assert_eq!(apple_hop("/us/playlist/road-trip/pl.abc"), Some("https://music.apple.com/us/playlist/road-trip/pl.abc".to_owned()));
+        for bad in ["http://music.apple.com/us/playlist/x/pl.abc", "https://evil.example/", "//evil.example/x", "https://music.apple.com.evil.example/", "https://music.apple.com@evil.example/", "https://user@music.apple.com/x", "https://127.0.0.1/", "https://[::1]/", "https://music.apple.com:444/x", "file:///C:/x", ""] {
+            assert_eq!(apple_hop(bad), None, "{bad}");
+        }
+    }
+
+    /// Lengths that aren't numbers, or are endless, come to nothing: never a panic, never
+    /// the longest length there is.
+    #[test]
+    fn a_length_that_is_no_number_is_none() {
+        for bad in ["inf:0", "NaN:1", "-1:30", "1:0:0:0:0", "1:2:3:4:5:6:7:8:9"] {
+            assert_eq!(length_ms(bad, false), 0, "{bad}");
+        }
+        assert_eq!(length_ms("1e20:0", false), u32::MAX, "capped, not overflowed");
+        assert_eq!(length_ms("1:00:00:00", false), 216_000_000);
+        for bad in ["PTNaNS", "PTinfS", "PT-3M", "PT1e309H", "PTxS"] {
+            assert_eq!(iso_length(bad), 0, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_csv_row_keeps_at_most_its_columns_and_a_file_at_most_its_bytes() {
+        let bomb = format!("a,b{}\n1,2{}\n", ",".repeat(100_000), ",x".repeat(10_000));
+        let rows = csv_rows(&bomb);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.len() == COLS_MAX));
+        assert_eq!(&rows[1][..2], ["1", "2"]);
+        let dir = crate::config::dir().join(format!("apple-bounded-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("songs.csv");
+        std::fs::write(&file, "x".repeat(101)).unwrap();
+        assert!(read_bounded(&file, 100).unwrap_err().contains("too big"));
+        assert_eq!(read_bounded(&file, 101).unwrap().len(), 101);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     const SERVER_DATA: &str = r#"<html><head><title>Road Trip - Playlist - Apple Music</title>

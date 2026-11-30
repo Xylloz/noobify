@@ -1593,8 +1593,8 @@ fn pasted(text: &str) -> Option<Nav> {
         return Some(Nav::YouTube(format!("{SHARED_LIST}{id}")));
     }
     // A public Apple Music playlist: its songs, by name (see `importers::apple_playlist`).
-    if crate::importers::apple_playlist_id(text).is_some() {
-        return Some(Nav::YouTube(format!("{APPLE_LIST}{text}")));
+    if let Some(url) = crate::importers::apple_playlist_url(text) {
+        return Some(Nav::YouTube(format!("{APPLE_LIST}{url}")));
     }
     // A link pasted without its `https://` (as a browser's address bar shows it) gets
     // one: only a link that starts with it goes on to yt-dlp (see `youtube::is_link`).
