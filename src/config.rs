@@ -219,11 +219,15 @@ pub struct Config {
     /// it is the one running, newer ones are only offered, never fetched by themselves
     /// (see `update::held`). Empty when updates come as usual.
     pub update_hold: String,
+    /// Spotify's recently played (listens on the account from its other apps, a phone
+    /// say) is added to the listening stats here (see `stats::keep_recent`). On by
+    /// default, settings from before it was a choice included.
+    pub keep_spotify_recent: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.7, lyrics: true, level_volume: true, work_offline: false, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_full: 0, media_keys: true, global_keys: true, anywhere_keys: Default::default(), viz_style: crate::scenes::DEFAULT, viz_in_bar: true, bar_viz: 0, theme: 6, autoplay: true, shuffle: 0, repeat: 0, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_focus: false, video_rev: 0, calm: false, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), export_dir: None, youtube_only: false, folders: Vec::new(), hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: false, theater: false, video_share: 0.5, video_px: 0 }
+        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.7, lyrics: true, level_volume: true, work_offline: false, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_full: 0, media_keys: true, global_keys: true, anywhere_keys: Default::default(), viz_style: crate::scenes::DEFAULT, viz_in_bar: true, bar_viz: 0, theme: 6, autoplay: true, shuffle: 0, repeat: 0, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_focus: false, video_rev: 0, calm: false, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), export_dir: None, youtube_only: false, folders: Vec::new(), hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: false, theater: false, video_share: 0.5, video_px: 0, keep_spotify_recent: true }
     }
 }
 
@@ -494,6 +498,17 @@ mod tests {
         let larger = super::Config { ui_size: 2, ..Default::default() };
         let kept: super::Config = serde_json::from_str(&serde_json::to_string(&larger).unwrap()).unwrap();
         assert_eq!(kept.ui_size, 2);
+    }
+
+    #[test]
+    fn plays_from_other_spotify_devices_start_kept_and_off_stays_off() {
+        assert!(super::Config::default().keep_spotify_recent);
+        // Settings from before it was a choice: kept.
+        let old: super::Config = serde_json::from_str(r#"{"discord": false, "autoplay": true}"#).unwrap();
+        assert!(old.keep_spotify_recent);
+        let off = super::Config { keep_spotify_recent: false, ..Default::default() };
+        let kept: super::Config = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert!(!kept.keep_spotify_recent);
     }
 
     #[test]

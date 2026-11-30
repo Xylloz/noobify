@@ -562,6 +562,8 @@ struct App {
     dialog: Option<NameDialog>,
     /// "End the party for everyone?" asked, from the party's menu with others in it.
     end_party_ask: bool,
+    /// The guide to importing Spotify's listening history is open (see `stats::history_guide_ui`).
+    history_guide: bool,
     local_edit: Option<LocalEdit>,
     /// A big download waiting to be confirmed: the page's key, its title, its songs.
     download_ask: Option<(String, String, Vec<Track>)>,
@@ -2249,6 +2251,7 @@ impl App {
             versions: None,
             dialog: None,
             end_party_ask: false,
+            history_guide: false,
             local_edit: None,
             download_ask: None,
             export_ask: None,
@@ -3466,7 +3469,8 @@ impl App {
                         let spotify_recent = api.recently_played().unwrap_or_default();
                         // Kept in the listening stats too, so what is played on the account
                         // elsewhere builds up here between Spotify's data exports.
-                        crate::stats::keep_recent(&spotify_recent);
+                        // (Unless turned off in Settings: see `Config::keep_spotify_recent`.)
+                        crate::stats::keep_recent_if(crate::config::load().keep_spotify_recent, &spotify_recent);
                         let spotify_recent: Vec<Track> = spotify_recent.into_iter().map(|(t, _)| t).collect();
                         let recent_cards = distinct_albums(&spotify_recent);
                         send(Msg::Tiles(id, quick(&recent_cards)));

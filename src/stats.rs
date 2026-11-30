@@ -379,10 +379,40 @@ fn is_zip(path: &std::path::Path) -> bool {
     path.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip"))
 }
 
+/// What a file held over the window looks like it is, told by its name alone: nothing
+/// is opened, nor even looked up, so holding files from a slow or network drive over
+/// the window never waits on it. Letting go tells for sure (see `is_history_drop`,
+/// `importers::is_library_drop`), so this only words what dropping would do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HoverKind {
+    /// Spotify's listening history: its `.json` files, or a `.zip` named as its export.
+    History,
+    /// A library from elsewhere: Apple Music's `Library.xml`, a CSV, Apple's export.
+    Library,
+    /// A `.zip` or `.xml` whose name doesn't say: dropped, its contents tell.
+    Either,
+}
+
+pub fn hover_kind(path: &std::path::Path) -> Option<HoverKind> {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if history_name(&name) {
+        return Some(HoverKind::History);
+    }
+    match name.rsplit_once('.').map_or("", |(_, x)| x) {
+        "zip" if name.contains("spotify") => Some(HoverKind::History),
+        "zip" if name.contains("apple") => Some(HoverKind::Library),
+        "xml" if name.contains("library") => Some(HoverKind::Library),
+        "csv" => Some(HoverKind::Library),
+        "zip" | "xml" => Some(HoverKind::Either),
+        _ => None,
+    }
+}
+
 /// Whether something dropped on the window is Spotify listening history to import: a
 /// `.json` file of it (see `history_name`), or a `.zip` with one in it at any depth
-/// (only the `.zip`'s list of files is read, nothing is unpacked). Asked each frame
-/// while files are held over the window, so what a `.zip` holds is remembered.
+/// (only the `.zip`'s list of files is read, nothing is unpacked). Asked when files
+/// are let go of (held, only their names are looked at: see `hover_kind`); what a
+/// `.zip` holds is remembered.
 pub fn is_history_drop(path: &std::path::Path) -> bool {
     if path.is_file() && history_name(&path.to_string_lossy()) {
         return true;
@@ -777,6 +807,12 @@ pub fn keep_recent(played: &[(Track, u64)]) -> usize {
         Ok(()) => new.len(),
         Err(_) => 0,
     }
+}
+
+/// `keep_recent`, when the listener keeps plays from other Spotify devices (see
+/// `Config::keep_spotify_recent`); nothing is added otherwise.
+pub fn keep_recent_if(keep: bool, played: &[(Track, u64)]) -> usize {
+    if keep { keep_recent(played) } else { 0 }
 }
 
 /// A video titled "Artist - Song (Official Video)" is that song by that artist, not a
@@ -1857,26 +1893,12 @@ impl App {
                     ui.horizontal(|ui| {
                         let name = if span >= 1000 { format!("Your {span}") } else { "Your listening".to_owned() };
                         ui.label(RichText::new(name).size(26.0).family(theme::bold()).color(p.text));
+                        // (The guide says where Spotify's data export is got, then picks it:
+                        // see `history_guide_ui`.)
                         if link(ui, "Import Spotify history…") {
-                            ui.data_mut(|d| *d.get_temp_mut_or_default::<bool>(egui::Id::unique("stats-import")) ^= true);
+                            import = Some(());
                         }
                     });
-                    // Spotify's data export, as a file or as the folder it was unzipped to.
-                    if ui.data(|d| d.get_temp::<bool>(egui::Id::unique("stats-import"))).unwrap_or(false) {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-                            if chip(ui, "Pick the .zip or .json files", true) {
-                                import = Some(HistoryFrom::Files);
-                            }
-                            if chip(ui, "Pick a folder", false) {
-                                import = Some(HistoryFrom::Folder);
-                            }
-                            ui.label(RichText::new("Your Spotify data export, or drop it on the window. Read on this PC, never uploaded.").size(12.0).color(p.dim));
-                        });
-                        if import.is_some() {
-                            ui.data_mut(|d| d.insert_temp(egui::Id::unique("stats-import"), false));
-                        }
-                    }
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
@@ -2150,8 +2172,8 @@ impl App {
             });
         });
 
-        if let Some(from) = import {
-            self.import_history(ui.ctx(), from);
+        if import.is_some() {
+            self.history_guide = true;
         }
         if let Some(span) = pick {
             (self.stats_span, self.stats_day, self.stats_open) = (span, None, 0);
@@ -2191,7 +2213,67 @@ pub(crate) enum HistoryFrom {
     Dropped(Vec<std::path::PathBuf>),
 }
 
+/// Where Spotify's "Download your data" is asked for.
+pub(crate) const SPOTIFY_PRIVACY: &str = "https://www.spotify.com/account/privacy/";
+
 impl App {
+    /// The guide to importing Spotify's listening history, opened from Stats and from
+    /// Settings: where to ask Spotify for the export, then picking it (as a file or the
+    /// folder it was unzipped to: see `import_history`). Close, Escape or a click
+    /// outside leaves it.
+    pub(crate) fn history_guide_ui(&mut self, ctx: &egui::Context) {
+        if !self.history_guide {
+            return;
+        }
+        let p = theme::pal();
+        let (mut from, mut close) = (None, false);
+        let step = |ui: &mut Ui, n: &str, title: &str| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(n).size(12.0).family(theme::bold()).color(p.accent));
+                ui.label(RichText::new(title).size(14.0).family(theme::bold()).color(p.text));
+            });
+        };
+        let shown = egui::Modal::new(egui::Id::unique("history-guide")).frame(crate::views::dialog_frame()).backdrop_color(egui::Color32::from_black_alpha(120)).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(RichText::new("Import your Spotify listening history").size(16.0).family(theme::bold()).color(p.text));
+            ui.add_space(14.0);
+            step(ui, "1", "Get your file from Spotify");
+            ui.add_space(4.0);
+            if chip(ui, "Open Spotify Privacy Page \u{2197}", true) {
+                crate::remote::open_url(SPOTIFY_PRIVACY);
+            }
+            ui.add_space(4.0);
+            ui.label(RichText::new("Scroll to Download your data \u{2192} check Extended streaming history (all-time) or Account data (faster, a few days) \u{2192} click Request.").size(12.5).color(p.dim));
+            ui.add_space(14.0);
+            step(ui, "2", "Import your export here");
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+                if chip(ui, "Choose .zip or .json\u{2026}", true) {
+                    from = Some(HistoryFrom::Files);
+                }
+                if chip(ui, "Choose folder\u{2026}", false) {
+                    from = Some(HistoryFrom::Folder);
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(RichText::new("Or drag & drop the .zip straight onto Noobify anytime.").size(12.5).color(p.dim));
+            ui.add_space(10.0);
+            ui.label(RichText::new("Stays on this PC \u{2014} your IP address and private sessions are automatically stripped.").size(12.0).color(p.dim));
+            ui.add_space(14.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                close |= crate::views::pill(ui, "Close", false, "Close\tEsc");
+            });
+        });
+        close |= shown.should_close();
+        if let Some(from) = from {
+            self.history_guide = false;
+            self.import_history(ctx, from);
+        } else if close {
+            self.history_guide = false;
+        }
+    }
+
     /// Imports Spotify's own record of past years, from its "Download your data"
     /// export (see `import_spotify`), off the main thread, and says how it went.
     pub(crate) fn import_history(&self, ctx: &egui::Context, from: HistoryFrom) {
@@ -2673,6 +2755,139 @@ mod tests {
             // Each as begun its length (200 s) before Spotify says it was played.
             assert_eq!(kept, [("Say So".to_owned(), 1_700_000_600), ("Say So".to_owned(), 1_700_000_800)]);
             assert_eq!(lines(), 3);
+        });
+    }
+
+    /// Turned off in Settings, plays from other Spotify devices are not added to the
+    /// stats; turned back on, they are, once.
+    #[test]
+    fn plays_from_other_spotify_devices_are_left_out_when_turned_off() {
+        own_run(|_| {
+            let say_so = Track { uri: "spotify:track:3Dv1eDb0MEgF93GpLXlucZ".into(), name: "Say So".into(), artists: "Doja Cat".into(), duration_ms: 200_000, ..Default::default() };
+            let recent = vec![(say_so, 1_700_001_000)];
+            assert_eq!(keep_recent_if(false, &recent), 0);
+            assert_eq!(lines(), 0);
+            assert!(shared().iter().all(|p| p.from != "spotify-recent"));
+            assert_eq!(keep_recent_if(true, &recent), 1);
+            assert_eq!(keep_recent_if(true, &recent), 0);
+            assert_eq!(lines(), 1);
+        });
+    }
+
+    /// Held over the window, a file is told by its name alone: none of these exist, so
+    /// any read would come up empty, and a `.zip` named as Spotify's export that is not
+    /// one still words as history. Letting go reads what is really in it.
+    #[test]
+    fn files_held_over_the_window_are_told_by_name_and_dropped_ones_by_contents() {
+        own_run(|dir| {
+            let gone = dir.join("not-there");
+            let kind = |name: &str| hover_kind(&gone.join(name));
+            assert_eq!(kind("my_spotify_data.zip"), Some(HoverKind::History));
+            assert_eq!(kind("Streaming_History_Audio_2019-2021_0.json"), Some(HoverKind::History));
+            assert_eq!(kind("StreamingHistory_music_0.json"), Some(HoverKind::History));
+            assert_eq!(kind("endsong_3.json"), Some(HoverKind::History));
+            assert_eq!(kind("Library.xml"), Some(HoverKind::Library));
+            assert_eq!(kind("iTunes Music Library.xml"), Some(HoverKind::Library));
+            assert_eq!(kind("songs.csv"), Some(HoverKind::Library));
+            assert_eq!(kind("Apple Media Services information.zip"), Some(HoverKind::Library));
+            assert_eq!(kind("download.zip"), Some(HoverKind::Either));
+            assert_eq!(kind("feed.xml"), Some(HoverKind::Either));
+            assert_eq!(kind("noobify-playlist.json"), None);
+            assert_eq!(kind("song.mp3"), None);
+            assert!(!gone.exists());
+            // Named as the export, but not a `.zip` at all: dropped, it is not history.
+            let fake = dir.join("my_spotify_data.zip");
+            std::fs::write(&fake, b"not a zip").unwrap();
+            assert_eq!(hover_kind(&fake), Some(HoverKind::History));
+            assert!(!is_history_drop(&fake));
+            // The export under a name that says nothing: held, either; dropped, history.
+            let real = dir.join("download.zip");
+            std::fs::write(&real, zip_of(&[("Spotify Extended Streaming History/Streaming_History_Audio_2023.json", EXTENDED.as_bytes(), true, None)])).unwrap();
+            assert_eq!(hover_kind(&real), Some(HoverKind::Either));
+            assert!(is_history_drop(&real));
+        });
+    }
+
+    /// How long a few years of imported history take to read: 300,000 lines. Run by
+    /// hand: `cargo test bench_300k -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_300k_plays_cold_warm_and_taste() {
+        own_run(|_| {
+            const ROWS: usize = 300_000;
+            let path = file_for_tests();
+            let start = std::time::Instant::now();
+            let mut out = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+            // About 3,000 artists of 12 songs each, heard unevenly (some far more than
+            // others), a tenth of them YouTube videos titled "Artist - Song".
+            let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            for i in 0..ROWS {
+                let r = next();
+                let artist = ((r % 3000) * (r % 3000) / 3000) as usize;
+                let song = (r >> 20) as usize % 12;
+                let video = (r >> 40) % 10 == 0;
+                let at = 1_500_000_000 + i as u64 * 300;
+                let play = if video {
+                    Play { at, ms: 180_000, uri: format!("youtube:{:011x}", r & 0xfff_ffff_ffff), name: format!("Artist {artist} - Song {song} (Official Video)"), artist: format!("Channel {artist}"), dur: 200_000, ..Default::default() }
+                } else {
+                    let from = if i % 2 == 0 { "spotify-export".to_owned() } else { String::new() };
+                    Play { at, ms: (r >> 8) as u32 % 240_000, uri: format!("spotify:track:{:022x}", (artist * 12 + song) as u64 * 0x9e37_79b9), name: format!("Song {song}"), artist: format!("Artist {artist}"), album: format!("Album {}", song / 4), art: Some(format!("https://i.scdn.co/image/ab67616d0000b273{artist:024x}")), dur: 240_000, from, ..Default::default() }
+                };
+                writeln!(out, "{}", serde_json::to_string(&play).unwrap()).unwrap();
+            }
+            drop(out);
+            let bytes = std::fs::metadata(&path).unwrap().len();
+            let made = start.elapsed();
+            changed();
+            let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+            let t = std::time::Instant::now();
+            let cold = shared();
+            let cold_ms = ms(t);
+            assert_eq!(cold.len(), ROWS);
+            let t = std::time::Instant::now();
+            let warm = shared();
+            let warm_shared_ms = ms(t);
+            assert!(std::sync::Arc::ptr_eq(&cold, &warm));
+            let t = std::time::Instant::now();
+            let copy = load();
+            let warm_load_ms = ms(t);
+            assert_eq!(copy.len(), ROWS);
+            drop(copy);
+            let t = std::time::Instant::now();
+            let taste = taste_seed(30);
+            let taste_cold_ms = ms(t);
+            let t = std::time::Instant::now();
+            let again = taste_seed(30);
+            let taste_warm_ms = ms(t);
+            assert_eq!(taste, again);
+            assert!(!taste.is_empty());
+            // Where the cold read goes: reading the file, parsing, sorting, tidying.
+            let t = std::time::Instant::now();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let read_ms = ms(t);
+            let t = std::time::Instant::now();
+            let mut plays: Vec<Play> = text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+            let parse_ms = ms(t);
+            let t = std::time::Instant::now();
+            plays.sort_by_key(|p| p.at);
+            let sort_ms = ms(t);
+            let t = std::time::Instant::now();
+            plays.iter_mut().for_each(tidy);
+            let tidy_ms = ms(t);
+            let t = std::time::Instant::now();
+            leads(&mut plays);
+            let leads_ms = ms(t);
+            let held: usize = cold.iter().map(|p| std::mem::size_of::<Play>() + p.uri.len() + p.name.len() + p.artist.len() + p.album.len() + p.art.as_ref().map_or(0, String::len) + p.from.len() + p.credit.len()).sum();
+            println!("bench_300k: {ROWS} rows, {:.1} MB on disk, ~{:.1} MB held (structs and string bytes, not allocator overhead); written in {} ms", bytes as f64 / 1e6, held as f64 / 1e6, made.as_millis());
+            println!("bench_300k: cold shared() {cold_ms:.1} ms; warm shared() {warm_shared_ms:.3} ms; warm load() (a copy) {warm_load_ms:.1} ms");
+            println!("bench_300k: taste_seed first {taste_cold_ms:.1} ms; again {taste_warm_ms:.3} ms");
+            println!("bench_300k: cold read split: read {read_ms:.1} ms, parse {parse_ms:.1} ms, sort {sort_ms:.1} ms, tidy {tidy_ms:.1} ms, leads {leads_ms:.1} ms");
         });
     }
 }

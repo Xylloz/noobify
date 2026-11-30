@@ -743,19 +743,20 @@ impl App {
         if out {
             self.sign_out();
         }
-        // Spotify's own record of past years (see `stats::import_spotify`).
-        let mut history = None;
+        // Spotify's own record of past years (see `stats::import_spotify`): the guide
+        // says where to get it, then picks it (see `stats::history_guide_ui`).
         row(ui, "Listening history", "Import your Spotify data export. Stays on this PC.", |ui| {
             if chip(ui, "Import…", false) {
-                history = Some(crate::stats::HistoryFrom::Files);
-            }
-            if chip(ui, "From a folder…", false) {
-                history = Some(crate::stats::HistoryFrom::Folder);
+                self.history_guide = true;
             }
         });
-        if let Some(from) = history {
-            self.import_history(&ctx, from);
-        }
+        // Spotify's recently played, kept in the stats each time Home is made (see
+        // `stats::keep_recent`).
+        row(ui, "Include plays from other Spotify devices", "Adds recent listens from your phone or other Spotify apps to your local stats.", |ui| {
+            if switch(ui, cfg.keep_spotify_recent) {
+                config::update(|c| c.keep_spotify_recent = !cfg.keep_spotify_recent);
+            }
+        });
         // Playlists, loved songs and listens from elsewhere (see `importers`). Apple
         // Music's library file on this PC is only looked for, never read, until asked.
         let found = crate::importers::found_library();

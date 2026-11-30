@@ -511,6 +511,7 @@ impl eframe::App for App {
         self.save_to_ui(&ctx);
         self.dialog_ui(&ctx);
         self.end_party_ui(&ctx);
+        self.history_guide_ui(&ctx);
         self.recap_ui(&ctx);
         self.file_drop(&ctx);
         self.local_edit_ui(&ctx);
@@ -3094,7 +3095,7 @@ impl App {
     /// Going about by keys and the mouse's side buttons: back and forward, and Escape
     /// to leave a page that was opened over the music (Settings, Stats, the big player).
     fn keys(&mut self, ctx: &egui::Context) {
-        let over = self.dialog.is_some() || self.end_party_ask || self.local_edit.is_some() || self.versions.is_some() || self.news.is_some() || self.save_to.is_some() || crate::party_log::showing().is_some();
+        let over = self.dialog.is_some() || self.end_party_ask || self.history_guide || self.local_edit.is_some() || self.versions.is_some() || self.news.is_some() || self.save_to.is_some() || crate::party_log::showing().is_some();
         let typing = ctx.egui_wants_keyboard_input();
         let acts = keys::pressed(ctx);
         let (back, forward, escape) = ctx.input(|i| {
@@ -3960,21 +3961,26 @@ impl App {
             let p = pal();
             // (Spotify's listening history is told apart first: its `.json` files would
             // otherwise be taken for anything else that is `.json`.)
-            // (Each told apart once a frame: a `.zip` is opened to tell.)
-            let (mut history, mut libraries, mut playlist_drops, mut non_playlist) = (0, 0, 0, Vec::new());
+            // (Told by their names alone, each frame: nothing held over the window is
+            // opened, so a slow or network drive never holds the window up. Letting go
+            // reads what is in them: see below.)
+            let (mut history, mut libraries, mut either, mut playlist_drops, mut non_playlist) = (0, 0, 0, 0, Vec::new());
             for f in &hovered {
-                if crate::stats::is_history_drop(f) {
-                    history += 1;
-                } else if crate::importers::is_library_drop(f) {
-                    // (Apple Music's library, a CSV of songs, Apple's privacy export.)
-                    libraries += 1;
+                use crate::stats::HoverKind;
+                if let Some(kind) = crate::stats::hover_kind(f) {
+                    match kind {
+                        HoverKind::History => history += 1,
+                        // (Apple Music's library, a CSV of songs, Apple's privacy export.)
+                        HoverKind::Library => libraries += 1,
+                        HoverKind::Either => either += 1,
+                    }
                 } else if crate::export::is_playlist_drop(f) {
                     playlist_drops += 1;
                 } else {
                     non_playlist.push(f);
                 }
             }
-            let music = history + libraries + playlist_drops + non_playlist.iter().filter(|f| f.is_dir() || crate::local::takes(f)).count();
+            let music = history + libraries + either + playlist_drops + non_playlist.iter().filter(|f| f.is_dir() || crate::local::takes(f)).count();
             let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("file-drop"));
             let painter = ctx.layer_painter(layer);
             let screen = ctx.content_rect();
@@ -3986,8 +3992,10 @@ impl App {
             }
             let dirs = non_playlist.iter().filter(|f| f.is_dir()).count();
             let files = non_playlist.iter().filter(|f| !f.is_dir() && crate::local::takes(f)).count();
-            let words = if history > 0 && libraries == 0 && playlist_drops == 0 && dirs == 0 && files == 0 {
+            let words = if history > 0 && libraries == 0 && either == 0 && playlist_drops == 0 && dirs == 0 && files == 0 {
                 "Drop to import listening history".to_owned()
+            } else if either > 0 && playlist_drops == 0 && dirs == 0 && files == 0 {
+                "Drop to import music or history".to_owned()
             } else if libraries > 0 && playlist_drops == 0 && dirs == 0 && files == 0 {
                 "Drop to import your music library: its playlists and listens".to_owned()
             } else if music == 0 {
@@ -6624,7 +6632,7 @@ fn draw_bar_bars(ui: &Ui, area: Rect, values: &[f32], ink: &theme::VizInk) {
 
 /// The frame of a window asked over the app (a playlist's name, ending a party): in
 /// the middle of it, solid, with a soft shadow.
-fn dialog_frame() -> egui::Frame {
+pub(crate) fn dialog_frame() -> egui::Frame {
     let p = pal();
     egui::Frame::new()
         .fill(p.bg.to_opaque())

@@ -853,8 +853,8 @@ fn kind_of(path: &Path) -> Option<Kind> {
 }
 
 /// Whether something dropped on the window is a library to import (see `Kind`). Asked
-/// each frame while files are held over the window, so each path's answer is kept
-/// while its size stays the same.
+/// when files are let go of (held, only their names are looked at: see
+/// `stats::hover_kind`); each path's answer is kept while its size stays the same.
 pub fn is_library_drop(path: &Path) -> bool {
     static SEEN: std::sync::Mutex<Option<HashMap<PathBuf, (u64, bool)>>> = std::sync::Mutex::new(None);
     if !["xml", "csv", "zip"].contains(&ext(path).as_str()) {
