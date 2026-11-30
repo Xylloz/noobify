@@ -24,7 +24,9 @@ pub struct Play {
     /// The song's own length, so it can be played again from here.
     pub dur: u32,
     /// Where the line came from when not from noobify itself: "spotify-export" (Spotify's
-    /// data export) or "spotify-recent" (the account's recently played).
+    /// data export), "spotify-recent" (the account's recently played), "apple-library"
+    /// (a song's last play in Apple Music's library) or "apple-privacy" (Apple's privacy
+    /// export).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub from: String,
     /// The whole credit when the song gave its artists as one line, not one by one (an
@@ -572,29 +574,54 @@ fn open_within(paths: &[std::path::PathBuf], entry_max: u64, total_max: u64, mut
                 Err(_) if !picked => continue,
                 Err(e) => return Err(e),
             };
-            let wanted: Vec<&zip::Entry> = entries.iter().filter(|e| history_name(&e.name)).collect();
-            if wanted.is_empty() && !picked {
+            if !picked && !entries.iter().any(|e| history_name(&e.name)) {
                 continue;
             }
-            if let Some(e) = entries.iter().find(|e| zip::strays(&e.name)) {
-                return Err(format!("That .zip names a file outside itself ({}), so it was left alone", e.name.replace('\0', "\\0")));
-            }
-            if wanted.iter().map(|e| e.size).sum::<u64>() > total_max.saturating_sub(unpacked) {
-                return Err(too_big());
-            }
-            for e in wanted {
-                let left = total_max.saturating_sub(unpacked);
-                let text = zip::read(&path, e, entry_max.min(left)).map_err(|err| if e.size <= entry_max && e.size > left { too_big() } else { err })?;
-                unpacked += text.len() as u64;
-                each(&e.name, text);
-                found += 1;
-            }
+            found += unpack(&path, &entries, history_name, (entry_max, total_max, &mut unpacked), &too_big, &mut each)?;
         } else if history_name(&path.to_string_lossy()) {
             each(&path.to_string_lossy(), std::fs::read_to_string(&path).map_err(|e| e.to_string())?);
             found += 1;
         }
     }
     Ok(found)
+}
+
+/// Unpacks the files of one `.zip` that `wanted` names, in memory, handing each to
+/// `each`: none if any name in it would step outside it, and at most `entry_max` bytes
+/// of any one file and `total_max` of all (counted in `unpacked`, which goes on
+/// across `.zip`s), whatever the `.zip` says their sizes are. Gives how many there were.
+fn unpack(path: &std::path::Path, entries: &[zip::Entry], wanted: impl Fn(&str) -> bool, (entry_max, total_max, unpacked): (u64, u64, &mut u64), too_big: &dyn Fn() -> String, each: &mut impl FnMut(&str, String)) -> Result<usize, String> {
+    let wanted: Vec<&zip::Entry> = entries.iter().filter(|e| wanted(&e.name)).collect();
+    if let Some(e) = entries.iter().find(|e| zip::strays(&e.name)) {
+        return Err(format!("That .zip names a file outside itself ({}), so it was left alone", e.name.replace('\0', "\\0")));
+    }
+    if wanted.iter().map(|e| e.size).sum::<u64>() > total_max.saturating_sub(*unpacked) {
+        return Err(too_big());
+    }
+    for e in &wanted {
+        let left = total_max.saturating_sub(*unpacked);
+        let text = zip::read(path, e, entry_max.min(left)).map_err(|err| if e.size <= entry_max && e.size > left { too_big() } else { err })?;
+        *unpacked += text.len() as u64;
+        each(&e.name, text);
+    }
+    Ok(wanted.len())
+}
+
+/// The names of the files in a `.zip` (only its list of files is read).
+pub(crate) fn zip_names(path: &std::path::Path) -> Result<Vec<String>, String> {
+    Ok(zip::entries(path)?.into_iter().map(|e| e.name).collect())
+}
+
+/// The text files of a `.zip` that `wanted` names, read in memory with the same checks
+/// and bounds as Spotify's export (see `unpack`), each handed to `each`. Gives how many.
+pub(crate) fn zip_texts(path: &std::path::Path, wanted: impl Fn(&str) -> bool, mut each: impl FnMut(&str, String)) -> Result<usize, String> {
+    zip_texts_within(path, wanted, ZIP_ENTRY_MAX, ZIP_TOTAL_MAX, &mut each)
+}
+
+/// `zip_texts`, with bounds of its own (the tests').
+pub(crate) fn zip_texts_within(path: &std::path::Path, wanted: impl Fn(&str) -> bool, entry_max: u64, total_max: u64, each: &mut impl FnMut(&str, String)) -> Result<usize, String> {
+    let entries = zip::entries(path)?;
+    unpack(path, &entries, wanted, (entry_max, total_max, &mut 0), &|| "That .zip is too big to read".to_owned(), each)
 }
 
 /// Every listen already in the log, to tell a listen coming in from one already here.
@@ -697,6 +724,27 @@ pub fn import_spotify(paths: &[std::path::PathBuf]) -> Result<(usize, usize), St
     let (mut new, mut dupes) = (Vec::new(), 0);
     for play in plays {
         if seen.has_export(&play) {
+            dupes += 1;
+            continue;
+        }
+        seen.add(&play);
+        new.push(play);
+    }
+    append(&new)?;
+    Ok((new.len(), dupes))
+}
+
+/// Adds listens imported from elsewhere (Apple Music's library or its privacy export:
+/// see `importers`) to the log, each once: a listen already here (the same song within
+/// ten minutes, see `Seen`) is not added again, so importing the same file twice adds
+/// nothing the second time. Gives how many were added and how many were already there.
+pub(crate) fn import_plays(mut plays: Vec<Play>) -> Result<(usize, usize), String> {
+    plays.sort_by_key(|p| p.at);
+    let _one = crate::lock(&ADDING);
+    let mut seen = Seen::of(&shared());
+    let (mut new, mut dupes) = (Vec::new(), 0);
+    for play in plays {
+        if play.name.is_empty() || play.artist.is_empty() || seen.has_export(&play) {
             dupes += 1;
             continue;
         }
@@ -2363,6 +2411,22 @@ mod tests {
         assert_eq!(basic.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Say So", "GO!"]);
         assert!(basic[0].uri.starts_with("import:"));
         assert!(parse_export("not json").is_empty());
+    }
+
+    /// Listens imported from Apple Music (its library's last plays, its privacy export)
+    /// go in the log once: importing the same file again adds nothing, and a listen
+    /// noobify itself logged of the same song at the same time is not counted twice.
+    #[test]
+    fn listens_imported_from_apple_are_added_once() {
+        own_run(|_| {
+            let play = |name: &str, at: u64| Play { at, ms: 200_000, dur: 200_000, name: name.into(), artist: "Daft Punk".into(), uri: crate::resolve::named_uri("Daft Punk", name), from: "apple-privacy".into(), ..Default::default() };
+            append(&[Play { from: String::new(), ..play("Aerodynamic", 1_000_120) }]).unwrap();
+            let plays = vec![play("One More Time", 1_000_000), play("Aerodynamic", 1_000_000), play("One More Time", 2_000_000), Play { artist: String::new(), ..play("No artist", 3_000_000) }];
+            assert_eq!(import_plays(plays.clone()).unwrap(), (2, 2));
+            assert_eq!(import_plays(plays).unwrap(), (0, 4));
+            assert_eq!(lines(), 3);
+            assert!(load().iter().filter(|p| p.from == "apple-privacy").all(|p| crate::resolve::is_named(&p.uri)));
+        });
     }
 
     /// A `.zip` straight from Spotify is read in memory at any depth, only its

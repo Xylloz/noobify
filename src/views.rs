@@ -3961,17 +3961,20 @@ impl App {
             // (Spotify's listening history is told apart first: its `.json` files would
             // otherwise be taken for anything else that is `.json`.)
             // (Each told apart once a frame: a `.zip` is opened to tell.)
-            let (mut history, mut playlist_drops, mut non_playlist) = (0, 0, Vec::new());
+            let (mut history, mut libraries, mut playlist_drops, mut non_playlist) = (0, 0, 0, Vec::new());
             for f in &hovered {
                 if crate::stats::is_history_drop(f) {
                     history += 1;
+                } else if crate::importers::is_library_drop(f) {
+                    // (Apple Music's library, a CSV of songs, Apple's privacy export.)
+                    libraries += 1;
                 } else if crate::export::is_playlist_drop(f) {
                     playlist_drops += 1;
                 } else {
                     non_playlist.push(f);
                 }
             }
-            let music = history + playlist_drops + non_playlist.iter().filter(|f| f.is_dir() || crate::local::takes(f)).count();
+            let music = history + libraries + playlist_drops + non_playlist.iter().filter(|f| f.is_dir() || crate::local::takes(f)).count();
             let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("file-drop"));
             let painter = ctx.layer_painter(layer);
             let screen = ctx.content_rect();
@@ -3983,8 +3986,10 @@ impl App {
             }
             let dirs = non_playlist.iter().filter(|f| f.is_dir()).count();
             let files = non_playlist.iter().filter(|f| !f.is_dir() && crate::local::takes(f)).count();
-            let words = if history > 0 && playlist_drops == 0 && dirs == 0 && files == 0 {
+            let words = if history > 0 && libraries == 0 && playlist_drops == 0 && dirs == 0 && files == 0 {
                 "Drop to import listening history".to_owned()
+            } else if libraries > 0 && playlist_drops == 0 && dirs == 0 && files == 0 {
+                "Drop to import your music library: its playlists and listens".to_owned()
             } else if music == 0 {
                 "None of these are music files or playlists noobify reads (MP3, WAV, FLAC, M4A, OGG, Opus, M3U8\u{2026})".to_owned()
             } else if playlist_drops > 0 && dirs == 0 && files == 0 {
@@ -4030,6 +4035,15 @@ impl App {
         let (history, dropped): (Vec<_>, Vec<_>) = dropped.into_iter().partition(|p| crate::stats::is_history_drop(p));
         if !history.is_empty() {
             self.import_history(ctx, crate::stats::HistoryFrom::Dropped(history));
+            if dropped.is_empty() {
+                return;
+            }
+        }
+        // A music library from elsewhere (Apple Music's, a CSV of songs, Apple's privacy
+        // export): its playlists and listens (see `importers`).
+        let (libraries, dropped): (Vec<_>, Vec<_>) = dropped.into_iter().partition(|p| crate::importers::is_library_drop(p));
+        if !libraries.is_empty() {
+            self.import_library(ctx, Some(libraries));
             if dropped.is_empty() {
                 return;
             }
@@ -4172,6 +4186,8 @@ impl App {
         }
         if !created.is_empty() {
             self.playlists = crate::library::playlists(&self.spotify_lists);
+            // (Songs an `.m3u` named whose files aren't here are looked up, gently.)
+            crate::resolve::wake();
             let said = if created.len() == 1 {
                 let (card, count, missing) = &created[0];
                 if *missing > 0 {

@@ -756,6 +756,23 @@ impl App {
         if let Some(from) = history {
             self.import_history(&ctx, from);
         }
+        // Playlists, loved songs and listens from elsewhere (see `importers`). Apple
+        // Music's library file on this PC is only looked for, never read, until asked.
+        let found = crate::importers::found_library();
+        let mut import = None;
+        row(ui, "Apple Music & other libraries", "Apple Music's Library.xml, a CSV of songs, or Apple's privacy export. Stays on this PC.", |ui| {
+            if chip(ui, "Import\u{2026}", false) {
+                import = Some(None);
+            }
+            if let Some(file) = &found {
+                if chip(ui, "Found your iTunes/Apple Music library \u{2014} Import", false) {
+                    import = Some(Some(vec![file.clone()]));
+                }
+            }
+        });
+        if let Some(paths) = import {
+            self.import_library(&ctx, paths);
+        }
         if crate::discord::available() {
             let linked = crate::discord::LINKED.load(Ordering::Relaxed);
             let about = match (cfg.discord, linked) {

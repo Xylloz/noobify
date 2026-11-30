@@ -411,12 +411,20 @@ pub fn opened(list: &serde_json::Value) -> Opened {
         if name.is_empty() {
             continue;
         }
+        let (artists, duration_ms) = (text(&t["a"]), t["d"].as_u64().filter(|d| *d < 86_400_000).unwrap_or(0) as u32);
         if !crate::link::linkable(uri) {
-            unplayable += 1;
+            // A song known only by its name and artist is kept, as one imported by name
+            // is: matched by them when played, and looked up meanwhile (see `resolve`).
+            if artists.is_empty() {
+                unplayable += 1;
+            } else {
+                let song = crate::resolve::ImpSong { name, artist: artists, dur_ms: duration_ms, ..Default::default() };
+                tracks.push(crate::resolve::track_for(&song));
+            }
             continue;
         }
         let art = uri.strip_prefix("youtube:").map(|id| format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"));
-        tracks.push(Track { uri: uri.to_owned(), name, artists: text(&t["a"]), duration_ms: t["d"].as_u64().filter(|d| *d < 86_400_000).unwrap_or(0) as _, art, ..Default::default() });
+        tracks.push(Track { uri: uri.to_owned(), name, artists, duration_ms, art, ..Default::default() });
     }
     Opened { title: text(&list["title"]), by: crate::along::clean(list["by"].as_str().unwrap_or_default(), 64), tracks, unplayable }
 }
@@ -728,6 +736,26 @@ mod tests {
         assert_eq!((o.title.as_str(), o.by.as_str(), o.unplayable), ("Friday", "Ann", 3));
         assert_eq!(o.tracks.len(), 1);
         assert_eq!((o.tracks[0].uri.as_str(), o.tracks[0].duration_ms), ("youtube:dQw4w9WgXcQ", 213000));
+    }
+
+    /// A song the list names with no link noobify can find (the relay keeps those, see
+    /// relay/src/lists.js) is kept by its name and artist, in its place, to be matched
+    /// as an imported one is: not left out.
+    #[test]
+    fn a_list_opened_keeps_songs_known_only_by_name() {
+        let list = serde_json::json!({ "title": "Mixed", "tracks": [
+            { "u": "youtube:dQw4w9WgXcQ", "t": "Never", "a": "Rick" },
+            { "t": "One More Time", "a": "Daft Punk", "d": 320000 },
+            { "u": "local:C:/x.mp3", "t": "Theirs", "a": "Someone" },
+            { "t": "No artist" },
+        ] });
+        let o = opened(&list);
+        let uris: Vec<&str> = o.tracks.iter().map(|t| t.uri.as_str()).collect();
+        assert_eq!(uris, ["youtube:dQw4w9WgXcQ", crate::resolve::named_uri("Daft Punk", "One More Time").as_str(), crate::resolve::named_uri("Someone", "Theirs").as_str()]);
+        assert_eq!((o.tracks[1].name.as_str(), o.tracks[1].artists.as_str(), o.tracks[1].duration_ms), ("One More Time", "Daft Punk", 320000));
+        assert_eq!(o.unplayable, 1, "only the one with nothing to match it by");
+        // (It plays as a record does: matched on YouTube by its name.)
+        assert!(crate::youtube::source_for(&o.tracks[1], false).is_some());
     }
 
     #[test]

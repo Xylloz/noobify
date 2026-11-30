@@ -1,0 +1,1141 @@
+//! Bringing a library in from elsewhere, at no cost and on this PC alone: Apple Music's
+//! (or iTunes') `Library.xml`, Apple's privacy export (its `.zip` or its `.csv` files),
+//! a CSV another service exported (Exportify, Soundiiz, TuneMyMusic…), and a public
+//! Apple Music playlist's page. Each is read into the same `resolve::Imported`, which
+//! `resolve::save` puts in the listener's own playlists and the stats. Nothing read
+//! here is sent anywhere; only an Apple Music page pasted in is asked for.
+//!
+//! What Apple's files hold was not checked against a real export here: the columns
+//! and keys read are the ones these files are documented (by those who read them) to
+//! have, and anything else in them is passed over.
+
+use crate::resolve::{ImpList, ImpSong, Imported};
+use crate::stats::Play;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// The most of a CSV read, and of rows in it: far above any real export.
+const CSV_MAX: u64 = 64 << 20;
+const ROWS_MAX: usize = 500_000;
+/// The most of a `Library.xml` read: a library of a hundred thousand songs is well
+/// under it.
+const XML_MAX: u64 = 512 << 20;
+/// How deep a `Library.xml`'s lists may nest (a real one: four).
+const DEPTH_MAX: usize = 32;
+/// The most of an Apple Music page read.
+const PAGE_MAX: u64 = 8 << 20;
+
+/// What is said when an Apple Music page can't be read.
+pub const APPLE_PAGE_ERROR: &str = "Couldn't read that Apple Music page \u{2014} try exporting Library.xml or CSV instead.";
+
+// ---- CSV
+
+/// The rows of a CSV (RFC 4180: fields in double quotes may hold commas, line breaks
+/// and doubled quotes), at most `ROWS_MAX` of them. A `;` or a tab separates the
+/// fields instead when the first line has more of those than commas.
+pub fn csv_rows(text: &str) -> Vec<Vec<String>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let first = text.lines().next().unwrap_or_default();
+    let count = |c: char| first.chars().filter(|x| *x == c).count();
+    let sep = [';', '\t'].into_iter().find(|c| count(*c) > count(',')).unwrap_or(',');
+    let (mut rows, mut row, mut field) = (Vec::new(), Vec::new(), String::new());
+    let (mut quoted, mut chars) = (false, text.chars().peekable());
+    while let Some(c) = chars.next() {
+        if quoted {
+            match c {
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    field.push('"');
+                }
+                '"' => quoted = false,
+                _ => field.push(c),
+            }
+            continue;
+        }
+        match c {
+            '"' if field.is_empty() => quoted = true,
+            c if c == sep => row.push(std::mem::take(&mut field)),
+            '\r' => {}
+            '\n' => {
+                row.push(std::mem::take(&mut field));
+                if row.iter().any(|f| !f.is_empty()) {
+                    rows.push(std::mem::take(&mut row));
+                    if rows.len() >= ROWS_MAX {
+                        return rows;
+                    }
+                }
+                row.clear();
+            }
+            _ => field.push(c),
+        }
+    }
+    row.push(field);
+    if row.iter().any(|f| !f.is_empty()) {
+        rows.push(row);
+    }
+    rows
+}
+
+/// Which column holds what, from a CSV's first row.
+#[derive(Debug, Default, PartialEq)]
+struct Columns {
+    title: Option<usize>,
+    artist: Option<usize>,
+    /// "Artist - Title" in one (Apple's daily play history).
+    described: Option<usize>,
+    album: Option<usize>,
+    isrc: Option<usize>,
+    /// The song's length, and whether it is given in ms (else as it reads: "3:45",
+    /// seconds, or ms when big enough).
+    duration: Option<(usize, bool)>,
+    added: Option<usize>,
+    playlist: Option<usize>,
+    /// How long it was heard, in ms: a log of listens, not a list of songs.
+    played_ms: Option<usize>,
+    played_at: Option<usize>,
+}
+
+fn columns(header: &[String]) -> Columns {
+    let names: Vec<String> = header.iter().map(|h| h.trim().trim_start_matches('\u{feff}').to_lowercase()).collect();
+    let find = |want: &[&str]| want.iter().find_map(|w| names.iter().position(|n| n == w));
+    Columns {
+        title: find(&["track name", "song name", "title", "song", "track", "track title", "name", "content name"]),
+        artist: find(&["artist name(s)", "artist name", "artist", "artists", "artist(s)", "container artist name", "album artist"]),
+        described: find(&["track description"]),
+        album: find(&["album name", "album", "container album name"]),
+        isrc: find(&["isrc", "track isrc"]),
+        duration: find(&["duration (ms)", "track duration (ms)", "track duration", "media duration in milliseconds", "duration_ms"]).map(|i| (i, true)).or_else(|| find(&["duration", "length", "time"]).map(|i| (i, false))),
+        added: find(&["added at", "date added", "added", "creation date"]),
+        playlist: find(&["playlist name", "playlist"]),
+        played_ms: find(&["play duration milliseconds", "ms_played", "ms played"]),
+        played_at: find(&["event start timestamp", "event end timestamp", "date played", "played at", "last played date", "ts"]),
+    }
+}
+
+/// A length as a CSV gives it, in ms: "3:45", "1:02:03", seconds, or ms.
+fn length_ms(text: &str, in_ms: bool) -> u32 {
+    let text = text.trim();
+    if text.contains(':') {
+        let parts: Vec<u64> = text.split(':').map(|p| p.trim().parse::<f64>().unwrap_or(0.0) as u64).collect();
+        return (parts.iter().fold(0u64, |acc, p| acc * 60 + p) * 1000).min(u32::MAX as u64) as u32;
+    }
+    let Ok(n) = text.parse::<f64>() else { return 0 };
+    if !n.is_finite() || n <= 0.0 {
+        return 0;
+    }
+    // (Seconds, unless said or big enough to be ms: no song is 3 hours long.)
+    let ms = if in_ms || n > 10_000.0 { n } else { n * 1000.0 };
+    ms.min(u32::MAX as f64) as u32
+}
+
+/// When something happened, as an import writes it, in unix seconds: as `stats::unix_of`
+/// reads, or a day alone ("2023-05-01", "20230501").
+fn stamp(text: &str) -> Option<u64> {
+    let text = text.trim();
+    if let Some(at) = crate::stats::unix_of(text) {
+        return Some(at);
+    }
+    let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+    let n: Vec<i64> = text.split(|c: char| !c.is_ascii_digit()).filter_map(|s| s.parse().ok()).collect();
+    let (y, m, d) = match (n.len(), digits.len()) {
+        (3, _) => (n[0], n[1], n[2]),
+        (1, 8) => (n[0] / 10_000, n[0] / 100 % 100, n[0] % 100),
+        _ => return None,
+    };
+    if !(1970..3000).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    u64::try_from(crate::stats::from_civil(y, m as u32, d as u32) * 86_400).ok()
+}
+
+/// Several artists as one line: Exportify writes them "A,B".
+fn artists_of(text: &str) -> String {
+    let text = text.trim();
+    if text.contains(", ") { text.to_owned() } else { text.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ") }
+}
+
+fn clean(text: &str) -> String {
+    crate::along::clean(text.trim(), 300)
+}
+
+/// What a CSV holds: songs to put in a playlist (named `name` unless a column says
+/// which playlist each is in), or listens (a column of how long each was heard: Apple's
+/// play activity), the ones under thirty seconds left out. `None` when its first row
+/// names no song title and artist (it isn't music).
+pub fn from_csv(name: &str, text: &str, from: &str) -> Option<Imported> {
+    let rows = csv_rows(text);
+    let (header, rows) = rows.split_first()?;
+    let c = columns(header);
+    if c.title.is_none() && c.described.is_none() || c.artist.is_none() && c.described.is_none() {
+        return None;
+    }
+    let cell = |row: &Vec<String>, i: Option<usize>| i.and_then(|i| row.get(i)).map(|s| s.trim()).unwrap_or_default().to_owned();
+    let mut imported = Imported::default();
+    let mut lists: Vec<ImpList> = Vec::new();
+    for row in rows {
+        let (mut title, mut artist) = (clean(&cell(row, c.title)), artists_of(&clean(&cell(row, c.artist))));
+        if title.is_empty() || artist.is_empty() {
+            // (Apple's daily history: "Artist - Title".)
+            if let Some((a, t)) = cell(row, c.described).split_once(" - ") {
+                (artist, title) = (clean(a), clean(t));
+            }
+        }
+        if title.is_empty() || artist.is_empty() {
+            continue;
+        }
+        let dur_ms = c.duration.map_or(0, |(i, ms)| length_ms(row.get(i).map_or("", |s| s.as_str()), ms));
+        let album = clean(&cell(row, c.album));
+        if let Some(i) = c.played_ms {
+            let heard = length_ms(row.get(i).map_or("", |s| s.as_str()), true);
+            let Some(at) = stamp(&cell(row, c.played_at)) else { continue };
+            if heard < crate::stats::IMPORT_MIN_MS {
+                continue;
+            }
+            // (An end time given: the listen began its length before.)
+            let ended = c.played_at.is_some_and(|i| header.get(i).is_some_and(|h| h.to_lowercase().contains("end")));
+            let at = if ended { at.saturating_sub(heard as u64 / 1000) } else { at };
+            imported.plays.push(Play { at, ms: heard, name: title, artist, album, dur: dur_ms, from: from.to_owned(), ..Default::default() });
+            continue;
+        }
+        let isrc = Some(cell(row, c.isrc)).filter(|s| !s.is_empty() && s.len() <= 16 && s.chars().all(|c| c.is_ascii_alphanumeric()));
+        let song = ImpSong { name: title, artist, album, dur_ms, isrc, added: stamp(&cell(row, c.added)).unwrap_or(0) };
+        let list = Some(clean(&cell(row, c.playlist))).filter(|s| !s.is_empty()).unwrap_or_else(|| name.to_owned());
+        match lists.iter_mut().find(|l| l.name == list) {
+            Some(l) => l.songs.push(song),
+            None => lists.push(ImpList { name: list, songs: vec![song], source: "CSV".into() }),
+        }
+    }
+    imported.playlists = lists;
+    Some(imported)
+}
+
+/// Whether a CSV's first line names a song title and artist (see `from_csv`).
+pub fn is_music_csv(first_line: &str) -> bool {
+    let header = csv_rows(first_line).into_iter().next().unwrap_or_default();
+    let c = columns(&header);
+    (c.title.is_some() && c.artist.is_some()) || c.described.is_some()
+}
+
+// ---- Apple Music's Library.xml: a property list
+
+/// A value in a property list.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pl {
+    Dict(Vec<(String, Pl)>),
+    Array(Vec<Pl>),
+    Str(String),
+    Int(i64),
+    Real(f64),
+    Bool(bool),
+    Date(String),
+    Data,
+}
+
+impl Pl {
+    pub fn get(&self, key: &str) -> Option<&Pl> {
+        match self {
+            Pl::Dict(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn text(&self, key: &str) -> String {
+        match self.get(key) {
+            Some(Pl::Str(s) | Pl::Date(s)) => s.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn int(&self, key: &str) -> i64 {
+        match self.get(key) {
+            Some(Pl::Int(n)) => *n,
+            Some(Pl::Real(n)) => *n as i64,
+            _ => 0,
+        }
+    }
+
+    fn yes(&self, key: &str) -> bool {
+        matches!(self.get(key), Some(Pl::Bool(true)))
+    }
+}
+
+/// Reads an XML property list, as Apple Music and iTunes write their library. Only
+/// what a property list may hold is read: anything else is an error, not a guess.
+pub fn plist(text: &str) -> Result<Pl, String> {
+    let mut x = Xml { s: text, i: 0, depth: 0 };
+    x.misc();
+    let (name, closed) = x.open()?;
+    if name != "plist" {
+        return Err("That isn't a property list".into());
+    }
+    if closed {
+        return Err("That property list is empty".into());
+    }
+    let value = x.value()?;
+    x.misc();
+    x.close("plist")?;
+    Ok(value)
+}
+
+struct Xml<'a> {
+    s: &'a str,
+    i: usize,
+    depth: usize,
+}
+
+impl Xml<'_> {
+    fn rest(&self) -> &str {
+        &self.s[self.i..]
+    }
+
+    fn bad(&self) -> String {
+        format!("That library file couldn't be read (at byte {})", self.i)
+    }
+
+    /// Passes over space, comments, the `<?xml …?>` line and the `<!DOCTYPE …>`.
+    fn misc(&mut self) {
+        loop {
+            self.i = self.s.len() - self.rest().trim_start().len();
+            let s = self.s;
+            let trimmed = &s[self.i..];
+            let end = if trimmed.starts_with("<!--") {
+                trimmed.find("-->").map(|e| e + 3)
+            } else if trimmed.starts_with("<?") {
+                trimmed.find("?>").map(|e| e + 2)
+            } else if trimmed.starts_with("<!") {
+                trimmed.find('>').map(|e| e + 1)
+            } else {
+                return;
+            };
+            match end {
+                Some(e) => self.i += e,
+                None => {
+                    self.i = self.s.len();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// An opening tag: its name, and whether it closes itself (`<true/>`).
+    fn open(&mut self) -> Result<(String, bool), String> {
+        if !self.rest().starts_with('<') || self.rest().starts_with("</") {
+            return Err(self.bad());
+        }
+        let end = self.rest().find('>').ok_or_else(|| self.bad())?;
+        let inside = &self.rest()[1..end];
+        let closed = inside.ends_with('/');
+        let name = inside.trim_end_matches('/').split_whitespace().next().unwrap_or_default().to_owned();
+        self.i += end + 1;
+        Ok((name, closed))
+    }
+
+    fn close(&mut self, name: &str) -> Result<(), String> {
+        let tag = format!("</{name}>");
+        if !self.rest().starts_with(&tag) {
+            return Err(self.bad());
+        }
+        self.i += tag.len();
+        Ok(())
+    }
+
+    /// The text up to `</name>`, its entities read.
+    fn text(&mut self, name: &str) -> Result<String, String> {
+        let tag = format!("</{name}>");
+        let end = self.rest().find(&tag).ok_or_else(|| self.bad())?;
+        let raw = &self.rest()[..end];
+        if raw.contains('<') {
+            return Err(self.bad());
+        }
+        let text = entities(raw);
+        self.i += end + tag.len();
+        Ok(text)
+    }
+
+    fn value(&mut self) -> Result<Pl, String> {
+        self.misc();
+        let (name, closed) = self.open()?;
+        let empty = |v: Pl| Ok(v);
+        match name.as_str() {
+            "dict" | "array" => {
+                if closed {
+                    return empty(if name == "dict" { Pl::Dict(Vec::new()) } else { Pl::Array(Vec::new()) });
+                }
+                self.depth += 1;
+                if self.depth > DEPTH_MAX {
+                    return Err("That library file nests too deep to be a library".into());
+                }
+                let (mut pairs, mut items) = (Vec::new(), Vec::new());
+                loop {
+                    self.misc();
+                    if self.rest().starts_with("</") {
+                        self.close(&name)?;
+                        break;
+                    }
+                    if name == "dict" {
+                        let (key, closed) = self.open()?;
+                        if key != "key" {
+                            return Err(self.bad());
+                        }
+                        let key = if closed { String::new() } else { self.text("key")? };
+                        pairs.push((key, self.value()?));
+                    } else {
+                        items.push(self.value()?);
+                    }
+                }
+                self.depth -= 1;
+                Ok(if name == "dict" { Pl::Dict(pairs) } else { Pl::Array(items) })
+            }
+            "true" | "false" => {
+                if !closed {
+                    self.close(&name)?;
+                }
+                Ok(Pl::Bool(name == "true"))
+            }
+            "string" | "date" | "integer" | "real" | "data" => {
+                let text = if closed { String::new() } else { self.text(&name)? };
+                Ok(match name.as_str() {
+                    "string" => Pl::Str(text),
+                    "date" => Pl::Date(text.trim().to_owned()),
+                    "integer" => Pl::Int(text.trim().parse().map_err(|_| self.bad())?),
+                    "real" => Pl::Real(text.trim().parse().map_err(|_| self.bad())?),
+                    _ => Pl::Data,
+                })
+            }
+            _ => Err(self.bad()),
+        }
+    }
+}
+
+/// XML's entities read: `&amp;` and the rest, and `&#…;` characters.
+fn entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let Some(end) = rest.find(';').filter(|e| *e <= 10) else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let name = &rest[1..end];
+        let c = match name {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")).map(|h| u32::from_str_radix(h, 16)).or_else(|| name.strip_prefix('#').map(str::parse)).and_then(Result::ok).and_then(char::from_u32),
+        };
+        match c {
+            Some(c) => {
+                out.push(c);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What Apple Music's (or iTunes') library holds: each playlist made there (not the
+/// whole library, the lists Apple makes itself, folders or smart playlists), the
+/// songs loved there, and each song's last listen (when it was played at all), as
+/// one line in the stats.
+pub fn from_library(text: &str) -> Result<Imported, String> {
+    let root = plist(text)?;
+    let Some(Pl::Dict(tracks)) = root.get("Tracks") else { return Err("That isn't Apple Music's or iTunes' library: it has no songs".into()) };
+    let mut imported = Imported::default();
+    let mut songs: HashMap<i64, ImpSong> = HashMap::new();
+    for (id, t) in tracks {
+        // (Not music: a podcast, a film, a video.)
+        if ["Podcast", "Movie", "TV Show", "Has Video", "Music Video", "Audiobook"].iter().any(|k| t.yes(k)) {
+            continue;
+        }
+        let artist = Some(t.text("Artist")).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| t.text("Album Artist"));
+        let song = ImpSong { name: clean(&t.text("Name")), artist: clean(&artist), album: clean(&t.text("Album")), dur_ms: t.int("Total Time").clamp(0, u32::MAX as i64) as u32, isrc: None, added: stamp(&t.text("Date Added")).unwrap_or(0) };
+        if song.name.is_empty() || song.artist.is_empty() {
+            continue;
+        }
+        if t.yes("Loved") || t.yes("Favorited") {
+            imported.liked.push(song.clone());
+        }
+        if t.int("Play Count") > 0 {
+            if let Some(ended) = stamp(&t.text("Play Date UTC")) {
+                let heard = song.dur_ms.max(crate::stats::IMPORT_MIN_MS);
+                imported.plays.push(Play { at: ended.saturating_sub(heard as u64 / 1000), ms: heard, name: song.name.clone(), artist: song.artist.clone(), album: song.album.clone(), dur: song.dur_ms, from: "apple-library".into(), ..Default::default() });
+            }
+        }
+        let id = if t.int("Track ID") != 0 { t.int("Track ID") } else { id.parse().unwrap_or(0) };
+        songs.insert(id, song);
+    }
+    for list in root.get("Playlists").into_iter().flat_map(|p| if let Pl::Array(a) = p { a.as_slice() } else { &[] }) {
+        let made_by_apple = list.yes("Master") || list.get("Distinguished Kind").is_some();
+        let not_a_list = list.yes("Folder") || list.get("Smart Info").is_some() || list.get("Smart Criteria").is_some() || matches!(list.get("Visible"), Some(Pl::Bool(false)));
+        if made_by_apple || not_a_list {
+            continue;
+        }
+        let items = match list.get("Playlist Items") {
+            Some(Pl::Array(items)) => items.as_slice(),
+            _ => &[],
+        };
+        let songs: Vec<ImpSong> = items.iter().filter_map(|i| songs.get(&i.int("Track ID")).cloned()).collect();
+        let name = clean(&list.text("Name"));
+        if !songs.is_empty() && !name.is_empty() {
+            imported.playlists.push(ImpList { name, songs, source: "Apple Music library".into() });
+        }
+    }
+    // (Loved songs in the order they were added there.)
+    imported.liked.sort_by_key(|s| s.added);
+    Ok(imported)
+}
+
+/// Where Apple Music or iTunes keep their library's file on this PC, by the profile
+/// folder `home`. Only whether each is there is looked at: nothing is read until the
+/// listener asks for it to be imported.
+fn library_files(home: &Path) -> [PathBuf; 3] {
+    [home.join("Music").join("iTunes").join("iTunes Library.xml"), home.join("Music").join("iTunes").join("iTunes Music Library.xml"), home.join("Music").join("Apple Music").join("Apple Music Library.xml")]
+}
+
+fn found_in(home: &Path) -> Option<PathBuf> {
+    library_files(home).into_iter().find(|p| p.is_file())
+}
+
+/// Apple Music's or iTunes' library file on this PC, if there is one: looked for once
+/// a run, by whether the file is there alone (it is not opened).
+pub fn found_library() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    static FOUND: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    FOUND.get_or_init(|| std::env::var_os("USERPROFILE").and_then(|home| found_in(Path::new(&home)))).clone()
+}
+
+// ---- Apple's privacy export
+
+/// Whether a file in Apple's privacy export might be one read here: a `.csv` of its
+/// music (the play activity, the library's songs, the daily play history).
+fn privacy_name(name: &str) -> bool {
+    let name = name.rsplit(['/', '\\']).next().unwrap_or_default().to_lowercase();
+    name.ends_with(".csv") && (name.contains("apple music") || name.contains("play activity") || name.contains("play history") || name.contains("library tracks"))
+}
+
+/// What a file of Apple's privacy export holds: its listens (the ones under thirty
+/// seconds left out), or its library's songs, as a playlist.
+fn from_privacy_csv(file: &str, text: &str) -> Option<Imported> {
+    from_csv(&library_list_name(file), text, "apple-privacy")
+}
+
+fn library_list_name(_file: &str) -> String {
+    "Apple Music library".to_owned()
+}
+
+/// What a `.zip` of Apple's privacy export holds (see `from_privacy_csv`): read in
+/// memory, as Spotify's export is (see `stats::zip_texts`), nothing unpacked to disk.
+pub fn from_privacy_zip(path: &Path) -> Result<Imported, String> {
+    let mut all = Imported::default();
+    let mut read = 0;
+    crate::stats::zip_texts(path, privacy_name, |name, text| {
+        if let Some(found) = from_privacy_csv(name, &text) {
+            read += 1;
+            merge(&mut all, found);
+        }
+    })?;
+    if read == 0 {
+        return Err("No Apple Music files in that .zip. If Apple's download holds another .zip, drop that one.".into());
+    }
+    Ok(all)
+}
+
+fn merge(all: &mut Imported, found: Imported) {
+    for list in found.playlists {
+        match all.playlists.iter_mut().find(|l| l.name == list.name) {
+            Some(l) => l.songs.extend(list.songs),
+            None => all.playlists.push(list),
+        }
+    }
+    all.liked.extend(found.liked);
+    all.plays.extend(found.plays);
+}
+
+// ---- A public Apple Music playlist's page
+
+/// A playlist on Apple Music's site: `music.apple.com/<country>/playlist/<name>/pl.<id>`
+/// (with or without its `https://`), as its id, `pl.…`.
+pub fn apple_playlist_id(link: &str) -> Option<String> {
+    let link = link.trim();
+    let bare = link.strip_prefix("https://").or_else(|| link.strip_prefix("http://")).unwrap_or(link);
+    let path = ["music.apple.com/", "embed.music.apple.com/", "itunes.apple.com/"].iter().find_map(|h| bare.strip_prefix(h))?;
+    let path = path.split(['?', '#']).next()?;
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let at = parts.iter().position(|p| *p == "playlist")?;
+    let id = parts.get(at + 1..)?.iter().find(|p| p.starts_with("pl."))?;
+    (id.len() <= 80 && id.len() > 3 && id.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))).then(|| (*id).to_owned())
+}
+
+/// The scripts in a page, as (what the `<script …>` tag says, what it holds).
+fn scripts(html: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    while let Some(at) = rest.find("<script") {
+        rest = &rest[at + 7..];
+        let Some(end) = rest.find('>') else { break };
+        let attrs = &rest[..end];
+        rest = &rest[end + 1..];
+        let Some(close) = rest.find("</script>") else { break };
+        out.push((attrs, &rest[..close]));
+        rest = &rest[close + 9..];
+    }
+    out
+}
+
+/// "PT3M21S" in ms.
+fn iso_length(text: &str) -> u32 {
+    let Some(rest) = text.strip_prefix("PT").or_else(|| text.strip_prefix("P0DT")) else { return 0 };
+    let (mut ms, mut num) = (0f64, String::new());
+    for c in rest.chars() {
+        match c {
+            'H' => ms += num.parse::<f64>().unwrap_or(0.0) * 3_600_000.0,
+            'M' => ms += num.parse::<f64>().unwrap_or(0.0) * 60_000.0,
+            'S' => ms += num.parse::<f64>().unwrap_or(0.0) * 1000.0,
+            _ => {
+                num.push(c);
+                continue;
+            }
+        }
+        num.clear();
+    }
+    ms.min(u32::MAX as f64) as u32
+}
+
+fn name_of(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(all) => all.iter().map(name_of).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", "),
+        serde_json::Value::Object(_) => v["name"].as_str().unwrap_or_default().to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// The songs a page's own data lists: every entry with a title and an artist's name
+/// (Apple's `serialized-server-data` [unverified layout]), each once, in order.
+fn walk_songs(v: &serde_json::Value, out: &mut Vec<ImpSong>, depth: usize) {
+    if depth > 64 || out.len() >= 10_000 {
+        return;
+    }
+    match v {
+        serde_json::Value::Object(o) => {
+            let title = o.get("title").or_else(|| o.get("name")).and_then(|t| t.as_str()).unwrap_or_default();
+            let artist = o.get("artistName").and_then(|a| a.as_str()).unwrap_or_default();
+            if !title.is_empty() && !artist.is_empty() {
+                let dur_ms = o.get("duration").or_else(|| o.get("durationInMillis")).and_then(|d| d.as_u64()).unwrap_or(0).min(u32::MAX as u64) as u32;
+                let album = o.get("albumName").or_else(|| o.get("tertiaryLinks").and_then(|t| t.get(0)).and_then(|t| t.get("title"))).and_then(|a| a.as_str()).unwrap_or_default();
+                out.push(ImpSong { name: clean(title), artist: clean(artist), album: clean(album), dur_ms, ..Default::default() });
+                return;
+            }
+            o.values().for_each(|v| walk_songs(v, out, depth + 1));
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|v| walk_songs(v, out, depth + 1)),
+        _ => {}
+    }
+}
+
+/// A `MusicPlaylist` in JSON-LD: its name and songs.
+fn json_ld(v: &serde_json::Value) -> Option<(String, Vec<ImpSong>)> {
+    match v {
+        serde_json::Value::Array(all) => all.iter().find_map(json_ld),
+        serde_json::Value::Object(o) if o.get("@type").and_then(|t| t.as_str()) == Some("MusicPlaylist") => {
+            let tracks = o.get("track").and_then(|t| t.as_array().cloned().or_else(|| t.get("itemListElement").and_then(|i| i.as_array().cloned()))).unwrap_or_default();
+            let songs = tracks
+                .iter()
+                .map(|t| t.get("item").unwrap_or(t))
+                .map(|t| ImpSong { name: clean(t["name"].as_str().unwrap_or_default()), artist: clean(&name_of(&t["byArtist"])), album: clean(&name_of(&t["inAlbum"])), dur_ms: iso_length(t["duration"].as_str().unwrap_or_default()), ..Default::default() })
+                .filter(|s| !s.name.is_empty() && !s.artist.is_empty())
+                .collect();
+            Some((clean(o.get("name").and_then(|n| n.as_str()).unwrap_or_default()), songs))
+        }
+        serde_json::Value::Object(o) => o.get("@graph").and_then(json_ld),
+        _ => None,
+    }
+}
+
+/// A page's title, as its `og:title` or `<title>` says, without " on Apple Music".
+fn page_title(html: &str) -> String {
+    let og = html.find("property=\"og:title\"").and_then(|at| {
+        let tag_start = html[..at].rfind('<')?;
+        let tag = &html[tag_start..tag_start + html[tag_start..].find('>')?];
+        let content = tag.split_once("content=\"")?.1;
+        Some(content[..content.find('"')?].to_owned())
+    });
+    let title = og.or_else(|| {
+        let at = html.find("<title>")? + 7;
+        Some(html[at..at + html[at..].find("</title>")?].to_owned())
+    });
+    let title = entities(title.as_deref().unwrap_or_default());
+    let title = title.trim();
+    let title = [" on Apple Music", " - Apple Music", " | Apple Music"].iter().find_map(|s| title.strip_suffix(s)).unwrap_or(title);
+    clean(title.split(" - Playlist by").next().unwrap_or(title))
+}
+
+/// The playlist an Apple Music page shows: from the page's own data, else its
+/// JSON-LD. `APPLE_PAGE_ERROR` when neither has its songs (Apple changed its pages).
+pub fn apple_page(html: &str) -> Result<ImpList, String> {
+    let all = scripts(html);
+    let mut name = page_title(html);
+    let mut songs = Vec::new();
+    if let Some((_, body)) = all.iter().find(|(attrs, _)| attrs.contains("serialized-server-data")) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(body.trim()) {
+            walk_songs(&v, &mut songs, 0);
+        }
+    }
+    if songs.is_empty() {
+        for (_, body) in all.iter().filter(|(attrs, _)| attrs.contains("application/ld+json")) {
+            if let Some((ld_name, ld_songs)) = serde_json::from_str::<serde_json::Value>(body.trim()).ok().as_ref().and_then(json_ld) {
+                if !ld_name.is_empty() {
+                    name = ld_name;
+                }
+                songs = ld_songs;
+                break;
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    songs.retain(|s| seen.insert(crate::resolve::key(&s.artist, &s.name)));
+    if songs.is_empty() {
+        return Err(APPLE_PAGE_ERROR.to_owned());
+    }
+    Ok(ImpList { name: if name.is_empty() { "Apple Music playlist".into() } else { name }, songs, source: "Apple Music".into() })
+}
+
+/// The Apple Music playlist at `link`, asked of Apple's site. Blocks: call from a
+/// worker thread. Offline (or a sealed run), nothing is asked.
+pub fn apple_playlist(link: &str) -> Result<ImpList, String> {
+    let id = apple_playlist_id(link).ok_or_else(|| "That isn't an Apple Music playlist link".to_owned())?;
+    if !crate::net::up() {
+        return Err("Apple Music's page can't be read while offline".into());
+    }
+    let bare = link.trim().strip_prefix("https://").or_else(|| link.trim().strip_prefix("http://")).unwrap_or(link.trim());
+    let url = format!("https://{}", bare.split('#').next().unwrap_or(bare));
+    crate::trace(&format!("importers: asking Apple Music for playlist {id}"));
+    let mut answer = crate::http::get(&url).call().map_err(|_| APPLE_PAGE_ERROR.to_owned())?;
+    let html = answer.body_mut().with_config().limit(PAGE_MAX).read_to_string().map_err(|_| APPLE_PAGE_ERROR.to_owned())?;
+    apple_page(&html)
+}
+
+// ---- Telling what a file is, and reading it
+
+fn ext(path: &Path) -> String {
+    path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
+}
+
+/// The first bytes of a file, as text: what tells its kind (never more is read to tell).
+fn peek(path: &Path) -> String {
+    use std::io::Read;
+    let mut head = vec![0; 8 << 10];
+    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+    head.truncate(n);
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+/// What a file is to be read as, telling only by its name and its first bytes (a
+/// `.zip`, by its list of files).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Library,
+    Csv,
+    PrivacyZip,
+}
+
+fn kind_of(path: &Path) -> Option<Kind> {
+    if !path.is_file() {
+        return None;
+    }
+    match ext(path).as_str() {
+        "xml" => {
+            let head = peek(path);
+            (head.contains("<plist") && (head.contains("<key>Tracks</key>") || head.contains("<key>Major Version</key>"))).then_some(Kind::Library)
+        }
+        "csv" => is_music_csv(peek(path).lines().next().unwrap_or_default()).then_some(Kind::Csv),
+        "zip" => crate::stats::zip_names(path).is_ok_and(|names| names.iter().any(|n| privacy_name(n))).then_some(Kind::PrivacyZip),
+        _ => None,
+    }
+}
+
+/// Whether something dropped on the window is a library to import (see `Kind`). Asked
+/// each frame while files are held over the window, so each path's answer is kept
+/// while its size stays the same.
+pub fn is_library_drop(path: &Path) -> bool {
+    static SEEN: std::sync::Mutex<Option<HashMap<PathBuf, (u64, bool)>>> = std::sync::Mutex::new(None);
+    if !["xml", "csv", "zip"].contains(&ext(path).as_str()) {
+        return false;
+    }
+    let len = std::fs::metadata(path).map_or(0, |m| m.len());
+    let mut seen = crate::lock(&SEEN);
+    let seen = seen.get_or_insert_default();
+    if let Some((_, is)) = seen.get(path).filter(|(was, _)| *was == len) {
+        return *is;
+    }
+    let is = kind_of(path).is_some();
+    if seen.len() >= 64 {
+        seen.clear();
+    }
+    seen.insert(path.to_path_buf(), (len, is));
+    is
+}
+
+fn read_bounded(path: &Path, max: u64) -> Result<String, String> {
+    let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if len > max {
+        return Err(format!("{} is too big to be a music library", path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())));
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Reads a library file of any kind here (see `Kind`).
+pub fn read_path(path: &Path) -> Result<Imported, String> {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Imported playlist".into());
+    match kind_of(path) {
+        Some(Kind::Library) => from_library(&read_bounded(path, XML_MAX)?),
+        Some(Kind::PrivacyZip) => from_privacy_zip(path),
+        Some(Kind::Csv) => {
+            let text = read_bounded(path, CSV_MAX)?;
+            let from = if privacy_name(&path.to_string_lossy()) { "apple-privacy" } else { "csv" };
+            from_csv(&stem, &text, from).ok_or_else(|| "That CSV names no songs".into())
+        }
+        None => Err(format!("{} isn't a music library noobify reads (Apple Music's Library.xml, a CSV of songs, Apple's privacy export)", path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()))),
+    }
+}
+
+impl crate::App {
+    /// Imports music libraries from elsewhere: the files `paths` (dropped), or picked
+    /// now. Read and saved off the main thread; says how it went.
+    pub(crate) fn import_library(&self, ctx: &eframe::egui::Context, paths: Option<Vec<PathBuf>>) {
+        if self.demo {
+            return;
+        }
+        let (tx, wake) = (self.tx.clone(), ctx.clone());
+        crate::pool::spawn(move || {
+            let paths = match paths {
+                Some(p) => p,
+                None => match rfd::FileDialog::new().set_title("Pick your music library: Apple Music's Library.xml, a CSV of songs, Apple's privacy export, or an M3U").add_filter("Music library", &["xml", "csv", "zip", "m3u", "m3u8"]).pick_files() {
+                    Some(p) => p,
+                    None => return,
+                },
+            };
+            let (playlists, rest): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| crate::export::is_playlist_drop(p));
+            if !playlists.is_empty() {
+                let _ = tx.send(crate::Msg::ImportedPlaylists(playlists.iter().map(|p| crate::export::import_path(p)).collect()));
+            }
+            if !rest.is_empty() {
+                let mut all = Imported::default();
+                let mut error = None;
+                for path in &rest {
+                    match read_path(path) {
+                        Ok(found) => merge(&mut all, found),
+                        Err(e) => error = error.or(Some(e)),
+                    }
+                }
+                let said = match (all.is_empty(), error) {
+                    (true, Some(e)) => e,
+                    _ => crate::resolve::save(all).map_or_else(|e| e, |saved| saved.said()),
+                };
+                let _ = tx.send(crate::Msg::LibraryImported(said));
+            }
+            wake.request_repaint();
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_csv_reads_quoted_commas_quotes_and_line_breaks() {
+        let rows = csv_rows("\u{feff}a,b,c\r\n\"x, y\",\"say \"\"hi\"\"\",\"two\nlines\"\n\n1,,3");
+        assert_eq!(rows, [vec!["a", "b", "c"], vec!["x, y", "say \"hi\"", "two\nlines"], vec!["1", "", "3"]]);
+        assert_eq!(csv_rows("a;b\n1;2"), [vec!["a", "b"], vec!["1", "2"]]);
+    }
+
+    #[test]
+    fn exportify_soundiiz_and_tunemymusic_csvs_are_songs() {
+        let exportify = "\"Track URI\",\"Track Name\",\"Artist URI(s)\",\"Artist Name(s)\",\"Album Name\",\"Disc Number\",\"Duration (ms)\",\"Added At\",\"ISRC\"\n\
+            \"spotify:track:0DiWol3AO6WpXZgp0goxAV\",\"One More Time\",\"spotify:artist:4tZwfgrHOc3mvqYlEYSvVi\",\"Daft Punk\",\"Discovery\",\"1\",\"320357\",\"2020-01-02T03:04:05Z\",\"GBDUW0000053\"\n\
+            \"spotify:track:x\",\"Under Pressure\",\"a,b\",\"Queen,David Bowie\",\"Hot Space\",\"1\",\"248440\",\"\",\"\"\n";
+        let i = from_csv("My list", exportify, "csv").unwrap();
+        assert_eq!(i.playlists.len(), 1);
+        let l = &i.playlists[0];
+        assert_eq!((l.name.as_str(), l.songs.len()), ("My list", 2));
+        assert_eq!(l.songs[0], ImpSong { name: "One More Time".into(), artist: "Daft Punk".into(), album: "Discovery".into(), dur_ms: 320_357, isrc: Some("GBDUW0000053".into()), added: 1_577_934_245 });
+        assert_eq!(l.songs[1].artist, "Queen, David Bowie");
+
+        // Soundiiz: a playlist column; a title with a comma in quotes.
+        let soundiiz = "title,artist,album,isrc,playlist\n\"Hello, Goodbye\",The Beatles,Magical Mystery Tour,,Road Trip\nWonderwall,Oasis,,,Road Trip\nYellow,Coldplay,,,Chill\n";
+        let i = from_csv("export", soundiiz, "csv").unwrap();
+        let names: Vec<(&str, usize)> = i.playlists.iter().map(|l| (l.name.as_str(), l.songs.len())).collect();
+        assert_eq!(names, [("Road Trip", 2), ("Chill", 1)]);
+        assert_eq!(i.playlists[0].songs[0].name, "Hello, Goodbye");
+
+        // TuneMyMusic: "Track name", "Artist name", a multi-line title kept whole.
+        let tmm = "Track name,Artist name,Album,Playlist name,Type,ISRC\n\"Bohemian\nRhapsody\",Queen,A Night at the Opera,Classics,Playlist,GBUM71029604\n";
+        let i = from_csv("tmm", tmm, "csv").unwrap();
+        assert_eq!(i.playlists[0].name, "Classics");
+        assert_eq!(i.playlists[0].songs[0].name, "Bohemian Rhapsody", "the line break read as a space");
+        // Not music.
+        assert!(from_csv("x", "Date,Amount\n2020-01-01,5\n", "csv").is_none());
+        assert!(is_music_csv("\"Track Name\",\"Artist Name(s)\"") && !is_music_csv("Date,Amount"));
+    }
+
+    #[test]
+    fn lengths_and_days_read_as_written() {
+        assert_eq!(length_ms("3:45", false), 225_000);
+        assert_eq!(length_ms("225", false), 225_000);
+        assert_eq!(length_ms("225000", false), 225_000);
+        assert_eq!(length_ms("225", true), 225);
+        assert_eq!(length_ms("x", false), 0);
+        assert_eq!(stamp("20230501"), Some(1_682_899_200));
+        assert_eq!(stamp("2023-05-01"), Some(1_682_899_200));
+        assert_eq!(stamp("2023-05-01T12:34:56Z"), Some(1_682_944_496));
+        assert_eq!(stamp("nope"), None);
+        assert_eq!(iso_length("PT3M21S"), 201_000);
+        assert_eq!(iso_length("PT1H2M3.5S"), 3_723_500);
+    }
+
+    const LIBRARY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Major Version</key><integer>1</integer>
+	<key>Application Version</key><string>12.12.4.1</string>
+	<key>Tracks</key>
+	<dict>
+		<key>101</key>
+		<dict>
+			<key>Track ID</key><integer>101</integer>
+			<key>Name</key><string>One More Time</string>
+			<key>Artist</key><string>Daft Punk</string>
+			<key>Album</key><string>Discovery</string>
+			<key>Total Time</key><integer>320357</integer>
+			<key>Date Added</key><date>2020-01-02T03:04:05Z</date>
+			<key>Play Count</key><integer>12</integer>
+			<key>Play Date UTC</key><date>2023-05-01T12:34:56Z</date>
+			<key>Loved</key><true/>
+		</dict>
+		<key>102</key>
+		<dict>
+			<key>Track ID</key><integer>102</integer>
+			<key>Name</key><string>Rock &amp; Roll</string>
+			<key>Album Artist</key><string>Led Zeppelin</string>
+			<key>Total Time</key><integer>220000</integer>
+			<key>Compilation</key><false/>
+		</dict>
+		<key>103</key>
+		<dict>
+			<key>Track ID</key><integer>103</integer>
+			<key>Name</key><string>Some Podcast</string>
+			<key>Artist</key><string>Host</string>
+			<key>Podcast</key><true/>
+		</dict>
+	</dict>
+	<key>Playlists</key>
+	<array>
+		<dict><key>Name</key><string>Library</string><key>Master</key><true/><key>Playlist Items</key><array><dict><key>Track ID</key><integer>101</integer></dict><dict><key>Track ID</key><integer>102</integer></dict></array></dict>
+		<dict><key>Name</key><string>Music</string><key>Distinguished Kind</key><integer>4</integer><key>Playlist Items</key><array><dict><key>Track ID</key><integer>101</integer></dict></array></dict>
+		<dict><key>Name</key><string>90&#39;s Music</string><key>Smart Info</key><data>AQEAAwAAAAI=</data><key>Playlist Items</key><array><dict><key>Track ID</key><integer>101</integer></dict></array></dict>
+		<dict><key>Name</key><string>A folder</string><key>Folder</key><true/></dict>
+		<dict><key>Name</key><string>Road Trip</string><key>Playlist Items</key><array><dict><key>Track ID</key><integer>102</integer></dict><dict><key>Track ID</key><integer>103</integer></dict><dict><key>Track ID</key><integer>101</integer></dict></array></dict>
+		<dict><key>Name</key><string>Empty</string></dict>
+	</array>
+</dict>
+</plist>
+"#;
+
+    #[test]
+    fn apple_music_s_library_gives_its_own_playlists_loved_songs_and_last_plays() {
+        let i = from_library(LIBRARY).unwrap();
+        let names: Vec<&str> = i.playlists.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, ["Road Trip"], "not the library, Apple's own lists, smart ones, folders or empty ones");
+        let songs: Vec<(&str, &str)> = i.playlists[0].songs.iter().map(|s| (s.artist.as_str(), s.name.as_str())).collect();
+        assert_eq!(songs, [("Led Zeppelin", "Rock & Roll"), ("Daft Punk", "One More Time")], "in order, the podcast left out");
+        assert_eq!(i.playlists[0].songs[1].dur_ms, 320_357);
+        assert_eq!(i.playlists[0].songs[1].added, 1_577_934_245);
+        assert_eq!(i.liked.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["One More Time"]);
+        assert_eq!(i.plays.len(), 1, "only a song played, once: its last listen");
+        let p = &i.plays[0];
+        assert_eq!((p.name.as_str(), p.from.as_str(), p.at, p.ms), ("One More Time", "apple-library", 1_682_944_496 - 320, 320_357));
+    }
+
+    #[test]
+    fn a_property_list_is_read_strictly() {
+        assert_eq!(plist("<plist><dict><key>a</key><string>x &lt;y&gt; &#x41;&#66;</string><key>b</key><array/><key>c</key><real>1.5</real></dict></plist>").unwrap(), Pl::Dict(vec![("a".into(), Pl::Str("x <y> AB".into())), ("b".into(), Pl::Array(vec![])), ("c".into(), Pl::Real(1.5))]));
+        for bad in ["<plist><dict><string>no key</string></dict></plist>", "<plist><dict><key>a</key></plist>", "<html></html>", "<plist><integer>x</integer></plist>", "<plist><dict><key>a</key><string>a<b</string></dict></plist>", ""] {
+            assert!(plist(bad).is_err(), "{bad}");
+        }
+        let deep = format!("<plist>{}{}</plist>", "<array>".repeat(DEPTH_MAX + 2), "</array>".repeat(DEPTH_MAX + 2));
+        assert!(plist(&deep).is_err());
+        assert!(from_library("<plist><dict><key>Major Version</key><integer>1</integer></dict></plist>").is_err());
+    }
+
+    #[test]
+    fn the_library_file_is_found_by_its_place_alone() {
+        let home = crate::config::dir().join(format!("apple-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(found_in(&home), None);
+        let file = home.join("Music").join("Apple Music").join("Apple Music Library.xml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, LIBRARY).unwrap();
+        assert_eq!(found_in(&home), Some(file.clone()));
+        let older = home.join("Music").join("iTunes").join("iTunes Library.xml");
+        std::fs::create_dir_all(older.parent().unwrap()).unwrap();
+        std::fs::write(&older, "").unwrap();
+        assert_eq!(found_in(&home), Some(older));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    const PLAY_ACTIVITY: &str = "Album Name,Song Name,Container Artist Name,Event Start Timestamp,Play Duration Milliseconds,Media Duration In Milliseconds\n\
+        Discovery,One More Time,Daft Punk,2023-05-01T12:00:00.000Z,320000,320357\n\
+        Discovery,Aerodynamic,Daft Punk,2023-05-01T12:06:00.000Z,29999,212000\n\
+        \"Hot Space\",\"Under Pressure\",\"Queen, David Bowie\",2023-05-01T12:10:00.000Z,248000,248440\n";
+
+    #[test]
+    fn apple_s_play_activity_gives_listens_of_thirty_seconds_or_more() {
+        let i = from_privacy_csv("Apple Music Play Activity.csv", PLAY_ACTIVITY).unwrap();
+        assert!(i.playlists.is_empty());
+        let plays: Vec<(&str, &str, u64, u32)> = i.plays.iter().map(|p| (p.artist.as_str(), p.name.as_str(), p.at, p.ms)).collect();
+        assert_eq!(plays, [("Daft Punk", "One More Time", 1_682_942_400, 320_000), ("Queen, David Bowie", "Under Pressure", 1_682_943_000, 248_000)]);
+        assert!(i.plays.iter().all(|p| p.from == "apple-privacy"));
+        // The daily history: "Artist - Title" in one column, a day alone.
+        let daily = "Country,Track Description,Date Played,Hours,Play Duration Milliseconds\nNL,Daft Punk - One More Time,20230501,12,640000\nNL,Daft Punk - Aerodynamic,20230501,12,1000\n";
+        let i = from_privacy_csv("Apple Music - Play History Daily Tracks.csv", daily).unwrap();
+        assert_eq!(i.plays.len(), 1);
+        assert_eq!((i.plays[0].artist.as_str(), i.plays[0].at), ("Daft Punk", 1_682_899_200));
+    }
+
+    /// A `.zip` of these files, stored: (name, bytes).
+    fn stored_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let (mut out, mut dir) = (Vec::new(), Vec::new());
+        for (name, bytes) in files {
+            let mut crc = flate2::Crc::new();
+            crc.update(bytes);
+            let at = out.len() as u32;
+            let common = |b: &mut Vec<u8>| {
+                for x in [&20u16.to_le_bytes()[..], &0u16.to_le_bytes(), &0u16.to_le_bytes(), &0u32.to_le_bytes(), &crc.sum().to_le_bytes(), &(bytes.len() as u32).to_le_bytes(), &(bytes.len() as u32).to_le_bytes(), &(name.len() as u16).to_le_bytes(), &0u16.to_le_bytes()] {
+                    b.extend_from_slice(x);
+                }
+            };
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            common(&mut out);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(bytes);
+            dir.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            dir.extend_from_slice(&20u16.to_le_bytes());
+            common(&mut dir);
+            for x in [&0u16.to_le_bytes()[..], &0u16.to_le_bytes(), &0u16.to_le_bytes(), &0u32.to_le_bytes(), &at.to_le_bytes()] {
+                dir.extend_from_slice(x);
+            }
+            dir.extend_from_slice(name.as_bytes());
+        }
+        let start = out.len() as u32;
+        out.extend_from_slice(&dir);
+        for x in [&0x0605_4b50u32.to_le_bytes()[..], &0u16.to_le_bytes(), &0u16.to_le_bytes(), &(files.len() as u16).to_le_bytes(), &(files.len() as u16).to_le_bytes(), &(dir.len() as u32).to_le_bytes(), &start.to_le_bytes(), &0u16.to_le_bytes()] {
+            out.extend_from_slice(x);
+        }
+        out
+    }
+
+    #[test]
+    fn apple_s_privacy_zip_is_read_in_memory_with_the_same_checks() {
+        let dir = crate::config::dir().join(format!("apple-zip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("Apple Media Services information.zip");
+        let library = "Title,Artist,Album,Track Duration\nWonderwall,Oasis,Morning Glory,258000\n";
+        std::fs::write(&zip, stored_zip(&[("Apple_Media_Services/Apple Music Activity/Apple Music Play Activity.csv", PLAY_ACTIVITY.as_bytes()), ("Apple_Media_Services/Apple Music Activity/Apple Music Library Tracks.csv", library.as_bytes()), ("Apple_Media_Services/Other/Account.csv", b"Email\nx@y\n")])).unwrap();
+        assert_eq!(kind_of(&zip), Some(Kind::PrivacyZip));
+        assert!(is_library_drop(&zip));
+        let i = read_path(&zip).unwrap();
+        assert_eq!(i.plays.len(), 2);
+        assert_eq!(i.playlists.len(), 1);
+        assert_eq!(i.playlists[0].songs[0].name, "Wonderwall");
+        // A name stepping outside the .zip: nothing is read.
+        let bad = dir.join("bad.zip");
+        std::fs::write(&bad, stored_zip(&[("Apple Music Play Activity.csv", PLAY_ACTIVITY.as_bytes()), ("../escape.csv", b"x")])).unwrap();
+        assert!(from_privacy_zip(&bad).err().unwrap().contains("outside itself"));
+        // Bigger than it may unpack: refused, whatever it says.
+        let mut seen = 0;
+        assert!(crate::stats::zip_texts_within(&zip, privacy_name, 64, 1 << 20, &mut |_, _| seen += 1).is_err());
+        assert!(crate::stats::zip_texts_within(&zip, privacy_name, 1 << 20, 100, &mut |_, _| seen += 1).unwrap_err().contains("too big"));
+        // Not Apple's: not taken for it.
+        let other = dir.join("other.zip");
+        std::fs::write(&other, stored_zip(&[("photos/a.csv", b"x,y\n")])).unwrap();
+        assert!(!is_library_drop(&other));
+        assert!(from_privacy_zip(&other).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_drop_is_told_apart_by_its_first_bytes() {
+        let dir = crate::config::dir().join(format!("apple-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str, text: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        assert!(is_library_drop(&put("Library.xml", LIBRARY)));
+        assert!(!is_library_drop(&put("other.xml", "<?xml version=\"1.0\"?><html><body/></html>")));
+        assert!(!is_library_drop(&put("settings.xml", "<plist version=\"1.0\"><dict><key>Volume</key><integer>3</integer></dict></plist>")));
+        assert!(is_library_drop(&put("songs.csv", "Track Name,Artist Name(s)\nA,B\n")));
+        assert!(!is_library_drop(&put("money.csv", "Date,Amount\n")));
+        assert!(!is_library_drop(&put("song.mp3", "ID3")));
+        assert!(!is_library_drop(&dir));
+        // (Spotify's own export is still Spotify's.)
+        let spotify = put("Streaming_History_Audio_2023.json", "[]");
+        assert!(!is_library_drop(&spotify) && crate::stats::is_history_drop(&spotify));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_apple_music_playlist_link_is_known_by_its_id() {
+        let id = Some("pl.f4d106fed2bd41149aaacabb233eb5eb".to_owned());
+        assert_eq!(apple_playlist_id("https://music.apple.com/us/playlist/todays-hits/pl.f4d106fed2bd41149aaacabb233eb5eb"), id);
+        assert_eq!(apple_playlist_id("music.apple.com/gb/playlist/todays-hits/pl.f4d106fed2bd41149aaacabb233eb5eb?l=en"), id);
+        assert_eq!(apple_playlist_id("https://music.apple.com/us/playlist/pl.u-abc123"), Some("pl.u-abc123".into()));
+        assert_eq!(apple_playlist_id("https://music.apple.com/us/album/discovery/697194953"), None);
+        assert_eq!(apple_playlist_id("https://evil.example/music.apple.com/us/playlist/x/pl.abc"), None);
+        assert_eq!(apple_playlist_id("https://music.apple.com/us/playlist/x/pl.ab<c"), None);
+    }
+
+    const SERVER_DATA: &str = r#"<html><head><title>Road Trip - Playlist - Apple Music</title>
+<meta property="og:title" content="Road Trip on Apple Music">
+<script type="application/json" id="serialized-server-data">[{"intent":{"$kind":"PlaylistDetailPageIntent"},"data":{"sections":[{"id":"header","items":[{"title":"Road Trip","subtitleLinks":[]}]},{"id":"track-list","items":[{"title":"One More Time","artistName":"Daft Punk","duration":320357,"tertiaryLinks":[{"title":"Discovery"}]},{"title":"Wonderwall","artistName":"Oasis","duration":258000},{"title":"One More Time","artistName":"Daft Punk","duration":320357}]}]}}]</script>
+</head><body></body></html>"#;
+
+    const JSON_LD: &str = r#"<html><head><meta property="og:title" content="Chill &amp; Easy on Apple Music">
+<script type="application/ld+json">{"@context":"http://schema.org","@type":"MusicPlaylist","name":"Chill & Easy","track":[{"@type":"MusicRecording","name":"Yellow","duration":"PT4M29S","byArtist":[{"@type":"MusicGroup","name":"Coldplay"}],"inAlbum":{"@type":"MusicAlbum","name":"Parachutes"}},{"@type":"MusicRecording","name":"Nameless"}]}</script>
+</head></html>"#;
+
+    #[test]
+    fn an_apple_music_page_gives_its_songs_or_says_to_export_instead() {
+        let l = apple_page(SERVER_DATA).unwrap();
+        assert_eq!(l.name, "Road Trip");
+        let songs: Vec<(&str, &str, u32)> = l.songs.iter().map(|s| (s.artist.as_str(), s.name.as_str(), s.dur_ms)).collect();
+        assert_eq!(songs, [("Daft Punk", "One More Time", 320_357), ("Oasis", "Wonderwall", 258_000)], "each once");
+        assert_eq!(l.songs[0].album, "Discovery");
+        let l = apple_page(JSON_LD).unwrap();
+        assert_eq!(l.name, "Chill & Easy");
+        assert_eq!(l.songs, [ImpSong { name: "Yellow".into(), artist: "Coldplay".into(), album: "Parachutes".into(), dur_ms: 269_000, ..Default::default() }]);
+        // Apple changed its pages: said plainly.
+        for broken in ["<html><title>Apple Music</title></html>", "<script id=\"serialized-server-data\">{not json</script>", "<script type=\"application/ld+json\">{\"@type\":\"MusicPlaylist\",\"track\":[]}</script>", ""] {
+            assert_eq!(apple_page(broken).err().unwrap(), APPLE_PAGE_ERROR, "{broken}");
+        }
+    }
+}

@@ -792,14 +792,16 @@ pub fn import_m3u8(path: &Path) -> Result<ImportedPlaylist, String> {
     let mut tracks = Vec::new();
     let mut missing = 0usize;
     for entry in parsed.entries {
-        let Some(resolved) = resolve_safe_relative(base_dir, &entry.path) else {
-            missing += 1;
+        // A file that isn't here, named as "Artist - Title" (an `.m3u` from another PC
+        // or another app): kept by its name, as an imported song is (see `resolve`).
+        let here = resolve_safe_relative(base_dir, &entry.path).filter(|p| is_importable_audio(p));
+        let Some(resolved) = here else {
+            match by_name(&entry) {
+                Some(t) => tracks.push(t),
+                None => missing += 1,
+            }
             continue;
         };
-        if !is_importable_audio(&resolved) {
-            missing += 1;
-            continue;
-        }
         let title = (!entry.title.is_empty()).then_some(entry.title.as_str());
         let artist = (!entry.artist.is_empty()).then_some(entry.artist.as_str());
         let dur = (entry.duration_ms > 0).then_some(entry.duration_ms);
@@ -809,6 +811,16 @@ pub fn import_m3u8(path: &Path) -> Result<ImportedPlaylist, String> {
         }
     }
     Ok(ImportedPlaylist { name, tracks, missing })
+}
+
+/// The song an `#EXTINF:<secs>,Artist - Title` line names, for an entry whose file isn't
+/// on this PC: `None` without both an artist and a title.
+pub fn by_name(entry: &M3u8Entry) -> Option<Track> {
+    let (artist, title) = (crate::along::clean(entry.artist.trim(), 300), crate::along::clean(entry.title.trim(), 300));
+    if artist.is_empty() || title.is_empty() {
+        return None;
+    }
+    Some(crate::resolve::track_for(&crate::resolve::ImpSong { name: title, artist, dur_ms: entry.duration_ms, ..Default::default() }))
 }
 
 /// Imports a `noobify-playlist.json` manifest, restoring playlist name, exact track order,
@@ -1487,8 +1499,13 @@ mod tests {
 
         let imported = import_m3u8(&m3u8_path).unwrap();
         assert_eq!(imported.name, "Café Mix");
-        assert_eq!(imported.tracks.len(), 2);
-        assert_eq!(imported.missing, 6, "all 6 unsafe paths (traversal/absolute/URL/ADS) must be rejected");
+        // All 6 unsafe paths (traversal/absolute/URL/ADS) are rejected as files: each is
+        // kept by the name its #EXTINF gives alone, never by its path.
+        assert_eq!(imported.tracks.len(), 8);
+        assert_eq!(imported.missing, 0);
+        for t in &imported.tracks[2..] {
+            assert!(crate::resolve::is_named(&t.uri) && t.artists == "Evil" && !crate::local::is_local(&t.uri), "{}", t.uri);
+        }
         assert_eq!(imported.tracks[0].name, "Jóga");
         assert_eq!(imported.tracks[0].artists, "Björk");
         assert_eq!(imported.tracks[1].name, "Merry Christmas");
@@ -1880,6 +1897,23 @@ mod tests {
         assert!(is_playlist_drop(&exported_pl));
         assert!(is_playlist_drop(&manifest_path));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An `.m3u` from another PC or app, its files not here: each entry is kept by the
+    /// "Artist - Title" its #EXTINF line gives (and its length), in order, never dropped;
+    /// one with no artist to find it by is counted missing.
+    #[test]
+    fn an_m3u_of_files_not_here_keeps_its_songs_by_name() {
+        let dir = temp_dir("by-name");
+        let m3u = dir.join("Road Trip.m3u8");
+        std::fs::write(&m3u, "#EXTM3U\n#EXTINF:320,Daft Punk - One More Time\nD:\\Music\\one more time.mp3\n#EXTINF:258,Oasis - Wonderwall\n/home/someone/wonderwall.flac\n#EXTINF:100,Untitled\nmissing.mp3\n").unwrap();
+        let imported = import_m3u8(&m3u).unwrap();
+        assert_eq!(imported.name, "Road Trip");
+        let rows: Vec<(&str, &str, u32)> = imported.tracks.iter().map(|t| (t.artists.as_str(), t.name.as_str(), t.duration_ms)).collect();
+        assert_eq!(rows, [("Daft Punk", "One More Time", 320_000), ("Oasis", "Wonderwall", 258_000)]);
+        assert_eq!(imported.tracks[0].uri, crate::resolve::named_uri("Daft Punk", "One More Time"));
+        assert_eq!(imported.missing, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

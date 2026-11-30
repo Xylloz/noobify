@@ -357,6 +357,8 @@ impl App {
                 ctx.request_repaint_after(Duration::from_secs(1));
             } else {
                 footnote(ui, Some(LOCK), "No account. Your library and stats stay on this PC.");
+                ui.add_space(4.0);
+                footnote(ui, None, "Coming from Apple Music? Import after setup \u{2192} Settings.");
             }
         }
         if let Some(n) = &self.notice {

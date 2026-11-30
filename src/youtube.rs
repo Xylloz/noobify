@@ -2866,6 +2866,11 @@ fn matched_key(uri: &str, match_spotify: bool) -> Option<String> {
         uri.bytes().for_each(|b| hash = (hash ^ b as u64).wrapping_mul(0x100000001b3));
         return Some(format!("lo-{hash:016x}"));
     }
+    // A song imported by its name alone, not matched yet (see `resolve`): matched the
+    // same way, by artist and title.
+    if let Some(id) = crate::resolve::named_id(uri) {
+        return Some(format!("nm-{id}"));
+    }
     let found = is_record(uri);
     if !found && (!match_spotify || !uri.starts_with("spotify:track:")) {
         return None;

@@ -39,6 +39,8 @@ mod net;
 mod standin;
 mod jump;
 mod library;
+mod resolve;
+mod importers;
 mod local;
 mod folders;
 mod welcome;
@@ -326,6 +328,8 @@ enum Msg {
     ExportDone(export::ExportSummary, Vec<Track>),
     /// Dropped playlist folders / `.m3u8` / `noobify-playlist.json` files finished reading.
     ImportedPlaylists(Vec<Result<export::ImportedPlaylist, String>>),
+    /// A music library from elsewhere was imported (see `importers`): how it went.
+    LibraryImported(String),
 }
 
 /// An edit to the user's playlists.
@@ -1564,6 +1568,8 @@ pub(crate) struct ExportNotice {
 
 /// A playlist shared from noobify, as `Nav::YouTube` names its page: this and its id.
 pub(crate) const SHARED_LIST: &str = "shared-list:";
+/// The page of a public Apple Music playlist, by its link (see `importers::apple_playlist`).
+pub(crate) const APPLE_LIST: &str = "apple-list:";
 
 /// When an album is a one-song release that says which album its song is from ("COUNT
 /// UP (from GTAVI: The Album)"), the song on that album as `search` finds it (by its
@@ -1585,6 +1591,10 @@ fn pasted(text: &str) -> Option<Nav> {
     // A playlist shared from noobify (see `share`): its page, here.
     if let Some(id) = crate::link::list_id(text) {
         return Some(Nav::YouTube(format!("{SHARED_LIST}{id}")));
+    }
+    // A public Apple Music playlist: its songs, by name (see `importers::apple_playlist`).
+    if crate::importers::apple_playlist_id(text).is_some() {
+        return Some(Nav::YouTube(format!("{APPLE_LIST}{text}")));
     }
     // A link pasted without its `https://` (as a browser's address bar shows it) gets
     // one: only a link that starts with it goes on to yt-dlp (see `youtube::is_link`).
@@ -2212,6 +2222,8 @@ impl App {
                 limits::start();
                 net::start(config::load().work_offline);
                 lastfm::start();
+                // Songs imported by name alone are looked up, gently (see `resolve`).
+                resolve::start();
                 youtube::set_levelling(config::load().level_volume);
                 youtube::preload(jobs::Pri::Idle, saved.iter().filter_map(|t| youtube::source_for(t, true)).collect());
                 // Downloads not finished last time (noobify closed, or the drive was
@@ -3356,6 +3368,16 @@ impl App {
                         }
                         let title = if list.title.is_empty() { "Shared playlist".to_owned() } else { list.title };
                         send(Msg::Page(id, Page { label: "shared list", title, sub, art: list.tracks.iter().find_map(|t| t.art.clone()), tracks: list.tracks, keepable: true, ..Default::default() }));
+                        Ok(())
+                    }
+                    Nav::YouTube(url) if url.starts_with(APPLE_LIST) => {
+                        // A public Apple Music playlist: its songs by name, each matched
+                        // when played and saved as any playlist from a link is.
+                        let list = crate::importers::apple_playlist(&url[APPLE_LIST.len()..])?;
+                        let n = list.songs.len();
+                        let sub = format!("Apple Music playlist \u{b7} {n} song{}", if n == 1 { "" } else { "s" });
+                        let tracks: Vec<Track> = list.songs.iter().map(crate::resolve::track_for).collect();
+                        send(Msg::Page(id, Page { label: "shared list", title: list.name, sub, tracks, keepable: true, ..Default::default() }));
                         Ok(())
                     }
                     Nav::YouTube(url) if discogs::is_found(&url) => {
@@ -4818,7 +4840,12 @@ impl App {
         let done = match edit {
             Edit::Create(name, with) => {
                 fetch(&with);
+                let named = with.iter().any(|t| crate::resolve::is_named(&t.uri));
                 library::add(&library::create(&name).id, with);
+                // (Songs known by name alone in it, from a page kept whole, are looked up.)
+                if named {
+                    crate::resolve::wake();
+                }
                 format!("Created \"{name}\"")
             }
             Edit::Add(list, songs) => {
@@ -5297,6 +5324,11 @@ impl App {
                     });
                 }
                 Msg::ImportedPlaylists(results) => self.imported_playlists(ctx, results),
+                Msg::LibraryImported(said) => {
+                    self.toast = Some((Instant::now(), said));
+                    self.stats = None;
+                    self.playlists = library::playlists(&self.spotify_lists);
+                }
                 Msg::Versions(uri, turn, found) => {
                     if let Some(d) = self.versions.as_mut().filter(|d| d.track.uri == uri) {
                         d.answered(turn, found);

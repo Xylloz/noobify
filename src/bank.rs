@@ -489,12 +489,13 @@ mod tests {
     #[test]
     fn a_uri_alone_names_the_songs_file() {
         let full = |uri: &str| crate::api::Track { uri: uri.into(), name: "Song".into(), artists: "Artist".into(), duration_ms: 200_000, ..Default::default() };
-        for uri in ["spotify:track:4P6B85nK5qQPYycpgNq7Jb", "deezer:27533911", "discogs:123456", "youtube:jzOVuUQxuWE", "youtube:MvS9VsSR-r4", "soundcloud:900516979", "spotify:local:Artist:Album:Song:200"] {
+        for uri in ["spotify:track:4P6B85nK5qQPYycpgNq7Jb", "deezer:27533911", "discogs:123456", "youtube:jzOVuUQxuWE", "youtube:MvS9VsSR-r4", "soundcloud:900516979", "spotify:local:Artist:Album:Song:200", "named:0123456789abcdef"] {
             let played = crate::youtube::source_for(&full(uri), true).map(|s| crate::youtube::key_of(&s));
             assert!(played.is_some(), "{uri}");
             assert_eq!(key_for(uri), played, "{uri}");
         }
         assert_eq!(key_for("spotify:track:4P6B85nK5qQPYycpgNq7Jb").as_deref(), Some("sp-4P6B85nK5qQPYycpgNq7Jb"));
+        assert_eq!(key_for("named:0123456789abcdef").as_deref(), Some("nm-0123456789abcdef"));
         // (A file on this PC is never downloaded.)
         assert_eq!(key_for("local:00000000000000aa"), None);
     }
