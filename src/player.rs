@@ -1010,6 +1010,16 @@ fn spotify_songs_elsewhere(no_spotify: bool, refused: bool, offline_copy: bool) 
     no_spotify || refused || offline_copy
 }
 
+/// Whether a song Spotify wouldn't hand over (`PlayerEvent::Unavailable`) is loaded
+/// again from elsewhere, from then on with every Spotify song going to YouTube: for a
+/// signed-in account (a free one's first song, asked of Spotify before it was known
+/// to be free, among them), when there is an elsewhere (`youtube::source_for`). A song
+/// with nothing to match it by came back to Spotify each time, refused again for ever,
+/// the queue stuck on it: it is passed over instead, saying why.
+fn retry_elsewhere(signed_in: bool, elsewhere: bool) -> bool {
+    signed_in && elsewhere
+}
+
 /// Whether Spotify streams to this account (Premium, and not refused this app).
 static SPOTIFY_STREAMS: AtomicBool = AtomicBool::new(false);
 
@@ -2794,6 +2804,8 @@ impl Engine {
         if request.is_some() && (self.spotify_heard.0 != self.spotify_loads || request != self.spotify_heard.1) {
             return; // from a song since replaced, or before the newest was taken up
         }
+        // (Whether a song Spotify won't hand over has anywhere else to come from.)
+        let elsewhere = matches!(ev, PlayerEvent::Unavailable { .. }) && self.state.locked().current().is_some_and(|t| youtube::source_for(t, true).is_some());
         let mut s = self.state.locked();
         match ev {
             PlayerEvent::Loading { .. } => s.loading = true,
@@ -2828,7 +2840,7 @@ impl Engine {
                     }
                 }
             }
-            PlayerEvent::Unavailable { .. } if self.api.is_some() => {
+            PlayerEvent::Unavailable { .. } if retry_elsewhere(self.api.is_some(), elsewhere) => {
                 // Spotify would not hand this app the audio: find it elsewhere.
                 self.refused = true;
                 load_current(&self.tx, &self.loads);
@@ -3396,6 +3408,19 @@ mod tests {
     /// A skip at the very start of a song (paused, so not counted as heard or skipped).
     fn skip(s: &mut State) -> bool {
         s.advance(false)
+    }
+
+    /// A song Spotify won't hand over is loaded again from YouTube where it can be
+    /// matched there (Premium refused, a free account's first song); one with nothing
+    /// to match it by is passed over, not asked of Spotify again for ever.
+    #[test]
+    fn a_song_spotify_wont_hand_over_is_retried_elsewhere_once_then_passed_over() {
+        let named = Track { uri: "spotify:track:6rqhFgbbKwnb9MLmUQDhG6".into(), name: "Some Song".into(), artists: "Someone".into(), duration_ms: 200_000, ..Default::default() };
+        let unnamed = Track { uri: named.uri.clone(), ..Default::default() };
+        let elsewhere = |t: &Track| youtube::source_for(t, true).is_some();
+        assert!(retry_elsewhere(true, elsewhere(&named)), "refused (or a free account's first song): YouTube's copy");
+        assert!(!retry_elsewhere(true, elsewhere(&unnamed)), "nothing to match it by: passed over, not asked again");
+        assert!(!retry_elsewhere(false, elsewhere(&named)), "signed out: Spotify never asked");
     }
 
     #[test]

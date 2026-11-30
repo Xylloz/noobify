@@ -34,17 +34,50 @@ fn remember(session: &Session, before: Option<&Credentials>) {
 
 /// Connects: with what was remembered from the last time, or else with `token`, the
 /// token of the Spotify sign-in, which is all the session needs.
+/// How long one way of connecting may take. librespot bounds reaching Spotify's access
+/// point (5 seconds a try), but not finding one (`apresolve`, over HTTP) nor waiting
+/// for its welcome once reached: a point that takes the connection and never answers
+/// held `open` for good, and with it the player, which does one thing at a time (no
+/// Play, Pause or YouTube song after it). Six points tried, twice each, fit in this.
+const CONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `connecting`, given up after `wait`.
+async fn within<T, E: std::fmt::Display>(wait: std::time::Duration, connecting: impl std::future::Future<Output = Result<T, E>>) -> Result<T, String> {
+    match tokio::time::timeout(wait, connecting).await {
+        Ok(done) => done.map_err(|e| e.to_string()),
+        Err(_) => Err(format!("Spotify didn't answer within {} seconds", wait.as_secs())),
+    }
+}
+
 pub async fn open(token: Result<String, String>) -> Result<Session, String> {
     let saved = saved();
     if let Some(saved) = &saved {
         let session = Session::new(SessionConfig::default(), None);
-        if session.connect(saved.clone(), false).await.is_ok() {
+        if within(CONNECT_WAIT, session.connect(saved.clone(), false)).await.is_ok() {
             remember(&session, Some(saved));
             return Ok(session);
         }
     }
     let session = Session::new(SessionConfig::default(), None);
-    session.connect(Credentials::with_access_token(token?), false).await.map_err(|e| format!("Could not connect to Spotify: {e}"))?;
+    within(CONNECT_WAIT, session.connect(Credentials::with_access_token(token?), false)).await.map_err(|e| format!("Could not connect to Spotify: {e}"))?;
     remember(&session, saved.as_ref());
     Ok(session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A connection that never answers is given up, and says so; one that answers in
+    /// time is taken as it is, its failure as it was said.
+    #[test]
+    fn a_connection_that_never_answers_is_given_up() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let wait = std::time::Duration::from_millis(50);
+        let hung = rt.block_on(within(wait, std::future::pending::<Result<(), String>>()));
+        assert_eq!(hung, Err("Spotify didn't answer within 0 seconds".to_owned()));
+        assert_eq!(rt.block_on(within(wait, async { Ok::<_, String>(7) })), Ok(7));
+        assert_eq!(rt.block_on(within(wait, async { Err::<(), _>("refused") })), Err("refused".to_owned()));
+        assert!(CONNECT_WAIT.as_secs() >= 6 * 2 * 2, "six access points, two tries of a few seconds each");
+    }
 }

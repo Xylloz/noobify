@@ -2503,7 +2503,7 @@ impl App {
     /// again, saying why. Unlike signing out, the pages kept stay for when it is back.
     fn sign_in_ended(&mut self, why: &str) {
         log::warn!("spotify refused the saved sign-in: {why}");
-        config::update(|c| c.refresh_token.clear());
+        forget_turned_down_sign_in();
         self.load_id.fetch_add(1, Ordering::Relaxed);
         (self.api, self.player, self.reconnecting) = (None, None, None);
         self.notice = Some("Spotify ended noobify's sign-in (its access was removed, or it was signed in again elsewhere). Sign in to carry on: your library and pages are kept.".into());
@@ -5874,6 +5874,31 @@ impl App {
             self.queue_tab = tab;
             self.side_visit += 1;
         }
+    }
+}
+
+/// What Spotify turning the saved sign-in down forgets: the refresh token, and the
+/// playback session remembered with it (as signing out does). Kept, the next sign-in
+/// (perhaps to another account) connected the player with the old account's session
+/// first (`session::open`), while the rest of noobify went by the new one.
+fn forget_turned_down_sign_in() {
+    config::update(|c| c.refresh_token.clear());
+    session::forget();
+}
+
+#[cfg(test)]
+mod turned_down_sign_in {
+    /// Spotify ending the sign-in leaves neither its token nor its session to connect
+    /// with: the next sign-in starts afresh.
+    #[test]
+    fn a_turned_down_sign_in_forgets_its_session_too() {
+        super::config::update(|c| {
+            c.refresh_token = "fake-turned-down-token".into();
+            c.spotify_session = r#"{"username":"fake-old-account"}"#.into();
+        });
+        super::forget_turned_down_sign_in();
+        let cfg = super::config::load();
+        assert!(cfg.refresh_token.is_empty() && cfg.spotify_session.is_empty());
     }
 }
 
