@@ -392,7 +392,7 @@ pub fn similar(t: &Track) -> Vec<Track> {
 /// more) to three different ones. One that slipped in and was skipped is not enough,
 /// or it would bring a run of them.
 pub fn regional_ok() -> bool {
-    let plays = crate::stats::load();
+    let plays = crate::stats::shared();
     let listens: Vec<(&str, &str, &str)> = plays.iter().rev().take(600).filter(|p| p.ms >= 60_000).map(|p| (p.uri.as_str(), p.name.as_str(), p.artist.as_str())).collect();
     wants_regional(&crate::youtube::saved(), &listens)
 }
@@ -637,9 +637,11 @@ fn put_off() -> [f32; 7] {
 /// listen; and an artist counts only once heard twice or more, for five minutes in all:
 /// one stray play, a misclick or a song skipped through on a dig, is not taste. Read
 /// from the log of listens, or before there are enough of those, from what was played.
+/// With fewer than `RECENT` listens lately, the artists of the whole log (years of an
+/// imported Spotify export: see `stats::taste_seed`) fill the rest of `limit`, with half the say.
 pub fn heard_artists(limit: usize) -> Vec<(String, f32)> {
-    let plays = crate::stats::load();
-    let listens: Vec<&crate::stats::Play> = plays.iter().rev().take(600).filter(|p| p.ms >= 30_000).collect();
+    let plays = crate::stats::shared();
+    let listens: Vec<&crate::stats::Play> = plays.iter().rev().take(RECENT).filter(|p| p.ms >= 30_000).collect();
     let heard: Vec<(Track, u64)> = if listens.len() >= 20 {
         listens.iter().map(|p| (Track { uri: p.uri.clone(), name: p.name.clone(), artists: p.artist.clone(), ..Default::default() }, p.ms as u64)).collect()
     } else {
@@ -659,8 +661,21 @@ pub fn heard_artists(limit: usize) -> Vec<(String, f32)> {
     tally.truncate(limit);
     let most = tally.first().map_or(1, |e| e.2) as f32;
     // (By the square root: the favourite leads without drowning out the rest.)
-    tally.into_iter().map(|(artist, _, ms)| (artist, (ms as f32 / most).sqrt())).collect()
+    let mut out: Vec<(String, f32)> = tally.into_iter().map(|(artist, _, ms)| (artist, (ms as f32 / most).sqrt())).collect();
+    if listens.len() < RECENT {
+        let known = |a: &str| crate::lyrics::norm(a);
+        for (artist, say) in crate::stats::taste_seed(limit) {
+            if out.len() < limit && !out.iter().any(|(a, _)| known(a) == known(&artist)) {
+                out.push((artist, say / 2.0));
+            }
+        }
+        out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    }
+    out
 }
+
+/// How many of the latest lines of the log are "lately" to `heard_artists`.
+const RECENT: usize = 600;
 
 /// What Home's suggestions start from: songs played lately, one per artist, newest
 /// first, of the artists really listened to (see `heard_artists`). A song left within
@@ -669,7 +684,7 @@ pub fn heard_artists(limit: usize) -> Vec<(String, f32)> {
 /// anything was played here.
 pub fn seeds(count: usize, fallback: &[Track]) -> Vec<Track> {
     let played = history();
-    let listened: std::collections::HashSet<String> = crate::stats::load().iter().rev().take(600).filter(|p| p.ms >= 60_000).map(|p| p.uri.clone()).collect();
+    let listened: std::collections::HashSet<String> = crate::stats::shared().iter().rev().take(600).filter(|p| p.ms >= 60_000).map(|p| p.uri.clone()).collect();
     let pool: Vec<&Track> = if listened.len() >= 10 { played.iter().filter(|t| listened.contains(&t.uri)).collect() } else if played.is_empty() { fallback.iter().collect() } else { played.iter().collect() };
     let regular: Vec<String> = heard_artists(40).into_iter().map(|(a, _)| crate::lyrics::norm(&a)).collect();
     let artist = |t: &Track| subject(t).map(|a| crate::lyrics::norm(&a)).unwrap_or_default();
@@ -714,7 +729,7 @@ fn listened(may_ask: bool) -> [f32; 7] {
     let heard = heard_artists(16);
     let artists: Vec<String> = heard.iter().map(|(a, _)| a.clone()).collect();
     // Titles that name a kind of music: of songs heard for a minute or more lately.
-    let titles: Vec<String> = crate::stats::load().iter().rev().filter(|p| p.ms >= 60_000).take(80).map(|p| p.name.to_lowercase()).collect();
+    let titles: Vec<String> = crate::stats::shared().iter().rev().filter(|p| p.ms >= 60_000).take(80).map(|p| p.name.to_lowercase()).collect();
     let filed: Vec<String> = crate::pool::scope(|s| {
         let jobs: Vec<_> = artists.iter().map(|artist| s.spawn(move || crate::youtube::playlists_listed(artist).iter().map(|p| p.name.to_lowercase()).chain([artist.to_lowercase()]).collect::<Vec<_>>().join(" | "))).collect();
         jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
@@ -1734,6 +1749,46 @@ mod tests {
         assert!(!jazz.crates().is_empty() && jazz.crates().iter().all(|c| c.family == 1));
         let now = Filter { mode: 2, ..Default::default() };
         assert!(now.crates().iter().all(|c| c.now));
+    }
+
+    /// Years of an imported Spotify export fill in the taste Dig and the radios go by
+    /// when there are few listens lately (600 lines, mostly skips), with half the say
+    /// of the artists heard lately; with 600 listens lately, lately is taste enough.
+    #[test]
+    fn an_imported_history_fills_in_the_taste_when_listens_lately_are_few() {
+        let run = super::counts::new_run();
+        crate::limits::with_tag(crate::limits::Tag { run, ..Default::default() }, || {
+            let log = |lately_all_listens: bool| {
+                let mut log = String::new();
+                let mut add = |at: u64, ms: u32, artist: &str, n: u64, from: &str| {
+                    let p = crate::stats::Play { at, ms, uri: format!("spotify:track:{}{n}", artist.replace(' ', "")), name: format!("{artist} song {n}"), artist: artist.into(), dur: if from.is_empty() { 200_000 } else { 0 }, from: from.into(), ..Default::default() };
+                    log.push_str(&serde_json::to_string(&p).unwrap());
+                    log.push('\n');
+                };
+                // Sade, years ago, from Spotify's export.
+                for n in 0..40 {
+                    add(1_400_000_000 + n * 600, 240_000, "Sade", n, "spotify-export");
+                }
+                for n in 0..600u64 {
+                    let artist = ["Burna Boy", "Tems", "Rema"][(n / 20 % 3) as usize];
+                    let (artist, ms) = if lately_all_listens || n % 20 == 0 { (artist, 200_000) } else { ("Skipper", 10_000) };
+                    add(1_700_000_000 + n * 300, ms, artist, n, "");
+                }
+                std::fs::create_dir_all(crate::config::dir()).unwrap();
+                std::fs::write(crate::stats::file_for_tests(), log).unwrap();
+            };
+            log(false);
+            let heard = heard_artists(16);
+            let mut names: Vec<&str> = heard.iter().map(|(a, _)| a.as_str()).collect();
+            assert_eq!(names.pop(), Some("Sade"), "{heard:?}");
+            names.sort_unstable();
+            assert_eq!(names, ["Burna Boy", "Rema", "Tems"]);
+            assert_eq!(heard[3].1, 0.5);
+            log(true);
+            let heard = heard_artists(16);
+            assert!(!heard.iter().any(|(a, _)| a == "Sade"), "{heard:?}");
+            let _ = std::fs::remove_file(crate::stats::file_for_tests());
+        });
     }
 }
 

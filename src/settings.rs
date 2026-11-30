@@ -743,6 +743,19 @@ impl App {
         if out {
             self.sign_out();
         }
+        // Spotify's own record of past years (see `stats::import_spotify`).
+        let mut history = None;
+        row(ui, "Listening history", "Import your Spotify data export. Stays on this PC.", |ui| {
+            if chip(ui, "Import…", false) {
+                history = Some(crate::stats::HistoryFrom::Files);
+            }
+            if chip(ui, "From a folder…", false) {
+                history = Some(crate::stats::HistoryFrom::Folder);
+            }
+        });
+        if let Some(from) = history {
+            self.import_history(&ctx, from);
+        }
         if crate::discord::available() {
             let linked = crate::discord::LINKED.load(Ordering::Relaxed);
             let about = match (cfg.discord, linked) {

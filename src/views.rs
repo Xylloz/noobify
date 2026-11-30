@@ -3958,9 +3958,12 @@ impl App {
         if !hovered.is_empty() {
             let name = into.clone().or_else(crate::library::catch_all).map_or(crate::library::CATCH_ALL.to_owned(), |c| c.name);
             let p = pal();
-            let playlist_drops = hovered.iter().filter(|f| crate::export::is_playlist_drop(f)).count();
-            let non_playlist: Vec<&std::path::PathBuf> = hovered.iter().filter(|f| !crate::export::is_playlist_drop(f)).collect();
-            let music = playlist_drops + non_playlist.iter().filter(|f| f.is_dir() || crate::local::takes(f)).count();
+            // (Spotify's listening history is told apart first: its `.json` files would
+            // otherwise be taken for anything else that is `.json`.)
+            let history = hovered.iter().filter(|f| crate::stats::is_history_drop(f)).count();
+            let playlist_drops = hovered.iter().filter(|f| !crate::stats::is_history_drop(f) && crate::export::is_playlist_drop(f)).count();
+            let non_playlist: Vec<&std::path::PathBuf> = hovered.iter().filter(|f| !crate::stats::is_history_drop(f) && !crate::export::is_playlist_drop(f)).collect();
+            let music = history + playlist_drops + non_playlist.iter().filter(|f| f.is_dir() || crate::local::takes(f)).count();
             let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("file-drop"));
             let painter = ctx.layer_painter(layer);
             let screen = ctx.content_rect();
@@ -3972,7 +3975,9 @@ impl App {
             }
             let dirs = non_playlist.iter().filter(|f| f.is_dir()).count();
             let files = non_playlist.iter().filter(|f| !f.is_dir() && crate::local::takes(f)).count();
-            let words = if music == 0 {
+            let words = if history > 0 && history == hovered.len() {
+                "Drop to import listening history".to_owned()
+            } else if music == 0 {
                 "None of these are music files or playlists noobify reads (MP3, WAV, FLAC, M4A, OGG, Opus, M3U8\u{2026})".to_owned()
             } else if playlist_drops > 0 && dirs == 0 && files == 0 {
                 if playlist_drops == 1 {
@@ -4011,6 +4016,15 @@ impl App {
         }
         if dropped.is_empty() {
             return;
+        }
+        // Spotify's data export (its .zip or its listening history .json files) is
+        // imported into the listening stats, read on this PC only.
+        let (history, dropped): (Vec<_>, Vec<_>) = dropped.into_iter().partition(|p| crate::stats::is_history_drop(p));
+        if !history.is_empty() {
+            self.import_history(ctx, crate::stats::HistoryFrom::Dropped(history));
+            if dropped.is_empty() {
+                return;
+            }
         }
         // Exported playlist folders, playlist.m3u8, and noobify-playlist.json import as
         // new local playlists in exact order.

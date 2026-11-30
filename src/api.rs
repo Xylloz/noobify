@@ -329,20 +329,32 @@ impl Api {
         Ok(v["tracks"].as_array().into_iter().flatten().filter_map(|t| track(t, None)).collect())
     }
 
-    /// The last 50 songs played on this account, newest first.
-    pub fn recently_played(&self) -> Result<Vec<Track>, String> {
-        let v = self.get("/me/player/recently-played?limit=50")?;
-        Ok(items(&v).filter_map(|i| track(&i["track"], None)).collect())
+    /// The last 50 songs played on this account, newest first, each with when it was
+    /// played (unix seconds, 0 when Spotify didn't say).
+    pub fn recently_played(&self) -> Result<Vec<(Track, u64)>, String> {
+        Ok(played(&self.get("/me/player/recently-played?limit=50")?))
     }
 
-    pub fn top_artists(&self) -> Result<Vec<Card>, String> {
-        let v = self.get("/me/top/artists?limit=20")?;
+    /// The account's most played artists over `range` ("short_term": about four
+    /// weeks, "medium_term": about six months, "long_term": all the account's years),
+    /// the first `limit` (at most 50).
+    pub fn top_artists_in(&self, range: &str, limit: u32) -> Result<Vec<Card>, String> {
+        let v = self.get(&top_path("artists", range, limit))?;
         Ok(items(&v).filter_map(artist_card).collect())
     }
 
-    pub fn top_tracks(&self) -> Result<Vec<Track>, String> {
-        let v = self.get("/me/top/tracks?limit=50")?;
+    /// The account's most played songs over `range` (see `top_artists_in`), the first 50.
+    pub fn top_tracks_in(&self, range: &str) -> Result<Vec<Track>, String> {
+        let v = self.get(&top_path("tracks", range, 50))?;
         Ok(items(&v).filter_map(|t| track(t, None)).collect())
+    }
+
+    pub fn top_artists(&self) -> Result<Vec<Card>, String> {
+        self.top_artists_in("medium_term", 20)
+    }
+
+    pub fn top_tracks(&self) -> Result<Vec<Track>, String> {
+        self.top_tracks_in("medium_term")
     }
 
     /// Songs only, the first `limit` (for a stand-in: see `standin`).
@@ -362,8 +374,44 @@ impl Api {
     }
 }
 
+/// Where the account's top `kind` ("artists" or "tracks") over `range` are asked for:
+/// one of Spotify's three ranges (any other is taken for "medium_term", Spotify's own
+/// default), at most 50 of them.
+fn top_path(kind: &str, range: &str, limit: u32) -> String {
+    let range = if ["short_term", "medium_term", "long_term"].contains(&range) { range } else { "medium_term" };
+    format!("/me/top/{kind}?time_range={range}&limit={}", limit.clamp(1, 50))
+}
+
+/// The songs in an answer from recently played, each with when it was played.
+fn played(v: &Value) -> Vec<(Track, u64)> {
+    items(v).filter_map(|i| Some((track(&i["track"], None)?, i["played_at"].as_str().and_then(crate::stats::unix_of).unwrap_or(0)))).collect()
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn top_lists_are_asked_for_over_each_range() {
+        assert_eq!(top_path("tracks", "short_term", 50), "/me/top/tracks?time_range=short_term&limit=50");
+        assert_eq!(top_path("artists", "long_term", 50), "/me/top/artists?time_range=long_term&limit=50");
+        assert_eq!(top_path("artists", "medium_term", 20), "/me/top/artists?time_range=medium_term&limit=20");
+        // Anything else is Spotify's own default, and never more than it gives.
+        assert_eq!(top_path("tracks", "forever", 500), "/me/top/tracks?time_range=medium_term&limit=50");
+    }
+
+    #[test]
+    fn recently_played_keeps_when_each_was_played() {
+        let v = serde_json::json!({"items": [
+            {"played_at": "2026-11-29T21:15:03.512Z", "track": {"uri": "spotify:track:6habFhsOp2NvshLv26DqMb", "name": "Despacito", "duration_ms": 228000, "artists": [{"name": "Luis Fonsi", "id": "a"}], "album": {"name": "VIDA", "id": "b", "images": []}}},
+            {"track": {"uri": "spotify:track:0VjIjW4GlUZAMYd2vXMi3b", "name": "Blinding Lights", "duration_ms": 200040, "artists": [{"name": "The Weeknd", "id": "c"}], "album": {"name": "After Hours", "id": "d", "images": []}}}
+        ]});
+        let got = played(&v);
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].0.name.as_str(), got[0].1), ("Despacito", crate::stats::unix_of("2026-11-29T21:15:03Z").unwrap()));
+        assert_eq!(got[1].1, 0);
+    }
+
     #[test]
     fn songs_kept_before_dates_were_still_load() {
         // A song as kept before `added_at` was: in a saved page, the liked songs, a playlist.

@@ -23,7 +23,8 @@ pub struct Play {
     pub art: Option<String>,
     /// The song's own length, so it can be played again from here.
     pub dur: u32,
-    /// Where the line came from when not from noobify itself: "spotify-export".
+    /// Where the line came from when not from noobify itself: "spotify-export" (Spotify's
+    /// data export) or "spotify-recent" (the account's recently played).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub from: String,
     /// The whole credit when the song gave its artists as one line, not one by one (an
@@ -166,12 +167,89 @@ pub fn note(t: &Track, began: u64, ms: u32) {
     }
 }
 
+/// The log, oldest first: a copy of `shared`.
 pub fn load() -> Vec<Play> {
-    let mut plays: Vec<Play> = std::fs::read_to_string(file()).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    (*shared()).clone()
+}
+
+/// Which log is read and how it stands (its length and when it last changed): the
+/// log read is kept until either does.
+type Stamp = (std::path::PathBuf, u64, Option<std::time::SystemTime>);
+
+fn stamp() -> Stamp {
+    let path = file();
+    let meta = std::fs::metadata(&path).ok();
+    (path, meta.as_ref().map_or(0, |m| m.len()), meta.and_then(|m| m.modified().ok()))
+}
+
+/// The log as last read, and the taste worked out from it (see `taste_seed`), by
+/// where the log is (one but in the tests, whose runs each have their own: see `file`).
+type Read = (Stamp, std::sync::Arc<Vec<Play>>, Option<std::sync::Arc<Vec<(String, f32)>>>);
+static READ: std::sync::Mutex<Option<HashMap<std::path::PathBuf, Read>>> = std::sync::Mutex::new(None);
+
+/// Works on what `READ` holds of this run's log: of the log as read into `plays`,
+/// when given, else as last read.
+fn held(plays: Option<&std::sync::Arc<Vec<Play>>>, f: impl FnOnce(&mut Read)) {
+    let mut read = crate::lock(&READ);
+    if let Some(r) = read.as_mut().and_then(|all| all.get_mut(&file())).filter(|r| plays.is_none_or(|p| std::sync::Arc::ptr_eq(&r.1, p))) {
+        f(r);
+    }
+}
+
+/// The log, oldest first, read once and again only once it changed (by its length or
+/// when it was last written): years of an imported export are a few hundred thousand
+/// lines, too many to read again on every call.
+pub fn shared() -> std::sync::Arc<Vec<Play>> {
+    let now = stamp();
+    let mut kept = None;
+    held(None, |r| kept = (r.0 == now).then(|| r.1.clone()));
+    if let Some(plays) = kept {
+        return plays;
+    }
+    let mut plays: Vec<Play> = std::fs::read_to_string(&now.0).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
     plays.sort_by_key(|p| p.at);
     plays.iter_mut().for_each(tidy);
     leads(&mut plays);
+    let plays = std::sync::Arc::new(plays);
+    let mut read = crate::lock(&READ);
+    let all = read.get_or_insert_default();
+    // (Only the tests read more than one log; theirs are let go of.)
+    if all.len() >= 8 {
+        all.clear();
+    }
+    all.insert(now.0.clone(), (now, plays.clone(), None));
     plays
+}
+
+/// The artists listened to most over the whole log, the most first, each with its say
+/// (1 for the most, by the square root of how much each was heard: see `Play::weight`).
+/// An artist counts once heard twice or more, for five minutes in all. Worked out once
+/// for each read of the log (see `shared`), so years of imported history give Dig and
+/// the radios a taste to go by without being added up again each time.
+pub fn taste_seed(limit: usize) -> Vec<(String, f32)> {
+    let plays = shared();
+    let mut seed = None;
+    held(Some(&plays), |r| seed = r.2.clone());
+    let seed = seed.unwrap_or_else(|| {
+        let seed = std::sync::Arc::new(seed_of(&plays));
+        held(Some(&plays), |r| r.2 = Some(seed.clone()));
+        seed
+    });
+    seed.iter().take(limit).cloned().collect()
+}
+
+/// `taste_seed` for these plays, all of them.
+fn seed_of(plays: &[Play]) -> Vec<(String, f32)> {
+    // By the artist's name in lower case: (name as written, times, ms, weight).
+    let mut sums: HashMap<String, (String, u32, u64, f32)> = HashMap::new();
+    for p in plays.iter().filter(|p| p.ms >= IMPORT_MIN_MS && p.artist.trim().len() > 2) {
+        let e = sums.entry(p.artist.to_lowercase()).or_insert_with(|| (p.artist.clone(), 0, 0, 0.0));
+        (e.1, e.2, e.3) = (e.1 + 1, e.2 + p.ms as u64, e.3 + p.weight());
+    }
+    let mut all: Vec<(String, f32)> = sums.into_values().filter(|(_, times, ms, _)| *times >= 2 && *ms >= 300_000).map(|(name, _, _, w)| (name, w)).collect();
+    all.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let most = all.first().map_or(1.0, |e| e.1).max(f32::EPSILON);
+    all.into_iter().map(|(name, w)| (name, (w / most).sqrt())).collect()
 }
 
 /// When each song was last played, by uri and by its name and artist (so a song played
@@ -186,7 +264,7 @@ pub fn last_played() -> std::sync::Arc<std::collections::HashMap<String, u64>> {
         return last.clone();
     }
     let mut last = std::collections::HashMap::new();
-    for play in load() {
+    for play in shared().iter() {
         let at = play.at;
         for key in [play.uri.clone(), play.song()] {
             let known = last.entry(key).or_insert(at);
@@ -215,70 +293,383 @@ pub(crate) fn unix_of(stamp: &str) -> Option<u64> {
     u64::try_from(at).ok()
 }
 
+/// A listen shorter than this, in milliseconds, is left out of an import: Spotify's
+/// own measure of a stream.
+pub(crate) const IMPORT_MIN_MS: u32 = 30_000;
+
+/// How big one file in a `.zip` of Spotify's export may be once unpacked, and all of
+/// them together: far above any real export, and a stop to a `.zip` built to unpack
+/// into more than this PC can hold.
+const ZIP_ENTRY_MAX: u64 = 200 * 1024 * 1024;
+const ZIP_TOTAL_MAX: u64 = 1024 * 1024 * 1024;
+
+/// One row of either kind of export, with only the fields read here. Everything else
+/// in it (the IP address, the country, the device…) is passed over unread.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Row {
+    ts: Option<String>,
+    #[serde(rename = "endTime")]
+    end_time: Option<String>,
+    ms_played: Option<u64>,
+    #[serde(rename = "msPlayed")]
+    ms_played_basic: Option<u64>,
+    master_metadata_track_name: Option<String>,
+    #[serde(rename = "trackName")]
+    track_name: Option<String>,
+    master_metadata_album_artist_name: Option<String>,
+    #[serde(rename = "artistName")]
+    artist_name: Option<String>,
+    master_metadata_album_album_name: Option<String>,
+    #[serde(rename = "albumName")]
+    album_name: Option<String>,
+    spotify_track_uri: Option<String>,
+    incognito_mode: Option<bool>,
+}
+
 /// The listens in one file of Spotify's "Download your data" export, either kind:
 /// the extended history (`Streaming_History_Audio_*.json`) or the account data's
-/// shorter one (`StreamingHistory_music_*.json`). Podcasts and listens under thirty
-/// seconds are left out.
+/// shorter one (`StreamingHistory_music_*.json`). Podcasts, audiobooks and videos (no
+/// song or artist), listens under thirty seconds and listens in a private session are
+/// left out.
 fn parse_export(text: &str) -> Vec<Play> {
-    let Ok(rows) = serde_json::from_str::<Vec<serde_json::Value>>(text) else { return Vec::new() };
-    let word = |v: &serde_json::Value, a: &str, b: &str| v[a].as_str().or(v[b].as_str()).unwrap_or_default().trim().to_owned();
+    let Ok(rows) = serde_json::from_str::<Vec<Row>>(text) else { return Vec::new() };
+    let word = |a: &Option<String>, b: &Option<String>| a.as_deref().or(b.as_deref()).unwrap_or_default().trim().to_owned();
     rows.iter()
-        .filter_map(|v| {
-            let (name, artist) = (word(v, "master_metadata_track_name", "trackName"), word(v, "master_metadata_album_artist_name", "artistName"));
-            let ms = v["ms_played"].as_u64().or(v["msPlayed"].as_u64())?;
-            // The time given is when the listen ended, in UTC: "2023-05-01T12:34:56Z" or "2023-05-01 12:34".
-            if name.is_empty() || artist.is_empty() || ms < 30_000 {
+        .filter_map(|r| {
+            let (name, artist) = (word(&r.master_metadata_track_name, &r.track_name), word(&r.master_metadata_album_artist_name, &r.artist_name));
+            let ms = r.ms_played.or(r.ms_played_basic)?;
+            if name.is_empty() || artist.is_empty() || ms < IMPORT_MIN_MS as u64 || r.incognito_mode == Some(true) {
                 return None;
             }
-            let ended = unix_of(&word(v, "ts", "endTime"))? as i64;
-            let uri = v["spotify_track_uri"].as_str().map(str::to_owned).unwrap_or_else(|| format!("import:{}:{}", artist.to_lowercase(), name.to_lowercase()));
-            Some(Play { at: (ended - (ms / 1000) as i64).max(0) as u64, ms: ms.min(u32::MAX as u64) as u32, uri, name, artist, album: word(v, "master_metadata_album_album_name", "albumName"), art: None, dur: 0, from: "spotify-export".into(), credit: String::new() })
+            // The time given is when the listen ended, in UTC: "2023-05-01T12:34:56Z" or "2023-05-01 12:34".
+            let ended = unix_of(&word(&r.ts, &r.end_time))? as i64;
+            let uri = r.spotify_track_uri.as_deref().map(str::trim).filter(|u| u.starts_with("spotify:track:")).map(str::to_owned).unwrap_or_else(|| format!("import:{}:{}", artist.to_lowercase(), name.to_lowercase()));
+            let album = word(&r.master_metadata_album_album_name, &r.album_name);
+            Some(Play { at: (ended - (ms / 1000) as i64).max(0) as u64, ms: ms.min(u32::MAX as u64) as u32, uri, name, artist, album, art: None, dur: 0, from: "spotify-export".into(), credit: String::new() })
         })
         .collect()
 }
 
-/// Adds the listening history in a folder of Spotify's data export to the log.
-/// Gives how many listens were added and how many were already there (the same
-/// song within ten minutes: noobify's own record of a listen, or an earlier import).
-pub fn import_spotify(dir: &std::path::Path) -> Result<(usize, usize), String> {
-    // The files sit in the folder itself or one or two folders down.
+/// Whether a file's own name (not its folder's) is one of the export's listening
+/// history files: `Streaming_History_Audio_*.json`, `StreamingHistory*.json`, `endsong*.json`.
+fn history_name(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or_default().to_lowercase();
+    name.ends_with(".json") && (name.starts_with("streaming_history_audio") || name.starts_with("streaminghistory") || name.starts_with("endsong"))
+}
+
+fn is_zip(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip"))
+}
+
+/// Whether something dropped on the window is Spotify listening history to import: a
+/// `.json` file of it (see `history_name`), or a `.zip` with one in it at any depth
+/// (only the `.zip`'s list of files is read, nothing is unpacked). Asked each frame
+/// while files are held over the window, so what a `.zip` holds is remembered.
+pub fn is_history_drop(path: &std::path::Path) -> bool {
+    if path.is_file() && history_name(&path.to_string_lossy()) {
+        return true;
+    }
+    if !is_zip(path) || !path.is_file() {
+        return false;
+    }
+    static ZIPS: std::sync::Mutex<Option<HashMap<std::path::PathBuf, (u64, bool)>>> = std::sync::Mutex::new(None);
+    let len = std::fs::metadata(path).map_or(0, |m| m.len());
+    let mut zips = crate::lock(&ZIPS);
+    if let Some((_, has)) = zips.get_or_insert_default().get(path).filter(|(was, _)| *was == len) {
+        return *has;
+    }
+    let has = zip::entries(path).is_ok_and(|all| all.iter().any(|e| history_name(&e.name)));
+    zips.get_or_insert_default().insert(path.to_path_buf(), (len, has));
+    has
+}
+
+/// Reading a `.zip` without unpacking it anywhere: its list of files, and one file's
+/// bytes into memory. Only "stored" and "deflated" files, not split or locked ones nor
+/// ZIP64 (a Spotify export is none of those).
+mod zip {
+    use std::io::{Read, Seek, SeekFrom};
+
+    pub struct Entry {
+        pub name: String,
+        method: u16,
+        flags: u16,
+        crc: u32,
+        packed: u64,
+        pub size: u64,
+        at: u64,
+    }
+
+    fn u16_at(b: &[u8], at: usize) -> u16 {
+        u16::from_le_bytes([b[at], b[at + 1]])
+    }
+
+    fn u32_at(b: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
+    }
+
+    /// Whether a name inside the `.zip` would step outside it if it were unpacked:
+    /// from the root or a drive, or up through "..".
+    pub fn strays(name: &str) -> bool {
+        name.starts_with(['/', '\\']) || name.contains(':') || name.split(['/', '\\']).any(|part| part == "..")
+    }
+
+    /// The files listed in the `.zip`'s central directory.
+    pub fn entries(path: &std::path::Path) -> Result<Vec<Entry>, String> {
+        let bad = || "That .zip couldn't be read".to_owned();
+        let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let len = f.metadata().map_err(|e| e.to_string())?.len();
+        // The end record is in the last 22 bytes, or up to 64 KB before them with a comment.
+        let tail = len.min(22 + 65_535);
+        f.seek(SeekFrom::Start(len - tail)).map_err(|e| e.to_string())?;
+        let mut end = vec![0; tail as usize];
+        f.read_exact(&mut end).map_err(|e| e.to_string())?;
+        let at = (0..end.len().saturating_sub(21)).rev().find(|&i| u32_at(&end, i) == 0x0605_4b50).ok_or_else(bad)?;
+        let (count, size, start) = (u16_at(&end, at + 10), u32_at(&end, at + 12) as u64, u32_at(&end, at + 16) as u64);
+        if count == 0xffff || size == 0xffff_ffff || start == 0xffff_ffff {
+            return Err("That .zip is too big a kind to read (ZIP64)".into());
+        }
+        if start + size > len {
+            return Err(bad());
+        }
+        let mut dir = vec![0; size as usize];
+        f.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+        f.read_exact(&mut dir).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        let mut i = 0;
+        while out.len() < count as usize {
+            if i + 46 > dir.len() || u32_at(&dir, i) != 0x0201_4b50 {
+                return Err(bad());
+            }
+            let (name_len, extra, note) = (u16_at(&dir, i + 28) as usize, u16_at(&dir, i + 30) as usize, u16_at(&dir, i + 32) as usize);
+            let name = dir.get(i + 46..i + 46 + name_len).ok_or_else(bad)?;
+            out.push(Entry {
+                name: String::from_utf8_lossy(name).into_owned(),
+                flags: u16_at(&dir, i + 8),
+                method: u16_at(&dir, i + 10),
+                crc: u32_at(&dir, i + 16),
+                packed: u32_at(&dir, i + 20) as u64,
+                size: u32_at(&dir, i + 24) as u64,
+                at: u32_at(&dir, i + 42) as u64,
+            });
+            i += 46 + name_len + extra + note;
+        }
+        Ok(out)
+    }
+
+    /// One file's text, read into memory and checked against its checksum. At most
+    /// `max` bytes are unpacked, whatever the `.zip` says its size is.
+    pub fn read(path: &std::path::Path, e: &Entry, max: u64) -> Result<String, String> {
+        let bad = || format!("{} in that .zip couldn't be read", e.name);
+        if e.flags & 1 != 0 {
+            return Err(format!("{} in that .zip is locked with a password", e.name));
+        }
+        if e.size > max {
+            return Err(format!("{} in that .zip is too big to be listening history", e.name));
+        }
+        let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut head = [0u8; 30];
+        f.seek(SeekFrom::Start(e.at)).map_err(|e| e.to_string())?;
+        f.read_exact(&mut head).map_err(|_| bad())?;
+        if u32_at(&head, 0) != 0x0403_4b50 {
+            return Err(bad());
+        }
+        f.seek(SeekFrom::Current((u16_at(&head, 26) as u64 + u16_at(&head, 28) as u64) as i64)).map_err(|e| e.to_string())?;
+        let packed = f.take(e.packed);
+        let mut bytes = Vec::new();
+        match e.method {
+            0 => packed.take(max + 1).read_to_end(&mut bytes),
+            8 => flate2::read::DeflateDecoder::new(packed).take(max + 1).read_to_end(&mut bytes),
+            _ => return Err(format!("{} in that .zip is packed in a way noobify doesn't read", e.name)),
+        }
+        .map_err(|_| bad())?;
+        if bytes.len() as u64 > max {
+            return Err(format!("{} in that .zip is too big to be listening history", e.name));
+        }
+        let mut crc = flate2::Crc::new();
+        crc.update(&bytes);
+        if bytes.len() as u64 != e.size || crc.sum() != e.crc {
+            return Err(bad());
+        }
+        String::from_utf8(bytes).map_err(|_| bad())
+    }
+}
+
+/// Each file of listening history in what was picked or dropped, handed to `each`
+/// as its name and its text, one at a time: `.json` files of it, `.zip`s of the
+/// export (read in memory, never unpacked to disk), and folders with either in them,
+/// one or two folders down. Any that can't be read stops it all, so nothing is
+/// imported from half an export.
+fn open_inputs(paths: &[std::path::PathBuf], mut each: impl FnMut(&str, String)) -> Result<usize, String> {
     let mut files = Vec::new();
-    let mut look = vec![(dir.to_path_buf(), 0)];
-    while let Some((at, depth)) = look.pop() {
-        for entry in std::fs::read_dir(&at).map_err(|e| e.to_string())?.flatten() {
-            let (path, name) = (entry.path(), entry.file_name().to_string_lossy().to_lowercase());
-            if path.is_dir() && depth < 2 {
-                look.push((path, depth + 1));
-            } else if name.ends_with(".json") && (name.starts_with("streaming_history_audio") || name.starts_with("streaminghistory") || name.starts_with("endsong")) {
-                files.push(path);
+    for path in paths {
+        if !path.is_dir() {
+            files.push(path.clone());
+            continue;
+        }
+        let mut look = vec![(path.clone(), 0)];
+        while let Some((at, depth)) = look.pop() {
+            for entry in std::fs::read_dir(&at).map_err(|e| e.to_string())?.flatten() {
+                let path = entry.path();
+                if path.is_dir() && depth < 2 {
+                    look.push((path, depth + 1));
+                } else if history_name(&entry.file_name().to_string_lossy()) || is_zip(&path) {
+                    files.push(path);
+                }
             }
         }
     }
-    if files.is_empty() {
-        return Err("No Spotify history in that folder. Unzip Spotify's data export and pick the folder with the Streaming_History_Audio or StreamingHistory files.".into());
-    }
-    let mut seen: HashMap<String, Vec<u64>> = HashMap::new();
-    for p in load() {
-        seen.entry(p.song()).or_default().push(p.at);
-    }
-    let (mut added, mut dupes, mut out) = (0, 0, String::new());
-    for file in files {
-        for play in parse_export(&std::fs::read_to_string(&file).map_err(|e| e.to_string())?) {
-            let times = seen.entry(play.song()).or_default();
-            if times.iter().any(|at| at.abs_diff(play.at) < 600) {
-                dupes += 1;
-                continue;
+    let mut found = 0;
+    for path in files {
+        if is_zip(&path) {
+            let entries = zip::entries(&path)?;
+            if let Some(e) = entries.iter().find(|e| zip::strays(&e.name)) {
+                return Err(format!("That .zip names a file outside itself ({}), so it was left alone", e.name));
             }
-            times.push(play.at);
-            out.push_str(&serde_json::to_string(&play).map_err(|e| e.to_string())?);
-            out.push('\n');
-            added += 1;
+            let wanted: Vec<&zip::Entry> = entries.iter().filter(|e| history_name(&e.name)).collect();
+            if wanted.iter().map(|e| e.size).sum::<u64>() > ZIP_TOTAL_MAX {
+                return Err("That .zip is too big to be Spotify's export".into());
+            }
+            for e in wanted {
+                each(&e.name, zip::read(&path, e, ZIP_ENTRY_MAX)?);
+                found += 1;
+            }
+        } else if history_name(&path.to_string_lossy()) {
+            each(&path.to_string_lossy(), std::fs::read_to_string(&path).map_err(|e| e.to_string())?);
+            found += 1;
         }
+    }
+    Ok(found)
+}
+
+/// Every listen already in the log, to tell a listen coming in from one already here.
+/// A listen from Spotify's export carries its song's link and the second it began, so
+/// the same listen exported again is the same link within five seconds (and a song
+/// played twice in a row is two listens). Any other line (noobify's own record of a
+/// listen, Spotify's recently played, an export line without a link) began at a time
+/// counted another way, so is the same song within ten minutes, by name and artist.
+#[derive(Default)]
+struct Seen {
+    /// Export lines with a link: by link, and by song.
+    exact: HashMap<String, Vec<u64>>,
+    exact_songs: HashMap<String, Vec<u64>>,
+    /// Spotify's recently played: by link, and by song.
+    recent: HashMap<String, Vec<u64>>,
+    recent_songs: HashMap<String, Vec<u64>>,
+    /// Every other line, by song.
+    own: HashMap<String, Vec<u64>>,
+}
+
+impl Seen {
+    fn of(plays: &[Play]) -> Self {
+        let mut seen = Seen::default();
+        plays.iter().for_each(|p| seen.add(p));
+        seen
+    }
+
+    fn linked(p: &Play) -> bool {
+        p.uri.starts_with("spotify:track:")
+    }
+
+    fn add(&mut self, p: &Play) {
+        let (by_link, by_song) = match p.from.as_str() {
+            "spotify-export" if Self::linked(p) => (Some(&mut self.exact), &mut self.exact_songs),
+            "spotify-recent" => (Some(&mut self.recent), &mut self.recent_songs),
+            _ => (None, &mut self.own),
+        };
+        if let Some(by_link) = by_link {
+            by_link.entry(p.uri.clone()).or_default().push(p.at);
+        }
+        by_song.entry(p.song()).or_default().push(p.at);
+    }
+
+    fn near(times: Option<&Vec<u64>>, at: u64, within: u64) -> bool {
+        times.is_some_and(|t| t.iter().any(|t| t.abs_diff(at) <= within))
+    }
+
+    /// Whether a line from Spotify's export is a listen already here.
+    fn has_export(&self, p: &Play) -> bool {
+        let song = p.song();
+        let exported = if Self::linked(p) { Self::near(self.exact.get(&p.uri), p.at, 5) } else { Self::near(self.exact_songs.get(&song), p.at, 600) };
+        exported || Self::near(self.own.get(&song), p.at, 600) || Self::near(self.recent_songs.get(&song), p.at, 600)
+    }
+
+    /// Whether a song from Spotify's recently played is a listen already here.
+    fn has_recent(&self, p: &Play) -> bool {
+        let song = p.song();
+        Self::near(self.recent.get(&p.uri), p.at, 5) || Self::near(self.own.get(&song), p.at, 600) || Self::near(self.exact_songs.get(&song), p.at, 600)
+    }
+}
+
+/// One import or keeping of Spotify's recently played at a time, each reading the log
+/// and adding to it whole.
+static ADDING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Adds lines to the log in one write, after the end of what is there.
+fn append(plays: &[Play]) -> Result<(), String> {
+    if plays.is_empty() {
+        return Ok(());
+    }
+    let mut out = String::new();
+    for play in plays {
+        out.push_str(&serde_json::to_string(play).map_err(|e| e.to_string())?);
+        out.push('\n');
     }
     let _ = std::fs::create_dir_all(config::dir());
     let mut log = std::fs::OpenOptions::new().create(true).append(true).open(file()).map_err(|e| e.to_string())?;
-    log.write_all(out.as_bytes()).map_err(|e| e.to_string())?;
-    Ok((added, dupes))
+    log.write_all(out.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Adds the listening history in Spotify's data export to the log: its `.zip`, its
+/// `.json` files, or a folder with either in it (see `open_inputs`). Read on this PC
+/// only; nothing of it is sent anywhere. Gives how many listens were added and how
+/// many were already there (see `Seen`). Every file is read before anything is
+/// written, and all that is new is written at once, so importing the same export
+/// twice adds nothing the second time and a file that can't be read adds nothing.
+pub fn import_spotify(paths: &[std::path::PathBuf]) -> Result<(usize, usize), String> {
+    let mut plays = Vec::new();
+    let found = open_inputs(paths, |_, text| plays.extend(parse_export(&text)))?;
+    if found == 0 {
+        return Err("No Spotify listening history there. Pick Spotify's data export: its .zip, or the Streaming_History_Audio or StreamingHistory files in it.".into());
+    }
+    // The extended history first: where both kinds have the same listen, its line
+    // (with the song's link) is the one kept.
+    plays.sort_by_key(|p| (!p.uri.starts_with("spotify:track:"), p.at));
+    let _one = crate::lock(&ADDING);
+    let mut seen = Seen::of(&shared());
+    let (mut new, mut dupes) = (Vec::new(), 0);
+    for play in plays {
+        if seen.has_export(&play) {
+            dupes += 1;
+            continue;
+        }
+        seen.add(&play);
+        new.push(play);
+    }
+    append(&new)?;
+    Ok((new.len(), dupes))
+}
+
+/// Keeps Spotify's recently played (songs with when each was played, unix seconds) in
+/// the log, so listening on the account between exports builds up here too. A song
+/// already in the log (see `Seen`) is not added again. Spotify gives no time heard, so
+/// each counts as heard through. Gives how many were added.
+pub fn keep_recent(played: &[(Track, u64)]) -> usize {
+    let _one = crate::lock(&ADDING);
+    let mut seen = Seen::of(&shared());
+    let mut new = Vec::new();
+    for (t, at) in played.iter().filter(|(t, at)| t.uri.starts_with("spotify:track:") && *at > 0 && !t.name.is_empty()) {
+        let play = Play { at: *at, ms: t.duration_ms, uri: t.uri.clone(), name: t.name.clone(), artist: first_artist(t), album: t.album.clone(), art: t.art.clone(), dur: t.duration_ms, from: "spotify-recent".into(), credit: String::new() };
+        if seen.has_recent(&play) {
+            continue;
+        }
+        seen.add(&play);
+        new.push(play);
+    }
+    match append(&new) {
+        Ok(()) => new.len(),
+        Err(_) => 0,
+    }
 }
 
 /// A video titled "Artist - Song (Official Video)" is that song by that artist, not a
@@ -1336,7 +1727,7 @@ impl App {
         }
         let Some(s) = self.stats_sum.as_ref().map(|(_, s)| s.clone()) else { return };
         let (open_day, more, opened) = (self.stats_day, self.stats_more, self.stats_open);
-        let (mut todo, mut pick, mut flip, mut import) = (None, None, None, false);
+        let (mut todo, mut pick, mut flip, mut import) = (None, None, None, None);
         // Every calendar year there is listening from, the newest first.
         let years: Vec<u16> = match (all.first(), all.last()) {
             (Some(a), Some(b)) => (civil(day_of(a.at)).0..=civil(day_of(b.at)).0).rev().take(8).map(|y| y as u16).collect(),
@@ -1359,8 +1750,26 @@ impl App {
                     ui.horizontal(|ui| {
                         let name = if span >= 1000 { format!("Your {span}") } else { "Your listening".to_owned() };
                         ui.label(RichText::new(name).size(26.0).family(theme::bold()).color(p.text));
-                        import = link(ui, "Import Spotify history").then_some(true).unwrap_or(false);
+                        if link(ui, "Import Spotify history…") {
+                            ui.data_mut(|d| *d.get_temp_mut_or_default::<bool>(egui::Id::unique("stats-import")) ^= true);
+                        }
                     });
+                    // Spotify's data export, as a file or as the folder it was unzipped to.
+                    if ui.data(|d| d.get_temp::<bool>(egui::Id::unique("stats-import"))).unwrap_or(false) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+                            if chip(ui, "Pick the .zip or .json files", true) {
+                                import = Some(HistoryFrom::Files);
+                            }
+                            if chip(ui, "Pick a folder", false) {
+                                import = Some(HistoryFrom::Folder);
+                            }
+                            ui.label(RichText::new("Your Spotify data export, or drop it on the window. Read on this PC, never uploaded.").size(12.0).color(p.dim));
+                        });
+                        if import.is_some() {
+                            ui.data_mut(|d| d.insert_temp(egui::Id::unique("stats-import"), false));
+                        }
+                    }
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
@@ -1634,20 +2043,8 @@ impl App {
             });
         });
 
-        if import && !self.demo {
-            // Spotify's own record of past years, from its "Download your data" export.
-            let (tx, wake) = (self.tx.clone(), ui.ctx().clone());
-            crate::pool::spawn(move || {
-                let Some(dir) = rfd::FileDialog::new().set_title("Pick the unzipped folder of Spotify's data export").pick_folder() else { return };
-                let said = match import_spotify(&dir) {
-                    Ok((0, 0)) => "No songs were found in those files".to_owned(),
-                    Ok((added, 0)) => format!("Imported {added} listens from Spotify"),
-                    Ok((added, dupes)) => format!("Imported {added} listens from Spotify; {dupes} were already here"),
-                    Err(e) => e,
-                };
-                let _ = tx.send(crate::Msg::StatsChanged(said));
-                wake.request_repaint();
-            });
+        if let Some(from) = import {
+            self.import_history(ui.ctx(), from);
         }
         if let Some(span) = pick {
             (self.stats_span, self.stats_day, self.stats_open) = (span, None, 0);
@@ -1674,6 +2071,44 @@ impl App {
             }
             None => {}
         }
+    }
+}
+
+/// Where Spotify's data export to import comes from.
+pub(crate) enum HistoryFrom {
+    /// Its `.zip` or `.json` files, picked.
+    Files,
+    /// The folder it was unzipped to, picked.
+    Folder,
+    /// Dropped on the window (see `is_history_drop`).
+    Dropped(Vec<std::path::PathBuf>),
+}
+
+impl App {
+    /// Imports Spotify's own record of past years, from its "Download your data"
+    /// export (see `import_spotify`), off the main thread, and says how it went.
+    pub(crate) fn import_history(&self, ctx: &egui::Context, from: HistoryFrom) {
+        if self.demo {
+            return;
+        }
+        let (tx, wake) = (self.tx.clone(), ctx.clone());
+        crate::pool::spawn(move || {
+            let paths = match from {
+                HistoryFrom::Files => rfd::FileDialog::new().set_title("Pick Spotify's data export: its .zip, or its listening history files").add_filter("Spotify data export", &["zip", "json"]).pick_files(),
+                HistoryFrom::Folder => rfd::FileDialog::new().set_title("Pick the unzipped folder of Spotify's data export").pick_folder().map(|dir| vec![dir]),
+                HistoryFrom::Dropped(paths) => Some(paths),
+            };
+            let Some(paths) = paths else { return };
+            let said = match import_spotify(&paths) {
+                Ok((0, 0)) => "No songs were found in those files".to_owned(),
+                Ok((0, dupes)) => format!("All {dupes} listens from Spotify were already here"),
+                Ok((added, 0)) => format!("Imported {added} listens from Spotify"),
+                Ok((added, dupes)) => format!("Imported {added} listens from Spotify; {dupes} were already here"),
+                Err(e) => e,
+            };
+            let _ = tx.send(crate::Msg::StatsChanged(said));
+            wake.request_repaint();
+        });
     }
 }
 
@@ -1778,5 +2213,250 @@ mod tests {
         assert_eq!(length(20_000), "1 min");
         assert_eq!(length(7_200_000), "2 h");
         assert_eq!(length(7_500_000), "2 h 5 min");
+    }
+
+    /// A run of its own (see `limits::Tag::run`), so its log is its own.
+    fn own_run<R>(f: impl FnOnce(&std::path::Path) -> R) -> R {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let run = (nanos & 0xffff_ffff_0000) | 0x8000 | NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::limits::with_tag(crate::limits::Tag { run, ..Default::default() }, || {
+            let dir = config::dir().join(format!("import-test-{run}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let out = f(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_file(file());
+            out
+        })
+    }
+
+    fn lines() -> usize {
+        std::fs::read_to_string(file()).unwrap_or_default().lines().count()
+    }
+
+    /// A `.zip` of these files: (name, bytes, deflated, the size it claims when not its own).
+    fn zip_of(files: &[(&str, &[u8], bool, Option<u32>)]) -> Vec<u8> {
+        let (mut out, mut dir) = (Vec::new(), Vec::new());
+        for (name, bytes, deflated, claims) in files {
+            let packed = if *deflated {
+                let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                e.write_all(bytes).unwrap();
+                e.finish().unwrap()
+            } else {
+                bytes.to_vec()
+            };
+            let mut crc = flate2::Crc::new();
+            crc.update(bytes);
+            let (method, size, at) = (if *deflated { 8u16 } else { 0 }, claims.unwrap_or(bytes.len() as u32), out.len() as u32);
+            let common = |b: &mut Vec<u8>| {
+                for x in [&20u16.to_le_bytes()[..], &0u16.to_le_bytes(), &method.to_le_bytes(), &0u32.to_le_bytes(), &crc.sum().to_le_bytes(), &(packed.len() as u32).to_le_bytes(), &size.to_le_bytes(), &(name.len() as u16).to_le_bytes(), &0u16.to_le_bytes()] {
+                    b.extend_from_slice(x);
+                }
+            };
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            common(&mut out);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&packed);
+            dir.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            dir.extend_from_slice(&20u16.to_le_bytes());
+            common(&mut dir);
+            for x in [&0u16.to_le_bytes()[..], &0u16.to_le_bytes(), &0u16.to_le_bytes(), &0u32.to_le_bytes(), &at.to_le_bytes()] {
+                dir.extend_from_slice(x);
+            }
+            dir.extend_from_slice(name.as_bytes());
+        }
+        let start = out.len() as u32;
+        out.extend_from_slice(&dir);
+        for x in [&0x0605_4b50u32.to_le_bytes()[..], &0u16.to_le_bytes(), &0u16.to_le_bytes(), &(files.len() as u16).to_le_bytes(), &(files.len() as u16).to_le_bytes(), &(dir.len() as u32).to_le_bytes(), &start.to_le_bytes(), &0u16.to_le_bytes()] {
+            out.extend_from_slice(x);
+        }
+        out
+    }
+
+    const EXTENDED: &str = r#"[
+        {"ts":"2023-05-01T12:34:56Z","platform":"windows","ms_played":200000,"conn_country":"NL","ip_addr":"203.0.113.7","master_metadata_track_name":"Say So","master_metadata_album_artist_name":"Doja Cat","master_metadata_album_album_name":"Hot Pink","spotify_track_uri":"spotify:track:3Dv1eDb0MEgF93GpLXlucZ","incognito_mode":false},
+        {"ts":"2023-05-01T12:38:20Z","platform":"windows","ms_played":200000,"conn_country":"NL","ip_addr":"203.0.113.7","master_metadata_track_name":"Say So","master_metadata_album_artist_name":"Doja Cat","master_metadata_album_album_name":"Hot Pink","spotify_track_uri":"spotify:track:3Dv1eDb0MEgF93GpLXlucZ","incognito_mode":false},
+        {"ts":"2023-05-01T13:00:00Z","ms_played":900000,"master_metadata_track_name":null,"master_metadata_album_artist_name":null,"episode_name":"A podcast","spotify_episode_uri":"spotify:episode:x"},
+        {"ts":"2023-05-01T13:05:00Z","ms_played":240000,"master_metadata_track_name":"Blinding Lights","master_metadata_album_artist_name":"The Weeknd","spotify_track_uri":"spotify:track:0VjIjW4GlUZAMYd2vXMi3b","incognito_mode":true},
+        {"ts":"2023-05-01T13:10:00Z","ms_played":29999,"master_metadata_track_name":"Levitating","master_metadata_album_artist_name":"Dua Lipa","spotify_track_uri":"spotify:track:39LLxExYz6ewLAcYrzQQyP"},
+        {"ts":"2023-05-01T13:20:00Z","ms_played":30000,"master_metadata_track_name":"Levitating","master_metadata_album_artist_name":"Dua Lipa","spotify_track_uri":"spotify:track:39LLxExYz6ewLAcYrzQQyP"}
+    ]"#;
+
+    /// The same afternoon in the account data's shorter history: no links, to the minute.
+    const ACCOUNT: &str = r#"[
+        {"endTime":"2023-05-01 12:34","artistName":"Doja Cat","trackName":"Say So","msPlayed":200000},
+        {"endTime":"2023-05-02 09:00","artistName":"Common","trackName":"GO!","msPlayed":180000},
+        {"endTime":"2023-05-02 10:00","artistName":"","trackName":"","msPlayed":180000}
+    ]"#;
+
+    /// What each kind of export holds is read by its own rules: a private session, a
+    /// podcast and a listen under thirty seconds are left out (29 999 ms is, 30 000 ms
+    /// isn't), and nothing of where it was played from is kept.
+    #[test]
+    fn extended_and_account_exports_are_read_by_the_rules() {
+        let plays = parse_export(EXTENDED);
+        let got: Vec<(&str, u32)> = plays.iter().map(|p| (p.name.as_str(), p.ms)).collect();
+        assert_eq!(got, [("Say So", 200_000), ("Say So", 200_000), ("Levitating", 30_000)]);
+        assert!(plays.iter().all(|p| p.from == "spotify-export" && p.uri.starts_with("spotify:track:")));
+        let kept: String = plays.iter().map(|p| serde_json::to_string(p).unwrap()).collect();
+        assert!(!kept.contains("203.0.113.7") && !kept.contains("NL") && !kept.contains("windows"), "{kept}");
+        let basic = parse_export(ACCOUNT);
+        assert_eq!(basic.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Say So", "GO!"]);
+        assert!(basic[0].uri.starts_with("import:"));
+        assert!(parse_export("not json").is_empty());
+    }
+
+    /// A `.zip` straight from Spotify is read in memory at any depth, only its
+    /// listening history; importing it again adds nothing; and where both kinds hold
+    /// the same listen, it is kept once.
+    #[test]
+    fn a_zip_of_the_export_is_imported_once_whatever_its_depth() {
+        own_run(|dir| {
+            let zip = dir.join("my_spotify_data.zip");
+            let profile = br#"{"username":"someone","country":"NL"}"#;
+            std::fs::write(
+                &zip,
+                zip_of(&[
+                    ("Spotify Extended Streaming History/Streaming_History_Audio_2023.json", EXTENDED.as_bytes(), true, None),
+                    ("Spotify Account Data/deeper/StreamingHistory_music_0.json", ACCOUNT.as_bytes(), false, None),
+                    ("Spotify Account Data/Userdata.json", profile, true, None),
+                ]),
+            )
+            .unwrap();
+            assert!(is_history_drop(&zip));
+            // Say So twice (two real listens three minutes apart), Levitating, and GO!:
+            // the account data's Say So is the extended history's first.
+            assert_eq!(import_spotify(std::slice::from_ref(&zip)).unwrap(), (4, 1));
+            assert_eq!(lines(), 4);
+            assert_eq!(import_spotify(std::slice::from_ref(&zip)).unwrap(), (0, 5));
+            assert_eq!(lines(), 4);
+            // The same files unzipped, dropped as `.json` or picked as a folder: already here.
+            let json = dir.join("Streaming_History_Audio_2023.json");
+            std::fs::write(&json, EXTENDED).unwrap();
+            assert!(is_history_drop(&json));
+            assert_eq!(import_spotify(&[json]).unwrap(), (0, 3));
+            assert_eq!(import_spotify(&[dir.to_path_buf()]).unwrap(), (0, 8));
+            // Nothing else is taken for it.
+            let other = dir.join("noobify-playlist.json");
+            std::fs::write(&other, "[]").unwrap();
+            assert!(!is_history_drop(&other));
+            let plain = dir.join("photos.zip");
+            std::fs::write(&plain, zip_of(&[("Userdata.json", profile, false, None)])).unwrap();
+            assert!(!is_history_drop(&plain));
+            assert!(import_spotify(&[plain, other]).is_err());
+        });
+    }
+
+    /// A `.zip` naming a file outside itself, one too big, or one that can't be read
+    /// whole is refused, and nothing of it is imported, not even its good files.
+    #[test]
+    fn a_zip_that_reaches_outside_or_is_too_big_imports_nothing() {
+        own_run(|dir| {
+            let good = ("Spotify Extended Streaming History/Streaming_History_Audio_2023.json", EXTENDED.as_bytes(), true, None);
+            let cases: [(&str, Vec<u8>); 5] = [
+                ("slip", zip_of(&[good, ("../../Streaming_History_Audio_2024.json", EXTENDED.as_bytes(), true, None)])),
+                ("rooted", zip_of(&[good, ("/Windows/Streaming_History_Audio_2024.json", EXTENDED.as_bytes(), true, None)])),
+                ("huge", zip_of(&[good, ("Streaming_History_Audio_2024.json", EXTENDED.as_bytes(), true, Some(ZIP_ENTRY_MAX as u32 + 1))])),
+                ("lying", zip_of(&[good, ("Streaming_History_Audio_2024.json", EXTENDED.as_bytes(), true, Some(10))])),
+                ("all too big", zip_of(&(0..6).map(|_| ("x/StreamingHistory_music_0.json", ACCOUNT.as_bytes(), false, Some(190 * 1024 * 1024))).collect::<Vec<_>>())),
+            ];
+            for (what, bytes) in cases {
+                let zip = dir.join(format!("{}.zip", what.replace(' ', "-")));
+                std::fs::write(&zip, bytes).unwrap();
+                assert!(import_spotify(&[zip]).is_err(), "{what}");
+                assert_eq!(lines(), 0, "{what}");
+            }
+            assert!(zip::strays("a/../b.json") && zip::strays("C:/x.json") && zip::strays("\\x.json"));
+            assert!(!zip::strays("Spotify Account Data/StreamingHistory_music_0.json"));
+            // Unpacked, a file is never let grow past its limit.
+            let zip = dir.join("big.zip");
+            std::fs::write(&zip, zip_of(&[good])).unwrap();
+            let entries = zip::entries(&zip).unwrap();
+            assert!(zip::read(&zip, &entries[0], 100).is_err());
+            assert!(zip::read(&zip, &entries[0], ZIP_ENTRY_MAX).is_ok_and(|text| text == EXTENDED));
+        });
+    }
+
+    /// A listen exported with its song's link is the same listen within five seconds
+    /// of that link; any other line, noobify's own or one without a link, is the same
+    /// song within ten minutes.
+    #[test]
+    fn the_same_listen_is_told_from_another_one() {
+        let at = 1_700_000_000;
+        let exported = |uri: &str, at: u64| Play { at, ms: 200_000, uri: uri.into(), name: "Say So".into(), artist: "Doja Cat".into(), from: "spotify-export".into(), ..Default::default() };
+        let seen = Seen::of(&[exported("spotify:track:a", at)]);
+        assert!(seen.has_export(&exported("spotify:track:a", at + 5)));
+        assert!(!seen.has_export(&exported("spotify:track:a", at + 6)));
+        assert!(!seen.has_export(&exported("spotify:track:a", at - 200)));
+        // No link: by song.
+        assert!(seen.has_export(&exported("import:doja cat:say so", at + 590)));
+        // Played in noobify, from YouTube: by song.
+        let own = Play { at, ms: 200_000, uri: "youtube:pok8H_KF1FA".into(), name: "Say So".into(), artist: "Doja Cat".into(), ..Default::default() };
+        let seen = Seen::of(&[own]);
+        assert!(seen.has_export(&exported("spotify:track:a", at + 590)));
+        assert!(!seen.has_export(&exported("spotify:track:a", at + 700)));
+    }
+
+    /// The log is read once, kept while it stands, and read again once it changes.
+    #[test]
+    fn the_log_is_read_again_only_once_it_changes() {
+        own_run(|_| {
+            assert!(shared().is_empty());
+            note(&Track { uri: "spotify:track:3Dv1eDb0MEgF93GpLXlucZ".into(), name: "Say So".into(), artists: "Doja Cat".into(), duration_ms: 200_000, ..Default::default() }, 1_700_000_000, 200_000);
+            let (a, b) = (shared(), shared());
+            assert!(std::sync::Arc::ptr_eq(&a, &b) && a.len() == 1);
+            note(&Track { uri: "youtube:fHI8X4OXluQ".into(), name: "Blinding Lights".into(), artists: "The Weeknd".into(), duration_ms: 200_000, ..Default::default() }, 1_700_000_300, 200_000);
+            let c = shared();
+            assert!(!std::sync::Arc::ptr_eq(&a, &c));
+            assert_eq!(c.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Say So", "Blinding Lights"]);
+            assert_eq!(load().len(), 2);
+            // Rewritten to the same length: still read again.
+            let text = std::fs::read_to_string(file()).unwrap().replace("Say So", "Say No");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(file(), text).unwrap();
+            assert_eq!(shared()[0].name, "Say No");
+        });
+    }
+
+    /// The taste of the whole log: by how much each artist was heard, not how lately;
+    /// an artist heard once, or for less than five minutes in all, is not taste.
+    #[test]
+    fn the_whole_log_gives_a_taste() {
+        own_run(|_| {
+            let mut log = Vec::new();
+            let mut play = |name: &str, artist: &str, at: u64, ms: u32| log.push(Play { at, ms, uri: format!("import:{artist}:{name}"), name: name.into(), artist: artist.into(), from: "spotify-export".into(), ..Default::default() });
+            for i in 0..30 {
+                play("Smooth Operator", "Sade", 1_500_000_000 + i * 600, 240_000);
+            }
+            for i in 0..5 {
+                play("Get Lucky", "Daft Punk", 1_600_000_000 + i * 600, 240_000);
+            }
+            play("Hello", "Adele", 1_600_100_000, 290_000);
+            play("Shake It Off", "Taylor Swift", 1_600_200_000, 20_000);
+            play("Shake It Off", "Taylor Swift", 1_600_300_000, 20_000);
+            append(&log).unwrap();
+            let seed = taste_seed(10);
+            assert_eq!(seed.iter().map(|(a, _)| a.as_str()).collect::<Vec<_>>(), ["Sade", "Daft Punk"]);
+            assert_eq!(seed[0].1, 1.0);
+            assert!((seed[1].1 - (5.0f32 / 30.0).sqrt()).abs() < 1e-4);
+            assert_eq!(taste_seed(1).len(), 1);
+        });
+    }
+
+    /// Spotify's recently played is kept once, however often it is asked for, and a
+    /// song noobify itself logged is not added again.
+    #[test]
+    fn spotify_s_recently_played_is_kept_once() {
+        own_run(|_| {
+            let song = |uri: &str, name: &str, artist: &str| Track { uri: uri.into(), name: name.into(), artists: artist.into(), duration_ms: 200_000, ..Default::default() };
+            let (say_so, lights) = (song("spotify:track:3Dv1eDb0MEgF93GpLXlucZ", "Say So", "Doja Cat"), song("spotify:track:0VjIjW4GlUZAMYd2vXMi3b", "Blinding Lights", "The Weeknd"));
+            note(&lights, 1_700_000_000, 200_000);
+            let recent = vec![(say_so.clone(), 1_700_001_000), (say_so.clone(), 1_700_000_800), (lights.clone(), 1_700_000_200), (song("youtube:x", "Elsewhere", "X"), 1_700_000_100), (say_so.clone(), 0)];
+            assert_eq!(keep_recent(&recent), 2);
+            assert_eq!(keep_recent(&recent), 0);
+            let kept: Vec<(String, u64)> = shared().iter().filter(|p| p.from == "spotify-recent").map(|p| (p.name.clone(), p.at)).collect();
+            assert_eq!(kept, [("Say So".to_owned(), 1_700_000_800), ("Say So".to_owned(), 1_700_001_000)]);
+            assert_eq!(lines(), 3);
+        });
     }
 }

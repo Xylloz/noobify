@@ -29,6 +29,9 @@ sha2 = "0.10"
 tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 getrandom = "0.2"
+# Reads Spotify's data export from its .zip, in memory (see `stats::zip`). Already in
+# the build: librespot uses it.
+flate2 = "1.1"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 ureq = { version = "3.5.2", features = ["json"] }
 lofty = "0.25.5"

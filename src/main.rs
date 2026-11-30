@@ -3442,6 +3442,10 @@ impl App {
                         // What was played in noobify itself, on either service, decides what is
                         // suggested; Spotify's own list only stands in before anything was.
                         let spotify_recent = api.recently_played().unwrap_or_default();
+                        // Kept in the listening stats too, so what is played on the account
+                        // elsewhere builds up here between Spotify's data exports.
+                        crate::stats::keep_recent(&spotify_recent);
+                        let spotify_recent: Vec<Track> = spotify_recent.into_iter().map(|(t, _)| t).collect();
                         let recent_cards = distinct_albums(&spotify_recent);
                         send(Msg::Tiles(id, quick(&recent_cards)));
                         send(Msg::Recent(spotify_recent.clone()));
