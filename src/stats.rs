@@ -269,6 +269,71 @@ fn seed_of(plays: &[Play]) -> Vec<(String, f32)> {
     all.into_iter().map(|(name, w)| (name, (w / most).sqrt())).collect()
 }
 
+/// How far back Home's "On repeat" looks: the last four weeks, six months, or all of it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Window {
+    Weeks4,
+    #[default]
+    Months6,
+    All,
+}
+
+impl Window {
+    pub const ALL: [Window; 3] = [Window::Weeks4, Window::Months6, Window::All];
+
+    /// What its pill says.
+    pub fn label(self) -> &'static str {
+        match self {
+            Window::Weeks4 => "4 Weeks",
+            Window::Months6 => "6 Months",
+            Window::All => "All Time",
+        }
+    }
+
+    /// Spotify's name for the same stretch (`Api::top_tracks_in`).
+    pub fn spotify_range(self) -> &'static str {
+        match self {
+            Window::Weeks4 => "short_term",
+            Window::Months6 => "medium_term",
+            Window::All => "long_term",
+        }
+    }
+
+    /// The first second it takes in, for a clock at `now`.
+    fn since(self, now: u64) -> u64 {
+        match self {
+            Window::Weeks4 => now.saturating_sub(28 * 86_400),
+            Window::Months6 => now.saturating_sub(180 * 86_400),
+            Window::All => 0,
+        }
+    }
+}
+
+/// The listens a ranking counts: those heard 30 s or more, by an artist with a name.
+fn counted(p: &Play) -> bool {
+    p.ms >= IMPORT_MIN_MS && p.artist.trim().len() > 2
+}
+
+/// The songs played most within `w` of `now`, the most first (ties by name), each with
+/// what its listens count for (`Play::weight`). One song played from YouTube and from
+/// Spotify is one song (`Play::song`), shown as its latest listen has it. A line Apple's
+/// library gave counts its last play only.
+pub fn top_tracks_in(plays: &[Play], now: u64, w: Window, limit: usize) -> Vec<(Track, f32)> {
+    let since = w.since(now);
+    // By the song: (its latest listen, the weight so far).
+    let mut sums: HashMap<String, (&Play, f32)> = HashMap::new();
+    for p in plays.iter().filter(|p| p.at >= since && counted(p)) {
+        let e = sums.entry(p.song()).or_insert((p, 0.0));
+        if p.at >= e.0.at {
+            e.0 = p;
+        }
+        e.1 += p.weight();
+    }
+    let mut all: Vec<(&Play, f32)> = sums.into_values().collect();
+    all.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.song().cmp(&b.0.song())));
+    all.into_iter().take(limit).map(|(p, w)| (p.track(), w)).collect()
+}
+
 /// When each song was last played, by uri and by its name and artist (so a song played
 /// from YouTube counts for the same song on Spotify): read from the log once, and again
 /// only once the log has grown.
@@ -2307,6 +2372,58 @@ mod tests {
 
     fn listen(uri: &str, name: &str, artist: &str, credit: &str) -> Play {
         Play { uri: uri.into(), name: name.into(), artist: artist.into(), credit: credit.into(), ..Default::default() }
+    }
+
+    /// A song heard through (`dur` 200 s) at `at`.
+    fn heard_at(uri: &str, name: &str, artist: &str, at: u64) -> Play {
+        Play { at, ms: 200_000, dur: 200_000, ..listen(uri, name, artist, "") }
+    }
+
+    /// Home's "On repeat" from this PC's log: four weeks, six months and all time each
+    /// take in only their stretch; one song played from YouTube and Spotify is one song
+    /// (its listens added up); too short a listen and a nameless artist don't count.
+    #[test]
+    fn top_in_windows_28_180_all_use_weight_and_merge_same_song_across_sources() {
+        let day = 86_400;
+        let now = 1_000 * day;
+        let plays = vec![
+            heard_at("spotify:track:a", "Alpha", "Artist One", now - 400 * day),
+            heard_at("spotify:track:a", "Alpha", "Artist One", now - 390 * day),
+            heard_at("spotify:track:a", "Alpha", "Artist One", now - 380 * day),
+            heard_at("spotify:track:b", "Beta", "Artist Two", now - 100 * day),
+            heard_at("youtube:bbb", "beta", "artist two", now - 90 * day),
+            heard_at("spotify:track:c", "Gamma", "Artist Three", now - 3 * day),
+            Play { ms: 10_000, ..heard_at("spotify:track:d", "Delta", "Artist Four", now - day) },
+            heard_at("spotify:track:e", "Epsilon", "Xy", now - day),
+        ];
+        let names = |w: Window| top_tracks_in(&plays, now, w, 10).into_iter().map(|(t, _)| t.name).collect::<Vec<_>>();
+        assert_eq!(names(Window::Weeks4), ["Gamma"]);
+        // Beta twice (once from YouTube) outranks Gamma once.
+        assert_eq!(names(Window::Months6), ["beta", "Gamma"]);
+        assert_eq!(names(Window::All), ["Alpha", "beta", "Gamma"]);
+        let beta = top_tracks_in(&plays, now, Window::Months6, 10);
+        assert!((beta[0].1 - 2.0).abs() < 1e-4, "two listens heard through: {}", beta[0].1);
+        // Shown as its latest listen has it.
+        assert_eq!(beta[0].0.uri, "youtube:bbb");
+        assert_eq!(top_tracks_in(&plays, now, Window::All, 1).len(), 1);
+        // The ties go by name, the same every time.
+        let tie = vec![heard_at("u:2", "Zed", "Artist A", now), heard_at("u:1", "Abe", "Artist B", now)];
+        assert_eq!(top_tracks_in(&tie, now, Window::Weeks4, 5).into_iter().map(|t| t.0.name).collect::<Vec<_>>(), ["Abe", "Zed"]);
+    }
+
+    /// An empty log, or a clock before every listen, gives nothing and never panics.
+    #[test]
+    fn top_in_empty_log_gives_nothing_and_never_panics() {
+        for w in Window::ALL {
+            assert!(top_tracks_in(&[], 0, w, 10).is_empty());
+            assert!(top_tracks_in(&[], u64::MAX, w, 10).is_empty());
+        }
+        let plays = vec![heard_at("spotify:track:a", "Alpha", "Artist One", 5)];
+        assert_eq!(top_tracks_in(&plays, 0, Window::Weeks4, 10).len(), 1);
+        assert!(top_tracks_in(&plays, 0, Window::All, 0).is_empty());
+        assert_eq!(Window::default(), Window::Months6);
+        assert_eq!(Window::Weeks4.spotify_range(), "short_term");
+        assert_eq!(Window::All.spotify_range(), "long_term");
     }
 
     /// "Tyler, The Creator" is one artist wherever the song came from, while two

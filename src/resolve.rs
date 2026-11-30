@@ -297,6 +297,7 @@ pub fn save(imported: Imported) -> Result<Saved, String> {
     for list in lists.into_iter().filter(|l| !l.songs.is_empty()) {
         let name = if list.name.trim().is_empty() { "Imported playlist".to_owned() } else { list.name.trim().to_owned() };
         let id = own_named(&name).unwrap_or_else(|| crate::library::create(&name).id);
+        crate::library::mark_imported(&id);
         let tracks: Vec<Track> = list.songs.iter().map(track_for).collect();
         saved.matched += tracks.iter().filter(|t| !is_named(&t.uri)).count();
         saved.songs += tracks.len();

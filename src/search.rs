@@ -465,6 +465,267 @@ pub fn subtitle(found: &Songs, artist: Option<&Card>) -> String {
     }
 }
 
+/// What a search's top result can be.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Kind4 {
+    Artist,
+    Album,
+    Song,
+    Playlist,
+}
+
+/// One thing a search found that could be its top result: from the answers already in
+/// (the top cards, the songs, the listener's own playlists), never asked for anew.
+#[derive(Clone, Debug)]
+pub struct Cand {
+    pub kind: Kind4,
+    pub name: String,
+    /// Whose it is (an album's or a song's artist); empty for an artist.
+    pub by: String,
+    pub place: crate::arrange::Place,
+    /// Its place in its own source's answer (for a top card, its place among those).
+    pub rank: u8,
+    /// The artist the search names, spelled as it is and known to a record service
+    /// (`Meant::exact && on_record`, as `top_cards` takes them).
+    pub exact_named: bool,
+    /// The listener's own: a file on this PC, a song liked or kept, a playlist made here.
+    pub in_library: bool,
+    /// One of `top_cards`' cards.
+    pub top: bool,
+}
+
+/// How well `q` names a thing called `name` (by `by`), 0 to 100: spelled as it is (or,
+/// for an album, with its artist), the start of it, every word of it somewhere in the
+/// name or whose it is, close to it word for word (`catalog::near`), or not at all.
+pub fn text_match(q: &str, kind: Kind4, name: &str, by: &str) -> i32 {
+    let (want, have) = (lyrics::norm(q), lyrics::norm(name));
+    if want.is_empty() || have.is_empty() {
+        return 0;
+    }
+    let album = kind == Kind4::Album && album_exact(q, &Card { name: name.to_owned(), sub: by.to_owned(), ..Default::default() });
+    let artist = kind == Kind4::Artist && name_key(q) == name_key(name) && !name_key(q).is_empty();
+    if have == want || album || artist {
+        return 100;
+    }
+    if have.starts_with(&want) {
+        return 70;
+    }
+    let words: Vec<String> = q.split_whitespace().map(lyrics::norm).filter(|w| !w.is_empty()).collect();
+    let all = format!("{have}{}", lyrics::norm(by));
+    if !words.is_empty() && words.iter().all(|w| all.contains(w.as_str())) {
+        return 50;
+    }
+    let theirs: Vec<String> = format!("{name} {by}").split_whitespace().map(lyrics::norm).filter(|w| !w.is_empty()).collect();
+    if !words.is_empty() && words.iter().all(|w| w.chars().count() >= 4 && theirs.iter().any(|t| catalog::near(w, t))) {
+        return 30;
+    }
+    0
+}
+
+/// How sure a candidate is, the surest highest (see `top_result`).
+fn score(q: &str, c: &Cand) -> i32 {
+    use crate::arrange::Place;
+    let text = text_match(q, c.kind, &c.name, &c.by);
+    if text == 0 {
+        return 0;
+    }
+    let kind = match c.kind {
+        Kind4::Artist if text == 100 => 10,
+        Kind4::Album if text >= 70 => 8,
+        Kind4::Song => 6,
+        Kind4::Playlist => 4,
+        _ => 0,
+    };
+    let trust = if c.in_library || c.place == Place::Local {
+        6
+    } else if matches!(c.place, Place::Spotify | Place::Release) {
+        4
+    } else {
+        0
+    };
+    text + kind + trust + 5i32.saturating_sub(c.rank as i32).max(0) + if c.exact_named { 8 } else { 0 }
+}
+
+/// Which of the sources is trusted first when all else is even.
+fn place_order(p: crate::arrange::Place) -> u8 {
+    use crate::arrange::Place;
+    match p {
+        Place::Local => 0,
+        Place::Spotify => 1,
+        Place::Release => 2,
+        Place::YouTube => 3,
+        Place::SoundCloud => 4,
+    }
+}
+
+/// The search's top result among `c`, by its index: pure, the same for the same answers
+/// however they are ordered. When `top_cards` gave cards (the album and artist the search
+/// names), it is the first of those, as the page always led with, unless the listener
+/// has a playlist named exactly as the search and the card is not. Otherwise the surest
+/// of the rest (see `score`): spelled as searched beats the start of the name beats every
+/// word in it; then an artist before an album, a song, a playlist; then Local, Spotify,
+/// the catalogue, YouTube, SoundCloud; then each source's own order. Nothing that doesn't
+/// match the search at all (`text_match` 0) is ever the top result.
+pub fn top_result(q: &str, c: &[Cand]) -> Option<usize> {
+    let own = c.iter().enumerate().filter(|(_, x)| x.kind == Kind4::Playlist && x.in_library && text_match(q, x.kind, &x.name, &x.by) == 100).min_by(|a, b| a.1.name.cmp(&b.1.name).then(a.0.cmp(&b.0))).map(|(i, _)| i);
+    let card = c.iter().enumerate().filter(|(_, x)| x.top).min_by_key(|(i, x)| (x.rank, *i)).map(|(i, _)| i);
+    if let Some(i) = card {
+        let named = text_match(q, c[i].kind, &c[i].name, &c[i].by) == 100;
+        return if named { Some(i) } else { own.or(Some(i)) };
+    }
+    c.iter()
+        .enumerate()
+        .map(|(i, x)| (i, x, score(q, x)))
+        .filter(|(_, _, s)| *s > 0)
+        .min_by(|a, b| b.2.cmp(&a.2).then(a.1.kind.cmp(&b.1.kind)).then(place_order(a.1.place).cmp(&place_order(b.1.place))).then(a.1.rank.cmp(&b.1.rank)).then(a.1.name.cmp(&b.1.name)).then(a.1.by.cmp(&b.1.by)).then(a.0.cmp(&b.0)))
+        .map(|(i, _, _)| i)
+}
+
+/// Whether the top result, as it stands, may still give way once to an artist only
+/// SoundCloud knows (as `soundcloud_late` lets one join the cards): only when it isn't
+/// named exactly by the search. After that it stays, so it never flickers.
+pub fn hero_may_change(q: &str, current: Option<&Cand>) -> bool {
+    current.is_none_or(|c| text_match(q, c.kind, &c.name, &c.by) < 100)
+}
+
+/// An upload (YouTube's or SoundCloud's) the search names strongly: its title holds
+/// every word of it, or it is by the artist the search names (`named`).
+pub fn strong_non_catalogue(q: &str, t: &Track, named: Option<&str>) -> bool {
+    text_match(q, Kind4::Song, &t.name, &t.artists) >= 50 || named.is_some_and(|n| !name_key(n).is_empty() && name_key(channel_name(&t.artists.split([',', '&']).next().unwrap_or_default())) == name_key(n))
+}
+
+/// Whether two songs are one: alike by title, lead artist and length (within 2 s, as the
+/// search keeps one of a song's editions), or an upload of that very record.
+fn one_song(a: &Track, b: &Track) -> bool {
+    use crate::arrange::Place;
+    let alike = lyrics::norm(&a.name) == lyrics::norm(&b.name) && crate::lead_artist(a) == crate::lead_artist(b) && a.duration_ms.abs_diff(b.duration_ms) <= 2000;
+    let upload = |t: &Track| matches!(Place::of(&t.uri), Place::YouTube | Place::SoundCloud);
+    alike || a.uri == b.uri || (upload(b) && !upload(a) && youtube::same_recording(a, b)) || (upload(a) && !upload(b) && youtube::same_recording(b, a))
+}
+
+/// The search's "Songs" beside its top result: `n` songs from everywhere at once. The
+/// first four as the search orders them (records first, see `order`); then the surest
+/// upload found beyond those (SoundCloud's first, else YouTube's: see
+/// `strong_non_catalogue`); then the best of the listener's own (`library`, as
+/// `on_this_pc` gives them); and whatever room is left from the search's order. One song
+/// once, wherever it is from. Nothing is asked of any service.
+pub fn blend_top_songs(q: &str, tracks: &[Track], library: &[Track], named: Option<&str>, n: usize) -> Vec<Track> {
+    use crate::arrange::Place;
+    let mut out: Vec<Track> = Vec::new();
+    let mut taken = vec![false; tracks.len()];
+    let fits = |out: &Vec<Track>, t: &Track| !t.unloaded() && !out.iter().any(|o| one_song(o, t));
+    for (i, t) in tracks.iter().enumerate() {
+        if out.len() >= n.min(4) {
+            break;
+        }
+        if fits(&out, t) {
+            out.push(t.clone());
+            taken[i] = true;
+        }
+    }
+    if out.len() < n {
+        let upload = |p: Place| tracks.iter().enumerate().find(|(i, t)| !taken[*i] && Place::of(&t.uri) == p && strong_non_catalogue(q, t, named) && fits(&out, t)).map(|(i, _)| i);
+        if let Some(i) = upload(Place::SoundCloud).or_else(|| upload(Place::YouTube)) {
+            out.push(tracks[i].clone());
+            taken[i] = true;
+        }
+    }
+    if out.len() < n {
+        if let Some(t) = library.iter().find(|t| fits(&out, t)) {
+            out.push(t.clone());
+        }
+    }
+    for (i, t) in tracks.iter().enumerate() {
+        if out.len() >= n {
+            break;
+        }
+        if !taken[i] && fits(&out, t) {
+            out.push(t.clone());
+            taken[i] = true;
+        }
+    }
+    out
+}
+
+/// The listener's own playlists (`lists`) whose names hold every word of `q`, those
+/// named as searched first. Nothing is read but what is passed.
+pub fn own_lists_matching(q: &str, lists: &[Card]) -> Vec<Card> {
+    let words: Vec<String> = q.split_whitespace().map(lyrics::norm).filter(|w| !w.is_empty()).collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut found: Vec<(bool, &Card)> = lists.iter().filter(|c| words.iter().all(|w| lyrics::norm(&c.name).contains(w.as_str()))).map(|c| (lyrics::norm(&c.name) != lyrics::norm(q), c)).collect();
+    found.sort_by_key(|f| f.0);
+    found.into_iter().map(|f| f.1.clone()).collect()
+}
+
+/// A search's source filter (`All | Spotify | YouTube | SoundCloud | Local`), 0 to 4:
+/// whether a thing from `place` is shown under it. "Spotify" takes the records in, the
+/// open catalogue's too (the label says which).
+pub fn source_shows(filter: u8, place: crate::arrange::Place) -> bool {
+    use crate::arrange::Place;
+    match filter {
+        1 => matches!(place, Place::Spotify | Place::Release),
+        2 => place == Place::YouTube,
+        3 => place == Place::SoundCloud,
+        4 => place == Place::Local,
+        _ => true,
+    }
+}
+
+/// Where a card is from, by its id (a card says nothing else of it): the catalogue's,
+/// a YouTube channel or list, a SoundCloud profile, the listener's own (a playlist made
+/// here, a file), else Spotify's.
+pub fn card_place(id: &str) -> crate::arrange::Place {
+    use crate::arrange::Place;
+    if id.starts_with("own:") || crate::local::is_local(id) || id.starts_with("folder:") {
+        Place::Local
+    } else if id.contains("soundcloud.com") || id.starts_with("soundcloud:") {
+        Place::SoundCloud
+    } else if catalog::is_found(id) {
+        Place::Release
+    } else if id.starts_with("https://") || (id.starts_with("PL") && id.len() != 22) || id.starts_with("youtube:") || id.starts_with("crate") {
+        Place::YouTube
+    } else {
+        Place::Spotify
+    }
+}
+
+/// What a top result stands for.
+#[derive(Clone)]
+pub enum Pick {
+    /// One of the top cards (`true`: the artist).
+    Card(bool, Card),
+    Song(Track),
+    /// One of the listener's own playlists.
+    List(Card),
+}
+
+/// Everything already found that could be the top result, each with what it stands for:
+/// the top cards (`top_cards`), the first songs as the search orders them, the
+/// listener's own songs and playlists matching it. Nothing is asked of any service.
+pub fn candidates(top: &[(bool, Card)], artist: Option<&Meant>, songs: &[Track], own_songs: &[Track], own_lists: &[Card]) -> Vec<(Cand, Pick)> {
+    use crate::arrange::Place;
+    let rank = |i: usize| i.min(u8::MAX as usize) as u8;
+    let mut out: Vec<(Cand, Pick)> = Vec::new();
+    for (i, (is_artist, c)) in top.iter().enumerate() {
+        let kind = if *is_artist { Kind4::Artist } else { Kind4::Album };
+        let exact_named = *is_artist && artist.is_some_and(|m| m.exact && m.on_record);
+        let by = if *is_artist { String::new() } else { c.sub.clone() };
+        out.push((Cand { kind, name: c.name.clone(), by, place: card_place(&c.id), rank: rank(i), exact_named, in_library: false, top: true }, Pick::Card(*is_artist, c.clone())));
+    }
+    for (i, t) in songs.iter().filter(|t| !t.unloaded()).take(12).enumerate() {
+        out.push((Cand { kind: Kind4::Song, name: t.name.clone(), by: t.artists.clone(), place: Place::of(&t.uri), rank: rank(i), exact_named: false, in_library: false, top: false }, Pick::Song(t.clone())));
+    }
+    for (i, t) in own_songs.iter().take(12).enumerate() {
+        out.push((Cand { kind: Kind4::Song, name: t.name.clone(), by: t.artists.clone(), place: Place::of(&t.uri), rank: rank(i), exact_named: false, in_library: true, top: false }, Pick::Song(t.clone())));
+    }
+    for (i, c) in own_lists.iter().enumerate() {
+        out.push((Cand { kind: Kind4::Playlist, name: c.name.clone(), by: String::new(), place: Place::Local, rank: rank(i), exact_named: false, in_library: true, top: false }, Pick::List(c.clone())));
+    }
+    out
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -801,5 +1062,219 @@ pub(crate) mod tests {
         // Nothing from YouTube: no "then 0".
         let found = Songs { tracks: records("Drake", 5), lead: 5, from_catalogue: true, ..Default::default() };
         assert_eq!(subtitle(&found, Some(&drake)), "Songs by Drake");
+    }
+
+    fn cand(kind: Kind4, name: &str, by: &str, place: crate::arrange::Place, rank: u8) -> Cand {
+        Cand { kind, name: name.into(), by: by.into(), place, rank, exact_named: false, in_library: false, top: false }
+    }
+
+    fn tr(uri: &str, name: &str, by: &str, secs: u32) -> Track {
+        Track { uri: uri.into(), name: name.into(), artists: by.into(), duration_ms: secs * 1000, ..Default::default() }
+    }
+
+    /// Without top cards: an artist spelled as searched beats an album spelled so, which
+    /// beats a song spelled so; only the start of a name loses to any of those.
+    #[test]
+    fn top_result_prefers_exact_artist_then_album_then_song() {
+        use crate::arrange::Place;
+        let q = "blond";
+        let c = vec![cand(Kind4::Song, "Blond", "Someone", Place::Spotify, 0), cand(Kind4::Album, "Blond", "Frank Ocean", Place::Spotify, 0), cand(Kind4::Artist, "Blond", "", Place::Spotify, 0), cand(Kind4::Song, "Blonde Girl", "X", Place::Spotify, 0)];
+        assert_eq!(top_result(q, &c), Some(2));
+        assert_eq!(top_result(q, &c[..2]), Some(1));
+        assert_eq!(top_result(q, &[c[0].clone(), c[3].clone()]), Some(0));
+        // A song named as searched beats an album whose name only starts so.
+        let d = vec![cand(Kind4::Album, "Blonde On Blonde", "Bob Dylan", Place::Spotify, 0), cand(Kind4::Song, "Blond", "Someone", Place::YouTube, 3)];
+        assert_eq!(top_result(q, &d), Some(1));
+    }
+
+    /// Nothing that doesn't match the search at all is ever the top result, however
+    /// high its own source put it.
+    #[test]
+    fn top_result_never_picks_a_zero_text_match() {
+        use crate::arrange::Place;
+        let c = vec![cand(Kind4::Artist, "Drake", "", Place::Spotify, 0), cand(Kind4::Song, "Hotline Bling", "Drake", Place::Spotify, 0)];
+        assert_eq!(top_result("radiohead", &c), None);
+        assert_eq!(top_result("", &c), None);
+        assert_eq!(top_result("   ", &c), None);
+        assert_eq!(top_result("anything", &[]), None);
+        // (Every word somewhere in the name or whose it is is a match.)
+        assert_eq!(top_result("drake hotline", &c), Some(1));
+    }
+
+    /// The same answers in any order give the same top result.
+    #[test]
+    fn top_result_tie_break_is_deterministic() {
+        use crate::arrange::Place;
+        let c = vec![
+            cand(Kind4::Song, "Halo", "Beyonce", Place::YouTube, 0),
+            cand(Kind4::Song, "Halo", "Beyonce", Place::SoundCloud, 0),
+            cand(Kind4::Song, "Halo", "Beyonce", Place::Spotify, 0),
+            cand(Kind4::Song, "Halo", "Beyonce", Place::Release, 0),
+            cand(Kind4::Song, "Halo", "Other", Place::Spotify, 0),
+            cand(Kind4::Playlist, "Halo", "", Place::Spotify, 0),
+        ];
+        let winner = |c: &[Cand]| top_result("halo", c).map(|i| (c[i].place, c[i].by.clone(), c[i].kind));
+        let want = winner(&c);
+        assert_eq!(want, Some((Place::Spotify, "Beyonce".into(), Kind4::Song)));
+        // Every rotation and the reverse.
+        for r in 0..c.len() {
+            let mut d = c.clone();
+            d.rotate_left(r);
+            assert_eq!(winner(&d), want, "rotated {r}");
+            d.reverse();
+            assert_eq!(winner(&d), want, "reversed {r}");
+        }
+    }
+
+    /// When `top_cards` gives cards, the top result is the first of them, in every case
+    /// the cards' own test names (an album and an artist side by side, either first).
+    #[test]
+    fn top_result_matches_top_cards_when_those_exist() {
+        let iceman = vec![album("ICEMAN", "Drake")];
+        let cases: Vec<(&str, Vec<Card>, Vec<Card>)> = vec![
+            ("drake", vec![], vec![artist("Drake")]),
+            ("iceman", iceman.clone(), vec![artist("Drake")]),
+            ("drake iceman", iceman.clone(), vec![artist("Drake")]),
+            ("iceman", iceman.clone(), vec![artist("Iceman")]),
+            ("beyonce", vec![album("BEYONCÉ", "Beyoncé")], vec![artist("Beyoncé")]),
+            ("icemans", iceman.clone(), vec![]),
+        ];
+        for (q, albums, spotify) in cases {
+            let meant = meant_artist(q, &spotify, &[], &[]);
+            let album = catalog::meant_album(q, &albums);
+            let top = top_cards(q, album, meant.as_ref());
+            // Songs that match the search better than any card ever could.
+            let songs = vec![tr("spotify:track:1", q, "Somebody", 200)];
+            let c = candidates(&top, meant.as_ref(), &songs, &songs, &[]);
+            let cands: Vec<Cand> = c.iter().map(|x| x.0.clone()).collect();
+            let i = top_result(q, &cands).expect(q);
+            match top.first() {
+                Some((is_artist, card)) => match &c[i].1 {
+                    Pick::Card(a, k) => assert!(*a == *is_artist && k.name == card.name, "{q}: {}", k.name),
+                    _ => panic!("{q}: the top result isn't the first card"),
+                },
+                None => assert!(matches!(c[i].1, Pick::Song(_)), "{q}"),
+            }
+        }
+        // A playlist of the listener's named exactly as searched outranks a card only
+        // close to it, never one named exactly.
+        let own = vec![Card { id: "own:1".into(), name: "Iceman".into(), ..Default::default() }];
+        let near = vec![(false, album("ICEMAN Deluxe", "Drake"))];
+        let c: Vec<Cand> = candidates(&near, None, &[], &[], &own).into_iter().map(|x| x.0).collect();
+        assert_eq!(c[top_result("iceman", &c).unwrap()].kind, Kind4::Playlist);
+        let exact = vec![(false, album("ICEMAN", "Drake"))];
+        let c: Vec<Cand> = candidates(&exact, None, &[], &[], &own).into_iter().map(|x| x.0).collect();
+        assert_eq!(c[top_result("iceman", &c).unwrap()].kind, Kind4::Album);
+    }
+
+    /// The top result gives way to an artist only SoundCloud knows only when the search
+    /// doesn't name it exactly; and once it has, it stays.
+    #[test]
+    fn top_result_soundcloud_upgrade_only_when_current_is_not_exact() {
+        use crate::arrange::Place;
+        assert!(hero_may_change("iceman", None));
+        assert!(!hero_may_change("iceman", Some(&cand(Kind4::Album, "ICEMAN", "Drake", Place::Spotify, 0))));
+        assert!(!hero_may_change("drake", Some(&cand(Kind4::Artist, "Drake", "", Place::Spotify, 0))));
+        assert!(hero_may_change("kyle dion", Some(&cand(Kind4::Song, "Kyle Dion Mix", "Somebody", Place::YouTube, 0))));
+        // The upgraded one is SoundCloud's artist, named as searched: nothing replaces it.
+        let up = cand(Kind4::Artist, "Kyle Dion", "", Place::SoundCloud, 0);
+        assert!(!hero_may_change("kyle dion", Some(&up)));
+    }
+
+    /// The songs beside the top result: four in the search's order, then SoundCloud's
+    /// surest upload, then the listener's own song, then the rest in order.
+    #[test]
+    fn blend_top_songs_keeps_record_order_but_reserves_a_soundcloud_and_local_slot() {
+        let q = "night drive";
+        let tracks = vec![
+            tr("spotify:track:1", "Night Drive", "A Artist", 200),
+            tr("spotify:track:2", "Night Drive (Remastered)", "B Artist", 210),
+            tr("spotify:track:3", "Night Drive Home", "C Artist", 220),
+            tr("spotify:track:4", "Drive at Night", "D Artist", 230),
+            tr("spotify:track:5", "Night Drive Five", "E Artist", 240),
+            tr("youtube:aaaaaaaaaaa", "Night Drive (Live)", "F Artist", 250),
+            tr("soundcloud:1", "night drive flip", "G Artist", 260),
+            tr("soundcloud:2", "Totally Else", "H Artist", 270),
+        ];
+        let library = vec![tr("local:C:/m/nd.mp3", "Night Drive Demo", "Me", 180)];
+        let top = blend_top_songs(q, &tracks, &library, None, 6);
+        let uris: Vec<&str> = top.iter().map(|t| t.uri.as_str()).collect();
+        assert_eq!(uris, ["spotify:track:1", "spotify:track:2", "spotify:track:3", "spotify:track:4", "soundcloud:1", "local:C:/m/nd.mp3"]);
+        // Without SoundCloud or the listener's own, YouTube's strong upload, then the order.
+        let top = blend_top_songs(q, &tracks[..6], &[], None, 6);
+        let uris: Vec<&str> = top.iter().map(|t| t.uri.as_str()).collect();
+        assert_eq!(uris, ["spotify:track:1", "spotify:track:2", "spotify:track:3", "spotify:track:4", "youtube:aaaaaaaaaaa", "spotify:track:5"]);
+        // A weak upload takes no reserved slot, only room left over.
+        let weak = vec![tracks[0].clone(), tracks[7].clone()];
+        let top = blend_top_songs(q, &weak, &[], None, 6);
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[1].uri, "soundcloud:2");
+        // Uploads by the artist the search names are strong whatever they're called.
+        assert!(!strong_non_catalogue("night drive", &tracks[7], None));
+        assert!(strong_non_catalogue("night drive", &tracks[7], Some("H Artist")));
+        assert!(blend_top_songs(q, &[], &[], None, 6).is_empty());
+    }
+
+    /// One song once: the same record listed twice, a file of a song already shown, and
+    /// a song liked here that is already in the search's songs.
+    #[test]
+    fn blend_top_songs_dedupes_same_recording_across_sources() {
+        let q = "halo";
+        let tracks = vec![
+            tr("spotify:track:1", "Halo", "Beyoncé", 261),
+            tr("spotify:track:9", "Halo", "Beyoncé", 262),
+            tr("deezer:7", "Halo", "Beyoncé", 261),
+            tr("spotify:track:2", "Halo (Live)", "Beyoncé, Somebody", 300),
+        ];
+        let library = vec![tr("local:C:/halo.mp3", "Halo", "Beyoncé", 260), tr("spotify:track:2", "Halo (Live)", "Beyoncé, Somebody", 300)];
+        let top = blend_top_songs(q, &tracks, &library, None, 6);
+        let uris: Vec<&str> = top.iter().map(|t| t.uri.as_str()).collect();
+        assert_eq!(uris, ["spotify:track:1", "spotify:track:2"]);
+    }
+
+    /// The listener's own: songs on this PC and kept (as `on_this_pc` finds them, without
+    /// the network) and playlists made here, by every word of the search.
+    #[test]
+    fn library_matches_find_local_and_own_playlists_without_network() {
+        let here = vec![
+            tr("local:C:/a.mp3", "Midnight City", "M83", 240),
+            tr("youtube:bbbbbbbbbbb", "Midnight City (Live)", "M83", 250),
+            tr("local:C:/b.mp3", "Wait", "M83", 300),
+        ];
+        let found = on_this_pc("midnight m83", here);
+        assert_eq!(found.len(), 2);
+        let lists = vec![
+            Card { id: "own:1".into(), name: "Late midnight drives".into(), ..Default::default() },
+            Card { id: "own:2".into(), name: "Midnight".into(), ..Default::default() },
+            Card { id: "own:3".into(), name: "Gym".into(), ..Default::default() },
+        ];
+        let own = own_lists_matching("midnight", &lists);
+        assert_eq!(own.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["own:2", "own:1"]);
+        assert!(own_lists_matching(" ", &lists).is_empty());
+        // And they can be the top result, as the listener's own.
+        let c: Vec<Cand> = candidates(&[], None, &[], &found, &own).into_iter().map(|x| x.0).collect();
+        let i = top_result("midnight", &c).unwrap();
+        assert!(c[i].in_library);
+        assert_eq!(c[i].kind, Kind4::Playlist);
+    }
+
+    /// The source filter is one rule for the songs, the top result and every shelf: a
+    /// card's source is told from its id as a song's is from its uri.
+    #[test]
+    fn search_source_filter_applies_to_shelves_not_only_songs() {
+        use crate::arrange::Place;
+        assert_eq!(card_place("own:123"), Place::Local);
+        assert_eq!(card_place("https://soundcloud.com/someone"), Place::SoundCloud);
+        assert_eq!(card_place("https://www.youtube.com/channel/UCx"), Place::YouTube);
+        assert_eq!(card_place("PLabc"), Place::YouTube);
+        assert_eq!(card_place("deezer:42"), Place::Release);
+        assert_eq!(card_place("4Z8W4fKeB5YxbusRsdQVPb"), Place::Spotify);
+        let shelf = ["4Z8W4fKeB5YxbusRsdQVPb", "deezer:42", "https://www.youtube.com/channel/UCx", "https://soundcloud.com/someone", "own:1"];
+        let kept = |f: u8| shelf.iter().filter(|id| source_shows(f, card_place(id))).count();
+        assert_eq!([kept(0), kept(1), kept(2), kept(3), kept(4)], [5, 2, 1, 1, 1]);
+        for p in Place::ALL {
+            assert!(source_shows(0, p));
+        }
+        assert!(!source_shows(1, Place::YouTube) && !source_shows(4, Place::Spotify));
     }
 }

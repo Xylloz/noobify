@@ -353,10 +353,6 @@ impl Api {
         self.top_artists_in("medium_term", 20)
     }
 
-    pub fn top_tracks(&self) -> Result<Vec<Track>, String> {
-        self.top_tracks_in("medium_term")
-    }
-
     /// Songs only, the first `limit` (for a stand-in: see `standin`).
     pub fn search_tracks(&self, q: &str, limit: usize) -> Result<Vec<Track>, String> {
         let v = self.get(&format!("/search?q={}&type=track&limit={limit}", encode(q)))?;

@@ -16,9 +16,11 @@ use std::time::Duration;
 const ROW_H: f32 = 46.0;
 /// A song list's rows when it's shown compact.
 const COMPACT_ROW_H: f32 = 30.0;
-/// How many songs a search's All tab shows before its albums and artists.
-const SEARCH_FIRST: usize = 20;
+/// How many songs a search's All view shows beside its top result.
+const SEARCH_TOP_SONGS: usize = 6;
 const CARD_MIN: f32 = 150.0;
+/// A search's shelves' cards: smaller, so more of each shows in its one row.
+const SHELF_CARD_MIN: f32 = 130.0;
 /// The folded library's width, its frame included.
 const RAIL_W: f32 = 80.0;
 const CARD_GAP: f32 = 16.0;
@@ -49,6 +51,14 @@ enum Act {
     Export(Track, u8),
     /// Play what a card stands for straight away, without opening its page.
     PlayCard(Kind, Card),
+    /// Play these songs from the one at this place (a row of songs' tile).
+    PlaySongs(Vec<Track>, usize),
+    /// Show Home's "On repeat" over another stretch.
+    Repeat(crate::stats::Window),
+    /// Show a search's things of this kind (its tab: 0 All, 1 Songs, ...).
+    SearchKind(u8),
+    /// The pointer rests on a card whose page can be got ready (see `hover_card`).
+    Warm(Nav),
     Like(Track, bool),
     /// Open "Save to" for this song, beside this control (see `saveto`).
     SaveTo(Track, Rect),
@@ -1706,30 +1716,33 @@ impl App {
         // YouTube's and the records' in the search's own order, so a search only
         // SoundCloud has an answer for doesn't show All as 0), or only YouTube's,
         // SoundCloud's, or the records'.
+        // A search is shown by what kind of thing (All, Songs, Artists, Albums,
+        // Playlists, Library) and from where (All, Spotify, YouTube, SoundCloud, Local):
+        // both start on All for each new search.
         let searching = matches!(self.nav, Some(Nav::Search(_)));
         if !searching || self.search_tab.0 != self.visit {
-            self.search_tab = (self.visit, 0);
+            self.search_tab = (self.visit, 0, 0);
         }
         let source_tab = |t: &Track| match source_of(t).0 {
             "YouTube" => 1u8,
             "SoundCloud" => 2,
             _ => 3,
         };
-        let mut by_source = [0usize; 4];
+        // How many songs each source filter keeps (All first).
+        let mut by_source = [0usize; 5];
         if searching {
+            use crate::arrange::Place;
             for &i in &shown {
-                by_source[source_tab(&self.page.tracks[i]) as usize] += 1;
+                let place = Place::of(&self.page.tracks[i].uri);
+                for (f, n) in by_source.iter_mut().enumerate().skip(1) {
+                    *n += usize::from(crate::search::source_shows(f as u8, place));
+                }
             }
-            let tab = self.search_tab.1;
-            shown = search_tab_shows(shown, tab, view.sort == crate::arrange::Sort::Own, |i| source_tab(&self.page.tracks[i]));
-        }
-        // All shows the first songs, then the albums, artists and playlists found, as
-        // Spotify does: a list that went on loading forever kept them out of reach.
-        // "Show all songs" lets it go on; YouTube's tab always does.
-        let all_songs = shown.len();
-        let capped = searching && self.search_tab.1 == 0 && self.search_all != self.visit && shown.len() > SEARCH_FIRST;
-        if capped {
-            shown.truncate(SEARCH_FIRST);
+            by_source[0] = shown.len();
+            // (SoundCloud's after the rest, which arrive seconds sooner.)
+            shown = search_tab_shows(shown, 0, view.sort == crate::arrange::Sort::Own, |i| source_tab(&self.page.tracks[i]));
+            let src = self.search_tab.2;
+            shown.retain(|&i| crate::search::source_shows(src, Place::of(&self.page.tracks[i].uri)));
         }
         // The records come from Spotify when it answers the search, else from the open
         // catalogue (named "Release" on each).
@@ -2348,43 +2361,15 @@ impl App {
             }
             ui.add_space(10.0);
 
-            if !self.page.tiles.is_empty() {
-                if let Some(nav) = quick_tiles(ui, &self.page.tiles, searching) {
+            if !self.page.tiles.is_empty() && !searching {
+                if let Some(nav) = quick_tiles(ui, &self.page.tiles, false) {
                     act = Some(Act::Open(nav));
                 }
                 ui.add_space(22.0);
             }
-            if searching && !self.page.tracks.is_empty() {
-                // Where the songs are from, as chips over them, each with how many songs
-                // it has (as plain tabs, they read as a caption and were missed). SoundCloud's
-                // arrive seconds after the rest, a dot while they're on their way.
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                    let all = by_source.iter().sum::<usize>();
-                    for (n, label) in [(0u8, "All"), (1, "YouTube"), (2, "SoundCloud"), (3, records_from)] {
-                        let count = if n == 0 { all } else { by_source[n as usize] };
-                        if n == 3 && count == 0 {
-                            continue;
-                        }
-                        let on = self.search_tab.1 == n;
-                        let waiting = n == 2 && count == 0 && self.loading;
-                        let figure = if waiting { "\u{2026}".to_owned() } else { count.to_string() };
-                        let hint = match n {
-                            0 => "Everything found, as ranked: records first, then YouTube".to_owned(),
-                            1 => "Only uploads on YouTube".to_owned(),
-                            2 if waiting => "SoundCloud is still being searched".to_owned(),
-                            2 => "Only tracks on SoundCloud that play without a subscription".to_owned(),
-                            _ => format!("Only records from {}", if records_from == "Spotify" { "Spotify" } else { "the open catalogue" }),
-                        };
-                        let chip = chip_response(ui, &format!("{label}  {figure}"), on).on_hover_cursor(egui::CursorIcon::PointingHand);
-                        if chip.on_hover_text(hint).clicked() {
-                            self.search_tab.1 = n;
-                        }
-                    }
-                });
-                ui.add_space(8.0);
-                if shown.is_empty() && !(self.loading && self.search_tab.1 == 2) {
-                    ui.label(RichText::new(if self.search_tab.1 == 2 { "SoundCloud has nothing for this search that plays without a subscription." } else { "Nothing from here for this search." }).size(13.0).color(p.dim));
+            if searching {
+                if let Some(a) = self.search_head(ui, &shown, &by_source, records_from, playing_uri.as_deref()) {
+                    act = Some(a);
                 }
             }
             // The filter's chips, under the header while asked for (and while one is on).
@@ -2398,7 +2383,8 @@ impl App {
                     ui.add_space(12.0);
                 }
             }
-            if !shown.is_empty() {
+            // (A search lists its songs in full only on its Songs tab.)
+            if !shown.is_empty() && (!searching || self.search_tab.1 == 1) {
                 if round {
                     ui.label(RichText::new(if channel { "Latest uploads" } else { "Popular" }).size(19.0).strong().family(theme::bold()));
                     ui.add_space(6.0);
@@ -2414,14 +2400,8 @@ impl App {
                 // once the end of the list is near.
                 if let Some(Nav::Search(q)) = &self.nav {
                     let id = self.page_id();
-                    let endless = matches!(self.search_tab.1, 1) || (self.search_tab.1 == 0 && self.search_all == self.visit);
-                    if capped {
-                        ui.add_space(6.0);
-                        let more = format!("Show all songs ({all_songs}{})", if crate::youtube::has_more(q) { "+" } else { "" });
-                        if ui.add(Label::new(RichText::new(more).size(12.0).monospace().color(p.dim)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            self.search_all = self.visit;
-                        }
-                    }
+                    // (More of YouTube's come only where YouTube's songs are shown.)
+                    let endless = matches!(self.search_tab.2, 0 | 2);
                     if endless && self.searching_more != Some(id) && !self.loading && crate::youtube::has_more(q) && self.page.tracks.len() >= 10 {
                         let near = ui.min_rect().bottom() - ui.clip_rect().bottom() < ROW_H * 8.0;
                         if near {
@@ -2538,7 +2518,14 @@ impl App {
             // a screen of the view (see `want_row` and `want_covers`).
             let near = |ui: &Ui, top: f32| top < ui.clip_rect().bottom() + ui.clip_rect().height();
             let crates_page = self.page.label == "crates";
-            for s in &self.page.sections {
+            for s in self.page.sections.iter().filter(|_| !searching) {
+                // A row of songs (Home's "On repeat"): played from its tiles.
+                if !s.tracks.is_empty() || s.row == crate::HOME_ROW_REPEAT {
+                    if let Some(a) = song_shelf(ui, s, false, s.row == crate::HOME_ROW_REPEAT) {
+                        act = Some(a);
+                    }
+                    continue;
+                }
                 // Stretch the cards so each row exactly fills the width.
                 let width = ui.available_width();
                 let fit = (((width + CARD_GAP) / (CARD_MIN + CARD_GAP)).floor() as usize).max(1);
@@ -2753,6 +2740,22 @@ impl App {
             Some(Act::Arrange(view)) => self.set_view(view),
             Some(Act::Pass(what)) => self.not_interested(&what),
             Some(Act::PlayCard(kind, c)) => self.play_card(&ctx, kind, c),
+            Some(Act::PlaySongs(songs, at)) => {
+                if let Some(pl) = &self.player {
+                    pl.play_tracks(songs, at);
+                }
+            }
+            Some(Act::SearchKind(n)) => self.search_tab.1 = n,
+            Some(Act::Warm(nav)) => self.hover_card(&ctx, nav),
+            Some(Act::Repeat(w)) => {
+                crate::set_repeat_window(w);
+                let (api, tx, ctx) = (self.api.clone(), self.tx.clone(), ctx.clone());
+                crate::pool::spawn(move || {
+                    let row = crate::on_repeat_row(api.as_ref(), w);
+                    let _ = tx.send(crate::Msg::Row(crate::HOME_ROW_REPEAT, row));
+                    ctx.request_repaint();
+                });
+            }
             Some(Act::Undo) => self.undo(&ctx),
             Some(Act::Reload(nav)) => self.go(&ctx, nav),
             Some(Act::Remove(c)) => {
@@ -4172,6 +4175,7 @@ impl App {
                         }
                     }
                     let card = crate::library::create(&pl.name);
+                    crate::library::mark_imported(&card.id);
                     crate::library::add(&card.id, pl.tracks);
                     created.push((card, count, pl.missing));
                 }
@@ -7608,6 +7612,429 @@ impl RowDid {
     }
 }
 
+impl crate::App {
+    /// A search's head: what kind of thing to show (All, Songs, Artists, Albums,
+    /// Playlists, Library) and from where (All, Spotify, YouTube, SoundCloud, Local), the
+    /// one filter applying to the songs, the top result and every shelf alike. On All:
+    /// the top result beside the first songs from everywhere (see `search::top_result`
+    /// and `search::blend_top_songs`), then a row each of artists, albums, playlists, the
+    /// listener's own and SoundCloud's and YouTube's uploads, always in that order
+    /// whenever each arrives. `shown`: the songs as the Songs tab lists them.
+    fn search_head(&mut self, ui: &mut Ui, shown: &[usize], by_source: &[usize; 5], records_from: &str, playing: Option<&str>) -> Option<Act> {
+        use crate::arrange::Place;
+        use crate::search::{card_place, source_shows};
+        let p = pal();
+        let Some(Nav::Search(q)) = self.nav.clone() else { return None };
+        let (ty, src) = (self.search_tab.1, self.search_tab.2);
+        let mut act = None;
+        // Each shelf's cards and songs, kept to the source picked.
+        let slot = |n: u8| self.page.sections.iter().find(|s| s.slot == n);
+        let cards_of = |n: u8, f: u8| -> Vec<(Kind, Card)> { slot(n).map(|s| s.cards.iter().enumerate().filter(|(_, c)| source_shows(f, card_place(&c.id))).map(|(i, c)| (s.kind_of(i), c.clone())).collect()).unwrap_or_default() };
+        let songs_of = |n: u8, f: u8| -> Vec<Track> { slot(n).map(|s| s.tracks.iter().filter(|t| source_shows(f, Place::of(&t.uri))).cloned().collect()).unwrap_or_default() };
+        let own_lists = |f: u8| -> Vec<(Kind, Card)> { cards_of(crate::SLOT_PLAYLISTS, f).into_iter().filter(|(_, c)| card_place(&c.id) == Place::Local).collect() };
+        // What each source has, anywhere on the page (a source with nothing is left out).
+        let hits = |f: u8| by_source[f as usize] + (1..=5).map(|n| cards_of(n, f).len() + songs_of(n, f).len()).sum::<usize>();
+        let records = if records_from == "Spotify" { "Spotify" } else { "Catalogue" };
+        // The kinds, each with how many it has.
+        let counts = [0, shown.len(), cards_of(crate::SLOT_ARTISTS, src).len(), cards_of(crate::SLOT_ALBUMS, src).len(), cards_of(crate::SLOT_PLAYLISTS, src).len(), songs_of(crate::SLOT_LIBRARY, src).len() + own_lists(src).len()];
+        let kinds: Vec<(u8, String, &str)> = [(0u8, "All", "Everything found, the best of each kind first"), (1, "Songs", "Every song found, records first, then uploads"), (2, "Artists", "Artists"), (3, "Albums", "Albums and singles"), (4, "Playlists", "Your playlists, then Spotify's"), (5, "Library", "Your own: songs on this PC, liked and kept, and your playlists")]
+            .into_iter()
+            .filter(|(n, _, _)| *n <= 1 || counts[*n as usize] > 0 || ty == *n)
+            .map(|(n, label, hint)| (n, if n == 0 { label.to_owned() } else { format!("{label}  {}", counts[n as usize]) }, hint))
+            .collect();
+        let sc_waiting = self.loading && hits(3) == 0;
+        let sources: Vec<(u8, String, &str)> = [(0u8, "All", "Every source"), (1, records, "Records from Spotify, or the open catalogue without it"), (2, "YouTube", "Uploads on YouTube"), (3, "SoundCloud", "Tracks on SoundCloud that play without a subscription"), (4, "Local", "Yours: files on this PC and your playlists")]
+            .into_iter()
+            .filter(|(n, _, _)| *n == 0 || *n == src || hits(*n) > 0 || (*n == 3 && sc_waiting))
+            .map(|(n, label, hint)| (n, if n == 3 && sc_waiting { format!("{label} \u{2026}") } else { label.to_owned() }, hint))
+            .collect();
+        let pills = |ui: &mut Ui, items: &[(u8, String, &str)], on: u8| -> Option<u8> {
+            let mut picked = None;
+            for (n, label, hint) in items {
+                if chip_response(ui, label, *n == on).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(*hint).clicked() {
+                    picked = Some(*n);
+                }
+            }
+            picked
+        };
+        let (mut new_ty, mut new_src) = (None, None);
+        if ui.available_width() >= 820.0 {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                new_ty = pills(ui, &kinds, ty);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let rev: Vec<(u8, String, &str)> = sources.iter().rev().cloned().collect();
+                    new_src = pills(ui, &rev, src);
+                    ui.label(RichText::new("Source").size(12.0).color(p.dim));
+                });
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                new_ty = pills(ui, &kinds, ty);
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                ui.label(RichText::new("Source").size(12.0).color(p.dim));
+                new_src = pills(ui, &sources, src);
+            });
+        }
+        ui.add_space(12.0);
+        if let Some(n) = new_ty {
+            self.search_tab.1 = n;
+        }
+        if let Some(n) = new_src {
+            self.search_tab.2 = n;
+        }
+        let (ty, src) = (self.search_tab.1, self.search_tab.2);
+        let width = ui.available_width();
+        let fit = (((width + CARD_GAP) / (SHELF_CARD_MIN + CARD_GAP)).floor() as usize).max(1);
+        let card_w = ((width - (fit - 1) as f32 * CARD_GAP) / fit as f32).floor();
+        match ty {
+            0 => {
+                // The top result, kept to the source picked.
+                let hero = self.page.hero.clone().filter(|h| {
+                    let place = match (&h.track, h.kind) {
+                        (Some(t), _) => Place::of(&t.uri),
+                        (None, Kind::Playlist) => Place::Local,
+                        (None, _) => card_place(&h.card.id),
+                    };
+                    source_shows(src, place)
+                });
+                // The songs beside it, worked out again only when what they're made from changed.
+                let library = songs_of(crate::SLOT_LIBRARY, src);
+                let key = (self.visit, self.page.tracks.len(), library.len(), src);
+                if (self.search_top.0, self.search_top.1, self.search_top.2, self.search_top.3) != key {
+                    let tracks: Vec<Track> = shown.iter().take(60).map(|&i| self.page.tracks[i].clone()).collect();
+                    let named = self.page.tiles.iter().find(|t| t.0 == Kind::Artist).map(|t| t.1.name.clone());
+                    let top = crate::search::blend_top_songs(&q, &tracks, &library, named.as_deref(), SEARCH_TOP_SONGS);
+                    self.search_top = (key.0, key.1, key.2, key.3, top);
+                }
+                let top = self.search_top.4.clone();
+                if hero.is_none() && top.is_empty() && !self.loading && (1..=5).all(|n| cards_of(n, src).is_empty() && songs_of(n, src).is_empty()) {
+                    ui.label(RichText::new("Nothing from here for this search.").size(13.0).color(p.dim));
+                }
+                let wide = width >= 720.0;
+                let hero_w = if wide { (width * 0.38).clamp(260.0, 420.0) } else { width };
+                let column = |ui: &mut Ui, act: &mut Option<Act>| {
+                    if top.is_empty() {
+                        return;
+                    }
+                    ui.label(RichText::new("Songs").size(19.0).strong().family(theme::bold()));
+                    ui.add_space(4.0);
+                    if let Some(a) = top_song_rows(ui, &top, playing) {
+                        *act = Some(a);
+                    }
+                    ui.add_space(4.0);
+                    if shown.len() > top.len() && ui.add(Label::new(RichText::new("See all songs \u{2192}").size(12.0).monospace().color(p.dim)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        *act = Some(Act::SearchKind(1));
+                    }
+                };
+                if wide {
+                    ui.horizontal_top(|ui| {
+                        if let Some(h) = &hero {
+                            ui.allocate_ui_with_layout(vec2(hero_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                                if let Some(a) = hero_card(ui, h, hero_w) {
+                                    act = Some(a);
+                                }
+                            });
+                            ui.add_space(24.0);
+                        }
+                        ui.allocate_ui_with_layout(vec2(ui.available_width(), 0.0), Layout::top_down(Align::Min), |ui| column(ui, &mut act));
+                    });
+                } else {
+                    if let Some(h) = &hero {
+                        if let Some(a) = hero_card(ui, h, hero_w) {
+                            act = Some(a);
+                        }
+                        ui.add_space(16.0);
+                    }
+                    column(ui, &mut act);
+                }
+                ui.add_space(24.0);
+                // Then the shelves, in their order however they arrived.
+                for n in [crate::SLOT_ARTISTS, crate::SLOT_ALBUMS, crate::SLOT_PLAYLISTS, crate::SLOT_LIBRARY, crate::SLOT_UPLOADS] {
+                    let Some(s) = slot(n) else { continue };
+                    let (cards, songs) = (cards_of(n, src), songs_of(n, src));
+                    if cards.is_empty() && songs.is_empty() {
+                        continue;
+                    }
+                    let to = match n {
+                        crate::SLOT_ARTISTS => 2,
+                        crate::SLOT_ALBUMS => 3,
+                        crate::SLOT_PLAYLISTS => 4,
+                        crate::SLOT_LIBRARY => 5,
+                        _ => 1,
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&s.title).size(19.0).strong().family(theme::bold()));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if cards.len() + songs.len() > fit && ui.add(Label::new(RichText::new("Show all").size(12.0).monospace().color(p.dim)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                act = Some(Act::SearchKind(to));
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    if let Some(a) = self.shelf_cards(ui, &cards[..cards.len().min(fit)], card_w) {
+                        act = Some(a);
+                    }
+                    if let Some(a) = song_tiles(ui, &songs[..songs.len().min(fit)], card_w, true) {
+                        act = Some(a);
+                    }
+                    ui.add_space(24.0);
+                }
+            }
+            1 => {
+                if shown.is_empty() && !(self.loading && src == 3) {
+                    ui.label(RichText::new(if src == 3 { "SoundCloud has nothing for this search that plays without a subscription." } else { "Nothing from here for this search." }).size(13.0).color(p.dim));
+                }
+            }
+            2..=4 => {
+                let n = match ty {
+                    2 => crate::SLOT_ARTISTS,
+                    3 => crate::SLOT_ALBUMS,
+                    _ => crate::SLOT_PLAYLISTS,
+                };
+                let cards = cards_of(n, src);
+                if cards.is_empty() {
+                    ui.label(RichText::new("Nothing from here for this search.").size(13.0).color(p.dim));
+                }
+                if let Some(a) = self.shelf_cards(ui, &cards, card_w) {
+                    act = Some(a);
+                }
+            }
+            _ => {
+                let (songs, lists) = (songs_of(crate::SLOT_LIBRARY, src), own_lists(src));
+                if songs.is_empty() && lists.is_empty() {
+                    ui.label(RichText::new("Nothing of yours matches this search.").size(13.0).color(p.dim));
+                }
+                if !lists.is_empty() {
+                    ui.label(RichText::new("Your playlists").size(19.0).strong().family(theme::bold()));
+                    ui.add_space(6.0);
+                    if let Some(a) = self.shelf_cards(ui, &lists, card_w) {
+                        act = Some(a);
+                    }
+                    ui.add_space(18.0);
+                }
+                if !songs.is_empty() {
+                    ui.label(RichText::new("Songs").size(19.0).strong().family(theme::bold()));
+                    ui.add_space(6.0);
+                    if let Some(a) = song_tiles(ui, &songs, card_w, true) {
+                        act = Some(a);
+                    }
+                }
+            }
+        }
+        act
+    }
+
+    /// A search's cards, a row (or rows) of them: each opens its page, plays from its
+    /// cover, and offers its radio on a right click as cards do everywhere.
+    fn shelf_cards(&self, ui: &mut Ui, cards: &[(Kind, Card)], card_w: f32) -> Option<Act> {
+        if cards.is_empty() {
+            return None;
+        }
+        let mut act = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(CARD_GAP, CARD_GAP);
+            for (kind, c) in cards {
+                let (clicked, resp, to_artist) = card(ui, c, *kind, card_w);
+                match (clicked, to_artist) {
+                    (_, Some(nav)) => act = Some(Act::Open(nav)),
+                    (Some(true), _) => act = Some(Act::PlayCard(*kind, c.clone())),
+                    (Some(false), _) => act = Some(Act::Open(nav_for(*kind, c))),
+                    _ => {}
+                }
+                if resp.hovered() && matches!(kind, Kind::Album | Kind::Artist) && act.is_none() {
+                    act = Some(Act::Warm(nav_for(*kind, c)));
+                }
+                let radio = crate::cards::menu(*kind, &crate::cards::Place { bare: self.radio_bare(*kind, c), ..Default::default() });
+                if !radio.is_empty() {
+                    resp.context_menu(|ui| {
+                        for a in &radio {
+                            if crate::cards::item(ui, *a).clicked() {
+                                act = crate::list_radio(*kind, c, None).map(|r| Act::Open(Nav::Radio(r)));
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        ui.add_space(6.0);
+        act
+    }
+}
+
+/// A search's top result, large: its picture, its name, what it is and whose, where it is
+/// from, and a button to play it (a song) or open it.
+fn hero_card(ui: &mut Ui, h: &crate::Hero, width: f32) -> Option<Act> {
+    let p = pal();
+    const ART: f32 = 120.0;
+    let height = ART + 24.0 + 22.0 + 18.0 + 40.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let rect = snap(ui, rect);
+    let fill = if resp.hovered() { p.accent.gamma_multiply(0.18) } else { p.hover };
+    ui.painter().rect_filled(rect, 8.0, fill);
+    let inner = rect.shrink(16.0);
+    let art = Rect::from_min_size(inner.min, vec2(ART, ART));
+    match (&h.card.art, h.kind) {
+        (None, Kind::Artist) => initial_disc(ui, art, &h.card.name),
+        (url, kind) => cover(ui, art, url.as_deref(), if kind == Kind::Artist { ART / 2.0 } else { 6.0 }, &h.card.name, kind),
+    }
+    let mut y = art.bottom() + 10.0;
+    text_in(ui, Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), 28.0)), &h.card.name, 22.0, p.text);
+    y += 30.0;
+    let what = match h.kind {
+        Kind::Artist => "Artist",
+        Kind::Album => "Album",
+        Kind::Playlist => "Playlist",
+        _ => "Song",
+    };
+    let sub = h.card.sub.trim();
+    let line = if sub.is_empty() || sub == what || h.kind == Kind::Artist { what.to_owned() } else { format!("{what} \u{b7} {sub}") };
+    text_in(ui, Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width() - 110.0, 18.0)), &line, 13.0, p.dim);
+    // Where it is from, small, on the right of the line.
+    if !h.place.is_empty() {
+        let colour = match h.place.as_str() {
+            "Spotify" => Color32::from_rgb(30, 215, 96),
+            "YouTube" => Color32::from_rgb(240, 84, 84),
+            "SoundCloud" => Color32::from_rgb(255, 119, 51),
+            "Catalogue" => p.accent,
+            _ => Color32::from_gray(150),
+        };
+        ui.painter().text(pos2(inner.right(), y + 9.0), Align2::RIGHT_CENTER, &h.place, FontId::proportional(11.0), colour);
+    }
+    y += 26.0;
+    let button = Rect::from_min_size(pos2(inner.left(), y), vec2(if h.track.is_some() { 84.0 } else { 96.0 }, 32.0));
+    let label = if h.track.is_some() { "\u{25b6}  Play" } else { "Open" };
+    let b = ui.interact(button, ui.scope_id().with(("hero-button", &h.card.id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    ui.painter().rect_filled(button, 16.0, if b.hovered() { p.accent } else { p.accent.gamma_multiply(0.85) });
+    ui.painter().text(button.center(), Align2::CENTER_CENTER, label, FontId::proportional(13.0), Color32::WHITE);
+    let play = |h: &crate::Hero| match &h.track {
+        Some(t) => Some(Act::PlaySongs(vec![t.clone()], 0)),
+        None => Some(Act::Open(nav_for(h.kind, &h.card))),
+    };
+    if b.clicked() {
+        return play(h);
+    }
+    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        return match &h.track {
+            Some(_) => play(h),
+            None => Some(Act::Open(nav_for(h.kind, &h.card))),
+        };
+    }
+    None
+}
+
+/// The few songs beside a search's top result: each with its cover, title, artist,
+/// where it is from and its length. A click plays that song alone, as a search's songs
+/// play (what comes next is songs like it).
+fn top_song_rows(ui: &mut Ui, songs: &[Track], playing: Option<&str>) -> Option<Act> {
+    let p = pal();
+    const H: f32 = 48.0;
+    let mut act = None;
+    let width = ui.available_width();
+    for t in songs {
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, H), Sense::click());
+        let rect = snap(ui, rect);
+        if !ui.is_rect_visible(rect) {
+            continue;
+        }
+        if resp.hovered() {
+            ui.painter().rect_filled(rect, 4.0, p.hover);
+        }
+        let art = Rect::from_min_size(rect.min + vec2(4.0, 4.0), vec2(H - 8.0, H - 8.0));
+        cover(ui, art, t.art.as_deref(), 3.0, &t.name, Kind::Album);
+        let (place, colour) = source_of(t);
+        let place = if place == "Release" { "Catalogue" } else { place };
+        let right = 130.0;
+        let left = art.right() + 10.0;
+        let current = playing == Some(t.uri.as_str());
+        let mid = rect.center().y;
+        text_in(ui, Rect::from_min_max(pos2(left, rect.top() + 6.0), pos2(rect.right() - right, mid + 1.0)), &t.name, 14.0, if current { p.accent } else { p.text });
+        text_in(ui, Rect::from_min_max(pos2(left, mid + 1.0), pos2(rect.right() - right, rect.bottom() - 4.0)), &t.artists, 12.0, p.dim);
+        ui.painter().text(pos2(rect.right() - 56.0, mid), Align2::RIGHT_CENTER, place, FontId::proportional(11.0), colour);
+        if t.duration_ms > 0 {
+            let secs = t.duration_ms / 1000;
+            ui.painter().text(pos2(rect.right() - 6.0, mid), Align2::RIGHT_CENTER, format!("{}:{:02}", secs / 60, secs % 60), FontId::monospace(11.0), p.dim);
+        }
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            act = Some(Act::PlaySongs(vec![t.clone()], 0));
+        }
+    }
+    act
+}
+
+/// Songs as cards, a row (or rows) of them, each saying where it is from. A click plays
+/// it: alone (`single`, a search's: what comes next is songs like it), else the row from it.
+fn song_tiles(ui: &mut Ui, songs: &[Track], card_w: f32, single: bool) -> Option<Act> {
+    if songs.is_empty() {
+        return None;
+    }
+    let mut act = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(CARD_GAP, CARD_GAP);
+        for (i, t) in songs.iter().enumerate() {
+            let place = match source_of(t).0 {
+                "Release" => "Catalogue",
+                other => other,
+            };
+            let c = Card { id: t.uri.clone(), name: t.name.clone(), sub: if t.artists.is_empty() { place.to_owned() } else { format!("{} \u{b7} {place}", t.artists) }, art: t.art.clone(), ..Default::default() };
+            let (clicked, _, to_artist) = card(ui, &c, Kind::YtVideo, card_w);
+            match (clicked, to_artist) {
+                (_, Some(nav)) => act = Some(Act::Open(nav)),
+                (Some(_), _) => act = Some(if single { Act::PlaySongs(vec![t.clone()], 0) } else { Act::PlaySongs(songs.to_vec(), i) }),
+                _ => {}
+            }
+        }
+    });
+    ui.add_space(6.0);
+    act
+}
+
+/// A row of songs on Home (`Section::tracks`), one line of tiles; "On repeat" (`pills`)
+/// with its stretches to pick from and where its songs are from under its title.
+fn song_shelf(ui: &mut Ui, s: &crate::Section, single: bool, pills: bool) -> Option<Act> {
+    let p = pal();
+    let mut act = None;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(&s.title).size(19.0).strong().family(theme::bold()));
+        if pills {
+            ui.add_space(12.0);
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            let now = crate::repeat_window();
+            for w in crate::stats::Window::ALL {
+                let hint = match w {
+                    crate::stats::Window::Weeks4 => "The last four weeks",
+                    crate::stats::Window::Months6 => "The last six months (the default)",
+                    crate::stats::Window::All => "Everything played",
+                };
+                if chip_response(ui, w.label(), w == now).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked() && w != now {
+                    act = Some(Act::Repeat(w));
+                }
+            }
+        }
+    });
+    if !s.note.is_empty() {
+        ui.label(RichText::new(&s.note).size(12.0).color(p.dim));
+    }
+    ui.add_space(6.0);
+    if s.tracks.is_empty() {
+        ui.label(RichText::new("Nothing played over this stretch yet.").size(13.0).color(p.dim));
+        ui.add_space(24.0);
+        return act;
+    }
+    let width = ui.available_width();
+    let fit = (((width + CARD_GAP) / (CARD_MIN + CARD_GAP)).floor() as usize).max(1);
+    let card_w = ((width - (fit - 1) as f32 * CARD_GAP) / fit as f32).floor();
+    if let Some(a) = song_tiles(ui, &s.tracks[..s.tracks.len().min(fit)], card_w, single) {
+        act = Some(a);
+    }
+    ui.add_space(18.0);
+    act
+}
+
 /// The grid of wide shortcut tiles at the top of Home. Returns the one clicked.
 /// `told`: each says what it is and whose ("Album · Drake"), as a search's top result.
 fn quick_tiles(ui: &mut Ui, tiles: &[(Kind, Card)], told: bool) -> Option<Nav> {
@@ -7616,7 +8043,8 @@ fn quick_tiles(ui: &mut Ui, tiles: &[(Kind, Card)], told: bool) -> Option<Nav> {
     let p = pal();
     let width = ui.available_width();
     // (A top result is wider: its name and whose it is fit.)
-    let cols = (((width + GAP) / if told { 380.0 } else { 210.0 }).floor() as usize).clamp(if told { 1 } else { 2 }, 4);
+    // (Home's grid: three across, two on a narrow window, so its six are 2 by 3 or 3 by 2.)
+    let cols = if told { (((width + GAP) / 380.0).floor() as usize).clamp(1, 4) } else if width < 640.0 { 2 } else { 3 };
     let tile_w = (width - (cols - 1) as f32 * GAP) / cols as f32;
     let rows = tiles.len().div_ceil(cols);
     let (area, _) = ui.allocate_exact_size(vec2(width, rows as f32 * (h + GAP) - GAP), Sense::hover());

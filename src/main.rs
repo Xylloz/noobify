@@ -38,6 +38,7 @@ mod limits;
 mod net;
 mod standin;
 mod jump;
+mod home;
 mod library;
 mod resolve;
 mod importers;
@@ -188,11 +189,31 @@ struct Section {
     /// meanwhile it shows what it held last time, if anything.
     #[serde(default)]
     waiting: bool,
+    /// Where a search's shelf goes, whenever it arrives (see `SLOT_ARTISTS` and the
+    /// rest); 0 for any other row, which goes where it arrives.
+    #[serde(default)]
+    slot: u8,
+    /// A row of songs (a search's "In your library" and "From SoundCloud & YouTube",
+    /// Home's "On repeat"), each played from its tile; empty for a row of cards.
+    #[serde(default)]
+    tracks: Vec<Track>,
+    /// A line under the row's title (where its songs are from), or nothing.
+    #[serde(default)]
+    note: String,
 }
 
 /// Home's rows of songs from a crate and from a scene (see `Section::row`).
 const HOME_ROW_CRATE: u8 = 1;
 const HOME_ROW_SCENE: u8 = 2;
+/// Home's "On repeat", put in again when its stretch is changed (see `Msg::Row`).
+const HOME_ROW_REPEAT: u8 = 3;
+
+/// A search's shelves, in the order shown under its top result and songs.
+const SLOT_ARTISTS: u8 = 1;
+const SLOT_ALBUMS: u8 = 2;
+const SLOT_PLAYLISTS: u8 = 3;
+const SLOT_LIBRARY: u8 = 4;
+const SLOT_UPLOADS: u8 = 5;
 
 impl Section {
     /// The kind of card `i`.
@@ -239,6 +260,55 @@ struct Page {
     /// `assemble`), in the header's order: empty for a page of one account.
     #[serde(default)]
     kin: Vec<kinship::Member>,
+    /// A search's top result, from every source at once (see `search::top_result`).
+    #[serde(default)]
+    hero: Option<Hero>,
+}
+
+/// A search's top result as the page shows it: what it is (an artist, an album, a
+/// playlist, or a song: `YtVideo` with `track`), its card, and where it is from.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Hero {
+    kind: Kind,
+    card: Card,
+    #[serde(default)]
+    track: Option<Track>,
+    /// Its source's name as the songs' badges say it ("Spotify", "YouTube", ...).
+    #[serde(default)]
+    place: String,
+}
+
+impl Hero {
+    fn of(c: &(search::Cand, search::Pick)) -> Hero {
+        let place = if c.0.place == arrange::Place::Release { "Catalogue".to_owned() } else { c.0.place.name().to_owned() };
+        match &c.1 {
+            search::Pick::Card(artist, card) => Hero { kind: if *artist { Kind::Artist } else { Kind::Album }, card: card.clone(), track: None, place },
+            search::Pick::List(card) => Hero { kind: Kind::Playlist, card: card.clone(), track: None, place: "Your library".into() },
+            search::Pick::Song(t) => Hero { kind: Kind::YtVideo, card: Card { id: t.uri.clone(), name: t.name.clone(), sub: t.artists.clone(), art: t.art.clone(), ..Default::default() }, track: Some(t.clone()), place },
+        }
+    }
+
+    /// Whether the search names it exactly (so nothing arriving later takes its place).
+    fn named(&self, q: &str) -> bool {
+        let kind = match self.kind {
+            Kind::Artist => search::Kind4::Artist,
+            Kind::Album => search::Kind4::Album,
+            Kind::Playlist => search::Kind4::Playlist,
+            _ => search::Kind4::Song,
+        };
+        let by = if self.kind == Kind::Artist { String::new() } else { self.card.sub.clone() };
+        let me = search::Cand { kind, name: self.card.name.clone(), by, place: arrange::Place::Spotify, rank: 0, exact_named: false, in_library: false, top: false };
+        !search::hero_may_change(q, Some(&me))
+    }
+}
+
+/// Puts a section into a page: in place of the one with its slot, if any (a search's
+/// shelf made again once SoundCloud answered), else after the rest.
+fn put_section(page: &mut Page, s: Section) {
+    match page.sections.iter().position(|o| s.slot != 0 && o.slot == s.slot) {
+        Some(at) => page.sections[at] = s,
+        None => page.sections.push(s),
+    }
 }
 
 enum Msg {
@@ -268,6 +338,8 @@ enum Msg {
     /// The next stretch of a page that grows (see `grows`), for the page it was asked from.
     Grew(u64, Vec<Track>, Option<String>),
     Tiles(u64, Vec<(Kind, Card)>),
+    /// A search's top result, given way once to an artist only SoundCloud knows.
+    Hero(u64, Hero),
     Tracks(u64, Vec<Track>),
     /// Songs that Spotify wouldn't describe at first, got on asking again: each takes
     /// its gap's place in the list.
@@ -703,12 +775,14 @@ struct App {
     title_edit: Option<(u64, String, bool)>,
     /// Recent's sections folded shut ("Yesterday", "Earlier"…), for this session.
     recent_folded: std::collections::HashSet<&'static str>,
-    /// Which source a search's songs are shown from (0 for all), and the visit it was
-    /// chosen on: a new search starts on all.
-    search_tab: (u64, u8),
-    /// The visit whose All tab shows every song found, not only the first (see
-    /// `SEARCH_FIRST`), and goes on loading more as it is scrolled.
-    search_all: u64,
+    /// The visit a search's tabs were chosen on, what kind of thing it shows (0 All,
+    /// 1 Songs, 2 Artists, 3 Albums, 4 Playlists, 5 Library) and from where (0 All,
+    /// 1 Spotify or the catalogue, 2 YouTube, 3 SoundCloud, 4 Local): a new search
+    /// starts on All and All.
+    search_tab: (u64, u8, u8),
+    /// The songs beside a search's top result, and what they were worked out from (the
+    /// visit, how many songs and of the listener's own there were, the source picked).
+    search_top: (u64, usize, usize, u8, Vec<Track>),
     /// The keyboard shortcut sheet is open (Ctrl+/).
     shortcuts: bool,
     /// noobify in Windows' media panel; None until the window exists, or if it can't be.
@@ -1240,7 +1314,7 @@ fn mirror(page: &mut Page, m: &Msg) {
     match m {
         Msg::Page(_, p) => *page = p.clone(),
         Msg::Tracks(_, t) => page.tracks.extend(t.iter().cloned()),
-        Msg::Section(_, s) => page.sections.push(s.clone()),
+        Msg::Section(_, s) => put_section(page, s.clone()),
         _ => {}
     }
 }
@@ -1966,7 +2040,7 @@ fn demo_crates(place: bool, art: &dyn Fn(usize) -> Option<String>) -> Vec<Sectio
         .map(|(g, title)| {
             let of = |c: &dig::Crate| if place { c.region } else { c.family } as usize;
             let cards = dig::CRATES.iter().enumerate().filter(|(_, c)| of(c) == g).map(|(i, c)| dig::card(c, art(i))).collect();
-            Section { title: (*title).into(), kind: Kind::YtList, cards, shelf: false, more: Vec::new(), kinds: Vec::new(), row: 0, waiting: false }
+            Section { title: (*title).into(), kind: Kind::YtList, cards, shelf: false, more: Vec::new(), kinds: Vec::new(), row: 0, waiting: false, slot: 0, tracks: Vec::new(), note: String::new() }
         })
         .collect()
 }
@@ -2061,17 +2135,23 @@ fn only_while_live(live: Arc<std::sync::atomic::AtomicU64>, id: u64, send: impl 
 /// SoundCloud's part of a search, sent as it arrives, after the page is done: its shelf, the
 /// artist only it knows (beside the album's card; a named artist from the record services is
 /// never replaced), and its songs for its own tab. late drops what a search left behind.
-fn soundcloud_late(id: u64, q: &str, mut tiles: Vec<(Kind, Card)>, named_artist: bool, sounds: crate::pool::Handle<Vec<Track>>, late: impl Fn(Msg)) {
+/// `named`: the record services named the artist, or the top result is named exactly by
+/// the search, so neither gives way. `uploads`: YouTube's shelf so far, which SoundCloud's
+/// songs join (see `uploads_shelf`).
+fn soundcloud_late(id: u64, q: &str, mut tiles: Vec<(Kind, Card)>, named: bool, uploads: Vec<Track>, sounds: crate::pool::Handle<Vec<Track>>, late: impl Fn(Msg)) {
     let sound_tracks = sounds.join().unwrap_or_default();
-    let cards: Vec<Card> = sound_tracks.iter().map(youtube::video_card).collect();
-    if !cards.is_empty() {
-        late(Msg::Section(id, shelf("On SoundCloud", Kind::YtVideo, cards)));
+    if !sound_tracks.is_empty() {
+        late(Msg::Section(id, uploads_shelf(uploads, sound_tracks.clone())));
     }
-    if !named_artist {
+    if !named {
         let artist = search::meant_on_soundcloud(q, &sound_tracks);
         let album = tiles.iter().find(|t| t.0 == Kind::Album).map(|t| t.1.clone());
         let top = search::top_cards(q, album.as_ref(), artist.as_ref());
         if top.iter().any(|c| c.0) {
+            // The top result gives way to them once (it wasn't named exactly), then stays.
+            if let Some((_, c)) = top.iter().find(|c| c.0) {
+                late(Msg::Hero(id, Hero { kind: Kind::Artist, card: c.clone(), track: None, place: "SoundCloud".into() }));
+            }
             tiles = top.into_iter().map(|(artist, c)| (if artist { Kind::Artist } else { Kind::Album }, c)).collect();
             late(Msg::Tiles(id, tiles));
         }
@@ -2080,6 +2160,76 @@ fn soundcloud_late(id: u64, q: &str, mut tiles: Vec<(Kind, Card)>, named_artist:
         late(Msg::Tracks(id, sound_tracks));
     }
 }
+/// A search's "From SoundCloud & YouTube": SoundCloud's songs that play without a
+/// subscription first (most are remixes and edits no record service has), then YouTube's
+/// uploads the search names strongly, each once.
+fn uploads_shelf(youtube: Vec<Track>, soundcloud: Vec<Track>) -> Section {
+    let mut tracks: Vec<Track> = Vec::new();
+    for t in soundcloud.into_iter().chain(youtube) {
+        if !tracks.iter().any(|k| k.uri == t.uri) {
+            tracks.push(t);
+        }
+    }
+    Section { slot: SLOT_UPLOADS, tracks, ..shelf("From SoundCloud & YouTube", Kind::YtVideo, Vec::new()) }
+}
+
+/// The listener's playlists for a search to look through: those made here and those
+/// the sidebar lists (Spotify's, under the names given here), each once.
+fn library_lists(sidebar: &[Card]) -> Vec<Card> {
+    let mut all = library::playlists(&[]);
+    for c in sidebar {
+        if !all.iter().any(|k| k.id == c.id) {
+            all.push(c.clone());
+        }
+    }
+    all
+}
+
+/// The stretch Home's "On repeat" shows (`stats::Window`, by its place in `Window::ALL`),
+/// as last picked this session: six months at first.
+static REPEAT_WINDOW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+fn repeat_window() -> stats::Window {
+    stats::Window::ALL[(REPEAT_WINDOW.load(Ordering::Relaxed) as usize).min(2)]
+}
+
+fn set_repeat_window(w: stats::Window) {
+    let at = stats::Window::ALL.iter().position(|x| *x == w).unwrap_or(1);
+    REPEAT_WINDOW.store(at as u8, Ordering::Relaxed);
+}
+
+/// Spotify's most played songs for each stretch, as last answered (when, the songs):
+/// asked again after half an hour at most, as Home's other rows are (`dig::HOME_ASKS_EVERY`).
+static SPOTIFY_TOP: std::sync::Mutex<Vec<(&'static str, u64, Vec<Track>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Home's "On repeat" over `w`: Spotify's most played songs when signed in and it has
+/// some (one request, kept half an hour), else this PC's log's (`stats::top_tracks_in`),
+/// at once whatever went wrong with Spotify's (see `home::on_repeat`). None for someone
+/// with nothing played anywhere yet. Nothing is asked of YouTube.
+fn on_repeat_row(api: Option<&Api>, w: stats::Window) -> Option<Section> {
+    let now = now_secs();
+    let here: Vec<Track> = stats::top_tracks_in(&stats::shared(), now, w, 30).into_iter().map(|t| t.0).collect();
+    let range = w.spotify_range();
+    let spotify = api.filter(|a| a.connected()).map(|a| {
+        let kept = lock(&SPOTIFY_TOP).iter().find(|k| k.0 == range && now.saturating_sub(k.1) < dig::HOME_ASKS_EVERY).map(|k| k.2.clone());
+        kept.map(Ok).unwrap_or_else(|| {
+            let got = a.top_tracks_in(range);
+            if let Ok(songs) = &got {
+                let mut all = lock(&SPOTIFY_TOP);
+                all.retain(|k| k.0 != range);
+                all.push((range, now, songs.clone()));
+            }
+            got
+        })
+    });
+    let connected = spotify.is_some();
+    let (from, tracks) = home::on_repeat(spotify, here);
+    if tracks.is_empty() && !connected && stats::shared().is_empty() {
+        return None;
+    }
+    Some(Section { row: HOME_ROW_REPEAT, tracks, note: from.said().into(), ..shelf("On repeat", Kind::YtVideo, Vec::new()) })
+}
+
 /// The albums these tracks come from, in order, without repeats.
 fn distinct_albums(tracks: &[Track]) -> Vec<Card> {
     let mut out: Vec<Card> = Vec::new();
@@ -2100,7 +2250,7 @@ fn distinct_albums(tracks: &[Track]) -> Vec<Card> {
 }
 
 fn shelf(title: &str, kind: Kind, cards: Vec<Card>) -> Section {
-    Section { title: title.into(), kind, cards, shelf: true, more: Vec::new(), kinds: Vec::new(), row: 0, waiting: false }
+    Section { title: title.into(), kind, cards, shelf: true, more: Vec::new(), kinds: Vec::new(), row: 0, waiting: false, slot: 0, tracks: Vec::new(), note: String::new() }
 }
 
 /// The station that plays songs like an artist's.
@@ -2371,8 +2521,8 @@ impl App {
             title_edit: None,
             // The oldest section starts shut: what was just played is what is looked for.
             recent_folded: ["Earlier"].into_iter().collect(),
-            search_tab: (0, 0),
-            search_all: 0,
+            search_tab: (0, 0, 0),
+            search_top: (u64::MAX, 0, 0, 0, Vec::new()),
             shortcuts: crate::args::all().any(|a| a == "--keys"),
             panel: None,
             panel_tried: false,
@@ -3078,9 +3228,10 @@ impl App {
         match msg {
             Msg::Page(_, p) => *page = p,
             Msg::Tiles(_, tiles) => page.tiles = tiles,
+            Msg::Hero(_, hero) => page.hero = Some(hero),
             Msg::Tracks(_, t) => page.tracks.extend(t),
             Msg::Filled(_, t) => fill_gaps(&mut page.tracks, t),
-            Msg::Section(_, s) => page.sections.push(s),
+            Msg::Section(_, s) => put_section(page, s),
             Msg::Covers(_, found) => {
                 for card in page.sections.iter_mut().flat_map(|s| s.cards.iter_mut()).filter(|c| c.art.is_none()) {
                     if let Some(art) = found.iter().find(|f| f.id == card.id).and_then(|f| f.art.clone()) {
@@ -3304,7 +3455,7 @@ impl App {
                     }
                     Nav::YouTube(url) if url.starts_with("crates:") => {
                         // Every crate, three ways: for this listener, by sound, by place.
-                        let grid = |title: &str, cards: Vec<Card>| Section { title: title.into(), kind: Kind::YtList, cards, shelf: false, more: Vec::new(), kinds: Vec::new(), row: 0, waiting: false };
+                        let grid = |title: &str, cards: Vec<Card>| Section { title: title.into(), kind: Kind::YtList, cards, shelf: false, more: Vec::new(), kinds: Vec::new(), row: 0, waiting: false, slot: 0, tracks: Vec::new(), note: String::new() };
                         // Every crate at once with the covers found before; the rest of the
                         // covers are looked up as their cards are scrolled near (see
                         // `want_covers`), and filled in as they come.
@@ -3425,14 +3576,22 @@ impl App {
                         Ok(())
                     }
                     Nav::Home => {
-                        // Right after sign-in the sidebar may not have loaded yet; fetch what Home needs.
-                        let quick = |recent: &[Card]| -> Vec<(Kind, Card)> {
-                            let mut tiles = vec![(Kind::Liked, liked_card())];
-                            tiles.extend(recent.iter().take(4).map(|c| (Kind::Album, c.clone())));
-                            let room = 8 - tiles.len();
-                            tiles.extend(playlists.iter().take(room).map(|c| (Kind::Playlist, c.clone())));
-                            tiles
-                        };
+                        // What was set out to play lately: each list played from once, as
+                        // itself, and the songs played on their own (see `jump`).
+                        let row: Vec<(Kind, Card)> = HISTORY.read(|history| {
+                            jump::back(history, 20, |t| youtube::is_track(&t.uri))
+                                .into_iter()
+                                .map(|e| match e {
+                                    jump::Entry::Song(t) => (Kind::YtVideo, youtube::video_card(t)),
+                                    jump::Entry::List(l) => (l.kind, l.shown()),
+                                })
+                                .collect()
+                        });
+                        // The quick-access grid, from what is on this PC alone (see `home::grid`):
+                        // it shows at once, offline too, and waits for no service.
+                        let folder_lists: Vec<Card> = playlists.iter().filter(|c| crate::folders::fills(&c.id)).cloned().collect();
+                        let grid = home::grid(liked_card(), &row, &playlists, &folder_lists);
+                        let quick = |_: &[Card]| -> Vec<(Kind, Card)> { grid.clone() };
                         // `--home-kept` (a developer switch, for filming with `--net`): Home is
                         // the copy kept last time, and its rows ask nothing online (nor is the
                         // Dig got ready after it: see `warm_dig`). So it is in a test run told
@@ -3473,7 +3632,6 @@ impl App {
                         crate::stats::keep_recent_if(crate::config::load().keep_spotify_recent, &spotify_recent);
                         let spotify_recent: Vec<Track> = spotify_recent.into_iter().map(|(t, _)| t).collect();
                         let recent_cards = distinct_albums(&spotify_recent);
-                        send(Msg::Tiles(id, quick(&recent_cards)));
                         send(Msg::Recent(spotify_recent.clone()));
                         // One seed per artist really listened to, newest first (see `dig::seeds`).
                         let seeds = dig::seeds(12, &spotify_recent);
@@ -3485,20 +3643,16 @@ impl App {
                             let _ = tx.send(seeds.clone());
                         }
                         // Each shelf is optional: one that fails to load is simply left out.
-                        // What was set out to play lately: each list played from once, as
-                        // itself, and the songs played on their own (see `jump`).
-                        let row: Vec<(Kind, Card)> = HISTORY.read(|history| {
-                            jump::back(history, 20, |t| youtube::is_track(&t.uri))
-                                .into_iter()
-                                .map(|e| match e {
-                                    jump::Entry::Song(t) => (Kind::YtVideo, youtube::video_card(t)),
-                                    jump::Entry::List(l) => (l.kind, l.shown()),
-                                })
-                                .collect()
-                        });
+                        // "Jump back in", without what the grid shows already.
+                        let row = home::jump_back_in(row, &grid);
                         if !row.is_empty() {
                             let (kinds, cards) = row.into_iter().unzip();
                             send(Msg::Section(id, Section { kinds, ..shelf("Jump back in", Kind::YtVideo, cards) }));
+                        }
+                        // "On repeat", over the stretch picked last (six months at first):
+                        // Spotify's when signed in and it has one, else this PC's own log.
+                        if let Some(s) = on_repeat_row(Some(&api), repeat_window()) {
+                            send(Msg::Section(id, s));
                         }
                         // First what sits right next to the artists played lately: songs by
                         // their neighbours, and those artists themselves.
@@ -3562,6 +3716,11 @@ impl App {
                         if let Some(s) = row(HOME_ROW_CRATE) {
                             send(Msg::Section(id, s));
                         }
+                        // The listener's music folders and imported playlists, when they have any.
+                        let own = home::local_and_imported(&library::playlists(&[]), crate::folders::fills, &library::imported_ids());
+                        if !own.is_empty() {
+                            send(Msg::Section(id, shelf("Local & imported", Kind::Playlist, own)));
+                        }
                         // Spotify's side comes after: what was played there, and its radio for
                         // the Spotify songs among those played here.
                         if !recent_cards.is_empty() {
@@ -3600,12 +3759,6 @@ impl App {
                         }
                         if !top.is_empty() {
                             send(Msg::Section(id, shelf("Your top artists", Kind::Artist, top)));
-                        }
-                        if let Ok(tracks) = api.top_tracks() {
-                            let cards = distinct_albums(&tracks);
-                            if !cards.is_empty() {
-                                send(Msg::Section(id, shelf("On repeat", Kind::Album, cards)));
-                            }
                         }
                         if let Some(covers) = covers {
                             send(Msg::Covers(id, covers.join().unwrap_or_default()));
@@ -3832,21 +3985,44 @@ impl App {
                     // Offline (see `net`), the songs on this PC alone, said so.
                     Nav::Search(q) if !net::up() => {
                         let tracks = search::on_this_pc(&q, songs_here());
-                        send(Msg::Page(id, Page { label: "search", title: format!("\"{q}\""), sub: "Offline: showing songs on this PC".into(), tracks, ..Default::default() }));
+                        let lists = search::own_lists_matching(&q, &library_lists(&playlists));
+                        let c = search::candidates(&[], None, &[], &tracks, &lists);
+                        let hero = search::top_result(&q, &c.iter().map(|x| x.0.clone()).collect::<Vec<_>>()).map(|i| Hero::of(&c[i]));
+                        send(Msg::Page(id, Page { label: "search", title: format!("\"{q}\""), sub: "Offline: showing songs on this PC".into(), tracks, hero, ..Default::default() }));
+                        if !lists.is_empty() {
+                            send(Msg::Section(id, Section { slot: SLOT_PLAYLISTS, ..shelf("Playlists", Kind::Playlist, lists) }));
+                        }
                         Ok(())
                     }
                     Nav::Search(q) => {
+                        // The listener's own songs and playlists that match, looked up
+                        // alongside: on this PC only, nothing asked of any service.
+                        let own = {
+                            let (q, lists) = (q.clone(), playlists.clone());
+                            crate::pool::spawn(move || (search::on_this_pc(&q, songs_here()).into_iter().take(12).collect::<Vec<Track>>(), search::own_lists_matching(&q, &library_lists(&lists))))
+                        };
                         // Everything is asked at the same time (see `search`).
                         let (found, sounds) = search::songs(Arc::new(search::Web(Some(api.clone()))), &q, true)?;
+                        let (own_songs, own_lists) = own.join().unwrap_or_default();
                         // The album and the artist the search names, as cards at the top.
                         let top = search::top_cards(&q, found.meant.as_ref().map(|m| &m.0), found.artist.as_ref());
                         let tile = |(artist, c): (bool, Card)| (if artist { Kind::Artist } else { Kind::Album }, c);
                         let sub = search::subtitle(&found, top.iter().find(|c| c.0).map(|c| &c.1));
                         let named_artist = top.iter().any(|c| c.0);
+                        // The top result, from every source at once (see `search::top_result`).
+                        let hero = {
+                            let c = search::candidates(&top, found.artist.as_ref(), &found.tracks, &own_songs, &own_lists);
+                            search::top_result(&q, &c.iter().map(|x| x.0.clone()).collect::<Vec<_>>()).map(|i| Hero::of(&c[i]))
+                        };
+                        let hero_named = hero.as_ref().is_some_and(|h| h.named(&q));
+                        let artist_name = found.artist.as_ref().map(|m| m.card.name.clone());
                         let tiles: Vec<(Kind, Card)> = top.into_iter().map(tile).collect();
                         let search::Songs { tracks, from_catalogue, meant, spotify: found, albums, artists, .. } = found;
                         youtube::warm(&tracks);
-                        send(Msg::Page(id, Page { label: "search", title: format!("\"{q}\""), sub, tracks, tiles: tiles.clone(), ..Default::default() }));
+                        // YouTube's uploads the search names strongly (remixes, live takes,
+                        // songs no record service has), for their own shelf.
+                        let uploads: Vec<Track> = tracks.iter().filter(|t| arrange::Place::of(&t.uri) == arrange::Place::YouTube && search::strong_non_catalogue(&q, t, artist_name.as_deref())).take(20).cloned().collect();
+                        send(Msg::Page(id, Page { label: "search", title: format!("\"{q}\""), sub, tracks, tiles: tiles.clone(), hero, ..Default::default() }));
                         let r = found.unwrap_or_default();
                         let (mut albums, mut artists) = if from_catalogue { (albums, artists) } else { (r.albums, r.artists) };
                         // Naming an album, its artist leads the artists, and those only
@@ -3869,10 +4045,18 @@ impl App {
                             let key = (lyrics::norm(&a.name), a.sub.to_lowercase());
                             !seen.contains(&key) && { seen.push(key); true }
                         });
-                        for (title, kind, cards) in [("Albums", Kind::Album, albums), ("Artists", Kind::Artist, artists), ("Playlists", Kind::Playlist, r.playlists)] {
+                        // The listener's own playlists first among the playlists.
+                        let lists: Vec<Card> = own_lists.into_iter().chain(r.playlists).collect();
+                        for (slot, title, kind, cards) in [(SLOT_ARTISTS, "Artists", Kind::Artist, artists), (SLOT_ALBUMS, "Albums", Kind::Album, albums), (SLOT_PLAYLISTS, "Playlists", Kind::Playlist, lists)] {
                             if !cards.is_empty() {
-                                send(Msg::Section(id, shelf(title, kind, cards)));
+                                send(Msg::Section(id, Section { slot, ..shelf(title, kind, cards) }));
                             }
+                        }
+                        if !own_songs.is_empty() {
+                            send(Msg::Section(id, Section { slot: SLOT_LIBRARY, tracks: own_songs, ..shelf("In your library", Kind::YtVideo, Vec::new()) }));
+                        }
+                        if !uploads.is_empty() {
+                            send(Msg::Section(id, uploads_shelf(uploads.clone(), Vec::new())));
                         }
                         // SoundCloud's answers come last, in a shelf of their own: its search
                         // takes 3 to 5 seconds, and finding which of its songs anyone may play
@@ -3888,7 +4072,7 @@ impl App {
                             })
                         };
                         let q = q.clone();
-                        crate::pool::spawn(move || soundcloud_late(id, &q, tiles, named_artist, sounds, late));
+                        crate::pool::spawn(move || soundcloud_late(id, &q, tiles, named_artist || hero_named, uploads, sounds, late));
                         Ok(())
                     }
                 }
@@ -3945,11 +4129,15 @@ impl App {
     fn fill_row(&mut self, row: u8, section: Option<Section>) {
         self.rows_loading.retain(|r| *r != row);
         let fill = |page: &mut Page| {
-            if let Some(at) = page.sections.iter().position(|s| s.row == row && s.waiting) {
+            if let Some(at) = page.sections.iter().position(|s| s.row == row && (s.waiting || row == HOME_ROW_REPEAT)) {
                 match &section {
                     Some(s) => page.sections[at] = s.clone(),
                     None => drop(page.sections.remove(at)),
                 }
+            } else if let (HOME_ROW_REPEAT, Some(s)) = (row, &section) {
+                // ("On repeat" goes right after "Jump back in", or first.)
+                let at = page.sections.iter().position(|s| s.title == "Jump back in").map_or(0, |i| i + 1);
+                page.sections.insert(at, s.clone());
             }
         };
         let home = matches!(self.nav, Some(Nav::Home));
@@ -5091,7 +5279,7 @@ impl App {
         let current = self.page_id();
         while let Ok(msg) = self.rx.try_recv() {
             let page_id = match &msg {
-                Msg::Page(id, _) | Msg::Tiles(id, _) | Msg::Tracks(id, _) | Msg::Section(id, _) | Msg::Covers(id, _) | Msg::Done(id, _) | Msg::Grew(id, ..) | Msg::Releases(id, _) => Some(*id),
+                Msg::Page(id, _) | Msg::Tiles(id, _) | Msg::Hero(id, _) | Msg::Tracks(id, _) | Msg::Section(id, _) | Msg::Covers(id, _) | Msg::Done(id, _) | Msg::Grew(id, ..) | Msg::Releases(id, _) => Some(*id),
                 _ => None,
             };
             if let Some(id) = page_id.filter(|id| self.ahead.contains_key(id)) {
@@ -5347,6 +5535,7 @@ impl App {
                     }
                 }
                 Msg::Tiles(id, tiles) if id == current => self.fresh.as_mut().unwrap_or(&mut self.page).tiles = tiles,
+                Msg::Hero(id, hero) if id == current => self.fresh.as_mut().unwrap_or(&mut self.page).hero = Some(hero),
                 Msg::Kept(id, page) if id == current && self.loading => self.show_kept(ctx, page),
                 Msg::Expect(id, total, note) if id == current => {
                     let page = self.fresh.as_mut().unwrap_or(&mut self.page);
@@ -5409,7 +5598,7 @@ impl App {
                         }
                     }
                 }
-                Msg::Section(id, s) if id == current => self.fresh.as_mut().unwrap_or(&mut self.page).sections.push(s),
+                Msg::Section(id, s) if id == current => put_section(self.fresh.as_mut().unwrap_or(&mut self.page), s),
                 Msg::Row(row, section) => self.fill_row(row, section),
                 Msg::Covers(id, found) if id == current => {
                     let page = self.fresh.as_mut().unwrap_or(&mut self.page);
@@ -6248,7 +6437,7 @@ mod soundcloud_late_tests {
     }
 
     fn kinds(got: &[Msg]) -> Vec<&'static str> {
-        got.iter().map(|m| match m { Msg::Section(..) => "section", Msg::Tiles(..) => "tiles", Msg::Tracks(..) => "tracks", _ => "other" }).collect()
+        got.iter().map(|m| match m { Msg::Section(..) => "section", Msg::Tiles(..) => "tiles", Msg::Hero(..) => "hero", Msg::Tracks(..) => "tracks", _ => "other" }).collect()
     }
 
     /// SoundCloud still in flight leaves the page free to be done: nothing is sent until
@@ -6261,7 +6450,7 @@ mod soundcloud_late_tests {
         let live = Arc::new(AtomicU64::new(7));
         let sink = got.clone();
         let late = only_while_live(live, 7, move |m| sink.lock().unwrap().push(m));
-        let worker = std::thread::spawn(move || soundcloud_late(7, "icemans", Vec::<(Kind, Card)>::new(), false, sounds, late));
+        let worker = std::thread::spawn(move || soundcloud_late(7, "icemans", Vec::<(Kind, Card)>::new(), false, Vec::new(), sounds, late));
         // Still in flight: the caller is not held, and nothing has been sent.
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(got.lock().unwrap().is_empty(), "nothing before SoundCloud answers");
@@ -6269,8 +6458,8 @@ mod soundcloud_late_tests {
         job_tx.send(vec![upload("ICEMANS")]).unwrap();
         worker.join().unwrap();
         let got = got.lock().unwrap();
-        assert_eq!(kinds(&got), ["section", "tiles", "tracks"]);
-        assert!(got.iter().all(|m| matches!(m, Msg::Section(7, _) | Msg::Tiles(7, _) | Msg::Tracks(7, _))));
+        assert_eq!(kinds(&got), ["section", "hero", "tiles", "tracks"]);
+        assert!(got.iter().all(|m| matches!(m, Msg::Section(7, _) | Msg::Hero(7, _) | Msg::Tiles(7, _) | Msg::Tracks(7, _))));
     }
 
     /// A named artist from the record services is never replaced by SoundCloud's.
@@ -6278,7 +6467,7 @@ mod soundcloud_late_tests {
     fn soundcloud_does_not_replace_a_named_artist() {
         let got = Mutex::new(Vec::new());
         let sounds = crate::pool::spawn(|| vec![upload("ICEMANS")]);
-        soundcloud_late(1, "icemans", Vec::new(), true, sounds, |m| got.lock().unwrap().push(m));
+        soundcloud_late(1, "icemans", Vec::new(), true, Vec::new(), sounds, |m| got.lock().unwrap().push(m));
         assert_eq!(kinds(&got.lock().unwrap()), ["section", "tracks"]);
     }
 
@@ -6291,7 +6480,7 @@ mod soundcloud_late_tests {
         let live = Arc::new(AtomicU64::new(7));
         let sink = got.clone();
         let late = only_while_live(live.clone(), 7, move |m| sink.lock().unwrap().push(m));
-        let worker = std::thread::spawn(move || soundcloud_late(7, "icemans", Vec::new(), false, sounds, late));
+        let worker = std::thread::spawn(move || soundcloud_late(7, "icemans", Vec::new(), false, Vec::new(), sounds, late));
         live.store(8, Ordering::Relaxed); // a new search (or page) took the screen
         job_tx.send(vec![upload("ICEMANS")]).unwrap();
         worker.join().unwrap();

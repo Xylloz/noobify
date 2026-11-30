@@ -29,6 +29,10 @@ struct Own {
     /// go to ("Local files"), by id, once there is one (see `catch_all`).
     #[serde(skip_serializing_if = "Option::is_none")]
     catch_all: Option<String>,
+    /// The playlists made here by importing (Apple Music, a CSV, an M3U or a folder's
+    /// playlist file), by id: Home's "Local & imported" row. Absent from older files.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    imported: Vec<String>,
 }
 
 fn file() -> std::path::PathBuf {
@@ -43,6 +47,20 @@ fn load() -> Own {
 
 fn change(f: impl FnOnce(&mut Own)) {
     OWN.edit(f);
+}
+
+/// Marks the playlist `id` (one made here) as brought in by an import.
+pub fn mark_imported(id: &str) {
+    change(|own| {
+        if !own.imported.iter().any(|i| i == id) {
+            own.imported.push(id.to_owned());
+        }
+    });
+}
+
+/// The playlists made here by importing that are still here, newest first.
+pub fn imported_ids() -> Vec<String> {
+    OWN.read(|own| own.lists.iter().filter(|l| own.imported.contains(&l.0)).map(|l| l.0.clone()).collect())
 }
 
 /// Whether a playlist was made here, as opposed to read from Spotify.
