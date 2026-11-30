@@ -609,6 +609,34 @@ fn one_song(a: &Track, b: &Track) -> bool {
 /// `strong_non_catalogue`); then the best of the listener's own (`library`, as
 /// `on_this_pc` gives them); and whatever room is left from the search's order. One song
 /// once, wherever it is from. Nothing is asked of any service.
+/// What the songs beside a search's top result are worked out from, as one number: the
+/// visit, the search, the source picked, the artist it names, the search's songs as shown
+/// (so the filter, the sort and songs filled in where they are all count) and the
+/// listener's own. The songs are worked out again only when it changes.
+pub fn top_songs_key<'a>(visit: u64, q: &str, src: u8, named: Option<&str>, shown: impl Iterator<Item = &'a Track>, library: &[Track]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (visit, q, src, named).hash(&mut h);
+    let each = |t: &Track, h: &mut std::collections::hash_map::DefaultHasher| (&t.uri, &t.name, &t.artists, t.duration_ms).hash(h);
+    let mut n = 0usize;
+    for t in shown {
+        each(t, &mut h);
+        n += 1;
+    }
+    // (Where the search's songs end and the listener's own begin.)
+    n.hash(&mut h);
+    for t in library {
+        each(t, &mut h);
+    }
+    h.finish()
+}
+
+/// The search's "Songs" beside its top result: `n` songs from everywhere at once. The
+/// first four as the search orders them (records first, see `order`); then the surest
+/// upload found beyond those (SoundCloud's first, else YouTube's: see
+/// `strong_non_catalogue`); then the best of the listener's own (`library`, as
+/// `on_this_pc` gives them); and whatever room is left from the search's order. One song
+/// once, wherever it is from. Nothing is asked of any service.
 pub fn blend_top_songs(q: &str, tracks: &[Track], library: &[Track], named: Option<&str>, n: usize) -> Vec<Track> {
     use crate::arrange::Place;
     let mut out: Vec<Track> = Vec::new();
@@ -721,7 +749,7 @@ pub fn candidates(top: &[(bool, Card)], artist: Option<&Meant>, songs: &[Track],
         out.push((Cand { kind: Kind4::Song, name: t.name.clone(), by: t.artists.clone(), place: Place::of(&t.uri), rank: rank(i), exact_named: false, in_library: true, top: false }, Pick::Song(t.clone())));
     }
     for (i, c) in own_lists.iter().enumerate() {
-        out.push((Cand { kind: Kind4::Playlist, name: c.name.clone(), by: String::new(), place: Place::Local, rank: rank(i), exact_named: false, in_library: true, top: false }, Pick::List(c.clone())));
+        out.push((Cand { kind: Kind4::Playlist, name: c.name.clone(), by: String::new(), place: card_place(&c.id), rank: rank(i), exact_named: false, in_library: true, top: false }, Pick::List(c.clone())));
     }
     out
 }
@@ -1183,6 +1211,24 @@ pub(crate) mod tests {
 
     /// The songs beside the top result: four in the search's order, then SoundCloud's
     /// surest upload, then the listener's own song, then the rest in order.
+    #[test]
+    fn top_songs_key_follows_what_the_songs_are_made_from() {
+        let a = tr("spotify:track:a", "A", "X", 200);
+        let b = tr("youtube:bbbbbbbbbbb", "B", "X", 200);
+        let key = |src: u8, shown: &[&Track], library: &[Track]| top_songs_key(1, "x", src, None, shown.iter().copied(), library);
+        let base = key(0, &[&a, &b], &[]);
+        assert_eq!(base, key(0, &[&a, &b], &[]));
+        // Another source, another filter or sort (the songs shown, in their order),
+        // a song filled in where it is, or the listener's own: worked out again.
+        assert_ne!(base, key(2, &[&a, &b], &[]));
+        assert_ne!(base, key(0, &[&b], &[]));
+        assert_ne!(base, key(0, &[&b, &a], &[]));
+        let filled = Track { name: "B (Live)".into(), ..b.clone() };
+        assert_ne!(base, key(0, &[&a, &filled], &[]));
+        assert_ne!(base, key(0, &[&a], std::slice::from_ref(&b)));
+        assert_ne!(base, top_songs_key(2, "x", 0, None, [&a, &b].into_iter(), &[]));
+    }
+
     #[test]
     fn blend_top_songs_keeps_record_order_but_reserves_a_soundcloud_and_local_slot() {
         let q = "night drive";

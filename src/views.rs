@@ -18,6 +18,8 @@ const ROW_H: f32 = 46.0;
 const COMPACT_ROW_H: f32 = 30.0;
 /// How many songs a search's All view shows beside its top result.
 const SEARCH_TOP_SONGS: usize = 6;
+/// How many of a search's songs, as shown, the songs beside its top result are picked from.
+const SEARCH_TOP_FROM: usize = 60;
 const CARD_MIN: f32 = 150.0;
 /// A search's shelves' cards: smaller, so more of each shows in its one row.
 const SHELF_CARD_MIN: f32 = 130.0;
@@ -57,6 +59,9 @@ enum Act {
     Repeat(crate::stats::Window),
     /// Show a search's things of this kind (its tab: 0 All, 1 Songs, ...).
     SearchKind(u8),
+    /// Show a search's songs and things from this source (0 All, 1 records, 2 YouTube,
+    /// 3 SoundCloud, 4 Local), from the next frame on, when its songs are kept to it.
+    SearchSource(u8),
     /// The pointer rests on a card whose page can be got ready (see `hover_card`).
     Warm(Nav),
     Like(Track, bool),
@@ -2746,13 +2751,14 @@ impl App {
                 }
             }
             Some(Act::SearchKind(n)) => self.search_tab.1 = n,
+            Some(Act::SearchSource(n)) => self.search_tab.2 = n,
             Some(Act::Warm(nav)) => self.hover_card(&ctx, nav),
             Some(Act::Repeat(w)) => {
                 crate::set_repeat_window(w);
                 let (api, tx, ctx) = (self.api.clone(), self.tx.clone(), ctx.clone());
                 crate::pool::spawn(move || {
                     let row = crate::on_repeat_row(api.as_ref(), w);
-                    let _ = tx.send(crate::Msg::Row(crate::HOME_ROW_REPEAT, row));
+                    let _ = tx.send(crate::Msg::Repeat(w, row));
                     ctx.request_repaint();
                 });
             }
@@ -7680,13 +7686,14 @@ impl crate::App {
             });
         }
         ui.add_space(12.0);
+        // (A chip picked takes effect next frame: this one's songs were kept to the
+        // source picked before, and are shown with it.)
         if let Some(n) = new_ty {
-            self.search_tab.1 = n;
+            act = Some(Act::SearchKind(n));
         }
         if let Some(n) = new_src {
-            self.search_tab.2 = n;
+            act = Some(Act::SearchSource(n));
         }
-        let (ty, src) = (self.search_tab.1, self.search_tab.2);
         let width = ui.available_width();
         let fit = (((width + CARD_GAP) / (SHELF_CARD_MIN + CARD_GAP)).floor() as usize).max(1);
         let card_w = ((width - (fit - 1) as f32 * CARD_GAP) / fit as f32).floor();
@@ -7696,21 +7703,21 @@ impl crate::App {
                 let hero = self.page.hero.clone().filter(|h| {
                     let place = match (&h.track, h.kind) {
                         (Some(t), _) => Place::of(&t.uri),
-                        (None, Kind::Playlist) => Place::Local,
                         (None, _) => card_place(&h.card.id),
                     };
                     source_shows(src, place)
                 });
                 // The songs beside it, worked out again only when what they're made from changed.
                 let library = songs_of(crate::SLOT_LIBRARY, src);
-                let key = (self.visit, self.page.tracks.len(), library.len(), src);
-                if (self.search_top.0, self.search_top.1, self.search_top.2, self.search_top.3) != key {
-                    let tracks: Vec<Track> = shown.iter().take(60).map(|&i| self.page.tracks[i].clone()).collect();
-                    let named = self.page.tiles.iter().find(|t| t.0 == Kind::Artist).map(|t| t.1.name.clone());
+                let named = self.page.tiles.iter().find(|t| t.0 == Kind::Artist).map(|t| t.1.name.clone());
+                let from = shown.iter().take(SEARCH_TOP_FROM).map(|&i| &self.page.tracks[i]);
+                let key = crate::search::top_songs_key(self.visit, &q, src, named.as_deref(), from, &library);
+                if self.search_top.0 != key {
+                    let tracks: Vec<Track> = shown.iter().take(SEARCH_TOP_FROM).map(|&i| self.page.tracks[i].clone()).collect();
                     let top = crate::search::blend_top_songs(&q, &tracks, &library, named.as_deref(), SEARCH_TOP_SONGS);
-                    self.search_top = (key.0, key.1, key.2, key.3, top);
+                    self.search_top = (key, top);
                 }
-                let top = self.search_top.4.clone();
+                let top = self.search_top.1.clone();
                 if hero.is_none() && top.is_empty() && !self.loading && (1..=5).all(|n| cards_of(n, src).is_empty() && songs_of(n, src).is_empty()) {
                     ui.label(RichText::new("Nothing from here for this search.").size(13.0).color(p.dim));
                 }
@@ -7893,7 +7900,7 @@ fn hero_card(ui: &mut Ui, h: &crate::Hero, width: f32) -> Option<Act> {
     };
     let sub = h.card.sub.trim();
     let line = if sub.is_empty() || sub == what || h.kind == Kind::Artist { what.to_owned() } else { format!("{what} \u{b7} {sub}") };
-    text_in(ui, Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width() - 110.0, 18.0)), &line, 13.0, p.dim);
+    text_in(ui, Rect::from_min_size(pos2(inner.left(), y), vec2((inner.width() - 110.0).max(0.0), 18.0)), &line, 13.0, p.dim);
     // Where it is from, small, on the right of the line.
     if !h.place.is_empty() {
         let colour = match h.place.as_str() {
@@ -7952,8 +7959,8 @@ fn top_song_rows(ui: &mut Ui, songs: &[Track], playing: Option<&str>) -> Option<
         let left = art.right() + 10.0;
         let current = playing == Some(t.uri.as_str());
         let mid = rect.center().y;
-        text_in(ui, Rect::from_min_max(pos2(left, rect.top() + 6.0), pos2(rect.right() - right, mid + 1.0)), &t.name, 14.0, if current { p.accent } else { p.text });
-        text_in(ui, Rect::from_min_max(pos2(left, mid + 1.0), pos2(rect.right() - right, rect.bottom() - 4.0)), &t.artists, 12.0, p.dim);
+        text_in(ui, Rect::from_min_max(pos2(left, rect.top() + 6.0), pos2((rect.right() - right).max(left), mid + 1.0)), &t.name, 14.0, if current { p.accent } else { p.text });
+        text_in(ui, Rect::from_min_max(pos2(left, mid + 1.0), pos2((rect.right() - right).max(left), rect.bottom() - 4.0)), &t.artists, 12.0, p.dim);
         ui.painter().text(pos2(rect.right() - 56.0, mid), Align2::RIGHT_CENTER, place, FontId::proportional(11.0), colour);
         if t.duration_ms > 0 {
             let secs = t.duration_ms / 1000;

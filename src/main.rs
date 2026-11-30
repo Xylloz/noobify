@@ -200,6 +200,10 @@ struct Section {
     /// A line under the row's title (where its songs are from), or nothing.
     #[serde(default)]
     note: String,
+    /// The stretch Home's "On repeat" was worked out over, as it arrives: one for a
+    /// stretch no longer picked is dropped (see `repeat_is_current`). Not kept.
+    #[serde(skip)]
+    repeat: Option<stats::Window>,
 }
 
 /// Home's rows of songs from a crate and from a scene (see `Section::row`).
@@ -305,7 +309,11 @@ impl Hero {
 /// Puts a section into a page: in place of the one with its slot, if any (a search's
 /// shelf made again once SoundCloud answered), else after the rest.
 fn put_section(page: &mut Page, s: Section) {
-    match page.sections.iter().position(|o| s.slot != 0 && o.slot == s.slot) {
+    if !repeat_is_current(s.repeat) {
+        return;
+    }
+    let repeat = s.row == HOME_ROW_REPEAT;
+    match page.sections.iter().position(|o| (s.slot != 0 && o.slot == s.slot) || (repeat && o.row == HOME_ROW_REPEAT)) {
         Some(at) => page.sections[at] = s,
         None => page.sections.push(s),
     }
@@ -352,6 +360,10 @@ enum Msg {
     /// One of Home's rows of songs (`Section::row`), loaded once scrolled near: the
     /// row, or None when it has nothing to show.
     Row(u8, Option<Section>),
+    /// Home's "On repeat" over the stretch it was asked for (None: nothing to show),
+    /// shown only if that stretch is still the one picked: a slower answer for a
+    /// stretch picked before doesn't take the place of the newer one's.
+    Repeat(stats::Window, Option<Section>),
     /// The next stretch of the releases a row was opened on.
     Releases(u64, Result<Vec<Card>, String>),
     Done(u64, Result<(), String>),
@@ -780,9 +792,9 @@ struct App {
     /// 1 Spotify or the catalogue, 2 YouTube, 3 SoundCloud, 4 Local): a new search
     /// starts on All and All.
     search_tab: (u64, u8, u8),
-    /// The songs beside a search's top result, and what they were worked out from (the
-    /// visit, how many songs and of the listener's own there were, the source picked).
-    search_top: (u64, usize, usize, u8, Vec<Track>),
+    /// The songs beside a search's top result, and what they were worked out from
+    /// (`search::top_songs_key`).
+    search_top: (u64, Vec<Track>),
     /// The keyboard shortcut sheet is open (Ctrl+/).
     shortcuts: bool,
     /// noobify in Windows' media panel; None until the window exists, or if it can't be.
@@ -2040,7 +2052,7 @@ fn demo_crates(place: bool, art: &dyn Fn(usize) -> Option<String>) -> Vec<Sectio
         .map(|(g, title)| {
             let of = |c: &dig::Crate| if place { c.region } else { c.family } as usize;
             let cards = dig::CRATES.iter().enumerate().filter(|(_, c)| of(c) == g).map(|(i, c)| dig::card(c, art(i))).collect();
-            Section { title: (*title).into(), kind: Kind::YtList, cards, shelf: false, more: Vec::new(), kinds: Vec::new(), row: 0, waiting: false, slot: 0, tracks: Vec::new(), note: String::new() }
+            Section { title: (*title).into(), kind: Kind::YtList, cards, shelf: false, more: Vec::new(), kinds: Vec::new(), row: 0, waiting: false, slot: 0, tracks: Vec::new(), note: String::new(), repeat: None }
         })
         .collect()
 }
@@ -2198,6 +2210,12 @@ fn set_repeat_window(w: stats::Window) {
     REPEAT_WINDOW.store(at as u8, Ordering::Relaxed);
 }
 
+/// Whether "On repeat" worked out over `w` may be shown: it is the stretch picked now
+/// (None: a row that isn't "On repeat").
+fn repeat_is_current(w: Option<stats::Window>) -> bool {
+    w.is_none_or(|w| w == repeat_window())
+}
+
 /// Spotify's most played songs for each stretch, as last answered (when, the songs):
 /// asked again after half an hour at most, as Home's other rows are (`dig::HOME_ASKS_EVERY`).
 static SPOTIFY_TOP: std::sync::Mutex<Vec<(&'static str, u64, Vec<Track>)>> = std::sync::Mutex::new(Vec::new());
@@ -2227,7 +2245,7 @@ fn on_repeat_row(api: Option<&Api>, w: stats::Window) -> Option<Section> {
     if tracks.is_empty() && !connected && stats::shared().is_empty() {
         return None;
     }
-    Some(Section { row: HOME_ROW_REPEAT, tracks, note: from.said().into(), ..shelf("On repeat", Kind::YtVideo, Vec::new()) })
+    Some(Section { row: HOME_ROW_REPEAT, tracks, note: from.said().into(), repeat: Some(w), ..shelf("On repeat", Kind::YtVideo, Vec::new()) })
 }
 
 /// The albums these tracks come from, in order, without repeats.
@@ -2250,7 +2268,7 @@ fn distinct_albums(tracks: &[Track]) -> Vec<Card> {
 }
 
 fn shelf(title: &str, kind: Kind, cards: Vec<Card>) -> Section {
-    Section { title: title.into(), kind, cards, shelf: true, more: Vec::new(), kinds: Vec::new(), row: 0, waiting: false, slot: 0, tracks: Vec::new(), note: String::new() }
+    Section { title: title.into(), kind, cards, shelf: true, more: Vec::new(), kinds: Vec::new(), row: 0, waiting: false, slot: 0, tracks: Vec::new(), note: String::new(), repeat: None }
 }
 
 /// The station that plays songs like an artist's.
@@ -2522,7 +2540,7 @@ impl App {
             // The oldest section starts shut: what was just played is what is looked for.
             recent_folded: ["Earlier"].into_iter().collect(),
             search_tab: (0, 0, 0),
-            search_top: (u64::MAX, 0, 0, 0, Vec::new()),
+            search_top: (u64::MAX, Vec::new()),
             shortcuts: crate::args::all().any(|a| a == "--keys"),
             panel: None,
             panel_tried: false,
@@ -3455,7 +3473,7 @@ impl App {
                     }
                     Nav::YouTube(url) if url.starts_with("crates:") => {
                         // Every crate, three ways: for this listener, by sound, by place.
-                        let grid = |title: &str, cards: Vec<Card>| Section { title: title.into(), kind: Kind::YtList, cards, shelf: false, more: Vec::new(), kinds: Vec::new(), row: 0, waiting: false, slot: 0, tracks: Vec::new(), note: String::new() };
+                        let grid = |title: &str, cards: Vec<Card>| Section { title: title.into(), kind: Kind::YtList, cards, shelf: false, more: Vec::new(), kinds: Vec::new(), row: 0, waiting: false, slot: 0, tracks: Vec::new(), note: String::new(), repeat: None };
                         // Every crate at once with the covers found before; the rest of the
                         // covers are looked up as their cards are scrolled near (see
                         // `want_covers`), and filled in as they come.
@@ -4046,7 +4064,13 @@ impl App {
                             !seen.contains(&key) && { seen.push(key); true }
                         });
                         // The listener's own playlists first among the playlists.
-                        let lists: Vec<Card> = own_lists.into_iter().chain(r.playlists).collect();
+                        // (Each once: a playlist of Spotify's the listener follows is in both.)
+                        let mut lists: Vec<Card> = Vec::new();
+                        for c in own_lists.into_iter().chain(r.playlists) {
+                            if !lists.iter().any(|l| l.id == c.id) {
+                                lists.push(c);
+                            }
+                        }
                         for (slot, title, kind, cards) in [(SLOT_ARTISTS, "Artists", Kind::Artist, artists), (SLOT_ALBUMS, "Albums", Kind::Album, albums), (SLOT_PLAYLISTS, "Playlists", Kind::Playlist, lists)] {
                             if !cards.is_empty() {
                                 send(Msg::Section(id, Section { slot, ..shelf(title, kind, cards) }));
@@ -4128,6 +4152,9 @@ impl App {
     /// page showing, the one arriving behind it and the copies kept.
     fn fill_row(&mut self, row: u8, section: Option<Section>) {
         self.rows_loading.retain(|r| *r != row);
+        if section.as_ref().is_some_and(|s| !repeat_is_current(s.repeat)) {
+            return;
+        }
         let fill = |page: &mut Page| {
             if let Some(at) = page.sections.iter().position(|s| s.row == row && (s.waiting || row == HOME_ROW_REPEAT)) {
                 match &section {
@@ -5600,6 +5627,11 @@ impl App {
                 }
                 Msg::Section(id, s) if id == current => put_section(self.fresh.as_mut().unwrap_or(&mut self.page), s),
                 Msg::Row(row, section) => self.fill_row(row, section),
+                Msg::Repeat(w, section) => {
+                    if repeat_is_current(Some(w)) {
+                        self.fill_row(HOME_ROW_REPEAT, section);
+                    }
+                }
                 Msg::Covers(id, found) if id == current => {
                     let page = self.fresh.as_mut().unwrap_or(&mut self.page);
                     for card in page.sections.iter_mut().flat_map(|s| s.cards.iter_mut()).filter(|c| c.art.is_none()) {
@@ -6124,10 +6156,41 @@ fn forget_turned_down_sign_in() {
 fn let_go_of_spotify() {
     standin::set_spotify(None);
     player::spotify_let_go();
+    // (Nor the account's most played songs, kept for "On repeat".)
+    lock(&SPOTIFY_TOP).clear();
 }
 
 #[cfg(test)]
 mod turned_down_sign_in {
+    /// Letting go of the account lets go of its most played songs too: the next
+    /// account's "On repeat" isn't the last one's.
+    #[test]
+    fn letting_go_of_spotify_forgets_its_top_songs() {
+        let song = super::Track { uri: "spotify:track:fake".into(), ..Default::default() };
+        super::lock(&super::SPOTIFY_TOP).push(("medium_term", super::now_secs(), vec![song]));
+        super::let_go_of_spotify();
+        assert!(super::lock(&super::SPOTIFY_TOP).is_empty());
+    }
+
+    /// "On repeat" worked out over a stretch no longer picked is dropped, however late
+    /// it arrives; the one for the stretch picked takes the row's one place.
+    #[test]
+    fn a_stale_on_repeat_is_dropped() {
+        use super::stats::Window;
+        let was = super::repeat_window();
+        super::set_repeat_window(Window::Weeks4);
+        let row = |w: Window, uri: &str| super::Section { row: super::HOME_ROW_REPEAT, repeat: Some(w), tracks: vec![super::Track { uri: uri.into(), ..Default::default() }], ..super::shelf("On repeat", super::Kind::YtVideo, Vec::new()) };
+        assert!(super::repeat_is_current(Some(Window::Weeks4)) && super::repeat_is_current(None));
+        assert!(!super::repeat_is_current(Some(Window::Months6)));
+        let mut page = super::Page::default();
+        super::put_section(&mut page, row(Window::Weeks4, "spotify:track:new"));
+        super::put_section(&mut page, row(Window::Months6, "spotify:track:old"));
+        super::put_section(&mut page, row(Window::Weeks4, "spotify:track:newer"));
+        assert_eq!(page.sections.len(), 1);
+        assert_eq!(page.sections[0].tracks[0].uri, "spotify:track:newer");
+        super::set_repeat_window(was);
+    }
+
     /// Spotify ending the sign-in leaves neither its token nor its session to connect
     /// with: the next sign-in starts afresh. Nor its account for stand-ins, nor any song
     /// taken to stream from Spotify.
