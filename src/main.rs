@@ -2157,8 +2157,10 @@ struct SearchSent {
 /// listener's own songs and playlists that match: its songs, top cards and top result,
 /// and each shelf in its slot. Sent whole each time, so a page never shows with half
 /// its shelves. `artist_called` asks the catalogue for an artist by name (the artist of
-/// the album a search names, when the answers don't have them).
-fn search_page(q: &str, found: &search::Songs, own_songs: &[Track], own_lists: &[Card], artist_called: &dyn Fn(&str) -> Option<Card>) -> (Page, SearchSent) {
+/// the album a search names, when the answers don't have them). `shown`: the top cards
+/// and top result of this search's page as sent before; with the same cards named
+/// now, that top result stays (YouTube's uploads joining don't change it).
+fn search_page(q: &str, found: &search::Songs, own_songs: &[Track], own_lists: &[Card], artist_called: &dyn Fn(&str) -> Option<Card>, shown: Option<&(Vec<(Kind, Card)>, Option<Hero>)>) -> (Page, SearchSent) {
     // The album and the artist the search names, as cards at the top.
     let top = search::top_cards(q, found.meant.as_ref().map(|m| &m.0), found.artist.as_ref());
     let tile = |(artist, c): (bool, Card)| (if artist { Kind::Artist } else { Kind::Album }, c);
@@ -2169,9 +2171,14 @@ fn search_page(q: &str, found: &search::Songs, own_songs: &[Track], own_lists: &
         let c = search::candidates(&top, found.artist.as_ref(), &found.tracks, own_songs, own_lists);
         search::top_result(q, &c.iter().map(|x| x.0.clone()).collect::<Vec<_>>()).map(|i| Hero::of(&c[i]))
     };
+    let tiles: Vec<(Kind, Card)> = top.into_iter().map(tile).collect();
+    let same_cards = |before: &[(Kind, Card)]| before.len() == tiles.len() && before.iter().zip(&tiles).all(|(a, b)| a.0 == b.0 && a.1.id == b.1.id);
+    let hero = match shown {
+        Some((before, Some(stays))) if same_cards(before) => Some(stays.clone()),
+        _ => hero,
+    };
     let hero_named = hero.as_ref().is_some_and(|h| h.named(q));
     let artist_name = found.artist.as_ref().map(|m| m.card.name.clone());
-    let tiles: Vec<(Kind, Card)> = top.into_iter().map(tile).collect();
     // YouTube's uploads the search names strongly (remixes, live takes,
     // songs no record service has), for their own shelf.
     let uploads: Vec<Track> = found.tracks.iter().filter(|t| arrange::Place::of(&t.uri) == arrange::Place::YouTube && search::strong_non_catalogue(q, t, artist_name.as_deref())).take(20).cloned().collect();
@@ -4106,14 +4113,17 @@ impl App {
                         // record services and this PC have is shown as soon as they
                         // answer: YouTube's search can take seconds, and its uploads
                         // join the page when they come.
+                        let shown = std::cell::OnceCell::new();
                         let first = |so_far: &search::Songs| {
                             let (own_songs, own_lists) = mine.get_or_init(joined);
-                            send(Msg::Page(id, search_page(&q, so_far, own_songs, own_lists, &artist_called).0));
+                            let page = search_page(&q, so_far, own_songs, own_lists, &artist_called, None).0;
+                            let _ = shown.set((page.tiles.clone(), page.hero.clone()));
+                            send(Msg::Page(id, page));
                         };
                         let (found, sounds) = search::songs_as_found(Arc::new(search::Web(Some(api.clone()))), &q, true, first)?;
                         let (own_songs, own_lists) = mine.get_or_init(joined);
                         youtube::warm(&found.tracks);
-                        let (page, sent) = search_page(&q, &found, own_songs, own_lists, &artist_called);
+                        let (page, sent) = search_page(&q, &found, own_songs, own_lists, &artist_called, shown.get());
                         send(Msg::Page(id, page));
                         // SoundCloud's answers come last, in a shelf of their own: its search
                         // takes 3 to 5 seconds, and finding which of its songs anyone may play

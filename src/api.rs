@@ -211,14 +211,12 @@ pub(crate) fn fans(artist: &str) -> Option<u64> {
 }
 
 /// An artist's entry with nothing behind it, as Spotify's search answers with now and
-/// then: no picture, and Spotify itself says nobody follows them and they aren't
-/// listened to (followers and popularity 0, either left unsaid counting as 0 only when
-/// the other is said). One with a picture, a follower or any popularity is an artist,
-/// however small; so is one Spotify says neither number of.
+/// then: no picture, and Spotify itself says nobody follows them. One with a picture
+/// or a follower is an artist, however small; so is one Spotify doesn't say the
+/// following of.
 fn empty_stub(v: &Value) -> bool {
-    let (followers, popularity) = (v["followers"]["total"].as_u64(), v["popularity"].as_u64());
     let pictured = v["images"].as_array().is_some_and(|i| !i.is_empty());
-    !pictured && (followers.is_some() || popularity.is_some()) && followers.unwrap_or(0) == 0 && popularity.unwrap_or(0) == 0
+    !pictured && v["followers"]["total"].as_u64() == Some(0)
 }
 
 fn artist_card(v: &Value) -> Option<Card> {
@@ -471,14 +469,14 @@ mod tests {
     #[test]
     fn dead_stub_artists_are_told_from_small_ones() {
         let v = |s: &str| serde_json::from_str::<Value>(s).unwrap();
-        // No picture, nobody following, never listened to: nothing behind the entry.
+        // No picture and nobody following: nothing behind the entry.
         assert!(empty_stub(&v(r#"{"id": "stub1", "name": "Sexy Red", "images": [], "followers": {"total": 0}, "popularity": 0}"#)));
         assert!(empty_stub(&v(r#"{"id": "stub2", "name": "Sexy Red", "followers": {"total": 0}}"#)));
-        // A picture, a follower or any popularity: an artist, however small.
+        // A picture or a follower: an artist, however small.
         assert!(!empty_stub(&v(r#"{"id": "a", "name": "Small", "images": [{"url": "https://i.scdn.co/image/x", "width": 320}], "followers": {"total": 0}, "popularity": 0}"#)));
         assert!(!empty_stub(&v(r#"{"id": "b", "name": "Small", "images": [], "followers": {"total": 12}, "popularity": 0}"#)));
-        assert!(!empty_stub(&v(r#"{"id": "c", "name": "Small", "images": [], "followers": {"total": 0}, "popularity": 3}"#)));
-        // Spotify saying neither number: not known to be empty.
+        // Spotify not saying how many follow them: not known to be empty.
+        assert!(!empty_stub(&v(r#"{"id": "c", "name": "Unsaid", "images": [], "popularity": 0}"#)));
         assert!(!empty_stub(&v(r#"{"id": "d", "name": "Unsaid", "images": []}"#)));
         // Followers are kept for the search to weigh two artists of nearly one name by.
         let card = artist_card(&v(r#"{"id": "fans-test-1", "name": "Sexyy Red", "images": [], "followers": {"total": 4200000}, "popularity": 80}"#)).unwrap();

@@ -127,10 +127,17 @@ pub(crate) fn fans(artist: &str) -> Option<u64> {
     FANS.of(artist)
 }
 
+/// How many must follow an artist with no picture for a search to show them (see
+/// `empty_stub`): under this, a pictureless entry is left out.
+pub(crate) const FANS_FOR_NO_PICTURE: u64 = 25;
+
 /// An artist's entry with nothing behind it, as the catalogue's search answers with
-/// now and then: no album and no picture. One with either is an artist, however small.
+/// now and then: no picture (or the grey stand-in, see `NO_PICTURE`) and fewer than
+/// `FANS_FOR_NO_PICTURE` following, however many albums it lists. One with a picture
+/// of their own is an artist, however small; so is one that many follow or more, who
+/// is shown by their initial; and one the catalogue doesn't say the following of.
 fn empty_stub(v: &Value) -> bool {
-    v["nb_album"].as_u64() == Some(0) && picture(v, &["picture_big", "picture_medium"]).is_none()
+    v["nb_fan"].as_u64().is_some_and(|n| n < FANS_FOR_NO_PICTURE) && picture(v, &["picture_big", "picture_medium"]).is_none()
 }
 
 fn artist_card(v: &Value) -> Option<Card> {
@@ -828,24 +835,26 @@ mod tests {
     fn dead_stub_artists_are_left_out_of_a_search() {
         let found = serde_json::json!({"data": [
             entry(9_000_001, "Sexyy Red", 80, 80_865, "5b4a7d84536a2f0edde7eca15469057d"),
-            // Nothing behind them: no album, and the grey stand-in under each of its names.
+            // Nothing behind them: the grey stand-in under each of its names, and next to
+            // nobody following. The third is the entry as Deezer gave it for "sexy red":
+            // two albums, three fans, the stand-in under a name of its own.
             entry(9_000_002, "Nobody Here", 0, 0, ""),
-            entry(9_000_003, "Nobody There", 0, 0, "d41d8cd98f00b204e9800998ecf8427e"),
-            entry(9_000_004, "Nobody Else", 0, 250, "4de2f4fb3acfe1812a1082ba1349df51"),
-            // Small, but an artist: a picture of their own and no album yet...
-            entry(9_000_005, "Small With A Face", 0, 0, "852393d8817327803a7c8154ebfe5540"),
-            // ...or records and no picture (shown by their initial, not the grey stand-in).
+            entry(9_000_003, "Nobody There", 0, 24, "d41d8cd98f00b204e9800998ecf8427e"),
             entry(9_000_006, "Sexy Red", 2, 3, "4de2f4fb3acfe1812a1082ba1349df51"),
-            entry(9_000_007, "Small With Records", 1, 0, ""),
+            // Small, but an artist: a picture of their own, and nobody following yet...
+            entry(9_000_005, "Small With A Face", 0, 0, "852393d8817327803a7c8154ebfe5540"),
+            // ...or no picture but a following (shown by their initial, not the grey stand-in).
+            entry(9_000_004, "Followed Without A Face", 0, 500, "4de2f4fb3acfe1812a1082ba1349df51"),
+            entry(9_000_007, "Just Followed Enough", 1, super::FANS_FOR_NO_PICTURE, ""),
         ]});
         let cards = super::found_artists(&found);
-        assert_eq!(cards.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Sexyy Red", "Small With A Face", "Sexy Red", "Small With Records"]);
+        assert_eq!(cards.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Sexyy Red", "Small With A Face", "Followed Without A Face", "Just Followed Enough"]);
         assert_eq!(cards[0].art.as_deref(), Some("https://cdn-images.dzcdn.net/images/artist/5b4a7d84536a2f0edde7eca15469057d/500x500-000000-80-0-0.jpg"));
         assert!(cards[1].art.is_some());
         assert_eq!((cards[2].art.as_deref(), cards[3].art.as_deref()), (None, None));
         // How many follow each is kept for the search to weigh them by.
-        assert_eq!((super::fans("deezer:9000001"), super::fans("deezer:9000006"), super::fans("deezer:9999999")), (Some(80_865), Some(3), None));
-        // An entry that doesn't say how many albums isn't taken for empty.
+        assert_eq!((super::fans("deezer:9000001"), super::fans("deezer:9000004"), super::fans("deezer:9999999")), (Some(80_865), Some(500), None));
+        // An entry that doesn't say how many follow it isn't taken for empty.
         let unsaid = serde_json::json!({"data": [{"id": 9_000_008u64, "name": "Unsaid", "picture_big": "https://cdn-images.dzcdn.net/images/artist//500x500-000000-80-0-0.jpg"}]});
         assert_eq!(super::found_artists(&unsaid).len(), 1);
     }
