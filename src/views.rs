@@ -7272,7 +7272,7 @@ fn update_banner_ui(ui: &mut Ui) {
             Act::Download => crate::update::download_now(),
             Act::Page => {
                 if let crate::update::State::Available(m) = crate::update::state() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(crate::update::page_of(&m)));
+                    crate::remote::open_url(&crate::update::page_of(&m));
                 }
             }
         }

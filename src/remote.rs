@@ -51,17 +51,93 @@ pub fn close() {
     }
 }
 
-/// Opens `url` in the browser, from any thread. Never in a test run (`--offscreen`),
-/// which must not reach past its own window.
+/// What becomes of an address asked to be opened in the browser (see `open_url`).
+#[derive(Debug, PartialEq, Eq)]
+enum Opening {
+    /// Not a web address over https: never handed to Windows.
+    Refused,
+    /// A test run (`--offscreen`, a unit test), which must not reach past its own
+    /// window: kept in `WANTED` only.
+    Noted,
+    Browser,
+}
+
+/// Whether `url` may be handed to the browser: a web address over https with a host,
+/// of a sane length, and no spaces or control characters in it. Nothing else is: not
+/// http, a file, a script, another app's link ("spotify:", "noobify://") or nothing at
+/// all, since Windows would open whatever handles it.
+fn web_address(url: &str) -> bool {
+    let Some(rest) = url.get(..8).filter(|scheme| scheme.eq_ignore_ascii_case("https://")).map(|_| &url[8..]) else { return false };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !host.is_empty() && url.len() <= 2048 && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// What `open_url` does with `url`; `sealed`: a test run.
+fn opening(url: &str, sealed: bool) -> Opening {
+    if !web_address(url) {
+        Opening::Refused
+    } else if sealed {
+        Opening::Noted
+    } else {
+        Opening::Browser
+    }
+}
+
+/// The addresses a test run would have opened, the last few, newest last.
+static WANTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// What a test run would have opened in the browser (see `open_url`).
+#[cfg(test)]
+pub(crate) fn wanted() -> Vec<String> {
+    WANTED.locked().clone()
+}
+
+/// Opens `url` in the browser, from any thread, without holding the caller up: only a
+/// web address over https (see `web_address`; anything else is left alone and said in
+/// the log), and never in a test run (`--offscreen`), which must not reach past its
+/// own window. (The window toolkit's own `open_url` does nothing in this build: it is
+/// made without its browser feature. Every link goes through here.)
 pub fn open_url(url: &str) {
-    if crate::offscreen() {
-        crate::trace(&format!("would open {}", url.split('?').next().unwrap_or_default()));
-        return;
+    // (Only up to the "?" is written down: what follows may be a sign-in's own.)
+    let shown: String = url.split('?').next().unwrap_or_default().chars().take(120).collect();
+    match opening(url, cfg!(test) || crate::offscreen()) {
+        Opening::Refused => crate::trace(&format!("not opened, not an https address: {shown}")),
+        Opening::Noted => {
+            crate::trace(&format!("would open {shown}"));
+            let mut wanted = WANTED.locked();
+            wanted.push(url.to_owned());
+            if wanted.len() > 16 {
+                wanted.remove(0);
+            }
+        }
+        Opening::Browser => {
+            let url = url.to_owned();
+            // (Windows may take a while finding the browser: not on the window's thread.)
+            drop(crate::pool::spawn(move || {
+                if !in_browser(&url) {
+                    crate::trace(&format!("couldn't open {shown}"));
+                }
+            }));
+        }
     }
-    if let Some(ctx) = APP_WINDOW.get() {
-        ctx.open_url(eframe::egui::OpenUrl::new_tab(url));
-        ctx.request_repaint();
-    }
+}
+
+/// Hands a web address to Windows to open in the default browser, as a click on a link
+/// does (ShellExecute's "open"): no console, no window of noobify's own.
+#[cfg(windows)]
+fn in_browser(url: &str) -> bool {
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
+    let (verb, file) = (wide("open"), wide(url));
+    // SAFETY: both strings are NUL-terminated and outlive the call; the rest are null.
+    let done = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    // (ShellExecute says it worked with a number above 32.)
+    done as usize > 32
+}
+
+#[cfg(not(windows))]
+fn in_browser(_: &str) -> bool {
+    false
 }
 
 /// Tells the feed which window "show" brings forward.
@@ -424,5 +500,51 @@ impl Spectrum {
         }
         let level = |v: f32| (v.clamp(0.0, 1.0) * 255.0) as u8;
         (self.bars.iter().map(|b| level(*b)).collect(), level(self.beat))
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::{Opening, open_url, opening, wanted, web_address};
+
+    #[test]
+    fn only_https_addresses_are_opened() {
+        for ok in ["https://www.spotify.com/account/privacy/", "https://noobify.xyz/", "HTTPS://github.com/Xylloz/noobify-releases#if-windows-warns-you", "https://example.com/discord/connect?state=abc&x=1"] {
+            assert!(web_address(ok), "{ok}");
+            assert_eq!(opening(ok, false), Opening::Browser, "{ok}");
+        }
+        let long = format!("https://example.com/{}", "a".repeat(2100));
+        for no in ["", "https://", "https:///path", "http://example.com/", "file:///C:/Windows/System32/calc.exe", "C:\\Windows\\System32\\calc.exe", "javascript:alert(1)", "spotify:track:6habFhsOp2NvshLv26DqMb", "noobify://along?d=x", "ms-settings:privacy", "ftp://example.com/", "www.example.com", " https://example.com/", "https://example.com/a b", "https://example.com/\n", "https\u{3a}//", "h\u{e9}ttps://example.com/", long.as_str()] {
+            assert!(!web_address(no), "{no:?}");
+            assert_eq!(opening(no, false), Opening::Refused, "{no:?}");
+            assert_eq!(opening(no, true), Opening::Refused, "{no:?}");
+        }
+    }
+
+    /// A test run opens nothing: the address is only noted (and one refused not even that).
+    #[test]
+    fn a_test_run_launches_no_browser() {
+        assert_eq!(opening("https://noobify.xyz/", true), Opening::Noted);
+        // (A unit test is a test run: this would otherwise open the browser for real.)
+        open_url("https://noobify.xyz/a-test-run-opens-nothing");
+        open_url("file:///C:/a-test-run-opens-nothing");
+        open_url("http://noobify.xyz/a-test-run-opens-nothing");
+        let wanted: Vec<String> = wanted().into_iter().filter(|u| u.contains("a-test-run-opens-nothing")).collect();
+        assert_eq!(wanted, ["https://noobify.xyz/a-test-run-opens-nothing"]);
+    }
+
+    /// Every link goes through `open_url`: the window toolkit's own way of opening one
+    /// does nothing in this build, and checks nothing.
+    #[test]
+    fn no_link_is_opened_past_open_url() {
+        let toolkits = concat!("Open", "Url");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut read = 0;
+        for file in std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "rs")) {
+            let text = std::fs::read_to_string(&file).unwrap();
+            read += 1;
+            assert!(!text.contains(toolkits) && !text.contains(concat!(".open", "_url(")), "{} opens a link itself: use remote::open_url", file.display());
+        }
+        assert!(read > 20, "read {read} files of {}", dir.display());
     }
 }
