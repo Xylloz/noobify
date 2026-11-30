@@ -2144,6 +2144,83 @@ fn only_while_live(live: Arc<std::sync::atomic::AtomicU64>, id: u64, send: impl 
         }
     }
 }
+/// What `soundcloud_late` goes on from once a search's page is sent: its top cards,
+/// whether they or the top result are named (so neither gives way), and YouTube's shelf.
+struct SearchSent {
+    tiles: Vec<(Kind, Card)>,
+    named: bool,
+    uploads: Vec<Track>,
+}
+
+/// A search's whole page from what has answered so far (`found`: the record services
+/// alone at first, then with YouTube's uploads, see `search::songs_as_found`) and the
+/// listener's own songs and playlists that match: its songs, top cards and top result,
+/// and each shelf in its slot. Sent whole each time, so a page never shows with half
+/// its shelves. `artist_called` asks the catalogue for an artist by name (the artist of
+/// the album a search names, when the answers don't have them).
+fn search_page(q: &str, found: &search::Songs, own_songs: &[Track], own_lists: &[Card], artist_called: &dyn Fn(&str) -> Option<Card>) -> (Page, SearchSent) {
+    // The album and the artist the search names, as cards at the top.
+    let top = search::top_cards(q, found.meant.as_ref().map(|m| &m.0), found.artist.as_ref());
+    let tile = |(artist, c): (bool, Card)| (if artist { Kind::Artist } else { Kind::Album }, c);
+    let sub = search::subtitle(found, top.iter().find(|c| c.0).map(|c| &c.1));
+    let named_artist = top.iter().any(|c| c.0);
+    // The top result, from every source at once (see `search::top_result`).
+    let hero = {
+        let c = search::candidates(&top, found.artist.as_ref(), &found.tracks, own_songs, own_lists);
+        search::top_result(q, &c.iter().map(|x| x.0.clone()).collect::<Vec<_>>()).map(|i| Hero::of(&c[i]))
+    };
+    let hero_named = hero.as_ref().is_some_and(|h| h.named(q));
+    let artist_name = found.artist.as_ref().map(|m| m.card.name.clone());
+    let tiles: Vec<(Kind, Card)> = top.into_iter().map(tile).collect();
+    // YouTube's uploads the search names strongly (remixes, live takes,
+    // songs no record service has), for their own shelf.
+    let uploads: Vec<Track> = found.tracks.iter().filter(|t| arrange::Place::of(&t.uri) == arrange::Place::YouTube && search::strong_non_catalogue(q, t, artist_name.as_deref())).take(20).cloned().collect();
+    let mut page = Page { label: "search", title: format!("\"{q}\""), sub, tracks: found.tracks.clone(), tiles: tiles.clone(), hero, ..Default::default() };
+    let (from_catalogue, meant) = (found.from_catalogue, &found.meant);
+    let r = found.spotify.clone().unwrap_or_default();
+    let (mut albums, mut artists) = if from_catalogue { (found.albums.clone(), found.artists.clone()) } else { (r.albums, r.artists) };
+    // Naming an album, its artist leads the artists, and those only
+    // spelled alike ("O Mandrake" for "drake") go.
+    if let Some((m, _)) = meant {
+        let words: Vec<String> = q.split_whitespace().map(lyrics::norm).filter(|w| !w.is_empty()).collect();
+        let lead = m.sub.split([',', '&']).next().unwrap_or_default().trim().to_owned();
+        let found = artists.iter().position(|a| a.name.eq_ignore_ascii_case(&lead)).map(|i| artists.remove(i));
+        artists.retain(|a| a.name.split_whitespace().map(lyrics::norm).filter(|w| !w.is_empty()).all(|w| words.iter().any(|q| catalog::near(q, &w))));
+        let theirs = found.or_else(|| if from_catalogue { artist_called(&lead) } else { None });
+        artists.splice(0..0, theirs);
+    }
+    // The album meant first, and one card for each album: the
+    // catalogue lists the clean and explicit editions apart.
+    if let Some((m, _)) = meant {
+        albums.sort_by_key(|a| !(lyrics::norm(&a.name) == lyrics::norm(&m.name) && a.sub == m.sub));
+    }
+    let mut seen = Vec::new();
+    albums.retain(|a| {
+        let key = (lyrics::norm(&a.name), a.sub.to_lowercase());
+        !seen.contains(&key) && { seen.push(key); true }
+    });
+    // The listener's own playlists first among the playlists.
+    // (Each once: a playlist of Spotify's the listener follows is in both.)
+    let mut lists: Vec<Card> = Vec::new();
+    for c in own_lists.iter().cloned().chain(r.playlists) {
+        if !lists.iter().any(|l| l.id == c.id) {
+            lists.push(c);
+        }
+    }
+    for (slot, title, kind, cards) in [(SLOT_ARTISTS, "Artists", Kind::Artist, artists), (SLOT_ALBUMS, "Albums", Kind::Album, albums), (SLOT_PLAYLISTS, "Playlists", Kind::Playlist, lists)] {
+        if !cards.is_empty() {
+            put_section(&mut page, Section { slot, ..shelf(title, kind, cards) });
+        }
+    }
+    if !own_songs.is_empty() {
+        put_section(&mut page, Section { slot: SLOT_LIBRARY, tracks: own_songs.to_vec(), ..shelf("In your library", Kind::YtVideo, Vec::new()) });
+    }
+    if !uploads.is_empty() {
+        put_section(&mut page, uploads_shelf(uploads.clone(), Vec::new()));
+    }
+    (page, SearchSent { tiles, named: named_artist || hero_named, uploads })
+}
+
 /// SoundCloud's part of a search, sent as it arrives, after the page is done: its shelf, the
 /// artist only it knows (beside the album's card; a named artist from the record services is
 /// never replaced), and its songs for its own tab. late drops what a search left behind.
@@ -4019,69 +4096,25 @@ impl App {
                             let (q, lists) = (q.clone(), playlists.clone());
                             crate::pool::spawn(move || (search::on_this_pc(&q, songs_here()).into_iter().take(12).collect::<Vec<Track>>(), search::own_lists_matching(&q, &library_lists(&lists))))
                         };
-                        // Everything is asked at the same time (see `search`).
-                        let (found, sounds) = search::songs(Arc::new(search::Web(Some(api.clone()))), &q, true)?;
-                        let (own_songs, own_lists) = own.join().unwrap_or_default();
-                        // The album and the artist the search names, as cards at the top.
-                        let top = search::top_cards(&q, found.meant.as_ref().map(|m| &m.0), found.artist.as_ref());
-                        let tile = |(artist, c): (bool, Card)| (if artist { Kind::Artist } else { Kind::Album }, c);
-                        let sub = search::subtitle(&found, top.iter().find(|c| c.0).map(|c| &c.1));
-                        let named_artist = top.iter().any(|c| c.0);
-                        // The top result, from every source at once (see `search::top_result`).
-                        let hero = {
-                            let c = search::candidates(&top, found.artist.as_ref(), &found.tracks, &own_songs, &own_lists);
-                            search::top_result(&q, &c.iter().map(|x| x.0.clone()).collect::<Vec<_>>()).map(|i| Hero::of(&c[i]))
+                        // (Waited for once, by whichever page is put together first.)
+                        let (own, mine) = (std::cell::Cell::new(Some(own)), std::cell::OnceCell::<(Vec<Track>, Vec<Card>)>::new());
+                        let joined = || own.take().and_then(|h| h.join().ok()).unwrap_or_default();
+                        // (The artist of the album a search names, asked for once.)
+                        let lead = std::cell::OnceCell::new();
+                        let artist_called = |name: &str| -> Option<Card> { lead.get_or_init(|| catalog::artist(name)).clone() };
+                        // Everything is asked at the same time (see `search`). What the
+                        // record services and this PC have is shown as soon as they
+                        // answer: YouTube's search can take seconds, and its uploads
+                        // join the page when they come.
+                        let first = |so_far: &search::Songs| {
+                            let (own_songs, own_lists) = mine.get_or_init(joined);
+                            send(Msg::Page(id, search_page(&q, so_far, own_songs, own_lists, &artist_called).0));
                         };
-                        let hero_named = hero.as_ref().is_some_and(|h| h.named(&q));
-                        let artist_name = found.artist.as_ref().map(|m| m.card.name.clone());
-                        let tiles: Vec<(Kind, Card)> = top.into_iter().map(tile).collect();
-                        let search::Songs { tracks, from_catalogue, meant, spotify: found, albums, artists, .. } = found;
-                        youtube::warm(&tracks);
-                        // YouTube's uploads the search names strongly (remixes, live takes,
-                        // songs no record service has), for their own shelf.
-                        let uploads: Vec<Track> = tracks.iter().filter(|t| arrange::Place::of(&t.uri) == arrange::Place::YouTube && search::strong_non_catalogue(&q, t, artist_name.as_deref())).take(20).cloned().collect();
-                        send(Msg::Page(id, Page { label: "search", title: format!("\"{q}\""), sub, tracks, tiles: tiles.clone(), hero, ..Default::default() }));
-                        let r = found.unwrap_or_default();
-                        let (mut albums, mut artists) = if from_catalogue { (albums, artists) } else { (r.albums, r.artists) };
-                        // Naming an album, its artist leads the artists, and those only
-                        // spelled alike ("O Mandrake" for "drake") go.
-                        if let Some((m, _)) = &meant {
-                            let words: Vec<String> = q.split_whitespace().map(lyrics::norm).filter(|w| !w.is_empty()).collect();
-                            let lead = m.sub.split([',', '&']).next().unwrap_or_default().trim().to_owned();
-                            let found = artists.iter().position(|a| a.name.eq_ignore_ascii_case(&lead)).map(|i| artists.remove(i));
-                            artists.retain(|a| a.name.split_whitespace().map(lyrics::norm).filter(|w| !w.is_empty()).all(|w| words.iter().any(|q| catalog::near(q, &w))));
-                            let theirs = found.or_else(|| if from_catalogue { catalog::artist(&lead) } else { None });
-                            artists.splice(0..0, theirs);
-                        }
-                        // The album meant first, and one card for each album: the
-                        // catalogue lists the clean and explicit editions apart.
-                        if let Some((m, _)) = &meant {
-                            albums.sort_by_key(|a| !(lyrics::norm(&a.name) == lyrics::norm(&m.name) && a.sub == m.sub));
-                        }
-                        let mut seen = Vec::new();
-                        albums.retain(|a| {
-                            let key = (lyrics::norm(&a.name), a.sub.to_lowercase());
-                            !seen.contains(&key) && { seen.push(key); true }
-                        });
-                        // The listener's own playlists first among the playlists.
-                        // (Each once: a playlist of Spotify's the listener follows is in both.)
-                        let mut lists: Vec<Card> = Vec::new();
-                        for c in own_lists.into_iter().chain(r.playlists) {
-                            if !lists.iter().any(|l| l.id == c.id) {
-                                lists.push(c);
-                            }
-                        }
-                        for (slot, title, kind, cards) in [(SLOT_ARTISTS, "Artists", Kind::Artist, artists), (SLOT_ALBUMS, "Albums", Kind::Album, albums), (SLOT_PLAYLISTS, "Playlists", Kind::Playlist, lists)] {
-                            if !cards.is_empty() {
-                                send(Msg::Section(id, Section { slot, ..shelf(title, kind, cards) }));
-                            }
-                        }
-                        if !own_songs.is_empty() {
-                            send(Msg::Section(id, Section { slot: SLOT_LIBRARY, tracks: own_songs, ..shelf("In your library", Kind::YtVideo, Vec::new()) }));
-                        }
-                        if !uploads.is_empty() {
-                            send(Msg::Section(id, uploads_shelf(uploads.clone(), Vec::new())));
-                        }
+                        let (found, sounds) = search::songs_as_found(Arc::new(search::Web(Some(api.clone()))), &q, true, first)?;
+                        let (own_songs, own_lists) = mine.get_or_init(joined);
+                        youtube::warm(&found.tracks);
+                        let (page, sent) = search_page(&q, &found, own_songs, own_lists, &artist_called);
+                        send(Msg::Page(id, page));
                         // SoundCloud's answers come last, in a shelf of their own: its search
                         // takes 3 to 5 seconds, and finding which of its songs anyone may play
                         // (most need a subscription when signed out) about 4 more. So the page
@@ -4096,7 +4129,7 @@ impl App {
                             })
                         };
                         let q = q.clone();
-                        crate::pool::spawn(move || soundcloud_late(id, &q, tiles, named_artist || hero_named, uploads, sounds, late));
+                        crate::pool::spawn(move || soundcloud_late(id, &q, sent.tiles, sent.named, sent.uploads, sounds, late));
                         Ok(())
                     }
                 }
@@ -5400,6 +5433,9 @@ impl App {
                     self.page_offline |= !net::up();
                     self.check_liked(ctx, &page.tracks);
                     *self.fresh.as_mut().unwrap_or(&mut self.page) = page;
+                    // (A page sent again as more answers, a search's, may hold as many
+                    // songs in another order: the filter's lower-cased copy is made again.)
+                    self.lowered.0 = usize::MAX;
                 }
                 Msg::Liked(states) => self.liked.extend(states),
                 Msg::SoundCloud(cards) => self.sc_cards = cards,

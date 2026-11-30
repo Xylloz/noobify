@@ -107,8 +107,38 @@ pub fn song_card(t: &Track) -> Card {
     Card { id: t.uri.clone(), name: t.name.clone(), sub: t.artists.clone(), art: t.art_big.clone().or(t.art.clone()), date: String::new(), by: t.credits.clone(), added: 0 }
 }
 
+/// The addresses of Deezer's grey stand-in for an artist with no picture: one with no
+/// name in it ("/images/artist//250x250..."), the name of nothing at all (the MD5 of
+/// no bytes), and one it gives some artists that is the same grey picture byte for byte
+/// (seen for "Sexy Red", artist 7590532). A stand-in under another name can't be told
+/// from a picture by its address.
+const NO_PICTURE: [&str; 3] = ["/artist//", "d41d8cd98f00b204e9800998ecf8427e", "4de2f4fb3acfe1812a1082ba1349df51"];
+
+/// An artist's own picture, the first of `sizes` there is; none when it is the grey stand-in.
+fn picture(v: &Value, sizes: &[&str]) -> Option<String> {
+    sizes.iter().find_map(|k| v[*k].as_str()).filter(|u| !NO_PICTURE.iter().any(|no| u.contains(no))).map(str::to_owned)
+}
+
+/// How many follow the artists the catalogue's last answers named (see `api::Fans`).
+static FANS: crate::api::Fans = crate::api::Fans::new();
+
+/// How many follow this artist in the catalogue, when one of its answers said.
+pub(crate) fn fans(artist: &str) -> Option<u64> {
+    FANS.of(artist)
+}
+
+/// An artist's entry with nothing behind it, as the catalogue's search answers with
+/// now and then: no album and no picture. One with either is an artist, however small.
+fn empty_stub(v: &Value) -> bool {
+    v["nb_album"].as_u64() == Some(0) && picture(v, &["picture_big", "picture_medium"]).is_none()
+}
+
 fn artist_card(v: &Value) -> Option<Card> {
-    Some(Card { id: id_of(v)?, name: v["name"].as_str()?.to_owned(), sub: "Artist".into(), art: v["picture_big"].as_str().or(v["picture_medium"].as_str()).map(str::to_owned), by: Vec::new(), date: String::new(), added: 0 })
+    let id = id_of(v)?;
+    if let Some(n) = v["nb_fan"].as_u64() {
+        FANS.note(&id, n);
+    }
+    Some(Card { id, name: v["name"].as_str()?.to_owned(), sub: "Artist".into(), art: picture(v, &["picture_big", "picture_medium"]), by: Vec::new(), date: String::new(), added: 0 })
 }
 
 fn album_card(v: &Value, by: &str) -> Option<Card> {
@@ -243,9 +273,8 @@ pub fn related(artist: &str) -> Vec<Card> {
 pub fn about(artist: &str) -> Option<(String, Option<String>, Option<u64>)> {
     let v = get(&format!("artist/{}", number(artist)));
     let name = v["name"].as_str()?.to_owned();
-    // An artist with no picture is given a grey stand-in, whose address has no name in it.
-    let picture = ["picture_xl", "picture_big", "picture_medium"].iter().find_map(|k| v[*k].as_str()).filter(|u| !u.contains("/artist//")).map(str::to_owned);
-    Some((name, picture, v["nb_fan"].as_u64().filter(|n| *n > 0)))
+    // (An artist with no picture is given a grey stand-in: see `NO_PICTURE`.)
+    Some((name, picture(&v, &["picture_xl", "picture_big", "picture_medium"]), v["nb_fan"].as_u64().filter(|n| *n > 0)))
 }
 
 /// A count with its thousands set apart: 1,234,567.
@@ -514,13 +543,19 @@ pub fn album_songs(id: &str) -> Vec<Track> {
     songs.into_iter().map(|(_, t)| t).collect()
 }
 
+/// The artists of a search's answer, without the entries that have nothing behind
+/// them (see `empty_stub`).
+fn found_artists(v: &Value) -> Vec<Card> {
+    list(v).filter(|a| !empty_stub(a)).filter_map(artist_card).collect()
+}
+
 /// What the catalogue has for a search: songs, albums and artists.
 pub fn search(query: &str) -> (Vec<Track>, Vec<Card>, Vec<Card>) {
     let q = encode(query);
     crate::pool::scope(|s| {
         let songs = s.spawn(|| answering(query, list(&get(&format!("search?q={q}&limit=25"))).filter_map(|v| Some((track(v, None)?, v["rank"].as_u64().unwrap_or(0)))).collect()));
         let albums = s.spawn(|| list(&get(&format!("search/album?q={q}&limit=8"))).filter_map(|v| album_card(v, "")).collect::<Vec<_>>());
-        let artists = s.spawn(|| list(&get(&format!("search/artist?q={q}&limit=6"))).filter_map(artist_card).collect::<Vec<_>>());
+        let artists = s.spawn(|| found_artists(&get(&format!("search/artist?q={q}&limit=6"))));
         (songs.join().unwrap_or_default(), albums.join().unwrap_or_default(), artists.join().unwrap_or_default())
     })
 }
@@ -783,5 +818,35 @@ mod tests {
         let found = vec![(song("Bohemian Rhapsody", "Pentatonix"), 500_000), (song("Bohemian Rhapsody - Remastered 2011", "Queen"), 950_000)];
         let order: Vec<String> = answering("bohemian rhapsody", found).into_iter().map(|t| t.artists).collect();
         assert_eq!(order, ["Queen", "Pentatonix"]);
+    }
+
+    fn entry(id: u64, name: &str, albums: u64, fans: u64, picture: &str) -> serde_json::Value {
+        serde_json::json!({"id": id, "name": name, "nb_album": albums, "nb_fan": fans, "picture_medium": format!("https://cdn-images.dzcdn.net/images/artist/{picture}/250x250-000000-80-0-0.jpg"), "picture_big": format!("https://cdn-images.dzcdn.net/images/artist/{picture}/500x500-000000-80-0-0.jpg"), "type": "artist"})
+    }
+
+    #[test]
+    fn dead_stub_artists_are_left_out_of_a_search() {
+        let found = serde_json::json!({"data": [
+            entry(9_000_001, "Sexyy Red", 80, 80_865, "5b4a7d84536a2f0edde7eca15469057d"),
+            // Nothing behind them: no album, and the grey stand-in under each of its names.
+            entry(9_000_002, "Nobody Here", 0, 0, ""),
+            entry(9_000_003, "Nobody There", 0, 0, "d41d8cd98f00b204e9800998ecf8427e"),
+            entry(9_000_004, "Nobody Else", 0, 250, "4de2f4fb3acfe1812a1082ba1349df51"),
+            // Small, but an artist: a picture of their own and no album yet...
+            entry(9_000_005, "Small With A Face", 0, 0, "852393d8817327803a7c8154ebfe5540"),
+            // ...or records and no picture (shown by their initial, not the grey stand-in).
+            entry(9_000_006, "Sexy Red", 2, 3, "4de2f4fb3acfe1812a1082ba1349df51"),
+            entry(9_000_007, "Small With Records", 1, 0, ""),
+        ]});
+        let cards = super::found_artists(&found);
+        assert_eq!(cards.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Sexyy Red", "Small With A Face", "Sexy Red", "Small With Records"]);
+        assert_eq!(cards[0].art.as_deref(), Some("https://cdn-images.dzcdn.net/images/artist/5b4a7d84536a2f0edde7eca15469057d/500x500-000000-80-0-0.jpg"));
+        assert!(cards[1].art.is_some());
+        assert_eq!((cards[2].art.as_deref(), cards[3].art.as_deref()), (None, None));
+        // How many follow each is kept for the search to weigh them by.
+        assert_eq!((super::fans("deezer:9000001"), super::fans("deezer:9000006"), super::fans("deezer:9999999")), (Some(80_865), Some(3), None));
+        // An entry that doesn't say how many albums isn't taken for empty.
+        let unsaid = serde_json::json!({"data": [{"id": 9_000_008u64, "name": "Unsaid", "picture_big": "https://cdn-images.dzcdn.net/images/artist//500x500-000000-80-0-0.jpg"}]});
+        assert_eq!(super::found_artists(&unsaid).len(), 1);
     }
 }

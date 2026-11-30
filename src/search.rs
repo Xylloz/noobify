@@ -22,6 +22,11 @@ pub trait Sources: Send + Sync {
     fn spotify_album(&self, id: &str) -> Option<Vec<Track>>;
     /// A catalogue album's songs, the most played first.
     fn catalogue_album(&self, id: &str) -> Vec<Track>;
+    /// How many follow an artist one of the answers named (by their card's id), when
+    /// the service said: nothing further is asked for it.
+    fn fans(&self, _artist: &str) -> Option<u64> {
+        None
+    }
 }
 
 /// The real sources, Spotify through this account (when there is one).
@@ -45,6 +50,9 @@ impl Sources for Web {
     }
     fn catalogue_album(&self, id: &str) -> Vec<Track> {
         catalog::album_songs(id)
+    }
+    fn fans(&self, artist: &str) -> Option<u64> {
+        if catalog::is_found(artist) { catalog::fans(artist) } else { crate::api::fans(artist) }
     }
 }
 
@@ -76,6 +84,16 @@ pub struct Songs {
 /// answered, and SoundCloud's still on their way: its search takes 3 to 5 seconds,
 /// and finding which of its songs anyone may play about 4 more.
 pub fn songs(src: Arc<dyn Sources>, q: &str, youtube: bool) -> Result<(Songs, crate::pool::Handle<Vec<Track>>), String> {
+    songs_as_found(src, q, youtube, |_| {})
+}
+
+/// `songs`, and `first` is given what the record services answered (Spotify, the open
+/// catalogue: their songs, albums and artists, and who or what the search names by
+/// them) as soon as they have, while YouTube is still being asked: its search can take
+/// seconds (see `youtube::search`), and the page need not wait for it. `first` is not
+/// called when YouTube isn't asked (there is nothing to wait for), nor when the record
+/// services found nothing. Nothing is asked that `songs` did not ask.
+pub fn songs_as_found(src: Arc<dyn Sources>, q: &str, youtube: bool, first: impl FnOnce(&Songs)) -> Result<(Songs, crate::pool::Handle<Vec<Track>>), String> {
     // The records themselves lead (they know their album and artist), then YouTube's uploads.
     let ask = |f: fn(&dyn Sources, &str) -> Vec<Track>| {
         let (src, q) = (src.clone(), q.to_owned());
@@ -90,65 +108,101 @@ pub fn songs(src: Arc<dyn Sources>, q: &str, youtube: bool) -> Result<(Songs, cr
         let (src, q) = (src.clone(), q.to_owned());
         crate::pool::spawn(move || src.catalogue(&q))
     };
-    let spotify = src.spotify(q);
-    let from_catalogue = !matches!(spotify, Some(Ok(_)));
+    let (spotify, refused) = match src.spotify(q) {
+        Some(Ok(found)) => (Some(found), None),
+        Some(Err(e)) => (None, Some(e)),
+        None => (None, None),
+    };
+    let from_catalogue = spotify.is_none();
     // (The catalogue's albums are kept either way: they say which album a search
     // names, however it is typed.)
     let (records, albums, artists) = records.join().unwrap_or_default();
     let records = if from_catalogue { records } else { Vec::new() };
-    let mut tracks = videos.map(|v| v.join().unwrap_or_default()).unwrap_or_default();
-    let found = match spotify {
-        Some(Ok(found)) => Some(found),
-        Some(Err(e)) if tracks.is_empty() && records.is_empty() => return Err(e),
-        _ => None,
-    };
-    let from_spotify = found.as_ref().map_or(0, |f| f.tracks.len());
     // A search that names an album ("iceman", "drake icemans") is answered with its
     // songs too, the most played first, two for each other song, and the album itself
-    // leads the page.
-    let spotify_albums = found.as_ref().map(|f| f.albums.as_slice()).unwrap_or_default();
+    // leads the page. (Asked while YouTube is still answering.)
+    let spotify_albums = spotify.as_ref().map(|f| f.albums.as_slice()).unwrap_or_default();
     let meant = match catalog::meant_album(q, spotify_albums) {
         Some(a) => src.spotify_album(&a.id).map(|songs| (a.clone(), songs)),
         None => catalog::meant_album(q, &albums).map(|a| (a.clone(), src.catalogue_album(&a.id))),
     };
     // (A single named like the search is the song itself, not an album.)
     let meant = meant.filter(|(_, songs)| songs.len() >= 4);
-    let others: Vec<Track> = found.iter().flat_map(|f| f.tracks.iter().cloned()).chain(records).collect();
-    let mixed: Vec<Track> = match &meant {
-        Some((_, songs)) => {
-            let (mut a, mut b) = (songs.iter().take(10).cloned(), others.into_iter());
-            let mut mixed = Vec::new();
-            loop {
-                let before = mixed.len();
-                mixed.extend(a.next().into_iter().chain(a.next()).chain(b.next()));
-                if mixed.len() == before {
-                    break mixed;
+    let answered = Answered { spotify, records, albums, artists, meant, from_catalogue };
+    let fans = |id: &str| src.fans(id);
+    // (Spotify refusing and no records either: the search may yet fail, see below.)
+    let may_fail = refused.is_some() && answered.records.is_empty();
+    let uploads = match videos {
+        Some(videos) => {
+            let so_far = answered.with(q, Vec::new(), &fans);
+            let cards = so_far.spotify.as_ref().is_some_and(|f| !f.albums.is_empty() || !f.artists.is_empty() || !f.playlists.is_empty());
+            if !may_fail && (cards || !so_far.tracks.is_empty() || !so_far.albums.is_empty() || !so_far.artists.is_empty()) {
+                first(&so_far);
+            }
+            videos.join().unwrap_or_default()
+        }
+        None => Vec::new(),
+    };
+    match refused {
+        Some(e) if uploads.is_empty() && answered.records.is_empty() => Err(e),
+        _ => Ok((answered.with(q, uploads, &fans), sounds)),
+    }
+}
+
+/// What the record services answered a search with (see `songs_as_found`).
+struct Answered {
+    /// Spotify's whole answer, when it gave one.
+    spotify: Option<SearchResults>,
+    /// The catalogue's songs, when they are the records (see `Songs::from_catalogue`).
+    records: Vec<Track>,
+    albums: Vec<Card>,
+    artists: Vec<Card>,
+    meant: Option<(Card, Vec<Track>)>,
+    from_catalogue: bool,
+}
+
+impl Answered {
+    /// The search's songs with YouTube's uploads (`tracks`) among them (none yet: the
+    /// records alone), in the order shown, and the artist all of it names. Nothing is asked.
+    fn with(&self, q: &str, mut tracks: Vec<Track>, fans: &dyn Fn(&str) -> Option<u64>) -> Songs {
+        let (found, meant) = (self.spotify.clone(), self.meant.clone());
+        let from_spotify = found.as_ref().map_or(0, |f| f.tracks.len());
+        let others: Vec<Track> = found.iter().flat_map(|f| f.tracks.iter().cloned()).chain(self.records.iter().cloned()).collect();
+        let mixed: Vec<Track> = match &meant {
+            Some((_, songs)) => {
+                let (mut a, mut b) = (songs.iter().take(10).cloned(), others.into_iter());
+                let mut mixed = Vec::new();
+                loop {
+                    let before = mixed.len();
+                    mixed.extend(a.next().into_iter().chain(a.next()).chain(b.next()));
+                    if mixed.len() == before {
+                        break mixed;
+                    }
                 }
             }
+            None => others,
+        };
+        let mut known: Vec<Track> = Vec::new();
+        // A song is often listed once per album, single and deluxe edition it is on: the
+        // first of those alike stands for them all.
+        for t in mixed {
+            let alike = |k: &Track| lyrics::norm(&k.name) == lyrics::norm(&t.name) && crate::lead_artist(k) == crate::lead_artist(&t) && k.duration_ms.abs_diff(t.duration_ms) <= 2000;
+            if !known.iter().any(alike) {
+                known.push(t);
+            }
         }
-        None => others,
-    };
-    let mut known: Vec<Track> = Vec::new();
-    // A song is often listed once per album, single and deluxe edition it is on: the
-    // first of those alike stands for them all.
-    for t in mixed {
-        let alike = |k: &Track| lyrics::norm(&k.name) == lyrics::norm(&t.name) && crate::lead_artist(k) == crate::lead_artist(&t) && k.duration_ms.abs_diff(t.duration_ms) <= 2000;
-        if !known.iter().any(alike) {
-            known.push(t);
-        }
+        // And an upload that is one of those very recordings, with no picture of its own,
+        // is that song a second time.
+        tracks.retain(|t| !known.iter().any(|k| youtube::same_recording(k, t)));
+        let from_youtube = tracks.len();
+        // (Naming an album, its songs lead: up to 15 records before YouTube's.)
+        let (tracks, lead) = order(known, tracks, if meant.is_some() { 15 } else { 5 });
+        // The artist the search names: from what has been answered already, never a
+        // further request (so nothing more is asked while a service limits noobify).
+        let spotify_artists = found.as_ref().map(|f| f.artists.as_slice()).unwrap_or_default();
+        let artist = meant_artist_by(q, spotify_artists, &self.artists, &tracks, fans).map(with_face);
+        Songs { tracks, lead, from_spotify, from_youtube, from_catalogue: self.from_catalogue, meant, spotify: found, albums: self.albums.clone(), artists: self.artists.clone(), artist }
     }
-    // And an upload that is one of those very recordings, with no picture of its own,
-    // is that song a second time.
-    tracks.retain(|t| !known.iter().any(|k| youtube::same_recording(k, t)));
-    let from_youtube = tracks.len();
-    // (Naming an album, its songs lead: up to 15 records before YouTube's.)
-    let (tracks, lead) = order(known, tracks, if meant.is_some() { 15 } else { 5 });
-    // The artist the search names: from what has been answered already, never a
-    // further request (so nothing more is asked while a service limits noobify).
-    let spotify_artists = found.as_ref().map(|f| f.artists.as_slice()).unwrap_or_default();
-    let artist = meant_artist(q, spotify_artists, &artists, &tracks).map(with_face);
-    let songs = Songs { tracks, lead, from_spotify, from_youtube, from_catalogue, meant, spotify: found, albums, artists, artist };
-    Ok((songs, sounds))
 }
 
 /// What an offline search shows (see `net`): of the songs on this PC and in the kept
@@ -330,6 +384,25 @@ enum Said {
 /// Nicknames the services don't answer with, and a name in another script than they
 /// spell it in ("방탄소년단" for BTS), aren't matched.
 pub fn meant_artist(q: &str, spotify: &[Card], catalogue: &[Card], uploads: &[Track]) -> Option<Meant> {
+    meant_artist_by(q, spotify, catalogue, uploads, &|_| None)
+}
+
+/// Whether an artist spelled as the search is, whom `theirs` follow, is next to nobody
+/// beside one a slip of the keys away whom `big` follow, in the same answer: the other
+/// is followed by a thousand at least and a hundred times as many, and this one has no
+/// picture (`blank`) or under a hundred following. A small artist with a picture and a
+/// following of their own is never that.
+fn nobody_beside(theirs: u64, blank: bool, big: u64) -> bool {
+    big >= 1_000 && theirs.saturating_mul(100) <= big && (blank || theirs < 100)
+}
+
+/// `meant_artist`, knowing how many follow each artist the record services answered
+/// with (`fans`, by the card's id; `None` where the service didn't say). Then a record
+/// service's artist spelled as the search is, whom next to nobody follows, gives way to
+/// the most followed artist of that same answer a slip of the keys away (see
+/// `nobody_beside`): "sexy red" is Sexyy Red, whom the catalogue answers with beside a
+/// "Sexy Red" of three followers and no picture. Without `fans` nothing gives way.
+pub fn meant_artist_by(q: &str, spotify: &[Card], catalogue: &[Card], uploads: &[Track], fans: &dyn Fn(&str) -> Option<u64>) -> Option<Meant> {
     let q = q.trim();
     if q.contains("://") || q.starts_with("spotify:") || q.starts_with("www.") {
         return None;
@@ -389,7 +462,25 @@ pub fn meant_artist(q: &str, spotify: &[Card], catalogue: &[Card], uploads: &[Tr
         }
         (length >= 4 && catalog::near(&want, &key)).then_some(if first { 3 } else { 5 })
     };
-    let (how, best) = named.iter().filter_map(|n| Some(((close(n.0, n.1, &n.2.name)?, n.0, n.1), n))).min_by_key(|(how, _)| *how)?;
+    let mut how: Vec<Option<u8>> = named.iter().map(|n| close(n.0, n.1, &n.2.name)).collect();
+    // 6 spelled the same, from a record service, but next to nobody follows them and the
+    //   same answer has a much followed artist a slip of the keys away, who is then
+    //   meant as surely as a slip from a first answer (3).
+    for said in [Said::Spotify, Said::Catalogue] {
+        let slips = (0..named.len()).filter(|&i| named[i].0 == said && matches!(how[i], Some(3 | 5)));
+        let Some((known, big)) = slips.filter_map(|i| Some((i, fans(&named[i].2.id)?))).max_by_key(|&(i, n)| (n, std::cmp::Reverse(i))) else { continue };
+        let mut gave_way = false;
+        for i in 0..named.len() {
+            let same = named[i].0 == said && matches!(how[i], Some(0 | 2));
+            if same && fans(&named[i].2.id).is_some_and(|n| nobody_beside(n, named[i].2.art.is_none(), big)) {
+                (how[i], gave_way) = (Some(6), true);
+            }
+        }
+        if gave_way {
+            how[known] = Some(3);
+        }
+    }
+    let (how, best) = named.iter().zip(how).filter_map(|(n, how)| Some(((how?, n.0, n.1), n))).min_by_key(|(how, _)| *how)?;
     // One card for one name: the surest service's (their page there), with the first
     // picture any of them gives.
     let key = name_key(&best.2.name);
@@ -1322,5 +1413,165 @@ pub(crate) mod tests {
             assert!(source_shows(0, p));
         }
         assert!(!source_shows(1, Place::YouTube) && !source_shows(4, Place::Spotify));
+    }
+
+    /// The catalogue's answer to "sexy red" (as Deezer gave it): Sexyy Red first, with
+    /// her picture, then a "Sexy Red" with no picture whom `stub_fans` follow.
+    fn sexy_red(stub_fans: u64, stub_first: bool) -> (Vec<Card>, impl Fn(&str) -> Option<u64>) {
+        let stub = Card { art: None, ..artist("Sexy Red") };
+        let mut cards = vec![artist("Sexyy Red"), stub, artist("PinkPantheress")];
+        if stub_first {
+            cards.swap(0, 1);
+        }
+        let fans = move |id: &str| match id {
+            "id-sexyyred" => Some(80_865),
+            "id-sexyred" => Some(stub_fans),
+            "id-pinkpantheress" => Some(251_967),
+            _ => None,
+        };
+        (cards, fans)
+    }
+
+    /// The search's top result by name, from the artists a record service answered with.
+    fn top_named(q: &str, cards: &[Card], fans: &dyn Fn(&str) -> Option<u64>) -> String {
+        let meant = meant_artist_by(q, &[], cards, &[], fans);
+        let top = top_cards(q, None, meant.as_ref());
+        let c = candidates(&top, meant.as_ref(), &[], &[], &[]);
+        let cands: Vec<Cand> = c.iter().map(|x| x.0.clone()).collect();
+        top_result(q, &cands).map(|i| cands[i].name.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_followed_artist_a_slip_away_beats_a_blank_stub_spelled_as_searched() {
+        // "sexy red": a blank "Sexy Red" nobody follows, or three do, isn't who is meant.
+        for stub_fans in [0, 3] {
+            for stub_first in [false, true] {
+                let (cards, fans) = sexy_red(stub_fans, stub_first);
+                assert_eq!(top_named("sexy red", &cards, &fans), "Sexyy Red", "{stub_fans} fans, stub first: {stub_first}");
+                let m = meant_artist_by("sexy red", &[], &cards, &[], &fans).unwrap();
+                assert!(!m.exact && m.on_record);
+                assert_eq!(m.card.art.as_deref(), Some("https://pic/sexyyred"));
+                // The same from Spotify's answer.
+                assert_eq!(meant_artist_by("sexy red", &cards, &[], &[], &fans).unwrap().card.name, "Sexyy Red");
+                // And an uploader called just that doesn't take her place either.
+                let m = meant_artist_by("sexy red", &[], &cards, &[upload("Sexy Red", false)], &fans).unwrap();
+                assert_eq!(m.card.name, "Sexyy Red");
+            }
+        }
+        // Spelled as she spells it, she is named exactly.
+        let (cards, fans) = sexy_red(0, false);
+        let m = meant_artist_by("sexyy red", &[], &cards, &[], &fans).unwrap();
+        assert_eq!((m.card.name.as_str(), m.exact), ("Sexyy Red", true));
+        // The same answers every time, whatever the order asked in.
+        assert_eq!(top_named("sexy red", &cards, &fans), top_named("sexy red", &cards, &fans));
+    }
+
+    #[test]
+    fn a_small_artist_spelled_as_searched_keeps_their_name() {
+        // With a picture and a following of their own: theirs, however followed the other.
+        let (mut cards, _) = sexy_red(0, false);
+        cards[1] = artist("Sexy Red");
+        let small = |id: &str| match id {
+            "id-sexyyred" => Some(80_865),
+            "id-sexyred" => Some(500),
+            _ => None,
+        };
+        assert_eq!(top_named("sexy red", &cards, &small), "Sexy Red");
+        // No picture, but followed about as much as the other: still theirs.
+        let (cards, _) = sexy_red(0, false);
+        let near = |id: &str| match id {
+            "id-sexyyred" => Some(80_865),
+            "id-sexyred" => Some(5_000),
+            _ => None,
+        };
+        assert_eq!(top_named("sexy red", &cards, &near), "Sexy Red");
+        // The other hardly followed either: nothing says who is meant but the spelling.
+        let both_small = |id: &str| match id {
+            "id-sexyyred" => Some(400),
+            "id-sexyred" => Some(0),
+            _ => None,
+        };
+        assert_eq!(top_named("sexy red", &cards, &both_small), "Sexy Red");
+        // A service that doesn't say how many follow anyone: as before.
+        assert_eq!(top_named("sexy red", &cards, &|_| None), "Sexy Red");
+        assert_eq!(meant_artist("sexy red", &[], &cards, &[]).unwrap().card.name, "Sexy Red");
+        // Nobody a slip away: a name spelled as searched is theirs, followed or not.
+        let alone = vec![Card { art: None, ..artist("Sexy Red") }, artist("PinkPantheress")];
+        assert_eq!(top_named("sexy red", &alone, &|_| Some(0)), "Sexy Red");
+    }
+
+    /// `Canned`, with YouTube answering only once it is let (`gate`), and who follows whom.
+    struct Slow {
+        answers: Canned,
+        gate: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl Sources for Slow {
+        fn youtube(&self, q: &str) -> Vec<Track> {
+            let _ = self.gate.lock().unwrap().recv();
+            self.answers.youtube(q)
+        }
+        fn soundcloud(&self, q: &str) -> Vec<Track> {
+            self.answers.soundcloud(q)
+        }
+        fn catalogue(&self, q: &str) -> (Vec<Track>, Vec<Card>, Vec<Card>) {
+            self.answers.catalogue(q)
+        }
+        fn spotify(&self, q: &str) -> Option<Result<SearchResults, String>> {
+            self.answers.spotify(q)
+        }
+        fn spotify_album(&self, id: &str) -> Option<Vec<Track>> {
+            self.answers.spotify_album(id)
+        }
+        fn catalogue_album(&self, id: &str) -> Vec<Track> {
+            self.answers.catalogue_album(id)
+        }
+    }
+
+    #[test]
+    fn the_records_are_given_while_youtube_is_still_asked() {
+        use std::sync::mpsc;
+        let (let_go, gate) = mpsc::channel::<()>();
+        let answers = Canned {
+            catalogue: vec![song("deezer:1", "Vela", "Low Tide", 180), song("deezer:3", "Vela", "High Tide", 200)],
+            catalogue_artists: vec![artist("Vela")],
+            youtube: vec![song("youtube:aaaaaaaaaaa", "Vela - Topic", "Low Tide (Live)", 240)],
+            ..Default::default()
+        };
+        let src = Arc::new(Slow { answers, gate: Mutex::new(gate) });
+        let (early_tx, early_rx) = mpsc::channel::<(Vec<String>, Vec<String>, usize)>();
+        let asking = src.clone();
+        let worker = std::thread::spawn(move || {
+            let first = |so_far: &Songs| drop(early_tx.send((so_far.tracks.iter().map(|t| t.uri.clone()).collect(), so_far.artists.iter().map(|a| a.name.clone()).collect(), so_far.from_youtube)));
+            songs_as_found(asking, "vela low tide", true, first).map(|(found, sounds)| (found, sounds.join().unwrap_or_default()))
+        });
+        // YouTube hasn't answered: the records and the artists are here all the same.
+        let (uris, artists, from_youtube) = early_rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the records, before YouTube answers");
+        assert_eq!(uris, ["deezer:1", "deezer:3"]);
+        assert_eq!(artists, ["Vela"]);
+        assert_eq!(from_youtube, 0);
+        assert!(!worker.is_finished(), "the whole answer waits for YouTube");
+        let_go.send(()).unwrap();
+        let (found, _) = worker.join().unwrap().unwrap();
+        // Then the whole of it, as `songs` gives it, and nothing asked twice.
+        assert_eq!(found.tracks.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>(), ["deezer:1", "deezer:3", "youtube:aaaaaaaaaaa"]);
+        assert_eq!((found.lead, found.from_youtube), (2, 1));
+        let mut asked: Vec<&str> = src.answers.asked.lock().unwrap().iter().map(|(s, _)| *s).collect();
+        asked.sort();
+        assert_eq!(asked, ["SoundCloud", "YouTube", "catalogue"]);
+    }
+
+    #[test]
+    fn nothing_is_given_early_without_youtube_or_without_records() {
+        let called = std::sync::atomic::AtomicUsize::new(0);
+        let count = |_: &Songs| drop(called.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        // YouTube isn't asked: the answer is whole at once, there is nothing to wait for.
+        let src = Arc::new(Canned { catalogue: vec![song("deezer:1", "Vela", "Low Tide", 180)], ..Default::default() });
+        let (found, _) = songs_as_found(src, "vela low tide", false, count).unwrap();
+        assert_eq!((found.tracks.len(), called.load(std::sync::atomic::Ordering::Relaxed)), (1, 0));
+        // The record services found nothing: only YouTube's answer makes a page.
+        let src = Arc::new(Canned { youtube: vec![song("youtube:aaaaaaaaaaa", "Vela", "Low Tide", 180)], ..Default::default() });
+        let (found, _) = songs_as_found(src, "vela low tide", true, count).unwrap();
+        assert_eq!((found.tracks.len(), called.load(std::sync::atomic::Ordering::Relaxed)), (1, 0));
     }
 }
