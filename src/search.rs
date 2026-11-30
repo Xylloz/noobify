@@ -1564,7 +1564,9 @@ pub(crate) mod tests {
     #[test]
     fn nothing_is_given_early_without_youtube_or_without_records() {
         let called = std::sync::atomic::AtomicUsize::new(0);
-        let count = |_: &Songs| drop(called.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let count = |_: &Songs| {
+            called.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        };
         // YouTube isn't asked: the answer is whole at once, there is nothing to wait for.
         let src = Arc::new(Canned { catalogue: vec![song("deezer:1", "Vela", "Low Tide", 180)], ..Default::default() });
         let (found, _) = songs_as_found(src, "vela low tide", false, count).unwrap();
