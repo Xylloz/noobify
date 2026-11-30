@@ -1395,6 +1395,18 @@ mod tests {
         assert_eq!(github_api(DOWNLOADS), None);
     }
 
+    /// The build on GitHub (made on every tag pushed, and put on the GitHub mirror)
+    /// builds the same address in as a release made by hand: its cargo step reads it
+    /// straight from the workflow, not through release.sh. It still publishes only to
+    /// the mirror, where copies up to 0.5.0-beta.15 look.
+    #[test]
+    fn the_github_build_looks_at_noobifys_own_downloads_too() {
+        let workflow = include_str!("../.github/workflows/release.yml");
+        let urls: Vec<&str> = workflow.lines().filter_map(|l| l.trim().strip_prefix("NOOBIFY_UPDATE_URL:")).map(str::trim).collect();
+        assert_eq!(urls, [DOWNLOADS]);
+        assert!(workflow.contains("./release.sh --packaged --publish --github-only"));
+    }
+
     #[test]
     fn the_experimental_manifest_is_beside_the_stable_one() {
         assert_eq!(experimental_beside(DOWNLOADS).as_deref(), Some("https://downloads.noobify.xyz/latest-experimental.json"));

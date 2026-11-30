@@ -2046,6 +2046,56 @@ pub(crate) mod counts {
         });
     }
 
+    /// A returning listener (history, and their taste worked out today) opening Home,
+    /// its shelves from the artists heard, the Dig, and then a long list of songs not
+    /// known yet (a radio's or a search's): everything that isn't the song playing asks
+    /// the hour's player checks from the first forty only, and lets what they don't
+    /// reach through (beta.8's rule). The last twenty stay whole for the songs played,
+    /// four a song, so five songs still get theirs; and the hour is never overspent.
+    #[test]
+    fn a_returning_listener_s_home_dig_and_radio_leave_the_songs_checks() {
+        use crate::youtube::{CHECKS_A_SONG, CHECKS_KEPT_FOR_SONGS, Spend, checks_left_for, checks_used, player_check_for};
+        const HOUR: usize = 60;
+        with_fixtures(|| {
+            let run = new_run();
+            returning(run, 0);
+            // Home's shelves start from songs heard: the profile's own plays.
+            let seeds: Vec<Track> = ["Burna Boy", "Tems", "Rema"].iter().flat_map(|a| (0..2).map(move |n| Track { uri: format!("youtube:{}", video(a, n)), name: format!("{a} song {n}"), artists: a.to_string(), ..Default::default() })).collect();
+            counted(run, "home", || {
+                taste_with(true);
+                home_opens();
+                crate::youtube::home_shelves(&seeds);
+            });
+            counted(run, "dig.ahead", || from_crates(&Filter::default(), &[], &mut |_| {}));
+            let after_home = checks_used();
+            assert!(after_home <= HOUR - CHECKS_KEPT_FOR_SONGS, "Home and the Dig took {after_home}");
+            // A radio's worth of songs never asked about: more than the checks left.
+            let fresh: Vec<Track> = (0..HOUR).map(|i| Track { uri: format!("youtube:{}", video("returning radio", i)), ..Default::default() }).collect();
+            let wanted = fresh.iter().filter(|t| !t.uri.ends_with(['d', 'e', 'f'])).count();
+            let (_, shown) = counted(run, "radio", || crate::youtube::music_only(fresh.clone()));
+            let asked = checks_used() - after_home;
+            assert_eq!(checks_used(), HOUR - CHECKS_KEPT_FOR_SONGS, "the filter stops at the songs' twenty");
+            assert_eq!(checks_left_for(Spend::Listed), 0);
+            // Only what was asked and said not to be music is left out.
+            let said_no = fresh[..asked].iter().filter(|t| t.uri.ends_with(['d', 'e', 'f'])).count();
+            assert_eq!(shown.len(), fresh.len() - said_no);
+            assert!(shown.len() >= wanted);
+            // Every song played after still has its four, and no more.
+            for n in 0..CHECKS_KEPT_FOR_SONGS / CHECKS_A_SONG {
+                let song = format!("youtube:{}", video("returning played", n));
+                assert_eq!(checks_left_for(Spend::Playing(&song)), CHECKS_A_SONG, "song {n}");
+                for _ in 0..CHECKS_A_SONG {
+                    assert!(player_check_for(Spend::Playing(&song)).is_some(), "song {n}");
+                }
+                assert!(player_check_for(Spend::Playing(&song)).is_none(), "song {n} past its four");
+            }
+            assert_eq!(checks_used(), HOUR);
+            let one_more = format!("youtube:{}", video("returning played", 99));
+            assert!(player_check_for(Spend::Playing(&one_more)).is_none(), "the hour is spent");
+            assert_eq!(checks_used(), HOUR);
+        });
+    }
+
     /// What the music filter lets through is the same whoever asks and however often:
     /// a crate's playlists are those whose cover (or, with a cover of their own, first)
     /// video YouTube files as music, as in beta.8; and a crate's songs and cards come

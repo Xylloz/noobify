@@ -29,10 +29,14 @@ permissions:
   actions: read
 
 env:
-  # Where installed copies look for updates; it stays where they already look.
+  # The GitHub mirror, where copies up to 0.5.0-beta.15 look for updates (the Publish
+  # step below keeps it up, --github-only).
   RELEASE_REPO: Xylloz/noobify-releases
   NOOBIFY_RELEASE_REPO: Xylloz/noobify-releases
-  NOOBIFY_UPDATE_URL: https://github.com/Xylloz/noobify-releases/releases/latest/download/latest.json
+  # Where the copies built here look for updates: noobify's own downloads, as for a
+  # release built by hand (release.sh). Built into noobify.exe by the cargo step, so
+  # set here, not left to release.sh.
+  NOOBIFY_UPDATE_URL: https://downloads.noobify.xyz/latest.json
   SIGNPATH_PROJECT: noobify
   SIGNPATH_POLICY: release-signing
   CARGO_TERM_COLOR: never

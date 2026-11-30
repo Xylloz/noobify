@@ -56,9 +56,11 @@ pub fn is_local(uri: &str) -> bool {
     uri.starts_with("local:")
 }
 
-/// (The tests keep theirs apart, never in the real profile.)
+/// (A test run's is its own profile, see `config::dir`: never the real one, nor one
+/// shared with earlier runs, whose songs a new file could be taken for when Windows
+/// gives it a file id one of theirs had.)
 fn home() -> PathBuf {
-    if cfg!(test) { std::env::temp_dir().join("nb-local-test-home") } else { crate::config::dir() }
+    crate::config::dir()
 }
 
 fn store() -> PathBuf {

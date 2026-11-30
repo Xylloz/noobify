@@ -3410,6 +3410,104 @@ mod tests {
         assert_eq!(s.index, Some(1));
     }
 
+    /// Files of this test's own, imported as local songs (and forgotten by `drop`).
+    struct Locals {
+        dir: std::path::PathBuf,
+        uris: Vec<String>,
+    }
+
+    impl Locals {
+        fn new(tag: &str, n: usize) -> (Self, Vec<Track>) {
+            let dir = std::env::temp_dir().join(format!("nb-player-local-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let paths: Vec<_> = (0..n)
+                .map(|i| {
+                    let p = dir.join(format!("song{i}.mp3"));
+                    std::fs::write(&p, format!("{tag} local song {i} {}", std::process::id()).repeat(40)).unwrap();
+                    p
+                })
+                .collect();
+            let songs = crate::local::import(&paths);
+            assert_eq!(songs.len(), n);
+            (Self { dir, uris: songs.iter().map(|t| t.uri.clone()).collect() }, songs)
+        }
+    }
+
+    impl Drop for Locals {
+        fn drop(&mut self) {
+            crate::local::forget(&self.uris);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn with_queue(queue: Vec<Track>) -> State {
+        State { queue, ..state(0) }
+    }
+
+    /// Offline, the listener's own files play: a queue of them goes on past a song cut
+    /// off and past one heard out, to the end, and then stops.
+    #[test]
+    fn offline_a_queue_of_files_on_this_pc_plays_on() {
+        crate::net::offline_here();
+        let (_keep, songs) = Locals::new("all", 4);
+        assert!(songs.iter().all(playable_now));
+        let mut s = with_queue(songs);
+        s.index = Some(0);
+        assert!(s.advance_past_cut());
+        assert_eq!(s.index, Some(1));
+        assert!(s.advance(true));
+        assert_eq!(s.index, Some(2));
+        assert!(s.advance_past_cut());
+        assert_eq!(s.index, Some(3));
+        assert!(!s.advance(true));
+        assert_eq!(s.index, Some(3));
+    }
+
+    /// Offline, a file that isn't on this PC any more is passed over like a song that
+    /// needs the internet, and the queue doesn't stall on it.
+    #[test]
+    fn offline_a_missing_file_is_passed_over() {
+        crate::net::offline_here();
+        let (_keep, mut songs) = Locals::new("missing", 3);
+        // One never seen here, one deleted since it was added.
+        let never = song("local:00000000deadbeef");
+        std::fs::remove_file(crate::local::entry(&songs[1].uri).unwrap().path).unwrap();
+        assert!(!playable_now(&never) && !playable_now(&songs[1]));
+        songs.insert(1, never);
+        let mut s = with_queue(songs);
+        s.index = Some(0);
+        assert!(s.advance_past_cut());
+        assert_eq!(s.index, Some(3));
+        let mut s = with_queue(s.queue.clone());
+        s.index = Some(0);
+        assert!(s.advance(true));
+        assert_eq!(s.index, Some(3));
+    }
+
+    /// Offline, songs that need the internet in a queue mixed with files of one's own
+    /// are passed over for the next file, without stalling, both ways a song ends.
+    #[test]
+    fn offline_a_mixed_queue_passes_over_what_needs_the_internet() {
+        crate::net::offline_here();
+        let (_keep, songs) = Locals::new("mixed", 2);
+        let queue = vec![songs[0].clone(), song("soundcloud:1"), song("spotify:track:x"), song("yt:abc"), songs[1].clone(), song("soundcloud:2")];
+        for cut in [true, false] {
+            let mut s = with_queue(queue.clone());
+            s.index = Some(0);
+            assert!(if cut { s.advance_past_cut() } else { s.advance(true) });
+            assert_eq!(s.index, Some(4), "cut {cut}");
+            // Past the last file, a song cut off stays put; one heard out tries the next.
+            if cut {
+                assert!(!s.advance_past_cut());
+                assert_eq!(s.index, Some(4));
+            } else {
+                assert!(s.advance(true));
+                assert_eq!(s.index, Some(5));
+            }
+        }
+    }
+
     #[test]
     fn shuffle_is_dealt_once_and_walked_both_ways() {
         let mut s = state(20);

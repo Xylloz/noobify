@@ -2307,6 +2307,12 @@ pub(crate) fn with_fresh_checks<R>(f: impl FnOnce() -> R) -> R {
     got
 }
 
+/// How many of the hour's checks are taken now (a test's view of the hour).
+#[cfg(test)]
+pub(crate) fn checks_used() -> usize {
+    CHECKS.with(|checks, _| checks.count())
+}
+
 fn checks_refused() {
     CHECKS.with(|checks, now| {
         if checks.hold <= now {
