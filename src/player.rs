@@ -1020,6 +1020,47 @@ fn retry_elsewhere(signed_in: bool, elsewhere: bool) -> bool {
     signed_in && elsewhere
 }
 
+/// Whose a song Spotify wouldn't hand over is (`PlayerEvent::Unavailable`).
+#[derive(Debug, PartialEq)]
+enum Refusal {
+    /// This song's alone: it takes its audio from elsewhere, the rest still from Spotify.
+    ThisSong,
+    /// The account's: every Spotify song takes its audio from elsewhere from now on.
+    Account,
+}
+
+/// Whose a refusal is: the song's where Spotify streams to this account otherwise
+/// (Premium, or it has streamed one already), or where Spotify only stood in for a
+/// song of another service's (`stand_in`); else the account's (a free one, whose
+/// audio is Premium's only; or this app refused before anything came). Taken as the
+/// account's, one song kept from a region sent every Spotify song after it to YouTube
+/// for the rest of the session, spending YouTube's hourly allowance.
+fn refusal_of(premium: bool, streamed: bool, stand_in: bool) -> Refusal {
+    if premium || streamed || stand_in { Refusal::ThisSong } else { Refusal::Account }
+}
+
+/// Spotify is no longer this window's (signed out, its sign-in turned down, or none):
+/// nothing is taken to stream from it until a player connected to an account says so.
+pub fn spotify_let_go() {
+    SPOTIFY_STREAMS.store(false, Ordering::Relaxed);
+}
+
+/// A player that was connected to Spotify, gone (its window signed out, or closed):
+/// what it said of Spotify streaming goes with it. (A player for another account,
+/// started meanwhile, says so again as it loads its first song: see `youtube_source`.)
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if self.session.is_some() {
+            spotify_let_go();
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn spotify_streams_for_tests(on: bool) {
+    SPOTIFY_STREAMS.store(on, Ordering::Relaxed);
+}
+
 /// Whether Spotify streams to this account (Premium, and not refused this app).
 static SPOTIFY_STREAMS: AtomicBool = AtomicBool::new(false);
 
@@ -1251,6 +1292,8 @@ impl PlayerHandle {
             yt_count: 0,
             api,
             refused: false,
+            passed_over: Default::default(),
+            streamed: false,
             state: state.clone(),
             mixer: mixer.clone(),
             no_spotify,
@@ -1821,6 +1864,12 @@ struct Engine {
     /// Spotify refused to stream to this app, so Spotify songs take their audio from
     /// YouTube and SoundCloud from then on.
     refused: bool,
+    /// Songs Spotify wouldn't hand over while it streams others to this account (one
+    /// kept from its region, taken down): those alone take their audio from elsewhere
+    /// (see `refusal_of`).
+    passed_over: std::collections::HashSet<String>,
+    /// Whether Spotify has streamed a song to this app since it started.
+    streamed: bool,
     state: Arc<Mutex<State>>,
     mixer: Arc<dyn Mixer>,
     /// No Spotify account (or the demo): Spotify is never contacted.
@@ -2314,7 +2363,7 @@ impl Engine {
         // While YouTube limits noobify, a song that would have to come from it plays
         // its stand-in: Spotify's through Spotify, a file here where it is. (One from
         // SoundCloud comes through the bank under the song's own name: see `ensure`.)
-        let stand = source.as_ref().filter(|_| !youtube::is_banked(&track)).and_then(|_| crate::standin::ready(&track)).filter(|s| !matches!(s, crate::standin::StandIn::SoundCloud(_)));
+        let stand = source.as_ref().filter(|_| !youtube::is_banked(&track)).and_then(|_| crate::standin::ready(&track)).filter(|s| !matches!(s, crate::standin::StandIn::SoundCloud(_))).filter(|s| !matches!(s, crate::standin::StandIn::Spotify(_)) || !self.passed_over.contains(&track.uri));
         crate::standin::playing(&track.uri, stand.as_ref());
         let mut spotify_uri = None;
         match &stand {
@@ -2397,7 +2446,13 @@ impl Engine {
         // (Offline, a Spotify song whose YouTube copy is in the bank plays that: Spotify
         // can't stream it now.)
         let offline_copy = !crate::net::up() && track.uri.starts_with("spotify:track:") && youtube::is_banked(track);
-        youtube::source_for(track, spotify_songs_elsewhere(self.no_spotify, self.refused || self.free(), offline_copy))
+        let passed_over = self.passed_over.contains(&track.uri);
+        youtube::source_for(track, passed_over || spotify_songs_elsewhere(self.no_spotify, self.refused || self.free(), offline_copy))
+    }
+
+    /// Whether Spotify said this account is Premium.
+    fn premium(&self) -> bool {
+        self.session.as_ref().and_then(|s| s.get_user_attribute("type")).as_deref() == Some("premium")
     }
 
     /// Whether the account is a free one: Spotify streams its audio to Premium only, so
@@ -2805,11 +2860,13 @@ impl Engine {
             return; // from a song since replaced, or before the newest was taken up
         }
         // (Whether a song Spotify won't hand over has anywhere else to come from.)
-        let elsewhere = matches!(ev, PlayerEvent::Unavailable { .. }) && self.state.locked().current().is_some_and(|t| youtube::source_for(t, true).is_some());
+        let refused_song = matches!(ev, PlayerEvent::Unavailable { .. }).then(|| self.state.locked().current().cloned()).flatten();
+        let elsewhere = refused_song.as_ref().is_some_and(|t| youtube::source_for(t, true).is_some());
         let mut s = self.state.locked();
         match ev {
             PlayerEvent::Loading { .. } => s.loading = true,
             PlayerEvent::Playing { position_ms, .. } => {
+                self.streamed = true;
                 s.playing = true;
                 (s.loading, s.slow, self.waiting) = (false, None, None);
                 s.set_pos(position_ms);
@@ -2841,8 +2898,13 @@ impl Engine {
                 }
             }
             PlayerEvent::Unavailable { .. } if retry_elsewhere(self.api.is_some(), elsewhere) => {
-                // Spotify would not hand this app the audio: find it elsewhere.
-                self.refused = true;
+                // Spotify would not hand this app the audio: find it elsewhere, this
+                // song alone or every Spotify song from now on (see `refusal_of`).
+                let song = refused_song.map(|t| t.uri).unwrap_or_default();
+                match refusal_of(self.premium(), self.streamed, !song.starts_with("spotify:track:")) {
+                    Refusal::ThisSong => drop(self.passed_over.insert(song)),
+                    Refusal::Account => self.refused = true,
+                }
                 load_current(&self.tx, &self.loads);
             }
             PlayerEvent::EndOfTrack { .. } | PlayerEvent::Unavailable { .. } => {
@@ -3421,6 +3483,30 @@ mod tests {
         assert!(retry_elsewhere(true, elsewhere(&named)), "refused (or a free account's first song): YouTube's copy");
         assert!(!retry_elsewhere(true, elsewhere(&unnamed)), "nothing to match it by: passed over, not asked again");
         assert!(!retry_elsewhere(false, elsewhere(&named)), "signed out: Spotify never asked");
+    }
+
+    /// A song Spotify won't hand over to an account it streams to (Premium, or one it
+    /// streamed to already), or where it only stood in for another service's song: that
+    /// song alone goes elsewhere, the rest still from Spotify. A free account's, or this
+    /// app's refused before anything came: every Spotify song goes elsewhere.
+    #[test]
+    fn one_song_spotify_wont_hand_over_to_premium_goes_elsewhere_alone() {
+        assert_eq!(refusal_of(true, false, false), Refusal::ThisSong, "Premium");
+        assert_eq!(refusal_of(false, true, false), Refusal::ThisSong, "streamed already");
+        assert_eq!(refusal_of(false, false, true), Refusal::ThisSong, "a stand-in");
+        assert_eq!(refusal_of(false, false, false), Refusal::Account, "free, or refused before anything came");
+        // Passed over, that song alone is matched on YouTube; the others still stream.
+        let song = |id: &str| Track { uri: format!("spotify:track:{id}"), name: "Some Song".into(), artists: "Someone".into(), duration_ms: 200_000, ..Default::default() };
+        let (gone, other) = (song("6rqhFgbbKwnb9MLmUQDhG6"), song("4uLU6hMCjMI75M1A2tKUQC"));
+        let passed: std::collections::HashSet<String> = [gone.uri.clone()].into();
+        let premium = |t: &Track| youtube::source_for(t, passed.contains(&t.uri) || spotify_songs_elsewhere(false, false, false));
+        assert!(premium(&gone).is_some());
+        assert!(premium(&other).is_none(), "Spotify still streams the rest");
+        // The account's (a free one): every one elsewhere; and still never for ever, one
+        // with nothing to match it by is passed over, not asked again.
+        assert!(youtube::source_for(&other, spotify_songs_elsewhere(false, true, false)).is_some());
+        let unnamed = Track { uri: gone.uri.clone(), ..Default::default() };
+        assert!(!retry_elsewhere(true, youtube::source_for(&unnamed, true).is_some()));
     }
 
     #[test]

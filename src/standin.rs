@@ -160,6 +160,12 @@ pub fn set_spotify(api: Option<crate::api::Api>) {
     *SPOTIFY.lock().unwrap() = api.filter(|a| a.connected());
 }
 
+/// Whether an account is kept for stand-ins (a test's view).
+#[cfg(test)]
+pub(crate) fn spotify_set() -> bool {
+    SPOTIFY.lock().unwrap().is_some()
+}
+
 /// Whether this song would have to come from YouTube: not on this PC, not in the
 /// song bank, and not its own service's to stream (offline, nothing streams).
 pub fn needs_one(t: &Track) -> bool {

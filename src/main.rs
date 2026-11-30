@@ -2716,6 +2716,7 @@ impl App {
     fn start_without_spotify(&mut self, ctx: &egui::Context) {
         config::update(|c| c.youtube_only = true);
         self.no_spotify = true;
+        let_go_of_spotify();
         self.user.clear();
         let repaint = ctx.clone();
         match PlayerHandle::start(true, None, Arc::new(move || repaint.request_repaint()), self.volume) {
@@ -2737,6 +2738,7 @@ impl App {
         });
         self.no_spotify = false;
         session::forget();
+        let_go_of_spotify();
         self.load_id.fetch_add(1, Ordering::Relaxed);
         self.api = None;
         self.player = None; // dropping the last handle stops the engine
@@ -5884,21 +5886,52 @@ impl App {
 fn forget_turned_down_sign_in() {
     config::update(|c| c.refresh_token.clear());
     session::forget();
+    let_go_of_spotify();
+}
+
+/// No Spotify account any more (signed out, its sign-in turned down, or none chosen):
+/// stand-ins are no longer looked for on Spotify with the old one, and no song is
+/// taken to stream from it.
+fn let_go_of_spotify() {
+    standin::set_spotify(None);
+    player::spotify_let_go();
 }
 
 #[cfg(test)]
 mod turned_down_sign_in {
     /// Spotify ending the sign-in leaves neither its token nor its session to connect
-    /// with: the next sign-in starts afresh.
+    /// with: the next sign-in starts afresh. Nor its account for stand-ins, nor any song
+    /// taken to stream from Spotify.
     #[test]
     fn a_turned_down_sign_in_forgets_its_session_too() {
         super::config::update(|c| {
             c.refresh_token = "fake-turned-down-token".into();
             c.spotify_session = r#"{"username":"fake-old-account"}"#.into();
         });
+        let _turn = signed_in_for_a_moment();
         super::forget_turned_down_sign_in();
         let cfg = super::config::load();
         assert!(cfg.refresh_token.is_empty() && cfg.spotify_session.is_empty());
+        assert!(!super::standin::spotify_set() && !super::player::spotify_streaming());
+    }
+
+    /// Signed out, or going on without Spotify: the same.
+    #[test]
+    fn letting_go_of_spotify_leaves_no_account_behind() {
+        let _turn = signed_in_for_a_moment();
+        super::let_go_of_spotify();
+        assert!(!super::standin::spotify_set() && !super::player::spotify_streaming());
+    }
+
+    /// As a Premium account signed in leaves it: its account kept for stand-ins, its
+    /// songs streaming. (Shared by the whole run, so only for as long as a test needs.)
+    fn signed_in_for_a_moment() -> std::sync::MutexGuard<'static, ()> {
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        super::standin::set_spotify(Some(super::Api::new(super::Auth::saved("fake-client-id", "fake-refresh-token"))));
+        super::player::spotify_streams_for_tests(true);
+        assert!(super::standin::spotify_set() && super::player::spotify_streaming());
+        turn
     }
 }
 
