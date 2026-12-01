@@ -530,7 +530,6 @@ impl eframe::App for App {
         self.save_to_ui(&ctx);
         self.dialog_ui(&ctx);
         self.end_party_ui(&ctx);
-        self.history_guide_ui(&ctx);
         self.recap_ui(&ctx);
         self.file_drop(&ctx);
         self.local_edit_ui(&ctx);
@@ -3162,7 +3161,7 @@ impl App {
     /// Going about by keys and the mouse's side buttons: back and forward, and Escape
     /// to leave a page that was opened over the music (Settings, Stats, the big player).
     fn keys(&mut self, ctx: &egui::Context) {
-        let over = self.dialog.is_some() || self.end_party_ask || self.history_guide || self.local_edit.is_some() || self.versions.is_some() || self.news.is_some() || self.save_to.is_some() || crate::party_log::showing().is_some();
+        let over = self.dialog.is_some() || self.end_party_ask || self.local_edit.is_some() || self.versions.is_some() || self.news.is_some() || self.save_to.is_some() || crate::party_log::showing().is_some();
         let typing = ctx.egui_wants_keyboard_input();
         let acts = keys::pressed(ctx);
         let (back, forward, escape) = ctx.input(|i| {
@@ -3189,6 +3188,8 @@ impl App {
                 _ => {}
             }
         }
+        // (Escape with words in Settings' search box clears them first: see `settings_ui`,
+        // which takes the key before this is reached.)
         if back || (escape && matches!(self.nav, Some(Nav::Settings | Nav::Stats | Nav::NowPlaying))) {
             self.go_back(ctx);
         } else if forward {
@@ -4109,7 +4110,7 @@ impl App {
         // imported into the listening stats, read on this PC only.
         let (history, dropped): (Vec<_>, Vec<_>) = dropped.into_iter().partition(|p| crate::stats::is_history_drop(p));
         if !history.is_empty() {
-            self.import_history(ctx, crate::stats::HistoryFrom::Dropped(history));
+            self.import_history(ctx, history);
             if dropped.is_empty() {
                 return;
             }
@@ -7141,7 +7142,7 @@ pub(crate) fn chip(ui: &mut Ui, label: &str, on: bool) -> bool {
     chip_response(ui, label, on).clicked()
 }
 
-fn chip_response(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
+pub(crate) fn chip_response(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
     let p = pal();
     let text = RichText::new(label).size(12.0).monospace().color(if on { p.bg } else { p.text });
     let fill = if on { p.accent } else { p.hover };

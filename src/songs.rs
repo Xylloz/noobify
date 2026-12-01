@@ -418,7 +418,7 @@ mod tests {
             seen += 1;
             let text = std::fs::read_to_string(&path).unwrap();
             for (n, line) in text.lines().enumerate() {
-                if line.trim_start().starts_with("//") || name == "settings.rs" && line.contains("row(ui, \"Not interested\"") {
+                if line.trim_start().starts_with("//") || name == "settings.rs" && line.contains("e(Row::NotInterested, Tab::Library, \"Not interested\"") {
                     continue;
                 }
                 for w in words.iter().chain(&glyphs) {

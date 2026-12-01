@@ -904,7 +904,8 @@ pub fn read_path(path: &Path) -> Result<Imported, String> {
 
 impl crate::App {
     /// Imports music libraries from elsewhere: the files `paths` (dropped), or picked
-    /// now. Read and saved off the main thread; says how it went.
+    /// now (Settings' one Import, and Stats' link). Read and saved off the main thread;
+    /// says how it went.
     pub(crate) fn import_library(&self, ctx: &eframe::egui::Context, paths: Option<Vec<PathBuf>>) {
         if self.demo {
             return;
@@ -913,11 +914,17 @@ impl crate::App {
         crate::pool::spawn(move || {
             let paths = match paths {
                 Some(p) => p,
-                None => match rfd::FileDialog::new().set_title("Pick your music library: Apple Music's Library.xml, a CSV of songs, Apple's privacy export, or an M3U").add_filter("Music library", &["xml", "csv", "zip", "m3u", "m3u8"]).pick_files() {
+                None => match rfd::FileDialog::new().set_title("Pick what to import: Apple Music's Library.xml or privacy export, a CSV of songs, an M3U, or Spotify's data export").add_filter("Music library", &["xml", "csv", "zip", "m3u", "m3u8", "json"]).pick_files() {
                     Some(p) => p,
                     None => return,
                 },
             };
+            // Spotify's data export among them (its .zip, its listening history files)
+            // goes to the listening stats, as when it is dropped on the window.
+            let (history, paths): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| crate::stats::is_history_drop(p));
+            if !history.is_empty() {
+                let _ = tx.send(crate::Msg::StatsChanged(crate::stats::import_said(&history)));
+            }
             let (playlists, rest): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| crate::export::is_playlist_drop(p));
             if !playlists.is_empty() {
                 let _ = tx.send(crate::Msg::ImportedPlaylists(playlists.iter().map(|p| crate::export::import_path(p)).collect()));

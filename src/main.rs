@@ -648,8 +648,8 @@ struct App {
     dialog: Option<NameDialog>,
     /// "End the party for everyone?" asked, from the party's menu with others in it.
     end_party_ask: bool,
-    /// The guide to importing Spotify's listening history is open (see `stats::history_guide_ui`).
-    history_guide: bool,
+    /// The settings page as it stands: its tab, what is searched for, what is unfolded.
+    settings: settings::Page,
     local_edit: Option<LocalEdit>,
     /// A big download waiting to be confirmed: the page's key, its title, its songs.
     download_ask: Option<(String, String, Vec<Track>)>,
@@ -2510,7 +2510,7 @@ impl App {
             versions: None,
             dialog: None,
             end_party_ask: false,
-            history_guide: false,
+            settings: Default::default(),
             local_edit: None,
             download_ask: None,
             export_ask: None,

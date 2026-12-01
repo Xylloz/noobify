@@ -1958,8 +1958,8 @@ impl App {
                     ui.horizontal(|ui| {
                         let name = if span >= 1000 { format!("Your {span}") } else { "Your listening".to_owned() };
                         ui.label(RichText::new(name).size(26.0).family(theme::bold()).color(p.text));
-                        // (The guide says where Spotify's data export is got, then picks it:
-                        // see `history_guide_ui`.)
+                        // (The same picker as Settings' Import: Spotify's export, its .zip or
+                        // its listening history files, among what it takes.)
                         if link(ui, "Import Spotify history…") {
                             import = Some(());
                         }
@@ -2238,7 +2238,8 @@ impl App {
         });
 
         if import.is_some() {
-            self.history_guide = true;
+            let ctx = ui.ctx().clone();
+            self.import_library(&ctx, None);
         }
         if let Some(span) = pick {
             (self.stats_span, self.stats_day, self.stats_open) = (span, None, 0);
@@ -2268,99 +2269,28 @@ impl App {
     }
 }
 
-/// Where Spotify's data export to import comes from.
-pub(crate) enum HistoryFrom {
-    /// Its `.zip` or `.json` files, picked.
-    Files,
-    /// The folder it was unzipped to, picked.
-    Folder,
-    /// Dropped on the window (see `is_history_drop`).
-    Dropped(Vec<std::path::PathBuf>),
+/// Imports Spotify's data export from `paths` (see `import_spotify`), and says how it went.
+pub(crate) fn import_said(paths: &[std::path::PathBuf]) -> String {
+    match import_spotify(paths) {
+        Ok((0, 0)) => "No songs were found in those files".to_owned(),
+        Ok((0, dupes)) => format!("All {dupes} listens from Spotify were already here"),
+        Ok((added, 0)) => format!("Imported {added} listens from Spotify"),
+        Ok((added, dupes)) => format!("Imported {added} listens from Spotify; {dupes} were already here"),
+        Err(e) => e,
+    }
 }
 
-/// Where Spotify's "Download your data" is asked for.
-pub(crate) const SPOTIFY_PRIVACY: &str = "https://www.spotify.com/account/privacy/";
-
 impl App {
-    /// The guide to importing Spotify's listening history, opened from Stats and from
-    /// Settings: where to ask Spotify for the export, then picking it (as a file or the
-    /// folder it was unzipped to: see `import_history`). Close, Escape or a click
-    /// outside leaves it.
-    pub(crate) fn history_guide_ui(&mut self, ctx: &egui::Context) {
-        if !self.history_guide {
-            return;
-        }
-        let p = theme::pal();
-        let (mut from, mut close) = (None, false);
-        let step = |ui: &mut Ui, n: &str, title: &str| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(n).size(12.0).family(theme::bold()).color(p.accent));
-                ui.label(RichText::new(title).size(14.0).family(theme::bold()).color(p.text));
-            });
-        };
-        let shown = egui::Modal::new(egui::Id::unique("history-guide")).frame(crate::views::dialog_frame()).backdrop_color(egui::Color32::from_black_alpha(120)).show(ctx, |ui| {
-            ui.set_width(420.0);
-            ui.label(RichText::new("Import your Spotify listening history").size(16.0).family(theme::bold()).color(p.text));
-            ui.add_space(14.0);
-            step(ui, "1", "Get your file from Spotify");
-            ui.add_space(4.0);
-            if chip(ui, "Open Spotify Privacy Page \u{2197}", true) {
-                crate::remote::open_url(SPOTIFY_PRIVACY);
-            }
-            ui.add_space(4.0);
-            ui.label(RichText::new("Scroll to Download your data \u{2192} check Extended streaming history (all-time) or Account data (faster, a few days) \u{2192} click Request.").size(12.5).color(p.dim));
-            ui.add_space(14.0);
-            step(ui, "2", "Import your export here");
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-                if chip(ui, "Choose .zip or .json\u{2026}", true) {
-                    from = Some(HistoryFrom::Files);
-                }
-                if chip(ui, "Choose folder\u{2026}", false) {
-                    from = Some(HistoryFrom::Folder);
-                }
-            });
-            ui.add_space(4.0);
-            ui.label(RichText::new("Or drag & drop the .zip straight onto Noobify anytime.").size(12.5).color(p.dim));
-            ui.add_space(10.0);
-            ui.label(RichText::new("Stays on this PC \u{2014} your IP address and private sessions are automatically stripped.").size(12.0).color(p.dim));
-            ui.add_space(14.0);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                close |= crate::views::pill(ui, "Close", false, "Close\tEsc");
-            });
-        });
-        close |= shown.should_close();
-        if let Some(from) = from {
-            self.history_guide = false;
-            self.import_history(ctx, from);
-        } else if close {
-            self.history_guide = false;
-        }
-    }
-
     /// Imports Spotify's own record of past years, from its "Download your data"
-    /// export (see `import_spotify`), off the main thread, and says how it went.
-    pub(crate) fn import_history(&self, ctx: &egui::Context, from: HistoryFrom) {
+    /// export dropped on the window (see `is_history_drop`), off the main thread, and
+    /// says how it went.
+    pub(crate) fn import_history(&self, ctx: &egui::Context, paths: Vec<std::path::PathBuf>) {
         if self.demo {
             return;
         }
         let (tx, wake) = (self.tx.clone(), ctx.clone());
         crate::pool::spawn(move || {
-            let paths = match from {
-                HistoryFrom::Files => rfd::FileDialog::new().set_title("Pick Spotify's data export: its .zip, or its listening history files").add_filter("Spotify data export", &["zip", "json"]).pick_files(),
-                HistoryFrom::Folder => rfd::FileDialog::new().set_title("Pick the unzipped folder of Spotify's data export").pick_folder().map(|dir| vec![dir]),
-                HistoryFrom::Dropped(paths) => Some(paths),
-            };
-            let Some(paths) = paths else { return };
-            let said = match import_spotify(&paths) {
-                Ok((0, 0)) => "No songs were found in those files".to_owned(),
-                Ok((0, dupes)) => format!("All {dupes} listens from Spotify were already here"),
-                Ok((added, 0)) => format!("Imported {added} listens from Spotify"),
-                Ok((added, dupes)) => format!("Imported {added} listens from Spotify; {dupes} were already here"),
-                Err(e) => e,
-            };
-            let _ = tx.send(crate::Msg::StatsChanged(said));
+            let _ = tx.send(crate::Msg::StatsChanged(import_said(&paths)));
             wake.request_repaint();
         });
     }

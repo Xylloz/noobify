@@ -1,6 +1,6 @@
-//! The settings page: every choice in one place, one line each.
+//! The settings page: every choice one line, on six tabs, with a search over all of them.
 
-use crate::views::chip;
+use crate::views::{chip, chip_response};
 use crate::{App, config, dig, keys, theme, update, youtube};
 use eframe::egui::{self, Align, Layout, RichText, Sense, Ui, pos2, vec2};
 use std::sync::atomic::Ordering;
@@ -34,7 +34,7 @@ pub(crate) fn row_wide(ui: &mut Ui, name: &str, about: &str, control: impl FnOnc
 enum Cost {
     /// Measured: a music video takes some 170 MB more and a steady share of the CPU.
     High,
-    /// The big visualiser draws at the screen's full rate: a percent or two of the CPU.
+    /// The big visualizer draws at the screen's full rate: a percent or two of the CPU.
     Medium,
     /// A choice that gives back only a little.
     Small,
@@ -227,48 +227,50 @@ fn vibe_swatches(ui: &mut Ui) -> Option<&'static str> {
     picked
 }
 
-impl App {
-    /// The music folders: each with how many songs it holds, and a way to forget it;
-    /// and one to add. Forgetting one never touches its files.
-    fn music_folders(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
-        heading(ui, "MUSIC FOLDERS");
-        let status = crate::folders::status();
-        let about = if status.busy && status.to_read > 0 {
-            format!("Reading tags: {} of {}. Each folder has a playlist of its own, and its songs are in \u{201c}{}\u{201d} too.", crate::catalog::grouped(status.read as u64), crate::catalog::grouped(status.to_read as u64), crate::library::CATCH_ALL)
-        } else {
-            format!("Each has a playlist of its own, and its songs are in \u{201c}{}\u{201d} too, kept in step as files are added, changed or deleted. Folders dropped on the window are added here too.", crate::library::CATCH_ALL)
-        };
-        let name = if cfg.folders.is_empty() { "No folders yet" } else { "Music on this PC" };
-        row(ui, name, &about, |ui| {
-            if chip(ui, "Add folder", false) {
-                let ctx = ctx.clone();
-                crate::pool::spawn(move || {
-                    if let Some(dir) = rfd::FileDialog::new().set_title("Pick a folder with music in it").pick_folder() {
-                        crate::folders::add(&dir);
-                        ctx.request_repaint();
-                    }
-                });
-            }
-        });
-        for folder in &cfg.folders {
-            let songs = match status.counts.get(folder) {
-                Some(1) => "1 song".to_owned(),
-                Some(n) => format!("{} songs", crate::catalog::grouped(*n as u64)),
-                None => "Not read yet".to_owned(),
-            };
-            let there = std::path::Path::new(folder).is_dir();
-            let about = if there { songs } else { format!("{songs}. Not there just now (a drive unplugged?): its songs stay until it's back.") };
-            row(ui, folder, &about, |ui| {
-                if chip(ui, "Remove", false) {
-                    crate::folders::remove(folder);
-                    self.toast = Some((std::time::Instant::now(), "Folder removed from noobify, and its songs from your playlists. Its files are where they were".into()));
-                }
-                if there && chip(ui, "Open", false) {
-                    reveal(std::path::Path::new(folder));
-                }
-            });
+/// Chips in reading order whichever way the row is laid out, each lit or not. The one clicked.
+fn chips(ui: &mut Ui, all: &[(&str, bool)]) -> Option<usize> {
+    let rtl = ui.layout().prefer_right_to_left();
+    let mut hit = None;
+    for i in 0..all.len() {
+        let at = if rtl { all.len() - 1 - i } else { i };
+        if chip(ui, all[at].0, all[at].1) {
+            hit = Some(at);
         }
     }
+    hit
+}
+
+/// `choice`, each chip with words of its own on hover.
+fn choice_tips(ui: &mut Ui, names: &[&str], now: usize, tip: impl Fn(usize) -> String) -> Option<usize> {
+    let rtl = ui.layout().prefer_right_to_left();
+    let mut picked = None;
+    for i in 0..names.len() {
+        let at = if rtl { names.len() - 1 - i } else { i };
+        if chip_response(ui, names[at], at == now).on_hover_text(tip(at)).clicked() && at != now {
+            picked = Some(at);
+        }
+    }
+    picked
+}
+
+/// A smaller heading inside a tab: a group of rows that belong together.
+fn sub(ui: &mut Ui, title: &str) {
+    ui.add_space(14.0);
+    ui.label(RichText::new(title).size(11.5).family(theme::bold()).color(theme::pal().dim));
+    ui.add_space(1.0);
+}
+
+/// One tab on the left rail. True when it was clicked.
+fn rail_item(ui: &mut Ui, name: &str, on: bool) -> bool {
+    let p = theme::pal();
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if on || resp.hovered() {
+        ui.painter().rect_filled(rect, 6.0, if on { p.hover } else { p.hover.gamma_multiply(0.5) });
+    }
+    let font = egui::FontId::new(13.0, if on { theme::bold() } else { egui::FontFamily::Proportional });
+    ui.painter().text(pos2(rect.left() + 10.0, rect.center().y), egui::Align2::LEFT_CENTER, name, font, if on { p.accent } else { p.text });
+    resp.clicked()
 }
 
 /// Opens a folder in the file manager.
@@ -285,6 +287,474 @@ pub enum Unfolded {
     Equaliser,
     Passed,
     Hidden,
+}
+
+/// The page's six tabs, in their order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum Tab {
+    #[default]
+    Playback,
+    Appearance,
+    Library,
+    Connections,
+    Shortcuts,
+    Updates,
+}
+
+impl Tab {
+    const ALL: [Tab; 6] = [Tab::Playback, Tab::Appearance, Tab::Library, Tab::Connections, Tab::Shortcuts, Tab::Updates];
+
+    fn name(self) -> &'static str {
+        match self {
+            Tab::Playback => "Playback",
+            Tab::Appearance => "Appearance",
+            Tab::Library => "Library & Storage",
+            Tab::Connections => "Connections & Parties",
+            Tab::Shortcuts => "Shortcuts",
+            Tab::Updates => "Updates & About",
+        }
+    }
+}
+
+/// Every row of the page, in the order of `ROWS`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Row {
+    Normalize,
+    Autoplay,
+    Equalizer,
+    Lyrics,
+    Videos,
+    Skips,
+    Offline,
+    Theme,
+    Wallpaper,
+    Font,
+    Size,
+    VizStyle,
+    VizAcross,
+    VizBar,
+    VizColors,
+    LowPower,
+    Folders,
+    Import,
+    Hidden,
+    NotInterested,
+    Downloads,
+    SongCache,
+    CacheFull,
+    ClearCache,
+    Name,
+    Picture,
+    ShareStats,
+    Showcase,
+    Reactions,
+    StatsFields,
+    Spotify,
+    SpotifyDevices,
+    Discord,
+    DiscordWidget,
+    SoundCloud,
+    LastFm,
+    MediaKeys,
+    Global,
+    AllShortcuts,
+    Version,
+    UpdateAuto,
+    AudioDelay,
+    VizUnfocused,
+    Experimental,
+    Older,
+    OwnSpotify,
+    Discogs,
+    AppData,
+}
+
+/// What the search knows of a row: its tab, whether it is under Advanced, its name,
+/// its words (those it has when nothing about it is told live), and other words people
+/// look for it by, which are never shown.
+struct Entry {
+    row: Row,
+    tab: Tab,
+    advanced: bool,
+    title: &'static str,
+    about: &'static str,
+    also: &'static str,
+}
+
+const fn e(row: Row, tab: Tab, title: &'static str, about: &'static str, also: &'static str) -> Entry {
+    Entry { row, tab, advanced: false, title, about, also }
+}
+
+const fn adv(row: Row, title: &'static str, about: &'static str, also: &'static str) -> Entry {
+    Entry { row, tab: Tab::Updates, advanced: true, title, about, also }
+}
+
+/// The rows, in `Row`'s order (a test holds them to it). Spelled the American way where
+/// they show; the British spellings are among the hidden words, so both are found.
+static ROWS: [Entry; 48] = [
+    e(Row::Normalize, Tab::Playback, "Volume normalization", "Keeps every song at the same loudness.", "even out volume normalisation normalize normalise levelling leveling quiet loud"),
+    e(Row::Autoplay, Tab::Playback, "Autoplay", "When your queue ends, keeps going with songs like the last one.", "radio similar same artist mix new artists endless"),
+    e(Row::Equalizer, Tab::Playback, "Equalizer", "Shapes the sound: more bass, clearer voices and more.", "equaliser eq treble presets custom bands"),
+    e(Row::Lyrics, Tab::Playback, "Lyrics", "The words beside the cover, lit line by line or word by word.", "highlight karaoke synced sing"),
+    e(Row::Videos, Tab::Playback, "Music videos", "Plays the official video instead of the cover.", "mv clip performance memory cpu"),
+    e(Row::Skips, Tab::Playback, "Learn from skips", "Songs you skip early three times stop being suggested.", "recommendations suggestions skip memory reset"),
+    e(Row::Offline, Tab::Playback, "Work offline", "Keeps noobify off the internet: only local and downloaded songs play.", "network airplane no wifi"),
+    e(Row::Theme, Tab::Appearance, "Theme", "Desktop follows your wallpaper; Clear is frosted glass.", "dark light mode colors colours skin midnight ember skyline"),
+    e(Row::Wallpaper, Tab::Appearance, "Wallpaper", "Your Wallpaper Engine video behind noobify: still or moving, with or without the beat.", "background pulse music"),
+    e(Row::Font, Tab::Appearance, "Font", "", "typeface text segoe jetbrains cascadia bahnschrift"),
+    e(Row::Size, Tab::Appearance, "Interface size", "Text, buttons and covers, larger together. Ctrl+= and Ctrl+- too.", "zoom scale dpi bigger smaller ui"),
+    e(Row::VizStyle, Tab::Appearance, "Visualizer", "The animation behind the cover on Now Playing.", "visualiser style look stage aurora classic preview"),
+    e(Row::VizAcross, Tab::Appearance, "Visualizer across the app", "Carries Now Playing's visualizer behind every page while a song plays.", "visualiser background everywhere"),
+    e(Row::VizBar, Tab::Appearance, "Player bar visualizer", "The spectrum behind the player bar.", "visualiser wave bars"),
+    e(Row::VizColors, Tab::Appearance, "Visualizer colors", "Each song's own colors, one set you pick, or the theme's.", "visualiser colours vibe palette"),
+    e(Row::LowPower, Tab::Appearance, "Low-power mode", "Turns off videos and visualizers, and rests while you're elsewhere.", "performance battery ram memory cpu lightest slow older pc"),
+    e(Row::Folders, Tab::Library, "Local music folders", "Each folder becomes a playlist and stays in step. Drop folders on the window too.", "files mp3 flac directory pc disk drive add"),
+    e(Row::Import, Tab::Library, "Import", "Apple Music (Library.xml / privacy ZIP), CSV, M3U or Spotify ZIP. Or drop it anywhere.", "export itunes m3u8 json playlists listening history data takeout drag"),
+    e(Row::Hidden, Tab::Library, "Hidden playlists", "Hidden here only; nothing changes on Spotify.", "hide unhide show again"),
+    e(Row::NotInterested, Tab::Library, "Not interested", "Artists, songs and crates you've passed on. They're never suggested.", "blocked dislike take back recommendations"),
+    e(Row::Downloads, Tab::Library, "Downloads folder", "Where the songs you download go.", "save mp3 location directory path"),
+    e(Row::SongCache, Tab::Library, "Song cache", "Songs start instantly from here. Saved, liked and most played always stay.", "bank disk storage space size gb limit"),
+    e(Row::CacheFull, Tab::Library, "When the cache is full", "Make room drops the songs unplayed longest. Keep only saved keeps saved and liked.", "bank policy evict storage disk"),
+    e(Row::ClearCache, Tab::Library, "Clear cached data", "Cached songs, or saved covers, lyrics and pages. Saved and liked songs stay.", "cache delete free space disk storage bank reset"),
+    e(Row::Name, Tab::Connections, "Your name", "Shown in the corner, and to friends in a listening party.", "profile display nickname username"),
+    e(Row::Picture, Tab::Connections, "Your picture", "Shown beside your name, here and in listening parties.", "avatar photo profile image pfp"),
+    e(Row::ShareStats, Tab::Connections, "Share stats", "Friends in a party can right-click you to see your stats card.", "parties privacy listening"),
+    e(Row::Showcase, Tab::Connections, "Showcased playlist", "One of your playlists, on your stats card for friends to see.", "party featured"),
+    e(Row::Reactions, Tab::Connections, "Show reactions in parties", "Hearts and emoji from friends float up on your screen.", "party floating"),
+    e(Row::StatsFields, Tab::Connections, "Stats fields", "What friends in a party see on your stats card.", "what your stats show discord widget top artists songs"),
+    e(Row::Spotify, Tab::Connections, "Spotify", "Adds your playlists, liked songs and Spotify's own mixes.", "account sign in login connect out"),
+    e(Row::SpotifyDevices, Tab::Connections, "Include plays from other Spotify devices", "Adds recent listens from your phone or other Spotify apps to your stats.", "recently played history"),
+    e(Row::Discord, Tab::Connections, "Discord", "Shows what you're playing on your Discord profile. Never what you look at.", "rpc rich presence status activity browsing"),
+    e(Row::DiscordWidget, Tab::Connections, "Discord profile widget", "Show your listening stats on your Discord profile.", "connect"),
+    e(Row::SoundCloud, Tab::Connections, "SoundCloud", "Adds your SoundCloud likes and playlists. Type your profile name or paste its link.", "sc account private token oauth"),
+    e(Row::LastFm, Tab::Connections, "Last.fm", "Sends the songs you play to your Last.fm profile.", "lastfm scrobble scrobbling api key keys shared secret"),
+    e(Row::MediaKeys, Tab::Shortcuts, "Hardware media keys", "Your keyboard's or headset's play and skip keys, and Windows' media panel.", "pause next previous"),
+    e(Row::Global, Tab::Shortcuts, "Global shortcuts", "Play, skip and set the volume from any app or game.", "hotkey hotkeys keybind keybinds keybinding rebind keys work from anywhere customize customise"),
+    e(Row::AllShortcuts, Tab::Shortcuts, "View all shortcuts", "Every key noobify knows. Ctrl+/ from anywhere.", "keyboard hotkey cheat sheet help list"),
+    e(Row::Version, Tab::Updates, "noobify", "Check for updates, see what's new, or take the tour again.", "version update about changelog release notes whats new replay"),
+    e(Row::UpdateAuto, Tab::Updates, "Update automatically", "Downloads new versions by itself, ready for your next restart.", "auto automatic"),
+    adv(Row::AudioDelay, "Audio delay", "Lyrics or video ahead of the sound (Bluetooth, a mixer)? Slide right.", "latency sync offset lag headphones"),
+    adv(Row::VizUnfocused, "Pause visualizers when unfocused", "Rests them while another window is focused. Saves a percent or two.", "visualiser background performance cpu"),
+    adv(Row::Experimental, "Experimental updates", "Early versions with new features; they can have bugs.", "beta preview prerelease channel stable"),
+    adv(Row::Older, "Older versions", "Go back to an earlier noobify. Your library and settings are kept.", "rollback downgrade previous install"),
+    adv(Row::OwnSpotify, "Own Spotify app", "Leave empty, or your own Spotify app's Client ID.", "developer api redirect uri"),
+    adv(Row::Discogs, "Discogs token", "Free from discogs.com/settings/developers. Makes digging faster.", "api records dig"),
+    adv(Row::AppData, "App data folder", "Your settings, history and song cache.", "files appdata config noobify's open"),
+];
+
+fn entry(row: Row) -> &'static Entry {
+    &ROWS[row as usize]
+}
+
+/// A search as the words every match must hold, in lower case.
+fn words(query: &str) -> Vec<String> {
+    query.to_lowercase().split_whitespace().map(str::to_owned).collect()
+}
+
+impl Entry {
+    /// Whether every one of `words` is somewhere in its name, its words or its hidden words.
+    fn matches(&self, words: &[String]) -> bool {
+        let hay = format!("{} {} {}", self.title, self.about, self.also).to_lowercase();
+        words.iter().all(|w| hay.contains(w.as_str()))
+    }
+}
+
+/// The rows a search finds, on every tab and under Advanced, in the page's order.
+#[cfg(test)]
+fn matching(query: &str) -> Vec<Row> {
+    let words = words(query);
+    ROWS.iter().filter(|e| e.matches(&words)).map(|e| e.row).collect()
+}
+
+/// What decides whether the rows that aren't always there are there now.
+#[derive(Clone, Copy, Default)]
+struct Has {
+    /// The theme shows the desktop's wallpaper.
+    wallpaper: bool,
+    /// Some playlist is hidden.
+    hidden: bool,
+    /// Stats are shared in parties.
+    sharing: bool,
+    /// The Discord widget is connected.
+    widget: bool,
+    /// Spotify is connected.
+    spotify: bool,
+    discord: bool,
+    discord_widget: bool,
+    update_auto: bool,
+    experimental: bool,
+    older: bool,
+}
+
+/// Whether a row has anything to show: plays from other Spotify devices only with
+/// Spotify connected, the wallpaper's row only on a theme that shows it, and so on.
+fn present(row: Row, has: &Has) -> bool {
+    match row {
+        Row::Wallpaper => has.wallpaper,
+        Row::Hidden => has.hidden,
+        Row::Showcase => has.sharing,
+        Row::StatsFields => has.sharing || has.widget,
+        Row::SpotifyDevices => has.spotify,
+        Row::Discord => has.discord,
+        Row::DiscordWidget => has.discord_widget,
+        Row::UpdateAuto => has.update_auto,
+        Row::Experimental => has.experimental,
+        Row::Older => has.older,
+        _ => true,
+    }
+}
+
+/// Which rows are drawn this frame: all there are, or with words in the search box
+/// only those they find, whichever tab they're on and whether Advanced is open or not.
+#[derive(Clone, Copy)]
+struct Filter {
+    searching: bool,
+    shown: [bool; ROWS.len()],
+}
+
+impl Filter {
+    fn new(query: &str, has: &Has) -> Self {
+        let words = words(query);
+        let mut shown = [false; ROWS.len()];
+        for (at, e) in ROWS.iter().enumerate() {
+            shown[at] = present(e.row, has) && e.matches(&words);
+        }
+        Filter { searching: !words.is_empty(), shown }
+    }
+
+    fn shows(&self, row: Row) -> bool {
+        self.shown[row as usize]
+    }
+
+    fn any(&self, rows: &[Row]) -> bool {
+        rows.iter().any(|r| self.shows(*r))
+    }
+
+    /// Whether any row of a tab is drawn.
+    fn in_tab(&self, tab: Tab) -> bool {
+        ROWS.iter().any(|e| e.tab == tab && self.shows(e.row))
+    }
+
+    /// Whether Advanced's rows are drawn: when it was opened (`open`), and in a search
+    /// whenever one of them is found, so being folded hides nothing from it.
+    fn advanced(&self, open: bool) -> bool {
+        if self.searching { ROWS.iter().any(|e| e.advanced && self.shows(e.row)) } else { open }
+    }
+
+    /// A search that found nothing.
+    fn nothing(&self) -> bool {
+        self.searching && !self.shown.contains(&true)
+    }
+}
+
+// ---- Two switches as one row of chips: which chip is lit, and what a click on one sets.
+
+/// Autoplay's chips: Off, Same artist, Mix, New.
+const AUTOPLAY: [&str; 4] = ["Off", "Same artist", "Mix", "New"];
+
+fn autoplay_chip(on: bool, reach: u8) -> usize {
+    if on { 1 + reach.min(2) as usize } else { 0 }
+}
+
+/// (Autoplay on, its reach.) Off keeps the reach, for when it is turned on again elsewhere.
+fn autoplay_from(chip: usize, reach: u8) -> (bool, u8) {
+    match chip {
+        0 => (false, reach),
+        n => (true, (n - 1).min(2) as u8),
+    }
+}
+
+/// Lyrics' chips: Off, Line, Word.
+const LYRICS: [&str; 3] = ["Off", "Line", "Word"];
+
+fn lyrics_chip(on: bool, words: u8) -> usize {
+    if on { 1 + words.min(1) as usize } else { 0 }
+}
+
+/// (Lyrics shown, word by word.) Off keeps how they were lit.
+fn lyrics_from(chip: usize, words: u8) -> (bool, u8) {
+    match chip {
+        0 => (false, words),
+        n => (true, (n - 1).min(1) as u8),
+    }
+}
+
+/// Discord's chips.
+const DISCORD: [&str; 3] = ["Off", "Playing", "Playing & browsing"];
+
+fn discord_chip(on: bool, browsing: bool) -> usize {
+    if on { 1 + browsing as usize } else { 0 }
+}
+
+/// (The status on, "Browsing music" shown too.) Off keeps the second.
+fn discord_from(chip: usize, browsing: bool) -> (bool, bool) {
+    match chip {
+        0 => (false, browsing),
+        n => (true, n >= 2),
+    }
+}
+
+/// The wallpaper's chips: its video moving or not, and brightening on the beat or not.
+/// (Four, as the beat works on a still picture too: nothing that could be set is lost.)
+const WALLPAPER: [&str; 4] = ["Still", "Moving", "Still + beat", "Moving + beat"];
+
+fn wallpaper_chip(moving: bool, beat: bool) -> usize {
+    moving as usize + 2 * beat as usize
+}
+
+/// (Moving, with the beat.)
+fn wallpaper_from(chip: usize) -> (bool, bool) {
+    (chip % 2 == 1, chip >= 2)
+}
+
+/// Whether everything Low-power mode turns off is off: videos, both visualizers, and
+/// the visualizers while another window is focused.
+fn low_power(video: bool, look_off: bool, bar_viz: u8, calm: bool) -> bool {
+    !video && look_off && bar_viz == 3 && calm
+}
+
+/// What was typed for "Own Spotify app": nothing (noobify's own app again), a Client
+/// ID to keep, or why it is neither.
+fn own_app(text: &str) -> Result<String, &'static str> {
+    let text = text.trim();
+    if text.is_empty() || crate::auth::is_client_id(text) { Ok(text.to_owned()) } else { Err("That isn't a Spotify Client ID (32 letters and digits). Nothing was changed.") }
+}
+
+/// What "Experimental updates" says, for a copy that is on an experimental version
+/// (`on_one`), and then whether there is a stable one to go back to yet (`past_floor`).
+fn experimental_about(on_one: bool, past_floor: bool) -> String {
+    match (on_one, past_floor) {
+        (true, true) => "Early versions; they can have bugs. Off: back to the newest stable, library kept.".to_owned(),
+        (true, false) => format!("Early versions; they can have bugs. Off: stays here until stable {} or newer is out.", update::FLOOR),
+        (false, _) => "Early versions with new features; they can have bugs. Turn off any time.".to_owned(),
+    }
+}
+
+/// What "Clear cached data" clears.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Clear {
+    /// Every cached song but the saved and liked.
+    Songs,
+    /// Saved covers, lyrics and pages.
+    Covers,
+}
+
+/// A click on the row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Press {
+    Ask(Clear),
+    Confirm,
+    Cancel,
+}
+
+/// Clearing takes two clicks: the first asks (what is waiting to be confirmed), the
+/// second confirms or cancels. Gives what is waiting now, and what to clear, if anything.
+fn clear_step(waiting: Option<Clear>, press: Press) -> (Option<Clear>, Option<Clear>) {
+    match (waiting, press) {
+        (_, Press::Ask(what)) => (Some(what), None),
+        (Some(what), Press::Confirm) => (None, Some(what)),
+        (None, Press::Confirm) | (_, Press::Cancel) => (None, None),
+    }
+}
+
+/// Which music folders are there now (a drive unplugged, a share asleep): asked on a
+/// thread of its own, as asking a sleeping drive can take seconds, and the page is
+/// never kept waiting for it. Asked again when the page opens, when the folders
+/// change, and when what is known is `PRESENCE_AGE` old as the page is drawn.
+#[derive(Default)]
+struct Presence {
+    there: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, bool>>>,
+    /// The folders last asked about, and when.
+    asked: Option<(Vec<String>, std::time::Instant)>,
+    asking: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+const PRESENCE_AGE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether to ask again: never asked, other folders than were asked about, or too long ago.
+fn presence_due(asked: Option<(&[String], std::time::Duration)>, folders: &[String]) -> bool {
+    match asked {
+        None => true,
+        Some((were, age)) => were != folders || age >= PRESENCE_AGE,
+    }
+}
+
+impl Presence {
+    fn look(&mut self, folders: &[String], ctx: &egui::Context) {
+        let asked = self.asked.as_ref().map(|(were, when)| (were.as_slice(), when.elapsed()));
+        if !presence_due(asked, folders) || self.asking.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        self.asked = Some((folders.to_vec(), std::time::Instant::now()));
+        let (there, asking, folders, ctx) = (self.there.clone(), self.asking.clone(), folders.to_vec(), ctx.clone());
+        crate::pool::spawn(move || {
+            let found: std::collections::HashMap<String, bool> = folders.into_iter().map(|f| (std::path::Path::new(&f).is_dir(), f)).map(|(there, f)| (f, there)).collect();
+            let changed = {
+                let mut there = crate::lock(&there);
+                let changed = *there != found;
+                *there = found;
+                changed
+            };
+            asking.store(false, Ordering::Relaxed);
+            if changed {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Whether a folder is there, as last found. One not asked about yet is taken to be.
+    fn there(&self, folder: &str) -> bool {
+        crate::lock(&self.there).get(folder).copied().unwrap_or(true)
+    }
+}
+
+/// The page as it stands between frames.
+#[derive(Default)]
+pub(crate) struct Page {
+    tab: Tab,
+    /// What is typed in the search box.
+    query: String,
+    /// The visit this was last drawn on: a new one starts with an empty search.
+    visit: Option<u64>,
+    /// Advanced is open.
+    advanced: bool,
+    /// The global shortcuts' keys are shown, to pick others.
+    keys_open: bool,
+    /// Last.fm's API keys are shown.
+    lastfm_keys: bool,
+    /// SoundCloud's private token is shown.
+    sc_token: bool,
+    /// The chips for what the stats card shows are shown.
+    stats_fields: bool,
+    /// What "Clear cached data" is waiting to be told again.
+    clearing: Option<Clear>,
+    /// Why what was typed for "Own Spotify app" wasn't kept.
+    own_app: Option<&'static str>,
+    presence: Presence,
+}
+
+impl Page {
+    /// Settings opened again: nothing searched for, nothing waiting to be confirmed.
+    fn opened(&mut self, visit: u64) {
+        // (`--releases` is a look at the older versions: their tab, with Advanced open.)
+        if self.visit.is_none() && crate::args::all().any(|a| a == "--releases") {
+            (self.tab, self.advanced) = (Tab::Updates, true);
+        }
+        self.visit = Some(visit);
+        self.query.clear();
+        (self.clearing, self.own_app) = (None, None);
+        self.presence.asked = None;
+    }
+}
+
+/// The left rail's width, and the page width from which there is one; narrower, the
+/// tabs are a row of pills over the page.
+const RAIL: f32 = 190.0;
+const RAIL_FROM: f32 = 780.0;
+
+/// Whether the tabs are a rail on the left (or pills across the top).
+fn railed(width: f32) -> bool {
+    width >= RAIL_FROM
 }
 
 impl App {
@@ -307,124 +777,6 @@ impl App {
             let _ = tx.send(crate::Msg::Toast(said));
             wake.request_repaint();
         });
-    }
-
-    pub(crate) fn settings_ui(&mut self, ui: &mut Ui) {
-        let ctx = ui.ctx().clone();
-        let mut area = egui::ScrollArea::vertical().id_salt(("settings", self.visit)).auto_shrink([false, false]);
-        // `--settings 400` shows the page scrolled that far down, for looking at it.
-        if let Some(down) = crate::args::all().skip_while(|a| a != "--settings").nth(1).and_then(|n| n.parse::<f32>().ok()) {
-            area = area.vertical_scroll_offset(down);
-        }
-        area.show(ui, |ui| {
-            let width = WIDTH.min(ui.available_width() - 20.0);
-            let side = ((ui.available_width() - width) / 2.0).max(0.0);
-            ui.horizontal(|ui| {
-                ui.add_space(side);
-                ui.vertical(|ui| {
-                    ui.set_width(width);
-                    self.settings_body(ui, &ctx);
-                    ui.add_space(24.0);
-                });
-            });
-        });
-    }
-
-    /// Performance: what costs the computer something, the choices that give it back,
-    /// and what each gives up. The defaults keep everything moving while noobify can
-    /// be seen; the lighter choices rest it while you're elsewhere, and nothing stops
-    /// working in any of them.
-    fn performance(&mut self, ui: &mut Ui) {
-        use crate::scenes::{DEFAULT, LOOKS, OFF, place};
-        let p = theme::pal();
-        heading(ui, "PERFORMANCE");
-        ui.add_space(2.0);
-        // As Task Manager counts it (its Memory column), so the two agree.
-        let used = crate::mem::in_ram_bytes() as f64 / 1048576.0;
-        let now = if used > 0.0 { format!("noobify is using {used:.0} MB of memory right now. ") } else { String::new() };
-        // Live: the page is drawn again every second while this is on screen (it
-        // only redrew when something else changed, so the number sat still).
-        if ui.is_rect_visible(ui.available_rect_before_wrap().with_max_y(ui.cursor().top() + 20.0)) {
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
-        }
-        ui.label(RichText::new(format!("{now}The defaults are already light; these give a little more back on an older PC.")).size(11.5).color(p.dim));
-        ui.add_space(4.0);
-
-        // The four choices together, as the two ends: everything as it comes, or the lightest.
-        let lightest = !self.video_on && self.viz_style == OFF && self.bar_viz == 3 && self.calm;
-        let default = self.video_on && !self.video_focus && self.viz_style != OFF && self.bar_viz == 1 && !self.calm;
-        let mut preset = None;
-        row_wide(ui, "Start from", "Lightest turns off videos and visualisers, and rests while you're elsewhere.", |ui| {
-            preset = choice(ui, &["Default", "Lightest"], if default { 0 } else if lightest { 1 } else { usize::MAX });
-        });
-        if let Some(which) = preset {
-            let light = which == 1;
-            (self.video_on, self.video_focus, self.bar_viz, self.calm) = (!light, false, if light { 3 } else { 1 }, light);
-            self.viz_style = if light { OFF } else { DEFAULT };
-            let (bar, style, calm) = (self.bar_viz, self.viz_style, self.calm);
-            config::update(|c| (c.video, c.video_focus, c.bar_viz, c.viz_style, c.calm) = (!light, false, bar, style, calm));
-        }
-
-        let mut video = None;
-        row_cost(ui, "Music videos", Cost::High, "The official video instead of the cover: about 170 MB more and some CPU while it plays.", |ui| {
-            video = choice(ui, &["Always", "When focused", "Off"], if !self.video_on { 2 } else if self.video_focus { 1 } else { 0 });
-        });
-        if let Some(at) = video {
-            (self.video_on, self.video_focus) = (at != 2, at == 1);
-            let (on, focus) = (self.video_on, self.video_focus);
-            config::update(|c| (c.video, c.video_focus) = (on, focus));
-        }
-
-        let mut look = None;
-        let names: Vec<&str> = LOOKS.iter().map(|(_, name)| *name).collect();
-        row_cost(ui, "Visualiser", Cost::Medium, "The animation behind the cover on the Now Playing page: a percent or two of the CPU while it's open.", |ui| {
-            look = choice(ui, &names, place(self.viz_style));
-        });
-        if let Some(at) = look {
-            self.viz_style = LOOKS[at].0;
-            let style = self.viz_style;
-            config::update(|c| c.viz_style = style);
-        }
-        // The look chosen, drawn right here: it is otherwise only seen on Now Playing.
-        ui.add_space(2.0);
-        if self.viz_preview(ui) {
-            self.open(ui.ctx(), crate::Nav::NowPlaying);
-        }
-        ui.add_space(4.0);
-
-        // Now Playing's own visualiser, carried behind every page; with no look there is
-        // nothing to draw.
-        let look = self.viz_style != OFF;
-        let about = if look { "Now Playing's visualiser, carried behind every page while a song plays." } else { "Pick a look above to draw it behind every page too." };
-        let mut flip = false;
-        line(ui, false, "Visualiser across the app", Some(Cost::Low), about, |ui| {
-            ui.add_enabled_ui(look, |ui| flip = switch(ui, look && self.viz_wide));
-        });
-        if flip {
-            self.viz_wide = !self.viz_wide;
-            let on = self.viz_wide;
-            config::update(|c| c.viz_wide = on);
-        }
-
-        let mut bar = None;
-        row_wide(ui, "Player bar visualiser", "The spectrum behind the player bar. Under 1% of the CPU.", |ui| {
-            bar = choice(ui, &["Wave", "Bars", "Off"], self.bar_viz.clamp(1, 3) as usize - 1);
-        });
-        if let Some(at) = bar {
-            self.bar_viz = at as u8 + 1;
-            let style = self.bar_viz;
-            config::update(|c| c.bar_viz = style);
-        }
-
-        let mut calm = None;
-        row_cost(ui, "Visualisers in the background", Cost::Small, "When noobify is in view but another window is focused. Pausing saves a percent or two.", |ui| {
-            calm = choice(ui, &["Keep moving", "Pause"], self.calm as usize);
-        });
-        if let Some(at) = calm {
-            self.calm = at == 1;
-            let on = self.calm;
-            config::update(|c| c.calm = on);
-        }
     }
 
     /// The shortcuts that work anywhere, one row each: click one, press new keys (Esc
@@ -521,495 +873,13 @@ impl App {
         self.unfolded = if self.unfolded == which { Unfolded::None } else { which };
     }
 
-    fn settings_body(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let p = theme::pal();
-        // Read once per frame drawn: other threads change it too (the folder picker).
-        let cfg = config::load();
-        ui.add_space(6.0);
-        ui.label(RichText::new("Settings").size(26.0).family(theme::bold()).color(p.text));
-
-        heading(ui, "PLAYBACK");
-        row(ui, "Even out volume", "Plays every song at the same loudness, so none is much louder than the last.", |ui| {
-            if switch(ui, cfg.level_volume) {
-                youtube::set_levelling(!cfg.level_volume);
-                config::update(|c| c.level_volume = !cfg.level_volume);
-            }
-        });
-        row(ui, "Autoplay", "When your queue runs out, keeps going with songs like the last one.", |ui| {
-            if switch(ui, cfg.autoplay) {
-                config::update(|c| c.autoplay = !cfg.autoplay);
-            }
-        });
-        if cfg.autoplay {
-            row_wide(ui, "Autoplay sticks to", "Whether autoplay stays with the artist you were playing or finds others like them.", |ui| {
-                if let Some(reach) = choice(ui, &["Same artist", "Both", "New artists"], cfg.reach.min(2) as usize) {
-                    config::update(|c| c.reach = reach as u8);
-                }
-            });
-        }
-        self.equaliser_row(ui);
-        work_offline_row(ui, ctx, &cfg);
-
-        heading(ui, "SHORTCUTS");
-        row(ui, "Work from anywhere", "Play, skip and set the volume from any app or game. Click a shortcut below to pick your own keys.", |ui| {
-            if switch(ui, cfg.global_keys) {
-                keys::stop_listening();
-                config::update(|c| c.global_keys = !cfg.global_keys);
-                crate::player::hotkeys_changed();
-            }
-        });
-        if cfg.global_keys {
-            self.anywhere_keys(ui, &cfg);
-        } else {
-            keys::stop_listening();
-        }
-        row(ui, "Media keys", "Your keyboard's or headset's play and skip keys, and Windows' media panel.", |ui| {
-            if switch(ui, cfg.media_keys) {
-                config::update(|c| c.media_keys = !cfg.media_keys);
-                crate::player::hotkeys_changed();
-            }
-        });
-        if ui.link("See every shortcut").on_hover_text("Ctrl+/ from anywhere in noobify").clicked() {
-            self.shortcuts = true;
-        }
-
-        heading(ui, "RECOMMENDATIONS");
-        let held = dig::skipped();
-        let about = match held {
-            0 => "Songs you skip early three times stop being suggested.".to_owned(),
-            n => format!("Songs you skip early three times stop being suggested. {n} so far."),
-        };
-        row(ui, "Learn from skips", &about, |ui| {
-            if switch(ui, cfg.skip_memory) {
-                dig::set_skip_memory(!cfg.skip_memory);
-                config::update(|c| c.skip_memory = !cfg.skip_memory);
-            }
-            if held > 0 && chip(ui, "Reset", false) {
-                dig::forget_skips();
-            }
-        });
-        let passed = dig::passed();
-        let mut open = false;
-        row(ui, "Not interested", "Artists, songs and crates you've marked Not interested. They're never suggested.", |ui| {
-            if passed.is_empty() {
-                ui.label(RichText::new("None yet").size(12.0).color(p.dim));
-            } else {
-                open = chip(ui, &format!("{} · Show", passed.len()), self.unfolded == Unfolded::Passed);
-            }
-        });
-        if open {
-            self.unfold(Unfolded::Passed);
-        }
-        if self.unfolded == Unfolded::Passed && !passed.is_empty() {
-            let names: Vec<(String, String)> = passed.iter().rev().map(|(_, key, label)| (key.clone(), label.clone())).collect();
-            if let Some(back) = taken_back(ui, "passed", &names, "Take back") {
-                dig::unpass(back.as_deref());
-            }
-        }
-        if !cfg.hidden.is_empty() {
-            let mut open = false;
-            row(ui, "Hidden from your library", "Playlists you hid here. Nothing changes on Spotify.", |ui| {
-                open = chip(ui, &format!("{} · Show", cfg.hidden.len()), self.unfolded == Unfolded::Hidden);
-            });
-            if open {
-                self.unfold(Unfolded::Hidden);
-            }
-            if self.unfolded == Unfolded::Hidden {
-                let named: Vec<(String, String)> = cfg.hidden.iter().map(|(id, name)| (id.clone(), if name.trim().is_empty() { "Untitled playlist".to_owned() } else { name.clone() })).collect();
-                if let Some(back) = taken_back(ui, "hidden", &named, "Show again") {
-                    self.unhide(ctx, back.as_deref());
-                }
-            }
-        }
-
-        heading(ui, "NOW PLAYING");
-        row(ui, "Lyrics", "Shows the words beside the cover when a song has them.", |ui| {
-            if switch(ui, self.show_lyrics) {
-                self.show_lyrics = !self.show_lyrics;
-                let on = self.show_lyrics;
-                config::update(|c| c.lyrics = on);
-            }
-        });
-        row_wide(ui, "Highlight lyrics", "Word by word where the timing is known; otherwise line by line.", |ui| {
-            if let Some(mode) = choice(ui, &["Line by line", "Word by word"], self.lyric_words.min(1) as usize) {
-                self.lyric_words = mode as u8;
-                config::update(|c| c.lyric_words = mode as u8);
-            }
-        });
-        row(ui, "Sync lyrics and video", "If they run ahead of the sound (Bluetooth, a mixer), slide right until they match.", |ui| {
-            let mut delay = crate::output::EXTRA_DELAY_MS.load(Ordering::Relaxed);
-            let slider = ui.add(egui::Slider::new(&mut delay, -300..=800).step_by(10.0).suffix(" ms"));
-            if slider.changed() {
-                crate::output::EXTRA_DELAY_MS.store(delay, Ordering::Relaxed);
-            }
-            if slider.drag_stopped() || slider.lost_focus() {
-                config::update(|c| c.sound_delay = delay);
-            }
-        });
-
-        heading(ui, "APPEARANCE");
-        let mut theme_picked = None;
-        // Clear's glass needs Windows 11; elsewhere the hint says what it shows instead.
-        let hint = match theme::LISTED.into_iter().find_map(theme::unavailable) {
-            Some(why) => format!("Desktop follows your wallpaper. {why} Skyline's city is by catzz.work. Ctrl+T for the next."),
-            None => "Desktop follows your wallpaper; Clear shows what's behind noobify through frosted glass. Skyline's city is by catzz.work. Ctrl+T for the next.".to_owned(),
-        };
-        let names = theme::LISTED.map(|t| theme::theme(t).name);
-        let now = theme::LISTED.iter().position(|t| *t == cfg.theme).unwrap_or(0);
-        row_wide(ui, "Theme", &hint, |ui| theme_picked = choice(ui, &names, now));
-        if let Some(at) = theme_picked {
-            self.set_theme(ctx, theme::LISTED[at]);
-        }
-        // (Clear without its glass is Desktop too.)
-        if theme::wallpapered() {
-            row(ui, "Moving video wallpapers", "With a Wallpaper Engine video wallpaper, the video plays behind noobify too. Off: its still picture.", |ui| {
-                if switch(ui, cfg.moving_wallpaper) {
-                    config::update(|c| c.moving_wallpaper = !cfg.moving_wallpaper);
-                    crate::wallpaper::MOVING.store(!cfg.moving_wallpaper, Ordering::Relaxed);
-                }
-            });
-            row(ui, "Wallpaper moves with the music", "It brightens a little on each kick and bass note.", |ui| {
-                if switch(ui, cfg.wallpaper_beat) {
-                    config::update(|c| c.wallpaper_beat = !cfg.wallpaper_beat);
-                    crate::wallpaper::BEAT.store(!cfg.wallpaper_beat, Ordering::Relaxed);
-                }
-            });
-        }
-        row_wide(ui, "Font", "", |ui| {
-            if let Some(font) = choice(ui, &["Segoe UI", "JetBrains", "Cascadia", "Bahnschrift"], cfg.font.min(3) as usize) {
-                config::update(|c| c.font = font as u8);
-                theme::install_fonts(ctx);
-            }
-        });
-        // Applied at once: this page is its own preview.
-        row_wide(ui, "Interface size", "Everything larger together: text, buttons, covers. Ctrl+= and Ctrl+- too.", |ui| {
-            if let Some(size) = choice(ui, &crate::scale::NAMES, crate::scale::size() as usize) {
-                crate::scale::set(ctx, size as u8);
-            }
-        });
-        // The visualisers' colours: each song's vibe, one vibe kept for all, or the theme's.
-        let kept = cfg.drift && crate::vibe::kept().is_some();
-        let now = if !cfg.drift { 2 } else if kept { 1 } else { 0 };
-        let about = match now {
-            0 => "Visualisers take each song's colours and shift with its drops.",
-            1 => "Visualisers keep the colours you pick, whatever plays.",
-            _ => "Visualisers take the theme's colours.",
-        };
-        let mut way = None;
-        row_wide(ui, "Visualiser colours", about, |ui| way = choice(ui, &["Each song's", "Pick one", "Theme's"], now));
-        if let Some(way) = way {
-            // Picking one starts from the vibe of the song playing, so nothing jumps.
-            let name = match way {
-                1 => crate::vibe::current().unwrap_or(&crate::vibe::VIBES[0]).name.to_owned(),
-                _ => String::new(),
-            };
-            crate::vibe::keep(&name);
-            crate::vibe::ON.store(way != 2, Ordering::Relaxed);
-            config::update(|c| (c.drift, c.viz_vibe) = (way != 2, name));
-        }
-        if kept {
-            if let Some(name) = vibe_swatches(ui) {
-                crate::vibe::keep(name);
-                config::update(|c| c.viz_vibe = name.to_owned());
-            }
-        }
-
-        self.performance(ui);
-
-        heading(ui, "CONNECTIONS");
-        // (Empty, the name is Spotify's, or the Windows account's without it.)
-        let mut named = None;
-        row(ui, "Your name", "What the top-right corner calls you, and friends in a listening party with you.", |ui| named = field(ui, "profile-name", &cfg.profile_name, &self.profile_name(), false));
-        if let Some(name) = named {
-            config::update(|c| c.profile_name = name);
-        }
-        // The picture beside the name, here and in a listening party.
-        let pictured = crate::profile::picture().is_some();
-        let mut pick = None;
-        row(ui, "Your picture", "Your mark in the top-right corner, and what friends in a listening party see beside your name. Kept small: a 64 px square.", |ui| {
-            if chip(ui, if pictured { "Change" } else { "Pick a picture" }, !pictured) {
-                pick = Some(true);
-            }
-            if pictured && chip(ui, "Remove", false) {
-                pick = Some(false);
-            }
-        });
-        if let Some(pick) = pick {
-            self.pick_picture(ui.ctx(), pick);
-        }
-        let about = if self.no_spotify { "Adds your playlists, liked songs and Spotify's own mixes.".to_owned() } else { format!("Signed in as {}.", self.user) };
-        let mut out = false;
-        row(ui, "Spotify", &about, |ui| out = chip(ui, if self.no_spotify { "Connect" } else { "Sign out" }, self.no_spotify));
-        if out {
-            self.sign_out();
-        }
-        // Spotify's own record of past years (see `stats::import_spotify`): the guide
-        // says where to get it, then picks it (see `stats::history_guide_ui`).
-        row(ui, "Listening history", "Import your Spotify data export. Stays on this PC.", |ui| {
-            if chip(ui, "Import…", false) {
-                self.history_guide = true;
-            }
-        });
-        // Spotify's recently played, kept in the stats each time Home is made (see
-        // `stats::keep_recent`).
-        row(ui, "Include plays from other Spotify devices", "Adds recent listens from your phone or other Spotify apps to your local stats.", |ui| {
-            if switch(ui, cfg.keep_spotify_recent) {
-                config::update(|c| c.keep_spotify_recent = !cfg.keep_spotify_recent);
-            }
-        });
-        // Playlists, loved songs and listens from elsewhere (see `importers`). Apple
-        // Music's library file on this PC is only looked for, never read, until asked.
-        let found = crate::importers::found_library();
-        let mut import = None;
-        row(ui, "Apple Music & other libraries", "Apple Music's Library.xml, a CSV of songs, or Apple's privacy export. Stays on this PC.", |ui| {
-            if chip(ui, "Import\u{2026}", false) {
-                import = Some(None);
-            }
-            if let Some(file) = &found {
-                if chip(ui, "Found your iTunes/Apple Music library \u{2014} Import", false) {
-                    import = Some(Some(vec![file.clone()]));
-                }
-            }
-        });
-        if let Some(paths) = import {
-            self.import_library(&ctx, paths);
-        }
-        if crate::discord::available() {
-            let linked = crate::discord::LINKED.load(Ordering::Relaxed);
-            let about = match (cfg.discord, linked) {
-                (false, _) => "Shows the song you're playing on your Discord profile.",
-                (true, true) => "Connected. Friends can't see it? Discord → Activity Privacy → Share my activity.",
-                (true, false) => "Waiting for Discord to open on this PC.",
-            };
-            row(ui, "Discord status", about, |ui| {
-                if switch(ui, cfg.discord) {
-                    config::update(|c| c.discord = !cfg.discord);
-                }
-            });
-            if cfg.discord {
-                row(ui, "Show when I'm browsing noobify", "\"Browsing music\" while nothing plays. Never what you look at.", |ui| {
-                    if switch(ui, cfg.discord_browsing) {
-                        config::update(|c| c.discord_browsing = !cfg.discord_browsing);
-                    }
-                });
-            }
-        }
-        // Stats on the Discord profile, only for those who connect it (see `discord_link`).
-        let mut widget = false;
-        if crate::discord::available() && crate::discord_link::READY {
-            let (about, connected) = crate::discord_link::about();
-            let mut pressed = false;
-            row(ui, "Discord profile widget", &about, |ui| pressed = chip(ui, if connected { "Disconnect" } else { "Connect" }, !connected));
-            match (pressed, connected) {
-                (true, true) => crate::discord_link::disconnect(),
-                (true, false) => crate::discord_link::connect(),
-                _ => {}
-            }
-            widget = connected;
-        }
-        // (Also under the reaction picker, in a party.)
-        let reactions = crate::reactions::shown();
-        row(ui, "Show reactions in parties", "The hearts and emoji friends send in a listening party float up on your screen. You can send yours either way.", |ui| {
-            if switch(ui, reactions) {
-                crate::reactions::set_shown(!reactions);
-            }
-        });
-        self.party_stats_rows(ui, &cfg, widget);
-        let mut sound = None;
-        row(ui, "SoundCloud", "Your SoundCloud likes and playlists in your library. Type your profile name or paste its link.", |ui| sound = field(ui, "sc-user", &cfg.soundcloud_user, "profile name or link", false));
-        if let Some(text) = sound {
-            match youtube::sound_profile(&text) {
-                Some(_) | None if text.is_empty() => config::update(|c| c.soundcloud_user.clear()),
-                Some(name) => config::update(|c| c.soundcloud_user = name),
-                None => self.toast = Some((std::time::Instant::now(), "That is not a SoundCloud profile name or link".into())),
-            }
-            (self.sc_asked, self.sc_cards) = (false, Vec::new());
-        }
-        self.lastfm_rows(ui, ctx, &cfg, false);
-
-        self.music_folders(ui, ctx, &cfg);
-
-        heading(ui, "STORAGE");
-        let held = crate::bank::held();
-        let size = |bytes: u64| if bytes < 1_000_000_000 { format!("{} MB", bytes / 1_000_000) } else { format!("{:.1} GB", bytes as f64 / 1e9) };
-        let about = format!(
-            "Songs start instantly from here: {} songs, {}. Saved, liked and most played always stay ({}, {}).{}",
-            held.songs,
-            size(held.bytes),
-            held.kept,
-            size(held.kept_bytes),
-            match crate::bank::limit_for(cfg.bank_gb, held.bytes) {
-                (room, true) => format!(" Your drive is nearly full, so it keeps to {} for now.", size(room)),
-                _ => String::new(),
-            }
-        );
-        let mut cleared = None;
-        row_wide(ui, "Song bank", &about, |ui| {
-            const LIMITS: [u32; 4] = [1, 3, 10, 25];
-            let now = LIMITS.iter().position(|gb| *gb == cfg.bank_gb).unwrap_or(usize::MAX);
-            if let Some(i) = choice(ui, &["1 GB", "3 GB", "10 GB", "25 GB"], now) {
-                config::update(|c| {
-                    c.bank_gb = LIMITS[i];
-                    c.bank_set = true;
-                });
-                crate::bank::again();
-            }
-        });
-        row_wide(ui, "When the bank is full", "Make room drops the songs you've gone longest without. Keep only saved keeps saved and liked.", |ui| {
-            if let Some(i) = choice(ui, &["Make room", "Keep only saved"], cfg.bank_full.min(1) as usize) {
-                config::update(|c| c.bank_full = i as u8);
-                crate::bank::again();
-            }
-            ui.add_space(10.0);
-            if chip(ui, "Clear all but saved", false) {
-                crate::pool::spawn(crate::bank::clear_unsaved);
-                cleared = Some("Cleared all but your saved and liked songs");
-            }
-        });
-        let about = format!("Covers, lyrics and pages kept to open at once: {:.0} MB. Covers keep to {:.1} GB, a twentieth of the bank; lyrics go after 6 months unplayed.", crate::art::disk_bytes() as f64 / 1e6, crate::art::disk_limit(cfg.bank_gb) as f64 / 1e9);
-        row(ui, "Covers, lyrics and pages", &about, |ui| {
-            if chip(ui, "Clear", false) {
-                crate::art::clear_disk();
-                let _ = std::fs::remove_dir_all(config::dir().join("pages"));
-                let _ = std::fs::remove_dir_all(config::dir().join("lyrics"));
-                cleared = Some("Saved covers, lyrics and pages cleared");
-            }
-        });
-        if let Some(what) = cleared {
-            self.toast = Some((std::time::Instant::now(), what.into()));
-        }
-        let folder = youtube::exports();
-        row(ui, "Downloads", &format!("Songs you download go to {}.", folder.display()), |ui| {
-            if chip(ui, "Change", false) {
-                let (start, ctx) = (folder.clone(), ctx.clone());
-                crate::pool::spawn(move || {
-                    if let Some(picked) = rfd::FileDialog::new().set_directory(&start).pick_folder() {
-                        config::update(|c| c.download_dir = picked.display().to_string());
-                        ctx.request_repaint();
-                    }
-                });
-            }
-            if chip(ui, "Open", false) {
-                reveal(&folder);
-            }
-        });
-
-        updates(ui, ctx, &cfg);
-        let mut show = false;
-        row(ui, "What's new", "What changed in this version and the ones before.", |ui| show = chip(ui, "Show", false));
-        if show {
-            self.news = Some(String::new());
-        }
-        let mut tour = false;
-        row(ui, "Tour", "A minute's look around noobify, step by step.", |ui| tour = chip(ui, "Take the tour again", false));
-        if tour {
-            self.open_tour();
-        }
-
-        // For the few who want them: keys and tokens of their own.
-        heading(ui, "ADVANCED");
-        if !cfg.soundcloud_user.is_empty() {
-            let mut token = None;
-            row(ui, "SoundCloud token", "For private likes and playlists: the oauth_token cookie from soundcloud.com.", |ui| token = field(ui, "sc-token", &cfg.soundcloud_token, "optional", true));
-            if let Some(text) = token {
-                config::update(|c| c.soundcloud_token = text);
-                (self.sc_asked, self.sc_cards) = (false, Vec::new());
-            }
-        }
-        let mut discogs = None;
-        row(ui, "Discogs token", "Free from discogs.com/settings/developers. Makes digging faster.", |ui| discogs = field(ui, "discogs-token", &cfg.discogs_token, "optional", true));
-        if let Some(text) = discogs {
-            config::update(|c| c.discogs_token = text);
-        }
-        self.lastfm_rows(ui, ctx, &cfg, true);
-        let mut own = None;
-        row(ui, "Own Spotify app", &format!("Leave empty, or your own Spotify app's Client ID (redirect URI {}).", crate::auth::REDIRECT_URI), |ui| own = field(ui, "own-app", &cfg.own_app_id, "Client ID", false));
-        if let Some(text) = own {
-            let text = text.trim().to_owned();
-            if text.is_empty() || crate::auth::is_client_id(&text) {
-                config::update(|c| c.own_app_id = text);
-            }
-        }
-        let data = config::dir();
-        row(ui, "noobify's files", "Your settings, history and song bank.", |ui| {
-            if chip(ui, "Open", false) {
-                reveal(&data);
-            }
-        });
-    }
-
-    /// The equaliser: one of its shapes from a list, or Custom, which shows its bands.
-    /// Sharing one's stats with friends in a party (see `member_stats`), and what one's
-    /// stats card shows: the same choice there as on the Discord widget (`widget`: it is
-    /// connected), so it is made once.
-    fn party_stats_rows(&mut self, ui: &mut Ui, cfg: &config::Config, widget: bool) {
-        let sharing = cfg.party_stats.on;
-        row(ui, "Share my stats in parties", "Friends in a listening party with you can right-click you to see your stats card. Your noobify answers them each time: nothing is kept anywhere.", |ui| {
-            if switch(ui, sharing) {
-                config::update(|c| c.party_stats.on = !sharing);
-            }
-        });
-        if sharing {
-            // One of the listener's own playlists: made here, or theirs on Spotify. Its
-            // cover only from the web (one picked here is a file of this PC).
-            let own: Vec<&crate::api::Card> = self.playlists.iter().filter(|c| c.id != "liked" && crate::library::takes_drops(c, &self.user)).collect();
-            let showcase = |c: &crate::api::Card| crate::member_stats::Showcase { id: c.id.clone(), name: c.name.clone(), art: c.art.clone().filter(|a| a.starts_with("https://")) };
-            let now = cfg.party_stats.showcase.clone();
-            // (Kept as the library has it now: renamed since, or one made here deleted.
-            // One of Spotify's missing may only not be read yet.)
-            if let Some(now) = &now {
-                let found = self.playlists.iter().find(|c| c.id == now.id).map(showcase);
-                let gone = found.is_none() && crate::library::is_own(&now.id) && !crate::library::own_ids().contains(&now.id);
-                if gone || found.as_ref().is_some_and(|f| f != now) {
-                    config::update(move |c| c.party_stats.showcase = found);
-                }
-            }
-            let mut pick = None;
-            row(ui, "Showcased playlist", "One of your playlists, on your stats card for friends to see.", |ui| {
-                let words = now.as_ref().map_or("None", |s| s.name.as_str());
-                egui::ComboBox::from_id_salt("showcase").selected_text(words).width(170.0).truncate().show_ui(ui, |ui| {
-                    if ui.selectable_label(now.is_none(), "None").clicked() {
-                        pick = Some(None);
-                    }
-                    for c in &own {
-                        if ui.selectable_label(now.as_ref().is_some_and(|s| s.id == c.id), &c.name).clicked() {
-                            pick = Some(Some(showcase(c)));
-                        }
-                    }
-                });
-            });
-            if let Some(pick) = pick {
-                config::update(move |c| c.party_stats.showcase = pick);
-            }
-        }
-        if !sharing && !widget {
-            return;
-        }
-        let about = match (sharing, widget) {
-            (true, true) => "The same on your stats card in parties and on your Discord widget. A change goes to Discord within ten minutes.",
-            (true, false) => "What friends in a party see on your stats card.",
-            _ => "On your Discord widget. A change goes to Discord within ten minutes.",
-        };
-        row_wide(ui, "What your stats show", about, |ui| {
-            // (The top playlist is only the widget's: the card has the one showcased.)
-            let items: Vec<(&str, &str)> = crate::discord_link::ITEMS.into_iter().filter(|(item, _)| widget || *item != "top_playlist").collect();
-            // (Laid out from the right edge, they go in backwards, as `choice`'s.)
-            let rtl = ui.layout().prefer_right_to_left();
-            for (item, name) in (0..items.len()).map(|i| items[if rtl { items.len() - 1 - i } else { i }]) {
-                let on = crate::discord_link::shown(item);
-                if chip(ui, name, on) {
-                    crate::discord_link::show(item, !on);
-                }
-            }
-        });
-    }
-
+    /// The equalizer: one of its shapes from a list, or Custom, which shows its bands.
     fn equaliser_row(&mut self, ui: &mut Ui) {
         let presets = crate::eq::PRESETS;
         let shaping = self.unfolded == Unfolded::Equaliser;
         let now = if !self.eq_on { "Off".to_owned() } else if shaping { "Custom".to_owned() } else { presets.iter().find(|(n, shape)| *shape == self.eq && *n != "Flat").map_or("Custom".to_owned(), |(n, _)| n.to_string()) };
         let (mut pick, mut custom) = (None, false);
-        row(ui, "Equaliser", "Shapes the sound: more bass, clearer voices, and so on.", |ui| {
+        row(ui, entry(Row::Equalizer).title, entry(Row::Equalizer).about, |ui| {
             egui::ComboBox::from_id_salt("eq").selected_text(&now).width(130.0).show_ui(ui, |ui| {
                 if ui.selectable_label(now == "Off", "Off").clicked() {
                     pick = Some(None);
@@ -1047,35 +917,844 @@ impl App {
         }
     }
 
-    /// Last.fm: scrobbling under Connections once its keys are in, the keys themselves
-    /// under Advanced (`keys`).
-    fn lastfm_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, keys: bool) {
-        if keys {
-            let (mut key, mut secret) = (None, None);
-            row(ui, "Last.fm API key", "From last.fm/api. Lets autoplay use what Last.fm listeners play alongside a song.", |ui| key = field(ui, "lastfm-key", &cfg.lastfm_key, "API key", false));
-            if let Some(text) = key {
-                config::update(|c| c.lastfm_key = text);
+    /// The page: its name and the search box, which stay put; the tabs (a rail on the
+    /// left, or pills across the top in a narrow window); and under them the tab's
+    /// rows, or with words in the search box every row they find, whichever tab it's on.
+    pub(crate) fn settings_ui(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let p = theme::pal();
+        if self.settings.visit != Some(self.visit) {
+            self.settings.opened(self.visit);
+        }
+        // Read once per frame drawn: other threads change it too (the folder picker).
+        let cfg = config::load();
+
+        // Ctrl+F goes to the search box; Escape empties it (and only with it empty
+        // leaves the page: the key is taken here, before `keys` sees it).
+        let search = egui::Id::unique("settings search");
+        let in_box = ctx.memory(|m| m.has_focus(search));
+        let over = self.dialog.is_some() || self.news.is_some() || self.shortcuts || self.versions.is_some() || self.save_to.is_some() || self.local_edit.is_some() || keys::listening().is_some();
+        if !over {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+                ctx.memory_mut(|m| m.request_focus(search));
             }
-            if !cfg.lastfm_key.is_empty() {
-                row(ui, "Last.fm shared secret", "Needed to scrobble. It comes with the API key.", |ui| secret = field(ui, "lastfm-secret", &cfg.lastfm_secret, "shared secret", true));
-                if let Some(text) = secret {
-                    config::update(|c| c.lastfm_secret = text);
+            let held = in_box || (!self.settings.query.is_empty() && !ctx.egui_wants_keyboard_input());
+            if held && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.settings.query.clear();
+                ctx.memory_mut(|m| m.surrender_focus(search));
+            }
+        }
+
+        let rest = ui.available_rect_before_wrap();
+        let rail = if railed(rest.width()) { RAIL } else { 0.0 };
+        let column = WIDTH.min(rest.width() - rail - 20.0).max(120.0);
+        let left = rest.left() + ((rest.width() - rail - column) / 2.0).max(0.0);
+
+        // The name and the search box: over the page, not scrolled with it.
+        let head = egui::Rect::from_min_size(pos2(left, rest.top() + 6.0), vec2(rail + column, 40.0));
+        let mut top = ui.new_child(egui::UiBuilder::new().id_salt("settings head").max_rect(head).layout(Layout::right_to_left(Align::Center)));
+        let width = (column * 0.5).clamp(120.0, 280.0);
+        top.add(egui::TextEdit::singleline(&mut self.settings.query).id(search).hint_text("Search settings (Ctrl+F)").desired_width(width).background_color(p.hover));
+        if !self.settings.query.is_empty() && chip(&mut top, "Clear", false) {
+            self.settings.query.clear();
+        }
+        top.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            ui.label(RichText::new("Settings").size(26.0).family(theme::bold()).color(p.text));
+        });
+
+        let filter = Filter::new(&self.settings.query, &self.has(&cfg));
+        let now = (!filter.searching).then_some(self.settings.tab);
+        let mut picked = None;
+        let mut y = head.bottom() + 8.0;
+        if rail > 0.0 {
+            let room = egui::Rect::from_min_max(pos2(left, y), pos2(left + RAIL - 18.0, rest.bottom()));
+            let mut bar = ui.new_child(egui::UiBuilder::new().id_salt("settings rail").max_rect(room));
+            bar.spacing_mut().item_spacing.y = 2.0;
+            for tab in Tab::ALL {
+                if rail_item(&mut bar, tab.name(), now == Some(tab)) {
+                    picked = Some(tab);
                 }
             }
+        } else {
+            let room = egui::Rect::from_min_max(pos2(left, y), pos2(left + column, rest.bottom()));
+            let mut bar = ui.new_child(egui::UiBuilder::new().id_salt("settings pills").max_rect(room));
+            bar.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+                for tab in Tab::ALL {
+                    if chip(ui, tab.name(), now == Some(tab)) {
+                        picked = Some(tab);
+                    }
+                }
+            });
+            y = bar.min_rect().bottom() + 6.0;
+        }
+        // A tab picked shows that tab: the search is over.
+        if let Some(tab) = picked {
+            self.settings.tab = tab;
+            self.settings.query.clear();
+        }
+
+        // Each tab scrolls on its own, from its top; so does what a search finds.
+        let place = if filter.searching { usize::MAX } else { self.settings.tab as usize };
+        let mut area = egui::ScrollArea::vertical().id_salt(("settings", self.visit, place)).auto_shrink([false, false]);
+        // `--settings 400` shows the page scrolled that far down, for looking at it.
+        if let Some(down) = crate::args::all().skip_while(|a| a != "--settings").nth(1).and_then(|n| n.parse::<f32>().ok()) {
+            area = area.vertical_scroll_offset(down);
+        }
+        let body = egui::Rect::from_min_max(pos2(left + rail, y), rest.max);
+        let mut page = ui.new_child(egui::UiBuilder::new().id_salt("settings page").max_rect(body));
+        area.show(&mut page, |ui| {
+            ui.vertical(|ui| {
+                ui.set_width(column);
+                self.settings_body(ui, &ctx, &cfg, filter);
+                ui.add_space(24.0);
+            });
+        });
+        ui.advance_cursor_after_rect(rest);
+    }
+
+    /// What decides which of the rows that aren't always there are there now.
+    fn has(&self, cfg: &config::Config) -> Has {
+        let updating = update::state() != update::State::Off;
+        let discord = crate::discord::available();
+        let discord_widget = discord && crate::discord_link::READY;
+        Has {
+            wallpaper: theme::wallpapered(),
+            hidden: !cfg.hidden.is_empty(),
+            sharing: cfg.party_stats.on,
+            widget: discord_widget && crate::discord_link::about().1,
+            spotify: !self.no_spotify,
+            discord,
+            discord_widget,
+            update_auto: updating && update::installed(),
+            experimental: updating && update::has_experimental(),
+            older: update::can_go_back(),
+        }
+    }
+
+    fn settings_body(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
+        if !f.searching {
+            self.tab_rows(ui, ctx, cfg, self.settings.tab, f);
             return;
         }
-        if cfg.lastfm_key.is_empty() || cfg.lastfm_secret.is_empty() {
+        if f.nothing() {
+            let p = theme::pal();
+            let mut clear = false;
+            ui.add_space(48.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(format!("No setting matches \u{201c}{}\u{201d}.", self.settings.query.trim())).size(13.0).color(p.dim));
+                ui.add_space(8.0);
+                clear = chip(ui, "Clear search", false);
+            });
+            if clear {
+                self.settings.query.clear();
+            }
             return;
         }
-        let user = crate::lastfm::user();
-        let about = user.as_ref().map_or("Sends the songs you play to your Last.fm profile once connected.".to_owned(), |name| format!("Sending your plays to {name}."));
-        let (mut flip, mut link) = (false, false);
-        row(ui, "Last.fm", &about, |ui| {
+        // What was found, under the name of the tab it's on.
+        for tab in Tab::ALL {
+            if f.in_tab(tab) {
+                heading(ui, &tab.name().to_uppercase());
+                self.tab_rows(ui, ctx, cfg, tab, f);
+            }
+        }
+    }
+
+    fn tab_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, tab: Tab, f: Filter) {
+        match tab {
+            Tab::Playback => self.playback_rows(ui, ctx, cfg, f),
+            Tab::Appearance => self.appearance_rows(ui, ctx, cfg, f),
+            Tab::Library => self.library_rows(ui, ctx, cfg, f),
+            Tab::Connections => self.connection_rows(ui, ctx, cfg, f),
+            Tab::Shortcuts => self.shortcut_rows(ui, cfg, f),
+            Tab::Updates => self.update_rows(ui, ctx, cfg, f),
+        }
+    }
+
+    fn playback_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
+        if f.shows(Row::Normalize) {
+            let e = entry(Row::Normalize);
+            row(ui, e.title, e.about, |ui| {
+                if switch(ui, cfg.level_volume) {
+                    youtube::set_levelling(!cfg.level_volume);
+                    config::update(|c| c.level_volume = !cfg.level_volume);
+                }
+            });
+        }
+        if f.shows(Row::Autoplay) {
+            let e = entry(Row::Autoplay);
+            let mut pick = None;
+            row_wide(ui, e.title, e.about, |ui| pick = choice(ui, &AUTOPLAY, autoplay_chip(cfg.autoplay, cfg.reach)));
+            if let Some(chip) = pick {
+                let (on, reach) = autoplay_from(chip, cfg.reach);
+                config::update(|c| (c.autoplay, c.reach) = (on, reach));
+            }
+        }
+        if f.shows(Row::Equalizer) {
+            self.equaliser_row(ui);
+        }
+        // Off, or how the words are lit: one row, so nothing about lyrics shows while they're off.
+        if f.shows(Row::Lyrics) {
+            let e = entry(Row::Lyrics);
+            let mut pick = None;
+            row_wide(ui, e.title, e.about, |ui| pick = choice(ui, &LYRICS, lyrics_chip(self.show_lyrics, self.lyric_words)));
+            if let Some(chip) = pick {
+                (self.show_lyrics, self.lyric_words) = lyrics_from(chip, self.lyric_words);
+                let (on, words) = (self.show_lyrics, self.lyric_words);
+                config::update(|c| (c.lyrics, c.lyric_words) = (on, words));
+            }
+        }
+        if f.shows(Row::Videos) {
+            let e = entry(Row::Videos);
+            let mut video = None;
+            row_cost(ui, e.title, Cost::High, e.about, |ui| {
+                video = choice(ui, &["Always", "When focused", "Off"], if !self.video_on { 2 } else if self.video_focus { 1 } else { 0 });
+            });
+            if let Some(at) = video {
+                (self.video_on, self.video_focus) = (at != 2, at == 1);
+                let (on, focus) = (self.video_on, self.video_focus);
+                config::update(|c| (c.video, c.video_focus) = (on, focus));
+            }
+        }
+        if f.shows(Row::Skips) {
+            let held = dig::skipped();
+            let about = match held {
+                0 => entry(Row::Skips).about.to_owned(),
+                n => format!("{} {n} so far.", entry(Row::Skips).about),
+            };
+            row(ui, entry(Row::Skips).title, &about, |ui| {
+                if switch(ui, cfg.skip_memory) {
+                    dig::set_skip_memory(!cfg.skip_memory);
+                    config::update(|c| c.skip_memory = !cfg.skip_memory);
+                }
+                if held > 0 && chip(ui, "Reset", false) {
+                    dig::forget_skips();
+                }
+            });
+        }
+        if f.shows(Row::Offline) {
+            work_offline_row(ui, ctx, cfg);
+        }
+    }
+
+    fn appearance_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
+        use crate::scenes::{DEFAULT, LOOKS, OFF, place};
+        if f.shows(Row::Theme) {
+            let mut theme_picked = None;
+            // Clear's glass needs Windows 11; elsewhere the hint says what it shows instead.
+            let hint = match theme::LISTED.into_iter().find_map(theme::unavailable) {
+                Some(why) => format!("Desktop follows your wallpaper. {why}"),
+                None => entry(Row::Theme).about.to_owned(),
+            };
+            let names = theme::LISTED.map(|t| theme::theme(t).name);
+            let now = theme::LISTED.iter().position(|t| *t == cfg.theme).unwrap_or(0);
+            // (The shortcut, and whose city Skyline's is, are said on hover.)
+            let tip = |at: usize| if names[at] == "Skyline" { "Skyline's city is by catzz.work. Ctrl+T for the next theme.".to_owned() } else { "Ctrl+T for the next theme.".to_owned() };
+            row_wide(ui, entry(Row::Theme).title, &hint, |ui| theme_picked = choice_tips(ui, &names, now, tip));
+            if let Some(at) = theme_picked {
+                self.set_theme(ctx, theme::LISTED[at]);
+            }
+        }
+        // (Clear without its glass is Desktop too.)
+        if f.shows(Row::Wallpaper) {
+            let e = entry(Row::Wallpaper);
+            let mut pick = None;
+            ui.indent("wallpaper", |ui| {
+                row_wide(ui, e.title, e.about, |ui| pick = choice(ui, &WALLPAPER, wallpaper_chip(cfg.moving_wallpaper, cfg.wallpaper_beat)));
+            });
+            if let Some(chip) = pick {
+                let (moving, beat) = wallpaper_from(chip);
+                config::update(|c| (c.moving_wallpaper, c.wallpaper_beat) = (moving, beat));
+                crate::wallpaper::MOVING.store(moving, Ordering::Relaxed);
+                crate::wallpaper::BEAT.store(beat, Ordering::Relaxed);
+            }
+        }
+        if f.shows(Row::Font) {
+            row_wide(ui, entry(Row::Font).title, "", |ui| {
+                if let Some(font) = choice(ui, &["Segoe UI", "JetBrains", "Cascadia", "Bahnschrift"], cfg.font.min(3) as usize) {
+                    config::update(|c| c.font = font as u8);
+                    theme::install_fonts(ctx);
+                }
+            });
+        }
+        // Applied at once: this page is its own preview.
+        if f.shows(Row::Size) {
+            let e = entry(Row::Size);
+            row_wide(ui, e.title, e.about, |ui| {
+                if let Some(size) = choice(ui, &crate::scale::NAMES, crate::scale::size() as usize) {
+                    crate::scale::set(ctx, size as u8);
+                }
+            });
+        }
+
+        // Every visualizer row together: the look, where it shows, and its colors.
+        if f.any(&[Row::VizStyle, Row::VizAcross, Row::VizBar, Row::VizColors]) {
+            sub(ui, "Visualizers");
+        }
+        if f.shows(Row::VizStyle) {
+            let e = entry(Row::VizStyle);
+            let mut look = None;
+            let names: Vec<&str> = LOOKS.iter().map(|(_, name)| *name).collect();
+            row_cost(ui, e.title, Cost::Medium, e.about, |ui| look = choice(ui, &names, place(self.viz_style)));
+            if let Some(at) = look {
+                self.viz_style = LOOKS[at].0;
+                let style = self.viz_style;
+                config::update(|c| c.viz_style = style);
+            }
+            // The look chosen, drawn right here: it is otherwise only seen on Now Playing.
+            ui.add_space(2.0);
+            if self.viz_preview(ui) {
+                self.open(ui.ctx(), crate::Nav::NowPlaying);
+            }
+            ui.add_space(4.0);
+        }
+        // Now Playing's own visualizer, carried behind every page; with no look there is
+        // nothing to draw.
+        if f.shows(Row::VizAcross) {
+            let look = self.viz_style != OFF;
+            let about = if look { entry(Row::VizAcross).about } else { "Pick a look above to draw it behind every page too." };
+            let mut flip = false;
+            line(ui, false, entry(Row::VizAcross).title, Some(Cost::Low), about, |ui| {
+                ui.add_enabled_ui(look, |ui| flip = switch(ui, look && self.viz_wide));
+            });
+            if flip {
+                self.viz_wide = !self.viz_wide;
+                let on = self.viz_wide;
+                config::update(|c| c.viz_wide = on);
+            }
+        }
+        if f.shows(Row::VizBar) {
+            let e = entry(Row::VizBar);
+            let mut bar = None;
+            row_wide(ui, e.title, e.about, |ui| bar = choice(ui, &["Wave", "Bars", "Off"], self.bar_viz.clamp(1, 3) as usize - 1));
+            if let Some(at) = bar {
+                self.bar_viz = at as u8 + 1;
+                let style = self.bar_viz;
+                config::update(|c| c.bar_viz = style);
+            }
+        }
+        // The visualizers' colors: each song's vibe, one vibe kept for all, or the theme's.
+        if f.shows(Row::VizColors) {
+            let kept = cfg.drift && crate::vibe::kept().is_some();
+            let now = if !cfg.drift { 2 } else if kept { 1 } else { 0 };
+            let about = match now {
+                0 => "Visualizers take each song's colors and shift with its drops.",
+                1 => "Visualizers keep the colors you pick, whatever plays.",
+                _ => "Visualizers take the theme's colors.",
+            };
+            let mut way = None;
+            row_wide(ui, entry(Row::VizColors).title, about, |ui| way = choice(ui, &["Each song's", "Pick one", "Theme's"], now));
+            if let Some(way) = way {
+                // Picking one starts from the vibe of the song playing, so nothing jumps.
+                let name = match way {
+                    1 => crate::vibe::current().unwrap_or(&crate::vibe::VIBES[0]).name.to_owned(),
+                    _ => String::new(),
+                };
+                crate::vibe::keep(&name);
+                crate::vibe::ON.store(way != 2, Ordering::Relaxed);
+                config::update(|c| (c.drift, c.viz_vibe) = (way != 2, name));
+            }
+            if kept {
+                if let Some(name) = vibe_swatches(ui) {
+                    crate::vibe::keep(name);
+                    config::update(|c| c.viz_vibe = name.to_owned());
+                }
+            }
+        }
+
+        // Everything that costs the computer something, off together; off again, back
+        // as it comes. (On only while each of them is off: one turned back on by hand
+        // leaves this off.)
+        if f.shows(Row::LowPower) {
+            let e = entry(Row::LowPower);
+            let light = low_power(self.video_on, self.viz_style == OFF, self.bar_viz, self.calm);
+            let mut flip = false;
+            ui.add_space(10.0);
+            row(ui, e.title, e.about, |ui| flip = switch(ui, light));
+            if flip {
+                let light = !light;
+                (self.video_on, self.video_focus, self.bar_viz, self.calm) = (!light, false, if light { 3 } else { 1 }, light);
+                self.viz_style = if light { OFF } else { DEFAULT };
+                let (bar, style, calm) = (self.bar_viz, self.viz_style, self.calm);
+                config::update(|c| (c.video, c.video_focus, c.bar_viz, c.viz_style, c.calm) = (!light, false, bar, style, calm));
+            }
+        }
+    }
+
+    /// The music folders: one line each, with how many songs it holds, and a way to
+    /// forget it; and one to add. Forgetting one never touches its files.
+    fn folder_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
+        let p = theme::pal();
+        let e = entry(Row::Folders);
+        let status = crate::folders::status();
+        let about = if status.busy && status.to_read > 0 {
+            format!("Reading tags: {} of {}.", crate::catalog::grouped(status.read as u64), crate::catalog::grouped(status.to_read as u64))
+        } else {
+            e.about.to_owned()
+        };
+        row(ui, e.title, &about, |ui| {
+            if chip(ui, "Add folder", false) {
+                let ctx = ctx.clone();
+                crate::pool::spawn(move || {
+                    if let Some(dir) = rfd::FileDialog::new().set_title("Pick a folder with music in it").pick_folder() {
+                        crate::folders::add(&dir);
+                        ctx.request_repaint();
+                    }
+                });
+            }
+        });
+        if cfg.folders.is_empty() {
+            return;
+        }
+        // (Whether each is there is found out off this thread: see `Presence`.)
+        self.settings.presence.look(&cfg.folders, ctx);
+        let (mut remove, mut open) = (None, None);
+        egui::Frame::new().fill(p.hover.gamma_multiply(0.5)).corner_radius(6).inner_margin(8).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for folder in &cfg.folders {
+                let there = self.settings.presence.there(folder);
+                let songs = match status.counts.get(folder) {
+                    Some(1) => "1 song".to_owned(),
+                    Some(n) => format!("{} songs", crate::catalog::grouped(*n as u64)),
+                    None => "Not read yet".to_owned(),
+                };
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(Layout::right_to_left(Align::Center)), |ui| {
+                    if chip(ui, "Remove", false) {
+                        remove = Some(folder.clone());
+                    }
+                    if there && chip(ui, "Open", false) {
+                        open = Some(folder.clone());
+                    }
+                    if there {
+                        ui.label(RichText::new(songs).size(11.5).color(p.dim));
+                    } else {
+                        ui.label(RichText::new("Not there just now").size(11.5).color(p.accent)).on_hover_text(format!("{songs}. A drive unplugged? Its songs stay until it's back."));
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(folder).size(12.5).color(p.text)).truncate());
+                    });
+                });
+            }
+        });
+        if let Some(folder) = open {
+            reveal(std::path::Path::new(&folder));
+        }
+        if let Some(folder) = remove {
+            crate::folders::remove(&folder);
+            self.toast = Some((std::time::Instant::now(), "Folder removed from noobify, and its songs from your playlists. Its files are where they were".into()));
+        }
+    }
+
+    fn library_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
+        let p = theme::pal();
+        if f.shows(Row::Folders) {
+            self.folder_rows(ui, ctx, cfg);
+        }
+        // Everything from elsewhere through one door (see `importers`): playlists, loved
+        // songs and listens from Apple Music, a CSV or an M3U, and Spotify's data export.
+        // Apple Music's library file on this PC is only looked for, never read, until asked.
+        if f.shows(Row::Import) {
+            let e = entry(Row::Import);
+            let found = crate::importers::found_library();
+            let mut import = None;
+            row(ui, e.title, e.about, |ui| {
+                if chip_response(ui, "Import\u{2026}", false).on_hover_text("Pick the file. It is read here and stays on this PC.").clicked() {
+                    import = Some(None);
+                }
+                if let Some(file) = &found {
+                    if chip_response(ui, "Import Apple Music", false).on_hover_text("Your iTunes or Apple Music library was found on this PC.").clicked() {
+                        import = Some(Some(vec![file.clone()]));
+                    }
+                }
+            });
+            if let Some(paths) = import {
+                self.import_library(ctx, paths);
+            }
+        }
+        if f.shows(Row::Hidden) {
+            let e = entry(Row::Hidden);
+            let mut open = false;
+            row(ui, e.title, e.about, |ui| {
+                open = chip(ui, &format!("{} · Show", cfg.hidden.len()), self.unfolded == Unfolded::Hidden);
+            });
+            if open {
+                self.unfold(Unfolded::Hidden);
+            }
+            if self.unfolded == Unfolded::Hidden {
+                let named: Vec<(String, String)> = cfg.hidden.iter().map(|(id, name)| (id.clone(), if name.trim().is_empty() { "Untitled playlist".to_owned() } else { name.clone() })).collect();
+                if let Some(back) = taken_back(ui, "hidden", &named, "Show again") {
+                    self.unhide(ctx, back.as_deref());
+                }
+            }
+        }
+        if f.shows(Row::NotInterested) {
+            let e = entry(Row::NotInterested);
+            let passed = dig::passed();
+            let mut open = false;
+            row(ui, e.title, e.about, |ui| {
+                if passed.is_empty() {
+                    ui.label(RichText::new("None yet").size(12.0).color(p.dim));
+                } else {
+                    open = chip(ui, &format!("{} · Show", passed.len()), self.unfolded == Unfolded::Passed);
+                }
+            });
+            if open {
+                self.unfold(Unfolded::Passed);
+            }
+            if self.unfolded == Unfolded::Passed && !passed.is_empty() {
+                let names: Vec<(String, String)> = passed.iter().rev().map(|(_, key, label)| (key.clone(), label.clone())).collect();
+                if let Some(back) = taken_back(ui, "passed", &names, "Take back") {
+                    dig::unpass(back.as_deref());
+                }
+            }
+        }
+        if f.shows(Row::Downloads) {
+            let folder = youtube::exports();
+            row(ui, entry(Row::Downloads).title, &format!("Songs you download go to {}.", folder.display()), |ui| {
+                if chip(ui, "Change", false) {
+                    let (start, ctx) = (folder.clone(), ctx.clone());
+                    crate::pool::spawn(move || {
+                        if let Some(picked) = rfd::FileDialog::new().set_directory(&start).pick_folder() {
+                            config::update(|c| c.download_dir = picked.display().to_string());
+                            ctx.request_repaint();
+                        }
+                    });
+                }
+                if chip(ui, "Open", false) {
+                    reveal(&folder);
+                }
+            });
+        }
+
+        if f.any(&[Row::SongCache, Row::CacheFull, Row::ClearCache]) {
+            sub(ui, "Storage");
+        }
+        let size = |bytes: u64| if bytes < 1_000_000_000 { format!("{} MB", bytes / 1_000_000) } else { format!("{:.1} GB", bytes as f64 / 1e9) };
+        if f.shows(Row::SongCache) {
+            let held = crate::bank::held();
+            let about = format!(
+                "{} songs, {}. Saved, liked and most played always stay ({}, {}).{}",
+                held.songs,
+                size(held.bytes),
+                held.kept,
+                size(held.kept_bytes),
+                match crate::bank::limit_for(cfg.bank_gb, held.bytes) {
+                    (room, true) => format!(" Your drive is nearly full, so it keeps to {} for now.", size(room)),
+                    _ => String::new(),
+                }
+            );
+            row_wide(ui, entry(Row::SongCache).title, &about, |ui| {
+                const LIMITS: [u32; 4] = [1, 3, 10, 25];
+                let now = LIMITS.iter().position(|gb| *gb == cfg.bank_gb).unwrap_or(usize::MAX);
+                if let Some(i) = choice(ui, &["1 GB", "3 GB", "10 GB", "25 GB"], now) {
+                    config::update(|c| {
+                        c.bank_gb = LIMITS[i];
+                        c.bank_set = true;
+                    });
+                    crate::bank::again();
+                }
+            });
+        }
+        if f.shows(Row::CacheFull) {
+            let e = entry(Row::CacheFull);
+            row_wide(ui, e.title, e.about, |ui| {
+                if let Some(i) = choice(ui, &["Make room", "Keep only saved"], cfg.bank_full.min(1) as usize) {
+                    config::update(|c| c.bank_full = i as u8);
+                    crate::bank::again();
+                }
+            });
+        }
+        // Clearing is a row of its own, away from the choices above, and takes two
+        // clicks: what was asked for, then "Confirm clear?" (see `clear_step`).
+        if f.shows(Row::ClearCache) {
+            let waiting = self.settings.clearing;
+            let about = match waiting {
+                Some(Clear::Songs) => "Clears every cached song except your saved and liked ones.".to_owned(),
+                Some(Clear::Covers) => "Clears the saved covers, lyrics and pages.".to_owned(),
+                None => format!("Cached songs, or saved covers, lyrics and pages ({:.0} MB). Saved and liked songs stay.", crate::art::disk_bytes() as f64 / 1e6),
+            };
+            let mut press = None;
+            ui.add_space(6.0);
+            row_wide(ui, entry(Row::ClearCache).title, &about, |ui| {
+                press = match waiting {
+                    None => chips(ui, &[("Clear all but saved", false), ("Clear covers & lyrics", false)]).map(|at| Press::Ask(if at == 0 { Clear::Songs } else { Clear::Covers })),
+                    Some(_) => chips(ui, &[("Confirm clear?", true), ("Cancel", false)]).map(|at| if at == 0 { Press::Confirm } else { Press::Cancel }),
+                };
+            });
+            if let Some(press) = press {
+                let (waiting, clear) = clear_step(waiting, press);
+                self.settings.clearing = waiting;
+                let said = match clear {
+                    Some(Clear::Songs) => {
+                        crate::pool::spawn(crate::bank::clear_unsaved);
+                        Some("Cleared all but your saved and liked songs")
+                    }
+                    Some(Clear::Covers) => {
+                        crate::art::clear_disk();
+                        let _ = std::fs::remove_dir_all(config::dir().join("pages"));
+                        let _ = std::fs::remove_dir_all(config::dir().join("lyrics"));
+                        Some("Saved covers, lyrics and pages cleared")
+                    }
+                    None => None,
+                };
+                if let Some(said) = said {
+                    self.toast = Some((std::time::Instant::now(), said.into()));
+                }
+            }
+        }
+    }
+
+    fn connection_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
+        if f.any(&[Row::Name, Row::Picture]) {
+            sub(ui, "Profile");
+        }
+        // (Empty, the name is Spotify's, or the Windows account's without it.)
+        if f.shows(Row::Name) {
+            let e = entry(Row::Name);
+            let mut named = None;
+            row(ui, e.title, e.about, |ui| named = field(ui, "profile-name", &cfg.profile_name, &self.profile_name(), false));
+            if let Some(name) = named {
+                config::update(|c| c.profile_name = name);
+            }
+        }
+        // The picture beside the name, here and in a listening party.
+        if f.shows(Row::Picture) {
+            let e = entry(Row::Picture);
+            let pictured = crate::profile::picture().is_some();
+            let mut pick = None;
+            row(ui, e.title, e.about, |ui| {
+                if chip(ui, if pictured { "Change" } else { "Pick a picture" }, !pictured) {
+                    pick = Some(true);
+                }
+                if pictured && chip(ui, "Remove", false) {
+                    pick = Some(false);
+                }
+            });
+            if let Some(pick) = pick {
+                self.pick_picture(ui.ctx(), pick);
+            }
+        }
+
+        if f.any(&[Row::ShareStats, Row::Showcase, Row::Reactions, Row::StatsFields]) {
+            sub(ui, "Listening parties");
+        }
+        self.party_rows(ui, cfg, f);
+
+        if f.any(&[Row::Spotify, Row::SpotifyDevices, Row::Discord, Row::DiscordWidget, Row::SoundCloud, Row::LastFm]) {
+            sub(ui, "Services");
+        }
+        if f.shows(Row::Spotify) {
+            let about = if self.no_spotify { entry(Row::Spotify).about.to_owned() } else { format!("Signed in as {}.", self.user) };
+            let mut out = false;
+            row(ui, entry(Row::Spotify).title, &about, |ui| out = chip(ui, if self.no_spotify { "Connect" } else { "Sign out" }, self.no_spotify));
+            if out {
+                self.sign_out();
+            }
+        }
+        // Spotify's recently played, kept in the stats each time Home is made (see
+        // `stats::keep_recent`): only there with Spotify connected (see `present`).
+        if f.shows(Row::SpotifyDevices) {
+            let e = entry(Row::SpotifyDevices);
+            ui.indent("spotify devices", |ui| {
+                row(ui, e.title, e.about, |ui| {
+                    if switch(ui, cfg.keep_spotify_recent) {
+                        config::update(|c| c.keep_spotify_recent = !cfg.keep_spotify_recent);
+                    }
+                });
+            });
+        }
+        if f.shows(Row::Discord) {
+            let linked = crate::discord::LINKED.load(Ordering::Relaxed);
+            let about = match (cfg.discord, linked) {
+                (false, _) => entry(Row::Discord).about,
+                (true, true) => "Connected. Friends can't see it? Discord → Activity Privacy → Share my activity.",
+                (true, false) => "Waiting for Discord to open on this PC.",
+            };
+            let mut pick = None;
+            row_wide(ui, entry(Row::Discord).title, about, |ui| pick = choice(ui, &DISCORD, discord_chip(cfg.discord, cfg.discord_browsing)));
+            if let Some(chip) = pick {
+                let (on, browsing) = discord_from(chip, cfg.discord_browsing);
+                config::update(|c| (c.discord, c.discord_browsing) = (on, browsing));
+            }
+        }
+        // Stats on the Discord profile, only for those who connect it (see `discord_link`).
+        if f.shows(Row::DiscordWidget) {
+            let (about, connected) = crate::discord_link::about();
+            let mut pressed = false;
+            row(ui, entry(Row::DiscordWidget).title, &about, |ui| pressed = chip(ui, if connected { "Disconnect" } else { "Connect" }, !connected));
+            match (pressed, connected) {
+                (true, true) => crate::discord_link::disconnect(),
+                (true, false) => crate::discord_link::connect(),
+                _ => {}
+            }
+        }
+        if f.shows(Row::SoundCloud) {
+            let e = entry(Row::SoundCloud);
+            let named = !cfg.soundcloud_user.is_empty();
+            let (mut sound, mut drawer) = (None, false);
+            row(ui, e.title, e.about, |ui| {
+                sound = field(ui, "sc-user", &cfg.soundcloud_user, "profile name or link", false);
+                if named {
+                    drawer = chip(ui, "Private token\u{2026}", self.settings.sc_token);
+                }
+            });
+            if drawer {
+                self.settings.sc_token = !self.settings.sc_token;
+            }
+            if let Some(text) = sound {
+                match youtube::sound_profile(&text) {
+                    Some(_) | None if text.is_empty() => config::update(|c| c.soundcloud_user.clear()),
+                    Some(name) => config::update(|c| c.soundcloud_user = name),
+                    None => self.toast = Some((std::time::Instant::now(), "That is not a SoundCloud profile name or link".into())),
+                }
+                (self.sc_asked, self.sc_cards) = (false, Vec::new());
+            }
+            // For the few with private likes: the token, right under the name it goes with.
+            if named && self.settings.sc_token {
+                let mut token = None;
+                ui.indent("sc token", |ui| {
+                    row(ui, "Private token", "For private likes and playlists: the oauth_token cookie from soundcloud.com.", |ui| token = field(ui, "sc-token", &cfg.soundcloud_token, "optional", true));
+                });
+                if let Some(text) = token {
+                    config::update(|c| c.soundcloud_token = text);
+                    (self.sc_asked, self.sc_cards) = (false, Vec::new());
+                }
+            }
+        }
+        if f.shows(Row::LastFm) {
+            self.lastfm_rows(ui, ctx, cfg);
+        }
+    }
+
+    /// Listening parties: sharing one's stats with friends in one (see `member_stats`),
+    /// the playlist shown on the card, reactions, and what the card shows: the same
+    /// choice as on the Discord widget, so it is made once.
+    fn party_rows(&mut self, ui: &mut Ui, cfg: &config::Config, f: Filter) {
+        let sharing = cfg.party_stats.on;
+        if f.shows(Row::ShareStats) {
+            let e = entry(Row::ShareStats);
+            row(ui, e.title, e.about, |ui| {
+                if switch(ui, sharing) {
+                    config::update(|c| c.party_stats.on = !sharing);
+                }
+            });
+        }
+        if sharing {
+            // One of the listener's own playlists: made here, or theirs on Spotify. Its
+            // cover only from the web (one picked here is a file of this PC).
+            let own: Vec<&crate::api::Card> = self.playlists.iter().filter(|c| c.id != "liked" && crate::library::takes_drops(c, &self.user)).collect();
+            let showcase = |c: &crate::api::Card| crate::member_stats::Showcase { id: c.id.clone(), name: c.name.clone(), art: c.art.clone().filter(|a| a.starts_with("https://")) };
+            let now = cfg.party_stats.showcase.clone();
+            // (Kept as the library has it now: renamed since, or one made here deleted.
+            // One of Spotify's missing may only not be read yet.)
+            if let Some(now) = &now {
+                let found = self.playlists.iter().find(|c| c.id == now.id).map(showcase);
+                let gone = found.is_none() && crate::library::is_own(&now.id) && !crate::library::own_ids().contains(&now.id);
+                if gone || found.as_ref().is_some_and(|f| f != now) {
+                    config::update(move |c| c.party_stats.showcase = found);
+                }
+            }
+            if f.shows(Row::Showcase) {
+                let e = entry(Row::Showcase);
+                let mut pick = None;
+                ui.indent("showcase", |ui| {
+                    row(ui, e.title, e.about, |ui| {
+                        let words = now.as_ref().map_or("None", |s| s.name.as_str());
+                        egui::ComboBox::from_id_salt("showcase").selected_text(words).width(170.0).truncate().show_ui(ui, |ui| {
+                            if ui.selectable_label(now.is_none(), "None").clicked() {
+                                pick = Some(None);
+                            }
+                            for c in &own {
+                                if ui.selectable_label(now.as_ref().is_some_and(|s| s.id == c.id), &c.name).clicked() {
+                                    pick = Some(Some(showcase(c)));
+                                }
+                            }
+                        });
+                    });
+                });
+                if let Some(pick) = pick {
+                    config::update(move |c| c.party_stats.showcase = pick);
+                }
+            }
+        }
+        // (Also under the reaction picker, in a party.)
+        if f.shows(Row::Reactions) {
+            let e = entry(Row::Reactions);
+            let reactions = crate::reactions::shown();
+            row(ui, e.title, e.about, |ui| {
+                if switch(ui, reactions) {
+                    crate::reactions::set_shown(!reactions);
+                }
+            });
+        }
+        if f.shows(Row::StatsFields) {
+            // (The widget: connected, so the same choice shows there.)
+            let widget = crate::discord::available() && crate::discord_link::READY && crate::discord_link::about().1;
+            let about = match (sharing, widget) {
+                (true, true) => "On your stats card in parties and your Discord widget. Discord follows within ten minutes.",
+                (true, false) => entry(Row::StatsFields).about,
+                _ => "On your Discord widget. A change goes to Discord within ten minutes.",
+            };
+            let mut flip = false;
+            row(ui, entry(Row::StatsFields).title, about, |ui| flip = chip(ui, if self.settings.stats_fields { "Done" } else { "Choose\u{2026}" }, self.settings.stats_fields));
+            if flip {
+                self.settings.stats_fields = !self.settings.stats_fields;
+            }
+            if self.settings.stats_fields {
+                ui.indent("stats fields", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+                        // (The top playlist is only the widget's: the card has the one showcased.)
+                        for (item, name) in crate::discord_link::ITEMS.into_iter().filter(|(item, _)| widget || *item != "top_playlist") {
+                            let on = crate::discord_link::shown(item);
+                            if chip(ui, name, on) {
+                                crate::discord_link::show(item, !on);
+                            }
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+            }
+        }
+    }
+
+    /// Last.fm: always here, so it can be found. Scrobbling needs an API key of the
+    /// listener's own, which is set up in the drawer under the row.
+    fn lastfm_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
+        let keyed = !cfg.lastfm_key.is_empty() && !cfg.lastfm_secret.is_empty();
+        let user = if keyed { crate::lastfm::user() } else { None };
+        let about = match (&user, keyed) {
+            (Some(name), _) => format!("Sending your plays to {name}."),
+            (None, true) => "Sends the songs you play to your Last.fm profile once connected.".to_owned(),
+            (None, false) => "Sends your plays to Last.fm. Needs a free API key of your own first.".to_owned(),
+        };
+        let (mut flip, mut link, mut drawer) = (false, false, false);
+        row(ui, entry(Row::LastFm).title, &about, |ui| {
             if user.is_some() {
                 flip = switch(ui, cfg.scrobble);
             }
-            link = chip(ui, if user.is_some() { "Disconnect" } else { "Connect" }, false);
+            if keyed {
+                link = chip(ui, if user.is_some() { "Disconnect" } else { "Connect" }, false);
+            }
+            drawer = chip(ui, if keyed { "API keys\u{2026}" } else { "Set up API keys\u{2026}" }, self.settings.lastfm_keys);
         });
+        if drawer {
+            self.settings.lastfm_keys = !self.settings.lastfm_keys;
+        }
+        if self.settings.lastfm_keys {
+            let (mut key, mut secret) = (None, None);
+            ui.indent("lastfm keys", |ui| {
+                row(ui, "API key", "From last.fm/api. Also lets autoplay use what Last.fm listeners play alongside a song.", |ui| key = field(ui, "lastfm-key", &cfg.lastfm_key, "API key", false));
+                row(ui, "Shared secret", "Needed to scrobble. It comes with the API key.", |ui| secret = field(ui, "lastfm-secret", &cfg.lastfm_secret, "shared secret", true));
+            });
+            if let Some(text) = key {
+                config::update(|c| c.lastfm_key = text);
+            }
+            if let Some(text) = secret {
+                config::update(|c| c.lastfm_secret = text);
+            }
+        }
         if flip {
             config::update(|c| c.scrobble = !cfg.scrobble);
         }
@@ -1108,6 +1787,227 @@ impl App {
             _ => {}
         }
     }
+
+    fn shortcut_rows(&mut self, ui: &mut Ui, cfg: &config::Config, f: Filter) {
+        if f.shows(Row::MediaKeys) {
+            let e = entry(Row::MediaKeys);
+            row(ui, e.title, e.about, |ui| {
+                if switch(ui, cfg.media_keys) {
+                    config::update(|c| c.media_keys = !cfg.media_keys);
+                    crate::player::hotkeys_changed();
+                }
+            });
+        }
+        // The switch on one line; the keys themselves, to pick others, behind "Customize keys…".
+        if f.shows(Row::Global) {
+            let e = entry(Row::Global);
+            let open = cfg.global_keys && self.settings.keys_open;
+            // (Folded away, keys another app holds are still said.)
+            let taken = if cfg.global_keys && !open { crate::player::TAKEN.lock().unwrap().as_ref().map_or(0, |t| keys::GLOBAL.iter().filter(|g| t.contains(&g.act)).count()) } else { 0 };
+            let about = match taken {
+                0 => e.about.to_owned(),
+                1 => "One is taken by another app. Customize keys to pick others.".to_owned(),
+                n => format!("{n} are taken by another app. Customize keys to pick others."),
+            };
+            let mut flip = false;
+            row(ui, e.title, &about, |ui| {
+                if switch(ui, cfg.global_keys) {
+                    keys::stop_listening();
+                    config::update(|c| c.global_keys = !cfg.global_keys);
+                    crate::player::hotkeys_changed();
+                }
+                if cfg.global_keys {
+                    flip = chip(ui, if open { "Done" } else { "Customize keys\u{2026}" }, open);
+                }
+            });
+            if flip {
+                self.settings.keys_open = !open;
+            }
+            if cfg.global_keys && self.settings.keys_open {
+                self.anywhere_keys(ui, cfg);
+            } else {
+                keys::stop_listening();
+            }
+        } else {
+            keys::stop_listening();
+        }
+        if f.shows(Row::AllShortcuts) {
+            let e = entry(Row::AllShortcuts);
+            let mut show = false;
+            row(ui, e.title, e.about, |ui| show = chip(ui, "View", false));
+            if show {
+                self.shortcuts = true;
+            }
+        }
+    }
+
+    /// The version, what is known about a newer one, and what can be done about it;
+    /// with what's new and the tour beside it.
+    fn version_row(&mut self, ui: &mut Ui, state: &update::State) {
+        use update::State;
+        enum Do {
+            Stay,
+            Restart,
+            Resume,
+            Download,
+            Open(String),
+            Check,
+            News,
+            Tour,
+        }
+        let installed = update::installed();
+        // (Working offline, nothing is looked for: said so, in place of what a look found.)
+        let working_offline = crate::net::working_offline();
+        let about = if working_offline && matches!(state, State::Unchecked | State::Checking | State::Current | State::Failed(_)) { "Not checked while working offline.".to_owned() } else { state.words() };
+        // The chips, in reading order: what the update's state calls for first.
+        let mut all: Vec<(&str, bool, Do)> = Vec::new();
+        match state {
+            State::Ready(m) if update::older(&m.version) && !update::going_back(&m.version) => {
+                all.push(("Restart to go back", true, Do::Restart));
+                all.push(("Stay on this version", false, Do::Stay));
+            }
+            State::Ready(m) => all.push((if update::going_back(&m.version) { "Restart to go back" } else { "Restart to update" }, true, Do::Restart)),
+            State::Held(_) => all.push(("Update", true, Do::Resume)),
+            State::Available(_) if installed => all.push(("Download", true, Do::Download)),
+            State::Available(m) if m.page.starts_with("https://") => all.push(("Download page", true, Do::Open(m.page.clone()))),
+            State::Blocked(_) => all.push(("Why?", false, Do::Open(update::BLOCKED_HELP.to_owned()))),
+            State::NotInstalled(m) => all.push((if update::hosted() { "Download page" } else { "Get it on GitHub" }, true, Do::Open(update::page_of(m)))),
+            _ => {}
+        }
+        let busy = matches!(state, State::Checking | State::Downloading(..));
+        if !busy && !working_offline && *state != State::Off {
+            all.push((if matches!(state, State::Failed(_) | State::NotInstalled(_)) { "Try again" } else { "Check for updates" }, false, Do::Check));
+        }
+        all.push(("What's new", false, Do::News));
+        all.push(("Replay tour", false, Do::Tour));
+        let shown: Vec<(&str, bool)> = all.iter().map(|(name, lit, _)| (*name, *lit)).collect();
+        let mut hit = None;
+        row_wide(ui, &format!("noobify v{}", update::label(update::CURRENT)), &about, |ui| hit = chips(ui, &shown));
+        // A newer version's notes as the one line that sums them up, never the whole of them.
+        if let State::Available(m) | State::Downloading(m, _) | State::Ready(m) | State::Held(m) = state
+            && let Some(first) = m.notes.lines().map(str::trim).find(|line| !line.is_empty())
+        {
+            ui.add(egui::Label::new(RichText::new(format!("In {}: {first}", m.version)).size(11.5).color(theme::pal().dim)).truncate());
+        }
+        match hit.map(|at| all.swap_remove(at).2) {
+            Some(Do::Stay) => update::stay(),
+            Some(Do::Restart) => update::restart(),
+            Some(Do::Resume) => update::resume(),
+            Some(Do::Download) => update::download_now(),
+            Some(Do::Open(page)) => crate::remote::open_url(&page),
+            Some(Do::Check) => update::check_now(),
+            // (The window that shows after an update, with everything there is to tell.)
+            Some(Do::News) => self.news = Some(String::new()),
+            Some(Do::Tour) => self.open_tour(),
+            None => {}
+        }
+    }
+
+    fn update_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
+        let p = theme::pal();
+        let state = update::state();
+        if f.shows(Row::Version) {
+            self.version_row(ui, &state);
+        }
+        if f.shows(Row::UpdateAuto) {
+            let e = entry(Row::UpdateAuto);
+            row(ui, e.title, e.about, |ui| {
+                if switch(ui, cfg.update_auto) {
+                    let on = !cfg.update_auto;
+                    config::update(|c| c.update_auto = on);
+                }
+            });
+        }
+
+        // Advanced: folded until asked for, and in a search open whenever it holds a match.
+        if f.searching {
+            if f.advanced(false) {
+                sub(ui, "Advanced");
+            }
+        } else {
+            let open = self.settings.advanced;
+            let mut flip = false;
+            ui.add_space(12.0);
+            row(ui, "Advanced", "Audio delay, early and older versions, tokens, and where noobify keeps its files.", |ui| flip = chip(ui, if open { "Hide" } else { "Show" }, open));
+            if flip {
+                self.settings.advanced = !open;
+            }
+        }
+        if !f.advanced(self.settings.advanced) {
+            return;
+        }
+        if f.shows(Row::AudioDelay) {
+            let e = entry(Row::AudioDelay);
+            row(ui, e.title, e.about, |ui| {
+                let mut delay = crate::output::EXTRA_DELAY_MS.load(Ordering::Relaxed);
+                let slider = ui.add(egui::Slider::new(&mut delay, -300..=800).step_by(10.0).suffix(" ms"));
+                if slider.changed() {
+                    crate::output::EXTRA_DELAY_MS.store(delay, Ordering::Relaxed);
+                }
+                if slider.drag_stopped() || slider.lost_focus() {
+                    config::update(|c| c.sound_delay = delay);
+                }
+            });
+        }
+        if f.shows(Row::VizUnfocused) {
+            let e = entry(Row::VizUnfocused);
+            let mut flip = false;
+            line(ui, false, e.title, Some(Cost::Small), e.about, |ui| flip = switch(ui, self.calm));
+            if flip {
+                self.calm = !self.calm;
+                let on = self.calm;
+                config::update(|c| c.calm = on);
+            }
+        }
+        if f.shows(Row::Experimental) {
+            let about = experimental_about(update::experimental(update::CURRENT), update::past_floor());
+            row(ui, entry(Row::Experimental).title, &about, |ui| {
+                if switch(ui, cfg.update_experimental) {
+                    update::set_experimental(!cfg.update_experimental);
+                }
+            });
+        }
+        if f.shows(Row::Older) {
+            older_versions(ui, ctx, &state);
+        }
+        if f.shows(Row::OwnSpotify) {
+            let mut own = None;
+            row(ui, entry(Row::OwnSpotify).title, &format!("Leave empty, or your own Spotify app's Client ID (redirect URI {}).", crate::auth::REDIRECT_URI), |ui| own = field(ui, "own-app", &cfg.own_app_id, "Client ID", false));
+            // What isn't a Client ID is said, here and in a toast, not quietly dropped.
+            if let Some(text) = own {
+                match own_app(&text) {
+                    Ok(id) => {
+                        self.settings.own_app = None;
+                        config::update(|c| c.own_app_id = id);
+                    }
+                    Err(why) => {
+                        self.settings.own_app = Some(why);
+                        self.toast = Some((std::time::Instant::now(), why.into()));
+                    }
+                }
+            }
+            if let Some(why) = self.settings.own_app {
+                ui.label(RichText::new(why).size(11.5).color(p.accent));
+            }
+        }
+        if f.shows(Row::Discogs) {
+            let e = entry(Row::Discogs);
+            let mut discogs = None;
+            row(ui, e.title, e.about, |ui| discogs = field(ui, "discogs-token", &cfg.discogs_token, "optional", true));
+            if let Some(text) = discogs {
+                config::update(|c| c.discogs_token = text);
+            }
+        }
+        if f.shows(Row::AppData) {
+            let e = entry(Row::AppData);
+            let data = config::dir();
+            row(ui, e.title, e.about, |ui| {
+                if chip(ui, "Open", false) {
+                    reveal(&data);
+                }
+            });
+        }
+    }
 }
 
 /// "Work offline": noobify kept off the internet, whatever the network does (see `net`).
@@ -1125,7 +2025,7 @@ fn work_offline_row(ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
     let following = crate::along::following().is_some();
     let in_party = following || crate::along::started();
     let mut set = None;
-    row(ui, "Work offline", "Keeps noobify off the internet. Only songs on this PC and downloaded songs play; nothing is looked up, downloaded or shared until you turn this off.", |ui| {
+    row(ui, entry(Row::Offline).title, entry(Row::Offline).about, |ui| {
         if switch(ui, cfg.work_offline) {
             if !cfg.work_offline && in_party {
                 asking = !asking;
@@ -1163,72 +2063,6 @@ fn work_offline_row(ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
     ctx.data_mut(|d| d.insert_temp(asking_id, asking && in_party));
 }
 
-/// The version, what is known about a newer one, and what can be done about it.
-fn updates(ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config) {
-    use update::State;
-    heading(ui, "UPDATES");
-    let state = update::state();
-    let installed = update::installed();
-    // (Working offline, nothing is looked for: said so, in place of what a look found.)
-    let working_offline = crate::net::working_offline();
-    let about = if working_offline && matches!(state, State::Unchecked | State::Checking | State::Current | State::Failed(_)) { "Not checked while working offline.".to_owned() } else { state.words() };
-    row(ui, &format!("noobify {}", update::label(update::CURRENT)), &about, |ui| {
-        match &state {
-            State::Ready(m) if update::older(&m.version) && !update::going_back(&m.version) => {
-                if chip(ui, "Stay on this version", false) {
-                    update::stay();
-                }
-                if chip(ui, "Restart to go back", true) {
-                    update::restart();
-                }
-            }
-            State::Ready(m) if chip(ui, if update::going_back(&m.version) { "Restart to go back" } else { "Restart to update" }, true) => update::restart(),
-            State::Held(_) if chip(ui, "Update", true) => update::resume(),
-            State::Available(_) if installed && chip(ui, "Download", true) => update::download_now(),
-            State::Available(m) if !installed && m.page.starts_with("https://") && chip(ui, "Download page", true) => crate::remote::open_url(&m.page),
-            State::Blocked(_) if chip(ui, "Why?", false) => crate::remote::open_url(update::BLOCKED_HELP),
-            State::NotInstalled(m) if chip(ui, if update::hosted() { "Download page" } else { "Get it on GitHub" }, true) => crate::remote::open_url(&update::page_of(m)),
-            _ => {}
-        }
-        let busy = matches!(state, State::Checking | State::Downloading(..));
-        if !busy && !working_offline && state != State::Off && chip(ui, if matches!(state, State::Failed(_) | State::NotInstalled(_)) { "Try again" } else { "Check for updates" }, false) {
-            update::check_now();
-        }
-    });
-    if let State::Available(m) | State::Downloading(m, _) | State::Ready(m) | State::Held(m) = &state
-        && !m.notes.trim().is_empty()
-    {
-        ui.label(RichText::new(m.notes.trim()).size(11.5).color(theme::pal().dim));
-    }
-    if update::can_go_back() {
-        older_versions(ui, ctx, &state);
-    }
-    if state != State::Off && installed {
-        row(ui, "Update automatically", "Downloads new versions by itself, ready for your next restart. Off: it only tells you.", |ui| {
-            if switch(ui, cfg.update_auto) {
-                let on = !cfg.update_auto;
-                config::update(|c| c.update_auto = on);
-            }
-        });
-    }
-    if state != State::Off && update::has_experimental() {
-        let about = if update::experimental(update::CURRENT) {
-            if update::past_floor() {
-                "Early versions with new features, before everyone gets them: they can have bugs. Off: goes back to the newest stable version, keeping your library and settings."
-            } else {
-                "Early versions with new features, before everyone gets them: they can have bugs. Off: this version stays until stable 0.5.0 is out, then updates to it."
-            }
-        } else {
-            "Early versions with new features, before everyone gets them: they can have bugs. You can go back to the stable version any time by turning this off."
-        };
-        row(ui, "Experimental updates", about, |ui| {
-            if switch(ui, cfg.update_experimental) {
-                update::set_experimental(!cfg.update_experimental);
-            }
-        });
-    }
-}
-
 /// "Install an older version": the past releases there are to go back to, each with
 /// the line its notes sum it up in, opened under the row.
 fn older_versions(ui: &mut Ui, ctx: &egui::Context, state: &update::State) {
@@ -1240,7 +2074,7 @@ fn older_versions(ui: &mut Ui, ctx: &egui::Context, state: &update::State) {
     if open && update::older_versions() == Older::Unasked {
         update::look_for_older();
     }
-    row(ui, "Older versions", "Go back to an earlier noobify if this one gives you trouble. Your library and settings are kept, and updates wait until you choose to update.", |ui| {
+    row(ui, entry(Row::Older).title, entry(Row::Older).about, |ui| {
         if chip(ui, if open { "Close" } else { "Install an older version\u{2026}" }, false) {
             open = !open;
         }
@@ -1382,9 +2216,10 @@ fn taken_back(ui: &mut Ui, id: &str, items: &[(String, String)], word: &str) -> 
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn choices_that_leave_the_words_no_room_go_under_them() {
-        use super::stacks;
         // A narrow window: always under.
         assert!(stacks(600.0, 0.0));
         // Wide, with a small control (a switch): beside.
@@ -1394,5 +2229,292 @@ mod tests {
         assert!(stacks(900.0, 780.0));
         // Not yet drawn: beside, measured as it is drawn.
         assert!(!stacks(900.0, 0.0));
+    }
+
+    /// Everything there (Spotify connected, Discord open, a wallpaper theme…).
+    fn all() -> Has {
+        Has { wallpaper: true, hidden: true, sharing: true, widget: true, spotify: true, discord: true, discord_widget: true, update_auto: true, experimental: true, older: true }
+    }
+
+    /// `entry` reads `ROWS` by a row's place, so each must be at its own; and every
+    /// tab has rows.
+    #[test]
+    fn every_row_is_at_its_own_place_and_every_tab_has_some() {
+        for (at, e) in ROWS.iter().enumerate() {
+            assert_eq!(e.row as usize, at, "{:?}", e.row);
+            assert_eq!(entry(e.row).title, e.title);
+            assert!(!e.advanced || e.tab == Tab::Updates, "{:?}: Advanced is on the last tab", e.row);
+        }
+        for tab in Tab::ALL {
+            assert!(ROWS.iter().any(|e| e.tab == tab), "{tab:?}");
+        }
+        assert_eq!(Tab::ALL.map(Tab::name), ["Playback", "Appearance", "Library & Storage", "Connections & Parties", "Shortcuts", "Updates & About"]);
+    }
+
+    /// Where the approved map puts the rows that moved.
+    #[test]
+    fn the_rows_that_moved_are_on_their_new_tabs() {
+        let on = |row: Row| (entry(row).tab, entry(row).advanced);
+        assert_eq!(on(Row::Videos), (Tab::Playback, false));
+        assert_eq!(on(Row::Skips), (Tab::Playback, false));
+        assert_eq!(on(Row::Offline), (Tab::Playback, false));
+        for viz in [Row::VizStyle, Row::VizAcross, Row::VizBar, Row::VizColors, Row::LowPower] {
+            assert_eq!(on(viz), (Tab::Appearance, false));
+        }
+        assert_eq!(on(Row::Import), (Tab::Library, false));
+        assert_eq!(on(Row::Reactions), (Tab::Connections, false));
+        assert_eq!(on(Row::LastFm), (Tab::Connections, false));
+        assert_eq!(on(Row::MediaKeys), (Tab::Shortcuts, false));
+        for deep in [Row::AudioDelay, Row::VizUnfocused, Row::Experimental, Row::Older, Row::OwnSpotify, Row::Discogs, Row::AppData] {
+            assert_eq!(on(deep), (Tab::Updates, true));
+        }
+    }
+
+    #[test]
+    fn a_search_finds_rows_by_name_words_and_hidden_words() {
+        let finds = |query: &str, row: Row| assert!(matching(query).contains(&row), "{query:?} finds {row:?}: {:?}", matching(query));
+        // By name and by its words, in any case, on any tab.
+        finds("autoplay", Row::Autoplay);
+        finds("THEME", Row::Theme);
+        finds("frosted glass", Row::Theme);
+        finds("loudness", Row::Normalize);
+        // By words that are never shown.
+        finds("bluetooth", Row::AudioDelay);
+        finds("latency", Row::AudioDelay);
+        for words in ["cache", "disk", "storage"] {
+            finds(words, Row::SongCache);
+            finds(words, Row::ClearCache);
+        }
+        for words in ["hotkey", "keybind", "Keybinds"] {
+            finds(words, Row::Global);
+        }
+        for words in ["export", "itunes", "apple", "csv", "m3u", "spotify", "spotify zip"] {
+            finds(words, Row::Import);
+        }
+        finds("offline", Row::Offline);
+        finds("discord", Row::Discord);
+        finds("rpc", Row::Discord);
+        finds("scrobble", Row::LastFm);
+        finds("api key", Row::LastFm);
+        finds("rollback", Row::Older);
+        // Every word must be there; what nothing has finds nothing.
+        assert_eq!(matching("audio delay"), [Row::AudioDelay]);
+        assert!(matching("bluetooth theme").is_empty());
+        assert!(matching("zzzz").is_empty());
+        // Nothing typed (or only spaces) is no search: every row.
+        assert_eq!(matching("").len(), ROWS.len());
+        assert_eq!(matching("   ").len(), ROWS.len());
+    }
+
+    /// The page is spelled the American way; the British spellings still find their rows.
+    #[test]
+    fn both_spellings_find_the_equalizer_the_visualizers_and_the_colors() {
+        for (us, uk, row) in [("equalizer", "equaliser", Row::Equalizer), ("visualizer", "visualiser", Row::VizStyle), ("colors", "colours", Row::VizColors), ("customize", "customise", Row::Global), ("normalization", "normalisation", Row::Normalize)] {
+            assert!(matching(us).contains(&row), "{us}");
+            assert!(matching(uk).contains(&row), "{uk}");
+        }
+        // Every visualizer row, by either.
+        for viz in [Row::VizStyle, Row::VizAcross, Row::VizBar, Row::VizColors, Row::VizUnfocused] {
+            assert!(matching("visualiser").contains(&viz) && matching("visualizer").contains(&viz), "{viz:?}");
+        }
+        for e in &ROWS {
+            let shown = format!("{} {}", e.title, e.about).to_lowercase();
+            for uk in ["isualiser", "qualiser", "colour", "ustomise", "ormalis"] {
+                assert!(!shown.contains(uk), "{:?} shows a British spelling: {shown}", e.row);
+            }
+        }
+    }
+
+    /// A row's words are one short line: 15 words at most (the rule the long ones broke).
+    #[test]
+    fn every_rows_words_are_a_short_line() {
+        for e in &ROWS {
+            let words = e.about.split_whitespace().count();
+            assert!(words <= 15, "{:?} says {words} words: {}", e.row, e.about);
+        }
+        for (on_one, past) in [(true, true), (true, false), (false, false)] {
+            assert!(experimental_about(on_one, past).split_whitespace().count() <= 16);
+        }
+        // (Trivia about how the cache is kept is gone with them.)
+        assert!(!ROWS.iter().any(|e| e.about.contains("twentieth") || e.about.contains("6 months") || e.about.contains("catzz") || e.about.contains("Ctrl+T")));
+    }
+
+    #[test]
+    fn a_search_reaches_into_advanced_whether_it_is_open_or_not() {
+        assert!(entry(Row::AudioDelay).advanced);
+        let found = Filter::new("bluetooth", &all());
+        assert!(found.searching && found.shows(Row::AudioDelay) && found.in_tab(Tab::Updates));
+        // Folded (`false`) or open, its match is drawn.
+        assert!(found.advanced(false) && found.advanced(true));
+        // Only the match, and only its tab.
+        assert!(!found.shows(Row::Discogs) && !found.shows(Row::Version));
+        assert!(!found.in_tab(Tab::Playback) && !found.nothing());
+        // A search that finds nothing under Advanced doesn't draw it, open or not.
+        let other = Filter::new("autoplay", &all());
+        assert!(!other.advanced(true) && !other.advanced(false));
+        // With nothing searched for, every row is drawn and Advanced is as it was left.
+        let page = Filter::new("", &all());
+        assert!(!page.searching && page.shows(Row::AudioDelay) && page.shown.iter().all(|s| *s));
+        assert!(!page.advanced(false) && page.advanced(true));
+        // Nothing found is said.
+        assert!(Filter::new("zzzz", &all()).nothing());
+        assert!(!Filter::new("", &Has::default()).nothing());
+    }
+
+    /// Plays from other Spotify devices is there only with Spotify connected, searched
+    /// for or not; so are the other rows that depend on something.
+    #[test]
+    fn plays_from_other_devices_only_show_with_spotify_connected() {
+        assert!(present(Row::SpotifyDevices, &Has { spotify: true, ..Default::default() }));
+        assert!(!present(Row::SpotifyDevices, &Has { spotify: false, ..all() }));
+        let without = Has { spotify: false, ..all() };
+        assert!(!Filter::new("", &without).shows(Row::SpotifyDevices));
+        assert!(!Filter::new("other spotify devices", &without).shows(Row::SpotifyDevices));
+        assert!(Filter::new("other spotify devices", &all()).shows(Row::SpotifyDevices));
+        // Spotify's own row is always there, to connect it.
+        assert!(present(Row::Spotify, &Has::default()));
+        // Last.fm is there with nothing set up at all.
+        assert!(present(Row::LastFm, &Has::default()) && Filter::new("", &Has::default()).shows(Row::LastFm));
+        let none = Has::default();
+        for row in [Row::Wallpaper, Row::Hidden, Row::Showcase, Row::StatsFields, Row::Discord, Row::DiscordWidget, Row::UpdateAuto, Row::Experimental, Row::Older] {
+            assert!(!present(row, &none) && present(row, &all()), "{row:?}");
+        }
+        assert!(present(Row::StatsFields, &Has { widget: true, ..none }) && present(Row::StatsFields, &Has { sharing: true, ..none }));
+    }
+
+    /// Two switches as one row of chips: every state of the two is one chip, and a
+    /// click on that chip sets the two back as they were.
+    #[test]
+    fn two_switches_as_one_row_of_chips_keep_every_state() {
+        // Autoplay: on/off and its reach (0 same artist, 1 both, 2 new).
+        for reach in 0..=2u8 {
+            assert_eq!(autoplay_chip(true, reach), 1 + reach as usize);
+            assert_eq!(autoplay_from(autoplay_chip(true, reach), 0), (true, reach));
+            // Off keeps the reach it had.
+            assert_eq!(autoplay_chip(false, reach), 0);
+            assert_eq!(autoplay_from(0, reach), (false, reach));
+        }
+        for chip in 0..AUTOPLAY.len() {
+            let (on, reach) = autoplay_from(chip, 1);
+            assert_eq!(autoplay_chip(on, reach), chip);
+        }
+        // (A reach out of range is the last chip, not past the end.)
+        assert_eq!(autoplay_chip(true, 9), 3);
+
+        // Lyrics: shown or not, and lit by line (0) or by word (1).
+        for words in 0..=1u8 {
+            assert_eq!(lyrics_from(lyrics_chip(true, words), 0), (true, words));
+            assert_eq!(lyrics_chip(false, words), 0);
+            assert_eq!(lyrics_from(0, words), (false, words));
+        }
+        for chip in 0..LYRICS.len() {
+            let (on, words) = lyrics_from(chip, 0);
+            assert_eq!(lyrics_chip(on, words), chip);
+        }
+        assert_eq!((LYRICS[lyrics_chip(true, 0)], LYRICS[lyrics_chip(true, 1)]), ("Line", "Word"));
+
+        // Discord: the status, and "Browsing music" with it.
+        for browsing in [false, true] {
+            assert_eq!(discord_from(discord_chip(true, browsing), false), (true, browsing));
+            assert_eq!(discord_chip(false, browsing), 0);
+            assert_eq!(discord_from(0, browsing), (false, browsing));
+        }
+        for chip in 0..DISCORD.len() {
+            let (on, browsing) = discord_from(chip, false);
+            assert_eq!(discord_chip(on, browsing), chip);
+        }
+
+        // The wallpaper: moving or still, with the beat or without. All four.
+        for (moving, beat) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(wallpaper_from(wallpaper_chip(moving, beat)), (moving, beat));
+        }
+        for chip in 0..WALLPAPER.len() {
+            let (moving, beat) = wallpaper_from(chip);
+            assert_eq!(wallpaper_chip(moving, beat), chip);
+        }
+        assert_eq!(WALLPAPER[wallpaper_chip(true, true)], "Moving + beat");
+    }
+
+    #[test]
+    fn low_power_is_on_only_with_everything_it_turns_off_off() {
+        assert!(low_power(false, true, 3, true));
+        assert!(!low_power(true, true, 3, true));
+        assert!(!low_power(false, false, 3, true));
+        assert!(!low_power(false, true, 1, true));
+        assert!(!low_power(false, true, 3, false));
+    }
+
+    #[test]
+    fn a_client_id_that_isnt_one_is_refused_with_why() {
+        let id = "0123456789abcdef0123456789ABCDEF";
+        assert_eq!(own_app(id), Ok(id.to_owned()));
+        assert_eq!(own_app(&format!("  {id}\n")), Ok(id.to_owned()));
+        // Empty goes back to noobify's own app.
+        assert_eq!(own_app(""), Ok(String::new()));
+        assert_eq!(own_app("   "), Ok(String::new()));
+        for bad in ["abc", "0123456789abcdef0123456789ABCDE", "0123456789abcdef0123456789ABCDEFG", "0123456789abcdef0123456789ABCDE!", "https://developer.spotify.com/dashboard"] {
+            let why = own_app(bad).unwrap_err();
+            assert!(why.contains("Client ID") && why.contains("Nothing was changed"), "{bad}: {why}");
+        }
+    }
+
+    #[test]
+    fn clearing_takes_a_second_click_to_confirm() {
+        for what in [Clear::Songs, Clear::Covers] {
+            // The first click only asks.
+            assert_eq!(clear_step(None, Press::Ask(what)), (Some(what), None));
+            // Confirmed, it clears that and nothing is left waiting.
+            assert_eq!(clear_step(Some(what), Press::Confirm), (None, Some(what)));
+            // Cancelled, nothing is cleared.
+            assert_eq!(clear_step(Some(what), Press::Cancel), (None, None));
+        }
+        // A confirm with nothing asked clears nothing.
+        assert_eq!(clear_step(None, Press::Confirm), (None, None));
+        assert_eq!(clear_step(None, Press::Cancel), (None, None));
+        // Opening the page again forgets what was waiting.
+        let mut page = Page { clearing: Some(Clear::Songs), query: "cache".into(), own_app: Some("why"), ..Default::default() };
+        page.opened(7);
+        assert_eq!((page.clearing, page.query.as_str(), page.own_app, page.visit), (None, "", None, Some(7)));
+    }
+
+    /// Whether the folders are there is asked when the page opens, when they change,
+    /// and when the answer is old; not every frame.
+    #[test]
+    fn folders_are_looked_for_again_only_when_due() {
+        let folders = vec!["D:\\Music".to_owned(), "E:\\More".to_owned()];
+        let secs = std::time::Duration::from_secs;
+        assert!(presence_due(None, &folders));
+        assert!(!presence_due(Some((&folders, secs(0))), &folders));
+        assert!(!presence_due(Some((&folders, secs(9))), &folders));
+        assert!(presence_due(Some((&folders, PRESENCE_AGE)), &folders));
+        assert!(presence_due(Some((&folders[..1], secs(0))), &folders));
+        // One not asked about yet is taken to be there: no warning before it is known.
+        let presence = Presence::default();
+        assert!(presence.there("D:\\Music"));
+        presence.there.lock().unwrap().insert("D:\\Music".into(), false);
+        assert!(!presence.there("D:\\Music"));
+    }
+
+    #[test]
+    fn the_one_import_row_names_everything_it_takes() {
+        let e = entry(Row::Import);
+        assert_eq!((e.title, e.tab), ("Import", Tab::Library));
+        for takes in ["Apple Music", "Library.xml", "privacy ZIP", "CSV", "M3U", "Spotify ZIP", "drop"] {
+            assert!(e.about.contains(takes), "{takes}: {}", e.about);
+        }
+    }
+
+    /// What turning experimental updates off does names the stable version by
+    /// `update::FLOOR`, not by a number written into the words.
+    #[test]
+    fn experimental_updates_name_the_stable_version_from_the_floor() {
+        assert!(experimental_about(true, false).contains(&format!("stable {}", update::FLOOR)));
+        assert!(!experimental_about(true, true).contains(update::FLOOR) && !experimental_about(false, false).contains(update::FLOOR));
+    }
+
+    #[test]
+    fn the_tabs_are_a_rail_from_780_wide_and_pills_under_it() {
+        assert!(railed(780.0) && railed(1400.0));
+        assert!(!railed(779.0) && !railed(400.0));
     }
 }
