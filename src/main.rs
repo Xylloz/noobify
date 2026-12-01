@@ -1064,6 +1064,10 @@ fn main() -> eframe::Result {
     if config::load().discord_rev == 0 {
         config::update(|c| (c.discord, c.discord_rev) = (true, 1));
     }
+    // The visualiser across the app starts on from beta.20, once (see `viz_wide_once`).
+    if config::load().viz_wide_rev == 0 {
+        config::update(config::viz_wide_once);
+    }
     if config::load().font_list == 0 {
         config::update(|c| (c.font, c.font_list) = (if c.font == 3 { 1 } else { c.font }, 1));
     }
@@ -2521,7 +2525,7 @@ impl App {
                 lastfm::start();
                 // Songs imported by name alone are looked up, gently (see `resolve`).
                 resolve::start();
-                youtube::set_levelling(config::load().level_volume);
+                youtube::set_levelling(config::load().level());
                 youtube::preload(jobs::Pri::Idle, saved.iter().filter_map(|t| youtube::source_for(t, true)).collect());
                 // Downloads not finished last time (noobify closed, or the drive was
                 // full) go on, from each page's last copy.

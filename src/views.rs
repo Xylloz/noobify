@@ -8849,6 +8849,11 @@ fn card_lines(ui: &Ui, rect: Rect, words: Rect, title: &str, sub: &str) {
 /// before it), the words on the field's middle line, and a clear button once
 /// something is typed.
 pub(crate) fn search_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> egui::Response {
+    search_field_as(ui, text, hint, width, None)
+}
+
+/// `search_field`, as the field with `id` when one is given (for focusing it by a key).
+pub(crate) fn search_field_as(ui: &mut Ui, text: &mut String, hint: &str, width: f32, id: Option<egui::Id>) -> egui::Response {
     let p = pal();
     let field = ui
         .scope(|ui| {
@@ -8861,7 +8866,11 @@ pub(crate) fn search_field(ui: &mut Ui, text: &mut String, hint: &str, width: f3
             v.selection.stroke = Stroke::new(1.0, p.accent);
             // (The font's line has more room above the capitals than below the
             // baseline: one more point above centres the words.)
-            ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(width - 52.0).margin(egui::Margin { left: 30, right: 22, top: 7, bottom: 5 }))
+            let edit = egui::TextEdit::singleline(text).hint_text(hint).desired_width(width - 52.0).margin(egui::Margin { left: 30, right: 22, top: 7, bottom: 5 });
+            ui.add(match id {
+                Some(id) => edit.id(id),
+                None => edit,
+            })
         })
         .inner;
     icon_at(ui, pos2(field.rect.left() + 15.0, field.rect.center().y), icons().search, 13.0, if field.has_focus() { p.text } else { p.dim });

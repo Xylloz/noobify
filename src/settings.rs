@@ -1,4 +1,5 @@
-//! The settings page: every choice one line, on six tabs, with a search over all of them.
+//! The settings page: every choice one line, in cards under six chapters on one page
+//! that scrolls, a rail to jump between them, and a search over all of them.
 
 use crate::views::{chip, chip_response};
 use crate::{App, config, dig, keys, theme, update, youtube};
@@ -8,13 +9,74 @@ use std::sync::atomic::Ordering;
 /// The page is a column this wide in the middle of the tile.
 const WIDTH: f32 = 680.0;
 
-fn heading(ui: &mut Ui, title: &str) {
+/// A chapter's name over its cards. The room it took, to jump to.
+fn chapter(ui: &mut Ui, tab: Tab, first: bool) -> egui::Rect {
+    ui.add_space(if first { 4.0 } else { 30.0 });
+    let rect = ui.label(RichText::new(tab.name()).size(18.0).family(theme::bold()).color(theme::pal().text)).rect;
+    ui.add_space(4.0);
+    rect
+}
+
+thread_local! {
+    /// The rows drawn so far in the card being drawn (see `card`); none outside one.
+    static CARD: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The room above and under a row in a card.
+const ROW_PAD: f32 = 8.0;
+
+/// A group of rows that belong together, on a card of its own: a hairline edge, and
+/// a faint line between its rows, so each row's words and its control read as one.
+fn card(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
     let p = theme::pal();
-    ui.add_space(20.0);
-    ui.label(RichText::new(title).size(11.5).family(theme::bold()).color(p.accent));
-    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().rect_filled(line, 0.0, p.border);
-    ui.add_space(2.0);
+    let was = CARD.with(|c| c.replace(Some(0)));
+    egui::Frame::new()
+        .fill(p.hover.gamma_multiply(0.35))
+        .stroke(egui::Stroke::new(1.0, p.border))
+        .corner_radius(12)
+        .inner_margin(egui::Margin { left: 16, right: 16, top: 0, bottom: 0 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            rows(ui);
+        });
+    CARD.with(|c| c.set(was));
+    ui.add_space(10.0);
+}
+
+/// Where a row starts: in a card, under a faint line after the first, with room
+/// above it. True in a card (`row_end` then gives the room under it).
+fn row_start(ui: &mut Ui) -> bool {
+    match CARD.with(|c| c.get()) {
+        None => {
+            ui.add_space(3.0);
+            false
+        }
+        Some(n) => {
+            if n > 0 {
+                let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(line, 0.0, theme::pal().border.gamma_multiply(0.55));
+            }
+            CARD.with(|c| c.set(Some(n + 1)));
+            ui.add_space(ROW_PAD);
+            true
+        }
+    }
+}
+
+fn row_end(ui: &mut Ui, carded: bool) {
+    if carded {
+        ui.add_space(ROW_PAD);
+    }
+}
+
+/// Words with their last two held together, so a line that wraps never leaves one
+/// word alone on the next.
+fn keep_last_words(words: &str) -> std::borrow::Cow<'_, str> {
+    let kept = words.trim_end();
+    match kept.rfind(' ') {
+        Some(at) if kept[..at].trim_end().contains(' ') => std::borrow::Cow::Owned(format!("{}\u{a0}{}", kept[..at].trim_end(), &kept[at + 1..])),
+        _ => std::borrow::Cow::Borrowed(words),
+    }
 }
 
 /// One setting: its name and a few words about it on the left, its control on the
@@ -52,19 +114,19 @@ fn row_cost(ui: &mut Ui, name: &str, cost: Cost, about: &str, control: impl FnOn
 fn cost_tag(ui: &mut Ui, cost: Cost) {
     let p = theme::pal();
     let (words, colour) = match cost {
-        Cost::High => ("High use", egui::Color32::from_rgb(240, 84, 84)),
+        Cost::High => ("High use", egui::Color32::from_rgb(222, 128, 110)),
         Cost::Medium => ("Medium use", egui::Color32::from_rgb(232, 160, 48)),
         Cost::Small => ("Small saving", p.dim),
         Cost::Low => ("Low use", p.dim),
     };
-    let galley = ui.painter().layout_no_wrap(words.to_owned(), egui::FontId::proportional(11.0), p.text);
+    let galley = ui.painter().layout_no_wrap(words.to_owned(), egui::FontId::proportional(11.0), p.dim);
     let (tag, _) = ui.allocate_exact_size(vec2(9.0 + 6.0 + 5.0 + galley.size().x + 9.0, 18.0), Sense::hover());
-    ui.painter().rect_filled(tag, 9.0, colour.gamma_multiply(if p.light() { 0.14 } else { 0.16 }));
-    ui.painter().rect_stroke(tag, 9.0, egui::Stroke::new(1.0, colour.gamma_multiply(0.32)), egui::StrokeKind::Inside);
+    ui.painter().rect_filled(tag, 9.0, colour.gamma_multiply(if p.light() { 0.10 } else { 0.11 }));
+    ui.painter().rect_stroke(tag, 9.0, egui::Stroke::new(1.0, colour.gamma_multiply(0.22)), egui::StrokeKind::Inside);
     ui.painter().circle_filled(pos2(tag.left() + 11.0, tag.center().y), 2.5, colour);
     let ink = galley.mesh_bounds;
     let y = if ink.is_finite() { tag.center().y - ink.center().y } else { tag.center().y - galley.size().y / 2.0 };
-    ui.painter().galley(pos2(tag.left() + 19.0, (y * ui.pixels_per_point()).round() / ui.pixels_per_point()), galley, p.text);
+    ui.painter().galley(pos2(tag.left() + 19.0, (y * ui.pixels_per_point()).round() / ui.pixels_per_point()), galley, p.dim);
 }
 
 /// A setting's name, with its cost tag when it has one.
@@ -88,7 +150,9 @@ fn name_line(ui: &mut Ui, name: &str, cost: Option<Cost>) {
 /// and what it costs, not how it works.
 fn line(ui: &mut Ui, wide: bool, name: &str, cost: Option<Cost>, about: &str, control: impl FnOnce(&mut Ui)) {
     let p = theme::pal();
-    ui.add_space(3.0);
+    let carded = row_start(ui);
+    let about = keep_last_words(about);
+    let about = about.as_ref();
     // A row of choices with too little room beside its words goes under them, so
     // neither is cut off: in a narrow window, or when its choices (as wide as they
     // were last drawn) would leave the words less than `WORDS_AT_LEAST`.
@@ -103,6 +167,7 @@ fn line(ui: &mut Ui, wide: bool, name: &str, cost: Option<Cost>, about: &str, co
         ui.add_space(4.0);
         ui.horizontal_wrapped(control);
         ui.add_space(4.0);
+        row_end(ui, carded);
         return;
     }
     let started = ui.available_width();
@@ -133,6 +198,7 @@ fn line(ui: &mut Ui, wide: bool, name: &str, cost: Option<Cost>, about: &str, co
             });
         });
     });
+    row_end(ui, carded);
 }
 
 /// The least room a row's name and words keep beside its choices; with less, the
@@ -142,7 +208,7 @@ const WORDS_AT_LEAST: f32 = 260.0;
 /// Whether a row of choices goes under its words: a narrow window, or choices
 /// (`control` wide) that would leave the words less than `WORDS_AT_LEAST`.
 fn stacks(available: f32, control: f32) -> bool {
-    available < 640.0 || available - control - 16.0 < WORDS_AT_LEAST
+    available < 600.0 || available - control - 16.0 < WORDS_AT_LEAST
 }
 
 /// A one-line text box for a saved setting. What is typed is held until Enter or
@@ -185,6 +251,71 @@ pub(crate) fn choice(ui: &mut Ui, names: &[&str], now: usize) -> Option<usize> {
         }
     }
     picked
+}
+
+/// One of a few as a segmented control: the choices side by side on one dark pill
+/// track, the one picked lit in the accent. The one clicked, if another.
+pub(crate) fn segmented(ui: &mut Ui, names: &[&str], now: usize) -> Option<usize> {
+    let p = theme::pal();
+    let font = egui::FontId::proportional(12.5);
+    let (height, pad) = (28.0, 3.0);
+    let widths: Vec<f32> = names.iter().map(|n| ui.painter().layout_no_wrap((*n).to_owned(), font.clone(), p.text).size().x + 22.0).collect();
+    let (track, resp) = ui.allocate_exact_size(vec2(widths.iter().sum::<f32>() + 2.0 * pad, height), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let mut x = track.left() + pad;
+    let cells: Vec<egui::Rect> = widths
+        .iter()
+        .map(|w| {
+            let cell = egui::Rect::from_min_size(pos2(x, track.top() + pad), vec2(*w, height - 2.0 * pad));
+            x += w;
+            cell
+        })
+        .collect();
+    let painter = ui.painter();
+    painter.rect(track, height / 2.0, p.hover, egui::Stroke::new(1.0, p.border.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+    let hovered = resp.hover_pos().and_then(|at| cells.iter().position(|c| c.contains(at)));
+    if let Some(lit) = cells.get(now) {
+        // (Slid from where it was, measured from the track, so scrolling never moves it.)
+        let left = ui.ctx().animate_value_with_time(resp.id.with("left"), lit.left() - track.left(), 0.12);
+        let right = ui.ctx().animate_value_with_time(resp.id.with("right"), lit.right() - track.left(), 0.12);
+        let shown = egui::Rect::from_x_y_ranges(track.left() + left..=track.left() + right, lit.y_range());
+        painter.rect_filled(shown, shown.height() / 2.0, p.accent);
+    }
+    for (i, (cell, name)) in cells.iter().zip(names).enumerate() {
+        if hovered == Some(i) && i != now {
+            painter.rect_filled(*cell, cell.height() / 2.0, p.text.gamma_multiply(0.06));
+        }
+        let galley = painter.layout_no_wrap((*name).to_owned(), font.clone(), if i == now { p.bg } else { p.text });
+        let at = cell.center() - galley.size() / 2.0;
+        let px = ui.pixels_per_point();
+        painter.galley(pos2((at.x * px).round() / px, (at.y * px).round() / px), galley, p.text);
+    }
+    let clicked = if resp.clicked() { resp.interact_pointer_pos().and_then(|at| cells.iter().position(|c| c.contains(at))) } else { None };
+    clicked.filter(|i| *i != now)
+}
+
+/// A fold's line: a triangle (pointing down while open), its name and what is in it.
+/// True when clicked.
+fn fold(ui: &mut Ui, name: &str, holds: &str, open: bool) -> bool {
+    let p = theme::pal();
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 8.0, p.hover.gamma_multiply(0.5));
+    }
+    let turn = ui.ctx().animate_bool_with_time(resp.id, open, 0.12) * std::f32::consts::FRAC_PI_2;
+    let mid = pos2(rect.left() + 14.0, rect.center().y);
+    let (sin, cos) = turn.sin_cos();
+    let points = [(-3.0f32, -5.0f32), (4.0, 0.0), (-3.0, 5.0)].map(|(x, y)| pos2(mid.x + x * cos - y * sin, mid.y + x * sin + y * cos)).to_vec();
+    ui.painter().add(egui::Shape::convex_polygon(points, p.dim, egui::Stroke::NONE));
+    let title = ui.painter().layout_no_wrap(name.to_owned(), egui::FontId::new(13.5, theme::bold()), p.text);
+    let after = rect.left() + 28.0 + title.size().x + 10.0;
+    ui.painter().galley(pos2(rect.left() + 28.0, rect.center().y - title.size().y / 2.0), title, p.text);
+    let words = ui.painter().layout_no_wrap(holds.to_owned(), egui::FontId::proportional(11.5), p.dim);
+    if after + words.size().x <= rect.right() - 8.0 {
+        ui.painter().galley(pos2(after, rect.center().y - words.size().y / 2.0), words, p.dim);
+    }
+    resp.clicked()
 }
 
 /// Every vibe as a swatch of its four colours, deep end to flare, the kept one ringed;
@@ -253,14 +384,27 @@ fn choice_tips(ui: &mut Ui, names: &[&str], now: usize, tip: impl Fn(usize) -> S
     picked
 }
 
-/// A smaller heading inside a tab: a group of rows that belong together.
+/// A smaller heading inside a chapter, over a card: a group of rows that belong together.
 fn sub(ui: &mut Ui, title: &str) {
-    ui.add_space(14.0);
+    ui.add_space(8.0);
     ui.label(RichText::new(title).size(11.5).family(theme::bold()).color(theme::pal().dim));
-    ui.add_space(1.0);
+    ui.add_space(3.0);
 }
 
-/// One tab on the left rail. True when it was clicked.
+/// The room left and right of a chapter's name on the rail.
+const RAIL_PAD: f32 = 12.0;
+
+/// The rail's width for its widest name (`widest`, as drawn lit, in bold): every name
+/// whole, at any interface size, as it is measured where it is drawn.
+fn rail_width(widest: f32) -> f32 {
+    (widest + 2.0 * RAIL_PAD).ceil()
+}
+
+/// The gutter between the rail and the page, with a hairline down its middle.
+const GUTTER: f32 = 32.0;
+
+/// One chapter on the left rail: a link to it, lit while it is the one being read.
+/// True when it was clicked.
 fn rail_item(ui: &mut Ui, name: &str, on: bool) -> bool {
     let p = theme::pal();
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
@@ -269,7 +413,7 @@ fn rail_item(ui: &mut Ui, name: &str, on: bool) -> bool {
         ui.painter().rect_filled(rect, 6.0, if on { p.hover } else { p.hover.gamma_multiply(0.5) });
     }
     let font = egui::FontId::new(13.0, if on { theme::bold() } else { egui::FontFamily::Proportional });
-    ui.painter().text(pos2(rect.left() + 10.0, rect.center().y), egui::Align2::LEFT_CENTER, name, font, if on { p.accent } else { p.text });
+    ui.painter().text(pos2(rect.left() + RAIL_PAD, rect.center().y), egui::Align2::LEFT_CENTER, name, font, if on { p.accent } else { p.text });
     resp.clicked()
 }
 
@@ -289,7 +433,7 @@ pub enum Unfolded {
     Hidden,
 }
 
-/// The page's six tabs, in their order.
+/// The page's six chapters, in their order.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum Tab {
     #[default]
@@ -308,10 +452,10 @@ impl Tab {
         match self {
             Tab::Playback => "Playback",
             Tab::Appearance => "Appearance",
-            Tab::Library => "Library & Storage",
-            Tab::Connections => "Connections & Parties",
+            Tab::Library => "Library",
+            Tab::Connections => "Connections",
             Tab::Shortcuts => "Shortcuts",
-            Tab::Updates => "Updates & About",
+            Tab::Updates => "Updates",
         }
     }
 }
@@ -541,12 +685,6 @@ impl Filter {
         if self.searching { ROWS.iter().any(|e| e.advanced && self.shows(e.row)) } else { open }
     }
 
-    /// Whether a row is on screen with `tab` the one picked: found by the search, or
-    /// with none on that tab.
-    fn draws(&self, row: Row, tab: Tab) -> bool {
-        self.shows(row) && (self.searching || entry(row).tab == tab)
-    }
-
     /// A search that found nothing.
     fn nothing(&self) -> bool {
         self.searching && !self.shown.contains(&true)
@@ -714,10 +852,99 @@ impl Presence {
     }
 }
 
+/// A chapter jumped to from the rail: lit while the page scrolls to it (`settled` not
+/// yet, `frames` drawn since), and from where it came to rest until scrolled away from.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Hold {
+    tab: Tab,
+    settled: Option<f32>,
+    frames: u8,
+}
+
+/// A hold, a frame on: settled once the page has stopped moving (after the scroll had
+/// a few frames to start), let go once the page is scrolled from where it settled.
+/// (`was` and `now` are how far down the page was the frame before and is now.)
+fn hold_step(hold: Option<Hold>, was: f32, now: f32) -> Option<Hold> {
+    let held = hold?;
+    match held.settled {
+        None if held.frames >= 3 && (now - was).abs() < 0.5 => Some(Hold { settled: Some(now), ..held }),
+        None => Some(Hold { frames: held.frames.saturating_add(1), ..held }),
+        Some(at) if (now - at).abs() > 1.0 => None,
+        Some(_) => Some(held),
+    }
+}
+
+/// How far under the top of the page a chapter's name may be and still be the one
+/// being read.
+const SPY_SLACK: f32 = 48.0;
+
+/// The chapter being read, the page scrolled `offset` down, with each chapter's name
+/// `marks` down it (none for one not drawn): the last whose name is at the top or
+/// above it; scrolled to the end (`at_end`), the last chapter.
+fn spied(marks: &[Option<f32>; 6], offset: f32, at_end: bool) -> Tab {
+    let drawn = Tab::ALL.into_iter().filter(|t| marks[*t as usize].is_some());
+    if at_end && let Some(last) = drawn.clone().last() {
+        return last;
+    }
+    let first = drawn.clone().next().unwrap_or_default();
+    drawn.filter(|t| marks[*t as usize].is_some_and(|m| m <= offset + SPY_SLACK)).last().unwrap_or(first)
+}
+
+/// Whether "More services" (Last.fm) is open: as it was last opened or closed, and
+/// until then open only when Last.fm is set up (`configured`).
+fn more_open(toggled: Option<bool>, configured: bool) -> bool {
+    toggled.unwrap_or(configured)
+}
+
+/// What Spotify's row says when connected: who as, or only that it is, when Spotify
+/// gave no name.
+fn signed_in(user: &str) -> String {
+    match user.trim() {
+        "" => "Signed in.".to_owned(),
+        name => format!("Signed in as {name}."),
+    }
+}
+
+/// What SoundCloud's row says: what it does, or the profile saved.
+fn soundcloud_about(user: &str) -> String {
+    match user.trim() {
+        "" => entry(Row::SoundCloud).about.to_owned(),
+        name => format!("Saved: {name}. Its likes, uploads and playlists are in your library."),
+    }
+}
+
+/// Volume normalization's segments, and the level each is.
+const NORMALIZE: [&str; 3] = ["Off", "Normal", "Loud"];
+const LEVELS: [config::Level; 3] = [config::Level::Off, config::Level::Normal, config::Level::Loud];
+
+fn level_chip(level: config::Level) -> usize {
+    LEVELS.iter().position(|l| *l == level).unwrap_or(1)
+}
+
+/// What Volume normalization says at each level.
+fn normalize_about(level: config::Level) -> &'static str {
+    match level {
+        config::Level::Off => "Each song plays as loud as it was made.",
+        config::Level::Normal => "Keeps every song at the same loudness, its peaks untouched.",
+        config::Level::Loud => "Louder, every song alike; a limiter catches the highest peaks.",
+    }
+}
+
 /// The page as it stands between frames.
 #[derive(Default)]
 pub(crate) struct Page {
+    /// The chapter lit on the rail: the one being read (see `spied`), or jumped to.
     tab: Tab,
+    /// A chapter picked on the rail, to scroll to when it is next drawn.
+    jump: Option<Tab>,
+    /// The chapter jumped to, kept lit while the page goes there.
+    hold: Option<Hold>,
+    /// How far down the page each chapter's name was last drawn.
+    marks: [Option<f32>; 6],
+    /// How far down the page was scrolled, the frame before.
+    offset: f32,
+    /// "More services" opened or closed by hand (see `more_open`).
+    more_services: Option<bool>,
     /// What is typed in the search box.
     query: String,
     /// The visit this was last drawn on: a new one starts with an empty search.
@@ -749,33 +976,44 @@ impl Page {
         self.visit = Some(visit);
         self.query.clear();
         (self.clearing, self.own_app) = (None, None);
+        (self.jump, self.hold, self.more_services) = (None, None, None);
         self.presence.asked = None;
     }
 
-    /// A tab picked shows that tab: the search is over, and nothing is left waiting
-    /// to be confirmed on the one left.
+    /// A chapter picked on the rail: the search is over, the page goes to it, and
+    /// nothing is left waiting to be confirmed.
     fn pick(&mut self, tab: Tab) {
         self.tab = tab;
+        self.jump = Some(tab);
+        self.hold = Some(Hold { tab, settled: None, frames: 0 });
         self.query.clear();
         self.clearing = None;
     }
 
-    /// A clear waiting to be confirmed waits only while its row is on screen: on
-    /// another tab, or hidden by a search, it is forgotten, so "Confirm clear?" is
-    /// never met again already armed.
+    /// A clear waiting to be confirmed waits only while its row is there: hidden by a
+    /// search, it is forgotten, so "Confirm clear?" is never met again already armed.
     fn keep_to(&mut self, filter: &Filter) {
-        if !filter.draws(Row::ClearCache, self.tab) {
+        if !filter.shows(Row::ClearCache) {
             self.clearing = None;
         }
     }
+
+    /// The scroll drawn this frame (`offset` down, `at_end` or not): what the rail lights.
+    fn scrolled(&mut self, offset: f32, at_end: bool) {
+        self.hold = hold_step(self.hold, self.offset, offset);
+        self.offset = offset;
+        self.tab = match self.hold {
+            Some(held) => held.tab,
+            None => spied(&self.marks, offset, at_end),
+        };
+    }
 }
 
-/// The left rail's width, and the page width from which there is one; narrower, the
-/// tabs are a row of pills over the page.
-const RAIL: f32 = 190.0;
+/// The page width from which there is a rail; narrower, the chapters are a row of
+/// pills over the page.
 const RAIL_FROM: f32 = 780.0;
 
-/// Whether the tabs are a rail on the left (or pills across the top).
+/// Whether the chapters are a rail on the left (or pills across the top).
 fn railed(width: f32) -> bool {
     width >= RAIL_FROM
 }
@@ -969,50 +1207,57 @@ impl App {
         }
 
         let rest = ui.available_rect_before_wrap();
-        let rail = if railed(rest.width()) { RAIL } else { 0.0 };
+        // The rail as wide as its widest name, measured as it is drawn (lit, in bold).
+        let widest = Tab::ALL.iter().map(|t| ui.painter().layout_no_wrap(t.name().to_owned(), egui::FontId::new(13.0, theme::bold()), p.text).size().x).fold(0.0, f32::max);
+        let rail_w = rail_width(widest);
+        let railed = railed(rest.width());
+        let rail = if railed { rail_w + GUTTER } else { 0.0 };
         let column = WIDTH.min(rest.width() - rail - 20.0).max(120.0);
         let left = rest.left() + ((rest.width() - rail - column) / 2.0).max(0.0);
+        let right = left + rail + column;
 
-        // The name and the search box: over the page, not scrolled with it.
-        let head = egui::Rect::from_min_size(pos2(left, rest.top() + 6.0), vec2(rail + column, 40.0));
-        let mut top = ui.new_child(egui::UiBuilder::new().id_salt("settings head").max_rect(head).layout(Layout::right_to_left(Align::Center)));
-        let width = (column * 0.5).clamp(120.0, 280.0);
-        top.add(egui::TextEdit::singleline(&mut self.settings.query).id(search).hint_text("Search settings (Ctrl+F)").desired_width(width).background_color(p.hover));
-        if !self.settings.query.is_empty() && chip(&mut top, "Clear", false) {
-            self.settings.query.clear();
-        }
-        top.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            ui.label(RichText::new("Settings").size(26.0).family(theme::bold()).color(p.text));
-        });
+        // The name and the search box: over the page, not scrolled with it, and held to
+        // the same outer column as the page below, whatever is on it or beside it.
+        let head = egui::Rect::from_min_max(pos2(left, rest.top() + 6.0), pos2(right, rest.top() + 46.0));
+        let search_w = (column * 0.55).clamp(150.0, 300.0).min(right - left);
+        let pill = egui::Rect::from_min_max(pos2(right - search_w, head.top()), pos2(right, head.bottom()));
+        let mut find = ui.new_child(egui::UiBuilder::new().id_salt("settings search").max_rect(pill).layout(Layout::left_to_right(Align::Center)));
+        crate::views::search_field_as(&mut find, &mut self.settings.query, "Search settings (Ctrl+F)", search_w, Some(search));
+        let named = egui::Rect::from_min_max(head.min, pos2((pill.left() - 12.0).max(head.left()), head.bottom()));
+        let mut top = ui.new_child(egui::UiBuilder::new().id_salt("settings head").max_rect(named).layout(Layout::left_to_right(Align::Center)));
+        top.label(RichText::new("Settings").size(26.0).family(theme::bold()).color(p.text));
 
         let has = self.has(&cfg);
         let mut filter = Filter::new(&self.settings.query, &has);
-        let now = (!filter.searching).then_some(self.settings.tab);
+        let lit = (!filter.searching).then_some(self.settings.tab);
         let mut picked = None;
-        let mut y = head.bottom() + 8.0;
-        if rail > 0.0 {
-            let room = egui::Rect::from_min_max(pos2(left, y), pos2(left + RAIL - 18.0, rest.bottom()));
+        let mut y = head.bottom() + 10.0;
+        if railed {
+            let room = egui::Rect::from_min_max(pos2(left, y), pos2(left + rail_w, rest.bottom()));
             let mut bar = ui.new_child(egui::UiBuilder::new().id_salt("settings rail").max_rect(room));
             bar.spacing_mut().item_spacing.y = 2.0;
             for tab in Tab::ALL {
-                if rail_item(&mut bar, tab.name(), now == Some(tab)) {
+                if rail_item(&mut bar, tab.name(), lit == Some(tab)) {
                     picked = Some(tab);
                 }
             }
+            // The hairline between the rail and the page, down the gutter's middle.
+            let x = (left + rail_w + GUTTER / 2.0).round() + 0.5;
+            ui.painter().vline(x, y..=rest.bottom() - 12.0, egui::Stroke::new(1.0, p.border));
         } else {
             let room = egui::Rect::from_min_max(pos2(left, y), pos2(left + column, rest.bottom()));
             let mut bar = ui.new_child(egui::UiBuilder::new().id_salt("settings pills").max_rect(room));
             bar.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
                 for tab in Tab::ALL {
-                    if chip(ui, tab.name(), now == Some(tab)) {
+                    if chip(ui, tab.name(), lit == Some(tab)) {
                         picked = Some(tab);
                     }
                 }
             });
             y = bar.min_rect().bottom() + 6.0;
         }
-        // A tab picked shows that tab: the search is over.
+        // A chapter picked goes to it: the search is over.
         // (What is drawn is worked out again, and drawn again at once: nothing of the
         // search is left on screen until the next thing happens.)
         if let Some(tab) = picked {
@@ -1020,29 +1265,39 @@ impl App {
             filter = Filter::new(&self.settings.query, &has);
             ctx.request_repaint();
         }
-        // What only lasts while its row is on screen ends with it: a clear waiting to
-        // be confirmed, and keys being waited for.
+        // What only lasts while its row is there ends with it: a clear waiting to be
+        // confirmed, and keys being waited for.
         self.settings.keep_to(&filter);
-        if !filter.draws(Row::Global, self.settings.tab) {
+        if !filter.shows(Row::Global) {
             keys::stop_listening();
         }
 
-        // Each tab scrolls on its own, from its top; so does what a search finds.
-        let place = if filter.searching { usize::MAX } else { self.settings.tab as usize };
-        let mut area = egui::ScrollArea::vertical().id_salt(("settings", self.visit, place)).auto_shrink([false, false]);
+        // Every chapter on one page that scrolls; what a search finds scrolls on its own.
+        let mut area = egui::ScrollArea::vertical().id_salt(("settings", self.visit, filter.searching)).auto_shrink([false, false]);
         // `--settings 400` shows the page scrolled that far down, for looking at it.
         if let Some(down) = crate::args::all().skip_while(|a| a != "--settings").nth(1).and_then(|n| n.parse::<f32>().ok()) {
             area = area.vertical_scroll_offset(down);
         }
         let body = egui::Rect::from_min_max(pos2(left + rail, y), rest.max);
         let mut page = ui.new_child(egui::UiBuilder::new().id_salt("settings page").max_rect(body));
-        area.show(&mut page, |ui| {
+        let shown = area.show(&mut page, |ui| {
+            let top = ui.cursor().top();
             ui.vertical(|ui| {
                 ui.set_width(column);
-                self.settings_body(ui, &ctx, &cfg, filter);
+                self.settings_body(ui, &ctx, &cfg, filter, top);
                 ui.add_space(24.0);
             });
         });
+        // The rail lights the chapter being read, or the one jumped to while the page
+        // goes there.
+        if !filter.searching {
+            let (offset, room) = (shown.state.clamped_offset().y, shown.inner_rect.height());
+            let at_end = shown.content_size.y > room + 1.0 && offset >= shown.content_size.y - room - 2.0;
+            self.settings.scrolled(offset, at_end);
+            if self.settings.hold.is_some_and(|h| h.settled.is_none()) {
+                ctx.request_repaint();
+            }
+        }
         ui.advance_cursor_after_rect(rest);
     }
 
@@ -1065,11 +1320,11 @@ impl App {
         }
     }
 
-    fn settings_body(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
-        if !f.searching {
-            self.tab_rows(ui, ctx, cfg, self.settings.tab, f);
-            return;
-        }
+    /// Every chapter under its name, or with words in the search box only the rows they
+    /// find, under the name of the chapter each is in. (`top` is where the page starts,
+    /// for how far down it each chapter is.)
+    fn settings_body(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter, top: f32) {
+        self.settings.marks = [None; 6];
         if f.nothing() {
             let p = theme::pal();
             let mut clear = false;
@@ -1085,12 +1340,19 @@ impl App {
             }
             return;
         }
-        // What was found, under the name of the tab it's on.
+        let mut first = true;
         for tab in Tab::ALL {
-            if f.in_tab(tab) {
-                heading(ui, &tab.name().to_uppercase());
-                self.tab_rows(ui, ctx, cfg, tab, f);
+            if !f.in_tab(tab) {
+                continue;
             }
+            let name = chapter(ui, tab, first);
+            first = false;
+            self.settings.marks[tab as usize] = Some(name.top() - top);
+            if self.settings.jump == Some(tab) {
+                ui.scroll_to_rect(name.expand(8.0), Some(Align::TOP));
+                self.settings.jump = None;
+            }
+            self.tab_rows(ui, ctx, cfg, tab, f);
         }
     }
 
@@ -1106,19 +1368,27 @@ impl App {
     }
 
     fn playback_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
+        if f.any(&[Row::Normalize, Row::Autoplay, Row::Equalizer, Row::Lyrics, Row::Videos, Row::Skips, Row::Offline]) {
+            card(ui, |ui| self.playback_card(ui, ctx, cfg, f));
+        }
+    }
+
+    fn playback_card(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
+        // Off, Normal (-14 LUFS, peaks untouched) or Loud (-11, with a limiter): see `youtube::level_gain`.
         if f.shows(Row::Normalize) {
-            let e = entry(Row::Normalize);
-            row(ui, e.title, e.about, |ui| {
-                if switch(ui, cfg.level_volume) {
-                    youtube::set_levelling(!cfg.level_volume);
-                    config::update(|c| c.level_volume = !cfg.level_volume);
-                }
-            });
+            let level = cfg.level();
+            let mut pick = None;
+            row_wide(ui, entry(Row::Normalize).title, normalize_about(level), |ui| pick = segmented(ui, &NORMALIZE, level_chip(level)));
+            if let Some(at) = pick {
+                let level = LEVELS[at];
+                youtube::set_levelling(level);
+                config::update(|c| c.set_level(level));
+            }
         }
         if f.shows(Row::Autoplay) {
             let e = entry(Row::Autoplay);
             let mut pick = None;
-            row_wide(ui, e.title, e.about, |ui| pick = choice(ui, &AUTOPLAY, autoplay_chip(cfg.autoplay, cfg.reach)));
+            row_wide(ui, e.title, e.about, |ui| pick = segmented(ui, &AUTOPLAY, autoplay_chip(cfg.autoplay, cfg.reach)));
             if let Some(chip) = pick {
                 let (on, reach) = autoplay_from(chip, cfg.reach);
                 config::update(|c| (c.autoplay, c.reach) = (on, reach));
@@ -1131,7 +1401,7 @@ impl App {
         if f.shows(Row::Lyrics) {
             let e = entry(Row::Lyrics);
             let mut pick = None;
-            row_wide(ui, e.title, e.about, |ui| pick = choice(ui, &LYRICS, lyrics_chip(self.show_lyrics, self.lyric_words)));
+            row_wide(ui, e.title, e.about, |ui| pick = segmented(ui, &LYRICS, lyrics_chip(self.show_lyrics, self.lyric_words)));
             if let Some(chip) = pick {
                 (self.show_lyrics, self.lyric_words) = lyrics_from(chip, self.lyric_words);
                 let (on, words) = (self.show_lyrics, self.lyric_words);
@@ -1142,7 +1412,7 @@ impl App {
             let e = entry(Row::Videos);
             let mut video = None;
             row_cost(ui, e.title, Cost::High, e.about, |ui| {
-                video = choice(ui, &["Always", "When focused", "Off"], if !self.video_on { 2 } else if self.video_focus { 1 } else { 0 });
+                video = segmented(ui, &["Always", "When focused", "Off"], if !self.video_on { 2 } else if self.video_focus { 1 } else { 0 });
             });
             if let Some(at) = video {
                 (self.video_on, self.video_focus) = (at != 2, at == 1);
@@ -1172,7 +1442,21 @@ impl App {
     }
 
     fn appearance_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
-        use crate::scenes::{DEFAULT, LOOKS, OFF, place};
+        if f.any(&[Row::Theme, Row::Wallpaper, Row::Font, Row::Size]) {
+            card(ui, |ui| self.look_rows(ui, ctx, cfg, f));
+        }
+        // Every visualizer row together: the look, where it shows, and its colors.
+        if f.any(&[Row::VizStyle, Row::VizAcross, Row::VizBar, Row::VizColors]) {
+            sub(ui, "Visualizers");
+            card(ui, |ui| self.visualizer_rows(ui, cfg, f));
+        }
+        if f.shows(Row::LowPower) {
+            card(ui, |ui| self.low_power_row(ui));
+        }
+    }
+
+    /// The theme, the wallpaper behind it, the font and the size.
+    fn look_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
         if f.shows(Row::Theme) {
             let mut theme_picked = None;
             // Clear's glass needs Windows 11; elsewhere the hint says what it shows instead.
@@ -1220,11 +1504,10 @@ impl App {
                 }
             });
         }
+    }
 
-        // Every visualizer row together: the look, where it shows, and its colors.
-        if f.any(&[Row::VizStyle, Row::VizAcross, Row::VizBar, Row::VizColors]) {
-            sub(ui, "Visualizers");
-        }
+    fn visualizer_rows(&mut self, ui: &mut Ui, cfg: &config::Config, f: Filter) {
+        use crate::scenes::{LOOKS, OFF, place};
         if f.shows(Row::VizStyle) {
             let e = entry(Row::VizStyle);
             let mut look = None;
@@ -1295,15 +1578,17 @@ impl App {
                 }
             }
         }
+    }
 
-        // Everything that costs the computer something, off together; off again, back
-        // as it comes. (On only while each of them is off: one turned back on by hand
-        // leaves this off.)
-        if f.shows(Row::LowPower) {
+    /// Everything that costs the computer something, off together; off again, back
+    /// as it comes. (On only while each of them is off: one turned back on by hand
+    /// leaves this off.)
+    fn low_power_row(&mut self, ui: &mut Ui) {
+        use crate::scenes::{DEFAULT, OFF};
+        {
             let e = entry(Row::LowPower);
             let light = low_power(self.video_on, self.viz_style == OFF, self.bar_viz, self.calm);
             let mut flip = false;
-            ui.add_space(10.0);
             row(ui, e.title, e.about, |ui| flip = switch(ui, light));
             if flip {
                 let light = !light;
@@ -1383,6 +1668,16 @@ impl App {
     }
 
     fn library_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
+        if f.any(&[Row::Folders, Row::Import, Row::Hidden, Row::NotInterested, Row::Downloads]) {
+            card(ui, |ui| self.library_card(ui, ctx, cfg, f));
+        }
+        if f.any(&[Row::SongCache, Row::CacheFull, Row::ClearCache]) {
+            sub(ui, "Storage");
+            card(ui, |ui| self.storage_rows(ui, cfg, f));
+        }
+    }
+
+    fn library_card(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
         let p = theme::pal();
         if f.shows(Row::Folders) {
             self.folder_rows(ui, ctx, cfg);
@@ -1462,10 +1757,10 @@ impl App {
                 }
             });
         }
+    }
 
-        if f.any(&[Row::SongCache, Row::CacheFull, Row::ClearCache]) {
-            sub(ui, "Storage");
-        }
+    /// The song cache: how big, what goes when it is full, and clearing it.
+    fn storage_rows(&mut self, ui: &mut Ui, cfg: &config::Config, f: Filter) {
         let size = |bytes: u64| if bytes < 1_000_000_000 { format!("{} MB", bytes / 1_000_000) } else { format!("{:.1} GB", bytes as f64 / 1e9) };
         if f.shows(Row::SongCache) {
             let held = crate::bank::held();
@@ -1511,7 +1806,6 @@ impl App {
                 None => format!("Cached songs, or saved covers, lyrics and pages ({:.0} MB). Saved and liked songs stay.", crate::art::disk_bytes() as f64 / 1e6),
             };
             let mut press = None;
-            ui.add_space(6.0);
             row_wide(ui, entry(Row::ClearCache).title, &about, |ui| {
                 press = match waiting {
                     None => chips(ui, &[("Clear all but saved", false), ("Clear covers & lyrics", false)]).map(|at| Press::Ask(if at == 0 { Clear::Songs } else { Clear::Covers })),
@@ -1546,130 +1840,80 @@ impl App {
     }
 
     fn connection_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
+        // Your name and picture: one row (a search for either shows both).
         if f.any(&[Row::Name, Row::Picture]) {
             sub(ui, "Profile");
+            card(ui, |ui| self.profile_row(ui, cfg));
         }
-        // (Empty, the name is Spotify's, or the Windows account's without it.)
-        if f.shows(Row::Name) {
-            let e = entry(Row::Name);
-            let mut named = None;
-            row(ui, e.title, e.about, |ui| named = field(ui, "profile-name", &cfg.profile_name, &self.profile_name(), false));
-            if let Some(name) = named {
-                config::update(|c| c.profile_name = name);
-            }
-        }
-        // The picture beside the name, here and in a listening party.
-        if f.shows(Row::Picture) {
-            let e = entry(Row::Picture);
-            let pictured = crate::profile::picture().is_some();
-            let mut pick = None;
-            row(ui, e.title, e.about, |ui| {
-                if chip(ui, if pictured { "Change" } else { "Pick a picture" }, !pictured) {
-                    pick = Some(true);
-                }
-                if pictured && chip(ui, "Remove", false) {
-                    pick = Some(false);
-                }
-            });
-            if let Some(pick) = pick {
-                self.pick_picture(ui.ctx(), pick);
-            }
-        }
-
-        if f.any(&[Row::ShareStats, Row::Showcase, Row::Reactions, Row::StatsFields]) {
+        // What the stats card shows is under "Share stats" while stats are shared in
+        // parties; with only the Discord widget connected, under the widget.
+        let sharing = cfg.party_stats.on;
+        if f.any(&[Row::ShareStats, Row::Showcase, Row::Reactions]) || (sharing && f.shows(Row::StatsFields)) {
             sub(ui, "Listening parties");
+            card(ui, |ui| self.party_rows(ui, cfg, f));
         }
-        self.party_rows(ui, cfg, f);
-
-        if f.any(&[Row::Spotify, Row::SpotifyDevices, Row::Discord, Row::DiscordWidget, Row::SoundCloud, Row::LastFm]) {
+        if f.any(&[Row::Spotify, Row::SpotifyDevices, Row::Discord, Row::DiscordWidget, Row::SoundCloud]) || (!sharing && f.shows(Row::StatsFields)) {
             sub(ui, "Services");
+            card(ui, |ui| self.service_rows(ui, cfg, f));
         }
-        if f.shows(Row::Spotify) {
-            let about = if self.no_spotify { entry(Row::Spotify).about.to_owned() } else { format!("Signed in as {}.", self.user) };
-            let mut out = false;
-            row(ui, entry(Row::Spotify).title, &about, |ui| out = chip(ui, if self.no_spotify { "Connect" } else { "Sign out" }, self.no_spotify));
-            if out {
-                self.sign_out();
+        // Last.fm, folded under "More services" until it is set up or opened; a search
+        // that finds it shows it either way.
+        if f.shows(Row::LastFm) {
+            let configured = !cfg.lastfm_key.is_empty() || !cfg.lastfm_user.is_empty();
+            let open = f.searching || more_open(self.settings.more_services, configured);
+            if f.searching {
+                sub(ui, "More services");
+            } else if fold(ui, "More services", "Last.fm", open) {
+                self.settings.more_services = Some(!open);
+            }
+            if open {
+                card(ui, |ui| self.lastfm_rows(ui, ctx, cfg));
             }
         }
-        // Spotify's recently played, kept in the stats each time Home is made (see
-        // `stats::keep_recent`): only there with Spotify connected (see `present`).
-        if f.shows(Row::SpotifyDevices) {
-            let e = entry(Row::SpotifyDevices);
-            ui.indent("spotify devices", |ui| {
-                row(ui, e.title, e.about, |ui| {
-                    if switch(ui, cfg.keep_spotify_recent) {
-                        config::update(|c| c.keep_spotify_recent = !cfg.keep_spotify_recent);
+    }
+
+    /// Your name and picture on one row: the picture as it is shown, round, beside
+    /// the name to type and the buttons to change or remove the picture. (Empty, the
+    /// name is Spotify's, or the Windows account's without it.)
+    fn profile_row(&mut self, ui: &mut Ui, cfg: &config::Config) {
+        let p = theme::pal();
+        let picture = crate::profile::picture();
+        let shown = self.profile_name();
+        let (mut named, mut pick) = (None, None);
+        let carded = row_start(ui);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            let (face, _) = ui.allocate_exact_size(vec2(52.0, 52.0), Sense::hover());
+            crate::views::face(ui, face, &shown, picture.as_ref());
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                name_line(ui, "Your name and picture", None);
+                ui.label(RichText::new(keep_last_words(entry(Row::Name).about)).size(11.5).color(p.dim));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    named = field(ui, "profile-name", &cfg.profile_name, &shown, false);
+                    if chip(ui, if picture.is_some() { "Change" } else { "Pick a picture" }, picture.is_none()) {
+                        pick = Some(true);
+                    }
+                    if picture.is_some() && chip(ui, "Remove", false) {
+                        pick = Some(false);
                     }
                 });
             });
+        });
+        row_end(ui, carded);
+        if let Some(name) = named {
+            config::update(|c| c.profile_name = name);
         }
-        if f.shows(Row::Discord) {
-            let linked = crate::discord::LINKED.load(Ordering::Relaxed);
-            let about = match (cfg.discord, linked) {
-                (false, _) => entry(Row::Discord).about,
-                (true, true) => "Connected. Friends can't see it? Discord → Activity Privacy → Share my activity.",
-                (true, false) => "Waiting for Discord to open on this PC.",
-            };
-            let mut pick = None;
-            row_wide(ui, entry(Row::Discord).title, about, |ui| pick = choice(ui, &DISCORD, discord_chip(cfg.discord, cfg.discord_browsing)));
-            if let Some(chip) = pick {
-                let (on, browsing) = discord_from(chip, cfg.discord_browsing);
-                config::update(|c| (c.discord, c.discord_browsing) = (on, browsing));
-            }
-        }
-        // Stats on the Discord profile, only for those who connect it (see `discord_link`).
-        if f.shows(Row::DiscordWidget) {
-            let (about, connected) = crate::discord_link::about();
-            let mut pressed = false;
-            row(ui, entry(Row::DiscordWidget).title, &about, |ui| pressed = chip(ui, if connected { "Disconnect" } else { "Connect" }, !connected));
-            match (pressed, connected) {
-                (true, true) => crate::discord_link::disconnect(),
-                (true, false) => crate::discord_link::connect(),
-                _ => {}
-            }
-        }
-        if f.shows(Row::SoundCloud) {
-            let e = entry(Row::SoundCloud);
-            let named = !cfg.soundcloud_user.is_empty();
-            let (mut sound, mut drawer) = (None, false);
-            row(ui, e.title, e.about, |ui| {
-                sound = field(ui, "sc-user", &cfg.soundcloud_user, "profile name or link", false);
-                if named {
-                    drawer = chip(ui, "Private token\u{2026}", self.settings.sc_token);
-                }
-            });
-            if drawer {
-                self.settings.sc_token = !self.settings.sc_token;
-            }
-            if let Some(text) = sound {
-                match youtube::sound_profile(&text) {
-                    Some(_) | None if text.is_empty() => config::update(|c| c.soundcloud_user.clear()),
-                    Some(name) => config::update(|c| c.soundcloud_user = name),
-                    None => self.toast = Some((std::time::Instant::now(), "That is not a SoundCloud profile name or link".into())),
-                }
-                (self.sc_asked, self.sc_cards) = (false, Vec::new());
-            }
-            // For the few with private likes: the token, right under the name it goes with.
-            if named && self.settings.sc_token {
-                let mut token = None;
-                ui.indent("sc token", |ui| {
-                    row(ui, "Private token", "For private likes and playlists: the oauth_token cookie from soundcloud.com.", |ui| token = field(ui, "sc-token", &cfg.soundcloud_token, "optional", true));
-                });
-                if let Some(text) = token {
-                    config::update(|c| c.soundcloud_token = text);
-                    (self.sc_asked, self.sc_cards) = (false, Vec::new());
-                }
-            }
-        }
-        if f.shows(Row::LastFm) {
-            self.lastfm_rows(ui, ctx, cfg);
+        if let Some(pick) = pick {
+            self.pick_picture(ui.ctx(), pick);
         }
     }
 
     /// Listening parties: sharing one's stats with friends in one (see `member_stats`),
-    /// the playlist shown on the card, reactions, and what the card shows: the same
-    /// choice as on the Discord widget, so it is made once.
+    /// and under it the playlist shown on the card and what the card shows (the same
+    /// choice as on the Discord widget, so it is made once); then reactions.
     fn party_rows(&mut self, ui: &mut Ui, cfg: &config::Config, f: Filter) {
         let sharing = cfg.party_stats.on;
         if f.shows(Row::ShareStats) {
@@ -1717,6 +1961,9 @@ impl App {
                     config::update(move |c| c.party_stats.showcase = pick);
                 }
             }
+            if f.shows(Row::StatsFields) {
+                ui.indent("stats fields", |ui| self.stats_fields_row(ui, true));
+            }
         }
         // (Also under the reaction picker, in a party.)
         if f.shows(Row::Reactions) {
@@ -1728,33 +1975,138 @@ impl App {
                 }
             });
         }
-        if f.shows(Row::StatsFields) {
-            // (The widget: connected, so the same choice shows there.)
-            let widget = crate::discord::available() && crate::discord_link::READY && crate::discord_link::about().1;
-            let about = match (sharing, widget) {
-                (true, true) => "On your stats card in parties and your Discord widget. Discord follows within ten minutes.",
-                (true, false) => entry(Row::StatsFields).about,
-                _ => "On your Discord widget. A change goes to Discord within ten minutes.",
-            };
-            let mut flip = false;
-            row(ui, entry(Row::StatsFields).title, about, |ui| flip = chip(ui, if self.settings.stats_fields { "Done" } else { "Choose\u{2026}" }, self.settings.stats_fields));
-            if flip {
-                self.settings.stats_fields = !self.settings.stats_fields;
-            }
-            if self.settings.stats_fields {
-                ui.indent("stats fields", |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
-                        // (The top playlist is only the widget's: the card has the one showcased.)
-                        for (item, name) in crate::discord_link::ITEMS.into_iter().filter(|(item, _)| widget || *item != "top_playlist") {
-                            let on = crate::discord_link::shown(item);
-                            if chip(ui, name, on) {
-                                crate::discord_link::show(item, !on);
-                            }
+    }
+
+    /// What the stats card shows (`sharing` in parties) and the Discord widget too,
+    /// when it is connected: one choice for both.
+    fn stats_fields_row(&mut self, ui: &mut Ui, sharing: bool) {
+        // (The widget: connected, so the same choice shows there.)
+        let widget = crate::discord::available() && crate::discord_link::READY && crate::discord_link::about().1;
+        let about = match (sharing, widget) {
+            (true, true) => "On your stats card in parties and your Discord widget. Discord follows within ten minutes.",
+            (true, false) => entry(Row::StatsFields).about,
+            _ => "On your Discord widget. A change goes to Discord within ten minutes.",
+        };
+        let mut flip = false;
+        row(ui, entry(Row::StatsFields).title, about, |ui| flip = chip(ui, if self.settings.stats_fields { "Done" } else { "Choose\u{2026}" }, self.settings.stats_fields));
+        if flip {
+            self.settings.stats_fields = !self.settings.stats_fields;
+        }
+        if self.settings.stats_fields {
+            ui.indent("stats fields chips", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+                    // (The top playlist is only the widget's: the card has the one showcased.)
+                    for (item, name) in crate::discord_link::ITEMS.into_iter().filter(|(item, _)| widget || *item != "top_playlist") {
+                        let on = crate::discord_link::shown(item);
+                        if chip(ui, name, on) {
+                            crate::discord_link::show(item, !on);
                         }
-                    });
+                    }
                 });
-                ui.add_space(4.0);
+            });
+            ui.add_space(8.0);
+        }
+    }
+
+    /// Spotify, Discord with its widget under it, and SoundCloud.
+    fn service_rows(&mut self, ui: &mut Ui, cfg: &config::Config, f: Filter) {
+        if f.shows(Row::Spotify) {
+            let about = if self.no_spotify { entry(Row::Spotify).about.to_owned() } else { signed_in(&self.user) };
+            let mut out = false;
+            row(ui, entry(Row::Spotify).title, &about, |ui| out = chip(ui, if self.no_spotify { "Connect" } else { "Sign out" }, false));
+            if out {
+                self.sign_out();
+            }
+        }
+        // Spotify's recently played, kept in the stats each time Home is made (see
+        // `stats::keep_recent`): only there with Spotify connected (see `present`).
+        if f.shows(Row::SpotifyDevices) {
+            let e = entry(Row::SpotifyDevices);
+            ui.indent("spotify devices", |ui| {
+                row(ui, e.title, e.about, |ui| {
+                    if switch(ui, cfg.keep_spotify_recent) {
+                        config::update(|c| c.keep_spotify_recent = !cfg.keep_spotify_recent);
+                    }
+                });
+            });
+        }
+        if f.shows(Row::Discord) {
+            let linked = crate::discord::LINKED.load(Ordering::Relaxed);
+            let about = match (cfg.discord, linked) {
+                (false, _) => entry(Row::Discord).about,
+                (true, true) => "Connected. Friends can't see it? Discord → Activity Privacy → Share my activity.",
+                (true, false) => "Waiting for Discord to open on this PC.",
+            };
+            let mut pick = None;
+            row_wide(ui, entry(Row::Discord).title, about, |ui| pick = segmented(ui, &DISCORD, discord_chip(cfg.discord, cfg.discord_browsing)));
+            if let Some(chip) = pick {
+                let (on, browsing) = discord_from(chip, cfg.discord_browsing);
+                config::update(|c| (c.discord, c.discord_browsing) = (on, browsing));
+            }
+        }
+        // Stats on the Discord profile, only for those who connect it (see
+        // `discord_link`): under Discord's own row, with what it shows when stats
+        // aren't shared in parties.
+        let fields = !cfg.party_stats.on && f.shows(Row::StatsFields);
+        if f.shows(Row::DiscordWidget) || fields {
+            ui.indent("discord widget", |ui| {
+                if f.shows(Row::DiscordWidget) {
+                    let (about, connected) = crate::discord_link::about();
+                    let mut pressed = false;
+                    row(ui, entry(Row::DiscordWidget).title, &about, |ui| pressed = chip(ui, if connected { "Disconnect" } else { "Connect" }, false));
+                    match (pressed, connected) {
+                        (true, true) => crate::discord_link::disconnect(),
+                        (true, false) => crate::discord_link::connect(),
+                        _ => {}
+                    }
+                }
+                if fields {
+                    self.stats_fields_row(ui, false);
+                }
+            });
+        }
+        if f.shows(Row::SoundCloud) {
+            let e = entry(Row::SoundCloud);
+            let named = !cfg.soundcloud_user.is_empty();
+            let (mut sound, mut drawer) = (None, false);
+            row(ui, e.title, &soundcloud_about(&cfg.soundcloud_user), |ui| {
+                sound = field(ui, "sc-user", &cfg.soundcloud_user, "profile name or link", false);
+                if named {
+                    drawer = chip(ui, "Private token\u{2026}", self.settings.sc_token);
+                }
+            });
+            if drawer {
+                self.settings.sc_token = !self.settings.sc_token;
+            }
+            // Said what became of it: saved under the name its links have, taken away,
+            // or not a profile at all.
+            if let Some(text) = sound {
+                let said = match youtube::sound_profile(&text) {
+                    Some(_) | None if text.is_empty() => {
+                        config::update(|c| c.soundcloud_user.clear());
+                        "SoundCloud profile removed".to_owned()
+                    }
+                    Some(name) => {
+                        let said = format!("SoundCloud profile saved: {name}");
+                        config::update(|c| c.soundcloud_user = name);
+                        said
+                    }
+                    None => "That is not a SoundCloud profile name or link".to_owned(),
+                };
+                self.toast = Some((std::time::Instant::now(), said));
+                (self.sc_asked, self.sc_cards) = (false, Vec::new());
+            }
+            // For the few with private likes: the token, right under the name it goes with.
+            if named && self.settings.sc_token {
+                let mut token = None;
+                ui.indent("sc token", |ui| {
+                    row(ui, "Private token", "For private likes and playlists: the oauth_token cookie from soundcloud.com.", |ui| token = field(ui, "sc-token", &cfg.soundcloud_token, "optional", true));
+                });
+                if let Some(text) = token {
+                    config::update(|c| c.soundcloud_token = text);
+                    (self.sc_asked, self.sc_cards) = (false, Vec::new());
+                }
             }
         }
     }
@@ -1829,6 +2181,14 @@ impl App {
     }
 
     fn shortcut_rows(&mut self, ui: &mut Ui, cfg: &config::Config, f: Filter) {
+        if f.any(&[Row::MediaKeys, Row::Global, Row::AllShortcuts]) {
+            card(ui, |ui| self.shortcut_card(ui, cfg, f));
+        } else {
+            keys::stop_listening();
+        }
+    }
+
+    fn shortcut_card(&mut self, ui: &mut Ui, cfg: &config::Config, f: Filter) {
         if f.shows(Row::MediaKeys) {
             let e = entry(Row::MediaKeys);
             row(ui, e.title, e.about, |ui| {
@@ -1944,38 +2304,44 @@ impl App {
     }
 
     fn update_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter) {
-        let p = theme::pal();
         let state = update::state();
-        if f.shows(Row::Version) {
-            self.version_row(ui, &state);
-        }
-        if f.shows(Row::UpdateAuto) {
-            let e = entry(Row::UpdateAuto);
-            row(ui, e.title, e.about, |ui| {
-                if switch(ui, cfg.update_auto) {
-                    let on = !cfg.update_auto;
-                    config::update(|c| c.update_auto = on);
+        if f.any(&[Row::Version, Row::UpdateAuto]) {
+            card(ui, |ui| {
+                if f.shows(Row::Version) {
+                    self.version_row(ui, &state);
+                }
+                if f.shows(Row::UpdateAuto) {
+                    let e = entry(Row::UpdateAuto);
+                    row(ui, e.title, e.about, |ui| {
+                        if switch(ui, cfg.update_auto) {
+                            let on = !cfg.update_auto;
+                            config::update(|c| c.update_auto = on);
+                        }
+                    });
                 }
             });
         }
 
-        // Advanced: folded until asked for, and in a search open whenever it holds a match.
+        // Advanced: folded at the foot of the page until asked for, and in a search
+        // open whenever it holds a match.
         if f.searching {
             if f.advanced(false) {
                 sub(ui, "Advanced");
             }
         } else {
             let open = self.settings.advanced;
-            let mut flip = false;
             ui.add_space(12.0);
-            row(ui, "Advanced", "Audio delay, early and older versions, tokens, and where noobify keeps its files.", |ui| flip = chip(ui, if open { "Hide" } else { "Show" }, open));
-            if flip {
+            if fold(ui, "Advanced", "Audio delay, older versions, tokens and files", open) {
                 self.settings.advanced = !open;
             }
         }
-        if !f.advanced(self.settings.advanced) {
-            return;
+        if f.advanced(self.settings.advanced) {
+            card(ui, |ui| self.advanced_rows(ui, ctx, cfg, f, &state));
         }
+    }
+
+    fn advanced_rows(&mut self, ui: &mut Ui, ctx: &egui::Context, cfg: &config::Config, f: Filter, state: &update::State) {
+        let p = theme::pal();
         if f.shows(Row::AudioDelay) {
             let e = entry(Row::AudioDelay);
             row(ui, e.title, e.about, |ui| {
@@ -2008,7 +2374,7 @@ impl App {
             });
         }
         if f.shows(Row::Older) {
-            older_versions(ui, ctx, &state);
+            older_versions(ui, ctx, state);
         }
         if f.shows(Row::OwnSpotify) {
             let mut own = None;
@@ -2261,7 +2627,9 @@ mod tests {
     #[test]
     fn choices_that_leave_the_words_no_room_go_under_them() {
         // A narrow window: always under.
-        assert!(stacks(600.0, 0.0));
+        assert!(stacks(580.0, 0.0));
+        // An indented row in a card at full width (the page less its padding): beside.
+        assert!(!stacks(620.0, 200.0));
         // Wide, with a small control (a switch): beside.
         assert!(!stacks(900.0, 44.0));
         // Wide, but seven chips taking nearly all of it (the stats row): under, so its
@@ -2288,7 +2656,9 @@ mod tests {
         for tab in Tab::ALL {
             assert!(ROWS.iter().any(|e| e.tab == tab), "{tab:?}");
         }
-        assert_eq!(Tab::ALL.map(Tab::name), ["Playback", "Appearance", "Library & Storage", "Connections & Parties", "Shortcuts", "Updates & About"]);
+        assert_eq!(Tab::ALL.map(Tab::name), ["Playback", "Appearance", "Library", "Connections", "Shortcuts", "Updates"]);
+        // One word each, so the rail never cuts one off.
+        assert!(Tab::ALL.iter().all(|t| !t.name().contains(' ')));
     }
 
     /// Where the approved map puts the rows that moved.
@@ -2475,12 +2845,12 @@ mod tests {
         assert_eq!(WALLPAPER[wallpaper_chip(true, true)], "Moving + beat");
     }
 
-    /// "Confirm clear?" is never left armed for later: another tab picked, or a search
-    /// that hides its row, forgets what was waiting.
+    /// "Confirm clear?" is never left armed for later: a chapter picked on the rail, or
+    /// a search that hides its row, forgets what was waiting.
     #[test]
     fn a_clear_waiting_to_be_confirmed_ends_with_its_row_off_screen() {
         let armed = || Page { tab: Tab::Library, clearing: Some(Clear::Songs), ..Default::default() };
-        // Its row on screen: still waiting, on its tab or found by a search from another.
+        // Its row there: still waiting, on the page or found by a search.
         let mut page = armed();
         page.keep_to(&Filter::new("", &all()));
         assert_eq!(page.clearing, Some(Clear::Songs));
@@ -2490,22 +2860,171 @@ mod tests {
         // A search that doesn't find it.
         page.keep_to(&Filter::new("autoplay", &all()));
         assert_eq!(page.clearing, None);
-        // Another tab picked: nothing waiting, and the search over.
+        // A chapter picked: nothing waiting, and the search over.
         let mut page = Page { query: "cache".into(), ..armed() };
         page.pick(Tab::Playback);
         assert_eq!((page.tab, page.query.as_str(), page.clearing), (Tab::Playback, "", None));
-        // Even its own tab picked again (out of a search) starts unarmed.
+        // Even its own chapter picked again (out of a search) starts unarmed.
         let mut page = armed();
         page.pick(Tab::Library);
         assert_eq!(page.clearing, None);
-        // On another tab with nothing searched for, its row isn't on screen.
-        let mut page = Page { tab: Tab::Playback, ..armed() };
-        page.keep_to(&Filter::new("", &all()));
-        assert_eq!(page.clearing, None);
-        // (The same tells when the keys being waited for are let go.)
-        let none = Filter::new("", &all());
-        assert!(none.draws(Row::Global, Tab::Shortcuts) && !none.draws(Row::Global, Tab::Playback));
-        assert!(Filter::new("hotkey", &all()).draws(Row::Global, Tab::Playback) && !Filter::new("cache", &all()).draws(Row::Global, Tab::Shortcuts));
+        // (The same tells when the keys being waited for are let go: whenever the
+        // search leaves their row out.)
+        assert!(Filter::new("", &all()).shows(Row::Global) && Filter::new("hotkey", &all()).shows(Row::Global));
+        assert!(!Filter::new("cache", &all()).shows(Row::Global));
+    }
+
+    /// Every chapter is on one page: with nothing searched for, each has rows drawn;
+    /// a search draws only the chapters it finds something in.
+    #[test]
+    fn every_chapter_is_on_the_page_and_a_search_keeps_to_what_it_finds() {
+        let page = Filter::new("", &all());
+        assert!(Tab::ALL.iter().all(|t| page.in_tab(*t)));
+        // Even with nothing set up, every chapter has rows.
+        let bare = Filter::new("", &Has::default());
+        assert!(Tab::ALL.iter().all(|t| bare.in_tab(*t)));
+        let found = Filter::new("scrobble", &all());
+        assert_eq!(Tab::ALL.into_iter().filter(|t| found.in_tab(*t)).collect::<Vec<_>>(), [Tab::Connections]);
+        assert!(found.shows(Row::LastFm) && !found.shows(Row::Spotify));
+    }
+
+    /// A chapter picked on the rail: the search is cleared, the page goes to it, and it
+    /// stays lit on the way there and once there, until the page is scrolled from it.
+    #[test]
+    fn a_chapter_picked_is_gone_to_and_stays_lit_until_scrolled_from() {
+        let mut page = Page { query: "theme".into(), ..Default::default() };
+        page.marks = [Some(0.0), Some(600.0), Some(1500.0), Some(2200.0), Some(3200.0), Some(3600.0)];
+        page.pick(Tab::Shortcuts);
+        assert_eq!((page.jump, page.query.as_str(), page.tab), (Some(Tab::Shortcuts), "", Tab::Shortcuts));
+        // On the way, through other chapters, it is the one lit.
+        for offset in [0.0, 400.0, 1200.0, 2400.0, 3000.0] {
+            page.scrolled(offset, false);
+            assert_eq!(page.tab, Tab::Shortcuts, "{offset}");
+        }
+        // At rest at the end of the page (where Updates is the last chapter), still it.
+        page.scrolled(3100.0, true);
+        page.scrolled(3100.0, true);
+        page.scrolled(3100.0, true);
+        assert_eq!(page.tab, Tab::Shortcuts);
+        assert!(page.hold.is_some_and(|h| h.settled == Some(3100.0)));
+        // Scrolled from there by the listener: the chapter being read again.
+        page.scrolled(1600.0, false);
+        assert_eq!((page.tab, page.hold), (Tab::Library, None));
+        // Opening the page again forgets where it was going.
+        page.pick(Tab::Updates);
+        page.opened(3);
+        assert_eq!((page.jump, page.hold), (None, None));
+    }
+
+    /// The rail lights the chapter whose name is at the top of the page or above it,
+    /// and the last chapter at the end of the page.
+    #[test]
+    fn the_rail_lights_the_chapter_being_read() {
+        let marks = [Some(0.0), Some(600.0), Some(1500.0), Some(2200.0), Some(3200.0), Some(3600.0)];
+        assert_eq!(spied(&marks, 0.0, false), Tab::Playback);
+        assert_eq!(spied(&marks, 560.0, false), Tab::Appearance);
+        assert_eq!(spied(&marks, 599.0, false), Tab::Appearance);
+        assert_eq!(spied(&marks, 1400.0, false), Tab::Appearance);
+        assert_eq!(spied(&marks, 1460.0, false), Tab::Library);
+        assert_eq!(spied(&marks, 3300.0, false), Tab::Shortcuts);
+        assert_eq!(spied(&marks, 3300.0, true), Tab::Updates);
+        // Chapters not drawn (a search) are never lit.
+        let some = [None, None, Some(0.0), None, Some(400.0), None];
+        assert_eq!(spied(&some, 0.0, false), Tab::Library);
+        assert_eq!(spied(&some, 0.0, true), Tab::Shortcuts);
+        assert_eq!(spied(&[None; 6], 0.0, false), Tab::Playback);
+    }
+
+    /// A hold settles only once the page has stopped, and lets go once it moves on.
+    #[test]
+    fn a_jump_settles_when_the_page_stops_and_ends_when_it_moves() {
+        let start = Some(Hold { tab: Tab::Library, settled: None, frames: 0 });
+        // Not moving yet on the first frames: still on its way.
+        let mut hold = start;
+        for _ in 0..3 {
+            hold = hold_step(hold, 0.0, 0.0);
+            assert!(hold.is_some_and(|h| h.settled.is_none()));
+        }
+        // Stopped: settled where it is.
+        hold = hold_step(hold, 0.0, 0.0);
+        assert_eq!(hold.and_then(|h| h.settled), Some(0.0));
+        // A hair of movement keeps it; a scroll lets go.
+        assert!(hold_step(hold, 0.0, 0.5).is_some());
+        assert_eq!(hold_step(hold, 0.0, 40.0), None);
+        assert_eq!(hold_step(None, 0.0, 10.0), None);
+    }
+
+    #[test]
+    fn the_rail_is_as_wide_as_its_widest_name_and_some() {
+        for widest in [40.0f32, 77.3, 120.0, 180.5] {
+            let w = rail_width(widest);
+            assert!(w >= widest + 2.0 * RAIL_PAD && w < widest + 2.0 * RAIL_PAD + 1.0, "{widest}: {w}");
+        }
+    }
+
+    /// Spotify's row says who is signed in, and only that someone is when Spotify gave
+    /// no name: never "Signed in as ."
+    #[test]
+    fn signed_in_without_a_name_says_only_signed_in() {
+        assert_eq!(signed_in("Ana"), "Signed in as Ana.");
+        for none in ["", "  "] {
+            assert_eq!(signed_in(none), "Signed in.");
+        }
+        assert!(!signed_in("").contains("as ."));
+    }
+
+    /// "More services" (Last.fm) is folded until set up, open once it is, and as left
+    /// when opened or closed by hand; a search for it shows it, folded or not.
+    #[test]
+    fn more_services_opens_by_itself_only_when_set_up() {
+        assert!(!more_open(None, false));
+        assert!(more_open(None, true));
+        assert!(more_open(Some(true), false) && !more_open(Some(false), true));
+        assert!(Filter::new("lastfm", &Has::default()).shows(Row::LastFm));
+        // Opening the page again forgets a hand-made choice.
+        let mut page = Page { more_services: Some(false), ..Default::default() };
+        page.opened(1);
+        assert_eq!(page.more_services, None);
+    }
+
+    /// What the stats card shows is drawn under "Share stats" while sharing, and under
+    /// the Discord widget otherwise: so its row is there in either case.
+    #[test]
+    fn stats_fields_go_under_share_stats_or_the_widget() {
+        let sharing = Has { sharing: true, widget: false, ..all() };
+        assert!(Filter::new("", &sharing).shows(Row::StatsFields) && Filter::new("", &sharing).shows(Row::Showcase));
+        let widget_only = Has { sharing: false, widget: true, ..all() };
+        assert!(Filter::new("", &widget_only).shows(Row::StatsFields) && !Filter::new("", &widget_only).shows(Row::Showcase));
+    }
+
+    /// Volume normalization's three segments, in order, each its level, and what it says.
+    #[test]
+    fn normalization_is_off_normal_or_loud() {
+        use config::Level;
+        assert_eq!(NORMALIZE, ["Off", "Normal", "Loud"]);
+        for (at, level) in [Level::Off, Level::Normal, Level::Loud].into_iter().enumerate() {
+            assert_eq!(level_chip(level), at);
+            assert_eq!(LEVELS[at], level);
+            assert!(normalize_about(level).split_whitespace().count() <= 15);
+        }
+        assert_eq!(config::Config::default().level(), Level::Normal);
+        assert_eq!(NORMALIZE[level_chip(config::Config::default().level())], "Normal");
+    }
+
+    /// SoundCloud's row says which profile is saved.
+    #[test]
+    fn soundcloud_says_which_profile_is_saved() {
+        assert_eq!(soundcloud_about(""), entry(Row::SoundCloud).about);
+        assert!(soundcloud_about("someone").contains("someone"));
+    }
+
+    /// A line of words that wraps never leaves its last word alone.
+    #[test]
+    fn the_last_two_words_are_held_together() {
+        assert_eq!(keep_last_words("When your queue ends, keeps going with songs like the last one."), "When your queue ends, keeps going with songs like the last\u{a0}one.");
+        assert_eq!(keep_last_words("Two words"), "Two words");
+        assert_eq!(keep_last_words("One"), "One");
+        assert_eq!(keep_last_words(""), "");
     }
 
     #[test]
@@ -2588,7 +3107,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tabs_are_a_rail_from_780_wide_and_pills_under_it() {
+    fn the_chapters_are_a_rail_from_780_wide_and_pills_under_it() {
         assert!(railed(780.0) && railed(1400.0));
         assert!(!railed(779.0) && !railed(400.0));
     }

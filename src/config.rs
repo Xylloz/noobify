@@ -38,8 +38,13 @@ pub struct Config {
     /// How the line being sung is lit: 0 the whole line at once, 1 word by word where
     /// the words' times are known from what is heard (and the whole line where not).
     pub lyric_words: u8,
-    /// Even out loudness between songs that come from YouTube.
+    /// Even out loudness between songs that come from YouTube ("Volume normalization"
+    /// on). How loud is `level_loud`; both together are `Config::level`.
     pub level_volume: bool,
+    /// With `level_volume` on, level to -11 LUFS ("Loud") rather than -14 ("Normal").
+    /// A field of its own, so settings from before it (and an older noobify reading
+    /// these) keep the on/off they had: on is Normal until Loud is picked.
+    pub level_loud: bool,
     /// "Work offline" (Settings): noobify stays off the internet (see `net`).
     pub work_offline: bool,
     /// How much disk the song bank may use, in GB.
@@ -64,6 +69,9 @@ pub struct Config {
     pub viz_style: u8,
     /// The visualiser is also drawn faintly behind every page while a song plays.
     pub viz_wide: bool,
+    /// 1 once the visualiser across the app was switched on for everyone (from
+    /// 0.5.0-beta.20 it starts on; see `viz_wide_once`).
+    pub viz_wide_rev: u8,
     /// Before 0.3.5: whether the player bar had its spectrum (see `bar_viz`).
     pub viz_in_bar: bool,
     /// The player bar's visualiser: 1 a wave, 2 bars, 3 none; 0 until it was moved
@@ -227,12 +235,48 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.7, lyrics: true, level_volume: true, work_offline: false, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_full: 0, media_keys: true, global_keys: true, anywhere_keys: Default::default(), viz_style: crate::scenes::DEFAULT, viz_in_bar: true, bar_viz: 0, theme: 6, autoplay: true, shuffle: 0, repeat: 0, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_focus: false, video_rev: 0, calm: false, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), export_dir: None, youtube_only: false, folders: Vec::new(), hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: false, theater: false, video_share: 0.5, video_px: 0, keep_spotify_recent: true }
+        Self { lyric_words: 1, client_id: String::new(), seen_version: String::new(), own_app_id: String::new(), profile_name: String::new(), tour_seen: false, refresh_token: String::new(), spotify_session: String::new(), secrets_sealed: false, from_file: false, volume: 0.55, lyrics: true, level_volume: true, level_loud: false, work_offline: false, bank_gb: 10, kept_pages: Vec::new(), bank_set: false, bank_full: 0, media_keys: true, global_keys: true, anywhere_keys: Default::default(), viz_style: crate::scenes::DEFAULT, viz_in_bar: true, bar_viz: 0, theme: 6, autoplay: true, shuffle: 0, repeat: 0, mini_pos: None, pin: false, pin_top: true, pin_lock: true, pin_at: None, font: 1, font_list: 0, ui_size: 0, eq_on: false, eq: [0.0; 10], drift: true, viz_vibe: String::new(), theme_list: 2, discord: true, discord_rev: 0, discord_browsing: true, dig_list: 1, video: true, video_focus: false, video_rev: 0, calm: false, reactions: true, moving_wallpaper: false, wallpaper_beat: false, sound_delay: 0, download_dir: String::new(), export_dir: None, youtube_only: false, folders: Vec::new(), hidden: Vec::new(), reach: 1, skip_memory: true, home_crates: true, dig: Default::default(), soundcloud_user: String::new(), soundcloud_token: String::new(), lastfm_key: String::new(), lastfm_secret: String::new(), lastfm_user: String::new(), lastfm_session: String::new(), scrobble: true, update_auto: true, update_experimental: crate::update::experimental(crate::update::CURRENT), update_checked: 0, update_seen: None, update_tried: String::new(), update_blocked: String::new(), update_hold: String::new(), discogs_token: String::new(), discord_access: String::new(), discord_refresh: String::new(), discord_link: Default::default(), party_stats: Default::default(), discogs: Default::default(), lib_rail: false, lib_hidden: false, lib_sort: Default::default(), viz_wide: true, viz_wide_rev: 0, theater: false, video_share: 0.5, video_px: 0, keep_spotify_recent: true }
     }
 }
 
 fn yes() -> bool {
     true
+}
+
+/// Volume normalization: off, levelled to -14 LUFS (Normal), or to -11 (Loud).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Level {
+    Off,
+    Normal,
+    Loud,
+}
+
+impl Config {
+    /// The normalization picked, from `level_volume` and `level_loud`.
+    pub fn level(&self) -> Level {
+        match (self.level_volume, self.level_loud) {
+            (false, _) => Level::Off,
+            (true, false) => Level::Normal,
+            (true, true) => Level::Loud,
+        }
+    }
+
+    /// Picks one. Off keeps whether it was Loud, for an older noobify that only knows on/off.
+    pub fn set_level(&mut self, level: Level) {
+        match level {
+            Level::Off => self.level_volume = false,
+            Level::Normal => (self.level_volume, self.level_loud) = (true, false),
+            Level::Loud => (self.level_volume, self.level_loud) = (true, true),
+        }
+    }
+}
+
+/// The visualiser across the app starts on from 0.5.0-beta.20, also for those who had
+/// never touched it: once (`viz_wide_rev`), so turned off after that it stays off.
+pub fn viz_wide_once(c: &mut Config) {
+    if c.viz_wide_rev == 0 {
+        (c.viz_wide, c.viz_wide_rev) = (true, 1);
+    }
 }
 
 /// Folder holding everything Noobify remembers.
@@ -364,8 +408,64 @@ mod tests {
             let again: super::Config = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
             assert_eq!(again.viz_style, look);
         }
-        // Only the look: the visualiser stays off the other pages until it is turned on.
-        assert!(!super::Config::default().viz_wide);
+        // The visualiser across the app starts on (from beta.20).
+        assert!(super::Config::default().viz_wide);
+    }
+
+    /// A fresh install: the visualiser across the app on, a quieter start (0.55),
+    /// visualisers not resting when unfocused, and normalization at Normal.
+    #[test]
+    fn a_fresh_install_starts_with_these() {
+        let c = super::Config::default();
+        assert!(c.viz_wide && !c.calm);
+        assert_eq!(c.volume, 0.55);
+        assert_eq!(c.level(), super::Level::Normal);
+        // A volume already saved stays as it was.
+        let saved: super::Config = serde_json::from_str(r#"{"volume": 0.7}"#).unwrap();
+        assert_eq!(saved.volume, 0.7);
+    }
+
+    /// The visualiser across the app is turned on once for everyone: off from before
+    /// beta.20 comes on; turned off after that, it stays off.
+    #[test]
+    fn the_visualiser_across_the_app_comes_on_once() {
+        let mut old: super::Config = serde_json::from_str(r#"{"viz_wide": false}"#).unwrap();
+        assert_eq!(old.viz_wide_rev, 0);
+        super::viz_wide_once(&mut old);
+        assert!(old.viz_wide && old.viz_wide_rev == 1);
+        old.viz_wide = false;
+        let mut kept: super::Config = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        super::viz_wide_once(&mut kept);
+        assert!(!kept.viz_wide && kept.viz_wide_rev == 1);
+    }
+
+    /// Normalization from settings with only on/off: on is Normal, off is Off; each
+    /// level written and read back is that level, and still says on/off to an older
+    /// noobify (`level_volume`).
+    #[test]
+    fn normalization_reads_old_on_off_settings_and_keeps_its_level() {
+        use super::Level;
+        let on: super::Config = serde_json::from_str(r#"{"level_volume": true}"#).unwrap();
+        assert_eq!(on.level(), Level::Normal);
+        let off: super::Config = serde_json::from_str(r#"{"level_volume": false}"#).unwrap();
+        assert_eq!(off.level(), Level::Off);
+        let none: super::Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(none.level(), Level::Normal);
+        for level in [Level::Off, Level::Normal, Level::Loud] {
+            let mut c = super::Config::default();
+            c.set_level(level);
+            let json = serde_json::to_string(&c).unwrap();
+            let back: super::Config = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.level(), level);
+            let raw: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(raw["level_volume"], serde_json::Value::Bool(level != Level::Off));
+        }
+        // Off and on again comes back as it was: Loud stays Loud.
+        let mut c = super::Config::default();
+        c.set_level(Level::Loud);
+        c.set_level(Level::Off);
+        c.level_volume = true;
+        assert_eq!(c.level(), Level::Loud);
     }
 
     #[test]

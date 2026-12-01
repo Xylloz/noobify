@@ -6,7 +6,7 @@ use crate::config;
 use serde_json::Value;
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -2902,30 +2902,64 @@ fn measure(path: &std::path::Path) {
     BUSY.lock().unwrap().retain(|p| p != path);
 }
 
-/// The loudness every song is levelled to: -11 LUFS, Spotify's "Loud" setting. At -14
-/// (its "Normal") noobify at full volume was quieter than Spotify's desktop app.
+/// The loudness songs are levelled to at "Loud": -11 LUFS, Spotify's "Loud" setting.
+/// At -14 (its "Normal") noobify at full volume was quieter than Spotify's desktop app.
 const LOUDNESS: f32 = -11.0;
 
-/// What follows the levelling: a limiter that holds peaks 1 dB under full scale, so a
-/// song turned up never clips. It only touches the odd peak; `level=false` keeps it from
-/// changing the volume itself.
+/// The loudness at "Normal", the default: -14 LUFS.
+const NORMAL: f32 = -14.0;
+
+/// What follows the levelling at "Loud": a limiter that holds peaks 1 dB under full
+/// scale, so a song turned up never clips. It only touches the odd peak; `level=false`
+/// keeps it from changing the volume itself. ("Normal" never turns a peak past -1 dB,
+/// so it has none.)
 const LIMITER: &str = "alimiter=limit=0.891:attack=5:release=50:level=false";
 
-/// By how many dB to turn a measured song up or down to reach `LOUDNESS`. Up only so
-/// far that the limiter takes at most 4 dB off its highest peak, so a quiet, open
-/// recording isn't squashed to be as loud as a modern master.
-fn gain(path: &std::path::Path) -> Option<f32> {
+/// By how many dB to turn a song measured at `lufs` with its highest (true) peak at
+/// `peak` dBFS up or down, at `level`. Normal levels to -14 LUFS, and up only so far
+/// that the peak stays at -1 dBFS: nothing ever reaches a limiter, so no song's louds
+/// and quiets are squeezed. Loud levels to -11, up so far that the limiter takes at
+/// most 4 dB off its highest peak, so a quiet, open recording isn't squashed to be as
+/// loud as a modern master. Off, or silence (measured at -60 and below): nothing.
+fn level_gain(lufs: f32, peak: f32, level: crate::config::Level) -> Option<f32> {
+    use crate::config::Level;
+    if lufs <= -60.0 {
+        return None;
+    }
+    match level {
+        Level::Off => None,
+        Level::Normal => Some((NORMAL - lufs).clamp(-15.0, 12.0).min(-1.0 - peak)),
+        Level::Loud => Some((LOUDNESS - lufs).clamp(-15.0, 12.0).min(3.0 - peak)),
+    }
+}
+
+/// `level_gain` for a song measured on disk (its `.loud` note).
+fn gain(path: &std::path::Path, level: crate::config::Level) -> Option<f32> {
     let note = std::fs::read_to_string(path.with_extension("loud")).ok()?;
     let mut parts = note.split(' ').map(|p| p.parse::<f32>().ok());
     let (lufs, peak) = (parts.next()??, parts.next()??);
-    // Silence measures as -70 and below: nothing to level.
-    (lufs > -60.0).then(|| (LOUDNESS - lufs).clamp(-15.0, 12.0).min(3.0 - peak))
+    level_gain(lufs, peak, level)
 }
 
-static LEVEL: AtomicBool = AtomicBool::new(true);
+/// The normalization picked (`config::Level` as 0 Off, 1 Normal, 2 Loud).
+static LEVEL: AtomicU8 = AtomicU8::new(1);
 
-pub fn set_levelling(on: bool) {
-    LEVEL.store(on, Ordering::Relaxed);
+pub fn set_levelling(level: crate::config::Level) {
+    use crate::config::Level;
+    LEVEL.store(match level {
+        Level::Off => 0,
+        Level::Normal => 1,
+        Level::Loud => 2,
+    }, Ordering::Relaxed);
+}
+
+fn levelling() -> crate::config::Level {
+    use crate::config::Level;
+    match LEVEL.load(Ordering::Relaxed) {
+        0 => Level::Off,
+        2 => Level::Loud,
+        _ => Level::Normal,
+    }
 }
 
 /// Names of the songs fully in the bank, read from disk once and kept up to date.
@@ -4774,20 +4808,27 @@ fn decoder(path: &std::path::Path, from_ms: u32, following: bool, rate: u32) -> 
     // Without soxr, ffmpeg's own at its careful settings (a longer filter, finer
     // steps, the pass band out to 21.7 kHz) rather than its quick defaults.
     let resample = if soxr { format!("aresample={rate}:resampler=soxr:precision=28") } else { format!("aresample={rate}:filter_size=128:phase_shift=14:cutoff=0.985") };
-    if LEVEL.load(Ordering::Relaxed) {
-        // Every song at the same perceived loudness (`LOUDNESS`). A song is turned up
+    let level = levelling();
+    if level != crate::config::Level::Off {
+        // Every song at the same perceived loudness (`NORMAL` or `LOUDNESS`). A song is turned up
         // or down as a whole, which leaves its own louds and quiets as they were made.
         // One not measured yet (its first play, while it arrives) gets what most
         // songs need, and the exact amount from then on. (This used ffmpeg's loudnorm,
         // which levels as it goes by squeezing the music's dynamics: audibly flatter.)
-        let db = gain(path).unwrap_or_else(|| {
+        // (Normal's guess is as much under Loud's as its loudness is: 3 dB.)
+        let loud = level == crate::config::Level::Loud;
+        let db = gain(path, level).unwrap_or_else(|| {
             if path.with_extension("ok").exists() {
                 let path = path.to_owned();
                 crate::pool::spawn(move || measure(&path));
             }
-            -2.0
+            if loud { -2.0 } else { -5.0 }
         });
-        cmd.args(["-af", &format!("volume={db:.2}dB,{LIMITER},{resample}")]);
+        if loud {
+            cmd.args(["-af", &format!("volume={db:.2}dB,{LIMITER},{resample}")]);
+        } else {
+            cmd.args(["-af", &format!("volume={db:.2}dB,{resample}")]);
+        }
     } else {
         cmd.args(["-af", &resample]);
     }
@@ -6599,5 +6640,38 @@ mod more_like_tests {
         let saved = [t("deezer:1"), t("local:C:/a.mp3"), t("discogs:2"), t("soundcloud:9"), t("youtube:newer000001"), t("youtube:older000001")];
         assert_eq!(more_like(&saved).map(|t| t.uri.as_str()), Some("youtube:newer000001"));
         assert!(more_like(&[t("deezer:1"), t("soundcloud:9")]).is_none());
+    }
+
+    /// Normal levels to -14 LUFS and never turns a peak past -1 dBFS (so no limiter
+    /// ever touches it); Loud keeps -11 LUFS with up to 4 dB for its limiter; Off and
+    /// silence are left alone.
+    #[test]
+    fn normalization_levels_each_way_and_normal_never_passes_minus_one() {
+        use crate::config::Level;
+        let near = |a: Option<f32>, b: f32| assert!(a.is_some_and(|a| (a - b).abs() < 1e-4), "{a:?} vs {b}");
+        // A loud master (-8 LUFS, peak +0.5): turned down to the target.
+        near(level_gain(-8.0, 0.5, Level::Normal), -6.0);
+        near(level_gain(-8.0, 0.5, Level::Loud), -3.0);
+        // A quiet, open recording (-20 LUFS, peak -3): Normal stops at -1 dBFS (+2 dB),
+        // Loud lets its limiter take up to 4 dB (+6 dB).
+        near(level_gain(-20.0, -3.0, Level::Normal), 2.0);
+        near(level_gain(-20.0, -3.0, Level::Loud), 6.0);
+        // With room under its peak, Normal reaches -14 exactly.
+        near(level_gain(-18.0, -10.0, Level::Normal), 4.0);
+        // Whatever comes in, Normal's peak ends at -1 dBFS or under.
+        for lufs in [-40.0f32, -30.0, -23.0, -18.0, -14.0, -11.0, -6.0, -2.0] {
+            for peak in [-20.0f32, -9.0, -3.0, -1.0, 0.0, 1.5] {
+                let db = level_gain(lufs, peak, Level::Normal).unwrap();
+                assert!(peak + db <= -1.0 + 1e-4, "{lufs} {peak}: {db}");
+                assert!(db <= (-14.0 - lufs).max(-15.0) + 1e-4);
+                let loud = level_gain(lufs, peak, Level::Loud).unwrap();
+                assert!(peak + loud <= 3.0 + 1e-4 && loud <= (-11.0 - lufs).clamp(-15.0, 12.0) + 1e-4);
+            }
+        }
+        // Off, and silence, are left as they are.
+        assert_eq!(level_gain(-8.0, 0.5, Level::Off), None);
+        assert_eq!(level_gain(-20.0, -3.0, Level::Off), None);
+        assert_eq!(level_gain(-70.0, -40.0, Level::Normal), None);
+        assert_eq!(level_gain(-70.0, -40.0, Level::Loud), None);
     }
 }
