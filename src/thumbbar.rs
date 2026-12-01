@@ -202,6 +202,9 @@ mod win {
         /// A COM call is under way; "TaskbarButtonCreated" waits for it to end.
         busy: Cell<bool>,
         recreate: Cell<bool>,
+        /// The window got WM_NCDESTROY: nothing more is asked of Windows, and what
+        /// is held is given back as soon as no COM call is under way.
+        destroyed: Cell<bool>,
     }
 
     pub struct ThumbBar {
@@ -236,6 +239,7 @@ mod win {
                 hooked: Cell::new(false),
                 busy: Cell::new(false),
                 recreate: Cell::new(false),
+                destroyed: Cell::new(false),
             });
             bar.inner = Box::into_raw(inner);
             // (From here `bar`'s Drop releases whatever was made.)
@@ -259,7 +263,9 @@ mod win {
             // Should noobify run raised, Explorer's messages still get through.
             // SAFETY: the window is ours; the last argument may be null.
             unsafe {
-                ChangeWindowMessageFilterEx(hwnd, created_msg, MSGFLT_ALLOW, std::ptr::null_mut());
+                if created_msg != 0 {
+                    ChangeWindowMessageFilterEx(hwnd, created_msg, MSGFLT_ALLOW, std::ptr::null_mut());
+                }
                 ChangeWindowMessageFilterEx(hwnd, WM_COMMAND, MSGFLT_ALLOW, std::ptr::null_mut());
             }
             // The taskbar button may already exist ("TaskbarButtonCreated" came before
@@ -277,6 +283,9 @@ mod win {
         /// pause; otherwise no call at all.
         pub fn sync(&mut self, has_track: bool, playing: bool) {
             let inner = self.inner();
+            if inner.destroyed.get() {
+                return;
+            }
             let now = ThumbState { has_track, playing };
             inner.want.set(now);
             if inner.added.get() && ThumbState::needs_push(inner.shown.get(), now) {
@@ -284,6 +293,7 @@ mod win {
                 // "TaskbarButtonCreated" will add them again, with the latest state.)
                 inner.shown.set(Some(now));
                 inner.call(|vt| vt.thumb_bar_update_buttons);
+                inner.drain();
             }
         }
     }
@@ -309,10 +319,12 @@ mod win {
     }
 
     impl Inner {
-        /// Calls one of the button methods with the buttons for `want`. True if it worked.
+        /// Calls one of the button methods with the buttons for `want`. True if it
+        /// worked. Only the call: a "TaskbarButtonCreated" that came in meanwhile is
+        /// left in `recreate` for the caller to `drain`.
         fn call(&self, method: impl Fn(&Vtbl) -> Buttons) -> bool {
             let list = self.list.get();
-            if list.is_null() || self.busy.get() {
+            if list.is_null() || self.busy.get() || self.destroyed.get() {
                 return false;
             }
             let icons = self.icons.get();
@@ -325,38 +337,75 @@ mod win {
                 dwFlags: if b.enabled { THBF_ENABLED } else { THBF_DISABLED },
             });
             self.busy.set(true);
-            // SAFETY: `list` is a live ITaskbarList3 (released only when not busy);
-            // three buttons in an array that outlives the call.
+            // SAFETY: `list` and the icons stay alive while busy (neither
+            // `on_button_created` nor WM_NCDESTROY gives them back then); three buttons
+            // in an array that outlives the call.
             let hr = unsafe { method(&**list)(list, self.hwnd, buttons.len() as u32, buttons.as_ptr()) };
             self.busy.set(false);
-            if self.recreate.replace(false) {
-                self.on_button_created();
+            if self.destroyed.get() {
+                // (The window went away during the call; its release waited for this.)
+                self.release();
+                return false;
             }
             hr >= 0
         }
 
         /// Adds the buttons to the taskbar button; once added, Windows takes only updates.
         fn add(&self) {
+            self.add_once();
+            self.drain();
+        }
+
+        fn add_once(&self) {
             let want = self.want.get();
-            if self.call(|vt| vt.thumb_bar_add_buttons) || self.call(|vt| vt.thumb_bar_update_buttons) {
+            let mut done = self.call(|vt| vt.thumb_bar_add_buttons);
+            // (Already added, as when "TaskbarButtonCreated" comes after the add in
+            // `new`: then they only need updating. Not if a newer button took over.)
+            if !done && !self.recreate.get() && !self.destroyed.get() {
+                done = self.call(|vt| vt.thumb_bar_update_buttons);
+            }
+            if done && !self.recreate.get() {
                 self.added.set(true);
                 self.shown.set(Some(want));
             }
         }
 
         /// Explorer made noobify's taskbar button (at start, or after it restarted):
-        /// a fresh taskbar list, and the buttons again.
+        /// a fresh taskbar list, and the buttons again. During a COM call it waits
+        /// for that call to end.
         fn on_button_created(&self) {
-            if self.busy.get() {
-                self.recreate.set(true);
+            if self.destroyed.get() {
                 return;
             }
-            self.release_list();
-            self.added.set(false);
-            self.shown.set(None);
-            if let Ok(list) = new_list() {
-                self.list.set(list);
-                self.add();
+            self.recreate.set(true);
+            if !self.busy.get() {
+                self.drain();
+            }
+        }
+
+        /// Handles each "TaskbarButtonCreated" left waiting, one after another (never
+        /// nested, however many come).
+        fn drain(&self) {
+            while !self.busy.get() && !self.destroyed.get() && self.recreate.replace(false) {
+                self.release_list();
+                self.added.set(false);
+                self.shown.set(None);
+                // (Busy here too: making the list may let messages in.)
+                self.busy.set(true);
+                let made = new_list();
+                self.busy.set(false);
+                if self.destroyed.get() {
+                    if let Ok(list) = made {
+                        // SAFETY: the reference just made, given back unused.
+                        unsafe { ((**list).release)(list) };
+                    }
+                    self.release();
+                    return;
+                }
+                if let Ok(list) = made {
+                    self.list.set(list);
+                    self.add_once();
+                }
             }
         }
 
@@ -446,6 +495,10 @@ mod win {
         // SAFETY: a valid 32-bit header; a null DC is allowed with DIB_RGB_COLORS.
         let color = unsafe { CreateDIBSection(std::ptr::null_mut(), &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0) };
         if color.is_null() || bits.is_null() {
+            if !color.is_null() {
+                // SAFETY: made just above, not used.
+                unsafe { DeleteObject(color) };
+            }
             return std::ptr::null_mut();
         }
         // SAFETY: the section holds size*size 32-bit pixels, as many as `pixels` has.
@@ -498,12 +551,18 @@ mod win {
         } else if msg == inner.created_msg && msg != 0 {
             inner.on_button_created();
         } else if msg == WM_NCDESTROY {
+            inner.destroyed.set(true);
+            inner.recreate.set(false);
             if inner.hooked.replace(false) {
                 // SAFETY: removing this very subclass while handling its last message
                 // is allowed; DefSubclassProc below still reaches the next procedure.
                 unsafe { RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS_ID) };
             }
-            inner.release();
+            // (During a COM call the list and icons are in use: that call releases
+            // them when it returns.)
+            if !inner.busy.get() {
+                inner.release();
+            }
         }
         // SAFETY: the arguments this procedure was given.
         unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
