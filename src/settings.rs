@@ -79,6 +79,16 @@ fn keep_last_words(words: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// What the equalizer is set to, by name, as Settings and the player bar's Audio
+/// popover both say it: Off, one of its shapes (`eq::PRESETS`, not Flat, which is
+/// on with nothing changed), or Custom.
+pub(crate) fn eq_named(on: bool, gains: &[f32; 10]) -> &'static str {
+    if !on {
+        return "Off";
+    }
+    crate::eq::PRESETS.iter().find(|(n, shape)| shape == gains && *n != "Flat").map_or("Custom", |(n, _)| n)
+}
+
 /// One setting: its name and a few words about it on the left, its control on the
 /// right. Controls are laid out from the right edge, so the last one added is leftmost.
 pub(crate) fn row(ui: &mut Ui, name: &str, about: &str, control: impl FnOnce(&mut Ui)) {
@@ -1135,11 +1145,21 @@ impl App {
         self.unfolded = if self.unfolded == which { Unfolded::None } else { which };
     }
 
+    /// Saves the equalizer as changed (here or in the player bar's Audio popover), once
+    /// the pointer is let go of: not on every step of a slider.
+    pub(crate) fn keep_eq_when_settled(&mut self, ui: &Ui) {
+        if self.eq_dirty && !ui.input(|i| i.pointer.any_down()) {
+            self.eq_dirty = false;
+            let (on, gains) = (self.eq_on, self.eq);
+            config::update(|c| (c.eq_on, c.eq) = (on, gains));
+        }
+    }
+
     /// The equalizer: one of its shapes from a list, or Custom, which shows its bands.
     fn equaliser_row(&mut self, ui: &mut Ui) {
         let presets = crate::eq::PRESETS;
         let shaping = self.unfolded == Unfolded::Equaliser;
-        let now = if !self.eq_on { "Off".to_owned() } else if shaping { "Custom".to_owned() } else { presets.iter().find(|(n, shape)| *shape == self.eq && *n != "Flat").map_or("Custom".to_owned(), |(n, _)| n.to_string()) };
+        let now = if self.eq_on && shaping { "Custom".to_owned() } else { eq_named(self.eq_on, &self.eq).to_owned() };
         let (mut pick, mut custom) = (None, false);
         row(ui, entry(Row::Equalizer).title, entry(Row::Equalizer).about, |ui| {
             egui::ComboBox::from_id_salt("eq").selected_text(&now).width(130.0).show_ui(ui, |ui| {
@@ -1172,11 +1192,7 @@ impl App {
         if self.unfolded == Unfolded::Equaliser && self.eq_on {
             self.eq_bands(ui);
         }
-        if self.eq_dirty && !ui.input(|i| i.pointer.any_down()) {
-            self.eq_dirty = false;
-            let (on, gains) = (self.eq_on, self.eq);
-            config::update(|c| (c.eq_on, c.eq) = (on, gains));
-        }
+        self.keep_eq_when_settled(ui);
     }
 
     /// The page: its name and the search box, which stay put; the tabs (a rail on the

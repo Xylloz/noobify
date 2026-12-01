@@ -15,8 +15,9 @@ use std::collections::HashMap;
 const LIKED: &str = "liked";
 const WIDTH: f32 = 340.0;
 const ROW: f32 = 50.0;
-/// A list longer than this gets a box to find a playlist by name.
-const FIND_FROM: usize = 6;
+/// A list longer than this gets a box to find a playlist by name (Liked Songs and
+/// as many playlists as the `+` picker's `PLAYLIST_FIND_FROM`).
+const FIND_FROM: usize = crate::views::PLAYLIST_FIND_FROM;
 
 pub struct SaveTo {
     track: Track,
@@ -111,7 +112,7 @@ impl App {
                             }
                             ui.add_space(6.0);
                         }
-                        let find = s.find.trim().to_lowercase();
+                        let find = s.find.trim().to_owned();
                         if find.is_empty() {
                             new = place_row(ui, None, "New playlist", "With this song in it", Mark::New).clicked();
                         }
@@ -123,12 +124,12 @@ impl App {
                             .order
                             .iter()
                             .enumerate()
-                            .filter(|(_, id)| find.is_empty() || name_of(id, &self.playlists).to_lowercase().contains(&find))
+                            .filter(|(_, id)| crate::views::playlist_matches(name_of(id, &self.playlists), &find))
                             .collect();
                         egui::ScrollArea::vertical().max_height((room - 190.0).clamp(150.0, 360.0)).auto_shrink([false, true]).show(ui, |ui| {
                             if listed.is_empty() {
                                 ui.add_space(10.0);
-                                ui.label(egui::RichText::new("No playlist by that name").size(12.5).color(p.dim));
+                                ui.label(egui::RichText::new(crate::views::NO_MATCHING_PLAYLISTS).size(12.5).color(p.dim));
                                 ui.add_space(10.0);
                             }
                             for (n, (place, id)) in listed.iter().enumerate() {

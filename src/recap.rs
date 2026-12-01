@@ -252,12 +252,15 @@ fn wash(rect: Rect, round: f32, texture: Option<egui::TextureId>, colour: Color3
 // ---- The card ----
 
 /// What was done on the recap.
+#[derive(Clone, Copy, PartialEq)]
 enum Did {
     Close,
     /// Play the songs heard from this play on (an index of `Stretch::plays`).
     Play(usize),
     OpenMix,
     CopyImage,
+    /// The card's picture, saved as a PNG file where the listener picks.
+    SavePicture,
     CopyLink,
 }
 
@@ -287,8 +290,22 @@ impl App {
         let saved = r.saved || self.playlists.iter().any(|c| c.name == r.mix_name());
         let night = night_of(&r);
         let link = party_log::link(id);
+        // The picture being made, and for what (`Did::CopyImage` or `Did::SavePicture`);
+        // when it was last copied, for the footer's "Copied!".
         let copying_id = egui::Id::unique("party-recap-copying");
-        let copying: bool = ctx.data(|d| d.get_temp(copying_id)).unwrap_or(false);
+        let making: Option<Did> = ctx.data(|d| d.get_temp(copying_id)).flatten();
+        let copying = making.is_some();
+        let copied_id = egui::Id::unique("party-recap-copied");
+        let now = ctx.input(|i| i.time);
+        let copied_ago = ctx.data(|d| d.get_temp::<f64>(copied_id)).map(|at| now - at).filter(|ago| (0.0..COPIED_FOR).contains(ago));
+        let copy_state = match (making, copied_ago) {
+            (Some(Did::CopyImage), _) => CopyState::Copying,
+            (_, Some(_)) => CopyState::Copied,
+            _ => CopyState::Idle,
+        };
+        if let Some(ago) = copied_ago {
+            ctx.request_repaint_after_secs((COPIED_FOR - ago) as f32);
+        }
         let mut did: Option<Did> = None;
 
         let frame = egui::Frame::new()
@@ -324,17 +341,26 @@ impl App {
             // The footer: what can be done with the recap as a whole.
             let (bar, _) = ui.allocate_exact_size(vec2(width, FOOTER), Sense::hover());
             ui.painter().hline(bar.x_range(), bar.top(), Stroke::new(1.0, p.border));
-            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(PAD - 4.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
-            row.spacing_mut().item_spacing.x = 8.0;
-            if pill(&mut row, "Copy image", true, "Copy the recap's card as a picture, to paste to friends") {
+            let inside = bar.shrink2(vec2(PAD - 4.0, 0.0));
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(inside).layout(egui::Layout::right_to_left(egui::Align::Center)));
+            row.spacing_mut().item_spacing.x = FOOTER_GAP;
+            // Words short enough that the two sides never meet (see `footer_words`).
+            let words = footer_words(inside.width(), link.is_some(), copy_state, |w| crate::views::pill_width(&row, w));
+            // (While a picture is being made, neither button asks for another.)
+            if crate::views::pill_enabled(&mut row, words.copy, true, !copying, "Copy the recap's card as a picture, to paste to friends", "Making the picture\u{2026}").clicked() {
                 did = Some(Did::CopyImage);
             }
-            if pill(&mut row, "Close", false, "Close the recap. It stays under Past parties in the party's view\tEsc") {
+            if crate::views::pill_enabled(&mut row, words.save, false, !copying, "Save the recap's card as a PNG file", "Making the picture\u{2026}").clicked() {
+                did = Some(Did::SavePicture);
+            }
+            if let Some(close) = words.close
+                && pill(&mut row, close, false, "Close the recap. It stays under Past parties in the party's view\tEsc")
+            {
                 did = Some(Did::Close);
             }
-            if link.is_some() {
-                let mut left = row.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(PAD - 4.0, 0.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
-                if pill(&mut left, "Copy party link", false, "The party is still on: copy its invite to come back (the host lets you in)") {
+            if let Some(words) = words.link {
+                let mut left = row.new_child(egui::UiBuilder::new().max_rect(inside).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                if pill(&mut left, words, false, "The party is still on: copy its invite to come back (the host lets you in)") {
                     did = Some(Did::CopyLink);
                 }
             }
@@ -348,15 +374,21 @@ impl App {
         if copying {
             match TAKEN.lock().unwrap().take() {
                 Some(made) => {
-                    ctx.data_mut(|d| d.remove::<bool>(copying_id));
-                    let said = match made {
-                        Ok(image) => give_picture(ctx, image),
-                        Err(e) => {
+                    ctx.data_mut(|d| d.remove::<Option<Did>>(copying_id));
+                    let said = match (made, making) {
+                        (Ok(image), Some(Did::SavePicture)) => save_picture(image, self.tx.clone(), ctx.clone()),
+                        (Ok(image), _) => {
+                            ctx.data_mut(|d| d.insert_temp(copied_id, now));
+                            Some(give_picture(ctx, image))
+                        }
+                        (Err(e), _) => {
                             log::warn!("the recap's picture: {e}");
-                            "Couldn't make the recap's picture".to_owned()
+                            Some("Couldn't make the recap's picture".to_owned())
                         }
                     };
-                    self.toast = Some((std::time::Instant::now(), said));
+                    if let Some(said) = said {
+                        self.toast = Some((std::time::Instant::now(), said));
+                    }
                 }
                 None => {
                     // (Asked of every painting until one takes it: a frame can be
@@ -374,10 +406,13 @@ impl App {
                 party_log::show(None);
                 self.open(ctx, Nav::YouTube(mix_link(id)));
             }
-            Some(Did::CopyImage) if !copying => {
+            Some(want @ (Did::CopyImage | Did::SavePicture)) if !copying => {
                 *TAKEN.lock().unwrap() = None;
                 *JOB.lock().unwrap() = Some(card_job(ctx, &r, width.max(520.0)));
-                ctx.data_mut(|d| d.insert_temp(copying_id, true));
+                ctx.data_mut(|d| {
+                    d.insert_temp(copying_id, Some(want));
+                    d.remove::<f64>(copied_id);
+                });
                 ctx.request_repaint();
             }
             Some(Did::CopyLink) => {
@@ -511,6 +546,47 @@ fn take(main: &eframe::egui_glow::Painter, job: &Job) -> Result<egui::ColorImage
             made
         }
     })
+}
+
+/// The card's picture as a PNG file at `path`.
+fn write_png(image: &egui::ColorImage, path: &std::path::Path) -> Result<(), String> {
+    let bytes: Vec<u8> = image.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+    let pic = image::RgbaImage::from_raw(image.size[0] as u32, image.size[1] as u32, bytes).ok_or("the picture's size is off")?;
+    pic.save_with_format(path, image::ImageFormat::Png).map_err(|e| e.to_string())
+}
+
+/// The card's picture saved as a PNG where the listener picks, off the window's
+/// thread (the dialog waits on them), said by a toast once done or cancelled. In a
+/// test run, no dialog: to `recap-picture.png` beside the settings, said at once.
+fn save_picture(image: egui::ColorImage, tx: std::sync::mpsc::Sender<crate::Msg>, ctx: egui::Context) -> Option<String> {
+    if crate::offscreen() {
+        let path = crate::config::dir().join("recap-picture.png");
+        return Some(match write_png(&image, &path) {
+            Ok(()) => "Recap saved as a picture (a test run: beside the settings)".to_owned(),
+            Err(e) => format!("Couldn't save the recap's picture: {e}"),
+        });
+    }
+    crate::pool::spawn(move || {
+        let picked = rfd::FileDialog::new().set_title("Save the party recap as a picture").set_file_name("Party recap.png").add_filter("PNG picture", &["png"]).save_file();
+        let said = match picked {
+            None => "Saving the recap's picture cancelled".to_owned(),
+            Some(mut path) => {
+                if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+                    path.set_extension("png");
+                }
+                match write_png(&image, &path) {
+                    Ok(()) => format!("Recap saved to {}", path.display()),
+                    Err(e) => {
+                        log::warn!("saving the recap's picture: {e}");
+                        "Couldn't save the recap's picture".to_owned()
+                    }
+                }
+            }
+        };
+        let _ = tx.send(crate::Msg::Toast(said));
+        ctx.request_repaint();
+    });
+    None
 }
 
 /// The card's picture goes on the clipboard; or, in a test run (which never touches
@@ -650,7 +726,8 @@ impl Card<'_> {
         font_in(ui, head.with_max_x(head.right() - 40.0), "Party recap", FontId::new(28.0, theme::bold()), p.text);
         if !self.capture {
             let x = Rect::from_center_size(pos2(head.right() - 14.0, head.center().y), vec2(30.0, 30.0));
-            let resp = ui.interact(x, ui.scope_id().with("close"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Close\tEsc");
+            // (Through `hover`, which draws "Esc" as a keycap rather than a raw tab.)
+            let resp = crate::views::hover(ui.interact(x, ui.scope_id().with("close"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand), "Close\tEsc");
             if resp.hovered() {
                 ui.painter().circle_filled(x.center(), 15.0, p.hover);
             }
@@ -895,18 +972,15 @@ impl Card<'_> {
         }
         section(ui, "Who was there");
         let w = ui.available_width();
-        let timed = rows.iter().any(|r| r.time_in.is_some());
-        let reacted = s.reacts_kept && rows.iter().any(|r| r.reacts > 0);
-        let pleased = reacted && rows.iter().any(|r| r.pleaser.is_some()) && w >= 480.0;
         let row_h = 36.0;
         let (panel, _) = ui.allocate_exact_size(vec2(w, 12.0 + 24.0 + rows.len() as f32 * row_h + 8.0), Sense::hover());
         tile(ui, panel, false);
         let inner = panel.shrink2(vec2(14.0, 0.0));
-        // The columns, from the left: who, then each figure right-aligned to its own edge.
-        let time_w = if timed { 82.0 } else { 0.0 };
-        let (picks_w, reacts_w, go_w) = (48.0, if reacted { 56.0 } else { 0.0 }, if reacted { 52.0 } else { 0.0 });
-        let pleaser_w = if pleased { (inner.width() * 0.36).max(150.0) } else { 0.0 };
-        let name_w = inner.width() - time_w - picks_w - reacts_w - go_w - pleaser_w;
+        // The columns, from the left: who, then each figure right-aligned to its own edge
+        // (see `who_columns`: on a narrow card the secondary ones go, never the names).
+        let cols = who_columns(w, inner.width(), rows.iter().any(|r| r.time_in.is_some()), s.reacts_kept && rows.iter().any(|r| r.reacts > 0), rows.iter().any(|r| r.pleaser.is_some()));
+        let WhoColumns { name_w, time_w, picks_w, reacts_w, go_w, .. } = cols;
+        let (timed, reacted, pleased) = (time_w > 0.0, reacts_w > 0.0, cols.pleaser_w > 0.0);
         let time_r = inner.left() + name_w + time_w;
         let picks_r = time_r + picks_w;
         let reacts_r = picks_r + reacts_w;
@@ -1382,6 +1456,163 @@ impl App {
             }
         }
     }
+}
+
+/// The widths of "Who was there"'s columns: the names, then each figure.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WhoColumns {
+    name_w: f32,
+    time_w: f32,
+    picks_w: f32,
+    reacts_w: f32,
+    go_w: f32,
+    pleaser_w: f32,
+}
+
+/// Below this card width "Who was there" keeps its names, time and picks only: the
+/// reactions, go-to and crowd pleaser columns go.
+const WHO_SECONDARY_FROM: f32 = 420.0;
+/// The crowd pleaser column only from this card width.
+const WHO_PLEASER_FROM: f32 = 480.0;
+/// The names column never narrower than this, while anything else can go first.
+const WHO_NAME_MIN: f32 = 90.0;
+
+/// "Who was there"'s columns for a card `w` wide (its inside `inner_w`): `timed`,
+/// `reacted` and `pleased` say which have anything in them. The secondary columns go
+/// below `WHO_SECONDARY_FROM`, then one at a time (pleaser, reactions, time) while the
+/// names would be narrower than `WHO_NAME_MIN`; no width is ever below 0 and together
+/// they never pass `inner_w`.
+fn who_columns(w: f32, inner_w: f32, timed: bool, reacted: bool, pleased: bool) -> WhoColumns {
+    let inner_w = inner_w.max(0.0);
+    let secondary = w >= WHO_SECONDARY_FROM;
+    let mut c = WhoColumns {
+        name_w: 0.0,
+        time_w: if timed { 82.0 } else { 0.0 },
+        picks_w: 48.0,
+        reacts_w: if reacted && secondary { 56.0 } else { 0.0 },
+        go_w: if reacted && secondary { 52.0 } else { 0.0 },
+        pleaser_w: if pleased && reacted && secondary && w >= WHO_PLEASER_FROM { (inner_w * 0.36).max(150.0) } else { 0.0 },
+    };
+    let rest = |c: &WhoColumns| c.time_w + c.picks_w + c.reacts_w + c.go_w + c.pleaser_w;
+    if inner_w - rest(&c) < WHO_NAME_MIN {
+        c.pleaser_w = 0.0;
+    }
+    if inner_w - rest(&c) < WHO_NAME_MIN {
+        (c.reacts_w, c.go_w) = (0.0, 0.0);
+    }
+    if inner_w - rest(&c) < WHO_NAME_MIN {
+        c.time_w = 0.0;
+    }
+    if inner_w - rest(&c) < 0.0 {
+        c.picks_w = 0.0;
+    }
+    c.name_w = (inner_w - rest(&c)).max(0.0);
+    c
+}
+
+/// What the recap's footer says, short enough to fit: its buttons from the right
+/// (copy, save, close) and the party link's at the left.
+#[derive(Clone, Debug, PartialEq)]
+struct FooterWords {
+    copy: &'static str,
+    save: &'static str,
+    close: Option<&'static str>,
+    link: Option<&'static str>,
+}
+
+/// Where copying the recap's picture is at: not asked, being made, or copied just now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CopyState {
+    Idle,
+    Copying,
+    Copied,
+}
+
+/// The gap between the footer's buttons, and between its two sides.
+const FOOTER_GAP: f32 = 8.0;
+const FOOTER_SIDES_GAP: f32 = 16.0;
+
+/// The longest footer that fits in `room` (`width` measures a button with its words):
+/// whole words first, then a shorter link, then short words, then no Close (the card's
+/// own × and Escape still close it). The narrowest is used whatever the room.
+fn footer_words(room: f32, has_link: bool, copy: CopyState, width: impl Fn(&str) -> f32) -> FooterWords {
+    let copy_words = |short: bool| match copy {
+        CopyState::Copying => "Copying\u{2026}",
+        CopyState::Copied => "Copied!",
+        CopyState::Idle if short => "Copy",
+        CopyState::Idle => "Copy image",
+    };
+    let link = |w: &'static str| has_link.then_some(w);
+    let ways = [
+        FooterWords { copy: copy_words(false), save: "Save PNG", close: Some("Close"), link: link("Copy party link") },
+        FooterWords { copy: copy_words(false), save: "Save PNG", close: Some("Close"), link: link("Party link") },
+        FooterWords { copy: copy_words(true), save: "Save", close: Some("Close"), link: link("Link") },
+        FooterWords { copy: copy_words(true), save: "Save", close: None, link: link("Link") },
+    ];
+    let needs = |f: &FooterWords| footer_width(f, &width);
+    ways.iter().find(|f| needs(f) <= room).unwrap_or(&ways[ways.len() - 1]).clone()
+}
+
+/// How wide the footer's buttons are together, with their gaps.
+fn footer_width(f: &FooterWords, width: &impl Fn(&str) -> f32) -> f32 {
+    let right: Vec<&str> = [Some(f.copy), Some(f.save), f.close].into_iter().flatten().collect();
+    let right_w = right.iter().map(|w| width(w)).sum::<f32>() + FOOTER_GAP * (right.len() as f32 - 1.0);
+    right_w + f.link.map_or(0.0, |l| FOOTER_SIDES_GAP + width(l))
+}
+
+/// How long "Copied!" stays on the footer's button after a copy (seconds).
+const COPIED_FOR: f64 = 2.0;
+
+#[cfg(test)]
+#[test]
+fn who_was_there_columns_drop_secondary_ones_when_narrow_and_never_go_negative() {
+    for w in [240.0, 300.0, 360.0, 419.0, 420.0, 480.0, 560.0, 640.0] {
+        let inner = w - 28.0;
+        for (timed, reacted, pleased) in [(true, true, true), (true, false, false), (false, true, true), (false, false, false)] {
+            let c = who_columns(w, inner, timed, reacted, pleased);
+            for (name, v) in [("name", c.name_w), ("time", c.time_w), ("picks", c.picks_w), ("reacts", c.reacts_w), ("go", c.go_w), ("pleaser", c.pleaser_w)] {
+                assert!(v >= 0.0, "{name} {v} at {w}");
+            }
+            let sum = c.name_w + c.time_w + c.picks_w + c.reacts_w + c.go_w + c.pleaser_w;
+            assert!(sum <= inner + 0.01, "columns {sum} past {inner} at {w}");
+            // The name's own rect (after the 24 px mark and its gaps) is never empty.
+            assert!(c.name_w - 10.0 - 33.0 > 0.0, "names squeezed to {} at {w}", c.name_w);
+            assert!(c.name_w >= WHO_NAME_MIN, "names {} under the least at {w}", c.name_w);
+            if w < WHO_SECONDARY_FROM {
+                assert_eq!((c.reacts_w, c.go_w, c.pleaser_w), (0.0, 0.0, 0.0), "secondary columns kept at {w}");
+            }
+        }
+    }
+    // The two widths asked about: 300 keeps time and picks only, 480 the lot.
+    let narrow = who_columns(300.0, 272.0, true, true, true);
+    assert_eq!((narrow.time_w, narrow.picks_w, narrow.reacts_w, narrow.go_w, narrow.pleaser_w), (82.0, 48.0, 0.0, 0.0, 0.0));
+    let wide = who_columns(480.0, 452.0, true, true, true);
+    assert!(wide.reacts_w > 0.0 && wide.go_w > 0.0 && wide.name_w >= WHO_NAME_MIN);
+    // (At 480 the crowd pleaser would leave the names under 90: it goes first.)
+    assert_eq!(wide.pleaser_w, 0.0);
+    assert!(who_columns(640.0, 612.0, true, true, true).pleaser_w > 0.0);
+}
+
+#[cfg(test)]
+#[test]
+fn the_recaps_footer_fits_its_width_and_says_what_copying_is_at() {
+    // Roughly the footer's font: 6.5 px a letter, with the pill's padding.
+    let width = |w: &str| w.chars().count() as f32 * 6.5 + 17.0;
+    for card in [300.0, 340.0, 379.0, 380.0, 420.0, 480.0, 640.0] {
+        let room = card - 2.0 * (PAD - 4.0);
+        for state in [CopyState::Idle, CopyState::Copying, CopyState::Copied] {
+            for link in [true, false] {
+                let f = footer_words(room, link, state, width);
+                assert!(footer_width(&f, &width) <= room, "{f:?} overflows {room} at {card}");
+                assert_eq!(f.link.is_some(), link);
+            }
+        }
+    }
+    assert_eq!(footer_words(600.0, true, CopyState::Idle, width), FooterWords { copy: "Copy image", save: "Save PNG", close: Some("Close"), link: Some("Copy party link") });
+    assert_eq!(footer_words(600.0, false, CopyState::Copying, width).copy, "Copying\u{2026}");
+    assert_eq!(footer_words(260.0, true, CopyState::Copied, width).copy, "Copied!");
+    // Narrow: shorter words before anything goes.
+    assert_eq!(footer_words(260.0, true, CopyState::Idle, width).link, Some("Link"));
 }
 
 #[cfg(test)]

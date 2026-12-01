@@ -1106,6 +1106,7 @@ fn main() -> eframe::Result {
     wallpaper::MOVING.store(settings.moving_wallpaper, std::sync::atomic::Ordering::Relaxed);
     wallpaper::BEAT.store(settings.wallpaper_beat, std::sync::atomic::Ordering::Relaxed);
     output::EXTRA_DELAY_MS.store(settings.sound_delay, std::sync::atomic::Ordering::Relaxed);
+    output::choose_device(&settings.output_device);
     youtube::keep_current();
     crate::pool::spawn(|| {
         youtube::prune_kept();
@@ -1753,6 +1754,10 @@ pub(crate) struct ShareSeen {
     pub link: Option<crate::share::Link>,
     /// Sharing or deleting, not answered yet.
     pub busy: bool,
+    /// When its link was last copied from here (said in the popover for a moment).
+    pub copied_at: Option<Instant>,
+    /// The page visit (`App::visit`) it was opened on: shown on that one only.
+    pub visit: u64,
 }
 
 /// Pre-flight modal state for exporting a playlist to a portable folder.
@@ -3355,6 +3360,9 @@ impl App {
         self.visit += 1;
         self.nav = Some(nav.clone());
         self.page = Page::default();
+        // The Share popover was about the page left: it never shows (or deletes) that
+        // page's link on this one. (A share on its way still finishes, and says so.)
+        self.share_seen = None;
         self.fresh = None;
         self.page_error = None;
         self.page_offline = !net::up();
@@ -5820,6 +5828,9 @@ impl App {
                         ctx.copy_text(l.url.clone());
                     }
                     if let Some(seen) = self.share_seen.as_mut().filter(|s| s.key == key) {
+                        if copy && link.is_some() {
+                            seen.copied_at = Some(Instant::now());
+                        }
                         seen.link = link;
                         seen.busy = false;
                     }

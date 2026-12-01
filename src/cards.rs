@@ -115,8 +115,11 @@ pub fn menu(kind: Kind, place: &Place) -> Vec<CardAction> {
 
 /// One line of a card's menu: its icon, then its words.
 pub fn item(ui: &mut Ui, a: CardAction) -> egui::Response {
-    let icon = RichText::new(a.icon()).size(13.0).color(pal().dim).atom_size(vec2(18.0, 14.0));
-    let resp = ui.add(egui::Button::new((icon, a.label())));
+    // Deleting a playlist of one's own can't be taken back but by its Undo: in the
+    // colour that says so.
+    let (ink, words) = if a == Delete { (crate::theme::danger(), RichText::new(a.label()).color(crate::theme::danger())) } else { (pal().dim, RichText::new(a.label())) };
+    let icon = RichText::new(a.icon()).size(13.0).color(ink).atom_size(vec2(18.0, 14.0));
+    let resp = ui.add(egui::Button::new((icon, words)));
     if a.hint().is_empty() { resp } else { resp.on_hover_text(a.hint()) }
 }
 

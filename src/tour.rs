@@ -244,7 +244,7 @@ impl App {
         let at = place(vec2(width, tour.card.y), room, holes.first().copied());
         let p = pal();
         let mut moved = None;
-        let shown = egui::Area::new(Id::unique("tour-card")).order(Order::Foreground).fixed_pos(at).show(ctx, |ui| {
+        let shown = egui::Area::new(Id::unique("tour-card")).order(Order::Foreground).constrain(true).fixed_pos(at).show(ctx, |ui| {
             egui::Frame::new()
                 .fill(p.bg.to_opaque())
                 .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.55)))

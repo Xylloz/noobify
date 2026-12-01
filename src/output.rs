@@ -272,9 +272,86 @@ impl Speakers {
     }
 }
 
-/// The speakers Windows plays through now.
+/// The sound device picked by name in the player bar's Audio popover (empty: the one
+/// Windows plays through). Kept in `Config::output_device`, set here at start and as
+/// picked (`choose_device`).
+static CHOSEN: Mutex<String> = Mutex::new(String::new());
+
+/// Plays through the device called `name` from now on, or (empty) through whichever
+/// Windows plays through. The streams open now notice within a second (as when
+/// Windows' default changes: see `Watch`) and open again on it, where the song is.
+pub fn choose_device(name: &str) {
+    *CHOSEN.locked() = name.to_owned();
+}
+
+/// The device picked by name, as asked of it (empty: Windows' default).
+pub fn chosen_device() -> String {
+    CHOSEN.locked().clone()
+}
+
+/// A device's name, or none where cpal can't say (its reading can panic while a
+/// device is being plugged in or out).
+fn device_name(d: &cpal::Device) -> Option<String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| d.name().ok())).ok().flatten()
+}
+
+/// The names of the PC's sound output devices, each once, in Windows' order. None
+/// (an empty list), never a panic, where they can't be listed.
+pub fn output_devices() -> Vec<String> {
+    let listed = std::panic::catch_unwind(|| cpal::default_host().output_devices().map(|all| all.filter_map(|d| device_name(&d)).collect::<Vec<_>>()).unwrap_or_default());
+    let mut names = listed.unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    names.retain(|n| !n.trim().is_empty() && seen.insert(n.clone()));
+    names
+}
+
+/// Which device to play through, of `listed` (by name) for the one picked
+/// (`chosen`): it, if it's there; else (empty, unplugged, renamed) none, for
+/// Windows' default.
+fn pick_device<'a>(chosen: &str, listed: impl IntoIterator<Item = (&'a str, usize)>) -> Option<usize> {
+    if chosen.is_empty() {
+        return None;
+    }
+    listed.into_iter().find(|(name, _)| *name == chosen).map(|(_, i)| i)
+}
+
+/// The device to play through now: the one picked, while it's plugged in, else the
+/// one Windows plays through.
+fn output_device() -> Option<cpal::Device> {
+    let host = cpal::default_host();
+    let chosen = chosen_device();
+    if !chosen.is_empty() {
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let all: Vec<cpal::Device> = host.output_devices().map(|d| d.collect()).unwrap_or_default();
+            let names: Vec<Option<String>> = all.iter().map(device_name).collect();
+            pick_device(&chosen, names.iter().enumerate().filter_map(|(i, n)| n.as_deref().map(|n| (n, i)))).and_then(|i| all.into_iter().nth(i))
+        }));
+        if let Ok(Some(device)) = found {
+            return Some(device);
+        }
+    }
+    host.default_output_device()
+}
+
+/// Opens with `open` on the device to play through (`output_device`); the one picked
+/// failing to open, on Windows' default instead, the pick let go of for this run
+/// (so the streams aren't opened again and again on it). Config keeps it.
+fn open_on<T>(open: impl Fn(cpal::Device) -> Result<T, String>) -> Result<T, String> {
+    let device = output_device().ok_or("No audio output device")?;
+    match open(device) {
+        Err(e) if !chosen_device().is_empty() => {
+            crate::trace(&format!("the sound device picked couldn't be opened ({e}): Windows' default instead"));
+            choose_device("");
+            open(cpal::default_host().default_output_device().ok_or("No audio output device")?)
+        }
+        done => done,
+    }
+}
+
+/// The speakers to play through now: the device picked while it's there, else the
+/// ones Windows plays through.
 fn default_speakers() -> Option<Speakers> {
-    cpal::default_host().default_output_device().map(Speakers::Device)
+    output_device().map(Speakers::Device)
 }
 
 /// Whether sound now goes to other speakers than the ones opened. (With either not
@@ -342,12 +419,17 @@ fn place<T: cpal::SizedSample + cpal::FromSample<f32>>(frame: &mut [T], l: f32, 
 
 /// The rate the speakers play at, as `Output::open` would open them now.
 pub fn device_rate() -> Option<u32> {
-    Some(fault::Hooks::now().rate(cpal::default_host().default_output_device()?.default_output_config().ok()?.sample_rate().0))
+    Some(fault::Hooks::now().rate(output_device()?.default_output_config().ok()?.sample_rate().0))
 }
 
 impl Output {
+    /// Opens the device to play through (see `output_device`), falling back to
+    /// Windows' default if the one picked won't open.
     pub fn open(volume: Arc<AtomicU32>) -> Result<Self, String> {
-        let device = cpal::default_host().default_output_device().ok_or("No audio output device")?;
+        open_on(|device| Self::open_device(volume.clone(), device))
+    }
+
+    fn open_device(volume: Arc<AtomicU32>, device: cpal::Device) -> Result<Self, String> {
         let config = device.default_output_config().map_err(|e| e.to_string())?;
         let channels = config.channels() as usize;
         let watch = Watch::new(Some(Speakers::Device(device.clone())));
@@ -596,9 +678,13 @@ impl Line {
         Self { fed, resample: Resample::new(rate), room: rate as usize, watch: Watch::new(speakers), _stream: stream }
     }
 
-    /// Opens the default speakers as they are now.
+    /// Opens the speakers to play through as they are now (the device picked, else
+    /// Windows' default: see `open_on`).
     fn open() -> Result<Self, String> {
-        let device = cpal::default_host().default_output_device().ok_or("No audio output device")?;
+        open_on(Self::open_device)
+    }
+
+    fn open_device(device: cpal::Device) -> Result<Self, String> {
         let config = device.default_output_config().map_err(|e| e.to_string())?;
         let channels = config.channels() as usize;
         // (The device's own rate, but for a test's `device-switch`: see `fault`.)
@@ -769,6 +855,22 @@ mod tests {
     use super::*;
     use librespot_playback::audio_backend::{Sink, SinkResult};
     use std::sync::mpsc;
+
+    /// The device picked is played through only while it's there: none picked, or one
+    /// unplugged (or renamed), is Windows' default, whatever is listed, never a panic.
+    #[test]
+    fn a_device_picked_but_not_there_falls_back_to_the_default() {
+        let listed = [("Speakers", 0), ("Headphones", 1)];
+        assert_eq!(pick_device("Headphones", listed), Some(1));
+        assert_eq!(pick_device("", listed), None);
+        assert_eq!(pick_device("USB DAC", listed), None);
+        assert_eq!(pick_device("Headphones", []), None);
+        assert_eq!(pick_device("", []), None);
+        // (Names are matched whole: "Head" is no device.)
+        assert_eq!(pick_device("Head", listed), None);
+        // Listing the PC's devices never panics, with or without any.
+        let _ = output_devices();
+    }
 
     fn fed() -> Arc<Fed> {
         Fed::new()

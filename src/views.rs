@@ -470,7 +470,9 @@ impl eframe::App for App {
         }
         // On a narrow window the queue would squeeze the page, so it waits for more room.
         // Now Playing has no library beside it, so it can spare the room sooner.
-        let queue_on = self.show_queue && window_w >= if focus { 760.0 } else { 1000.0 };
+        // There, it slides over the page from the right instead (see `queue_drawer_ui`).
+        let queue_as = queue_as(self.show_queue, window_w, focus);
+        let queue_on = queue_as == QueueAs::Side;
         if !queue_on {
             ui.ctx().data_mut(|d| d.remove_temp::<f32>(egui::Id::unique("queue-left")));
         }
@@ -517,6 +519,10 @@ impl eframe::App for App {
         if let Some(list) = self.open_list() {
             drop_target(ui, page.response.rect, &list);
         }
+        // The queue (or the party) over the page on a narrow window: before the keys, so
+        // the Escape that closes it doesn't also go back a page.
+        let page_band = Rect::from_min_max(pos2(window.left(), page.response.rect.top()), pos2(window.right(), page.response.rect.bottom()));
+        self.queue_drawer_ui(ui.ctx(), page_band, queue_as == QueueAs::Drawer);
         // Over every view, not only pages: the keys first, so the Escape that closes a
         // window does not also leave the view under it.
         let ctx = ui.ctx().clone();
@@ -1010,6 +1016,8 @@ impl App {
 
     /// The music video over everything, letterboxed on black. Moving the pointer shows
     /// the song and a button to leave; a click pauses, a double-click or Esc leaves.
+    /// (The song: its title and artists at the bottom left, with Play/Pause, fading
+    /// out once the pointer has been still a while: see `video_hud_shows`.)
     fn video_full_ui(&mut self, ctx: &egui::Context, player: &crate::player::PlayerHandle) {
         let screen = ctx.content_rect();
         let mut leave = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
@@ -1030,15 +1038,41 @@ impl App {
             if ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
                 ui.ctx().data_mut(|d| d.insert_temp(moved, time));
             }
-            let lately = ui.ctx().data(|d| d.get_temp::<f64>(moved)).is_some_and(|at| time - at < 2.0);
+            let lately = ui.ctx().data(|d| d.get_temp::<f64>(moved)).is_some_and(|at| video_hud_shows(time - at));
+            // The controls fade in and out rather than blink.
+            let hud = ui.ctx().animate_bool_with_time(moved.with("fade"), lately, 0.25);
             if lately {
                 ui.ctx().request_repaint_after(Duration::from_millis(250));
+            }
+            if hud > 0.0 {
                 let exit = Rect::from_min_size(rect.right_top() + vec2(-56.0, 16.0), vec2(40.0, 40.0));
-                ui.painter().circle_filled(exit.center(), 19.0, Color32::from_black_alpha(150));
-                if ctl_at(ui, exit, "video-full-exit", "\u{f066}", 15.0, Color32::WHITE, "Leave full screen (Esc)").clicked() {
+                ui.painter().circle_filled(exit.center(), 19.0, Color32::from_black_alpha((150.0 * hud) as u8));
+                if ctl_at(ui, exit, "video-full-exit", "\u{f066}", 15.0, Color32::WHITE.gamma_multiply(hud), "Leave full screen (Esc)").clicked() {
                     leave = true;
                 }
-            } else {
+                // At the bottom left, what's playing and a button to pause it.
+                let (song, playing) = {
+                    let s = player.state.locked();
+                    (s.current().map(|t| (t.name.clone(), t.artists.clone())), s.playing)
+                };
+                if let Some((name, artists)) = song {
+                    let card = Rect::from_min_size(pos2(rect.left() + 24.0, rect.bottom() - 24.0 - 72.0), vec2((rect.width() * 0.5).clamp(220.0, 460.0), 72.0));
+                    ui.painter().rect_filled(card, 14.0, Color32::from_black_alpha((160.0 * hud) as u8));
+                    let button = Rect::from_center_size(pos2(card.left() + 14.0 + 22.0, card.center().y), vec2(44.0, 44.0));
+                    let toggle = ui.interact(button, ui.scope_id().with("video-full-play"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let lit = if toggle.hovered() { 1.0 } else { 0.85 };
+                    ui.painter().circle_filled(button.center(), 22.0, Color32::WHITE.gamma_multiply(lit * hud));
+                    icon_at(ui, button.center() + vec2(if playing { 0.0 } else { 1.5 }, 0.0), if playing { "\u{f04c}" } else { "\u{f04b}" }, 16.0, Color32::BLACK.gamma_multiply(hud));
+                    if toggle.clicked() {
+                        player.toggle();
+                    }
+                    let words = Rect::from_min_max(pos2(button.right() + 14.0, card.top() + 14.0), pos2(card.right() - 16.0, card.bottom() - 14.0));
+                    let (top, low) = (Rect::from_min_max(words.min, pos2(words.right(), words.center().y)), Rect::from_min_max(pos2(words.left(), words.center().y), words.max));
+                    font_in(ui, top, &name, FontId::new(16.0, theme::bold()), Color32::WHITE.gamma_multiply(hud));
+                    text_in(ui, low, &artists, 13.0, Color32::from_white_alpha(190).gamma_multiply(hud));
+                }
+            }
+            if !lately {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::None);
             }
             if resp.double_clicked() {
@@ -1321,7 +1355,7 @@ impl App {
                 let chip = profile_chip(ui, &name);
                 crate::tour::mark(ui, "account", chip.rect);
                 let mut sign = false;
-                egui::Popup::menu(&chip).show(|ui| {
+                right_popover(&chip).show(|ui| {
                     ui.set_width(236.0);
                     ui.horizontal(|ui| {
                         let (mark, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
@@ -2067,17 +2101,20 @@ impl App {
                             }
                             // A list of songs, shared as a link (none of your own files in it).
                             if !self.loading && shares_as_list(self.nav.as_ref(), &self.page.label, self.page.keepable) {
-                                let share = chip_response(ui, "Share", false).on_hover_cursor(egui::CursorIcon::PointingHand);
+                                // (Its id is the page visit's own: a popover left open on
+                                // another page is never this one's.)
+                                let visit = self.visit;
+                                let share = ui.push_id(share_button_salt(visit), |ui| chip_response(ui, "Share", false)).inner.on_hover_cursor(egui::CursorIcon::PointingHand);
                                 if share.clicked() {
                                     let list = crate::share::list_share(self.page.title.trim_matches('"'), &self.page.tracks);
                                     // (Sharing or deleting this one still: left to finish, as it was.)
-                                    if !self.share_seen.as_ref().is_some_and(|s| s.key == list.key && s.busy) {
+                                    if !share_shown(self.share_seen.as_ref(), visit).is_some_and(|s| s.key == list.key && s.busy) {
                                         let link = crate::share::active(&list.key, crate::now_secs());
-                                        self.share_seen = Some(crate::ShareSeen { key: list.key, kept: list.kept, skipped: list.skipped, link, busy: false });
+                                        self.share_seen = Some(crate::ShareSeen { key: list.key, kept: list.kept, skipped: list.skipped, link, busy: false, copied_at: None, visit });
                                     }
                                 }
-                                if let Some(seen) = &self.share_seen {
-                                    egui::Popup::menu(&share).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                                if let Some(seen) = share_shown(self.share_seen.as_ref(), visit) {
+                                    right_popover(&share).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                                         if let Some(pick) = share_popover(ui, seen, &mut self.share_expiry) {
                                             act = Some(pick);
                                         }
@@ -2117,7 +2154,8 @@ impl App {
                             let apart = if kin_ids.is_empty() { Vec::new() } else { crate::kinship::apart_from(&kin_ids) };
                             let kin_menu = !self.page.kin.is_empty() || !apart.is_empty();
                             if list.is_some() || pin.is_some() || radio.is_some() || kin_menu {
-                                ui.menu_button(RichText::new("···").color(p.dim), |ui| {
+                                let more = round_more(ui, "page-more", "More: radio, rename, cover, pin");
+                                egui::Popup::menu(&more).gap(6.0).frame(popover_frame()).show(|ui| {
                                     if let Some((kind, card)) = &radio {
                                         let of = crate::cards::RadioOf::of(*kind).unwrap_or(crate::cards::RadioOf::Playlist);
                                         if crate::cards::item(ui, crate::cards::CardAction::Radio(of)).clicked() {
@@ -2162,7 +2200,8 @@ impl App {
                                         }
                                     }
                                     if let Some(id) = &list {
-                                        if ui.button(if crate::library::is_own(id) { "Delete playlist" } else { "Remove from your library" }).clicked() {
+                                        let gone = if crate::library::is_own(id) { danger_button(ui, "Delete playlist") } else { ui.button("Remove from your library") };
+                                        if gone.clicked() {
                                             act = Some(Act::Edit(Edit::Delete(id.clone())));
                                             ui.close();
                                         }
@@ -3682,14 +3721,23 @@ impl App {
                     } else {
                         format!("Exporting \u{201c}{}\u{201d}\u{2026}", job.title)
                     };
-                    ui.label(RichText::new(head).size(13.0).strong());
-                    if !prog.status.is_empty() {
-                        ui.label(RichText::new(format!("\u{b7} {}", prog.status)).size(12.0).color(p.dim));
-                    }
+                    // Cancel keeps its place at the right, a quiet chip; the words take
+                    // what's left, ending in "…" (in full on hover) rather than pushing
+                    // it off a narrow window.
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add_enabled(!cancelling, egui::Button::new(if cancelling { "Cancelling\u{2026}" } else { "Cancel" })).clicked() {
+                        if ui.add_enabled_ui(!cancelling, |ui| chip(ui, if cancelling { "Cancelling\u{2026}" } else { "Cancel" }, false)).inner {
                             job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let style = ui.style().clone();
+                            let mut words = egui::text::LayoutJob::default();
+                            RichText::new(&head).size(13.0).strong().append_to(&mut words, &style, egui::FontSelection::Default, Align::Center);
+                            if !prog.status.is_empty() {
+                                RichText::new(format!("  \u{b7} {}", prog.status)).size(12.0).color(p.dim).append_to(&mut words, &style, egui::FontSelection::Default, Align::Center);
+                            }
+                            // (Cut short, egui shows it whole on hover.)
+                            ui.add(Label::new(words).truncate());
+                        });
                     });
                 });
                 if prog.total > 0 {
@@ -5257,12 +5305,173 @@ impl App {
         }
     }
 
+    /// The queue, For You, Recent or the party, on a window too narrow for them beside
+    /// the page (`QueueAs::Drawer`): a drawer slid over the page from its right edge,
+    /// the page dimmed under it. Escape, a click on the dimmed page or the Queue
+    /// button again closes it; while open it counts as over the app (see
+    /// `overlay_is_open`), so Escape closes it and nothing more.
+    fn queue_drawer_ui(&mut self, ctx: &egui::Context, band: Rect, open: bool) {
+        let shown = ctx.animate_bool_with_time(egui::Id::unique("queue-drawer-ease"), open, 0.18);
+        if shown <= 0.0 {
+            return;
+        }
+        if open {
+            mark_queue_drawer(ctx);
+        }
+        let p = pal();
+        let mut close = false;
+        // The page dimmed, a click on it closing the drawer.
+        let scrim = egui::Area::new(egui::Id::unique("queue-drawer-scrim")).order(egui::Order::Middle).fixed_pos(band.min).show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(band.size(), Sense::click());
+            ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha((110.0 * shown) as u8));
+            resp
+        });
+        close |= open && scrim.inner.clicked();
+        let w = queue_drawer_width(band.width());
+        let at = pos2(band.right() - w * shown, band.top());
+        egui::Area::new(egui::Id::unique("queue-drawer")).order(egui::Order::Foreground).constrain(false).fixed_pos(at).show(ctx, |ui| {
+            let frame = egui::Frame::new()
+                .fill(p.bg.to_opaque())
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(egui::CornerRadius { nw: 12, sw: 12, ne: 0, se: 0 })
+                .shadow(egui::Shadow { offset: [-6, 0], blur: 24, spread: 0, color: Color32::from_black_alpha(if p.light() { 45 } else { 110 }) })
+                .inner_margin(egui::Margin::same(12));
+            frame.show(ui, |ui| {
+                let inner = vec2(w - 24.0, band.height() - 24.0);
+                ui.set_min_size(inner);
+                ui.set_max_size(inner);
+                let room = ui.available_rect_before_wrap();
+                let mut body = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(Layout::top_down(Align::Min)));
+                body.set_clip_rect(room.expand(2.0).intersect(ui.clip_rect()));
+                if self.side_party {
+                    self.party_ui(&mut body);
+                } else {
+                    self.queue_ui(&mut body);
+                }
+                ui.allocate_rect(room, Sense::hover());
+            });
+        });
+        // Escape, while nothing else (a menu opened from it) is over it.
+        if open && !egui::Popup::is_any_open(ctx) && !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            close = true;
+        }
+        if close {
+            self.show_queue = false;
+            self.side_party = false;
+            self.side_visit += 1;
+        }
+        if shown < 1.0 {
+            ctx.request_repaint();
+        }
+    }
+
+    /// The player bar's Audio popover: the equalizer's shape (the same as Settings →
+    /// Playback → Equalizer, both changing the one setting), its ten bands and Reset;
+    /// the device the sound plays through; and the audio delay of the Advanced tab.
+    fn audio_popover(&mut self, ui: &mut Ui) {
+        let p = pal();
+        ui.set_width(372.0);
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.label(RichText::new("Equalizer").size(12.0).strong().color(p.dim));
+        let now = crate::settings::eq_named(self.eq_on, &self.eq);
+        let mut pick: Option<Option<[f32; 10]>> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            if chip(ui, "Off", now == "Off") {
+                pick = Some(None);
+            }
+            for (name, shape) in crate::eq::PRESETS.iter().filter(|(n, _)| *n != "Flat") {
+                if chip(ui, name, now == *name) {
+                    pick = Some(Some(*shape));
+                }
+            }
+            if now == "Custom" {
+                chip(ui, "Custom", true);
+            }
+        });
+        match pick {
+            Some(None) => self.eq_on = false,
+            Some(Some(shape)) => (self.eq, self.eq_on) = (shape, true),
+            None => {}
+        }
+        if pick.is_some() {
+            crate::eq::set(self.eq_on, &self.eq);
+            self.eq_dirty = true;
+        }
+        // The bands, as Settings has them (dragging one turns the equalizer on).
+        self.eq_bands(ui);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Double-click a band to level it").size(11.0).color(p.dim));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if chip(ui, "Reset", false) {
+                    self.eq = [0.0; 10];
+                    crate::eq::set(self.eq_on, &self.eq);
+                    self.eq_dirty = true;
+                }
+            });
+        });
+        self.keep_eq_when_settled(ui);
+
+        ui.separator();
+        ui.label(RichText::new("Output device").size(12.0).strong().color(p.dim));
+        // (Listed as the popover opens and every few seconds while it's open, not
+        // every frame.)
+        let key = egui::Id::unique("audio-devices");
+        let now_s = ui.input(|i| i.time);
+        let listed = match ui.ctx().data(|d| d.get_temp::<(f64, Vec<String>)>(key)) {
+            Some((at, names)) if now_s - at < 3.0 && now_s >= at => names,
+            _ => {
+                let names = crate::output::output_devices();
+                ui.ctx().data_mut(|d| d.insert_temp(key, (now_s, names.clone())));
+                names
+            }
+        };
+        let chosen = crate::output::chosen_device();
+        let wanted = config::load().output_device;
+        let mut set: Option<String> = None;
+        egui::ScrollArea::vertical().id_salt("audio-devices").max_height(150.0).show(ui, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            for row in device_rows(&chosen, &wanted, &listed) {
+                let words = match &row.note {
+                    Some(note) => format!("{}  \u{b7} {note}", row.label),
+                    None => row.label.clone(),
+                };
+                if ui.add(egui::Button::selectable(row.on, words)).clicked() && !row.on {
+                    set = Some(row.name.clone());
+                }
+            }
+        });
+        if let Some(name) = set {
+            crate::output::choose_device(&name);
+            config::update(|c| c.output_device = name.clone());
+        }
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Audio delay").size(12.0).strong().color(p.dim));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut delay = crate::output::EXTRA_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed);
+                let slider = ui.add(egui::Slider::new(&mut delay, -300..=800).step_by(10.0).suffix(" ms"));
+                if slider.changed() {
+                    crate::output::EXTRA_DELAY_MS.store(delay, std::sync::atomic::Ordering::Relaxed);
+                }
+                if slider.drag_stopped() || slider.lost_focus() {
+                    config::update(|c| c.sound_delay = delay);
+                }
+                slider.on_hover_text("Lyrics or video ahead of the sound (Bluetooth, a mixer)? Slide right.");
+            });
+        });
+    }
+
     fn player_bar(&mut self, ui: &mut Ui) {
         let Some(player) = self.player.clone() else { return };
         // Friends' asks to listen along, and this noobify's own, over the page's middle
         // (the side panel open or not: the party's view, when it is, lists the asks too).
         let page_right = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::unique("queue-left"))).map_or(ui.max_rect().right(), |left| left - 12.0);
-        along_requests(ui.ctx(), ui.max_rect(), page_right);
+        // (Escape answers "Stay"/"Cancel" on an ask to leave or switch party only with
+        // nothing else open over the app, and not while typing.)
+        let esc_free = !self.any_overlay_open(ui.ctx()) && !ui.ctx().egui_wants_keyboard_input();
+        along_requests(ui.ctx(), ui.max_rect(), page_right, esc_free);
         if self.bar_viz < 3 && !self.spectrum.is_empty() {
             // A faint wave (or row of bars) of the music along the bottom of the bar,
             // behind everything.
@@ -5383,7 +5592,8 @@ impl App {
         let need = |words: bool, note: bool, vol: f32| {
             let note = youtube_words(note).map_or(0.0, |w| note_w(&w) + 4.0 + 6.0);
             let vol = if vol > 0.0 { vol + 6.0 } else { 0.0 };
-            pill_w(&queue_words(words)) + 6.0 + pill_w(&party_words) + 6.0 + if in_party { 28.0 + 6.0 } else { 0.0 } + 32.0 + 4.0 + 6.0 + note + vol + 32.0 + 6.0 + 6.0 + pill_w(&lyrics_words(words)) + 4.0
+            // (The Audio button, 28, beside the volume.)
+            pill_w(&queue_words(words)) + 6.0 + pill_w(&party_words) + 6.0 + if in_party { 28.0 + 6.0 } else { 0.0 } + 32.0 + 4.0 + 6.0 + note + 28.0 + 6.0 + vol + 32.0 + 6.0 + 6.0 + pill_w(&lyrics_words(words)) + 4.0
         };
         let note_words = need(true, true, 84.0) <= room;
         let words = need(true, note_words, 36.0) <= room;
@@ -5499,7 +5709,13 @@ impl App {
                     // And out of noobify altogether, as a file.
                     let save = ctl(ui, "\u{f019}", 14.0, p.dim.gamma_multiply(0.6), "Download this song as a file");
                     let mut kind = None;
-                    egui::Popup::menu(&save).show(|ui| kind = export_choices(ui));
+                    // Above the bar, from the button's left edge.
+                    egui::Popup::menu(&save)
+                        .align(egui::RectAlign::TOP_START)
+                        .align_alternatives(&[egui::RectAlign::TOP_END])
+                        .gap(6.0)
+                        .frame(popover_frame())
+                        .show(|ui| kind = export_choices(ui));
                     if let Some(kind) = kind {
                         self.export(&ui.ctx().clone(), t.clone(), kind);
                     }
@@ -5580,6 +5796,21 @@ impl App {
                     // (So "YouTube is back" is said when it is.)
                     ctx.request_repaint_after(Duration::from_secs(3));
                     ui.add_space(4.0);
+                }
+                // Beside the volume, the sound itself: the equalizer, the device it
+                // plays through and its delay, in a popover above the bar.
+                {
+                    let (rect, audio) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                    let rect = snap(ui, rect);
+                    paint_ctl(ui, rect, &audio, "\u{f1de}", 14.0, if self.eq_on { p.accent2 } else { p.dim });
+                    let audio = hover(audio.on_hover_cursor(egui::CursorIcon::PointingHand), "Audio: equalizer, output device and delay");
+                    egui::Popup::menu(&audio)
+                        .align(egui::RectAlign::TOP_END)
+                        .align_alternatives(&[egui::RectAlign::TOP_START])
+                        .gap(6.0)
+                        .frame(popover_frame())
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| self.audio_popover(ui));
                 }
                 // The volume slider takes what is left (see `need` above), and goes
                 // when that is too little to use.
@@ -5777,12 +6008,12 @@ impl App {
         };
         let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
         let resp = hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), &keys::hint("Theme", Hot::Theme));
-        if resp.hovered() {
+        if resp.hovered() || popup_open_for(&resp) {
             ui.painter().rect_filled(rect, 6.0, p.hover);
         }
         disc(ui, rect.center(), 8.0, now);
         let mut pick = None;
-        egui::Popup::menu(&resp).show(|ui| {
+        right_popover(&resp).show(|ui| {
             ui.set_min_width(170.0);
             for i in theme::LISTED {
                 let t = theme::theme(i);
@@ -7076,7 +7307,64 @@ fn overlay_is_open(f: OverlayFlags, ctx: &egui::Context, include_shortcuts: bool
         || f.popup_was_open
         || crate::party_log::showing().is_some()
         || crate::member_stats::is_open(ctx)
+        || queue_drawer_shown(ctx)
         || egui::Popup::is_any_open(ctx)
+}
+
+/// For how long full screen video's controls stay after the pointer last moved (s).
+const VIDEO_HUD_HOLD: f64 = 2.5;
+
+/// Whether full screen video's controls show, `still` seconds after the pointer last
+/// moved.
+fn video_hud_shows(still: f64) -> bool {
+    (0.0..VIDEO_HUD_HOLD).contains(&still)
+}
+
+/// Where the queue (or the party's view) goes when it's asked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum QueueAs {
+    /// Not asked for.
+    Hidden,
+    /// Beside the page, a panel of its own.
+    Side,
+    /// Over the page, a drawer from the right: the window is too narrow for it beside.
+    Drawer,
+}
+
+/// The narrowest window the queue fits beside the page in: Now Playing, with no
+/// library beside it, spares the room sooner.
+fn queue_side_from(focus: bool) -> f32 {
+    if focus { 760.0 } else { 1000.0 }
+}
+
+/// Where the queue goes for a window `window_w` wide (`focus`: on Now Playing).
+fn queue_as(show_queue: bool, window_w: f32, focus: bool) -> QueueAs {
+    match (show_queue, window_w >= queue_side_from(focus)) {
+        (false, _) => QueueAs::Hidden,
+        (true, true) => QueueAs::Side,
+        (true, false) => QueueAs::Drawer,
+    }
+}
+
+/// How wide the queue's drawer is over a page `room_w` wide.
+fn queue_drawer_width(room_w: f32) -> f32 {
+    (room_w - 24.0).clamp(260.0, 340.0)
+}
+
+fn queue_drawer_id() -> egui::Id {
+    egui::Id::unique("queue-drawer-open")
+}
+
+/// Says the queue's drawer is open this frame (for `queue_drawer_shown`).
+fn mark_queue_drawer(ctx: &egui::Context) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(queue_drawer_id(), frame));
+}
+
+/// Whether the queue's drawer is open: drawn open this frame or the last.
+fn queue_drawer_shown(ctx: &egui::Context) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<u64>(queue_drawer_id())).is_some_and(|at| at + 1 >= frame)
 }
 
 /// How strongly Now Playing shows the song's cover behind itself: not on Midnight,
@@ -7563,7 +7851,7 @@ fn library_sort_control(ui: &mut Ui, at: Rect, sort: crate::arrange::LibSort) ->
     use crate::arrange::LibSort;
     let p = pal();
     let resp = ui.interact(at, ui.scope_id().with("library-sort"), Sense::click());
-    icon_at(ui, at.center(), "\u{f0dc}", 13.0, if resp.hovered() { p.text } else { p.dim });
+    icon_at(ui, at.center(), "\u{f0dc}", 13.0, if resp.hovered() || popup_open_for(&resp) { p.text } else { p.dim });
     let resp = hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), &format!("Sort your library: {}", sort.name().to_lowercase()));
     let mut picked = None;
     egui::Popup::menu(&resp).show(|ui| {
@@ -7594,7 +7882,7 @@ fn sort_control(ui: &mut Ui, view: &crate::arrange::View, words: bool) -> Option
     use crate::arrange::Sort;
     let p = pal();
     let (rect, resp) = ui.allocate_exact_size(vec2(sort_control_w(ui, view, words), 28.0), Sense::click());
-    let ink = if resp.hovered() { p.text } else { p.dim };
+    let ink = if resp.hovered() || popup_open_for(&resp) { p.text } else { p.dim };
     let hint = if words {
         let said = ui.painter().layout_no_wrap(view.sort.name().to_owned(), FontId::proportional(12.5), ink);
         let px = ui.pixels_per_point();
@@ -7615,16 +7903,15 @@ fn sort_control(ui: &mut Ui, view: &crate::arrange::View, words: bool) -> Option
             let on = view.sort == sort;
             let mut next = *view;
             next.picked(sort);
-            let row = ui.horizontal(|ui| {
-                let pick = ui.add(egui::Button::selectable(on, sort.name()).min_size(vec2(ui.available_width() - 18.0, 0.0)));
-                if on && sort != Sort::Own {
-                    // The way it goes: up for its first way (A to Z, oldest first).
-                    icon_at(ui, pos2(pick.rect.right() + 9.0, pick.rect.center().y), if view.desc { "\u{f0d7}" } else { "\u{f0d8}" }, 11.0, p.accent);
-                }
-                pick
-            });
+            // The whole row's width, the way it goes drawn in the button's own right
+            // padding (`sort_caret_at`), never beside it.
+            let pick = ui.add(egui::Button::selectable(on, sort.name()).min_size(vec2(ui.available_width(), 0.0)));
+            if on && sort != Sort::Own {
+                // The way it goes: up for its first way (A to Z, oldest first).
+                icon_at(ui, sort_caret_at(pick.rect), if view.desc { "\u{f0d7}" } else { "\u{f0d8}" }, 11.0, p.accent);
+            }
             let hint = if sort == Sort::Own { "As the list itself has them".to_owned() } else { format!("{}, {}", sort.name(), next.sort.way(next.desc)) };
-            if row.inner.on_hover_text(hint).clicked() {
+            if pick.on_hover_text(hint).clicked() {
                 changed = Some(next);
                 ui.close();
             }
@@ -7632,13 +7919,19 @@ fn sort_control(ui: &mut Ui, view: &crate::arrange::View, words: bool) -> Option
         ui.separator();
         ui.label(RichText::new("View as").size(11.5).color(p.dim));
         for (compact, name, hint) in [(false, "List", "Each song with its cover, the artists under the title"), (true, "Compact", "Each song on one line, so more fit")] {
-            if ui.add(egui::Button::selectable(view.compact == compact, name).min_size(vec2(ui.available_width() - 18.0, 0.0))).on_hover_text(hint).clicked() {
+            if ui.add(egui::Button::selectable(view.compact == compact, name).min_size(vec2(ui.available_width(), 0.0))).on_hover_text(hint).clicked() {
                 changed = Some(crate::arrange::View { compact, ..*view });
                 ui.close();
             }
         }
     });
     changed
+}
+
+/// Where the sort menu's caret (which way the sort on goes) is centred: in the row's
+/// own right padding, inside its rect.
+fn sort_caret_at(row: Rect) -> egui::Pos2 {
+    pos2(row.right() - 10.0, row.center().y)
 }
 
 /// A switch over Now Playing: a small pill, filled softly with the accent and ringed
@@ -8707,9 +9000,15 @@ fn paint_bar(ui: &Ui, rect: Rect, resp: &egui::Response, frac: f32, color: Color
     resp.interact_pointer_pos().map(|at| ((at.x - track.left()) / track.width()).clamp(0.0, 1.0))
 }
 
+/// Whether the `Popup::menu` opened from `resp` (by its default id) is open now: its
+/// button stays lit and keeps its tooltip back meanwhile.
+fn popup_open_for(resp: &egui::Response) -> bool {
+    egui::Popup::is_id_open(&resp.ctx, egui::Popup::default_response_id(resp))
+}
+
 fn paint_ctl(ui: &Ui, rect: Rect, resp: &egui::Response, icon: &str, size: f32, color: Color32) {
     let p = pal();
-    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), 0.12);
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || popup_open_for(resp), 0.12);
     if lit > 0.0 {
         ui.painter().rect_filled(rect.shrink(1.0), 5.0, p.hover.gamma_multiply(lit));
     }
@@ -9138,6 +9437,17 @@ fn ask_lit(ctx: &egui::Context, seq: u64) -> f32 {
     at.map_or(0.0, |t| (1.0 - (now - t) as f32 / ASK_LIT).clamp(0.0, 1.0))
 }
 
+/// The most cards stacked over the player bar at once: this noobify's own asks
+/// first, then friends' asks into what room is left, the rest counted in a line.
+const ASK_CARDS_MOST: usize = 3;
+
+/// Of `asks` friends' asks, with `ours` of this noobify's own cards already up:
+/// how many get a card, and how many are only counted.
+fn asks_fit(ours: usize, asks: usize) -> (usize, usize) {
+    let fit = asks.min(ASK_CARDS_MOST.saturating_sub(ours));
+    (fit, asks - fit)
+}
+
 /// How tall each card over the player bar is, and the gap between them.
 const ASK_CARD: f32 = 58.0;
 const ASK_GAP: f32 = 8.0;
@@ -9150,7 +9460,9 @@ const ASK_GAP: f32 = 8.0;
 /// and Decline right on it. The party's view lists the same asks, answerable there
 /// too: answering either answers both. Folded away ("Later"), an ask waits in the
 /// party's view alone, its button counting those waiting.
-fn along_requests(ctx: &egui::Context, bar: Rect, page_right: f32) {
+/// `esc_free`: nothing else is open over the app, so Escape answers an ask to leave
+/// or switch party the safe way (Stay, Cancel), and is taken before it goes back a page.
+fn along_requests(ctx: &egui::Context, bar: Rect, page_right: f32, esc_free: bool) {
     let p = pal();
     let asks = crate::along::requests();
     let now = ctx.input(|i| i.time);
@@ -9169,6 +9481,16 @@ fn along_requests(ctx: &egui::Context, bar: Rect, page_right: f32) {
     let leaving = crate::along::leave_asked();
     let joining = crate::along::join_asked();
     if open.is_empty() && knock.is_none() && said.is_none() && leaving.is_none() && joining.is_none() {
+        return;
+    }
+    // Escape: the ask to leave the party (else the one to switch party), answered the
+    // way that changes nothing.
+    if esc_free && (leaving.is_some() || joining.is_some()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+        if leaving.is_some() {
+            crate::along::answer_leave(false);
+        } else {
+            crate::along::answer_join(false);
+        }
         return;
     }
     let width = (page_right - bar.left() - 32.0).clamp(300.0, 470.0);
@@ -9238,9 +9560,11 @@ fn along_requests(ctx: &egui::Context, bar: Rect, page_right: f32) {
         });
         bottom -= ASK_CARD + ASK_GAP;
     }
-    // Then friends' asks, the newest nearest the bar; a few at most, the rest said.
-    const MOST: usize = 3;
-    for r in open.iter().rev().take(MOST) {
+    // Then friends' asks, the newest nearest the bar; no more than `ASK_CARDS_MOST`
+    // cards in all, the rest said.
+    let ours = usize::from(knock.is_some() || said.is_some()) + usize::from(joining.is_some()) + usize::from(leaving.is_some());
+    let (fit, more) = asks_fit(ours, open.len());
+    for r in open.iter().rev().take(fit) {
         let came = shown.at.iter().find(|(q, _)| *q == r.seq).map_or(now, |(_, t)| *t);
         let rise = ((now - came) as f32 / 0.28).clamp(0.0, 1.0);
         let lit = ask_lit(ctx, r.seq);
@@ -9265,10 +9589,9 @@ fn along_requests(ctx: &egui::Context, bar: Rect, page_right: f32) {
         });
         bottom -= ASK_CARD + ASK_GAP;
     }
-    if open.len() > MOST {
-        let more = open.len() - MOST;
+    if more > 0 {
         let words = format!("+{more} more asking to join, in the party's view");
-        egui::Area::new(egui::Id::unique("along-asks-more")).order(egui::Order::Foreground).interactable(false).pivot(Align2::CENTER_BOTTOM).fixed_pos(pos2(cx, bottom + 2.0)).show(ctx, |ui| {
+        egui::Area::new(egui::Id::unique("along-asks-more")).order(egui::Order::Foreground).interactable(false).constrain(true).pivot(Align2::CENTER_BOTTOM).fixed_pos(pos2(cx, bottom + 2.0)).show(ctx, |ui| {
             egui::Frame::new().fill(p.bg.to_opaque()).corner_radius(10.0).inner_margin(egui::Margin::symmetric(10, 3)).show(ui, |ui| {
                 ui.label(RichText::new(words).size(12.0).color(p.dim));
             });
@@ -9285,7 +9608,7 @@ fn along_requests(ctx: &egui::Context, bar: Rect, page_right: f32) {
 fn ask_card(ctx: &egui::Context, id: &str, at: egui::Pos2, width: f32, rise: f32, edge: Color32, lit: f32, body: impl FnOnce(&mut Ui, Rect)) {
     let p = pal();
     let ease = 1.0 - (1.0 - rise).powi(3);
-    egui::Area::new(egui::Id::unique(id)).order(egui::Order::Foreground).pivot(Align2::CENTER_BOTTOM).fixed_pos(at + vec2(0.0, (1.0 - ease) * 18.0)).show(ctx, |ui| {
+    egui::Area::new(egui::Id::unique(id)).order(egui::Order::Foreground).constrain(true).pivot(Align2::CENTER_BOTTOM).fixed_pos(at + vec2(0.0, (1.0 - ease) * 18.0)).show(ctx, |ui| {
         ui.set_opacity(ease);
         let (rect, _) = ui.allocate_exact_size(vec2(width, ASK_CARD), Sense::hover());
         let round = egui::CornerRadius::same(12);
@@ -9620,9 +9943,18 @@ pub(crate) fn pill(ui: &mut Ui, words: &str, on: bool, hint: &str) -> bool {
 
 /// Like `pill`, with an explicit enabled state and separate disabled tooltip, returning
 /// the widget `Response` (so dialogs can check focus for `Enter` submission).
-fn pill_enabled(ui: &mut Ui, words: &str, on: bool, enabled: bool, hint: &str, disabled_hint: &str) -> egui::Response {
+pub(crate) fn pill_enabled(ui: &mut Ui, words: &str, on: bool, enabled: bool, hint: &str, disabled_hint: &str) -> egui::Response {
     let p = pal();
     pill_colored(ui, words, on, enabled, p.accent, hint, disabled_hint)
+}
+
+/// How wide a `pill` with `words` is drawn (as `pill_colored` sizes it).
+pub(crate) fn pill_width(ui: &Ui, words: &str) -> f32 {
+    if words.chars().count() == 1 {
+        return 28.0;
+    }
+    let family = egui::TextStyle::Button.resolve(ui.style()).family;
+    ui.painter().layout_no_wrap(words.to_owned(), FontId::new(12.0, family), pal().text).size().x + ui.spacing().button_padding.x * 2.0 + 1.0
 }
 
 /// Destructive confirmation pill styled with `theme::danger()`.
@@ -9635,9 +9967,8 @@ fn pill_colored(ui: &mut Ui, words: &str, on: bool, enabled: bool, tone: Color32
     let family = egui::TextStyle::Button.resolve(ui.style()).family;
     // An icon alone is a round button, the icon's ink on its centre.
     let icon_only = words.chars().count() == 1;
-    let width = ui.painter().layout_no_wrap(words.to_owned(), FontId::new(12.0, family.clone()), p.text).size().x;
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(vec2(if icon_only { 28.0 } else { width + ui.spacing().button_padding.x * 2.0 + 1.0 }, 28.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(vec2(pill_width(ui, words), 28.0), sense);
     let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), enabled && (resp.hovered() || resp.has_focus()), 0.12);
     let down = if enabled { pressed(ui, &resp) } else { 0.0 };
     let rect = snap(ui, rect).shrink2(vec2(3.0, 2.0) * down);
@@ -10023,7 +10354,11 @@ fn play_button(ui: &mut Ui, hint: &str) -> bool {
 
 /// A tooltip. A hint made by `keys::hint` ("words\tkeys") shows its keys after the
 /// words as small key caps, so shortcuts are learned where the mouse already is.
-fn hover(resp: egui::Response, hint: &str) -> egui::Response {
+pub(crate) fn hover(resp: egui::Response, hint: &str) -> egui::Response {
+    // Not over the button's own menu while it is open: the menu says it already.
+    if popup_open_for(&resp) {
+        return resp;
+    }
     match hint.split_once('\t') {
         None => resp.on_hover_text(hint),
         Some((what, keys)) => resp.on_hover_ui(|ui| {
@@ -10116,11 +10451,11 @@ fn member_row(ui: &mut Ui, m: &crate::along::Member, host: bool, you: bool, remo
             return;
         }
         ui.separator();
-        if ui.button("Remove from party").on_hover_text("They stop hearing your music. They can ask to join again").clicked() {
+        if danger_button(ui, "Remove from party").on_hover_text("They stop hearing your music. They can ask to join again").clicked() {
             crate::along::remove(&m.id, false);
             ui.close();
         }
-        if ui.button("Block for this party").on_hover_text("They stop hearing your music, and asks to join by this name are turned down until the party ends").clicked() {
+        if danger_button(ui, "Block for this party").on_hover_text("They stop hearing your music, and asks to join by this name are turned down until the party ends").clicked() {
             crate::along::remove(&m.id, true);
             ui.close();
         }
@@ -10128,7 +10463,7 @@ fn member_row(ui: &mut Ui, m: &crate::along::Member, host: bool, you: bool, remo
     if removable {
         let more = Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(22.0, 22.0));
         let button = ctl_at(ui, more, &format!("member-more-{}", m.id), crate::songs::MORE, 13.0, p.dim, "Their listening stats, or remove them from the party");
-        egui::Popup::menu(&button).show(menu);
+        right_popover(&button).show(menu);
     }
     resp.context_menu(menu);
     let mark = Rect::from_center_size(pos2(rect.left() + 21.0, rect.center().y), vec2(32.0, 32.0));
@@ -10265,7 +10600,38 @@ fn profile_chip(ui: &mut Ui, name: &str) -> egui::Response {
     let text = Rect::from_min_size(pos2(rect.left() + 36.0, rect.center().y - label.size().y / 2.0), vec2(label.size().x.min(140.0), label.size().y));
     ui.painter().with_clip_rect(text).galley(text.min, label, p.text);
     icon_at(ui, pos2(rect.right() - 11.0, rect.center().y), "\u{f107}", 12.0, if hot { p.text } else { p.dim });
-    resp.on_hover_text("Your stats, Settings and Spotify")
+    hover(resp, "Your stats, Settings and Spotify")
+}
+
+/// A page's round ⋯ button (its menu opens from it): ringed softly, filled on
+/// hover and while its menu is open.
+fn round_more(ui: &mut Ui, id: &str, hint: &str) -> egui::Response {
+    let p = pal();
+    let (rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+    let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click());
+    let rect = snap(ui, rect);
+    let open = popup_open_for(&resp);
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered() || open, 0.12);
+    ui.painter().circle(rect.center(), rect.width() / 2.0 - 1.0, p.hover.gamma_multiply(lit), Stroke::new(1.0, p.border.lerp_to_gamma(p.text, 0.25 * lit)));
+    icon_at(ui, rect.center(), crate::songs::MORE, 14.0, p.dim.lerp_to_gamma(p.text, lit));
+    hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), hint)
+}
+
+/// A menu item that can't be taken back (deleting, putting someone out), in the
+/// colour that says so.
+fn danger_button(ui: &mut Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(RichText::new(text).color(theme::danger())))
+}
+
+/// A popover opened from a button at the window's right edge (the account, the
+/// theme, a party member's ⋯, Share): its right edge under the button's, in the
+/// shared elevated card, flipping above or left only where there's no room.
+fn right_popover(resp: &egui::Response) -> egui::Popup<'static> {
+    egui::Popup::menu(resp)
+        .align(egui::RectAlign::BOTTOM_END)
+        .align_alternatives(&[egui::RectAlign::BOTTOM_START, egui::RectAlign::TOP_END, egui::RectAlign::TOP_START])
+        .gap(6.0)
+        .frame(popover_frame())
 }
 
 /// The kinds of file a song can be saved as: 0 MP3, 1 WAV.
@@ -10273,9 +10639,10 @@ fn profile_chip(ui: &mut Ui, name: &str) -> egui::Response {
 fn export_choices(ui: &mut Ui) -> Option<u8> {
     let mut picked = None;
     let kinds = [
-        ("WAV", 1, "The source audio decoded once, 24-bit at its own sample rate: drops straight into a DAW or sampler"),
-        ("MP3", 0, "320 kbps, small and plays anywhere; packed a second time, so a touch below the WAV"),
+        ("WAV \u{b7} Lossless 24-bit", 1, "The source audio decoded once, 24-bit at its own sample rate: drops straight into a DAW or sampler"),
+        ("MP3 \u{b7} 320 kbps", 0, "320 kbps, small and plays anywhere; packed a second time, so a touch below the WAV"),
     ];
+    ui.set_min_width(170.0);
     for (name, kind, hint) in kinds {
         if ui.button(name).on_hover_text(hint).clicked() {
             picked = Some(kind);
@@ -10344,11 +10711,90 @@ fn share_popover(ui: &mut Ui, seen: &crate::ShareSeen, expiry: &mut crate::share
             }
         }
     });
+    // While it's being shared or deleted, that it is; and for a moment after a copy,
+    // that the link is on the clipboard (the toast may be far from here).
+    match share_status(seen, std::time::Instant::now()) {
+        ShareStatus::Working => {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(12.0).color(p.dim));
+                ui.label(RichText::new("Working\u{2026}").size(12.0).color(p.dim));
+            });
+        }
+        ShareStatus::Copied(left) => {
+            ui.horizontal(|ui| {
+                egui::Frame::new().fill(p.accent.gamma_multiply(0.22)).corner_radius(9.0).inner_margin(egui::Margin::symmetric(8, 2)).show(ui, |ui| {
+                    ui.label(RichText::new("\u{f00c}  Link copied").size(12.0).color(p.text));
+                });
+            });
+            ui.ctx().request_repaint_after_secs(left);
+        }
+        ShareStatus::Idle => {}
+    }
     if seen.skipped > 0 {
         let n = seen.skipped;
         ui.add(Label::new(RichText::new(format!("{n} song{} from your own files {} left out: they never leave your PC.", if n == 1 { "" } else { "s" }, if n == 1 { "is" } else { "are" })).size(11.0).color(p.dim)).wrap());
     }
     act
+}
+
+/// One line of the Audio popover's device list: the name kept when picked (empty:
+/// Windows' default), what it says, a note after it, and whether sound goes there now.
+#[derive(Debug, PartialEq)]
+struct DeviceRow {
+    name: String,
+    label: String,
+    note: Option<String>,
+    on: bool,
+}
+
+/// The Audio popover's device list: "System default" first, then each device
+/// `listed`. `chosen` is the pick in use (`output::chosen_device`), `wanted` the one
+/// kept in the settings. Sound goes to the pick only while it's listed: else (empty,
+/// unplugged, or failed to open, which lets the pick go for this run) to Windows'
+/// default, which is lit, and the pick, not there, is said to be so.
+fn device_rows(chosen: &str, wanted: &str, listed: &[String]) -> Vec<DeviceRow> {
+    let playing = if !chosen.is_empty() && listed.iter().any(|n| n == chosen) { chosen } else { "" };
+    let mut rows = vec![DeviceRow { name: String::new(), label: "System default".to_owned(), note: None, on: playing.is_empty() }];
+    rows.extend(listed.iter().map(|n| DeviceRow { name: n.clone(), label: n.clone(), note: (n == wanted && playing != n).then(|| "couldn't be opened".to_owned()), on: playing == n }));
+    if !wanted.is_empty() && !listed.iter().any(|n| n == wanted) {
+        rows.push(DeviceRow { name: wanted.to_owned(), label: wanted.to_owned(), note: Some("not plugged in".to_owned()), on: false });
+    }
+    rows
+}
+
+/// How long "Link copied" stays in the Share popover after a copy (seconds).
+const SHARE_COPIED_FOR: f32 = 2.0;
+
+/// What the Share popover says under its buttons.
+#[derive(Debug, PartialEq)]
+enum ShareStatus {
+    Idle,
+    /// Sharing or deleting, not answered yet.
+    Working,
+    /// The link was copied just now: said for this many seconds more.
+    Copied(f32),
+}
+
+fn share_status(seen: &crate::ShareSeen, now: std::time::Instant) -> ShareStatus {
+    if seen.busy {
+        return ShareStatus::Working;
+    }
+    match seen.copied_at.map(|at| SHARE_COPIED_FOR - now.saturating_duration_since(at).as_secs_f32()) {
+        Some(left) if left > 0.0 && seen.link.is_some() => ShareStatus::Copied(left),
+        _ => ShareStatus::Idle,
+    }
+}
+
+/// The Share popover's state, if it's this page visit's own: one opened on another
+/// page (or an earlier visit of this one) is never shown, nor acted on, here.
+fn share_shown(seen: Option<&crate::ShareSeen>, visit: u64) -> Option<&crate::ShareSeen> {
+    seen.filter(|s| s.visit == visit)
+}
+
+/// What the Share button's id is salted with: the page visit, so its popover's open
+/// state never carries over to another page.
+fn share_button_salt(visit: u64) -> (&'static str, u64) {
+    ("share", visit)
 }
 
 /// What sharing `title` came to, as the listener is told it: the link to copy, if any,
@@ -10754,11 +11200,15 @@ fn song_cover_choices(ui: &mut Ui, tracks: &[Track]) -> Option<Track> {
         return None;
     }
     let mut picked = None;
+    // Long titles end in "…" (in full on hover) rather than widening the menu.
+    ui.set_max_width(240.0);
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
         for t in with {
             let url = t.art.as_deref().or(t.art_big.as_deref()).unwrap_or_default();
             let thumb = egui::Image::new(crate::art::sized(url, 24.0 * ui.pixels_per_point())).fit_to_exact_size(vec2(24.0, 24.0)).corner_radius(2.0);
-            if ui.add(egui::Button::new((thumb, format!("{} \u{b7} {}", t.name, t.artists)))).clicked() {
+            let words = format!("{} \u{b7} {}", t.name, t.artists);
+            if ui.add(egui::Button::new((thumb, words.as_str())).truncate()).on_hover_text(&words).clicked() {
                 picked = Some(t.clone());
                 ui.close();
             }
@@ -10769,6 +11219,25 @@ fn song_cover_choices(ui: &mut Ui, tracks: &[Track]) -> Option<Track> {
 
 /// The inside of an "add to playlist" menu: a new playlist, or one of the listener's
 /// own. Gives back what to do once something is picked.
+/// With a list this long (`saveto::FIND_FROM` as well), a playlist picker gets a box
+/// to find one by name.
+pub(crate) const PLAYLIST_FIND_FROM: usize = 6;
+
+/// What a playlist picker's find box says when nothing is called that.
+pub(crate) const NO_MATCHING_PLAYLISTS: &str = "No matching playlists";
+
+/// Whether a playlist called `name` is shown for the words typed in a picker's find
+/// box: any case, anywhere in the name; every one for no words.
+pub(crate) fn playlist_matches(name: &str, find: &str) -> bool {
+    let find = find.trim();
+    find.is_empty() || name.to_lowercase().contains(&find.to_lowercase())
+}
+
+/// The playlists shown for `find`, in their own order (all of them for no words).
+fn playlists_found<'a>(playlists: &'a [Card], find: &str) -> Vec<&'a Card> {
+    playlists.iter().filter(|c| playlist_matches(&c.name, find)).collect()
+}
+
 fn playlist_choices(ui: &mut Ui, playlists: &[Card], name: &str, songs: impl Fn() -> Vec<Track>) -> Option<Act> {
     let mut act = None;
     if ui.button("+  New playlist").clicked() {
@@ -10776,8 +11245,34 @@ fn playlist_choices(ui: &mut Ui, playlists: &[Card], name: &str, songs: impl Fn(
         ui.close();
     }
     ui.separator();
+    if playlists.is_empty() {
+        ui.label(RichText::new("No playlists yet").color(pal().dim));
+        return act;
+    }
+    // A long list: a box to find one by name. Its words go with the menu: kept only
+    // while it stays open (shown the frame before), else it opens empty.
+    let mut find = String::new();
+    let key = ui.scope_id().with("playlist-find");
+    if playlists.len() >= PLAYLIST_FIND_FROM {
+        let frame = ui.ctx().cumulative_frame_nr();
+        let kept = ui.ctx().data(|d| d.get_temp::<(u64, String)>(key)).filter(|(seen, _)| seen + 1 >= frame);
+        let just_opened = kept.is_none();
+        if let Some((_, words)) = kept {
+            find = words;
+        }
+        let field = search_field(ui, &mut find, "Find a playlist", ui.available_width().max(200.0));
+        if just_opened {
+            field.request_focus();
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(key, (frame, find.clone())));
+        ui.add_space(4.0);
+    }
+    let shown = playlists_found(playlists, &find);
     egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-        for list in playlists {
+        if shown.is_empty() {
+            ui.label(RichText::new(NO_MATCHING_PLAYLISTS).color(pal().dim));
+        }
+        for list in shown {
             if ui.button(&list.name).clicked() {
                 act = Some(Act::Edit(Edit::Add(list.clone(), songs())));
                 ui.close();
@@ -11260,5 +11755,152 @@ mod popups_part1_tests {
         assert!(!local_edit_can_save("\t\n "));
         assert!(local_edit_can_save("Nights"));
         assert!(local_edit_can_save("  Nights  "));
+    }
+}
+
+#[cfg(test)]
+mod popups_part2_tests {
+    use super::*;
+
+    fn seen(visit: u64) -> crate::ShareSeen {
+        crate::ShareSeen { key: "k".into(), kept: 3, skipped: 0, link: None, busy: false, copied_at: None, visit }
+    }
+
+    /// The Share popover opened on one page is never shown (nor its Delete link acted
+    /// on) on the next: its state is the visit's own, and its button's id too.
+    #[test]
+    fn share_popover_state_never_carries_over_to_another_page() {
+        let s = seen(4);
+        assert!(share_shown(Some(&s), 4).is_some());
+        assert!(share_shown(Some(&s), 5).is_none(), "a share from the page left showed on the next");
+        assert!(share_shown(None, 4).is_none());
+        assert_ne!(egui::Id::unique(share_button_salt(4)), egui::Id::unique(share_button_salt(5)));
+        // Its popup is another's once the visit changes: the one left open isn't this page's.
+        let ctx = egui::Context::default();
+        let open = egui::Id::unique(share_button_salt(4)).with("popup");
+        egui::Popup::open_id(&ctx, open);
+        assert!(!egui::Popup::is_id_open(&ctx, egui::Id::unique(share_button_salt(5)).with("popup")));
+    }
+
+    #[test]
+    fn share_popover_says_working_then_link_copied_for_two_seconds() {
+        let now = std::time::Instant::now();
+        assert_eq!(share_status(&crate::ShareSeen { busy: true, ..seen(1) }, now), ShareStatus::Working);
+        assert_eq!(share_status(&seen(1), now), ShareStatus::Idle);
+        let link = crate::share::Link { id: "AbCdEfGh_-".into(), url: "L".into(), expires_at: crate::now_secs() + 86_400, delete_token: "t".repeat(32) };
+        let copied = crate::ShareSeen { link: Some(link), copied_at: Some(now), ..seen(1) };
+        assert!(matches!(share_status(&copied, now + std::time::Duration::from_millis(500)), ShareStatus::Copied(left) if (left - 1.5).abs() < 0.01));
+        assert_eq!(share_status(&copied, now + std::time::Duration::from_millis(2100)), ShareStatus::Idle);
+        // Busy again (deleting it): working, not copied.
+        assert_eq!(share_status(&crate::ShareSeen { busy: true, ..copied }, now), ShareStatus::Working);
+    }
+
+    /// On a narrow window the queue opens as a drawer over the page (not nowhere), and
+    /// while it's open it counts as over the app, so Escape closes it and no more.
+    #[test]
+    fn narrow_windows_open_the_queue_as_a_drawer_that_counts_as_an_overlay() {
+        assert_eq!(queue_as(false, 700.0, false), QueueAs::Hidden);
+        assert_eq!(queue_as(true, 999.0, false), QueueAs::Drawer);
+        assert_eq!(queue_as(true, 1000.0, false), QueueAs::Side);
+        assert_eq!(queue_as(true, 759.0, true), QueueAs::Drawer);
+        assert_eq!(queue_as(true, 760.0, true), QueueAs::Side);
+        assert_eq!(queue_as(true, 900.0, true), QueueAs::Side);
+        for room in [200.0, 300.0, 340.0, 900.0] {
+            let w = queue_drawer_width(room);
+            assert!((260.0..=340.0).contains(&w), "drawer {w} for {room}");
+        }
+        let ctx = egui::Context::default();
+        assert!(!overlay_is_open(OverlayFlags::default(), &ctx, true));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| mark_queue_drawer(ui.ctx()));
+        out.textures_delta.clear();
+        assert!(queue_drawer_shown(&ctx));
+        assert!(overlay_is_open(OverlayFlags::default(), &ctx, true));
+        assert!(overlay_is_open(OverlayFlags::default(), &ctx, false));
+        // Not drawn for two frames: closed, and no longer over the app.
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+            out.textures_delta.clear();
+        }
+        assert!(!queue_drawer_shown(&ctx) && !overlay_is_open(OverlayFlags::default(), &ctx, true));
+    }
+
+    #[test]
+    fn playlist_find_matches_any_case_and_keeps_the_whole_list_for_no_words() {
+        let card = |name: &str| Card { id: name.to_lowercase(), name: name.into(), ..Default::default() };
+        let lists = [card("Late Night Drive"), card("GYM"), card("Sunday morning"), card("night shift")];
+        assert_eq!(playlists_found(&lists, "").len(), 4);
+        assert_eq!(playlists_found(&lists, "   ").len(), 4);
+        let night: Vec<&str> = playlists_found(&lists, "NIGHT").iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(night, ["Late Night Drive", "night shift"]);
+        assert_eq!(playlists_found(&lists, " gym ").len(), 1);
+        assert!(playlists_found(&lists, "polka").is_empty());
+        assert!(playlist_matches("Sunday morning", "MORN") && !playlist_matches("Sunday morning", "evening"));
+        assert_eq!(PLAYLIST_FIND_FROM, 6);
+    }
+
+    /// The Audio popover names the equalizer as Settings does (the one setting), and
+    /// its device list falls back to System default, never panicking, when the pick
+    /// is empty, unplugged or there are no devices at all.
+    #[test]
+    fn audio_popover_presets_match_settings_and_devices_fall_back_to_the_default() {
+        assert_eq!(crate::settings::eq_named(false, &crate::eq::PRESETS[1].1), "Off");
+        for (name, shape) in crate::eq::PRESETS.iter().filter(|(n, _)| *n != "Flat") {
+            assert_eq!(crate::settings::eq_named(true, shape), *name);
+        }
+        let mut odd = [0.0; 10];
+        odd[3] = 4.5;
+        assert_eq!(crate::settings::eq_named(true, &odd), "Custom");
+
+        let listed = vec!["Speakers".to_owned(), "Headphones".to_owned()];
+        let on = |rows: &[DeviceRow]| rows.iter().filter(|r| r.on).map(|r| r.label.clone()).collect::<Vec<_>>();
+        // No pick: System default, then each device.
+        let rows = device_rows("", "", &listed);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(on(&rows), ["System default"]);
+        assert_eq!(rows[0].name, "");
+        // Picked and plugged in: lit.
+        assert_eq!(on(&device_rows("Headphones", "Headphones", &listed)), ["Headphones"]);
+        // Picked but unplugged: System default lit, the pick said not to be there.
+        let gone = device_rows("USB DAC", "USB DAC", &listed);
+        assert_eq!(on(&gone), ["System default"]);
+        assert_eq!(gone.last().map(|r| (r.label.as_str(), r.note.as_deref())), Some(("USB DAC", Some("not plugged in"))));
+        // Failed to open (the pick let go of for this run): System default, the pick noted.
+        let failed = device_rows("", "Headphones", &listed);
+        assert_eq!(on(&failed), ["System default"]);
+        assert_eq!(failed[2].note.as_deref(), Some("couldn't be opened"));
+        // No devices at all: still System default, alone and lit.
+        assert_eq!(on(&device_rows("Headphones", "", &[])), ["System default"]);
+        assert_eq!(device_rows("", "", &[]).len(), 1);
+        // Listing the PC's devices never panics, whatever there is.
+        let _ = crate::output::output_devices();
+    }
+
+    #[test]
+    fn asks_over_the_bar_never_stack_more_than_three_cards() {
+        assert_eq!(asks_fit(0, 0), (0, 0));
+        assert_eq!(asks_fit(0, 2), (2, 0));
+        assert_eq!(asks_fit(0, 5), (3, 2));
+        assert_eq!(asks_fit(1, 5), (2, 3));
+        assert_eq!(asks_fit(2, 1), (1, 0));
+        assert_eq!(asks_fit(3, 4), (0, 4));
+        for ours in 0..=3 {
+            for asks in 0..8 {
+                let (fit, more) = asks_fit(ours, asks);
+                assert!(ours + fit <= ASK_CARDS_MOST && fit + more == asks);
+            }
+        }
+    }
+
+    #[test]
+    fn the_sort_menus_caret_is_drawn_inside_its_row() {
+        let row = Rect::from_min_size(pos2(10.0, 20.0), vec2(170.0, 22.0));
+        let caret = Rect::from_center_size(sort_caret_at(row), vec2(11.0, 11.0));
+        assert!(row.contains_rect(caret), "caret {caret:?} outside {row:?}");
+    }
+
+    #[test]
+    fn full_screen_video_controls_show_for_two_and_a_half_seconds() {
+        assert!(video_hud_shows(0.0) && video_hud_shows(2.4));
+        assert!(!video_hud_shows(2.5) && !video_hud_shows(10.0) && !video_hud_shows(-1.0));
     }
 }
