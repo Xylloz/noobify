@@ -288,10 +288,12 @@ fn made() -> &'static Mutex<HashMap<String, Vec<Track>>> {
 /// The station `key` made this session, if it was, less the songs the listener turned
 /// down since (see `dig::unwanted`), which a station made now would leave out too.
 /// `seeded`: its first song is the one it was asked for, which stays first, as in a
-/// new one (see `mix`).
+/// new one (see `mix`). None when nothing is left of it but that, so it is made afresh
+/// (as one that came up empty is: neither is kept).
 fn kept(key: &str, seeded: bool) -> Option<Vec<Track>> {
     let kept = made().lock().unwrap().get(key).cloned()?;
-    Some(kept.into_iter().enumerate().filter(|(i, t)| (seeded && *i == 0) || !crate::dig::unwanted(t)).map(|(_, t)| t).collect())
+    let left: Vec<Track> = kept.into_iter().enumerate().filter(|(i, t)| (seeded && *i == 0) || !crate::dig::unwanted(t)).map(|(_, t)| t).collect();
+    (left.len() > seeded as usize).then_some(left)
 }
 
 /// The songs radio cards were made for, by card id, whole (a card keeps only the name,
@@ -885,6 +887,11 @@ mod tests {
         assert_eq!(uris(super::song(&seed, &Vec::new)), [seed.uri.clone(), stay.uri.clone()]);
         let card = Card { id: "radio-kept-test-list".into(), ..Default::default() };
         assert_eq!(uris(super::list(&card, &[], &|_| Vec::new())), [stay.uri.clone()]);
+        // All but the seed turned down: nothing kept is left to give, so it is made
+        // afresh (not asked here: `kept` alone), and Try again isn't stuck on it.
+        super::made().lock().unwrap().insert("radio-kept-test-empty".into(), vec![seed.clone(), gone.clone()]);
+        assert!(super::kept("radio-kept-test-empty", true).is_none());
+        assert!(super::kept("radio-kept-test-empty", false).is_none());
         for t in [&seed, &gone] {
             crate::dig::heard_out(t, false);
         }

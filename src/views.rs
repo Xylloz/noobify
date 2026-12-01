@@ -2566,7 +2566,7 @@ impl App {
                 let fit = (((width + CARD_GAP) / (CARD_MIN + CARD_GAP)).floor() as usize).max(1);
                 let card_w = (width - (fit - 1) as f32 * CARD_GAP) / fit as f32;
                 // Without what the listener turned down.
-                let wanted: Vec<(Kind, &Card)> = s.cards.iter().enumerate().map(|(i, c)| (s.kind_of(i), c)).filter(|(kind, c)| !crate::dig::turned_down(&passed, &c.id, if *kind == Kind::Artist { &c.name } else { &c.sub })).collect();
+                let wanted: Vec<(Kind, &Card)> = s.cards.iter().enumerate().map(|(i, c)| (s.kind_of(i), c)).filter(|(kind, c)| !crate::dig::card_turned_down(&passed, c, *kind == Kind::Artist, *kind == Kind::YtVideo)).collect();
                 if wanted.is_empty() && !s.cards.is_empty() {
                     continue;
                 }
@@ -2681,7 +2681,8 @@ impl App {
                                 }
                             } else {
                                 if crate::songs::item(ui, NotInterested).clicked() {
-                                    picked = Some(vec![song]);
+                                    // (A song's card: also by its artist and title, as a row of songs.)
+                                    picked = Some(if kind == Kind::YtVideo { crate::dig::card_passes(c) } else { vec![song] });
                                 }
                                 if kind == Kind::YtVideo && !c.sub.is_empty() && item_for(ui, NotInterested, &format!("Not interested in {}", c.sub), "Stops suggesting anything from them").clicked() {
                                     picked = Some(vec![(1, c.sub.clone(), c.sub.clone())]);

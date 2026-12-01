@@ -474,11 +474,47 @@ pub const SONG_AS_NAMED: u8 = 3;
 /// shown, and by its artist and title when both are known.
 pub fn song_passes(t: &Track) -> Vec<(u8, String, String)> {
     let mut out = vec![(0, t.uri.clone(), format!("{} - {}", t.artists, t.name))];
-    let key = song_key(t);
-    if !key.starts_with('|') && !key.ends_with('|') {
-        out.push((SONG_AS_NAMED, key, t.uri.trim_start_matches("youtube:").to_owned()));
-    }
+    out.extend(as_named(t, &t.uri));
     out
+}
+
+/// The song `t`'s entry by artist and title (`SONG_AS_NAMED`), with `id` the key of its
+/// own entry; none when its artist or title is not known.
+fn as_named(t: &Track, id: &str) -> Option<(u8, String, String)> {
+    let key = song_key(t);
+    (!key.starts_with('|') && !key.ends_with('|')).then(|| (SONG_AS_NAMED, key, id.trim_start_matches("youtube:").to_owned()))
+}
+
+/// The song a song's card is (`youtube::video_card`, `catalog::song_card`), as far as
+/// the card tells (the same reading as its play button's): a record by its id, a
+/// YouTube video or SoundCloud track by its link, with its title and artist. None for
+/// any other card.
+pub fn card_song(c: &Card) -> Option<Track> {
+    let uri = if crate::youtube::is_record(&c.id) {
+        c.id.clone()
+    } else if let Some(id) = c.id.split("v=").nth(1).filter(|id| id.len() == 11) {
+        format!("youtube:{id}")
+    } else if let Some(id) = c.id.split("soundcloud.com/tracks/").nth(1).filter(|id| !id.is_empty() && id.chars().all(|ch| ch.is_ascii_digit())) {
+        format!("soundcloud:{id}")
+    } else {
+        return None;
+    };
+    Some(Track { uri, name: c.name.clone(), artists: c.sub.rsplit(" · ").next().unwrap_or_default().to_owned(), credits: c.by.clone(), ..Default::default() })
+}
+
+/// What turning down a song's card notes: the card by its id, as before, and the song
+/// by its artist and title (see `song_passes`), when the card says them.
+pub fn card_passes(c: &Card) -> Vec<(u8, String, String)> {
+    let mut out = vec![(0, c.id.clone(), if c.sub.is_empty() { c.name.clone() } else { format!("{} - {}", c.sub, c.name) })];
+    out.extend(card_song(c).and_then(|t| as_named(&t, &c.id)));
+    out
+}
+
+/// Whether a card on Home or the crates page was turned down: by its id, by whoever
+/// made it (an artist's card, `artist`, by its name), and a song's card (`song`) also
+/// as that song under any id, as a row of songs is (`passed_over`).
+pub fn card_turned_down(list: &[(u8, String, String)], c: &Card, artist: bool, song: bool) -> bool {
+    turned_down(list, &c.id, if artist { &c.name } else { &c.sub }) || (song && card_song(c).is_some_and(|t| passed_over(list, &t)))
 }
 
 /// Notes that the listener is not interested in this song, artist or crate.
@@ -1787,6 +1823,35 @@ mod tests {
         assert_eq!(unpassed(all, Some(gone.uri.as_str())), [(1, "someoneelse".to_owned(), "Someone Else".to_owned())]);
         // A song with no artist or no title is known by its id alone.
         assert_eq!(song_passes(&Track { uri: "youtube:NiTestNoName".into(), ..Default::default() }).len(), 1);
+    }
+
+    /// Home's song cards (a YouTube video's, a record's) are turned down and left out by
+    /// the song's artist and title too, the same key as a row of songs: a song turned
+    /// down from a card is left out of rows under another id, and one turned down from a
+    /// row is left off cards. A card without an artist or title is known by its id alone.
+    #[test]
+    fn a_song_card_is_turned_down_and_left_out_by_name() {
+        use super::{card_passes, card_turned_down, passed_over, song_passes};
+        let video = Track { uri: "youtube:CardTest001".into(), name: "Card Test Band - Card Test Song (Official Video)".into(), artists: "Card Test Channel".into(), ..Default::default() };
+        let record = Track { uri: "deezer:9900011".into(), name: "Card Test Song".into(), artists: "Card Test Band".into(), ..Default::default() };
+        let (video_card, record_card) = (crate::youtube::video_card(&video), crate::catalog::song_card(&record));
+        // From a card: the card goes by its id, and the song as a row under another id.
+        let list = card_passes(&video_card);
+        assert_eq!(list.len(), 2);
+        assert!(card_turned_down(&list, &video_card, false, true));
+        assert!(passed_over(&list, &record));
+        assert!(card_turned_down(&list, &record_card, false, true));
+        // From a row: the song's card under another id goes too.
+        let list = song_passes(&record);
+        assert!(card_turned_down(&list, &video_card, false, true));
+        // Not a song's card (a list's): matched by id and artist alone, as before.
+        assert!(!card_turned_down(&list, &video_card, false, false));
+        // Another song's card stays; a card with no artist adds no entry by name.
+        let other = crate::youtube::video_card(&Track { uri: "youtube:CardTest002".into(), name: "Card Test Band - Another Song".into(), artists: "Card Test Channel".into(), ..Default::default() });
+        assert!(!card_turned_down(&list, &other, false, true));
+        let unnamed = Card { id: "deezer:9900012".into(), name: "Card Test Song".into(), ..Default::default() };
+        assert_eq!(card_passes(&unnamed).len(), 1);
+        assert!(!card_turned_down(&card_passes(&unnamed), &record_card, false, true));
     }
 
     /// Skipping a song the listener liked or saved never counts against it, however
