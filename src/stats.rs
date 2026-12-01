@@ -60,7 +60,7 @@ impl Play {
     /// for part of it. A longer recording counts for more, up to three for anything
     /// from twelve minutes, so an hour-long mix played once does not outrank a song
     /// played ten times, nor count for nothing next to it.
-    fn weight(&self) -> f32 {
+    pub(crate) fn weight(&self) -> f32 {
         let heard = if self.dur > 0 { self.ms as f32 / self.dur as f32 } else { self.ms as f32 / 90_000.0 };
         heard.min(1.0) * (self.span() as f32 / 240_000.0).clamp(1.0, 3.0)
     }

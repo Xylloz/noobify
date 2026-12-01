@@ -372,6 +372,55 @@ fn trending_now() -> crate::youtube::Trending {
     found
 }
 
+/// How a seed song's "similar" candidates are sourced, by URI kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimilarKind {
+    Video,
+    Sound,
+    Spotify,
+    Record,
+}
+
+/// Dispatches a URI to its true similarity source so catalogue records (`deezer:`,
+/// `discogs:`, `local:`) never fall into `dig::similar` and return empty.
+pub fn similar_kind(uri: &str) -> SimilarKind {
+    if crate::youtube::is_video(uri) {
+        SimilarKind::Video
+    } else if crate::youtube::is_sound(uri) {
+        SimilarKind::Sound
+    } else if uri.starts_with("spotify:track:") {
+        SimilarKind::Spotify
+    } else {
+        SimilarKind::Record
+    }
+}
+
+/// Dispatches `t` to its similarity source with injectable providers (for unit testing).
+pub(crate) fn similar_for_with(
+    t: &Track,
+    video_or_sound: impl FnOnce(&Track) -> Vec<Track>,
+    spotify: impl FnOnce(&Track) -> Vec<Track>,
+    record: impl FnOnce(&Track) -> Vec<Track>,
+) -> Vec<Track> {
+    let found = match similar_kind(&t.uri) {
+        SimilarKind::Video | SimilarKind::Sound => return video_or_sound(t),
+        SimilarKind::Spotify => {
+            let s = spotify(t);
+            if s.is_empty() { record(t) } else { s }
+        }
+        SimilarKind::Record => record(t),
+    };
+    let allowed = track_modifiers(t);
+    found.into_iter().filter(|x| !unwanted(x) && !strays_modifier_allowed(&allowed, x)).collect()
+}
+
+/// Similar songs for any track URI kind: `dig::similar` for YouTube/SoundCloud uploads,
+/// Spotify station (with catalogue fallback) for Spotify tracks, and Deezer
+/// `catalog::station_of` for `deezer:`/`discogs:`/local records.
+pub fn similar_for(t: &Track, spotify: impl FnOnce(&Track) -> Vec<Track>) -> Vec<Track> {
+    similar_for_with(t, similar, spotify, crate::catalog::station_of)
+}
+
 /// What plays after this song where it comes from: YouTube's mix for a video,
 /// SoundCloud's related tracks for a SoundCloud track. Without what was turned down,
 /// and without what strays from the song (see `strays`).
@@ -406,17 +455,49 @@ fn wants_regional(saved: &[Track], listens: &[(&str, &str, &str)]) -> bool {
     saved.iter().any(|t| regional(&t.name, &t.artists)) || heard.len() >= 3
 }
 
+/// Speed, pitch, and audio-effect modifier groups filtered universally across all
+/// suggestion sources (Spotify, Deezer, YouTube, SoundCloud) unless the seed track or
+/// playlist carries that modifier.
+pub const MODIFIER_GROUPS: [(&str, &[&str]); 6] = [
+    ("slowed", &["slowed"]),
+    ("reverb", &["reverb"]),
+    ("sped_up", &["sped up", "sped-up", "speed up"]),
+    ("nightcore", &["nightcore"]),
+    ("8d", &["8d audio", "8d"]),
+    ("pitched", &["pitched"]),
+];
+
+/// Modifier groups present in `text` (case-insensitive, word-bounded).
+pub fn text_modifiers(text: &str) -> Vec<&'static str> {
+    let lower = format!(" {text} ").to_lowercase();
+    MODIFIER_GROUPS.iter().filter(|(_, words)| words.iter().any(|w| said(&lower, w) > 0)).map(|(group, _)| *group).collect()
+}
+
+/// Modifier groups carried by track `t` (checking title, artists, and album).
+pub fn track_modifiers(t: &Track) -> Vec<&'static str> {
+    text_modifiers(&format!("{} {} {}", t.name, t.artists, t.album))
+}
+
+/// True when `x` carries any speed/pitch/effect modifier not present in `allowed`.
+pub fn strays_modifier_allowed(allowed: &[&str], x: &Track) -> bool {
+    track_modifiers(x).into_iter().any(|m| !allowed.contains(&m))
+}
+
+/// True when `x` carries any speed/pitch/effect modifier not present on `seed`.
+pub fn strays_modifier(seed: &Track, x: &Track) -> bool {
+    strays_modifier_allowed(&track_modifiers(seed), x)
+}
+
 /// Whether `x` strays from what the listener wants after the song `seed`: a mashup, a
-/// sped-up or slowed copy or an AI cover after a song that is none of those (after a
-/// mashup, more mashups are fair), or a regional upload (see `youtube::elsewhere`)
-/// unless `regional` (see `regional_ok`). YouTube's mixes slip them in after nearly
-/// anything.
+/// sped-up/slowed/reverb/nightcore/8d/pitched copy or an AI cover after a song that is
+/// none of those (after a mashup, more mashups are fair), or a regional upload (see
+/// `youtube::elsewhere`) unless `regional` (see `regional_ok`).
 pub fn strays(seed: &Track, x: &Track, regional: bool) -> bool {
-    const COPIES: [&str; 14] = ["karaoke", "mashup", "mash up", "bootleg", "nonstop", "non stop", "jukebox", "ai cover", "ai version", "suno", "sped up", "slowed", "nightcore", "8d audio"];
+    const COPIES: [&str; 10] = ["karaoke", "mashup", "mash up", "bootleg", "nonstop", "non stop", "jukebox", "ai cover", "ai version", "suno"];
     let text = |t: &Track| format!(" {} {} ", t.name, t.artists).to_lowercase();
-    let (seed, x) = (text(seed), text(x));
+    let (seed_text, x_text) = (text(seed), text(x));
     let copy = |s: &str| COPIES.iter().any(|w| said(s, w) > 0);
-    (copy(&x) && !copy(&seed)) || (!regional && crate::youtube::elsewhere(&x))
+    strays_modifier(seed, x) || (copy(&x_text) && !copy(&seed_text)) || (!regional && crate::youtube::elsewhere(&x_text))
 }
 
 /// How much of each family of sound the listener plays, from 0 to 1, worked out from
@@ -460,6 +541,7 @@ fn set_passed(list: Vec<(u8, String, String)>) {
         let _ = crate::config::save(passed_file(), json);
     }
     *PASSED.write().unwrap() = Some(list);
+    crate::taste::bump_generation();
 }
 
 /// A song turned down, by its artist and title boiled down (`song_key`), so the same
@@ -526,8 +608,11 @@ pub fn pass(kind: u8, key: &str, label: &str) {
         set_liked_crates(liked_crates().into_iter().filter(|n| *n != key).collect());
     }
     if !key.is_empty() && !list.iter().any(|(k, id, _)| *k == kind && *id == key) {
-        list.push((kind, key, label.to_owned()));
+        list.push((kind, key.clone(), label.to_owned()));
         set_passed(list);
+    }
+    if !key.is_empty() && kind != SONG_AS_NAMED {
+        crate::taste::record_not_interested(kind, &key, label);
     }
 }
 
@@ -578,6 +663,7 @@ pub fn like_crate(name: &str, on: bool) {
             list.push(name.to_owned());
             set_liked_crates(list);
         }
+        crate::taste::record_crate_like(name);
     } else if had {
         list.retain(|n| n != name);
         set_liked_crates(list);
@@ -585,9 +671,15 @@ pub fn like_crate(name: &str, on: bool) {
 }
 
 /// Takes one of those back (all of them when `key` is None), a song with its entry by
-/// artist and title (see `SONG_AS_NAMED`).
+/// artist and title (see `SONG_AS_NAMED`), and clears any mirrored negative penalty in
+/// `TasteModel` so un-blocking an artist/crate/song recovers immediately.
 pub fn unpass(key: Option<&str>) {
-    set_passed(unpassed(passed(), key));
+    let before = passed();
+    let after = unpassed(before.clone(), key);
+    let removed: Vec<(u8, String, String)> = before.into_iter().filter(|e| !after.contains(e)).collect();
+    set_passed(after);
+    crate::taste::record_unpass(&removed);
+    crate::taste::bump_generation();
 }
 
 /// `list` less what `unpass` takes back.
@@ -620,61 +712,30 @@ fn turned_down_as(list: &[(u8, String, String)], id: &str, song: &str, names: &[
     })
 }
 
-/// How often each song was skipped within its first half minute, and on which day
-/// last: song ("artist|title", boiled down) to (times, day).
-static SKIPS: std::sync::RwLock<Option<std::collections::HashMap<String, (u32, u64)>>> = std::sync::RwLock::new(None);
-
-fn skips<T>(f: impl FnOnce(&mut std::collections::HashMap<String, (u32, u64)>) -> T) -> T {
-    let mut all = SKIPS.write().unwrap();
-    let map = all.get_or_insert_with(|| std::fs::read(crate::config::dir().join("skips.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
-    f(map)
-}
-
 fn song_key(t: &Track) -> String {
-    let (artist, title, _) = crate::lyrics::wanted(t);
-    format!("{}|{}", crate::lyrics::norm(&artist), crate::lyrics::norm(&title))
+    crate::taste::song_key(t)
 }
 
 /// Notes that a song was skipped soon after it began (`early`), or heard to its end,
-/// which forgives its skips. A song skipped early three times within three months is
-/// taken as not wanted and is no longer suggested; asking for it by hand still plays it.
-/// A song the listener liked or saved (`bank::in_library`) is theirs: skipping it never
-/// counts against it (against the crate it came from, still).
+/// routed into the continuous local `TasteModel`. Liked/saved songs are protected across
+/// platforms by normalized `song_key` (never penalized).
+#[cfg(test)]
 pub fn heard_out(t: &Track, early: bool) {
-    if !skip_memory() {
-        return;
-    }
-    let theirs = early && crate::bank::in_library().contains(&t.uri);
-    let key = song_key(t);
-    // A dig's song carries its crate in its album ("Filmi funk · India, 1970s"): songs
-    // skipped early count against the crate, and one heard out takes one back.
-    let from_crate = t.album.split(" · ").next().and_then(by_name).map(|cr| format!("crate|{}", cr.name));
-    let changed = skips(|map| {
-        if let Some(cr) = &from_crate {
-            let entry = map.entry(cr.clone()).or_insert((0, 0));
-            *entry = if early { (if day() > entry.1 + 30 { 1 } else { entry.0 + 1 }, day()) } else { (entry.0.saturating_sub(1), entry.1) };
-        }
-        if early && theirs {
-            from_crate.is_some()
-        } else if early {
-            let entry = map.entry(key).or_insert((0, 0));
-            *entry = (if day() > entry.1 + 90 { 1 } else { entry.0 + 1 }, day());
-            true
-        } else {
-            map.remove(&key).is_some() || from_crate.is_some()
-        }
-    });
-    if changed {
-        let json = skips(|map| serde_json::to_vec(map));
-        if let Ok(json) = json {
-            let _ = crate::config::save(crate::config::dir().join("skips.json"), json);
-        }
-    }
+    let (heard_ms, reason) = if early {
+        (5_000, crate::taste::LeaveReason::ManualNext)
+    } else {
+        (t.duration_ms.max(180_000), crate::taste::LeaveReason::AutoEnd)
+    };
+    crate::taste::record_playback(t, heard_ms, reason, crate::taste::Origin::Neutral);
 }
 
 /// Whether skips are held against songs at all: the listener's setting, read once
 /// and told of changes by `set_skip_memory`.
 static SKIP_MEMORY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+pub(crate) fn skip_memory_on() -> bool {
+    skip_memory()
+}
 
 fn skip_memory() -> bool {
     use std::sync::atomic::Ordering;
@@ -690,42 +751,31 @@ fn skip_memory() -> bool {
 
 pub fn set_skip_memory(on: bool) {
     SKIP_MEMORY.store(on as u8, std::sync::atomic::Ordering::Relaxed);
+    crate::taste::bump_generation();
 }
 
-/// How many songs are held back for being skipped.
-pub fn skipped() -> usize {
-    skips(|map| map.iter().filter(|(key, (times, on))| !key.starts_with("crate|") && *times >= 3 && day() <= on + 90).count())
-}
-
-/// Whether the listener keeps skipping a crate's songs: four skipped early within a
-/// month, more than were heard out. Such a crate is held back from the dig and from
-/// the crates put forward; never one the listener saved (`is_liked_crate`).
+/// Whether a crate's continuous taste affinity has stepped back below `-0.45`: such a
+/// crate is softly demoted to the back of `rest` (never hard-erased if liked, recovers
+/// naturally with a 21-day half-life).
 pub fn skipped_crate(name: &str) -> bool {
-    skip_memory() && !is_liked_crate(name) && skips(|map| map.get(&format!("crate|{name}")).is_some_and(|(times, on)| *times >= 4 && day() <= on + 30))
+    skip_memory() && !is_liked_crate(name) && crate::taste::crate_score(name, crate::now_secs()) < -0.45
 }
 
-/// How many times this song was skipped early lately (within three months, as
-/// `unwanted` counts them): 0 when skips aren't held against songs. Shuffle deals a
-/// song skipped often later (see `shuffle::deal`).
+/// How many times this song was skipped early lately while still cooled down or negative:
+/// 0 when skips aren't held against songs.
 pub fn skip_times(t: &Track) -> u32 {
-    if !skip_memory() {
-        return 0;
-    }
-    skips(|map| map.get(&song_key(t)).filter(|(_, on)| day() <= on + 90).map_or(0, |(times, _)| *times))
+    crate::taste::skip_times(t)
 }
 
-/// Forgets every skip.
+/// Forgets every skip penalty & cooldown in `TasteModel` (leaving `skips.json` untouched
+/// on disk for rollback safety).
 pub fn forget_skips() {
-    skips(|map| map.clear());
-    let _ = std::fs::remove_file(crate::config::dir().join("skips.json"));
+    crate::taste::reset_skips();
 }
 
-/// Whether the listener turned this song, or whoever made it, down: by saying so, or
-/// by skipping it again and again.
+/// Whether the listener explicitly turned this song, or whoever made it, down
+/// (`not-interested.json`). Skips never hard-ban; they softly cool down and re-rank.
 pub fn unwanted(t: &Track) -> bool {
-    if skip_memory() && skips(|map| map.get(&song_key(t)).is_some_and(|(times, on)| *times >= 3 && day() <= on + 90)) {
-        return true;
-    }
     passed_over(&passed(), t)
 }
 
@@ -741,15 +791,21 @@ pub fn passed_over(list: &[(u8, String, String)], t: &Track) -> bool {
     turned_down_as(list, &t.uri, &song_key(t), &names)
 }
 
-/// How much each family of sound is held back by what was turned down: a crate counts
-/// against its own family, a song against the kinds of music its title names.
+/// How much each family of sound is held back by what was turned down and by negative
+/// artist/tag affinities in `TasteModel`: passing on an artist (`kind == 1`), a crate
+/// (`kind == 2`), or a song (`kind == 0`) now all attenuate their families.
 fn put_off() -> [f32; 7] {
-    let mut off = [0.0f32; 7];
+    let mut off = crate::taste::family_attenuation(crate::now_secs());
     for (kind, key, label) in passed() {
         match kind {
             2 => {
                 if let Some(cr) = by_name(&key) {
                     off[cr.family as usize] += 0.25;
+                }
+            }
+            1 => {
+                if let Some(kinds) = artist_families_known(&key) {
+                    off.iter_mut().zip(kinds).for_each(|(o, k)| *o += 0.18 * k);
                 }
             }
             0 => {
@@ -766,51 +822,11 @@ fn put_off() -> [f32; 7] {
     off
 }
 
-/// The listener's taste as their listening alone shows it, worked out once a day.
-/// The artists the listener really listens to, most listened first, each with its
-/// say (1 for the most listened). A song left within half a minute was a skip, not a
-/// listen; and an artist counts only once heard twice or more, for five minutes in all:
-/// one stray play, a misclick or a song skipped through on a dig, is not taste. Read
-/// from the log of listens, or before there are enough of those, from what was played.
-/// With fewer than `RECENT` listens lately, the artists of the whole log (years of an
-/// imported Spotify export: see `stats::taste_seed`) fill the rest of `limit`, with half the say.
+/// The listener's top artists ranked by decayed `Play::weight()` (60-day half-life) via
+/// `TasteModel::top_artists`, replacing the flat 600-play raw-`ms` cliff.
 pub fn heard_artists(limit: usize) -> Vec<(String, f32)> {
-    let plays = crate::stats::shared();
-    let listens: Vec<&crate::stats::Play> = plays.iter().rev().take(RECENT).filter(|p| p.ms >= 30_000).collect();
-    let heard: Vec<(Track, u64)> = if listens.len() >= 20 {
-        listens.iter().map(|p| (Track { uri: p.uri.clone(), name: p.name.clone(), artists: p.artist.clone(), ..Default::default() }, p.ms as u64)).collect()
-    } else {
-        // Without the time each was heard, a play counts as a whole song.
-        history().into_iter().take(300).map(|t| (t, 180_000)).collect()
-    };
-    let mut tally: Vec<(String, u32, u64)> = Vec::new();
-    for (t, ms) in &heard {
-        let Some(artist) = subject(t).filter(|a| a.len() > 2) else { continue };
-        match tally.iter_mut().find(|e| e.0 == artist) {
-            Some(e) => (e.1, e.2) = (e.1 + 1, e.2 + ms),
-            None => tally.push((artist, 1, *ms)),
-        }
-    }
-    tally.retain(|(_, times, ms)| *times >= 2 && *ms >= 300_000);
-    tally.sort_by(|a, b| b.2.cmp(&a.2));
-    tally.truncate(limit);
-    let most = tally.first().map_or(1, |e| e.2) as f32;
-    // (By the square root: the favourite leads without drowning out the rest.)
-    let mut out: Vec<(String, f32)> = tally.into_iter().map(|(artist, _, ms)| (artist, (ms as f32 / most).sqrt())).collect();
-    if listens.len() < RECENT {
-        let known = |a: &str| crate::lyrics::norm(a);
-        for (artist, say) in crate::stats::taste_seed(limit) {
-            if out.len() < limit && !out.iter().any(|(a, _)| known(a) == known(&artist)) {
-                out.push((artist, say / 2.0));
-            }
-        }
-        out.sort_by(|a, b| b.1.total_cmp(&a.1));
-    }
-    out
+    crate::taste::top_artists(limit)
 }
-
-/// How many of the latest lines of the log are "lately" to `heard_artists`.
-const RECENT: usize = 600;
 
 /// What Home's suggestions start from: songs played lately, one per artist, newest
 /// first, of the artists really listened to (see `heard_artists`). A song left within
@@ -845,10 +861,7 @@ pub fn seeds(count: usize, fallback: &[Track]) -> Vec<Track> {
 /// however old. One at a time: Home and Dig asking together ask once.
 fn listened(may_ask: bool) -> [f32; 7] {
     static WORKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    // (The 2 is this way of working it out; one saved by an earlier one is redone.)
-    let file = profile_file("taste.json");
-    let kept = || std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<(u64, u8, [f32; 7])>(&b).ok()).filter(|k| k.1 == 2);
-    if let Some((on, _, known)) = kept() {
+    if let Some((on, known)) = crate::taste::cached_families() {
         if on == day() || !may_ask {
             return known;
         }
@@ -858,7 +871,7 @@ fn listened(may_ask: bool) -> [f32; 7] {
     }
     let _one = WORKING.lock().unwrap_or_else(|e| e.into_inner());
     // (Worked out by another meanwhile.)
-    if let Some((_, _, known)) = kept().filter(|k| k.0 == day()) {
+    if let Some((_, known)) = crate::taste::cached_families().filter(|k| k.0 == day()) {
         return known;
     }
     let heard = heard_artists(16);
@@ -882,9 +895,7 @@ fn listened(may_ask: bool) -> [f32; 7] {
     let most = weights.iter().cloned().fold(0.0, f32::max);
     if most > 0.0 {
         weights.iter_mut().for_each(|w| *w /= most);
-        if let Ok(json) = serde_json::to_vec(&(day(), 2u8, weights)) {
-            let _ = crate::config::save(file, json);
-        }
+        crate::taste::set_cached_families(day(), weights);
     }
     weights
 }
@@ -959,7 +970,7 @@ pub fn piles_with(may_ask: bool) -> (Vec<&'static Crate>, Vec<&'static Crate>, V
     let next: Vec<u8> = own.iter().flat_map(|f| NEXT_DOOR[*f as usize].iter().copied()).filter(|f| !own.contains(f)).collect();
     let n = CRATES.len() as u64;
     let no = passed();
-    let mut order: Vec<&Crate> = (0..n).map(|i| &CRATES[((i * 37 + day() * 11) % n) as usize]).filter(|c| !no.iter().any(|(k, name, _)| *k == 2 && name == c.name) && !skipped_crate(c.name)).collect();
+    let mut order: Vec<&Crate> = (0..n).map(|i| &CRATES[((i * 37 + day() * 11) % n) as usize]).filter(|c| !no.iter().any(|(k, name, _)| *k == 2 && name == c.name)).collect();
     // Round the world: the first crate of each region, then the second of each, and so on.
     let mut seen = [0usize; 10];
     let mut turn: Vec<(usize, &Crate)> = order.drain(..).map(|c| { seen[c.region as usize] += 1; (seen[c.region as usize], c) }).collect();
@@ -970,10 +981,19 @@ pub fn piles_with(may_ask: bool) -> (Vec<&'static Crate>, Vec<&'static Crate>, V
     if places.iter().any(|w| *w > 0.0) {
         turn.sort_by(|a, b| places[b.1.region as usize].total_cmp(&places[a.1.region as usize]));
     }
-    let (mut lane, mut door, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut lane, mut door, mut rest, mut demoted) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (_, c) in turn {
-        if own.contains(&c.family) { lane.push(c) } else if next.contains(&c.family) { door.push(c) } else { rest.push(c) }
+        if skipped_crate(c.name) {
+            demoted.push(c);
+        } else if own.contains(&c.family) {
+            lane.push(c);
+        } else if next.contains(&c.family) {
+            door.push(c);
+        } else {
+            rest.push(c);
+        }
     }
+    rest.extend(demoted);
     (lane, door, rest)
 }
 
@@ -1129,7 +1149,11 @@ pub fn today(count: usize) -> Vec<&'static Crate> {
     // A fixed shuffle that starts somewhere else every day.
     let n = CRATES.len() as u64;
     let no = passed();
-    let order = (0..n).map(|i| &CRATES[((i * 37 + day() * 11) % n) as usize]).filter(|c| !no.iter().any(|(k, name, _)| *k == 2 && name == c.name) && !skipped_crate(c.name));
+    let (mut front, mut back): (Vec<&Crate>, Vec<&Crate>) = (Vec::new(), Vec::new());
+    for cr in (0..n).map(|i| &CRATES[((i * 37 + day() * 11) % n) as usize]).filter(|c| !no.iter().any(|(k, name, _)| *k == 2 && name == c.name)) {
+        if skipped_crate(cr.name) { back.push(cr) } else { front.push(cr) }
+    }
+    let order = front.into_iter().chain(back);
     let (mut picked, mut regions, mut families): (Vec<&Crate>, Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new(), Vec::new());
     for cr in order {
         if !cr.now && picked.len() < count && !regions.contains(&cr.region) && families.iter().filter(|f| **f == cr.family).count() < 2 {
@@ -1283,14 +1307,16 @@ fn pick_at(found: Vec<(Track, u64)>, max: usize, lean: f32, turn: u64) -> Vec<Tr
 }
 
 /// Uploads the Dig leaves out: beats and instrumentals for sale, slowed or sped-up
-/// edits, "X but it's Y" parodies, battles, compilations of footage and old-school
-/// beat tapes. A dig is for records worth finding, and these crowd the bottom of
-/// YouTube, where the Dig looks.
+/// edits, TikTok/CapCut/AMV/status edits, "X but it's Y" parodies, battles, compilations
+/// of footage and old-school beat tapes. Genuine DJ club edits (e.g. in "Bootlegs & club
+/// edits") are preserved.
 fn dig_junk(title: &str) -> bool {
-    const WORDS: [&str; 26] = [
-        "sampled beat", "gym", "motivational", "historical", "evolution of", "documentary", "type beat", "instrumental", "[free]", "(free)", "free beat", "rap beat", "hip hop beat", "prod. by", "slowed", "sped up", "reverb", "nightcore", " edit", "but it's", "but its", " vs ", " battle", "footage", "8d audio", "bass boosted",
+    const WORDS: [&str; 25] = [
+        "sampled beat", "gym", "motivational", "historical", "evolution of", "documentary", "type beat", "instrumental", "[free]", "(free)", "free beat", "rap beat", "hip hop beat", "prod. by", "slowed", "sped up", "reverb", "nightcore", "but it's", "but its", " vs ", " battle", "footage", "8d audio", "bass boosted",
     ];
-    WORDS.iter().any(|w| title.replace("radio edit", "").contains(w))
+    const EDIT_JUNK: [&str; 5] = ["slowed", "tiktok", "capcut", "amv", "status"];
+    let clean = title.replace("radio edit", "");
+    WORDS.iter().any(|w| clean.contains(w)) || ((said(&clean, "edit") > 0 || said(&clean, "edits") > 0) && EDIT_JUNK.iter().any(|w| clean.contains(w)))
 }
 
 /// The next songs after `cur`, staying with what was asked for: more by the same
@@ -1342,8 +1368,14 @@ pub fn radio(cur: &Track, similar: Vec<Track>) -> Vec<Track> {
         let (artist, title, _) = crate::lyrics::wanted(t);
         format!("{}|{}", crate::catalog::readings(&artist).pop().unwrap_or_default(), crate::lyrics::norm(&title))
     };
-    let turn = crate::now_secs() as usize / 600;
-    let (own, adjacent) = crate::catalog::around(cur, turn);
+    let now = crate::now_secs();
+    let turn = now as usize / 600;
+    let (mut own, mut adjacent) = crate::catalog::around(cur, turn);
+    let mut similar = similar;
+    crate::taste::rerank(&mut own, now);
+    crate::taste::rerank(&mut adjacent, now);
+    crate::taste::rerank(&mut similar, now);
+    let allowed_mods = track_modifiers(cur);
     let heard: std::collections::HashSet<String> = history().into_iter().take(300).map(|t| song(&t)).collect();
     let seed = who(cur);
     let same = |a: &[String], b: &[String]| crate::catalog::one_artist(a, b);
@@ -1360,7 +1392,7 @@ pub fn radio(cur: &Track, similar: Vec<Track>) -> Vec<Track> {
     let mut next = |list: &mut std::vec::IntoIter<Track>, again: bool| -> Option<Track> {
         for t in list.by_ref() {
             let (name, key) = (who(&t), song(&t));
-            if t.uri == cur.uri || unwanted(&t) || songs.contains(&key) || (!again && heard.contains(&key)) {
+            if t.uri == cur.uri || unwanted(&t) || strays_modifier_allowed(&allowed_mods, &t) || songs.contains(&key) || (!again && heard.contains(&key)) {
                 continue;
             }
             let at = artists.iter().position(|(a, _)| same(a, &name)).unwrap_or_else(|| {
@@ -1410,14 +1442,16 @@ pub fn near(seeds: &[Track]) -> (Vec<(String, Vec<Card>)>, Vec<Card>) {
     let found: Vec<(Card, Vec<Card>)> = found.into_iter().flatten().filter(|(_, near)| near.len() >= 4).collect();
     let played: Vec<String> = found.iter().map(|(a, _)| a.id.clone()).collect();
     // Songs for the three played most lately: two each from eight neighbours.
+    let seed_mods: Vec<&'static str> = seeds.iter().flat_map(track_modifiers).collect();
     let shelves: Vec<(String, Vec<Card>)> = crate::pool::scope(|s| {
         let jobs: Vec<_> = found.iter().take(3).map(|(artist, near)| {
+            let seed_mods = seed_mods.clone();
             s.spawn(move || {
                 let songs: Vec<Vec<Track>> = crate::pool::scope(|s| {
                     let jobs: Vec<_> = near.iter().take(8).map(|c| s.spawn(move || crate::catalog::top(&c.id, 10).into_iter().skip(1 + turn % 4).take(2).collect::<Vec<_>>())).collect();
                     jobs.into_iter().map(|j| j.join().unwrap_or_default()).collect()
                 });
-                let cards: Vec<Card> = (0..2).flat_map(|n| songs.iter().filter_map(move |list| list.get(n))).filter(|t| !unwanted(t)).map(crate::catalog::song_card).collect();
+                let cards: Vec<Card> = (0..2).flat_map(|n| songs.iter().filter_map(move |list| list.get(n))).filter(|t| !unwanted(t) && !strays_modifier_allowed(&seed_mods, t)).map(crate::catalog::song_card).collect();
                 (format!("Because you played {}", artist.name), cards)
             })
         }).collect();
@@ -1862,44 +1896,72 @@ mod tests {
         assert!(!card_turned_down(&card_passes(&unnamed), &record_card, false, true));
     }
 
-    /// Skipping a song the listener liked or saved never counts against it, however
-    /// often: it isn't held back from radio, autoplay or the dig. Not liked, the same
-    /// skips do.
+    /// Skipping a song the listener liked or saved (including a cross-platform copy with
+    /// the same normalized song_key) never counts against it, however often. Not liked,
+    /// skipping softens its affinity and cools it down (never hard-banning via `unwanted`).
     #[test]
     fn a_liked_song_is_never_held_back_for_skips() {
         use super::{heard_out, skip_times, song_key, unwanted};
-        let _ = std::fs::create_dir_all(crate::config::dir());
-        let t = Track { uri: "spotify:track:SkipLikedTest000000001".into(), name: "Skip Liked Test Song".into(), artists: "Skip Liked Test Band".into(), ..Default::default() };
-        crate::youtube::set_saved(&t, true);
-        for _ in 0..3 {
-            heard_out(&t, true);
-        }
-        let liked = (skip_times(&t), unwanted(&t));
-        crate::youtube::set_saved(&t, false);
-        assert_eq!(liked, (0, false), "a liked song was held against for skips");
-        for _ in 0..3 {
-            heard_out(&t, true);
-        }
-        assert_eq!(skip_times(&t), 3);
-        assert!(unwanted(&t));
-        super::skips(|map| map.remove(&song_key(&t)));
+        let run = super::counts::new_run();
+        crate::limits::with_tag(crate::limits::Tag { run, ..Default::default() }, || {
+            let _ = std::fs::create_dir_all(crate::config::dir());
+            let t = Track { uri: "spotify:track:SkipLikedTest000000001".into(), name: "Skip Liked Test Song".into(), artists: "Skip Liked Test Band".into(), ..Default::default() };
+            let deezer_copy = Track { uri: "deezer:990001122".into(), name: "Skip Liked Test Song".into(), artists: "Skip Liked Test Band".into(), ..Default::default() };
+            crate::youtube::set_saved(&t, true);
+            for _ in 0..3 {
+                heard_out(&t, true);
+                heard_out(&deezer_copy, true);
+            }
+            let liked = (skip_times(&t), unwanted(&t), crate::taste::read(|m| m.track_score(&t, crate::now_secs())));
+            crate::youtube::set_saved(&t, false);
+            assert_eq!(liked, (0, false, 0.0), "a liked song was held against for skips");
+            for _ in 0..3 {
+                heard_out(&t, true);
+            }
+            assert_eq!(skip_times(&t), 3);
+            // Skips softly cool down & demote rather than hard-banning (`unwanted` is Not Interested only).
+            assert!(!unwanted(&t));
+            assert!(crate::taste::multiplier(&t, crate::now_secs()) < 0.1);
+            crate::taste::forgive(crate::taste::CooledKind::Track, &song_key(&t));
+        });
     }
 
-    /// A crate the listener saved is never dropped from Home or the dig for its songs
-    /// being skipped; one not saved is.
+    /// A crate the listener saved is never demoted for its songs being skipped; one not
+    /// saved is.
     #[test]
     fn a_saved_crate_is_never_dropped_for_skips() {
         use super::{like_crate, skipped_crate};
         let _held = crates_held();
-        let _ = std::fs::create_dir_all(crate::config::dir());
-        let name = "Test Crate Skipped 4d2b";
-        super::skips(|map| map.insert(format!("crate|{name}"), (6, super::day())));
-        assert!(skipped_crate(name));
-        like_crate(name, true);
-        let saved = skipped_crate(name);
-        like_crate(name, false);
-        super::skips(|map| map.remove(&format!("crate|{name}")));
-        assert!(!saved, "a saved crate was dropped for skips");
+        let run = super::counts::new_run();
+        crate::limits::with_tag(crate::limits::Tag { run, ..Default::default() }, || {
+            let _ = std::fs::create_dir_all(crate::config::dir());
+            let name = "Test Crate Skipped 4d2b";
+            let now = crate::now_secs();
+            crate::taste::edit(|m| {
+                m.tags.insert(format!("crate:{name}"), crate::taste::Affinity { score: -0.60, updated_at: now, skips: 4, ..Default::default() });
+            });
+            assert!(skipped_crate(name));
+            like_crate(name, true);
+            let saved = skipped_crate(name);
+            like_crate(name, false);
+            crate::taste::edit(|m| {
+                m.tags.remove(&format!("crate:{name}"));
+            });
+            assert!(!saved, "a saved crate was dropped for skips");
+
+            // Soft demotion: a real crate below -0.45 moves to the back of `rest` in
+            // `piles_with` rather than being hard-erased.
+            let target = CRATES[0].name;
+            crate::taste::edit(|m| {
+                m.tags.insert(format!("crate:{target}"), crate::taste::Affinity { score: -0.60, updated_at: now, skips: 4, ..Default::default() });
+            });
+            let (lane, door, rest) = super::piles_with(false);
+            assert!(!lane.iter().any(|c| c.name == target) && !door.iter().any(|c| c.name == target));
+            assert_eq!(rest.last().map(|c| c.name), Some(target), "demoted crate moves to back of rest");
+            crate::taste::edit(|m| {
+                m.tags.remove(&format!("crate:{target}"));
+            });
+        });
     }
 
     /// The listener's own artists and Home's seeds, from this PC's real data (read only).
@@ -1944,12 +2006,95 @@ mod tests {
 
     #[test]
     fn the_dig_leaves_out_beats_edits_and_parodies() {
-        for junk in ["Skepta x Chip Type Beat - \"Roman\"", "[FREE] UK Grime Instrumental 'Raging Flow' (Prod. Lean6am)", "lahdeedah (Jersey Club) - Slowed", "CUPHEAD RAP but it's Jersey Club.", "1990s Vs 2020s RAP BATTLE Freestyle", "Deja Vu 92.3 Footage | Tinchy Stryder", "SKEPTA VS DEVILMAN | WIZE EDIT"] {
+        for junk in [
+            "Skepta x Chip Type Beat - \"Roman\"",
+            "[FREE] UK Grime Instrumental 'Raging Flow' (Prod. Lean6am)",
+            "lahdeedah (Jersey Club) - Slowed",
+            "CUPHEAD RAP but it's Jersey Club.",
+            "1990s Vs 2020s RAP BATTLE Freestyle",
+            "Deja Vu 92.3 Footage | Tinchy Stryder",
+            "SKEPTA VS DEVILMAN | WIZE EDIT",
+            "Song Name (TikTok Edit)",
+            "Anime CapCut Edit - Song",
+            "Song Name AMV Edit",
+            "WhatsApp Status Edit Song",
+            "Song Name Slowed Edit",
+            "Best TikTok Edits 2025",
+            "Anime AMV Edits Compilation",
+        ] {
             assert!(super::dig_junk(&junk.to_lowercase()), "{junk}");
         }
-        for fine in ["J Nazier - In My Soul [Official Video]", "Slew Dem - Risky Roadz 2 Freestyles", "C-Bo - \"Deadly Game\" (feat. X-Raided)", "Tyson Tyler - Universal Language (Official Video)", "Young Cellski - Livin In The Bay 1994"] {
+        for fine in [
+            "J Nazier - In My Soul [Official Video]",
+            "Slew Dem - Risky Roadz 2 Freestyles",
+            "C-Bo - \"Deadly Game\" (feat. X-Raided)",
+            "Tyson Tyler - Universal Language (Official Video)",
+            "Young Cellski - Livin In The Bay 1994",
+            "Fred again.. - Rumble (Club Edit)",
+            "Disclosure - Latch (VIP Edit)",
+            "Rihanna - Work (Sammy Virji Edit)",
+        ] {
             assert!(!super::dig_junk(&fine.to_lowercase()), "{fine}");
         }
+    }
+
+    #[test]
+    fn is_record_dispatch_routes_deezer_and_discogs_to_catalogue_discovery() {
+        let track = |uri: &str| Track { uri: uri.into(), name: "Track".into(), artists: "Artist".into(), ..Default::default() };
+        assert_eq!(super::similar_kind("youtube:abcdefghijk"), super::SimilarKind::Video);
+        assert_eq!(super::similar_kind("soundcloud:123456"), super::SimilarKind::Sound);
+        assert_eq!(super::similar_kind("spotify:track:abc123"), super::SimilarKind::Spotify);
+        assert_eq!(super::similar_kind("deezer:12345"), super::SimilarKind::Record);
+        assert_eq!(super::similar_kind("discogs:99999"), super::SimilarKind::Record);
+        assert_eq!(super::similar_kind("local:abc"), super::SimilarKind::Record);
+
+        // Deezer & Discogs records must hit record discovery (NOT dig::similar -> empty).
+        for uri in ["deezer:12345", "discogs:99999"] {
+            let got = super::similar_for_with(
+                &track(uri),
+                |_| panic!("record must not hit video/sound dig::similar"),
+                |_| panic!("record must not hit spotify radio"),
+                |_| vec![track("deezer:found1"), track("deezer:found2")],
+            );
+            assert_eq!(got.len(), 2, "{uri}");
+        }
+        // Spotify falls back to record discovery if Spotify radio returns empty.
+        let got = super::similar_for_with(&track("spotify:track:abc"), |_| vec![], |_| vec![], |_| vec![track("deezer:fallback1")]);
+        assert_eq!(got.len(), 1);
+    }
+
+    #[test]
+    fn universal_modifier_filter_blocks_across_all_sources_unless_seed_has_it() {
+        let t = |uri: &str, name: &str| Track { uri: uri.into(), name: name.into(), artists: "SZA".into(), ..Default::default() };
+        let normal_seed = t("spotify:track:seed1", "Snooze");
+        let bad = [
+            t("spotify:track:m1", "Snooze (Slowed + Reverb)"),
+            t("deezer:m2", "Kill Bill (Sped Up)"),
+            t("youtube:m3abcdefgh1", "Good Days [Nightcore]"),
+            t("soundcloud:m4", "Saturn (8D Audio)"),
+            t("spotify:track:m5", "Shirt (Pitched Up)"),
+            t("deezer:m6", "Blind (Reverb Version)"),
+            t("deezer:m7", "Open Arms (Slowed+Reverb)"),
+        ];
+        for cand in &bad {
+            assert!(super::strays_modifier(&normal_seed, cand), "should reject {} ({})", cand.name, cand.uri);
+        }
+        // Normal candidates across all sources pass.
+        for ok in [
+            t("spotify:track:ok1", "Kill Bill"),
+            t("deezer:ok2", "Good Days (Remix)"),
+            t("youtube:ok3abcdefg1", "Saturn (Live)"),
+            t("soundcloud:ok4", "Shirt (Club Edit)"),
+        ] {
+            assert!(!super::strays_modifier(&normal_seed, &ok), "should allow {}", ok.name);
+        }
+        // When the seed itself carries the modifier, matching candidates are allowed,
+        // while OTHER modifiers are still rejected.
+        let slowed_seed = t("spotify:track:seed_slow", "Snooze (Slowed + Reverb)");
+        assert!(!super::strays_modifier(&slowed_seed, &t("deezer:s1", "Kill Bill (Slowed + Reverb)")));
+        assert!(!super::strays_modifier(&slowed_seed, &t("soundcloud:s2", "Good Days (Slowed)")));
+        assert!(super::strays_modifier(&slowed_seed, &t("deezer:s3", "Kill Bill (Sped Up)")));
+        assert!(super::strays_modifier(&slowed_seed, &t("youtube:s4abcdefg12", "Good Days (Nightcore)")));
     }
 
     #[test]
@@ -2057,7 +2202,7 @@ mod tests {
             assert_eq!(names.pop(), Some("Sade"), "{heard:?}");
             names.sort_unstable();
             assert_eq!(names, ["Burna Boy", "Rema", "Tems"]);
-            assert_eq!(heard[3].1, 0.5);
+            assert!((heard[3].1 - 0.4).abs() < 1e-4, "taste_seed weighted at 0.4x: {:?}", heard[3]);
             log(true);
             let heard = heard_artists(16);
             assert!(!heard.iter().any(|(a, _)| a == "Sade"), "{heard:?}");
@@ -2339,11 +2484,13 @@ pub(crate) mod counts {
             std::fs::write(crate::stats::file_for_tests(), log).unwrap();
             std::fs::write(profile_file("places.json"), serde_json::to_vec(&(day(), 2u8, [0.0f32; 10])).unwrap()).unwrap();
             let _ = std::fs::remove_file(profile_file("taste.json"));
+            let _ = std::fs::remove_file(crate::taste::taste_file());
             if taste_days_ago > 0 {
                 let mut was = [0.0f32; 7];
                 was[1] = 1.0;
                 std::fs::write(profile_file("taste.json"), serde_json::to_vec(&(day() - taste_days_ago, 2u8, was)).unwrap()).unwrap();
             }
+            crate::taste::invalidate_cache();
         });
     }
 

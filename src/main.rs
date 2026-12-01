@@ -75,6 +75,7 @@ mod output;
 mod captions;
 mod closing;
 mod dig;
+mod taste;
 mod discogs;
 mod genres;
 mod eq;
@@ -1308,8 +1309,9 @@ fn lastfm_similar(track: &Track) -> Vec<Track> {
 
 fn discover(track: &Track, player: &PlayerHandle, heard: &[Track]) -> Vec<Track> {
     let similar = |t: &Track| -> Vec<Track> {
-        if youtube::is_track(&t.uri) { dig::similar(t) } else { player.radio(&t.uri).unwrap_or_default() }
+        dig::similar_for(t, |t| player.radio(&t.uri).unwrap_or_default())
     };
+    let allowed_mods = dig::track_modifiers(track);
     // What the listener already has: liked songs (the copy kept from the last visit),
     // songs saved from YouTube, and what was played lately.
     let liked: Vec<Track> = snapshot_file(&Nav::Liked)
@@ -1320,7 +1322,9 @@ fn discover(track: &Track, player: &PlayerHandle, heard: &[Track]) -> Vec<Track>
     let saved = youtube::saved();
     let own = || liked.iter().chain(&saved).chain(heard);
     let known_songs: std::collections::HashSet<&str> = own().map(|t| t.uri.as_str()).collect();
+    let known_keys: std::collections::HashSet<String> = own().map(taste::song_key).filter(|k| !k.starts_with('|') && !k.ends_with('|')).collect();
     let known_artists: std::collections::HashSet<String> = own().map(lead_artist).chain([lead_artist(track)]).collect();
+    let seed_key = taste::song_key(track);
 
     // Two ways out from this song at once: what plays after it, and songs by the
     // artists that sit next to this one.
@@ -1331,7 +1335,7 @@ fn discover(track: &Track, player: &PlayerHandle, heard: &[Track]) -> Vec<Track>
         let mut near = similar(track);
         // What Last.fm's listeners play alongside takes every other place near the top.
         for (i, t) in also.join().unwrap_or_default().into_iter().enumerate() {
-            if !near.iter().any(|n| n.uri == t.uri) {
+            if !dig::strays_modifier_allowed(&allowed_mods, &t) && !near.iter().any(|n| n.uri == t.uri) {
                 near.insert((i * 2 + 1).min(near.len()), t);
             }
         }
@@ -1349,18 +1353,29 @@ fn discover(track: &Track, player: &PlayerHandle, heard: &[Track]) -> Vec<Track>
     // The plain similar songs first, then those a step further out, taking turns.
     let longest = far.iter().map(Vec::len).max().unwrap_or(0);
     let pool = near.iter().chain((0..longest).flat_map(|i| far.iter().filter_map(move |list| list.get(i))));
+    let is_known = |t: &Track| {
+        let k = taste::song_key(t);
+        t.uri == track.uri || known_songs.contains(t.uri.as_str()) || (!k.starts_with('|') && !k.ends_with('|') && (k == seed_key || known_keys.contains(&k)))
+    };
     let mut artists = std::collections::HashSet::new();
     let (mut new, mut familiar) = (Vec::new(), Vec::new());
     for t in pool {
         let artist = lead_artist(t);
-        if t.uri == track.uri || known_songs.contains(t.uri.as_str()) || !artists.insert(artist.clone()) {
+        if is_known(t) || dig::unwanted(t) || dig::strays_modifier_allowed(&allowed_mods, t) || !artists.insert(artist.clone()) {
             continue;
         }
         if known_artists.contains(&artist) { familiar.push(t.clone()) } else { new.push(t.clone()) }
     }
     // A neighbouring artist's song and a similar one by a new artist take turns;
-    // familiar artists come last.
-    let dug: Vec<Track> = dug.into_iter().filter(|t| t.uri != track.uri && !known_songs.contains(t.uri.as_str()) && !new.iter().any(|n| n.uri == t.uri)).collect();
+    // familiar artists come last, each softly re-ranked by continuous TasteModel affinity.
+    let mut dug: Vec<Track> = dug
+        .into_iter()
+        .filter(|t| !is_known(t) && !dig::unwanted(t) && !dig::strays_modifier_allowed(&allowed_mods, t) && !new.iter().any(|n| n.uri == t.uri))
+        .collect();
+    let now = now_secs();
+    taste::rerank(&mut dug, now);
+    taste::rerank(&mut new, now);
+    taste::rerank(&mut familiar, now);
     let mut out = Vec::new();
     let mut dug = dug.into_iter();
     for t in new {
@@ -3087,7 +3102,7 @@ impl App {
             gone.sort_unstable();
             // (From the last, so the places before it stay as they are.)
             for i in gone.into_iter().rev() {
-                pl.remove(i);
+                pl.remove_passed(i);
             }
             // The song playing now, turned down: on to the next at once, here only (not
             // a Next for a whole listening party) and not counted as a skip of it.
@@ -4515,6 +4530,7 @@ impl App {
         // A song of the party liked while in it: for its recap's "Saved by".
         if on {
             crate::party_log::like_here(&track);
+            crate::taste::record_like(&track);
         }
         if on_spotify {
             if on { self.unliked.remove(&track.uri) } else { self.unliked.insert(track.uri.clone()) };

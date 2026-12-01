@@ -49,28 +49,60 @@ pub struct Known {
     /// How like the list it is, 0 to 1: by one of its artists, or of their families of
     /// sound (as far as already known here: nothing is looked up for it).
     pub like: f32,
+    /// Decayed artist affinity in `[-1.0, +1.0]` from `TasteModel`.
+    pub artist_score: f32,
+    /// Decayed track affinity in `[-1.0, +1.0]` from `TasteModel`.
+    pub track_score: f32,
+    /// Soft cooldown multiplier `C(t, now)` in `[0.05, 1.0]`, when known.
+    pub cooldown: Option<f32>,
 }
 
-/// Heard within this long, a song isn't new to the listener (seconds).
+/// Heard within this long, a song isn't fully novel yet (seconds).
+#[cfg(test)]
 pub const FRESH_AFTER: u64 = 60 * 86_400;
 
-/// How far ahead a suggestion goes: one new to the listener (not heard for two months,
-/// not in their library) well ahead of one they know, then the more like the list.
+/// How far ahead a suggestion goes: smooth novelty (`1.5 * (1 - exp(-days/30))` when not
+/// in library), likeness to the list, and continuous `TasteModel` artist/track affinity,
+/// scaled by soft cooldown `C(t, now)`.
 pub fn fit(k: &Known, now: u64) -> f32 {
-    let fresh = !k.saved && k.last.is_none_or(|at| now.saturating_sub(at) > FRESH_AFTER);
-    (if fresh { 2.0 } else { 0.0 }) + k.like.clamp(0.0, 1.0)
+    let novelty = if k.saved {
+        0.0
+    } else {
+        match k.last {
+            None => 1.5,
+            Some(at) => {
+                let days = now.saturating_sub(at) as f32 / 86_400.0;
+                1.5 * (1.0 - (-days / 30.0).exp())
+            }
+        }
+    };
+    let score = (novelty + 0.9 * k.like.clamp(0.0, 1.0) + 0.6 * k.artist_score.clamp(-1.0, 1.0) + 0.4 * k.track_score.clamp(-1.0, 1.0)).max(0.01);
+    score * k.cooldown.unwrap_or(1.0)
+}
+
+/// Derives a 7-family vector from cached Discogs styles/genres when `KNOWN_KINDS` is empty.
+fn kinds_from_genres(t: &Track) -> Option<[f32; 7]> {
+    let g = crate::genres::of(t)?;
+    let text: String = g.styles.iter().chain(&g.genres).map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(" ");
+    let mut out = crate::dig::families_in(&text);
+    let total: f32 = out.iter().sum();
+    if total > 0.0 {
+        out.iter_mut().for_each(|v| *v /= total);
+        Some(out)
+    } else {
+        None
+    }
 }
 
 /// How far ahead each of `found` goes as a suggestion for the list whose artists are
 /// `list` (boiled down as `artist_of`), by uri (see `fit`): from the listening log,
-/// the library and the families of sound already known here. Nothing is asked of
-/// any service; read before the player's state is locked.
+/// cross-platform library, families of sound (or cached Discogs styles), and `TasteModel`.
+/// Nothing is asked of any service; read before the player's state is locked.
 pub fn judge(found: &[Track], list: &std::collections::HashSet<String>, now: u64) -> HashMap<String, f32> {
     if found.is_empty() {
         return HashMap::new();
     }
     let last = crate::stats::last_played();
-    let library = crate::bank::in_library();
     let mut list_kinds = [0.0f32; 7];
     // (A long list's artists, as many as tell its sound.)
     for kinds in list.iter().take(60).filter_map(|a| crate::dig::artist_families_known(a)) {
@@ -80,8 +112,16 @@ pub fn judge(found: &[Track], list: &std::collections::HashSet<String>, now: u64
         .iter()
         .map(|t| {
             let artist = artist_of(t);
-            let kinds = (!artist.is_empty()).then(|| crate::dig::artist_families_known(&artist)).flatten();
-            let known = Known { last: crate::stats::played_at(&last, t), saved: library.contains(&t.uri), like: likeness(&artist, kinds, list, list_kinds) };
+            let kinds = (!artist.is_empty()).then(|| crate::dig::artist_families_known(&artist)).flatten().or_else(|| kinds_from_genres(t));
+            let (track_score, artist_score, cooldown) = crate::taste::scores_for(t, now);
+            let known = Known {
+                last: crate::stats::played_at(&last, t),
+                saved: crate::taste::in_library(t),
+                like: likeness(&artist, kinds, list, list_kinds),
+                artist_score,
+                track_score,
+                cooldown: Some(cooldown),
+            };
             (t.uri.clone(), fit(&known, now))
         })
         .collect()
@@ -110,6 +150,8 @@ pub struct Hint {
     pub skips: u32,
     /// When it was last heard (unix seconds), if ever.
     pub last: Option<u64>,
+    /// Unified `TasteModel` multiplier `M(t, now)` when computed via `hints`.
+    pub affinity: Option<f32>,
 }
 
 /// The hint for a song nothing is known of beyond itself.
@@ -117,19 +159,37 @@ pub fn plain(t: &Track) -> Hint {
     Hint { artist: crate::stats::first_artist(t).to_lowercase(), ..Default::default() }
 }
 
-/// What the deal knows of these songs, by uri: their skips and when each was last
-/// heard. Reads the listening log (kept read after the first time), so it is gathered
-/// before the player's state is locked.
+/// What the deal knows of these songs, by uri: their skips, `TasteModel` multiplier,
+/// and when each was last heard. Reads the listening log (kept read after the first
+/// time), so it is gathered before the player's state is locked.
 pub fn hints(tracks: &[Track]) -> HashMap<String, Hint> {
     let last = crate::stats::last_played();
-    tracks.iter().map(|t| (t.uri.clone(), Hint { skips: crate::dig::skip_times(t), last: crate::stats::played_at(&last, t), ..plain(t) })).collect()
+    let now = crate::now_secs();
+    tracks
+        .iter()
+        .map(|t| {
+            (
+                t.uri.clone(),
+                Hint {
+                    skips: crate::dig::skip_times(t),
+                    last: crate::stats::played_at(&last, t),
+                    affinity: Some(crate::taste::multiplier(t, now)),
+                    ..plain(t)
+                },
+            )
+        })
+        .collect()
 }
 
-/// How much a song leans to coming early: less for each skip, more the longer it has
-/// gone unheard (one never heard here as one heard two months ago).
+/// How much a song leans to coming early: recency multiplied by continuous `TasteModel`
+/// affinity `M(t, now)` (falling back to `1 / (1 + skips)` when `affinity` is unset).
 fn weight(h: &Hint, now: u64) -> f64 {
     let days = h.last.map_or(60.0, |at| now.saturating_sub(at) as f64 / 86_400.0);
-    (1.0 + days.min(180.0) / 60.0) / (1.0 + h.skips as f64)
+    let recency = 1.0 + days.min(180.0) / 60.0;
+    match h.affinity {
+        Some(m) => recency * (m as f64).max(0.01),
+        None => recency / (1.0 + h.skips as f64),
+    }
 }
 
 /// A shuffled order of `hints.len()` songs, by index: `cur` first (when given), then
@@ -210,7 +270,7 @@ mod tests {
     }
 
     fn by(artist: &str) -> Hint {
-        Hint { artist: artist.into(), skips: 0, last: Some(NOW - 30 * DAY) }
+        Hint { artist: artist.into(), skips: 0, last: Some(NOW - 30 * DAY), affinity: None }
     }
 
     fn is_permutation(order: &[usize], n: usize) -> bool {
@@ -233,7 +293,7 @@ mod tests {
     #[test]
     fn every_song_once_and_the_song_playing_first() {
         for seed in 1..50 {
-            let hints: Vec<Hint> = (0..23).map(|i| Hint { artist: format!("a{}", i % 4), skips: (i % 5) as u32, last: (i % 3 > 0).then(|| NOW - i as u64 * DAY) }).collect();
+            let hints: Vec<Hint> = (0..23).map(|i| Hint { artist: format!("a{}", i % 4), skips: (i % 5) as u32, last: (i % 3 > 0).then(|| NOW - i as u64 * DAY), affinity: None }).collect();
             let order = deal(&hints, Some(7), NOW, &mut dice(seed));
             assert!(is_permutation(&order, 23), "seed {seed}: {order:?}");
             assert_eq!(order[0], 7);
@@ -302,5 +362,25 @@ mod tests {
         assert_ne!(a, b);
         let firsts: std::collections::HashSet<usize> = (1..200).map(|s| deal(&hints, None, NOW, &mut dice(s))[0]).collect();
         assert!(firsts.len() >= 10, "{firsts:?}");
+    }
+
+    #[test]
+    fn taste_affinity_multiplier_weights_shuffle_and_smart_fit() {
+        // Songs 0 and 1 have high positive affinity (1.8), songs 2 and 3 are cooled down (0.05).
+        let hints: Vec<Hint> = (0..10)
+            .map(|i| Hint {
+                affinity: Some(if i < 2 { 1.8 } else if i < 4 { 0.05 } else { 1.0 }),
+                ..by(&format!("a{i}"))
+            })
+            .collect();
+        let places = mean_places(&hints);
+        let neutral = places[4..].iter().sum::<f64>() / 6.0;
+        assert!(places[0] < neutral - 0.5 && places[1] < neutral - 0.5, "loved songs come earlier: {places:?}");
+        assert!(places[2] > neutral + 2.0 && places[3] > neutral + 2.0, "cooled songs step back: {places:?}");
+
+        // Smart shuffle fit: smooth novelty + affinity + cooldown scaling.
+        let fresh = Known { last: None, saved: false, like: 0.5, artist_score: 0.5, track_score: 0.3, cooldown: Some(1.0) };
+        let cooled = Known { cooldown: Some(0.05), ..fresh.clone() };
+        assert!(fit(&fresh, NOW) > fit(&cooled, NOW) * 15.0);
     }
 }
