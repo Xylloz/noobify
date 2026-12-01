@@ -782,6 +782,10 @@ struct App {
     queue_under_party: bool,
     /// The queue song being dragged to a new place: its place among those to come.
     queue_drag: Option<usize>,
+    /// A song among those to come was just played from the queue: the list goes back to
+    /// its top at its next showing, where what now comes next is. Once: scrolling it,
+    /// taking a song out or moving one never asks for it (see `queue_ui`).
+    queue_to_top: bool,
     /// The library row being dragged to a place among the pins (see `pinned`).
     lib_drag: Option<pinned::Pin>,
     /// A playlist's name being changed where it is, at the top of its page: the visit
@@ -2622,6 +2626,7 @@ impl App {
             party_settings: false,
             queue_under_party: false,
             queue_drag: None,
+            queue_to_top: false,
             lib_drag: None,
             title_edit: None,
             // The oldest section starts shut: what was just played is what is looked for.

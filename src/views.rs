@@ -6017,6 +6017,8 @@ impl App {
             });
         });
         ui.add_space(4.0);
+        // A song far down was just played from here: back to the top, once (see below).
+        let to_top = std::mem::take(&mut self.queue_to_top);
         let mut jump = None;
         let mut pick = None;
         let playlists = &self.playlists;
@@ -6028,7 +6030,11 @@ impl App {
         // Hosting a party, each song says who in it added it.
         let party = crate::along::party().filter(|_| crate::along::hosting() > 0);
         let pointer = ui.ctx().pointer_interact_pos();
-        let area = egui::ScrollArea::vertical().id_salt(("queue", self.side_visit)).auto_shrink([false, false]).show_rows(ui, 50.0, upcoming, |ui, rows| {
+        let mut list = egui::ScrollArea::vertical().id_salt(("queue", self.side_visit)).auto_shrink([false, false]);
+        if to_top {
+            list = list.vertical_scroll_offset(0.0);
+        }
+        let area = list.show_rows(ui, 50.0, upcoming, |ui, rows| {
             // Copy just the visible slice so the engine is not blocked while painting.
             let first = rows.start;
             let visible: Vec<(usize, usize, Track, bool)> = {
@@ -6109,6 +6115,12 @@ impl App {
         }
         if let Some(i) = jump {
             player.jump(i);
+            // The song played is now the one playing, above the list, and those after it
+            // are the list's first: shown from its top at the next frame, not left
+            // scrolled to where the song was. (Only here: not for a song taken out or
+            // moved, nor for scrolling.)
+            self.queue_to_top = true;
+            ui.ctx().request_repaint();
         }
     }
 
