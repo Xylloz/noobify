@@ -1034,6 +1034,34 @@ fn preloads(next: &Track) -> bool {
     !next.uri.starts_with("spotify:local:") && !next.unloaded()
 }
 
+/// How many songs in a row that came up by themselves may fail before the music stops
+/// on the last of them, saying why: with the internet or a service gone, every song
+/// fails, and the queue is not run through to its end one failure after another.
+const FAILURES_IN_A_ROW: u32 = 3;
+
+/// A song couldn't be played: whether the queue `s` moved on past it to the next. It
+/// does for a song that came up by itself (the queue's next, radio's, autoplay's,
+/// Dig's: nobody is there to press Next), never for one the `listener` started
+/// themselves, which stays as it is, saying why. `failures`: how many have failed in a
+/// row (one that plays starts the count again); the `FAILURES_IN_A_ROW`th stays put.
+/// (Passed over as a song cut off is: not heard out, not skipped, and not played again
+/// under Repeat one.)
+fn pass_over_failed(s: &mut State, listener: bool, failures: &mut u32) -> bool {
+    if listener {
+        return false;
+    }
+    *failures += 1;
+    *failures < FAILURES_IN_A_ROW && s.advance_past_cut()
+}
+
+/// What is said, for a moment, of a song passed over because it couldn't be played.
+fn skipped_words(name: &str, why: &str) -> String {
+    if name.is_empty() { format!("Skipped a song: {why}") } else { format!("Skipped \"{name}\": {why}") }
+}
+
+/// How long what was said of a song passed over stays up, the next one playing.
+const NOTICE_FOR: std::time::Duration = std::time::Duration::from_secs(8);
+
 /// Whose a song Spotify wouldn't hand over is (`PlayerEvent::Unavailable`).
 #[derive(Debug, PartialEq)]
 enum Refusal {
@@ -1343,6 +1371,9 @@ impl PlayerHandle {
             spotify_heard: (0, None),
             spotify_loaded: None,
             no_preload: Default::default(),
+            listener: false,
+            failures: 0,
+            notice: None,
             waiting: None,
             waits: 0,
             spotify_down: None,
@@ -1932,6 +1963,15 @@ struct Engine {
     /// Songs Spotify couldn't get ready ahead: not asked ahead again this session.
     /// (Their own turn still asks Spotify for them, and says what it then says.)
     no_preload: std::collections::HashSet<String>,
+    /// Whether the listener started the song of the load now on themselves (see
+    /// `PlayerHandle::load_chosen`), rather than it coming up by itself.
+    listener: bool,
+    /// How many songs that came up by themselves have failed in a row (see
+    /// `pass_over_failed`).
+    failures: u32,
+    /// What is said of the song just passed over, with the load of the song after it,
+    /// which shows it (see `song_failed`).
+    notice: Option<(u64, String)>,
     /// The wait for a song that hasn't started yet (see `Cmd::Overdue`), by its number.
     waiting: Option<u64>,
     /// How many such waits were begun (see `expect_start`).
@@ -2197,12 +2237,10 @@ impl Engine {
                     // Stopped for good (a download still trying is let go of), so the
                     // song can be played again afresh, or another version picked.
                     crate::trace(&format!("player: gave up on {} after {} s: {why}", track.uri, LIMIT.as_secs()));
-                    self.waiting = None;
-                    self.yt = None;
                     if let Some(p) = &self.player {
                         p.stop();
                     }
-                    self.fail(format!("{why}, so noobify stopped waiting. Play it again, or right-click it for Wrong version?"));
+                    self.song_failed(format!("{why}, so noobify stopped waiting. Play it again, or right-click it for Wrong version?"));
                 }
                 (self.notify)();
             }
@@ -2371,16 +2409,26 @@ impl Engine {
         self.staged = None;
         self.spotify_loaded = None;
         let Some(track) = self.state.locked().current().cloned() else { return };
+        let n = self.loads.load(Ordering::SeqCst);
+        // (Started by the listener themselves: see `PlayerHandle::load_chosen`.)
+        self.listener = self.chosen.load(Ordering::SeqCst) == n;
+        if self.listener {
+            self.failures = 0;
+        }
+        // (What was said of the song before it, passed over: see `song_failed`.)
+        let notice = self.notice.as_ref().filter(|(of, _)| *of == n).map(|(_, said)| said.clone());
+        if notice.is_none() {
+            self.notice = None;
+        }
         {
             let mut s = self.state.locked();
             s.loading = true;
             s.ended = false;
-            s.error = None;
+            s.error = notice;
             s.failed = false;
             s.slow = None;
             s.set_pos(0);
         }
-        let n = self.loads.load(Ordering::SeqCst);
         // A song of someone's own file, in a listening party: the same song as found
         // here plays, in its place in the queue (see `along::look_for`), once looked for.
         let mut track = track;
@@ -2587,6 +2635,7 @@ impl Engine {
             youtube::Event::Playing(ms) => {
                 (s.playing, s.loading, s.slow) = (true, false, None);
                 self.waiting = None;
+                self.failures = 0;
                 s.set_pos(ms);
                 // A song started from a cover comes without its length: the audio
                 // itself says how long it is, as soon as enough of it is here.
@@ -2664,12 +2713,42 @@ impl Engine {
                 load_current(&self.tx, &self.loads);
             }
             youtube::Event::Failed(e) => {
-                (s.playing, s.loading, s.error, s.failed, s.slow) = (false, false, Some(e), true, None);
-                self.waiting = None;
                 drop(s);
-                self.yt = None;
+                self.song_failed(e);
             }
         }
+    }
+
+    /// The song of the load now on couldn't be played, and `why`. One that came up by
+    /// itself is passed over for the next, which says for a moment what happened to it;
+    /// one the listener started, or the last of too many in a row, stays as the song,
+    /// failed, saying why (see `pass_over_failed`).
+    fn song_failed(&mut self, why: String) {
+        self.waiting = None;
+        self.yt = None;
+        let mut s = self.state.locked();
+        let name = s.current().map(|t| t.name.clone()).unwrap_or_default();
+        if !pass_over_failed(&mut s, self.listener, &mut self.failures) {
+            (s.playing, s.loading, s.error, s.failed, s.slow) = (false, false, Some(why), true, None);
+            return;
+        }
+        drop(s);
+        crate::trace(&format!("player: \"{name}\" couldn't be played ({why}); on to the next ({} in a row)", self.failures));
+        let said = skipped_words(&name, &why);
+        let n = self.loads.fetch_add(1, Ordering::SeqCst) + 1;
+        self.notice = Some((n, said.clone()));
+        let _ = self.tx.send(Cmd::LoadCurrent(n));
+        // Taken back after a moment, if it is still what is said.
+        let (state, notify) = (self.state.clone(), self.notify.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(NOTICE_FOR).await;
+            let mut s = state.locked();
+            if !s.failed && s.error.as_deref() == Some(said.as_str()) {
+                s.error = None;
+                drop(s);
+                notify();
+            }
+        });
     }
 
     /// A song started: autoplay's songs to come topped up, and a batch asked for when
@@ -2992,6 +3071,7 @@ impl Engine {
             PlayerEvent::Loading { .. } => s.loading = true,
             PlayerEvent::Playing { position_ms, .. } => {
                 self.streamed = true;
+                self.failures = 0;
                 s.playing = true;
                 (s.loading, s.slow, self.waiting) = (false, None, None);
                 s.set_pos(position_ms);
@@ -3608,6 +3688,48 @@ mod tests {
         assert!(retry_elsewhere(true, elsewhere(&named)), "refused (or a free account's first song): YouTube's copy");
         assert!(!retry_elsewhere(true, elsewhere(&unnamed)), "nothing to match it by: passed over, not asked again");
         assert!(!retry_elsewhere(false, elsewhere(&named)), "signed out: Spotify never asked");
+    }
+
+    /// A song that came up by itself and can't be played is passed over for the next,
+    /// so unattended music doesn't go silent at the first dead upload; the third in a
+    /// row stops the queue there (a dead network never runs through it). One the
+    /// listener clicked stays as it is, with its error, as before.
+    #[test]
+    fn a_song_that_fails_by_itself_is_passed_over_and_three_in_a_row_stop_the_queue() {
+        let (mut s, mut failures) = (state(6), 0);
+        assert!(pass_over_failed(&mut s, false, &mut failures));
+        assert_eq!((s.index, failures), (Some(1), 1));
+        assert!(pass_over_failed(&mut s, false, &mut failures));
+        assert_eq!((s.index, failures), (Some(2), 2));
+        // The third in a row: the queue stops on it.
+        assert!(!pass_over_failed(&mut s, false, &mut failures));
+        assert_eq!((s.index, failures), (Some(2), FAILURES_IN_A_ROW));
+        assert!(!pass_over_failed(&mut s, false, &mut failures), "nor any after it");
+        assert_eq!(s.index, Some(2));
+        // A song that played in between starts the count again (see `Engine::youtube_event`).
+        failures = 0;
+        assert!(pass_over_failed(&mut s, false, &mut failures));
+        assert_eq!(s.index, Some(3));
+
+        // One the listener clicked doesn't move on, and isn't counted.
+        let (mut s, mut failures) = (state(6), 0);
+        for _ in 0..5 {
+            assert!(!pass_over_failed(&mut s, true, &mut failures));
+        }
+        assert_eq!((s.index, failures), (Some(0), 0));
+
+        // Nothing follows the last song: it stays, failed.
+        let (mut s, mut failures) = (state(2), 0);
+        s.index = Some(1);
+        assert!(!pass_over_failed(&mut s, false, &mut failures));
+        assert_eq!(s.index, Some(1));
+        // Under Repeat one, a song that can't be played isn't tried again and again.
+        let (mut s, mut failures) = (state(3), 0);
+        s.repeat = Repeat::Track;
+        assert!(pass_over_failed(&mut s, false, &mut failures));
+        assert_eq!(s.index, Some(1));
+
+        assert_eq!(skipped_words("Some Song", "This video is private"), "Skipped \"Some Song\": This video is private");
     }
 
     /// Online with Spotify unreachable (down, or its sign-in expired), a Spotify song
