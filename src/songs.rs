@@ -230,8 +230,16 @@ pub fn item(ui: &mut Ui, a: SongAction) -> egui::Response {
 }
 
 /// A line of a song's menu that opens a menu of its own (Add to playlist, Download).
+/// A click inside it (its find box, the box's `×`, its scrollbar) leaves it open: only
+/// a click outside closes it, or picking a line, which closes it itself (`ui.close()`).
 pub fn submenu<R>(ui: &mut Ui, a: SongAction, contents: impl FnOnce(&mut Ui) -> R) -> Option<R> {
-    ui.menu_button((icon_atom(a), a.label()), contents).inner
+    egui::containers::menu::SubMenuButton::new((icon_atom(a), a.label())).config(sticky_menu()).ui(ui, contents).1.map(|r| r.inner)
+}
+
+/// The menu set for a submenu that holds more than buttons (a find box, a scrollbar),
+/// so clicking those doesn't close it.
+pub fn sticky_menu() -> egui::containers::menu::MenuConfig {
+    egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
 }
 
 /// The same line for something that isn't a song (a crate, an artist) told about the

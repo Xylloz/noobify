@@ -2136,7 +2136,7 @@ impl App {
                                 let (at, plus) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
                                 paint_ctl(ui, snap(ui, at), &plus, crate::songs::SongAction::AddToPlaylist.icon(), 16.0, p.dim);
                                 let plus = hover(plus, "Save all of these to a playlist");
-                                egui::Popup::menu(&plus).show(|ui| {
+                                playlist_picker(&plus).show(|ui| {
                                     ui.label(RichText::new(format!("Save all {n} to a playlist")).color(p.dim));
                                     if let Some(pick) = playlist_choices(ui, &self.playlists, &name, || all.clone()) {
                                         act = Some(pick);
@@ -5337,7 +5337,7 @@ impl App {
                 .shadow(egui::Shadow { offset: [-6, 0], blur: 24, spread: 0, color: Color32::from_black_alpha(if p.light() { 45 } else { 110 }) })
                 .inner_margin(egui::Margin::same(12));
             frame.show(ui, |ui| {
-                let inner = vec2(w - 24.0, band.height() - 24.0);
+                let inner = vec2(w - 24.0, (band.height() - 24.0).max(0.0));
                 ui.set_min_size(inner);
                 ui.set_max_size(inner);
                 let room = ui.available_rect_before_wrap();
@@ -5351,8 +5351,9 @@ impl App {
                 ui.allocate_rect(room, Sense::hover());
             });
         });
-        // Escape, while nothing else (a menu opened from it) is over it.
-        if open && !egui::Popup::is_any_open(ctx) && !ctx.egui_wants_keyboard_input() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+        // Escape, while nothing else is over it: not a menu opened from it (open now or
+        // closed by this very Escape), nor a dialog drawn above it.
+        if drawer_takes_escape(open, self.overlay_flags(), ctx) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
             close = true;
         }
         if close {
@@ -5436,7 +5437,10 @@ impl App {
                     Some(note) => format!("{}  \u{b7} {note}", row.label),
                     None => row.label.clone(),
                 };
-                if ui.add(egui::Button::selectable(row.on, words)).clicked() && !row.on {
+                // System default, lit only because the saved pick couldn't be opened, can
+                // still be clicked: it forgets that pick (and its note).
+                let forgets = row.name.is_empty() && !wanted.is_empty();
+                if ui.add(egui::Button::selectable(row.on, words)).clicked() && (!row.on || forgets) {
                     set = Some(row.name.clone());
                 }
             }
@@ -7293,7 +7297,13 @@ struct OverlayFlags {
 }
 
 fn overlay_is_open(f: OverlayFlags, ctx: &egui::Context, include_shortcuts: bool) -> bool {
-    (include_shortcuts && f.shortcuts)
+    (include_shortcuts && f.shortcuts) || overlay_is_open_above_drawer(OverlayFlags { shortcuts: false, ..f }, ctx) || queue_drawer_shown(ctx)
+}
+
+/// Whether anything is open that's drawn over the queue drawer (or would take Escape
+/// first): every overlay but the drawer itself, the shortcuts sheet included.
+fn overlay_is_open_above_drawer(f: OverlayFlags, ctx: &egui::Context) -> bool {
+    f.shortcuts
         || f.dialog
         || f.end_party_ask
         || f.local_edit
@@ -7307,8 +7317,13 @@ fn overlay_is_open(f: OverlayFlags, ctx: &egui::Context, include_shortcuts: bool
         || f.popup_was_open
         || crate::party_log::showing().is_some()
         || crate::member_stats::is_open(ctx)
-        || queue_drawer_shown(ctx)
         || egui::Popup::is_any_open(ctx)
+}
+
+/// Whether Escape this frame is the queue drawer's to close it: it's open, nothing is
+/// over it, and no text box wants the key.
+fn drawer_takes_escape(open: bool, f: OverlayFlags, ctx: &egui::Context) -> bool {
+    open && !overlay_is_open_above_drawer(f, ctx) && !ctx.egui_wants_keyboard_input()
 }
 
 /// For how long full screen video's controls stay after the pointer last moved (s).
@@ -10623,6 +10638,12 @@ fn danger_button(ui: &mut Ui, text: &str) -> egui::Response {
     ui.add(egui::Button::new(RichText::new(text).color(theme::danger())))
 }
 
+/// The `+` that saves a whole page to a playlist: a menu that a click inside (its find
+/// box, the box's `×`, its scrollbar) leaves open; picking a playlist closes it itself.
+fn playlist_picker(resp: &egui::Response) -> egui::Popup<'static> {
+    egui::Popup::menu(resp).gap(6.0).frame(popover_frame()).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+}
+
 /// A popover opened from a button at the window's right edge (the account, the
 /// theme, a party member's ⋯, Share): its right edge under the button's, in the
 /// shared elevated card, flipping above or left only where there's no room.
@@ -11902,5 +11923,190 @@ mod popups_part2_tests {
     fn full_screen_video_controls_show_for_two_and_a_half_seconds() {
         assert!(video_hud_shows(0.0) && video_hud_shows(2.4));
         assert!(!video_hud_shows(2.5) && !video_hud_shows(10.0) && !video_hud_shows(-1.0));
+    }
+}
+
+#[cfg(test)]
+mod popups_part2_review_tests {
+    use super::*;
+    use egui::Pos2;
+
+    const AT: egui::Modifiers = egui::Modifiers::NONE;
+
+    /// One frame with these events, drawing `ui_fn` on a fixed-size screen.
+    fn frame(ctx: &egui::Context, events: Vec<egui::Event>, ui_fn: &mut dyn FnMut(&mut Ui)) {
+        let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| ui_fn(ui));
+        out.textures_delta.clear();
+    }
+
+    fn press(at: Pos2) -> Vec<egui::Event> {
+        vec![egui::Event::PointerMoved(at), egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: AT }]
+    }
+
+    fn release(at: Pos2) -> Vec<egui::Event> {
+        vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: AT }]
+    }
+
+    /// Where a menu's parts were drawn last frame, and whether it was drawn at all.
+    #[derive(Clone, Copy)]
+    struct Seen {
+        button: Rect,
+        find: Rect,
+        pick: Rect,
+        drawn: bool,
+    }
+
+    impl Default for Seen {
+        fn default() -> Self {
+            Seen { button: Rect::NOTHING, find: Rect::NOTHING, pick: Rect::NOTHING, drawn: false }
+        }
+    }
+
+    /// What a playlist menu holds: a find box, then a playlist that closes it on a click.
+    fn contents(ui: &mut Ui, seen: &mut Seen) {
+        let mut words = String::new();
+        seen.find = ui.add(egui::TextEdit::singleline(&mut words).hint_text("Find a playlist")).rect;
+        let pick = ui.button("Late Night Drive");
+        seen.pick = pick.rect;
+        if pick.clicked() {
+            ui.close();
+        }
+        seen.drawn = true;
+    }
+
+    /// Clicks `at` over two frames, then draws one more; whether the menu was drawn then.
+    fn click(ctx: &egui::Context, at: Pos2, draw: &mut dyn FnMut(&mut Ui, &mut Seen), seen: &mut Seen) -> bool {
+        for events in [press(at), release(at), vec![]] {
+            seen.drawn = false;
+            frame(ctx, events, &mut |ui| draw(ui, seen));
+        }
+        seen.drawn
+    }
+
+    /// Draws a `+` and its picker (`sticky`: as the page's `+` has it; else egui's
+    /// default menu, which closes on any click).
+    fn picker(sticky: bool) -> impl FnMut(&mut Ui, &mut Seen) {
+        move |ui, seen| {
+            let plus = ui.button("+");
+            seen.button = plus.rect;
+            let popup = if sticky { playlist_picker(&plus) } else { egui::Popup::menu(&plus) };
+            popup.show(|ui| contents(ui, seen));
+        }
+    }
+
+    #[test]
+    fn the_pages_playlist_picker_stays_open_for_clicks_inside_it() {
+        let ctx = egui::Context::default();
+        let mut seen = Seen::default();
+        let mut draw = picker(true);
+        frame(&ctx, vec![], &mut |ui| draw(ui, &mut seen));
+        assert!(!seen.drawn);
+        assert!(click(&ctx, seen.button.center(), &mut draw, &mut seen), "the + didn't open its picker");
+        // The find box: still open (it closed here before).
+        assert!(click(&ctx, seen.find.center(), &mut draw, &mut seen), "clicking the find box closed the picker");
+        // A playlist picked: closed.
+        assert!(!click(&ctx, seen.pick.center(), &mut draw, &mut seen), "picking a playlist left the picker open");
+        // Open again, then a click outside it: closed.
+        assert!(click(&ctx, seen.button.center(), &mut draw, &mut seen));
+        assert!(!click(&ctx, pos2(700.0, 550.0), &mut draw, &mut seen), "a click outside left the picker open");
+
+        // The control: egui's default menu does close on the same click, so the test
+        // above tells the two apart.
+        let ctx = egui::Context::default();
+        let mut seen = Seen::default();
+        let mut plain = picker(false);
+        frame(&ctx, vec![], &mut |ui| plain(ui, &mut seen));
+        assert!(click(&ctx, seen.button.center(), &mut plain, &mut seen));
+        assert!(!click(&ctx, seen.find.center(), &mut plain, &mut seen), "egui's default menu no longer closes on inside clicks");
+    }
+
+    #[test]
+    fn a_songs_add_to_playlist_submenu_stays_open_for_clicks_inside_it() {
+        let ctx = egui::Context::default();
+        let mut seen = Seen::default();
+        let row = std::cell::Cell::new(Rect::NOTHING);
+        let parent_open = std::cell::Cell::new(false);
+        let mut draw = |ui: &mut Ui, seen: &mut Seen| {
+            let more = ui.button("More");
+            seen.button = more.rect;
+            parent_open.set(false);
+            egui::Popup::menu(&more).show(|ui| {
+                parent_open.set(true);
+                let r = ui.scope(|ui| crate::songs::submenu(ui, crate::songs::SongAction::AddToPlaylist, |ui| contents(ui, seen)));
+                row.set(r.response.rect);
+            });
+        };
+        frame(&ctx, vec![], &mut |ui| draw(ui, &mut seen));
+        let more = seen.button;
+        click(&ctx, more.center(), &mut draw, &mut seen);
+        assert!(parent_open.get(), "the song menu didn't open");
+        let open_sub = |draw: &mut dyn FnMut(&mut Ui, &mut Seen), seen: &mut Seen, row: Rect| {
+            for _ in 0..3 {
+                seen.drawn = false;
+                frame(&ctx, vec![egui::Event::PointerMoved(row.center())], &mut |ui| draw(ui, seen));
+            }
+            seen.drawn
+        };
+        // Hovering Add to playlist opens its submenu.
+        assert!(open_sub(&mut draw, &mut seen, row.get()), "hovering Add to playlist didn't open its submenu");
+        // Its find box clicked: the submenu (and the song menu) stay.
+        assert!(click(&ctx, seen.find.center(), &mut draw, &mut seen), "clicking the submenu's find box closed it");
+        assert!(parent_open.get());
+        // A playlist picked: closed.
+        assert!(!click(&ctx, seen.pick.center(), &mut draw, &mut seen), "picking a playlist left the submenu open");
+
+        // Open again, then a click outside every menu: all closed.
+        click(&ctx, more.center(), &mut draw, &mut seen);
+        assert!(parent_open.get());
+        assert!(open_sub(&mut draw, &mut seen, row.get()));
+        assert!(!click(&ctx, pos2(700.0, 550.0), &mut draw, &mut seen), "a click outside left the submenu open");
+        assert!(!parent_open.get());
+        assert!(matches!(crate::songs::sticky_menu().close_behavior, egui::PopupCloseBehavior::CloseOnClickOutside));
+    }
+
+    /// Escape closes the queue drawer only when nothing is over it: not when a menu
+    /// opened from it was open (and Escape just closed it), nor under any dialog.
+    #[test]
+    fn escape_leaves_the_queue_drawer_open_under_a_menu_or_a_dialog() {
+        let ctx = egui::Context::default();
+        let none = OverlayFlags::default();
+        assert!(drawer_takes_escape(true, none, &ctx));
+        assert!(!drawer_takes_escape(false, none, &ctx));
+        let over: [(&str, OverlayFlags); 12] = [
+            ("popup_was_open", OverlayFlags { popup_was_open: true, ..none }),
+            ("dialog", OverlayFlags { dialog: true, ..none }),
+            ("shortcuts", OverlayFlags { shortcuts: true, ..none }),
+            ("end_party_ask", OverlayFlags { end_party_ask: true, ..none }),
+            ("local_edit", OverlayFlags { local_edit: true, ..none }),
+            ("versions", OverlayFlags { versions: true, ..none }),
+            ("news", OverlayFlags { news: true, ..none }),
+            ("save_to", OverlayFlags { save_to: true, ..none }),
+            ("download_ask", OverlayFlags { download_ask: true, ..none }),
+            ("export_ask", OverlayFlags { export_ask: true, ..none }),
+            ("download_fails", OverlayFlags { download_fails: true, ..none }),
+            ("video_full", OverlayFlags { video_full: true, ..none }),
+        ];
+        for (name, f) in over {
+            assert!(!drawer_takes_escape(true, f, &ctx), "Escape closed the drawer under {name}");
+        }
+        // A menu open now (opened from inside the drawer).
+        egui::Popup::open_id(&ctx, egui::Id::unique("a-menu-in-the-drawer"));
+        assert!(!drawer_takes_escape(true, none, &ctx));
+        egui::Popup::close_all(&ctx);
+        assert!(drawer_takes_escape(true, none, &ctx));
+        // The drawer itself doesn't count as over the drawer, though it still counts as
+        // over the app.
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| mark_queue_drawer(ui.ctx()));
+        out.textures_delta.clear();
+        assert!(!overlay_is_open_above_drawer(none, &ctx) && overlay_is_open(none, &ctx, false));
+        assert!(drawer_takes_escape(true, none, &ctx));
+        // The shortcuts sheet counts as over the app only when asked, as before.
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+            out.textures_delta.clear();
+        }
+        let keys = OverlayFlags { shortcuts: true, ..none };
+        assert!(overlay_is_open(keys, &ctx, true) && !overlay_is_open(keys, &ctx, false));
     }
 }
