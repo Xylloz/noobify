@@ -4558,8 +4558,12 @@ impl App {
                     ui.add(egui::TextEdit::singleline(&mut d.text).hint_text("Playlist name").desired_width(width).margin(egui::Margin { left: 12, right: 12, top: 9, bottom: 7 }))
                 })
                 .inner;
-            if std::mem::take(&mut d.just_opened) {
-                field.request_focus();
+            if d.just_opened {
+                if field.has_focus() {
+                    d.just_opened = false;
+                } else {
+                    field.request_focus();
+                }
             }
             ui.add_space(18.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4866,6 +4870,7 @@ impl App {
                 }
                 Some(crate::sync_ui::SyncAction::RefetchLyrics) => {
                     crate::lyrics::set_offset(&t.uri, &lyric_audio, 0);
+                    crate::forget_kept_lyrics(&t, voiced.as_deref().or_else(|| picture.as_ref().map(|p| p.id.as_str())));
                     forget_words(&t.uri, &mut self.lyrics, &mut self.lyric_kept, &mut self.lyric_asked, &mut self.lyric_untimed, &mut self.lyric_video_none);
                     crate::clear_lyrics_lately(&t.uri);
                     self.toast = Some((std::time::Instant::now(), "Refreshing lyrics\u{2026}".into()));

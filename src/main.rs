@@ -1242,6 +1242,23 @@ fn lyrics_key_file(track: &Track) -> std::path::PathBuf {
     lyrics_file(&format!("{} {audio}", track.uri))
 }
 
+/// Removes cached on-disk lyrics files for `track` (both its record/upload key and,
+/// when `voiced` is `Some(id)`, its video-caption key) so "Wrong lyrics?" re-fetches
+/// fresh lyrics instead of reloading the cached file on the next frame.
+pub(crate) fn forget_kept_lyrics(track: &Track, voiced: Option<&str>) {
+    let remove = |path: std::path::PathBuf| {
+        if let Err(e) = std::fs::remove_file(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                trace(&format!("lyrics: couldn't remove {}: {e}", path.display()));
+            }
+        }
+    };
+    remove(lyrics_key_file(track));
+    if let Some(id) = voiced {
+        remove(lyrics_file(&format!("{} video:{id}", track.uri)));
+    }
+}
+
 fn history_file() -> std::path::PathBuf {
     config::dir().join("history.json")
 }
@@ -6967,6 +6984,29 @@ mod soundcloud_late_tests {
         live.store(8, Ordering::Relaxed); // a new search (or page) took the screen
         job_tx.send(vec![upload("ICEMANS")]).unwrap();
         worker.join().unwrap();
-        assert!(got.lock().unwrap().is_empty(), "stale SoundCloud leaked: {:?}", kinds(&got.lock().unwrap()));
+        let got = got.lock().unwrap();
+        assert!(got.is_empty(), "stale SoundCloud leaked: {:?}", kinds(&got));
+    }
+
+    #[test]
+    fn forget_kept_lyrics_deletes_cached_record_and_video_files_and_ignores_missing() {
+        let track = Track { uri: "spotify:track:forget_kept_lyrics_test".into(), name: "Test Song".into(), ..Default::default() };
+        let vid = "dQw4w9WgXcQ";
+        let record_file = super::lyrics_key_file(&track);
+        let video_file = super::lyrics_file(&format!("{} video:{vid}", track.uri));
+        std::fs::create_dir_all(record_file.parent().unwrap()).unwrap();
+        std::fs::write(&record_file, b"[1, [], []]").unwrap();
+        std::fs::write(&video_file, b"[1, [], []]").unwrap();
+        assert!(record_file.exists());
+        assert!(video_file.exists());
+
+        // Clears both cached on-disk lyrics files so "Wrong lyrics?" truly re-fetches.
+        super::forget_kept_lyrics(&track, Some(vid));
+        assert!(!record_file.exists(), "record lyrics cache file should be deleted");
+        assert!(!video_file.exists(), "video-caption lyrics cache file should be deleted");
+
+        // Calling again when neither file exists is a clean no-op (NotFound ignored).
+        super::forget_kept_lyrics(&track, Some(vid));
+        super::forget_kept_lyrics(&track, None);
     }
 }

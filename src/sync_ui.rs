@@ -288,7 +288,7 @@ fn segmented_sound(ui: &mut Ui, width: f32, active: Sound) -> Option<Sound> {
     ui.painter().rect_stroke(track_rect, 8.0, Stroke::new(1.0, p.border.gamma_multiply(0.6)), egui::StrokeKind::Inside);
 
     let items = [
-        (Sound::Auto, "Auto", "Uses studio audio when it lines up cleanly, or video audio otherwise"),
+        (Sound::Auto, "Auto", "Uses studio audio when it lines up cleanly, or video audio for Spotify streams and videos with intros or cuts"),
         (Sound::Song, "Song", "Always play the studio track's audio under the video"),
         (Sound::Video, "Video", "Always play the music video's own audio"),
     ];
@@ -347,7 +347,7 @@ fn timing_section(ui: &mut Ui, id: &str, title: &str, width: f32, track_uri: &st
             (id, "earlier"),
             &format!("\u{2212}{step_label}"),
             btn_w,
-            "Earlier by 0.25 s (Shift: 0.05 s). Hold or press Enter to repeat",
+            "Earlier by 0.25 s (Shift: 0.05 s). Hold or press Enter to step",
         );
         let steps_e = held_or_clicked(ui, &earlier, track_uri);
         if steps_e > 0 {
@@ -365,7 +365,7 @@ fn timing_section(ui: &mut Ui, id: &str, title: &str, width: f32, track_uri: &st
             (id, "later"),
             &format!("+{step_label}"),
             btn_w,
-            "Later by 0.25 s (Shift: 0.05 s). Hold or press Enter to repeat",
+            "Later by 0.25 s (Shift: 0.05 s). Hold or press Enter to step",
         );
         let steps_l = held_or_clicked(ui, &later, track_uri);
         if steps_l > 0 {
