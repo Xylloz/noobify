@@ -47,18 +47,99 @@ pub fn start_at() -> Option<[f32; 2]> {
     let c = config::load();
     let at = if c.pin && c.pin_lock { c.pin_at } else { None }?;
     // (Not when that place is on no screen now, say a monitor since unplugged.)
-    on_a_screen(at[0] + 40.0, at[1] + 20.0).then_some(at)
+    on_screens(&screens(), Pos2::new(at[0], at[1])).then_some(at)
 }
 
+/// A monitor as Windows has it: its area in pixels, and its display scale (1.5 at 150%).
+#[derive(Clone, Copy, Debug)]
+struct Screen {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    scale: f32,
+}
+
+/// Whether a window whose corner is at `at`, in screen points (see `scale`), is on one
+/// of `screens`: a little way in from its corner, so a window just over an edge still
+/// is. Screen points are a monitor's pixels over its own scale, so each monitor is
+/// asked in its own: above 100%, the place as pixels would be inside a monitor it is
+/// past the edge of. (Nothing known of the monitors: anywhere is.)
+fn on_screens(screens: &[Screen], at: Pos2) -> bool {
+    let (x, y) = (at.x + 40.0, at.y + 20.0);
+    screens.is_empty() || screens.iter().any(|m| (m.left as f32..m.right as f32).contains(&(x * m.scale)) && (m.top as f32..m.bottom as f32).contains(&(y * m.scale)))
+}
+
+/// What a locked pin does about the window being at `now` while it holds `at`.
+#[derive(Debug, PartialEq)]
+enum Hold {
+    /// Where it should be.
+    Stay,
+    /// Moved by something else: back to the place held.
+    Back(Pos2),
+    /// The place held is on no screen now (a monitor unplugged, and Windows brought the
+    /// window onto one that is left): where it is now is the place held from now on.
+    Take,
+}
+
+fn hold(at: Pos2, now: Pos2, screens: &[Screen]) -> Hold {
+    if (at - now).length() <= 1.0 {
+        Hold::Stay
+    } else if on_screens(screens, at) {
+        Hold::Back(at)
+    } else {
+        Hold::Take
+    }
+}
+
+/// The monitors now (none if Windows doesn't say). Asked as a program that knows each
+/// monitor's scale, whatever noobify is yet: before its window opens, Windows would
+/// give every place in the main monitor's points.
 #[cfg(windows)]
-fn on_a_screen(x: f32, y: f32) -> bool {
-    use windows_sys::Win32::{Foundation::POINT, Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint}};
-    !unsafe { MonitorFromPoint(POINT { x: x as i32, y: y as i32 }, MONITOR_DEFAULTTONULL) }.is_null()
+fn screens() -> Vec<Screen> {
+    use windows_sys::Win32::Foundation::{LPARAM, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    type SetAwareness = unsafe extern "system" fn(isize) -> isize;
+    type GetDpi = unsafe extern "system" fn(HMONITOR, i32, *mut u32, *mut u32) -> i32;
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, and MDT_EFFECTIVE_DPI.
+    const PER_MONITOR: isize = -4;
+    const EFFECTIVE: i32 = 0;
+
+    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> windows_sys::core::BOOL {
+        unsafe { (*(list as *mut Vec<HMONITOR>)).push(m) };
+        1
+    }
+
+    // (Looked up, not linked: Windows before 10 has neither, and is asked nothing.)
+    let find = |dll: *const u16, name: &[u8]| {
+        let lib = unsafe { LoadLibraryExW(dll, std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if lib.is_null() { None } else { unsafe { GetProcAddress(lib, name.as_ptr()) } }
+    };
+    let (Some(set), Some(dpi)) = (find(windows_sys::w!("user32.dll"), b"SetThreadDpiAwarenessContext\0"), find(windows_sys::w!("shcore.dll"), b"GetDpiForMonitor\0")) else { return Vec::new() };
+    let (set, dpi): (SetAwareness, GetDpi) = unsafe { (std::mem::transmute(set), std::mem::transmute(dpi)) };
+    let was = unsafe { set(PER_MONITOR) };
+    let mut found: Vec<HMONITOR> = Vec::new();
+    unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(each), &mut found as *mut Vec<HMONITOR> as LPARAM) };
+    let mut out = Vec::new();
+    for m in found {
+        let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let (mut x, mut y) = (0u32, 0u32);
+        if unsafe { GetMonitorInfoW(m, &mut info) } != 0 && unsafe { dpi(m, EFFECTIVE, &mut x, &mut y) } >= 0 && x > 0 {
+            let r = info.rcMonitor;
+            out.push(Screen { left: r.left, top: r.top, right: r.right, bottom: r.bottom, scale: x as f32 / 96.0 });
+        }
+    }
+    if was != 0 {
+        unsafe { set(was) };
+    }
+    out
 }
 
 #[cfg(not(windows))]
-fn on_a_screen(_: f32, _: f32) -> bool {
-    true
+fn screens() -> Vec<Screen> {
+    Vec::new()
 }
 
 /// noobify is about to move the window itself: the place held is taken again once it
@@ -93,16 +174,25 @@ pub fn keep(ctx: &Context, mini: bool) {
         ctx.request_repaint();
         return;
     }
-    match s.at {
-        None => {
-            s.at = Some(now);
-            // (The full window's place is the one it opens at next time.)
-            if !mini {
-                config::update(|c| c.pin_at = Some([now.x, now.y]));
+    // (The monitors are asked only when the window is away from the place held.)
+    let take = match s.at {
+        None => true,
+        Some(at) if (at - now).length() > 1.0 => match hold(at, now, &screens()) {
+            Hold::Back(at) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(crate::scale::from_screen(ctx, at)));
+                false
             }
+            Hold::Take => true,
+            Hold::Stay => false,
+        },
+        _ => false,
+    };
+    if take {
+        s.at = Some(now);
+        // (The full window's place is the one it opens at next time.)
+        if !mini {
+            config::update(|c| c.pin_at = Some([now.x, now.y]));
         }
-        Some(at) if (at - now).length() > 1.0 => ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(crate::scale::from_screen(ctx, at))),
-        _ => {}
     }
 }
 
@@ -154,4 +244,70 @@ fn set(on: bool) {
     s.pin = on;
     s.at = None;
     s.settle = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Hold, Screen, hold, on_screens};
+    use eframe::egui::Pos2;
+
+    fn screen(left: i32, top: i32, w: i32, h: i32, scale: f32) -> Screen {
+        Screen { left, top, right: left + w, bottom: top + h, scale }
+    }
+
+    /// At 100%, screen points are pixels.
+    #[test]
+    fn a_place_on_a_screen_at_100() {
+        let one = [screen(0, 0, 1920, 1080, 1.0)];
+        assert!(on_screens(&one, Pos2::new(100.0, 100.0)));
+        assert!(on_screens(&one, Pos2::new(1800.0, 1000.0)));
+        assert!(!on_screens(&one, Pos2::new(2000.0, 100.0)));
+        assert!(!on_screens(&one, Pos2::new(100.0, 1100.0)));
+    }
+
+    /// At 150%, a 2560 pixel wide monitor is 1706 points: a place 2000 points in (3000
+    /// pixels) is past its edge, though 2000 as pixels would be inside it.
+    #[test]
+    fn a_place_on_a_screen_at_150() {
+        let one = [screen(0, 0, 2560, 1440, 1.5)];
+        assert!(on_screens(&one, Pos2::new(1000.0, 500.0)));
+        assert!(on_screens(&one, Pos2::new(1600.0, 900.0)));
+        assert!(!on_screens(&one, Pos2::new(2000.0, 100.0)));
+        assert!(!on_screens(&one, Pos2::new(100.0, 1000.0)));
+    }
+
+    /// A monitor to the left of the main one has places below zero, in its own scale.
+    #[test]
+    fn a_monitor_to_the_left_at_another_scale() {
+        let two = [screen(0, 0, 1920, 1080, 1.0), screen(-2560, 0, 2560, 1440, 1.5)];
+        assert!(on_screens(&two, Pos2::new(-1000.0, 300.0)));
+        assert!(on_screens(&two, Pos2::new(-1700.0, 300.0)));
+        assert!(!on_screens(&two, Pos2::new(-2000.0, 300.0)));
+        assert!(!on_screens(&two, Pos2::new(-1000.0, -300.0)));
+        // Nothing known of the monitors: anywhere is.
+        assert!(on_screens(&[], Pos2::new(-9000.0, 9000.0)));
+    }
+
+    /// A pin left on a monitor since unplugged doesn't open there: the window opens as
+    /// an unpinned one would.
+    #[test]
+    fn a_pin_on_a_monitor_since_unplugged_is_not_opened_at() {
+        let at = Pos2::new(-1000.0, 300.0);
+        assert!(on_screens(&[screen(0, 0, 1920, 1080, 1.0), screen(-2560, 0, 2560, 1440, 1.5)], at));
+        assert!(!on_screens(&[screen(0, 0, 1920, 1080, 1.0)], at));
+    }
+
+    /// A locked pin puts the window back where it was held when something moves it,
+    /// unless that place is on no screen now: then Windows moved it to safety, and
+    /// where it is becomes the place held.
+    #[test]
+    fn a_locked_pin_takes_the_rescued_place_instead_of_going_back_off_screen() {
+        let (left, main) = (screen(-2560, 0, 2560, 1440, 1.5), screen(0, 0, 1920, 1080, 1.0));
+        let (held, rescued) = (Pos2::new(-1000.0, 300.0), Pos2::new(200.0, 150.0));
+        assert_eq!(hold(held, Pos2::new(-1000.5, 300.0), &[main, left]), Hold::Stay);
+        assert_eq!(hold(held, rescued, &[main, left]), Hold::Back(held));
+        assert_eq!(hold(held, rescued, &[main]), Hold::Take);
+        // At 150% on the main monitor too: held 2000 points in is off it.
+        assert_eq!(hold(Pos2::new(2000.0, 100.0), rescued, &[screen(0, 0, 2560, 1440, 1.5)]), Hold::Take);
+    }
 }
