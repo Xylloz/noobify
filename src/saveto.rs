@@ -171,7 +171,7 @@ impl App {
             self.put(ctx, &track, &id, on);
         }
         if new {
-            self.dialog = Some(NameDialog { heading: "New playlist", text: track.name.clone(), rename: None, with: vec![track] });
+            self.dialog = Some(NameDialog { heading: "New playlist", text: track.name.clone(), rename: None, with: vec![track], just_opened: true });
             close = true;
         }
         if close {

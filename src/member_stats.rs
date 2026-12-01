@@ -496,6 +496,11 @@ fn open_id() -> egui::Id {
     egui::Id::unique("member-stats-open")
 }
 
+/// Whether a party member's listening stats card is currently open.
+pub fn is_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Option<Open>>(open_id())).flatten().is_some()
+}
+
 /// Opens `m`'s card beside their row in the party's list.
 pub fn open(ctx: &egui::Context, m: &crate::along::Member) {
     with(|a| a.open(&m.id, &m.name, Instant::now()));
@@ -576,7 +581,8 @@ pub fn show(ctx: &egui::Context, party: &crate::along::Party) -> Option<crate::N
     }
     // (Not the click that opened it: on its menu, a frame or two before.)
     let elsewhere = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p) && !row.contains(p)));
-    if went.is_some() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) || (elsewhere && ctx.cumulative_frame_nr() > open.since + 1) {
+    let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    if went.is_some() || esc || (elsewhere && ctx.cumulative_frame_nr() > open.since + 1) {
         close();
     }
     went

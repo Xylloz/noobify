@@ -1195,7 +1195,7 @@ impl App {
         // leaves the page: the key is taken here, before `keys` sees it).
         let search = egui::Id::unique("settings search");
         let in_box = ctx.memory(|m| m.has_focus(search));
-        let over = self.dialog.is_some() || self.news.is_some() || self.shortcuts || self.versions.is_some() || self.save_to.is_some() || self.local_edit.is_some() || self.end_party_ask || crate::party_log::showing().is_some() || keys::listening().is_some();
+        let over = self.any_overlay_open(&ctx) || keys::listening().is_some();
         if !over {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
                 ctx.memory_mut(|m| m.request_focus(search));
