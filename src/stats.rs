@@ -1436,10 +1436,88 @@ fn summarise(all: &[Play], looks: &Looks, span: u16, today: i64) -> Summary {
 /// What a click on the page asks for, done once the page is drawn.
 enum Todo {
     Play(Vec<Track>, usize),
-    Find(String),
-    Day(i64),
+    /// An artist's page, found by their name (see `App::stats_find`).
+    Artist(String),
+    /// An album's page, found by its artist and title.
+    Album(String, String),
+    /// A day's listens opened or closed; `true` when clicked below where they are
+    /// listed, which then scrolls up to them.
+    Day(i64, bool),
     /// One of the four figures, to list what it counts (see `App::stats_open`).
     Open(u8),
+}
+
+/// A ranked artist's click: their page.
+fn artist_todo(t: &Top) -> Todo {
+    Todo::Artist(t.name.clone())
+}
+
+/// A ranked album's click: its page (an album's `sub` is its artist, see `summarise`).
+fn album_todo(t: &Top) -> Todo {
+    Todo::Album(t.sub.clone(), t.name.clone())
+}
+
+/// What the change in time listened is against, for `span` (see `summarise`).
+fn compared_with(span: u16) -> String {
+    if span >= 1000 {
+        return format!("vs {}", span - 1);
+    }
+    match SPANS[(span as usize).min(SPANS.len() - 1)] {
+        (_, 7) => "vs the week before".to_owned(),
+        (_, 365) => "vs the year before".to_owned(),
+        (_, 0) => "vs before".to_owned(),
+        (name, _) => format!("vs the {name} before"),
+    }
+}
+
+/// `tracks` without the listens imported with no link to their song (`import:`), which
+/// can't be played, and where the clicked one, `at`, is among the rest: None when it is
+/// one of those. (By place, not by song: a song heard twice is clicked where it was.)
+fn playable(tracks: Vec<Track>, at: usize) -> (Vec<Track>, Option<usize>) {
+    let mut from = None;
+    let kept: Vec<Track> = tracks
+        .into_iter()
+        .enumerate()
+        .filter(|(_, t)| !t.uri.starts_with("import:"))
+        .enumerate()
+        .map(|(n, (i, t))| {
+            if i == at {
+                from = Some(n);
+            }
+            t
+        })
+        .collect();
+    (kept, from)
+}
+
+/// What a click on a ranked name is looked up as (see `App::stats_find`).
+enum Look {
+    Artist(String),
+    /// An album by its artist and title.
+    Album(String, String),
+}
+
+/// The page `look` opens: the artist's or album's own, when `found` is it (an artist's
+/// card, an album's id); else a search for it.
+fn page_of(look: Look, found: Option<crate::api::Card>) -> Nav {
+    match (look, found) {
+        (Look::Artist(_), Some(card)) => Nav::Artist(card),
+        (Look::Album(..), Some(card)) => Nav::Album(card.id),
+        (Look::Artist(name), None) => Nav::Search(name),
+        (Look::Album(artist, album), None) => Nav::Search(format!("{artist} {album}")),
+    }
+}
+
+/// The album `artist` put out as `album`: on Spotify when signed in to it, else in the
+/// open catalogue; as a search for both names finds it (see `catalog::meant_album`).
+fn album_named(api: &crate::api::Api, spotify: bool, artist: &str, album: &str) -> Option<crate::api::Card> {
+    let query = format!("{artist} {album}");
+    if spotify {
+        if let Some(a) = api.search(&query).ok().and_then(|r| crate::catalog::meant_album(&query, &r.albums).cloned()) {
+            return Some(a);
+        }
+    }
+    crate::catalog::meant_album(&query, &crate::catalog::albums_found(&query)).cloned()
 }
 
 /// A panel that one section sits in.
@@ -1699,7 +1777,7 @@ fn bars(ui: &mut Ui, s: &Summary, open: Option<i64>, todo: &mut Option<Todo>) {
             }
         }
         if s.unit == "day" && resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && b.plays > 0 {
-            *todo = Some(Todo::Day(b.from));
+            *todo = Some(Todo::Day(b.from, false));
         }
     }
     // The average, where it says something: over more than one bar with listening.
@@ -1826,7 +1904,7 @@ fn calendar(ui: &mut Ui, s: &Summary, todo: &mut Option<Todo>) {
         }
         let about = if heard.0 == 0 { format!("{}: nothing played", day_title(day, s.today)) } else { format!("{}: {} · {}", day_title(day, s.today), count(heard.0, "play"), length(heard.1)) };
         if resp.on_hover_text(about).clicked() && heard.0 > 0 {
-            *todo = Some(Todo::Day(day));
+            *todo = Some(Todo::Day(day, true));
         }
     }
     ui.painter().text(area.left_bottom(), Align2::LEFT_BOTTOM, short_day(start.max(s.from), s.today), FontId::proportional(11.0), p.dim);
@@ -1851,6 +1929,30 @@ fn highlight(ui: &mut Ui, label: &str, play: Option<&Play>, name: &str, line: &s
 }
 
 impl App {
+    /// Opens the page of an artist or album clicked in the rankings, looked up by name
+    /// in the background as a song's artist link is (see `crate::artist_named`); a
+    /// search for it when there is no such page.
+    fn stats_find(&mut self, ctx: &egui::Context, look: Look) {
+        let Some(api) = self.api.clone() else {
+            self.open(ctx, page_of(look, None));
+            return;
+        };
+        let what = match &look {
+            Look::Artist(name) => name.clone(),
+            Look::Album(_, album) => album.clone(),
+        };
+        self.toast = Some((std::time::Instant::now(), format!("Opening {what}")));
+        let (tx, ctx, spotify) = (self.tx.clone(), ctx.clone(), !self.no_spotify);
+        crate::pool::spawn(move || {
+            let found = match &look {
+                Look::Artist(name) => crate::artist_named(&api, spotify, name),
+                Look::Album(artist, album) => album_named(&api, spotify, artist, album),
+            };
+            let _ = tx.send(crate::Msg::StatsGo(page_of(look, found)));
+            ctx.request_repaint();
+        });
+    }
+
     /// A listen has ended: into the log, and to Last.fm, when it was long enough to
     /// count (half the song, or four minutes; never under thirty seconds).
     pub(crate) fn listened(t: &Track, began: u64, ms: u32) {
@@ -1934,7 +2036,7 @@ impl App {
             self.stats_sum = Some(((span, today), Rc::new(summarise(&all, &self.stats_looks, span, today))));
         }
         let Some(s) = self.stats_sum.as_ref().map(|(_, s)| s.clone()) else { return };
-        let (open_day, more, opened) = (self.stats_day, self.stats_more, self.stats_open);
+        let (open_day, more, opened, jump) = (self.stats_day, self.stats_more, self.stats_open, self.stats_jump);
         let (mut todo, mut pick, mut flip, mut import) = (None, None, None, None);
         // Every calendar year there is listening from, the newest first.
         let years: Vec<u16> = match (all.first(), all.last()) {
@@ -1997,12 +2099,7 @@ impl App {
                             ui.label(RichText::new(length(s.time)).size(34.0).family(theme::bold()).color(p.text));
                             if let Some(change) = s.delta {
                                 let ink = if change >= 0 { p.accent2 } else { p.dim };
-                                let before = match SPANS[(span as usize).min(SPANS.len() - 1)] {
-                                    (_, 7) => "week",
-                                    (_, 365) => "year",
-                                    (name, _) => name,
-                                };
-                                let words = format!("{} {}%  vs the {before} before", if change >= 0 { "▲" } else { "▼" }, change.abs());
+                                let words = format!("{} {}%  {}", if change >= 0 { "▲" } else { "▼" }, change.abs(), compared_with(span));
                                 ui.add(egui::Label::new(RichText::new(format!(" {words} ")).size(11.5).background_color(ink.gamma_multiply(0.16)).color(if p.light() { p.text } else { ink })).extend());
                             }
                             if !cold && s.days_listened > 0 {
@@ -2081,12 +2178,12 @@ impl App {
                             }
                             3 => {
                                 if let Some(i) = ranked(ui, &s.artists, false, true) {
-                                    todo = Some(Todo::Find(s.artists[i].name.clone()));
+                                    todo = Some(artist_todo(&s.artists[i]));
                                 }
                             }
                             _ => card(ui, 6, |ui| {
                                 if let Some(day) = day_rows(ui, &s) {
-                                    todo = Some(Todo::Day(day));
+                                    todo = Some(Todo::Day(day, false));
                                 }
                             }),
                         }
@@ -2096,8 +2193,13 @@ impl App {
                     if let Some(day) = open_day {
                         let heard: Vec<&Play> = all.iter().filter(|p| day_of(p.at) == day).collect();
                         let total: u64 = heard.iter().map(|p| p.ms as u64).sum();
+                        // Opened from below (the busiest day, the calendar): its list is
+                        // up here, out of sight, so the page is taken up to it.
+                        if jump {
+                            ui.scroll_to_cursor(Some(Align::TOP));
+                        }
                         if title(ui, &format!("{}  ·  {} · {}", day_title(day, today), count(heard.len() as u32, "play"), length(total)), Some("Close")) {
-                            todo = Some(Todo::Day(day));
+                            todo = Some(Todo::Day(day, false));
                         }
                         card(ui, 6, |ui| {
                             let shown = &heard[..heard.len().min(200)];
@@ -2115,7 +2217,7 @@ impl App {
                             flip = Some(1);
                         }
                         if let Some(i) = tiles(ui, &s.artists, true, more & 1 != 0) {
-                            todo = Some(Todo::Find(s.artists[i].name.clone()));
+                            todo = Some(artist_todo(&s.artists[i]));
                         }
                     }
                     if !s.tracks.is_empty() {
@@ -2151,7 +2253,7 @@ impl App {
                             flip = Some(4);
                         }
                         if let Some(i) = tiles(ui, &s.albums, false, more & 4 != 0) {
-                            todo = Some(Todo::Find(format!("{} {}", s.albums[i].sub, s.albums[i].name)));
+                            todo = Some(album_todo(&s.albums[i]));
                         }
                     }
 
@@ -2178,7 +2280,7 @@ impl App {
                                 let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
                                 fact(ui, row, "Busiest day", &format!("{}  ·  {} · {}", day_title(day, today), count(plays, "play"), length(ms)));
                                 if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                    *todo = Some(Todo::Day(day));
+                                    *todo = Some(Todo::Day(day, true));
                                 }
                             }
                             // The calendar needs a few months to be more than a row of blanks.
@@ -2221,7 +2323,7 @@ impl App {
                             if let Some((play, times, day)) = &s.on_repeat {
                                 let line = format!("{} · {} times on {}", play.artist, times, short_day(*day, today));
                                 if highlight(ui, "On repeat", Some(play), &play.name, &line) {
-                                    todo = Some(Todo::Day(*day));
+                                    todo = Some(Todo::Play(vec![play.track()], 0));
                                 }
                             }
                             if s.new_songs > 0 {
@@ -2247,18 +2349,24 @@ impl App {
         if let Some(bit) = flip {
             self.stats_more ^= bit;
         }
+        // The opened day has been scrolled to (it is drawn by now, when it is open).
+        if open_day.is_some() {
+            self.stats_jump = false;
+        }
         match todo {
-            Some(Todo::Day(day)) => self.stats_day = (self.stats_day != Some(day)).then_some(day),
-            Some(Todo::Open(which)) => self.stats_open = if self.stats_open == which { 0 } else { which },
-            Some(Todo::Find(what)) => {
-                let ctx = ui.ctx().clone();
-                self.open(&ctx, Nav::Search(what));
+            // From below, the day is always opened and gone to: closing a list that is out
+            // of sight would look like nothing happened.
+            Some(Todo::Day(day, up)) => {
+                self.stats_day = (up || self.stats_day != Some(day)).then_some(day);
+                self.stats_jump = up;
             }
+            Some(Todo::Open(which)) => self.stats_open = if self.stats_open == which { 0 } else { which },
+            Some(Todo::Artist(name)) => self.stats_find(ui.ctx(), Look::Artist(name)),
+            Some(Todo::Album(artist, album)) => self.stats_find(ui.ctx(), Look::Album(artist, album)),
             Some(Todo::Play(tracks, at)) => {
                 // A listen imported without a link to its song cannot be played from here.
-                let wanted = tracks.get(at).map(|t| t.uri.clone());
-                let tracks: Vec<Track> = tracks.into_iter().filter(|t| !t.uri.starts_with("import:")).collect();
-                match (&self.player, wanted.and_then(|uri| tracks.iter().position(|t| t.uri == uri))) {
+                let (tracks, at) = playable(tracks, at);
+                match (&self.player, at) {
                     (Some(player), Some(at)) => player.play_tracks(tracks, at),
                     (Some(_), None) => self.toast = Some((std::time::Instant::now(), "That listen was imported without a link to the song. Search for it to play it".into())),
                     _ => {}
@@ -2307,6 +2415,54 @@ mod tests {
     /// A song heard through (`dur` 200 s) at `at`.
     fn heard_at(uri: &str, name: &str, artist: &str, at: u64) -> Play {
         Play { at, ms: 200_000, dur: 200_000, ..listen(uri, name, artist, "") }
+    }
+
+    /// A song heard twice is played from the listen clicked, not its first; imported
+    /// listens without a link are left out, and clicking one plays nothing.
+    #[test]
+    fn playing_a_listen_keeps_its_own_place_past_imported_ones() {
+        let t = |uri: &str| Track { uri: uri.into(), ..Default::default() };
+        let listens = || vec![t("spotify:track:a"), t("import:x"), t("spotify:track:b"), t("spotify:track:a"), t("import:y"), t("spotify:track:a")];
+        let uris = |v: &[Track]| v.iter().map(|t| t.uri.clone()).collect::<Vec<_>>();
+        let (kept, at) = playable(listens(), 3);
+        assert_eq!(uris(&kept), ["spotify:track:a", "spotify:track:b", "spotify:track:a", "spotify:track:a"]);
+        assert_eq!(at, Some(2), "the second listen of a, not the first");
+        assert_eq!(playable(listens(), 5).1, Some(3));
+        assert_eq!(playable(listens(), 0).1, Some(0));
+        assert_eq!(playable(listens(), 2).1, Some(1));
+        assert_eq!(playable(listens(), 1).1, None, "an imported listen can't be played");
+        assert_eq!(playable(listens(), 4).1, None);
+        assert_eq!(playable(listens(), 9).1, None);
+    }
+
+    /// The change in time listened says what it is against: never "All time" for a year.
+    #[test]
+    fn year_and_span_deltas_read_naturally() {
+        assert_eq!(compared_with(2025), "vs 2024");
+        assert_eq!(compared_with(1000), "vs 999");
+        assert!(!compared_with(2025).contains("All time"));
+        assert_eq!(compared_with(0), "vs the week before");
+        assert_eq!(compared_with(1), "vs the 30 days before");
+        assert_eq!(compared_with(2), "vs the 3 months before");
+        assert_eq!(compared_with(3), "vs the year before");
+        assert!(!compared_with(4).contains("All time"));
+    }
+
+    /// A ranked artist or album opens its own page when there is one, a search only
+    /// when there isn't.
+    #[test]
+    fn ranked_artists_and_albums_open_their_pages() {
+        let day = 86_400;
+        let plays: Vec<Play> = (0..12).map(|i| Play { album: "Tidewater".into(), ..heard_at("spotify:track:a", "Alpha", "Vela", 500 * day + i * 60) }).collect();
+        let s = summarise(&plays, &Looks::default(), 4, 510);
+        assert!(matches!(artist_todo(&s.artists[0]), Todo::Artist(name) if name == "Vela"));
+        assert!(matches!(album_todo(&s.albums[0]), Todo::Album(artist, album) if artist == "Vela" && album == "Tidewater"));
+
+        let card = |id: &str, name: &str| crate::api::Card { id: id.into(), name: name.into(), ..Default::default() };
+        assert!(matches!(page_of(Look::Artist("Vela".into()), Some(card("ar1", "Vela"))), Nav::Artist(c) if c.id == "ar1"));
+        assert!(matches!(page_of(Look::Album("Vela".into(), "Tidewater".into()), Some(card("al1", "Tidewater"))), Nav::Album(id) if id == "al1"));
+        assert!(matches!(page_of(Look::Artist("Vela".into()), None), Nav::Search(q) if q == "Vela"));
+        assert!(matches!(page_of(Look::Album("Vela".into(), "Tidewater".into()), None), Nav::Search(q) if q == "Vela Tidewater"));
     }
 
     /// Home's "On repeat" from this PC's log: four weeks, six months and all time each
