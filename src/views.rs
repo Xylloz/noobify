@@ -133,7 +133,7 @@ struct RowInfo<'a> {
     view: crate::arrange::View,
     /// A list songs are put in (a playlist, the liked songs): it has a Date added column.
     dated: bool,
-    /// Songs picked for the listener (Dig, a radio): Not interested applies to them.
+    /// Songs picked for the listener (Dig, a radio, a crate): a quick Not interested on each row.
     picked: bool,
     /// The playlists a song can be added to from its menu.
     playlists: &'a [Card],
@@ -2607,7 +2607,7 @@ impl App {
                                 let badge = Rect::from_center_size(pos2(resp.rect.left() + w - 18.0, resp.rect.top() + 18.0), vec2(26.0, 26.0));
                                 ui.painter().circle_filled(badge.center(), 13.0, Color32::from_black_alpha(130));
                                 let (glyph, ink, hint) = if saved { (crate::songs::HEART, p.accent, "In your saved crates: click to take it out") } else { (crate::songs::HEART_OUTLINE, Color32::WHITE, "Save this crate") };
-                                if ctl_at(ui, badge, &format!("crate-heart:{name}"), glyph, 13.0, ink, hint).clicked() {
+                                if ctl_at(ui, badge, &format!("crate-heart:{:?}", resp.id), glyph, 13.0, ink, hint).clicked() {
                                     act = Some(Act::LikeCrate(name.to_owned(), !saved));
                                     clicked = None;
                                 }
@@ -2942,9 +2942,10 @@ impl App {
         }
     }
 
-    /// The pages of songs picked for the listener, where Not interested applies.
+    /// The pages of songs picked for the listener (Dig, a radio, an opened crate): their
+    /// rows have a quick Not interested.
     fn picks_page(&self) -> bool {
-        matches!(self.page.label, "dig" | "radio")
+        matches!(self.page.label, "dig" | "radio" | "crate")
     }
 
     /// The small "name this playlist" window.
@@ -8109,7 +8110,9 @@ fn top_song_rows(ui: &mut Ui, songs: &[Track], playing: Option<&str>, is_liked: 
         if !ui.is_rect_visible(rect) {
             continue;
         }
-        if resp.hovered() {
+        // (Pointed at, the heart over the row takes the hover from it: still the row's.)
+        let hot = ui.rect_contains_pointer(rect) || resp.context_menu_opened();
+        if hot {
             ui.painter().rect_filled(rect, 4.0, p.hover);
         }
         let art = Rect::from_min_size(rect.min + vec2(4.0, 4.0), vec2(H - 8.0, H - 8.0));
@@ -8129,7 +8132,6 @@ fn top_song_rows(ui: &mut Ui, songs: &[Track], playing: Option<&str>, is_liked: 
             ui.painter().text(pos2(rect.right() - 6.0, mid), Align2::RIGHT_CENTER, format!("{}:{:02}", secs / 60, secs % 60), FontId::monospace(11.0), p.dim);
         }
         let liked = is_liked(&t.uri);
-        let hot = resp.hovered() || resp.context_menu_opened();
         let heart = Rect::from_center_size(pos2(rect.right() - 144.0, mid), vec2(26.0, 26.0));
         let hearted = crate::songs::heart(ui, heart, ("top-song", &t.uri), liked, hot, 13.0, None);
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
