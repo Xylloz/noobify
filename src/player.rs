@@ -1177,16 +1177,48 @@ enum Cmd {
     Overdue(u64, u64, bool),
 }
 
-/// How long Spotify, once it couldn't be connected to, is left alone before it is tried
-/// again: each try holds the player up for as long as Spotify takes to not answer (up
-/// to a minute, see `session::open`), which every song in a row would otherwise wait.
-/// Coming back online, and a page the listener opens, try it at once.
+/// How long Spotify, once it couldn't be connected to, is left alone before a song
+/// tries it again: each try holds the player up for as long as Spotify takes to not
+/// answer (half a minute, see `session::open`), which every song in a row would
+/// otherwise wait. Longer each time it fails again (see `SpotifyDown::wait`). Coming
+/// back online forgets it (`Cmd::Connect`), and a page the listener opens tries
+/// Spotify whatever it is.
 const SPOTIFY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(120);
+/// The longest it is left alone, however often it failed.
+const SPOTIFY_BACKOFF_MOST: std::time::Duration = std::time::Duration::from_secs(480);
 
-/// Whether Spotify is tried now: not while it has been found unreachable for less than
-/// `SPOTIFY_BACKOFF` (`down_for`: how long ago that was, if it was).
-fn spotify_tried(down_for: Option<std::time::Duration>) -> bool {
-    down_for.is_none_or(|d| d >= SPOTIFY_BACKOFF)
+/// Spotify as the player last found it, for the songs coming up (see
+/// `Engine::connect_for_song`): since when it couldn't be connected to, with what it
+/// said, and how many times in a row.
+#[derive(Default)]
+struct SpotifyDown {
+    since: Option<(Instant, String)>,
+    failures: u32,
+}
+
+impl SpotifyDown {
+    /// How long it is left alone after its last failure: `SPOTIFY_BACKOFF`, twice that
+    /// after the second in a row, twice again after the third, and no longer.
+    fn wait(&self) -> std::time::Duration {
+        (SPOTIFY_BACKOFF * 2u32.pow(self.failures.saturating_sub(1).min(8))).min(SPOTIFY_BACKOFF_MOST)
+    }
+
+    /// It couldn't be connected to (`now`), saying `why`.
+    fn failed(&mut self, now: Instant, why: String) {
+        self.failures += 1;
+        self.since = Some((now, why));
+    }
+
+    /// It was connected to, or this PC is back online (it is tried afresh): nothing is
+    /// held against it, and its next failure is its first.
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// What it said, while (at `now`) it is still left alone; `None` once it is tried.
+    fn holds(&self, now: Instant) -> Option<&str> {
+        self.since.as_ref().filter(|(at, _)| now.saturating_duration_since(*at) < self.wait()).map(|(_, why)| why.as_str())
+    }
 }
 
 /// Where a Spotify song's audio comes from when this PC is `online` but Spotify can't
@@ -1395,7 +1427,7 @@ impl PlayerHandle {
             notice: None,
             waiting: None,
             waits: 0,
-            spotify_down: None,
+            spotify_down: Default::default(),
             staged: None,
         };
         crate::pool::spawn(move || rt.block_on(engine.run(rx)));
@@ -1998,9 +2030,9 @@ struct Engine {
     waiting: Option<u64>,
     /// How many such waits were begun (see `expect_start`).
     waits: u64,
-    /// When Spotify couldn't be connected to, and what it said: songs don't wait on it
-    /// again for `SPOTIFY_BACKOFF` (see `connect_for_song`).
-    spotify_down: Option<(Instant, String)>,
+    /// Spotify found unreachable: songs don't wait on it again for a while (see
+    /// `connect_for_song`).
+    spotify_down: SpotifyDown,
     /// The song's other sound, getting ready to take over from the one playing (see
     /// `stage`).
     staged: Option<Staged>,
@@ -2094,10 +2126,8 @@ impl Engine {
     /// (What the listener opens themselves, a page read through the session, still
     /// tries it each time: see `connect`.)
     async fn connect_for_song(&mut self) -> Result<Arc<Player>, String> {
-        if let Some((at, why)) = &self.spotify_down
-            && !spotify_tried(Some(at.elapsed()))
-        {
-            return Err(why.clone());
+        if let Some(why) = self.spotify_down.holds(Instant::now()) {
+            return Err(why.to_owned());
         }
         self.connect().await
     }
@@ -2116,9 +2146,12 @@ impl Engine {
             return Err(crate::net::OFFLINE.into());
         }
         let connected = self.connect_now().await;
-        self.spotify_down = connected.as_ref().err().map(|why| (Instant::now(), why.clone()));
-        if let Err(why) = &connected {
-            crate::trace(&format!("player: Spotify couldn't be connected to ({why}); songs don't wait on it again for {} s", SPOTIFY_BACKOFF.as_secs()));
+        match &connected {
+            Ok(_) => self.spotify_down.clear(),
+            Err(why) => {
+                self.spotify_down.failed(Instant::now(), why.clone());
+                crate::trace(&format!("player: Spotify couldn't be connected to ({why}); songs don't wait on it again for {} s", self.spotify_down.wait().as_secs()));
+            }
         }
         connected
     }
@@ -2168,6 +2201,10 @@ impl Engine {
             // so a failure here is no song's: the sidebar says when Spotify can't be
             // reached, and the first song played connects (and says why not) itself.
             Cmd::Connect => {
+                // (Asked at the start and each time this PC is back online, see
+                // `back_online`: what Spotify failed at before says nothing of it now,
+                // so it is tried here at once, and its back-off begins anew.)
+                self.spotify_down.clear();
                 if let Err(e) = self.connect().await {
                     log::warn!("connecting ahead to spotify: {e}");
                 }
@@ -3849,10 +3886,39 @@ mod tests {
         assert!(when_spotify_is_down(&Track { uri: track.uri.clone(), ..Default::default() }, true).is_none(), "nothing to match it by");
         // The back-off: not tried again at once, tried once it has passed.
         use std::time::Duration;
-        assert!(spotify_tried(None), "never failed");
-        assert!(!spotify_tried(Some(Duration::from_secs(1))) && !spotify_tried(Some(SPOTIFY_BACKOFF - Duration::from_secs(1))), "left alone meanwhile");
-        assert!(spotify_tried(Some(SPOTIFY_BACKOFF)));
+        let (mut down, at) = (SpotifyDown::default(), Instant::now());
+        assert!(down.holds(at).is_none(), "never failed");
+        down.failed(at, "no answer".into());
+        assert_eq!(down.holds(at + Duration::from_secs(1)), Some("no answer"));
+        assert!(down.holds(at + SPOTIFY_BACKOFF - Duration::from_secs(1)).is_some(), "left alone meanwhile");
+        assert!(down.holds(at + SPOTIFY_BACKOFF).is_none(), "tried again");
         assert!(SPOTIFY_BACKOFF <= Duration::from_secs(300), "a short back-off");
+    }
+
+    /// Spotify failing again and again is left alone longer each time, 2, 4, then 8
+    /// minutes and no longer; connecting, or this PC coming back online, starts over.
+    #[test]
+    fn the_spotify_back_off_grows_to_its_cap_and_starts_over() {
+        use std::time::Duration;
+        let (mut down, at) = (SpotifyDown::default(), Instant::now());
+        let mut waits = Vec::new();
+        for _ in 0..5 {
+            down.failed(at, "no answer".into());
+            waits.push(down.wait().as_secs());
+            assert!(down.holds(at + down.wait() - Duration::from_secs(1)).is_some() && down.holds(at + down.wait()).is_none());
+        }
+        assert_eq!(waits, [120, 240, 480, 480, 480]);
+        assert_eq!(SPOTIFY_BACKOFF_MOST.as_secs(), 480);
+        // Connected (see `Engine::connect`): nothing held, and the next failure is the first.
+        down.clear();
+        assert!(down.holds(at).is_none());
+        down.failed(at, "no answer".into());
+        assert_eq!(down.wait().as_secs(), 120);
+        // Back online (`Cmd::Connect` clears it): the next song tries Spotify at once.
+        down.failed(at, "no answer".into());
+        assert!(down.holds(at + Duration::from_secs(5)).is_some());
+        down.clear();
+        assert!(down.holds(at + Duration::from_secs(5)).is_none() && down.failures == 0);
     }
 
     /// Spotify failing to get the NEXT song ready is not a refusal of the song playing:
