@@ -82,9 +82,18 @@ pub struct Songs {
 /// Searches everywhere at once for `q`; YouTube only with `youtube` (nothing at all
 /// is asked of it otherwise). Gives the songs as soon as all but SoundCloud have
 /// answered, and SoundCloud's still on their way: its search takes 3 to 5 seconds,
-/// and finding which of its songs anyone may play about 4 more.
+/// and finding which of its songs anyone may play about 4 more. (The top bar asks by
+/// `songs_as_found`, a song's versions by `every_version`.)
+#[cfg(test)]
 pub fn songs(src: Arc<dyn Sources>, q: &str, youtube: bool) -> Result<(Songs, crate::pool::Handle<Vec<Track>>), String> {
-    songs_as_found(src, q, youtube, |_| {})
+    asked(src, q, youtube, false, |_| {})
+}
+
+/// `songs`, for a song's versions (see `versions::look`): every upload YouTube answers
+/// stays, the ones that are a record's own audio too. (The search shows such an upload
+/// once, as the record; among the versions it is one to choose.)
+pub fn every_version(src: Arc<dyn Sources>, q: &str, youtube: bool) -> Result<(Songs, crate::pool::Handle<Vec<Track>>), String> {
+    asked(src, q, youtube, true, |_| {})
 }
 
 /// `songs`, and `first` is given what the record services answered (Spotify, the open
@@ -94,6 +103,12 @@ pub fn songs(src: Arc<dyn Sources>, q: &str, youtube: bool) -> Result<(Songs, cr
 /// called when YouTube isn't asked (there is nothing to wait for), nor when the record
 /// services found nothing. Nothing is asked that `songs` did not ask.
 pub fn songs_as_found(src: Arc<dyn Sources>, q: &str, youtube: bool, first: impl FnOnce(&Songs)) -> Result<(Songs, crate::pool::Handle<Vec<Track>>), String> {
+    asked(src, q, youtube, false, first)
+}
+
+/// `songs_as_found`; with `every_upload`, an upload that is one of the records stays
+/// (see `every_version`).
+fn asked(src: Arc<dyn Sources>, q: &str, youtube: bool, every_upload: bool, first: impl FnOnce(&Songs)) -> Result<(Songs, crate::pool::Handle<Vec<Track>>), String> {
     // The records themselves lead (they know their album and artist), then YouTube's uploads.
     let ask = |f: fn(&dyn Sources, &str) -> Vec<Track>| {
         let (src, q) = (src.clone(), q.to_owned());
@@ -134,7 +149,7 @@ pub fn songs_as_found(src: Arc<dyn Sources>, q: &str, youtube: bool, first: impl
     let may_fail = refused.is_some() && answered.records.is_empty();
     let uploads = match videos {
         Some(videos) => {
-            let so_far = answered.with(q, Vec::new(), &fans);
+            let so_far = answered.with(q, Vec::new(), every_upload, &fans);
             if !may_fail && worth_a_first_paint(&so_far, answered.records.len()) {
                 first(&so_far);
             }
@@ -144,7 +159,7 @@ pub fn songs_as_found(src: Arc<dyn Sources>, q: &str, youtube: bool, first: impl
     };
     match refused {
         Some(e) if uploads.is_empty() && answered.records.is_empty() => Err(e),
-        _ => Ok((answered.with(q, uploads, &fans), sounds)),
+        _ => Ok((answered.with(q, uploads, every_upload, &fans), sounds)),
     }
 }
 
@@ -172,7 +187,8 @@ struct Answered {
 impl Answered {
     /// The search's songs with YouTube's uploads (`tracks`) among them (none yet: the
     /// records alone), in the order shown, and the artist all of it names. Nothing is asked.
-    fn with(&self, q: &str, mut tracks: Vec<Track>, fans: &dyn Fn(&str) -> Option<u64>) -> Songs {
+    /// With `every_upload`, an upload that is one of the records stays (see `every_version`).
+    fn with(&self, q: &str, mut tracks: Vec<Track>, every_upload: bool, fans: &dyn Fn(&str) -> Option<u64>) -> Songs {
         let (found, meant) = (self.spotify.clone(), self.meant.clone());
         let from_spotify = found.as_ref().map_or(0, |f| f.tracks.len());
         let others: Vec<Track> = found.iter().flat_map(|f| f.tracks.iter().cloned()).chain(self.records.iter().cloned()).collect();
@@ -201,7 +217,9 @@ impl Answered {
         }
         // And an upload that is one of those very recordings, with no picture of its own,
         // is that song a second time.
-        tracks.retain(|t| !known.iter().any(|k| youtube::same_recording(k, t)));
+        if !every_upload {
+            tracks.retain(|t| !known.iter().any(|k| youtube::same_recording(k, t)));
+        }
         let from_youtube = tracks.len();
         // (Naming an album, its songs lead: up to 15 records before YouTube's.)
         let (tracks, lead) = order(known, tracks, if meant.is_some() { 15 } else { 5 });

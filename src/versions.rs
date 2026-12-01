@@ -486,12 +486,15 @@ pub fn merge(own: &Track, now: Option<&str>, songs: Vec<Track>, sounds: Vec<Trac
         if (place == Place::YouTube && !youtube) || out.iter().any(|v| v.track.uri == t.uri) {
             continue;
         }
-        let current = t.uri == own.uri || (now.is_some() && upload_id(&t).as_deref() == now);
-        out.push(Version { track: t, place, current });
+        out.push(Version { track: t, place, current: false });
     }
-    match out.iter().position(|v| v.current) {
+    // One is current: the upload heard now when it is among them (the song's record
+    // and its own audio are both there, among a song's versions), else the song itself.
+    let heard = now.and_then(|now| out.iter().position(|v| upload_id(&v.track).as_deref() == Some(now)));
+    match heard.or_else(|| out.iter().position(|v| v.track.uri == own.uri)) {
         Some(at) => {
-            let v = out.remove(at);
+            let mut v = out.remove(at);
+            v.current = true;
             out.insert(0, v);
         }
         None => out.insert(0, Version { track: own.clone(), place: Place::of(&own.uri), current: true }),
@@ -517,11 +520,12 @@ pub fn files_for(query: &str, files: Vec<Track>) -> Vec<Track> {
 
 /// Looks for a song's versions: with `query`, for those words, as typed; without, for
 /// the record the song is (see `canonical`). As the top bar's search finds them, but
-/// with nothing asked of YouTube while it limits noobify.
+/// with nothing asked of YouTube while it limits noobify, and every upload it answers
+/// kept, the record's own audio too (see `search::every_version`).
 pub fn look(src: Arc<dyn crate::search::Sources>, own: &Track, query: Option<String>, files: impl FnOnce() -> Vec<Track>) -> Result<Found, String> {
     let query = query.map(|q| q.trim().to_owned()).filter(|q| !q.is_empty()).unwrap_or_else(|| canonical(own).query());
     let youtube = !crate::youtube::refused();
-    let (songs, sounds) = crate::search::songs(src, &query, youtube)?;
+    let (songs, sounds) = crate::search::every_version(src, &query, youtube)?;
     let sounds = sounds.join().unwrap_or_default();
     let files = files_for(&query, files());
     let now = crate::youtube::heard_upload(own);
@@ -734,6 +738,26 @@ mod tests {
         assert_eq!(found[0].track.uri, "soundcloud:9");
     }
 
+    /// The record and the upload heard now both among the versions: the upload alone is
+    /// current. Not among them, the song itself is.
+    #[test]
+    fn one_version_alone_is_current() {
+        let own = v("deezer:1", 180);
+        let songs = vec![v("deezer:1", 180), v("youtube:bbbbbbbbbbb", 181), v("youtube:ccccccccccc", 240)];
+        let found = merge(&own, Some("bbbbbbbbbbb"), songs.clone(), Vec::new(), Vec::new(), true);
+        assert_eq!(found[0].track.uri, "youtube:bbbbbbbbbbb");
+        assert!(found[0].current && found.iter().skip(1).all(|v| !v.current));
+        assert!(found.iter().any(|v| v.track.uri == "deezer:1"));
+        assert_eq!(counts(&found), [1, 0, 0, 0, 1]);
+        // Heard from an upload that isn't among them: the song itself, once.
+        let found = merge(&own, Some("zzzzzzzzzzz"), songs.clone(), Vec::new(), Vec::new(), true);
+        assert_eq!(found[0].track.uri, "deezer:1");
+        assert!(found[0].current && found.iter().skip(1).all(|v| !v.current));
+        assert_eq!(found.iter().filter(|v| v.track.uri == "deezer:1").count(), 1);
+        let found = merge(&own, None, songs, Vec::new(), Vec::new(), true);
+        assert!(found[0].track.uri == "deezer:1" && found.iter().filter(|v| v.current).count() == 1);
+    }
+
     #[test]
     fn without_youtube_its_uploads_are_left_out() {
         let own = v("spotify:track:own", 180);
@@ -751,7 +775,7 @@ mod tests {
         let _held = crate::limits::tests::lock();
         crate::limits::tests::hold(&crate::limits::YOUTUBE);
         let src = Arc::new(Canned {
-            // (Another take: one that is the record itself would count once, as the record.)
+            // (Another take of the song, as YouTube's search has it.)
             youtube: vec![song("youtube:bbbbbbbbbbb", "Vela", "Low Tide (Live)", 240)],
             soundcloud: vec![v("soundcloud:9", 181)],
             catalogue: vec![v("deezer:1", 180)],
@@ -774,6 +798,32 @@ mod tests {
         let found = look(src.clone(), &own, Some("KIDS SEE GHOSTS Feel The Love".into()), Vec::new).unwrap();
         assert_eq!(src.asked_of("YouTube").len(), 1);
         assert!(!found.youtube_left_out && found.versions.iter().any(|v| v.place == Place::YouTube));
+    }
+
+    /// Among a song's versions, YouTube's uploads that are its record's own audio stay
+    /// beside the record (the search shows the record once, those folded into it).
+    #[test]
+    fn the_versions_keep_the_uploads_that_are_the_record_itself() {
+        let _held = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        let record = song("deezer:124603270", "Drake, Wizkid, Kyla", "One Dance", 174);
+        let src = Arc::new(Canned {
+            catalogue: vec![record.clone()],
+            youtube: vec![
+                song("youtube:FOqKN-ouAUE", "Drake Media", "One Dance (feat. WizKid & Kyla) - Drake (Official Audio)", 175),
+                song("youtube:ki0Ocze98U8", "Billion Stars", "Drake - One Dance (Lyrics) ft. Wizkid & Kyla", 175),
+                song("youtube:aaaaaaaaaaa", "Drake", "One Dance (Live On SNL)", 200),
+            ],
+            ..Default::default()
+        });
+        let (found, _) = crate::search::songs(src.clone(), "Drake One Dance", true).unwrap();
+        assert_eq!(found.tracks.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>(), ["deezer:124603270", "youtube:aaaaaaaaaaa"]);
+        let found = look(src, &record, None, Vec::new).unwrap();
+        let uris: Vec<&str> = found.versions.iter().map(|v| v.track.uri.as_str()).collect();
+        assert_eq!(uris[0], "deezer:124603270");
+        for upload in ["youtube:FOqKN-ouAUE", "youtube:ki0Ocze98U8", "youtube:aaaaaaaaaaa"] {
+            assert!(uris.contains(&upload), "{upload}: {uris:?}");
+        }
     }
 
     #[test]
