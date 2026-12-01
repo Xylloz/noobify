@@ -33,8 +33,6 @@ enum Act {
     Reload(Nav),
     /// Take a playlist that is gone off the library list, and leave its page.
     Remove(Card),
-    /// Take back the removal the message on screen is about.
-    Undo,
     /// Not interested: (kind, key, label) as `dig::pass` takes them.
     Pass(Vec<(u8, String, String)>),
     /// Save a crate (by name), or take it out of those saved (see `dig::like_crate`).
@@ -81,8 +79,6 @@ enum Act {
     DeleteShare,
     /// Open the portable playlist folder export dialog for the current playlist.
     ExportFolder,
-    /// Re-run the last ffmpeg-blocked playlist export using Original audio format.
-    ExportFallbackOriginal,
     Edit(Edit),
     Ask(NameDialog),
     /// Follow this artist, or stop.
@@ -368,6 +364,9 @@ impl eframe::App for App {
         if self.mini {
             return self.mini_ui(ui);
         }
+        // Snapshot whether any egui::Popup was open as this frame begins so Esc closing a
+        // popup inside a panel cannot also fall through to `keys()` on the same frame.
+        self.popup_was_open = egui::Popup::is_any_open(&ctx);
         self.tour_keys(&ctx);
         // Hyprland-style layout: every panel is a floating tile with a gap around it.
         let half = theme::GAP as f32 / 2.0;
@@ -538,6 +537,7 @@ impl eframe::App for App {
         self.news_ui(&ctx);
         self.versions_ui(&ctx);
         self.shortcuts_ui(&ctx);
+        self.toast_ui(&ctx, bar.response.rect);
         point_at_clickable(&ctx);
     }
 }
@@ -1012,7 +1012,7 @@ impl App {
     /// the song and a button to leave; a click pauses, a double-click or Esc leaves.
     fn video_full_ui(&mut self, ctx: &egui::Context, player: &crate::player::PlayerHandle) {
         let screen = ctx.content_rect();
-        let mut leave = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut leave = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
         egui::Area::new(egui::Id::NULL.with("video-full")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
             ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
@@ -1419,7 +1419,7 @@ impl App {
         };
         let new_playlist = |app: &mut Self, ui: &Ui, at: Rect| {
             if ctl_at(ui, at, "new-playlist", "+", 17.0, p.dim, "New playlist").clicked() {
-                app.dialog = Some(NameDialog { heading: "New playlist", text: String::new(), rename: None, with: Vec::new() });
+                app.dialog = Some(NameDialog { heading: "New playlist", text: String::new(), rename: None, with: Vec::new(), just_opened: true });
             }
         };
         if rail {
@@ -1450,7 +1450,7 @@ impl App {
             ui.painter().circle_filled(round.center(), 18.0, if hit.hovered() { p.hover.lerp_to_gamma(p.text, 0.08) } else { p.hover });
             icon_at(ui, round.center(), "+", 17.0, if hit.hovered() { p.text } else { p.dim });
             if hover(hit.on_hover_cursor(egui::CursorIcon::PointingHand), "New playlist").clicked() {
-                self.dialog = Some(NameDialog { heading: "New playlist", text: String::new(), rename: None, with: Vec::new() });
+                self.dialog = Some(NameDialog { heading: "New playlist", text: String::new(), rename: None, with: Vec::new(), just_opened: true });
             }
             ui.add_space(10.0);
             let (rule, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
@@ -1671,7 +1671,7 @@ impl App {
             crate::pinned::set(&key, on);
         }
         if let Some(c) = rename {
-            self.dialog = Some(NameDialog { heading: "Rename playlist", text: c.name.clone(), rename: Some(c.id.clone()), with: Vec::new() });
+            self.dialog = Some(NameDialog { heading: "Rename playlist", text: c.name.clone(), rename: Some(c.id.clone()), with: Vec::new(), just_opened: true });
         }
         if let Some(id) = recover {
             self.edit(&ctx, Edit::Cover(id, true));
@@ -2135,7 +2135,7 @@ impl App {
                                     }
                                     if let Some(id) = &list {
                                         if ui.button("Rename playlist").clicked() {
-                                            act = Some(Act::Ask(NameDialog { heading: "Rename playlist", text: self.page.title.clone(), rename: Some(id.clone()), with: Vec::new() }));
+                                            act = Some(Act::Ask(NameDialog { heading: "Rename playlist", text: self.page.title.clone(), rename: Some(id.clone()), with: Vec::new(), just_opened: true }));
                                             ui.close();
                                         }
                                         if ui.button("Change cover…").clicked() {
@@ -2413,30 +2413,6 @@ impl App {
                     });
                 }
             }
-            // (Where it is said: a radio scrolled past it says it at its end too.)
-            let toast_at = ui.cursor().top();
-            if let Some((at, text)) = self.toast_line() {
-                let is_export_notice = self.export_notice.as_ref().is_some_and(|n| n.at == *at);
-                let ttl = if is_export_notice { 20 } else { 8 };
-                if at.elapsed().as_secs() < ttl {
-                    // (Wrapped: a long note set on one line made the page wider than the window.)
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(p.accent2, text);
-                        if self.undo.as_ref().is_some_and(|(of, _)| of == at) && ui.link("Undo").clicked() {
-                            act = Some(Act::Undo);
-                        }
-                        if let Some(notice) = self.export_notice.as_ref().filter(|n| n.at == *at) {
-                            if !notice.ffmpeg_missing && notice.target_dir.is_dir() && ui.link("Open folder").clicked() {
-                                crate::export::open_folder(&notice.target_dir);
-                            }
-                            if notice.ffmpeg_missing && ui.link("Export as Original audio").clicked() {
-                                act = Some(Act::ExportFallbackOriginal);
-                            }
-                        }
-                    });
-                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
-                }
-            }
             ui.add_space(10.0);
 
             if !self.page.tiles.is_empty() && !searching {
@@ -2576,18 +2552,6 @@ impl App {
                 if asked {
                     self.dry = false;
                     self.more_radio(ui.ctx());
-                }
-                // What a batch had to say (that YouTube's songs stop), where it is
-                // looked at: down here, once the page's top is scrolled away.
-                if let Some((at, text)) = self.toast_line().filter(|(at, _)| at.elapsed().as_secs() < 8 && toast_at < ui.clip_rect().top()) {
-                    // Fading out over its last two seconds.
-                    let fade = (8.0 - at.elapsed().as_secs_f32()).clamp(0.0, 2.0) / 2.0;
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(12.0);
-                        ui.add(Label::new(RichText::new(text).color(p.accent2.gamma_multiply(fade))).wrap());
-                    });
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                 }
                 ui.add_space(22.0);
             }
@@ -2877,7 +2841,6 @@ impl App {
                     ctx.request_repaint();
                 });
             }
-            Some(Act::Undo) => self.undo(&ctx),
             Some(Act::Reload(nav)) => self.go(&ctx, nav),
             Some(Act::Remove(c)) => {
                 self.hide_from_library(&c);
@@ -2904,12 +2867,6 @@ impl App {
                     let format = crate::export::Format::default();
                     let preflight = crate::export::preflight(&title, &tracks);
                     self.export_ask = Some(crate::ExportAsk { title, tracks, format, preflight });
-                }
-            }
-            Some(Act::ExportFallbackOriginal) => {
-                if let Some(notice) = self.export_notice.as_ref().filter(|n| n.ffmpeg_missing) {
-                    let (title, tracks) = (notice.title.clone(), notice.tracks.clone());
-                    self.start_export_folder(&ctx, title, tracks, crate::export::Format::Original);
                 }
             }
             Some(song) => self.song_act(&ctx, song),
@@ -3035,26 +2992,35 @@ impl App {
         use crate::versions::{Version, close_length, counts, next_of, shown, upload_id};
         let Some(d) = &mut self.versions else { return };
         let p = pal();
-        let watch = crate::closing::Watch::before(ctx, egui::Id::unique("versions"));
+        let room = ctx.content_rect().size();
+        let width = modal_width(room.x, 48.0, 280.0, 560.0);
         let mut close = false;
         // What was chosen: a version (by its place in the list), or "the next one".
         let (mut pick, mut next, mut search) = (None::<Version>, false, false);
         let secs = d.track.duration_ms / 1000;
-        let shown = egui::Window::new("Choose a version").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
-            // Never wider or taller than the window it sits in.
-            let room = ctx.content_rect().size();
-            let width = (room.x - 80.0).clamp(260.0, 560.0);
+        let shown = centered_modal(ctx, "versions", |ui| {
             ui.set_width(width);
-            ui.label(RichText::new(format!("{} · {}", d.track.name, d.track.artists)).color(p.dim));
-            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Choose a version").size(18.0).strong().family(theme::bold()).color(p.text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ctl(ui, "\u{f00d}", 12.0, p.dim, "Close\tEsc").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            ui.add(Label::new(RichText::new(format!("{} \u{b7} {}", d.track.name, d.track.artists)).size(12.5).color(p.dim)).truncate());
+            ui.add_space(10.0);
             // The search the versions come from, as the top bar would search it: other
             // words are searched on Enter, not at each key.
             ui.horizontal(|ui| {
-                let field = search_field(ui, &mut d.query, "Search for another version", width - 78.0);
-                search |= field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                search |= ui.add_enabled(!d.query.trim().is_empty(), egui::Button::new("Search")).on_hover_text("Searches for these words as the search at the top would").clicked();
+                let field_w = (width - 84.0).max(140.0);
+                let field = search_field(ui, &mut d.query, "Search for another version", field_w);
+                let ready = !d.query.trim().is_empty();
+                search |= ready && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                search |= pill_enabled(ui, "Search", true, ready, "Searches for these words as the search at the top would", "Type words to search").clicked() && ready;
             });
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             let found = match &d.found {
                 None => {
                     ui.horizontal(|ui| {
@@ -3073,55 +3039,61 @@ impl App {
             if let Some(found) = found {
                 if found.youtube_left_out {
                     let words = format!("{}, so its uploads are left out.", crate::limits::words("YouTube", crate::youtube::refused_minutes()));
-                    ui.label(RichText::new(words).size(12.0).color(p.accent2));
+                    ui.add(Label::new(RichText::new(words).size(12.0).color(p.accent2)).wrap());
                     ui.add_space(4.0);
                 }
-                // Tabs by where each is from, with how many (the one playing is on every tab).
+                // Tabs by where each is from, wrapping cleanly on narrow viewports.
                 let n = counts(&found.versions);
-                let (tabs, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-                ui.scope_builder(egui::UiBuilder::new().max_rect(tabs).layout(Layout::left_to_right(Align::Center)), |ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    let all = n.iter().sum::<usize>();
-                    let label = |place: Place| match place {
-                        Place::Local => "This PC",
-                        Place::Release => "Releases",
-                        other => other.name(),
-                    };
+                let all = n.iter().sum::<usize>();
+                let label = |place: Place| match place {
+                    Place::Local => "This PC",
+                    Place::Release => "Releases",
+                    other => other.name(),
+                };
+                let draw_sort = |ui: &mut Ui, by_length: &mut bool| {
+                    let order = if *by_length { "Closest length" } else { "Best match" };
+                    let hint = if *by_length { "The closest to this song's length first. Click for the best match first" } else { "As the search ranks them. Click for the closest to this song's length first" };
+                    if ui.add(Label::new(RichText::new(format!("\u{2195} {order}")).size(11.5).monospace().color(p.dim)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked() {
+                        *by_length = !*by_length;
+                    }
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(12.0, 6.0);
                     let tabs_of = std::iter::once((None, "All", all)).chain(Place::ALL.iter().enumerate().filter(|(i, _)| n[*i] > 0).map(|(i, &place)| (Some(place), label(place), n[i])));
                     for (place, name, count) in tabs_of {
                         let on = d.tab == place;
                         let name = ui.painter().layout_no_wrap(name.to_owned(), FontId::monospace(12.0), if on { p.accent } else { p.dim });
                         let count = ui.painter().layout_no_wrap(count.to_string(), FontId::monospace(10.5), p.dim.gamma_multiply(0.75));
-                        let (at, tab) = ui.allocate_exact_size(vec2(name.size().x + 5.0 + count.size().x, name.size().y), Sense::click());
+                        let (at, tab) = ui.allocate_exact_size(vec2(name.size().x + 5.0 + count.size().x, name.size().y + 4.0), Sense::click());
                         ui.painter().galley(at.min, name.clone(), p.dim);
                         ui.painter().galley(pos2(at.min.x + name.size().x + 5.0, at.min.y + (name.size().y - count.size().y) * 0.7), count, p.dim);
                         let tab = tab.on_hover_cursor(egui::CursorIcon::PointingHand);
                         if on {
-                            ui.painter().hline(tab.rect.x_range(), tabs.bottom() - 1.0, Stroke::new(2.0, p.accent));
+                            ui.painter().hline(tab.rect.x_range(), tab.rect.bottom() - 1.0, Stroke::new(2.0, p.accent));
                         } else if tab.hovered() {
-                            ui.painter().hline(tab.rect.x_range(), tabs.bottom() - 1.0, Stroke::new(1.0, p.border));
+                            ui.painter().hline(tab.rect.x_range(), tab.rect.bottom() - 1.0, Stroke::new(1.0, p.border));
                         }
                         if tab.clicked() {
                             d.tab = place;
                         }
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let order = if d.by_length { "Closest length" } else { "Best match" };
-                        let hint = if d.by_length { "The closest to this song's length first. Click for the best match first" } else { "As the search ranks them. Click for the closest to this song's length first" };
-                        if ui.add(Label::new(RichText::new(format!("\u{2195} {order}")).size(11.5).monospace().color(p.dim)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked() {
-                            d.by_length = !d.by_length;
-                        }
-                    });
+                    if width >= 420.0 {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| draw_sort(ui, &mut d.by_length));
+                    }
                 });
+                if width < 420.0 {
+                    ui.add_space(4.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| draw_sort(ui, &mut d.by_length));
+                }
                 ui.add_space(6.0);
                 let order = shown(&found.versions, d.tab, d.by_length, secs);
                 if order.len() <= 1 {
                     let what = if found.versions.len() <= 1 { format!("Nothing else was found for \"{}\".", found.query) } else { "Nothing from here for this song.".into() };
-                    ui.label(RichText::new(what).size(13.0).color(p.dim));
-                    ui.label(RichText::new("Try other words in the search above: the title as the record has it, and the artist.").size(12.0).color(p.dim));
+                    ui.add(Label::new(RichText::new(what).size(13.0).color(p.dim)).wrap());
+                    ui.add(Label::new(RichText::new("Try other words in the search above: the title as the record has it, and the artist.").size(12.0).color(p.dim)).wrap());
                     ui.add_space(6.0);
                 }
-                egui::ScrollArea::vertical().max_height((room.y - 320.0).max(120.0)).show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, true]).max_height((room.y - 300.0).max(120.0)).show(ui, |ui| {
                     for &i in &order {
                         let v = &found.versions[i];
                         let (row, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
@@ -3146,7 +3118,7 @@ impl App {
                         ui.painter().galley(clock_at, clock, p.dim);
                         let words = inner.with_max_x(tag_rect.left() - 10.0);
                         text_in(ui, words.with_max_y(inner.center().y), &v.track.name, 13.0, if v.current { p.accent } else { p.text });
-                        let by = if v.current { format!("{} · playing now", v.track.artists) } else { v.track.artists.clone() };
+                        let by = if v.current { format!("{} \u{b7} playing now", v.track.artists) } else { v.track.artists.clone() };
                         text_in(ui, words.with_min_y(inner.center().y), &by, 11.5, p.dim);
                         let hint = if upload_id(&v.track).is_some() { "Plays this song from this upload, from now on" } else { "Plays this one in the song's place" };
                         let hint = if near { format!("{hint}. About as long as the song: likely the same recording") } else { hint.to_owned() };
@@ -3156,24 +3128,25 @@ impl App {
                     }
                 });
             }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
                 // The next upload from these, in the order shown; before they're here (or
                 // with none of them), the next best on YouTube, unless it limits noobify.
                 let listed = d.found.as_ref().and_then(|f| f.as_ref().ok());
                 let ahead = listed.map(|f| (f, shown(&f.versions, d.tab, d.by_length, secs))).and_then(|(f, order)| next_of(&f.versions, &order, &crate::youtube::tried(&d.track)).map(|i| f.versions[i].clone()));
                 let can = ahead.is_some() || !crate::youtube::refused();
                 let hint = if can { "Moves to the next upload not tried yet" } else { "No other upload to move to while YouTube is limiting noobify" };
-                if ui.add_enabled(can, egui::Button::new("Try the next one")).on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
+                if pill_enabled(ui, "Try the next one", true, can, hint, hint).clicked() && can {
                     match ahead {
                         Some(v) => pick = Some(v),
                         None => next = true,
                     }
                 }
-                close |= ui.button("Close").clicked();
+                close |= pill(ui, "Close", false, "Close\tEsc");
             });
         });
-        close |= watch.closes(ctx, shown.as_ref().map(|s| &s.response), false);
+        close |= shown.should_close();
         if search {
             let query = d.query.trim().to_owned();
             self.look_for_versions(ctx, Some(query));
@@ -3218,10 +3191,40 @@ impl App {
         pl.rematch(track, want);
     }
 
+    fn overlay_flags(&self) -> OverlayFlags {
+        OverlayFlags {
+            dialog: self.dialog.is_some(),
+            end_party_ask: self.end_party_ask,
+            local_edit: self.local_edit.is_some(),
+            versions: self.versions.is_some(),
+            news: self.news.is_some(),
+            save_to: self.save_to.is_some(),
+            download_ask: self.download_ask.is_some(),
+            export_ask: self.export_ask.is_some(),
+            download_fails: self.download_fails,
+            shortcuts: self.shortcuts,
+            video_full: self.video_full,
+            popup_was_open: self.popup_was_open,
+        }
+    }
+
+    /// Single source of truth for whether any overlay, modal, popup, fullscreen video, or
+    /// floating stats card is currently open (excluding `shortcuts`, so `Hot::Shortcuts`
+    /// can still toggle the shortcuts sheet itself).
+    fn any_overlay_open_except_shortcuts(&self, ctx: &egui::Context) -> bool {
+        overlay_is_open(self.overlay_flags(), ctx, false)
+    }
+
+    /// Single source of truth for whether any overlay/modal/popup is open across the app,
+    /// guarding `Esc` in both `App::keys` and `settings_ui` from double-triggering `go_back`.
+    pub(crate) fn any_overlay_open(&self, ctx: &egui::Context) -> bool {
+        overlay_is_open(self.overlay_flags(), ctx, true)
+    }
+
     /// Going about by keys and the mouse's side buttons: back and forward, and Escape
     /// to leave a page that was opened over the music (Settings, Stats, the big player).
     fn keys(&mut self, ctx: &egui::Context) {
-        let over = self.dialog.is_some() || self.end_party_ask || self.local_edit.is_some() || self.versions.is_some() || self.news.is_some() || self.save_to.is_some() || crate::party_log::showing().is_some();
+        let other_over = self.any_overlay_open_except_shortcuts(ctx);
         let typing = ctx.egui_wants_keyboard_input();
         let acts = keys::pressed(ctx);
         let (back, forward, escape) = ctx.input(|i| {
@@ -3231,11 +3234,11 @@ impl App {
                 i.key_pressed(Key::Escape) && !typing,
             )
         });
-        if acts.contains(&Hot::Shortcuts) && !over {
+        if acts.contains(&Hot::Shortcuts) && !other_over {
             self.shortcuts = !self.shortcuts;
             return;
         }
-        if over || self.shortcuts {
+        if self.any_overlay_open(ctx) {
             return;
         }
         let digging = matches!(&self.nav, Some(Nav::YouTube(u)) if u.starts_with("crate"));
@@ -3263,15 +3266,14 @@ impl App {
         if !self.shortcuts {
             return;
         }
-        let watch = crate::closing::Watch::before(ctx, egui::Id::unique("shortcuts"));
         let p = pal();
         let room = ctx.content_rect().size();
+        let width = modal_width(room.x, 40.0, 280.0, 400.0);
         // (Its own key, Ctrl+/ or ?, opens and closes it in `keys`, which runs first: read
         // here as well, the press that opened it would close it in the same frame.)
         let mut close = false;
-        let frame = Frame::window(&ctx.global_style()).inner_margin(egui::Margin::symmetric(24, 20));
-        let shown = egui::Window::new("Keyboard shortcuts").title_bar(false).frame(frame).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
-            ui.set_width(360.0f32.min(room.x - 80.0));
+        let shown = centered_modal(ctx, "shortcuts", |ui| {
+            ui.set_width(width);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Keyboard shortcuts").size(19.0).strong().family(theme::bold()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3280,8 +3282,8 @@ impl App {
                     }
                 });
             });
-            ui.add_space(8.0);
-            egui::ScrollArea::vertical().max_height(room.y - 150.0).min_scrolled_height(room.y - 150.0).show(ui, |ui| {
+            ui.add_space(10.0);
+            egui::ScrollArea::vertical().auto_shrink([false, true]).max_height((room.y - 140.0).clamp(240.0, 560.0)).show(ui, |ui| {
                 let group_head = |ui: &mut Ui, group: &str| {
                     ui.label(RichText::new(group.to_uppercase()).size(11.5).strong().family(theme::bold()).color(p.accent));
                     let line = ui.cursor().left_top();
@@ -3326,7 +3328,7 @@ impl App {
                 ui.add(Label::new(RichText::new(note).size(12.0).color(p.dim)).wrap());
             });
         });
-        close |= watch.closes(ctx, shown.as_ref().map(|s| &s.response), false);
+        close |= shown.should_close();
         if close {
             self.shortcuts = false;
         }
@@ -3338,12 +3340,11 @@ impl App {
         let news = crate::news::since(seen);
         let mut close = news.is_empty();
         if !news.is_empty() {
-            let watch = crate::closing::Watch::before(ctx, egui::Id::unique("news"));
             let p = pal();
             let room = ctx.content_rect().size();
-            let frame = Frame::window(&ctx.global_style()).inner_margin(egui::Margin::symmetric(28, 24));
-            let shown = egui::Window::new("What's new").title_bar(false).frame(frame).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
-                ui.set_width(520.0f32.min(room.x - 120.0));
+            let width = modal_width(room.x, 48.0, 280.0, 520.0);
+            let shown = centered_modal(ctx, "news", |ui| {
+                ui.set_width(width);
                 // One change: its name, and a quieter sentence under it, set in from the
                 // group's mark so the groups read as columns of a changelog.
                 let item = |ui: &mut Ui, (name, about): &crate::news::Item, size: f32, mark: Color32| {
@@ -3383,10 +3384,17 @@ impl App {
                         ui.add_space(6.0);
                     }
                 };
-                ui.label(RichText::new("What's new").size(22.0).strong().family(theme::bold()));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("What's new").size(21.0).strong().family(theme::bold()));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ctl(ui, "\u{f00d}", 12.0, p.dim, "Close\tEsc").clicked() {
+                            close = true;
+                        }
+                    });
+                });
                 ui.label(RichText::new(format!("noobify {}", news[0].number)).size(13.0).color(p.accent));
-                ui.add_space(14.0);
-                egui::ScrollArea::vertical().max_height(room.y - 260.0).show(ui, |ui| {
+                ui.add_space(12.0);
+                egui::ScrollArea::vertical().auto_shrink([false, true]).max_height((room.y - 200.0).max(160.0)).show(ui, |ui| {
                     version(ui, news[0], 14.5);
                     // The versions before it, for whoever skipped some, out of the way.
                     if news.len() > 1 {
@@ -3401,9 +3409,11 @@ impl App {
                     }
                 });
                 ui.add_space(14.0);
-                close |= ui.add(egui::Button::new(RichText::new("   Got it   ").size(14.5)).fill(p.accent.gamma_multiply(0.6))).clicked();
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    close |= pill(ui, "Got it", true, "Close\tEsc");
+                });
             });
-            close |= watch.closes(ctx, shown.as_ref().map(|s| &s.response), false);
+            close |= shown.should_close();
         }
         if close {
             self.news = None;
@@ -3509,15 +3519,16 @@ impl App {
         let (mut go, mut cancel) = (fits && small, false);
         if !go {
             let p = pal();
-            let watch = crate::closing::Watch::before(ctx, egui::Id::unique("download-ask"));
-            let shown = egui::Window::new("Download").title_bar(false).frame(Frame::popup(&ctx.global_style()).inner_margin(18)).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
-                ui.set_max_width(360.0);
-                ui.label(RichText::new(format!("Download {}?", title)).size(17.0).strong());
+            let room = ctx.content_rect().size();
+            let width = modal_width(room.x, 32.0, 260.0, 380.0);
+            let shown = centered_modal(ctx, "download-ask", |ui| {
+                ui.set_width(width);
+                ui.add(Label::new(RichText::new(format!("Download {}?", title)).size(17.0).strong().family(theme::bold()).color(p.text)).wrap());
                 ui.add_space(6.0);
                 let songs = ask_songs(missing.len(), tracks.len());
-                ui.label(RichText::new(format!("{songs}, about {}.", gb(bytes))).size(14.0));
+                ui.add(Label::new(RichText::new(format!("{songs}, about {}.", gb(bytes))).size(14.0)).wrap());
                 ui.add_space(4.0);
-                ui.label(RichText::new("They stay on this PC and play instantly, even offline. Songs added to it later come in too. About the space Spotify's High quality takes.").size(12.5).color(p.dim));
+                ui.add(Label::new(RichText::new("They stay on this PC and play instantly, even offline. Songs added to it later come in too. About the space Spotify's High quality takes.").size(12.5).color(p.dim)).wrap());
                 if let (Some(f), Some(a)) = (free, after) {
                     ui.add_space(4.0);
                     let line = if !fits {
@@ -3527,21 +3538,22 @@ impl App {
                     } else {
                         format!("{} free on this drive now, {} after.", gb(f), gb(a))
                     };
-                    ui.label(RichText::new(line).size(12.5).color(if fits && !low { p.dim } else { p.accent }));
+                    ui.add(Label::new(RichText::new(line).size(12.5).color(if fits && !low { p.dim } else { p.accent })).wrap());
                 }
                 // (From the downloads' own pace: see `steady::download_time`.)
                 if !missing.is_empty() {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(format!("Songs come one at a time, so this takes {}. Keep using noobify meanwhile.", crate::steady::download_estimate(missing.len()))).size(12.5).color(p.dim));
+                    ui.add(Label::new(RichText::new(format!("Songs come one at a time, so this takes {}. Keep using noobify meanwhile.", crate::steady::download_estimate(missing.len()))).size(12.5).color(p.dim)).wrap());
                 }
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    go = ui.add_enabled(fits, egui::Button::new(RichText::new("Download").strong())).clicked();
-                    cancel |= ui.button("Cancel").clicked();
+                ui.add_space(16.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    go = pill_enabled(ui, "Download", true, fits, "Keep these songs on this PC", "Not enough free space on this drive").clicked() && fits;
+                    cancel |= pill(ui, "Cancel", false, "Close\tEsc");
                 });
             });
             // A click outside or Escape is Cancel: it never starts the download.
-            cancel |= watch.closes(ctx, shown.as_ref().map(|s| &s.response), false);
+            cancel |= shown.should_close();
             go &= !cancel;
         }
         if go {
@@ -3570,77 +3582,75 @@ impl App {
     fn export_ask_ui(&mut self, ctx: &egui::Context) {
         let Some(ask) = &mut self.export_ask else { return };
         let p = pal();
-        let watch = crate::closing::Watch::before(ctx, egui::Id::unique("export-ask"));
+        let room = ctx.content_rect().size();
+        let width = modal_width(room.x, 32.0, 280.0, 420.0);
         let (mut go, mut cancel) = (false, false);
-        let shown = egui::Window::new("Export folder")
-            .title_bar(false)
-            .frame(Frame::popup(&ctx.global_style()).inner_margin(18))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.set_max_width(400.0);
-                ui.label(RichText::new(format!("Export \u{201c}{}\u{201d}", ask.title)).size(17.0).strong());
-                ui.add_space(6.0);
-                ui.label(RichText::new("Format").size(12.5).color(p.dim));
-                ui.add_space(3.0);
-                let mut picked_format = ask.format;
-                ui.horizontal_wrapped(|ui| {
-                    for fmt in crate::export::Format::ALL {
-                        if chip_response(ui, fmt.label(), picked_format == fmt).on_hover_text(fmt.hint()).clicked() {
-                            picked_format = fmt;
-                        }
-                    }
-                });
-                ask.format = picked_format;
-                ui.add_space(4.0);
-                ui.label(RichText::new(ask.format.hint()).size(12.0).color(p.dim));
-                ui.add_space(8.0);
-
-                let pf = &ask.preflight;
-                let mut breakdown = Vec::new();
-                if pf.local > 0 {
-                    breakdown.push(format!("{} local (copied as-is)", pf.local));
-                }
-                if pf.cached > 0 {
-                    breakdown.push(format!("{} cached", pf.cached));
-                }
-                if pf.to_fetch > 0 {
-                    breakdown.push(format!("{} to fetch", pf.to_fetch));
-                }
-                if pf.missing_local > 0 {
-                    breakdown.push(format!("{} missing local", pf.missing_local));
-                }
-                if pf.unavailable > 0 {
-                    breakdown.push(format!("{} unavailable", pf.unavailable));
-                }
-                ui.label(RichText::new(format!("{}, about {}.", songs_said(pf.total), gb(pf.estimated_bytes(ask.format)))).size(14.0));
-                if !breakdown.is_empty() {
-                    ui.label(RichText::new(breakdown.join(" \u{b7} ")).size(12.5).color(p.dim));
-                }
-                ui.add_space(4.0);
-                ui.label(RichText::new(format!("Folder: {}/ (includes playlist.m3u8 & noobify-playlist.json)", pf.folder_name)).size(12.0).color(p.dim));
-                if pf.to_fetch > 0 {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(format!("Songs not cached yet are fetched steadily ({}). Existing files are skipped if you resume later.", crate::steady::download_estimate(pf.to_fetch))).size(12.0).color(p.dim));
-                }
-                let blocked_ffmpeg = ask.format.needs_ffmpeg() && !pf.ffmpeg_available && (pf.cached + pf.to_fetch) > 0;
-                if blocked_ffmpeg {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("ffmpeg was not found on this PC, so transcoding to MP3/WAV isn't available right now.").size(12.5).color(p.accent));
-                    if ui.link("Switch to Original audio (no ffmpeg needed)").clicked() {
-                        ask.format = crate::export::Format::Original;
+        let shown = centered_modal(ctx, "export-ask", |ui| {
+            ui.set_width(width);
+            ui.add(Label::new(RichText::new(format!("Export \u{201c}{}\u{201d}", ask.title)).size(17.0).strong().family(theme::bold()).color(p.text)).wrap());
+            ui.add_space(8.0);
+            ui.label(RichText::new("Format").size(12.5).color(p.dim));
+            ui.add_space(4.0);
+            let mut picked_format = ask.format;
+            ui.horizontal_wrapped(|ui| {
+                for fmt in crate::export::Format::ALL {
+                    if chip_response(ui, fmt.label(), picked_format == fmt).on_hover_text(fmt.hint()).clicked() {
+                        picked_format = fmt;
                     }
                 }
-                ui.add_space(10.0);
-                let exportable = pf.total.saturating_sub(pf.missing_local + pf.unavailable) > 0;
-                let blocked_ffmpeg = ask.format.needs_ffmpeg() && !pf.ffmpeg_available && (pf.cached + pf.to_fetch) > 0;
-                ui.horizontal(|ui| {
-                    go = ui.add_enabled(exportable && !blocked_ffmpeg, egui::Button::new(RichText::new("Choose folder & export\u{2026}").strong())).clicked();
-                    cancel |= ui.button("Cancel").clicked();
-                });
             });
-        cancel |= watch.closes(ctx, shown.as_ref().map(|s| &s.response), false);
+            ask.format = picked_format;
+            ui.add_space(4.0);
+            ui.add(Label::new(RichText::new(ask.format.hint()).size(12.0).color(p.dim)).wrap());
+            ui.add_space(8.0);
+
+            let pf = &ask.preflight;
+            let mut breakdown = Vec::new();
+            if pf.local > 0 {
+                breakdown.push(format!("{} local (copied as-is)", pf.local));
+            }
+            if pf.cached > 0 {
+                breakdown.push(format!("{} cached", pf.cached));
+            }
+            if pf.to_fetch > 0 {
+                breakdown.push(format!("{} to fetch", pf.to_fetch));
+            }
+            if pf.missing_local > 0 {
+                breakdown.push(format!("{} missing local", pf.missing_local));
+            }
+            if pf.unavailable > 0 {
+                breakdown.push(format!("{} unavailable", pf.unavailable));
+            }
+            ui.add(Label::new(RichText::new(format!("{}, about {}.", songs_said(pf.total), gb(pf.estimated_bytes(ask.format)))).size(14.0)).wrap());
+            if !breakdown.is_empty() {
+                ui.add(Label::new(RichText::new(breakdown.join(" \u{b7} ")).size(12.5).color(p.dim)).wrap());
+            }
+            ui.add_space(4.0);
+            ui.add(Label::new(RichText::new(format!("Folder: {}/ (includes playlist.m3u8 & noobify-playlist.json)", pf.folder_name)).size(12.0).color(p.dim)).wrap());
+            if pf.to_fetch > 0 {
+                ui.add_space(4.0);
+                ui.add(Label::new(RichText::new(format!("Songs not cached yet are fetched steadily ({}). Existing files are skipped if you resume later.", crate::steady::download_estimate(pf.to_fetch))).size(12.0).color(p.dim)).wrap());
+            }
+            let mut blocked_ffmpeg = ask.format.needs_ffmpeg() && !pf.ffmpeg_available && (pf.cached + pf.to_fetch) > 0;
+            if blocked_ffmpeg {
+                ui.add_space(6.0);
+                ui.add(Label::new(RichText::new("ffmpeg was not found on this PC, so transcoding to MP3/WAV isn't available right now.").size(12.5).color(p.accent)).wrap());
+                if ui.link("Switch to Original audio (no ffmpeg needed)").clicked() {
+                    ask.format = crate::export::Format::Original;
+                    blocked_ffmpeg = false;
+                }
+            }
+            ui.add_space(16.0);
+            let exportable = pf.total.saturating_sub(pf.missing_local + pf.unavailable) > 0;
+            let ready = exportable && !blocked_ffmpeg;
+            let why = if blocked_ffmpeg { "ffmpeg is required for MP3/WAV export" } else { "No exportable songs in this list" };
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                go = pill_enabled(ui, "Choose folder & export\u{2026}", true, ready, "Pick a destination folder", why).clicked() && ready;
+                cancel |= pill(ui, "Cancel", false, "Close\tEsc");
+            });
+        });
+        cancel |= shown.should_close();
         go &= !cancel;
         if go {
             let ask = self.export_ask.take().unwrap();
@@ -3713,6 +3723,59 @@ impl App {
         self.toast.as_ref().filter(|(at, _)| !(self.download_fails && self.check_said == Some(*at)))
     }
 
+    /// Floating app-wide toast pill rendered above the player bar (and below `along_requests`),
+    /// visible on every view (Now Playing, Settings, Stats, Party Recap, and scrolled pages).
+    fn toast_ui(&mut self, ctx: &egui::Context, bar: Rect) {
+        let toast_h_id = egui::Id::unique("toast-h");
+        let Some((at, text)) = self.toast_line().map(|(at, s)| (*at, s.clone())) else {
+            ctx.data_mut(|d| d.remove_temp::<(u64, f32)>(toast_h_id));
+            return;
+        };
+        let is_export_notice = self.export_notice.as_ref().is_some_and(|n| n.at == at);
+        let ttl = if is_export_notice { 20.0 } else { 8.0 };
+        let elapsed = at.elapsed().as_secs_f32();
+        let alpha = toast_alpha(elapsed, ttl);
+        if alpha <= 0.0 {
+            self.toast = None;
+            ctx.data_mut(|d| d.remove_temp::<(u64, f32)>(toast_h_id));
+            return;
+        }
+        let has_undo = self.undo.as_ref().is_some_and(|(of, _)| *of == at);
+        let export_open = self.export_notice.as_ref().filter(|n| n.at == at && !n.ffmpeg_missing && n.target_dir.is_dir()).map(|n| n.target_dir.clone());
+        let export_fallback = self.export_notice.as_ref().filter(|n| n.at == at && n.ffmpeg_missing).map(|n| (n.title.clone(), n.tracks.clone()));
+        let page_right = ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("queue-left"))).map_or(bar.right(), |left| left - 12.0);
+        let cx = (bar.left() + page_right) / 2.0;
+        let max_w = toast_width(page_right - bar.left());
+        let anchor = pos2(cx, bar.top() - 14.0);
+        let (action, height) = render_floating_toast(ctx, anchor, max_w, alpha, &text, has_undo, export_open.is_some(), export_fallback.is_some());
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("toast-h"), (ctx.cumulative_frame_nr(), height)));
+        match action {
+            Some(ToastAct::Dismiss) => self.toast = None,
+            Some(ToastAct::Undo) => {
+                self.undo(ctx);
+                self.toast = None;
+            }
+            Some(ToastAct::OpenFolder) => {
+                if let Some(dir) = export_open {
+                    crate::export::open_folder(&dir);
+                }
+            }
+            Some(ToastAct::ExportOriginal) => {
+                if let Some((title, tracks)) = export_fallback {
+                    self.start_export_folder(ctx, title, tracks, crate::export::Format::Original);
+                }
+            }
+            None => {}
+        }
+        let fade_window = elapsed < TOAST_FADE_IN || elapsed >= ttl - TOAST_FADE_OUT;
+        let wait = if fade_window {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_secs_f32((ttl - TOAST_FADE_OUT - elapsed).clamp(0.05, 0.5))
+        };
+        ctx.request_repaint_after(wait);
+    }
+
     /// The downloaded page's Downloads panel, which its badge opens. From the top: how
     /// far it has come, with a bar; what is happening, in one plain sentence; the songs
     /// here from SoundCloud for now, those still to come, and those that couldn't be
@@ -3724,17 +3787,17 @@ impl App {
         if !self.download_fails {
             return;
         }
+        let asking_id = egui::Id::unique("download-stop-ask");
         let key = self.nav.as_ref().and_then(crate::page_key);
         if !key.as_ref().is_some_and(|k| config::load().kept_pages.contains(k)) {
             self.download_fails = false;
+            ctx.data_mut(|d| d.remove_temp::<bool>(asking_id));
             return;
         }
         ctx.request_repaint_after(Duration::from_secs(1));
         let (tally, failed, _) = self.page_tally();
         let p = pal();
-        let asking_id = egui::Id::unique("download-stop-ask");
         let mut asking = ctx.data(|d| d.get_temp::<bool>(asking_id)).unwrap_or(false);
-        let watch = crate::closing::Watch::before(ctx, egui::Id::unique("downloads"));
         let mut close = false;
         let (mut act, mut again, mut remove) = (None, Vec::new(), false);
         let playlist_id = self.page.playlist_id.clone();
@@ -3757,198 +3820,205 @@ impl App {
             }
         }
         let stood_in: Vec<&Track> = if tally.stand_ins > 0 { self.page.tracks.iter().filter(|t| crate::youtube::banked_stand_in(t)).collect() } else { Vec::new() };
-        let width = 440.0;
-        let shown = egui::Window::new("Downloads").title_bar(false).frame(Frame::popup(&ctx.global_style()).inner_margin(20)).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+        let room = ctx.content_rect().size();
+        let width = modal_width(room.x, 32.0, 280.0, 440.0);
+        let shown = centered_modal(ctx, "downloads", |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 0.0;
             // The page, and a way out.
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.set_max_width(width - 40.0);
+                    ui.set_max_width((width - 36.0).max(160.0));
                     ui.add(Label::new(RichText::new(&title).size(18.0).family(theme::bold()).color(p.text)).truncate());
                     ui.add_space(2.0);
                     ui.label(RichText::new("Kept on this PC").size(12.5).color(p.dim));
                 });
                 ui.with_layout(egui::Layout::right_to_left(Align::Min), |ui| {
-                    close |= small_icon(ui, "\u{f00d}", 13.0, p.dim, "Close");
+                    if ctl(ui, "\u{f00d}", 12.0, p.dim, "Close\tEsc").clicked() {
+                        close = true;
+                    }
                 });
+            });
+            ui.add_space(14.0);
+            egui::ScrollArea::vertical().auto_shrink([false, true]).max_height((room.y - 180.0).max(160.0)).show(ui, |ui| {
+                let inner_w = ui.available_width().min(width);
+                ui.set_width(inner_w);
+                // How far: the count, the bar, and what is left.
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{} of {}", count(tally.done), count(tally.total))).size(15.0).family(theme::bold()).color(p.text));
+                    ui.label(RichText::new(if tally.total == 1 { " song" } else { " songs" }).size(15.0).color(p.dim));
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        let left = match standing {
+                            Standing::Done => "All here".to_owned(),
+                            _ if tally.waiting() == 0 => format!("{} couldn't come", tally.failed),
+                            _ => format!("{} to go", count(tally.waiting())),
+                        };
+                        ui.label(RichText::new(left).size(12.5).color(p.dim));
+                    });
+                });
+                ui.add_space(8.0);
+                let (bar, _) = ui.allocate_exact_size(vec2(inner_w, 6.0), Sense::hover());
+                let frac = if tally.total == 0 { 1.0 } else { tally.done as f32 / tally.total as f32 };
+                ui.painter().rect_filled(bar, 3.0, p.border);
+                let ink = standing_ink(standing);
+                if frac > 0.0 {
+                    ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2((bar.width() * frac).max(6.0), bar.height())), 3.0, ink);
+                }
+                if tally.failed > 0 {
+                    // (The songs that couldn't come, at the bar's end, in their own colour.)
+                    let w = (bar.width() * tally.failed as f32 / tally.total.max(1) as f32).max(4.0);
+                    ui.painter().rect_filled(Rect::from_min_max(pos2(bar.right() - w, bar.top()), bar.max), 3.0, theme::danger().gamma_multiply(0.8));
+                }
+                ui.add_space(14.0);
+                // What is happening, in one sentence.
+                let (icon, said, tone) = match (standing, hold) {
+                    (Standing::Done, _) => ("\u{f00c}", "Every song is here. They play instantly, even offline, and songs added later come in too.".to_owned(), p.accent2),
+                    (Standing::Short, _) => ("\u{f00c}", "Everything that could be downloaded is here. The rest are tried again by themselves now and then.".to_owned(), p.accent2),
+                    (_, Some(Hold::Limited(_))) => ("\u{f04c}", crate::downloads::hold_said(hold.unwrap(), ""), p.accent),
+                    (_, Some(Hold::Paused)) => ("\u{f04c}", crate::downloads::hold_said(Hold::Paused, ""), p.accent),
+                    (_, Some(Hold::Offline)) => ("\u{f1eb}", crate::downloads::hold_said(Hold::Offline, ""), p.accent),
+                    (_, Some(Hold::Full)) => ("\u{f0a0}", crate::downloads::hold_said(Hold::Full, &gb(crate::bank::reserve())), theme::danger()),
+                    (_, Some(Hold::Pacing)) => ("\u{f017}", crate::downloads::hold_said(Hold::Pacing, ""), p.accent2),
+                    (_, None) => (
+                        "\u{f019}",
+                        match crate::downloads::coming_in() {
+                            Some(now) => format!("Coming in now: {now}"),
+                            None => "Coming in one at a time, gently, so YouTube never minds.".to_owned(),
+                        },
+                        p.accent2,
+                    ),
+                };
+                Frame::new().fill(tone.gamma_multiply(if p.light() { 0.10 } else { 0.12 })).stroke(Stroke::new(1.0, tone.gamma_multiply(0.30))).corner_radius(10.0).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
+                    ui.set_width((inner_w - 24.0).max(160.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let (spot, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                        if standing == Standing::Coming && hold.is_none() && crate::downloads::coming_in().is_some() && !paused {
+                            egui::Spinner::new().size(14.0).color(tone).paint_at(ui, spot);
+                        } else {
+                            icon_at(ui, spot.center(), icon, 13.0, tone);
+                        }
+                        ui.add(Label::new(RichText::new(said).size(13.0).color(p.text)).wrap());
+                    });
+                    // What YouTube said, and when, and a way to check at once.
+                    if matches!(hold, Some(Hold::Limited(_))) {
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(28.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 8.0;
+                                if let Some(said) = crate::limits::YOUTUBE.said_words() {
+                                    ui.add(Label::new(RichText::new(format!("{said}.")).size(12.0).color(p.dim)).wrap());
+                                }
+                                youtube_try_now(ui);
+                            });
+                        });
+                    }
+                    if tally.stand_ins > 0 && matches!(hold, Some(Hold::Limited(_))) {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(28.0);
+                            ui.add(Label::new(RichText::new("Songs on SoundCloud as the very same release come from there for now.").size(12.0).color(p.dim)).wrap());
+                        });
+                    }
+                });
+                // The lists, each folded to a line until opened.
+                if !stood_in.is_empty() {
+                    ui.add_space(14.0);
+                    if section(ui, "dl-from-sc", "From SoundCloud for now", stood_in.len(), false, "Swaps to YouTube's later") {
+                        list_box(ui, inner_w, |ui| {
+                            for t in &stood_in {
+                                song_line(ui, t, p.accent2, Some("from SoundCloud for now \u{b7} swaps to the YouTube copy later"));
+                            }
+                        });
+                    }
+                }
+                if !next.is_empty() {
+                    ui.add_space(14.0);
+                    let note = match hold {
+                        Some(Hold::Limited(_)) => "Each comes once YouTube is back",
+                        Some(Hold::Paused) => "Paused",
+                        _ => "In the order they come",
+                    };
+                    if section(ui, "dl-waiting", "Waiting", tally.waiting(), false, note) {
+                        list_box(ui, inner_w, |ui| {
+                            for t in next.iter().take(200) {
+                                song_line(ui, t, p.dim, None);
+                            }
+                            if next.len() > 200 {
+                                ui.label(RichText::new(format!("and {} more", count(next.len() - 200))).size(12.0).color(p.dim));
+                            }
+                        });
+                    }
+                }
+                if !failed.is_empty() {
+                    ui.add_space(14.0);
+                    if section(ui, "dl-failed", "Couldn't download", failed.len(), true, "Tried again by themselves, less often as time goes on") {
+                        list_box(ui, inner_w, |ui| {
+                            for (i, (t, why)) in failed.iter().enumerate() {
+                                ui.push_id(i, |ui| {
+                                    let source = crate::youtube::source_for(t, true);
+                                    let out = match &playlist_id {
+                                        Some(id) => Some((Act::Edit(Edit::Remove(id.clone(), t.clone())), "Remove from the playlist")),
+                                        None if liked_page => Some((Act::Like(t.clone(), false), "Remove from Liked Songs")),
+                                        None => None,
+                                    };
+                                    let buttons = 1 + usize::from(crate::youtube::can_pick(t)) + usize::from(out.is_some());
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.set_width((inner_w - 28.0 - 26.0 * buttons as f32 - 8.0).max(100.0));
+                                            let by = if t.artists.is_empty() { String::new() } else { format!(" \u{b7} {}", t.artists) };
+                                            ui.add(Label::new(RichText::new(format!("{}{by}", t.name)).size(13.0).color(p.text)).truncate());
+                                            ui.add_space(2.0);
+                                            ui.add(Label::new(RichText::new(crate::downloads::plain_reason(why)).size(12.0).color(theme::danger().gamma_multiply(0.9))).truncate()).on_hover_text(crate::said::short(why, "YouTube"));
+                                        });
+                                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            if let Some((out, words)) = out {
+                                                if small_icon(ui, "\u{f1f8}", 12.0, p.dim, words) {
+                                                    act = Some(out);
+                                                }
+                                            }
+                                            if crate::youtube::can_pick(t) && small_icon(ui, "\u{f0ec}", 12.0, p.dim, "Choose another version of this song to download") {
+                                                act = Some(Act::Rematch(t.clone()));
+                                            }
+                                            if let Some(source) = &source {
+                                                if small_icon(ui, "\u{f01e}", 12.0, p.dim, "Try again now, ahead of the rest") {
+                                                    again.push((crate::youtube::key_of(source), t.name.clone()));
+                                                }
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(8.0);
+                                });
+                            }
+                        });
+                        if failed.len() > 1 {
+                            ui.add_space(4.0);
+                            if text_action(ui, "Try them all again", "Asks for each of them again now").clicked() {
+                                again = failed.iter().filter_map(|(t, _)| Some((crate::youtube::key_of(&crate::youtube::source_for(t, true)?), t.name.clone()))).collect();
+                            }
+                        }
+                    }
+                }
             });
             ui.add_space(16.0);
-            // How far: the count, the bar, and what is left.
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{} of {}", count(tally.done), count(tally.total))).size(15.0).family(theme::bold()).color(p.text));
-                ui.label(RichText::new(if tally.total == 1 { " song" } else { " songs" }).size(15.0).color(p.dim));
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    let left = match standing {
-                        Standing::Done => "All here".to_owned(),
-                        _ if tally.waiting() == 0 => format!("{} couldn't come", tally.failed),
-                        _ => format!("{} to go", count(tally.waiting())),
-                    };
-                    ui.label(RichText::new(left).size(12.5).color(p.dim));
-                });
-            });
-            ui.add_space(8.0);
-            let (bar, _) = ui.allocate_exact_size(vec2(width, 6.0), Sense::hover());
-            let frac = if tally.total == 0 { 1.0 } else { tally.done as f32 / tally.total as f32 };
-            ui.painter().rect_filled(bar, 3.0, p.border);
-            let ink = standing_ink(standing);
-            if frac > 0.0 {
-                ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2((bar.width() * frac).max(6.0), bar.height())), 3.0, ink);
-            }
-            if tally.failed > 0 {
-                // (The songs that couldn't come, at the bar's end, in their own colour.)
-                let w = (bar.width() * tally.failed as f32 / tally.total.max(1) as f32).max(4.0);
-                ui.painter().rect_filled(Rect::from_min_max(pos2(bar.right() - w, bar.top()), bar.max), 3.0, theme::danger().gamma_multiply(0.8));
-            }
-            ui.add_space(14.0);
-            // What is happening, in one sentence.
-            let (icon, said, tone) = match (standing, hold) {
-                (Standing::Done, _) => ("\u{f00c}", "Every song is here. They play instantly, even offline, and songs added later come in too.".to_owned(), p.accent2),
-                (Standing::Short, _) => ("\u{f00c}", "Everything that could be downloaded is here. The rest are tried again by themselves now and then.".to_owned(), p.accent2),
-                (_, Some(Hold::Limited(_))) => ("\u{f04c}", crate::downloads::hold_said(hold.unwrap(), ""), p.accent),
-                (_, Some(Hold::Paused)) => ("\u{f04c}", crate::downloads::hold_said(Hold::Paused, ""), p.accent),
-                (_, Some(Hold::Offline)) => ("\u{f1eb}", crate::downloads::hold_said(Hold::Offline, ""), p.accent),
-                (_, Some(Hold::Full)) => ("\u{f0a0}", crate::downloads::hold_said(Hold::Full, &gb(crate::bank::reserve())), theme::danger()),
-                (_, Some(Hold::Pacing)) => ("\u{f017}", crate::downloads::hold_said(Hold::Pacing, ""), p.accent2),
-                (_, None) => (
-                    "\u{f019}",
-                    match crate::downloads::coming_in() {
-                        Some(now) => format!("Coming in now: {now}"),
-                        None => "Coming in one at a time, gently, so YouTube never minds.".to_owned(),
-                    },
-                    p.accent2,
-                ),
-            };
-            Frame::new().fill(tone.gamma_multiply(if p.light() { 0.10 } else { 0.12 })).stroke(Stroke::new(1.0, tone.gamma_multiply(0.30))).corner_radius(10.0).inner_margin(egui::Margin::symmetric(12, 10)).show(ui, |ui| {
-                ui.set_width(width - 24.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let (spot, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                    if standing == Standing::Coming && hold.is_none() && crate::downloads::coming_in().is_some() && !paused {
-                        egui::Spinner::new().size(14.0).color(tone).paint_at(ui, spot);
-                    } else {
-                        icon_at(ui, spot.center(), icon, 13.0, tone);
-                    }
-                    ui.add(Label::new(RichText::new(said).size(13.0).color(p.text)).wrap());
-                });
-                // What YouTube said, and when, and a way to check at once.
-                if matches!(hold, Some(Hold::Limited(_))) {
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(28.0);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 8.0;
-                            if let Some(said) = crate::limits::YOUTUBE.said_words() {
-                                ui.add(Label::new(RichText::new(format!("{said}.")).size(12.0).color(p.dim)).wrap());
-                            }
-                            youtube_try_now(ui);
-                        });
-                    });
-                }
-                if tally.stand_ins > 0 && matches!(hold, Some(Hold::Limited(_))) {
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(28.0);
-                        ui.add(Label::new(RichText::new("Songs on SoundCloud as the very same release come from there for now.").size(12.0).color(p.dim)).wrap());
-                    });
-                }
-            });
-            // The lists, each folded to a line until opened.
-            if !stood_in.is_empty() {
-                ui.add_space(14.0);
-                if section(ui, "dl-from-sc", "From SoundCloud for now", stood_in.len(), false, "Swaps to YouTube's later") {
-                    list_box(ui, width, |ui| {
-                        for t in &stood_in {
-                            song_line(ui, t, p.accent2, Some("from SoundCloud for now \u{b7} swaps to the YouTube copy later"));
-                        }
-                    });
-                }
-            }
-            if !next.is_empty() {
-                ui.add_space(14.0);
-                let note = match hold {
-                    Some(Hold::Limited(_)) => "Each comes once YouTube is back",
-                    Some(Hold::Paused) => "Paused",
-                    _ => "In the order they come",
-                };
-                if section(ui, "dl-waiting", "Waiting", tally.waiting(), false, note) {
-                    list_box(ui, width, |ui| {
-                        for t in next.iter().take(200) {
-                            song_line(ui, t, p.dim, None);
-                        }
-                        if next.len() > 200 {
-                            ui.label(RichText::new(format!("and {} more", count(next.len() - 200))).size(12.0).color(p.dim));
-                        }
-                    });
-                }
-            }
-            if !failed.is_empty() {
-                ui.add_space(14.0);
-                if section(ui, "dl-failed", "Couldn't download", failed.len(), true, "Tried again by themselves, less often as time goes on") {
-                    list_box(ui, width, |ui| {
-                        for (i, (t, why)) in failed.iter().enumerate() {
-                            ui.push_id(i, |ui| {
-                                let source = crate::youtube::source_for(t, true);
-                                let out = match &playlist_id {
-                                    Some(id) => Some((Act::Edit(Edit::Remove(id.clone(), t.clone())), "Remove from the playlist")),
-                                    None if liked_page => Some((Act::Like(t.clone(), false), "Remove from Liked Songs")),
-                                    None => None,
-                                };
-                                let buttons = 1 + usize::from(crate::youtube::can_pick(t)) + usize::from(out.is_some());
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.set_width(width - 28.0 - 26.0 * buttons as f32 - 8.0);
-                                        let by = if t.artists.is_empty() { String::new() } else { format!(" \u{b7} {}", t.artists) };
-                                        ui.add(Label::new(RichText::new(format!("{}{by}", t.name)).size(13.0).color(p.text)).truncate());
-                                        ui.add_space(2.0);
-                                        ui.add(Label::new(RichText::new(crate::downloads::plain_reason(why)).size(12.0).color(theme::danger().gamma_multiply(0.9))).truncate()).on_hover_text(crate::said::short(why, "YouTube"));
-                                    });
-                                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        if let Some((out, words)) = out {
-                                            if small_icon(ui, "\u{f1f8}", 12.0, p.dim, words) {
-                                                act = Some(out);
-                                            }
-                                        }
-                                        if crate::youtube::can_pick(t) && small_icon(ui, "\u{f0ec}", 12.0, p.dim, "Choose another version of this song to download") {
-                                            act = Some(Act::Rematch(t.clone()));
-                                        }
-                                        if let Some(source) = &source {
-                                            if small_icon(ui, "\u{f01e}", 12.0, p.dim, "Try again now, ahead of the rest") {
-                                                again.push((crate::youtube::key_of(source), t.name.clone()));
-                                            }
-                                        }
-                                    });
-                                });
-                                ui.add_space(8.0);
-                            });
-                        }
-                    });
-                    if failed.len() > 1 {
-                        ui.add_space(4.0);
-                        if text_action(ui, "Try them all again", "Asks for each of them again now").clicked() {
-                            again = failed.iter().filter_map(|(t, _)| Some((crate::youtube::key_of(&crate::youtube::source_for(t, true)?), t.name.clone()))).collect();
-                        }
-                    }
-                }
-            }
-            ui.add_space(18.0);
             ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), Stroke::new(1.0, p.border));
             ui.add_space(14.0);
             if asking {
                 // What no longer keeping it does, said before it is done: nothing is
                 // deleted and the list itself is untouched.
                 let here = if tally.done == 1 { "The 1 song already here stays".to_owned() } else { format!("The {} songs already here stay", count(tally.done)) };
-                ui.label(RichText::new(format!("Stop keeping {title} on this PC?")).size(14.5).family(theme::bold()).color(p.text));
+                ui.add(Label::new(RichText::new(format!("Stop keeping {title} on this PC?")).size(14.5).family(theme::bold()).color(p.text)).wrap());
                 ui.add_space(4.0);
                 ui.add(Label::new(RichText::new(format!("{here} until the space is needed. Songs not here yet won't be downloaded. {title} itself isn't changed.")).size(12.5).color(p.dim)).wrap());
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    if ui.add(egui::Button::new(RichText::new("Cancel").size(13.0))).clicked() {
+                    remove = pill_danger(ui, "Stop keeping it", "Stop keeping this list offline");
+                    if pill(ui, "Cancel", false, "Keep it offline") {
                         asking = false;
                     }
-                    remove = ui.add(egui::Button::new(RichText::new("Stop keeping it").size(13.0).color(theme::danger()))).clicked();
                 });
             } else {
                 ui.horizontal(|ui| {
@@ -3958,20 +4028,20 @@ impl App {
                         asking = true;
                     }
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         if tally.waiting() > 0 || paused {
                             let (words, hint) = if paused { ("Resume", "Carries on where it left off") } else { ("Pause", "Stops the song coming in now and waits until you resume (or noobify starts again). Nothing here is removed") };
-                            let primary = egui::Button::new(RichText::new(format!("{}  {words}", if paused { "\u{f04b}" } else { "\u{f04c}" })).size(13.0).color(p.bg)).fill(p.accent).corner_radius(14.0).min_size(vec2(96.0, 28.0));
-                            if ui.add(primary).on_hover_text(hint).clicked() {
+                            if pill(ui, &format!("{}  {words}", if paused { "\u{f04b}" } else { "\u{f04c}" }), true, hint) {
                                 crate::downloads::pause(!paused);
                             }
                         }
-                        close |= ui.add(egui::Button::new(RichText::new("Close").size(13.0)).corner_radius(14.0).min_size(vec2(72.0, 28.0))).clicked();
+                        close |= pill(ui, "Close", false, "Close\tEsc");
                     });
                 });
             }
         });
         // Closing it only closes the list: the downloads carry on.
-        close |= watch.closes(ctx, shown.as_ref().map(|s| &s.response), false);
+        close |= shown.should_close();
         // Last first, so the first asked for comes first.
         for (key, _) in again.iter().rev() {
             crate::downloads::try_again(key);
@@ -4003,7 +4073,7 @@ impl App {
             LocalDo::Edit => {
                 let e = crate::local::entry(&t.uri).unwrap_or_default();
                 let was = [e.title.clone(), e.artist.clone(), e.album.clone()];
-                self.local_edit = Some(crate::LocalEdit { uri: t.uri, title: e.title, artist: e.artist, album: e.album, was });
+                self.local_edit = Some(crate::LocalEdit { uri: t.uri, title: e.title, artist: e.artist, album: e.album, was, warn_unsaved: false });
             }
             LocalDo::Reveal => {
                 if let Some(file) = crate::local::path(&t.uri) {
@@ -4153,20 +4223,22 @@ impl App {
                     _ => format!("Drop: the folders get playlists of their own, {what} go to \u{201c}{name}\u{201d}"),
                 }
             };
-            let galley = painter.layout_no_wrap(words, egui::FontId::proportional(16.0), p.text);
+            let wrap_w = (screen.width() - 80.0).max(200.0);
+            let galley = painter.layout(words, egui::FontId::proportional(15.0), p.text, wrap_w);
             let pill = Rect::from_center_size(pos2(screen.center().x, screen.bottom() - 120.0), galley.size() + vec2(36.0, 20.0));
-            painter.rect_filled(pill, pill.height() / 2.0, p.tile);
-            painter.rect_stroke(pill, pill.height() / 2.0, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
+            let radius = (pill.height() / 2.0).min(20.0);
+            painter.rect_filled(pill, radius, p.tile);
+            painter.rect_stroke(pill, radius, Stroke::new(1.0, p.accent), egui::StrokeKind::Inside);
             painter.galley(pill.center() - galley.size() / 2.0, galley, p.text);
             if music > 0 && dirs > 0 {
-                let tip = painter.layout_no_wrap(format!("Kept in step, and in \u{201c}{}\u{201d} too: songs added to the folder later come in. Manage your music folders in Settings", crate::library::CATCH_ALL), egui::FontId::proportional(12.0), p.dim);
+                let tip = painter.layout(format!("Kept in step, and in \u{201c}{}\u{201d} too: songs added to the folder later come in. Manage your music folders in Settings", crate::library::CATCH_ALL), egui::FontId::proportional(12.0), p.dim, wrap_w);
                 painter.galley(pos2(screen.center().x - tip.size().x / 2.0, pill.bottom() + 8.0), tip, p.dim);
             } else if into.is_none() && files > 0 {
                 let why = match &over {
                     Some((_, c)) => format!("\u{201c}{}\u{201d} isn't yours to add to: hold over Liked Songs or one of your playlists", c.name),
                     None => "Hold over Liked Songs or one of your playlists to add them there".to_owned(),
                 };
-                let tip = painter.layout_no_wrap(why, egui::FontId::proportional(12.0), p.dim);
+                let tip = painter.layout(why, egui::FontId::proportional(12.0), p.dim, wrap_w);
                 painter.galley(pos2(screen.center().x - tip.size().x / 2.0, pill.bottom() + 8.0), tip, p.dim);
             }
             ctx.request_repaint();
@@ -4353,33 +4425,75 @@ impl App {
         }
     }
 
-    /// The window for a local song's details: title, artist and album.
+    /// The modal for a local song's details: title, artist and album.
     fn local_edit_ui(&mut self, ctx: &egui::Context) {
         let Some(d) = &mut self.local_edit else { return };
-        let watch = crate::closing::Watch::before(ctx, egui::Id::unique("local-edit"));
-        let (mut done, mut cancel) = (false, false);
-        let shown = egui::Window::new("Edit details").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
-            let p = pal();
-            egui::Grid::new("local-edit").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
-                for (label, text, hint) in [("Title", &mut d.title, "Song title"), ("Artist", &mut d.artist, "Who made it"), ("Album", &mut d.album, "What it's from (optional)")] {
-                    ui.label(RichText::new(label).color(p.dim));
-                    ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(280.0));
-                    ui.end_row();
-                }
-            });
-            ui.add_space(4.0);
-            ui.label(RichText::new("Shown this way everywhere in noobify; the file itself isn't changed.\nLyrics and a cover are found by artist and title.").size(12.0).color(p.dim));
-            ui.add_space(6.0);
+        let p = pal();
+        let room = ctx.content_rect().size();
+        let width = modal_width(room.x, 40.0, 280.0, 380.0);
+        let field_w = (width - 68.0).max(160.0);
+        let (mut done, mut cancel, mut want_close) = (false, false, false);
+        let ready = local_edit_can_save(&d.title);
+        let shown = centered_modal(ctx, "local-edit", |ui| {
+            ui.set_width(width);
             ui.horizontal(|ui| {
-                done = ui.button("Save").clicked() || ui.input(|i| i.key_pressed(Key::Enter));
-                cancel |= ui.button("Cancel").clicked();
+                ui.label(RichText::new("Edit details").size(17.0).strong().family(theme::bold()).color(p.text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ctl(ui, "\u{f00d}", 12.0, p.dim, "Close\tEsc").clicked() {
+                        want_close = true;
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            let mut field_enter = false;
+            ui.scope(|ui| {
+                let v = ui.visuals_mut();
+                for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+                    w.corner_radius = egui::CornerRadius::same(10);
+                }
+                v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
+                v.selection.stroke = Stroke::new(1.0, p.accent);
+                egui::Grid::new("local-edit-grid").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
+                    for (label, text, hint) in [("Title", &mut d.title, "Song title"), ("Artist", &mut d.artist, "Who made it"), ("Album", &mut d.album, "What it's from (optional)")] {
+                        ui.label(RichText::new(label).size(13.0).color(p.dim));
+                        let resp = ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(field_w).margin(egui::Margin { left: 10, right: 10, top: 7, bottom: 5 }));
+                        if (resp.has_focus() || resp.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            field_enter = true;
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            ui.add(Label::new(RichText::new("Shown this way everywhere in noobify; the file itself isn't changed. Lyrics and a cover are found by artist and title.").size(12.0).color(p.dim)).wrap());
+            if d.warn_unsaved {
+                ui.add_space(6.0);
+                ui.add(Label::new(RichText::new("Unsaved changes \u{2014} click Save to keep or Cancel to discard.").size(12.0).color(p.accent2)).wrap());
+            }
+            ui.add_space(14.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let save = pill_enabled(ui, "Save", true, ready, "Save changes\tEnter", "Title is required");
+                let submit_enter = save.has_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                done = (save.clicked() || field_enter || submit_enter) && ready;
+                cancel |= pill(ui, "Cancel", false, "Discard changes");
             });
         });
-        // Unchanged, a click outside or Escape closes it; changed, only Save or Cancel
-        // does, so typed changes are never lost by a stray click or key.
+        // Unchanged, a click outside or Escape closes it; changed, show a subtle hint
+        // and require explicit Save or Cancel so typed changes are never lost by accident.
         let edited = [&d.title, &d.artist, &d.album].into_iter().zip(&d.was).any(|(now, was)| now != was);
-        cancel |= !done && watch.closes(ctx, shown.as_ref().map(|s| &s.response), edited);
-        if done && !d.title.trim().is_empty() {
+        if !edited {
+            d.warn_unsaved = false;
+        }
+        want_close |= shown.should_close();
+        if !done && want_close {
+            if edited {
+                d.warn_unsaved = true;
+            } else {
+                cancel = true;
+            }
+        }
+        if done && local_edit_can_save(&d.title) {
             let d = self.local_edit.take().unwrap();
             if let Some(t) = crate::local::edit(&d.uri, &d.title, &d.artist, &d.album) {
                 self.local_changed(ctx, t.clone());
@@ -4415,12 +4529,13 @@ impl App {
     fn dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(d) = &mut self.dialog else { return };
         let p = pal();
-        const WIDTH: f32 = 340.0;
+        let room = ctx.content_rect().size();
+        let width = modal_width(room.x, 32.0, 260.0, 340.0);
         let (mut done, mut cancel) = (false, false);
         // In the middle of the window, over it dimmed: like the Save to card, a
         // heading, the name, and the two buttons at the bottom right.
-        let shown = egui::Modal::new(egui::Id::unique("name-dialog")).frame(dialog_frame()).backdrop_color(Color32::from_black_alpha(120)).show(ctx, |ui| {
-            ui.set_width(WIDTH);
+        let shown = centered_modal(ctx, "name-dialog", |ui| {
+            ui.set_width(width);
             let renaming = d.rename.is_some();
             ui.label(RichText::new(d.heading).size(16.0).family(theme::bold()).color(p.text));
             ui.add_space(2.0);
@@ -4440,16 +4555,20 @@ impl App {
                     }
                     v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
                     v.selection.stroke = Stroke::new(1.0, p.accent);
-                    ui.add(egui::TextEdit::singleline(&mut d.text).hint_text("Playlist name").desired_width(WIDTH).margin(egui::Margin { left: 12, right: 12, top: 9, bottom: 7 }))
+                    ui.add(egui::TextEdit::singleline(&mut d.text).hint_text("Playlist name").desired_width(width).margin(egui::Margin { left: 12, right: 12, top: 9, bottom: 7 }))
                 })
                 .inner;
-            field.request_focus();
+            if std::mem::take(&mut d.just_opened) {
+                field.request_focus();
+            }
             ui.add_space(18.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let ready = !d.text.trim().is_empty();
                 let save = if renaming { "Rename" } else { "Create" };
-                done = (pill(ui, save, ready, if ready { "Save it\tEnter" } else { "Type a name first" }) || ui.input(|i| i.key_pressed(Key::Enter))) && ready;
+                let submit = pill_enabled(ui, save, true, ready, "Save it\tEnter", "Type a name first");
+                let enter = ui.input(|i| i.key_pressed(Key::Enter)) && (field.has_focus() || field.lost_focus() || submit.has_focus());
+                done = (submit.clicked() || enter) && ready;
                 cancel |= pill(ui, "Cancel", false, "Close without saving\tEsc");
             });
         });
@@ -4478,16 +4597,18 @@ impl App {
             return;
         }
         let p = pal();
+        let room = ctx.content_rect().size();
+        let width = modal_width(room.x, 32.0, 260.0, 340.0);
         let (mut end, mut cancel) = (false, false);
-        let shown = egui::Modal::new(egui::Id::unique("end-party")).frame(dialog_frame()).backdrop_color(Color32::from_black_alpha(120)).show(ctx, |ui| {
-            ui.set_width(340.0);
+        let shown = centered_modal(ctx, "end-party", |ui| {
+            ui.set_width(width);
             ui.label(RichText::new("End the party for everyone?").size(16.0).family(theme::bold()).color(p.text));
             ui.add_space(2.0);
-            ui.label(RichText::new("Everyone in it goes back to their own music.").size(12.5).color(p.dim));
+            ui.add(Label::new(RichText::new("Everyone in it goes back to their own music.").size(12.5).color(p.dim)).wrap());
             ui.add_space(18.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                end = pill(ui, "End", true, "End the party for everyone\tEnter") || ui.input(|i| i.key_pressed(Key::Enter));
+                end = pill_danger(ui, "End", "End the party for everyone");
                 cancel |= pill(ui, "Cancel", false, "Keep the party going\tEsc");
             });
         });
@@ -4670,7 +4791,8 @@ impl App {
         // The switches always sit top right, in the room kept for them: the same place
         // in every layout, and while lyrics are being looked for.
         // (Never wider than the page: in a narrow one they stay inside its left edge.)
-        let row = Rect::from_min_max(pos2((top.right() - 440.0).max(top.left()), top.top() - 10.0 - 24.0), pos2(top.right(), top.top() - 10.0));
+        let row_w = top.width().min(520.0);
+        let row = Rect::from_min_max(pos2((top.right() - row_w).max(top.left()), top.top() - 10.0 - 24.0), pos2(top.right(), top.top() - 10.0));
         let mut corner = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Max)));
         corner.spacing_mut().item_spacing.x = 6.0;
         use crate::scenes::{LOOKS, OFF, place};
@@ -4695,19 +4817,61 @@ impl App {
             let on = self.show_lyrics;
             config::update(|c| c.lyrics = on);
         }
-        // Sync: the lyrics' timing, and the music video's sound and timing, in one place.
+        // Sync: audio source, lyrics & video timing, and sync recovery in one place.
         let timed_lyrics = self.show_lyrics && self.lyrics.as_ref().and_then(|(_, l)| l.as_ref()).is_some_and(|l| l.iter().any(|l| l.0.is_some()));
         let other_video = picture.as_ref().filter(|p| !p.own && has_video && self.video_on);
-        if timed_lyrics || other_video.is_some() {
-            let set = lyric_offset != 0 || (other_video.is_some() && choice != crate::video::Choice::default());
-            let sync = switch_response(&mut corner, "Sync", false, "The lyrics' timing, and the music video's sound and timing");
-            if set {
-                // (Set by the listener for this song: a dot says so.)
-                corner.painter().circle_filled(sync.rect.right_top() + vec2(-5.0, 5.0), 3.0, p.accent);
+        if has_video || self.show_lyrics {
+            let custom = crate::sync_ui::has_active_override(timed_lyrics, lyric_offset, other_video.is_some(), voiced.is_some(), choice);
+            let sync_btn = switch_response(&mut corner, "Sync", false, "Audio source, lyrics & video timing, and recovery");
+            if custom {
+                // (Active override for this song: a dot says so; never for an inert MV nudge.)
+                corner.painter().circle_filled(sync_btn.rect.right_top() + vec2(-5.0, 5.0), 3.0, p.accent);
             }
-            egui::Popup::menu(&sync).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                sync_popover(ui, &t, timed_lyrics, lyric_offset, &lyric_audio, voiced.as_deref(), other_video, choice);
-            });
+            let (video_rendered, video_failed) = self.video.as_ref().map_or((false, false), |(_, v, shown)| (shown.is_some() && !v.failed(), v.failed()));
+            let revoicing = self.revoicing.as_ref().filter(|(u, _)| *u == t.uri).map(|(_, to_video)| *to_video);
+            let sync_state = crate::sync_ui::SyncState {
+                track: &t,
+                timed_lyrics,
+                show_lyrics: self.show_lyrics,
+                lyric_offset,
+                lyric_audio: &lyric_audio,
+                lyrics_on_video: sync.lyrics.is_video(),
+                unplaced_reason,
+                has_video,
+                video_on: self.video_on,
+                video_rendered,
+                video_failed,
+                voiced: voiced.as_deref(),
+                picture: other_video,
+                choice,
+                revoicing,
+                can_pick_version: crate::youtube::can_pick(&t),
+                spotify_streams: crate::player::spotify_streams(&t),
+            };
+            let mut sync_act = None;
+            egui::Popup::menu(&sync_btn)
+                .align(egui::RectAlign::BOTTOM_END)
+                .align_alternatives(&[egui::RectAlign::BOTTOM_START, egui::RectAlign::TOP_END, egui::RectAlign::TOP_START])
+                .gap(6.0)
+                .frame(popover_frame())
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    sync_act = crate::sync_ui::show(ui, &sync_state);
+                });
+            match sync_act {
+                Some(crate::sync_ui::SyncAction::ChooseVersion) => self.choose_version(&ctx, t.clone()),
+                Some(crate::sync_ui::SyncAction::HideVideo) => {
+                    self.video_on = false;
+                    config::update(|c| c.video = false);
+                }
+                Some(crate::sync_ui::SyncAction::RefetchLyrics) => {
+                    crate::lyrics::set_offset(&t.uri, &lyric_audio, 0);
+                    forget_words(&t.uri, &mut self.lyrics, &mut self.lyric_kept, &mut self.lyric_asked, &mut self.lyric_untimed, &mut self.lyric_video_none);
+                    crate::clear_lyrics_lately(&t.uri);
+                    self.toast = Some((std::time::Instant::now(), "Refreshing lyrics\u{2026}".into()));
+                }
+                None => {}
+            }
         }
 
         // A soft shadow lifts the cover off the backdrop.
@@ -6842,8 +7006,72 @@ pub(crate) fn dialog_frame() -> egui::Frame {
         .fill(p.bg.to_opaque())
         .stroke(Stroke::new(1.0, p.border))
         .corner_radius(14.0)
-        .shadow(egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(110) })
+        .shadow(egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(if p.light() { 55 } else { 110 }) })
         .inner_margin(egui::Margin::same(18))
+}
+
+/// Shared elevated popover frame matching Settings V2 cards and `dialog_frame()`.
+pub(crate) fn popover_frame() -> egui::Frame {
+    let p = pal();
+    egui::Frame::new()
+        .fill(p.bg.to_opaque())
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(12.0)
+        .shadow(egui::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(if p.light() { 45 } else { 110 }) })
+        .inner_margin(egui::Margin::same(14))
+}
+
+/// Viewport-clamped width for centered dialogs and modals.
+pub(crate) fn modal_width(viewport_w: f32, margin: f32, min_w: f32, max_w: f32) -> f32 {
+    (viewport_w - margin).clamp(min_w, max_w)
+}
+
+/// Centered `egui::Modal` using the unified `dialog_frame()` chrome and dimmed backdrop.
+fn centered_modal<R>(ctx: &egui::Context, id: &'static str, add: impl FnOnce(&mut Ui) -> R) -> egui::ModalResponse<R> {
+    egui::Modal::new(egui::Id::unique(id))
+        .frame(dialog_frame())
+        .backdrop_color(Color32::from_black_alpha(120))
+        .show(ctx, add)
+}
+
+/// Whether `local_edit_ui` allows saving: a non-blank title is required.
+pub(crate) fn local_edit_can_save(title: &str) -> bool {
+    !title.trim().is_empty()
+}
+
+/// App-owned overlay flags checked by `App::any_overlay_open`.
+#[derive(Clone, Copy, Default)]
+struct OverlayFlags {
+    dialog: bool,
+    end_party_ask: bool,
+    local_edit: bool,
+    versions: bool,
+    news: bool,
+    save_to: bool,
+    download_ask: bool,
+    export_ask: bool,
+    download_fails: bool,
+    shortcuts: bool,
+    video_full: bool,
+    popup_was_open: bool,
+}
+
+fn overlay_is_open(f: OverlayFlags, ctx: &egui::Context, include_shortcuts: bool) -> bool {
+    (include_shortcuts && f.shortcuts)
+        || f.dialog
+        || f.end_party_ask
+        || f.local_edit
+        || f.versions
+        || f.news
+        || f.save_to
+        || f.download_ask
+        || f.export_ask
+        || f.download_fails
+        || f.video_full
+        || f.popup_was_open
+        || crate::party_log::showing().is_some()
+        || crate::member_stats::is_open(ctx)
+        || egui::Popup::is_any_open(ctx)
 }
 
 /// How strongly Now Playing shows the song's cover behind itself: not on Midnight,
@@ -7415,21 +7643,29 @@ fn switch(ui: &mut Ui, label: &str, on: bool, hint: &str) -> bool {
 }
 
 /// `switch`, giving its response (for a popover to open from).
+/// Highlights while its attached `Popup::menu` is open and suppresses its hover tooltip while open.
 fn switch_response(ui: &mut Ui, label: &str, on: bool, hint: &str) -> egui::Response {
     let p = pal();
-    let words = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(12.5), if on { p.text } else { p.dim });
-    let (rect, resp) = ui.allocate_exact_size(vec2(words.size().x + 26.0, 24.0), Sense::click());
+    let measure = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(12.5), p.text);
+    let (rect, resp) = ui.allocate_exact_size(vec2(measure.size().x + 26.0, 24.0), Sense::click());
+    let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&resp));
+    let on = on || open;
     let rect = snap(ui, rect);
     let hot = resp.hovered();
     let (fill, ring) = if on { (p.accent.gamma_multiply(if hot { 0.32 } else { 0.22 }), p.accent.gamma_multiply(0.75)) } else { (if hot { p.hover } else { Color32::TRANSPARENT }, p.text.gamma_multiply(if hot { 0.35 } else { 0.2 })) };
     ui.painter().rect_filled(rect, 12.0, fill);
     ui.painter().rect_stroke(rect, 12.0, Stroke::new(1.0, ring), egui::StrokeKind::Inside);
+    let color = if hot && !on { p.text } else if on { p.text } else { p.dim };
+    let words = ui.painter().layout_no_wrap(label.to_owned(), FontId::proportional(12.5), color);
     let ink = words.mesh_bounds;
     let px = ui.pixels_per_point();
     let y = if ink.is_finite() { rect.center().y - ink.center().y } else { rect.center().y - words.size().y / 2.0 };
-    let color = if hot && !on { p.text } else if on { p.text } else { p.dim };
     ui.painter().galley(pos2(((rect.center().x - words.size().x / 2.0) * px).round() / px, (y * px).round() / px), words, color);
-    resp.on_hover_text(hint)
+    if open || hint.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(hint)
+    }
 }
 
 /// The strip over the page when there is an update to act on (see `update::banner`):
@@ -8932,7 +9168,9 @@ fn along_requests(ctx: &egui::Context, bar: Rect, page_right: f32) {
     }
     let width = (page_right - bar.left() - 32.0).clamp(300.0, 470.0);
     let cx = (bar.left() + page_right) / 2.0;
-    let mut bottom = bar.top() - 22.0;
+    let frame = ctx.cumulative_frame_nr();
+    let toast_h = ctx.data(|d| d.get_temp::<(u64, f32)>(egui::Id::unique("toast-h"))).filter(|(f, _)| f + 1 >= frame).map_or(0.0, |(_, h)| h);
+    let mut bottom = bar.top() - 22.0 - if toast_h > 0.0 { toast_h + 8.0 } else { 0.0 };
     let mut moving = false;
     // This noobify's own ask first, nearest the bar.
     if let Some(song) = &knock {
@@ -9372,30 +9610,51 @@ fn youtube_try_now(ui: &mut Ui) {
 }
 
 pub(crate) fn pill(ui: &mut Ui, words: &str, on: bool, hint: &str) -> bool {
+    pill_enabled(ui, words, on, true, hint, hint).clicked()
+}
+
+/// Like `pill`, with an explicit enabled state and separate disabled tooltip, returning
+/// the widget `Response` (so dialogs can check focus for `Enter` submission).
+fn pill_enabled(ui: &mut Ui, words: &str, on: bool, enabled: bool, hint: &str, disabled_hint: &str) -> egui::Response {
+    let p = pal();
+    pill_colored(ui, words, on, enabled, p.accent, hint, disabled_hint)
+}
+
+/// Destructive confirmation pill styled with `theme::danger()`.
+fn pill_danger(ui: &mut Ui, words: &str, hint: &str) -> bool {
+    pill_colored(ui, words, true, true, theme::danger(), hint, hint).clicked()
+}
+
+fn pill_colored(ui: &mut Ui, words: &str, on: bool, enabled: bool, tone: Color32, hint: &str, disabled_hint: &str) -> egui::Response {
     let p = pal();
     let family = egui::TextStyle::Button.resolve(ui.style()).family;
     // An icon alone is a round button, the icon's ink on its centre.
     let icon_only = words.chars().count() == 1;
     let width = ui.painter().layout_no_wrap(words.to_owned(), FontId::new(12.0, family.clone()), p.text).size().x;
-    let (rect, resp) = ui.allocate_exact_size(vec2(if icon_only { 28.0 } else { width + ui.spacing().button_padding.x * 2.0 + 1.0 }, 28.0), Sense::click());
-    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), resp.hovered(), 0.12);
-    let down = pressed(ui, &resp);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(if icon_only { 28.0 } else { width + ui.spacing().button_padding.x * 2.0 + 1.0 }, 28.0), sense);
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("lit"), enabled && (resp.hovered() || resp.has_focus()), 0.12);
+    let down = if enabled { pressed(ui, &resp) } else { 0.0 };
     let rect = snap(ui, rect).shrink2(vec2(3.0, 2.0) * down);
-    let (fill, edge, ink) = if on {
-        (p.accent.lerp_to_gamma(Color32::WHITE, 0.12 * lit - 0.08 * down), p.accent, p.bg)
+    let (fill, edge, ink) = if !enabled {
+        (p.hover.gamma_multiply(0.45), p.border.gamma_multiply(0.6), p.dim.gamma_multiply(0.55))
+    } else if on {
+        (tone.lerp_to_gamma(Color32::WHITE, 0.12 * lit - 0.08 * down), tone, p.bg)
     } else {
-        (p.hover.lerp_to_gamma(p.accent, 0.18 * lit), p.border.lerp_to_gamma(p.accent, lit), p.text)
+        (p.hover.lerp_to_gamma(tone, 0.18 * lit), p.border.lerp_to_gamma(tone, lit), p.text)
     };
     ui.painter().rect(rect, rect.height() / 2.0, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
     if icon_only {
         icon_at(ui, rect.center(), words, 12.5 - 0.6 * down, ink);
-        return hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), hint).clicked();
+        let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+        return hover(resp, if enabled { hint } else { disabled_hint });
     }
     let text = ui.painter().layout_no_wrap(words.to_owned(), FontId::new(12.0 - 0.6 * down, family), ink);
     let at = rect.center() - text.size() / 2.0;
     let px = ui.pixels_per_point();
     ui.painter().galley(pos2((at.x * px).round() / px, (at.y * px).round() / px), text, ink);
-    hover(resp.on_hover_cursor(egui::CursorIcon::PointingHand), hint).clicked()
+    let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+    hover(resp, if enabled { hint } else { disabled_hint })
 }
 
 /// How far in a control is pressed, from 0 to 1, eased both ways so a click reads
@@ -9620,144 +9879,76 @@ fn a_rematched_song_forgets_its_words_and_no_other_songs() {
     assert!(lyrics.is_some());
 }
 
-fn sync_popover(ui: &mut Ui, t: &Track, timed_lyrics: bool, lyric_offset: i32, lyric_audio: &str, voiced: Option<&str>, video: Option<&crate::video::Picture>, choice: crate::video::Choice) {
-    use crate::video::{Choice, Sound};
+const TOAST_FADE_IN: f32 = 0.18;
+const TOAST_FADE_OUT: f32 = 0.35;
+
+/// Smooth fade-in and fade-out opacity in `0.0..=1.0` for a toast at `elapsed` seconds of `ttl`.
+pub(crate) fn toast_alpha(elapsed: f32, ttl: f32) -> f32 {
+    if elapsed < 0.0 || elapsed >= ttl || ttl <= 0.0 {
+        return 0.0;
+    }
+    let fade_in = (elapsed / TOAST_FADE_IN).clamp(0.0, 1.0);
+    let fade_out = ((ttl - elapsed) / TOAST_FADE_OUT).clamp(0.0, 1.0);
+    fade_in.min(fade_out)
+}
+
+/// Clamped maximum inner width for the floating toast pill.
+pub(crate) fn toast_width(span: f32) -> f32 {
+    (span - 48.0).clamp(220.0, 520.0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToastAct {
+    Dismiss,
+    Undo,
+    OpenFolder,
+    ExportOriginal,
+}
+
+/// Renders the elevated floating toast pill at `anchor` (`Align2::CENTER_BOTTOM`, viewport-constrained).
+fn render_floating_toast(ctx: &egui::Context, anchor: egui::Pos2, max_w: f32, alpha: f32, text: &str, has_undo: bool, has_open_folder: bool, has_export_original: bool) -> (Option<ToastAct>, f32) {
     let p = pal();
-    ui.set_min_width(280.0);
-    // A row of Earlier, what is set, Later and Reset: by how much the buttons moved it,
-    // or None.
-    let row = |ui: &mut Ui, said: String, step: i32, shift_step: i32, set: bool| -> (Option<i32>, bool) {
-        let mut by = None;
-        let mut reset = false;
-        ui.horizontal(|ui| {
-            for (way, name) in [(-1, "Earlier"), (1, "Later")] {
-                if way == 1 {
-                    ui.add_sized(vec2(70.0, 22.0), Label::new(RichText::new(&said).monospace().color(if set { p.text } else { p.dim })));
-                }
-                let resp = ui.add(egui::Button::new(name)).on_hover_text(format!("{} ms {} (Shift: {} ms). Hold to keep going", step, name.to_lowercase(), shift_step));
-                let steps = held(ui, &resp);
-                if steps > 0 {
-                    let each = if ui.input(|i| i.modifiers.shift) { shift_step } else { step };
-                    by = Some(by.unwrap_or(0) + way * each * steps as i32);
-                }
-            }
-            if set && ui.add(egui::Button::new("Reset")).on_hover_text("Back to as timed").clicked() {
-                reset = true;
-            }
+    let mut act = None;
+    let area = egui::Area::new(egui::Id::unique("app-toast"))
+        .order(egui::Order::Foreground)
+        .pivot(Align2::CENTER_BOTTOM)
+        .fixed_pos(anchor)
+        .constrain(true)
+        .show(ctx, |ui| {
+            ui.set_opacity(alpha);
+            let mut frame = popover_frame();
+            frame.inner_margin = egui::Margin { left: 18, right: 12, top: 10, bottom: 10 };
+            let shown = frame.show(ui, |ui| {
+                ui.set_max_width(max_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.scope(|ui| {
+                        ui.set_max_width((max_w - 30.0).max(120.0));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.add(Label::new(RichText::new(text).size(13.0).color(p.text)).wrap());
+                            if has_undo && ui.link(RichText::new("Undo").size(13.0).strong().color(p.accent2)).clicked() {
+                                act = Some(ToastAct::Undo);
+                            }
+                            if has_open_folder && ui.link(RichText::new("Open folder").size(13.0).strong().color(p.accent2)).clicked() {
+                                act = Some(ToastAct::OpenFolder);
+                            }
+                            if has_export_original && ui.link(RichText::new("Export as Original audio").size(13.0).strong().color(p.accent2)).clicked() {
+                                act = Some(ToastAct::ExportOriginal);
+                            }
+                        });
+                    });
+                    if ctl(ui, "\u{f00d}", 11.0, p.dim, "Dismiss").clicked() {
+                        act = Some(ToastAct::Dismiss);
+                    }
+                });
+            });
+            // Crisp p.accent2 left accent edge inside the elevated popover frame.
+            let rect = shown.response.rect;
+            let bar = Rect::from_min_max(pos2(rect.left() + 5.0, rect.top() + 8.0), pos2(rect.left() + 8.5, rect.bottom() - 8.0));
+            ui.painter().rect_filled(bar, egui::CornerRadius::same(2), p.accent2);
         });
-        (by, reset)
-    };
-    if timed_lyrics {
-        ui.label(RichText::new("Lyrics timing").strong());
-        let said = if lyric_offset == 0 { "auto".to_owned() } else { format!("{:+.1} s", lyric_offset as f64 / 1000.0) };
-        let (by, reset) = row(ui, said, 100, 500, lyric_offset != 0);
-        if let Some(by) = by {
-            crate::lyrics::set_offset(&t.uri, lyric_audio, lyric_offset.saturating_add(by));
-        }
-        if reset {
-            crate::lyrics::set_offset(&t.uri, lyric_audio, 0);
-        }
-    }
-    if let Some(picture) = video {
-        if timed_lyrics {
-            ui.separator();
-        }
-        ui.label(RichText::new("Music video").strong());
-        let auto_video = crate::video::plays_own_sound(t, picture, Choice { sound: Sound::Auto, ..choice });
-        let mut set = None;
-        ui.horizontal(|ui| {
-            for (sound, name) in [(Sound::Auto, "Auto"), (Sound::Song, "Song audio"), (Sound::Video, "Video audio")] {
-                if chip(ui, name, choice.sound == sound) && choice.sound != sound {
-                    set = Some(Choice { sound, ..choice });
-                }
-            }
-        });
-        if choice.sound == Sound::Auto {
-            let why = if auto_video { "Auto is playing the video's audio: the song's doesn't line up with this video cleanly" } else { "Auto is playing the song's audio, lined up with the picture" };
-            ui.add(Label::new(RichText::new(why).size(11.0).color(p.dim)).wrap());
-        }
-        // Under the song's audio, the picture is lined up with it: where, by hand.
-        if voiced.is_none() {
-            let said = if choice.nudge_ms == 0 { "auto".to_owned() } else { format!("{:+} ms", choice.nudge_ms) };
-            ui.label(RichText::new("Video timing").color(p.dim));
-            let (by, reset) = row(ui, said, 50, 250, choice.nudge_ms != 0);
-            if let Some(by) = by {
-                set = Some(set.unwrap_or(choice).nudged(by));
-            }
-            if reset {
-                set = Some(Choice { nudge_ms: 0, ..set.unwrap_or(choice) });
-            }
-        }
-        if let Some(c) = set.filter(|c| *c != choice) {
-            crate::video::choose(t, c);
-        }
-    }
-}
-
-/// How many steps a button held down for `held_ms` has made in all: one as it is
-/// pressed, then, from 400 ms on, ten a second, and from 1.4 s (ten steps later) twenty.
-fn held_steps(held_ms: u64) -> u32 {
-    const FROM: u64 = 400;
-    const FASTER: u64 = 1400;
-    match held_ms {
-        ..FROM => 1,
-        ..FASTER => 2 + ((held_ms - FROM) / 100) as u32,
-        _ => 2 + ((FASTER - FROM) / 100) as u32 + ((held_ms - FASTER) / 50) as u32,
-    }
-}
-
-/// A button held down: when it was pressed (seconds, on any clock), and how many steps
-/// it has made since.
-#[derive(Clone, Copy, Debug)]
-struct Hold {
-    from: f64,
-    made: u32,
-}
-
-impl Hold {
-    fn new(now: f64) -> Self {
-        Self { from: now, made: 0 }
-    }
-
-    /// The steps to make at `now` (see `held_steps`): one as it is pressed, and more
-    /// the longer it is held, however unevenly the frames come.
-    fn steps(&mut self, now: f64) -> u32 {
-        let due = held_steps(((now - self.from).max(0.0) * 1000.0) as u64);
-        let steps = due.saturating_sub(self.made);
-        self.made = self.made.max(due);
-        steps
-    }
-}
-
-/// The steps a button makes this frame while it is held (`Hold`, kept with it while it
-/// is down, on the app's clock).
-fn held(ui: &Ui, resp: &egui::Response) -> u32 {
-    let ctx = ui.ctx();
-    let key = resp.id.with("held");
-    if !resp.is_pointer_button_down_on() {
-        ctx.data_mut(|d| d.remove::<Hold>(key));
-        return 0;
-    }
-    let now = ctx.input(|i| i.time);
-    let mut hold = ctx.data(|d| d.get_temp::<Hold>(key)).unwrap_or(Hold::new(now));
-    let steps = hold.steps(now);
-    ctx.data_mut(|d| d.insert_temp(key, hold));
-    ctx.request_repaint_after(Duration::from_millis(30));
-    steps
-}
-
-#[cfg(test)]
-#[test]
-fn a_held_nudge_waits_then_quickens() {
-    assert_eq!([held_steps(0), held_steps(399), held_steps(400), held_steps(499), held_steps(500)], [1, 1, 2, 2, 3]);
-    assert_eq!([held_steps(1399), held_steps(1400), held_steps(1450), held_steps(2400)], [11, 12, 13, 32]);
-    // On a clock of its own: frames at uneven times make each step once, none lost.
-    let mut hold = Hold::new(100.0);
-    let made: Vec<u32> = [100.0, 100.016, 100.39, 100.41, 100.45, 100.62, 101.42, 101.42, 101.52].iter().map(|now| hold.steps(*now)).collect();
-    assert_eq!(made, [1, 0, 0, 1, 0, 2, 8, 0, 2]);
-    assert_eq!(made.iter().sum::<u32>(), held_steps(1520));
-    // A clock that went back makes nothing more.
-    assert_eq!(hold.steps(99.0), 0);
+    (act, area.response.rect.height())
 }
 
 /// What the repeat button and its key turn repeat to from `repeat`: off, all, this
@@ -10576,7 +10767,7 @@ fn song_cover_choices(ui: &mut Ui, tracks: &[Track]) -> Option<Track> {
 fn playlist_choices(ui: &mut Ui, playlists: &[Card], name: &str, songs: impl Fn() -> Vec<Track>) -> Option<Act> {
     let mut act = None;
     if ui.button("+  New playlist").clicked() {
-        act = Some(Act::Ask(NameDialog { heading: "New playlist", text: name.to_owned(), rename: None, with: songs() }));
+        act = Some(Act::Ask(NameDialog { heading: "New playlist", text: name.to_owned(), rename: None, with: songs(), just_opened: true }));
         ui.close();
     }
     ui.separator();
@@ -10946,5 +11137,123 @@ mod hero_layout_tests {
             }
             assert!(l.title.top() >= l.art.bottom() && l.meta.top() >= l.title.bottom());
         }
+    }
+}
+
+#[cfg(test)]
+mod popups_part1_tests {
+    use super::*;
+
+    #[test]
+    fn any_overlay_open_guards_every_previously_missing_surface() {
+        let ctx = egui::Context::default();
+        assert!(!overlay_is_open(OverlayFlags::default(), &ctx, true));
+
+        // Previously missing App fields must all report open.
+        for (name, flags) in [
+            ("download_ask", OverlayFlags { download_ask: true, ..Default::default() }),
+            ("export_ask", OverlayFlags { export_ask: true, ..Default::default() }),
+            ("download_fails", OverlayFlags { download_fails: true, ..Default::default() }),
+            ("video_full", OverlayFlags { video_full: true, ..Default::default() }),
+            ("popup_was_open", OverlayFlags { popup_was_open: true, ..Default::default() }),
+            ("shortcuts", OverlayFlags { shortcuts: true, ..Default::default() }),
+        ] {
+            assert!(overlay_is_open(flags, &ctx, true), "{name} should be guarded");
+        }
+        // Shortcuts is excluded when checking `include_shortcuts = false` so Ctrl+/ can close it.
+        assert!(!overlay_is_open(OverlayFlags { shortcuts: true, ..Default::default() }, &ctx, false));
+
+        // Floating member_stats card must be guarded.
+        let m = crate::along::Member { id: "peer-1".into(), name: "Alex".into(), status: String::new(), lead: true, who: String::new() };
+        crate::member_stats::open(&ctx, &m);
+        assert!(crate::member_stats::is_open(&ctx));
+        assert!(overlay_is_open(OverlayFlags::default(), &ctx, true));
+
+        // Any open egui::Popup (Sync popover, Settings ComboBox, etc.) must be guarded.
+        let ctx2 = egui::Context::default();
+        assert!(!overlay_is_open(OverlayFlags::default(), &ctx2, true));
+        let pid = egui::Id::unique("test-sync-popup");
+        egui::Popup::open_id(&ctx2, pid);
+        assert!(egui::Popup::is_any_open(&ctx2));
+        assert!(overlay_is_open(OverlayFlags::default(), &ctx2, true));
+        egui::Popup::close_id(&ctx2, pid);
+        assert!(!overlay_is_open(OverlayFlags::default(), &ctx2, true));
+    }
+
+    #[test]
+    fn floating_toast_fades_clamps_renders_outside_page_ui_and_dismisses() {
+        // Smooth fade-in, steady plateau, fade-out, and expiry.
+        assert_eq!(toast_alpha(-0.1, 8.0), 0.0);
+        assert_eq!(toast_alpha(0.0, 8.0), 0.0);
+        assert!((toast_alpha(0.09, 8.0) - 0.5).abs() < 1e-3);
+        assert_eq!(toast_alpha(1.0, 8.0), 1.0);
+        assert_eq!(toast_alpha(7.0, 8.0), 1.0);
+        assert!(toast_alpha(7.85, 8.0) > 0.0 && toast_alpha(7.85, 8.0) < 1.0);
+        assert_eq!(toast_alpha(8.0, 8.0), 0.0);
+        assert_eq!(toast_alpha(12.0, 20.0), 1.0);
+        assert_eq!(toast_alpha(20.0, 20.0), 0.0);
+
+        // Width clamping across narrow & wide windows.
+        assert_eq!(toast_width(240.0), 220.0);
+        assert_eq!(toast_width(400.0), 352.0);
+        assert_eq!(toast_width(1400.0), 520.0);
+
+        // Headless egui render (not tied to page_ui: works identically on Now Playing / Settings / Stats).
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 600.0));
+        let anchor = pos2(450.0, 490.0);
+        let mut toast_rect = Rect::NOTHING;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let (act, h) = render_floating_toast(ui.ctx(), anchor, toast_width(900.0), 1.0, "Invite link copied", false, false, false);
+            assert_eq!(act, None);
+            assert!(h > 20.0);
+        });
+        out.textures_delta.clear();
+        // Verify the floating toast layer/area is positioned inside the viewport.
+        if let Some(r) = ctx.memory(|m| m.area_rect(egui::Id::unique("app-toast"))) {
+            toast_rect = r;
+        }
+        assert!(toast_rect.width() > 40.0 && toast_rect.height() > 20.0);
+        assert!(screen.contains_rect(toast_rect), "toast {toast_rect:?} escaped screen {screen:?}");
+
+        // Clicking the right-edge × dismiss control returns ToastAct::Dismiss.
+        let x_pos = pos2(toast_rect.right() - 22.0, toast_rect.center().y);
+        let mut dismissed = false;
+        for events in [
+            vec![egui::Event::PointerMoved(x_pos)],
+            vec![
+                egui::Event::PointerMoved(x_pos),
+                egui::Event::PointerButton { pos: x_pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() },
+            ],
+            vec![
+                egui::Event::PointerMoved(x_pos),
+                egui::Event::PointerButton { pos: x_pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() },
+            ],
+        ] {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let (act, _) = render_floating_toast(ui.ctx(), anchor, toast_width(900.0), 1.0, "Invite link copied", false, false, false);
+                dismissed |= act == Some(ToastAct::Dismiss);
+            });
+            out.textures_delta.clear();
+        }
+        assert!(dismissed, "clicking dismiss × should return ToastAct::Dismiss");
+    }
+
+    #[test]
+    fn dialog_width_clamping_and_local_edit_blank_title_validation() {
+        // Narrow viewport clamps to min_w; wide viewport clamps to max_w; mid viewport tracks margin.
+        assert_eq!(modal_width(260.0, 40.0, 280.0, 400.0), 280.0);
+        assert_eq!(modal_width(380.0, 40.0, 280.0, 400.0), 340.0);
+        assert_eq!(modal_width(1920.0, 40.0, 280.0, 400.0), 400.0);
+        assert_eq!(modal_width(300.0, 32.0, 260.0, 340.0), 268.0);
+        assert_eq!(modal_width(200.0, 32.0, 260.0, 380.0), 260.0);
+        assert_eq!(modal_width(1200.0, 48.0, 280.0, 520.0), 520.0);
+
+        // local_edit_ui blank-title validation blocks saving empty or whitespace-only titles.
+        assert!(!local_edit_can_save(""));
+        assert!(!local_edit_can_save("   "));
+        assert!(!local_edit_can_save("\t\n "));
+        assert!(local_edit_can_save("Nights"));
+        assert!(local_edit_can_save("  Nights  "));
     }
 }

@@ -88,6 +88,7 @@ mod viz;
 mod theme;
 mod tour;
 mod wallpaper;
+mod sync_ui;
 mod views;
 mod settings;
 mod lastfm;
@@ -498,6 +499,8 @@ struct LocalEdit {
     /// Title, artist and album as it opened with: changed, it stays open until saved or
     /// cancelled.
     was: [String; 3],
+    /// Shown after Esc or a backdrop click while unsaved edits are present.
+    warn_unsaved: bool,
 }
 
 struct NameDialog {
@@ -507,6 +510,8 @@ struct NameDialog {
     rename: Option<String>,
     /// Songs to put into the new playlist.
     with: Vec<Track>,
+    /// Focus the input field only on the first open frame so Tab can reach Cancel/Create.
+    just_opened: bool,
 }
 
 /// The seed card for a song's radio.
@@ -849,6 +854,9 @@ struct App {
     video_focus: bool,
     /// The music video fills the screen (see `video_full_ui`).
     video_full: bool,
+    /// Whether any `egui::Popup` was open at the start of this frame (guards Esc from
+    /// double-acting on the exact frame a popup closes inside a panel).
+    popup_was_open: bool,
     calm: bool,
     /// The official music video of each song (by uri), if it has one that can be shown
     /// in step with it, as far as it is known (see `video::Retries`).
@@ -2240,6 +2248,13 @@ fn lyrics_lately(uri: &str) -> bool {
     LYRICS_LATELY.locked().get_or_insert_with(Default::default).get(uri).is_some_and(|at| at.elapsed() < Duration::from_secs(30))
 }
 
+/// Clears any recent lyrics retry backoff for `uri` (both record and video keys) so
+/// "Wrong lyrics?" in Sync re-fetches immediately.
+pub(crate) fn clear_lyrics_lately(uri: &str) {
+    let on_video = format!("{uri}{LYRICS_ON_VIDEO}");
+    LYRICS_LATELY.locked().get_or_insert_with(Default::default).retain(|k, _| k != uri && !k.starts_with(&on_video));
+}
+
 /// Locks what the screen and the background share. A task that panicked while holding
 /// the lock leaves it poisoned, but what it guards is still whole enough to go on
 /// with (a list, a few fields): taken up as it is, rather than the panic spreading to
@@ -2787,6 +2802,7 @@ impl App {
             video_share: config::load().video_share,
             video_focus: config::load().video_focus,
             video_full: false,
+            popup_was_open: false,
             calm: config::load().calm,
             viz_idle: None,
             video_kind: Default::default(),
@@ -6397,7 +6413,7 @@ impl App {
         }
         // `--new-playlist`: the dialog that names one, open, to look at.
         if crate::args::all().any(|a| a == "--new-playlist") {
-            self.dialog = Some(NameDialog { heading: "New playlist", text: String::new(), rename: None, with: Vec::new() });
+            self.dialog = Some(NameDialog { heading: "New playlist", text: String::new(), rename: None, with: Vec::new(), just_opened: true });
         }
         if crate::args::all().any(|a| a == "--no-lyrics") {
             self.show_lyrics = false;

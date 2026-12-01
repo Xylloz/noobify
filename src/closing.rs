@@ -14,6 +14,7 @@
 use eframe::egui::{self, Context, Event, Id, Key, LayerId, Order, Pos2, Rect, Response};
 
 /// What decides whether a popup closes this frame (see `closes`).
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct Seen {
     /// This frame, and the frame the popup opened in.
@@ -37,6 +38,7 @@ pub struct Seen {
 }
 
 /// Whether the popup closes: Escape, or a click pressed and released outside it.
+#[allow(dead_code)]
 pub fn closes(s: &Seen) -> bool {
     if s.edited || s.child_open || s.covered {
         return false;
@@ -109,6 +111,7 @@ pub fn swallow(ctx: &Context, raw: &mut egui::RawInput) {
 }
 
 /// Remembered per popup between frames.
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct State {
     opened: u64,
@@ -117,6 +120,7 @@ struct State {
 }
 
 /// What was so as the frame began, before the popup was shown (see the module's notes).
+#[allow(dead_code)]
 pub struct Watch {
     id: Id,
     frame: u64,
@@ -126,6 +130,7 @@ pub struct Watch {
     child_open: bool,
 }
 
+#[allow(dead_code)]
 impl Watch {
     /// `id` names the popup (any id of its own, stable while it is open).
     pub fn before(ctx: &Context, id: Id) -> Self {
