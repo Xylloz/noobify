@@ -298,6 +298,7 @@ impl TasteModel {
         self.artists.get(norm_artist).map_or(0.0, |a| decay_score(a.score, now.saturating_sub(a.updated_at), ARTIST_HALF_POS_DAYS, ARTIST_HALF_NEG_DAYS))
     }
 
+    #[cfg(test)]
     pub fn artist_score_for(&self, t: &Track, now: u64) -> f32 {
         self.artist_score(&artist_key(t), now)
     }
@@ -314,11 +315,41 @@ impl TasteModel {
         self.tags.get(tag).map_or(0.0, |a| decay_score(a.score, now.saturating_sub(a.updated_at), TAG_HALF_POS_DAYS, TAG_HALF_NEG_DAYS))
     }
 
-    pub fn tag_score_for(&self, t: &Track, now: u64) -> f32 {
+    /// Unified O(1) scoring multiplier `M(t, now)` in `[0.15, 2.20] * C(t, now)`.
+    /// When `skip_memory` is false, skip-derived negative scores and skip cooldowns are
+    /// immediately bypassed while positive affinity and explicit `"Not interested"` remain active.
+    pub fn multiplier_with(&self, t: &Track, now: u64, skip_memory: bool) -> f32 {
+        let mut s_track = self.track_score(t, now);
+        let akey = artist_key(t);
+        let mut s_artist = self.artist_score(&akey, now);
+        let mut s_tag = self.tag_score_for_with(t, now, skip_memory);
+        if !skip_memory {
+            s_track = s_track.max(0.0);
+            if s_artist < 0.0 && self.artists.get(&akey).is_some_and(|a| a.skips > 0) {
+                s_artist = 0.0;
+            }
+            s_tag = s_tag.clamp(-1.0, 1.0);
+        }
+        let base = (1.0 + 0.55 * s_track + 0.35 * s_artist + 0.20 * s_tag).clamp(0.15, 2.20);
+        let c = if skip_memory { self.track_cooldown(t, now).min(self.artist_cooldown_for(t, now)) } else { 1.0 };
+        base * c
+    }
+
+    /// Unified O(1) scoring multiplier `M(t, now)` with skip memory enabled.
+    #[cfg(test)]
+    pub fn multiplier(&self, t: &Track, now: u64) -> f32 {
+        self.multiplier_with(t, now, true)
+    }
+
+    fn tag_score_for_with(&self, t: &Track, now: u64, skip_memory: bool) -> f32 {
         let mut sum = 0.0f32;
         let mut count = 0u32;
         if let Some(cr) = crate_of(t) {
-            let s = self.tag_score(&format!("crate:{}", cr.name), now);
+            let ck = format!("crate:{}", cr.name);
+            let mut s = self.tag_score(&ck, now);
+            if !skip_memory && s < 0.0 && self.tags.get(&ck).is_some_and(|a| a.skips > 0) {
+                s = 0.0;
+            }
             if s != 0.0 {
                 sum += s;
                 count += 1;
@@ -329,35 +360,38 @@ impl TasteModel {
                 count += 1;
             }
         }
-        for m in crate::dig::track_modifiers(t) {
-            let ms = self.tag_score(&format!("modifier:{m}"), now);
-            if ms != 0.0 {
-                sum += ms;
-                count += 1;
+        if skip_memory {
+            for m in crate::dig::track_modifiers(t) {
+                let ms = self.tag_score(&format!("modifier:{m}"), now);
+                if ms != 0.0 {
+                    sum += ms;
+                    count += 1;
+                }
             }
         }
         if count == 0 { 0.0 } else { (sum / count as f32).clamp(-1.0, 1.0) }
     }
 
-    /// Unified O(1) scoring multiplier `M(t, now)` in `[0.15, 2.20] * C(t, now)`.
-    pub fn multiplier(&self, t: &Track, now: u64) -> f32 {
-        let s_track = self.track_score(t, now);
-        let s_artist = self.artist_score_for(t, now);
-        let s_tag = self.tag_score_for(t, now);
-        let base = (1.0 + 0.55 * s_track + 0.35 * s_artist + 0.20 * s_tag).clamp(0.15, 2.20);
-        let c = self.track_cooldown(t, now).min(self.artist_cooldown_for(t, now));
-        base * c
-    }
-
-    /// `(track_score, artist_score, cooldown)` for Smart Shuffle `shuffle::fit`.
-    pub fn scores_for(&self, t: &Track, now: u64) -> (f32, f32, f32) {
-        (self.track_score(t, now), self.artist_score_for(t, now), self.track_cooldown(t, now).min(self.artist_cooldown_for(t, now)))
+    /// `(track_score, artist_score, cooldown)` for Smart Shuffle `shuffle::fit`,
+    /// respecting `skip_memory` (when off, bypasses skip-derived negative scores & cooldowns).
+    pub fn scores_for_with(&self, t: &Track, now: u64, skip_memory: bool) -> (f32, f32, f32) {
+        let mut s_track = self.track_score(t, now);
+        let akey = artist_key(t);
+        let mut s_artist = self.artist_score(&akey, now);
+        if !skip_memory {
+            s_track = s_track.max(0.0);
+            if s_artist < 0.0 && self.artists.get(&akey).is_some_and(|a| a.skips > 0) {
+                s_artist = 0.0;
+            }
+        }
+        let c = if skip_memory { self.track_cooldown(t, now).min(self.artist_cooldown_for(t, now)) } else { 1.0 };
+        (s_track, s_artist, c)
     }
 
     /// Softly re-ranks a candidate list by `source_rank_score * M(t, now)` where
     /// `source_rank_score = 1.0 / (1.0 + 0.08 * idx)`. When all tracks have `M == 1.0`,
     /// the original source order is preserved identically.
-    pub fn rerank(&self, list: &mut [Track], now: u64) {
+    pub fn rerank_with(&self, list: &mut [Track], now: u64, skip_memory: bool) {
         if list.len() <= 1 {
             return;
         }
@@ -366,7 +400,7 @@ impl TasteModel {
             .enumerate()
             .map(|(idx, t)| {
                 let rank_score = 1.0 / (1.0 + 0.08 * idx as f32);
-                (idx, rank_score * self.multiplier(t, now))
+                (idx, rank_score * self.multiplier_with(t, now, skip_memory))
             })
             .collect();
         scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -395,7 +429,7 @@ impl TasteModel {
     }
 
     /// Family attenuation `[0..7]` from negative artist & tag affinities.
-    pub fn family_attenuation(&self, now: u64) -> [f32; 7] {
+    pub fn family_attenuation_with(&self, now: u64, skip_memory: bool) -> [f32; 7] {
         let mut off = [0.0f32; 7];
         for f in 0..7 {
             let s = self.tag_score(&format!("family:{f}"), now);
@@ -404,6 +438,9 @@ impl TasteModel {
             }
         }
         for (artist, aff) in &self.artists {
+            if !skip_memory && aff.skips > 0 {
+                continue;
+            }
             let s = decay_score(aff.score, now.saturating_sub(aff.updated_at), ARTIST_HALF_POS_DAYS, ARTIST_HALF_NEG_DAYS);
             if s < -0.25 {
                 if let Some(kinds) = crate::dig::artist_families_known(artist) {
@@ -813,16 +850,93 @@ impl TasteModel {
         }
     }
 
-    /// Forgives one track or artist: resets negative affinity, cooldown, and skip counters.
+    /// Clears mirrored negative penalties in `TasteModel` when items are taken back
+    /// from `"Not interested"` (`dig::unpass`), so un-blocking an artist/crate/song does
+    /// not leave them demoted for weeks.
+    pub fn record_unpass(&mut self, removed: &[(u8, String, String)], now: u64) {
+        let lift_tag = |model: &mut Self, tag: &str, delta: f32| {
+            if let Some(e) = model.tags.get_mut(tag) {
+                let decayed = decay_score(e.score, now.saturating_sub(e.updated_at), TAG_HALF_POS_DAYS, TAG_HALF_NEG_DAYS);
+                if decayed < 0.0 {
+                    e.score = (decayed + delta).min(0.0);
+                    e.updated_at = now;
+                }
+            }
+        };
+        for (kind, key, label) in removed {
+            match *kind {
+                1 => {
+                    let norm = crate::lyrics::norm(key);
+                    if let Some(e) = self.artists.get_mut(&norm) {
+                        let decayed = decay_score(e.score, now.saturating_sub(e.updated_at), ARTIST_HALF_POS_DAYS, ARTIST_HALF_NEG_DAYS);
+                        e.score = decayed.max(0.0);
+                        e.cooldown_until = 0;
+                        e.updated_at = now;
+                    }
+                    if let Some(kinds) = crate::dig::artist_families_known(key) {
+                        for (f, w) in kinds.into_iter().enumerate() {
+                            if w > 0.0 {
+                                lift_tag(self, &format!("family:{f}"), 0.10 * w);
+                            }
+                        }
+                    }
+                }
+                2 => {
+                    let tag = format!("crate:{key}");
+                    if let Some(e) = self.tags.get_mut(&tag) {
+                        let decayed = decay_score(e.score, now.saturating_sub(e.updated_at), TAG_HALF_POS_DAYS, TAG_HALF_NEG_DAYS);
+                        e.score = decayed.max(0.0);
+                        e.cooldown_until = 0;
+                        e.updated_at = now;
+                    }
+                    if let Some(cr) = crate::dig::by_name(key) {
+                        lift_tag(self, &format!("family:{}", cr.family), 0.25);
+                    }
+                }
+                0 => {
+                    if let Some((artist, _)) = label.split_once(" - ") {
+                        let norm = crate::lyrics::norm(artist);
+                        if let Some(e) = self.artists.get_mut(&norm) {
+                            let decayed = decay_score(e.score, now.saturating_sub(e.updated_at), ARTIST_HALF_POS_DAYS, ARTIST_HALF_NEG_DAYS);
+                            if decayed < 0.0 {
+                                e.score = (decayed + 0.18).min(0.0);
+                                e.updated_at = now;
+                            }
+                        }
+                        if let Some(kinds) = crate::dig::artist_families_known(artist) {
+                            for (f, w) in kinds.into_iter().enumerate() {
+                                if w > 0.0 {
+                                    lift_tag(self, &format!("family:{f}"), 0.10 * w);
+                                }
+                            }
+                        }
+                    }
+                    let hits = crate::dig::families_in(label);
+                    let total: f32 = hits.iter().sum();
+                    if total > 0.0 {
+                        for (f, h) in hits.into_iter().enumerate() {
+                            if h > 0.0 {
+                                lift_tag(self, &format!("family:{f}"), 0.12 * h / total);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Forgives one track or artist: resets negative affinity, cooldown, and skip counters,
+    /// decaying any existing positive score before advancing `updated_at` so positive
+    /// scores are never artificially inflated.
     pub fn forgive(&mut self, kind: CooledKind, key: &str, now: u64) -> bool {
-        let entry = match kind {
-            CooledKind::Track => self.tracks.get_mut(key),
-            CooledKind::Artist => self.artists.get_mut(key),
+        let (entry, half_pos, half_neg) = match kind {
+            CooledKind::Track => (self.tracks.get_mut(key), TRACK_HALF_POS_DAYS, TRACK_HALF_NEG_DAYS),
+            CooledKind::Artist => (self.artists.get_mut(key), ARTIST_HALF_POS_DAYS, ARTIST_HALF_NEG_DAYS),
         };
         let Some(e) = entry else { return false };
-        if e.score < 0.0 {
-            e.score = 0.0;
-        }
+        let decayed = decay_score(e.score, now.saturating_sub(e.updated_at), half_pos, half_neg);
+        e.score = decayed.max(0.0);
         e.cooldown_until = 0;
         e.skips = 0;
         e.consecutive_skips = 0;
@@ -831,29 +945,40 @@ impl TasteModel {
         true
     }
 
-    /// Resets all negative skip affinities & cooldowns across tracks, artists, and tags.
+    /// Resets all negative skip affinities & cooldowns across tracks, artists, and tags,
+    /// decaying positive scores before advancing `updated_at` (never inflating them).
     /// Does NOT delete `skips.json` (preserving rollback safety).
     pub fn reset_skips(&mut self, now: u64) {
-        for map in [&mut self.tracks, &mut self.artists, &mut self.tags] {
+        let reset_map = |map: &mut HashMap<String, Affinity>, half_pos: f32, half_neg: f32| {
             for e in map.values_mut() {
-                if e.score < 0.0 {
-                    e.score = 0.0;
+                if e.score < 0.0 || e.cooldown_until > 0 || e.skips > 0 || e.consecutive_skips > 0 || e.last_skip_at > 0 {
+                    let decayed = decay_score(e.score, now.saturating_sub(e.updated_at), half_pos, half_neg);
+                    e.score = decayed.max(0.0);
+                    e.cooldown_until = 0;
+                    e.skips = 0;
+                    e.consecutive_skips = 0;
+                    e.last_skip_at = 0;
+                    e.updated_at = now;
                 }
-                e.cooldown_until = 0;
-                e.skips = 0;
-                e.consecutive_skips = 0;
-                e.last_skip_at = 0;
-                e.updated_at = now;
             }
-        }
+        };
+        reset_map(&mut self.tracks, TRACK_HALF_POS_DAYS, TRACK_HALF_NEG_DAYS);
+        reset_map(&mut self.artists, ARTIST_HALF_POS_DAYS, ARTIST_HALF_NEG_DAYS);
+        reset_map(&mut self.tags, TAG_HALF_POS_DAYS, TAG_HALF_NEG_DAYS);
     }
 
-    /// Tracks and artists currently cooled down or below `-0.25` affinity, for the Settings V2
-    /// `"Show / Forgive"` drawer. Library tracks with only a gentle mood breather (`score >= 0`
-    /// and `skips == 0`) are excluded.
-    pub fn cooled_down(&self, now: u64) -> Vec<CooledEntry> {
+    /// Tracks and artists currently cooled down or below `-0.25` affinity, excluding items
+    /// explicitly in `"Not interested"` (`passed`) so they never leak into the `"Forgive"`
+    /// drawer even after decaying above `-0.99`. Library tracks with only a gentle mood
+    /// breather (`score >= 0` and `skips == 0`) are excluded.
+    pub fn cooled_down_excluding(&self, now: u64, passed: &[(u8, String, String)]) -> Vec<CooledEntry> {
+        let passed_artists: HashSet<&str> = passed.iter().filter(|(k, ..)| *k == 1).map(|(_, key, _)| key.as_str()).collect();
+        let passed_songs: HashSet<&str> = passed.iter().filter(|(k, ..)| *k == crate::dig::SONG_AS_NAMED).map(|(_, key, _)| key.as_str()).collect();
         let mut out = Vec::new();
         for (key, a) in &self.tracks {
+            if passed_songs.contains(key.as_str()) {
+                continue;
+            }
             let s = decay_score(a.score, now.saturating_sub(a.updated_at), TRACK_HALF_POS_DAYS, TRACK_HALF_NEG_DAYS);
             let active_cd = a.cooldown_until > now && (s < 0.0 || a.skips > 0);
             if active_cd || s < -0.25 {
@@ -863,10 +988,12 @@ impl TasteModel {
             }
         }
         for (key, a) in &self.artists {
+            if passed_artists.contains(key.as_str()) {
+                continue;
+            }
             let s = decay_score(a.score, now.saturating_sub(a.updated_at), ARTIST_HALF_POS_DAYS, ARTIST_HALF_NEG_DAYS);
             let active_cd = a.cooldown_until > now && (s < 0.0 || a.skips > 0);
-            // Exclude explicitly passed-on artists (`score == -1.0` with `skips == 0`), which live in Not Interested.
-            if (active_cd || s < -0.25) && !(s <= -0.99 && a.skips == 0) {
+            if active_cd || s < -0.25 {
                 let base = self.labels.get(&format!("artist:{key}")).cloned().unwrap_or_else(|| key.clone());
                 let label = format!("{base} (Artist)");
                 let reason = format_reason(a.skips, s, a.cooldown_until, now, ARTIST_HALF_NEG_DAYS);
@@ -875,6 +1002,40 @@ impl TasteModel {
         }
         out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.score.total_cmp(&b.score)));
         out
+    }
+
+    /// Count of cooled-down items without building or sorting display entries.
+    pub fn cooled_down_count_excluding(&self, now: u64, passed: &[(u8, String, String)]) -> usize {
+        let passed_artists: HashSet<&str> = passed.iter().filter(|(k, ..)| *k == 1).map(|(_, key, _)| key.as_str()).collect();
+        let passed_songs: HashSet<&str> = passed.iter().filter(|(k, ..)| *k == crate::dig::SONG_AS_NAMED).map(|(_, key, _)| key.as_str()).collect();
+        let tracks = self
+            .tracks
+            .iter()
+            .filter(|(key, a)| {
+                if passed_songs.contains(key.as_str()) {
+                    return false;
+                }
+                let s = decay_score(a.score, now.saturating_sub(a.updated_at), TRACK_HALF_POS_DAYS, TRACK_HALF_NEG_DAYS);
+                (a.cooldown_until > now && (s < 0.0 || a.skips > 0)) || s < -0.25
+            })
+            .count();
+        let artists = self
+            .artists
+            .iter()
+            .filter(|(key, a)| {
+                if passed_artists.contains(key.as_str()) {
+                    return false;
+                }
+                let s = decay_score(a.score, now.saturating_sub(a.updated_at), ARTIST_HALF_POS_DAYS, ARTIST_HALF_NEG_DAYS);
+                (a.cooldown_until > now && (s < 0.0 || a.skips > 0)) || s < -0.25
+            })
+            .count();
+        tracks + artists
+    }
+
+    #[cfg(test)]
+    pub fn cooled_down(&self, now: u64) -> Vec<CooledEntry> {
+        self.cooled_down_excluding(now, &[])
     }
 
     /// One-time lazy bootstrap from existing `plays`, `taste_seed`, `skips.json`, and optional
@@ -974,7 +1135,7 @@ impl TasteModel {
             if let Some(crate_name) = key.strip_prefix("crate|") {
                 let s = (-0.15 * times as f32 * decay).clamp(-1.0, 0.0);
                 model.tags.insert(format!("crate:{crate_name}"), Affinity { score: s, updated_at: now, skips: times.min(u16::MAX as u32) as u16, ..Default::default() });
-            } else if times >= 3 && today <= on + 90 {
+            } else if times >= 3 && today <= on.saturating_add(90) {
                 let s = (-0.75 * decay).clamp(-1.0, 0.0);
                 model.tracks.insert(
                     key.clone(),
@@ -1031,7 +1192,19 @@ fn format_reason(skips: u16, score: f32, cooldown_until: u64, now: u64, half_neg
 
 // ---- Global persisted store (isolated per test run via `limits::tag().run`) ----
 
+/// Distinct v3 taste model path (`taste-model.json`), kept separate from legacy v2
+/// `taste.json` so rolling back via `Settings -> Older versions` never clobbers v3 data.
 pub(crate) fn taste_file() -> PathBuf {
+    #[cfg(test)]
+    if crate::limits::tag().run != 0 {
+        return crate::config::dir().join(format!("taste-model-{}.json", crate::limits::tag().run));
+    }
+    crate::config::dir().join("taste-model.json")
+}
+
+/// Legacy v2 daily families cache (`taste.json`), read during migration and kept updated
+/// with the v2 `(day, 2u8, [f32; 7])` tuple for rollback compatibility.
+pub(crate) fn legacy_families_file() -> PathBuf {
     #[cfg(test)]
     if crate::limits::tag().run != 0 {
         return crate::config::dir().join(format!("taste-{}.json", crate::limits::tag().run));
@@ -1044,31 +1217,71 @@ fn skips_file() -> PathBuf {
 }
 
 static MODELS: OnceLock<RwLock<HashMap<PathBuf, TasteModel>>> = OnceLock::new();
+static SAVE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static MOOD: OnceLock<Mutex<SessionMood>> = OnceLock::new();
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct CooledCache {
+    key: (PathBuf, u64, u64),
+    count: Option<usize>,
+    list: Option<Vec<CooledEntry>>,
+}
+
+static COOLED_CACHE: OnceLock<Mutex<CooledCache>> = OnceLock::new();
 
 fn models() -> &'static RwLock<HashMap<PathBuf, TasteModel>> {
     MODELS.get_or_init(Default::default)
+}
+
+fn save_lock() -> &'static Mutex<()> {
+    SAVE_LOCK.get_or_init(Default::default)
 }
 
 fn mood() -> &'static Mutex<SessionMood> {
     MOOD.get_or_init(Default::default)
 }
 
-fn load_or_migrate(path: &PathBuf, now: u64) -> TasteModel {
-    let raw = std::fs::read(path).ok();
-    if let Some(bytes) = &raw {
-        if let Ok(m) = serde_json::from_slice::<TasteModel>(bytes) {
+fn cooled_cache() -> &'static Mutex<CooledCache> {
+    COOLED_CACHE.get_or_init(Default::default)
+}
+
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Relaxed)
+}
+
+pub fn bump_generation() {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+fn read_legacy_families(path: &PathBuf) -> Option<(u64, [f32; 7])> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<(u64, u8, [f32; 7])>(&b).ok())
+        .filter(|k| k.1 == 2)
+        .map(|(day, _, w)| (day, w))
+}
+
+fn save_legacy_families(path: &PathBuf, day: u64, weights: [f32; 7]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_vec(&(day, 2u8, weights)) {
+        let _ = crate::config::save(path, json);
+    }
+}
+
+fn load_or_migrate(path: &PathBuf, legacy_path: &PathBuf, now: u64) -> TasteModel {
+    if let Ok(bytes) = std::fs::read(path) {
+        if let Ok(m) = serde_json::from_slice::<TasteModel>(&bytes) {
             if m.version == VERSION {
                 return m;
             }
         }
     }
-    // Preserve v2 daily family weights `(day, 2u8, [f32; 7])` if present in taste.json.
-    let legacy_families = raw
-        .as_deref()
-        .and_then(|b| serde_json::from_slice::<(u64, u8, [f32; 7])>(b).ok())
-        .filter(|k| k.1 == 2)
-        .map(|(day, _, w)| (day, w));
+    // Migrate legacy v2 daily family weights `(day, 2u8, [f32; 7])` from `taste.json`
+    // without overwriting or deleting `taste.json` or `skips.json`.
+    let legacy_families = read_legacy_families(legacy_path);
 
     let plays = crate::stats::shared();
     let seed = crate::stats::taste_seed(60);
@@ -1089,6 +1302,7 @@ fn load_or_migrate(path: &PathBuf, now: u64) -> TasteModel {
 }
 
 fn save_model(path: &PathBuf, model: &TasteModel) {
+    let _io = save_lock().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -1102,7 +1316,7 @@ pub fn read<T>(f: impl FnOnce(&TasteModel) -> T) -> T {
     if let Some(m) = models().read().unwrap_or_else(|e| e.into_inner()).get(&path) {
         return f(m);
     }
-    let loaded = load_or_migrate(&path, crate::now_secs());
+    let loaded = load_or_migrate(&path, &legacy_families_file(), crate::now_secs());
     let mut guard = models().write().unwrap_or_else(|e| e.into_inner());
     // (In tests, many runs create distinct paths; cap cache size so memory stays tiny.)
     if guard.len() >= 16 {
@@ -1114,18 +1328,28 @@ pub fn read<T>(f: impl FnOnce(&TasteModel) -> T) -> T {
 
 pub fn edit<T>(f: impl FnOnce(&mut TasteModel) -> T) -> T {
     let path = taste_file();
+    let legacy_path = legacy_families_file();
     let now = crate::now_secs();
-    let mut guard = models().write().unwrap_or_else(|e| e.into_inner());
-    if !guard.contains_key(&path) {
-        let loaded = load_or_migrate(&path, now);
+    // Ensure model is loaded BEFORE acquiring the write lock if absent, so disk I/O
+    // never runs while holding the shared RwLock.
+    if !models().read().unwrap_or_else(|e| e.into_inner()).contains_key(&path) {
+        let loaded = load_or_migrate(&path, &legacy_path, now);
+        let mut guard = models().write().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= 16 {
             guard.clear();
         }
-        guard.insert(path.clone(), loaded);
+        guard.entry(path.clone()).or_insert(loaded);
     }
-    let model = guard.get_mut(&path).unwrap();
-    let out = f(model);
-    save_model(&path, model);
+    let (out, snapshot) = {
+        let mut guard = models().write().unwrap_or_else(|e| e.into_inner());
+        let model = guard.entry(path.clone()).or_insert_with(TasteModel::new);
+        let out = f(model);
+        let snapshot = model.clone();
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+        (out, snapshot)
+    };
+    // RwLock is released BEFORE serializing & writing to disk!
+    save_model(&path, &snapshot);
     out
 }
 
@@ -1134,6 +1358,7 @@ pub fn edit<T>(f: impl FnOnce(&mut TasteModel) -> T) -> T {
 pub fn invalidate_cache() {
     let path = taste_file();
     models().write().unwrap_or_else(|e| e.into_inner()).remove(&path);
+    bump_generation();
 }
 
 // ---- Cross-platform library index (by URI AND normalized song_key) ----
@@ -1224,15 +1449,18 @@ pub fn in_library(t: &Track) -> bool {
 // ---- Public high-level API ----
 
 pub fn multiplier(t: &Track, now: u64) -> f32 {
-    read(|m| m.multiplier(t, now))
+    let skip_mem = crate::dig::skip_memory_on();
+    read(|m| m.multiplier_with(t, now, skip_mem))
 }
 
 pub fn scores_for(t: &Track, now: u64) -> (f32, f32, f32) {
-    read(|m| m.scores_for(t, now))
+    let skip_mem = crate::dig::skip_memory_on();
+    read(|m| m.scores_for_with(t, now, skip_mem))
 }
 
 pub fn rerank(list: &mut [Track], now: u64) {
-    read(|m| m.rerank(list, now));
+    let skip_mem = crate::dig::skip_memory_on();
+    read(|m| m.rerank_with(list, now, skip_mem));
 }
 
 pub fn skip_times(t: &Track) -> u32 {
@@ -1245,17 +1473,21 @@ pub fn crate_score(name: &str, now: u64) -> f32 {
 }
 
 pub fn family_attenuation(now: u64) -> [f32; 7] {
-    read(|m| m.family_attenuation(now))
+    let skip_mem = crate::dig::skip_memory_on();
+    read(|m| m.family_attenuation_with(now, skip_mem))
 }
 
 pub fn cached_families() -> Option<(u64, [f32; 7])> {
-    read(|m| m.families)
+    read(|m| m.families).or_else(|| read_legacy_families(&legacy_families_file()))
 }
 
 pub fn set_cached_families(day: u64, weights: [f32; 7]) {
     edit(|m| {
         m.families = Some((day, weights));
     });
+    // Also keep legacy v2 `taste.json` up to date so rolling back via Older versions
+    // keeps its daily family cache intact without touching `taste-model.json`.
+    save_legacy_families(&legacy_families_file(), day, weights);
 }
 
 pub fn record_playback(t: &Track, heard_ms: u32, reason: LeaveReason, origin: Origin) {
@@ -1292,8 +1524,57 @@ pub fn record_not_interested(kind: u8, key: &str, label: &str) {
     edit(|m| m.record_not_interested(kind, key, label, now));
 }
 
-pub fn cooled_down(now: u64) -> Vec<CooledEntry> {
-    read(|m| m.cooled_down(now))
+pub fn record_unpass(removed: &[(u8, String, String)]) {
+    if removed.is_empty() {
+        return;
+    }
+    let now = crate::now_secs();
+    edit(|m| m.record_unpass(removed, now));
+}
+
+/// Cached O(1) count of cooled-down tracks & artists (excludes explicit `"Not interested"`),
+/// invalidated whenever `generation()` changes or every 60 seconds.
+pub fn cooled_down_count(now: u64) -> usize {
+    let key = (taste_file(), generation(), now / 60);
+    {
+        let c = cooled_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if c.key == key {
+            if let Some(n) = c.count {
+                return n;
+            }
+        }
+    }
+    let passed = crate::dig::passed();
+    let n = read(|m| m.cooled_down_count_excluding(now, &passed));
+    let mut c = cooled_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if c.key != key {
+        c.key = key;
+        c.list = None;
+    }
+    c.count = Some(n);
+    n
+}
+
+/// Cached sorted list of cooled-down tracks & artists (excludes explicit `"Not interested"`),
+/// rebuilt & sorted ONLY when the Settings drawer is expanded and `generation()` or the
+/// 60-second bucket changed.
+pub fn cooled_down_cached(now: u64) -> Vec<CooledEntry> {
+    let key = (taste_file(), generation(), now / 60);
+    {
+        let c = cooled_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if c.key == key {
+            if let Some(list) = &c.list {
+                return list.clone();
+            }
+        }
+    }
+    let passed = crate::dig::passed();
+    let list = read(|m| m.cooled_down_excluding(now, &passed));
+    let mut c = cooled_cache().lock().unwrap_or_else(|e| e.into_inner());
+    c.key = key;
+    c.count = Some(list.len());
+    c.list = Some(list.clone());
+    list
 }
 
 pub fn forgive(kind: CooledKind, key: &str) {
@@ -1634,5 +1915,151 @@ mod tests {
         assert!(!model.record_playback(&t, 10_000, LeaveReason::NotInterested, Origin::Suggested, false, true, NOW, &mut mood));
         assert_eq!(model.track_score(&t, NOW), 0.0);
         assert!(model.tracks.is_empty());
+    }
+
+    #[test]
+    fn v3_persists_to_taste_model_json_leaving_v2_taste_json_intact_for_rollback() {
+        let run = crate::dig::counts::new_run();
+        crate::limits::with_tag(crate::limits::Tag { run, ..Default::default() }, || {
+            let _ = std::fs::create_dir_all(crate::config::dir());
+            let v3_path = taste_file();
+            let v2_path = legacy_families_file();
+            assert_ne!(v3_path, v2_path);
+            assert!(v3_path.file_name().unwrap().to_string_lossy().starts_with("taste-model-"));
+            assert!(v2_path.file_name().unwrap().to_string_lossy().starts_with("taste-"));
+
+            // Seed a legacy v2 tuple in taste.json (as an older noobify build writes).
+            let day = NOW / DAY_SECS;
+            let legacy_w = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 1.0];
+            std::fs::write(&v2_path, serde_json::to_vec(&(day, 2u8, legacy_w)).unwrap()).unwrap();
+            invalidate_cache();
+
+            // Mutating v3 writes taste-model.json while preserving the v2 tuple in taste.json.
+            let t = song("deezer:rollback1", "Rollback Band", "Rollback Song", 200_000);
+            record_like(&t);
+            assert!(v3_path.exists());
+            let v3_loaded: TasteModel = serde_json::from_slice(&std::fs::read(&v3_path).unwrap()).unwrap();
+            assert_eq!(v3_loaded.version, VERSION);
+            assert_eq!(v3_loaded.families, Some((day, legacy_w)));
+
+            // Legacy taste.json is still a readable v2 tuple for older builds on rollback.
+            let v2_loaded: (u64, u8, [f32; 7]) = serde_json::from_slice(&std::fs::read(&v2_path).unwrap()).unwrap();
+            assert_eq!(v2_loaded, (day, 2u8, legacy_w));
+
+            // Updating families writes BOTH v3 taste-model.json and v2 taste.json.
+            let next_w = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            set_cached_families(day + 1, next_w);
+            let v2_after: (u64, u8, [f32; 7]) = serde_json::from_slice(&std::fs::read(&v2_path).unwrap()).unwrap();
+            assert_eq!(v2_after, (day + 1, 2u8, next_w));
+            let v3_after: TasteModel = serde_json::from_slice(&std::fs::read(&v3_path).unwrap()).unwrap();
+            assert_eq!(v3_after.version, VERSION);
+            assert!(v3_after.tracks.contains_key(&song_key(&t)));
+
+            let _ = std::fs::remove_file(&v3_path);
+            let _ = std::fs::remove_file(&v2_path);
+        });
+    }
+
+    #[test]
+    fn skip_memory_off_immediately_stops_existing_skip_penalties_and_keeps_positive() {
+        let mut model = TasteModel::new();
+        let mut mood = SessionMood::default();
+        let skipped = song("deezer:sm_skip1", "Skip Artist", "Skip Track", 200_000);
+        let loved = song("deezer:sm_love1", "Love Artist", "Love Track", 200_000);
+
+        model.record_playback(&skipped, 4_000, LeaveReason::ManualNext, Origin::Suggested, false, true, NOW, &mut mood);
+        model.record_like(&loved, NOW);
+
+        // With skip_memory ON: skipped track is heavily penalized + cooled down.
+        assert!(model.multiplier_with(&skipped, NOW, true) < 0.1);
+        assert!(model.scores_for_with(&skipped, NOW, true).2 < 0.1);
+        assert!(model.multiplier_with(&loved, NOW, true) > 1.3);
+
+        // Toggle skip_memory OFF: existing skip penalties & cooldowns stop IMMEDIATELY!
+        assert!((model.multiplier_with(&skipped, NOW, false) - 1.0).abs() < 1e-4, "no skip penalty when off");
+        let (ts, as_, cd) = model.scores_for_with(&skipped, NOW, false);
+        assert_eq!((ts, as_, cd), (0.0, 0.0, 1.0));
+        // Positive affinity still boosts when skip_memory is OFF.
+        assert!(model.multiplier_with(&loved, NOW, false) > 1.3);
+        // Rerank with skip_memory OFF preserves original order between neutral & skipped.
+        let neutral = song("deezer:sm_neutral", "Neutral Artist", "Neutral Track", 200_000);
+        let mut list = vec![skipped.clone(), neutral.clone()];
+        model.rerank_with(&mut list, NOW, false);
+        assert_eq!(list[0].uri, skipped.uri);
+    }
+
+    #[test]
+    fn not_interested_artist_never_leaks_into_forgive_drawer_and_unpass_clears_penalty() {
+        let mut model = TasteModel::new();
+        let key = crate::lyrics::norm("Blocked Artist");
+        let passed = vec![(1u8, key.clone(), "Blocked Artist".to_owned())];
+        model.record_not_interested(1, "Blocked Artist", "Blocked Artist", NOW);
+        assert!((model.artist_score(&key, NOW) - (-1.0)).abs() < 1e-4);
+
+        // Advance 15 days so decayed score is ~-0.707 (well above -0.99!): still NEVER leaks into Forgive drawer.
+        let later = NOW + 15 * DAY_SECS;
+        assert!(model.artist_score(&key, later) > -0.90);
+        assert!(model.cooled_down_excluding(later, &passed).is_empty(), "passed artist must never leak into Forgive");
+        assert_eq!(model.cooled_down_count_excluding(later, &passed), 0);
+
+        // Taking back ("unpass") clears the mirrored -1.0 artist penalty immediately.
+        model.record_unpass(&passed, later);
+        assert_eq!(model.artist_score(&key, later), 0.0, "unpass must clear mirrored negative artist penalty");
+
+        // End-to-end check through dig::pass -> cooled_down_cached -> dig::unpass.
+        let run = crate::dig::counts::new_run();
+        crate::limits::with_tag(crate::limits::Tag { run, ..Default::default() }, || {
+            let _ = std::fs::create_dir_all(crate::config::dir());
+            let name = "Unpass Audit Artist 91e2";
+            let k = crate::lyrics::norm(name);
+            let now = crate::now_secs();
+            crate::dig::pass(1, name, name);
+            assert!(read(|m| m.artist_score(&k, now)) < -0.9);
+            assert!(!cooled_down_cached(now).iter().any(|e| e.key == k));
+            crate::dig::unpass(Some(&k));
+            assert_eq!(read(|m| m.artist_score(&k, now)), 0.0, "dig::unpass clears mirrored TasteModel artist penalty");
+            let _ = std::fs::remove_file(taste_file());
+        });
+    }
+
+    #[test]
+    fn cooled_down_cache_tracks_generation_and_positive_scores_never_inflate_on_reset() {
+        let run = crate::dig::counts::new_run();
+        crate::limits::with_tag(crate::limits::Tag { run, ..Default::default() }, || {
+            let _ = std::fs::create_dir_all(crate::config::dir());
+            let now = crate::now_secs();
+            let g0 = generation();
+            let t = song("deezer:cache1", "Cache Band", "Cache Song", 200_000);
+            let old_pos = song("deezer:pos1", "Pos Band", "Pos Song", 200_000);
+            edit(|m| {
+                // Positive track updated 45 days ago (+0.80 -> decayed to +0.40 now), with a skip counter.
+                m.tracks.insert(
+                    song_key(&old_pos),
+                    Affinity { score: 0.80, updated_at: now - 45 * DAY_SECS, skips: 1, ..Default::default() },
+                );
+                let mut mood = SessionMood::default();
+                m.record_playback(&t, 4_000, LeaveReason::ManualNext, Origin::Suggested, false, true, now, &mut mood);
+            });
+            let g1 = generation();
+            assert!(g1 > g0);
+            assert_eq!(cooled_down_count(now), 1);
+            assert_eq!(cooled_down_cached(now).len(), 1);
+
+            // Reset skips clears the skipped track AND decays (never inflates) the 45-day-old positive score.
+            reset_skips();
+            assert!(generation() > g1);
+            assert_eq!(cooled_down_count(now), 0);
+            assert!(cooled_down_cached(now).is_empty());
+            let pos_after = read(|m| m.track_score(&old_pos, now));
+            assert!((pos_after - 0.40).abs() < 0.02, "positive score must decay rather than inflate: {pos_after}");
+
+            // Migration saturating_add guard against u64::MAX day values.
+            let mut extreme = HashMap::new();
+            extreme.insert("artist|extreme".to_owned(), (3u32, u64::MAX - 10));
+            let migrated = TasteModel::migrate_from(&[], &[], &extreme, None, now);
+            assert!(migrated.tracks.contains_key("artist|extreme"));
+
+            let _ = std::fs::remove_file(taste_file());
+        });
     }
 }

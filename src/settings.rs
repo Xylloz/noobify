@@ -1423,15 +1423,16 @@ impl App {
         }
         if f.shows(Row::Skips) {
             let e = entry(Row::Skips);
-            let cooled = crate::taste::cooled_down(crate::now_secs());
+            let now = crate::now_secs();
+            let count = crate::taste::cooled_down_count(now);
             let mut open = false;
             row(ui, e.title, e.about, |ui| {
                 if switch(ui, cfg.skip_memory) {
                     dig::set_skip_memory(!cfg.skip_memory);
                     config::update(|c| c.skip_memory = !cfg.skip_memory);
                 }
-                if !cooled.is_empty() {
-                    open = chip(ui, &format!("{} cooled down · Show", cooled.len()), self.unfolded == Unfolded::Skips);
+                if count > 0 {
+                    open = chip(ui, &format!("{count} cooled down · Show"), self.unfolded == Unfolded::Skips);
                     if chip(ui, "Reset", false) {
                         dig::forget_skips();
                     }
@@ -1440,7 +1441,8 @@ impl App {
             if open {
                 self.unfold(Unfolded::Skips);
             }
-            if self.unfolded == Unfolded::Skips && !cooled.is_empty() {
+            if self.unfolded == Unfolded::Skips && count > 0 {
+                let cooled = crate::taste::cooled_down_cached(now);
                 let p = theme::pal();
                 let mut forgive_one: Option<(crate::taste::CooledKind, String)> = None;
                 let mut forgive_all = false;

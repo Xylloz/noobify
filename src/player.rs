@@ -136,17 +136,51 @@ impl State {
         }
     }
 
-    fn accrue_heard(&mut self) {
+    fn accrue_heard_at(&mut self, now: Instant) {
         if self.playing && !self.loading {
-            let extra = self.pos_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
+            let extra = now.saturating_duration_since(self.pos_at).as_millis().min(u32::MAX as u128) as u32;
             self.heard_ms = self.heard_ms.saturating_add(extra);
         }
     }
 
-    fn heard_ms_now(&self) -> u32 {
-        let extra = if self.playing && !self.loading { self.pos_at.elapsed().as_millis().min(u32::MAX as u128) as u32 } else { 0 };
+    fn accrue_heard(&mut self) {
+        self.accrue_heard_at(Instant::now());
+    }
+
+    fn heard_ms_at(&self, now: Instant) -> u32 {
+        let extra = if self.playing && !self.loading { now.saturating_duration_since(self.pos_at).as_millis().min(u32::MAX as u128) as u32 } else { 0 };
         let total = self.heard_ms.saturating_add(extra);
         if total == 0 && !self.playing { self.pos_ms } else { total }
+    }
+
+    fn heard_ms_now(&self) -> u32 {
+        self.heard_ms_at(Instant::now())
+    }
+
+    /// Updates `(playing, loading)` and position while accruing elapsed playback time
+    /// BEFORE flipping `playing`/`loading`, so load/pause idle time never leaks into
+    /// `heard_ms` and pre-pause playback time is never dropped.
+    fn set_playing_at(&mut self, playing: bool, loading: bool, ms: u32, now: Instant) {
+        self.accrue_heard_at(now);
+        self.playing = playing;
+        self.loading = loading;
+        self.pos_ms = ms;
+        self.pos_at = now;
+    }
+
+    fn set_playing(&mut self, playing: bool, loading: bool, ms: u32) {
+        self.set_playing_at(playing, loading, ms, Instant::now());
+    }
+
+    /// Marks the queue as ended naturally after `advance(true)` already recorded `AutoEnd`:
+    /// clears `heard_ms` so a later `play_tracks`/`jump` cannot double-count the finished song.
+    fn mark_ended(&mut self) {
+        self.playing = false;
+        self.loading = false;
+        self.ended = true;
+        self.pos_ms = 0;
+        self.pos_at = Instant::now();
+        self.heard_ms = 0;
     }
 
     fn set_pos(&mut self, ms: u32) {
@@ -164,6 +198,7 @@ impl State {
             self.mine.remove(&t.uri);
         }
         self.index = Some(i);
+        self.ended = false;
         self.pos_ms = 0;
         self.pos_at = Instant::now();
         self.heard_ms = 0;
@@ -984,7 +1019,12 @@ impl State {
     }
 
     /// Records a direct-pick leave (`DirectPick`) when the listener clicks another track.
+    /// Returns `None` if the queue already ended naturally (`self.ended`) so a finished
+    /// song is never double-counted or penalized as an early skip.
     fn direct_leave(&self) -> Option<(Track, u32, crate::taste::Origin)> {
+        if self.ended {
+            return None;
+        }
         let t = self.current()?.clone();
         let heard_ms = self.heard_ms_now();
         (heard_ms >= 1_500).then(|| (t.clone(), heard_ms, self.origin_of(&t)))
@@ -1066,7 +1106,10 @@ impl State {
                 self.select(i);
                 true
             }
-            None => false,
+            None => {
+                self.heard_ms = 0;
+                false
+            }
         }
     }
 
@@ -2927,10 +2970,10 @@ impl Engine {
         let mut s = state.locked();
         match ev {
             youtube::Event::Playing(ms) => {
-                (s.playing, s.loading, s.slow) = (true, false, None);
+                s.set_playing(true, false, ms);
+                s.slow = None;
                 self.waiting = None;
                 self.failures = 0;
-                s.set_pos(ms);
                 // A song started from a cover comes without its length: the audio
                 // itself says how long it is, as soon as enough of it is here.
                 if let Some(track) = s.current().filter(|t| t.duration_ms == 0).cloned() {
@@ -2973,8 +3016,8 @@ impl Engine {
                 }
             }
             youtube::Event::Paused(ms) => {
-                s.playing = false;
-                s.set_pos(ms);
+                let loading = s.loading;
+                s.set_playing(false, loading, ms);
                 // Paused before it started: held at its start for a listening party, and
                 // ready (still getting ready, as far as the screen goes, till it starts).
                 if s.loading
@@ -2987,8 +3030,7 @@ impl Engine {
                 if s.advance(true) {
                     load_current(&self.tx, &self.loads);
                 } else {
-                    (s.playing, s.loading, s.ended) = (false, false, true);
-                    s.set_pos(0);
+                    s.mark_ended();
                 }
             }
             // (Offline, a song that couldn't start, needing the internet, is passed over
@@ -3362,26 +3404,34 @@ impl Engine {
         let elsewhere = refused_song.as_ref().is_some_and(|t| youtube::source_for(t, true).is_some());
         let mut s = self.state.locked();
         match ev {
-            PlayerEvent::Loading { .. } => s.loading = true,
+            PlayerEvent::Loading { .. } => {
+                s.accrue_heard();
+                s.loading = true;
+                s.pos_at = Instant::now();
+            }
             PlayerEvent::Playing { position_ms, .. } => {
                 self.streamed = true;
                 self.failures = 0;
-                s.playing = true;
-                (s.loading, s.slow, self.waiting) = (false, None, None);
-                s.set_pos(position_ms);
+                self.waiting = None;
+                s.slow = None;
+                s.set_playing(true, false, position_ms);
             }
             PlayerEvent::Paused { position_ms, .. } => {
-                s.playing = false;
                 // (Held at its start for a listening party: ready, and getting ready still
                 // as far as the screen goes, till it starts. See `along::hold_start`.)
                 let held = s.loading && s.current().is_some_and(|t| crate::along::primed(&t.uri));
-                (s.loading, s.slow, self.waiting) = (held, None, None);
-                s.set_pos(position_ms);
+                s.slow = None;
+                self.waiting = None;
+                s.set_playing(false, held, position_ms);
             }
             PlayerEvent::Seeked { position_ms, .. }
             | PlayerEvent::PositionCorrection { position_ms, .. }
             | PlayerEvent::PositionChanged { position_ms, .. } => s.set_pos(position_ms),
-            PlayerEvent::Stopped { .. } => s.playing = false,
+            PlayerEvent::Stopped { .. } => {
+                s.accrue_heard();
+                s.playing = false;
+                s.pos_at = Instant::now();
+            }
             PlayerEvent::TrackChanged { audio_item } => {
                 // Radio tracks arrive without a length.
                 if let Some(t) = s.index.and_then(|i| s.queue.get_mut(i)).filter(|t| t.uri == audio_item.uri) {
@@ -3415,11 +3465,7 @@ impl Engine {
                 if more {
                     load_current(&self.tx, &self.loads);
                 } else {
-                    let mut s = self.state.locked();
-                    s.playing = false;
-                    s.loading = false;
-                    s.ended = true;
-                    s.set_pos(0);
+                    self.state.locked().mark_ended();
                 }
                 if unavailable {
                     let mut s = self.state.locked();
@@ -4286,6 +4332,49 @@ mod tests {
         assert!(model.track_score(&removed, 1_750_000_000) < -0.3);
         assert!(model.track_cooldown(&removed, 1_750_000_000) < 0.1);
         assert!(model.tag_score("modifier:slowed", 1_750_000_000) < -0.2);
+    }
+
+    #[test]
+    fn heard_ms_excludes_load_and_pause_and_preserves_pre_pause_playback() {
+        use std::time::Duration;
+        let mut s = state(2);
+        s.queue[0].duration_ms = 200_000;
+        let t0 = Instant::now();
+        // Start loading at t=0.
+        s.select(0);
+        s.pos_at = t0;
+        // Loading takes 30s -> starts playing at t=30s (0s load time should leak).
+        let t_play1 = t0 + Duration::from_secs(30);
+        s.set_playing_at(true, false, 0, t_play1);
+        assert_eq!(s.heard_ms, 0, "load duration must not count as heard");
+        // Plays for 45s -> paused at t=75s (pre-pause 45s must be preserved).
+        let t_pause = t_play1 + Duration::from_secs(45);
+        s.set_playing_at(false, false, 45_000, t_pause);
+        assert_eq!(s.heard_ms, 45_000, "pre-pause playback must not be dropped");
+        // Stays paused for 10 minutes -> resumes playing at t=675s (pause duration must not leak).
+        let t_play2 = t_pause + Duration::from_secs(600);
+        s.set_playing_at(true, false, 45_000, t_play2);
+        assert_eq!(s.heard_ms, 45_000, "10-minute pause must not leak into heard_ms");
+        // Plays 1 more second -> leaves at t=676s.
+        let t_leave = t_play2 + Duration::from_secs(1);
+        assert_eq!(s.heard_ms_at(t_leave), 46_000, "only real playing time (45s + 1s) counted");
+    }
+
+    #[test]
+    fn queue_end_clears_heard_ms_and_prevents_direct_leave_double_count() {
+        let mut s = state(1);
+        s.queue[0] = Track { uri: "deezer:endtest1".into(), name: "Finale".into(), artists: "Artist".into(), duration_ms: 200_000, ..Default::default() };
+        s.heard_ms = 195_000;
+        s.pos_ms = 195_000;
+        // Natural end on the last track of the queue returns false and clears heard_ms.
+        assert!(!s.advance(true));
+        assert_eq!(s.heard_ms, 0);
+        s.mark_ended();
+        assert!(s.ended);
+        assert!(s.direct_leave().is_none(), "direct_leave must return None after queue ended");
+        // Even if pos_ms were non-zero while ended, direct_leave still returns None.
+        s.pos_ms = 5_000;
+        assert!(s.direct_leave().is_none(), "ended track cannot trigger false early skip on later play/jump");
     }
 
     /// Offline, the listener's own files play: a queue of them goes on past a song cut

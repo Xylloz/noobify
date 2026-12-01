@@ -541,6 +541,7 @@ fn set_passed(list: Vec<(u8, String, String)>) {
         let _ = crate::config::save(passed_file(), json);
     }
     *PASSED.write().unwrap() = Some(list);
+    crate::taste::bump_generation();
 }
 
 /// A song turned down, by its artist and title boiled down (`song_key`), so the same
@@ -670,9 +671,15 @@ pub fn like_crate(name: &str, on: bool) {
 }
 
 /// Takes one of those back (all of them when `key` is None), a song with its entry by
-/// artist and title (see `SONG_AS_NAMED`).
+/// artist and title (see `SONG_AS_NAMED`), and clears any mirrored negative penalty in
+/// `TasteModel` so un-blocking an artist/crate/song recovers immediately.
 pub fn unpass(key: Option<&str>) {
-    set_passed(unpassed(passed(), key));
+    let before = passed();
+    let after = unpassed(before.clone(), key);
+    let removed: Vec<(u8, String, String)> = before.into_iter().filter(|e| !after.contains(e)).collect();
+    set_passed(after);
+    crate::taste::record_unpass(&removed);
+    crate::taste::bump_generation();
 }
 
 /// `list` less what `unpass` takes back.
@@ -744,6 +751,7 @@ fn skip_memory() -> bool {
 
 pub fn set_skip_memory(on: bool) {
     SKIP_MEMORY.store(on as u8, std::sync::atomic::Ordering::Relaxed);
+    crate::taste::bump_generation();
 }
 
 /// Whether a crate's continuous taste affinity has stepped back below `-0.45`: such a
@@ -1308,7 +1316,7 @@ fn dig_junk(title: &str) -> bool {
     ];
     const EDIT_JUNK: [&str; 5] = ["slowed", "tiktok", "capcut", "amv", "status"];
     let clean = title.replace("radio edit", "");
-    WORDS.iter().any(|w| clean.contains(w)) || (said(&clean, "edit") > 0 && EDIT_JUNK.iter().any(|w| clean.contains(w)))
+    WORDS.iter().any(|w| clean.contains(w)) || ((said(&clean, "edit") > 0 || said(&clean, "edits") > 0) && EDIT_JUNK.iter().any(|w| clean.contains(w)))
 }
 
 /// The next songs after `cur`, staying with what was asked for: more by the same
@@ -2011,6 +2019,8 @@ mod tests {
             "Song Name AMV Edit",
             "WhatsApp Status Edit Song",
             "Song Name Slowed Edit",
+            "Best TikTok Edits 2025",
+            "Anime AMV Edits Compilation",
         ] {
             assert!(super::dig_junk(&junk.to_lowercase()), "{junk}");
         }
@@ -2474,6 +2484,7 @@ pub(crate) mod counts {
             std::fs::write(crate::stats::file_for_tests(), log).unwrap();
             std::fs::write(profile_file("places.json"), serde_json::to_vec(&(day(), 2u8, [0.0f32; 10])).unwrap()).unwrap();
             let _ = std::fs::remove_file(profile_file("taste.json"));
+            let _ = std::fs::remove_file(crate::taste::taste_file());
             if taste_days_ago > 0 {
                 let mut was = [0.0f32; 7];
                 was[1] = 1.0;
