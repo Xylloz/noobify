@@ -34,7 +34,7 @@
 //! only a still cover (`moving`). What was found, "none" included, is noted beside the
 //! song's audio in the bank and asked once.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use crate::youtube::Spend;
 use std::io::Read;
 use std::process::Stdio;
@@ -225,11 +225,15 @@ impl SyncClock {
         let own = picture.is_some_and(|p| p.own);
         match (picture, voiced) {
             (Some(p), Some(_)) if !p.own => {
-                let song_pos_ms = p.song_at(raw_pos_ms);
+                let place = p.song_at_checked(raw_pos_ms, song_len_ms);
+                let song_pos_ms = match place {
+                    SongPlace::At(pos_ms) => pos_ms,
+                    SongPlace::Unplaced(_) => p.song_at(raw_pos_ms),
+                };
                 let lyrics = if lyrics_on_video {
                     LyricClock::Video { pos_ms: raw_pos_ms }
                 } else {
-                    match p.song_at_checked(raw_pos_ms, song_len_ms) {
+                    match place {
                         SongPlace::At(pos_ms) => LyricClock::Record { pos_ms, unplaced: false, reason: None },
                         SongPlace::Unplaced(kind) => LyricClock::Record { pos_ms: song_pos_ms, unplaced: true, reason: Some(kind) },
                     }
@@ -1529,6 +1533,10 @@ pub struct Retries {
     /// Previously known `Picture` kept visible while a background `due_again` re-check
     /// runs, so the UI never drops to `None` while waiting.
     fallback: HashMap<String, Picture>,
+    /// URIs whose synchronous disk-note hydration check has already been attempted this
+    /// session (reset on `forget`), preventing per-frame disk reads while `holding`
+    /// keeps `look` at `Look::Wait(None)` with no entry in `songs`.
+    hydrated: HashSet<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1628,17 +1636,24 @@ impl Retries {
     /// Settles `uri`'s video as `picture` for now, whatever was known.
     pub fn set(&mut self, uri: &str, picture: Option<Picture>) {
         self.fallback.remove(uri);
+        self.hydrated.insert(uri.to_owned());
         self.songs.insert(uri.to_owned(), Asked::Known(picture));
     }
 
-    /// Whether `uri` already has a session entry (settled, in-flight, waiting, or
-    /// seeded with a known disk picture), so callers don't re-read disk notes every frame.
-    pub fn known_or_asking(&self, uri: &str) -> bool {
-        self.songs.contains_key(uri) || self.fallback.contains_key(uri)
+    /// Marks synchronous disk-note hydration as attempted for `uri`, returning `true`
+    /// only on the first attempt (until `forget(uri)` resets it, e.g. on rematch), and
+    /// `false` if `uri` already has a session entry. Prevents per-frame disk reads when
+    /// `holding` keeps `look` at `Look::Wait(None)` with no disk note present.
+    pub fn try_hydrate(&mut self, uri: &str) -> bool {
+        if self.songs.contains_key(uri) || self.fallback.contains_key(uri) {
+            return false;
+        }
+        self.hydrated.insert(uri.to_owned())
     }
 
     /// Keeps `picture` visible while a background `due_again` lookup runs for `uri`.
     pub fn keep_while_asking(&mut self, uri: &str, picture: Picture) {
+        self.hydrated.insert(uri.to_owned());
         self.fallback.insert(uri.to_owned(), picture);
     }
 
@@ -1647,6 +1662,7 @@ impl Retries {
         self.songs.remove(uri);
         self.unsure.remove(uri);
         self.fallback.remove(uri);
+        self.hydrated.remove(uri);
     }
 
     /// `look`, for a window drawn again and again: the picture known for `uri` now, and
@@ -1817,14 +1833,16 @@ pub fn find_picture(track: &Track, spend: Spend, say: &mut dyn FnMut(String)) ->
         if let Some(known) = noted(&read, &from) {
             let old = due_again(&read, &from).filter(|_| looks_again(spend, SHOWING.load(Ordering::Relaxed), crate::youtube::checks_left_for(Spend::Listed)) && AGAIN.get(&from).is_none());
             if let Some(old) = old {
-                if let Some(audio) = crate::youtube::banked_within(track, 90) {
-                    AGAIN.keep(&from, ());
-                    say(format!("{}: noted before a cut could be told, compared again", old.id));
-                    let song = crate::youtube::decode_mono(&audio, 0, 1200, RATE);
-                    if let Some(found) = compared_again(&old, &song, &mut sound_of, say) {
-                        let _ = crate::config::save(&note, note_of(&from, Some(&found)));
-                        return Found::Video(found);
-                    }
+                let Some(audio) = crate::youtube::banked_within(track, 90) else {
+                    say(format!("the audio of {title} did not come: waiting to compare {} again", old.id));
+                    return Found::Unsure;
+                };
+                AGAIN.keep(&from, ());
+                say(format!("{}: noted before a cut could be told, compared again", old.id));
+                let song = crate::youtube::decode_mono(&audio, 0, 1200, RATE);
+                if let Some(found) = compared_again(&old, &song, &mut sound_of, say) {
+                    let _ = crate::config::save(&note, note_of(&from, Some(&found)));
+                    return Found::Video(found);
                 }
             }
             return tried(known, true);
@@ -3726,6 +3744,13 @@ mod tests {
         let mv_vid_audio = crate::lyrics::audio_heard(&track, rescue_sync.lyrics.offset_voiced(Some("vid")));
         assert_eq!(rec_audio, mv_rec_audio, "record lyric offset key must carry across Song <-> MV swaps");
         assert_eq!(mv_vid_audio, "vid");
+
+        // 5. Empty-`pieces` non-own picture derives `song_pos_ms` and `lyrics.pos_ms()`
+        // identically from `song_at_checked` (`raw_pos_ms`), never diverging to `0`.
+        let empty = picture(Vec::new());
+        let empty_sync = SyncClock::derive(25_000, 180_000, Some(&empty), nudged, Some("vid"), false);
+        assert_eq!(empty_sync.song_pos_ms, 25_000);
+        assert_eq!(empty_sync.lyrics, LyricClock::Record { pos_ms: 25_000, unplaced: false, reason: None });
     }
 
     /// While `due_again` re-checks a disk-noted picture in the background, `Retries` keeps
@@ -3739,7 +3764,7 @@ mod tests {
         let updated = Picture { off: vec![(60_000, 90_000)], ..picture(vec![(0, 0), (90_000, -30_000)]) };
 
         r.keep_while_asking(uri, old.clone());
-        assert!(r.known_or_asking(uri));
+        assert!(!r.try_hydrate(uri));
         // Even while YouTube is holding extras, the existing disk picture stays visible.
         let (shown, _) = r.want(uri, t0, true, || true, || panic!("must not start while holding"));
         assert_eq!(shown, Some(old.clone()));
@@ -3756,5 +3781,31 @@ mod tests {
         r.answered(uri, Found::Video(updated.clone()), t0 + Duration::from_secs(31), false);
         let (shown, _) = r.want(uri, t0 + Duration::from_secs(32), false, || true, || {});
         assert_eq!(shown, Some(updated));
+    }
+
+    /// When `holding` leaves a URI uninserted in `songs` (`Look::Wait(None)`) and no disk
+    /// note exists, `Retries::try_hydrate` must fire at most once per URI across frames
+    /// (preventing per-frame disk reads) and reset cleanly on `forget(uri)` for rematch.
+    #[test]
+    fn retries_hydrates_at_most_once_while_holding_and_resets_on_forget() {
+        let mut r = Retries::default();
+        let t0 = Instant::now();
+        let uri = "spotify:track:holding_no_note";
+        let mut disk_reads = 0usize;
+
+        // Simulate 10 consecutive UI frames while `holding == true` and no disk note exists.
+        for frame in 0..10 {
+            if r.try_hydrate(uri) {
+                disk_reads += 1;
+            }
+            let (pic, after) = r.want(uri, t0 + Duration::from_millis(frame * 16), true, || true, || panic!("must not start while holding"));
+            assert_eq!((pic, after), (None, None));
+        }
+        assert_eq!(disk_reads, 1, "disk note must be checked at most once while holding");
+
+        // After a rematch (`forget`), hydration is allowed once again for the new version.
+        r.forget(uri);
+        assert!(r.try_hydrate(uri));
+        assert!(!r.try_hydrate(uri));
     }
 }

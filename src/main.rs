@@ -4830,7 +4830,7 @@ impl App {
         // (pure local read: zero network, zero `banked_within` wait) so MV audio never
         // runs a raw video clock against record lyrics while async lookup runs. If the
         // note is `due_again`, keep showing the existing picture while re-checking.
-        if !self.video_kind.known_or_asking(&track.uri)
+        if self.video_kind.try_hydrate(&track.uri)
             && let Some(picture) = video::known_picture(track)
         {
             if video::known_picture_due(track) {
