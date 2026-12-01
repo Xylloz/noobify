@@ -281,6 +281,21 @@ impl TasteModel {
         Self { version: VERSION, ..Default::default() }
     }
 
+    /// The decayed share of listening by source (records, YouTube uploads, SoundCloud)
+    /// as of `now`, without changing the model: what `blend::upload_budget` reads.
+    pub fn source_taste(&self, now: u64) -> SourceTaste {
+        let mut s = self.sources;
+        s.decay_to(now);
+        s
+    }
+
+    /// Whether `t` (or its artist) is inside a soft cooldown's hard window right now
+    /// (see `cooldown_multiplier`): blended uploads skip it until the cooldown ends.
+    /// Honours the skip-memory switch, as `multiplier_with` does.
+    pub fn cooling(&self, t: &Track, now: u64, skip_memory: bool) -> bool {
+        skip_memory && self.track_cooldown(t, now).min(self.artist_cooldown_for(t, now)) <= 0.05
+    }
+
     pub fn track_score(&self, t: &Track, now: u64) -> f32 {
         let key = song_key(t);
         self.tracks.get(&key).map_or(0.0, |a| decay_score(a.score, now.saturating_sub(a.updated_at), TRACK_HALF_POS_DAYS, TRACK_HALF_NEG_DAYS))
@@ -1456,6 +1471,15 @@ pub fn multiplier(t: &Track, now: u64) -> f32 {
 pub fn scores_for(t: &Track, now: u64) -> (f32, f32, f32) {
     let skip_mem = crate::dig::skip_memory_on();
     read(|m| m.scores_for_with(t, now, skip_mem))
+}
+
+pub fn source_taste(now: u64) -> SourceTaste {
+    read(|m| m.source_taste(now))
+}
+
+pub fn cooling(t: &Track, now: u64) -> bool {
+    let skip_mem = crate::dig::skip_memory_on();
+    read(|m| m.cooling(t, now, skip_mem))
 }
 
 pub fn rerank(list: &mut [Track], now: u64) {

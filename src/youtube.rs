@@ -455,6 +455,12 @@ pub fn sound_search(query: &str, count: usize) -> Vec<(Track, u64)> {
     })
 }
 
+/// `sound_search`'s answer as it was kept on disk, however old, or nothing: never
+/// asks SoundCloud (or anyone). For blending what was already found (see `blend`).
+pub(crate) fn sound_search_kept(query: &str, count: usize) -> Vec<(Track, u64)> {
+    std::fs::read(kept_file(&format!("search {count} {query}"))).ok().and_then(|b| serde_json::from_slice::<(u64, Vec<(Track, u64)>)>(&b).ok()).map(|(_, found)| found).unwrap_or_default()
+}
+
 /// The key SoundCloud's own site uses for its API, read from its scripts: kept in
 /// memory and on disk, and read again when SoundCloud stops taking it.
 static SOUND_KEY: Mutex<Option<String>> = Mutex::new(None);
@@ -1431,6 +1437,18 @@ fn video_id(t: &Track) -> String {
     t.uri.trim_start_matches("youtube:").to_owned()
 }
 
+/// What YouTube already said of this video, as kept in `music.json`: never asks, so
+/// never spends a player check, and never writes. None for a video not asked about.
+/// (Everything on SoundCloud is sound.) For blending uploads (see `blend`), which
+/// leave out only what YouTube said isn't music, as the music filter does.
+pub fn filed_known(id: &str) -> Option<bool> {
+    if id.starts_with("soundcloud:") {
+        return Some(true);
+    }
+    let mut all = MUSIC.lock().unwrap();
+    all.get_or_insert_with(|| std::fs::read(music_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()).get(id).copied()
+}
+
 /// These videos without the ones that are not music.
 pub fn music_only(tracks: Vec<Track>) -> Vec<Track> {
     let music = music_among(&tracks.iter().map(video_id).collect::<Vec<_>>());
@@ -1727,22 +1745,48 @@ fn home_shelves_now(seeds: &[Track]) -> HomeShelves {
         }
         out
     };
+    let cap = crate::blend::home_cap();
+    let allowed_mods: Vec<&'static str> = seeds.iter().flat_map(crate::dig::track_modifiers).collect();
+    let regional = crate::dig::regional_ok();
+    let heard_songs: Vec<Track> = seeds.iter().chain(&saved).cloned().collect();
     crate::pool::scope(|s| {
         let mixes: Vec<_> = seeds.iter().take(5).map(|seed| s.spawn(|| music_only(video_of(seed).map(|id| mix(&id)).unwrap_or_default()))).collect();
         let long: Vec<_> = subjects.iter().take(5).map(|about| s.spawn(move || long_mixes(about))).collect();
         let lists: Vec<_> = subjects.iter().map(|about| s.spawn(move || playlists(about))).collect();
         let more = s.spawn(|| more_like(&saved).map(|last| (last.name.clone(), music_only(mix(last.uri.trim_start_matches("youtube:"))))));
+        // What blending may add (see `blend`): SoundCloud's finds around the artist
+        // played last (one search, no YouTube at all), and live takes, unreleased cuts
+        // and remixes of artists just played that YouTube already said are music.
+        let sound = s.spawn(|| match (cap, seeds.first()) {
+            (1.., Some(seed)) => crate::blend::home_sound(seed, &heard_songs, &allowed_mods, regional),
+            _ => Vec::new(),
+        });
         let mixes: Vec<Vec<Track>> = mixes.into_iter().map(|j| j.join().unwrap_or_default()).collect();
-        // The mixes take turns; one song per artist, and none by artists just played.
+        // The mixes take turns; one song per artist, and none by artists just played
+        // but the few versions blending lets in.
         let mut artists = std::collections::HashSet::new();
         let mut finds = Vec::new();
+        let mut blended = 0;
         for i in 0..mixes.iter().map(Vec::len).max().unwrap_or(0) {
             for t in mixes.iter().filter_map(|m| m.get(i)) {
-                if !is_saved(t) && !known(t) && artists.insert(lead(t)) && finds.len() < 24 {
+                if is_saved(t) || finds.len() >= 24 {
+                    continue;
+                }
+                let relaxed = known(t) && blended < cap && crate::blend::home_relaxed(t, &allowed_mods, regional);
+                if (!known(t) || relaxed) && artists.insert(lead(t)) {
+                    blended += usize::from(relaxed);
                     finds.push(video_card(t));
                 }
             }
         }
+        // SoundCloud's finds, spread through the shelf, within what is left of the cap.
+        for (k, t) in sound.join().unwrap_or_default().into_iter().take(cap.saturating_sub(blended)).enumerate() {
+            let card = video_card(&t);
+            if !finds.iter().any(|f: &Card| f.id == card.id) {
+                finds.insert((2 + k * 6).min(finds.len()), card);
+            }
+        }
+        finds.truncate(24);
         let saved_shelf = more.join().ok().flatten().map(|(name, songs)| {
             let cards: Vec<Card> = songs.iter().filter(|t| !is_saved(t) && !finds.iter().any(|f| f.id == video_card(t).id)).take(20).map(video_card).collect();
             (topic_of(&name), cards)

@@ -3128,7 +3128,9 @@ impl Engine {
                 }
                 let spotify = station.map_or_else(Vec::new, |(session, runtime)| runtime.block_on(async { tokio::time::timeout(META_WITHIN, Self::radio(&session, &cur.uri)).await }).ok().and_then(Result::ok).unwrap_or_default());
                 let similar = crate::dig::similar_for(&cur, |_| spotify);
-                crate::dig::radio(&cur, similar)
+                // The listener's share of YouTube and SoundCloud uploads, at no player
+                // check (see `blend`).
+                crate::blend::blend(&cur, crate::dig::radio(&cur, similar), crate::blend::Surface::Autoplay, &|_| false)
             }))
             .unwrap_or_default();
             // (Asked before the player's state is locked: see `along::share_playing`.)

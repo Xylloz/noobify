@@ -448,6 +448,11 @@ pub trait Sources: Sync {
     fn around(&self, t: &Track, turn: usize) -> (Vec<Track>, Vec<Track>);
     /// What the listener turned down, or skips every time.
     fn unwanted(&self, t: &Track) -> bool;
+    /// The YouTube video a song's audio came from, as the song bank says (no request):
+    /// what plays after a song from elsewhere is then asked of it without a search.
+    fn matched(&self, _t: &Track) -> Option<String> {
+        None
+    }
 }
 
 /// The real sources.
@@ -483,6 +488,9 @@ impl Sources for Web {
     }
     fn unwanted(&self, t: &Track) -> bool {
         crate::dig::unwanted(t)
+    }
+    fn matched(&self, t: &Track) -> Option<String> {
+        crate::youtube::matched_id(t).filter(|id| !id.starts_with("soundcloud:"))
     }
 }
 
@@ -555,7 +563,10 @@ fn gather_with_mods(src: &impl Sources, seed: &Track, extra_mods: &[&str], stati
     // it) or none, as the one alone would find nothing to play.
     let sound = crate::youtube::is_sound(&seed.uri);
     let video = crate::youtube::is_video(&seed.uri);
-    let after_asked = sound || asks.take_n(if video { 1 } else { 2 });
+    // A song from elsewhere played here before: the video its audio came from is
+    // known, so what plays after it takes one ask, not a search first.
+    let matched = if sound || video { None } else { src.matched(seed) };
+    let after_asked = sound || asks.take_n(if video || matched.is_some() { 1 } else { 2 });
     let (listeners, after, catalogue, (own, adjacent), spotify) = crate::pool::scope(|s| {
         let listeners = s.spawn(|| {
             let pairs = src.similar_tracks(&artist, &title);
@@ -597,6 +608,9 @@ fn gather_with_mods(src: &impl Sources, seed: &Track, extra_mods: &[&str], stati
             if sound || video {
                 return src.after(seed);
             }
+            if let Some(id) = &matched {
+                return src.after(&Track { uri: format!("youtube:{id}"), ..seed.clone() });
+            }
             // A song from elsewhere: what YouTube plays after its upload.
             let upload = src.search(&format!("{artist} {title}")).into_iter().find(|t| same(&who(t), &who(seed)));
             upload.map(|t| src.after(&t)).unwrap_or_default()
@@ -631,7 +645,7 @@ pub fn song(seed: &Track, station: &(dyn Fn() -> Vec<Track> + Sync)) -> Vec<Trac
         return kept;
     }
     let (asks, most) = allowance(share(), true);
-    let out = mix(seed, gather(&Web, seed, station, &Asks::new(asks), now_turn(), PICKS), SONG_OWN, most);
+    let out = blended(seed, mix(seed, gather(&Web, seed, station, &Asks::new(asks), now_turn(), PICKS), SONG_OWN, most));
     if out.len() > 1 {
         made().lock().unwrap().insert(key, out.clone());
     }
@@ -652,11 +666,24 @@ pub fn artist(id: &str, top: Vec<Track>, station: &(dyn Fn() -> Vec<Track> + Syn
     let mut own: Vec<Track> = top.into_iter().skip(1).collect();
     own.append(&mut found.own);
     found.own = own;
-    let out = mix(&seed, found, ARTIST_OWN, most);
+    let out = blended(&seed, mix(&seed, found, ARTIST_OWN, most));
     if out.len() > 1 {
         made().lock().unwrap().insert(key, out.clone());
     }
     out
+}
+
+/// A station (its seed first) with the listener's share of YouTube and SoundCloud
+/// uploads blended in after the seed, at no player check (see `blend`). A list's radio
+/// keeps its own `Lean` instead.
+fn blended(seed: &Track, station: Vec<Track>) -> Vec<Track> {
+    let mut station = station;
+    if station.is_empty() {
+        return station;
+    }
+    let rest = station.split_off(1);
+    station.extend(crate::blend::blend(seed, rest, crate::blend::Surface::Radio, &|_| false));
+    station
 }
 
 /// How often each song was played here, by artist and title (see `song_of`).
@@ -1066,6 +1093,10 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         youtube: AtomicUsize,
+        /// The video the song bank says a seed's audio came from (see `Sources::matched`).
+        matched: Option<String>,
+        /// Searches of YouTube, of all its asks.
+        searched: AtomicUsize,
     }
 
     /// One of thirty artists, none's name inside another's.
@@ -1098,12 +1129,16 @@ mod tests {
         }
         fn search(&self, query: &str) -> Vec<Track> {
             self.youtube.fetch_add(1, Ordering::Relaxed);
+            self.searched.fetch_add(1, Ordering::Relaxed);
             let (by, title) = query.split_once(' ').unwrap();
             vec![of(format!("youtube:{by}{title}"), title.into(), by.into())]
         }
         fn search_sound(&self, query: &str) -> Vec<Track> {
             let (by, title) = query.split_once(' ').unwrap();
             vec![of(format!("soundcloud:{by}{title}"), title.into(), by.into())]
+        }
+        fn matched(&self, _: &Track) -> Option<String> {
+            self.matched.clone()
         }
         fn after(&self, t: &Track) -> Vec<Track> {
             let place = if crate::youtube::is_video(&t.uri) {
@@ -1447,6 +1482,26 @@ mod tests {
             assert_eq!(asked, src.youtube.load(Ordering::Relaxed), "{kinds:?}");
             println!("{kinds:?}: before {:?}, now {:?}", mix_of(&before), mix_of(&leaning));
         }
+    }
+
+    #[test]
+    fn a_record_played_before_has_its_mix_asked_without_a_search() {
+        // Without the song bank's word, a record takes two asks: a search for its upload,
+        // then what plays after it. With it, one: the mix of the video its audio came
+        // from, and no search (Last.fm's picks the catalogue lacks still search).
+        let seed = of("deezer:seed".into(), "Seed".into(), "Art01x".into());
+        let asked = |matched: Option<&str>| {
+            let src = Fake { matched: matched.map(str::to_owned), ..Default::default() };
+            let picks = 0;
+            let found = gather(&src, &seed, &|| Vec::new(), &Asks::new(18), 0, picks);
+            let after: Vec<String> = found.similar[2].iter().map(|t| t.uri.clone()).collect();
+            (src.youtube.load(Ordering::Relaxed), src.searched.load(Ordering::Relaxed), after)
+        };
+        let (before, searched_before, _) = asked(None);
+        assert_eq!((before, searched_before), (2, 1));
+        let (now, searched, after) = asked(Some("abcdefghijk"));
+        assert_eq!((now, searched), (1, 0));
+        assert!(!after.is_empty() && after.iter().all(|u| u.starts_with("youtube:afterSeed")), "{after:?}");
     }
 
     #[test]

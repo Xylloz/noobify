@@ -11,6 +11,7 @@ mod discord_link;
 mod along;
 mod attention;
 mod autoplay;
+mod blend;
 #[cfg(feature = "e2e")]
 mod e2e;
 mod profile;
@@ -1385,7 +1386,8 @@ fn discover(track: &Track, player: &PlayerHandle, heard: &[Track]) -> Vec<Track>
     out.extend(dug);
     out.extend(familiar);
     out.truncate(40);
-    out
+    // The listener's share of YouTube and SoundCloud uploads, at no player check.
+    blend::blend(track, out, blend::Surface::ForYou, &|t| is_known(t) || dig::strays_modifier_allowed(&allowed_mods, t) || artists.contains(&lead_artist(t)))
 }
 
 /// The page a song's artist link opens. A song's own artist, by their id; an upload's
