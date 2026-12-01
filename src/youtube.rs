@@ -4914,6 +4914,16 @@ fn start(source: Source, listener: bool, skipping: bool, volume: Arc<AtomicU32>,
     Playback(ctl)
 }
 
+/// What's said of a whole file that the decoder got no sound out of.
+const UNREADABLE: &str = "This song's file couldn't be read as audio";
+
+/// Whether a decoder that came to its end gave nothing at all of a song asked from its
+/// start (`from_ms`, and the `frames` it gave): the file can't be read as audio. (One
+/// asked from further on that gives nothing was only asked past its end.)
+fn unreadable(from_ms: u32, frames: u64) -> bool {
+    from_ms == 0 && frames == 0
+}
+
 fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Duration) -> bool, on: &dyn Fn(Event), waited: &mut crate::jobs::Waited) -> Result<(), String> {
     const FRAMES: usize = 2048;
     let stopped = || ctl.stop.load(Ordering::Relaxed);
@@ -5167,6 +5177,13 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
                     }
                     return Err("The download of this song broke off partway. Play it again to get all of it".into());
                 }
+                // A whole file that gave no sound at all (damaged, protected, or held by
+                // another program) didn't play to its end: it failed, and says so. Taken
+                // as heard out, it was skipped without a word, and under Repeat one came
+                // round again at once, for ever.
+                if unreadable(from_ms, frames) {
+                    return Err(UNREADABLE.into());
+                }
                 on(Event::Ended);
                 break None;
             }
@@ -5292,6 +5309,17 @@ mod tests {
 
     fn read(key: &str, ext: &str) -> Option<String> {
         std::fs::read_to_string(bank().join(key).with_extension(ext)).ok().map(|s| s.trim().to_owned())
+    }
+
+    /// A file that gives no sound from its very start can't be read as audio: a failure,
+    /// never "played to the end" (which Repeat one would start again at once). A song
+    /// that played, or was only asked past its end, ends as it did.
+    #[test]
+    fn a_file_that_gives_no_sound_failed_rather_than_ended() {
+        assert!(unreadable(0, 0), "nothing decoded from the start");
+        assert!(!unreadable(0, 2048), "it played");
+        assert!(!unreadable(180_000, 0), "asked past its end (a seek to the very end)");
+        assert!(!UNREADABLE.contains("YouTube"), "said of the file, whichever service or folder it came from");
     }
 
     /// A SoundCloud track is asked for its pieces so that yt-dlp stops at the first
