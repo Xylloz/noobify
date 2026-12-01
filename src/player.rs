@@ -2111,7 +2111,7 @@ impl Engine {
                 };
                 let Some(track) = track else { return };
                 let why = match self.youtube_source(&track) {
-                    Some(_) => youtube::why_slow(),
+                    Some(source) => youtube::why_slow(&source),
                     None => "Spotify is slow to start this song".to_owned(),
                 };
                 if !last {

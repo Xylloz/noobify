@@ -2027,6 +2027,38 @@ fn debug_output() -> Stdio {
 /// full length is for subscribers is not played).
 const AUDIO_FORMAT: &str = "bestaudio[format_id!*=preview]/best[format_id!*=preview]";
 
+/// What yt-dlp is told, to send the audio of `what` (the pages to fetch) to its output.
+fn download_args(quick: bool, what: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if quick {
+        // Without its JavaScript step yt-dlp gets the same best audio for nearly every
+        // video in about 2.5 s instead of 8.5 s. `fill` falls back to the full way.
+        args.push("--no-js-runtimes".into());
+    }
+    // SoundCloud's audio comes in pieces (HLS). Left to itself yt-dlp asks again and
+    // again for a piece that won't come, skips it, and goes on to the next, to the end
+    // of the song, to say only then "The downloaded file is empty". It stops at the
+    // first piece that won't come instead.
+    if what.iter().any(|page| page.contains("soundcloud.com/")) {
+        args.extend(SOUND_PIECES.map(str::to_owned));
+    }
+    args.extend(["-f", AUDIO_FORMAT, "-o", "-", "--no-playlist", "--no-warnings", "--quiet", "--"].map(str::to_owned));
+    args.extend(what.iter().cloned());
+    args
+}
+
+/// How yt-dlp fetches the pieces of a SoundCloud song (see `download_args`).
+const SOUND_PIECES: [&str; 3] = ["--abort-on-unavailable-fragments", "--fragment-retries", "3"];
+
+/// Whether a song's audio is asked of SoundCloud: its own track, or its upload chosen
+/// by hand for a song from elsewhere (see `service_of`).
+fn from_sound(source: &Source) -> bool {
+    std::ptr::eq(service_of(source), &crate::limits::SOUNDCLOUD)
+}
+
+/// What's said of a SoundCloud track that sent no audio at all.
+const SOUND_EMPTY: &str = "SoundCloud sent nothing for this track";
+
 /// Runs yt-dlp (it knows how to talk to YouTube) and returns its audio output, with
 /// the pass it was asked with: through the gate, or the listener's own `turn` while it
 /// is shut (see `limits::Limiter::try_for_listener`).
@@ -2069,13 +2101,7 @@ fn download(source: &Source, strict: bool, quick: bool, id_note: Option<&std::pa
         return crate::procs::quiet_cmd(&fake).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map(|c| (c, pass)).map_err(|e| e.to_string());
     }
     let mut cmd = yt_dlp(&pass);
-    if quick {
-        // Without its JavaScript step yt-dlp gets the same best audio for nearly every
-        // video in about 2.5 s instead of 8.5 s. `fill` falls back to the full way.
-        cmd.arg("--no-js-runtimes");
-    }
-    cmd.args(["-f", AUDIO_FORMAT, "-o", "-", "--no-playlist", "--no-warnings", "--quiet", "--"])
-        .args(&what)
+    cmd.args(download_args(quick, &what))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -2555,8 +2581,11 @@ fn gated(source: &Source) -> bool {
 
 /// Why a song from YouTube is taking long to start, for the player bar to say while
 /// it waits (and, at the player's limit, as why it stopped waiting).
-pub fn why_slow() -> String {
-    if refused() {
+pub fn why_slow(source: &Source) -> String {
+    // (A SoundCloud track waits on SoundCloud alone: YouTube has no say in it.)
+    if from_sound(source) {
+        "SoundCloud is slow to send this song".into()
+    } else if refused() {
         format!("{}, so another copy of this song is looked for", crate::limits::words("YouTube", minutes_left()))
     } else if pace() != Pace::Calm {
         "noobify has asked YouTube for a lot lately, so it is going slower to keep from being limited".into()
@@ -2635,6 +2664,21 @@ fn reason(said: &str) -> String {
         "This video was taken down".into()
     } else {
         "Could not play this video".into()
+    }
+}
+
+/// `reason`, for audio asked of SoundCloud (`sound`): said of SoundCloud and its
+/// track, never of YouTube and a video.
+fn reason_for(said: &str, sound: bool) -> String {
+    let words = reason(said);
+    if !sound {
+        words
+    } else if said.to_lowercase().contains("downloaded file is empty") {
+        SOUND_EMPTY.into()
+    } else if words == "Could not play this video" {
+        "Could not play this SoundCloud track".into()
+    } else {
+        words.replace("This video", "This SoundCloud track")
     }
 }
 
@@ -3788,11 +3832,14 @@ fn ensure_for(source: Source, listener: bool) -> Arc<Cache> {
         if empty() && !held_off(&source) {
             fill(&job, &source, true);
         }
-        if empty() && !held_off(&source) && !gated(&source) {
+        // (SoundCloud's has one way only: the thorough way is YouTube's JavaScript step,
+        // so asking again was the same request twice more, over a minute's wait in all.)
+        let one_way = std::ptr::eq(service, &crate::limits::SOUNDCLOUD);
+        if empty() && !one_way && !held_off(&source) && !gated(&source) {
             crate::trace("audio: quick way gave nothing, trying the thorough way");
             fill(&job, &source, false);
         }
-        if empty() && !held_off(&source) && !gated(&source) {
+        if empty() && !one_way && !held_off(&source) && !gated(&source) {
             // YouTube now and then refuses a download outright; another go usually works.
             std::thread::sleep(Duration::from_millis(1500));
             fill(&job, &source, false);
@@ -3812,7 +3859,11 @@ fn ensure_for(source: Source, listener: bool) -> Arc<Cache> {
         // Not asked of YouTube, and no other upload to be had (a mix, or any video
         // with no song's name to look for elsewhere): said as what it is.
         if empty() && held_off(&source) && job.why.lock().unwrap().is_empty() {
-            *job.why.lock().unwrap() = limited_words();
+            *job.why.lock().unwrap() = if one_way { crate::limits::words(service.name, service.minutes()) } else { limited_words() };
+        }
+        // SoundCloud's own track that sent nothing, and said nothing of why.
+        if empty() && one_way && job.why.lock().unwrap().is_empty() {
+            *job.why.lock().unwrap() = SOUND_EMPTY.into();
         }
         if job.cancel.load(Ordering::Relaxed) {
             crate::trace("audio: skipped past, download stopped");
@@ -4009,7 +4060,8 @@ fn stand_in(job: &Cache, source: &Source) -> bool {
         crate::trace(&format!("audio: {} gave nothing; {other} stands in for {query}", tried.first().map_or("YouTube", String::as_str)));
         let other_source = Source::Video(other.clone(), None);
         fill(job, &other_source, true);
-        if job.bytes.load(Ordering::Relaxed) == 0 && !job.cancel.load(Ordering::Relaxed) && !held_off(&other_source) && !gated(&other_source) {
+        // (The thorough way is YouTube's: SoundCloud's upload is asked once.)
+        if job.bytes.load(Ordering::Relaxed) == 0 && !job.cancel.load(Ordering::Relaxed) && !from_sound(&other_source) && !held_off(&other_source) && !gated(&other_source) {
             fill(job, &other_source, false);
         }
         if job.bytes.load(Ordering::Relaxed) > 0 {
@@ -4199,7 +4251,7 @@ pub fn bring_cancellable(source: Source, cancel: &AtomicBool) -> Brought {
         return Brought::Waiting;
     }
     let why = cache.why.lock().unwrap().clone();
-    Brought::Failed(if why.is_empty() { "Nothing came from YouTube for this song".to_owned() } else { why })
+    Brought::Failed(if why.is_empty() { format!("Nothing came from {} for this song", if youtube { "YouTube" } else { "SoundCloud" }) } else { why })
 }
 
 /// Whether a song's audio is asked of YouTube (not SoundCloud's own track).
@@ -4288,7 +4340,8 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limi
         return;
     }
     let Ok(mut file) = std::fs::File::create(&cache.path) else { return };
-    crate::trace("audio: asking YouTube");
+    let service = service_of(source).name;
+    crate::trace(&format!("audio: asking {service}"));
     #[cfg(test)]
     ASKED.lock().unwrap().push(key_of(source));
     for strict in [true, false] {
@@ -4398,7 +4451,7 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limi
         }
         let said = said.and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok()).unwrap_or_default();
         if cut.load(Ordering::Relaxed) && cache.bytes.load(Ordering::Relaxed) == 0 && cache.why.lock().unwrap().is_empty() {
-            *cache.why.lock().unwrap() = "YouTube didn't send this song in time".into();
+            *cache.why.lock().unwrap() = format!("{service} didn't send this song in time");
         }
         if cache.bytes.load(Ordering::Relaxed) == 0 {
             if let Some(error) = said.lines().rev().find(|l| l.contains("ERROR")) {
@@ -4424,7 +4477,7 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limi
                     cache.offline.store(true, Ordering::Relaxed);
                     crate::net::failed(service_of(source).name, crate::net::Failure::Unreachable);
                 }
-                *cache.why.lock().unwrap() = reason(error);
+                *cache.why.lock().unwrap() = reason_for(error, from_sound(source));
             }
             if held_off(source) {
                 break;
@@ -5239,6 +5292,80 @@ mod tests {
 
     fn read(key: &str, ext: &str) -> Option<String> {
         std::fs::read_to_string(bank().join(key).with_extension(ext)).ok().map(|s| s.trim().to_owned())
+    }
+
+    /// A SoundCloud track is asked for its pieces so that yt-dlp stops at the first
+    /// that won't come; a YouTube video is asked as it always was.
+    #[test]
+    fn soundcloud_is_asked_to_stop_at_the_first_piece_that_wont_come() {
+        let args = |quick, id: &str| download_args(quick, &[watch_url(id)]);
+        let sound = args(true, "soundcloud:99392158");
+        assert!(sound.windows(3).any(|w| *w == SOUND_PIECES), "{sound:?}");
+        assert_eq!(sound.last().map(String::as_str), Some("https://api.soundcloud.com/tracks/99392158"));
+        assert_eq!(args(true, "jNQXAC9IVRw"), ["--no-js-runtimes", "-f", AUDIO_FORMAT, "-o", "-", "--no-playlist", "--no-warnings", "--quiet", "--", "https://www.youtube.com/watch?v=jNQXAC9IVRw"]);
+        assert_eq!(args(false, "jNQXAC9IVRw")[0], "-f");
+    }
+
+    /// What yt-dlp says of a SoundCloud track is said of SoundCloud, never of YouTube
+    /// or a video; a YouTube video's words stay as they were.
+    #[test]
+    fn a_soundcloud_tracks_failure_names_soundcloud() {
+        assert_eq!(reason_for("ERROR: The downloaded file is empty", true), "SoundCloud sent nothing for this track");
+        assert_eq!(reason_for("ERROR: [soundcloud] 1: Unable to download JSON metadata: HTTP Error 404: Not Found", true), "Could not play this SoundCloud track");
+        assert_eq!(reason_for("ERROR: [soundcloud] 1: This track is not available in your country (geo restricted)", true), "This SoundCloud track is blocked in your country");
+        assert_eq!(reason_for("ERROR: [soundcloud] 1: Requested format is not available", true), "This one is for SoundCloud's subscribers only");
+        assert_eq!(reason_for("ERROR: The downloaded file is empty", false), "Could not play this video");
+        assert_eq!(why_slow(&Source::Video("soundcloud:1".into(), None)), "SoundCloud is slow to send this song");
+        for words in [reason_for("ERROR: The downloaded file is empty", true), reason_for("ERROR: anything else", true), why_slow(&Source::Video("soundcloud:1".into(), None))] {
+            assert!(!words.contains("YouTube") && !words.contains("video"), "{words}");
+        }
+    }
+
+    /// A SoundCloud track that sends nothing is asked for once, and fails saying so of
+    /// SoundCloud: an empty file at once, one that hangs once the guard has waited its
+    /// time for the first bytes (it was asked for three times over, a minute and more,
+    /// and said "Could not play this video"). No YouTube upload is looked for in its
+    /// place, and nothing is asked of YouTube.
+    // (One test, as the fake download is shared by all of them.)
+    #[cfg(windows)]
+    #[test]
+    fn a_soundcloud_track_that_sends_nothing_fails_once_and_says_so() {
+        let _lock = crate::limits::tests::lock();
+        crate::limits::tests::open(&crate::limits::YOUTUBE);
+        let asked_for = |key: &str| ASKED.lock().unwrap().iter().filter(|k| *k == key).count();
+
+        // yt-dlp's own end to a song none of whose pieces came.
+        *FAKE_DOWNLOAD.lock().unwrap() = Some("echo ERROR: The downloaded file is empty 1>&2 & exit 1".into());
+        let begun = std::time::Instant::now();
+        let Brought::Failed(why) = bring(Source::Video("soundcloud:880001".into(), None)) else { panic!("an empty SoundCloud track didn't fail") };
+        assert_eq!(why, "SoundCloud sent nothing for this track");
+        assert_eq!(asked_for("soundcloud880001"), 1, "asked for again");
+        assert!(begun.elapsed() < STOPPED_BY, "took {:?}", begun.elapsed());
+        assert!(read("soundcloud880001", "audio").is_none() && read("soundcloud880001", "ok").is_none(), "an empty file kept");
+
+        // Ends with nothing sent and nothing said: still SoundCloud's, in words.
+        *FAKE_DOWNLOAD.lock().unwrap() = Some("exit 1".into());
+        let Brought::Failed(why) = bring(Source::Video("soundcloud:880002".into(), None)) else { panic!("a silent SoundCloud track didn't fail") };
+        assert_eq!(why, "SoundCloud sent nothing for this track");
+        assert_eq!(asked_for("soundcloud880002"), 1, "asked for again");
+
+        // Hangs: stopped by the guard, once, and said of SoundCloud.
+        *FAKE_DOWNLOAD.lock().unwrap() = Some(HANGS.into());
+        let begun = std::time::Instant::now();
+        let Brought::Failed(why) = bring(Source::Video("soundcloud:880003".into(), None)) else { panic!("a SoundCloud track that hangs didn't fail") };
+        assert_eq!(why, "SoundCloud didn't send this song in time");
+        assert_eq!(asked_for("soundcloud880003"), 1, "asked for again");
+        // (Three goes of the guard's wait, as before, took over twice its one.)
+        assert!(begun.elapsed() < STOPPED_BY, "took {:?}", begun.elapsed());
+
+        // Its own track is SoundCloud's alone: not asked of YouTube, and no other
+        // upload looked for in its place (with its song's name known or not).
+        for named in [None, Some(("Artist - Song".to_owned(), 200))] {
+            let source = Source::Video("soundcloud:880004".into(), named);
+            assert!(!from_youtube(&source) && from_sound(&source));
+            assert!(!stand_in(&job("sc-no-stand-in"), &source), "another upload was looked for");
+        }
+        *FAKE_DOWNLOAD.lock().unwrap() = None;
     }
 
     /// A stand-in from SoundCloud, as one found while YouTube limited noobify is kept.

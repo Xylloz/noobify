@@ -277,6 +277,8 @@ pub fn plain_reason(why: &str) -> &'static str {
         "YouTube wants a sign-in for it"
     } else if has(&["no way to download"]) {
         "Can't be downloaded"
+    } else if has(&["soundcloud didn't send", "soundcloud sent nothing"]) {
+        "SoundCloud didn't send it"
     } else if has(&["in time"]) {
         "YouTube didn't send it"
     } else {
@@ -685,6 +687,8 @@ mod tests {
         assert_eq!(plain_reason("This video is blocked in your country"), "Blocked in your country");
         assert_eq!(plain_reason("noobify has no way to download this one"), "Can't be downloaded");
         assert_eq!(plain_reason("YouTube didn't send this song in time"), "YouTube didn't send it");
+        assert_eq!(plain_reason("SoundCloud didn't send this song in time"), "SoundCloud didn't send it");
+        assert_eq!(plain_reason("SoundCloud sent nothing for this track"), "SoundCloud didn't send it");
     }
 
     #[test]
