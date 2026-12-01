@@ -1847,9 +1847,38 @@ fn home_rows_fresh() -> bool {
 }
 
 /// The file for the page known as `key` (see `page_key`).
+/// Its name is `snapshot_name(key)`. A page kept before that, under the name made by
+/// dropping what isn't a letter, digit or `-`, is copied to its new name the first time
+/// it is asked for, so a downloaded page keeps its songs saved across the upgrade (a
+/// copy, not a move: two keys that shared the old name each get it, as each read it).
 fn snapshot_path(key: &str) -> Option<std::path::PathBuf> {
-    let safe: String = key.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-    (!is_dig(key)).then(|| config::dir().join("pages").join(format!("{safe}.json")))
+    if is_dig(key) {
+        return None;
+    }
+    let pages = config::dir().join("pages");
+    let file = pages.join(format!("{}.json", snapshot_name(key)));
+    let old: String = key.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    let old = pages.join(format!("{old}.json"));
+    if old != file && !file.exists() && old.exists() {
+        let _ = std::fs::copy(&old, &file);
+    }
+    Some(file)
+}
+
+/// A file name for the page key `key`, a different one for each key: lower case
+/// letters, digits and `-` stay, every other byte becomes `_` and its two hex digits.
+/// (Upper case letters too, since Windows takes `PLab` and `PLAB` for one file; the
+/// old names dropped `_` and `:`, so `PL_ab` and `PLa_b` shared a file.)
+fn snapshot_name(key: &str) -> String {
+    let mut name = String::with_capacity(key.len());
+    for b in key.bytes() {
+        if b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' {
+            name.push(b as char);
+        } else {
+            name.push_str(&format!("_{b:02x}"));
+        }
+    }
+    name
 }
 
 /// Writes a page's copy for next time, on a worker: a long playlist's is megabytes.
@@ -3073,8 +3102,10 @@ impl App {
         self.ready.clear();
         self.ahead.clear();
         self.fresh = None;
-        // Saved pages belong to the account that was signed in.
-        let _ = std::fs::remove_dir_all(config::dir().join("pages"));
+        // Saved pages belong to the account that was signed in. Not those downloaded on
+        // purpose, which stay downloaded (they are still listed as kept, and their copy
+        // is what says their songs are saved); Liked Songs' goes, as the account's.
+        crate::bank::clear_pages(false);
         self.nav = None;
         self.page = Page::default();
     }

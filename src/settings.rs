@@ -1528,7 +1528,8 @@ impl App {
                     }
                     Some(Clear::Covers) => {
                         crate::art::clear_disk();
-                        let _ = std::fs::remove_dir_all(config::dir().join("pages"));
+                        // (Not the copies of downloaded pages and Liked Songs: they say which songs are saved.)
+                        crate::bank::clear_pages(true);
                         let _ = std::fs::remove_dir_all(config::dir().join("lyrics"));
                         Some("Saved covers, lyrics and pages cleared")
                     }
