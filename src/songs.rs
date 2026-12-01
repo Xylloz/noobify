@@ -26,7 +26,7 @@ pub enum SongAction {
     Unlike,
     GoToArtist,
     GoToAlbum,
-    /// Only for songs picked for the listener (Dig, a radio, For You, the queue's own picks).
+    /// For every streamed song not already liked, wherever it is listed.
     NotInterested,
     Share,
     OpenOnSoundCloud,
@@ -163,9 +163,6 @@ impl Song {
 pub struct Place<'a> {
     /// The playlist it is in, when it can be taken out of it.
     pub playlist: Option<&'a str>,
-    /// Picked for the listener (Dig, a radio, For You, the queue's own picks): Not
-    /// interested applies.
-    pub picked: bool,
     /// Its place in the queue, when it can be taken out of it.
     pub queued: Option<usize>,
     /// The queue is the party's (its place there, with `queued`): what's done to it
@@ -190,7 +187,7 @@ pub fn menu(song: &Song, place: &Place) -> Vec<Entry> {
         vec![Some(AddToQueue), Some(PlayNext), Some(Radio)],
         vec![Some(AddToPlaylist), Some(if song.liked { Unlike } else { Like })],
         vec![when(song.artists, GoToArtist), when(song.album, GoToAlbum)],
-        vec![when(place.picked, NotInterested), when(song.link, Share)],
+        vec![when(!song.liked && !song.local, NotInterested), when(song.link, Share)],
         vec![when(song.soundcloud, OpenOnSoundCloud), when(song.versions, WrongVersion), when(!song.local, Download)],
         vec![when(place.playlist.is_some(), RemoveFromPlaylist), when(place.queued.is_some(), RemoveFromQueue), when(place.recent, RemoveFromRecent)],
         vec![
@@ -326,28 +323,28 @@ mod tests {
             Some(AddToQueue), Some(PlayNext), Some(Radio), n,
             Some(AddToPlaylist), Some(Like), n,
             Some(GoToArtist), Some(GoToAlbum), n,
-            Some(Share), n,
+            Some(NotInterested), Some(Share), n,
             Some(WrongVersion), Some(Download), n,
             Some(RemoveFromPlaylist),
         ]);
-        // Dig's, liked: Not interested, in its one spot, and the heart filled.
+        // Dig's, liked: the heart filled, and no Not interested for what is liked.
         let dug = Song { liked: true, ..STREAMED };
-        assert_eq!(actions(&dug, &Place { picked: true, ..Default::default() }), [
+        assert_eq!(actions(&dug, &Place::default()), [
             Some(AddToQueue), Some(PlayNext), Some(Radio), n,
             Some(AddToPlaylist), Some(Unlike), n,
             Some(GoToArtist), Some(GoToAlbum), n,
-            Some(NotInterested), Some(Share), n,
+            Some(Share), n,
             Some(WrongVersion), Some(Download),
         ]);
         // The queue's own pick: the queue's Remove after the rest.
-        assert_eq!(actions(&STREAMED, &Place { picked: true, queued: Some(3), ..Default::default() })[10..], [
+        assert_eq!(actions(&STREAMED, &Place { queued: Some(3), ..Default::default() })[10..], [
             Some(NotInterested), Some(Share), n,
             Some(WrongVersion), Some(Download), n,
             Some(RemoveFromQueue),
         ]);
         // Recent, a SoundCloud upload.
         let sc = Song { soundcloud: true, ..STREAMED };
-        assert_eq!(actions(&sc, &Place { recent: true, ..Default::default() })[12..], [Some(OpenOnSoundCloud), Some(WrongVersion), Some(Download), n, Some(RemoveFromRecent)]);
+        assert_eq!(actions(&sc, &Place { recent: true, ..Default::default() })[13..], [Some(OpenOnSoundCloud), Some(WrongVersion), Some(Download), n, Some(RemoveFromRecent)]);
         // A file of the listener's own, in a playlist: nothing to share or download,
         // and the file's own after the playlist's.
         let file = Song { local: true, own_cover: true, album: false, versions: false, link: false, ..STREAMED };
@@ -363,9 +360,25 @@ mod tests {
     }
 
     #[test]
+    fn not_interested_is_on_every_streamed_song_not_liked_wherever_it_is() {
+        let places = [
+            Place::default(),
+            Place { playlist: Some("own:1"), ..Default::default() },
+            Place { queued: Some(0), ..Default::default() },
+            Place { recent: true, ..Default::default() },
+            Place { party: true, queued: Some(2), ..Default::default() },
+        ];
+        for place in places {
+            assert!(actions(&STREAMED, &place).contains(&Some(NotInterested)), "missing at {place:?}");
+            assert!(!actions(&Song { liked: true, ..STREAMED }, &place).contains(&Some(NotInterested)), "liked at {place:?}");
+            assert!(!actions(&Song { local: true, ..STREAMED }, &place).contains(&Some(NotInterested)), "file at {place:?}");
+        }
+    }
+
+    #[test]
     fn the_first_three_are_the_same_for_every_song() {
         for song in [STREAMED, Song { local: true, ..STREAMED }, Song { artists: false, album: false, ..Song::default() }] {
-            for place in [Place::default(), Place { picked: true, queued: Some(0), ..Default::default() }, Place { recent: true, ..Default::default() }] {
+            for place in [Place::default(), Place { queued: Some(0), ..Default::default() }, Place { recent: true, ..Default::default() }] {
                 assert_eq!(actions(&song, &place)[..4], [Some(AddToQueue), Some(PlayNext), Some(Radio), None]);
                 // Never two lines together, nor one at either end.
                 let m = actions(&song, &place);

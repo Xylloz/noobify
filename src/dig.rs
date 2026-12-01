@@ -465,9 +465,66 @@ fn set_passed(list: Vec<(u8, String, String)>) {
 pub fn pass(kind: u8, key: &str, label: &str) {
     let key = if kind == 1 { crate::lyrics::norm(key) } else { key.trim_start_matches("youtube:").to_owned() };
     let mut list = passed();
+    // (A crate turned down is no longer one kept.)
+    if kind == 2 && is_liked_crate(&key) {
+        set_liked_crates(liked_crates().into_iter().filter(|n| *n != key).collect());
+    }
     if !key.is_empty() && !list.iter().any(|(k, id, _)| *k == kind && *id == key) {
         list.push((kind, key, label.to_owned()));
         set_passed(list);
+    }
+}
+
+/// The crates the listener saved (a heart on a crate's card or page), by name, in the
+/// order saved.
+static LIKED_CRATES: std::sync::RwLock<Option<Vec<String>>> = std::sync::RwLock::new(None);
+
+fn liked_crates_file() -> std::path::PathBuf {
+    crate::config::dir().join("liked-crates.json")
+}
+
+pub fn liked_crates() -> Vec<String> {
+    if let Some(known) = &*LIKED_CRATES.read().unwrap() {
+        return known.clone();
+    }
+    let read: Vec<String> = std::fs::read(liked_crates_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    *LIKED_CRATES.write().unwrap() = Some(read.clone());
+    read
+}
+
+fn set_liked_crates(list: Vec<String>) {
+    if let Ok(json) = serde_json::to_vec(&list) {
+        let _ = crate::config::save(liked_crates_file(), json);
+    }
+    *LIKED_CRATES.write().unwrap() = Some(list);
+}
+
+pub fn is_liked_crate(name: &str) -> bool {
+    liked_crates().iter().any(|n| n == name)
+}
+
+/// Saves a crate (`on`), or takes it out of those saved. A crate saved is no longer one
+/// the listener said they are not interested in.
+pub fn like_crate(name: &str, on: bool) {
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+    let mut list = liked_crates();
+    let had = list.iter().any(|n| n == name);
+    if on {
+        if passed().iter().any(|(k, key, _)| *k == 2 && key == name) {
+            let mut left = passed();
+            left.retain(|(k, key, _)| !(*k == 2 && key == name));
+            set_passed(left);
+        }
+        if !had {
+            list.push(name.to_owned());
+            set_liked_crates(list);
+        }
+    } else if had {
+        list.retain(|n| n != name);
+        set_liked_crates(list);
     }
 }
 
@@ -1628,6 +1685,38 @@ fn from_crates(filter: &Filter, have: &[String], each: &mut dyn FnMut(Vec<Track>
 
 #[cfg(test)]
 mod tests {
+    /// A crate's heart: saved once however often, taken out again, and never both saved
+    /// and turned down. (Names of their own, as other tests share the files.)
+    #[test]
+    fn a_crate_saved_is_kept_once_and_never_also_turned_down() {
+        use super::{is_liked_crate, like_crate, liked_crates, pass, passed};
+        let name = "Test Crate Liked 7f3a";
+        // (Run alone, the test's settings folder isn't there yet.)
+        let _ = std::fs::create_dir_all(crate::config::dir());
+        like_crate(name, true);
+        like_crate(name, true);
+        assert!(is_liked_crate(name));
+        assert_eq!(liked_crates().iter().filter(|n| *n == name).count(), 1);
+        // Read back from the file, as after a restart.
+        *super::LIKED_CRATES.write().unwrap() = None;
+        assert!(is_liked_crate(name));
+        like_crate(name, false);
+        assert!(!is_liked_crate(name));
+        like_crate(name, false);
+        assert!(!is_liked_crate(name));
+        // Turned down: no longer saved.
+        let other = "Test Crate Passed 9c1e";
+        like_crate(other, true);
+        pass(2, other, other);
+        assert!(!is_liked_crate(other));
+        assert!(passed().iter().any(|(k, key, _)| *k == 2 && key == other));
+        // Saved again: no longer turned down.
+        like_crate(other, true);
+        assert!(is_liked_crate(other));
+        assert!(!passed().iter().any(|(k, key, _)| *k == 2 && key == other));
+        like_crate(other, false);
+    }
+
     /// The listener's own artists and Home's seeds, from this PC's real data (read only).
     #[test]
     #[ignore]

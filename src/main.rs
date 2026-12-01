@@ -1655,6 +1655,9 @@ pub(crate) struct ExportNotice {
     pub tracks: Vec<Track>,
 }
 
+/// Your crates' first row: the crates the listener saved (see `dig::like_crate`).
+const SAVED_CRATES: &str = "Saved crates";
+
 /// A playlist shared from noobify, as `Nav::YouTube` names its page: this and its id.
 pub(crate) const SHARED_LIST: &str = "shared-list:";
 /// The page of a public Apple Music playlist, by its link (see `importers::apple_playlist`).
@@ -2943,7 +2946,8 @@ impl App {
     }
 
     /// Notes what the listener is not interested in. It goes from Home, the For You list
-    /// and Up next at once, and counts against its kind of music from then on.
+    /// and Up next at once (a song playing now is skipped), and counts against its kind
+    /// of music from then on.
     fn not_interested(&mut self, what: &[(u8, String, String)]) {
         for (kind, key, label) in what {
             dig::pass(*kind, key, label);
@@ -2961,14 +2965,59 @@ impl App {
             for i in gone.into_iter().rev() {
                 pl.remove(i);
             }
+            // The song playing now, turned down: on to the next at once.
+            let playing = pl.state.locked().current().is_some_and(|t| songs.contains(&t.uri.as_str()));
+            if playing {
+                pl.next();
+            }
         }
-        if matches!(self.page.label, "dig" | "radio") {
+        let in_crate = matches!(&self.nav, Some(Nav::YouTube(u)) if u.starts_with("crate:"));
+        if in_crate || matches!(self.page.label, "dig" | "radio") {
             self.page.tracks.retain(|t| !songs.contains(&t.uri.as_str()));
         }
         if let Some((_, _, label)) = what.last() {
             let label: String = label.chars().take(40).collect();
             self.toast = Some((Instant::now(), format!("Noted: less like {label}. Take it back from the account menu")));
         }
+    }
+
+    /// Saves a crate, or takes it out of those saved. On Your crates, its card moves into
+    /// Saved crates at the top (or back out of it) at once.
+    fn like_crate(&mut self, _ctx: &egui::Context, name: &str, on: bool) {
+        dig::like_crate(name, on);
+        let id = format!("crate:{name}");
+        if matches!(&self.nav, Some(Nav::YouTube(u)) if u == "crates:") {
+            let sections = &mut self.page.sections;
+            let saved_at = sections.iter().position(|s| s.title == SAVED_CRATES);
+            let card = sections.iter().flat_map(|s| s.cards.iter()).find(|c| c.id == id).cloned();
+            if let Some(card) = card {
+                if on {
+                    for s in sections.iter_mut() {
+                        s.cards.retain(|c| c.id != id);
+                    }
+                    match saved_at {
+                        Some(i) => sections[i].cards.push(card),
+                        None => {
+                            if let Some(first) = sections.first() {
+                                let mut saved = first.clone();
+                                saved.title = SAVED_CRATES.into();
+                                saved.cards = vec![card];
+                                sections.insert(0, saved);
+                            }
+                        }
+                    }
+                } else if let Some(i) = saved_at {
+                    sections[i].cards.retain(|c| c.id != id);
+                    if sections[i].cards.is_empty() {
+                        sections.remove(i);
+                    }
+                    if let Some(s) = sections.iter_mut().find(|s| s.title != SAVED_CRATES) {
+                        s.cards.insert(0, card);
+                    }
+                }
+            }
+        }
+        self.toast = Some((Instant::now(), if on { format!("Saved {name} to your crates") } else { format!("Removed {name} from your saved crates") }));
     }
 
     /// Shows a hidden playlist, album or artist again (all of them when `id` is None).
@@ -3585,8 +3634,16 @@ impl App {
                                 }
                             }
                             _ => {
+                                // The crates the listener saved first, each once, then the
+                                // rest without them.
+                                let liked = dig::liked_crates();
+                                let saved: Vec<Card> = liked.iter().filter_map(|n| all.iter().find(|c| c.name == *n).cloned()).collect();
+                                if !saved.is_empty() {
+                                    send(Msg::Section(id, grid(SAVED_CRATES, saved)));
+                                }
                                 let (lane, door, rest) = dig::piles();
                                 for (title, pile) in [("In your lane", lane), ("Next door to what you play", door), ("Somewhere else entirely", rest)] {
+                                    let pile: Vec<&'static dig::Crate> = pile.into_iter().filter(|c| !liked.iter().any(|n| n == c.name)).collect();
                                     if !pile.is_empty() {
                                         send(Msg::Section(id, grid(title, cards(pile))));
                                     }

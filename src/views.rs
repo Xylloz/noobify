@@ -37,6 +37,8 @@ enum Act {
     Undo,
     /// Not interested: (kind, key, label) as `dig::pass` takes them.
     Pass(Vec<(u8, String, String)>),
+    /// Save a crate (by name), or take it out of those saved (see `dig::like_crate`).
+    LikeCrate(String, bool),
     Play(usize),
     /// The pointer is on this song's row: after a moment, its sound starts arriving.
     Rest(usize),
@@ -1932,8 +1934,27 @@ impl App {
                                 act = Some(Act::Open(Nav::YouTube("crates:dig".into())));
                             }
                         }
-                    } else if self.page.label == "crate" && ui.link(RichText::new("All crates").size(12.0)).clicked() {
-                        act = Some(Act::Open(Nav::YouTube("crates:".into())));
+                    } else if self.page.label == "crate" {
+                        // Back to every crate, and this one's heart: saved while listening in it.
+                        let name = match &self.nav {
+                            Some(Nav::YouTube(u)) => u.strip_prefix("crate:").map(str::to_owned),
+                            _ => None,
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 14.0;
+                            if ui.link(RichText::new("All crates").size(12.0)).clicked() {
+                                act = Some(Act::Open(Nav::YouTube("crates:".into())));
+                            }
+                            if let Some(name) = name {
+                                let saved = crate::dig::is_liked_crate(&name);
+                                let (glyph, words, ink) = if saved { (crate::songs::HEART, "Saved", p.accent) } else { (crate::songs::HEART_OUTLINE, "Save crate", p.dim) };
+                                let text = egui::text::LayoutJob::simple_singleline(format!("{glyph}  {words}"), FontId::proportional(12.5), ink);
+                                let hint = if saved { "In your saved crates: click to take it out" } else { "Keeps it at the top of Your crates" };
+                                if ui.add(Label::new(text).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked() {
+                                    act = Some(Act::LikeCrate(name, !saved));
+                                }
+                            }
+                        });
                     }
                     if !self.page.tracks.is_empty() {
                         ui.add_space(6.0);
@@ -2520,15 +2541,15 @@ impl App {
                 }
                 ui.add_space(22.0);
             }
-            let passed = if is_home { crate::dig::passed() } else { Vec::new() };
+            let crates_page = self.page.label == "crates";
+            let passed = if is_home || crates_page { crate::dig::passed() } else { Vec::new() };
             // Home's rows still to load, and crates' covers still to find, that are within
             // a screen of the view (see `want_row` and `want_covers`).
             let near = |ui: &Ui, top: f32| top < ui.clip_rect().bottom() + ui.clip_rect().height();
-            let crates_page = self.page.label == "crates";
             for s in self.page.sections.iter().filter(|_| !searching) {
                 // A row of songs (Home's "On repeat"): played from its tiles.
                 if !s.tracks.is_empty() || s.row == crate::HOME_ROW_REPEAT {
-                    if let Some(a) = song_shelf(ui, s, false, s.row == crate::HOME_ROW_REPEAT) {
+                    if let Some(a) = song_shelf(ui, s, false, s.row == crate::HOME_ROW_REPEAT, &|u: &str| self.is_liked(u), &self.playlists) {
                         act = Some(a);
                     }
                     continue;
@@ -2569,10 +2590,27 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(CARD_GAP, CARD_GAP);
                     for &(kind, c) in cards {
-                        let (clicked, resp, to_artist) = card(ui, c, kind, card_w.floor());
+                        let (mut clicked, resp, to_artist) = card(ui, c, kind, card_w.floor());
                         if crates_page && c.art.is_none() && near(ui, resp.rect.top()) {
                             if let Some(name) = c.id.strip_prefix("crate:") {
                                 want_covers.push(name.to_owned());
+                            }
+                        }
+                        // A crate's heart, in its cover's corner: filled once saved, an
+                        // outline while the card is pointed at. (A click on it saves, and
+                        // doesn't open the crate.)
+                        let crate_name = c.id.strip_prefix("crate:");
+                        let saved = crate_name.is_some_and(crate::dig::is_liked_crate);
+                        if let Some(name) = crate_name.filter(|_| ui.is_rect_visible(resp.rect)) {
+                            if saved || ui.rect_contains_pointer(resp.rect) {
+                                let w = card_w.floor();
+                                let badge = Rect::from_center_size(pos2(resp.rect.left() + w - 18.0, resp.rect.top() + 18.0), vec2(26.0, 26.0));
+                                ui.painter().circle_filled(badge.center(), 13.0, Color32::from_black_alpha(130));
+                                let (glyph, ink, hint) = if saved { (crate::songs::HEART, p.accent, "In your saved crates: click to take it out") } else { (crate::songs::HEART_OUTLINE, Color32::WHITE, "Save this crate") };
+                                if ctl_at(ui, badge, &format!("crate-heart:{name}"), glyph, 13.0, ink, hint).clicked() {
+                                    act = Some(Act::LikeCrate(name.to_owned(), !saved));
+                                    clicked = None;
+                                }
                             }
                         }
                         match (clicked, to_artist) {
@@ -2593,14 +2631,26 @@ impl App {
                         // the listener's own lists, Jump back in's included, or a radio.)
                         let radio = crate::cards::menu(kind, &crate::cards::Place { bare: self.radio_bare(kind, c), ..Default::default() });
                         let own = kind == Kind::Liked || kind == Kind::Playlist && s.kind != Kind::Playlist;
-                        let pass = is_home && s.kind != Kind::Liked && !own && kind != Kind::Radio;
-                        if c.id.starts_with("crates:") || (radio.is_empty() && !pass) {
+                        // (On the crates' own tabs, a crate can be turned down too.)
+                        let pass = (is_home || crates_page && crate_name.is_some()) && s.kind != Kind::Liked && !own && kind != Kind::Radio;
+                        if c.id.starts_with("crates:") || (radio.is_empty() && !pass && crate_name.is_none()) {
                             continue;
                         }
                         resp.context_menu(|ui| {
                             for a in &radio {
                                 if crate::cards::item(ui, *a).clicked() {
                                     act = crate::list_radio(kind, c, None).map(|r| Act::Open(Nav::Radio(r)));
+                                    ui.close();
+                                }
+                            }
+                            if let Some(name) = crate_name {
+                                if !radio.is_empty() {
+                                    ui.separator();
+                                }
+                                use crate::songs::SongAction::{Like, Unlike};
+                                let (a, label, hint) = if saved { (Unlike, "Remove saved crate", "Takes it out of Saved crates") } else { (Like, "Save crate", "Keeps it at the top of Your crates") };
+                                if crate::songs::item_for(ui, a, label, hint).clicked() {
+                                    act = Some(Act::LikeCrate(name.to_owned(), !saved));
                                     ui.close();
                                 }
                             }
@@ -2823,6 +2873,7 @@ impl App {
             Act::Like(t, on) => self.like(t, on),
             Act::SaveTo(t, from) => self.open_save_to(ctx, t, from),
             Act::Pass(what) => self.not_interested(&what),
+            Act::LikeCrate(name, on) => self.like_crate(ctx, &name, on),
             Act::Unqueue(i) => {
                 if let Some(pl) = &self.player {
                     pl.remove(i);
@@ -5979,12 +6030,12 @@ impl App {
         let area = egui::ScrollArea::vertical().id_salt(("queue", self.side_visit)).auto_shrink([false, false]).show_rows(ui, 50.0, upcoming, |ui, rows| {
             // Copy just the visible slice so the engine is not blocked while painting.
             let first = rows.start;
-            let visible: Vec<(usize, usize, Track, bool, bool)> = {
+            let visible: Vec<(usize, usize, Track, bool)> = {
                 let s = player.state.locked();
-                rows.filter_map(|r| coming.get(r).and_then(|&i| s.queue.get(i).map(|t| (r, i, t.clone(), s.picked(&t.uri), s.suggested(&t.uri))))).collect()
+                rows.filter_map(|r| coming.get(r).and_then(|&i| s.queue.get(i).map(|t| (r, i, t.clone(), s.suggested(&t.uri))))).collect()
             };
             let mut rects = Vec::new();
-            for (r, i, t, picked, suggested) in visible {
+            for (r, i, t, suggested) in visible {
                 // The picked-up highlight goes behind the row, not over its cover and words.
                 let under = ui.painter().add(egui::Shape::Noop);
                 // Held and moved, the row is picked up. The handle lies under the row
@@ -5995,8 +6046,7 @@ impl App {
                 let slot = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 50.0));
                 let grip = ui.interact(slot, ui.scope_id().with(("queue-grip", r)), Sense::click_and_drag());
                 let liked = liked_of(&t.uri);
-                // (Not interested is for the songs noobify picked by itself.)
-                let place = Place { queued: Some(i), picked, ..Default::default() };
+                let place = Place { queued: Some(i), ..Default::default() };
                 let did = song_row(ui, &t, liked, &[crate::songs::SongAction::RemoveFromQueue], &mut |ui| song_menu(ui, &t, liked, &place, playlists, &mut pick));
                 let row = did.resp.clone();
                 rects.push((r, row.rect));
@@ -6131,7 +6181,7 @@ impl App {
                 }
                 let t = fresh[i];
                 let liked = self.is_liked(&t.uri);
-                let place = Place { picked: true, ..Default::default() };
+                let place = Place::default();
                 let playlists = &self.playlists;
                 let did = song_row(ui, t, liked, &[crate::songs::SongAction::NotInterested], &mut |ui| song_menu(ui, t, liked, &place, playlists, &mut pick));
                 if did.play {
@@ -7736,7 +7786,7 @@ impl crate::App {
                     }
                     ui.label(RichText::new("Songs").size(19.0).strong().family(theme::bold()));
                     ui.add_space(4.0);
-                    if let Some(a) = top_song_rows(ui, &top, playing) {
+                    if let Some(a) = top_song_rows(ui, &top, playing, &|u: &str| self.is_liked(u), &self.playlists) {
                         *act = Some(a);
                     }
                     ui.add_space(4.0);
@@ -7807,7 +7857,7 @@ impl crate::App {
                     if let Some(a) = self.shelf_cards(ui, &cards[..cards.len().min(fit)], card_w) {
                         act = Some(a);
                     }
-                    if let Some(a) = song_tiles(ui, &songs[..songs.len().min(fit)], card_w, true) {
+                    if let Some(a) = song_tiles(ui, &songs[..songs.len().min(fit)], card_w, true, &|u: &str| self.is_liked(u), &self.playlists) {
                         act = Some(a);
                     }
                     ui.add_space(24.0);
@@ -7848,7 +7898,7 @@ impl crate::App {
                 if !songs.is_empty() {
                     ui.label(RichText::new("Songs").size(19.0).strong().family(theme::bold()));
                     ui.add_space(6.0);
-                    if let Some(a) = song_tiles(ui, &songs, card_w, true) {
+                    if let Some(a) = song_tiles(ui, &songs, card_w, true, &|u: &str| self.is_liked(u), &self.playlists) {
                         act = Some(a);
                     }
                 }
@@ -7996,10 +8046,18 @@ fn hero_card(ui: &mut Ui, h: &crate::Hero, width: f32, bare: bool) -> Option<Act
         let over = ui.rect_contains_pointer(l.play);
         let c0 = l.play.center();
         let r = HERO_PLAY_D / 2.0;
-        painter.circle_filled(c0 + vec2(0.0, 2.0), r, Color32::from_black_alpha(95));
-        painter.circle_filled(c0, if over { r } else { r - 1.0 }, if over { p.accent } else { p.accent.gamma_multiply(0.92) });
-        let tip = [c0 + vec2(-6.0, -10.0), c0 + vec2(-6.0, 10.0), c0 + vec2(10.5, 0.0)];
-        painter.add(egui::Shape::convex_polygon(tip.to_vec(), Color32::from_gray(12), Stroke::NONE));
+        // A soft halo of faint rings (egui has no blur): no hard dark crescent under it.
+        let halo = c0 + vec2(0.0, 1.0);
+        for (grow, alpha) in [(3.5, 14), (2.0, 24), (0.8, 34)] {
+            painter.circle_filled(halo, r + grow, Color32::from_black_alpha(alpha));
+        }
+        let fill_r = if over { r } else { r - 1.0 };
+        painter.circle_filled(c0, fill_r, if over { p.accent } else { p.accent.gamma_multiply(0.94) });
+        painter.circle_stroke(c0, fill_r - 0.5, Stroke::new(1.0, Color32::from_white_alpha(if over { 48 } else { 28 })));
+        // The triangle's weight sits left of its box's middle: nudged right to look centred.
+        let c = c0 + vec2(1.5, 0.0);
+        let tip = [c + vec2(-7.0, -9.5), c + vec2(-7.0, 9.5), c + vec2(9.5, 0.0)];
+        painter.add(egui::Shape::convex_polygon(tip.to_vec(), Color32::from_gray(14), Stroke::NONE));
         if over {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             if resp.clicked() {
@@ -8038,8 +8096,9 @@ fn hero_card(ui: &mut Ui, h: &crate::Hero, width: f32, bare: bool) -> Option<Act
 
 /// The few songs beside a search's top result: each with its cover, title, artist,
 /// where it is from and its length. A click plays that song alone, as a search's songs
-/// play (what comes next is songs like it).
-fn top_song_rows(ui: &mut Ui, songs: &[Track], playing: Option<&str>) -> Option<Act> {
+/// play (what comes next is songs like it). The heart and a right-click's menu as every
+/// song row has them (see `song_row`).
+fn top_song_rows(ui: &mut Ui, songs: &[Track], playing: Option<&str>, is_liked: &dyn Fn(&str) -> bool, playlists: &[Card]) -> Option<Act> {
     let p = pal();
     const H: f32 = 48.0;
     let mut act = None;
@@ -8057,7 +8116,8 @@ fn top_song_rows(ui: &mut Ui, songs: &[Track], playing: Option<&str>) -> Option<
         cover(ui, art, t.art.as_deref(), 3.0, &t.name, Kind::Album);
         let (place, colour) = source_of(t);
         let place = if place == "Release" { "Catalogue" } else { place };
-        let right = 130.0;
+        // (Room for the heart left of where it is from, kept whether shown or not.)
+        let right = 160.0;
         let left = art.right() + 10.0;
         let current = playing == Some(t.uri.as_str());
         let mid = rect.center().y;
@@ -8068,16 +8128,26 @@ fn top_song_rows(ui: &mut Ui, songs: &[Track], playing: Option<&str>) -> Option<
             let secs = t.duration_ms / 1000;
             ui.painter().text(pos2(rect.right() - 6.0, mid), Align2::RIGHT_CENTER, format!("{}:{:02}", secs / 60, secs % 60), FontId::monospace(11.0), p.dim);
         }
-        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            act = Some(Act::PlaySongs(vec![t.clone()], 0));
+        let liked = is_liked(&t.uri);
+        let hot = resp.hovered() || resp.context_menu_opened();
+        let heart = Rect::from_center_size(pos2(rect.right() - 144.0, mid), vec2(26.0, 26.0));
+        let hearted = crate::songs::heart(ui, heart, ("top-song", &t.uri), liked, hot, 13.0, None);
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        match hearted {
+            Some(crate::songs::HeartDo::Toggle) => act = Some(Act::Like(t.clone(), !liked)),
+            Some(crate::songs::HeartDo::SaveTo) => act = Some(Act::SaveTo(t.clone(), heart)),
+            None if resp.clicked() => act = Some(Act::PlaySongs(vec![t.clone()], 0)),
+            None => {}
         }
+        resp.context_menu(|ui| song_menu(ui, t, liked, &Place::default(), playlists, &mut act));
     }
     act
 }
 
 /// Songs as cards, a row (or rows) of them, each saying where it is from. A click plays
 /// it: alone (`single`, a search's: what comes next is songs like it), else the row from it.
-fn song_tiles(ui: &mut Ui, songs: &[Track], card_w: f32, single: bool) -> Option<Act> {
+/// A right-click opens the song's menu, as on its row.
+fn song_tiles(ui: &mut Ui, songs: &[Track], card_w: f32, single: bool, is_liked: &dyn Fn(&str) -> bool, playlists: &[Card]) -> Option<Act> {
     if songs.is_empty() {
         return None;
     }
@@ -8090,12 +8160,14 @@ fn song_tiles(ui: &mut Ui, songs: &[Track], card_w: f32, single: bool) -> Option
                 other => other,
             };
             let c = Card { id: t.uri.clone(), name: t.name.clone(), sub: if t.artists.is_empty() { place.to_owned() } else { format!("{} \u{b7} {place}", t.artists) }, art: t.art.clone(), ..Default::default() };
-            let (clicked, _, to_artist) = card(ui, &c, Kind::YtVideo, card_w);
+            let (clicked, resp, to_artist) = card(ui, &c, Kind::YtVideo, card_w);
             match (clicked, to_artist) {
                 (_, Some(nav)) => act = Some(Act::Open(nav)),
                 (Some(_), _) => act = Some(if single { Act::PlaySongs(vec![t.clone()], 0) } else { Act::PlaySongs(songs.to_vec(), i) }),
                 _ => {}
             }
+            let liked = is_liked(&t.uri);
+            resp.context_menu(|ui| song_menu(ui, t, liked, &Place::default(), playlists, &mut act));
         }
     });
     ui.add_space(6.0);
@@ -8104,7 +8176,7 @@ fn song_tiles(ui: &mut Ui, songs: &[Track], card_w: f32, single: bool) -> Option
 
 /// A row of songs on Home (`Section::tracks`), one line of tiles; "On repeat" (`pills`)
 /// with its stretches to pick from and where its songs are from under its title.
-fn song_shelf(ui: &mut Ui, s: &crate::Section, single: bool, pills: bool) -> Option<Act> {
+fn song_shelf(ui: &mut Ui, s: &crate::Section, single: bool, pills: bool, is_liked: &dyn Fn(&str) -> bool, playlists: &[Card]) -> Option<Act> {
     let p = pal();
     let mut act = None;
     ui.horizontal(|ui| {
@@ -8137,7 +8209,7 @@ fn song_shelf(ui: &mut Ui, s: &crate::Section, single: bool, pills: bool) -> Opt
     let width = ui.available_width();
     let fit = (((width + CARD_GAP) / (CARD_MIN + CARD_GAP)).floor() as usize).max(1);
     let card_w = ((width - (fit - 1) as f32 * CARD_GAP) / fit as f32).floor();
-    if let Some(a) = song_tiles(ui, &s.tracks[..s.tracks.len().min(fit)], card_w, single) {
+    if let Some(a) = song_tiles(ui, &s.tracks[..s.tracks.len().min(fit)], card_w, single, is_liked, playlists) {
         act = Some(a);
     }
     ui.add_space(18.0);
@@ -8387,7 +8459,7 @@ fn every_song_offers_its_radio_in_the_same_place() {
         // And the menu as drawn has it third, after the two for the queue, every line
         // as the registry has it, in its order.
         let ctx = egui::Context::default();
-        let place = Place { picked: true, ..Default::default() };
+        let place = Place::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| song_menu(ui, &t, false, &place, &[], &mut None));
         // (No painter here to take the font pictures: let go of them on purpose.)
         out.textures_delta.clear();
@@ -9940,6 +10012,14 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
             Some(crate::songs::HeartDo::SaveTo) => *act = Some(Act::SaveTo(t.clone(), heart)),
             None => {}
         }
+        // On songs picked for the listener (Dig, a radio, a crate), Not interested a click
+        // away beside the heart, as For You's rows have it.
+        if info.picked && hot && !liked && !crate::local::is_local(&t.uri) {
+            let pass = heart.translate(vec2(-26.0, 0.0));
+            if crate::songs::quick(ui, pass, ("row-pass", index), crate::songs::SongAction::NotInterested).clicked() {
+                *act = song_do(crate::songs::SongAction::NotInterested, t, &Place::default());
+            }
+        }
         // A small mark before the length says where the song stands on this PC: a dot
         // once it is here (it starts and seeks instantly), a ring while it is here from
         // SoundCloud for now, and, in a list kept on this PC, a faint ring while it
@@ -9968,7 +10048,7 @@ fn track_rows(ui: &mut Ui, tracks: &[Track], shown: &[usize], playing: Option<&s
         }
         let length = if t.duration_ms == 0 { "–".to_owned() } else { time(t.duration_ms) };
         mono_in(ui, cell(rect, 5), &length, 12.0, p.dim);
-        let place = Place { playlist: info.playlist_id, picked: info.picked, ..Default::default() };
+        let place = Place { playlist: info.playlist_id, ..Default::default() };
         let more = Rect::from_center_size(pos2(cell(rect, 6).center().x - 4.0, rect.center().y), vec2(26.0, 26.0));
         crate::songs::more(ui, more, ("row", index), hot, |ui| song_menu(ui, t, liked, &place, info.playlists, act));
         if resp.double_clicked() {
