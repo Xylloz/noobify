@@ -97,10 +97,18 @@ pub struct Context<'a> {
 /// Spoken word and things that are not one song.
 const SPOKEN: [&str; 20] = ["podcast", "interview", "reaction", "review", "explained", "documentary", "tutorial", "vlog", "episode", "ep.", "gameplay", "trailer", "full album", "compilation", "1 hour", "nonstop", "jukebox", "vs", "battle", "footage"];
 /// Spam, machine-made and derivative copies.
-const SPAM: [&str; 24] = [
-    "type beat", "[free]", "(free)", "free beat", "rap beat", "hip hop beat", "ai cover", "ai version", "ai remix", "ai hit", "suno", "karaoke", "8d audio", "bass boosted", "tiktok mashup", "piano tutorial", "cover", "tribute", "lullaby", "lullabies", "music box", "8-bit", "8 bit", "8bit",
+const SPAM: [&str; 23] = [
+    "type beat", "[free]", "(free)", "free beat", "rap beat", "hip hop beat", "ai cover", "ai version", "ai remix", "ai hit", "suno", "karaoke", "8d audio", "bass boosted", "tiktok mashup", "piano tutorial", "tribute", "lullaby", "lullabies", "music box", "8-bit", "8 bit", "8bit",
 ];
-const LIVE: [&str; 13] = ["live", "tiny desk", "colors", "colors show", "boiler room", "unplugged", "session", "sessions", "freestyle", "bbc", "kexp", "acoustic", "live at"];
+/// What marks a title as a cover: "cover" said as one, not as a word of the song's
+/// name ("Cover Me Up", "Under Cover of Darkness", "Cover Girl").
+const COVER: [&str; 6] = ["(cover)", "[cover]", "cover by", "cover version", "- cover", "| cover"];
+/// Kinds of cover named before the word: "piano cover", "female cover".
+const COVER_KINDS: [&str; 17] = ["piano", "acoustic", "guitar", "vocal", "drum", "violin", "instrumental", "lofi", "lo-fi", "ai", "full", "male", "female", "rock", "metal", "jazz", "band"];
+/// A live take or a session. COLORS by its show's own marks only: "True Colors" is a song.
+const LIVE: [&str; 18] = [
+    "live", "tiny desk", "colors show", "a colors show", "colors studios", "colorsxstudios", "(colors)", "[colors]", "- colors", "boiler room", "unplugged", "session", "sessions", "freestyle", "bbc", "kexp", "acoustic", "live at",
+];
 const UNRELEASED: [&str; 10] = ["unreleased", "leak", "leaked", "demo", "snippet", "og", "vault", "rough mix", "v1", "v2"];
 const REMIX: [&str; 8] = ["remix", "edit", "flip", "bootleg", "vip", "dub", "mashup", "mash up"];
 
@@ -123,6 +131,12 @@ fn any_said(text: &str, words: &[&str]) -> bool {
     words.iter().any(|w| said(text, w))
 }
 
+/// Whether a title (lower case, padded with spaces) says it is a cover (see `COVER`):
+/// a cover marked as one, a kind of cover ("piano cover"), or "cover" last.
+fn covered(title: &str) -> bool {
+    any_said(title, &COVER) || COVER_KINDS.iter().any(|k| said(title, &format!("{k} cover"))) || title.trim_end().ends_with(" cover")
+}
+
 fn is_upload(t: &Track) -> bool {
     crate::youtube::is_video(&t.uri) || crate::youtube::is_sound(&t.uri)
 }
@@ -141,7 +155,7 @@ pub fn classify(c: &Candidate, cx: &Context, music: Option<bool>) -> UploadClass
     }
     let title = format!(" {} ", t.name.to_lowercase());
     let with_by = format!(" {} {} {} ", t.name, t.artists, t.uploader).to_lowercase();
-    if any_said(&title, &SPOKEN) || any_said(&with_by, &SPAM) {
+    if any_said(&title, &SPOKEN) || any_said(&with_by, &SPAM) || covered(&title) {
         return UploadClass::Junk;
     }
     if crate::dig::strays_modifier_allowed(&cx.allowed_mods, t) {
@@ -244,27 +258,45 @@ pub fn upload_budget(s: &SourceTaste, total: usize) -> Budget {
 /// `base` (the list as made) with `extras` (blendable uploads, best first) put in:
 /// none before slot `anchor` (2 after a record, so the list starts where the seed
 /// is), no more than the budget's uploads in all (uploads already in `base` count),
-/// at most `max_run` in a row and `min_gap` records between runs. The list stays as
-/// long as `base`: each upload takes the place of the last record, which drops off.
-/// An empty `base` gives up to the budget's uploads alone.
+/// at most `max_run` in a row and `min_gap` records between runs, counting the uploads
+/// `base` has further on too, and never by the same artist as the song before or the
+/// one after (another extra is tried, or a record goes first). The list stays as long
+/// as `base`: each upload takes the place of the last record, which drops off. An
+/// empty `base` gives up to the budget's uploads alone.
 pub fn place(base: Vec<Track>, extras: Vec<Track>, budget: &Budget, anchor: usize) -> Vec<Track> {
-    let total = if base.is_empty() { extras.len().min(budget.uploads) } else { base.len() };
+    if base.is_empty() {
+        return extras.into_iter().take(budget.uploads).collect();
+    }
+    let total = base.len();
     let already = base.iter().filter(|t| is_upload(t)).count();
     let mut room = budget.uploads.saturating_sub(already);
-    let mut base = base.into_iter();
-    let mut extras = extras.into_iter().peekable();
-    let mut out = Vec::with_capacity(total);
+    let mut base: std::collections::VecDeque<Track> = base.into();
+    let mut extras = extras;
+    let mut out: Vec<Track> = Vec::with_capacity(total);
     // Uploads in a row just now, records since the last upload, and whether there was one.
     let (mut run, mut since, mut any) = (0usize, 0usize, false);
+    let one = |a: &Track, b: &Track| crate::catalog::one_artist(&crate::catalog::by(a), &crate::catalog::by(b));
     while out.len() < total {
         let at = out.len();
         let spaced = if run > 0 { run < budget.max_run } else { !any || since >= budget.min_gap };
-        let upload_here = room > 0 && extras.peek().is_some() && at >= anchor && spaced;
-        let next = if upload_here {
-            room -= 1;
-            extras.next()
+        // What `base` brings next: an upload right after this one would lengthen the
+        // run; one a few records on must still be `min_gap` away.
+        let ahead = match base.iter().position(is_upload) {
+            None => true,
+            Some(0) => run + 1 + base.iter().take_while(|t| is_upload(t)).count() <= budget.max_run,
+            Some(p) => p >= budget.min_gap,
+        };
+        let pick = if room > 0 && at >= anchor && spaced && ahead {
+            extras.iter().position(|e| !out.last().is_some_and(|l| one(l, e)) && !base.front().is_some_and(|n| one(n, e)))
         } else {
-            base.next()
+            None
+        };
+        let next = match pick {
+            Some(i) => {
+                room -= 1;
+                Some(extras.remove(i))
+            }
+            None => base.pop_front(),
         };
         let Some(t) = next else { break };
         if is_upload(&t) {
@@ -278,6 +310,25 @@ pub fn place(base: Vec<Track>, extras: Vec<Track>, budget: &Budget, anchor: usiz
         out.push(t);
     }
     out
+}
+
+/// Whether `list[i]`, made an upload, keeps the budget's spacing with the uploads
+/// around it: no run longer than `max_run`, and `min_gap` records to the runs beside.
+fn fits_at(list: &[Track], i: usize, budget: &Budget) -> bool {
+    let up = |j: usize| j == i || is_upload(&list[j]);
+    let (mut lo, mut hi) = (i, i);
+    while lo > 0 && up(lo - 1) {
+        lo -= 1;
+    }
+    while hi + 1 < list.len() && up(hi + 1) {
+        hi += 1;
+    }
+    if hi - lo + 1 > budget.max_run {
+        return false;
+    }
+    let before = (0..lo).rev().take_while(|&j| !up(j)).count();
+    let after = (hi + 1..list.len()).take_while(|&j| !up(j)).count();
+    (before == lo || before >= budget.min_gap) && (hi + 1 + after == list.len() || after >= budget.min_gap)
 }
 
 /// Where the lanes look (see the module's notes): the real services in `Web`, a fake
@@ -406,25 +457,36 @@ pub struct Keep<'a> {
 /// in by `budget` (see `place`). A plain reupload of a record in `base` is dropped,
 /// or, for a listener who prefers uploads, takes that record's place.
 pub fn blend_found(seed: &Track, mut base: Vec<Track>, found: Vec<Candidate>, surface: Surface, budget: &Budget, regional: bool, filed: &dyn Fn(&str) -> Option<bool>, keep: &Keep) -> Vec<Track> {
-    let records: Vec<Track> = base.iter().filter(|t| !is_upload(t)).cloned().collect();
+    // The seed is a record too, though lists hold it apart: a plain upload of it would
+    // play the seed again.
+    let records: Vec<Track> = base.iter().filter(|t| !is_upload(t)).chain(Some(seed).filter(|s| !is_upload(s))).cloned().collect();
     let cx = Context { artist: artist_of(seed).to_lowercase(), records: &records, surface, allowed_mods: crate::dig::track_modifiers(seed), regional };
+    let anchor = if is_upload(seed) { 0 } else { 2 };
     let mut extras: Vec<(Track, UploadClass)> = Vec::new();
     let mut swapped = vec![false; base.len()];
+    let mut uploads = base.iter().filter(|t| is_upload(t)).count();
     for c in found {
         let t = &c.track;
-        if t.uri.is_empty() || !is_upload(t) || t.uri == seed.uri || (keep.excluded)(t) || crate::dig::unwanted(t) || (keep.cooling)(t) {
+        if t.uri.is_empty() || !is_upload(t) || t.uri == seed.uri || (keep.excluded)(t) || crate::dig::unwanted(t) || (keep.cooling)(t) || base.iter().any(|b| b.uri == t.uri) {
             continue;
         }
-        if base.iter().any(|b| b.uri == t.uri) || extras.iter().any(|(x, class)| x.uri == t.uri || (!class.distinct_version() && crate::search::one_song(x, t))) {
+        let class = classify(&c, &cx, filed(music_id(t)));
+        // One of each version: a live take is not the same as the plain upload.
+        if extras.iter().any(|(x, xc)| x.uri == t.uri || (*xc == class && crate::search::one_song(x, t))) {
             continue;
         }
-        match classify(&c, &cx, filed(music_id(t))) {
+        match class {
             UploadClass::Junk => {}
             UploadClass::StudioDuplicate => {
-                if budget.prefers_uploads() {
-                    if let Some(at) = base.iter().enumerate().position(|(i, r)| !swapped[i] && !is_upload(r) && crate::search::one_song(r, t)) {
+                // Standing in for the record it copies: never before the anchor, never
+                // past the budget, and spaced as any upload (else dropped; a copy of the
+                // seed, which isn't in `base`, always is).
+                if budget.prefers_uploads() && uploads < budget.uploads {
+                    let at = base.iter().enumerate().position(|(i, r)| i >= anchor && !swapped[i] && !is_upload(r) && crate::search::one_song(r, t));
+                    if let Some(at) = at.filter(|&at| fits_at(&base, at, budget)) {
                         base[at] = c.track;
                         swapped[at] = true;
+                        uploads += 1;
                     }
                 }
             }
@@ -433,7 +495,6 @@ pub fn blend_found(seed: &Track, mut base: Vec<Track>, found: Vec<Candidate>, su
     }
     let mut extras: Vec<Track> = extras.into_iter().map(|(t, _)| t).collect();
     crate::taste::rerank(&mut extras, crate::now_secs());
-    let anchor = if is_upload(seed) { 0 } else { 2 };
     place(base, extras, budget, anchor)
 }
 
@@ -466,13 +527,14 @@ pub fn home_cap() -> usize {
 
 /// Whether a YouTube upload Home's "New finds" would leave out as by an artist just
 /// played may come in after all: YouTube already said it is music (`music.json`, never
-/// asked here) and it is a live take, an unreleased cut or a remix, not junk.
-pub fn home_relaxed(t: &Track, allowed_mods: &[&'static str], regional: bool) -> bool {
-    home_relaxed_with(t, allowed_mods, regional, crate::youtube::filed_known(music_id(t)))
+/// asked here) and it is a live take, an unreleased cut or a remix, not junk. Never
+/// one of the `seeds` themselves, nor one cooling down (see `taste::cooling`).
+pub fn home_relaxed(t: &Track, seeds: &[Track], allowed_mods: &[&'static str], regional: bool) -> bool {
+    home_relaxed_with(t, seeds, allowed_mods, regional, crate::youtube::filed_known(music_id(t)), crate::taste::cooling(t, crate::now_secs()))
 }
 
-fn home_relaxed_with(t: &Track, allowed_mods: &[&'static str], regional: bool, music: Option<bool>) -> bool {
-    if music != Some(true) || !crate::youtube::is_video(&t.uri) || crate::dig::unwanted(t) {
+fn home_relaxed_with(t: &Track, seeds: &[Track], allowed_mods: &[&'static str], regional: bool, music: Option<bool>, cooling: bool) -> bool {
+    if music != Some(true) || !crate::youtube::is_video(&t.uri) || cooling || seeds.iter().any(|s| s.uri == t.uri) || crate::dig::unwanted(t) {
         return false;
     }
     let cx = Context { artist: String::new(), records: &[], surface: Surface::Home, allowed_mods: allowed_mods.to_vec(), regional };
@@ -860,15 +922,15 @@ mod tests {
     #[test]
     fn home_relaxes_only_checked_versions_of_loved_artists() {
         let live = t("youtube:homelive001", "Frank Ocean - Nights (Live at Tiny Desk)", "NPR Music", 400_000);
-        assert!(home_relaxed_with(&live, &[], false, Some(true)));
+        assert!(home_relaxed_with(&live, &[], &[], false, Some(true), false));
         // Unchecked or not music: Home keeps to the music filter's word.
-        assert!(!home_relaxed_with(&live, &[], false, None));
-        assert!(!home_relaxed_with(&live, &[], false, Some(false)));
+        assert!(!home_relaxed_with(&live, &[], &[], false, None, false));
+        assert!(!home_relaxed_with(&live, &[], &[], false, Some(false), false));
         // A plain upload of a song just played stays out as before.
         let plain = t("youtube:homeplain01", "Frank Ocean - Nights", "someone", 307_000);
-        assert!(!home_relaxed_with(&plain, &[], false, Some(true)));
+        assert!(!home_relaxed_with(&plain, &[], &[], false, Some(true), false));
         let junk = t("youtube:homejunk001", "Frank Ocean - Nights (Live) REACTION", "someone", 400_000);
-        assert!(!home_relaxed_with(&junk, &[], false, Some(true)));
+        assert!(!home_relaxed_with(&junk, &[], &[], false, Some(true), false));
     }
 
     #[test]
@@ -886,6 +948,106 @@ mod tests {
         let uris: Vec<&str> = out.iter().map(|t| t.uri.as_str()).collect();
         assert_eq!(uris, vec!["soundcloud:401"]);
         assert_eq!(src.mix_asks.get(), 0);
+    }
+
+    fn keep_all() -> Keep<'static> {
+        Keep { excluded: &no, cooling: &no }
+    }
+
+    fn uris(list: &[Track]) -> Vec<&str> {
+        list.iter().map(|t| t.uri.as_str()).collect()
+    }
+
+    #[test]
+    fn a_plain_upload_of_the_seed_never_plays_it_again_but_its_live_take_may() {
+        // Lists hold the seed apart from `base` (Radio, autoplay, For You).
+        let found = || vec![cand(t("youtube:seedreup001", "Nights", "Frank Ocean", 307_300), None, false), cand(t("youtube:seedlive001", "Nights (Live)", "Frank Ocean", 330_000), None, false)];
+        for share in [0.20, 0.70] {
+            let out = blend_found(&seed(), records(12), found(), Surface::Radio, &upload_budget(&src(share), 12), false, &|_| None, &keep_all());
+            let u = uris(&out);
+            assert!(!u.contains(&"youtube:seedreup001") && u.contains(&"youtube:seedlive001"), "share {share}: {u:?}");
+        }
+    }
+
+    #[test]
+    fn an_upload_standing_in_for_a_record_keeps_the_anchor_and_the_budget() {
+        let base = records(12);
+        let budget = Budget { listener: Listener::UploadHeavy, ratio: 0.1, uploads: 1, max_run: 3, min_gap: 1 };
+        let found: Vec<Candidate> = [0, 4, 7, 10].into_iter().map(|i| cand(t(&format!("youtube:dupof{i:06}"), &format!("Song {i}"), &format!("Artist {i}"), 200_000), None, false)).collect();
+        let out = blend_found(&seed(), base, found, Surface::Radio, &budget, false, &|_| None, &keep_all());
+        assert_eq!(out[0].uri, "deezer:0", "slot 0 stays the record after a record seed");
+        let at = slots(&out);
+        assert_eq!(at.len(), 1, "no more uploads than the budget: {:?}", uris(&out));
+        assert!(at[0] >= 2);
+    }
+
+    #[test]
+    fn an_empty_list_gives_the_budgets_uploads_whatever_the_anchor() {
+        let budget = upload_budget(&src(0.20), 12);
+        let out = place(Vec::new(), uploads(10), &budget, 2);
+        assert_eq!(out.len(), budget.uploads);
+        assert!(budget.uploads > 0);
+    }
+
+    #[test]
+    fn uploads_put_in_keep_their_spacing_from_uploads_the_list_already_has() {
+        for (share, at) in [(0.02, &[3usize][..]), (0.20, &[3, 4]), (0.20, &[5]), (0.70, &[2, 3, 4])] {
+            let budget = upload_budget(&src(share), 12);
+            let mut base = records(12);
+            for &i in at {
+                base[i] = t(&format!("youtube:already{i:04}"), &format!("Had {i}"), &format!("Had Artist {i}"), 200_000);
+            }
+            let out = place(base, uploads(10), &budget, 2);
+            let (longest, fewest) = spacing(&out);
+            assert!(longest <= budget.max_run && (fewest == usize::MAX || fewest >= budget.min_gap), "share {share}, had {at:?}: {:?}", slots(&out));
+            assert!(slots(&out).len() <= budget.uploads.max(at.len()));
+        }
+    }
+
+    #[test]
+    fn songs_named_cover_or_colors_are_songs() {
+        for name in ["Cover Me Up", "Under Cover of Darkness", "Cover Girl", "Cover Me", "True Colors", "Colors"] {
+            assert_eq!(class_of(name, "soundcloud:501", 230_000, Some(9_000)), UploadClass::UndergroundOriginal, "{name}");
+        }
+        assert_eq!(class_of("Nights | A COLORS SHOW", "youtube:colorsshow1", 230_000, Some(90_000)), UploadClass::LiveOrSession);
+        assert_eq!(class_of("Nights (COLORS)", "youtube:colorsshow2", 230_000, Some(90_000)), UploadClass::LiveOrSession);
+        for name in ["Nights (Cover)", "Nights [cover]", "Nights piano cover", "Nights - Cover", "Nights cover", "Nights cover version", "Nights female cover"] {
+            assert_eq!(class_of(name, "soundcloud:502", 230_000, Some(9_000)), UploadClass::Junk, "{name}");
+        }
+    }
+
+    #[test]
+    fn one_of_each_version_comes_in() {
+        let found = vec![
+            cand(t("youtube:ivyplain001", "Ivy", "Frank Ocean", 249_000), None, false),
+            cand(t("youtube:ivylive0001", "Ivy (Live)", "Frank Ocean", 249_800), None, false),
+            cand(t("soundcloud:ivyplain2", "Ivy", "Frank Ocean", 249_500), Some(9_000), false),
+        ];
+        let out = blend_found(&seed(), records(12), found, Surface::Radio, &upload_budget(&src(0.70), 12), false, &|_| None, &keep_all());
+        let u = uris(&out);
+        assert!(u.contains(&"youtube:ivyplain001") && u.contains(&"youtube:ivylive0001"), "the live take stays beside the plain upload: {u:?}");
+        assert!(!u.contains(&"soundcloud:ivyplain2"), "the same plain upload twice comes once: {u:?}");
+    }
+
+    #[test]
+    fn blended_uploads_never_sit_beside_the_same_artist() {
+        let mut base = records(12);
+        base[3] = t("deezer:frank3", "Thinkin Bout You", "Frank Ocean", 200_000);
+        let extras: Vec<Track> = (0..6).map(|i| t(&format!("soundcloud:{}", 600 + i), &format!("Frank Cut {i}"), "Frank Ocean", 200_000)).collect();
+        let out = place(base, extras, &upload_budget(&src(0.70), 12), 2);
+        assert!(slots(&out).len() >= 2, "{:?}", uris(&out));
+        let one = |a: &Track, b: &Track| crate::catalog::one_artist(&crate::catalog::by(a), &crate::catalog::by(b));
+        for w in out.windows(2) {
+            assert!(!(one(&w[0], &w[1]) && (is_upload(&w[0]) || is_upload(&w[1]))), "{} beside {}: {:?}", w[0].uri, w[1].uri, uris(&out));
+        }
+    }
+
+    #[test]
+    fn home_never_relaxes_a_seed_itself_or_one_cooling_down() {
+        let live = t("youtube:homelive002", "Frank Ocean - Nights (Live at Tiny Desk)", "NPR Music", 400_000);
+        assert!(home_relaxed_with(&live, &[], &[], false, Some(true), false));
+        assert!(!home_relaxed_with(&live, &[live.clone()], &[], false, Some(true), false));
+        assert!(!home_relaxed_with(&live, &[], &[], false, Some(true), true));
     }
 
     /// Nothing in this file may spend a YouTube player check or ask `music.youtube.com`:

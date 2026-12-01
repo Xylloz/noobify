@@ -1772,7 +1772,7 @@ fn home_shelves_now(seeds: &[Track]) -> HomeShelves {
                 if is_saved(t) || finds.len() >= 24 {
                     continue;
                 }
-                let relaxed = known(t) && blended < cap && crate::blend::home_relaxed(t, &allowed_mods, regional);
+                let relaxed = known(t) && blended < cap && crate::blend::home_relaxed(t, seeds, &allowed_mods, regional);
                 if (!known(t) || relaxed) && artists.insert(lead(t)) {
                     blended += usize::from(relaxed);
                     finds.push(video_card(t));
