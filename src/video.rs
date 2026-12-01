@@ -1037,6 +1037,14 @@ pub fn plays_own_sound(track: &Track, picture: &Picture, choice: Choice) -> bool
         }
 }
 
+/// Whether the listener has the song play the record's sound under its video: the
+/// Video switch off, or the sound they chose (Sync's "Song audio", or "Auto" where the
+/// record lines up cleanly) not the video's own. Never from where the window is: a
+/// blur, a minimize or another page leaves it as it was.
+pub fn asks_for_song(video_on: bool, track: &Track, picture: &Picture, choice: Choice) -> bool {
+    !video_on || !plays_own_sound(track, picture, choice)
+}
+
 /// The video whose own sound a song starting now plays, and how long it is (ms, 0 if
 /// not known), when that is what goes with its picture (`plays_own_sound`) and the
 /// video is being watched (`is_voicing`). Read from what is noted: never asks YouTube.
@@ -2284,6 +2292,31 @@ mod tests {
         // Already on the video's sound, the window blurred: it plays on (no hiccup).
         let blurred = gate(GateInput { on_now_playing: true, video_on: true, window_visible: true, window_focused: false, want_mv_audio: true, currently_voiced: true, ..Default::default() });
         assert_eq!((blurred.showing, blurred.revoice), (false, None));
+    }
+
+    /// Back from Sync's "Video audio" to "Auto" on a video that lines up cleanly: the
+    /// record's sound comes back, as asked. On a rough one Auto still wants the video's
+    /// own, and nothing (a blur, another page) switches it back.
+    #[test]
+    fn going_back_to_auto_on_a_clean_video_brings_the_record_back() {
+        let track = Track { uri: "deezer:1".into(), ..Default::default() };
+        let clean = Picture { sure: 100, ..picture(vec![(0, 900)]) };
+        let rough = Picture { sure: 50, ..clean.clone() };
+        let (video, auto) = (Choice { sound: Sound::Video, ..Choice::default() }, Choice::default());
+        let watched = GateInput { on_now_playing: true, video_on: true, window_visible: true, window_focused: true, dwell_met: true, video_rendered: true, currently_voiced: true, ..Default::default() };
+        let decide = |picture: &Picture, choice: Choice, base: GateInput| {
+            let want = plays_own_sound(&track, picture, choice);
+            gate(GateInput { want_mv_audio: want, explicit_song_intent: asks_for_song(true, &track, picture, choice), ..base }).revoice
+        };
+        assert_eq!(decide(&clean, video, watched), RevoiceAction::None);
+        assert_eq!(decide(&clean, auto, watched), RevoiceAction::SwapToSong);
+        assert_eq!(decide(&rough, auto, watched), RevoiceAction::None);
+        for away in [GateInput { window_focused: false, ..watched }, GateInput { window_visible: false, ..watched }, GateInput { on_now_playing: false, ..watched }] {
+            assert_eq!(decide(&rough, auto, away), RevoiceAction::None);
+            assert_eq!(decide(&clean, video, away), RevoiceAction::None);
+        }
+        assert!(asks_for_song(false, &track, &rough, video));
+        assert!(asks_for_song(true, &track, &rough, Choice { sound: Sound::Song, ..Choice::default() }));
     }
 
     /// The window has to stay focused on the video for `DWELL`; leaving it starts again.

@@ -924,9 +924,10 @@ impl App {
         let on_now_playing = !self.mini && matches!(self.nav, Some(Nav::NowPlaying));
         let (window_visible, window_focused) = (crate::in_view(ctx), crate::bench() || ctx.input(|i| i.focused));
         let base = crate::video::GateInput { on_now_playing, video_on: self.video_on, window_visible, window_focused, video_focus_only: self.video_focus, ..Default::default() };
-        let (since, dwell_met) = crate::video::dwell(self.focus_since, crate::video::gate(base).showing, std::time::Instant::now());
-        if since.is_some() && !dwell_met {
-            ctx.request_repaint_after(crate::video::DWELL);
+        let now = std::time::Instant::now();
+        let (since, dwell_met) = crate::video::dwell(self.focus_since, crate::video::gate(base).showing, now);
+        if let Some(since) = since.filter(|_| !dwell_met) {
+            ctx.request_repaint_after(crate::video::DWELL.saturating_sub(now.saturating_duration_since(since)));
         }
         self.focus_since = since;
         let video_rendered = self.video.as_ref().is_some_and(|(_, video, shown)| shown.is_some() && !video.failed());
@@ -985,7 +986,7 @@ impl App {
         // picture showing; and back to the record's only as the listener asks (see
         // `video::gate`).
         let rendered = self.video.as_ref().is_some_and(|(id, video, shown)| *id == picture.id && shown.is_some() && !video.failed());
-        let explicit = !self.video_on || choice.sound == crate::video::Sound::Song;
+        let explicit = crate::video::asks_for_song(self.video_on, t, picture, choice);
         let input = crate::video::GateInput { want_mv_audio: want, currently_voiced: voiced, explicit_song_intent: explicit, video_rendered: rendered, ..self.gate_in };
         match crate::video::gate(input).revoice {
             crate::video::RevoiceAction::SwapToVideo | crate::video::RevoiceAction::SwapToSong => {}
