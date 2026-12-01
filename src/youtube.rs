@@ -1975,6 +1975,7 @@ pub fn set_saved(track: &Track, on: bool) -> Vec<Track> {
             saved.insert(0, track.clone());
         }
     });
+    crate::taste::invalidate_library();
     saved()
 }
 
@@ -2003,6 +2004,11 @@ pub fn edit_every_extra(mut change: impl FnMut(&mut Track)) {
 /// The YouTube songs added to the playlist `id`, oldest first.
 pub fn extras(id: &str) -> Vec<Track> {
     EXTRAS.read(|all| all.get(id).cloned().unwrap_or_default())
+}
+
+/// Every song added to any playlist here (local playlists and playlist extras).
+pub fn all_extras() -> Vec<Track> {
+    EXTRAS.read(|all| all.values().flatten().cloned().collect())
 }
 
 /// Whether any song added to the playlist `id` here could start a radio (see
@@ -2035,6 +2041,7 @@ pub fn edit_extras(id: &str, change: impl FnOnce(&mut Vec<Track>)) {
             all.remove(id);
         }
     });
+    crate::taste::invalidate_library();
 }
 
 // ---- Playback: yt-dlp finds the audio stream, ffmpeg decodes it, and the samples

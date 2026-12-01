@@ -429,6 +429,7 @@ pub enum Unfolded {
     #[default]
     None,
     Equaliser,
+    Skips,
     Passed,
     Hidden,
 }
@@ -541,7 +542,7 @@ static ROWS: [Entry; 48] = [
     e(Row::Equalizer, Tab::Playback, "Equalizer", "Shapes the sound: more bass, clearer voices and more.", "equaliser eq treble presets custom bands"),
     e(Row::Lyrics, Tab::Playback, "Lyrics", "The words beside the cover, lit line by line or word by word.", "highlight karaoke synced sing"),
     e(Row::Videos, Tab::Playback, "Music videos", "Plays the official video instead of the cover.", "mv clip performance memory cpu"),
-    e(Row::Skips, Tab::Playback, "Learn from skips", "Songs you skip early three times stop being suggested.", "recommendations suggestions skip memory reset"),
+    e(Row::Skips, Tab::Playback, "Learn from skips", "Songs and artists skipped early step back and recover later. Never hides liked songs.", "recommendations suggestions skip memory reset forgive cooled down taste"),
     e(Row::Offline, Tab::Playback, "Work offline", "Keeps noobify off the internet: only local and downloaded songs play.", "network airplane no wifi"),
     e(Row::Theme, Tab::Appearance, "Theme", "Desktop follows your wallpaper; Clear is frosted glass.", "dark light mode colors colours skin midnight ember skyline"),
     e(Row::Wallpaper, Tab::Appearance, "Wallpaper", "Your Wallpaper Engine video behind noobify: still or moving, with or without the beat.", "background pulse music"),
@@ -1421,20 +1422,54 @@ impl App {
             }
         }
         if f.shows(Row::Skips) {
-            let held = dig::skipped();
-            let about = match held {
-                0 => entry(Row::Skips).about.to_owned(),
-                n => format!("{} {n} so far.", entry(Row::Skips).about),
-            };
-            row(ui, entry(Row::Skips).title, &about, |ui| {
+            let e = entry(Row::Skips);
+            let cooled = crate::taste::cooled_down(crate::now_secs());
+            let mut open = false;
+            row(ui, e.title, e.about, |ui| {
                 if switch(ui, cfg.skip_memory) {
                     dig::set_skip_memory(!cfg.skip_memory);
                     config::update(|c| c.skip_memory = !cfg.skip_memory);
                 }
-                if held > 0 && chip(ui, "Reset", false) {
-                    dig::forget_skips();
+                if !cooled.is_empty() {
+                    open = chip(ui, &format!("{} cooled down · Show", cooled.len()), self.unfolded == Unfolded::Skips);
+                    if chip(ui, "Reset", false) {
+                        dig::forget_skips();
+                    }
                 }
             });
+            if open {
+                self.unfold(Unfolded::Skips);
+            }
+            if self.unfolded == Unfolded::Skips && !cooled.is_empty() {
+                let p = theme::pal();
+                let mut forgive_one: Option<(crate::taste::CooledKind, String)> = None;
+                let mut forgive_all = false;
+                egui::Frame::new().fill(p.hover.gamma_multiply(0.5)).corner_radius(6).inner_margin(8).show(ui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("skips_cooled").max_height(200.0).show(ui, |ui| {
+                        for item in &cooled {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(item.label.chars().take(60).collect::<String>()).size(12.5).color(p.text));
+                                    ui.label(RichText::new(&item.reason).size(11.0).color(p.dim));
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if chip(ui, "Forgive", false) {
+                                        forgive_one = Some((item.kind, item.key.clone()));
+                                    }
+                                });
+                            });
+                        }
+                    });
+                    if cooled.len() > 1 && chip(ui, &format!("Forgive: all {}", cooled.len()), false) {
+                        forgive_all = true;
+                    }
+                });
+                if let Some((kind, key)) = forgive_one {
+                    crate::taste::forgive(kind, &key);
+                } else if forgive_all {
+                    dig::forget_skips();
+                }
+            }
         }
         if f.shows(Row::Offline) {
             work_offline_row(ui, ctx, cfg);
@@ -2713,6 +2748,9 @@ mod tests {
         finds("scrobble", Row::LastFm);
         finds("api key", Row::LastFm);
         finds("rollback", Row::Older);
+        for words in ["forgive", "cooled down", "taste"] {
+            finds(words, Row::Skips);
+        }
         // Every word must be there; what nothing has finds nothing.
         assert_eq!(matching("audio delay"), [Row::AudioDelay]);
         assert!(matching("bluetooth theme").is_empty());

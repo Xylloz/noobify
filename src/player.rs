@@ -41,6 +41,8 @@ pub struct State {
     pub ended: bool,
     pos_ms: u32,
     pos_at: Instant,
+    /// Real wall-clock milliseconds heard of the current song (excludes seeks).
+    heard_ms: u32,
     /// Shuffle's play order: every queue index once, the song playing at `at`. It is
     /// dealt once, when shuffle goes on or a new queue starts, so going back and forth
     /// walks the same order (as in any music player) and what is fetched ahead is what
@@ -134,7 +136,21 @@ impl State {
         }
     }
 
+    fn accrue_heard(&mut self) {
+        if self.playing && !self.loading {
+            let extra = self.pos_at.elapsed().as_millis().min(u32::MAX as u128) as u32;
+            self.heard_ms = self.heard_ms.saturating_add(extra);
+        }
+    }
+
+    fn heard_ms_now(&self) -> u32 {
+        let extra = if self.playing && !self.loading { self.pos_at.elapsed().as_millis().min(u32::MAX as u128) as u32 } else { 0 };
+        let total = self.heard_ms.saturating_add(extra);
+        if total == 0 && !self.playing { self.pos_ms } else { total }
+    }
+
     fn set_pos(&mut self, ms: u32) {
+        self.accrue_heard();
         self.pos_ms = ms;
         self.pos_at = Instant::now();
     }
@@ -148,7 +164,9 @@ impl State {
             self.mine.remove(&t.uri);
         }
         self.index = Some(i);
-        self.set_pos(0);
+        self.pos_ms = 0;
+        self.pos_at = Instant::now();
+        self.heard_ms = 0;
         (self.loading, self.failed, self.slow) = (true, false, None);
     }
 
@@ -600,23 +618,30 @@ impl State {
 
     /// Takes one upcoming song out of the queue. One autoplay picked isn't picked
     /// again, and one waiting unseen takes its place (nothing is asked for).
-    fn remove(&mut self, index: usize, on: bool, alone: bool, unwanted: &dyn Fn(&Track) -> bool) {
+    /// Returns `Some(track)` when the removed song was an auto-suggestion (Autoplay or
+    /// Smart Shuffle), so callers can record a negative `TasteModel` signal.
+    fn remove(&mut self, index: usize, on: bool, alone: bool, unwanted: &dyn Fn(&Track) -> bool) -> Option<Track> {
         if index >= self.queue.len() || self.index == Some(index) {
-            return;
+            return None;
         }
-        let uri = self.queue[index].uri.clone();
+        let track = self.queue[index].clone();
+        let uri = track.uri.clone();
         self.take_out(index);
+        let mut suggested = false;
         if self.auto.remove(&uri) {
+            suggested = true;
             self.picks.played(&uri);
             self.fill_picks(on, unwanted);
         }
         // (One of smart shuffle's the same: another waiting takes its place.)
         if self.smart.songs.remove(&uri) {
+            suggested = true;
             self.picks.played(&uri);
             if alone {
                 self.smart_fill(unwanted);
             }
         }
+        suggested.then_some(track)
     }
 
     /// Drops everything after the current song. Gives what was dropped, in the order
@@ -920,25 +945,82 @@ impl State {
         self.advance_from(false, false, false)
     }
 
-    /// What moving on from the song playing says of it (see `dig::heard_out`): heard to
-    /// its end (`auto`), or skipped early (true), or nothing. `heard`: false for a song
-    /// cut off or turned down, which says nothing by being left.
+    fn origin_of(&self, t: &Track) -> crate::taste::Origin {
+        if self.auto.contains(&t.uri) || self.smart.songs.contains(&t.uri) || t.album.split(" · ").next().and_then(crate::dig::by_name).is_some() {
+            crate::taste::Origin::Suggested
+        } else if self.of_list(t) && self.queue.len() > 1 {
+            crate::taste::Origin::Library
+        } else {
+            crate::taste::Origin::Neutral
+        }
+    }
+
+    /// Unified playback leave outcome for `TasteModel`: captures natural end (`AutoEnd`),
+    /// Repeat One wrap (`RepeatLoop`), manual Next (`ManualNext`), ignoring offline cuts
+    /// (`OfflineCut`), `"Not interested"` (`NotInterested`), and < 1.5s accidental leaves.
+    fn leave_outcome(&self, auto: bool, heard: bool, cut: bool) -> Option<(Track, u32, crate::taste::LeaveReason, crate::taste::Origin)> {
+        use crate::taste::LeaveReason;
+        let t = self.queue.get(self.index?)?.clone();
+        let reason = if auto && self.repeat == Repeat::Track {
+            LeaveReason::RepeatLoop
+        } else if auto {
+            LeaveReason::AutoEnd
+        } else if cut {
+            LeaveReason::OfflineCut
+        } else if !heard {
+            LeaveReason::NotInterested
+        } else {
+            LeaveReason::ManualNext
+        };
+        if matches!(reason, LeaveReason::OfflineCut | LeaveReason::NotInterested) {
+            return None;
+        }
+        let heard_ms = self.heard_ms_now();
+        if heard_ms < 1_500 && !matches!(reason, LeaveReason::AutoEnd | LeaveReason::RepeatLoop) {
+            return None;
+        }
+        let origin = self.origin_of(&t);
+        Some((t, heard_ms, reason, origin))
+    }
+
+    /// Records a direct-pick leave (`DirectPick`) when the listener clicks another track.
+    fn direct_leave(&self) -> Option<(Track, u32, crate::taste::Origin)> {
+        let t = self.current()?.clone();
+        let heard_ms = self.heard_ms_now();
+        (heard_ms >= 1_500).then(|| (t.clone(), heard_ms, self.origin_of(&t)))
+    }
+
+    /// Duration-aware summary of moving on from the song playing: `Some((t, false))` for
+    /// natural end or substantial listen (`r >= 0.55`), `Some((t, true))` for early skip
+    /// (`heard_ms >= 1_500 && r < 0.20`), `None` for offline cuts, turned-down songs, or
+    /// mid-track / sub-1.5s leaves.
+    #[cfg(test)]
     fn heard_as(&self, auto: bool, heard: bool) -> Option<(Track, bool)> {
-        let at = self.position_ms();
-        self.queue.get(self.index?).filter(|_| heard && (auto || (1500..30_000).contains(&at))).map(|t| (t.clone(), !auto))
+        let (t, heard_ms, reason, _) = self.leave_outcome(auto, heard, false)?;
+        let effective_dur = if t.duration_ms > 0 { t.duration_ms.min(360_000) } else { 180_000 };
+        let r = (heard_ms as f32 / effective_dur as f32).clamp(0.0, 1.0);
+        if matches!(reason, crate::taste::LeaveReason::AutoEnd | crate::taste::LeaveReason::RepeatLoop) || r >= 0.55 {
+            Some((t, false))
+        } else if r < 0.20 {
+            Some((t, true))
+        } else {
+            None
+        }
     }
 
     /// `cut`: the song was cut off by going offline (see `advance_past_cut`).
     fn advance_from(&mut self, auto: bool, heard: bool, cut: bool) -> bool {
         let Some(cur) = self.index else { return false };
         if auto && self.repeat == Repeat::Track {
+            if let Some((t, heard_ms, reason, origin)) = self.leave_outcome(true, heard, cut) {
+                crate::pool::spawn(move || crate::taste::record_playback(&t, heard_ms, reason, origin));
+            }
             self.select(cur);
             return true;
         }
-        // Skipping a song soon after it starts says something about it; so does
-        // hearing it to the end.
-        if let Some((t, early)) = self.heard_as(auto, heard) {
-            crate::pool::spawn(move || crate::dig::heard_out(&t, early));
+        // Record continuous playback outcome (early skip, mid-track, substantial/outro, or full end).
+        if let Some((t, heard_ms, reason, origin)) = self.leave_outcome(auto, heard, cut) {
+            crate::pool::spawn(move || crate::taste::record_playback(&t, heard_ms, reason, origin));
         }
         // While YouTube refuses this computer, songs that would have to come from it
         // are passed over for the next one that plays without it (on this PC, or
@@ -1396,6 +1478,7 @@ impl PlayerHandle {
             ended: false,
             pos_ms: 0,
             pos_at: Instant::now(),
+            heard_ms: 0,
             order: Vec::new(),
             at: 0,
             rng: seed,
@@ -1500,6 +1583,11 @@ impl PlayerHandle {
         // Shuffled, what the deal knows of the songs (read unlocked).
         let hints = self.state.locked().shuffle().then(|| crate::shuffle::hints(&tracks));
         let mut s = self.state.locked();
+        if let Some((prev, heard_ms, origin)) = s.direct_leave() {
+            if tracks.get(index).is_none_or(|next| next.uri != prev.uri) {
+                crate::pool::spawn(move || crate::taste::record_playback(&prev, heard_ms, crate::taste::LeaveReason::DirectPick, origin));
+            }
+        }
         if let Some(hints) = hints {
             s.hints = hints;
         }
@@ -1558,6 +1646,11 @@ impl PlayerHandle {
     pub fn jump(&self, index: usize) {
         let mut s = self.state.locked();
         if index < s.queue.len() {
+            if s.index != Some(index) {
+                if let Some((prev, heard_ms, origin)) = s.direct_leave() {
+                    crate::pool::spawn(move || crate::taste::record_playback(&prev, heard_ms, crate::taste::LeaveReason::DirectPick, origin));
+                }
+            }
             // One autoplay picked carries on its run; any other is something new (the
             // songs it picked to come stay, as they are seen).
             if !s.auto.contains(&s.queue[index].uri) && !s.smart.songs.contains(&s.queue[index].uri) {
@@ -1600,8 +1693,21 @@ impl PlayerHandle {
         found
     }
 
-    /// Takes one upcoming song out of the queue (see `State::remove`).
+    /// Takes one upcoming song out of the queue (see `State::remove`). Removing an
+    /// auto-suggested song (Autoplay / Smart Shuffle) records a negative `TasteModel` signal.
     pub fn remove(&self, index: usize) {
+        let (on, alone) = (autoplay_on(), alone());
+        let removed = self.state.locked().remove(index, on, alone, &crate::dig::unwanted);
+        if alone {
+            if let Some(track) = removed {
+                crate::pool::spawn(move || crate::taste::record_queue_remove(&track));
+            }
+        }
+    }
+
+    /// Takes one upcoming song out of the queue because it was explicitly turned down
+    /// ("Not interested"), without also recording a queue-remove skip signal.
+    pub fn remove_passed(&self, index: usize) {
         let (on, alone) = (autoplay_on(), alone());
         self.state.locked().remove(index, on, alone, &crate::dig::unwanted);
     }
@@ -2979,7 +3085,7 @@ impl Engine {
                     return crate::dig::from_this_pc(&cur);
                 }
                 let spotify = station.map_or_else(Vec::new, |(session, runtime)| runtime.block_on(async { tokio::time::timeout(META_WITHIN, Self::radio(&session, &cur.uri)).await }).ok().and_then(Result::ok).unwrap_or_default());
-                let similar = if youtube::is_track(&cur.uri) { crate::dig::similar(&cur) } else { spotify };
+                let similar = crate::dig::similar_for(&cur, |_| spotify);
                 crate::dig::radio(&cur, similar)
             }))
             .unwrap_or_default();
@@ -3680,6 +3786,7 @@ mod tests {
             ended: false,
             pos_ms: 0,
             pos_at: Instant::now(),
+            heard_ms: 0,
             order: Vec::new(),
             at: 0,
             rng: 0x9e3779b97f4a7c15,
@@ -4143,6 +4250,44 @@ mod tests {
         assert_eq!(s.index, Some(1));
     }
 
+    #[test]
+    fn leave_outcome_handles_repeat_loop_outro_interlude_and_offline_cut() {
+        let mut s = state(2);
+        s.queue[0].duration_ms = 200_000;
+        // Outro skip (70% heard) is a substantial positive listen, not an early skip.
+        s.pos_ms = 140_000;
+        assert!(s.heard_as(false, true).is_some_and(|(_, early)| !early));
+        // Short 45s interlude left at 28s (62% heard) is NOT an early skip.
+        s.queue[0].duration_ms = 45_000;
+        s.pos_ms = 28_000;
+        assert!(s.heard_as(false, true).is_some_and(|(_, early)| !early));
+        // OfflineCut is ignored.
+        s.pos_ms = 5_000;
+        assert!(s.leave_outcome(false, true, true).is_none());
+        // Repeat::Track emits RepeatLoop instead of returning early without a signal.
+        s.repeat = Repeat::Track;
+        s.pos_ms = 45_000;
+        assert!(matches!(s.leave_outcome(true, true, false), Some((_, _, crate::taste::LeaveReason::RepeatLoop, _))));
+    }
+
+    #[test]
+    fn removing_suggested_queue_track_emits_negative_taste_signal() {
+        let mut s = state(3);
+        s.queue[1] = Track { uri: "deezer:auto1".into(), name: "Track (Slowed)".into(), artists: "Artist A".into(), ..Default::default() };
+        s.queue[2] = Track { uri: "deezer:list1".into(), name: "My List Track".into(), artists: "Artist B".into(), ..Default::default() };
+        s.auto.insert("deezer:auto1".into());
+        // Removing a normal list track returns None (no suggestion penalty).
+        assert!(s.remove(2, true, true, &|_| false).is_none());
+        // Removing an auto-suggested track returns Some(track) and applies negative taste cooldown.
+        let removed = s.remove(1, true, true, &|_| false).expect("auto-suggested track returned");
+        assert_eq!(removed.uri, "deezer:auto1");
+        let mut model = crate::taste::TasteModel::new();
+        assert!(model.record_queue_remove(&removed, false, true, 1_750_000_000));
+        assert!(model.track_score(&removed, 1_750_000_000) < -0.3);
+        assert!(model.track_cooldown(&removed, 1_750_000_000) < 0.1);
+        assert!(model.tag_score("modifier:slowed", 1_750_000_000) < -0.2);
+    }
+
     /// Offline, the listener's own files play: a queue of them goes on past a song cut
     /// off and past one heard out, to the end, and then stops.
     #[test]
@@ -4494,6 +4639,7 @@ mod steady_ten {
                 ended: false,
                 pos_ms: 0,
                 pos_at: Instant::now(),
+                heard_ms: 0,
                 order: Vec::new(),
                 at: 0,
                 rng: 0x9e3779b97f4a7c15,
@@ -5261,7 +5407,7 @@ mod steady_ten {
         // Judged as their batch came: the first six heard lately or saved, the rest new.
         let now = 100 * 86_400;
         let fit = (0..12).map(|i| {
-            let known = crate::shuffle::Known { last: (i < 3).then_some(now - 86_400), saved: (3..6).contains(&i), like: 0.0 };
+            let known = crate::shuffle::Known { last: (i < 3).then_some(now - 86_400), saved: (3..6).contains(&i), like: 0.0, ..Default::default() };
             (format!("x{i}"), crate::shuffle::fit(&known, now))
         });
         s.note_fit(fit.collect());
@@ -5310,7 +5456,7 @@ mod steady_ten {
         // Every song by act0 skipped often.
         for t in &sim.s.queue {
             let skips = if t.artists == "act0" { 5 } else { 0 };
-            sim.s.hints.insert(t.uri.clone(), crate::shuffle::Hint { artist: t.artists.clone(), skips, last: None });
+            sim.s.hints.insert(t.uri.clone(), crate::shuffle::Hint { artist: t.artists.clone(), skips, last: None, affinity: None });
         }
         let mut artists = Vec::new();
         for _ in 0..6 {

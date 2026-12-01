@@ -296,13 +296,22 @@ pub fn add(id: &str, mut songs: Vec<Track>) {
     songs.retain(|t| !back.contains(&t.uri) && !listed.contains(&t.uri));
     // Each noted as put in now (for the playlist's Date added).
     let now = crate::now_secs();
+    let mut added: Vec<Track> = Vec::new();
     youtube::edit_extras(id, |list| {
         for t in songs {
             if !list.iter().any(|x| x.uri == t.uri) {
+                added.push(t.clone());
                 list.push(Track { added_at: now, ..t });
             }
         }
     });
+    if !added.is_empty() && added.len() <= 20 {
+        crate::taste::edit(|m| {
+            for t in &added {
+                m.record_like(t, now);
+            }
+        });
+    }
 }
 
 /// Takes a song out of a playlist: one added here is forgotten, one Spotify lists
