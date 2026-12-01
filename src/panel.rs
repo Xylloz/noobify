@@ -11,7 +11,11 @@ use crate::api::Track;
 
 #[cfg(windows)]
 pub struct Panel {
-    controls: souvlaki::MediaControls,
+    /// None if Windows wouldn't give the media panel (the taskbar buttons still work).
+    controls: Option<souvlaki::MediaControls>,
+    /// Previous, Play/Pause and Next under the taskbar preview (`thumbbar`), held here
+    /// beside the media panel but not tied to the Media keys setting.
+    thumbbar: Option<crate::thumbbar::ThumbBar>,
     attached: bool,
     /// `player::keys_gen` when Settings were last read.
     seen: u64,
@@ -23,8 +27,8 @@ pub struct Panel {
 
 #[cfg(windows)]
 impl Panel {
-    /// The panel for noobify's window. None when Windows has none to give (or in a
-    /// test run, which must not show up there).
+    /// The panel for noobify's window, and its taskbar preview buttons. None when
+    /// Windows gives neither (or in a test run, which must not show up there).
     pub fn new(frame: &eframe::Frame) -> Option<Self> {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         // Test runs stay out of it, unless a test is of the panel itself (--panel).
@@ -33,19 +37,27 @@ impl Panel {
         }
         let RawWindowHandle::Win32(handle) = frame.window_handle().ok()?.as_raw() else { return None };
         let config = souvlaki::PlatformConfig { display_name: "noobify", dbus_name: "noobify", hwnd: Some(handle.hwnd.get() as *mut std::ffi::c_void) };
-        let controls = souvlaki::MediaControls::new(config).ok()?;
-        Some(Self { controls, attached: false, seen: u64::MAX, shown: None, told: None })
+        let controls = souvlaki::MediaControls::new(config).ok();
+        let thumbbar = crate::thumbbar::ThumbBar::new(frame);
+        if controls.is_none() && thumbbar.is_none() {
+            return None;
+        }
+        Some(Self { controls, thumbbar, attached: false, seen: u64::MAX, shown: None, told: None })
     }
 
     /// Each frame: follows Settings, and tells Windows what is playing when that
     /// changes (a new song, play or pause, a seek). Costs nothing otherwise.
     pub fn sync(&mut self, track: Option<&Track>, playing: bool, pos: u32) {
+        if let Some(bar) = &mut self.thumbbar {
+            bar.sync(track.is_some(), playing);
+        }
+        let Some(controls) = &mut self.controls else { return };
         let generation = crate::player::keys_gen();
         if generation != self.seen {
             self.seen = generation;
             let want = crate::config::load().media_keys;
             if want != self.attached {
-                self.attached = if want { self.controls.attach(press).is_ok() } else { self.controls.detach().map_or(true, |_| false) };
+                self.attached = if want { controls.attach(press).is_ok() } else { controls.detach().map_or(true, |_| false) };
                 crate::player::set_panel(self.attached);
             }
             self.shown = None;
@@ -56,7 +68,7 @@ impl Panel {
         use souvlaki::{MediaMetadata, MediaPlayback, MediaPosition};
         let Some(track) = track else {
             if self.shown.take().is_some() {
-                let _ = self.controls.set_playback(MediaPlayback::Stopped);
+                let _ = controls.set_playback(MediaPlayback::Stopped);
             }
             return;
         };
@@ -71,7 +83,7 @@ impl Panel {
         }
         if self.shown.as_ref().is_none_or(|(uri, _)| *uri != track.uri) {
             let cover = track.art_big.as_deref().or(track.art.as_deref()).filter(|u| u.starts_with("http"));
-            let _ = self.controls.set_metadata(MediaMetadata {
+            let _ = controls.set_metadata(MediaMetadata {
                 title: Some(&track.name),
                 artist: Some(&track.artists),
                 album: Some(track.album.as_str()).filter(|a| !a.is_empty()),
@@ -80,7 +92,7 @@ impl Panel {
             });
         }
         let progress = Some(MediaPosition(std::time::Duration::from_millis(pos as u64)));
-        let _ = self.controls.set_playback(if playing { MediaPlayback::Playing { progress } } else { MediaPlayback::Paused { progress } });
+        let _ = controls.set_playback(if playing { MediaPlayback::Playing { progress } } else { MediaPlayback::Paused { progress } });
         self.shown = Some(now);
         self.told = Some((std::time::Instant::now(), pos, playing));
     }

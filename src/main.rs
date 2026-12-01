@@ -28,6 +28,7 @@ mod store;
 mod mem;
 mod keys;
 mod panel;
+mod thumbbar;
 mod player;
 mod pool;
 mod probe;
