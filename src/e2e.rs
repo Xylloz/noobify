@@ -410,7 +410,10 @@ fn fetch_loopback(port: u16, path: &str, to: &Path) -> Result<u64, String> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut conn = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| e.to_string())?;
     conn.set_read_timeout(Some(Duration::from_secs(30))).map_err(|e| e.to_string())?;
-    write!(conn, "GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").map_err(|e| e.to_string())?;
+    // One write: a request split over several can reach a server that read only the
+    // first part and closed, and Windows then resets the connection (os error 10054).
+    let req = format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    conn.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     let mut reader = std::io::BufReader::new(conn);
     let mut head = String::new();
     loop {
@@ -1353,9 +1356,18 @@ mod tests {
         let serving = std::thread::spawn(move || {
             for (n, conn) in server.incoming().take(2).enumerate() {
                 let mut conn = conn.unwrap();
-                let mut req = [0u8; 1024];
-                let got = conn.read(&mut req).unwrap();
-                *heard.lock().unwrap() = String::from_utf8_lossy(&req[..got]).into_owned();
+                // The whole request head, to its blank line: closing with some of it
+                // unread makes Windows reset the connection instead of ending it.
+                let mut req = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let got = conn.read(&mut chunk).unwrap();
+                    if got == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&chunk[..got]);
+                }
+                *heard.lock().unwrap() = String::from_utf8_lossy(&req).into_owned();
                 if n == 0 {
                     conn.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: audio/wav\r\n\r\n").unwrap();
                     conn.write_all(&b).unwrap();

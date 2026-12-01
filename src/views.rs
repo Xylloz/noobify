@@ -3782,8 +3782,9 @@ impl App {
         let is_export_notice = self.export_notice.as_ref().is_some_and(|n| n.at == at);
         let ttl = if is_export_notice { 20.0 } else { 8.0 };
         let elapsed = at.elapsed().as_secs_f32();
-        let alpha = toast_alpha(elapsed, ttl);
-        if alpha <= 0.0 {
+        // Gone only once its time is up: at 0.0 (the frame it was made on, with a fast clock)
+        // it is still to fade in, not over.
+        if toast_expired(elapsed, ttl) {
             self.toast = None;
             ctx.data_mut(|d| d.remove_temp::<(u64, f32)>(toast_h_id));
             return;
@@ -3793,10 +3794,11 @@ impl App {
         let export_fallback = self.export_notice.as_ref().filter(|n| n.at == at && n.ffmpeg_missing).map(|n| (n.title.clone(), n.tracks.clone()));
         let page_right = ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("queue-left"))).map_or(bar.right(), |left| left - 12.0);
         let cx = (bar.left() + page_right) / 2.0;
+        let alpha = toast_alpha(elapsed, ttl);
         let max_w = toast_width(page_right - bar.left());
         let anchor = pos2(cx, bar.top() - 14.0);
         let (action, height) = render_floating_toast(ctx, anchor, max_w, alpha, &text, has_undo, export_open.is_some(), export_fallback.is_some());
-        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("toast-h"), (ctx.cumulative_frame_nr(), height)));
+        record_toast_height(ctx, height);
         match action {
             Some(ToastAct::Dismiss) => self.toast = None,
             Some(ToastAct::Undo) => {
@@ -10243,6 +10245,19 @@ pub(crate) fn toast_alpha(elapsed: f32, ttl: f32) -> f32 {
     fade_in.min(fade_out)
 }
 
+/// Whether a toast `elapsed` seconds old has had its `ttl`: a fresh one (0.0) hasn't.
+pub(crate) fn toast_expired(elapsed: f32, ttl: f32) -> bool {
+    elapsed >= ttl
+}
+
+/// Stamps the floating toast's `height` with this frame's number, for what sits above
+/// the player bar to rise over it. The frame is read before `data_mut`: egui's context
+/// lock isn't reentrant, so asking the context anything inside that closure hangs.
+fn record_toast_height(ctx: &egui::Context, height: f32) {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("toast-h"), (frame, height)));
+}
+
 /// Clamped maximum inner width for the floating toast pill.
 pub(crate) fn toast_width(span: f32) -> f32 {
     (span - 48.0).clamp(220.0, 520.0)
@@ -11699,6 +11714,41 @@ mod popups_part1_tests {
         assert!(overlay_is_open(OverlayFlags::default(), &ctx2, true));
         egui::Popup::close_id(&ctx2, pid);
         assert!(!overlay_is_open(OverlayFlags::default(), &ctx2, true));
+    }
+
+    /// The toast's height is stamped with its frame inside a real frame without hanging
+    /// (egui's context lock isn't reentrant), and a toast is dismissed only once its time
+    /// is up: not on the frame it was made on, where it is still fading in.
+    #[test]
+    fn toast_height_is_stamped_without_deadlock_and_a_fresh_toast_stays() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ctx = egui::Context::default();
+            let mut stamps = Vec::new();
+            for h in [30.0f32, 42.0] {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let ctx = ui.ctx().clone();
+                    record_toast_height(&ctx, h);
+                    stamps.push((ctx.cumulative_frame_nr(), ctx.data(|d| d.get_temp::<(u64, f32)>(egui::Id::unique("toast-h")))));
+                });
+                out.textures_delta.clear();
+            }
+            let _ = tx.send(stamps);
+        });
+        let stamps = rx.recv_timeout(Duration::from_secs(10)).expect("recording the toast's height hung: a reentrant egui lock");
+        assert_eq!(stamps.len(), 2);
+        for (frame, stamp) in &stamps {
+            assert_eq!(*stamp, Some((*frame, if *frame == stamps[0].0 { 30.0 } else { 42.0 })));
+        }
+        assert_eq!(stamps[1].0, stamps[0].0 + 1);
+
+        for ttl in [8.0, 20.0] {
+            assert!(!toast_expired(0.0, ttl), "a fresh toast is not dismissed");
+            assert_eq!(toast_alpha(0.0, ttl), 0.0, "it starts its fade-in from nothing");
+            assert!(!toast_expired(ttl - 0.01, ttl));
+            assert!(toast_expired(ttl, ttl));
+            assert!(toast_expired(ttl + 1.0, ttl));
+        }
     }
 
     #[test]
