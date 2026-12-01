@@ -527,6 +527,14 @@ pub fn path(uri: &str) -> Option<PathBuf> {
     find(uri, true)
 }
 
+/// `path`, without searching folders for a file that was moved: where it was, or where
+/// its id says it is now, which take no time. For where a search's wait (as long as the
+/// drive takes over tens of thousands of files) would be felt, like the player's own
+/// thread, which has the search made elsewhere (see `player::Engine::load`).
+pub fn quick(uri: &str) -> Option<PathBuf> {
+    find(uri, false)
+}
+
 /// `path`, searching folders only when `search` (the id and the folder its
 /// neighbours moved to are always asked: they take no time).
 fn find(uri: &str, search: bool) -> Option<PathBuf> {
@@ -741,6 +749,29 @@ mod tests {
     /// its long name, where the temp folder may be written short (`RUNNER~1`).
     fn same_file(p: PathBuf) -> PathBuf {
         std::fs::canonicalize(&p).unwrap_or(p)
+    }
+
+    /// `quick` never searches: a file gone from where it was, with no id to find it by
+    /// (a copy of it has its own), isn't found by it, though it lies right where a
+    /// search would look first. Where it is, it is found at once.
+    #[test]
+    fn the_quick_lookup_never_searches_folders() {
+        let dir = std::env::temp_dir().join(format!("nb-local-quick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        let first = dir.join("a/Quick Artist - Quick Song.mp3");
+        std::fs::write(&first, format!("quick lookup {}", std::process::id()).repeat(60)).unwrap();
+        let songs = import(std::slice::from_ref(&first));
+        assert_eq!(songs.len(), 1);
+        let uri = songs[0].uri.clone();
+        assert_eq!(quick(&uri).map(same_file), Some(same_file(first.clone())));
+        // Copied one folder up under its own name, and the first deleted.
+        std::fs::copy(&first, dir.join("Quick Artist - Quick Song.mp3")).unwrap();
+        std::fs::remove_file(&first).unwrap();
+        assert_eq!(quick(&uri), None);
+        assert_eq!(entry(&uri).map(|e| PathBuf::from(e.path)), Some(first), "and nothing about it is changed");
+        change(|all| all.remove(&uri));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Moved where no search looks: found by the id Windows keeps for it; and the rest

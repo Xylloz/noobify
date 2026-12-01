@@ -1034,6 +1034,12 @@ fn preloads(next: &Track) -> bool {
     !next.uri.starts_with("spotify:local:") && !next.unloaded()
 }
 
+/// Whether nothing is loaded for Play, Pause or a seek to act on: neither a song from
+/// the bank (`elsewhere`) nor one of Spotify's own.
+fn nothing_loaded(elsewhere: bool, spotify: bool) -> bool {
+    !elsewhere && !spotify
+}
+
 /// How many songs in a row that came up by themselves may fail before the music stops
 /// on the last of them, saying why: with the internet or a service gone, every song
 /// fails, and the queue is not run through to its end one failure after another.
@@ -1371,6 +1377,7 @@ impl PlayerHandle {
             spotify_heard: (0, None),
             spotify_loaded: None,
             no_preload: Default::default(),
+            sought: None,
             listener: false,
             failures: 0,
             notice: None,
@@ -1963,6 +1970,9 @@ struct Engine {
     /// Songs Spotify couldn't get ready ahead: not asked ahead again this session.
     /// (Their own turn still asks Spotify for them, and says what it then says.)
     no_preload: std::collections::HashSet<String>,
+    /// The load a file of this PC's, gone from where it was, was searched for (see
+    /// `load`): once a load.
+    sought: Option<u64>,
     /// Whether the listener started the song of the load now on themselves (see
     /// `PlayerHandle::load_chosen`), rather than it coming up by itself.
     listener: bool,
@@ -2254,6 +2264,13 @@ impl Engine {
                     }
                     return;
                 }
+                // Nothing is loaded to play, pause or seek in (the song failed, or its
+                // other version is on its way): Spotify isn't connected to for nothing,
+                // which without an account would put "Spotify is not connected" over
+                // what the song itself said.
+                if nothing_loaded(self.yt.is_some(), self.spotify_loaded.is_some()) {
+                    return;
+                }
                 match (self.connect().await, cmd) {
                     (Err(e), _) => self.fail(e),
                     (Ok(p), Cmd::Play) => p.play(),
@@ -2467,6 +2484,20 @@ impl Engine {
         // However the song comes, it either starts, fails with why, or is given up on
         // at the limit, saying why: a song never just loads for ever.
         self.expect_start(n);
+        // A file of this PC's that isn't where it was, nor where its id says: the search
+        // of the folders around it (tens of thousands of files, on a drive that may be
+        // slow or unplugged) is made off this thread, and the song started again with
+        // what it found; found or not, once.
+        if self.sought != Some(n) && crate::local::is_local(&track.uri) && crate::local::entry(&track.uri).is_some() && crate::local::quick(&track.uri).is_none() {
+            self.sought = Some(n);
+            let (tx, uri) = (self.tx.clone(), track.uri.clone());
+            crate::pool::spawn(move || {
+                let found = crate::local::path(&uri).is_some();
+                crate::trace(&format!("player: {uri} isn't where it was; searched for, {}", if found { "found" } else { "not found" }));
+                let _ = tx.send(Cmd::LoadCurrent(n));
+            });
+            return;
+        }
         // Spotify songs also go to YouTube once Spotify has refused this app the audio.
         // A song whose music video is shown with its own sound plays that.
         let voice = crate::video::voice(&track).filter(|(id, _)| crate::net::up() || youtube::is_here(&youtube::Source::Video(id.clone(), None)));
@@ -2486,7 +2517,7 @@ impl Engine {
         let mut spotify_uri = None;
         match &stand {
             Some(crate::standin::StandIn::Spotify(uri)) => (source, spotify_uri) = (None, Some(uri.clone())),
-            Some(crate::standin::StandIn::Local(uri)) => source = crate::local::path(uri).map(youtube::Source::File),
+            Some(crate::standin::StandIn::Local(uri)) => source = crate::local::quick(uri).map(youtube::Source::File),
             _ => {}
         }
         if let Some(stand) = &stand {
@@ -3688,6 +3719,14 @@ mod tests {
         assert!(retry_elsewhere(true, elsewhere(&named)), "refused (or a free account's first song): YouTube's copy");
         assert!(!retry_elsewhere(true, elsewhere(&unnamed)), "nothing to match it by: passed over, not asked again");
         assert!(!retry_elsewhere(false, elsewhere(&named)), "signed out: Spotify never asked");
+    }
+
+    /// Play, Pause and a seek act on what is loaded; with nothing loaded they do
+    /// nothing (rather than connect to Spotify and say that failed).
+    #[test]
+    fn play_and_pause_with_nothing_loaded_do_nothing() {
+        assert!(nothing_loaded(false, false));
+        assert!(!nothing_loaded(true, false) && !nothing_loaded(false, true) && !nothing_loaded(true, true));
     }
 
     /// A song that came up by itself and can't be played is passed over for the next,

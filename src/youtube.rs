@@ -2766,7 +2766,8 @@ fn reason(said: &str) -> String {
         "This PC is offline: the song comes once it is back on the internet".into()
     } else if has(&["requested format is not available", "drm protected"]) {
         "This one is for SoundCloud's subscribers only".into()
-    } else if has(&["too many requests", "429"]) || (has(&["not a bot"]) && refused()) {
+    // (The status itself: "429" alone is also in a video's or a track's id.)
+    } else if has(&["too many requests", "http error 429"]) || (has(&["not a bot"]) && refused()) {
         limited_words()
     } else if has(&["not a bot"]) {
         "YouTube won't play this video without a sign-in".into()
@@ -2793,6 +2794,9 @@ fn reason_for(said: &str, sound: bool) -> String {
     let words = reason(said);
     if !sound {
         words
+    } else if matches!(refusal_of(said), Some(crate::limits::Why::TooMany)) {
+        // (SoundCloud's own limit, said of SoundCloud: YouTube refused nothing.)
+        crate::limits::words("SoundCloud", crate::limits::SOUNDCLOUD.minutes())
     } else if said.to_lowercase().contains("downloaded file is empty") {
         SOUND_EMPTY.into()
     } else if words == "Could not play this video" {
@@ -2983,7 +2987,9 @@ pub fn source_for(track: &Track, match_spotify: bool) -> Option<Source> {
     }
     if crate::local::is_local(&track.uri) {
         // (Not found, the path it had: playing it then says it's missing.)
-        let path = crate::local::path(&track.uri).or_else(|| crate::local::entry(&track.uri).map(|e| e.path.into()))?;
+        // (Nor searched for here, which takes as long as the drive does: the player
+        // looks for a moved file off its own thread, see `Engine::load`.)
+        let path = crate::local::quick(&track.uri).or_else(|| crate::local::entry(&track.uri).map(|e| e.path.into()))?;
         return Some(Source::File(path));
     }
     // Everyone credited, not the first name alone: that one may be a group's sign
@@ -3868,6 +3874,24 @@ const MATCHER: &str = "m2";
 
 static ACTIVE: Mutex<Vec<(String, Arc<Cache>)>> = Mutex::new(Vec::new());
 
+/// Why a local file of `size` bytes (`None`: it isn't there) can't be played, in words;
+/// empty when it can.
+fn file_why(size: Option<u64>) -> String {
+    match size {
+        None => "This file isn't where it was any more. Right-click the song and pick Locate file… to point noobify at it".to_owned(),
+        Some(0) => "This file is empty: there is nothing in it to play".to_owned(),
+        Some(_) => String::new(),
+    }
+}
+
+/// Whether a song that didn't come is asked for a second time, taking the next best
+/// upload: only a song matched by search, on the first go (`strict`), when nothing came
+/// (`got`), outside the listener's one turn, and not one whose upload was `picked` by
+/// hand, which is the same upload both times.
+fn second_go(strict: bool, matched: bool, got: bool, listeners_turn: bool, picked: bool) -> bool {
+    strict && matched && !got && !listeners_turn && !picked
+}
+
 /// The banked audio for `source`, starting its download if it is not there yet.
 pub fn ensure(source: Source) -> Arc<Cache> {
     ensure_for(source, false)
@@ -3879,8 +3903,9 @@ pub fn ensure(source: Source) -> Arc<Cache> {
 fn ensure_for(source: Source, listener: bool) -> Arc<Cache> {
     // A local file plays where it is: never downloaded, never thrown away after.
     if let Source::File(path) = source {
-        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let why = if size == 0 { "This file isn't where it was any more. Right-click the song and pick Locate file… to point noobify at it".to_owned() } else { String::new() };
+        let size = std::fs::metadata(&path).map(|m| m.len()).ok();
+        let why = file_why(size);
+        let size = size.unwrap_or(0);
         return Arc::new(Cache { path, bytes: size.into(), done: AtomicBool::new(true), why: Mutex::new(why), cancel: Default::default(), proc: Default::default(), whole: AtomicBool::new(true), offline: Default::default() });
     }
     let key = key_of(&source);
@@ -4619,7 +4644,7 @@ fn fill_by(cache: &Cache, source: &Source, quick: bool, turn: Option<crate::limi
         }
         // Nothing of the right length was found: take the top result instead.
         // (The listener's turn is one go.)
-        let retry = strict && matches!(source, Source::Match(..)) && cache.bytes.load(Ordering::Relaxed) == 0 && turn.is_none();
+        let retry = second_go(strict, matches!(source, Source::Match(..)), cache.bytes.load(Ordering::Relaxed) > 0, turn.is_some(), chosen(&key_of(source)).is_some());
         if !retry {
             break;
         }
@@ -4750,7 +4775,7 @@ fn decoder(path: &std::path::Path, from_ms: u32, following: bool, rate: u32) -> 
         cmd.args(["-af", &resample]);
     }
     cmd.args(["-vn", "-f", "f32le", "-ar", &rate.to_string(), "-ac", "2", "pipe:1"]);
-    cmd.stdout(Stdio::piped()).stderr(debug_output()).spawn().map_err(|_| "YouTube needs ffmpeg, which was not found on this PC".to_owned())
+    cmd.stdout(Stdio::piped()).stderr(debug_output()).spawn().map_err(|_| "Playing a song needs ffmpeg, which was not found on this PC".to_owned())
 }
 
 /// `volume` holds the bits of an `f32` between 0 and 1.
@@ -5483,6 +5508,35 @@ mod tests {
         let back = sound_ok_read(&serde_json::to_vec(&new).unwrap()).unwrap();
         assert_eq!(back, new);
         assert_eq!(serde_json::to_string(&SoundSaid::LockedAt(7)).unwrap(), "7");
+    }
+
+    /// What is said of an error names what happened and the service it happened at: a
+    /// "429" inside a video's or a track's id is no limit, SoundCloud's limit is said
+    /// of SoundCloud, and an empty file of this PC's isn't called missing.
+    #[test]
+    fn an_error_is_said_of_the_right_service() {
+        assert_eq!(reason("ERROR: [youtube] ab429cdefgh: Private video. Sign in if you've been granted access"), "This video is private");
+        assert_eq!(reason_for("ERROR: [soundcloud] 1429000429: Unable to download JSON metadata: HTTP Error 404: Not Found", true), "Could not play this SoundCloud track");
+        let yt = reason("ERROR: [youtube] abcdefghijk: Unable to download webpage: HTTP Error 429: Too Many Requests");
+        assert!(crate::limits::is_limit_words(&yt, "YouTube"), "{yt}");
+        let sc = reason_for("ERROR: [soundcloud] 123: Unable to download JSON metadata: HTTP Error 429: Too Many Requests", true);
+        assert!(crate::limits::is_limit_words(&sc, "SoundCloud") && !sc.contains("YouTube"), "{sc}");
+
+        assert!(file_why(None).contains("isn't where it was"));
+        assert!(file_why(Some(0)).contains("empty") && !file_why(Some(0)).contains("where it was"));
+        assert_eq!(file_why(Some(4096)), "");
+    }
+
+    /// An upload picked by hand is asked for once: the second go would ask for the
+    /// very same one. A song matched by search still takes the next best.
+    #[test]
+    fn a_hand_picked_upload_is_not_asked_twice() {
+        assert!(second_go(true, true, false, false, false));
+        assert!(!second_go(true, true, false, false, true), "picked by hand");
+        assert!(!second_go(false, true, false, false, false), "the second go is the last");
+        assert!(!second_go(true, false, false, false, false), "an upload by its id");
+        assert!(!second_go(true, true, true, false, false), "it came");
+        assert!(!second_go(true, true, false, true, false), "the listener's turn is one go");
     }
 
     /// A file that gives no sound from its very start can't be read as audio: a failure,

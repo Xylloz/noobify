@@ -263,6 +263,8 @@ pub fn plain_reason(why: &str) -> &'static str {
     let has = |words: &[&str]| words.iter().any(|w| s.contains(w));
     if has(&["age check", "confirm your age", "age-restricted", "inappropriate for some users"]) {
         "Age-restricted on YouTube"
+    } else if has(&["soundcloud track is private"]) {
+        "Private on SoundCloud"
     } else if has(&["private"]) {
         "Private on YouTube"
     } else if has(&["in your country"]) {
@@ -271,6 +273,8 @@ pub fn plain_reason(why: &str) -> &'static str {
         "For the channel's members only"
     } else if has(&["subscribers only"]) {
         "For SoundCloud subscribers only"
+    } else if has(&["soundcloud track was taken down", "soundcloud track is unavailable"]) {
+        "Removed from SoundCloud"
     } else if has(&["taken down", "removed", "no longer available", "unavailable"]) {
         "Removed from YouTube"
     } else if has(&["sign-in", "sign in"]) {
@@ -684,6 +688,10 @@ mod tests {
         assert_eq!(plain_reason("Neither this upload nor any other of the song, on YouTube or SoundCloud, would give it"), "No copy found");
         assert_eq!(plain_reason("This video is private"), "Private on YouTube");
         assert_eq!(plain_reason("This video was taken down"), "Removed from YouTube");
+        // (A SoundCloud track's is said of SoundCloud: see `youtube::reason_for`.)
+        assert_eq!(plain_reason("This SoundCloud track is private"), "Private on SoundCloud");
+        assert_eq!(plain_reason("This SoundCloud track was taken down"), "Removed from SoundCloud");
+        assert_eq!(plain_reason("This video is private, and no other upload of the song, on YouTube or SoundCloud, would give it"), "Private on YouTube");
         assert_eq!(plain_reason("This video is blocked in your country"), "Blocked in your country");
         assert_eq!(plain_reason("noobify has no way to download this one"), "Can't be downloaded");
         assert_eq!(plain_reason("YouTube didn't send this song in time"), "YouTube didn't send it");
