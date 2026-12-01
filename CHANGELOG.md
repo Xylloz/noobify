@@ -6,6 +6,25 @@ release are made from this file, so they always say the same thing.
 Each version has a one-line summary, then its changes under **New**, **Improved**,
 **Changed** and **Fixed**. An entry is `- **Name**: one or two sentences.`
 
+## 0.5.0-beta.19
+
+Rebuilt Search and Home with a cross-source blend, added Apple Music/CSV/M3U & Spotify history imports, Windows taskbar hover controls, Like/Save Crates, and major SoundCloud & playback reliability fixes.
+
+### New
+- **Taskbar hover controls**: Hovering Noobify on the Windows taskbar now shows Previous, Play/Pause, and Next controls that stay in sync with playback.
+- **Apple Music, CSV, M3U & Spotify history imports**: Import Apple Music `Library.xml`, Apple Privacy exports, CSV/M3U playlists, or Spotify streaming history exports directly via Settings or drag-and-drop (all kept locally on your PC).
+- **Save Crates**: Heart crates while digging to pin them to a **Saved crates** shelf at the top of Your crates.
+
+### Improved
+- **Search & Home overhaul**: Search now leads with a redesigned Top Result card beside a relevance-blended Top 8 Songs list across Spotify/Catalogue, YouTube, and SoundCloud, followed by separate **From YouTube** and **From SoundCloud** rows with source-filtered **Show all** and instant two-paint loading. Home gains a `2×3` Quick Grid and an **On repeat** (`4w / 6m / All`) shelf.
+- **Not interested everywhere**: Available in every non-liked song menu (including the player bar with automatic skip when currently playing, Now Playing, Search rows/tiles, Crates, and Queue), plus a quick hover dismiss button on Dig, Radio, and Crate rows.
+- **Cleaner artist results**: Blank stub artists with no picture under 25 fans (and pictured micro-stubs under 5 fans) are filtered out so the real artist shows up first.
+
+### Fixed
+- **SoundCloud playback & limits**: Dead SoundCloud streams now fail fast (~15 s instead of ~66 s) with accurate SoundCloud messages, transient timeouts no longer hide playable SoundCloud tracks permanently, and SoundCloud rate limits no longer lock out YouTube playback.
+- **Playback reliability**: A failed preload of the next Spotify song no longer skips or restarts the current song; undecodable files no longer spin on Repeat one; when Spotify is unreachable, banked songs play from your PC and un-banked tracks fall back to YouTube; failed auto-played songs in Queue, Radio, Dig, or Autoplay now advance with a notice (stopping after 3 failures in a row); and clicking a song deep in Up Next scrolls the queue back to the top.
+- **Working browser links**: Clicking external web links (like the Spotify Privacy page) now reliably opens your default browser on Windows.
+
 ## 0.5.0-beta.18
 
 Automatic update checks now run on every launch and show a clear in-app banner when a newer version is ready.
