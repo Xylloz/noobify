@@ -136,6 +136,7 @@ pub fn align(lyrics: &[Line], heard: &[(u32, String)]) -> Option<(usize, Vec<Lin
     // fine-tuned by the lines close by. Tuning starts from `settled` every time, so a
     // run of repeated lines cannot walk it away step by step.
     let (mut settled, mut shift) = (overall, overall);
+    let mut floor = 0u32;
     let mut out = Vec::with_capacity(lyrics.len());
     for (i, (at, text)) in lyrics.iter().enumerate() {
         let (from, to) = (i.saturating_sub(3), (i + 4).min(fits.len()));
@@ -151,11 +152,19 @@ pub fn align(lyrics: &[Line], heard: &[(u32, String)]) -> Option<(usize, Vec<Lin
             }
         }
         // A line heard clearly apart from its neighbours (spoken parts are rarely paced
-        // as on the record) goes where it is heard; the shift in use stays for the rest.
-        // Only when there is one such place: a repeated line has several and proves nothing.
-        let mut close = fits[i].iter().copied().filter(|s| (s - shift).abs() <= 10_000);
+        // as on the record) goes where it is heard within ±3 s; the shift in use stays
+        // for the rest. Only when there is one such place: a repeated line has several
+        // and proves nothing. Timestamps stay monotonically non-decreasing so an outlier
+        // can never invert `rposition` or jump the highlight backward.
+        const OWN_MAX_MS: i64 = 3_000;
+        let mut close = fits[i].iter().copied().filter(|s| (s - shift).abs() <= OWN_MAX_MS);
         let own = close.next().filter(|s| (s - shift).abs() >= 1200 && close.next().is_none());
-        out.push((at.map(|at| (at as i64 + own.unwrap_or(shift)).max(0) as u32), text.clone()));
+        let placed = at.map(|at| {
+            let t = ((at as i64 + own.unwrap_or(shift)).max(0) as u32).max(floor);
+            floor = t;
+            t
+        });
+        out.push((placed, text.clone()));
     }
     Some((votes, out))
 }
@@ -195,7 +204,7 @@ pub fn place(lyrics: &[Line], heard: &[(u32, String)]) -> Option<Vec<Line>> {
     for pair in known.windows(2) {
         let ((a, ta), (b, tb)) = (pair[0], pair[1]);
         for i in a + 1..b {
-            times[i] = Some(ta + ((tb - ta) as u64 * (i - a) as u64 / (b - a) as u64) as u32);
+            times[i] = Some(ta + (tb.saturating_sub(ta) as u64 * (i - a) as u64 / (b - a) as u64) as u32);
         }
     }
     let (first, last) = (*known.first()?, *known.last()?);
@@ -217,5 +226,60 @@ mod tests {
         assert!(caps.words.windows(2).all(|w| w[0].0 <= w[1].0), "{:?}", caps.words);
         // And a word is found by the time it's sung.
         assert_eq!(crate::lyrics::sung("six seven eight", 11_000, Some(15_000), 11_500, &caps.words).map(|n| n > 0), Some(true));
+    }
+
+    /// An outlier line 9 s off must NOT hijack its timestamp beyond ±3,000 ms, and
+    /// timestamps across lines must remain monotonically non-decreasing so `rposition`
+    /// can never invert or jump backward.
+    #[test]
+    fn align_clamps_outliers_within_three_seconds_and_stays_monotonic() {
+        let texts = [
+            "alpha beta gamma delta",
+            "epsilon zeta eta theta",
+            "iota kappa lambda mu",
+            "nu xi omicron pi",
+            "rho sigma tau upsilon",
+            "phi chi psi omega",
+        ];
+        let lyrics: Vec<Line> = texts.iter().enumerate().map(|(i, t)| (Some((i as u32 + 1) * 10_000), (*t).to_owned())).collect();
+        // True shift is +5_000 ms, except line 2 ("iota kappa lambda mu", at 30_000) is
+        // heard 9_000 ms late (at 44_000 instead of 35_000).
+        let mut heard: Vec<(u32, String)> = Vec::new();
+        for (i, text) in texts.iter().enumerate() {
+            let base = (i as u32 + 1) * 10_000 + 5_000 + if i == 2 { 9_000 } else { 0 };
+            for (k, w) in text.split_whitespace().enumerate() {
+                heard.push((base + k as u32 * 200, w.to_owned()));
+            }
+        }
+        heard.sort_by_key(|(ms, _)| *ms);
+        let (_, aligned) = align(&lyrics, &heard).expect("should align");
+        let times: Vec<u32> = aligned.iter().map(|(ms, _)| ms.unwrap()).collect();
+        // Strictly non-decreasing across all lines.
+        assert!(times.windows(2).all(|w| w[0] <= w[1]), "non-monotonic: {times:?}");
+        // Outlier line 2 (9 s off) stays within ±3_000 ms of its neighbours' shift (35_000).
+        assert!(times[2].abs_diff(35_000) <= 3_000, "outlier not clamped: {times:?}");
+
+        // Even when an `own` shift is within ±3_000 ms (+2_500 ms) and the next line is
+        // only 1_000 ms later on the record, output timestamps still never go backward.
+        let tight: Vec<Line> = vec![
+            (Some(10_000), texts[0].into()),
+            (Some(20_000), texts[1].into()),
+            (Some(30_000), texts[2].into()),
+            (Some(31_000), texts[3].into()),
+            (Some(50_000), texts[4].into()),
+            (Some(60_000), texts[5].into()),
+        ];
+        let mut heard2: Vec<(u32, String)> = Vec::new();
+        for (i, (at, text)) in tight.iter().enumerate() {
+            let base = at.unwrap() + 5_000 + if i == 2 { 2_500 } else { 0 };
+            for (k, w) in text.split_whitespace().enumerate() {
+                heard2.push((base + k as u32 * 100, w.to_owned()));
+            }
+        }
+        heard2.sort_by_key(|(ms, _)| *ms);
+        let (_, aligned2) = align(&tight, &heard2).expect("should align tight");
+        let times2: Vec<u32> = aligned2.iter().map(|(ms, _)| ms.unwrap()).collect();
+        assert!(times2.windows(2).all(|w| w[0] <= w[1]), "inverted after own shift: {times2:?}");
+        assert!(times2[2].abs_diff(35_000) <= 3_000, "{times2:?}");
     }
 }

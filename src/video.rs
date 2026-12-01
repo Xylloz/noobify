@@ -34,7 +34,7 @@
 //! only a still cover (`moving`). What was found, "none" included, is noted beside the
 //! song's audio in the bank and asked once.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use crate::youtube::Spend;
 use std::io::Read;
 use std::process::Stdio;
@@ -137,6 +137,132 @@ pub fn is_music_video(id: &str, spend: Spend) -> Option<bool> {
     kind(id, spend).map(|kind| kind == Kind::Video)
 }
 
+/// Why the record's lyrics cannot be placed at the current video timestamp under the
+/// music video's own sound.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnplacedKind {
+    /// Before the first matched piece of the song begins (intro skit / titles).
+    Intro,
+    /// Inside a mid-song scene inserted by the video between two pieces.
+    Scene,
+    /// Inside a stretch of the song cut out or played over by the video (`off`).
+    Cut,
+    /// Past the end of the record (outro credits / post-song skit).
+    Outro,
+}
+
+/// Where the video's sound lies on the record's clock, or why it cannot be placed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SongPlace {
+    At(u32),
+    Unplaced(UnplacedKind),
+}
+
+/// Which clock the displayed lyrics run on, and where they are on it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LyricClock {
+    /// Lyrics are timed to the record's clock (directly under song audio, or mapped
+    /// from MV audio via `Picture::song_at_checked` with zero `nudge_ms`).
+    Record { pos_ms: u32, unplaced: bool, reason: Option<UnplacedKind> },
+    /// Lyrics are natively timed to the video's own clock (own-upload MVs, or untimed
+    /// record lyrics rescued by MV captions).
+    Video { pos_ms: u32 },
+}
+
+impl LyricClock {
+    pub fn pos_ms(self) -> u32 {
+        match self {
+            Self::Record { pos_ms, .. } | Self::Video { pos_ms } => pos_ms,
+        }
+    }
+
+    pub fn is_video(self) -> bool {
+        matches!(self, Self::Video { .. })
+    }
+
+    pub fn unplaced(self) -> bool {
+        matches!(self, Self::Record { unplaced: true, .. })
+    }
+
+    pub fn reason(self) -> Option<UnplacedKind> {
+        match self {
+            Self::Record { reason, .. } => reason,
+            Self::Video { .. } => None,
+        }
+    }
+
+    /// The `voiced` argument to pass to `lyrics::audio_heard` when reading or writing
+    /// the user's manual lyric offset: `None` (the record's audio key) whenever record
+    /// lyrics are displayed so a calibrated offset carries across Song <-> MV swaps;
+    /// `voiced` only when lyrics are natively timed to the video's own clock.
+    pub fn offset_voiced<'a>(self, voiced: Option<&'a str>) -> Option<&'a str> {
+        match self {
+            Self::Record { .. } => None,
+            Self::Video { .. } => voiced,
+        }
+    }
+}
+
+/// Unified clock snapshot derived from a single `player.state` lock: video frame
+/// position, record/song position, and lyric clock.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SyncClock {
+    pub video_pos_ms: u32,
+    pub song_pos_ms: u32,
+    pub lyrics: LyricClock,
+}
+
+impl SyncClock {
+    /// Derives consistent video, song, and lyric clocks from a single frame snapshot.
+    ///
+    /// - `choice.nudge_ms` ONLY shifts `video_pos_ms` under record audio (`voiced` is
+    ///   `None` and `!picture.own`). Under MV audio (`voiced.is_some()`), audio and
+    ///   video are natively locked, so `raw_pos_ms` is used directly with zero nudge.
+    /// - When `voiced.is_some()` and timed record lyrics are displayed (`!lyrics_on_video`),
+    ///   `Picture::song_at_checked(raw_pos_ms, song_len_ms)` maps onto the record clock
+    ///   and classifies Intro / Scene / Cut / Outro as unplaced.
+    pub fn derive(raw_pos_ms: u32, song_len_ms: u32, picture: Option<&Picture>, choice: Choice, voiced: Option<&str>, lyrics_on_video: bool) -> Self {
+        let own = picture.is_some_and(|p| p.own);
+        match (picture, voiced) {
+            (Some(p), Some(_)) if !p.own => {
+                let place = p.song_at_checked(raw_pos_ms, song_len_ms);
+                let song_pos_ms = match place {
+                    SongPlace::At(pos_ms) => pos_ms,
+                    SongPlace::Unplaced(_) => p.song_at(raw_pos_ms),
+                };
+                let lyrics = if lyrics_on_video {
+                    LyricClock::Video { pos_ms: raw_pos_ms }
+                } else {
+                    match place {
+                        SongPlace::At(pos_ms) => LyricClock::Record { pos_ms, unplaced: false, reason: None },
+                        SongPlace::Unplaced(kind) => LyricClock::Record { pos_ms: song_pos_ms, unplaced: true, reason: Some(kind) },
+                    }
+                };
+                Self { video_pos_ms: raw_pos_ms, song_pos_ms, lyrics }
+            }
+            (Some(p), None) if !p.own => Self {
+                video_pos_ms: video_clock(p, choice, raw_pos_ms),
+                song_pos_ms: raw_pos_ms,
+                lyrics: LyricClock::Record { pos_ms: raw_pos_ms, unplaced: false, reason: None },
+            },
+            _ if own => Self {
+                video_pos_ms: raw_pos_ms,
+                song_pos_ms: raw_pos_ms,
+                lyrics: LyricClock::Video { pos_ms: raw_pos_ms },
+            },
+            _ => Self {
+                video_pos_ms: raw_pos_ms,
+                song_pos_ms: raw_pos_ms,
+                lyrics: if voiced.is_some() && lyrics_on_video {
+                    LyricClock::Video { pos_ms: raw_pos_ms }
+                } else {
+                    LyricClock::Record { pos_ms: raw_pos_ms, unplaced: false, reason: None }
+                },
+            },
+        }
+    }
+}
+
 /// The picture for a song: which video, and where the song lies in it. Each piece is
 /// (from where in the song, in ms; how much later in the video that is, in ms), the
 /// first from the song's start. A video that is the record's own edit has one piece;
@@ -184,6 +310,46 @@ impl Picture {
         song.max(0) as u32
     }
 
+    /// Checked mapping from `video_ms` onto the record's clock, distinguishing when
+    /// the video is in an intro, mid-song scene, cut/off stretch, or outro past
+    /// `song_len_ms + 1500` so lyrics do not light early or re-light during non-song
+    /// sections.
+    pub fn song_at_checked(&self, video_ms: u32, song_len_ms: u32) -> SongPlace {
+        if self.own || self.pieces.is_empty() {
+            return SongPlace::At(video_ms);
+        }
+        let v = video_ms as i64;
+        let (first_from, first_later) = self.pieces[0];
+        if v < first_from as i64 + first_later as i64 {
+            return SongPlace::Unplaced(UnplacedKind::Intro);
+        }
+        let mut active = 0usize;
+        for (k, &(from, later)) in self.pieces.iter().enumerate().skip(1) {
+            if from as i64 + later as i64 <= v {
+                active = k;
+            }
+        }
+        let (from, later) = self.pieces[active];
+        if let Some(&(next_from, next_later)) = self.pieces.get(active + 1)
+            && next_later > later
+        {
+            let scene_start = next_from as i64 + later as i64;
+            let scene_end = next_from as i64 + next_later as i64;
+            if v >= scene_start && v < scene_end {
+                return SongPlace::Unplaced(UnplacedKind::Scene);
+            }
+        }
+        let end = self.pieces.get(active + 1).map_or(i64::MAX, |next| next.0 as i64).max(from as i64);
+        let song = (v - later as i64).clamp(from as i64, end).max(0) as u32;
+        if !self.shows(song) {
+            return SongPlace::Unplaced(UnplacedKind::Cut);
+        }
+        if song_len_ms > 0 && song > song_len_ms.saturating_add(1500) {
+            return SongPlace::Unplaced(UnplacedKind::Outro);
+        }
+        SongPlace::At(song)
+    }
+
     /// Whether the video has the song at `pos_ms`, so its picture is shown there.
     pub fn shows(&self, pos_ms: u32) -> bool {
         !self.off.iter().any(|(from, to)| (*from..*to).contains(&pos_ms))
@@ -202,23 +368,21 @@ impl Picture {
         at.max(0) as u32
     }
 
-    /// Whether the record's words follow the song through this picture's pieces
-    /// under the video's own sound, rather than being timed again to the video's
-    /// captions: when the video is the song in more than one piece (a scene, a cut).
-    /// The sounds themselves say where each piece begins; captions follow a change
-    /// only where enough lines around it are heard clearly (see `captions::align`).
+    /// Whether the video is the song in more than one piece (a scene, a cut).
+    #[cfg(test)]
     pub fn pieced(&self) -> bool {
         !self.own && self.pieces.len() > 1
     }
 
     /// The video whose captions the lyrics are timed to (`lyrics::fetch_on_video`),
     /// for a song playing the sound of the video `voiced`, whose picture is `picture`
-    /// as far as it is known: none until the picture is known (its captions are not
-    /// fetched for nothing, nor shown for a moment, while a video in several pieces is
-    /// still being looked up), and none for one in several pieces (`pieced`), unless
-    /// the record's words have no times of their own to follow them by (`untimed`).
+    /// as far as it is known: waveform-first! When timed record lyrics exist and the
+    /// picture is waveform-aligned (`!p.own` and `p.sure >= 50 || !p.pieces.is_empty()`),
+    /// always return `None` so lyrics stay on the ±2 ms record clock mapped via
+    /// `song_at_checked`. Reserve `fetch_on_video` strictly for own-upload MVs
+    /// (`p.own`) or untimed/missing record lyrics (`untimed`).
     pub fn captioned<'a>(picture: Option<&Picture>, voiced: Option<&'a str>, untimed: bool) -> Option<&'a str> {
-        voiced.filter(|_| picture.is_some_and(|p| !p.pieced() || untimed))
+        voiced.filter(|_| picture.is_some_and(|p| p.own || untimed || (p.pieces.is_empty() && p.sure < 50)))
     }
 }
 
@@ -236,12 +400,15 @@ const PART: usize = 10_000 / HOP_MS;
 const SAME: f32 = 0.5;
 /// What a change of place has to gain over staying put (see `line_up`).
 const MOVE: f32 = 0.3;
-/// What a cut (the video leaving out ten seconds or more of the record) has to gain
-/// over staying put, and how many of the song's parts in a row have to be the same
+/// What a cut (the video leaving out part of the record, down to `MIN_CUT`) has to
+/// gain over staying put, and how many of the song's parts in a row have to be the same
 /// sound at the new place right after it (see `line_up`). Dearer than a scene: a
 /// chorus heard again is also found earlier in the video, and must not pass for one.
 const CUT: f32 = 2.0 * MOVE;
 const CUT_PARTS: usize = 3;
+/// Shortest cut `line_up` detects, in steps (2 seconds): below this, lag differences
+/// are alignment jitter rather than an editorial cut.
+const MIN_CUT: i64 = 2_000 / HOP_MS as i64;
 
 /// One step of the fine outline, in ms. The pieces are found on the 20 ms outline,
 /// which can only say where the picture belongs to within a step or two, and then
@@ -380,6 +547,61 @@ fn settle(song: &[f32], video: &[f32], spans: &[(usize, usize)], lag_ms: i64) ->
     (place.round() as i64, agreeing.len() as f32 / picked.len() as f32)
 }
 
+/// Reconciles cut boundaries and `off` stretches after `settle` refines each piece's
+/// lag by up to ±60 ms, so adjacent pieces around a cut still meet seamlessly at the
+/// exact same video timestamp `v_cut` with zero phantom `Unplaced` gap.
+fn reconcile_cuts(pieces: &mut [(u32, i32)], old_pieces: &[(u32, i32)], off: &mut Vec<(u32, u32)>) {
+    if pieces.len() < 2 || pieces.len() != old_pieces.len() {
+        return;
+    }
+    let mut changed = false;
+    for k in 0..pieces.len() - 1 {
+        if old_pieces[k + 1].1 >= old_pieces[k].1 || pieces[k + 1].1 >= pieces[k].1 {
+            continue;
+        }
+        let old_gone = (old_pieces[k].1 as i64 - old_pieces[k + 1].1 as i64) as u32;
+        let old_end = old_pieces[k + 1].0;
+        let old_start = old_end.saturating_sub(old_gone);
+        let new_gone = (pieces[k].1 as i64 - pieces[k + 1].1 as i64) as u32;
+        let new_end = if old_end >= pieces[k].0.saturating_add(new_gone) {
+            old_end
+        } else {
+            pieces[k].0.saturating_add(new_gone)
+        };
+        let new_start = new_end.saturating_sub(new_gone);
+        pieces[k + 1].0 = new_end;
+        if new_start != old_start || new_end != old_end {
+            for stretch in off.iter_mut() {
+                if stretch.0 == old_start && stretch.1 == old_end {
+                    *stretch = (new_start, new_end);
+                    changed = true;
+                } else if stretch.0 == old_start && stretch.1 > old_end {
+                    stretch.0 = new_start;
+                    stretch.1 = stretch.1.max(new_end);
+                    changed = true;
+                } else if stretch.0 < old_start && stretch.1 == old_end {
+                    stretch.1 = new_end;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        off.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(off.len());
+        for (from, to) in off.drain(..) {
+            if from >= to {
+                continue;
+            }
+            match merged.last_mut() {
+                Some(last) if last.1 >= from => last.1 = last.1.max(to),
+                _ => merged.push((from, to)),
+            }
+        }
+        *off = merged;
+    }
+}
+
 /// Where a song lies in a video, from their sounds (mono, at `RATE`): the pieces
 /// found on the coarse outline (`line_up`), each settled to the ms on the fine one
 /// (`settle`), over the parts of it that agree.
@@ -390,6 +612,7 @@ fn align(song: &[f32], video: &[f32]) -> Option<Fit> {
     }
     let (s, v) = (outline(song, FINE_MS), outline(video, FINE_MS));
     let fine = |ms: u32| ms as usize / FINE_MS;
+    let old_pieces = fit.pieces.clone();
     let mut sure = 1.0f32;
     for k in 0..fit.pieces.len() {
         let (from, lag) = fit.pieces[k];
@@ -409,6 +632,7 @@ fn align(song: &[f32], video: &[f32]) -> Option<Fit> {
         fit.pieces[k].1 = exact as i32;
         sure = sure.min(how_sure);
     }
+    reconcile_cuts(&mut fit.pieces, &old_pieces, &mut fit.off);
     fit.sure = sure;
     Some(fit)
 }
@@ -476,12 +700,18 @@ fn line_up(song: &[f32], video: &[f32]) -> Option<Fit> {
     for k in 1..parts {
         let row = (0..places.len())
             .map(|c| {
-                // (Forward only: the part before lies earlier in the video.)
-                let before = (0..places.len()).filter(|&p| p == c || places[c] > places[p] - PART as i64).map(|p| (best[k - 1][p].0 - if p == c { 0.0 } else { MOVE }, k - 1, p));
-                // A cut to here, from every place a part or more further into the video.
+                // (Forward only: staying put or stepping over a scene; a decrease in lag
+                // is always a cut and must go through `cuts` so it is never emitted as a
+                // scene piece without an `off` cut stretch.)
+                let before = (0..places.len()).filter(|&p| p == c || places[c] >= places[p]).map(|p| (best[k - 1][p].0 - if p == c { 0.0 } else { MOVE }, k - 1, p));
+                // A cut to here, from every place at least `MIN_CUT` further into the video.
                 let lands = k + CUT_PARTS <= parts && (k..k + CUT_PARTS).all(|i| sounding[i] && gain[i][c] >= 0.0);
                 let cuts = (0..places.len()).filter(|_| lands).filter_map(|p| {
-                    let over = usize::try_from((places[p] - places[c]) / PART as i64).ok().filter(|over| *over >= 1)?;
+                    let drop = places[p] - places[c];
+                    if drop < MIN_CUT {
+                        return None;
+                    }
+                    let over = (drop / PART as i64) as usize;
                     let j = k.checked_sub(over + 1)?;
                     let lost: f32 = (j + 1..k).map(|i| gain[i][p].min(0.0)).sum();
                     Some((best[j][p].0 + lost - CUT, j, p))
@@ -515,7 +745,7 @@ fn line_up(song: &[f32], video: &[f32]) -> Option<Fit> {
             continue;
         }
         let (from, to) = (starts[j], (starts[k] + PART).min(song.len()));
-        if k > j + 1 {
+        if now < was {
             // A cut: the video carries on where it left, so the song goes on as much
             // further as the place drops by. Where it begins is what leaves most of the
             // song before it, and after it, alike.
@@ -527,8 +757,9 @@ fn line_up(song: &[f32], video: &[f32]) -> Option<Fit> {
             let from = starts[j.saturating_sub(1)].max(pieces.last().map_or(0, |piece| piece.0));
             let sum = |t: usize| (from..t).map(|i| side(was, i)).sum::<f32>() + (t + gone..to).map(|i| side(now, i)).sum::<f32>();
             let begins = (from..=to.saturating_sub(gone).max(from)).step_by(10).max_by(|&x, &y| sum(x).total_cmp(&sum(y))).unwrap_or(from);
-            cuts.push((begins, begins + gone));
-            pieces.push((begins + gone, now));
+            let end = (begins + gone).min(song.len());
+            cuts.push((begins, end));
+            pieces.push((end, now));
             continue;
         }
         let turn = (from..to).step_by(10).max_by(|&x, &y| {
@@ -1078,6 +1309,15 @@ pub fn known_picture(track: &Track) -> Option<Picture> {
     }
 }
 
+/// Whether the song's known picture on disk is an old note due to be compared again
+/// (see `due_again`). Pure disk check: never asks YouTube or waits on the bank.
+pub fn known_picture_due(track: &Track) -> bool {
+    let (Some(from), Some(path)) = (crate::youtube::matched_id(track), crate::youtube::video_note(track)) else {
+        return false;
+    };
+    std::fs::read_to_string(path).ok().is_some_and(|note| due_again(&note, &from).is_some())
+}
+
 /// Whether the music video is on screen as songs start: Now Playing is open with its
 /// Video switch on, and the window is as the setting asks ("When focused": focused).
 /// Only then are videos fetched ahead and waited for (see `starting`): with videos
@@ -1155,11 +1395,10 @@ pub fn song_clock(picture: &Picture, choice: Choice, video_ms: u32) -> u32 {
     picture.song_at((video_ms as i64 + choice.nudge_ms as i64).max(0) as u32)
 }
 
-/// Whether the record's words can't be placed now: the song plays the video's own
-/// sound (`voiced`), and where the song would be (`song_ms`, from `song_clock`) is in
-/// a stretch the video was found not to have, so that place is a guess. The lyrics
-/// then show unlit rather than light a wrong line. (Under the record's sound the
-/// words are the record's own, always in step.)
+/// Whether `song_ms` falls in a stretch the video does not have (`off`) under the
+/// video's own sound (superseded in production by `Picture::song_at_checked` /
+/// `SyncClock`, kept for unit tests).
+#[cfg(test)]
 pub fn unplaced(picture: &Picture, voiced: bool, song_ms: u32) -> bool {
     voiced && !picture.own && !picture.shows(song_ms)
 }
@@ -1291,6 +1530,13 @@ pub struct Retries {
     songs: HashMap<String, Asked>,
     /// Each song's answers that couldn't tell this session (see `MAX_ASKS`).
     unsure: HashMap<String, usize>,
+    /// Previously known `Picture` kept visible while a background `due_again` re-check
+    /// runs, so the UI never drops to `None` while waiting.
+    fallback: HashMap<String, Picture>,
+    /// URIs whose synchronous disk-note hydration check has already been attempted this
+    /// session (reset on `forget`), preventing per-frame disk reads while `holding`
+    /// keeps `look` at `Look::Wait(None)` with no entry in `songs`.
+    hydrated: HashSet<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -1361,20 +1607,27 @@ impl Retries {
             let unsure = self.unsure.entry(uri.to_owned()).or_default();
             *unsure += 1;
             if *unsure >= MAX_ASKS {
-                self.songs.insert(uri.to_owned(), Asked::Known(None));
+                let kept = self.fallback.remove(uri);
+                self.songs.insert(uri.to_owned(), Asked::Known(kept));
                 return;
             }
         }
         let asked = match found {
-            Found::Video(picture) => Asked::Known(Some(picture)),
-            Found::NoVideo => Asked::Known(None),
+            Found::Video(picture) => {
+                self.fallback.remove(uri);
+                Asked::Known(Some(picture))
+            }
+            Found::NoVideo => {
+                self.fallback.remove(uri);
+                Asked::Known(None)
+            }
             Found::Checks => Asked::ForChecks(tries),
             Found::Unsure if holding => {
                 Asked::Waiting(tries, now)
             }
             Found::Unsure => match RETRY_AFTER.get(tries) {
                 Some(after) => Asked::Waiting(tries + 1, now + *after),
-                None => Asked::Known(None),
+                None => Asked::Known(self.fallback.remove(uri)),
             },
         };
         self.songs.insert(uri.to_owned(), asked);
@@ -1382,13 +1635,34 @@ impl Retries {
 
     /// Settles `uri`'s video as `picture` for now, whatever was known.
     pub fn set(&mut self, uri: &str, picture: Option<Picture>) {
+        self.fallback.remove(uri);
+        self.hydrated.insert(uri.to_owned());
         self.songs.insert(uri.to_owned(), Asked::Known(picture));
+    }
+
+    /// Marks synchronous disk-note hydration as attempted for `uri`, returning `true`
+    /// only on the first attempt (until `forget(uri)` resets it, e.g. on rematch), and
+    /// `false` if `uri` already has a session entry. Prevents per-frame disk reads when
+    /// `holding` keeps `look` at `Look::Wait(None)` with no disk note present.
+    pub fn try_hydrate(&mut self, uri: &str) -> bool {
+        if self.songs.contains_key(uri) || self.fallback.contains_key(uri) {
+            return false;
+        }
+        self.hydrated.insert(uri.to_owned())
+    }
+
+    /// Keeps `picture` visible while a background `due_again` lookup runs for `uri`.
+    pub fn keep_while_asking(&mut self, uri: &str, picture: Picture) {
+        self.hydrated.insert(uri.to_owned());
+        self.fallback.insert(uri.to_owned(), picture);
     }
 
     /// Forgets what was known of `uri`'s video: it is looked for afresh.
     pub fn forget(&mut self, uri: &str) {
         self.songs.remove(uri);
         self.unsure.remove(uri);
+        self.fallback.remove(uri);
+        self.hydrated.remove(uri);
     }
 
     /// `look`, for a window drawn again and again: the picture known for `uri` now, and
@@ -1397,10 +1671,10 @@ impl Retries {
     pub fn want(&mut self, uri: &str, now: Instant, holding: bool, checks: impl FnOnce() -> bool, start: impl FnOnce()) -> (Option<Picture>, Option<Duration>) {
         match self.look(uri, now, holding, checks) {
             Look::Known(picture) => (picture, None),
-            Look::Wait(after) => (None, after),
+            Look::Wait(after) => (self.fallback.get(uri).cloned(), after),
             Look::Ask => {
                 start();
-                (None, None)
+                (self.fallback.get(uri).cloned(), None)
             }
         }
     }
@@ -1550,6 +1824,30 @@ pub fn find_picture(track: &Track, spend: Spend, say: &mut dyn FnMut(String)) ->
             return Found::NoVideo;
         }
     };
+    // Check the local disk note BEFORE waiting on `banked_within(track, 90)`: a song
+    // whose video (or "none") is already noted returns immediately without blocking on
+    // audio download; `banked_within` is only called when no note exists or `due_again`
+    // actually needs audio to re-compare.
+    if let (Some(from), Some(note)) = (crate::youtube::matched_id(track), crate::youtube::video_note(track)) {
+        let read = std::fs::read_to_string(&note).unwrap_or_default();
+        if let Some(known) = noted(&read, &from) {
+            let old = due_again(&read, &from).filter(|_| looks_again(spend, SHOWING.load(Ordering::Relaxed), crate::youtube::checks_left_for(Spend::Listed)) && AGAIN.get(&from).is_none());
+            if let Some(old) = old {
+                let Some(audio) = crate::youtube::banked_within(track, 90) else {
+                    say(format!("the audio of {title} did not come: waiting to compare {} again", old.id));
+                    return Found::Unsure;
+                };
+                AGAIN.keep(&from, ());
+                say(format!("{}: noted before a cut could be told, compared again", old.id));
+                let song = crate::youtube::decode_mono(&audio, 0, 1200, RATE);
+                if let Some(found) = compared_again(&old, &song, &mut sound_of, say) {
+                    let _ = crate::config::save(&note, note_of(&from, Some(&found)));
+                    return Found::Video(found);
+                }
+            }
+            return tried(known, true);
+        }
+    }
     let Some(audio) = crate::youtube::banked_within(track, 90) else {
         say(format!("the audio of {title} did not come: nothing to line a picture up with"));
         return Found::Unsure;
@@ -2883,17 +3181,20 @@ mod tests {
     }
 
     #[test]
-    fn captions_wait_for_the_picture_and_leave_a_pieced_video_to_its_pieces() {
-        let (whole, pieced) = (picture(vec![(0, 7_800)]), picture(vec![(0, 0), (95_200, -34_200)]));
-        // Not known yet (before the first answer, or while it is compared again):
-        // nothing is asked of the video's captions.
+    fn captions_wait_for_the_picture_and_stay_waveform_first() {
+        let (whole, pieced, own) = (picture(vec![(0, 7_800)]), picture(vec![(0, 0), (95_200, -34_200)]), Picture::own("vid"));
+        // Not known yet: nothing is asked of the video's captions.
         assert_eq!(Picture::captioned(None, Some("vid"), false), None);
         assert_eq!(Picture::captioned(None, Some("vid"), true), None);
-        // In one piece: its captions time the words, as before.
-        assert_eq!(Picture::captioned(Some(&whole), Some("vid"), false), Some("vid"));
-        // In several: the record's words follow the pieces, unless they have no times.
+        // Waveform-first: both single-piece and multi-piece waveform-aligned videos stay
+        // on timed record lyrics (NEVER discard ±2 ms waveform sync for ASR captions!).
+        assert_eq!(Picture::captioned(Some(&whole), Some("vid"), false), None);
         assert_eq!(Picture::captioned(Some(&pieced), Some("vid"), false), None);
+        // Untimed/missing record lyrics ARE rescued by video captions.
+        assert_eq!(Picture::captioned(Some(&whole), Some("vid"), true), Some("vid"));
         assert_eq!(Picture::captioned(Some(&pieced), Some("vid"), true), Some("vid"));
+        // Own-upload MVs may use video captions natively.
+        assert_eq!(Picture::captioned(Some(&own), Some("vid"), false), Some("vid"));
         // Under the record's sound there is no video to time them to.
         assert_eq!(Picture::captioned(Some(&whole), None, true), None);
     }
@@ -3287,5 +3588,224 @@ mod tests {
         }
         // The video's intro, before the record begins: the record's start.
         assert_eq!(song_clock(&picture, Choice::default(), 4_000), 0);
+    }
+
+    /// `Picture::song_at_checked` classifies Intro, Scene, Cut (`off`), and Outro past
+    /// `song_len_ms + 1500` as `Unplaced`, while returning exact `At(song_ms)` elsewhere.
+    #[test]
+    fn song_at_checked_classifies_intro_scene_cut_and_outro() {
+        let p = Picture {
+            off: vec![(100_000, 115_000)],
+            ..picture(vec![(0, 12_000), (60_000, 32_000)])
+        };
+        let song_len = 180_000;
+        // Intro: video_ms < 0 + 12_000.
+        assert_eq!(p.song_at_checked(0, song_len), SongPlace::Unplaced(UnplacedKind::Intro));
+        assert_eq!(p.song_at_checked(11_999, song_len), SongPlace::Unplaced(UnplacedKind::Intro));
+        assert_eq!(p.song_at_checked(12_000, song_len), SongPlace::At(0));
+        // Song running in piece 0 up to 59_999 ms (video 71_999).
+        assert_eq!(p.song_at_checked(71_999, song_len), SongPlace::At(59_999));
+        // Mid-song scene: [60_000 + 12_000 = 72_000, 60_000 + 32_000 = 92_000).
+        assert_eq!(p.song_at_checked(72_000, song_len), SongPlace::Unplaced(UnplacedKind::Scene));
+        assert_eq!(p.song_at_checked(85_000, song_len), SongPlace::Unplaced(UnplacedKind::Scene));
+        assert_eq!(p.song_at_checked(91_999, song_len), SongPlace::Unplaced(UnplacedKind::Scene));
+        // Piece 1 resumes at video 92_000 -> song 60_000.
+        assert_eq!(p.song_at_checked(92_000, song_len), SongPlace::At(60_000));
+        // Cut / off stretch: song [100_000, 115_000) -> video [132_000, 147_000).
+        assert_eq!(p.song_at_checked(131_999, song_len), SongPlace::At(99_999));
+        assert_eq!(p.song_at_checked(132_000, song_len), SongPlace::Unplaced(UnplacedKind::Cut));
+        assert_eq!(p.song_at_checked(146_999, song_len), SongPlace::Unplaced(UnplacedKind::Cut));
+        assert_eq!(p.song_at_checked(147_000, song_len), SongPlace::At(115_000));
+        // Outro: song > song_len_ms + 1500 (181_500 -> video 213_500).
+        assert_eq!(p.song_at_checked(213_500, song_len), SongPlace::At(181_500));
+        assert_eq!(p.song_at_checked(213_501, song_len), SongPlace::Unplaced(UnplacedKind::Outro));
+        assert_eq!(p.song_at_checked(240_000, song_len), SongPlace::Unplaced(UnplacedKind::Outro));
+        // Unknown song length (0): never triggers Outro.
+        assert_eq!(p.song_at_checked(240_000, 0), SongPlace::At(208_000));
+    }
+
+    /// Short cuts (2 s, 5 s, 8 s) are detected cleanly by `line_up` as cuts with an `off`
+    /// stretch (never emitted as a lag-decreasing scene piece), and mapped strictly
+    /// monotonically by `song_at_checked` without teleporting lyrics early.
+    #[test]
+    fn line_up_detects_short_cuts_two_five_and_eight_seconds_monotonically() {
+        let song = song();
+        let begins = 3100usize; // 62.0 s into the 180 s song
+        for secs in [2usize, 5, 8] {
+            let gone = secs * 1000 / HOP_MS;
+            let video = [song[..begins].to_vec(), song[begins + gone..].to_vec()].concat();
+            let fit = line_up(&song, &video).unwrap();
+            assert!(fit.holds(), "{secs}s cut did not hold: {fit:?}");
+            assert_eq!((fit.pieces.len(), fit.off.len()), (2, 1), "{secs}s cut: {fit:?}");
+            assert_eq!(fit.pieces[0], (0, 0), "{secs}s cut: {fit:?}");
+            assert_eq!(fit.pieces[1].1, -((secs * 1000) as i32), "{secs}s cut: {fit:?}");
+            cut_is(&fit, 1, begins, gone, 0);
+
+            let p = Picture { off: fit.off.clone(), ..picture(fit.pieces.clone()) };
+            // Inside the cut range on the record's clock, `shows` is false.
+            let mid_cut = (fit.off[0].0 + fit.off[0].1) / 2;
+            assert!(!p.shows(mid_cut), "{secs}s cut mid should be off");
+            // Sweeping video time: strictly monotonic `At` timestamps, zero phantom
+            // `Unplaced` gap at the cut seam, and no early teleport before the cut.
+            let mut prev = 0u32;
+            for v in (0..180_000 - secs as u32 * 1000).step_by(20) {
+                match p.song_at_checked(v, 180_000) {
+                    SongPlace::At(s) => {
+                        assert!(s >= prev, "{secs}s cut non-monotonic at v={v}: {s} < {prev}");
+                        prev = s;
+                    }
+                    other => panic!("{secs}s cut had unexpected {other:?} at v={v} ({fit:?})"),
+                }
+            }
+            // Right before the cut seam, song time has NOT teleported into the post-cut verse.
+            let v_cut = (fit.pieces[1].0 as i64 + fit.pieces[1].1 as i64) as u32;
+            assert_eq!(p.song_at_checked(v_cut - 1, 180_000), SongPlace::At(fit.off[0].0 - 1));
+            assert_eq!(p.song_at_checked(v_cut, 180_000), SongPlace::At(fit.off[0].1));
+        }
+    }
+
+    /// Settling adjacent pieces around a cut by ±60 ms must reconcile the cut seam and
+    /// `off` boundary so there is ZERO phantom `Unplaced(Cut)` flash at `v_cut`.
+    #[test]
+    fn settled_cut_seam_has_zero_phantom_unplaced_gap() {
+        // Direct worst-case ±60 ms opposite shifts in `reconcile_cuts`.
+        for (d0, d1) in [(-60, 60), (60, -60), (-35, 25), (40, 10)] {
+            let old_pieces = vec![(0, 14_000), (96_600, -20_000)];
+            let mut pieces = vec![(0, 14_000 + d0), (96_600, -20_000 + d1)];
+            let mut off = vec![(62_600, 96_600)];
+            reconcile_cuts(&mut pieces, &old_pieces, &mut off);
+            let p = Picture { off, ..picture(pieces.clone()) };
+            let v_cut = (pieces[1].0 as i64 + pieces[1].1 as i64) as u32;
+            // Sweep every millisecond around `v_cut`: NEVER flashes `Unplaced`.
+            let mut prev = 0u32;
+            for v in v_cut - 200..=v_cut + 200 {
+                match p.song_at_checked(v, 180_000) {
+                    SongPlace::At(s) => {
+                        assert!(s >= prev, "shift ({d0},{d1}) non-monotonic at v={v}: {s} < {prev}");
+                        prev = s;
+                    }
+                    other => panic!("shift ({d0},{d1}) phantom {other:?} at v={v} (v_cut={v_cut})"),
+                }
+            }
+        }
+        // End-to-end `align()` on synthetic audio with a 5.037 s cut (forces `settle` to
+        // shift coarse 20 ms piece lags by odd milliseconds).
+        let song = music(31, 150.0);
+        let (begins, gone) = (61 * RATE, RATE * 5037 / 1000);
+        let video = [copied(&song[..begins], 32), copied(&song[begins + gone..], 33)].concat();
+        let fit = align(&song, &video).unwrap();
+        assert_eq!((fit.pieces.len(), fit.off.len()), (2, 1), "{fit:?}");
+        let p = Picture { off: fit.off.clone(), ..picture(fit.pieces.clone()) };
+        let v_cut = (fit.pieces[1].0 as i64 + fit.pieces[1].1 as i64) as u32;
+        for v in v_cut.saturating_sub(200)..=v_cut + 200 {
+            assert!(matches!(p.song_at_checked(v, 150_000), SongPlace::At(_)), "phantom unplaced at v={v} (v_cut={v_cut}): {fit:?}");
+        }
+    }
+
+    /// `SyncClock` / `LyricClock` invariants:
+    /// - `choice.nudge_ms = +1500` shifts video frames under record audio, NEVER lyrics
+    ///   or song position under MV audio;
+    /// - timed record lyrics under MV audio stay on `LyricClock::Record` (waveform-first);
+    /// - own-upload MVs and untimed rescue use `LyricClock::Video`;
+    /// - manual lyric offset key stays on the record's audio key across Song <-> MV swaps.
+    #[test]
+    fn sync_clock_ignores_nudge_under_mv_audio_and_keys_offset_by_displayed_clock() {
+        let pic = Picture { off: Vec::new(), ..picture(vec![(0, 12_000)]) };
+        let nudged = Choice { nudge_ms: 1_500, sound: Sound::Auto };
+        let track = Track { uri: "spotify:track:syncclock1".into(), duration_ms: 180_000, ..Default::default() };
+
+        // 1. Under record audio: `nudge_ms = +1500` shifts video frames, lyrics stay on Record.
+        let rec = SyncClock::derive(30_000, 180_000, Some(&pic), nudged, None, false);
+        assert_eq!(rec.video_pos_ms, 30_000 + 12_000 - 1_500);
+        assert_eq!(rec.song_pos_ms, 30_000);
+        assert_eq!(rec.lyrics, LyricClock::Record { pos_ms: 30_000, unplaced: false, reason: None });
+
+        // 2. Under MV audio with timed record lyrics: `nudge_ms = +1500` MUST NOT shift
+        // lyrics or video_pos_ms; uses `song_at_checked(raw_pos_ms, ...)` directly.
+        let mv = SyncClock::derive(42_000, 180_000, Some(&pic), nudged, Some("vid"), false);
+        assert_eq!(mv.video_pos_ms, 42_000);
+        assert_eq!(mv.song_pos_ms, 30_000);
+        assert_eq!(mv.lyrics, LyricClock::Record { pos_ms: 30_000, unplaced: false, reason: None });
+        // During intro under MV audio: unplaced with `Intro` (still unaffected by nudge!).
+        let mv_intro = SyncClock::derive(11_000, 180_000, Some(&pic), nudged, Some("vid"), false);
+        assert_eq!(mv_intro.lyrics, LyricClock::Record { pos_ms: 0, unplaced: true, reason: Some(UnplacedKind::Intro) });
+
+        // 3. Own-upload MV and untimed MV-caption rescue use `LyricClock::Video`.
+        let own = Picture::own("ownvid12345");
+        let own_sync = SyncClock::derive(25_000, 180_000, Some(&own), nudged, None, false);
+        assert_eq!(own_sync.lyrics, LyricClock::Video { pos_ms: 25_000 });
+        let rescue_sync = SyncClock::derive(25_000, 180_000, Some(&pic), nudged, Some("vid"), true);
+        assert_eq!(rescue_sync.lyrics, LyricClock::Video { pos_ms: 25_000 });
+
+        // 4. Offset key stays on record key across Song <-> MV swaps for `LyricClock::Record`,
+        // and uses the video ID only for `LyricClock::Video`.
+        let rec_audio = crate::lyrics::audio_heard(&track, rec.lyrics.offset_voiced(None));
+        let mv_rec_audio = crate::lyrics::audio_heard(&track, mv.lyrics.offset_voiced(Some("vid")));
+        let mv_vid_audio = crate::lyrics::audio_heard(&track, rescue_sync.lyrics.offset_voiced(Some("vid")));
+        assert_eq!(rec_audio, mv_rec_audio, "record lyric offset key must carry across Song <-> MV swaps");
+        assert_eq!(mv_vid_audio, "vid");
+
+        // 5. Empty-`pieces` non-own picture derives `song_pos_ms` and `lyrics.pos_ms()`
+        // identically from `song_at_checked` (`raw_pos_ms`), never diverging to `0`.
+        let empty = picture(Vec::new());
+        let empty_sync = SyncClock::derive(25_000, 180_000, Some(&empty), nudged, Some("vid"), false);
+        assert_eq!(empty_sync.song_pos_ms, 25_000);
+        assert_eq!(empty_sync.lyrics, LyricClock::Record { pos_ms: 25_000, unplaced: false, reason: None });
+    }
+
+    /// While `due_again` re-checks a disk-noted picture in the background, `Retries` keeps
+    /// returning the existing known `Picture` instead of dropping to `None`.
+    #[test]
+    fn retries_keeps_known_picture_while_due_again_rechecks_in_background() {
+        let mut r = Retries::default();
+        let t0 = Instant::now();
+        let uri = "spotify:track:dueagain1";
+        let old = Picture { off: vec![(60_000, 150_000)], ..picture(vec![(0, 0)]) };
+        let updated = Picture { off: vec![(60_000, 90_000)], ..picture(vec![(0, 0), (90_000, -30_000)]) };
+
+        r.keep_while_asking(uri, old.clone());
+        assert!(!r.try_hydrate(uri));
+        // Even while YouTube is holding extras, the existing disk picture stays visible.
+        let (shown, _) = r.want(uri, t0, true, || true, || panic!("must not start while holding"));
+        assert_eq!(shown, Some(old.clone()));
+        // Hold lifts: background re-check starts, AND old picture STILL stays visible.
+        let mut started = false;
+        let (shown, _) = r.want(uri, t0, false, || true, || started = true);
+        assert!(started);
+        assert_eq!(shown, Some(old.clone()));
+        // Re-check fails transiently (`Unsure`): old picture STILL stays visible while waiting.
+        r.answered(uri, Found::Unsure, t0, false);
+        let (shown, _) = r.want(uri, t0 + Duration::from_secs(5), false, || true, || {});
+        assert_eq!(shown, Some(old.clone()));
+        // Re-check succeeds: switches seamlessly to the updated picture.
+        r.answered(uri, Found::Video(updated.clone()), t0 + Duration::from_secs(31), false);
+        let (shown, _) = r.want(uri, t0 + Duration::from_secs(32), false, || true, || {});
+        assert_eq!(shown, Some(updated));
+    }
+
+    /// When `holding` leaves a URI uninserted in `songs` (`Look::Wait(None)`) and no disk
+    /// note exists, `Retries::try_hydrate` must fire at most once per URI across frames
+    /// (preventing per-frame disk reads) and reset cleanly on `forget(uri)` for rematch.
+    #[test]
+    fn retries_hydrates_at_most_once_while_holding_and_resets_on_forget() {
+        let mut r = Retries::default();
+        let t0 = Instant::now();
+        let uri = "spotify:track:holding_no_note";
+        let mut disk_reads = 0usize;
+
+        // Simulate 10 consecutive UI frames while `holding == true` and no disk note exists.
+        for frame in 0..10 {
+            if r.try_hydrate(uri) {
+                disk_reads += 1;
+            }
+            let (pic, after) = r.want(uri, t0 + Duration::from_millis(frame * 16), true, || true, || panic!("must not start while holding"));
+            assert_eq!((pic, after), (None, None));
+        }
+        assert_eq!(disk_reads, 1, "disk note must be checked at most once while holding");
+
+        // After a rematch (`forget`), hydration is allowed once again for the new version.
+        r.forget(uri);
+        assert!(r.try_hydrate(uri));
+        assert!(!r.try_hydrate(uri));
     }
 }

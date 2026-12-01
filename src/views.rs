@@ -4510,27 +4510,35 @@ impl App {
             return;
         };
         let (p, ctx) = (pal(), ui.ctx().clone());
-        let (cur, playing, pos, voiced_now) = {
+        // Single-lock snapshot of player state for this frame so video, revoice,
+        // fetch_ahead, and lyrics all read one consistent clock with zero torn reads.
+        // What is on screen follows what is heard, which can trail the player's clock.
+        let extra_delay = crate::output::EXTRA_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed) as i64;
+        let (cur, playing, loading, raw_pos_ms, voiced_now, next_up) = {
             let s = player.state.locked();
-            (s.current().cloned(), s.playing || self.demo, s.position_ms(), s.voiced().map(str::to_owned))
+            let cur = s.current().cloned();
+            let playing = s.playing || self.demo;
+            let raw_pos = (s.position_ms() as i64 - extra_delay).max(0) as u32;
+            let length_ms = s.length_ms();
+            let next_up = (playing && crate::video::fetch_ahead(raw_pos, length_ms)).then(|| s.coming(1).pop()).flatten();
+            (cur, playing, s.loading, raw_pos, s.voiced().map(str::to_owned), next_up)
         };
         let Some(t) = cur else {
             self.np_viz_at = None;
             ui.centered_and_justified(|ui| ui.label(RichText::new("Nothing is playing. Double-click a song to start.").color(p.dim)));
             return;
         };
-        // What is on screen follows what is heard, which can trail the player's clock.
-        let pos = (pos as i64 - crate::output::EXTRA_DELAY_MS.load(std::sync::atomic::Ordering::Relaxed) as i64).max(0) as u32;
         // A song with an official music video can show it where the cover is, as a
         // wide picture instead of a square.
         let picture = self.has_video(&ctx, &t);
         let has_video = picture.is_some();
+        let voiced = voiced_now.filter(|id| picture.as_ref().is_some_and(|p| p.id == *id));
         if self.show_lyrics {
-            // (A video that is the song in several pieces: the record's words follow
-            // those, where they have times, rather than the video's captions. Nor are
-            // its captions asked for before the picture is known.)
-            let untimed = picture.as_ref().is_some_and(|p| p.pieced()) && self.record_words_untimed(&t.uri);
-            self.want_lyrics(&ctx, &t, crate::video::Picture::captioned(picture.as_ref(), voiced_now.as_deref(), untimed));
+            // Waveform-first: non-own videos keep the record's timed lyrics mapped via
+            // `Picture::song_at_checked`; only untimed/missing record lyrics (or
+            // own-upload MVs) ask for video captions via `fetch_on_video`.
+            let untimed = picture.as_ref().is_some_and(|p| !p.own) && self.record_words_untimed(&t.uri);
+            self.want_lyrics(&ctx, &t, crate::video::Picture::captioned(picture.as_ref(), voiced.as_deref(), untimed));
         }
         self.want_facts(&ctx, &t);
         if playing && crate::lively(&ctx, self.calm) {
@@ -4549,47 +4557,37 @@ impl App {
         let has_words = !lines.is_empty();
 
         // Near the end of the song, the next one's video is fetched (see `video::ahead`).
-        if playing && crate::video::fetch_ahead(pos, player.state.locked().length_ms()) {
-            let next = player.state.locked().coming(1).pop().filter(|next| next.uri != t.uri);
-            if let Some(next) = next {
-                let wake = ctx.clone();
-                crate::video::ahead(&next, move || wake.request_repaint());
-            }
+        if let Some(next) = next_up.filter(|next| next.uri != t.uri) {
+            let wake = ctx.clone();
+            crate::video::ahead(&next, move || wake.request_repaint());
         }
         // The sound that goes with the video: the record's, or the video's own (see
-        // `video::plays_own_sound`). Playing the video's own, the player's clock is the
-        // video's (`clock`), and the song's place, which the lyrics follow, is found
-        // back from it.
+        // `video::plays_own_sound`). Unified `SyncClock` derives video, song, and lyric
+        // clocks from the single snapshot above without applying `choice.nudge_ms` under
+        // MV audio.
         let choice = crate::video::choice(&t);
-        let (voiced, loading) = {
-            let s = player.state.locked();
-            (s.voiced().map(str::to_owned), s.loading)
-        };
-        let voiced = voiced.filter(|id| picture.as_ref().is_some_and(|p| p.id == *id));
         if let Some(pic) = &picture {
-            self.revoice(&player, &t, pic, choice, voiced.is_some(), pos, playing && !loading);
+            self.revoice(&player, &t, pic, choice, voiced.is_some(), raw_pos_ms, playing && !loading);
         }
-        let clock = pos;
-        let pos = match (&picture, &voiced) {
-            (Some(p), Some(_)) => crate::video::song_clock(p, choice, clock),
-            _ => clock,
-        };
-        // The lyrics' own clock: the video's for words timed to its captions, under its
-        // own sound; else the record's. Moved as the listener set it for this song and
-        // the audio heard (see `lyrics::offset`).
-        let lyrics_on_video = voiced.is_some() && self.lyrics.as_ref().is_some_and(|(k, _)| k.contains(crate::LYRICS_ON_VIDEO));
-        let lyric_offset = crate::lyrics::offset(&t.uri, &crate::lyrics::audio_heard(&t, voiced.as_deref()));
-        let lyric_pos = crate::lyrics::at_offset(if lyrics_on_video { clock } else { pos }, lyric_offset);
-        // Under the video's own sound, in a part of it that couldn't be matched to the
-        // record: where the song is isn't known, so no line is lit or followed.
-        let unplaced = !lyrics_on_video && !listing && lines.iter().any(|l| l.0.is_some()) && picture.as_ref().is_some_and(|p| crate::video::unplaced(p, voiced.is_some(), pos));
-        // A line picked: the player's clock where it is sung.
+        let lyrics_on_video = voiced.as_deref().is_some_and(|vid| self.lyrics.as_ref().is_some_and(|(k, _)| *k == crate::lyric_key(&t.uri, Some(vid))));
+        let sync = crate::video::SyncClock::derive(raw_pos_ms, t.duration_ms, picture.as_ref(), choice, voiced.as_deref(), lyrics_on_video);
+        // Key the manual lyric offset by the displayed lyric clock so a calibrated
+        // record-lyric offset carries smoothly across Song audio <-> MV audio swaps.
+        let lyric_audio = crate::lyrics::audio_heard(&t, sync.lyrics.offset_voiced(voiced.as_deref()));
+        let lyric_offset = crate::lyrics::offset(&t.uri, &lyric_audio);
+        let lyric_pos = crate::lyrics::at_offset(sync.lyrics.pos_ms(), lyric_offset);
+        // Under the video's own sound, during an intro, mid-song scene, cut/off stretch,
+        // or outro credits, no line is lit or followed.
+        let timed_lines = !listing && lines.iter().any(|l| l.0.is_some());
+        let unplaced = timed_lines && sync.lyrics.unplaced();
+        let unplaced_reason = if timed_lines { sync.lyrics.reason() } else { None };
+        // A line picked: the player's clock where it is sung (zero `nudge_ms` under MV audio).
         let line_clock = {
-            let (picture, voiced) = (picture.clone(), voiced.is_some());
+            let (picture, voiced, on_video) = (picture.clone(), voiced.is_some(), sync.lyrics.is_video());
             move |ms: u32| {
                 let at = (ms as i64 + lyric_offset as i64).max(0) as u32;
                 match &picture {
-                    Some(p) if voiced && !lyrics_on_video => crate::video::video_clock(p, choice, at),
+                    Some(p) if voiced && !on_video => p.at(at),
                     _ => at,
                 }
             }
@@ -4708,7 +4706,7 @@ impl App {
                 corner.painter().circle_filled(sync.rect.right_top() + vec2(-5.0, 5.0), 3.0, p.accent);
             }
             egui::Popup::menu(&sync).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-                sync_popover(ui, &t, timed_lyrics, lyric_offset, voiced.as_deref(), other_video, choice);
+                sync_popover(ui, &t, timed_lyrics, lyric_offset, &lyric_audio, voiced.as_deref(), other_video, choice);
             });
         }
 
@@ -4724,9 +4722,9 @@ impl App {
             // The picture's place in the video: a record begins some way into its video,
             // and shows as much later as the listener nudged it. Under the video's own
             // sound it is where that sound is.
-            let (id, pos_heard) = (picture.id.clone(), pos);
+            let (id, pos_heard) = (picture.id.clone(), sync.song_pos_ms);
             let under_record = voiced.is_none() && !picture.own;
-            let pos = if under_record { crate::video::video_clock(&picture, choice, pos) } else { clock };
+            let pos = sync.video_pos_ms;
             // How tall it is drawn, in pixels (a 16:9 picture's height in a square, or
             // the square's): what decides how sharp a copy is fetched.
             let px = art.height().max(art.width() * 9.0 / 16.0) * ui.pixels_per_point();
@@ -4886,7 +4884,7 @@ impl App {
             words_ui.label(RichText::new("Lyrics come once you're back online").size(12.0).color(p.dim.gamma_multiply(0.7)));
         } else if !has_words && self.show_lyrics {
             words_ui.label(RichText::new("No accurate lyrics found for this song").size(12.0).color(p.dim.gamma_multiply(0.7)));
-        } else if unplaced && self.show_lyrics {
+        } else if unplaced_reason == Some(crate::video::UnplacedKind::Cut) && self.show_lyrics {
             words_ui.label(RichText::new("Lyrics can't follow this part of the video. Try Sync › Song audio.").size(12.0).color(p.dim.gamma_multiply(0.7)));
         }
         if let Some(page) = crate::youtube::sound_link(&t.uri).filter(|_| !theater) {
@@ -4961,7 +4959,7 @@ impl App {
             // song's position, otherwise left it at the bottom until its first line.
             // Once each time the song comes up (a scroll by hand stays where it was left).
             let topped = egui::Id::NULL.with(("lyrics-topped", &t.uri));
-            let to_top = now.is_none() && !unplaced && due && ctx.data(|d| d.get_temp::<bool>(topped)).is_none();
+            let to_top = now.is_none() && matches!(unplaced_reason, None | Some(crate::video::UnplacedKind::Intro)) && due && ctx.data(|d| d.get_temp::<bool>(topped)).is_none();
             if to_top {
                 ctx.data_mut(|d| d.insert_temp(topped, true));
             }
@@ -9622,7 +9620,7 @@ fn a_rematched_song_forgets_its_words_and_no_other_songs() {
     assert!(lyrics.is_some());
 }
 
-fn sync_popover(ui: &mut Ui, t: &Track, timed_lyrics: bool, lyric_offset: i32, voiced: Option<&str>, video: Option<&crate::video::Picture>, choice: crate::video::Choice) {
+fn sync_popover(ui: &mut Ui, t: &Track, timed_lyrics: bool, lyric_offset: i32, lyric_audio: &str, voiced: Option<&str>, video: Option<&crate::video::Picture>, choice: crate::video::Choice) {
     use crate::video::{Choice, Sound};
     let p = pal();
     ui.set_min_width(280.0);
@@ -9651,14 +9649,13 @@ fn sync_popover(ui: &mut Ui, t: &Track, timed_lyrics: bool, lyric_offset: i32, v
     };
     if timed_lyrics {
         ui.label(RichText::new("Lyrics timing").strong());
-        let audio = crate::lyrics::audio_heard(t, voiced);
         let said = if lyric_offset == 0 { "auto".to_owned() } else { format!("{:+.1} s", lyric_offset as f64 / 1000.0) };
         let (by, reset) = row(ui, said, 100, 500, lyric_offset != 0);
         if let Some(by) = by {
-            crate::lyrics::set_offset(&t.uri, &audio, lyric_offset.saturating_add(by));
+            crate::lyrics::set_offset(&t.uri, lyric_audio, lyric_offset.saturating_add(by));
         }
         if reset {
-            crate::lyrics::set_offset(&t.uri, &audio, 0);
+            crate::lyrics::set_offset(&t.uri, lyric_audio, 0);
         }
     }
     if let Some(picture) = video {
