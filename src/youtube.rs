@@ -5134,6 +5134,13 @@ fn start(source: Source, listener: bool, skipping: bool, volume: Arc<AtomicU32>,
     Playback(ctl)
 }
 
+/// Whether a sound staged at `at_ms` waits for the rest of its file (`done`: all of it
+/// has come): from its start it can follow the file as it grows, from further on it
+/// can't (see `stream`).
+fn staged_waits(at_ms: u32, done: bool) -> bool {
+    at_ms > 0 && !done
+}
+
 /// What's said of a whole file that the decoder got no sound out of.
 const UNREADABLE: &str = "This song's file couldn't be read as audio";
 
@@ -5191,6 +5198,18 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
             if stopped() {
                 let_go_decoder();
                 return Ok(());
+            }
+            // Staged further on in a file still arriving: once it has all come. (A
+            // decoder asked past what has arrived finds its end at once, and the
+            // switch would fail.) The player stages it again if the song has moved on.
+            while staged_waits(at, done()) {
+                if stopped() {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                if let Some(ms) = ctl.seek.lock().unwrap().take() {
+                    at = ms;
+                }
             }
             let following = !done();
             let mut child = decoder(&cache.path, at, following, rate)?;
@@ -5446,6 +5465,16 @@ fn stream(cache: &Cache, ctl: &Ctl, volume: &Arc<AtomicU32>, hold: &dyn Fn(Durat
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A sound staged further on in a file still arriving waits for all of it; from
+    /// its start, or with all of it here, it doesn't.
+    #[test]
+    fn a_staged_sound_further_on_waits_for_its_whole_file() {
+        assert!(staged_waits(92_500, false));
+        assert!(!staged_waits(92_500, true));
+        assert!(!staged_waits(0, false));
+        assert!(!staged_waits(0, true));
+    }
     /// A download as `fill` is given it, into a file of its own.
     fn job(name: &str) -> Cache {
         let path = std::env::temp_dir().join(format!("noobify-test-{name}-{}.audio", std::process::id()));

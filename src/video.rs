@@ -926,13 +926,101 @@ pub fn forget_choice(uri: &str) {
     CHOICES.lock().unwrap().get_or_insert_with(HashMap::new).remove(uri);
 }
 
-/// Whether the music video is being shown: the Now Playing page is open with its
-/// Video switch on. A song started then plays its video's own sound where that is
-/// what goes with the picture (`voice`).
+/// Whether the music video is being shown: the Now Playing page is open (in the
+/// full window) with its Video switch on. A note due again is looked at only then
+/// (`looks_again`).
 static SHOWING: AtomicBool = AtomicBool::new(false);
 
 pub fn set_showing(on: bool) {
     SHOWING.store(on, Ordering::Relaxed);
+}
+
+/// Whether the video's own sound may come in: the video is shown, and the window can
+/// be seen and has the focus (see `gate`). A song started then plays its video's own
+/// sound where that is what goes with the picture (`voice`); one started otherwise
+/// plays the record's, and a switch to the video's sound is never made meanwhile
+/// (see `Engine::take_over`).
+static VOICING: AtomicBool = AtomicBool::new(false);
+
+pub fn set_voicing(on: bool) {
+    VOICING.store(on, Ordering::Relaxed);
+}
+
+pub fn is_voicing() -> bool {
+    VOICING.load(Ordering::Relaxed)
+}
+
+/// How long the window has to have been on the video, focused, before the song
+/// playing switches to the video's own sound (see `gate`).
+pub const DWELL: Duration = Duration::from_millis(1200);
+
+/// When the window came to be on the video, focused (`since`), now that it is
+/// (`showing`) or isn't; and whether that has been for `DWELL`.
+pub fn dwell(since: Option<Instant>, showing: bool, now: Instant) -> (Option<Instant>, bool) {
+    let since = if showing { Some(since.unwrap_or(now)) } else { None };
+    (since, since.is_some_and(|t| now.saturating_duration_since(t) >= DWELL))
+}
+
+/// What `gate` decides from, each frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GateInput {
+    /// Now Playing is open in the full window (not the mini player).
+    pub on_now_playing: bool,
+    pub video_on: bool,
+    /// The window isn't minimized or hidden (`in_view`).
+    pub window_visible: bool,
+    pub window_focused: bool,
+    /// Settings: music videos "When focused".
+    pub video_focus_only: bool,
+    /// Focused on the video for `DWELL` (see `dwell`).
+    pub dwell_met: bool,
+    /// The video has shown a picture, and hasn't failed.
+    pub video_rendered: bool,
+    /// The song's sound would be the video's own (see `plays_own_sound`).
+    pub want_mv_audio: bool,
+    /// It is the video's own now.
+    pub currently_voiced: bool,
+    /// The listener asked for the record's: the Video switch off, or Sync's "Song audio".
+    pub explicit_song_intent: bool,
+}
+
+/// What the song's sound does about its video.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevoiceAction {
+    None,
+    SwapToVideo,
+    SwapToSong,
+    /// A switch to the video's sound asked and not made yet is let go.
+    CancelInFlightVideoSwap,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gate {
+    /// The video is decoded and drawn (`set_watching`, Now Playing's wide picture).
+    pub visual_ok: bool,
+    /// Songs starting now play their video's own sound (`set_voicing`).
+    pub showing: bool,
+    pub revoice: RevoiceAction,
+}
+
+/// Whether the video is watched, and whether its own sound may come in: the one only
+/// where it can be seen (and, set to "When focused", has the focus); the other only
+/// with the window focused on Now Playing, whatever that setting. The song playing
+/// switches to the video's sound only once the window has stayed so for `DWELL` and
+/// the video has shown a picture; and back to the record's only when the listener
+/// asks, never as the window loses the focus or Now Playing is left (the song plays
+/// on as it is, and the next one starts on the record's).
+pub fn gate(i: GateInput) -> Gate {
+    let seen = i.on_now_playing && i.video_on && i.window_visible;
+    let visual_ok = seen && (!i.video_focus_only || i.window_focused);
+    let showing = seen && i.window_focused;
+    let revoice = match (i.want_mv_audio, i.currently_voiced) {
+        (true, false) if showing && i.dwell_met && i.video_rendered => RevoiceAction::SwapToVideo,
+        (true, false) => RevoiceAction::CancelInFlightVideoSwap,
+        (false, true) if i.explicit_song_intent => RevoiceAction::SwapToSong,
+        _ => RevoiceAction::None,
+    };
+    Gate { visual_ok, showing, revoice }
 }
 
 /// Whether the song plays its video's own sound while the video shows, rather than
@@ -951,9 +1039,9 @@ pub fn plays_own_sound(track: &Track, picture: &Picture, choice: Choice) -> bool
 
 /// The video whose own sound a song starting now plays, and how long it is (ms, 0 if
 /// not known), when that is what goes with its picture (`plays_own_sound`) and the
-/// video is being shown. Read from what is noted: never asks YouTube.
+/// video is being watched (`is_voicing`). Read from what is noted: never asks YouTube.
 pub fn voice(track: &Track) -> Option<(String, u32)> {
-    if !SHOWING.load(Ordering::Relaxed) || crate::youtube::refused() {
+    if !is_voicing() || crate::youtube::refused() {
         return None;
     }
     let from = crate::youtube::matched_id(track)?;
@@ -2155,6 +2243,64 @@ fn play(s: &Arc<Shared>, id: &str, mut now: Fetch, wake: &dyn Fn()) -> Option<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every case of the gate: where the window is, the setting, how long it has been
+    /// focused on the video and whether that showed a picture, against what the song's
+    /// sound is and what it would be.
+    #[test]
+    fn the_gate_lets_the_videos_sound_in_only_while_it_is_watched() {
+        use RevoiceAction::*;
+        // (on Now Playing, visible, focused): the full window focused on it; unfocused
+        // on it; minimized; elsewhere (Home, Search, Settings) or the mini player.
+        let places = [("focused", true, true, true), ("unfocused", true, true, false), ("minimized", true, false, false), ("elsewhere", false, true, true)];
+        for (place, on_now_playing, window_visible, window_focused) in places {
+            for video_focus_only in [false, true] {
+                for dwell_met in [false, true] {
+                    for video_rendered in [false, true] {
+                        for (want_mv_audio, currently_voiced, explicit_song_intent) in [(true, false, false), (false, true, true), (false, true, false), (true, true, false), (false, false, true)] {
+                            let i = GateInput { on_now_playing, video_on: true, window_visible, window_focused, video_focus_only, dwell_met, video_rendered, want_mv_audio, currently_voiced, explicit_song_intent };
+                            let g = gate(i);
+                            let case = format!("{place}, focus only {video_focus_only}, dwell {dwell_met}, rendered {video_rendered}, want {want_mv_audio}, voiced {currently_voiced}, asked {explicit_song_intent}");
+                            // The sound may come in only focused on Now Playing, whatever the setting.
+                            assert_eq!(g.showing, place == "focused", "{case}");
+                            // Seen: wherever Now Playing is in sight, unfocused only as "Always".
+                            assert_eq!(g.visual_ok, place == "focused" || place == "unfocused" && !video_focus_only, "{case}");
+                            let expect = match (want_mv_audio, currently_voiced) {
+                                (true, false) if place == "focused" && dwell_met && video_rendered => SwapToVideo,
+                                (true, false) => CancelInFlightVideoSwap,
+                                // Back to the record's only as asked; never as the window blurs.
+                                (false, true) if explicit_song_intent => SwapToSong,
+                                _ => None,
+                            };
+                            assert_eq!(g.revoice, expect, "{case}");
+                        }
+                    }
+                }
+            }
+        }
+        // The Video switch off: nothing watched, nothing let in, and the record's back.
+        let off = gate(GateInput { on_now_playing: true, video_on: false, window_visible: true, window_focused: true, dwell_met: true, video_rendered: true, currently_voiced: true, explicit_song_intent: true, ..Default::default() });
+        assert_eq!(off, Gate { visual_ok: false, showing: false, revoice: SwapToSong });
+        // Already on the video's sound, the window blurred: it plays on (no hiccup).
+        let blurred = gate(GateInput { on_now_playing: true, video_on: true, window_visible: true, window_focused: false, want_mv_audio: true, currently_voiced: true, ..Default::default() });
+        assert_eq!((blurred.showing, blurred.revoice), (false, None));
+    }
+
+    /// The window has to stay focused on the video for `DWELL`; leaving it starts again.
+    #[test]
+    fn the_videos_sound_waits_for_the_window_to_stay_on_it() {
+        let t0 = Instant::now();
+        assert_eq!(dwell(None, false, t0), (None, false));
+        let (since, met) = dwell(None, true, t0);
+        assert_eq!((since, met), (Some(t0), false));
+        assert_eq!(dwell(since, true, t0 + Duration::from_millis(1_199)), (Some(t0), false));
+        assert_eq!(dwell(since, true, t0 + DWELL), (Some(t0), true));
+        // Blurred a moment: begun again.
+        let (gone, _) = dwell(since, false, t0 + Duration::from_millis(1_300));
+        assert_eq!(gone, None);
+        let back = t0 + Duration::from_millis(1_400);
+        assert_eq!(dwell(gone, true, back), (Some(back), false));
+    }
 
     /// What YouTube said a song's own upload is settles its video, except a record's
     /// (looked for further) and no answer at all (not known: asked again later).

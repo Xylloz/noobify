@@ -345,6 +345,8 @@ impl eframe::App for App {
         if self.mini || !matches!(self.nav, Some(Nav::NowPlaying)) {
             self.video = None; // the picture is only decoded while it can be seen
         }
+        // (In the mini player too, before it is drawn.)
+        self.gate_video(&ctx);
         theme::tick(&ctx);
         crate::pin::keep(&ctx, self.mini);
         // (Full screen is the music video's, on Now Playing only.)
@@ -498,12 +500,6 @@ impl eframe::App for App {
             });
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("queue-w"), shown.response.rect.width()));
         }
-        // A song started while the video is being shown plays the sound that goes with
-        // it (see `video::voice`); one started elsewhere plays the record.
-        crate::video::set_showing(matches!(self.nav, Some(Nav::NowPlaying)) && self.video_on);
-        // And while it is on screen as songs start, each song's video is part of its
-        // start, and the next song's is fetched near the end of this one.
-        crate::video::set_watching(matches!(self.nav, Some(Nav::NowPlaying)) && self.video_on && crate::lively(ui.ctx(), self.video_focus));
         let page = egui::CentralPanel::default().frame(tile(false)).show(ui, |ui| {
             update_banner_ui(ui);
             self.export_progress_ui(ui);
@@ -920,6 +916,56 @@ impl App {
         }
     }
 
+    /// Each frame, in the full window and the mini player alike: whether the music
+    /// video is watched and whether its own sound may come in (see `video::gate`), a
+    /// switch to its sound on its way let go when it may not, and a song switched to
+    /// another version asked about afresh once its new audio plays.
+    fn gate_video(&mut self, ctx: &egui::Context) {
+        let on_now_playing = !self.mini && matches!(self.nav, Some(Nav::NowPlaying));
+        let (window_visible, window_focused) = (crate::in_view(ctx), crate::bench() || ctx.input(|i| i.focused));
+        let base = crate::video::GateInput { on_now_playing, video_on: self.video_on, window_visible, window_focused, video_focus_only: self.video_focus, ..Default::default() };
+        let (since, dwell_met) = crate::video::dwell(self.focus_since, crate::video::gate(base).showing, std::time::Instant::now());
+        if since.is_some() && !dwell_met {
+            ctx.request_repaint_after(crate::video::DWELL);
+        }
+        self.focus_since = since;
+        let video_rendered = self.video.as_ref().is_some_and(|(_, video, shown)| shown.is_some() && !video.failed());
+        // (A switch to the video's sound on its way: as if wanted and not made yet.)
+        let in_flight = self.revoicing.as_ref().is_some_and(|(_, to_video)| *to_video);
+        self.gate_in = crate::video::GateInput { dwell_met, video_rendered, want_mv_audio: in_flight, ..base };
+        let gate = crate::video::gate(self.gate_in);
+        crate::video::set_showing(on_now_playing && self.video_on);
+        // A song started while the video is watched plays the sound that goes with it
+        // (see `video::voice`); one started otherwise plays the record.
+        crate::video::set_voicing(gate.showing);
+        // And while it is on screen as songs start, each song's video is part of its
+        // start, and the next song's is fetched near the end of this one.
+        crate::video::set_watching(gate.visual_ok);
+        let Some(player) = self.player.clone() else { return };
+        if gate.revoice == crate::video::RevoiceAction::CancelInFlightVideoSwap
+            && let Some((uri, _)) = self.revoicing.take()
+        {
+            player.revoice_cancel(&uri);
+        }
+        let (cur, playing, loading, pos, revoices) = {
+            let s = player.state.locked();
+            (s.current().map(|t| t.uri.clone()), s.playing, s.loading, s.position_ms(), s.revoices())
+        };
+        // A switch asked and let go by the player (or a song started since): it may be
+        // asked again.
+        settle_revoicing(&mut self.revoicing, &mut self.revoice_seen, revoices);
+        // A song switched to another version: the player stops and loads it, and once
+        // it plays its video and words are asked about again, for the new audio.
+        if let Some(uri) = rematch_settled(&mut self.rematched, cur.as_deref(), loading, playing, pos) {
+            self.video_kind.forget(&uri);
+            crate::video::forget_choice(&uri);
+            forget_words(&uri, &mut self.lyrics, &mut self.lyric_kept, &mut self.lyric_asked, &mut self.lyric_untimed, &mut self.lyric_video_none);
+            if self.revoicing.as_ref().is_some_and(|(of, _)| *of == uri) {
+                self.revoicing = None;
+            }
+        }
+    }
+
     /// Switches the song playing to the sound that goes with its video, when that has
     /// changed: the video's own once it is known to be what goes with the picture (or
     /// the listener chose it), the record's again when the Video switch goes off or
@@ -934,6 +980,23 @@ impl App {
                 player.revoice_cancel(&t.uri);
             }
             return;
+        }
+        // Only while the window is on the video, and has been a moment, with its
+        // picture showing; and back to the record's only as the listener asks (see
+        // `video::gate`).
+        let rendered = self.video.as_ref().is_some_and(|(id, video, shown)| *id == picture.id && shown.is_some() && !video.failed());
+        let explicit = !self.video_on || choice.sound == crate::video::Sound::Song;
+        let input = crate::video::GateInput { want_mv_audio: want, currently_voiced: voiced, explicit_song_intent: explicit, video_rendered: rendered, ..self.gate_in };
+        match crate::video::gate(input).revoice {
+            crate::video::RevoiceAction::SwapToVideo | crate::video::RevoiceAction::SwapToSong => {}
+            crate::video::RevoiceAction::CancelInFlightVideoSwap => {
+                if self.revoicing.as_ref().is_some_and(|(uri, to_video)| *uri == t.uri && *to_video) {
+                    self.revoicing = None;
+                    player.revoice_cancel(&t.uri);
+                }
+                return;
+            }
+            crate::video::RevoiceAction::None => return,
         }
         let asking = (t.uri.clone(), want);
         if !playing || self.revoicing.as_ref() == Some(&asking) {
@@ -996,19 +1059,6 @@ impl App {
             let s = player.state.locked();
             (s.current().cloned(), s.playing, s.loading, s.position_ms(), s.length_ms())
         };
-        // A song switched to another version: the player stops and loads it, and once
-        // it plays its video is asked about again, to be lined up with the new audio.
-        if let Some((uri, begun)) = &mut self.rematched {
-            if cur.as_ref().is_some_and(|t| t.uri == *uri) {
-                if loading {
-                    *begun = true;
-                } else if *begun && playing && pos > 500 {
-                    self.video_kind.forget(uri);
-                    crate::video::forget_choice(uri);
-                    self.rematched = None;
-                }
-            }
-        }
         if playing {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -4545,7 +4595,8 @@ impl App {
         };
         // Set to play only while focused (or minimized), the cover shows instead and the
         // video is let go; it picks up where the song is when the window is back.
-        let wide = has_video && self.video_on && crate::lively(&ctx, self.video_focus);
+        // (On Now Playing as it is drawn, though it was opened only this frame.)
+        let wide = has_video && crate::video::gate(crate::video::GateInput { on_now_playing: true, ..self.gate_in }).visual_ok;
         // Theater: the video is what's shown. The details come down to the title and
         // artist, the visualiser steps aside, and lyrics stay only where there's room.
         let theater = wide && self.theater;
@@ -9289,6 +9340,101 @@ fn ctl(ui: &mut Ui, icon: &str, size: f32, color: Color32, hint: &str) -> egui::
 /// plays under it, Auto saying which it chose; and, under the song's audio, where the
 /// picture is lined up with it, 50 ms at a time (250 with Shift). What is set for the
 /// video is kept for the song (`video::choose`).
+/// A switch of sound asked (`revoicing`) is no longer on its way once the player's
+/// count of those let go and songs started (`revoices`, see `State::revoices`) moves
+/// on from the one last seen: it may be asked again.
+fn settle_revoicing(revoicing: &mut Option<(String, bool)>, seen: &mut u64, revoices: u64) {
+    if std::mem::replace(seen, revoices) != revoices {
+        *revoicing = None;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_switch_of_sound_let_go_by_the_player_is_not_waited_on() {
+    let (mut revoicing, mut seen) = (None, 4);
+    // Asked: while the player's count stands, it is on its way.
+    settle_revoicing(&mut revoicing, &mut seen, 4);
+    revoicing = Some(("spotify:track:a".to_owned(), true));
+    settle_revoicing(&mut revoicing, &mut seen, 4);
+    assert!(revoicing.is_some());
+    // Let go by the player (not watched as it was due), or the song started again
+    // (Repeat, a switch that failed and the song played again): asked afresh.
+    settle_revoicing(&mut revoicing, &mut seen, 5);
+    assert_eq!((revoicing, seen), (None, 5));
+}
+
+/// A song switched to another version (`rematched`: its uri, and whether its load was
+/// seen to begin), the song on now (`cur`) and how it plays: the uri, once the new
+/// audio has begun to play, whose video and words are asked about afresh.
+fn rematch_settled(rematched: &mut Option<(String, bool)>, cur: Option<&str>, loading: bool, playing: bool, pos: u32) -> Option<String> {
+    let (uri, begun) = rematched.as_mut()?;
+    if cur != Some(uri.as_str()) {
+        return None;
+    }
+    if loading {
+        *begun = true;
+        return None;
+    }
+    if *begun && playing && pos > 500 {
+        return rematched.take().map(|(uri, _)| uri);
+    }
+    None
+}
+
+/// Lets go of what is known of a song's words (`uri`), on screen, kept and asked for,
+/// timed to the record or to its video: they were for the audio it had.
+fn forget_words(uri: &str, lyrics: &mut Option<(String, Option<Vec<crate::lyrics::Line>>)>, kept: &mut std::collections::VecDeque<(String, Vec<crate::lyrics::Line>, Vec<(u32, String)>)>, asked: &mut std::collections::HashSet<String>, untimed: &mut std::collections::HashSet<String>, video_none: &mut std::collections::HashSet<String>) {
+    let on_video = format!("{uri}{}", crate::LYRICS_ON_VIDEO);
+    let of = |key: &str| key == uri || key.starts_with(&on_video);
+    if lyrics.as_ref().is_some_and(|(key, _)| of(key)) {
+        *lyrics = None;
+    }
+    kept.retain(|(key, ..)| !of(key));
+    asked.retain(|key| !of(key));
+    untimed.retain(|key| !of(key));
+    video_none.retain(|key| !of(key));
+}
+
+#[cfg(test)]
+#[test]
+fn a_rematched_song_is_settled_once_its_new_audio_plays() {
+    let mut rematched = Some(("spotify:track:a".to_owned(), false));
+    // Another song on, or the old audio still playing before the load begins: not yet.
+    assert_eq!(rematch_settled(&mut rematched, Some("spotify:track:b"), false, true, 9_000), None);
+    assert_eq!(rematch_settled(&mut rematched, Some("spotify:track:a"), false, true, 9_000), None);
+    // Loading the new version, then playing it a moment in: settled, once.
+    assert_eq!(rematch_settled(&mut rematched, Some("spotify:track:a"), true, false, 0), None);
+    assert_eq!(rematch_settled(&mut rematched, Some("spotify:track:a"), false, true, 200), None);
+    assert_eq!(rematch_settled(&mut rematched, Some("spotify:track:a"), false, true, 800).as_deref(), Some("spotify:track:a"));
+    assert_eq!(rematched, None);
+    assert_eq!(rematch_settled(&mut rematched, Some("spotify:track:a"), false, true, 900), None);
+}
+
+#[cfg(test)]
+#[test]
+fn a_rematched_song_forgets_its_words_and_no_other_songs() {
+    let uri = "spotify:track:a";
+    let on_video = crate::lyric_key(uri, Some("vid12345678"));
+    let other = "spotify:track:ab";
+    let line = || vec![(Some(1_000), "words".to_owned())];
+    let mut lyrics = Some((on_video.clone(), Some(line())));
+    let mut kept: std::collections::VecDeque<_> = [(uri.to_owned(), line(), vec![]), (on_video.clone(), line(), vec![]), (other.to_owned(), line(), vec![])].into();
+    let mut asked: std::collections::HashSet<String> = [uri.to_owned(), on_video.clone(), other.to_owned()].into();
+    let mut untimed: std::collections::HashSet<String> = [uri.to_owned(), other.to_owned()].into();
+    let mut video_none: std::collections::HashSet<String> = [on_video.clone(), crate::lyric_key(other, Some("vid12345678"))].into();
+    forget_words(uri, &mut lyrics, &mut kept, &mut asked, &mut untimed, &mut video_none);
+    assert!(lyrics.is_none());
+    assert_eq!(kept.iter().map(|(k, ..)| k.as_str()).collect::<Vec<_>>(), vec![other]);
+    assert_eq!(asked, [other.to_owned()].into());
+    assert_eq!(untimed, [other.to_owned()].into());
+    assert_eq!(video_none, [crate::lyric_key(other, Some("vid12345678"))].into());
+    // Another song's words on screen stay.
+    let mut lyrics = Some((other.to_owned(), Some(line())));
+    forget_words(uri, &mut lyrics, &mut kept, &mut asked, &mut untimed, &mut video_none);
+    assert!(lyrics.is_some());
+}
+
 fn sync_popover(ui: &mut Ui, t: &Track, timed_lyrics: bool, lyric_offset: i32, voiced: Option<&str>, video: Option<&crate::video::Picture>, choice: crate::video::Choice) {
     use crate::video::{Choice, Sound};
     let p = pal();

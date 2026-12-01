@@ -851,6 +851,14 @@ struct App {
     /// The song (by uri) asked to switch to its video's own sound (true) or back to
     /// the record's, until it has: asked once (see `revoice`).
     revoicing: Option<(String, bool)>,
+    /// The player's count of switches let go and songs started, as last seen (see
+    /// `State::revoices`): when it moves on, `revoicing` is no longer on its way.
+    revoice_seen: u64,
+    /// Since when the window has been focused on the music video (see `video::dwell`).
+    focus_since: Option<Instant>,
+    /// What decides this frame whether the video is watched and its sound may come in
+    /// (see `video::gate`, and `gate_video`, which sets it first thing each frame).
+    gate_in: video::GateInput,
     /// The video on screen: its id, the decoder, and the picture last shown.
     video: Option<(String, video::Video, Option<egui::TextureHandle>)>,
     /// Offline mode with made-up data, for working on the look.
@@ -2702,6 +2710,9 @@ impl App {
             video_kind: Default::default(),
             rematched: None,
             revoicing: None,
+            revoice_seen: 0,
+            focus_since: None,
+            gate_in: Default::default(),
             video: None,
             demo: crate::args::all().any(|a| a == "--demo"),
             // A first run's, once its sign-in is done (until then the start screen is
